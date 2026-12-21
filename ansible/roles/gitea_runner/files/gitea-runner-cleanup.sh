@@ -110,6 +110,14 @@ CACHE_MAX_BYTES="${GITEA_CLEANUP_CACHE_MAX_BYTES:-40000000000}"
 # CI pulls and builds faster than any age rule. So an unwindowed prune has to exist somewhere; keeping
 # it idle-only and above this threshold is what makes it affordable.
 FULL_PRUNE_PCT="${GITEA_CLEANUP_FULL_PRUNE_PCT:-88}"
+# DRAIN UNDER PRESSURE (2026-12-21; the role default gitea_runner_cleanup_hold_pct explains the value).
+# At/over HOLD_PCT with no job gap, act_runner is asked to stop taking jobs; its running job finishes,
+# and the stopped runner is swept with both unwindowed prunes, then started. 0 disables the drain.
+HOLD_PCT="${GITEA_CLEANUP_HOLD_PCT:-80}"
+HOLD_COOLDOWN_SEC="${GITEA_CLEANUP_HOLD_COOLDOWN_SEC:-3600}" # at most one drain per this many seconds
+DRAIN_SETTLE_SEC="${GITEA_CLEANUP_DRAIN_SETTLE_SEC:-30}"     # a stop seen finishing is waited for this long
+DRAIN_START_WAIT_SEC="${GITEA_CLEANUP_DRAIN_START_WAIT_SEC:-60}" # a released runner is watched this long for active
+CLEANUP_UNIT="${GITEA_CLEANUP_UNIT:-gitea-runner-cleanup.service}" # this script's unit (--drain-done)
 # Dangling BuildKit record heal (section 0). 1 enables it.
 HEAL_DANGLING="${GITEA_CLEANUP_HEAL_DANGLING:-1}"
 # How far back the docker journal is searched for the failure signature. A record stays dangling until
@@ -211,8 +219,19 @@ write_beacon() {
   local f="$TEXTFILE_DIR/gitea_runner_cleanup.prom" tmp bk
   tmp="$(mktemp "$f.XXXX" 2>/dev/null)" || return 0
   bk="$(stat -c %s "$BUILDKIT_DB" 2>/dev/null)"; is_num "$bk" || bk=0
+  # The drain's fields, from its persisted state, on EVERY write (the drain spans ticks and exits).
+  # drain_since is a TIMESTAMP, so the rule computes the age with time(): a beacon that stops being written
+  # mid-drain then still ages, where an age computed here would freeze.
+  local dp ds hs hf
+  dp="$(state_get drain_pending)"; is_num "$dp" || dp=0
+  ds="$(state_get drain_since)"; is_num "$ds" || ds=0
+  [ "$dp" = 1 ] || ds=0
+  hs="$(state_get held_sweeps_total)"; is_num "$hs" || hs=0
+  hf="$(state_get held_sweep_freed)"; is_num "$hf" || hf=0
   { for kv in "$@"; do printf 'gitea_runner_cleanup_%s %s\n' "${kv%% *}" "${kv#* }"; done
-    printf 'gitea_runner_cleanup_buildkit_db_bytes %s\n' "$bk"; } > "$tmp"
+    printf 'gitea_runner_cleanup_buildkit_db_bytes %s\n' "$bk"
+    printf 'gitea_runner_cleanup_%s %s\n' drain_pending "$dp" drain_since_seconds "$ds" held_sweeps_total "$hs" \
+      held_sweep_freed_percent "$hf" destructive_skipped_busy "${destructive_skipped_busy:-0}"; } > "$tmp"
   chmod 0644 "$tmp" 2>/dev/null || true # mktemp is 0600; node_exporter (non-root) must be able to read it
   mv -f "$tmp" "$f" 2>/dev/null || rm -f "$tmp"
 }
@@ -580,6 +599,18 @@ heal_start_runner() {
   systemctl start --no-block "$SERVICE" >/dev/null 2>&1 || log "heal: FAILED to queue a start of $SERVICE (runner_held stays set; the next tick retries)"
 }
 
+# A heal's or target sweep's stop that returns with the unit still deactivating caught a job that slipped
+# in after the idle read, and act_runner now drains it for up to the job timeout. That wait IS a drain, so
+# it is handed to the drain: no runner_held (whose alert pages at 30 min) for a runner that is only
+# finishing a job, no start queued behind the stop, and the held sweep and release follow the job's end
+# (CIRunnerDrainStuck if it never ends). Not while the drain is disabled (HOLD_PCT=0): the old release.
+hand_stop_to_drain() { # <who>
+  is_num "$HOLD_PCT" && [ "$HOLD_PCT" -gt 0 ] || return 1
+  state_set drain_pending 1 drain_since "$(date +%s)" drain_restart 0 runner_held 0 || return 1
+  heal_owned=0; trap - EXIT TERM INT
+  log "$1: $SERVICE is still finishing a job after the stop -> handed to the drain (swept and started when it ends)"
+}
+
 # Every non-trap exit of a heal: queue the start, give it a bounded chance to be seen, and release
 # runner_held as soon as it is (recover_runner). Whatever is still pending, the next tick covers.
 heal_release_runner() {
@@ -630,8 +661,10 @@ heal_dangling_record() {
   trap 'exit 143' TERM INT
   if [ "$heal_owned" -eq 1 ]; then
     # Stop OUR runner so it takes no job while dockerd restarts. KillMode=mixed + shutdown_timeout make
-    # the stop drain: a job that slipped in after the idle read finishes (up to 10min, TimeoutStopSec
-    # 11min) before act_runner exits; only a longer one is cancelled. 700s covers that.
+    # the stop drain: a job that slipped in after the idle read finishes before act_runner exits. Since
+    # 2026-12-21 that drain is the whole job timeout (shutdown_timeout 275 min), so 700s no longer covers a
+    # long one: the client gives up, the unit reads `deactivating`, nothing touches docker, and the start
+    # queued below runs once the job has finished (runner_held covers the wait).
     # The co-located GitHub agent is NOT stopped: it is dormant, and stopping and re-starting its
     # registration wrapper would change a unit this script does not own. It is re-checked right before
     # each destructive step below instead; a peer job that starts INSIDE a step is the residual risk,
@@ -642,13 +675,14 @@ heal_dangling_record() {
       inactive | failed) : ;;
       *)
         # The cooldown is KEPT here: a runner that does not stop would otherwise be drained (taken out
-        # of the pool for up to 10 minutes) on every tick.
+        # of the pool for up to the job timeout) on every tick.
         log "heal: $SERVICE is '${st:-unreadable}' after the stop -> NOT touching docker"
+        if [ "$st" = deactivating ] && hand_stop_to_drain heal; then return 1; fi
         heal_release_runner
         return 1 ;;
     esac
   fi
-  # The gap was confirmed before a stop that can drain for 10 minutes, so it is re-read before each
+  # The gap was confirmed before a stop that can drain for up to the job timeout, so it is re-read before each
   # destructive step. Our runner is stopped by now (its MainPID reads 0, which any_job_running takes as
   # "no job of ours"), so these reads see the co-located peer only.
   if ! idle_confirmed; then
@@ -698,6 +732,105 @@ heal_dangling_record() {
   esac
 }
 
+# ---- drain under pressure (2026-12-21) ---------------------------------------------------------------
+# The busy gate below waits for a gap between jobs, and with capacity 1 on a saturated queue that gap does
+# not exist: act_runner 0.6.1 fetches the next task the moment its slot frees (fetch_interval spaces only
+# EMPTY fetches). Measured 2026-12-21 over 6h: pressure_defer up for ~2.2h on ci-runner-3 and ~2.4h on
+# ci-runner-9, mid-job prunes on ci-runner-3/6, and "gap" sweeps on ci-runner-3 that freed 0 points each
+# because 3b/3c then read a new job and skipped. So the gap is MADE instead of waited for:
+#   1. request_drain: at/over HOLD_PCT with no gap, persist drain_pending, then `systemctl stop --no-block`.
+#      act_runner stops fetching at once and, under KillMode=mixed with shutdown_timeout above the job
+#      timeout (role defaults), lets its running job FINISH. Nothing is killed and nothing is pruned now.
+#   2. The next tick finds the unit stopped and runs a HELD sweep: 3b and 3c unconditionally (the windowed
+#      prunes free next to nothing on a saturated runner), then release_drain starts the runner — unless
+#      the disk is still at/over CRITICAL_PCT, where a job would only hit ENOSPC: it stays stopped and the
+#      next tick sweeps again (CIRunnerDrainStuck pages on drain_age_seconds).
+# Its own state key, NOT runner_held: recover_runner starts any held runner it finds stopped, and the
+# heal's 30-minute alert is about something else. The heal and the target sweep see a drained runner as
+# "stopped by someone else" and leave it stopped. The runner unit's ExecStopPost (--drain-done) queues
+# this unit as the last job ends. Ticks keep running while a runner drains (this unit is deliberately NOT
+# ordered After= the runner: systemd would hold every tick behind a stop of up to the job timeout), and
+# while a drain is pending nothing is pruned beside the draining job, not even at CRITICAL_PCT: the held
+# sweep follows that job, and a prune's containerd GC could kill it. The release is persisted
+# (drain_restart) until the runner is seen active, so a start that fails is retried by the next tick.
+destructive_skipped_busy=0
+request_drain() { # <disk%> <why>
+  local last
+  is_num "$HOLD_PCT" && [ "$HOLD_PCT" -gt 0 ] || return 0
+  is_num "$1" && [ "$1" -ge "$HOLD_PCT" ] || return 0
+  [ "$(state_get drain_pending)" = 1 ] && return 0
+  if [ "$(state_get runner_held)" = 1 ]; then
+    log "drain: an earlier heal's runner recovery is still pending -> not draining this tick"; return 0
+  fi
+  is_num "$HOLD_COOLDOWN_SEC" || HOLD_COOLDOWN_SEC=3600
+  last="$(state_get drain_last)"; is_num "$last" || last=0
+  if [ $(( $(date +%s) - last )) -lt "$HOLD_COOLDOWN_SEC" ]; then
+    log "drain: disk ${1}% but the last drain ended under ${HOLD_COOLDOWN_SEC}s ago -> not this tick"; return 0
+  fi
+  if [ "$(systemctl is-active "$SERVICE" 2>/dev/null)" != active ]; then
+    log "drain: $SERVICE is not active -> nothing to drain"; return 0
+  fi
+  # Persisted BEFORE the stop: a runner this script stopped is always one it will sweep and start again.
+  if ! state_set drain_pending 1 drain_since "$(date +%s)"; then
+    log "drain: cannot persist drain_pending to $HEAL_STATE -> not stopping $SERVICE"; return 0
+  fi
+  if systemctl stop --no-block "$SERVICE" >/dev/null 2>&1; then
+    log "drain: disk ${1}% >= ${HOLD_PCT}% (${2}) -> $SERVICE takes no new job; its running job finishes, then it is swept held"
+  else
+    log "drain: FAILED to queue a stop of $SERVICE -> drain dropped"
+    state_set drain_pending 0 || true
+  fi
+}
+# Queue the start of a released runner and watch it for DRAIN_START_WAIT_SEC. The drain is cleared only once
+# the unit is seen active; otherwise drain_restart stays set and the next tick starts it again.
+drain_start_runner() {
+  local i=0 st=""
+  is_num "$DRAIN_START_WAIT_SEC" || DRAIN_START_WAIT_SEC=60
+  systemctl start --no-block "$SERVICE" >/dev/null 2>&1 || log "drain: FAILED to queue a start of $SERVICE (the next tick retries)"
+  while [ "$i" -lt "$DRAIN_START_WAIT_SEC" ]; do
+    st="$(systemctl is-active "$SERVICE" 2>/dev/null)"
+    case "$st" in active | failed) break ;; esac
+    sleep 1; i=$(( i + 1 ))
+  done
+  if [ "$st" = active ]; then
+    state_set drain_pending 0 drain_restart 0 || log "drain: $SERVICE is back but $HEAL_STATE could not be updated"
+  else
+    log "drain: $SERVICE is '${st:-unreadable}' after its start -> the drain stays recorded and the next tick starts it again"
+  fi
+}
+release_drain() { # <disk% after the held sweep> <points freed> <held prunes ran: 0|1>
+  local hs; hs="$(state_get held_sweeps_total)"; is_num "$hs" || hs=0
+  if [ "$1" -ge "$CRITICAL_PCT" ]; then
+    log "drain: the held sweep left disk at ${1}% >= ${CRITICAL_PCT}% -> $SERVICE STAYS STOPPED (a job would hit ENOSPC); the next tick sweeps again"
+    [ "$3" = 1 ] && { state_set held_sweeps_total "$(( hs + 1 ))" held_sweep_freed "$2" || true; }
+    return 0
+  fi
+  # A disk already under HOLD_PCT when the runner stopped got no unwindowed prune ($3 = 0): released, not
+  # counted as a held sweep, but the cooldown still applies (the runner was out of the pool). Only if it
+  # is still under HOLD_PCT now: the peer may have written meanwhile, and the next tick then forces them.
+  if [ "$3" != 1 ] && is_num "$HOLD_PCT" && [ "$1" -ge "$HOLD_PCT" ]; then
+    log "drain: disk ${1}% >= ${HOLD_PCT}% but the held prunes did not run -> $SERVICE stays stopped; the next tick sweeps it held"
+    return 0
+  fi
+  if [ "$3" = 1 ]; then
+    state_set drain_restart 1 drain_last "$(date +%s)" held_sweeps_total "$(( hs + 1 ))" held_sweep_freed "$2" \
+      || log "drain: cannot persist the release to $HEAL_STATE"
+    log "drain: held sweep freed ${2} point(s), disk now ${1}% -> starting $SERVICE"
+  else
+    state_set drain_restart 1 drain_last "$(date +%s)" || log "drain: cannot persist the release to $HEAL_STATE"
+    log "drain: disk ${1}% < ${HOLD_PCT}% once $SERVICE stopped -> no unwindowed prune; starting it"
+  fi
+  drain_start_runner
+}
+
+if [ "${1:-}" = --drain-done ]; then
+  # The runner unit's ExecStopPost: sweep a drained runner as soon as its last job ends. A no-op unless
+  # this script drained it.
+  if [ "$(state_get drain_pending)" = 1 ]; then
+    systemctl start --no-block "$CLEANUP_UNIT" >/dev/null 2>&1 || log "drain: FAILED to queue $CLEANUP_UNIT after $SERVICE stopped"
+  fi
+  exit 0
+fi
 if [ "${1:-}" = --recover-runner ]; then
   recover_runner
   exit 0
@@ -862,7 +995,51 @@ elif [ -s "$CACHE_PURGE_QUEUE" ]; then
   fi
 fi
 
-before="$(disk_pct)"; is_num "$before" || before=0
+held_sweep=0
+if [ "$(state_get drain_pending)" = 1 ]; then
+  drain_st="$(systemctl is-active "$SERVICE" 2>/dev/null)"
+  if [ "$drain_st" = deactivating ]; then
+    is_num "$DRAIN_SETTLE_SEC" || DRAIN_SETTLE_SEC=30
+    drain_end=$(( $(date +%s) + DRAIN_SETTLE_SEC ))
+    while [ "$drain_st" = deactivating ] && [ "$(date +%s)" -lt "$drain_end" ]; do
+      sleep 1; drain_st="$(systemctl is-active "$SERVICE" 2>/dev/null)"
+    done
+  fi
+  if [ "$(state_get drain_restart)" = 1 ]; then
+    # Swept and released already: only the start is outstanding.
+    case "$drain_st" in
+      active) state_set drain_pending 0 drain_restart 0 || true ;;
+      inactive | failed)
+        # The disk may have refilled since the sweep (the co-located runner): read it before every retry.
+        pct_r="$(disk_pct)"
+        if is_num "$pct_r" && [ "$pct_r" -lt "$CRITICAL_PCT" ]; then
+          log "drain: $SERVICE is $drain_st after its release, disk ${pct_r}% -> starting it again"; drain_start_runner
+        else
+          log "drain: $SERVICE is $drain_st after its release, disk '${pct_r}' -> not started; swept held again"
+          state_set drain_restart 0 || true; held_sweep=1
+        fi ;;
+      *) : ;;
+    esac
+  else
+    case "$drain_st" in
+      inactive | failed) held_sweep=1; log "drain: $SERVICE is $drain_st -> held sweep, then release" ;;
+      active | activating | reloading)
+        # Started by someone else (an operator, a converge). The cooldown applies, or a runner something
+        # keeps starting would be stopped again on every busy tick.
+        log "drain: $SERVICE is $drain_st again (started by someone else) -> drain dropped"
+        state_set drain_pending 0 drain_last "$(date +%s)" || true ;;
+      *)
+        # Only a confirmed stop allows a prune during a drain: a false idle read, or a gap seen while the
+        # unit still drains its job, must not prune beside that job.
+        log "drain: $SERVICE is '${drain_st:-unreadable}' -> still draining its job; nothing is pruned beside it"
+        write_beacon "busy_skip 1" "pressure_defer 0" "midjob_prune 0" "last_run_seconds $(date +%s)" \
+          "disk_used_percent $(disk_pct)"
+        exit 0 ;;
+    esac
+  fi
+fi
+
+before="$(disk_pct)"; before_ok=1; is_num "$before" || { before=0; before_ok=0; }
 busy=0; any_job_running && busy=1 || true # `|| true`: keep the compound exit 0 (robust if `set -e` is ever added)
 
 # ---- busy gate: two failure modes to avoid AT ONCE --------------------------------------------
@@ -910,10 +1087,21 @@ if [ "$busy" -eq 1 ]; then
   gap_t0=$(date +%s)
   if wait_for_gap; then busy=0; fi
   waited=$(( $(date +%s) - gap_t0 ))
+
   if [ "$busy" -eq 0 ]; then
     log "pressure sweep waited ${waited}s for the job gap -> sweeping race-free (disk ${before}%)"
   else
     pct_now="$(disk_pct)"; is_num "$pct_now" || pct_now="$before"
+    request_drain "$pct_now" "no job gap in ${waited}s"
+    if [ "$(state_get drain_pending)" = 1 ]; then
+      # The drain is the remedy: its held sweep follows this job. Nothing is pruned beside the job, not even at
+      # CRITICAL_PCT (a prune's containerd GC could kill it). Not starvation either: the reclaim is scheduled,
+      # and CIRunnerDrainStuck covers a drain that never completes.
+      log "defer: disk ${pct_now}% and a drain is pending -> no prune beside the draining job"
+      write_beacon "busy_skip 1" "pressure_defer 0" "midjob_prune 0" "last_run_seconds $(date +%s)" \
+        "disk_used_percent ${pct_now}"
+      exit 0
+    fi
     if [ "$pct_now" -ge "$CRITICAL_PCT" ]; then
       midjob=1
       log "CRITICAL disk ${pct_now}% and no job gap in ${waited}s -> pruning THROUGH a live job (ENOSPC would red every job)"
@@ -964,6 +1152,11 @@ if [ "$busy" -eq 1 ]; then
   fi
 fi
 
+# A held sweep forces the unwindowed prunes only while the disk still needs them: the drain was asked for
+# at/over HOLD_PCT, possibly hours ago, and the finished job or the windowed prunes may have freed enough.
+held_force=0
+if [ "$held_sweep" -eq 1 ] && is_num "$HOLD_PCT" && [ "$before" -ge "$HOLD_PCT" ]; then held_force=1; fi
+
 # 1. stopped containers — always safe (never touches running).
 timeout 120 docker container prune -f >/dev/null 2>&1 || true
 
@@ -1012,7 +1205,9 @@ timeout 120 docker container prune -f >/dev/null 2>&1 || true
 #     Gating on disk too means that residual risk is only taken when the disk actually needs the
 #     space, rather than on every cache overshoot on a healthy runner.
 pct_cap="$(disk_pct)"; is_num "$pct_cap" || pct_cap=0
-if [ "$midjob" -eq 0 ] && [ "${CACHE_MAX_BYTES:-0}" -gt 0 ] && [ "$pct_cap" -ge "$PRESSURE_PCT" ]; then
+# A HELD sweep (the drain above) runs it whatever the cap and the disk say: the runner is stopped, so
+# this is the race-free moment the cap exists for, and on a saturated runner it is the lever that frees.
+if [ "$midjob" -eq 0 ] && { [ "$held_force" -eq 1 ] || { [ "${CACHE_MAX_BYTES:-0}" -gt 0 ] && [ "$pct_cap" -ge "$PRESSURE_PCT" ]; }; }; then
   bc_now="$(timeout 60 docker system df --format '{{.Type}}|{{.Size}}' 2>/dev/null \
     | awk -F'|' '$1=="Build Cache"{sub(/B$/,"",$2);print $2}' | numfmt --from=si 2>/dev/null)"
   if is_num "$bc_now" && [ "$bc_now" -le "$CACHE_MAX_BYTES" ]; then
@@ -1022,17 +1217,26 @@ if [ "$midjob" -eq 0 ] && [ "${CACHE_MAX_BYTES:-0}" -gt 0 ] && [ "$pct_cap" -ge 
       state_set cap_stuck 0 stuck_failed 0 || true
     fi
   fi
-  if is_num "$bc_now" && [ "$bc_now" -gt "$CACHE_MAX_BYTES" ]; then
+  if [ "$held_force" -eq 1 ] || { is_num "$bc_now" && [ "$bc_now" -gt "$CACHE_MAX_BYTES" ]; }; then
     if ! idle_confirmed; then
-      log "build cache ${bc_now}B over cap but a job is running -> skipping full prune"
+      destructive_skipped_busy=1
+      if [ "$held_force" -eq 1 ]; then
+        log "held sweep: a job is running on the co-located runner -> skipping the full builder prune"
+      else
+        log "build cache ${bc_now}B over cap but a job is running -> skipping full prune"
+      fi
     else
-      log "build cache ${bc_now}B > cap ${CACHE_MAX_BYTES}B at disk ${pct_cap}%, idle -> full builder prune"
+      if [ "$held_force" -eq 1 ]; then
+        log "held sweep: build cache ${bc_now:-unreadable}B at disk ${pct_cap}%, runner stopped -> full builder prune"
+      else
+        log "build cache ${bc_now}B > cap ${CACHE_MAX_BYTES}B at disk ${pct_cap}%, idle -> full builder prune"
+      fi
       timeout 900 docker builder prune -af >/dev/null 2>&1 || true
       # NO PROGRESS = records pinned "in use" (2026-10-26: 1336 of 1336 on ci-runner-3, 63.6 GB, and
       # 436 cap prunes in 7 days that freed 0 B). Count the prunes that leave the cache over the cap;
       # section 0 heals after HEAL_STUCK_TICKS of them in a row. An unreadable size counts nothing.
       bc_after="$(build_cache_bytes)"
-      if is_num "$bc_after" && [ "$bc_after" -gt "$CACHE_MAX_BYTES" ]; then
+      if [ "${CACHE_MAX_BYTES:-0}" -gt 0 ] && is_num "$bc_after" && [ "$bc_after" -gt "$CACHE_MAX_BYTES" ]; then
         stuck="$(state_get cap_stuck)"; is_num "$stuck" || stuck=0
         state_set cap_stuck "$(( stuck + 1 ))" || true
         if [ "$HEAL_DANGLING" = 1 ] && is_num "$HEAL_STUCK_TICKS" && [ "$HEAL_STUCK_TICKS" -gt 0 ]; then
@@ -1085,16 +1289,18 @@ fi
 #     the whole snapshot tree on the containerd store, and an unreadable result fails CLOSED with no
 #     log — indistinguishable from "nothing to do"). The size read is kept for the LOG LINE only, so a
 #     failure to read it can no longer suppress the prune.
-if [ "$midjob" -eq 0 ] && [ "$pct_cap" -ge "$FULL_PRUNE_PCT" ]; then
+if [ "$midjob" -eq 0 ] && { [ "$held_force" -eq 1 ] || [ "$pct_cap" -ge "$FULL_PRUNE_PCT" ]; }; then
+  if [ "$held_force" -eq 1 ]; then fp_why="held sweep, runner stopped"; else fp_why=">= ${FULL_PRUNE_PCT}%"; fi
   img_now="$(timeout 60 docker system df --format '{{.Type}}|{{.Size}}' 2>/dev/null | awk -F'|' '$1=="Images"{sub(/B$/,"",$2);print $2}' | numfmt --from=si 2>/dev/null)"
   if is_num "$img_now"; then img_desc="images ${img_now}B"; else
     img_desc="images unreadable"
     log "docker system df unreadable -> pruning on disk% anyway (it no longer gates this)"
   fi
   if ! idle_confirmed; then
-    log "disk ${pct_cap}% >= ${FULL_PRUNE_PCT}% (${img_desc}) but a job is running -> skipping the full image prune"
+    destructive_skipped_busy=1
+    log "disk ${pct_cap}% (${fp_why}, ${img_desc}) but a job is running -> skipping the full image prune"
   else
-    log "disk ${pct_cap}% >= ${FULL_PRUNE_PCT}% (${img_desc}), idle -> full image prune"
+    log "disk ${pct_cap}% (${fp_why}, ${img_desc}), idle -> full image prune"
     timeout 900 docker image prune -af >/dev/null 2>&1 || true
     after_fp="$(disk_pct)"; is_num "$after_fp" || after_fp="$pct_cap"
     log "full image prune done: disk ${pct_cap}% -> ${after_fp}%"
@@ -1342,7 +1548,9 @@ if [ "$midjob" -eq 0 ] && is_num "$TARGET_KEEP_H" && [ "$TARGET_KEEP_H" -gt 0 ] 
             st="$(systemctl is-active "$SERVICE" 2>/dev/null)"
             case "$st" in
               inactive | failed) : ;;
-              *) log "target sweep: $SERVICE is '${st:-unreadable}' after the stop -> nothing deleted"; held=0 ;;
+              *)
+                log "target sweep: $SERVICE is '${st:-unreadable}' after the stop -> nothing deleted"; held=0
+                [ "$st" = deactivating ] && hand_stop_to_drain "target sweep" || true ;;
             esac
           fi
           if [ "$held" -eq 1 ]; then
@@ -1361,8 +1569,22 @@ if [ "$midjob" -eq 0 ] && is_num "$TARGET_KEEP_H" && [ "$TARGET_KEEP_H" -gt 0 ] 
   fi
 fi
 
-after="$(disk_pct)"; is_num "$after" || after=0
+after="$(disk_pct)"; after_ok=1; is_num "$after" || { after=0; after_ok=0; }
 freed=$(( before - after )); [ "$freed" -lt 0 ] && freed=0
+if [ "$held_sweep" -eq 1 ]; then
+  if [ "$after_ok" -eq 0 ] || [ "$before_ok" -eq 0 ]; then
+    # Unreadable before the sweep, held_force could not be decided (it read 0): never released unswept.
+    log "drain: the disk could not be read around the held sweep -> $SERVICE stays stopped; the next tick reads it again"
+  elif [ "$held_force" -eq 1 ] && [ "$destructive_skipped_busy" -eq 1 ]; then
+    log "drain: the held sweep's unwindowed prunes were skipped (the co-located runner is busy) -> $SERVICE stays stopped; the next tick retries"
+  else
+    release_drain "$after" "$freed" "$held_force"
+  fi
+elif [ "$destructive_skipped_busy" -eq 1 ]; then
+  # The gap closed before the unwindowed prunes ran (a new job), and the disk is still high: the windowed
+  # prunes alone will not bring it down on a saturated runner, so make the gap.
+  request_drain "$after" "a gap sweep skipped its unwindowed prunes as busy"
+fi
 # Post-cleanup docker resource sizes for the beacon (build cache is the dominant accumulator). Docker's
 # HumanSize is base-1000, so numfmt --from=si. Best-effort; fallback 0 so a parse failure never fabricates.
 dfsize() { docker system df --format '{{.Type}}|{{.Size}}' 2>/dev/null | awk -F'|' -v t="$1" '$1==t{sub(/B$/,"",$2);print $2}' | numfmt --from=si 2>/dev/null; }

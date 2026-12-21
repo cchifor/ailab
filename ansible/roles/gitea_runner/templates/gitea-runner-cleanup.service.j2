@@ -6,7 +6,10 @@
 [Unit]
 Description=Idle-guarded docker + storage reclamation for the act_runner host
 After=docker.service
-After={{ gitea_runner_service }}
+# NOT ordered After= the runner (2026-12-21). systemd orders a unit's stop before the start of any unit
+# ordered After= it, and a runner stop now drains its job for up to the job timeout (275 min): every tick
+# would wait behind it, with a frozen beacon (CIRunnerCleanupStale) and no critical backstop for a stop the
+# cleanup did not ask for. The script reads the runner's state itself, at every step that needs it.
 
 [Service]
 Type=oneshot
