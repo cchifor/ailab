@@ -20,11 +20,13 @@
 #      `<ciphertext>.verified` marker off-site. A pair counts as done ONLY while that marker AND both of its files are
 #      there, never by its names alone: a copy whose check failed is checked again by the retry and by every later run
 #      until it passes. A file lost off-site after its pair was verified is a REPAIR: the kept marker must attest the
-#      bucket's verified bytes (else FAIL, nothing copied); a `<ciphertext>.repair-<UTC>-<hex>` marker is written
+#      bucket's verified bytes (else nothing is copied, and a pair of the last 24h FAILs); a `<ciphertext>.repair-<UTC>-<hex>` marker is written
 #      before the copy and closed by `<ciphertext>.repaired-<same>` only after the cryptcheck passes, and an open one
 #      keeps the pair from being skipped, so a failed repair is checked again by every run. The kept `.verified` is
 #      never rewritten (--immutable). A repair logs `WARN lost off-site after verification` and is counted; a marker
-#      whose files are gone off-site and whose pair left the bucket is logged LOST and counted (nothing can repair it).
+#      whose files are gone off-site (or whose repair is still open) and whose pair left the bucket is logged LOST and
+#      counted, as is a verified pair older than 24h whose repair the bucket cannot back (a pair mismatching its
+#      sidecar, or a kept marker attesting other bytes): only the admin key could undo either, so neither fails the run.
 # It FAILS when: no complete pair is newer than 24h (at 01:00Z: tonight's is missing); the newest ciphertext still has
 # no sidecar after the 30-minute grace period; a pair from the last 24h mismatches its sidecar; a listing, download,
 # copy or check fails. What only the gateway admin key could remove is counted and logged, never copied, and does
@@ -153,7 +155,8 @@ spec:
                   lost=0
                   for m in $(grep -E "$RE[.]verified\$" /tmp/dst.list || true); do
                     c="${m%.verified}"
-                    whole "$c" || grep -qxF "$c" /tmp/pairs.list || { lost=$((lost + 1)); echo "LOST off-site after verification, gone from the bucket: $c"; }
+                    if whole "$c" && [ -z "$(pending "$c")" ]; then continue; fi # an open repair is not verified either
+                    grep -qxF "$c" /tmp/pairs.list || { lost=$((lost + 1)); echo "LOST off-site after verification, gone from the bucket: $c"; }
                   done
                   FLAGS="--immutable --transfers 2 --checkers 4 --tpslimit 4 --drive-stop-on-upload-limit --drive-use-trash=false --retries 3 --low-level-retries 10 --stats-one-line -v"
                   new=0; ok=0; repaired=0
@@ -173,7 +176,9 @@ spec:
                       END { if (!bad && NR == 2) print d }' "$V/$c.sha256")"
                     got="$(sha256sum "$V/$c" | cut -d' ' -f1)"
                     if [ -z "$want" ] || [ "$got" != "$want" ]; then
-                      if before "$(stamp "$c")" "$NEWER"; then
+                      if before "$(stamp "$c")" "$NEWER" && grep -qxF "$c.verified" /tmp/dst.list; then
+                        lost=$((lost + 1)); echo "LOST off-site after verification, its bucket pair mismatches its sidecar: $c (older than $NEWER: logged, not failed)"
+                      elif before "$(stamp "$c")" "$NEWER"; then
                         oldbad=$((oldbad + 1)); echo "MISMATCH $c (older than $NEWER: logged, not failed; left in place: only the admin key deletes)"
                       else
                         echo "MISMATCH $c: the ciphertext's sha256 is not its sidecar's; nothing copied"; rc=1
@@ -184,8 +189,14 @@ spec:
                     #     any copy, which only a passed check closes.
                     if grep -qxF "$c.verified" /tmp/dst.list; then
                       rclone cat "$DST/$c.verified" > /tmp/marker || { echo "FAIL marker read $c"; rc=1; continue; }
-                      grep -qF "ciphertext sha256 $got," /tmp/marker ||
-                        { echo "FAIL marker hash mismatch $c: its marker attests other bytes; nothing copied"; rc=1; continue; }
+                      if ! grep -qF "ciphertext sha256 $got," /tmp/marker; then
+                        if before "$(stamp "$c")" "$NEWER"; then # only the admin key could undo it: logged, not failed nightly
+                          lost=$((lost + 1)); echo "LOST off-site after verification, its marker attests other bytes: $c (older than $NEWER: logged, not failed; nothing copied)"
+                        else
+                          echo "FAIL marker hash mismatch $c: its marker attests other bytes; nothing copied"; rc=1
+                        fi
+                        continue
+                      fi
                       missing=""; for f in "$c" "$c.sha256"; do grep -qxF "$f" /tmp/dst.list || missing="$missing $f"; done
                       if [ -n "$missing" ]; then
                         repaired=$((repaired + 1)); echo "WARN lost off-site after verification:$missing"
