@@ -290,6 +290,14 @@ images:
   # Current deployment and rollback
   # Recreate stops any active run. Check the run lease and queued requests before rollout.
   # The scheduler reads its schedule from the database. To switch to classic pages, remove SPECPULSE_UI below.
+  # Per-analysis Quality (#158). Migration 0031 only adds receipt and polling tables and an index.
+  # Existing tables and columns are unchanged. The #155 server started on a synthetic 0031 database,
+  # passed health and login checks and refreshed the old Quality profile in the rollback rehearsal.
+  # Before rollback verify space for the startup backup and wait for the run lease and queues to clear.
+  # Restore only the #155 digest below. Keep the 35Gi PVC and the extra tables.
+  # Avoid history clearing on the older image. Preserve snapshots for re-upgrade.
+  # sha256:16e7e3c084fd3a9c42321992655a01599fd9b3a7a2c197763afb119c91abfcd7 (main 1abd7ac5, publish run 200209)
+  #
   # Quality matrix and percentage scores (#155). Schema 0030 and the worker are unchanged.
   # Before rollback verify space for the startup backup and wait for the lease and queues
   # to clear. Restore only the #154 image pin below. Keep the 35Gi PVC request.
@@ -426,7 +434,7 @@ images:
   # sha256:5e62bab8ec8e104bac03d0f153132082719aa435c8288a83ac418181571162fa. Never run that image on schema 0022.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:16e7e3c084fd3a9c42321992655a01599fd9b3a7a2c197763afb119c91abfcd7 # publish run 200209, main 1abd7ac55e0a2bd64754451940af0f1e9ae1321f, #155, schema 0030
+    digest: sha256:de762dcc9612ca3418e18a43190a1f469d72720b7031f348780e499bce450712 # publish run 202051, main 5c92f0286561987de071404397c84854b1cec180, #158, schema 0031
 patches:
   # Enable all built-in Vue pages with SPECPULSE_UI=all on the application container and keep its memory override.
   # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
