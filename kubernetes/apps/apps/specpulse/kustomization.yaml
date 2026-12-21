@@ -290,6 +290,17 @@ images:
   # Current deployment and rollback
   # Recreate stops any active run. Check the run lease and queued requests before rollout.
   # The scheduler reads its schedule from the database. To switch to classic pages, remove SPECPULSE_UI below.
+  # Combined and strict verification (#160). Migration 0032 records the workspace
+  # default in a new table. Repository v4 refreshes derived Quality results offline.
+  # Rehearsed both published digests on a synthetic workspace with equal weighting.
+  # After backup, migration and v4 refresh, #158 served health and login (200) on 0032
+  # and recalculated v3. Re-upgrade refreshed v4 and retained settings and results.
+  # For rollback check idle queues and backup space. Restore only the digest below.
+  # Keep the 35Gi PVC, new table and prior publications. On #158, history clear refuses
+  # to proceed because quality_defaults is unclassified. Use #160 for that operation.
+  # Rollback digest for #158 (main 5c92f028, publish run 202051, schema 0031)
+  # sha256:de762dcc9612ca3418e18a43190a1f469d72720b7031f348780e499bce450712
+  #
   # Per-analysis Quality (#158). Migration 0031 only adds receipt and polling tables and an index.
   # Existing tables and columns are unchanged. The #155 server started on a synthetic 0031 database,
   # passed health and login checks and refreshed the old Quality profile in the rollback rehearsal.
@@ -434,7 +445,7 @@ images:
   # sha256:5e62bab8ec8e104bac03d0f153132082719aa435c8288a83ac418181571162fa. Never run that image on schema 0022.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:de762dcc9612ca3418e18a43190a1f469d72720b7031f348780e499bce450712 # publish run 202051, main 5c92f0286561987de071404397c84854b1cec180, #158, schema 0031
+    digest: sha256:772a212d95ef603fa3feb59dc4163d340ae4155e89bd11b7390a09405de9d97b # publish run 202559, main bdac4e7e8e83df8a342a8baad80dc661e7a1da8e, #160, schema 0032
 patches:
   # Enable all built-in Vue pages with SPECPULSE_UI=all on the application container and keep its memory override.
   # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
