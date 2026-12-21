@@ -510,3 +510,12 @@ and B. The one bad reading would be that the copy brings back five rows the work
 3. `pre-down`; then the scale-down #2575 by owner merge; then the window steps.
 4. The scale-up, by owner merge after `helper-down`.
 5. `wait-up`, the readiness check, `postcheck`, the runs check (`LAST=32`) and `cleanup`.
+
+### Update 2026-12-21 01:20Z: run 32 installed; the record
+
+The resume order above ran from 00:01Z. Run 32 is installed, and the app was back at 01:00:08Z. The record is
+`docs/runbooks/specpulse-kartra-refresh-20261220.md`.
+- The runs check differed only on `seat_parks`: the source's run-31 park, which the clone does not keep (`CLEARED`).
+  The operator accepted it as by design. `runs-compare.py` now lists the hosted relations through `CLEARED` instead
+  of comparing them.
+- `cleanup` is deferred until the owner's signed-in check of specpulse.ai.
