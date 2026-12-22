@@ -152,7 +152,9 @@ Pending follow-up: once the minimum hub version exports the gauge, add it to
 A resolved `RelayMessageRecipientDelayedOutsideSeries` does not mean the message was acknowledged. When an
 abandoned inbox is cleared, a delayed recipient can move into the per-recipient series: this warning resolves,
 and `RelayMessageAcknowledgementDelayed` for that recipient fires only after its own 10 minutes pending.
-The reverse move restarts the 10-minute pending period here.
+The reverse move restarts the 10-minute pending period here. Both rules assume one hub version at a time, which
+holds because the hub runs one replica with a Recreate rollout (`kubernetes/apps/apps/relay/relay.yaml`). With
+several replicas across versions, the tenth-oldest recipient could be a series on one hub and omitted on the other.
 
 For a fallback alert, an omitted recipient, or to see what a `key_name` alert covers, ask the database. `key_name` is
 the recipient's live key name. The query takes `max(k.name)` over the principal's unrevoked keys, but a principal has

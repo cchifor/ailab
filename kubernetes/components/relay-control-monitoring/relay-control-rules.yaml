@@ -137,6 +137,10 @@ spec:
     # The series is absent on older hubs, so this rule is silent there.
     # Once the minimum hub version exports the gauge, add it to RelayControlMetricSchemaIncomplete
     # so its absence alerts.
+    # The per-recipient and outside-series rules assume ONE hub version at a time: the hub runs one replica with a
+    # Recreate rollout (kubernetes/apps/apps/relay/relay.yaml), so an old and a new hub (10 and 9 series) are never
+    # scraped together. If the hub ever runs several replicas across versions, the tenth-oldest recipient could be a
+    # series on one and omitted on the other, and alert twice.
     - alert: RelayMessageRecipientDelayedOutsideSeries
       expr: >-
         max by(job) (
