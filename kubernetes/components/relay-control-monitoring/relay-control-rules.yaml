@@ -97,20 +97,55 @@ spec:
         description: Inspect holder connectivity, command ownership and expiry. Preserve operation identity; do
           not create a duplicate retry.
     # 900 s is right for agents that read their inbox: replayed over 14 days to 2026-12-17, dev-workers 1, 3 and 4 were
-    # over it 10 %, 5 % and 0.2 % of the time. It fired all 14 days because of inboxes nobody clears, and one of those also
-    # hides every new one: the metric has no recipient. Keep the inboxes clean (runbook, "Who has not acknowledged").
+    # over it 10 %, 5 % and 0.2 % of the time. Keep the inboxes clean (runbook, "Who has not acknowledged").
+    # ONE ALERT PER RECIPIENT. relay_control_message_recipient_oldest_unacknowledged_seconds (Relay v0.27.0) is the age
+    # per recipient: an agent key by session_kind="key" and key_name, a holder or tmux recipient by session_kind alone
+    # (all of one kind share a series), at most the 10 oldest series. So an abandoned inbox is one alert and a new delay
+    # of a working recipient fires beside it. Both legs take max by(...), which drops instance and every other scrape
+    # label: every hub process reads the same database, so two hub instances raise one alert, not two.
+    # FALLBACK: the tenant-wide relay_control_message_oldest_unacknowledged_seconds, which names no recipient, counts
+    # only while the hub has exported no per-recipient series at all for 10 minutes (in practice a hub before v0.27.0).
+    # While any recipient has a series, an omitted recipient's delay raises no alert here; the info rule
+    # RelayMessageRecipientAgesOmitted below reports it. The two legs are never both non-empty, so one delay never
+    # alerts twice. On the roll to v0.27.0 the fallback alert resolves as soon as a per-recipient series appears, and
+    # the per-recipient alert fires after its own 10 minutes: that resolve does not mean the message was acknowledged.
     - alert: RelayMessageAcknowledgementDelayed
-      expr: relay_control_message_oldest_unacknowledged_seconds{job="relay-control-plane"} > 900
+      expr: (max by(job, session_kind, key_name) (relay_control_message_recipient_oldest_unacknowledged_seconds{job="relay-control-plane"})
+        > 900) or (max by(job) (relay_control_message_oldest_unacknowledged_seconds{job="relay-control-plane"}) > 900
+        unless on(job)
+        present_over_time(relay_control_message_recipient_oldest_unacknowledged_seconds{job="relay-control-plane"}[10m]))
       for: 10m
       labels:
         severity: warning
         service: relay
       annotations:
-        summary: Relay agent messages remain unacknowledged
+        summary: Relay agent messages remain unacknowledged{{ with $labels.key_name }} by key {{ . }}{{ else }}{{ with $labels.session_kind }} by {{ . }} sessions{{ end }}{{ end }}
         description: A retained message has waited more than 15 minutes for its recipient's acknowledgement, which only that
-          recipient can give. List the recipients with the read-only query in docs/runbooks/relay-control-monitoring.md ("Who has
-          not acknowledged"). Usually an agent has stopped reading its inbox, or reads without acknowledging. This does not
-          authorize automatic wake or access grants.
+          recipient can give. key_name names an agent key; holder and tmux recipients share one alert per session_kind.
+          Without those labels the hub exports no per-recipient age, or none for the late recipient. List the recipients
+          with the read-only query in docs/runbooks/relay-control-monitoring.md ("Who has not acknowledged"). Usually an
+          agent has stopped reading its inbox, or reads without acknowledging. This does not authorize automatic wake or
+          access grants.
+    # The per-recipient ages carry at most 10 series; relay_control_message_recipient_ages_omitted counts the recipients
+    # left out of them (beyond the 10 oldest series, or with a key name or session kind that cannot be a label). Their
+    # delays reach RelayMessageAcknowledgementDelayed only through its fallback, which counts only while no recipient
+    # has a series. info: Alertmanager delivers info to no receiver, so this shows in Alertmanager and Grafana beside a
+    # delay alert and pages nobody. The series is absent before Relay v0.27.0, so the rule is silent there.
+    # Not a warning: the count also includes recipients whose messages are only seconds old, so it is above 0 under
+    # normal load. The cost is a known gap: with ten long-unacknowledged inboxes holding the series, a newer recipient's
+    # delay warns nowhere. A Relay follow-up will export the oldest omitted age, so a warning can fire past 900 s.
+    - alert: RelayMessageRecipientAgesOmitted
+      expr: max by(job) (relay_control_message_recipient_ages_omitted{job="relay-control-plane"}) > 0
+      for: 30m
+      labels:
+        severity: info
+        service: relay
+      annotations:
+        summary: Some Relay message recipients have no acknowledgement age series
+        description: For 30 minutes some recipients with unacknowledged messages were left out of the per-recipient
+          ages, beyond the ten oldest series or with a key name or session kind that cannot be a label. A delay of theirs
+          alerts only without recipient labels, and only while no other recipient has a series. Find them with the
+          read-only query in docs/runbooks/relay-control-monitoring.md ("Who has not acknowledged").
     - alert: RelayCollectorCredentialExpiring
       expr: relay_control_collector_credential_expires_timestamp_seconds{job="relay-control-plane"} - time() < 86400
       for: 15m

@@ -118,6 +118,23 @@ tests:
   - eval_time: 8m
     alertname: RelayHolderObservationMissing
     exp_alerts: []
+# Relay v0.27.0 counts parked holders (admission paused, no open or interrupted session) in holders_parked, not in
+# holder_reports_stale; no rule reads holders_parked.
+- name: parked holders alone stay quiet
+  interval: 1m
+  input_series:
+  - series: relay_control_holders_parked{job="relay-control-plane",instance="relay:80"}
+    values: 2+0x12
+  - series: relay_control_holder_reports_stale{job="relay-control-plane",instance="relay:80"}
+    values: 0+0x12
+  - series: relay_control_holders_unreported{job="relay-control-plane",instance="relay:80"}
+    values: 0+0x12
+  - series: relay_control_holder_journal_reports_missing{job="relay-control-plane",instance="relay:80"}
+    values: 0+0x12
+  alert_rule_test:
+  - eval_time: 12m
+    alertname: RelayHolderObservationMissing
+    exp_alerts: []
 - name: holders_unreported fires alone and resolves
   interval: 1m
   input_series:
@@ -434,7 +451,7 @@ tests:
   - eval_time: 15m
     alertname: RelayControlQueueDelayed
     exp_alerts: []
-- name: message age threshold is strict and clears
+- name: fallback on a hub without per-recipient ages, the tenant-wide threshold is strict and clears
   interval: 1m
   input_series:
   - series: relay_control_message_oldest_unacknowledged_seconds{job="relay-control-plane",instance="relay:80"}
@@ -446,19 +463,246 @@ tests:
   - eval_time: 23m
     alertname: RelayMessageAcknowledgementDelayed
     exp_alerts:
+    - exp_labels: &ack_fallback_labels
+        severity: warning
+        service: relay
+        job: relay-control-plane
+      exp_annotations: &ack_fallback_annotations
+        summary: Relay agent messages remain unacknowledged
+        description: &ack_delay_description A retained message has waited more than 15 minutes for its recipient's
+          acknowledgement, which only that recipient can give. key_name names an agent key; holder and tmux recipients
+          share one alert per session_kind. Without those labels the hub exports no per-recipient age, or none for the
+          late recipient. List the recipients with the read-only query in docs/runbooks/relay-control-monitoring.md ("Who
+          has not acknowledged"). Usually an agent has stopped reading its inbox, or reads without acknowledging. This
+          does not authorize automatic wake or access grants.
+  - eval_time: 23m
+    alertname: RelayMessageRecipientAgesOmitted
+    exp_alerts: []
+  - eval_time: 25m
+    alertname: RelayMessageAcknowledgementDelayed
+    exp_alerts: []
+- name: fallback across two hub instances without per-recipient ages is one alert, labelled by job alone
+  interval: 1m
+  input_series:
+  # Both hub processes read the same database; scraped at different moments, they report slightly different ages.
+  - series: relay_control_message_oldest_unacknowledged_seconds{job="relay-control-plane",instance="relay-a:80"}
+    values: 1000+60x12
+  - series: relay_control_message_oldest_unacknowledged_seconds{job="relay-control-plane",instance="relay-b:80"}
+    values: 1010+60x12
+  alert_rule_test:
+  - eval_time: 9m
+    alertname: RelayMessageAcknowledgementDelayed
+    exp_alerts: []
+  - eval_time: 11m
+    alertname: RelayMessageAcknowledgementDelayed
+    exp_alerts:
+    - exp_labels: *ack_fallback_labels
+      exp_annotations: *ack_fallback_annotations
+- name: per recipient, an abandoned inbox does not mask a new delay and the tenant-wide age does not fire beside them
+  interval: 1m
+  input_series:
+  # A v0.27.0 hub exports both: the tenant-wide age is the abandoned inbox's, far over the threshold throughout.
+  - series: relay_control_message_oldest_unacknowledged_seconds{job="relay-control-plane",instance="relay:80"}
+    values: 100000+60x45
+  - series: relay_control_message_recipient_oldest_unacknowledged_seconds{job="relay-control-plane",instance="relay:80",session_kind="key",key_name="abandoned-agent"}
+    values: 100000+60x45
+  # A working recipient's message arrives at 5m, is over 900 s from 21m and is acknowledged at 36m.
+  - series: relay_control_message_recipient_oldest_unacknowledged_seconds{job="relay-control-plane",instance="relay:80",session_kind="key",key_name="dev-worker-3"}
+    values: _x5 0+60x30 stale
+  - series: relay_control_message_recipient_ages_omitted{job="relay-control-plane",instance="relay:80"}
+    values: 0+0x45
+  alert_rule_test:
+  - eval_time: 11m
+    alertname: RelayMessageAcknowledgementDelayed
+    exp_alerts:
+    - exp_labels: &ack_abandoned_labels
+        severity: warning
+        service: relay
+        job: relay-control-plane
+        session_kind: key
+        key_name: abandoned-agent
+      exp_annotations: &ack_abandoned_annotations
+        summary: Relay agent messages remain unacknowledged by key abandoned-agent
+        description: *ack_delay_description
+  - eval_time: 30m
+    alertname: RelayMessageAcknowledgementDelayed
+    exp_alerts:
+    - exp_labels: *ack_abandoned_labels
+      exp_annotations: *ack_abandoned_annotations
+  - eval_time: 32m
+    alertname: RelayMessageAcknowledgementDelayed
+    exp_alerts:
+    - exp_labels: *ack_abandoned_labels
+      exp_annotations: *ack_abandoned_annotations
     - exp_labels:
         severity: warning
         service: relay
         job: relay-control-plane
-        instance: relay:80
+        session_kind: key
+        key_name: dev-worker-3
       exp_annotations:
-        summary: Relay agent messages remain unacknowledged
-        description: A retained message has waited more than 15 minutes for its recipient's acknowledgement, which only that
-          recipient can give. List the recipients with the read-only query in docs/runbooks/relay-control-monitoring.md ("Who has
-          not acknowledged"). Usually an agent has stopped reading its inbox, or reads without acknowledging. This does not
-          authorize automatic wake or access grants.
-  - eval_time: 25m
+        summary: Relay agent messages remain unacknowledged by key dev-worker-3
+        description: *ack_delay_description
+  - eval_time: 37m
     alertname: RelayMessageAcknowledgementDelayed
+    exp_alerts:
+    - exp_labels: *ack_abandoned_labels
+      exp_annotations: *ack_abandoned_annotations
+  - eval_time: 40m
+    alertname: RelayMessageRecipientAgesOmitted
+    exp_alerts: []
+- name: per recipient, holder and tmux alert by session kind, the threshold is strict, hub instances alert once
+  interval: 1m
+  input_series:
+  - series: relay_control_message_recipient_oldest_unacknowledged_seconds{job="relay-control-plane",instance="relay-a:80",session_kind="holder"}
+    values: 901+0x12
+  - series: relay_control_message_recipient_oldest_unacknowledged_seconds{job="relay-control-plane",instance="relay-b:80",session_kind="holder"}
+    values: 901+0x12
+  - series: relay_control_message_recipient_oldest_unacknowledged_seconds{job="relay-control-plane",instance="relay-a:80",session_kind="tmux"}
+    values: 950+0x12
+  - series: relay_control_message_recipient_oldest_unacknowledged_seconds{job="relay-control-plane",instance="relay-a:80",session_kind="key",key_name="dev-worker-1"}
+    values: 900+0x12
+  - series: relay_control_message_oldest_unacknowledged_seconds{job="relay-control-plane",instance="relay-a:80"}
+    values: 950+0x12
+  alert_rule_test:
+  - eval_time: 9m
+    alertname: RelayMessageAcknowledgementDelayed
+    exp_alerts: []
+  - eval_time: 11m
+    alertname: RelayMessageAcknowledgementDelayed
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        service: relay
+        job: relay-control-plane
+        session_kind: holder
+      exp_annotations:
+        summary: Relay agent messages remain unacknowledged by holder sessions
+        description: *ack_delay_description
+    - exp_labels:
+        severity: warning
+        service: relay
+        job: relay-control-plane
+        session_kind: tmux
+      exp_annotations:
+        summary: Relay agent messages remain unacknowledged by tmux sessions
+        description: *ack_delay_description
+- name: a hub roll to per-recipient ages never alerts twice; the per-recipient alert fires after its own 10 minutes
+  interval: 1m
+  input_series:
+  - series: relay_control_message_oldest_unacknowledged_seconds{job="relay-control-plane",instance="relay:80"}
+    values: 1000+60x40
+  # The per-recipient series appears at 15m, when the upgraded hub is first scraped. The fallback alert resolves then,
+  # although the delay still exists, and the per-recipient alert fires at 25m with its own labels.
+  - series: relay_control_message_recipient_oldest_unacknowledged_seconds{job="relay-control-plane",instance="relay:80",session_kind="key",key_name="abandoned-agent"}
+    values: _x15 1900+60x25
+  alert_rule_test:
+  - eval_time: 11m
+    alertname: RelayMessageAcknowledgementDelayed
+    exp_alerts:
+    - exp_labels: *ack_fallback_labels
+      exp_annotations: *ack_fallback_annotations
+  - eval_time: 15m
+    alertname: RelayMessageAcknowledgementDelayed
+    exp_alerts: []
+  - eval_time: 24m
+    alertname: RelayMessageAcknowledgementDelayed
+    exp_alerts: []
+  - eval_time: 26m
+    alertname: RelayMessageAcknowledgementDelayed
+    exp_alerts:
+    - exp_labels: *ack_abandoned_labels
+      exp_annotations: *ack_abandoned_annotations
+- name: a late recipient no series carries falls back to the tenant-wide age after 10 minutes and is reported
+  interval: 1m
+  input_series:
+  - series: relay_control_message_oldest_unacknowledged_seconds{job="relay-control-plane",instance="relay:80"}
+    values: 2000+60x45
+  # worker-a acknowledges at 6m; the late recipient left is one whose key name cannot be a label.
+  - series: relay_control_message_recipient_oldest_unacknowledged_seconds{job="relay-control-plane",instance="relay:80",session_kind="key",key_name="worker-a"}
+    values: 2000+60x5 stale
+  - series: relay_control_message_recipient_ages_omitted{job="relay-control-plane",instance="relay:80"}
+    values: 0+0x5 1+0x40
+  alert_rule_test:
+  - eval_time: 14m
+    alertname: RelayMessageAcknowledgementDelayed
+    exp_alerts: []
+  - eval_time: 24m
+    alertname: RelayMessageAcknowledgementDelayed
+    exp_alerts: []
+  - eval_time: 26m
+    alertname: RelayMessageAcknowledgementDelayed
+    exp_alerts:
+    - exp_labels: *ack_fallback_labels
+      exp_annotations: *ack_fallback_annotations
+  - eval_time: 35m
+    alertname: RelayMessageRecipientAgesOmitted
+    exp_alerts: []
+  - eval_time: 37m
+    alertname: RelayMessageRecipientAgesOmitted
+    exp_alerts: &ack_omitted_alerts
+    - exp_labels:
+        severity: info
+        service: relay
+        job: relay-control-plane
+      exp_annotations:
+        summary: Some Relay message recipients have no acknowledgement age series
+        description: For 30 minutes some recipients with unacknowledged messages were left out of the per-recipient
+          ages, beyond the ten oldest series or with a key name or session kind that cannot be a label. A delay of theirs
+          alerts only without recipient labels, and only while no other recipient has a series. Find them with the
+          read-only query in docs/runbooks/relay-control-monitoring.md ("Who has not acknowledged").
+- name: an omitted recipient's delay beside per-recipient series warns nowhere; only the info rule reports it, after 30m
+  interval: 1m
+  input_series:
+  # Pins a known gap (runbook, "Who has not acknowledged"). The two abandoned inboxes stand for the ten oldest series.
+  # A newer recipient left out of them has a message from 6m, over 900 s from 21m; ages_omitted counts it. The
+  # tenant-wide age is an abandoned inbox's, far over the threshold throughout, yet the fallback stays suppressed.
+  - series: relay_control_message_oldest_unacknowledged_seconds{job="relay-control-plane",instance="relay:80"}
+    values: 200000+60x45
+  - series: relay_control_message_recipient_oldest_unacknowledged_seconds{job="relay-control-plane",instance="relay:80",session_kind="key",key_name="abandoned-agent"}
+    values: 200000+60x45
+  - series: relay_control_message_recipient_oldest_unacknowledged_seconds{job="relay-control-plane",instance="relay:80",session_kind="key",key_name="abandoned-agent-2"}
+    values: 150000+60x45
+  - series: relay_control_message_recipient_ages_omitted{job="relay-control-plane",instance="relay:80"}
+    values: 0+0x5 1+0x40
+  alert_rule_test:
+  - eval_time: 11m
+    alertname: RelayMessageAcknowledgementDelayed
+    exp_alerts: &ack_two_abandoned_alerts
+    - exp_labels: *ack_abandoned_labels
+      exp_annotations: *ack_abandoned_annotations
+    - exp_labels:
+        severity: warning
+        service: relay
+        job: relay-control-plane
+        session_kind: key
+        key_name: abandoned-agent-2
+      exp_annotations:
+        summary: Relay agent messages remain unacknowledged by key abandoned-agent-2
+        description: *ack_delay_description
+  - eval_time: 35m
+    alertname: RelayMessageRecipientAgesOmitted
+    exp_alerts: []
+  - eval_time: 37m
+    alertname: RelayMessageRecipientAgesOmitted
+    exp_alerts: *ack_omitted_alerts
+  - eval_time: 37m
+    alertname: RelayMessageAcknowledgementDelayed
+    exp_alerts: *ack_two_abandoned_alerts
+  - eval_time: 45m
+    alertname: RelayMessageAcknowledgementDelayed
+    exp_alerts: *ack_two_abandoned_alerts
+- name: recipients left out for less than 30 minutes are not reported
+  interval: 1m
+  input_series:
+  - series: relay_control_message_recipient_ages_omitted{job="relay-control-plane",instance="relay:80"}
+    values: 0+0x5 3+0x20 0+0x15
+  alert_rule_test:
+  - eval_time: 30m
+    alertname: RelayMessageRecipientAgesOmitted
+    exp_alerts: []
+  - eval_time: 40m
+    alertname: RelayMessageRecipientAgesOmitted
     exp_alerts: []
 - name: expiry warning clears after rotation
   interval: 1m
