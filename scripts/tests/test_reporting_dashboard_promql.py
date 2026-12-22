@@ -23,7 +23,8 @@ variable's All, and run as
   * the Workloads tile's flux value: Ready, Unknown and suspended objects are not failed (a suspended object's
     Ready=False is frozen from before the suspend), of every object with a Ready condition;
   * Gitea List Changes: reviewer 0.3.4's held and escalated list changes in the last hour, one line per kind,
-    collection and outcome; a flat counter draws no line.
+    collection and outcome, exact from the series' startup 0 (the first change after a restart counts); a flat
+    counter, at 0 or not, draws no line.
 
 Needs docker (fails closed without it, like rules-lint.sh).
 
@@ -196,18 +197,20 @@ def estate():
     s.add("reviewer_discovery_age_seconds", {**old, "forge": "gitea", "repo": "cchifor/ailab"}, "9999x70")
     s.add("reviewer_pending", old, "7x70")
     s.add("reviewer_seat_parked", {**old, "seat": "router"}, "1x70")
-    # Reviewer 0.3.4's Gitea list changes. The reviewer creates each {collection, outcome} series on its first
-    # change, so a series reads 1 when it appears. claude: held CI-status changes at 10 m and 20 m on a series from
-    # before the window; a held open-PR change before the window and none since; escalated CI-status changes at
-    # 30 m (creating the series) and 40 m. codex: two held open-PR changes at 10 m, on a series created at 5 m. The
-    # frozen leftover claude instance's held CI-status count stays at 4.
-    changes = (({**live["claude"], "collection": "statuses", "outcome": "held"}, "1x9 2x9 3x51"),
-               ({**live["claude"], "collection": "pulls", "outcome": "held"}, "1x70"),
-               ({**live["claude"], "collection": "statuses", "outcome": "escalated"}, "_x29 1x9 2x31"),
-               ({**live["codex"], "collection": "pulls", "outcome": "held"}, "_x4 1x4 3x61"),
-               ({**old, "collection": "statuses", "outcome": "held"}, "4x70"))
-    for labels, values in changes:
-        s.add("reviewer_forge_list_changes_total", labels, values)
+    # Reviewer 0.3.4's Gitea list changes. The reviewer exports all four {collection, outcome} series at 0 from
+    # startup (here t=0), so every change counts, the first included. claude: held CI-status changes at 10 m and
+    # 20 m; escalated CI-status changes at 30 m and 40 m. codex: held open-PR changes, one at 5 m and two at 10 m.
+    # Every other live series stays at 0. The frozen leftover claude instance's held CI-status count stays at 4.
+    changes = {("claude", "statuses", "held"): "0x9 1x9 2x50",
+               ("claude", "statuses", "escalated"): "0x29 1x9 2x30",
+               ("codex", "pulls", "held"): "0x4 1x4 3x60"}
+    for kind in ("claude", "codex"):
+        for collection in ("statuses", "pulls"):
+            for outcome in ("held", "escalated"):
+                s.add("reviewer_forge_list_changes_total",
+                      {**live[kind], "collection": collection, "outcome": outcome},
+                      changes.get((kind, collection, outcome), "0x70"))
+    s.add("reviewer_forge_list_changes_total", {**old, "collection": "statuses", "outcome": "held"}, "4x70")
     s.add("reviewer_export_timestamp_seconds", {"job": "reviewer-node", "instance": R3}, "0x70")
     s.add("reviewer_export_timestamp_seconds", {"job": "reviewer-node", "instance": R1}, "0+60x69")
     s.add("reviewer_export_timestamp_seconds", {"job": "reviewer-node", "instance": R2}, "0+60x40 2400x29")
@@ -293,14 +296,16 @@ def expr_tests():
         ("queue: heads waiting on live reviewers", expr("Queue"), "30m", [sample({}, 3)]),
         ("queue: a frozen reviewer's queue drops out", expr("Queue"), "60m", [sample({}, 0)]),
         ("queue: no data when no reviewer is live", expr("Queue"), "68m", [sample({}, -1)]),
-        # Gitea list changes in the last hour, one line per kind, collection and outcome; increase() extrapolates,
-        # hence round(). The escalated series counts only its second change: increase() has no sample before the
-        # first. A flat series (claude's open PRs, the frozen leftover) draws no line and adds nothing.
-        ("list changes: held and escalated per kind and collection", f"round({expr('Gitea List Changes')})", "60m",
+        # Gitea list changes in the last hour, one line per kind, collection and outcome. Exact counts, no round():
+        # every series starts at 0 from startup, so increase() extrapolates nothing and counts each series' first
+        # change. A flat series (the ones still at 0, the frozen leftover at 4) draws no line and adds nothing.
+        ("list changes: held and escalated per kind and collection", expr("Gitea List Changes"), "60m",
          [sample({"kind": "claude", "collection": "statuses", "outcome": "held"}, 2),
-          sample({"kind": "claude", "collection": "statuses", "outcome": "escalated"}, 1),
-          sample({"kind": "codex", "collection": "pulls", "outcome": "held"}, 2)]),
-        ("list changes: no line before any change", expr("Gitea List Changes"), "5m", []),
+          sample({"kind": "claude", "collection": "statuses", "outcome": "escalated"}, 2),
+          sample({"kind": "codex", "collection": "pulls", "outcome": "held"}, 3)]),
+        ("list changes: the first change after startup counts", expr("Gitea List Changes"), "5m",
+         [sample({"kind": "codex", "collection": "pulls", "outcome": "held"}, 1)]),
+        ("list changes: no line before any change", expr("Gitea List Changes"), "4m", []),
     ]
 
 

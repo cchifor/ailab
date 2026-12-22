@@ -434,9 +434,9 @@ class ReviewerRow(unittest.TestCase):
         self.assertEqual(0, p["fieldConfig"]["defaults"]["decimals"])
 
     def test_gitea_list_changes_are_hourly_increases_like_reviews_by_result(self):
-        # Reviewer 0.3.4's forge_list_changes_total{collection,outcome}: the same shape as Reviews by Result (an
-        # hourly increase per label set, `> 0`), on its own full-width line between the half-width lines and the
-        # journal, which moves down by the panel's height.
+        # Reviewer 0.3.4's forge_list_changes_total{collection,outcome}, all four series at 0 from startup: the same
+        # shape as Reviews by Result (an hourly increase per label set, `> 0`), on its own full-width line between
+        # the half-width lines and the journal, which moves down by the panel's height.
         panels = _row_panels(REVIEWER_ROW)
         p = next(p for p in panels if p["title"] == LIST_CHANGES)
         result = next(p for p in panels if p["title"] == "Reviews by Result (1h) — per kind")
@@ -452,11 +452,18 @@ class ReviewerRow(unittest.TestCase):
         journal = _panel("Reviewer Errors — reviewer journal (failures, warnings, refusals)")["gridPos"]
         self.assertEqual(p["gridPos"], {"x": 0, "y": above["y"] + above["h"], "w": 24, "h": above["h"]})
         self.assertEqual((journal["x"], journal["y"], journal["w"]), (0, p["gridPos"]["y"] + p["gridPos"]["h"], 24))
-        # The description dates the series and says what each outcome means.
-        for words in ("reviewer 0.3.4", "Held: the first two consecutive changes", "expected while CI jobs rerun",
-                      "Escalated: the third consecutive change", "reviewer_forge_errors_total"):
+        # The description dates the series and says what each outcome means, including the two effects a reader
+        # sees elsewhere: a held pulls change already sets discovery_failed, an escalated statuses change moves the
+        # merge hold from ci to error.
+        for words in ("appear from reviewer 0.3.4 on", "the first change after a restart counts",
+                      "Held: the first two consecutive changes", "expected while CI jobs rerun",
+                      "hold reason ci", "sets reviewer_discovery_failed to 1",
+                      "Escalated: the third consecutive change", "reviewer_forge_errors_total",
+                      "from reason ci to error"):
             with self.subTest(words):
                 self.assertIn(words, p["description"])
+        # Reviewer 0.3.4 exports the four series at 0 from startup: no caveat that increase() misses a first change.
+        self.assertNotIn("can miss", p["description"])
 
     def test_every_live_state_read_is_fresh_only(self):
         # A stopped reviewer's textfile stays readable: a gauge read straight from it would freeze at its
