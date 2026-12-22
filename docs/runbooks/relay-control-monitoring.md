@@ -39,11 +39,13 @@ and selects only the labelled Relay Service in namespace `relay`. It scrapes
 200-sample ceiling. Redirects are disabled. A fixed `job="relay-control-plane"`
 label connects the scrape and rules. No tenant label comes from Relay. From Relay
 v0.27.0 the per-recipient acknowledgement ages carry the recipient's session kind
-and, for an agent key, its key name (at most 10 series; see "Who has not acknowledged").
+and, for an agent key, its key name (at most 10 series, 9 from the release that adds the omitted-recipient
+age; see "Who has not acknowledged").
 Exceeding the sample ceiling rejects the entire scrape and fires
 `RelayControlCollectorUnavailable`, rather than the incomplete-schema alert.
 With Relay v0.27.0 the collector exposition is at most 160 samples (134 fixed, plus
-at most 16 installation series and 10 recipient series), under the ServiceMonitor's
+at most 16 installation series and 10 recipient series; from the release that adds the omitted-recipient age,
+135 fixed and 9 recipient series), under the ServiceMonitor's
 `sampleLimit: 200`. That is Relay's own test ceiling, enforced by
 `tests/control-metrics.test.ts` in the Relay repository.
 
@@ -111,13 +113,15 @@ whole-filesystem/native-home usage.
 per recipient. From Relay v0.27.0 it reads `relay_control_message_recipient_oldest_unacknowledged_seconds`, the age of
 the oldest unacknowledged message per recipient: an agent key is an alert labelled `session_kind="key"` and its
 `key_name`, and all holder recipients share one alert labelled `session_kind="holder"` (tmux likewise). So an abandoned
-inbox is one alert of its own, and a new delay of a working recipient fires beside it. The metric keeps the 10 oldest
-series. `relay_control_message_recipient_ages_omitted` counts the recipients of the others, and any whose key name or
+inbox is one alert of its own, and a new delay of a working recipient fires beside it. The metric keeps the oldest
+series (10 in v0.27.0, 9 from the release that adds the omitted-recipient age).
+`relay_control_message_recipient_ages_omitted` counts the recipients of the others, and any whose key name or
 session kind cannot be a label. `RelayMessageRecipientAgesOmitted` (info: shown in Alertmanager and Grafana, sent to no
-receiver) reports a count above 0 that lasts 30 minutes: a delay of those recipients alerts only through the fallback
-below.
+receiver) reports a count above 0 that lasts 30 minutes. Their delays alert through
+`RelayMessageRecipientDelayedOutsideSeries` (warning), described below.
 
-An alert without `session_kind` is the fallback on the tenant-wide `relay_control_message_oldest_unacknowledged_seconds`.
+A `RelayMessageAcknowledgementDelayed` without `session_kind` is the fallback on the tenant-wide
+`relay_control_message_oldest_unacknowledged_seconds`.
 It is one alert labelled by `job` alone, however many hub instances are scraped. It counts only while the hub has
 exported no per-recipient series at all for 10 minutes, which in practice means a hub before v0.27.0. It names
 nobody, and before v0.27.0 one abandoned inbox kept it on for 15 days and hid every new delay. The two never fire
@@ -125,13 +129,15 @@ for the same delay. During the v0.27.0 roll, a resolved `RelayMessageAcknowledge
 does not mean the message was acknowledged: the fallback stops counting as soon as the upgraded hub exports a
 per-recipient series, and the per-recipient alert follows within about 10 minutes, after its own pending period.
 
-The per-recipient ages leave a gap. While any recipient has a series the fallback is suppressed, so the delay of a
-recipient left out of them (beyond the ten oldest, or with an unusable label) raises no warning. With ten or more
-long-unacknowledged recipients holding the ten series (the oldest first), a newer recipient's delay is visible only
-through `RelayMessageRecipientAgesOmitted` and the read-only query below, and so is every later one until those
-inboxes are cleared. The rule stays info because its count also includes recipients whose messages are only seconds
-old, so as a warning it would fire under normal load. A Relay follow-up will export the age of the oldest message
-among omitted recipients, so a warning can fire when that passes 900 s.
+The gap for omitted recipients is covered by `RelayMessageRecipientDelayedOutsideSeries` (warning) once the hub
+exports the omitted-recipient age (the Relay release after v0.27.0). It reads
+`relay_control_message_recipient_omitted_oldest_seconds`, the age of the oldest
+unacknowledged message among recipients left out of the per-recipient series or with an unusable label.
+The gauge is 0 when none is omitted. Above 900 s for 10 minutes it fires beside the per-recipient alerts, even when
+long-abandoned inboxes hold all the series. Hub instances are merged by `job`, so it raises one warning without
+recipient labels; use the read-only query below to find the recipient. The series is absent on older hubs, so this
+warning stays silent there. `RelayMessageRecipientAgesOmitted` stays info because its count includes
+recipients whose messages are only seconds old, which is normal under load.
 
 For a fallback alert, an omitted recipient, or to see what a `key_name` alert covers, ask the database. `key_name` is
 the recipient's live key name. The query takes `max(k.name)` over the principal's unrevoked keys, but a principal has
@@ -352,8 +358,9 @@ request still owns actual scrape, rotation, alert delivery and recovery evidence
 See [worker monitoring operations](relay-worker-monitoring.md) for the optional
 worker alert component, budget diagnostic semantics and separate candidate-journal
 collector. With Relay v0.27.0 the hub exports 134 fixed samples including all
-histogram buckets, plus at most 16 installation and 10 recipient series: at most
-160, its tested ceiling under the 200-sample limit. A successful application
+histogram buckets, plus at most 16 installation and 10 recipient series (135 and 9
+from the release that adds the omitted-recipient age): at most 160, its tested
+ceiling under the 200-sample limit. A successful application
 database/artifact restore metric excludes independent budget ledger and candidate
 journal recovery; each needs separate operator recovery evidence.
 
