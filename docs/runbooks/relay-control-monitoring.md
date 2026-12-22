@@ -117,15 +117,20 @@ inbox is one alert of its own, and a new delay of a working recipient fires besi
 series (10 in v0.27.0, 9 from the release that adds the omitted-recipient age).
 `relay_control_message_recipient_ages_omitted` counts the recipients of the others, and any whose key name or
 session kind cannot be a label. `RelayMessageRecipientAgesOmitted` (info: shown in Alertmanager and Grafana, sent to no
-receiver) reports a count above 0 that lasts 30 minutes. Their delays alert through
-`RelayMessageRecipientDelayedOutsideSeries` (warning), described below.
+receiver) reports a count above 0 that lasts 30 minutes. On hubs exporting the omitted-recipient age, their delays
+alert through `RelayMessageRecipientDelayedOutsideSeries` (warning) while per-recipient series exist.
+On v0.27.0 hubs without that gauge, omitted delays have no warning while per-recipient series exist;
+use the query below.
 
 A `RelayMessageAcknowledgementDelayed` without `session_kind` is the fallback on the tenant-wide
 `relay_control_message_oldest_unacknowledged_seconds`.
 It is one alert labelled by `job` alone, however many hub instances are scraped. It counts only while the hub has
-exported no per-recipient series at all for 10 minutes, which in practice means a hub before v0.27.0. It names
-nobody, and before v0.27.0 one abandoned inbox kept it on for 15 days and hid every new delay. The two never fire
-for the same delay. During the v0.27.0 roll, a resolved `RelayMessageAcknowledgementDelayed` without recipient labels
+exported no per-recipient series at all for 10 minutes: a hub before v0.27.0, or one whose remaining recipients all
+have unusable labels. It names nobody, and before v0.27.0 one abandoned inbox kept it on for 15 days and hid every
+new delay. The fallback cannot fire beside either the per-recipient leg or `RelayMessageRecipientDelayedOutsideSeries`:
+their presence and absence guards are complementary. The per-recipient and omitted-recipient legs cover different
+recipients, so a delay never triggers two of the three legs at the same time.
+During the v0.27.0 roll, a resolved `RelayMessageAcknowledgementDelayed` without recipient labels
 does not mean the message was acknowledged: the fallback stops counting as soon as the upgraded hub exports a
 per-recipient series, and the per-recipient alert follows within about 10 minutes, after its own pending period.
 
@@ -133,11 +138,21 @@ The gap for omitted recipients is covered by `RelayMessageRecipientDelayedOutsid
 exports the omitted-recipient age (the Relay release after v0.27.0). It reads
 `relay_control_message_recipient_omitted_oldest_seconds`, the age of the oldest
 unacknowledged message among recipients left out of the per-recipient series or with an unusable label.
-The gauge is 0 when none is omitted. Above 900 s for 10 minutes it fires beside the per-recipient alerts, even when
-long-abandoned inboxes hold all the series. Hub instances are merged by `job`, so it raises one warning without
+The gauge is 0 when none is omitted. Above 900 s for 10 minutes it fires only while per-recipient series have been
+present within the last 10 minutes, beside their alerts even when long-abandoned inboxes hold all the series.
+Without any such series the tenant-wide fallback covers the delay, since its age is at least the omitted age.
+Hub instances are merged by `job` on both sides of the presence check, so it raises one warning without
 recipient labels; use the read-only query below to find the recipient. The series is absent on older hubs, so this
 warning stays silent there. `RelayMessageRecipientAgesOmitted` stays info because its count includes
 recipients whose messages are only seconds old, which is normal under load.
+
+Pending follow-up: once the minimum hub version exports the gauge, add it to
+`RelayControlMetricSchemaIncomplete` so its absence alerts. It remains optional while v0.27.0 hubs are supported.
+
+A resolved `RelayMessageRecipientDelayedOutsideSeries` does not mean the message was acknowledged. When an
+abandoned inbox is cleared, a delayed recipient can move into the per-recipient series: this warning resolves,
+and `RelayMessageAcknowledgementDelayed` for that recipient fires only after its own 10 minutes pending.
+The reverse move restarts the 10-minute pending period here.
 
 For a fallback alert, an omitted recipient, or to see what a `key_name` alert covers, ask the database. `key_name` is
 the recipient's live key name. The query takes `max(k.name)` over the principal's unrevoked keys, but a principal has
