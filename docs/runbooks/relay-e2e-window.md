@@ -60,8 +60,9 @@ python scripts/relay-e2e-window.py status       # any time
   the environment that holds the reservation. A worker that never got an environment holds none. A
   Suspended durable session's carrier keeps its storage reservation, so it is in `slotsHeld` too; a carrier
   that names a slot Relay does not count is counted apart (`carriersHeld`). Only slots that are enabled and
-  not draining count, both as slots and as taken ones, and a slot both hold counts once. While the cluster's
-  definition is applied and `carriersHeld` is 0, `agentSlots` less `slotsHeld` is the API's `freeSlots`;
+  not draining count, both as slots and as taken ones, and a slot both hold counts once. Starts queued
+  before admission hold nothing yet, so a free slot may be about to be taken. `agentSlots` less `slotsHeld`
+  should match the API's `freeSlots` for the same slots; if the two differ, trust the API;
 - no agent added by an earlier window is short of fully deleted;
 - no durable session of an earlier window, on any pinned cluster, is short of purged, and none is mixed,
   unapproved, unresolvable or unreadable ("Acceptance 2b ops" below);
