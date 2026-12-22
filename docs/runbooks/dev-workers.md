@@ -1237,7 +1237,8 @@ upgrade, or its rollback, is verified.
    exporter's 60 s textfile write and the next scrape before counting an absence in Prometheus as
    a failure (0.3.1's series showed 9 s after its restart). An instance the converge did not
    restart still runs the old version: that is a failed check, never a reason to resume it.
-6. On any failed check, pause the affected instances again through the API (`reviewer_pause`; the
+6. On any failed check other than a credential refusal (see "A credential refusal is never a reason
+   to roll back" below), pause the affected instances again through the API (`reviewer_pause`; the
    restart cleared it) and roll back (below). Otherwise confirm healthy sweeps and that
    `reviewer_status` reports `paused: false` on both. Every instance that passed step 5 was
    restarted, which cleared its pause; one that reports `paused: true` was paused again by hand
@@ -1245,25 +1246,41 @@ upgrade, or its rollback, is verified.
 7. Re-enable `ailab-fleet-converge` and confirm `Status: Ready`, after step 6 or after a verified
    rollback, and before the next scheduled window.
 
-Rollback, with the scheduler still suspended: pause and drain both (step 3), confirm the rollback
-wheel is pre-seeded and verifies on both (step 1), merge the revert of the pin to main, converge both
-hosts the same way, verify as in step 5 for the previous version (with that row's check), then step
-7. The restart clears the pause again. From 0.3.1 on, each release reads everything the next one
-wrote (no state-format change).
+Rollback, with the scheduler still suspended: pause and drain both (step 3), confirm the rollback wheel
+is pre-seeded and verifies on both (step 1), confirm the credentials are safe on both hosts ("Before any
+downgrade" below), merge the revert of the pin to main, converge both hosts the same way, verify as in
+step 5 for the previous version (with that row's check), then step 7. The scheduled converge stays
+suspended until the revert has merged, even past the window. The revert changes only the pin values (the
+wheel URL and SHA-256 in `group_vars/reviewers.yml` and the two test pins): a full revert of the pin PR
+would also remove this guidance and the inventory test. The restart clears the pause again. From 0.3.1
+on, each release reads everything the next one wrote (no state-format change).
 
-**Never roll back to get past a credential refusal.** If 0.3.5 refuses a credential (the unit fails to
-start on a forge token, or a seat parks as a login failure; the journal names the file, never the
-value), fix and validate the credential at its source (OpenBao) first. 0.3.4 would load the malformed
-value, and an HTTP header error could then carry it into a logged failure, which is what reviewer #62
-fixed. Only then restart, on 0.3.5, or roll back for another reason.
+**A credential refusal is never a reason to roll back.** If 0.3.5 refuses a credential (the unit fails
+to start on the forge token, or a seat parks as a login failure; the journal names the file, never the
+value): repair it at its source (OpenBao), re-render it on the host (converge that host, or restart
+`openbao-agent` and `reviewer-secrets-ready`), or re-seed a hand-seeded seat credential, then restart
+0.3.5. A credential is safe only when 0.3.5 itself has read the actual host file without a refusal: the
+unit started, or the seat un-parked, and the journal shows no credential refusal since that start. The
+files: `/run/reviewer-secrets/gitea_pat`, `/run/reviewer-secrets/router_key` and
+`/run/reviewer-secrets/webhook_secret`, and a seat's own credential file where one is configured (a
+Claude seat's `oauth-token` is seeded by hand and never comes from OpenBao). Repairing OpenBao alone
+proves nothing about the host: the role checks only that the rendered file exists, is not empty and has
+the right mode, and systemd would hand the old malformed file to 0.3.4, which can log it in a header
+error (what reviewer #62 fixed).
 
-**If an instance cannot run** (0.3.5 refused its forge token), it cannot answer `reviewer_pause`, and a
-revert PR cannot get both bots' approvals. Then, with the scheduled converge still suspended: stop the
-failed unit (`systemctl stop reviewer`), drain the other instance as in step 3, make sure the
-credentials are safe (above), and converge both hosts from a checkout of the last reviewed main commit
-before the pin merged (the previous release's inventory), not from main. Once both verify as in step
-5 for that version, get the normal approvals for the revert PR and merge it, so main matches the
-hosts, before step 7.
+**Before any downgrade** (for a failure other than a credential refusal), confirm the same on both
+hosts: 0.3.5 started on the current host files, with no credential refusal in the journal since that
+start and no seat parked as a login failure.
+
+**If an instance cannot run** for a reason other than a credential refusal (which is repaired as above,
+never rolled back), it cannot answer `reviewer_pause`, and a revert PR cannot get both bots' approvals.
+Then, with the scheduled converge still suspended: stop the failed unit (`systemctl stop reviewer`),
+drain the other instance as in step 3, make sure the credentials are safe ("Before any downgrade": for
+the failed instance, from its journal up to the failure), and converge both hosts from a checkout of the
+last reviewed main commit before the pin merged (the previous release's inventory), not from main. Once
+both verify as in step 5 for that version, get the normal approvals for the revert PR (the pin values
+only, as above) and merge it, so main matches the hosts, before step 7; the scheduled converge stays
+suspended until then.
 
 #### Window conditions (DECISION E, 2026-12-20)
 
