@@ -140,12 +140,18 @@ spec:
       #   sha256:cb408a57ac1da801a2ad454c8724d50fa82904181bc36716c0de302b2953090d,
       #   source 37a8b76d74c76faab409373bb54639f9f6afd660. Never revert an image alone.
       # Same schema 125 (no migration in v0.26.4), release file, bundled Buses artifact and signed worker images; no
-      #   restore. v0.26.4 adds no column or table. It writes start-job failure codes v0.26.3 does not list (removed,
-      #   stopped, resume_failed, admission_failed, authority_lost, run_failed) to cluster_start_jobs.failure_code,
-      #   which v0.26.3 reads as a null end reason (packages/contracts/clusters.ts at 37a8b76d: "any other code reads
-      #   as null"); first ends to the existing worker_run_ends table; and settlement markers as
-      #   cluster.agent.settlement-failed audit events, which v0.26.3 never reads. Durable starts stays ON; keep the
-      #   release floor (v0.26.3 is schema 125, not below the installed one).
+      #   restore. v0.26.4 adds no column or table. It stores six end codes v0.26.3's ClusterAgentEndReason does not
+      #   list (removed, stopped, resume_failed, admission_failed, authority_lost, run_failed; packages/contracts/
+      #   clusters.ts at 37a8b76d lists lifetime_reached, planned_end, lease_expired, pod_failed, router_grant_denied,
+      #   router_key_limit) in two existing places, and v0.26.3 reads both leniently:
+      #   - cluster_start_jobs.failure_code: an unlisted code reads as a null end reason (clusters.ts at 37a8b76d:
+      #     "any other code reads as null").
+      #   - worker_run_ends.end_code (first ends; unconstrained text, end_type stays 'ended'/'failed' by CHECK,
+      #     migration 124): v0.26.3's only reader, server/workers/end-events/read.ts, uses EndCause.safeParse and
+      #     falls back to {kind: "unknown"}, so an unknown code never throws. v0.26.3 writes the same table itself
+      #     (liveness.ts, router-keys.ts).
+      #   Settlement markers are cluster.agent.settlement-failed audit events, which v0.26.3 never reads. Durable
+      #   starts stays ON; keep the release floor (v0.26.3 is schema 125, not below the installed one).
       # No pre-roll backup SET for v0.26.4: skipped on the release driver's "no backup", the owner's standing rule of
       #   2026-12-22. The migrate gate is unaffected: every hub Pod start still runs the backup-database init
       #   (backup.yaml) before migrate. The v0.26.2 pre-roll set below is the latest coordinated Relay backup set.
@@ -682,7 +688,8 @@ spec:
       # Relay v0.26.4, source 630cc3e932b5bc856154a496f6d685e88c95d413.
       # release v0.26.4 / run 204083; HUB ONLY; schema 1..125 unchanged (no migration; PostgreSQL >=14).
       # Cluster agents (relay #1011/#1016, #1021): deleting, removing or stopping an agent settles its start job and
-      # records its first end (new end codes removed, stopped and others). The release suite runs in parallel (#1020).
+      # records its first end. New end codes: removed, stopped, resume_failed, admission_failed, authority_lost,
+      # run_failed. The release suite runs in parallel (#1020).
       # The bundled Buses artifact is unchanged (same digest).
       # Carried from v0.26.3 (relay #1013 + #1018): live topic updates, grouped private announcements and live
       # message previews.
@@ -696,8 +703,8 @@ spec:
       # chifor.me/release names this hub (control-plane) release only. The release file and all four signed
       # worker images remain v0.26.0's (run 200142); nothing to sign or accept in part 1.
       # Rebuilt v0.26.4 worker images were signed after publication (2026-12-22 14:48Z, relay #1019 comment 196223;
-      # ailab #2124 comment 196222); this pin merges only after dev-worker-4's independent 4/4 verification
-      # (active key, not standby, cosign v2.6.5). They are not pinned; v0.26.0's stay.
+      # ailab #2124 comment 196222) and independently verified 4/4 by dev-worker-4 at 14:53Z (active key, not
+      # standby, cosign v2.6.5; ailab #2611 comment 196244). They are not pinned; v0.26.0's stay.
       # Renderer 6 and instructions revision 4 stay; minClusterTool 0.23.0 is the operator's choice.
       # Durable starts remains ON; retain the exact activation block and release-floor wiring.
       # Capture recovery only on ailab-k8s-4 until GRACE, CAP and FULL pass (operator-approved revisions only).
@@ -809,7 +816,8 @@ spec:
       # Relay v0.26.4, source 630cc3e932b5bc856154a496f6d685e88c95d413.
       # release v0.26.4 / run 204083; HUB ONLY; schema 1..125 unchanged (no migration; PostgreSQL >=14).
       # Cluster agents (relay #1011/#1016, #1021): deleting, removing or stopping an agent settles its start job and
-      # records its first end (new end codes removed, stopped and others). The release suite runs in parallel (#1020).
+      # records its first end. New end codes: removed, stopped, resume_failed, admission_failed, authority_lost,
+      # run_failed. The release suite runs in parallel (#1020).
       # The bundled Buses artifact is unchanged (same digest).
       # Carried from v0.26.3 (relay #1013 + #1018): live topic updates, grouped private announcements and live
       # message previews.
@@ -823,8 +831,8 @@ spec:
       # chifor.me/release names this hub (control-plane) release only. The release file and all four signed
       # worker images remain v0.26.0's (run 200142); nothing to sign or accept in part 1.
       # Rebuilt v0.26.4 worker images were signed after publication (2026-12-22 14:48Z, relay #1019 comment 196223;
-      # ailab #2124 comment 196222); this pin merges only after dev-worker-4's independent 4/4 verification
-      # (active key, not standby, cosign v2.6.5). They are not pinned; v0.26.0's stay.
+      # ailab #2124 comment 196222) and independently verified 4/4 by dev-worker-4 at 14:53Z (active key, not
+      # standby, cosign v2.6.5; ailab #2611 comment 196244). They are not pinned; v0.26.0's stay.
       # Renderer 6 and instructions revision 4 stay; minClusterTool 0.23.0 is the operator's choice.
       # Durable starts remains ON; retain the exact activation block and release-floor wiring.
       # Capture recovery only on ailab-k8s-4 until GRACE, CAP and FULL pass (operator-approved revisions only).
