@@ -15,8 +15,9 @@
 #   * containers: only `container prune` (stopped) + reap RUNNING ones OLDER than a job's max wall-clock
 #     (REAP_AGE, default 5h > the 4h30m job timeout), EXCLUDING the persistent buildx/buildkit builder. A
 #     live job's containers are younger than its timeout, so they are never touched.
-#   * images / build-cache / networks: pruned only with a retention WINDOW (`--filter until=`), so
-#     in-use and recently-used entries are always kept (a fresh build reuses recent cache/images).
+#   * images / build-cache / networks: ordinary retention windows (`--filter until=`) keep at least 5h.
+#     At 75% to below 88%, section 7 can shorten the image window to 2h since local pull or tag.
+#     It requires a confirmed stop and no configured peers, so no job can start during the shorter prune.
 #     NB the window bounds WHAT IS DELETED — it does NOT make a prune safe to run alongside a job.
 #     The prune's containerd GC pass can reap an in-flight pull's lease regardless of the filter, so
 #     concurrency is governed by the busy gate below, never by the window. (2026-08-08 RCA.)
@@ -65,7 +66,7 @@ PRESSURE_UNTIL="${GITEA_CLEANUP_PRESSURE_UNTIL:-6h}"
 CRITICAL_PCT="${GITEA_CLEANUP_CRITICAL_PCT:-92}"        # disk% >= this -> hard window + actcache trim
 CRITICAL_UNTIL="${GITEA_CLEANUP_CRITICAL_UNTIL:-5h}"    # clamped up to MIN_UNTIL_SEC — see clamp_win()
 REAP_AGE_SEC="${GITEA_CLEANUP_REAP_AGE_SEC:-18000}"     # remove RUNNING containers older than this (5h)
-# HARD FLOOR for every `--filter until=` window, in seconds. Under the containerd image store `until`
+# HARD FLOOR for every window that can overlap a job, in seconds. Under the containerd image store `until`
 # compares c8dimages.Image.CreatedAt — the LOCAL record time, i.e. when THIS host pulled or tagged the
 # image, NOT the image's build date. And in HOST mode an act_runner job creates no container, so
 # filterImagesUsedByContainers() protects nothing: the window is the ONLY thing standing between a live
@@ -76,6 +77,10 @@ REAP_AGE_SEC="${GITEA_CLEANUP_REAP_AGE_SEC:-18000}"     # remove RUNNING contain
 # This is the same invariant REAP_AGE_SEC already documents for containers ("MUST exceed the job
 # timeout"); the prune windows simply never had it applied.
 MIN_UNTIL_SEC="${GITEA_CLEANUP_MIN_UNTIL_SEC:-18000}"   # 5h > 4h30m job timeout (4h > 3h until ailab#2301)
+# Section 7 only, with the runner confirmed stopped. An absent setting gets 2h, an explicit empty
+# value disables the sweep just like 0. Preserve that distinction across the default expansion.
+IDLE_UNTIL_SEC="${GITEA_CLEANUP_IDLE_UNTIL_SEC:-7200}"
+[[ -v GITEA_CLEANUP_IDLE_UNTIL_SEC && -z "$GITEA_CLEANUP_IDLE_UNTIL_SEC" ]] && IDLE_UNTIL_SEC=""
 INFRA_EXCLUDE_RE="${GITEA_CLEANUP_INFRA_EXCLUDE_RE:-buildkit|buildx}" # never reap the persistent builder
 ACTCACHE_DIR="${GITEA_CLEANUP_ACTCACHE_DIR:-/home/runner/act-runner/.cache/actcache}"
 ACTCACHE_MAX_MB="${GITEA_CLEANUP_ACTCACHE_MAX_MB:-1536}"
@@ -219,19 +224,20 @@ write_beacon() {
   local f="$TEXTFILE_DIR/gitea_runner_cleanup.prom" tmp bk
   tmp="$(mktemp "$f.XXXX" 2>/dev/null)" || return 0
   bk="$(stat -c %s "$BUILDKIT_DB" 2>/dev/null)"; is_num "$bk" || bk=0
-  # The drain's fields, from its persisted state, on EVERY write (the drain spans ticks and exits).
+  # Include the drain fields and the independent idle image sweep count on EVERY write, even busy exits.
   # drain_since is a TIMESTAMP, so the rule computes the age with time(): a beacon that stops being written
   # mid-drain then still ages, where an age computed here would freeze.
-  local dp ds hs hf
+  local dp ds hs hf idle_total
   dp="$(state_get drain_pending)"; is_num "$dp" || dp=0
   ds="$(state_get drain_since)"; is_num "$ds" || ds=0
   [ "$dp" = 1 ] || ds=0
   hs="$(state_get held_sweeps_total)"; is_num "$hs" || hs=0
   hf="$(state_get held_sweep_freed)"; is_num "$hf" || hf=0
+  idle_total="$(state_get idle_sweeps_total)"; is_num "$idle_total" || idle_total=0
   { for kv in "$@"; do printf 'gitea_runner_cleanup_%s %s\n' "${kv%% *}" "${kv#* }"; done
     printf 'gitea_runner_cleanup_buildkit_db_bytes %s\n' "$bk"
     printf 'gitea_runner_cleanup_%s %s\n' drain_pending "$dp" drain_since_seconds "$ds" held_sweeps_total "$hs" \
-      held_sweep_freed_percent "$hf" destructive_skipped_busy "${destructive_skipped_busy:-0}"; } > "$tmp"
+      held_sweep_freed_percent "$hf" idle_sweeps_total "$idle_total" destructive_skipped_busy "${destructive_skipped_busy:-0}"; } > "$tmp"
   chmod 0644 "$tmp" 2>/dev/null || true # mktemp is 0600; node_exporter (non-root) must be able to read it
   mv -f "$tmp" "$f" 2>/dev/null || rm -f "$tmp"
 }
@@ -599,7 +605,7 @@ heal_start_runner() {
   systemctl start --no-block "$SERVICE" >/dev/null 2>&1 || log "heal: FAILED to queue a start of $SERVICE (runner_held stays set; the next tick retries)"
 }
 
-# A heal's or target sweep's stop that returns with the unit still deactivating caught a job that slipped
+# A heal's or sweep's stop that returns with the unit still deactivating caught a job that slipped
 # in after the idle read, and act_runner now drains it for up to the job timeout. That wait IS a drain, so
 # it is handed to the drain: no runner_held (whose alert pages at 30 min) for a runner that is only
 # finishing a job, no start queued behind the stop, and the held sweep and release follow the job's end
@@ -836,6 +842,10 @@ if [ "${1:-}" = --recover-runner ]; then
   exit 0
 fi
 
+# Recovery may clear either marker on this tick. Section 7 must leave a just-released runner alone.
+runner_hold_pending() { [ "$(state_get runner_held)" = 1 ] || [ "$(state_get drain_pending)" = 1 ]; }
+recovering=0
+runner_hold_pending && recovering=1
 recover_runner
 command -v docker >/dev/null 2>&1 || exit 0
 # Read-only, and before every early exit below, so the series is fresh on busy ticks too.
@@ -1325,7 +1335,7 @@ timeout 600 docker image prune -af --filter "until=$win" >/dev/null 2>&1 || true
 
 # 4. critical: still very high -> tightest ALLOWED window + trim the actions cache (act_runner re-fills
 #    it). Path-guarded so we can never rm the wrong tree. The window is clamped to MIN_UNTIL_SEC like
-#    every other one: this block runs on the MID-JOB path too, so it is the single most dangerous place
+#    the ordinary ones: this block runs on the MID-JOB path too, so it is the single most dangerous place
 #    to go below the job timeout, not a place to make an exception.
 pct="$(disk_pct)"; is_num "$pct" || pct=0
 if [ "$pct" -ge "$CRITICAL_PCT" ]; then
@@ -1391,6 +1401,46 @@ if is_num "$WS_PRUNE_AGE_H" && [ "$WS_PRUNE_AGE_H" -gt 0 ] && [ -d "$WORKDIR_PAR
     *) log "abort workspace prune: implausible WORKDIR_PARENT='$WORKDIR_PARENT'" ;;
   esac
 fi
+
+# Sections 6 and 7 take the same hold after idle_confirmed. On success the caller must release it
+# with heal_release_runner. An operator's stop is never ours to undo.
+hold_runner_for_sweep() { # <label> [cooldown state key]
+  local who="$1" st
+  st="$(systemctl is-active "$SERVICE" 2>/dev/null)"
+  case "$st" in
+    active) heal_owned=1 ;;
+    inactive | failed) heal_owned=0 ;;
+    *) log "$who: $SERVICE is '${st:-unreadable}' -> not this tick"; return 1 ;;
+  esac
+  if ! state_set runner_held "$heal_owned"; then
+    log "$who: cannot persist runner_held to $HEAL_STATE -> not holding the runner"
+    heal_owned=0
+    return 1
+  fi
+  trap heal_start_runner EXIT
+  trap 'exit 143' TERM INT
+  # Charge the attempt before stopping, even if the stop times out or the prune fails.
+  if [ -n "${2:-}" ] && ! state_set "$2" "$(date +%s)"; then
+    log "$who: cannot persist $2 to $HEAL_STATE -> skipping"
+    heal_owned=0
+    heal_release_runner
+    return 1
+  fi
+  if [ "$heal_owned" -eq 1 ]; then
+    # A job that slipped in after the idle read must finish first.
+    timeout -k 10 700 systemctl stop "$SERVICE" >/dev/null 2>&1
+    st="$(systemctl is-active "$SERVICE" 2>/dev/null)"
+    case "$st" in
+      inactive | failed) : ;;
+      *)
+        log "$who: $SERVICE is '${st:-unreadable}' after the stop -> nothing deleted"
+        [ "$st" = deactivating ] && hand_stop_to_drain "$who" || true
+        heal_release_runner
+        return 1 ;;
+    esac
+  fi
+  return 0
+}
 
 # 6. Cargo target directories that CI jobs keep in the runner's home (2026-11-08). A job that persists
 #    CARGO_TARGET_DIR between runs (workbricks: ~/.cache/workbricks-ci/<event>/target and target-verify)
@@ -1529,45 +1579,47 @@ if [ "$midjob" -eq 0 ] && is_num "$TARGET_KEEP_H" && [ "$TARGET_KEEP_H" -gt 0 ] 
         log "target sweep: an earlier runner recovery is still pending -> not this tick"
       elif ! idle_confirmed; then
         log "target sweep: ${stale}B to free but a job is running -> next tick"
-      else
-        st="$(systemctl is-active "$SERVICE" 2>/dev/null)"; held=1
-        case "$st" in
-          active) heal_owned=1 ;;
-          inactive | failed) heal_owned=0 ;; # stopped by someone else: sweep, and leave it stopped
-          *) log "target sweep: $SERVICE is '${st:-unreadable}' -> not this tick"; held=0 ;;
-        esac
-        if [ "$held" -eq 1 ] && ! state_set runner_held "$heal_owned"; then
-          log "target sweep: cannot persist runner_held to $HEAL_STATE -> not holding the runner"; heal_owned=0; held=0
-        fi
-        if [ "$held" -eq 1 ]; then
-          trap heal_start_runner EXIT
-          trap 'exit 143' TERM INT
-          if [ "$heal_owned" -eq 1 ]; then
-            # The same drain as the heal's: a job that slipped in after the idle read finishes first.
-            timeout -k 10 700 systemctl stop "$SERVICE" >/dev/null 2>&1
-            st="$(systemctl is-active "$SERVICE" 2>/dev/null)"
-            case "$st" in
-              inactive | failed) : ;;
-              *)
-                log "target sweep: $SERVICE is '${st:-unreadable}' after the stop -> nothing deleted"; held=0
-                [ "$st" = deactivating ] && hand_stop_to_drain "target sweep" || true ;;
-            esac
-          fi
-          if [ "$held" -eq 1 ]; then
-            log "target sweep: disk ${pct_tg}%, ${stale}B in ${tg_dirs} Cargo target dir(s) unread for ${keep_h}h, runner held -> deleting${tg_tag}"
-            for d in "${tdirs[@]}"; do
-              b="$(target_sweep_dir "$d" "$tg_min")"; is_num "$b" || b=0
-              tg_freed=$(( tg_freed + b ))
-              log "target sweep: $d freed ${b}B"
-            done
-            [ "$tg_age" -eq 1 ] && stamp_age
-          fi
-          heal_release_runner
-        fi
+      elif hold_runner_for_sweep "target sweep"; then
+        log "target sweep: disk ${pct_tg}%, ${stale}B in ${tg_dirs} Cargo target dir(s) unread for ${keep_h}h, runner held -> deleting${tg_tag}"
+        for d in "${tdirs[@]}"; do
+          b="$(target_sweep_dir "$d" "$tg_min")"; is_num "$b" || b=0
+          tg_freed=$(( tg_freed + b ))
+          log "target sweep: $d freed ${b}B"
+        done
+        [ "$tg_age" -eq 1 ] && stamp_age
+        heal_release_runner
       fi
     fi
   fi
 fi
+
+# 7. A busy host can pull its whole working set within the 6h pressure window. Once the ordinary
+# sweep finishes, try a shorter image window in the gap below 3c. A peer could start another job
+# while our runner is stopped, so even an idle peer rules this out.
+idle_image_sweep() {
+  local pct_before pct_after last cooldown="$HOLD_COOLDOWN_SEC" total rc=0
+  if ! is_num "$IDLE_UNTIL_SEC" || ! [ "$IDLE_UNTIL_SEC" -gt 0 ]; then
+    log "idle sweep: IDLE_UNTIL_SEC='${IDLE_UNTIL_SEC}' is not a positive integer -> skipped"
+    return 0
+  fi
+  [ "$held_sweep" -eq 0 ] && [ "$recovering" -eq 0 ] && [ "$midjob" -eq 0 ] && [ -z "$PEER_SERVICES" ] || return 0
+  runner_hold_pending && return 0
+  pct_before="$(disk_pct)"
+  is_num "$pct_before" && [ "$pct_before" -ge "$PRESSURE_PCT" ] && [ "$pct_before" -lt "$FULL_PRUNE_PCT" ] || return 0
+  is_canon_num "$cooldown" || cooldown=3600
+  last="$(state_get idle_sweep_last)"; is_canon_num "$last" || last=0
+  [ $(( $(date +%s) - last )) -ge "$cooldown" ] || return 0
+  idle_confirmed || return 0
+  hold_runner_for_sweep "idle sweep" idle_sweep_last || return 0
+
+  timeout 600 docker image prune -af --filter "until=${IDLE_UNTIL_SEC}s" >/dev/null 2>&1 || rc=$?
+  pct_after="$(disk_pct)"
+  log "idle sweep: image prune until=${IDLE_UNTIL_SEC}s (rc=$rc), disk ${pct_before}% -> ${pct_after:-unreadable}%"
+  total="$(state_get idle_sweeps_total)"; is_canon_num "$total" || total=0
+  state_set idle_sweeps_total "$(( total + 1 ))" || log "idle sweep: cannot persist idle_sweeps_total to $HEAL_STATE"
+  heal_release_runner
+}
+idle_image_sweep
 
 after="$(disk_pct)"; after_ok=1; is_num "$after" || { after=0; after_ok=0; }
 freed=$(( before - after )); [ "$freed" -lt 0 ] && freed=0

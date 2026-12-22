@@ -161,11 +161,12 @@ delete `/home/runner/act-runner/.runner` on the VM → `just gitea-runners`. Ret
   of GB on the SHARED Docker daemon — **build cache 10-33 GB/runner + stale images** — until the disk fills
   and CI breaks (**ci-runner-2 hit 100%**). Prunes build cache + unused images + stopped/stale-running
   containers + orphaned networks, with disk-pressure escalation. Retention starts at **24h**, tightens to
-  **6h at ≥75%** disk, and is **5h at ≥92%** (plus an actcache trim). No window may go below 5h, because the
-  job timeout is 4h30m (`gitea_runner_job_timeout`; 3h and a 4h floor until ailab#2301). Known limit, a
-  follow-up: every act_runner stop drains a job for only `gitea_runner_shutdown_timeout_min` (10 min), so a
-  long job fetched after the cleanup's idle read is cancelled when the dangling-record heal or the cargo
-  target sweep stops the runner (and so is one in flight at a converge's restart). Three things run
+  **6h at ≥75%** disk, and is **5h at ≥92%** (plus an actcache trim). The 5h floor protects jobs up to
+  the 4h30m timeout. If disk use is still **≥75% and <88%** after cleanup and no peer services are
+  configured, the same tick confirms idle, stops act_runner and verifies the stop before pruning unused
+  images last pulled or tagged locally over **2h** ago (`gitea_runner_cleanup_idle_until_sec`, 0 disables).
+  It restarts only a runner it stopped and records its own hourly cooldown in `idle_sweep_last`,
+  independent of the busy drain. Three things run
   without a window, each only inside a CONFIRMED idle gap (3 consecutive idle reads, which narrows the
   false idle between steps but does not close it):
   `builder prune -af` when the build cache is over its **40 GB cap** at ≥75% (20 GB until 2026-11-17: it
@@ -463,7 +464,9 @@ delete `/home/runner/act-runner/.runner` on the VM → `just gitea-runners`. Ret
   and its beacon (without `runner_docker_build_cache_bytes`, which needs the docker block).
 - **Beacons → node_exporter textfile** (`gitea_runner_{reclaim,cleanup}_*.prom`, mode **0644** so
   node_exporter can read them): `gitea_runner_cleanup_{disk_used_percent,disk_freed_percent,build_cache_bytes,
-  images_bytes,reaped_containers,busy_skip,last_run_seconds}`. Alerts (`monitoring/ci-runners-rules.yaml`):
+  images_bytes,reaped_containers,busy_skip,last_run_seconds,idle_sweeps_total}`. The counter
+  `idle_sweeps_total` counts filtered idle image prune attempts separately from `held_sweeps_total`.
+  Alerts (`monitoring/ci-runners-rules.yaml`):
   **CIRunnerDiskFilling** / **DiskWillFillSoon** (node_filesystem), **CIRunnerCleanupStale** (timer not run
   >1h), **CIRunnerMaintenanceBeaconMissing** (gitea reclaim beacon absent). These migrated off the retiring
   GitHub agent's `runner_reclaim_*` beacons. **CIRunnerBuildCacheHigh was removed on 2026-10-11**:
