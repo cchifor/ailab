@@ -531,19 +531,19 @@ class ReleaseLineTest(unittest.TestCase):
         for tag in ("v0.18.0", "v0.18.7"):
             self.assertEqual(ris.signed_repos(tag), three + (PI,), tag)
         for tag in ("v0.19.0", "v0.19.3", "v0.20.0", "v0.20.4", "v0.21.0", "v0.21.3", "v0.22.0", "v0.22.1", "v0.23.0", "v0.23.1",
-                    "v0.24.0", "v0.24.1", "v0.25.0", "v0.25.1", "v0.26.0", "v0.26.1"):
+                    "v0.24.0", "v0.24.1", "v0.25.0", "v0.25.1", "v0.26.0", "v0.26.1", "v0.27.0", "v0.27.1"):
             self.assertEqual(ris.signed_repos(tag), three + (PI,), tag)
 
     def test_unlisted_lines_are_refused(self):
         for tag in ("v0.16.0", UNLISTED, "v1.0.0", "v0.170.0", "v0.190.0", "v0.200.0", "v0.210.0", "v0.220.0", "v0.230.0",
-                    "v0.240.0", "v0.250.0", "v0.260.0"):
+                    "v0.240.0", "v0.250.0", "v0.260.0", "v0.270.0"):
             with self.assertRaises(ris.Refused) as cm:
                 ris.signed_repos(tag)
             self.assertIn("has no signed image set", str(cm.exception), tag)
 
     def test_leading_zeros_are_not_a_listed_line(self):
         for tag in ("v0.017.0", "v00.17.0", "v0.17.01", "v0.018.0", "v0.019.0", "v0.020.0", "v0.021.0", "v0.022.0", "v0.023.0",
-                    "v0.024.0", "v0.025.0", "v0.026.0"):
+                    "v0.024.0", "v0.025.0", "v0.026.0", "v0.027.0"):
             with self.assertRaises(ris.Refused) as cm:
                 ris.signed_repos(tag)
             self.assertIn("is not a release tag", str(cm.exception), tag)
