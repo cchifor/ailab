@@ -37,7 +37,9 @@ The ServiceMonitor lives in `monitoring`, reads its separate token Secret there,
 and selects only the labelled Relay Service in namespace `relay`. It scrapes
 `/metrics/agent-control-plane` every 30 seconds with a 10-second timeout and a
 200-sample ceiling. Redirects are disabled. A fixed `job="relay-control-plane"`
-label connects the scrape and rules. No tenant or agent labels come from Relay.
+label connects the scrape and rules. No tenant label comes from Relay. From Relay
+v0.27.0 the per-recipient acknowledgement ages carry the recipient's session kind
+and, for an agent key, its key name (at most 10 series; see "Who has not acknowledged").
 Exceeding the sample ceiling rejects the entire scrape and fires
 `RelayControlCollectorUnavailable`, rather than the incomplete-schema alert.
 
@@ -92,8 +94,8 @@ grant Relay API authority; the collector credential works only at the metrics pa
 The rules cover collector failure, stale/missing observations, an incomplete
 critical metric schema, missing holder
 measurements, journal history gaps and quota pressure, unknown delivery, router
-revocation/escrow cleanup, queued controls, old unacknowledged messages, collector
-expiration and scheduled backup freshness. Thresholds are conservative initial
+revocation/escrow cleanup, queued controls, old unacknowledged messages per recipient,
+collector expiration and scheduled backup freshness. Thresholds are conservative initial
 values and need live qualification. A history-gap alert never authorizes replay;
 an unknown-outcome alert never proves an action completed. Message age does not
 authorize a wake, permission approval or an access grant. Journal quotas are not
@@ -101,14 +103,30 @@ whole-filesystem/native-home usage.
 
 ### Who has not acknowledged
 
-`RelayMessageAcknowledgementDelayed` fires when a message has waited over 15 minutes (then 10 minutes pending). The
-metric carries no names, and one abandoned inbox keeps the alert on and hides every new one. So ask the database who it
-is. The query is read-only and reads no message text:
+`RelayMessageAcknowledgementDelayed` fires when a message has waited over 15 minutes (then 10 minutes pending), once
+per recipient. From Relay v0.27.0 it reads `relay_control_message_recipient_oldest_unacknowledged_seconds`, the age of
+the oldest unacknowledged message per recipient: an agent key is an alert labelled `session_kind="key"` and its
+`key_name`, and all holder recipients share one alert labelled `session_kind="holder"` (tmux likewise). So an abandoned
+inbox is one alert of its own, and a new delay of a working recipient fires beside it. The metric keeps the 10 oldest
+series. `relay_control_message_recipient_ages_omitted` counts the recipients of the others, and any whose key name or
+session kind cannot be a label. `RelayMessageRecipientAgesOmitted` (info: shown in Alertmanager and Grafana, sent to no
+receiver) reports a count above 0 that lasts 30 minutes: a delay of those recipients alerts only through the fallback
+below.
+
+An alert without `session_kind` is the fallback on the tenant-wide `relay_control_message_oldest_unacknowledged_seconds`.
+It counts only while the hub has exported no per-recipient series at all for 10 minutes, which in practice means a hub
+before v0.27.0. While any recipient has a series, the delay of a recipient left out of them (beyond the ten oldest, or
+with an unusable label) raises no delay alert; `RelayMessageRecipientAgesOmitted` reports it instead. It names
+nobody, and before v0.27.0 one abandoned inbox kept it on for 15 days and hid every new delay. The two never fire
+for the same delay. For a fallback alert, an omitted recipient, or to see what a `key_name` alert covers, ask the
+database. `key_name` is the recipient's live key name. The query is read-only and reads
+no message text:
 
 ```bash
 kubectl --context admin@ai -n relay exec -i relay-postgres-0 -- psql -U postgres -d relay -X <<'EOF'
 BEGIN READ ONLY;
 SELECT p.name, s.kind, count(*) AS open, count(r.read_at) AS read, min(m.created_at) AS oldest, max(m.expires_at) AS last_expiry,
+  (SELECT max(k.name) FROM agent_keys k WHERE k.tenant_id=p.tenant_id AND k.principal_id=p.id AND k.revoked_at IS NULL) AS key_name,
   (SELECT max(k.last_used_at) FROM agent_keys k WHERE k.tenant_id=p.tenant_id AND k.principal_id=p.id) AS key_last_used
 FROM agent_message_recipients r
 JOIN agent_messages m ON m.tenant_id=r.tenant_id AND m.id=r.message_id
@@ -153,15 +171,25 @@ kubectl --context admin@ai -n relay exec -i relay-postgres-0 -- psql -U postgres
 BEGIN READ ONLY;
 SELECT c.name AS host, h.holder_id, h.observed_at, h.admission_paused,
   (SELECT count(*) FROM agent_sessions s WHERE s.tenant_id=h.tenant_id AND s.connector_id=h.connector_id
-    AND s.kind='holder' AND s.state='open') AS open_sessions
+    AND s.kind='holder' AND s.state='open') AS open_sessions,
+  h.admission_paused IS TRUE AND NOT EXISTS (SELECT 1 FROM agent_sessions s WHERE s.tenant_id=h.tenant_id
+    AND s.connector_id=h.connector_id AND s.holder_id=h.holder_id AND s.kind='holder'
+    AND s.state IN ('open','interrupted')) AS parked
 FROM agent_holder_health h JOIN connectors c ON c.tenant_id=h.tenant_id AND c.id=h.connector_id
 WHERE NOT c.revoked AND h.observed_at<now()-interval '30 seconds' ORDER BY h.observed_at;
 COMMIT;
 EOF
 ```
 
-The retired observation must not appear. Investigate every returned row, and any
-`relay_control_holders_unreported` or `relay_control_holder_journal_reports_missing` value above 0.
+The retired observation must not appear. From Relay v0.27.0, `relay_control_holder_reports_stale` leaves out
+**parked** holders: a stale report whose holder had admission paused and has no open or interrupted holder session (an
+interrupted session is unfinished work, so its holder still counts as stale). `relay_control_holders_parked` counts them
+and no alert reads it, so a holder paused on purpose no longer holds `RelayHolderObservationMissing` on or hides a
+second holder that stops reporting. Before v0.27.0 the hub counted parked holders as stale too. A row with `parked`
+true is such a holder: it needs action only if it should be running. Investigate every other returned row, and any
+`relay_control_holders_unreported` or `relay_control_holder_journal_reports_missing` value above 0. The holder metrics
+are `relay_control_holder_reports_stale`, `relay_control_holders_parked`, `relay_control_holders_unreported` and
+`relay_control_holder_journal_reports_missing`.
 
 Phase 4 follows procedure v3.3.3: the owner's **2026-12-20 ~15:25Z** directive, “Do not wait. we don't care about
 downtime,” replaced the 24 h window with 30 minutes plus the no-restart inventory; it was not silently skipped.
