@@ -4972,23 +4972,25 @@ def reviewer_config(host):
 # The only hosts that may run a reviewer, with their persona, and the only files that may turn one on.
 REVIEWER_PERSONAS = {"reviewer-1": "claude", "reviewer-2": "codex"}
 REVIEWER_ENABLE_FILES = {"ansible/host_vars/reviewer-1.yml", "ansible/host_vars/reviewer-2.yml"}
-# What Ansible's bool filter reads as off. YAML 1.1 (PyYAML, Ansible's loader and _strict_yaml alike) already
-# decodes bare yes/no/on/off/true/false in any case to a bool; quoted spellings stay strings and land here.
-_PLAINLY_OFF = {"false", "no", "off", "0", "n", ""}
+# The only files that may set pr_reviewer_persona: each approved host's own file, with its persona, and the
+# role's documented default. A persona anywhere else (play vars, role vars/, inventory, any group_vars) could
+# give both hosts one persona.
+REVIEWER_PERSONA_FILES = {f"ansible/host_vars/{host}.yml": persona for host, persona in REVIEWER_PERSONAS.items()}
+REVIEWER_PERSONA_DEFAULT_FILE = "ansible/roles/pr_reviewer/defaults/main.yml"
 
 
 def _may_enable(value):
     """Whether `pr_reviewer_enabled: value` could switch the pr_reviewer role on, FAILING CLOSED.
 
-    The role runs under `when: pr_reviewer_enabled | default(false)`, so True, a truthy string
-    ("true", "yes", "on", "1", "y" in any case) and 1 all enable it. Only a plainly-off value is
-    safe; anything else (a Jinja expression, a list, another string) counts as enabling."""
-    if value is None or value is False:
+    The role runs under `when: pr_reviewer_enabled | default(false)`, with no `| bool`, so the value is
+    read as Python truth: True, 1 and EVERY non-empty string enable it, quoted "false", 'no', "0" and a
+    bare `n` (YAML 1.1 decodes only yes/no/on/off/true/false to a bool) included. Plainly off is only
+    YAML false, null, the integer 0 and the empty string; anything else (a Jinja expression, a list, a
+    float, any other string) counts as enabling."""
+    if value is None or value is False or value == "":
         return False
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
+    if isinstance(value, int) and not isinstance(value, bool):
         return value != 0
-    if isinstance(value, str):
-        return value.strip().lower() not in _PLAINLY_OFF
     return True
 
 
@@ -5060,7 +5062,9 @@ def reviewer_enablement_problems(inventory, vars_sources):
     `inventory` is the decoded inventory/hosts.yml; `vars_sources` is [(repo-relative path, decoded
     document)] for every vars file Ansible could load (reviewer_enablement_inputs gathers the real ones).
     An empty list means: the `reviewers` group, child groups included, is exactly reviewer-1 and
-    reviewer-2, and pr_reviewer_enabled is switched on nowhere but in REVIEWER_ENABLE_FILES."""
+    reviewer-2, pr_reviewer_enabled is switched on nowhere but in REVIEWER_ENABLE_FILES, and
+    pr_reviewer_persona is set nowhere but in REVIEWER_PERSONA_FILES (each with its own host's persona)
+    and the role's REVIEWER_PERSONA_DEFAULT_FILE. ReviewerInstanceCountTest lists what it cannot see."""
     problems = []
     groups = _inventory_groups(inventory)
     approved = set(REVIEWER_PERSONAS)
@@ -5080,10 +5084,17 @@ def reviewer_enablement_problems(inventory, vars_sources):
             if _may_enable(inline.get("pr_reviewer_enabled")):
                 problems.append(f"inventory/hosts.yml: host {host} under group {name} sets "
                                 f"pr_reviewer_enabled={inline['pr_reviewer_enabled']!r} inline")
+            if "pr_reviewer_persona" in inline:
+                problems.append(f"inventory/hosts.yml: host {host} under group {name} sets "
+                                f"pr_reviewer_persona={inline['pr_reviewer_persona']!r} inline: "
+                                "not an approved persona location")
         for values in group["vars"]:
             if _may_enable(values.get("pr_reviewer_enabled")):
                 problems.append(f"inventory/hosts.yml: group {name} vars set pr_reviewer_enabled="
                                 f"{values['pr_reviewer_enabled']!r}: {group_detail(name)}")
+            if "pr_reviewer_persona" in values:
+                problems.append(f"inventory/hosts.yml: group {name} vars set pr_reviewer_persona="
+                                f"{values['pr_reviewer_persona']!r}: not an approved persona location")
     for path, document in vars_sources:
         path = pathlib.PurePosixPath(path).as_posix()
         if document is None:
@@ -5091,6 +5102,13 @@ def reviewer_enablement_problems(inventory, vars_sources):
         if not isinstance(document, dict):
             problems.append(f"{path}: not a mapping of vars (a whole-file vault?), so it cannot be checked")
             continue
+        if path in REVIEWER_PERSONA_FILES:
+            if document.get("pr_reviewer_persona", "<unset>") != REVIEWER_PERSONA_FILES[path]:
+                problems.append(f"{path}: pr_reviewer_persona is {document.get('pr_reviewer_persona', '<unset>')!r}, "
+                                f"not {REVIEWER_PERSONA_FILES[path]!r}")
+        elif path != REVIEWER_PERSONA_DEFAULT_FILE and "pr_reviewer_persona" in document:
+            problems.append(f"{path}: sets pr_reviewer_persona={document['pr_reviewer_persona']!r}: "
+                            "not an approved persona location")
         if path in REVIEWER_ENABLE_FILES or not _may_enable(document.get("pr_reviewer_enabled")):
             continue
         kind, entity = _vars_entity(path)
@@ -5133,7 +5151,16 @@ class ReviewerInstanceCountTest(unittest.TestCase):
     "Upgrading the packaged reviewer"). Adding a reviewer host must fail here, not rely on a comment.
 
     ansible/dev-workers.yml applies the pr_reviewer role to any dev worker whose pr_reviewer_enabled is
-    truthy, so the guard covers every place that variable can be set, not only the reviewers group."""
+    truthy, so the guard covers every checked-in place that variable can be set, not only the reviewers
+    group; and since one persona on both hosts is the same failure, it holds pr_reviewer_persona to the two
+    host_vars files and the role default.
+
+    What it reads: the inventory (inline host vars, group vars), group_vars/ and host_vars/ beside the
+    inventory and the playbooks, every role's defaults/ and vars/, and each play's `vars:`. What it does NOT
+    cover, so a change there needs a reviewer's eye: `-e` extra vars on the command line, set_fact,
+    a play's vars_files, role params (`- role: pr_reviewer` with `vars:` or inline keys), include_vars,
+    a sops load_vars (community.sops), and a play whose `hosts:` is widened beyond its group (a
+    reviewers.yml play run against `all` or dev_workers)."""
 
     # The real tree.
 
@@ -5156,7 +5183,8 @@ class ReviewerInstanceCountTest(unittest.TestCase):
         # Not vacuous: the walk reached both approved files and the files that set the role's default.
         self.assertLessEqual(REVIEWER_ENABLE_FILES | {"ansible/group_vars/reviewers.yml",
                                                       "ansible/host_vars/dev-worker-1.yml",
-                                                      "ansible/roles/pr_reviewer/defaults/main.yml"}, paths)
+                                                      "ansible/roles/pr_reviewer/defaults/main.yml",
+                                                      "ansible/reviewers.yml[0].vars"}, paths)
         self.assertEqual(reviewer_enablement_problems(inventory, sources), [])
 
     # Counterexamples, on a minimal copy of the real shape.
@@ -5173,7 +5201,9 @@ class ReviewerInstanceCountTest(unittest.TestCase):
                    ("ansible/host_vars/reviewer-2.yml", {"pr_reviewer_enabled": True, "pr_reviewer_persona": "codex"}),
                    ("ansible/host_vars/dev-worker-1.yml", {"dev_worker_enabled": True}),
                    ("ansible/group_vars/reviewers.yml", {"pr_reviewer_mode": "packaged"}),
-                   ("ansible/roles/pr_reviewer/defaults/main.yml", {"pr_reviewer_enabled": False})]
+                   ("ansible/roles/pr_reviewer/defaults/main.yml",
+                    {"pr_reviewer_enabled": False, "pr_reviewer_persona": "claude"}),
+                   ("ansible/reviewers.yml[0].vars", {"reviewer_node_major": 20})]
         return inventory, sources
 
     def assertRejected(self, inventory, sources, pattern):
@@ -5237,8 +5267,16 @@ class ReviewerInstanceCountTest(unittest.TestCase):
                 inventory["all"]["children"]["dev_workers"]["hosts"]["dev-worker-1"].update(
                     load(f"pr_reviewer_enabled: {spelling}\n"))
                 self.assertRejected(inventory, sources, r"host dev-worker-1 under group dev_workers sets")
-        # Plainly-off values stay allowed, so a worker can still say so explicitly.
-        for spelling in ("false", "off", "No", "FALSE", '"false"', "'no'", "0", '"0"', "n", "''", "~", ""):
+        # `when:` without `| bool` reads a string by Python truth: every non-empty string enables, even
+        # one that spells off (YAML 1.1 decodes only bare yes/no/on/off/true/false to a bool, so `n` is a string).
+        for spelling in ('"false"', "'no'", '"0"', "n", "N", "'off'", "'False'", '" "'):
+            with self.subTest(quoted_off=spelling):
+                inventory, sources = self.baseline()
+                sources.append(("ansible/host_vars/dev-worker-1.yml", load(f"pr_reviewer_enabled: {spelling}\n")))
+                self.assertRejected(inventory, sources, r"ansible/host_vars/dev-worker-1\.yml: sets")
+        # Plainly-off values stay allowed, so a worker can still say so explicitly: YAML false (bare off/No/
+        # FALSE decode to it), null, the integer 0 and the empty string.
+        for spelling in ("false", "off", "No", "FALSE", "0", "''", '""', "~", "null", ""):
             with self.subTest(off=spelling):
                 inventory, sources = self.baseline()
                 sources.append(("ansible/host_vars/dev-worker-1.yml", load(f"pr_reviewer_enabled: {spelling}\n")))
@@ -5248,6 +5286,34 @@ class ReviewerInstanceCountTest(unittest.TestCase):
         inventory, sources = self.baseline()
         sources.append(("ansible/group_vars/all/vault.yml", "$ANSIBLE_VAULT;1.1;AES256 6162"))
         self.assertRejected(inventory, sources, r"ansible/group_vars/all/vault\.yml: not a mapping")
+
+    def test_rejects_pr_reviewer_persona_outside_the_host_files(self):
+        """A persona in play vars or role vars/ outranks host_vars (play vars and role vars sit above inventory
+        host vars in Ansible's precedence), so `claude` there would make both hosts Claude."""
+        for path in ("ansible/reviewers.yml[0].vars", "ansible/roles/pr_reviewer/vars/main.yml",
+                     "ansible/group_vars/reviewers.yml", "ansible/group_vars/all.yml",
+                     "inventory/group_vars/reviewers/persona.yml", "inventory/host_vars/reviewer-2.yml",
+                     "ansible/roles/dev_worker/defaults/main.yml"):
+            with self.subTest(path=path):
+                inventory, sources = self.baseline()
+                sources.append((path, {"pr_reviewer_persona": "claude"}))
+                self.assertRejected(inventory, sources,
+                                    "^" + re.escape(path) + r": sets pr_reviewer_persona='claude': not an approved")
+        # Inline in the inventory, on an approved host or in a group's vars.
+        inventory, sources = self.baseline()
+        inventory["all"]["children"]["reviewers"]["hosts"]["reviewer-2"]["pr_reviewer_persona"] = "claude"
+        self.assertRejected(inventory, sources, r"host reviewer-2 under group reviewers sets pr_reviewer_persona")
+        inventory, sources = self.baseline()
+        inventory["all"]["children"]["reviewers"]["vars"]["pr_reviewer_persona"] = "claude"
+        self.assertRejected(inventory, sources, r"group reviewers vars set pr_reviewer_persona='claude'")
+        # An approved host file with the other host's persona, or with none (the role default then applies).
+        for document, shown in (({"pr_reviewer_enabled": True, "pr_reviewer_persona": "claude"}, "'claude'"),
+                                ({"pr_reviewer_enabled": True}, "'<unset>'")):
+            with self.subTest(reviewer_2=document):
+                inventory, sources = self.baseline()
+                sources[1] = ("ansible/host_vars/reviewer-2.yml", document)
+                self.assertRejected(inventory, sources,
+                                    rf"ansible/host_vars/reviewer-2\.yml: pr_reviewer_persona is {shown}, not 'codex'")
 
     def test_walk_finds_every_vars_location(self):
         """On a temporary checkout: the walk itself must reach .yaml files, inventory-relative group_vars and
@@ -5269,7 +5335,8 @@ class ReviewerInstanceCountTest(unittest.TestCase):
 
             write("inventory/hosts.yml", json.dumps(inventory))
             for rel, document in base_sources:
-                write(rel, json.dumps(document))
+                if not rel.endswith("].vars"):  # play vars are written as playbooks below
+                    write(rel, json.dumps(document))
             write("ansible/host_vars/dev-worker-2/.hidden.yml", enabled)  # Ansible skips hidden files
             write("ansible/host_vars/dev-worker-2/backup.yml~", enabled)  # and backups
             write("ansible/dev-workers.yml", "- hosts: dev_workers\n  vars:\n    pr_reviewer_enabled: 'yes'\n")
@@ -5279,6 +5346,14 @@ class ReviewerInstanceCountTest(unittest.TestCase):
                                                           s[0].startswith("ansible/dev-workers.yml")]), [])
             self.assertRejected(got_inventory, sources,
                                 r"ansible/dev-workers\.yml\[0\]\.vars: sets pr_reviewer_enabled='yes'")
+            # The walk reaches a persona in reviewers.yml play vars and in a role's vars/.
+            write("ansible/reviewers.yml", "- hosts: reviewers\n  vars:\n    pr_reviewer_persona: claude\n")
+            write("ansible/roles/pr_reviewer/vars/main.yml", "pr_reviewer_persona: claude\n")
+            got_inventory, sources = reviewer_enablement_inputs(root)
+            for rel in (r"ansible/reviewers\.yml\[0\]\.vars", r"ansible/roles/pr_reviewer/vars/main\.yml"):
+                self.assertRejected(got_inventory, sources, "^" + rel + ": sets pr_reviewer_persona='claude'")
+            write("ansible/reviewers.yml", "- hosts: reviewers\n  vars:\n    reviewer_node_major: 20\n")
+            write("ansible/roles/pr_reviewer/vars/main.yml", "{}\n")
             for rel in cases:
                 with self.subTest(path=rel):
                     write(rel, enabled)

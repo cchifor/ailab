@@ -1247,40 +1247,69 @@ upgrade, or its rollback, is verified.
    rollback, and before the next scheduled window.
 
 Rollback, with the scheduler still suspended: pause and drain both (step 3), confirm the rollback wheel
-is pre-seeded and verifies on both (step 1), confirm the credentials are safe on both hosts ("Before any
-downgrade" below), merge the revert of the pin to main, converge both hosts the same way, verify as in
-step 5 for the previous version (with that row's check), then step 7. The scheduled converge stays
-suspended until the revert has merged, even past the window. The revert changes only the pin values (the
-wheel URL and SHA-256 in `group_vars/reviewers.yml` and the two test pins): a full revert of the pin PR
-would also remove this guidance and the inventory test. The restart clears the pause again. From 0.3.1
-on, each release reads everything the next one wrote (no state-format change).
+is pre-seeded and verifies on both (step 1), run the credential check (below) on both hosts right before
+their converge, merge the revert of the pin to main, converge both hosts the same way, verify as in step
+5 for the previous version (with that row's check), then step 7. The scheduled converge stays suspended
+until the revert has merged, even past the window. The revert changes the pin values only: the wheel URL
+and SHA-256 in `group_vars/reviewers.yml`, the two test pins, and in this runbook the pre-seed recipe
+values (`sha=`, `wheel=`, which `test_reviewbot.py` holds to the pin) and the current-version line. It
+keeps this guidance and the inventory test; a full revert of the pin PR would remove both. The restart
+clears the pause again. From 0.3.1 on, each release reads everything the next one wrote (no state-format
+change).
 
 **A credential refusal is never a reason to roll back.** If 0.3.5 refuses a credential (the unit fails
-to start on the forge token, or a seat parks as a login failure; the journal names the file, never the
-value): repair it at its source (OpenBao), re-render it on the host (converge that host, or restart
-`openbao-agent` and `reviewer-secrets-ready`), or re-seed a hand-seeded seat credential, then restart
-0.3.5. A credential is safe only when 0.3.5 itself has read the actual host file without a refusal: the
-unit started, or the seat un-parked, and the journal shows no credential refusal since that start. The
-files: `/run/reviewer-secrets/gitea_pat`, `/run/reviewer-secrets/router_key` and
-`/run/reviewer-secrets/webhook_secret`, and a seat's own credential file where one is configured (a
-Claude seat's `oauth-token` is seeded by hand and never comes from OpenBao). Repairing OpenBao alone
-proves nothing about the host: the role checks only that the rendered file exists, is not empty and has
-the right mode, and systemd would hand the old malformed file to 0.3.4, which can log it in a header
-error (what reviewer #62 fixed).
+to start on the forge token, or a seat parks as a login failure), repair it at its source (OpenBao),
+re-render it on the host, validate it with the credential check below, and restart 0.3.5. To re-render:
+drain a running publisher first (step 3), then run `ansible-playbook reviewers.yml -t openbao --limit
+"$host"` and its file check, as in "Stage the packaged reviewer or roll back", or restart
+`openbao-agent` and wait until each file's mtime is newer than that restart. A packaged converge with
+`--limit` fails the fleet assert, and an unchanged converge re-renders nothing. The journal of the
+current start shows any refusal, naming the file and never the value:
 
-**Before any downgrade** (for a failure other than a credential refusal), confirm the same on both
-hosts: 0.3.5 started on the current host files, with no credential refusal in the journal since that
-start and no seat parked as a login failure.
+```bash
+journalctl -u reviewer.service --since "$(systemctl show -p ActiveEnterTimestamp --value reviewer)" \
+  | grep -E 'contains whitespace, a control or a non-ASCII character|contains a line break|is not UTF-8 text'
+```
+
+**The credential check, before any start of 0.3.4 on a host** (a rollback, or the recovery below).
+Repairing OpenBao, and a clean 0.3.5 journal, are not evidence about the current files: 0.3.5 reads the
+router key per request, so an idle instance with a malformed key starts cleanly, an instance that dies
+before reading a credential logs no refusal, and the agent may have re-rendered since. 0.3.4 copies the
+files when it starts, and it can leak a malformed value in a header error (what reviewer #62 fixed). So,
+right before that start, run this on the host. It reads every credential file the unit loads and prints
+only `PASS <file> len=N` or `FAIL <file>`, never a value. The rule is the one 0.3.5 enforces for these
+files: not empty, at most one trailing newline, and otherwise printable ASCII only, with no whitespace
+or control character. Both hosts' seats are router seats today; a `claude-cli` seat added later brings
+its own `oauth-token` file (seeded by hand, never from OpenBao), which must be added to the list.
+
+```bash
+sudo python3 -I -c '
+import sys
+for f in sys.argv[1:]:
+    try:
+        b = open(f, "rb").read()
+    except OSError:
+        print("FAIL", f, "unreadable"); continue
+    v = b[:-1] if b.endswith(b"\n") else b
+    print(f"PASS {f} len={len(v)}" if v and all(0x21 <= c <= 0x7e for c in v) else f"FAIL {f}")
+' /run/reviewer-secrets/gitea_pat /run/reviewer-secrets/router_key /run/reviewer-secrets/webhook_secret
+```
+
+Any `FAIL` means no start of 0.3.4 on that host: fix the credential at its source, re-render, and run
+the check again. It needs no running reviewer, so it works when an instance cannot start.
 
 **If an instance cannot run** for a reason other than a credential refusal (which is repaired as above,
 never rolled back), it cannot answer `reviewer_pause`, and a revert PR cannot get both bots' approvals.
-Then, with the scheduled converge still suspended: stop the failed unit (`systemctl stop reviewer`),
-drain the other instance as in step 3, make sure the credentials are safe ("Before any downgrade": for
-the failed instance, from its journal up to the failure), and converge both hosts from a checkout of the
-last reviewed main commit before the pin merged (the previous release's inventory), not from main. Once
-both verify as in step 5 for that version, get the normal approvals for the revert PR (the pin values
-only, as above) and merge it, so main matches the hosts, before step 7; the scheduled converge stays
-suspended until then.
+Then, with the scheduled converge still suspended: stop the failed unit (`systemctl stop reviewer`) and
+drain the other instance as in step 3. The failed instance may have left a review POST in flight: before
+anything starts in its place, show from its journal (since its last `ActiveEnterTimestamp`) that its
+last publication got an answer, or else check the forge for that bot's review at the head of every PR it
+claimed since that start, and resolve each unanswered one on evidence first (the reviewer's operator
+requeue, `pr_requeue`, as its `docs/operations.md` describes). Run the credential check on both hosts,
+then converge both from a checkout of the last reviewed main commit before the pin merged (the previous
+release's inventory), not from main. Once both verify as in step 5 for that version, get the normal
+approvals for the revert PR (the pin values only, as above) and merge it, so main matches the hosts,
+before step 7; the scheduled converge stays suspended until then.
 
 #### Window conditions (DECISION E, 2026-12-20)
 
