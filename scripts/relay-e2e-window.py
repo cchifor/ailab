@@ -572,15 +572,35 @@ def end_sso(uid: str) -> None:
 
 # An agent is DONE when it is removed and its environment is gone: Relay's own "deleted" (lifecycle.ts agentState):
 # no operation in state unknown, and a succeeded stop/destroy or a destroyed environment. removed_at alone is set
-# when removal is QUEUED, so it is not enough.
+# when removal is QUEUED, so it is not enough. A failed create that Relay released (create-settlement.ts
+# releaseUnlaunchedCluster: provider absent, credentials revoked, nothing reserved), with no teardown pending, is gone
+# too: Remove queues no teardown for it (service.ts remove: only a reserved environment is live), so it never becomes
+# destroyed.
+# This is close's and remove's test only; slot occupancy is SLOT_HELD.
 UNDONE = (
     "w.removed_at IS NULL OR (w.current_environment_id IS NOT NULL AND ("
     " EXISTS (SELECT 1 FROM agent_environment_operations o WHERE o.environment_id = w.current_environment_id"
     "   AND o.kind <> 'observe' AND o.state = 'unknown')"
     " OR NOT (EXISTS (SELECT 1 FROM agent_environments e WHERE e.tenant_id = w.tenant_id"
-    "   AND e.id = w.current_environment_id AND e.state = 'destroyed')"
+    "   AND e.id = w.current_environment_id AND (e.state = 'destroyed' OR (e.state = 'failed'"
+    "   AND e.provider_state = 'absent' AND e.credentials_revoked AND NOT e.storage_reserved"
+    "   AND NOT e.compute_reserved AND NOT EXISTS (SELECT 1 FROM agent_environment_operations p"
+    "   WHERE p.environment_id = e.id AND p.kind <> 'observe' AND p.state IN ('pending','offered')))))"
     "   OR EXISTS (SELECT 1 FROM agent_environment_operations o WHERE o.environment_id = w.current_environment_id"
     "   AND o.kind IN ('stop','destroy') AND o.state = 'succeeded'))))"
+)
+
+# Whether the cluster_slots row `s` of the cluster_environments row `e` is occupied, by Relay's own rule
+# (capacity.ts capacitySlots, which Add-agent placement and the viewer's freeSlots share): an environment of
+# the installation's pool on the slot's namespace with storage or compute reserved, or a physical slot claim on
+# that namespace. Neither a worker's removed_at nor a start job's slot name counts: a destroyed environment holds
+# nothing whether or not its worker was removed, an agent a retry moved holds only the namespace of the
+# environment that reserves it, and a worker that never got an environment holds no slot.
+SLOT_HELD = (
+    "EXISTS (SELECT 1 FROM agent_environments x WHERE x.tenant_id = e.tenant_id AND x.pool_id = e.pool_id"
+    " AND x.request->>'namespace' = s.name AND (x.storage_reserved OR x.compute_reserved))"
+    " OR EXISTS (SELECT 1 FROM worker_physical_slots ps WHERE ps.tenant_id = s.tenant_id"
+    " AND ps.installation_id = s.installation_id AND ps.namespace_key = s.name)"
 )
 
 
@@ -962,29 +982,22 @@ def preflight(expect_release: str, cluster: str) -> dict:
     if not (st.get("observedGeneration") == d["metadata"]["generation"] and st.get("updatedReplicas") == want
             and st.get("availableReplicas") == want and not st.get("unavailableReplicas")):
         raise Refused("the relay Deployment is still rolling out")
-    # Best effort: Relay's own admission (capacity.ts) also counts physical and storage reservations, and refuses
-    # cleanly; this only avoids granting roles for a cluster that is visibly full or not ready. Agent slots are the
-    # DEFINITION's (s01..s04; s00 is the canary slot), each enabled and not draining. One of THOSE is taken when an agent
-    # that is not fully deleted is placed in it (a failed start never removed, a pending teardown), or when a durable
-    # session's carrier holds it (Suspended: no live agent). An agent no slot is known for takes one of them.
-    placed = ("(SELECT DISTINCT coalesce(j.slot, j.requested_slot) FROM cluster_start_jobs j WHERE j.tenant_id = w.tenant_id "
-              "AND j.worker_id = w.id AND coalesce(j.slot, j.requested_slot) IS NOT NULL)")
+    # Best effort: Relay's own admission refuses cleanly; this only avoids granting roles for a cluster that is visibly
+    # full or not ready. Agent slots are the DEFINITION's (s01..s04; s00 is the canary slot), each enabled and not
+    # draining. One of THOSE is taken when Relay counts it occupied (SLOT_HELD: slotsHeld), or else when a durable
+    # session's carrier names it (carriersHeld; a Suspended carrier keeps its storage reservation, so it is held).
     env = psql("SELECT json_build_object('lifecycle', e.lifecycle, 'paused', e.paused_at IS NOT NULL, "
                "'readiness', coalesce(e.readiness, ''), 'slots', (SELECT coalesce(json_agg(json_build_object("
-               "'open', s.state = 'enabled' AND NOT s.draining, "
-               "'agent', EXISTS (SELECT 1 FROM workers w WHERE w.tenant_id = e.tenant_id AND w.installation_id = "
-               "e.installation_id AND (" + UNDONE + ") AND s.name IN " + placed + "), "
+               "'open', s.state = 'enabled' AND NOT s.draining, 'agent', (" + SLOT_HELD + "), "
                "'carrier', EXISTS (SELECT 1 FROM cluster_sessions cs WHERE cs.tenant_id = e.tenant_id AND cs.installation_id = "
                "e.installation_id AND cs.slot = s.name AND cs.reservation_environment_id IS NOT NULL))), '[]'::json) "
                "FROM jsonb_array_elements(e.definition->'slots') d JOIN cluster_slots s ON s.tenant_id = e.tenant_id AND "
-               "s.installation_id = e.installation_id AND s.name = d->>'name'), "
-               "'unplaced', (SELECT count(*) FROM workers w WHERE w.tenant_id = e.tenant_id AND w.installation_id = "
-               "e.installation_id AND (" + UNDONE + ") AND NOT EXISTS " + placed + "))::text "
+               "s.installation_id = e.installation_id AND s.name = d->>'name'))::text "
                "FROM cluster_environments e WHERE e.installation_id = :'inst'", inst=INSTALLATIONS[cluster])
     try:
         row = json.loads(env)
         free_set = [s for s in row["slots"] if s["open"]]
-        by_agent = sum(1 for s in free_set if s["agent"]) + row["unplaced"]
+        by_agent = sum(1 for s in free_set if s["agent"])
         by_carrier = sum(1 for s in free_set if s["carrier"] and not s["agent"])
     except (ValueError, TypeError, KeyError):
         raise Refused(f"{cluster}'s slots could not be read") from None

@@ -51,12 +51,17 @@ python scripts/relay-e2e-window.py status       # any time
 - the reaper CronJob succeeded within the last 15 minutes;
 - the Deployment's `chifor.me/release` starts with `--expect-release`, and the rollout has finished;
 - the cluster (`--cluster`, default ailab-k8s-3) is active, not paused, ready, and has a free agent slot.
-  This check is best effort; Relay's own admission also counts physical and storage reservations, and
-  refuses cleanly. Agent slots are the definition's `s01`..`s04`; `s00` is the canary slot. Every agent
-  that is not fully deleted holds one: a failed start that was never removed, or a pending teardown.
-  A Suspended durable session has no live agent, but its carrier still holds a slot: it is counted apart
-  (`carriersHeld`, beside `slotsHeld`). Only slots that are enabled and not draining count, both as slots and
-  as taken ones, and a slot an agent and a carrier both hold counts once;
+  This check is best effort; Relay's own admission refuses cleanly. Agent slots are the definition's
+  `s01`..`s04`; `s00` is the canary slot. `slotsHeld` counts them by Relay's own rule (`capacitySlots` in
+  `server/workers/clusters/capacity.ts`, which Add-agent placement and the cluster API's `freeSlots` use): a
+  slot is held when an environment on its namespace has storage or compute reserved, or a physical slot claim
+  holds it. A worker's `removed_at` and its start jobs' slot names do not count. A worker whose environment
+  is destroyed holds no slot, removed or not. An agent that a retry moved is counted once, in the slot of
+  the environment that holds the reservation. A worker that never got an environment holds none. A
+  Suspended durable session's carrier keeps its storage reservation, so it is in `slotsHeld` too; a carrier
+  that names a slot Relay does not count is counted apart (`carriersHeld`). Only slots that are enabled and
+  not draining count, both as slots and as taken ones, and a slot both hold counts once. While the cluster's
+  definition is applied and `carriersHeld` is 0, `agentSlots` less `slotsHeld` is the API's `freeSlots`;
 - no agent added by an earlier window is short of fully deleted;
 - no durable session of an earlier window, on any pinned cluster, is short of purged, and none is mixed,
   unapproved, unresolvable or unreadable ("Acceptance 2b ops" below);
@@ -112,7 +117,9 @@ means that it is not complete. The steps:
      agent is removed and its workspace deleted.
    - Then it waits up to 5 minutes until the database shows each agent fully deleted. That is Relay's
      own "deleted": no operation in state `unknown`, and either a succeeded stop/destroy or a destroyed
-     environment. `removed_at` is only set when removal is queued, and the agent list API is capped at
+     environment. A failed create that Relay released (provider absent, credentials revoked, nothing
+     reserved, no teardown pending) counts as gone too: Remove queues no teardown for it, so it is never
+     destroyed. `removed_at` is only set when removal is queued, and the agent list API is capped at
      200 rows, so neither proves deletion.
 3. It waits until each durable session is purged, enumerates them once more, and resets the slots the admin
    widened. It lists the manual pins relay-e2e-admin made that are still held (`manualPinsHeld`, each with the

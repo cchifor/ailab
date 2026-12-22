@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import signal
+import sqlite3
 import stat
 import tempfile
 import threading
@@ -3320,6 +3321,139 @@ class TwoAWindow(unittest.TestCase):
         self.assertEqual(self.w.holder_cluster(bound_holder(1, "bb258def")), "ailab-k8s-3")
         for h in ("", "window-abcdefabcdef-1", bound_holder(1, "deadbeef"), "close-x-1", bound_holder(1) + "x"):
             self.assertIsNone(self.w.holder_cluster(h), h)
+
+
+TENANT, POOL = "77777777-7777-4777-8777-777777777777", "88888888-8888-4888-8888-888888888888"
+
+
+def k3_slot(n):
+    return f"relay-bb258def-s{n:02d}"
+
+
+class SlotOccupancy(unittest.TestCase):
+    """The preflight's slotsHeld is Relay's own occupancy rule (capacity.ts capacitySlots), and UNDONE says whether an
+    agent is not yet gone. Both predicates run in an in-memory SQLite database that holds the hub's rows for each case;
+    SLOT_HELD's one Postgres operator (`->>` on the jsonb request) is read as json_extract. Workers and their start
+    jobs are in the database too, so a slot rule that read them would count them."""
+
+    def setUp(self):
+        self.w = load("relay_e2e_window_slots", ROOT / "scripts" / "relay-e2e-window.py")
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.db.executescript(
+            "CREATE TABLE cluster_environments (tenant_id, installation_id, pool_id);"
+            "CREATE TABLE cluster_slots (tenant_id, installation_id, name);"
+            "CREATE TABLE agent_environments (tenant_id, id, pool_id, request, state, provider_state, "
+            "credentials_revoked, storage_reserved, compute_reserved);"
+            "CREATE TABLE agent_environment_operations (environment_id, kind, state);"
+            "CREATE TABLE worker_physical_slots (tenant_id, installation_id, namespace_key, environment_id);"
+            "CREATE TABLE workers (tenant_id, id, installation_id, current_environment_id, removed_at);"
+            "CREATE TABLE cluster_start_jobs (tenant_id, worker_id, slot, requested_slot);")
+        self.db.execute("INSERT INTO cluster_environments VALUES (?, ?, ?)", (TENANT, K3, POOL))
+        self.db.executemany("INSERT INTO cluster_slots VALUES (?, ?, ?)", [(TENANT, K3, k3_slot(n)) for n in range(5)])
+
+    def env(self, n, state, storage=False, compute=False, provider="absent", revoked=True, pool=POOL):
+        """An environment on slot n's namespace (released unless told otherwise); its id."""
+        eid = str(uuid.uuid4())
+        self.db.execute("INSERT INTO agent_environments VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (TENANT, eid, pool, json.dumps({"namespace": k3_slot(n)}), state, provider, revoked, storage,
+                         compute))
+        return eid
+
+    def worker(self, current, removed, *jobs):
+        """A worker of the installation on its current environment, with a start job per (slot, requested slot)."""
+        wid = str(uuid.uuid4())
+        self.db.execute("INSERT INTO workers VALUES (?, ?, ?, ?, ?)",
+                        (TENANT, wid, K3, current, "2026-12-20T22:31:00Z" if removed else None))
+        self.db.executemany("INSERT INTO cluster_start_jobs VALUES (?, ?, ?, ?)", [(TENANT, wid, *j) for j in jobs])
+        return wid
+
+    def held(self):
+        """The slots SLOT_HELD counts occupied, s00 included."""
+        rule = self.w.SLOT_HELD
+        self.assertEqual(rule.count("x.request->>'namespace'"), 1)
+        rule = rule.replace("x.request->>'namespace'", "json_extract(x.request, '$.namespace')")
+        return {name for name, held in self.db.execute(
+            "SELECT s.name, (" + rule + ") FROM cluster_slots s JOIN cluster_environments e "
+            "ON e.tenant_id = s.tenant_id AND e.installation_id = s.installation_id") if held}
+
+    def slots_held(self):
+        """The preflight's slotsHeld over s01..s04, each enabled, with SLOT_HELD's answer above as the database's."""
+        w, sent, held = self.w, [], self.held()
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        w.kc_user_id = lambda e: w.ADMIN_UID if e == w.ADMIN_EMAIL else w.TESTER_UID
+        cron = {"status": {"lastSuccessfulTime": now}, "spec": {}}
+        release = {"metadata": {"annotations": {"chifor.me/release": "relay-1.2.3-x"}}}
+        deploy = {"spec": {"replicas": 1, "template": release}, "metadata": {"generation": 1},
+                  "status": {"observedGeneration": 1, "updatedReplicas": 1, "availableReplicas": 1}}
+        w.run = lambda args, *a, **k: json.dumps(cron if "cronjob" in args else deploy).encode()
+        w.undone_agents, w.counts = lambda: [], lambda s: w.REVOKED
+        slots = [{"open": True, "agent": k3_slot(n) in held, "carrier": False} for n in range(1, 5)]
+
+        def psql(sql, **p):
+            if "pg_proc" in sql:
+                return f"'{w.ADMIN_SUBJECT}' '{w.TESTER_SUBJECT}'"
+            sent.append(sql)
+            return json.dumps({"lifecycle": "active", "paused": False, "readiness": "ready", "slots": slots})
+        w.psql = psql
+        inst = w.preflight("relay-1.2.3", "ailab-k8s-3")["installation"]
+        (sql,) = sent
+        self.assertIn("'agent', (" + w.SLOT_HELD + ")", sql)  # each slot by SLOT_HELD, and by nothing else
+        for other in ("workers", "removed_at", "cluster_start_jobs", "unplaced"):
+            self.assertNotIn(other, sql)
+        return inst["slotsHeld"]
+
+    def test_a_destroyed_environment_frees_its_slot_though_its_worker_was_never_removed(self):
+        self.worker(self.env(1, "destroyed"), False, (k3_slot(1), None))
+        self.assertEqual(self.held(), set())
+        self.assertEqual(self.slots_held(), 0)
+
+    def test_a_worker_that_never_got_an_environment_holds_no_slot(self):
+        self.worker(None, False, (None, k3_slot(2)))  # its start failed before admission
+        self.assertEqual(self.held(), set())
+        self.assertEqual(self.slots_held(), 0)
+
+    def test_a_reserved_environment_holds_its_slot_whatever_its_worker(self):
+        self.worker(self.env(1, "stopped", storage=True, provider="stopped"), True, (k3_slot(1), None))
+        self.env(2, "creating", compute=True, provider="unknown", revoked=False)  # no worker names it yet
+        self.env(3, "running", storage=True, compute=True, provider="running", revoked=False, pool="another")
+        self.assertEqual(self.held(), {k3_slot(1), k3_slot(2)})
+        self.assertEqual(self.slots_held(), 2)
+
+    def test_a_physical_slot_claim_holds_its_slot(self):
+        self.db.execute("INSERT INTO worker_physical_slots VALUES (?, ?, ?, ?)",
+                        (TENANT, K3, k3_slot(3), self.env(3, "destroyed")))
+        self.assertEqual(self.held(), {k3_slot(3)})
+        self.assertEqual(self.slots_held(), 1)
+
+    def test_an_agent_a_retry_moved_is_counted_once(self):
+        self.env(1, "failed")  # the failed launch in the named slot s01, released
+        moved = self.env(2, "running", storage=True, compute=True, provider="running", revoked=False)
+        self.worker(moved, False, (k3_slot(2), k3_slot(1)))  # its start job: slot s02, requested s01
+        self.assertEqual(self.held(), {k3_slot(2)})
+        self.assertEqual(self.slots_held(), 1)
+
+    def undone(self, current, removed=True, *ops):
+        """UNDONE for a worker on `current`, with its operations (kind, state)."""
+        wid = self.worker(current, removed)
+        self.db.executemany("INSERT INTO agent_environment_operations VALUES (?, ?, ?)", [(current, *o) for o in ops])
+        ((u,),) = self.db.execute("SELECT (" + self.w.UNDONE + ") FROM workers w WHERE w.id = ?", (wid,)).fetchall()
+        return bool(u)
+
+    def test_a_removed_worker_whose_failed_create_was_released_is_done(self):
+        self.assertFalse(self.undone(self.env(1, "failed")))  # releaseUnlaunchedCluster's outcome: never destroyed
+        self.assertFalse(self.undone(self.env(1, "failed"), True, ("create", "failed"), ("observe", "pending")))
+        self.assertFalse(self.undone(self.env(1, "destroyed")))
+        for name, env, removed, ops in (
+                ("not removed", self.env(1, "failed"), False, ()),
+                ("storage reserved", self.env(1, "failed", storage=True), True, ()),
+                ("compute reserved", self.env(1, "failed", compute=True), True, ()),
+                ("provider not absent", self.env(1, "failed", provider="unknown"), True, ()),
+                ("credentials not revoked", self.env(1, "failed", revoked=False), True, ()),
+                ("teardown pending", self.env(1, "failed"), True, (("destroy", "pending"),)),
+                ("operation unknown", self.env(1, "failed"), True, (("revoke-credentials", "unknown"),)),
+                ("stopped, no teardown settled", self.env(1, "stopped", storage=True, provider="stopped"), True, ())):
+            self.assertTrue(self.undone(env, removed, *ops), name)
 
 
 class FakeDocker:
