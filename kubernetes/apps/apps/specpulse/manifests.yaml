@@ -357,15 +357,41 @@ data:
     fi
     if [ -n "$restore" ] && [ -e "$restore" ]; then
         fresh="$db.restoring"
-        rm -f "$fresh"
+        discard_staging() {
+            rm -f -- "$fresh" "$fresh-wal" "$fresh-shm" "$fresh-journal"
+        }
+        discard_staging
         if ! specpulse backup --db "$restore" --to "$fresh"; then
-            rm -f "$fresh"
+            discard_staging
             echo "backup: $restore cannot be read as a database; nothing was restored (the upload stays)" >&2
             exit 1
         fi
         if ! check "$fresh" integrity_check migrated; then
-            rm -f "$fresh"
+            discard_staging
             echo "backup: $restore is damaged or not a specpulse database; nothing was restored (the upload stays)" >&2
+            exit 1
+        fi
+        # A backup can predate a revocation. Fence restored service identities before
+        # replacing the database. Only the operator can supply a new external epoch.
+        if ! python3 - "$fresh" <<'PY'
+    import sqlite3
+    import sys
+    from contextlib import closing
+    try:
+        from specpulse.server_plugins.metrics_mcp.restore import RestoreError, prepare
+    except ImportError:
+        raise SystemExit("backup: incompatible restore image, use the matching specpulse image and chart") from None
+    try:
+        with closing(sqlite3.connect(sys.argv[1])) as db:
+            prepare(db)
+    except RestoreError as error:
+        raise SystemExit(f"backup: {error}") from None
+    except sqlite3.Error:
+        raise SystemExit("backup: invalid staged database or restore metadata") from None
+    PY
+        then
+            discard_staging
+            echo "backup: cannot prepare the restored copy (the upload stays)" >&2
             exit 1
         fi
         if [ -e "$db" ] && ! copy_current; then
@@ -517,7 +543,7 @@ spec:
         app.kubernetes.io/name: specpulse
         app.kubernetes.io/instance: specpulse
       annotations:
-        checksum/scripts: a246fe0c40cdc63a00f9b44054dcf0e1bcfd51fb35d5a8869fe7430446fd27fb
+        checksum/scripts: 804dc71e6c759eba6163538b28aac121a3f55c72dc867cef702bdda67eec139e
         checksum/seats: 7530d247fbd1e1c0e9f26ef805067a36f666b128a88c4bb1255ef8ac237d2b67
         # Before each volume backup: the app-consistent backup in the server container (exits non-zero on failure).
         pre.hook.backup.velero.io/container: specpulse

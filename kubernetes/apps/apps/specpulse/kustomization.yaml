@@ -8,6 +8,7 @@ kind: Kustomization
 resources:
   - manifests.yaml
   - specpulse-secrets.sops.yaml # SOPS: Fernet key, session secret, Router key (claude-sub-opus), optional GitHub token
+  - metrics-mcp.sops.yaml # Only the web container can read the agent credential keyring.
 images:
   # The publish workflow (cchifor/specpulse .gitea/workflows/publish.yml, workflow_dispatch from main) pushes
   # specpulse/specpulse:sha-<40 hex>; the digest of that tag is pinned here.
@@ -290,7 +291,17 @@ images:
   # Current deployment and rollback
   # Recreate stops any active run. Check the run lease and queued requests before rollout.
   # The scheduler reads its schedule from the database. To switch to classic pages, remove SPECPULSE_UI below.
-  # #161–163 keep schema 0032. Historical specification holds are now part of stored
+  # #165 introduces schema 0033. The web service starts with agent access disabled and no agent keys.
+  # #167 keeps 0033. Restore requires the matching image and script, including for older backups.
+  # Prefer a forward fix. Stop all schedulers and block MCP before rollback. For an image-only
+  # rollback to #163 retain the additive schema. The old code cannot clear history on 0033
+  # or run the new restore helper. Return to the matched pair before any restore.
+  # Revoke any issued keys and advance the external epoch before re-opening MCP after rollback
+  # or restore. Never restore the keyring from a database backup. See docs/runbooks/specpulse.md.
+  # Previous #163 (publish 203473, main 3e263c715eee2e49b59aa83a992a7fc1f7375103, schema 0032)
+  # sha256:ce04c153e25bebf9fa308865df92daf969104f753e3cdf5a2c63237f6e1b9eae
+  #
+  # Historical rollback notes for #161–163. Historical specification holds are now part of stored
   # evidence. #160 ignores those holds and can incorrectly confirm a passing tag.
   # After any new evidence writes or if state is uncertain, keep the data and fix forward.
   # Never pin #160 on that state. Restoring an older backup needs separate owner approval.
@@ -462,8 +473,42 @@ images:
   # sha256:5e62bab8ec8e104bac03d0f153132082719aa435c8288a83ac418181571162fa. Never run that image on schema 0022.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:ce04c153e25bebf9fa308865df92daf969104f753e3cdf5a2c63237f6e1b9eae # publish run 203473, main 3e263c715eee2e49b59aa83a992a7fc1f7375103, #163, schema 0032
+    digest: sha256:1f60d0e5fec449751725791b80a956535107a5bd7a4d8a690fb2a6d3e9ac2808 # publish run 204418, main 0ef985fae57475a65ee7b32c56dc2c49d9afb512, #165 + #167, schema 0033
 patches:
+  # The private edge overwrites both forwarded headers. Keep the rendered NetworkPolicy
+  # selecting the edge namespace AND edge-proxy labels, so only those pods can reach port 8000.
+  - target: { kind: Deployment, name: specpulse }
+    patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: specpulse
+      spec:
+        template:
+          spec:
+            volumes:
+              - name: metrics-mcp
+                secret:
+                  secretName: specpulse-metrics-mcp
+                  defaultMode: 288
+                  items:
+                    - key: keyring.json
+                      path: keyring.json
+            containers:
+              - name: specpulse
+                env:
+                  - name: SPECPULSE_MCP_KEYS_FILE
+                    value: /run/metrics-mcp/keyring.json
+                  - name: SPECPULSE_MCP_ORIGIN
+                    value: https://specpulse.chifor.me
+                  - name: SPECPULSE_MCP_PROXY
+                    value: 10.244.0.0/16
+                  - name: SPECPULSE_MCP_DISABLED
+                    value: "0"
+                volumeMounts:
+                  - name: metrics-mcp
+                    mountPath: /run/metrics-mcp
+                    readOnly: true
   # Enable all built-in Vue pages with SPECPULSE_UI=all on the application container and keep its memory override.
   # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
   # `specpulse run --once`, and with specpulse #59 a spawned child process for scheduled runs). Building the code index

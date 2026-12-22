@@ -47,6 +47,68 @@ Keep backup retention and any separately saved copies intact.
 4. `kubectl kustomize` the directory with a dummy Secret: no `PLACEHOLDER` may remain.
 5. Open the PR. Flux rolls it as a Recreate, and the `backup` init container copies the database before migrations.
 
+## Metrics MCP
+
+The private installation serves Streamable HTTP at `https://specpulse.chifor.me/mcp`.
+Keep the browser login separate. No keys are issued during deployment. A workspace administrator
+can enable read access and issue a scoped agent key in **Settings → Plugins → Metrics MCP**.
+See the application repository's `docs/mcp.md` for client configuration and key rotation.
+
+- Keep `metrics-mcp.sops.yaml` encrypted with the cluster SOPS rule. Its Secret holds only
+  `keyring.json`, mounted read-only on the web container. Keep it separate from the data PVC,
+  database backups and credentials used by other integrations. Never log headers, bodies or keys.
+- Before rollout and again on the replacement pod, verify `runAsUser`, `runAsGroup` and `fsGroup`
+  are all 10001. The Secret file uses 0440 (decimal 288). Check readability as the app user and
+  verify the mount is read-only without displaying the file. Do not mount it on init containers.
+- The proxy CIDR covers rotating pod IPs. Check every running edge-proxy IP is in range.
+  Require a ClusterIP service and a single ingress grant for pods matching both namespace
+  `edge` and label `app.kubernetes.io/name=edge-proxy`, on TCP 8000. Check NetworkPolicy,
+  CiliumNetworkPolicy and cluster-wide policies for any additional ingress grants. Verify
+  enforcement on the actual endpoint with `cilium-dbg endpoint get <id>` on its node.
+  Check realized ingress enforcement and the TCP selector. Exclude other workload identities
+  from both port-specific and unrestricted allowances. The reserved host identity handles node
+  health checks. Stop rollout if enforcement cannot be confirmed. When changing ingress policy
+  or CNI, verify a non-edge workload is denied by the cluster's network policy checks.
+  Caddy must preserve Host and Authorization and overwrite X-Real-IP and X-Forwarded-Proto.
+  Keep the LAN admin restriction. A plain unauthenticated POST should return 401 with a Bearer
+  challenge and no session cookie. GET should return 405. A 403 indicates origin or proxy issues.
+  A 404 indicates the plugin is unavailable. Check the keyring mount and startup configuration.
+- For emergency shutdown set `SPECPULSE_MCP_DISABLED` to `"1"` via GitOps and confirm 404.
+  Before any restore stop schedulers, block agent access and preserve the current database.
+  Use the checked restore script from the same release as the image. An older image without
+  the matching restore helper can make routine backups but will refuse the restore.
+  The helper retains all previous blocks from the uploaded copy, adds
+  every restored key epoch and revokes all keys. Revocation and history clearing retain key
+  rows. A malformed block list stops the restore. Replace the external epoch with a fresh random value in the
+  encrypted keyring even when restoring an older database. Confirm all old keys are revoked and
+  the workspace is disabled before removing the shutdown override. Re-enable and reissue only
+  after reviewing permissions. An image rollback to #163 retains 0033, leaves MCP unavailable
+  and prevents history clearing. Never drop the extra tables or revert to a stale keyring.
+
+### Restore rehearsal for schema 0033
+
+On 2026-12-22, the published #167 image from run 204418 ran the chart's `backup.sh` as
+UID/GID 10001, with a read-only root filesystem, no network and disposable synthetic data.
+The [restore helper](https://git.chifor.me/cchifor/specpulse/src/commit/0ef985fae57475a65ee7b32c56dc2c49d9afb512/src/specpulse/server_plugins/metrics_mcp/restore.py)
+checks for migration 0033 before touching MCP tables. For a migrated copy, `prepare()` uses
+`with conn` to commit the configuration changes and revocations together before returning.
+The caller closes the connection before moving the copy into place.
+
+Repeat these checks when changing restore code. Wait for the script process to exit and use
+a **fresh SQLite connection** to verify each installed file.
+
+1. The published #163 image created a schema 0032 upload. The #167 script restored it over a
+   synthetic 0033 database, backing up the current database first. Before running migrations,
+   the installed file passed `integrity_check`, held 0032 and had no MCP tables. Applying 0033
+   then produced a disabled workspace with zero keys.
+2. A 0033 upload contained one prior block without a corresponding key, one active key from
+   another epoch and source generation 7. After restore the installed file had both epochs
+   blocked, one retained key with a revocation timestamp, access disabled and generation 7.
+   Restoring another copy with no key rows retained both blocks.
+3. A malformed block list stopped the restore. The live file stayed byte-identical and the
+   upload was retained. The #163 binary paired with the newer script also refused a restore
+   cleanly while remaining able to take a routine backup.
+
 ## Dependencies to keep in mind
 - **The Router seat hairpins through Cloudflare.** `https://router.chifor.me` resolves from pods to Cloudflare public addresses
   (checked 2026-11-26), which the NetworkPolicy's 443 egress allows; it excludes 10/8, 172.16/12, 192.168/16 and
