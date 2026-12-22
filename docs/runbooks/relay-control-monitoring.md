@@ -42,6 +42,10 @@ v0.27.0 the per-recipient acknowledgement ages carry the recipient's session kin
 and, for an agent key, its key name (at most 10 series; see "Who has not acknowledged").
 Exceeding the sample ceiling rejects the entire scrape and fires
 `RelayControlCollectorUnavailable`, rather than the incomplete-schema alert.
+With Relay v0.27.0 the collector exposition is at most 160 samples (134 fixed, plus
+at most 16 installation series and 10 recipient series), under the ServiceMonitor's
+`sampleLimit: 200`. That is Relay's own test ceiling, enforced by
+`tests/control-metrics.test.ts` in the Relay repository.
 
 The additional ingress policy admits only the kube-prometheus-stack Prometheus
 pods in the monitoring namespace to Relay's port 8788. Existing ingress and
@@ -114,13 +118,25 @@ receiver) reports a count above 0 that lasts 30 minutes: a delay of those recipi
 below.
 
 An alert without `session_kind` is the fallback on the tenant-wide `relay_control_message_oldest_unacknowledged_seconds`.
-It counts only while the hub has exported no per-recipient series at all for 10 minutes, which in practice means a hub
-before v0.27.0. While any recipient has a series, the delay of a recipient left out of them (beyond the ten oldest, or
-with an unusable label) raises no delay alert; `RelayMessageRecipientAgesOmitted` reports it instead. It names
+It is one alert labelled by `job` alone, however many hub instances are scraped. It counts only while the hub has
+exported no per-recipient series at all for 10 minutes, which in practice means a hub before v0.27.0. It names
 nobody, and before v0.27.0 one abandoned inbox kept it on for 15 days and hid every new delay. The two never fire
-for the same delay. For a fallback alert, an omitted recipient, or to see what a `key_name` alert covers, ask the
-database. `key_name` is the recipient's live key name. The query is read-only and reads
-no message text:
+for the same delay. During the v0.27.0 roll, a resolved `RelayMessageAcknowledgementDelayed` without recipient labels
+does not mean the message was acknowledged: the fallback stops counting as soon as the upgraded hub exports a
+per-recipient series, and the per-recipient alert follows within about 10 minutes, after its own pending period.
+
+The per-recipient ages leave a gap. While any recipient has a series the fallback is suppressed, so the delay of a
+recipient left out of them (beyond the ten oldest, or with an unusable label) raises no warning. With ten or more
+long-unacknowledged recipients holding the ten series (the oldest first), a newer recipient's delay is visible only
+through `RelayMessageRecipientAgesOmitted` and the read-only query below, and so is every later one until those
+inboxes are cleared. The rule stays info because its count also includes recipients whose messages are only seconds
+old, so as a warning it would fire under normal load. A Relay follow-up will export the age of the oldest message
+among omitted recipients, so a warning can fire when that passes 900 s.
+
+For a fallback alert, an omitted recipient, or to see what a `key_name` alert covers, ask the database. `key_name` is
+the recipient's live key name. The query takes `max(k.name)` over the principal's unrevoked keys, but a principal has
+at most one (Relay's unique index `agent_keys_live_principal`), so it is the name on the alert. The query is read-only
+and reads no message text:
 
 ```bash
 kubectl --context admin@ai -n relay exec -i relay-postgres-0 -- psql -U postgres -d relay -X <<'EOF'
@@ -335,8 +351,9 @@ request still owns actual scrape, rotation, alert delivery and recovery evidence
 
 See [worker monitoring operations](relay-worker-monitoring.md) for the optional
 worker alert component, budget diagnostic semantics and separate candidate-journal
-collector. The hub now exports 126 samples including all histogram buckets, with
-a tested ceiling of 160 under the 200-sample limit. A successful application
+collector. With Relay v0.27.0 the hub exports 134 fixed samples including all
+histogram buckets, plus at most 16 installation and 10 recipient series: at most
+160, its tested ceiling under the 200-sample limit. A successful application
 database/artifact restore metric excludes independent budget ledger and candidate
 journal recovery; each needs separate operator recovery evidence.
 

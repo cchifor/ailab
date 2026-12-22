@@ -101,15 +101,18 @@ spec:
     # ONE ALERT PER RECIPIENT. relay_control_message_recipient_oldest_unacknowledged_seconds (Relay v0.27.0) is the age
     # per recipient: an agent key by session_kind="key" and key_name, a holder or tmux recipient by session_kind alone
     # (all of one kind share a series), at most the 10 oldest series. So an abandoned inbox is one alert and a new delay
-    # of a working recipient fires beside it. max by(...) drops instance: every hub process reads the same database.
+    # of a working recipient fires beside it. Both legs take max by(...), which drops instance and every other scrape
+    # label: every hub process reads the same database, so two hub instances raise one alert, not two.
     # FALLBACK: the tenant-wide relay_control_message_oldest_unacknowledged_seconds, which names no recipient, counts
     # only while the hub has exported no per-recipient series at all for 10 minutes (in practice a hub before v0.27.0).
     # While any recipient has a series, an omitted recipient's delay raises no alert here; the info rule
     # RelayMessageRecipientAgesOmitted below reports it. The two legs are never both non-empty, so one delay never
-    # alerts twice.
+    # alerts twice. On the roll to v0.27.0 the fallback alert resolves as soon as a per-recipient series appears, and
+    # the per-recipient alert fires after its own 10 minutes: that resolve does not mean the message was acknowledged.
     - alert: RelayMessageAcknowledgementDelayed
       expr: (max by(job, session_kind, key_name) (relay_control_message_recipient_oldest_unacknowledged_seconds{job="relay-control-plane"})
-        > 900) or (relay_control_message_oldest_unacknowledged_seconds{job="relay-control-plane"} > 900 unless on(job)
+        > 900) or (max by(job) (relay_control_message_oldest_unacknowledged_seconds{job="relay-control-plane"}) > 900
+        unless on(job)
         present_over_time(relay_control_message_recipient_oldest_unacknowledged_seconds{job="relay-control-plane"}[10m]))
       for: 10m
       labels:
@@ -128,6 +131,9 @@ spec:
     # delays reach RelayMessageAcknowledgementDelayed only through its fallback, which counts only while no recipient
     # has a series. info: Alertmanager delivers info to no receiver, so this shows in Alertmanager and Grafana beside a
     # delay alert and pages nobody. The series is absent before Relay v0.27.0, so the rule is silent there.
+    # Not a warning: the count also includes recipients whose messages are only seconds old, so it is above 0 under
+    # normal load. The cost is a known gap: with ten long-unacknowledged inboxes holding the series, a newer recipient's
+    # delay warns nowhere. A Relay follow-up will export the oldest omitted age, so a warning can fire past 900 s.
     - alert: RelayMessageRecipientAgesOmitted
       expr: max by(job) (relay_control_message_recipient_ages_omitted{job="relay-control-plane"}) > 0
       for: 30m
