@@ -773,7 +773,7 @@ Use the same `pr_reviewer_mode` on both hosts. Quote `"off"` in YAML.
 | `packaged` | Stopped and disabled | Enabled and running on 127.0.0.1 port 8478 |
 
 **Prepare while both hosts are still in legacy mode.** The owner-reviewed
-`group_vars/reviewers.yml` pins the private reviewer wheel (v0.3.5 since 2026-12-22) and SHA-256 for both hosts.
+`group_vars/reviewers.yml` pins the private reviewer wheel (v0.3.5 since 2026-12-23) and SHA-256 for both hosts.
 The host checks its local wheel first. If the file is missing or fails SHA-256
 verification, a host-local helper reads the packaged bot PAT and downloads over
 HTTPS. The PAT stays on the reviewer. git.chifor.me serves the release download
@@ -1145,14 +1145,14 @@ One procedure for every release. The table gives each version's wheel and what t
 | [0.3.2](https://git.chifor.me/cchifor/reviewer/releases/tag/v0.3.2) | 2026-12-21 | `65e4bfe8cfcf2608e6fe4105bf65b3be2a831020b04758351ac8efe511cff38b` | multi-page Gitea review lists read backwards so the merge guard cannot miss an objection; a review list without `X-Total-Count` refuses (reviewer #44); refusal cleanup recovers on fresh evidence and parks on throttles, one unreadable PR no longer blocks other rights (#37) | none beyond the common checks: the running-version proof is the unit's start time |
 | [0.3.3](https://git.chifor.me/cchifor/reviewer/releases/tag/v0.3.3) | 2026-12-21 | `e9cccebf04b63c7ea3b9c82ee498ac6c9e5676be3111e5f33290198900fb7eab` | one rejected answer in a large (multipart) review repeats that call once instead of failing the whole review; the prompts state every answer limit; rejections name the limit and part (reviewer #50) | none at startup: `reviewer_multipart_rejections_total` appears only with the first rejection, so the running-version proof is the unit's start time |
 | [0.3.4](https://git.chifor.me/cchifor/reviewer/releases/tag/v0.3.4) | 2026-12-22 | `2fa5c5c961c2ea8c8989d3e1fc2f11cb4b1dca94718a6181895bca6133468c23` | a Gitea CI-status or open-PR list that changes between pages still holds, but the first two in a row are quiet (`forge.list_changed`, `forge_list_changes_total`) instead of a warning and `forge_errors_total` (reviewer #52, ADR 0015 amendment); a refused merge logs `merge.refused` with the PR, head, status and a fixed reason such as `outdated-branch` (#54) | `reviewer_forge_list_changes_total{collection,outcome}`: four series at 0 from startup (new in 0.3.4); `merge.refused` appears only with the first refused merge |
-| [0.3.5](https://git.chifor.me/cchifor/reviewer/releases/tag/v0.3.5) | 2026-12-22 | `3a6ffa56ae6240de9c444c5b7fc11cb6c6d3dc85602018657d301fea54434d57` | an over-deep JSON body from the forge, the policy, a webhook, the router or a CLI seat reads as unparseable instead of raising `RecursionError`; error bodies are read after leaving the HTTP error's handler; a request `http.client` refuses fails as `<method>: invalid request`; MCP answers over-deep bodies, nested or empty batches and ids that are not a string, finite number or null with JSON-RPC errors (reviewer #61, fixes #53); a forge token, `oauth-token` or router key file with whitespace, a control or a non-ASCII character inside is refused where it is read, naming the file and never the value: a bad forge token stops startup, a bad seat credential parks the seat (#62, fixes #58); a coordination tag the forge lost stops its PR as `coord-lost` before any lease wait, claim or model run: nothing is written, it counts once in `forge_errors_total{op="claim"}`, logs once naming the restore procedure and stays in the queue age; a tag create answered 2xx or 409 that never reads back is counted and parked; the chart's claude default is `replicas: 1` (reviewer #65, fixes #63; ADR 0021) | none at startup: `coord-lost` and `forge-fault` appear only on a lost tag or a create that never reads back, so the running-version proof is the unit's start time |
+| [0.3.5](https://git.chifor.me/cchifor/reviewer/releases/tag/v0.3.5) | 2026-12-23 | `3a6ffa56ae6240de9c444c5b7fc11cb6c6d3dc85602018657d301fea54434d57` | an over-deep JSON body from the forge, the policy, a webhook, the router or a CLI seat reads as unparseable instead of raising `RecursionError`; error bodies are read after leaving the HTTP error's handler; a request `http.client` refuses fails as `<method>: invalid request`; MCP answers over-deep bodies, nested or empty batches and ids that are not a string, finite number or null with JSON-RPC errors (reviewer #61, fixes #53); a forge token, `oauth-token` or router key file with whitespace, a control or a non-ASCII character inside is refused where it is read, naming the file and never the value: a bad forge token stops startup, a bad seat credential parks the seat (#62, fixes #58); a coordination tag the forge lost stops its PR as `coord-lost` before any lease wait, claim or model run: nothing is written, it counts once in `forge_errors_total{op="claim"}`, logs once naming the restore procedure and stays in the queue age; a tag create answered 2xx or 409 that never reads back is counted and parked; the chart's claude default is `replicas: 1` (reviewer #65, fixes #63; ADR 0021) | none at startup: `coord-lost` and `forge-fault` appear only on a lost tag or a create that never reads back, so the running-version proof is the unit's start time; also no credential refusal in the journal since the start and no seat parked as a login failure in `reviewer_status` (#62) |
 
 From 0.3.1 on, every wheel is built reproducibly from its tag (two clean builds identical; the served
-asset hashes the same), and no release changes policy, configuration,
-the coordination tags or the rules between instances (0.3.5 adds a local stop on lost tags to the
-protocol document), so each one interoperates with the row above it. These statements do not cover 0.3.0, which introduced the
-multipart policy keys (ADR 0020) through the cut-over; a future release that changes policy or a state
-format gets its own procedure here. The window conditions below (DECISION E, A onward) governed the
+asset hashes the same), and no release changes policy, configuration, the coordination tags or the rules
+between instances (0.3.5 adds a local stop on lost tags to the protocol document), so each one
+interoperates with the row above it. These statements do not cover 0.3.0, which introduced the multipart
+policy keys (ADR 0020) through the cut-over; a future release that changes policy or a state format gets
+its own procedure here. The window conditions below (DECISION E, A onward) governed the
 legacy-to-packaged cut-over, not these upgrades; the operator schedules each one under the owner's
 standing approval for ailab changes.
 
@@ -1176,17 +1176,31 @@ Verification records, each tied to the code it passed at (all commits are ancest
   mismatches against 0.3.3) and
   `/workspace/archive/llmr-tools/runs/r034-zeroinit-codex.md` (the startup counters, MERGE WITH NITS at
   `1e47544`; its nit closed in `5acd299`).
-- 0.3.5 (tag on `09fdab9`): `/workspace/archive/llmr-tools/runs/followups-034/r5-a-codex.md` (reviewer #61,
-  MERGE WITH NITS at `b831b71`; its nits closed in `4b30d3c`),
-  `/workspace/archive/llmr-tools/runs/followups-034/r5/b-codex.md` (reviewer #62, fixes #58, Codex round 2
-  changes needed at `8d02e8a`; findings 1, 2 and 6 closed in `0b63a46`, the three pre-existing ones tracked in
-  #60) and `/workspace/archive/llmr-tools/briefs/acquire-63-delta-fable-answer.md` and
-  `/workspace/archive/r63dl-attack/` (reviewer #65, fixes #63: Fable APPROVE and the adversarial review
-  APPROVE at `f8251d6`, the delta over `16e1342`, whose final gates are
-  `briefs/acquire-63-final-fable-answer.md` and `/workspace/archive/r63fin-attack/`; the remaining nits are a
-  follow-up). The combined code: `/workspace/archive/llmr-tools/runs/r035-tag-equiv.log` (merge-gate and
-  discovery differentials at the tagged tree `09fdab9`: byte-identical to 0.3.4, 0 bugs in 400 and 2000
-  scenarios and 2400 sweeps).
+- 0.3.5 (tag on `09fdab9`):
+  - reviewer #61: `/workspace/archive/llmr-tools/runs/followups-034/r5-a-codex.md` (MERGE WITH NITS at
+    `b831b71`; its nits closed in `4b30d3c`).
+  - reviewer #62 (fixes #58): `/workspace/archive/llmr-tools/runs/followups-034/r5/b-codex.md` (Codex round 2,
+    changes needed at `8d02e8a`; findings 1, 2 and 6 closed in `0b63a46`, the three pre-existing ones tracked
+    in #60). `0b63a46` was re-checked afterwards: `/workspace/archive/r62-recheck/fable-brief-answer.md`
+    (Fable APPROVE: findings 1, 2 and 6 closed with no regression, no credential format that worked on 0.3.4
+    refused, findings 3 to 5 cannot affect a deployed credential file; the credential tests pass at the tag).
+  - reviewer #65 (fixes #63): `/workspace/archive/llmr-tools/briefs/acquire-63-delta-fable-answer.md` and
+    `/workspace/archive/r63dl-attack/` (Fable APPROVE and the adversarial review APPROVE at `f8251d6`, the delta
+    over `16e1342`, whose final gates are `/workspace/archive/llmr-tools/briefs/acquire-63-final-fable-answer.md`
+    and `/workspace/archive/r63fin-attack/`; the remaining nits are reviewer #67).
+  - The combined code: `/workspace/archive/llmr-tools/runs/r035-tag-equiv.log` (merge-gate and discovery
+    differentials at the tagged tree `09fdab9`: byte-identical to 0.3.4, 0 bugs in 400 and 2000 scenarios and
+    2400 sweeps).
+
+**From 0.3.5 on, one process per persona.** reviewer-1 runs claude and reviewer-2 codex, one instance
+each; `scripts/tests/test_reviewbot.py` fails if the inventory gains a second host of either persona. The
+reviewer's precondition (its `docs/operations.md`, "Lost coordination tags"; reviewer #64) also excludes a
+cold restart or an overlapping rollout while a review POST may still be in flight: a coordination tag the
+forge lost in that window can let a second review post. The drain in step 3 is what makes a planned
+restart safe. Restarts that bypass it: a scheduled converge that changes the config, the policy or the
+unit; `Restart=on-failure` after a crash; a host reboot. Keep the scheduled converge suspended across a
+window, and after any undrained restart check `reviewer_attention` and `reviewer_status` for `coord-lost`
+before relying on the instance.
 
 **Merging the pin is the rollout:** the daily converge applies main to both reviewers, so the pin
 lands only after both are drained, with the scheduler suspended from before the merge until the
@@ -1205,7 +1219,11 @@ upgrade, or its rollback, is verified.
    run is in flight (the `flock` check and the log tail), then disable `ailab-fleet-converge` and
    confirm `Status: Disabled`. This pauses scheduled convergence for the whole fleet: keep it short.
 3. Pause and drain both instances through the admin API (`reviewer_pause`, then `jobs` 0 and the
-   router's open calls 0), as for the CUT converge. **The pause covers only the drain:** it is held
+   router's open calls 0), as for the CUT converge. Also require `reviewer_status` to show empty
+   `held_rights` and `unanswered` for every forge on both: a POST that timed out stays in `unanswered`
+   after its job ends, because the forge may still be processing it. Resolve it on evidence first (its
+   marker landed, or the reviewer's resolve procedure), and restart neither instance while either list
+   is non-empty. **The pause covers only the drain:** it is held
    in memory, so the restart in step 4 clears it, and from that restart both instances run the new
    version with `approve = true` until step 5 passes or fails. Run step 5 at once after the converge.
 4. Only now merge the pin to main, and converge both hosts in one batch from main. A pin change
@@ -1232,6 +1250,20 @@ wheel is pre-seeded and verifies on both (step 1), merge the revert of the pin t
 hosts the same way, verify as in step 5 for the previous version (with that row's check), then step
 7. The restart clears the pause again. From 0.3.1 on, each release reads everything the next one
 wrote (no state-format change).
+
+**Never roll back to get past a credential refusal.** If 0.3.5 refuses a credential (the unit fails to
+start on a forge token, or a seat parks as a login failure; the journal names the file, never the
+value), fix and validate the credential at its source (OpenBao) first. 0.3.4 would load the malformed
+value, and an HTTP header error could then carry it into a logged failure, which is what reviewer #62
+fixed. Only then restart, on 0.3.5, or roll back for another reason.
+
+**If an instance cannot run** (0.3.5 refused its forge token), it cannot answer `reviewer_pause`, and a
+revert PR cannot get both bots' approvals. Then, with the scheduled converge still suspended: stop the
+failed unit (`systemctl stop reviewer`), drain the other instance as in step 3, make sure the
+credentials are safe (above), and converge both hosts from a checkout of the last reviewed main commit
+before the pin merged (the previous release's inventory), not from main. Once both verify as in step
+5 for that version, get the normal approvals for the revert PR and merge it, so main matches the
+hosts, before step 7.
 
 #### Window conditions (DECISION E, 2026-12-20)
 

@@ -4969,6 +4969,43 @@ def reviewer_config(host):
     return json.loads(rendered)
 
 
+class ReviewerInstanceCountTest(unittest.TestCase):
+    """From reviewer 0.3.5 on, one process per persona is a precondition until reviewer #64: with a second
+    instance of a persona, a coordination tag the forge lost can let a second review post (runbook
+    "Upgrading the packaged reviewer"). Adding a reviewer host must fail here, not rely on a comment."""
+
+    def test_one_reviewer_host_per_persona(self):
+        inventory = AllowlistDefaultsTest._strict_yaml((ROOT / "inventory/hosts.yml").read_text(encoding="utf-8"))
+
+        def groups(node):
+            for name, group in (node or {}).items():
+                if isinstance(group, dict):
+                    yield name, group
+                    yield from groups(group.get("children"))
+
+        reviewers = [g for name, g in groups(inventory.get("all", {}).get("children")) if name == "reviewers"]
+        self.assertEqual(len(reviewers), 1, "exactly one reviewers group")
+        hosts = sorted((reviewers[0].get("hosts") or {}).keys())
+        self.assertEqual(hosts, ["reviewer-1", "reviewer-2"])
+        personas = {}
+        for host in hosts:
+            values = reviewer_vars(host)
+            self.assertIs(values["pr_reviewer_enabled"], True, host)
+            personas.setdefault(values["pr_reviewer_persona"], []).append(host)
+        self.assertEqual(personas, {"claude": ["reviewer-1"], "codex": ["reviewer-2"]})
+
+    def test_no_other_vars_file_enables_a_reviewer(self):
+        ansible = ROOT / "ansible"
+        allowed = {ansible / "host_vars/reviewer-1.yml", ansible / "host_vars/reviewer-2.yml"}
+        for path in sorted([*ansible.glob("host_vars/*.yml"), *ansible.glob("group_vars/*.yml"),
+                            *ansible.glob("host_vars/*/*.yml"), *ansible.glob("group_vars/*/*.yml")]):
+            if path in allowed:
+                continue
+            text = path.read_text(encoding="utf-8")
+            self.assertNotRegex(text, r"(?m)^\s*pr_reviewer_enabled:\s*(true|yes|True)\b",
+                                f"{path.relative_to(ROOT)} enables a reviewer persona")
+
+
 class ReviewerModeTest(unittest.TestCase):
     """Render the checked-in gates and templates with the same inventory as reviewer_config."""
 
