@@ -392,6 +392,53 @@ class OddInspectEntryTest(unittest.TestCase):
                           now=datetime.now(timezone.utc), dir_exists=lambda p: False)
         self.assertFalse([a for a in p if a.kind == "image"])
 
+    def test_reproducible_image_loaded_recently_is_kept(self):
+        # dev-worker-2 (2026-12-22): a reproducible build (SOURCE_DATE_EPOCH=0) is Created in
+        # 1970; loaded into kind and used by no docker container, the age rule removed its tag
+        # mid-run twice. Its age is when it was last tagged here, not when it says it was built.
+        now = datetime.now(timezone.utc)
+        fake = FakeDocker(images=[{"Id": "sha256:repro", "RepoTags": ["localhost/sandbox-test-host:abc"],
+                                   "Created": "1970-01-01T00:00:00Z", "Size": 9,
+                                   "Metadata": {"LastTagTime": (now - timedelta(hours=1)).isoformat()}}])
+        ims = self.load(cl.load_images, fake)
+        self.assertGreater(ims[0].created, now - timedelta(hours=2))
+        p = cl.build_plan([], ims, [], build_cache_bytes=0, tool_caches=[], opts=OPTS,
+                          now=now, dir_exists=lambda p: False)
+        self.assertFalse([a for a in p if a.kind == "image"])
+
+    def test_epoch_created_without_tag_time_is_unknown_and_kept(self):
+        # A pre-2000 Created is a reproducible-build stamp, not an age: with no tag time either,
+        # the age is unknown, and unknown is kept.
+        fake = FakeDocker(images=[{"Id": "sha256:repro", "RepoTags": ["localhost/x:1"],
+                                   "Created": "1970-01-01T00:00:00Z"}])
+        ims = self.load(cl.load_images, fake)
+        self.assertGreater(ims[0].created, NOW)
+
+    def test_image_age_is_the_later_of_build_and_tag(self):
+        # An old build retagged here recently is young; a recent build tagged long ago is judged
+        # by its build. Either way the later time wins.
+        fake = FakeDocker(images=[
+            {"Id": "sha256:retag", "RepoTags": ["app:2"], "Created": "2026-08-01T00:00:00Z",
+             "Metadata": {"LastTagTime": "2026-09-20T00:00:00Z"}},
+            {"Id": "sha256:built", "RepoTags": ["app:3"], "Created": "2026-09-21T00:00:00Z",
+             "Metadata": {"LastTagTime": "2026-09-01T00:00:00Z"}}])
+        ims = {i.id: i for i in self.load(cl.load_images, fake)}
+        self.assertEqual(ims["sha256:retag"].created, datetime(2026, 9, 20, tzinfo=timezone.utc))
+        self.assertEqual(ims["sha256:built"].created, datetime(2026, 9, 21, tzinfo=timezone.utc))
+        p = cl.build_plan([], list(ims.values()), [], build_cache_bytes=0, tool_caches=[],
+                          opts=OPTS, now=NOW, dir_exists=lambda p: False)
+        self.assertFalse([a for a in p if a.kind == "image"])
+
+    def test_old_image_with_old_tag_is_still_removed(self):
+        # The fix must not keep everything: built and last tagged well past --image-days.
+        fake = FakeDocker(images=[{"Id": "sha256:old", "RepoTags": ["app:0"],
+                                   "Created": "2026-08-01T00:00:00Z",
+                                   "Metadata": {"LastTagTime": "2026-08-02T00:00:00Z"}}])
+        ims = self.load(cl.load_images, fake)
+        p = cl.build_plan([], ims, [], build_cache_bytes=0, tool_caches=[], opts=OPTS,
+                          now=NOW, dir_exists=lambda p: False)
+        self.assertEqual([a.kind for a in p if a.kind == "image"], ["image"])
+
     def test_unparseable_image_entry_is_left_out_and_the_rest_load(self):
         fake = FakeDocker(images=[{"RepoTags": ["no-id:1"]},
                                   {"Id": "sha256:ok", "Created": "2026-09-01T00:00:00Z"}])
