@@ -222,8 +222,10 @@ spec:
           annotations:
             summary: "The forge refuses a merge both reviewers cleared ({{ $labels.reason }}, {{ $labels.kind }})"
             description: >-
-              Gitea keeps refusing the merge: usually a protected file (protected_file_patterns, an
-              owner merge) or a stale branch. merge.* lines in the reviewer.service journal name the PR.
+              Gitea keeps refusing the merge. From reviewer 0.3.4, merge.refused in the reviewer.service
+              journal names the PR and why: outdated-branch (the author merges the base), protected-files
+              (an owner merge), or another fixed reason. Older versions name no PR: look for an approved,
+              green PR that is behind its base or changes a protected file.
         - alert: ReviewerMergeCheckFailing
           expr: |
             reviewer_merge_holds{job="reviewer-node",reason=~"error|unreadable-diff|policy-unavailable|personas-unauthenticated"} > 0

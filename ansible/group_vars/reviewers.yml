@@ -26,8 +26,8 @@ pr_reviewer_review_approve: true
 pr_reviewer_max_diff_bytes: 800000
 
 # One reviewed release for both personas. Only staged and packaged consume it.
-pr_reviewer_wheel_url: https://git.chifor.me/cchifor/reviewer/releases/download/v0.3.3/reviewer-0.3.3-py3-none-any.whl
-pr_reviewer_wheel_sha256: e9cccebf04b63c7ea3b9c82ee498ac6c9e5676be3111e5f33290198900fb7eab
+pr_reviewer_wheel_url: https://git.chifor.me/cchifor/reviewer/releases/download/v0.3.4/reviewer-0.3.4-py3-none-any.whl
+pr_reviewer_wheel_sha256: 2fa5c5c961c2ea8c8989d3e1fc2f11cb4b1dca94718a6181895bca6133468c23
 
 # Legacy rollback only. Packaged Forge multipart review is set in policy.json.
 pr_reviewer_chunk_review_repos:
