@@ -144,8 +144,14 @@ spec:
       #   cluster.agent.retire-cutoff audit events are inert on v0.26.4; launches the catch-up settled stay unknown.
       #   ClusterAgentView's new removed and holdsStorage fields are additive. Durable starts stays ON; keep the
       #   release floor (v0.26.4 is schema 125, not below the installed one).
-      # Pre-roll backup SET for v0.27.0: set 20261222T225139Z-ed22063b-c831-418d-905b-fdbdf004a9c6 (VERIFIED, COMPLETE 22:52:08Z) and its Velero copy relay-preroll-v0270-20261222-2252 (584/584, kept to 2027-01-21), taken as the default because the release driver passed no "no backup". Every hub Pod start also runs the backup-database init
-      #   (backup.yaml) before migrate.
+      # On v0.26.4 the per-recipient ack ages disappear: RelayMessageAcknowledgementDelayed (ailab #2612) falls back
+      #   to the tenant-wide age after its 10-minute exclusion window, so expect up to ~20 min without that alert
+      #   after a revert. No rule reads holders_parked.
+      # Pre-roll backup SET for v0.27.0 (2026-12-22): set 20261222T225139Z-ed22063b-c831-418d-905b-fdbdf004a9c6
+      #   (VERIFIED, COMPLETE 2026-12-22T22:52:08Z) and its Velero copy relay-preroll-v0270-20261222-2252 (584/584,
+      #   kept to 2027-01-21), taken as the default because the release driver passed no "no backup". It is the
+      #   latest coordinated Relay backup set. Every hub Pod start also runs the backup-database init (backup.yaml)
+      #   before migrate.
       # The older v0.26.4 rollback below applies only when going further back.
       # Rollback from v0.26.4: a HUB-ONLY revert. Settle pending final uploads, seals and transitions, then revert
       #   the three CP image pins, both hub annotations (chifor.me/release, chifor.me/source-commit) and the
@@ -167,7 +173,8 @@ spec:
       #   starts stays ON; keep the release floor (v0.26.3 is schema 125, not below the installed one).
       # No pre-roll backup SET for v0.26.4: skipped on the release driver's "no backup", the owner's standing rule of
       #   2026-12-22. The migrate gate is unaffected: every hub Pod start still runs the backup-database init
-      #   (backup.yaml) before migrate. The v0.26.2 pre-roll set below is the latest coordinated Relay backup set.
+      #   (backup.yaml) before migrate. The v0.26.2 pre-roll set below was the latest coordinated Relay backup set
+      #   until v0.27.0's (above).
       # The older v0.26.3 rollback below applies only when going further back.
       # Rollback from v0.26.3: a HUB-ONLY revert. Settle pending final uploads, seals and transitions, then revert
       #   the three CP image pins, both hub annotations (chifor.me/release, chifor.me/source-commit) and the
@@ -184,7 +191,7 @@ spec:
       #   driver's "no backup", the owner's standing rule of 2026-12-22 (recorded in ailab #2606). The migrate gate
       #   is unaffected: every hub Pod start still runs the backup-database init, which writes this Pod's
       #   /tmp/relay-pre-migration-backup.json receipt (backup.yaml) before migrate. The v0.26.2 pre-roll set below
-      #   is the latest coordinated Relay backup set.
+      #   was the latest coordinated Relay backup set until v0.27.0's (above).
       # The older v0.26.2 rollback below applies only when going further back.
       # Rollback from v0.26.2: a HUB-ONLY revert. Settle pending final uploads, seals and transitions, then revert
       #   the three CP image pins, both hub annotations (chifor.me/release, chifor.me/source-commit) and the
@@ -702,7 +709,8 @@ spec:
       # release v0.27.0 / run 204778; HUB ONLY; schema 1..125 unchanged (no migration; PostgreSQL >=14).
       # Ended cluster agents retire automatically (relay #1025, #1003): a once-a-minute sweep with a 10-minute grace,
       # through Remove's own transaction. Each tenant's first sweep writes a cluster.agent.retire-cutoff event, so an
-      # agent that was not live then is never retired by the sweep (it waits for the operator's list and the owner).
+      # agent not live at that first sweep is never auto-retired; it is removed only through the operator's list
+      # with owner approval.
       # Launch settlement (relay #1023, #995): an accepted or open launch whose holder session ended settles as
       # unknown; the first hub catch-up settles the stuck ones (read-only pre-roll count: 1, 2026-12-22).
       # Health metrics (relay #1022): holders_parked, and the per-recipient oldest-unacknowledged gauge that
@@ -723,8 +731,8 @@ spec:
       # chifor.me/release names this hub (control-plane) release only. The release file and all four signed
       # worker images remain v0.26.0's (run 200142); nothing to sign or accept in part 1.
       # Rebuilt v0.27.0 worker images were signed after publication (2026-12-22 22:58Z, relay #1029 comment 197547;
-      # ailab #2124 comment 197546); this pin merges only after dev-worker-4's independent 4/4 verification
-      # (active key, not standby, cosign v2.6.5). They are not pinned; v0.26.0's stay.
+      # ailab #2124 comment 197546) and independently verified 4/4 by dev-worker-4 at 23:00Z (active key, not
+      # standby, cosign v2.6.5; ailab #2622 comment 197583). They are not pinned; v0.26.0's stay.
       # Renderer 6 and instructions revision 4 stay; minClusterTool 0.23.0 is the operator's choice.
       # Durable starts remains ON; retain the exact activation block and release-floor wiring.
       # Capture recovery only on ailab-k8s-4 until GRACE, CAP and FULL pass (operator-approved revisions only).
@@ -837,7 +845,8 @@ spec:
       # release v0.27.0 / run 204778; HUB ONLY; schema 1..125 unchanged (no migration; PostgreSQL >=14).
       # Ended cluster agents retire automatically (relay #1025, #1003): a once-a-minute sweep with a 10-minute grace,
       # through Remove's own transaction. Each tenant's first sweep writes a cluster.agent.retire-cutoff event, so an
-      # agent that was not live then is never retired by the sweep (it waits for the operator's list and the owner).
+      # agent not live at that first sweep is never auto-retired; it is removed only through the operator's list
+      # with owner approval.
       # Launch settlement (relay #1023, #995): an accepted or open launch whose holder session ended settles as
       # unknown; the first hub catch-up settles the stuck ones (read-only pre-roll count: 1, 2026-12-22).
       # Health metrics (relay #1022): holders_parked, and the per-recipient oldest-unacknowledged gauge that
@@ -858,8 +867,8 @@ spec:
       # chifor.me/release names this hub (control-plane) release only. The release file and all four signed
       # worker images remain v0.26.0's (run 200142); nothing to sign or accept in part 1.
       # Rebuilt v0.27.0 worker images were signed after publication (2026-12-22 22:58Z, relay #1029 comment 197547;
-      # ailab #2124 comment 197546); this pin merges only after dev-worker-4's independent 4/4 verification
-      # (active key, not standby, cosign v2.6.5). They are not pinned; v0.26.0's stay.
+      # ailab #2124 comment 197546) and independently verified 4/4 by dev-worker-4 at 23:00Z (active key, not
+      # standby, cosign v2.6.5; ailab #2622 comment 197583). They are not pinned; v0.26.0's stay.
       # Renderer 6 and instructions revision 4 stay; minClusterTool 0.23.0 is the operator's choice.
       # Durable starts remains ON; retain the exact activation block and release-floor wiring.
       # Capture recovery only on ailab-k8s-4 until GRACE, CAP and FULL pass (operator-approved revisions only).
