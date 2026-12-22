@@ -206,7 +206,7 @@ spec:
         # else. Generating it here rather than storing a Secret keeps key material out of git and
         # out of the API server for a value nothing else needs to know.
         - name: seed-settings
-          image: docker.io/searxng/searxng@sha256:127768789e7e84ea56423af4c2d8c0033907cfa9f77a94a2e7e2789c062e3b89
+          image: docker.io/searxng/searxng@sha256:56b2e6d3c3d1ba7dc91d85404a84fadf9138e7ccb88bdd55571f2840390354e6
           command: ["/bin/sh", "-c"]
           args:
             - |
@@ -231,7 +231,7 @@ spec:
             limits:   { cpu: 200m, memory: 128Mi }
       containers:
         - name: searxng
-          image: docker.io/searxng/searxng@sha256:127768789e7e84ea56423af4c2d8c0033907cfa9f77a94a2e7e2789c062e3b89
+          image: docker.io/searxng/searxng@sha256:56b2e6d3c3d1ba7dc91d85404a84fadf9138e7ccb88bdd55571f2840390354e6
           env:
             # The PUBLIC origin. MEASURED against the running instance rather than assumed, because
             # the list of what this value actually reaches is shorter than it looks. SearXNG stamps
