@@ -139,10 +139,17 @@ spec:
       #   observer hub.receipts entry together to v0.26.2: run 202377, ailab #2598/bd1fe4a52,
       #   sha256:c56670619cb20c2ac4dbbe7a2d8d17b741b44a69e841c7bd7ccac60ec4761f2e,
       #   source 116d8a94b9c41376bf075537eee5a9842cb78145. Never revert an image alone.
-      # Same schema 125 (no migration in v0.26.3), same bundled Buses row, release file and signed worker images; no
-      #   restore. Durable starts stays ON; keep the release floor (v0.26.2 is schema 125, not below the installed one).
-      # No pre-roll backup for v0.26.3: skipped on the release driver's "no backup" (the owner's standing rule,
-      #   2026-12-22). The v0.26.2 pre-roll backup set below is the latest Relay backup.
+      # Same schema 125 (no migration in v0.26.3), release file and signed worker images; no restore. The bundled
+      #   Buses artifact is byte-identical (server/plugins.ts, its manifest and source unchanged 116d8a94..37a8b76d), so
+      #   the row's digest is v0.26.2's. v0.26.3 stores no new shape: an agent's group post is one direct
+      #   message {channelId, recipients}, the shape v0.26.2 already writes for a person's private group post
+      #   (server/messaging/service.ts); its "topics" are live push topics, never stored. Durable starts stays ON;
+      #   keep the release floor (v0.26.2 is schema 125, not below the installed one).
+      # No pre-roll backup SET for v0.26.3 (the relay-postgres-dump set and its Velero copy): skipped on the release
+      #   driver's "no backup", the owner's standing rule of 2026-12-22 (recorded in ailab #2606). The migrate gate
+      #   is unaffected: every hub Pod start still runs the backup-database init, which writes this Pod's
+      #   /tmp/relay-pre-migration-backup.json receipt (backup.yaml) before migrate. The v0.26.2 pre-roll set below
+      #   is the latest coordinated Relay backup set.
       # The older v0.26.2 rollback below applies only when going further back.
       # Rollback from v0.26.2: a HUB-ONLY revert. Settle pending final uploads, seals and transitions, then revert
       #   the three CP image pins, both hub annotations (chifor.me/release, chifor.me/source-commit) and the
@@ -658,8 +665,9 @@ spec:
       # then a reviewed PR re-pins v0.9.1 (runbook "Rollback", the H2 mechanics).
       # Relay v0.26.3, source 37a8b76d74c76faab409373bb54639f9f6afd660.
       # release v0.26.3 / run 203328; HUB ONLY; schema 1..125 unchanged (no migration; PostgreSQL >=14).
-      # Buses (relay #1013 + #1018): topics, grouped private announcements and live message previews.
-      # Since v0.26.2 (relay #1009, on v0.26.1's bundled plugin): clearer delivery routes, threads open from the timeline,
+      # Buses (relay #1013 + #1018): live topic updates, grouped private announcements and live message previews;
+      # the bundled Buses artifact is unchanged (same digest).
+      # Carried from v0.26.2 (relay #1009, on v0.26.1's bundled plugin): clearer delivery routes, threads open from the timeline,
       # and a 12-hour default Timeline range (was 1 hour) where a workspace saved none. The bundled `buses` row and
       # its artifact digest are unchanged; RELAY_AGENT_COMMUNICATION/RELAY_AGENT_CONTROL_PLANE stay 1, so startup
       # still adds an enabled `buses` row where a tenant has none (data, not schema); a restart never toggles it.
@@ -668,7 +676,9 @@ spec:
       # End-event retention unchanged: no retention env is pinned, approved default 30 days.
       # chifor.me/release names this hub (control-plane) release only. The release file and all four signed
       # worker images remain v0.26.0's (run 200142); nothing to sign or accept in part 1.
-      # Rebuilt v0.26.3 worker images were signed after publication but are not pinned; v0.26.0's stay.
+      # Rebuilt v0.26.3 worker images were signed after publication (2026-12-22 08:06Z, relay #1000 comment 195462;
+      # ailab #2124 comment 195461) and independently verified 4/4 by dev-worker-4 (active key, not standby,
+      # cosign v2.6.5); they are not pinned, v0.26.0's stay.
       # Renderer 6 and instructions revision 4 stay; minClusterTool 0.23.0 is the operator's choice.
       # Durable starts remains ON; retain the exact activation block and release-floor wiring.
       # Capture recovery only on ailab-k8s-4 until GRACE, CAP and FULL pass (operator-approved revisions only).
@@ -779,8 +789,9 @@ spec:
       containers:
       # Relay v0.26.3, source 37a8b76d74c76faab409373bb54639f9f6afd660.
       # release v0.26.3 / run 203328; HUB ONLY; schema 1..125 unchanged (no migration; PostgreSQL >=14).
-      # Buses (relay #1013 + #1018): topics, grouped private announcements and live message previews.
-      # Since v0.26.2 (relay #1009, on v0.26.1's bundled plugin): clearer delivery routes, threads open from the timeline,
+      # Buses (relay #1013 + #1018): live topic updates, grouped private announcements and live message previews;
+      # the bundled Buses artifact is unchanged (same digest).
+      # Carried from v0.26.2 (relay #1009, on v0.26.1's bundled plugin): clearer delivery routes, threads open from the timeline,
       # and a 12-hour default Timeline range (was 1 hour) where a workspace saved none. The bundled `buses` row and
       # its artifact digest are unchanged; RELAY_AGENT_COMMUNICATION/RELAY_AGENT_CONTROL_PLANE stay 1, so startup
       # still adds an enabled `buses` row where a tenant has none (data, not schema); a restart never toggles it.
@@ -789,7 +800,9 @@ spec:
       # End-event retention unchanged: no retention env is pinned, approved default 30 days.
       # chifor.me/release names this hub (control-plane) release only. The release file and all four signed
       # worker images remain v0.26.0's (run 200142); nothing to sign or accept in part 1.
-      # Rebuilt v0.26.3 worker images were signed after publication but are not pinned; v0.26.0's stay.
+      # Rebuilt v0.26.3 worker images were signed after publication (2026-12-22 08:06Z, relay #1000 comment 195462;
+      # ailab #2124 comment 195461) and independently verified 4/4 by dev-worker-4 (active key, not standby,
+      # cosign v2.6.5); they are not pinned, v0.26.0's stay.
       # Renderer 6 and instructions revision 4 stay; minClusterTool 0.23.0 is the operator's choice.
       # Durable starts remains ON; retain the exact activation block and release-floor wiring.
       # Capture recovery only on ailab-k8s-4 until GRACE, CAP and FULL pass (operator-approved revisions only).
