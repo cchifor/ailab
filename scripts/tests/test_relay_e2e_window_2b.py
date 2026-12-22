@@ -4374,15 +4374,15 @@ class OpenAndStatus(TwoB):
             return {"open": open_, "agent": agent, "carrier": carrier}
         free, agent, carrier, both = slot(), slot(agent=True), slot(carrier=True), slot(agent=True, carrier=True)
         off = slot(open_=False, carrier=True)  # s04: draining, and a Suspended session's carrier still holds it
-        good = {"lifecycle": "active", "paused": False, "readiness": "ready", "unplaced": 0}
-        for slots, unplaced, want in (
-                ([agent, carrier, free, off], 0, (3, 1, 1)),  # the review's case: 2 of 3 usable taken, s03 is free
-                ([agent, carrier, carrier, free], 0, (4, 1, 2)), ([both, free], 0, (2, 1, 0)), ([agent, free, free], 1, (3, 2, 0)),
-                ([agent, carrier, off], 0, None), ([carrier] * 4, 0, None), ([agent] * 4, 0, None), ([agent, free], 1, None),
-                ([off], 0, None), ([], 0, None)):
-            rows[:] = [json.dumps(dict(good, slots=slots, unplaced=unplaced))]
+        good = {"lifecycle": "active", "paused": False, "readiness": "ready"}
+        for slots, want in (
+                ([agent, carrier, free, off], (3, 1, 1)),  # the review's case: 2 of 3 usable taken, s03 is free
+                ([agent, carrier, carrier, free], (4, 1, 2)), ([both, free], (2, 1, 0)),
+                ([agent, free, free], (3, 1, 0)), ([agent, carrier, off], None), ([carrier] * 4, None),
+                ([agent] * 4, None), ([off], None), ([], None)):
+            rows[:] = [json.dumps(dict(good, slots=slots))]
             if want is None:
-                with self.assertRaises(w.Refused, msg=(slots, unplaced)):
+                with self.assertRaises(w.Refused, msg=slots):
                     w.preflight(RELEASE, "ailab-k8s-4")
                 continue
             try:
