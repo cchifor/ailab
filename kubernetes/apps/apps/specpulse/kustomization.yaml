@@ -601,6 +601,17 @@ patches:
       - op: replace
         path: /spec/template/metadata/annotations/checksum~1seats
         value: "075bd7db527050a26d748715ef4c5041a30220725cd96ced60b26466379273ee"
+  # The rollout's progress deadline: 1800s, not the API default of 600s. The `backup` init container copies and checks
+  # the whole database before the server starts (Recreate, so nothing serves meanwhile). On 2026-12-22 at 3.6 GB that
+  # took 6m58s, and the time grows with the database; past 600s the Deployment would report ProgressDeadlineExceeded
+  # and Flux would mark the `apps` layer failed while the pod was still starting normally. 1800s stays above the
+  # layer's 15m timeout (clusters/ai/apps.yaml), so Flux reports a slow start first. A Deployment-level field: changing
+  # it does not restart the pod.
+  - target: { kind: Deployment, name: specpulse }
+    patch: |
+      - op: add
+        path: /spec/progressDeadlineSeconds
+        value: 1800
   # The Velero pre-backup hook's timeout. The chart renders 120s, which no longer covers the checked copy. On
   # 2026-12-19 the 2.5 GB database copied in 12 s (02:05:36 -> 02:05:48Z), but `PRAGMA integrity_check` of the copy ran
   # until 02:09:52Z, about 4.3 minutes in all. Velero gave up at 02:07:36Z ("timed out after 2m0s"), so velero-daily

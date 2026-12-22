@@ -6,7 +6,19 @@ metadata:
 spec:
   interval: 10m
   retryInterval: 1m
-  timeout: 5m
+  # 15m, not 5m: SpecPulse (in this layer) copies and checks its whole SQLite database in the `backup` init container
+  # before it starts. On 2026-12-22 at 3.6 GB that took 6m58s (19:07:20 -> 19:14:18Z), so with `wait: true` this layer
+  # timed out at 5m and recovered only on a retry. The SpecPulse Deployment's progressDeadlineSeconds is raised to
+  # 1800s, deliberately ABOVE this timeout (apps/specpulse/kustomization.yaml): keep that ordering.
+  # HOW LONG THIS HOLDS: about 1.9 min per GB (4.3 min at 2.5 GB on 2026-12-19, 6m58s at 3.6 GB), so a start that copies
+  # passes 15m at about 7.5 GB. That is fine only because the SpecPulse chart is changing to copy at start only when the
+  # start brings a migration (owner decision 2026-12-22); after that, most starts take seconds. If that change has
+  # not landed by 6 GB, revisit this value. The lasting fix is the PostgreSQL move specified in cchifor/specpulse.
+  # Cost: a broken app in this layer reports its failure after 15m instead of 5m, and edge-proxy, which depends on this
+  # layer, waits as long. Why SpecPulse is not moved to its own Kustomization (shorter blast radius): moving objects
+  # between two pruning Kustomizations can delete them, its 35Gi data volume included, unless it is done in two steps
+  # (prune disabled on the objects first). That is a separate, careful change, not part of this one.
+  timeout: 15m
   dependsOn:
     - name: infrastructure
   sourceRef:
