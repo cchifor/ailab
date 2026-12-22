@@ -455,7 +455,7 @@ class ReviewerRow(unittest.TestCase):
         # The description dates the series and says what each outcome means, including the two effects a reader
         # sees elsewhere: a held pulls change already sets discovery_failed, an escalated statuses change moves the
         # merge hold from ci to error.
-        for words in ("appear from reviewer 0.3.4 on", "the first change after a restart counts",
+        for words in ("appear from reviewer 0.3.4 on", "the first change after a restart counts once the zero has been scraped",
                       "Held: the first two consecutive changes", "expected while CI jobs rerun",
                       "hold reason ci", "sets reviewer_discovery_failed to 1",
                       "Escalated: the third consecutive change", "reviewer_forge_errors_total",
