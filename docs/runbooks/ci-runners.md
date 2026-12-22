@@ -164,11 +164,23 @@ delete `/home/runner/act-runner/.runner` on the VM → `just gitea-runners`. Ret
   **6h at ≥75%** disk, and is **5h at ≥92%** (plus an actcache trim). The 5h floor protects jobs up to
   the 4h30m timeout. If disk use is still **≥75% and <88%** after cleanup and no peer services are
   configured, the same tick confirms idle, stops act_runner and verifies the stop before pruning unused
-  images last pulled or tagged locally over **2h** ago (`gitea_runner_cleanup_idle_until_sec`, 0 disables).
-  It restarts only a runner it stopped and records its own hourly cooldown in `idle_sweep_last`,
-  independent of the busy drain. Three things run
-  without a window, each only inside a CONFIRMED idle gap (3 consecutive idle reads, which narrows the
-  false idle between steps but does not close it):
+  images last pulled or tagged locally over **2h** ago. Set `gitea_runner_cleanup_idle_until_sec` to 0
+  or an empty string to disable this sweep quietly. It restarts only a runner it stopped and tracks
+  its own cooldown in `idle_sweep_last`, independent of the busy drain. The next attempt waits one
+  `gitea_runner_cleanup_hold_cooldown_sec` interval (1h by default), or four intervals (4h) if the
+  last idle sweep freed zero percentage points. In this disk range the cleanup logs why it skips
+  an enabled sweep, including the seconds left on either wait.
+
+  With `gitea_runner_shutdown_timeout_min` at 275 minutes (above the 4h30m job timeout), a stop by
+  the dangling-record heal, the Cargo target sweep or the idle image sweep drains a running job
+  without cancelling it and hands the wait to the drain if the unit is still `deactivating` when
+  the stop returns. A job that slips in after the idle check makes the host busy (#2601). Once the
+  unit stops, disk use at or above `HOLD_PCT` (80%) forces unwindowed builder and image prunes
+  (`held_force`) and adds one to `held_sweeps_total`. Below that threshold the drain runs the
+  windowed sweep and leaves the count unchanged.
+
+  Outside a drain, three operations run without a window. Each requires a confirmed idle gap
+  (3 consecutive idle reads, which reduce the risk of a false idle between steps). These are
   `builder prune -af` when the build cache is over its **40 GB cap** at ≥75% (20 GB until 2026-11-17: it
   fired ~3 times a day per runner, 170 full wipes of ~25 GB in 8 days, each followed by cold rebuilds;
   40 is sized for the 250 GB on-prem disks; the cloud runners keep 20 GB through `group_vars/cloud_gitea_runners.yml`
@@ -464,8 +476,10 @@ delete `/home/runner/act-runner/.runner` on the VM → `just gitea-runners`. Ret
   and its beacon (without `runner_docker_build_cache_bytes`, which needs the docker block).
 - **Beacons → node_exporter textfile** (`gitea_runner_{reclaim,cleanup}_*.prom`, mode **0644** so
   node_exporter can read them): `gitea_runner_cleanup_{disk_used_percent,disk_freed_percent,build_cache_bytes,
-  images_bytes,reaped_containers,busy_skip,last_run_seconds,idle_sweeps_total}`. The counter
+  images_bytes,reaped_containers,busy_skip,last_run_seconds,idle_sweeps_total,idle_sweep_freed_percent}`.
   `idle_sweeps_total` counts filtered idle image prune attempts separately from `held_sweeps_total`.
+  `idle_sweep_freed_percent` reports the drop in disk use during the last idle image prune in percentage
+  points (`idle_sweep_freed` in state). A flat, rising or unreadable final reading counts as zero.
   Alerts (`monitoring/ci-runners-rules.yaml`):
   **CIRunnerDiskFilling** / **DiskWillFillSoon** (node_filesystem), **CIRunnerCleanupStale** (timer not run
   >1h), **CIRunnerMaintenanceBeaconMissing** (gitea reclaim beacon absent). These migrated off the retiring
@@ -929,9 +943,10 @@ stop/start for each.
        held again instead of started.
     - Until the unit reads `inactive` or `failed`, a tick prunes nothing, even when the job detector
       reads idle or a gap appears.
-    - A heal or target sweep whose own stop catches a job (the unit is still `deactivating` when the
-      stop returns) hands that wait to the drain. `runner_held` goes back to 0, no start is queued
-      behind the stop, and the drain sweeps and starts the runner once the job ends.
+    - If a stop by the heal, Cargo target sweep or idle image sweep catches a job, the unit can still
+      be `deactivating` when the stop returns. The cleanup hands the wait to the drain, clears
+      `runner_held` and queues no start behind the stop. The drain sweeps and starts the runner
+      once the job ends.
 
     At most one drain runs per `gitea_runner_cleanup_hold_cooldown_sec` (1 h).
   - **Its state.** Read `drain_pending=`, `drain_since=`, `drain_restart=` (the runner was released and its

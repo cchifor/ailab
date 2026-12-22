@@ -379,7 +379,7 @@ gitea_runner_cleanup_full_prune_pct: 88
 gitea_runner_cleanup_hold_pct: 80
 # At most one drain per runner per this many seconds, so a disk the held sweep cannot bring down (bytes
 # outside docker) does not take the runner out of the pool every tick; CIRunnerHeldSweepNoProgress pages.
-# The idle image sweep uses the same interval with its own timestamp.
+# The idle image sweep tracks its own timestamp and waits four intervals after freeing zero points.
 gitea_runner_cleanup_hold_cooldown_sec: 3600
 gitea_runner_cleanup_actcache_max_mb: 1536 # trim the act_runner actions cache above this (critical only)
 # Prune work/<repo-hash> workspaces whose ENTIRE tree is untouched for this many hours (0 disables).

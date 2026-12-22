@@ -224,20 +224,22 @@ write_beacon() {
   local f="$TEXTFILE_DIR/gitea_runner_cleanup.prom" tmp bk
   tmp="$(mktemp "$f.XXXX" 2>/dev/null)" || return 0
   bk="$(stat -c %s "$BUILDKIT_DB" 2>/dev/null)"; is_num "$bk" || bk=0
-  # Include the drain fields and the independent idle image sweep count on EVERY write, even busy exits.
+  # Include drain and idle image sweep metrics on EVERY write, even busy exits.
   # drain_since is a TIMESTAMP, so the rule computes the age with time(): a beacon that stops being written
   # mid-drain then still ages, where an age computed here would freeze.
-  local dp ds hs hf idle_total
+  local dp ds hs hf idle_total idle_freed
   dp="$(state_get drain_pending)"; is_num "$dp" || dp=0
   ds="$(state_get drain_since)"; is_num "$ds" || ds=0
   [ "$dp" = 1 ] || ds=0
   hs="$(state_get held_sweeps_total)"; is_num "$hs" || hs=0
   hf="$(state_get held_sweep_freed)"; is_num "$hf" || hf=0
   idle_total="$(state_get idle_sweeps_total)"; is_num "$idle_total" || idle_total=0
+  idle_freed="$(state_get idle_sweep_freed)"; is_num "$idle_freed" || idle_freed=0
   { for kv in "$@"; do printf 'gitea_runner_cleanup_%s %s\n' "${kv%% *}" "${kv#* }"; done
     printf 'gitea_runner_cleanup_buildkit_db_bytes %s\n' "$bk"
     printf 'gitea_runner_cleanup_%s %s\n' drain_pending "$dp" drain_since_seconds "$ds" held_sweeps_total "$hs" \
-      held_sweep_freed_percent "$hf" idle_sweeps_total "$idle_total" destructive_skipped_busy "${destructive_skipped_busy:-0}"; } > "$tmp"
+      held_sweep_freed_percent "$hf" idle_sweeps_total "$idle_total" idle_sweep_freed_percent "$idle_freed" \
+      destructive_skipped_busy "${destructive_skipped_busy:-0}"; } > "$tmp"
   chmod 0644 "$tmp" 2>/dev/null || true # mktemp is 0600; node_exporter (non-root) must be able to read it
   mv -f "$tmp" "$f" 2>/dev/null || rm -f "$tmp"
 }
@@ -1596,27 +1598,51 @@ fi
 # 7. A busy host can pull its whole working set within the 6h pressure window. Once the ordinary
 # sweep finishes, try a shorter image window in the gap below 3c. A peer could start another job
 # while our runner is stopped, so even an idle peer rules this out.
+# If a job slips in and the stop returns deactivating, the busy drain takes over (#2601).
+# When the job ends, disk use at or above HOLD_PCT forces both unwindowed prunes (held_force)
+# and increments held_sweeps_total. Below HOLD_PCT the windowed sweep leaves that count unchanged.
 idle_image_sweep() {
-  local pct_before pct_after last cooldown="$HOLD_COOLDOWN_SEC" total rc=0
+  local pct_before pct_after last cooldown="$HOLD_COOLDOWN_SEC" left reason="cooling down" total idle_freed=0 rc=0
+  pct_before="$(disk_pct)"
+  is_canon_num "$pct_before" && [ "$pct_before" -ge "$PRESSURE_PCT" ] && [ "$pct_before" -lt "$FULL_PRUNE_PCT" ] || return 0
+  case "$IDLE_UNTIL_SEC" in '' | 0) return 0 ;; esac
   if ! is_num "$IDLE_UNTIL_SEC" || ! [ "$IDLE_UNTIL_SEC" -gt 0 ]; then
     log "idle sweep: IDLE_UNTIL_SEC='${IDLE_UNTIL_SEC}' is not a positive integer -> skipped"
     return 0
   fi
-  [ "$held_sweep" -eq 0 ] && [ "$recovering" -eq 0 ] && [ "$midjob" -eq 0 ] && [ -z "$PEER_SERVICES" ] || return 0
-  runner_hold_pending && return 0
-  pct_before="$(disk_pct)"
-  is_num "$pct_before" && [ "$pct_before" -ge "$PRESSURE_PCT" ] && [ "$pct_before" -lt "$FULL_PRUNE_PCT" ] || return 0
-  is_canon_num "$cooldown" || cooldown=3600
-  last="$(state_get idle_sweep_last)"; is_canon_num "$last" || last=0
-  [ $(( $(date +%s) - last )) -ge "$cooldown" ] || return 0
-  idle_confirmed || return 0
+  if [ -n "$PEER_SERVICES" ]; then log "idle sweep: peer services configured -> skipped"; return 0; fi
+  if [ "$midjob" -eq 1 ]; then log "idle sweep: mid-job -> skipped"; return 0; fi
+  # A held sweep also entered the tick with drain_pending. Report the more specific reason first.
+  if [ "$held_sweep" -eq 1 ]; then log "idle sweep: held-sweep tick -> skipped"; return 0; fi
+  if [ "$recovering" -eq 1 ] || runner_hold_pending; then log "idle sweep: recovery pending -> skipped"; return 0; fi
+
+  last="$(state_get idle_sweep_last)"
+  if is_canon_num "$last"; then
+    is_canon_num "$cooldown" || cooldown=3600
+    # Only an explicit zero extends the wait. Older state files have no progress measurement.
+    if [ "$(state_get idle_sweep_freed)" = 0 ]; then
+      cooldown=$(( 4 * cooldown ))
+      reason="backing off after zero progress"
+    fi
+    left=$(( last + cooldown - $(date +%s) ))
+    if [ "$left" -gt 0 ]; then
+      log "idle sweep: $reason (${left}s left) -> skipped"
+      return 0
+    fi
+  fi
+  if ! idle_confirmed; then log "idle sweep: not idle -> skipped"; return 0; fi
   hold_runner_for_sweep "idle sweep" idle_sweep_last || return 0
 
   timeout 600 docker image prune -af --filter "until=${IDLE_UNTIL_SEC}s" >/dev/null 2>&1 || rc=$?
   pct_after="$(disk_pct)"
   log "idle sweep: image prune until=${IDLE_UNTIL_SEC}s (rc=$rc), disk ${pct_before}% -> ${pct_after:-unreadable}%"
+  # Count only a measured drop during this prune. If df fails, record zero and back off.
+  if is_canon_num "$pct_after" && [ "$pct_after" -lt "$pct_before" ]; then
+    idle_freed=$(( pct_before - pct_after ))
+  fi
   total="$(state_get idle_sweeps_total)"; is_canon_num "$total" || total=0
-  state_set idle_sweeps_total "$(( total + 1 ))" || log "idle sweep: cannot persist idle_sweeps_total to $HEAL_STATE"
+  state_set idle_sweeps_total "$(( total + 1 ))" idle_sweep_freed "$idle_freed" \
+    || log "idle sweep: cannot persist idle_sweeps_total and idle_sweep_freed to $HEAL_STATE"
   heal_release_runner
 }
 idle_image_sweep

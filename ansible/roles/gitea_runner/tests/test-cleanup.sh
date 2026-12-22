@@ -23,7 +23,10 @@ echo "docker \$*" >> "$CALLS"
 case "\$1 \$2" in
   "image prune")
     : > "$WORK/phase.image"
-    if [ "\${MOCK_IDLE_PRUNE_FAIL:-0}" = 1 ] && [ "\$*" = "image prune -af --filter until=7200s" ]; then exit 1; fi
+    if [ "\$*" = "image prune -af --filter until=7200s" ]; then
+      : > "$WORK/phase.idle"
+      [ "\${MOCK_IDLE_PRUNE_FAIL:-0}" = 1 ] && exit 1
+    fi
     # MOCK_HANG_HEAL holds the heal's UNWINDOWED image prune long enough for the test to SIGTERM the
     # script mid-heal (case N10).
     if [ "\${MOCK_HANG_HEAL:-0}" = 1 ] && ! printf '%s' "\$*" | grep -q -- '--filter'; then
@@ -102,6 +105,8 @@ echo "Use%"
 n=0; [ -f "$WORK/df.count" ] && n="\$(cat "$WORK/df.count" 2>/dev/null)"
 case "\$n" in '' | *[!0-9]*) n=0 ;; esac
 n=\$(( n + 1 )); echo "\$n" > "$WORK/df.count"
+# [X] measures the idle prune separately from the ordinary one.
+if [ -n "\${MOCK_PCT_AFTER_IDLE:-}" ] && [ -f "$WORK/phase.idle" ]; then echo " \$MOCK_PCT_AFTER_IDLE%"; exit 0; fi
 # Sections [L] and [X] change the disk after the ordinary image prune, before the idle sweep.
 if [ -n "\${MOCK_PCT_AFTER_IMAGE:-}" ] && [ -f "$WORK/phase.image" ]; then echo " \$MOCK_PCT_AFTER_IMAGE%"; exit 0; fi
 if [ -n "\${MOCK_PCT_AFTER:-}" ] && [ "\$n" -gt 1 ]; then echo " \${MOCK_PCT_AFTER}%"; else echo " \${MOCK_PCT:-0}%"; fi
@@ -159,7 +164,8 @@ case "\$*" in
     echo inactive > "$WORK/runner.state" ;;
   *start*gitea-act-runner*)
     echo "systemctl \$*" >> "$CALLS"
-    if [ "\${MOCK_START_FAIL:-0}" = 1 ]; then echo failed > "$WORK/runner.state"; else echo active > "$WORK/runner.state"; fi ;;
+    if [ "\${MOCK_START_FAIL:-0}" = 1 ]; then echo failed > "$WORK/runner.state"; exit 1; fi
+    echo active > "$WORK/runner.state" ;;
   *stop* | *start*) echo "systemctl \$*" >> "$CALLS" ;;
   *) : ;;
 esac
@@ -220,6 +226,15 @@ REAL_MV="$(command -v mv)"
 cat >"$BIN/mv" <<EOF
 #!/usr/bin/env bash
 if [ "\${MOCK_MV_FAIL:-0}" = 1 ]; then case "\$*" in *heal.state*) exit 1 ;; esac; fi
+# [X] Fail individual state_set renames only AFTER the hold was successfully persisted.
+if [ "\$3" = "\$GITEA_CLEANUP_HEAL_STATE" ] && grep -qx runner_held=1 "\$3" 2>/dev/null; then
+  if [ "\${MOCK_IDLE_STAMP_FAIL:-0}" = 1 ] && grep -q '^idle_sweep_last=' "\$2" && ! grep -q '^idle_sweep_last=' "\$3"; then
+    echo "failed idle_sweep_last write" >> "$CALLS"; exit 1
+  fi
+  if [ "\${MOCK_HOLD_CLEAR_FAIL:-0}" = 1 ] && grep -qx runner_held=0 "\$2"; then
+    echo "failed runner_held clear" >> "$CALLS"; exit 1
+  fi
+fi
 exec "$REAL_MV" "\$@"
 EOF
 
@@ -1755,6 +1770,11 @@ xrun() {
 }
 idle_pruned() { calls_line "docker image prune -af --filter until=7200s"; }
 no_idle_sweep() { ! calls_has "systemctl stop" && ! idle_pruned && short_windows_safe 0; }
+# shellcheck disable=SC2329 # Invoked by check via eval.
+idle_log_once() {
+  [ "$(grep -c '^idle sweep:' "$WORK/logger.log")" = 1 ] && grep -qE "^idle sweep: .*$1" "$WORK/logger.log"
+}
+age_idle_sweep() { sed -i "s/^idle_sweep_last=.*/idle_sweep_last=$(( $(date +%s) - $1 ))/" "$WSTATE"; }
 
 # check evaluates its second argument after the run, as in [W].
 # shellcheck disable=SC2016
@@ -1773,9 +1793,17 @@ no_idle_sweep() { ! calls_has "systemctl stop" && ! idle_pruned && short_windows
 
   xrun 0 81
   check "X2: a second tick inside cooldown does not stop or prune again" 'swept && no_idle_sweep && [ "$(wkey idle_sweeps_total)" = 1 ]'
-  sed -i "s/^idle_sweep_last=.*/idle_sweep_last=$(( $(date +%s) - 3601 ))/" "$WSTATE"
+  check "X2: no progress recorded" '[ "$(wkey idle_sweep_freed)" = 0 ]'
+  age_idle_sweep 3600
   xrun 0 81
-  check "X2: after cooldown the sweep runs again" 'idle_pruned && [ "$(wkey idle_sweeps_total)" = 2 ]'
+  check "X2: one hour after zero progress, log the back-off once and leave the runner alone" \
+    'swept && no_idle_sweep && idle_log_once "backing off after zero progress" && [ "$(wkey idle_sweeps_total)" = 1 ]'
+  age_idle_sweep 14340
+  xrun 0 81
+  check "X2: still backing off just under four hours" 'swept && no_idle_sweep && idle_log_once "backing off after zero progress"'
+  age_idle_sweep 14400
+  xrun 0 81
+  check "X2: after four hours the sweep runs again" 'idle_pruned && [ "$(wkey idle_sweeps_total)" = 2 ]'
 
   wfresh; xrun 0 74
   if swept && no_idle_sweep; then ok "X3: 74% stays on the routine window"
@@ -1798,10 +1826,12 @@ no_idle_sweep() { ! calls_has "systemctl stop" && ! idle_pruned && short_windows
     'idle_pruned && [ "$(wkey idle_sweeps_total)" = 3 ] && [ "$(beacon_field idle_sweeps_total)" = 3 ]'
   check "X4: the drain stamp and held sweep accounting stay intact" \
     '[ "$(wkey drain_last)" = "$recent" ] && [ -z "$(wkey drain_pending)" ] && [ "$(beacon_field held_sweeps_total)" = 4 ] && [ "$(beacon_field held_sweep_freed_percent)" = 7 ]'
-  printf 'idle_sweep_last=%s\nidle_sweeps_total=3\n' "$recent" > "$WSTATE"
+  printf 'idle_sweep_last=%s\nidle_sweeps_total=3\nidle_sweep_freed=2\n' "$recent" > "$WSTATE"
   MOCK_STOP_DRAINS=1 BEACON=1 TEXTDIR="$BEACONDIR" xrun 1 81
   check "X4: a recent idle sweep permits a busy drain, and early exits retain the counter" \
     'calls_line "systemctl stop --no-block gitea-act-runner.service" && [ "$(wkey drain_pending)" = 1 ] && [ "$(beacon_field idle_sweeps_total)" = 3 ]'
+
+  check "X4: busy early exit retains the last idle progress" '[ "$(beacon_field idle_sweep_freed_percent)" = 2 ]'
 
   for key in runner_held drain_pending; do
     printf '%s=1\n' "$key" > "$WSTATE"
@@ -1811,14 +1841,33 @@ no_idle_sweep() { ! calls_has "systemctl stop" && ! idle_pruned && short_windows
   printf 'drain_pending=1\n' > "$WSTATE"
   MOCK_RUNNER_STATE=inactive xrun 0 81
   check "X5: a held sweep does not also run an idle sweep" 'capfired && no_idle_sweep && [ -z "$(wkey idle_sweeps_total)" ]'
+  check "X5: the held sweep gate takes precedence over recovery" 'idle_log_once "held-sweep tick"'
   wfresh; MOCK_BUSY_FROM=image xrun 0 81
   check "X6: a job arrives at the idle re-read" 'swept && no_idle_sweep && [ -z "$(wkey idle_sweep_last)" ]'
 
-  wfresh; MOCK_STOP_LEAVES=deactivating xrun 0 81
+  check "X6: the idle re-read logs why it skipped" 'idle_log_once "not idle"'
+
+  printf 'held_sweeps_total=4\n' > "$WSTATE"
+  MOCK_STOP_LEAVES=deactivating xrun 0 81
   check "X7: still deactivating after stop, handed to the drain without a start or short prune" \
     'calls_line "systemctl stop gitea-act-runner.service" && ! calls_has "systemctl start" && short_windows_safe 0 && [ "$(wkey drain_pending)" = 1 ] && [ "$(wkey runner_held)" = 0 ]'
   check "X7: the attempted stop consumes cooldown but does not count a sweep" \
     'is_num_t "$(wkey idle_sweep_last)" && [ -z "$(wkey idle_sweeps_total)" ]'
+  KEEP_RUNNER_STATE=1 MOCK_DEACT_READS=1 xrun 0 81
+  check "X7a: job finished at 81%, drain forces both unwindowed prunes and counts one held sweep" \
+    'calls_line "docker builder prune -af" && calls_line "docker image prune -af" && [ "$(wkey held_sweeps_total)" = 5 ]'
+  check "X7a: released after drain without a second hold or idle prune" \
+    'no_idle_sweep && calls_has "systemctl start" && [ "$(wkey drain_pending)" = 0 ] && [ -z "$(wkey idle_sweeps_total)" ]'
+
+  printf 'held_sweeps_total=4\n' > "$WSTATE"
+  MOCK_STOP_LEAVES=deactivating xrun 0 81
+  KEEP_RUNNER_STATE=1 MOCK_DEACT_READS=1 xrun 0 77
+  check "X7b: job finished at 77%, only the windowed builder and image prunes run" \
+    'calls_line "docker builder prune -f --filter until=21600s" && calls_line "docker image prune -af --filter until=21600s" &&
+     ! calls_line "docker builder prune -af" && ! capfired && no_idle_sweep'
+  check "X7b: release below HOLD_PCT leaves both counts unchanged" \
+    'calls_has "systemctl start" && [ "$(wkey drain_pending)" = 0 ] && [ "$(wkey held_sweeps_total)" = 4 ] && [ -z "$(wkey idle_sweeps_total)" ]'
+
   wfresh; MOCK_STOP_FAIL=1 xrun 0 81
   check "X7: still active after stop, no short prune" 'calls_has "systemctl stop" && short_windows_safe 0 && [ "$(wkey runner_held)" = 0 ]'
   for st in inactive failed; do
@@ -1830,10 +1879,21 @@ no_idle_sweep() { ! calls_has "systemctl stop" && ! idle_pruned && short_windows
   check "X8: a transitioning unit is left alone" 'swept && no_idle_sweep'
   wfresh; PEER_SERVICES_OVERRIDE=peer.service MOCK_PEER_STATE=inactive xrun 0 81
   check "X9: even a stopped peer could take a job during the hold" 'swept && no_idle_sweep'
-  for value in 0 '' abc; do
+  check "X9: the peer gate logs once" 'idle_log_once "peer services configured"'
+  wfresh; PEER_SERVICES_OVERRIDE=peer.service MOCK_PEER_STATE=inactive xrun 0 74
+  check "X9: below pressure the peer gate is silent" 'swept && no_idle_sweep && ! grep -q "idle sweep:" "$WORK/logger.log"'
+  for value in 0 ''; do
     wfresh; GITEA_CLEANUP_IDLE_UNTIL_SEC="$value" xrun 0 81
-    check "X10: idle window '$value' skips with a log and cannot unfilter the prune" \
-      'swept && no_idle_sweep && ! capfired && grep -q "IDLE_UNTIL_SEC" "$WORK/logger.log"'
+    check "X10: idle window '$value' quietly disables the sweep" \
+      'swept && no_idle_sweep && ! capfired && ! grep -Eq "idle sweep:|IDLE_UNTIL_SEC" "$WORK/logger.log"'
+  done
+  wfresh; GITEA_CLEANUP_IDLE_UNTIL_SEC=abc xrun 0 81
+  check "X10: malformed idle window warns once in band and cannot unfilter the prune" \
+    'swept && no_idle_sweep && ! capfired && idle_log_once "IDLE_UNTIL_SEC=.*abc"'
+  for pct in 74 88; do
+    wfresh; GITEA_CLEANUP_IDLE_UNTIL_SEC=abc xrun 0 "$pct"
+    check "X10: malformed idle window is silent at ${pct}%" \
+      'swept && no_idle_sweep && ! grep -Eq "idle sweep:|IDLE_UNTIL_SEC" "$WORK/logger.log"'
   done
   wfresh; MOCK_MV_FAIL=1 xrun 0 81
   check "X11: cannot persist the hold, no stop or idle sweep" 'swept && no_idle_sweep'
@@ -1841,6 +1901,62 @@ no_idle_sweep() { ! calls_has "systemctl stop" && ! idle_pruned && short_windows
   check "X12: a failed prune still releases the runner" 'idle_pruned && calls_has "systemctl start" && [ "$(wkey runner_held)" = 0 ]'
   xrun 0 81
   check "X12: a failed prune still consumes the cooldown" 'swept && no_idle_sweep && is_num_t "$(wkey idle_sweep_last)"'
+
+  wfresh; MOCK_IDLE_STAMP_FAIL=1 xrun 0 81
+  check "X13: only the cooldown write fails after the hold, no stop or short prune" \
+    'calls_line "failed idle_sweep_last write" && swept && no_idle_sweep && ! calls_has "systemctl start" && [ -z "$(wkey idle_sweep_last)" ]'
+  check "X13: release sees the still-active runner and clears the hold" \
+    '[ "$(cat "$WORK/runner.state")" = active ] && [ "$(wkey runner_held)" = 0 ]'
+
+  wfresh; MOCK_IDLE_STAMP_FAIL=1 MOCK_HOLD_CLEAR_FAIL=1 xrun 0 81
+  check "X13b: cooldown and hold clear both fail, runner still active with a persisted hold" \
+    'calls_line "failed idle_sweep_last write" && calls_line "failed runner_held clear" && no_idle_sweep &&
+     [ "$(cat "$WORK/runner.state")" = active ] && [ "$(wkey runner_held)" = 1 ] && [ -z "$(wkey idle_sweep_last)" ]'
+  KEEP_RUNNER_STATE=1 xrun 0 81
+  check "X13b: recovery clears the hold and skips an otherwise eligible sweep" \
+    'swept && no_idle_sweep && [ "$(wkey runner_held)" = 0 ] && [ -z "$(wkey idle_sweep_last)" ]'
+  check "X13b: recovery gate logs once" 'idle_log_once "recovery pending"'
+
+  wfresh; MOCK_START_FAIL=1 MOCK_PCT_AFTER_IDLE=80 xrun 0 81
+  check "X14: failed restart after the idle prune keeps the hold" \
+    'idle_pruned && calls_has "systemctl start" && [ "$(cat "$WORK/runner.state")" = failed ] && [ "$(wkey runner_held)" = 1 ]'
+  # shellcheck disable=SC2034 # Read by check via eval after recovery.
+  stamp="$(wkey idle_sweep_last)"
+  KEEP_RUNNER_STATE=1 xrun 0 81
+  in_order "X14: recovery restarts the failed runner before the ordinary sweep" \
+    "runner is-active failed" "systemctl start --no-block gitea-act-runner.service" "docker image prune -af --filter until=21600s"
+  check "X14: recovery starts the unit without a second idle sweep" \
+    '[ "$(cat "$WORK/runner.state")" = active ] && no_idle_sweep && [ "$(wkey idle_sweeps_total)" = 1 ]'
+  check "X14: recovery takes precedence over cooldown" 'idle_log_once "recovery pending"'
+  # The queued start is confirmed on the following tick. Only then can cooldown be the sole gate.
+  KEEP_RUNNER_STATE=1 xrun 0 81
+  check "X14: active confirmation clears the marker without another hold" 'no_idle_sweep && [ "$(wkey runner_held)" = 0 ]'
+  KEEP_RUNNER_STATE=1 xrun 0 81
+  check "X14: original cooldown still applies after recovery" \
+    'is_num_t "$stamp" && [ "$(wkey idle_sweep_last)" = "$stamp" ] && no_idle_sweep && [ "$(wkey idle_sweeps_total)" = 1 ]'
+
+  wfresh; BEACON=1 TEXTDIR="$BEACONDIR" MOCK_PCT_AFTER_IMAGE=81 MOCK_PCT_AFTER_IDLE=78 xrun 0 85
+  check "X15: only the idle prune delta reaches state and beacon" \
+    'idle_pruned && [ "$(wkey idle_sweep_freed)" = 3 ] && [ "$(beacon_field idle_sweep_freed_percent)" = 3 ] && [ "$(beacon_field idle_sweeps_total)" = 1 ]'
+  xrun 0 81
+  check "X15: ordinary cooldown logs seconds left once" 'swept && no_idle_sweep && idle_log_once "cooling down.*[1-9][0-9]*s left"'
+  age_idle_sweep 3600
+  BEACON=1 TEXTDIR="$BEACONDIR" MOCK_PCT_AFTER_IDLE=82 xrun 0 81
+  check "X15: a productive sweep permits another at one hour" 'idle_pruned && [ "$(wkey idle_sweeps_total)" = 2 ]'
+  check "X15: a disk increase replaces prior progress with zero in state and beacon" \
+    '[ "$(wkey idle_sweep_freed)" = 0 ] && [ "$(beacon_field idle_sweep_freed_percent)" = 0 ]'
+  age_idle_sweep 7200
+  HOLDCOOL=1800 MOCK_PCT_AFTER_IDLE=80 xrun 0 81
+  check "X15: back-off scales with the configured interval and a one-point gain ends it" \
+    'idle_pruned && [ "$(wkey idle_sweep_freed)" = 1 ]'
+  age_idle_sweep 1800
+  HOLDCOOL=1800 MOCK_PCT_AFTER_IDLE=x xrun 0 81
+  check "X15: one interval after a gain, unreadable post-prune disk claims no progress" \
+    'idle_pruned && [ "$(wkey idle_sweep_freed)" = 0 ]'
+
+  # As in L7, the critical path enters the band after the ordinary prune and the job signal disappears.
+  wfresh; HEALSTATE="$WSTATE" HOLDPCT=0 PEER_SERVICES_OVERRIDE=none IDLEWAIT=0 MOCK_BUSY_UNTIL=image MOCK_PCT_AFTER_IMAGE=81 run_case 1 95
+  check "X16: mid-job gate logs once when pressure drops into the band" 'swept && no_idle_sweep && idle_log_once "mid-job"'
 }
 unset WSTATE
 
