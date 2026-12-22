@@ -773,7 +773,7 @@ Use the same `pr_reviewer_mode` on both hosts. Quote `"off"` in YAML.
 | `packaged` | Stopped and disabled | Enabled and running on 127.0.0.1 port 8478 |
 
 **Prepare while both hosts are still in legacy mode.** The owner-reviewed
-`group_vars/reviewers.yml` pins the private reviewer wheel (v0.3.3 since 2026-12-21) and SHA-256 for both hosts.
+`group_vars/reviewers.yml` pins the private reviewer wheel (v0.3.4 since 2026-12-22) and SHA-256 for both hosts.
 The host checks its local wheel first. If the file is missing or fails SHA-256
 verification, a host-local helper reads the packaged bot PAT and downloads over
 HTTPS. The PAT stays on the reviewer. git.chifor.me serves the release download
@@ -891,8 +891,8 @@ verified cache nor the PAT fails its converge with a message pointing here (revi
 but that host's later tasks wait for the fix).
 
 ```bash
-sha=e9cccebf04b63c7ea3b9c82ee498ac6c9e5676be3111e5f33290198900fb7eab
-wheel=reviewer-0.3.3-py3-none-any.whl
+sha=2fa5c5c961c2ea8c8989d3e1fc2f11cb4b1dca94718a6181895bca6133468c23
+wheel=reviewer-0.3.4-py3-none-any.whl
 echo "$sha  $wheel" | sha256sum -c -          # the local copy; stop on FAILED
 host=reviewer-1  # repeat with reviewer-2
 # The wheel and the helper need Python >= 3.11 (requires-python, hashlib.file_digest).
@@ -1144,6 +1144,7 @@ One procedure for every release. The table gives each version's wheel and what t
 | [0.3.1](https://git.chifor.me/cchifor/reviewer/releases/tag/v0.3.1) | 2026-12-20 | `20f83fb33ec6920bc16cb22918d576ab1e1dfa895d3a280f44b175f2e7da4867` | per-model `model_inflight`, `model_busy_seconds_total`, `model_calls_total` (reviewer #41); `export-coord --skip-closed` (#42); one-page Gitea review lists read twice when hiding rows or near the limit (#43, fixes #39) | `reviewer_model_busy_seconds_total` for every configured seat and model (new in 0.3.1, emitted from startup) |
 | [0.3.2](https://git.chifor.me/cchifor/reviewer/releases/tag/v0.3.2) | 2026-12-21 | `65e4bfe8cfcf2608e6fe4105bf65b3be2a831020b04758351ac8efe511cff38b` | multi-page Gitea review lists read backwards so the merge guard cannot miss an objection; a review list without `X-Total-Count` refuses (reviewer #44); refusal cleanup recovers on fresh evidence and parks on throttles, one unreadable PR no longer blocks other rights (#37) | none beyond the common checks: the running-version proof is the unit's start time |
 | [0.3.3](https://git.chifor.me/cchifor/reviewer/releases/tag/v0.3.3) | 2026-12-21 | `e9cccebf04b63c7ea3b9c82ee498ac6c9e5676be3111e5f33290198900fb7eab` | one rejected answer in a large (multipart) review repeats that call once instead of failing the whole review; the prompts state every answer limit; rejections name the limit and part (reviewer #50) | none at startup: `reviewer_multipart_rejections_total` appears only with the first rejection, so the running-version proof is the unit's start time |
+| [0.3.4](https://git.chifor.me/cchifor/reviewer/releases/tag/v0.3.4) | 2026-12-22 | `2fa5c5c961c2ea8c8989d3e1fc2f11cb4b1dca94718a6181895bca6133468c23` | a Gitea CI-status or open-PR list that changes between pages still holds, but the first two in a row are quiet (`forge.list_changed`, `forge_list_changes_total`) instead of a warning and `forge_errors_total` (reviewer #52, ADR 0015 amendment); a refused merge logs `merge.refused` with the PR, head, status and a fixed reason such as `outdated-branch` (#54) | `reviewer_forge_list_changes_total{collection,outcome}`: four series at 0 from startup (new in 0.3.4); `merge.refused` appears only with the first refused merge |
 
 From 0.3.1 on, every wheel is built reproducibly from its tag (two clean builds identical; the served
 asset hashes the same), and no release changes policy, protocol or configuration, so each one
@@ -1165,6 +1166,10 @@ Verification records, each tied to the code it passed at (all commits are ancest
   `b8854f4`; its nits closed in `40dc609`, a test error shape and ADR 0003's status line).
 - 0.3.3 (tag on `8c86f68`, the merge of `7eb9862` with an identical tree):
   `/workspace/archive/llmr-tools/briefs/r033-verify-result.md` (reviewer #50, PASS at `7eb9862`).
+- 0.3.4 (tag on `ddd003d`): `/workspace/archive/llmr-tools/briefs/r034q-verify-result.md`
+  (reviewer #52, PASS-WITH-NITS at `d14cbca`; its nits closed in `a4f8432` and `979f184`) and
+  `/workspace/archive/llmr-tools/runs/mr-review2-codex.md` (reviewer #54, MERGE WITH NITS at `b5271b9`;
+  its nits closed in `4e3a645`).
 
 **Merging the pin is the rollout:** the daily converge applies main to both reviewers, so the pin
 lands only after both are drained, with the scheduler suspended from before the merge until the
