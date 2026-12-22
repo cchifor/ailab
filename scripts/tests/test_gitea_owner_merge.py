@@ -6,7 +6,12 @@ argv, and the emulator and kubectl append to one shared event log, so the tests 
   - the gate (head, both bots' approvals, required and reported status contexts, live protection drift) refuses
     BEFORE any kubectl call, so no owner token is ever minted on those paths;
   - on the happy path exactly one token is minted and deleted, used only between the two, and never in any argv;
-  - force_merge is sent only after Gitea's "Changed protected files" refusal;
+  - force_merge is sent only after Gitea's "Changed protected files" refusal, and never into a relay release line;
+  - the base is the --base (main, or release/v<major>.<minor> for relay only), whose own protection is read (a
+    release line must be protected); the PR is re-read right before each merge POST and read back after it, and
+    the fake retargets it at chosen moments and records where each merge POST would land;
+  - into a release line: a prepare/vX.Y.<patch> head, and the release context present with status success;
+  - the reads made after the mint have a deadline (the fake can stall one), and an unverified merge says so;
   - the delete runs even when the merge call fails, and an unconfirmed revocation is loud;
   - without --execute the script is a dry run: one credential-free gate pass and a plan, nothing else.
 
@@ -24,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -42,6 +48,9 @@ REQUIRED_PLATFORM = [
 ]
 ACK = "CI / owner-ack (pull_request)"
 GATE = "CI / ci-gate (pull_request)"
+RELAY_CTX = "Verify / verify (pull_request)"  # scripts/owner-ops/required-contexts-relay.txt
+PUBLISH = "Publish Relay release / release (pull_request)"  # scripts/owner-ops/release-contexts-relay.txt
+RELEASE = "release/v0.26"
 RUN_URL = "/cchifor/platform/actions/runs/71276/jobs/471671"
 # the W8 fleet-pin hold (scripts/fleet_pin_hold.py): states, and a PR that moves one worker pin
 ARMED = {"record": "ailab#2191", "state": "armed", "frozen_main": None, "fleet_pin_pr": None, "allow": []}
@@ -131,6 +140,20 @@ STATE_HELPERS = textwrap.dedent("""\
     def event(s):
         with open(os.path.join(D, "events"), "a", encoding="utf-8") as f:
             f.write(s + "\\n")
+    # The PR's live base and head ref. A scenario's "retarget" rules ({"after": TRIGGER, "to": BRANCH} and/or
+    # "head_ref": REF) change them after a trigger: "mint" (an owner token minted), "read:N" (the N-th PR read
+    # answered), "merge:N" (the N-th merge POST answered).
+    def live_base():
+        return ST.get("base", (SC["pr"].get("base") or {}).get("ref"))
+    def retarget(trigger):
+        for rule in SC.get("retarget", []):
+            if rule["after"] == trigger:
+                if "to" in rule:
+                    ST["base"] = rule["to"]
+                    event(f"RETARGET {rule['to']} after {trigger}")
+                if "head_ref" in rule:
+                    ST["head_ref"] = rule["head_ref"]
+                    event(f"HEAD-REF {rule['head_ref']} after {trigger}")
     """)
 
 # A minimal Gitea: identity by token, the PR, its reviews, the combined status (paged at limit), the branch,
@@ -174,13 +197,32 @@ RESPOND_PY = STATE_HELPERS + textwrap.dedent("""\
         return items[(p - 1) * lim:p * lim]
     if method == "GET" and path == f"{base}/pulls/{n}":
         pr = dict(SC["pr"])
+        if "base" in ST:
+            pr["base"] = {"ref": ST["base"]}
+        if "head_ref" in ST:
+            pr["head"] = dict(pr.get("head") or {}, ref=ST["head_ref"])
         if ST.get("merged"):
-            pr.update(merged=True, state="closed", merge_commit_sha=SC["merge_sha"])
+            pr.update(merged=True, state="closed", merge_commit_sha=SC["merge_sha"], base={"ref": ST["merged_into"]})
+        ST["pr_reads"] = ST.get("pr_reads", 0) + 1
+        i = ST["pr_reads"]
+        retarget(f"read:{i}")
+        if i in SC.get("stall_reads", []):  # a forge that never answers this read
+            event(f"STALL read:{i}")
+            save()
+            import time
+            time.sleep(600)
+        if i in SC.get("fail_reads", []):
+            reply(502, {"message": "bad gateway"})
         reply(200, pr)
     if method == "GET" and path == f"{base}/pulls/{n}/reviews":
         reply(200, page(SC["reviews"]))
-    if method == "GET" and path == f"{base}/branches/main":
-        reply(200, SC["branch"])
+    # a branch by its name, slash and all, as Gitea's /branches/* route takes it: main is SC["branch"]
+    if method == "GET" and path.startswith(f"{base}/branches/"):
+        name = path[len(f"{base}/branches/"):]
+        found = SC.get("branches", {}).get(name, SC["branch"] if name == "main" else None)
+        if found is None:
+            reply(404, {"message": "branch does not exist"})
+        reply(200, found)
     # the W8 fleet-pin hold: its state on ailab main (one entry per read, the last repeats), the PR's file list,
     # raw files at a commit ("<ref>:<path>"), and the commits API's sha=X&not=FROZEN ancestry answer
     if method == "GET" and path == "/repos/cchifor/ailab/raw/scripts/owner-ops/w8-fleet-pin-hold.json":
@@ -216,8 +258,11 @@ RESPOND_PY = STATE_HELPERS + textwrap.dedent("""\
             i = ST.get("merges", 0)
             ST["merges"] = i + 1
             code, obj = SC["merge_responses"][min(i, len(SC["merge_responses"]) - 1)]
-            if code == 200:
+            event(f"MERGE-POST {i + 1} into {live_base()} -> {code}")  # where Gitea would merge it, at the POST
+            if code == 200 and not SC.get("merge_not_recorded"):  # merge_not_recorded: 200, but the PR reads open
                 ST["merged"] = True
+                ST["merged_into"] = live_base()
+            retarget(f"merge:{i + 1}")
             reply(code, obj)
     reply(404 if auth == "owner" else 403, {"message": "not here"})
     """)
@@ -239,6 +284,7 @@ KUBE_PY = STATE_HELPERS + textwrap.dedent("""\
             sys.exit(1)
         tok = ("c0ffee%02d" % (len(ST["minted"]) + 1)).ljust(40, "e")
         ST["minted"][name] = tok
+        retarget("mint")
         save()
         print(tok)
         sys.exit(0)
@@ -342,7 +388,7 @@ class GiteaOwnerMergeTest(unittest.TestCase):
         with open(os.path.join(self.dir, "scenario.json"), "w", encoding="utf-8") as f:
             json.dump(sc, f)
 
-    def env(self, polls="2", path_first=True):
+    def env(self, polls="2", path_first=True, held=None):
         """The script's environment. The fakes' bin dir goes FIRST on PATH, joined with os.pathsep in the native
         form (Git Bash converts a native Windows PATH; a drive-colon path joined with ':' would be split).
         Second line of defence, should a real tool ever be reached anyway: no kubeconfig, a dead HTTPS proxy,
@@ -353,6 +399,9 @@ class GiteaOwnerMergeTest(unittest.TestCase):
         e["FAKE_PY"] = sys.executable.replace("\\", "/")  # CI runners may have python3 only
         e["OWNER_MERGE_POLL_SECONDS"] = "0"
         e["OWNER_MERGE_MAX_POLLS"] = polls
+        e.pop("OWNER_MERGE_HELD_READ_SECONDS", None)
+        if held:
+            e["OWNER_MERGE_HELD_READ_SECONDS"] = held
         e["KUBECONFIG"] = os.path.join(self.tmp, "no-such-kubeconfig")
         for proxy in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
             e[proxy] = "http://127.0.0.1:9"
@@ -379,8 +428,8 @@ class GiteaOwnerMergeTest(unittest.TestCase):
             if got == "<none>" or os.path.normcase(os.path.normpath(os.path.dirname(got))) != want:
                 raise FakesNotFirst(f"{t} resolves to {got}, not the fake in {self.bin}: refusing to run the script")
 
-    def run_script(self, *args, polls="2", execute=True):
-        e = self.env(polls)
+    def run_script(self, *args, polls="2", execute=True, held=None):
+        e = self.env(polls, held=held)
         self.assert_fakes_first(e)
         argv = [*args, "--execute"] if execute else list(args)
         return subprocess.run([BASH, SCRIPT, *argv], capture_output=True, text=True, env=e, timeout=300)
@@ -514,10 +563,14 @@ class GiteaOwnerMergeTest(unittest.TestCase):
         d = os.path.join(REPO, "scripts", "owner-ops")
         # workbricks: GET /branches/main on 2026-11-27 (enable_status_check, one required context).
         # home: the rule scripts/owner-ops/reviewer-onboard-check.ops applies (2026-12-20).
-        expected = {"platform": REQUIRED_PLATFORM, "ailab": [], "workbricks": ["CI / verify (pull_request)"],
-                    "home": ["CI / check (pull_request)"]}
+        # relay: GET /branches/main and /branches/release/v0.26 on 2026-12-21 (the same one context; the file covers both).
+        # release-contexts-relay: the release workflow's context as relay#1010's head reported it on 2026-12-21.
+        expected = {"required-contexts-platform": REQUIRED_PLATFORM, "required-contexts-ailab": [],
+                    "required-contexts-workbricks": ["CI / verify (pull_request)"],
+                    "required-contexts-home": ["CI / check (pull_request)"], "required-contexts-relay": [RELAY_CTX],
+                    "release-contexts-relay": [PUBLISH]}
         for repo, want in expected.items():
-            with open(os.path.join(d, f"required-contexts-{repo}.txt"), "rb") as f:
+            with open(os.path.join(d, f"{repo}.txt"), "rb") as f:
                 raw = f.read()
             self.assertNotIn(b"\r", raw, repo)
             patterns = [l for l in raw.decode("utf-8").splitlines() if l.strip() and not l.startswith("#")]
@@ -660,7 +713,13 @@ class GiteaOwnerMergeTest(unittest.TestCase):
         i_del = next(i for i, e in enumerate(ev) if e.startswith("DELETE "))
         self.assertLess(i_mint, i_del)
         between = ev[i_mint + 1:i_del]
-        self.assertTrue(between and all(e.startswith("CALL owner ") for e in between), between)
+        # owner calls, plus the credential-free re-read of the PR right before the merge POST
+        reread = ("CALL ws GET /user", "CALL ws GET /repos/cchifor/platform/pulls/7")
+        self.assertTrue(between and all(e.startswith(("CALL owner ", "MERGE-POST ")) or e in reread for e in between),
+                        between)
+        self.assertIn(reread[1], between)
+        merge_post = next(e for e in between if e.startswith("CALL owner POST /repos/cchifor/platform/pulls/7/merge"))
+        self.assertLess(between.index(reread[1]), between.index(merge_post))
         # after the delete, the token answers 401 (the revoked call) and is never used again for real
         self.assertTrue(all(not e.startswith("CALL owner ") for e in ev[i_del:]))
         self.assertTrue(any(e.startswith("CALL revoked GET /user") for e in ev[i_del:]))
@@ -957,6 +1016,411 @@ class GiteaOwnerMergeTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.hold_reads(), [])
         self.assertNotIn("fleet-pin hold", r.stdout + r.stderr)
+
+    # -- relay release lines (relay#1010): --base release/v<major>.<minor>, for relay only ----------------------
+    def relay_scenario(self, base=RELEASE, release_contexts=(RELAY_CTX,), main_contexts=(RELAY_CTX,), **kw):
+        """A green relay release PR (prepare/v0.26.2 -> BASE); both branches protected, requiring the given contexts."""
+        def rule(name, contexts):
+            return {"name": name, "protected": True, "enable_status_check": True,
+                    "status_check_contexts": list(contexts)}
+        sc = {
+            "repo": "relay",
+            "pr": {"number": 7, "state": "open", "merged": False, "draft": False, "title": "chore(release): v0.26.2",
+                   "head": {"sha": HEAD, "ref": "prepare/v0.26.2"}, "base": {"ref": base}, "mergeable": True},
+            "branch": rule("main", main_contexts),
+            "branches": {RELEASE: rule(RELEASE, release_contexts)},
+            "statuses": [[status(RELAY_CTX, "success", 101), status(PUBLISH, "success", 102)]],
+        }
+        sc.update(kw)
+        self.scenario(**sc)
+
+    def branch_reads(self):
+        return [e.split(" ", 3)[3] for e in self.events() if e.startswith("CALL ws GET ") and "/branches/" in e]
+
+    def test_relay_release_base_passes_and_its_own_protection_is_read(self):
+        # main's protection requires a context the file lacks: reading it instead of the release line's would refuse
+        self.relay_scenario(main_contexts=(RELAY_CTX, "Main Only / x*"))
+        r = self.run_script("relay", "7", HEAD, "--base", RELEASE, execute=False)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"(base {RELEASE})", r.stdout)
+        self.assertIn(f"protection: {RELEASE} requires 1 context(s), all in the contexts file", r.stdout)
+        self.assertIn(f"release: {PUBLISH}=success", r.stdout)
+        self.assertIn(f"would merge now: mint an owner token, merge {HEAD} into {RELEASE} (plain merge only; never "
+                      "force_merge into a release line", r.stdout)
+        self.assertEqual(self.branch_reads(), [f"/repos/cchifor/relay/branches/{RELEASE}"], "never main's protection")
+        self.assert_nothing_but_reads()
+        self.assertEqual(self.hold_reads(), [])
+
+    def test_relay_release_base_refuses_when_its_protection_requires_a_context_the_file_lacks(self):
+        # main's protection is fine here; the release line's is not, and it is the one that counts
+        self.relay_scenario(release_contexts=(RELAY_CTX, "Release / sign-check*"))
+        r = self.run_script("relay", "7", HEAD, "--base", RELEASE)
+        self.assert_refused_without_minting(r)
+        self.assertIn(f"the live protection of {RELEASE} requires context(s) the contexts file lacks: "
+                      "Release / sign-check*", r.stderr)
+        self.assertEqual(self.branch_reads(), [f"/repos/cchifor/relay/branches/{RELEASE}"])
+
+    def test_relay_release_base_refuses_when_the_protection_answers_for_another_branch(self):
+        self.relay_scenario(branches={RELEASE: {"name": "main", "protected": True, "enable_status_check": True,
+                                                "status_check_contexts": [RELAY_CTX]}})
+        r = self.run_script("relay", "7", HEAD, "--base", RELEASE)
+        self.assert_refused_without_minting(r)
+        self.assertIn(f"the protection read for {RELEASE} answered for main", r.stderr)
+
+    def test_relay_release_base_refuses_when_the_release_line_does_not_exist(self):
+        self.relay_scenario(branches={})
+        r = self.run_script("relay", "7", HEAD, "--base", RELEASE)
+        self.assert_refused_without_minting(r)
+        self.assertIn(f"cannot read the live protection of {RELEASE}", r.stderr)
+
+    def test_relay_release_base_must_be_a_protected_branch(self):
+        # scripts/relay-image-sign.py signs only a merge into a branch that reads protected: true
+        for rule, shown in (({"name": RELEASE, "protected": False, "enable_status_check": False}, "False"),
+                            ({"name": RELEASE, "enable_status_check": True,
+                              "status_check_contexts": [RELAY_CTX]}, "None")):
+            for execute in (False, True):
+                self.fresh()
+                self.relay_scenario(branches={RELEASE: rule})
+                r = self.run_script("relay", "7", HEAD, "--base", RELEASE, execute=execute)
+                self.assert_refused_without_minting(r)
+                self.assertIn(f"{RELEASE} is not a protected branch (protected={shown})", r.stderr)
+                self.assertNotIn("CALL ws GET /repos/cchifor/relay/pulls/7", self.events(), "refused before the gate")
+
+    def test_bad_base_arguments_exit_2_without_any_call(self):
+        cases = (("relay", "release/foo"), ("relay", "develop"), ("relay", "release/v0.26.2"), ("relay", "release/v1"),
+                 ("relay", "Release/v0.26"), ("relay", "release/v0.26\n"), ("relay", ""), ("ailab", RELEASE),
+                 ("platform", RELEASE))
+        for repo, base in cases:
+            self.fresh()
+            self.relay_scenario(repo=repo)
+            r = self.run_script(repo, "7", HEAD, "--base", base)
+            self.assertEqual(r.returncode, 2, (repo, base, r.stdout + r.stderr))
+            self.assertIn("--base must be main, or for relay a release line", r.stderr)
+        for args in (("--base",), ("--base", RELEASE, "--base", RELEASE), (f"--base={RELEASE}",)):
+            self.fresh()
+            self.relay_scenario()
+            r = self.run_script("relay", "7", HEAD, *args, execute=False)
+            self.assertEqual(r.returncode, 2, (args, r.stdout + r.stderr))
+        self.assertEqual(self.read("argv.curl"), [])
+        self.assertEqual(self.read("argv.kubectl"), [])
+
+    def test_relay_base_other_than_main_or_a_release_line_is_refused(self):
+        for base in ("release/foo", "release/v0.26.2", "release/v1", "release/v0.x", "Release/v0.26", "release/v0.26-rc1",
+                     "release/v0.26/x", "release/v0.26\n", "prepare/v0.26.2", "develop", None):
+            self.fresh()
+            self.relay_scenario(base=base)
+            r = self.run_script("relay", "7", HEAD)
+            self.assert_refused_without_minting(r)
+            self.assertIn(f"the PR targets {base}", r.stderr)
+            self.assertIn("not main or release/v<major>.<minor>", r.stderr)
+
+    def test_release_base_is_refused_for_every_other_repository(self):
+        for repo in ("ailab", "platform"):
+            self.fresh()
+            self.relay_scenario(repo=repo, main_contexts=())
+            r = self.run_script(repo, "7", HEAD)
+            self.assert_refused_without_minting(r)
+            self.assertIn(f"the PR targets {RELEASE}, not main: a release/v<major>.<minor> base is allowed for relay "
+                          f"only, not {repo}", r.stderr)
+        # and any other non-main base reads as before
+        self.fresh()
+        self.relay_scenario(repo="ailab", base="develop", main_contexts=())
+        r = self.run_script("ailab", "7", HEAD)
+        self.assert_refused_without_minting(r)
+        self.assertIn("the PR targets develop, not main", r.stderr)
+        self.assertNotIn("release/v<major>", r.stderr)
+
+    def test_a_live_base_other_than_the_expected_one_is_refused_in_both_modes(self):
+        # a dry run and an --execute run with the same arguments judge the same base
+        for pr_base, args, expected in ((RELEASE, (), "main"), ("main", ("--base", RELEASE), RELEASE)):
+            for execute in (False, True):
+                self.fresh()
+                self.relay_scenario(base=pr_base)
+                r = self.run_script("relay", "7", HEAD, *args, execute=execute)
+                self.assert_refused_without_minting(r)
+                self.assertIn(f"the PR targets {pr_base}, not the expected base {expected} (give --base {pr_base} if "
+                              "that is the target)", r.stderr)
+                self.assertEqual(self.branch_reads(), [f"/repos/cchifor/relay/branches/{expected}"])
+
+    def test_main_base_is_unchanged(self):
+        # a PR into main needs no prepare/ head ref and no release context
+        for repo, contexts in (("relay", (RELAY_CTX,)), ("ailab", ())):
+            self.fresh()
+            self.relay_scenario(repo=repo, base="main", main_contexts=contexts,
+                                pr={"number": 7, "state": "open", "merged": False, "draft": False, "title": "feat: x",
+                                    "head": {"sha": HEAD, "ref": "feat/x"}, "base": {"ref": "main"}},
+                                statuses=[[status(RELAY_CTX, "success", 101)]])
+            r = self.run_script(repo, "7", HEAD, execute=False)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("(base main)", r.stdout)
+            self.assertNotIn("release:", r.stdout)
+            self.assertIn(f"protection: main requires {len(contexts)} context(s), all in the contexts file", r.stdout)
+            self.assertIn(f"would merge now: mint an owner token, merge {HEAD} (plain merge; force_merge only after "
+                          "Gitea's \"Changed protected files\" refusal)", r.stdout)
+            self.assertEqual(self.branch_reads(), [f"/repos/cchifor/{repo}/branches/main"])
+            self.assert_nothing_but_reads()
+
+    # -- the release context (scripts/owner-ops/release-contexts-relay.txt): PRESENT and success ----------------
+    def test_release_context_absent_waits_then_refuses_at_the_budget(self):
+        self.relay_scenario(statuses=[[status(RELAY_CTX, "success", 101)]])
+        r = self.run_script("relay", "7", HEAD, "--base", RELEASE, execute=False)
+        self.assertEqual(r.returncode, 6, r.stdout + r.stderr)
+        self.assertIn(f"release: {PUBLISH}=missing", r.stdout)
+        self.assertIn(f"missing: {PUBLISH}", r.stdout)
+        self.assert_nothing_but_reads()
+        self.fresh()
+        self.relay_scenario(statuses=[[status(RELAY_CTX, "success", 101)]])
+        r = self.run_script("relay", "7", HEAD, "--base", RELEASE, polls="3")
+        self.assert_refused_without_minting(r)
+        self.assertIn("not green after 3 polls", r.stderr)
+        self.assertIn(f"missing: {PUBLISH}", r.stderr)
+        self.assertEqual(len([e for e in self.events() if e == "CALL ws GET /repos/cchifor/relay/pulls/7"]), 3)
+
+    def test_release_context_pending_waits(self):
+        self.relay_scenario(statuses=[[status(RELAY_CTX, "success", 101), status(PUBLISH, "pending", 102)]])
+        r = self.run_script("relay", "7", HEAD, "--base", RELEASE, execute=False)
+        self.assertEqual(r.returncode, 6, r.stdout + r.stderr)
+        self.assertIn(f"release: {PUBLISH}=pending", r.stdout)
+
+    def test_release_context_skipped_failed_or_errored_refuses(self):
+        for state in ("skipped", "failure", "error"):
+            self.fresh()
+            self.relay_scenario(statuses=[[status(RELAY_CTX, "success", 101), status(PUBLISH, state, 102)]])
+            r = self.run_script("relay", "7", HEAD, "--base", RELEASE)
+            self.assert_refused_without_minting(r)
+            self.assertIn(f"a release needs its release context(s) to have succeeded at the head: {PUBLISH}={state}",
+                          r.stderr)
+
+    def test_release_context_success_passes(self):
+        self.relay_scenario(statuses=[[status(RELAY_CTX, "success", 101), status(PUBLISH, "pending", 102)],
+                                      [status(RELAY_CTX, "success", 101), status(PUBLISH, "success", 103)]])
+        r = self.run_script("relay", "7", HEAD, "--base", RELEASE, polls="3")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"release: {PUBLISH}=success", r.stdout)
+        self.assertEqual(self.merge_posts(), [f"MERGE-POST 1 into {RELEASE} -> 200"])
+
+    def test_a_release_line_without_a_release_contexts_file_is_refused(self):
+        os.makedirs(os.path.join(self.tmp, "repo", "scripts", "owner-ops"))
+        for name in ("gitea-owner-merge.sh", "gitea-api.sh"):
+            shutil.copy(os.path.join(REPO, "scripts", name), os.path.join(self.tmp, "repo", "scripts", name))
+        shutil.copy(os.path.join(REPO, "scripts", "owner-ops", "required-contexts-relay.txt"),
+                    os.path.join(self.tmp, "repo", "scripts", "owner-ops", "required-contexts-relay.txt"))
+        self.relay_scenario()
+        e = self.env()
+        self.assert_fakes_first(e)
+        r = subprocess.run([BASH, os.path.join(self.tmp, "repo", "scripts", "gitea-owner-merge.sh"), "relay", "7", HEAD,
+                            "--base", RELEASE], capture_output=True, text=True, env=e, timeout=300)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("release-contexts-relay.txt", r.stderr)
+        self.assertEqual(self.read("argv.curl"), [])
+
+    # -- release PR eligibility: a prepare/vX.Y.<patch> head for release/vX.Y ------------------------------------
+    def release_pr(self, head_ref):
+        return {"number": 7, "state": "open", "merged": False, "draft": False, "title": "chore(release): x",
+                "head": {"sha": HEAD, "ref": head_ref}, "base": {"ref": RELEASE}}
+
+    def test_a_release_pr_must_come_from_the_lines_prepare_branch(self):
+        refs = ("feat/backport-x", "prepare/v0.27.1", "prepare/v1.26.2", "prepare/v0.26", "prepare/v0.26.2-rc1",
+                "prepare/v0.26.x", "Prepare/v0.26.2", "release/v0.26", None)
+        for i, head_ref in enumerate(refs):
+            self.fresh()
+            self.relay_scenario(pr=self.release_pr(head_ref))
+            r = self.run_script("relay", "7", HEAD, "--base", RELEASE, execute=i % 2 == 0)  # both modes, alternately
+            self.assert_refused_without_minting(r)
+            self.assertIn(f"a release PR into {RELEASE} comes from prepare/v0.26.<patch>, not from {head_ref}", r.stderr)
+
+    def test_any_patch_of_the_lines_prepare_branch_is_eligible(self):
+        for head_ref in ("prepare/v0.26.0", "prepare/v0.26.2", "prepare/v0.26.17"):
+            self.fresh()
+            self.relay_scenario(pr=self.release_pr(head_ref))
+            r = self.run_script("relay", "7", HEAD, "--base", RELEASE, execute=False)
+            self.assertEqual(r.returncode, 0, (head_ref, r.stdout + r.stderr))
+
+    def test_the_re_read_before_the_merge_post_checks_eligibility_too(self):
+        # Gitea does not let a PR change its head branch; the fake does, to prove the re-read checks it anyway
+        self.relay_scenario(retarget=[{"after": "mint", "head_ref": "feat/other"}])
+        r = self.run_script("relay", "7", HEAD, "--base", RELEASE)
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn(f"re-read before the merge POST: a release PR into {RELEASE} comes from prepare/v0.26.<patch>, "
+                      "not from feat/other; nothing merged", r.stderr)
+        self.assertEqual(self.merge_posts(), [])
+        self.assertEqual(len(self.deletes()), 1, "the token is deleted")
+        self.assertIn("next use -> HTTP 401", r.stdout)
+
+    def test_release_base_still_needs_both_bots_at_the_head(self):
+        self.relay_scenario(reviews=[approved("reviewer-claude", rid=1), approved("reviewer-codex", commit=OLD, rid=2)])
+        r = self.run_script("relay", "7", HEAD, "--base", RELEASE)
+        self.assert_refused_without_minting(r)
+        self.assertIn("both bots must approve the head", r.stderr)
+
+    def merge_posts(self):
+        return [e for e in self.events() if e.startswith("MERGE-POST ")]
+
+    def test_release_base_merges_with_a_plain_merge_commit(self):
+        self.relay_scenario()
+        r = self.run_script("relay", "7", HEAD, "--base", RELEASE)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.merge_bodies(), [{"Do": "merge", "head_commit_id": HEAD}])
+        self.assertEqual(self.merge_posts(), [f"MERGE-POST 1 into {RELEASE} -> 200"])
+        self.assertEqual(len(self.mints()), 1)
+        self.assertEqual(len(self.deletes()), 1)
+        self.assertIn(f"MERGED cchifor/relay#7 as {MERGE_SHA}", r.stdout)
+        self.assert_no_secret_in_argv_or_output(r)
+
+    def test_release_base_never_force_merges(self):
+        self.relay_scenario(merge_responses=[[405, {"message": "Changed protected files", "url": "x"}], [200, ""]])
+        r = self.run_script("relay", "7", HEAD, "--base", RELEASE)
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertEqual(self.merge_bodies(), [{"Do": "merge", "head_commit_id": HEAD}], "no force_merge call")
+        self.assertIn(f"no force_merge into {RELEASE}", r.stdout)
+        self.assertIn("the merge was refused: HTTP 405", r.stderr)
+        self.assertEqual(len(self.mints()), 1)
+        self.assertEqual(len(self.deletes()), 1)
+        self.assertIn("next use -> HTTP 401", r.stdout)
+        self.assert_no_secret_in_argv_or_output(r)
+
+    # -- retargeting: Gitea's merge API takes no expected base, so the script re-reads and reads back ------------
+    def test_a_retarget_during_the_wait_is_refused_before_any_mint(self):
+        pending = [status(RELAY_CTX, "pending", 101)]
+        self.relay_scenario(statuses=[pending, [status(RELAY_CTX, "success", 102)]],
+                            retarget=[{"after": "read:1", "to": "main"}])
+        r = self.run_script("relay", "7", HEAD, "--base", RELEASE, polls="4")
+        self.assert_refused_without_minting(r)
+        self.assertIn(f"the PR targets main, not the expected base {RELEASE}", r.stderr)
+
+    def test_a_retarget_after_the_final_gate_read_stops_before_the_merge_post(self):
+        # the fake retargets the PR the moment the owner token is minted: after every gate read, before the POST
+        for pr_base, args, to in ((RELEASE, ("--base", RELEASE), "main"), ("main", (), RELEASE)):
+            self.fresh()
+            self.relay_scenario(base=pr_base, retarget=[{"after": "mint", "to": to}])
+            r = self.run_script("relay", "7", HEAD, *args)
+            self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+            self.assertIn(f"re-read before the merge POST: the PR targets {to}, not the expected base {pr_base}", r.stderr)
+            self.assertIn("nothing merged", r.stderr)
+            self.assertEqual(self.merge_bodies(), [])
+            self.assertEqual(self.merge_posts(), [])
+            self.assertEqual(len(self.mints()), 1)
+            self.assertEqual(len(self.deletes()), 1, "the token is deleted")
+            self.assertIn("next use -> HTTP 401", r.stdout)
+            self.assert_no_secret_in_argv_or_output(r)
+
+    def test_a_retarget_between_the_405_and_the_retry_sends_no_force_merge(self):
+        # a main PR refused for protected files, then retargeted to a release line before the force_merge retry
+        self.relay_scenario(base="main", retarget=[{"after": "merge:1", "to": RELEASE}],
+                            merge_responses=[[405, {"message": "Changed protected files", "url": "x"}], [200, ""]])
+        r = self.run_script("relay", "7", HEAD)
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn(f"re-read before the force_merge retry: the PR targets {RELEASE}, not the expected base main",
+                      r.stderr)
+        self.assertEqual(self.merge_bodies(), [{"Do": "merge", "head_commit_id": HEAD}], "no force_merge call")
+        self.assertEqual(self.merge_posts(), ["MERGE-POST 1 into main -> 405"])
+        self.assertEqual(len(self.mints()), 1)
+        self.assertEqual(len(self.deletes()), 1, "the token is deleted")
+        self.assertIn("next use -> HTTP 401", r.stdout)
+        self.assert_no_secret_in_argv_or_output(r)
+
+    def test_force_merge_still_follows_a_fresh_main_read(self):
+        self.relay_scenario(base="main",
+                            merge_responses=[[405, {"message": "Changed protected files", "url": "x"}], [200, ""]])
+        r = self.run_script("relay", "7", HEAD)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.merge_bodies(), [{"Do": "merge", "head_commit_id": HEAD},
+                                               {"Do": "merge", "head_commit_id": HEAD, "force_merge": True}])
+        self.assertEqual(self.merge_posts(), ["MERGE-POST 1 into main -> 405", "MERGE-POST 2 into main -> 200"])
+        ev = self.events()
+        reads = [i for i, e in enumerate(ev) if e == "CALL ws GET /repos/cchifor/relay/pulls/7"]
+        posts = [i for i, e in enumerate(ev) if e.startswith("MERGE-POST ")]
+        self.assertTrue(any(posts[0] < i < posts[1] for i in reads), "a fresh read between the 405 and the retry")
+
+    def test_a_merge_that_reads_back_on_another_base_is_a_loud_mismatch(self):
+        # read 1 is the gate pass, read 2 the re-read right before the POST; the retarget lands after it
+        self.relay_scenario(retarget=[{"after": "read:2", "to": "main"}])
+        r = self.run_script("relay", "7", HEAD, "--base", RELEASE)
+        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
+        ev = self.events()
+        order = [next(i for i, e in enumerate(ev) if e.startswith(p)) for p in ("MINT ", "RETARGET ", "MERGE-POST ")]
+        self.assertEqual(order, sorted(order), ev)
+        self.assertEqual(self.merge_posts(), ["MERGE-POST 1 into main -> 200"])
+        self.assertIn(f"MISMATCH: cchifor/relay#7 merged as {MERGE_SHA} into main at head {HEAD}, NOT into the "
+                      f"expected {RELEASE} at {HEAD}", r.stderr)
+        self.assertNotIn("MERGED cchifor/relay#7", r.stdout)
+        self.assertEqual(len(self.mints()), 1)
+        self.assertEqual(len(self.deletes()), 1, "the token is deleted")
+        self.assertIn("next use -> HTTP 401", r.stdout)
+        self.assert_no_secret_in_argv_or_output(r)
+
+    # -- reads after the mint have a deadline; an unverified merge says so ---------------------------------------
+    def assert_token_deleted(self, r):
+        self.assertEqual(len(self.mints()), 1)
+        self.assertEqual(len(self.deletes()), 1, "the token is deleted")
+        self.assertEqual(self.mints()[0][5:], self.deletes()[0][7:])
+        self.assertIn("next use -> HTTP 401", r.stdout)
+        self.assert_no_secret_in_argv_or_output(r)
+
+    def test_a_stalled_re_read_before_the_merge_post_refuses_and_still_revokes(self):
+        # read 1 is the gate pass; read 2, the re-read with the token held, never answers
+        self.relay_scenario(stall_reads=[2])
+        started = time.monotonic()
+        r = self.run_script("relay", "7", HEAD, "--base", RELEASE, held="2")
+        self.assertLess(time.monotonic() - started, 60, "the deadline, not the stalled read, decides")
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn("STALL read:2", self.events())
+        self.assertIn("cannot re-read the PR before the merge POST (no answer within 2s); nothing merged", r.stderr)
+        self.assertEqual(self.merge_posts(), [])
+        self.assert_token_deleted(r)
+
+    def test_a_stalled_read_back_is_an_unverified_merge(self):
+        # reads: 1 the gate pass, 2 the re-read, 3 the read-back, which never answers
+        self.relay_scenario(stall_reads=[3])
+        started = time.monotonic()
+        r = self.run_script("relay", "7", HEAD, "--base", RELEASE, held="2")
+        self.assertLess(time.monotonic() - started, 60)
+        self.assertEqual(r.returncode, 8, r.stdout + r.stderr)
+        self.assertEqual(self.merge_posts(), [f"MERGE-POST 1 into {RELEASE} -> 200"])
+        self.assertIn("WARNING: the merge of cchifor/relay#7 SUCCEEDED (HTTP 200), but its destination is UNVERIFIED: "
+                      "the read-back failed (no answer within 2s)", r.stderr)
+        self.assertNotIn("MERGED cchifor/relay#7", r.stdout)
+        self.assert_token_deleted(r)
+
+    def test_a_failed_or_inconclusive_read_back_is_an_unverified_merge(self):
+        for kw, why in (({"fail_reads": [3]}, "the read-back failed (HTTP 502)"),
+                        ({"merge_not_recorded": True}, "the merge answered 200 but the PR does not read as merged")):
+            self.fresh()
+            self.relay_scenario(**kw)
+            r = self.run_script("relay", "7", HEAD, "--base", RELEASE)
+            self.assertEqual(r.returncode, 8, r.stdout + r.stderr)
+            self.assertIn(f"SUCCEEDED (HTTP 200), but its destination is UNVERIFIED: {why}", r.stderr)
+            self.assert_token_deleted(r)
+
+    def test_an_unconfirmed_revocation_after_a_merge_says_it_succeeded_unverified(self):
+        self.relay_scenario(revocation_ineffective=True)
+        r = self.run_script("relay", "7", HEAD, "--base", RELEASE)
+        self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+        self.assertIn("NOT CONFIRMED", r.stderr)
+        self.assertIn("SUCCEEDED (HTTP 200), but its destination is UNVERIFIED: the read-back was skipped, because "
+                      "the token's deletion was not confirmed", r.stderr)
+        self.assertEqual(len([e for e in self.events() if e == "CALL ws GET /repos/cchifor/relay/pulls/7"]), 2,
+                         "no read-back")
+        # a refused merge with an unconfirmed revocation claims no merge
+        self.fresh()
+        self.relay_scenario(revocation_ineffective=True, merge_responses=[[405, {"message": "Not mergeable"}]])
+        r = self.run_script("relay", "7", HEAD, "--base", RELEASE)
+        self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+        self.assertNotIn("SUCCEEDED", r.stdout + r.stderr)
+
+    def test_execute_needs_a_working_timeout(self):
+        # a timeout(1) that cannot run: an --execute run stops before any call; a dry run does not need it
+        fake = os.path.join(self.bin, "timeout")
+        with open(fake, "w", encoding="utf-8", newline="\n") as f:
+            f.write("#!/usr/bin/env bash\necho 'ERROR: Invalid syntax.' >&2\nexit 1\n")
+        os.chmod(fake, os.stat(fake).st_mode | stat.S_IEXEC)
+        self.relay_scenario()
+        r = self.run_script("relay", "7", HEAD, "--base", RELEASE)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("--execute needs a working timeout(1)", r.stderr)
+        self.assertEqual(self.read("argv.curl"), [])
+        r = self.run_script("relay", "7", HEAD, "--base", RELEASE, execute=False)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
 if __name__ == "__main__":

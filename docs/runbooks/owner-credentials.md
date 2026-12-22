@@ -119,6 +119,9 @@ scripts/gitea-owner-merge.sh platform 2149 8a8daed88aa05197de65bfd2d97af00aa740f
 ```
 
 Give the PR's full 40-hex head sha, the one the bots approved: the script never merges anything else.
+`--base <branch>` names the base the PR must target. It defaults to `main`; for `relay` only it may be a release
+line `release/v<major>.<minor>` (see "Relay release PRs" below). A PR whose live base differs is refused, in a dry
+run and an `--execute` run alike, so the two judge the same base when given the same arguments.
 
 **It is a dry run unless `--execute` is given** (`--dry-run` says so explicitly). A dry run makes one pass of the
 gate below, prints what it would do (mint, `approve-pin`, which run it would re-run, merge), and exits: no
@@ -127,14 +130,19 @@ kubectl call, no token, no comment, no re-run, no merge, no waiting. Always run 
 when platform `owner-ack.md` requires one.
 
 1. **Gate, with no owner credential** (routine reads as `workstation-bot` through `scripts/gitea-api.sh`):
-   - the PR is open, not merged, not a draft or `WIP`, targets `main`, and its head is still the given sha;
+   - the PR is open, not merged, not a draft or `WIP`, its head is still the given sha, and its base is the
+     `--base` (`main` unless given). This is checked on every gate pass;
    - `reviewer-claude`'s and `reviewer-codex`'s latest non-dismissed review at that head is `APPROVED`;
    - every pattern in `scripts/owner-ops/required-contexts-<repo>.txt` matches a context that passed (success or
      skipped) in the **combined** status (`/commits/<sha>/status`, read page by page; the raw `/statuses` list
      pages unreliably past 250 entries), and no context at the head failed or is pending. `force_merge`
      bypasses every branch-protection check, so this gate is the only check left;
-   - the live protection of `main` (`GET /repos/cchifor/<repo>/branches/main`, readable without admin)
-     requires no context the file lacks. A repo without a contexts file is refused;
+   - the live protection of the `--base` branch (`GET /repos/cchifor/<repo>/branches/<base>`, readable without
+     admin; the slash in `release/v0.26` goes as is) requires no context the file lacks. It is read once, before
+     the first gate pass. A release line must also read `protected: true`, which the image signer requires
+     (`scripts/relay-image-sign.py`). A repo without a contexts file is refused;
+   - into a release line only: the PR is a release PR for it, and its release contexts succeeded (§ "Relay release
+     PRs" below);
    - for `platform` only, the W8 fleet-pin hold (§ "The W8 fleet-pin hold" below).
 
    While contexts are pending or missing, it waits (default 120 polls of 30 s) and re-runs the whole gate on
@@ -145,8 +153,21 @@ when platform `owner-ack.md` requires one.
 2. **Owner operation**, with `--execute` only. Only then is a token minted (`owner-op-<repo>-<pr>-<purpose>-<utc>`, scopes
    `write:issue,write:repository`). It lives in a shell variable and reaches curl only on stdin
    (`curl -q --proto =https --max-redirs 0 -H @-`), so it is never in a process argument or the output.
-   - Merge: a plain merge first; `force_merge` only after Gitea's "Changed protected files" refusal. Any other
-     refusal stops (exit 4).
+   - Merge: a plain merge first; `force_merge` only after Gitea's "Changed protected files" refusal, and only
+     when a fresh read of the PR says its base is `main`. Any other refusal stops (exit 4). Into a release line,
+     never `force_merge`: that refusal stops too (exit 4).
+   - **The merge is not bound to the base.** Gitea's merge API has no expected-base condition: `head_commit_id`
+     pins only the head. A PR retargeted at the wrong moment could therefore be merged into another branch. The
+     script narrows that window to one read and one POST. Right before each merge POST, the `force_merge` retry
+     included, it reads the PR again and requires the expected base and the given head (into a release line, also
+     a release PR); otherwise it stops (exit 4) with nothing merged. After the merge it reads the PR back and stops
+     with exit 7 if the merge landed on another base or head. The same residual window has always existed on the
+     `main` path.
+   - **Reads after the mint have a deadline.** The re-reads and the read-back each run under `timeout(1)`,
+     `OWNER_MERGE_HELD_READ_SECONDS` (default 60 s), so a stalled forge cannot hold back the revocation. A re-read
+     with no answer refuses the POST (exit 4). A read-back with no answer, a failed read-back, or one that does not
+     read as merged, leaves a merge that answered HTTP 200 unverified (exit 8). An `--execute` run refuses to start
+     without a working `timeout(1)` (Git Bash and Linux ship the GNU coreutils one).
    - `--approve-pin`: if `CI / owner-ack` failed and nothing else did (`CI / ci-gate` aggregates it), token 1
      posts `approve-pin <head>`, re-runs the failed jobs of the owner-ack run, and is deleted. The script then
      waits with no token until every context passes; token 2 does the merge. If owner-ack fails again after
@@ -177,8 +198,10 @@ MERGED cchifor/platform#2149 as f6b487ccc9b7dc7edf35133f8a59443df2c0ddc0
 | 2 | Bad input, or no contexts file for the repo. | Fix the call, or add the file (below). |
 | 3 | Refused by the gate. Nothing (more) was minted. | Read the reason: head moved, a bot did not approve, a check failed or never went green, or the contexts file is stale. Fix that, then run again. |
 | 4 | The owner operation failed (mint, pin, re-run or merge refused). The token was deleted. | Read the HTTP status and body it printed. |
-| 5 | **The deletion was not confirmed.** | Delete the token now: on the infra-pg primary, `delete from access_token where name='<name>';` in database `gitea`. Then list the `chifor` tokens again. `GiteaOwnerTokenStanding` is silenced until B6 (see Alerts), so nothing else will flag it. |
+| 5 | **The deletion was not confirmed.** If the merge had answered HTTP 200, it also says plainly that the merge SUCCEEDED and its destination is UNVERIFIED (the read-back is skipped). | Delete the token now: on the infra-pg primary, `delete from access_token where name='<name>';` in database `gitea`. Then list the `chifor` tokens again. `GiteaOwnerTokenStanding` is silenced until B6 (see Alerts), so nothing else will flag it. After a SUCCEEDED merge, also check as for exit 8. |
 | 6 | Dry run only: checks are still pending or missing. | Wait, or let an `--execute` run do the waiting. |
+| 7 | **Merged, but the PR reads back with another base or head than expected** (it was retargeted between the last read and the merge POST). The token was deleted. | Inspect that merge now (the `MISMATCH` line names the merge commit and where it landed) and revert it if it is wrong. |
+| 8 | **Merged (HTTP 200), destination UNVERIFIED**: the read-back failed, had no answer in time, or did not read as merged. The token was deleted. | Read the PR now (`scripts/gitea-api.sh GET /repos/cchifor/<repo>/pulls/<pr>`): check `merged`, `base.ref` and `merge_commit_sha`, and treat a wrong base as exit 7. |
 
 Rules:
 
@@ -194,7 +217,40 @@ Rules:
   merge). One gatekeeper-rolling change per day.
 - A contexts file lists the required status contexts of `main`, one glob per line (`#` comments). Update it in
   an ailab PR when the protection changes; the drift check refuses until you do. `ailab` requires none today
-  (`enable_status_check=false`), so its file holds only comments.
+  (`enable_status_check=false`), so its file holds only comments. `relay`'s file also covers its release lines
+  (the `release/*` rule, `scripts/owner-ops/relay-release-protection.json`): on 2026-12-21 `main` and
+  `release/v0.26` both required only `Verify / verify (pull_request)`.
+
+### Relay release PRs
+
+Relay cuts a release as a PR from `prepare/vX.Y.Z` into the protected `release/vX.Y`. The image signer
+(`docs/runbooks/relay-image-signing.md`) signs only a tag on the merge commit of such a PR: merged by a review bot
+or the owner, both bots approving its final head, the head as the merge's second parent, and a real merge commit
+(no squash or rebase).
+
+Release PRs normally merge through the review bots. This script is the fallback when they have not: the operator
+owner-merges the release PR with it. Name the release line with `--base`; it is allowed for `relay` only:
+
+```bash
+scripts/gitea-owner-merge.sh relay <pr> <full head sha> --base release/v0.26            # dry run
+scripts/gitea-owner-merge.sh relay <pr> <full head sha> --base release/v0.26 --execute
+```
+
+Without `--base`, the expected base is `main` and a release PR is refused. Into a release line the gate checks
+what it checks for `main`, and more:
+- both bots approved the exact head, and no context at the head failed or is pending;
+- the release line's own protection is checked against the contexts file, and it must read `protected: true`;
+- the PR is a release PR for that line: its head ref is `prepare/vX.Y.<patch>` with the line's own `X.Y` (a
+  `prepare/v0.27.1` PR into `release/v0.26` is refused, and so is any other branch). The re-read right before the
+  merge POST checks this again;
+- every pattern in `scripts/owner-ops/release-contexts-relay.txt` matches a context that is PRESENT at the head
+  with status `success`. Today that is `Publish Relay release / release (pull_request)`, the release workflow's
+  dry run. Branch protection does not require it, so this file does. While it is missing or pending the script
+  waits (within the usual budget; a dry run exits 6). Skipped, failed or errored refuses (exit 3).
+
+The merge is the same plain `Do: merge` merge commit, with the base re-read before the POST and read back after
+it (see "The merge is not bound to the base" above). It never uses `force_merge` here: a release that changes the
+rule's protected files (Relay's signing-key list and cosign verifier) stops with exit 4 and goes to the owner.
 
 ### The W8 fleet-pin hold (ailab#2191)
 
