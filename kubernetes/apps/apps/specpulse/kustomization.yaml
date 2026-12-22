@@ -292,8 +292,10 @@ images:
   # Recreate stops any active run. Check the run lease and queued requests before rollout.
   # The scheduler reads its schedule from the database. To switch to classic pages, remove SPECPULSE_UI below.
   # #165 introduces schema 0033. The web service starts with agent access disabled and no agent keys.
+  # #167 keeps 0033. Restore requires the matching image and script, including for older backups.
   # Prefer a forward fix. Stop all schedulers and block MCP before rollback. For an image-only
-  # rollback to #163 retain the additive schema. The old code cannot clear history on 0033.
+  # rollback to #163 retain the additive schema. The old code cannot clear history on 0033
+  # or run the new restore helper. Return to the matched pair before any restore.
   # Revoke any issued keys and advance the external epoch before re-opening MCP after rollback
   # or restore. Never restore the keyring from a database backup. See docs/runbooks/specpulse.md.
   # Previous #163 (publish 203473, main 3e263c715eee2e49b59aa83a992a7fc1f7375103, schema 0032)
@@ -471,7 +473,7 @@ images:
   # sha256:5e62bab8ec8e104bac03d0f153132082719aa435c8288a83ac418181571162fa. Never run that image on schema 0022.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:e201d3fe705ff6d2aeb3e944414c962a3ad7fcf7144ac61d6e5c04dd6fca7965 # publish run 204336, main 45a05f461c548d4c4ee96fc6bd4916dbfceae3fa, #165, schema 0033
+    digest: sha256:1f60d0e5fec449751725791b80a956535107a5bd7a4d8a690fb2a6d3e9ac2808 # publish run 204418, main 0ef985fae57475a65ee7b32c56dc2c49d9afb512, #165 + #167, schema 0033
 patches:
   # The private edge overwrites both forwarded headers. Keep the rendered NetworkPolicy
   # selecting the edge namespace AND edge-proxy labels, so only those pods can reach port 8000.
