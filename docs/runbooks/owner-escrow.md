@@ -155,6 +155,7 @@ building a new escrow, not recovering the old one. The new set is staged and ver
 History:
 - 2026-12-19 10:49Z: created.
 - 2026-12-19 13:47Z: re-keyed after the first passphrase was lost.
+- 2026-12-22 07:26Z: re-keyed after the second passphrase was lost (bundle tier0-20261222T072647Z; the 12-19 and 12-21 sets moved to `superseded-20261219T134742Z/` and `superseded-20261219T134742Z-unverified/`).
 
 ## Recover
 
