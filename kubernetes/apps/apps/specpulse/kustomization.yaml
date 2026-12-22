@@ -295,10 +295,15 @@ images:
   # After any new evidence writes or if state is uncertain, keep the data and fix forward.
   # Never pin #160 on that state. Restoring an older backup needs separate owner approval.
   # Only on failed startup before writes may a reviewed revert use the prior pin below.
-  # First verify zero writers and pending work, backup integrity, unchanged analysis and
-  # verification table checksums against the pre-start copy, and room for the next backup.
+  # First confirm startup failed before any writes. Check run_lease, run_requests,
+  # validation_requests, quality_jobs, jobs and agent_calls for active or pending work.
+  # With writers stopped, use SQLite .backup to a fresh protected file to include committed
+  # WAL changes. Run both checks on that snapshot and the pre-start backup with the same CLI.
+  #   sqlite3 -readonly "$snapshot" 'PRAGMA integrity_check;'   # expect ok
+  #   sqlite3 -readonly "$snapshot" '.sha3sum --schema --sha3-256'   # all tables and schema
+  # Require "ok" from both integrity checks and matching hashes. Verify room for the next backup.
   # Absence of a hold marker alone is insufficient. Keep the 35Gi PVC and 600s backup hook.
-  # Previous #160 (publish 202559, main bdac4e7e, schema 0032)
+  # Previous #160 (publish 202559, main bdac4e7e8e83df8a342a8baad80dc661e7a1da8e, schema 0032)
   # sha256:772a212d95ef603fa3feb59dc4163d340ae4155e89bd11b7390a09405de9d97b
   #
   # Historical deployment notes through #160
