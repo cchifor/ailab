@@ -1169,8 +1169,9 @@ Verification records, each tied to the code it passed at (all commits are ancest
 - 0.3.4 (tag on `ddd003d`): `/workspace/archive/llmr-tools/briefs/r034q-verify-result.md`
   (reviewer #52, PASS-WITH-NITS at `d14cbca`; its nits closed in `a4f8432` and `979f184`) and
   `/workspace/archive/llmr-tools/runs/mr-review2-codex.md` (reviewer #54, MERGE WITH NITS at `b5271b9`;
-  its nits closed in `4e3a645`). The combined code: `/workspace/archive/llmr-tools/runs/r034-bundle-equiv2.log`
-  (merge-gate and discovery differentials byte-identical to #52 alone, 0 mismatches against 0.3.3) and
+  its nits closed in `4e3a645`). The combined code: `/workspace/archive/llmr-tools/runs/r034-tag-equiv.log`
+  (merge-gate and discovery differentials at the tagged tree `ddd003d`: byte-identical to #52 alone, 0
+  mismatches against 0.3.3) and
   `/workspace/archive/llmr-tools/runs/r034-zeroinit-codex.md` (the startup counters, MERGE WITH NITS at
   `1e47544`; its nit closed in `5acd299`).
 
