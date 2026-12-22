@@ -313,17 +313,21 @@ gitea_runner_cleanup_critical_pct: 92 # disk% >= this: hard *_critical_until win
 # the containerd image store `until=` compares the LOCAL record time (when this host pulled/tagged the
 # image), and a host-mode job creates no container, so nothing else protects an image a live job pulled.
 # Any window under the job timeout (4h30m) can delete an image out from under a running job, and this
-# is the one block that also runs on the MID-JOB path. The script now clamps every window up to
+# is the one block that also runs on the MID-JOB path. The script clamps ordinary windows up to
 # GITEA_CLEANUP_MIN_UNTIL_SEC (5h) — the same "MUST exceed the job timeout" rule reap_age_sec already
 # states — so setting anything below that here is silently raised to the floor rather than honoured.
 # 5h since 2026-12-13 (was 4h, with the 3h job timeout; ailab#2301).
 gitea_runner_cleanup_critical_until: 5h
-# Hard floor for EVERY `--filter until=` window, in seconds. Must exceed gitea_runner_job_timeout (4h30m;
+# Hard floor for windows that can overlap a job, in seconds. Must exceed gitea_runner_job_timeout (4h30m;
 # 5h leaves 30 min over it, past relay's 5-min post budget). Was 14400 (4h) with the 3h timeout.
 # The script clamps routine/pressure/critical windows up to this and fails safe (an unparseable window
 # becomes the floor), so no override can widen the deletion set below the job timeout by accident.
 # Keep it at or below gitea_runner_cleanup_pressure_until (6h), or the pressure window is clamped too.
 gitea_runner_cleanup_min_until_sec: 18000 # 5h
+# On 2026-12-21 ci-runner-9 sat idle at 81% for 50 min. Its cache was under cap and 25 sweeps freed
+# nothing because `until` measures local pull/tag time and the images were too recent for the 6h window.
+# Only a confirmed stop with no peer services permits this image sweep below the 5h floor. 0 disables it.
+gitea_runner_cleanup_idle_until_sec: 7200
 # Busy + pressure: how long to wait for the job gap before deferring (or, at critical, pruning anyway).
 # Jobs average ~1.5min with frequent gaps (~74 idle sweeps/day/runner observed), so 10min nearly always
 # finds one. Wall clock, ONE budget per run, shared with the dangling-record heal. (Until 2026-10-08 the
@@ -375,6 +379,7 @@ gitea_runner_cleanup_full_prune_pct: 88
 gitea_runner_cleanup_hold_pct: 80
 # At most one drain per runner per this many seconds, so a disk the held sweep cannot bring down (bytes
 # outside docker) does not take the runner out of the pool every tick; CIRunnerHeldSweepNoProgress pages.
+# The idle image sweep tracks its own timestamp and waits four intervals after freeing zero points.
 gitea_runner_cleanup_hold_cooldown_sec: 3600
 gitea_runner_cleanup_actcache_max_mb: 1536 # trim the act_runner actions cache above this (critical only)
 # Prune work/<repo-hash> workspaces whose ENTIRE tree is untouched for this many hours (0 disables).
