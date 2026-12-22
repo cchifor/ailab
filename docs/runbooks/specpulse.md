@@ -85,6 +85,30 @@ See the application repository's `docs/mcp.md` for client configuration and key 
   after reviewing permissions. An image rollback to #163 retains 0033, leaves MCP unavailable
   and prevents history clearing. Never drop the extra tables or revert to a stale keyring.
 
+### Restore rehearsal for schema 0033
+
+On 2026-12-22, the published #167 image from run 204418 ran the chart's `backup.sh` as
+UID/GID 10001, with a read-only root filesystem, no network and disposable synthetic data.
+The [restore helper](https://git.chifor.me/cchifor/specpulse/src/commit/0ef985fae57475a65ee7b32c56dc2c49d9afb512/src/specpulse/server_plugins/metrics_mcp/restore.py)
+checks for migration 0033 before touching MCP tables. For a migrated copy, `prepare()` uses
+`with conn` to commit the configuration changes and revocations together before returning.
+The caller closes the connection before moving the copy into place.
+
+Repeat these checks when changing restore code. Wait for the script process to exit and use
+a **fresh SQLite connection** to verify each installed file.
+
+1. The published #163 image created a schema 0032 upload. The #167 script restored it over a
+   synthetic 0033 database, backing up the current database first. Before running migrations,
+   the installed file passed `integrity_check`, held 0032 and had no MCP tables. Applying 0033
+   then produced a disabled workspace with zero keys.
+2. A 0033 upload contained one prior block without a corresponding key, one active key from
+   another epoch and source generation 7. After restore the installed file had both epochs
+   blocked, one retained key with a revocation timestamp, access disabled and generation 7.
+   Restoring another copy with no key rows retained both blocks.
+3. A malformed block list stopped the restore. The live file stayed byte-identical and the
+   upload was retained. The #163 binary paired with the newer script also refused a restore
+   cleanly while remaining able to take a routine backup.
+
 ## Dependencies to keep in mind
 - **The Router seat hairpins through Cloudflare.** `https://router.chifor.me` resolves from pods to Cloudflare public addresses
   (checked 2026-11-26), which the NetworkPolicy's 443 egress allows; it excludes 10/8, 172.16/12, 192.168/16 and
