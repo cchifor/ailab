@@ -6,7 +6,12 @@ metadata:
 spec:
   interval: 10m
   retryInterval: 1m
-  timeout: 5m
+  # 15m, not 5m: SpecPulse (in this layer) copies and checks its whole SQLite database in the `backup` init container
+  # before it starts. On 2026-12-22 at 3.6 GB that took 6m58s (19:07:20 -> 19:14:18Z), so with `wait: true` this layer
+  # timed out at 5m and recovered only on a retry. The time grows with the database. The SpecPulse Deployment's
+  # progressDeadlineSeconds is raised to match (apps/specpulse/kustomization.yaml). Cost: a broken app in this layer
+  # reports its failure after 15m instead of 5m, and edge-proxy, which depends on this layer, waits as long.
+  timeout: 15m
   dependsOn:
     - name: infrastructure
   sourceRef:
