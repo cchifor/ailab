@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: Secret
+metadata:
+    name: specpulse-metrics-mcp
+    namespace: specpulse
+type: Opaque
+stringData:
+    keyring.json: ENC[AES256_GCM,data:Shm9Z2KvKs3+uWqqjhw3pbBYwPEHyXmmTlsgI/KprBhiNRnpdp5BRLcG0wbdsPTzdJejxFsa6w5bzKgPHRwbcJJ8UZTXVc0gwzXIe/ffHtnm4njDRUqN4Hm5BNPm55ekOpQrCSIm8FLFqLNYYLcxCwb+3PtJdn6+HhVI0+48SpZD0HFbVcY=,iv:AHG1i/yUNsYvw5yis8bVmXFGbNwe103W21VgqqsNsRs=,tag:2PXWCNsNluVbeN7TfNMoqg==,type:str]
+sops:
+    age:
+        - enc: |
+            -----BEGIN AGE ENCRYPTED FILE-----
+            YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBNd1hBOUl1bEF2SGZHOVhT
+            TGYwK0NlSWxDUytMcndscEx2SWpLWkpYQjFjCjd3UFEwUUZUMFN4MTEwQWtzRlJU
+            Mkx2OUYzSi9mbTh2UWZvQXZWNkhHdkEKLS0tIC96aE5PUitIaFhoUnhTS1BwYVYr
+            SU1BZ2pLODg2WWwxVWVaZnRuTmw4OWsKpid88CzEgCQA1Dq2dkl8HGxCV2X5TgeI
+            R1IXKKacdmDZ5TmWIBXteRgff1o0MUVXMZ0xIEJuxjTaawn/pxDngQ==
+            -----END AGE ENCRYPTED FILE-----
+          recipient: age1g0exjqgq9l52m8g7hqkqelc3kcam4wwlkngzjhn5wv6dzxfjdceqdyfl4t
+    encrypted_regex: ^(data|stringData)$
+    lastmodified: "2026-12-22T12:50:36Z"
+    mac: ENC[AES256_GCM,data:FWMoftp8bKJeasDy10pkevAS5S7qlFJwLfFBfIFP/9GP5QFBUm6jnm1oSpJ86DzSOR3HIVK2imHyGWhMDhUymwc7ZoSa76S5CNHL+TeoVNUsBP7C5bwnTffk1465USQiPnSbS4qgxJuHFFbMEYhcWYRqJiPCd2P2Hqyx7XOtWRo=,iv:2rnSCb76p4yjWKhpU+zQECciO2gpE/DR9yRtn4ssa3o=,tag:CsnT3PvqPIXLpmMtTpy6Mg==,type:str]
+    version: 3.13.1

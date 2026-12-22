@@ -368,6 +368,28 @@ data:
             echo "backup: $restore is damaged or not a specpulse database; nothing was restored (the upload stays)" >&2
             exit 1
         fi
+        # A backup can predate a revocation. Fence restored service identities before
+        # replacing the database. Only the operator can supply a new external epoch.
+        if ! python3 - "$fresh" <<'PY'
+    import json
+    import sqlite3
+    import sys
+    import time
+    from contextlib import closing
+    with closing(sqlite3.connect(sys.argv[1])) as db, db:
+        if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mcp_config'").fetchone():
+            db.execute("PRAGMA journal_mode=DELETE")
+            epochs = [r[0] for r in db.execute("SELECT DISTINCT epoch FROM mcp_keys")]
+            # Preserve the repository generation. All restored credentials are revoked below.
+            db.execute("UPDATE mcp_config SET enabled=0,revision=revision+1,blocked_epochs=?",
+                       (json.dumps(epochs),))
+            db.execute("UPDATE mcp_keys SET revoked=? WHERE revoked IS NULL", (int(time.time()),))
+    PY
+        then
+            rm -f "$fresh"
+            echo "backup: cannot revoke restored MCP access; nothing was restored (the upload stays)" >&2
+            exit 1
+        fi
         if [ -e "$db" ] && ! copy_current; then
             aside=$(fresh_name specpulse-unreadable)
             # -wal and -shm first: a move cut short never leaves the main file beside a WAL that is not its own.
@@ -517,7 +539,7 @@ spec:
         app.kubernetes.io/name: specpulse
         app.kubernetes.io/instance: specpulse
       annotations:
-        checksum/scripts: a246fe0c40cdc63a00f9b44054dcf0e1bcfd51fb35d5a8869fe7430446fd27fb
+        checksum/scripts: 4789bb956d1e04f33dddfbcd40e8cfcd1abd65a4f54e5bf7d2e3efa9cefbaccb
         checksum/seats: 7530d247fbd1e1c0e9f26ef805067a36f666b128a88c4bb1255ef8ac237d2b67
         # Before each volume backup: the app-consistent backup in the server container (exits non-zero on failure).
         pre.hook.backup.velero.io/container: specpulse

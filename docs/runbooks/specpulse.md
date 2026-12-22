@@ -47,6 +47,30 @@ Keep backup retention and any separately saved copies intact.
 4. `kubectl kustomize` the directory with a dummy Secret: no `PLACEHOLDER` may remain.
 5. Open the PR. Flux rolls it as a Recreate, and the `backup` init container copies the database before migrations.
 
+## Metrics MCP
+
+The private installation serves Streamable HTTP at `https://specpulse.chifor.me/mcp`.
+Keep the browser login separate. No keys are issued during deployment. A workspace administrator
+can enable read access and issue a scoped agent key in **Settings → Plugins → Metrics MCP**.
+See the application repository's `docs/mcp.md` for client configuration and key rotation.
+
+- Keep `metrics-mcp.sops.yaml` encrypted with the cluster SOPS rule. Its Secret holds only
+  `keyring.json`, mounted read-only on the web container. Keep it separate from the data PVC,
+  database backups and credentials used by other integrations. Never log headers, bodies or keys.
+- The CIDR covers rotating edge pods. Require the enforced NetworkPolicy selecting both namespace
+  `edge` and label `app.kubernetes.io/name=edge-proxy`. Check for other ingress grants before rollout.
+  Caddy must preserve Host and Authorization and overwrite X-Real-IP and X-Forwarded-Proto.
+  Keep the LAN admin restriction. A plain unauthenticated POST should return 401 with a Bearer
+  challenge and no session cookie. GET should return 405. A 403 indicates origin or proxy issues.
+  A 404 indicates the plugin is unavailable. Check the keyring mount and startup configuration.
+- For emergency shutdown set `SPECPULSE_MCP_DISABLED` to `"1"` via GitOps and confirm 404.
+  Before any restore stop schedulers, block agent access and preserve the current database.
+  Use the checked restore script. Replace the external epoch with a fresh random value in the
+  encrypted keyring even when restoring an older database. Confirm all old keys are revoked and
+  the workspace is disabled before removing the shutdown override. Re-enable and reissue only
+  after reviewing permissions. An image rollback to #163 retains 0033, leaves MCP unavailable
+  and prevents history clearing. Never drop the extra tables or revert to a stale keyring.
+
 ## Dependencies to keep in mind
 - **The Router seat hairpins through Cloudflare.** `https://router.chifor.me` resolves from pods to Cloudflare public addresses
   (checked 2026-11-26), which the NetworkPolicy's 443 egress allows; it excludes 10/8, 172.16/12, 192.168/16 and
