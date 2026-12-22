@@ -880,9 +880,29 @@ panels += [
                    "kind's running review on its current model choice, sampled once a minute. Queued is each "
                    "kind's waiting heads on the model they go to: its first unparked model (claude: fable, then "
                    "opus; codex: astra, then luna), or no model while its router seat is parked."),
+    # Reviewer 0.3.4 holds a Gitea list read whose list changed between pages (a PR's CI statuses in the merge
+    # gate, a repository's open PRs in discovery) and counts it in forge_list_changes_total{collection,outcome}:
+    # `held` for the first two consecutive changes on the same head or repository, which raise no forge error,
+    # `escalated` from the third, which also counts in forge_errors_total (op merge or discovery) and so feeds
+    # ReviewerCandidateOrForgeError. A counter like Reviews by Result: increase() over the hour, `> 0` keeping the
+    # legend to what happened, no freshness gate (increase over a frozen counter is 0). Its own full-width line
+    # above the journal, where the escalated warnings land.
+    ts("Gitea List Changes (1h) — per kind, collection, outcome", 0, 155, 24, 7,
+       [f'sum by (kind, collection, outcome) (increase(reviewer_forge_list_changes_total{{{RV}}}[1h])) > 0'],
+       "short", legends=["{{kind}} {{collection}} {{outcome}}"], decimals=0,
+       description="Gitea list reads the reviewers held because the list changed between pages, in the last "
+                   "hour: statuses (a PR's CI statuses read by the merge gate) or pulls (a repository's open "
+                   "PRs). Exported from reviewer 0.3.4 on; before that nothing shows here. Held: the first two "
+                   "consecutive changes on the same head or repository, expected while CI jobs rerun or PRs "
+                   "change: the merge gate holds the PR (hold reason ci) or discovery keeps the last PR list "
+                   "(its PR list age keeps growing) and retries next sweep, with no forge error. "
+                   "Escalated: the third consecutive change and every one after it, which also counts in "
+                   "reviewer_forge_errors_total (ReviewerCandidateOrForgeError) and logs a warning in Reviewer "
+                   "Errors below. A series is created by its first change after a restart, so increase() can "
+                   "miss that one."),
     # THE REASON, not just the rate: which PR and why. Shipped by roles/journal_ship (Alloy -> loki-lan). Broad
     # on purpose: the 2026-09-06 failure text matched no term anyone would have searched for in advance.
-    logs("Reviewer Errors — reviewer journal (failures, warnings, refusals)", 0, 155, 24, 9,
+    logs("Reviewer Errors — reviewer journal (failures, warnings, refusals)", 0, 162, 24, 9,
          '{job="host-journal", unit="reviewer.service"} '
          '|~ "(?i)(review[.]failed|error|warning|critical|timeout|deadline|refus|exhaust|fenced|traceback)"'),
 ]

@@ -329,6 +329,7 @@ class HypervisorRow(unittest.TestCase):
 
 
 REVIEWER_ROW = "PR Reviewers (packaged reviewer"
+LIST_CHANGES = "Gitea List Changes (1h) — per kind, collection, outcome"
 
 
 def _row_panels(prefix):
@@ -364,7 +365,7 @@ class ReviewerRow(unittest.TestCase):
             "Reviewers", "Reviews", "Failures", "Merges", "Queue",
             "Reviews by Result (1h) — per kind", "Merge Holds by Reason",
             "Queue Age — oldest pending, running review, PR list", "Reviews per Model — queued and active",
-            "Reviewer Errors — reviewer journal (failures, warnings, refusals)"])
+            LIST_CHANGES, "Reviewer Errors — reviewer journal (failures, warnings, refusals)"])
         for p in panels:
             for target in p["targets"]:
                 with self.subTest(p["title"]):
@@ -432,6 +433,30 @@ class ReviewerRow(unittest.TestCase):
                 self.assertIn('label_replace(', target["expr"])
         self.assertEqual(0, p["fieldConfig"]["defaults"]["decimals"])
 
+    def test_gitea_list_changes_are_hourly_increases_like_reviews_by_result(self):
+        # Reviewer 0.3.4's forge_list_changes_total{collection,outcome}: the same shape as Reviews by Result (an
+        # hourly increase per label set, `> 0`), on its own full-width line between the half-width lines and the
+        # journal, which moves down by the panel's height.
+        panels = _row_panels(REVIEWER_ROW)
+        p = next(p for p in panels if p["title"] == LIST_CHANGES)
+        result = next(p for p in panels if p["title"] == "Reviews by Result (1h) — per kind")
+        self.assertEqual(p["type"], "timeseries")
+        self.assertEqual(p["datasource"], result["datasource"])
+        self.assertEqual([(t["refId"], t["expr"], t["legendFormat"]) for t in p["targets"]], [
+            ("A", 'sum by (kind, collection, outcome) '
+                  '(increase(reviewer_forge_list_changes_total{job="reviewer-node"}[1h])) > 0',
+             "{{kind}} {{collection}} {{outcome}}")])
+        self.assertEqual(p["fieldConfig"], result["fieldConfig"])          # unit short, 0 decimals, no overrides
+        self.assertEqual(p["options"], result["options"])
+        above = _panel("Reviews per Model — queued and active")["gridPos"]
+        journal = _panel("Reviewer Errors — reviewer journal (failures, warnings, refusals)")["gridPos"]
+        self.assertEqual(p["gridPos"], {"x": 0, "y": above["y"] + above["h"], "w": 24, "h": above["h"]})
+        self.assertEqual((journal["x"], journal["y"], journal["w"]), (0, p["gridPos"]["y"] + p["gridPos"]["h"], 24))
+        # The description dates the series and says what each outcome means.
+        for words in ("reviewer 0.3.4", "Held: the first two consecutive changes", "expected while CI jobs rerun",
+                      "Escalated: the third consecutive change", "reviewer_forge_errors_total"):
+            with self.subTest(words):
+                self.assertIn(words, p["description"])
 
     def test_every_live_state_read_is_fresh_only(self):
         # A stopped reviewer's textfile stays readable: a gauge read straight from it would freeze at its
