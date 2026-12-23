@@ -1445,10 +1445,15 @@ class RemoveClusterAgent(unittest.TestCase):
             "`leaseExpiresAt` reads 0": [cluster_agent(leaseExpiresAt=0)],
             "`leaseExpiresAt` reads -5": [cluster_agent(leaseExpiresAt=-5)],
             "`leaseExpiresAt` reads 1798031970000": [cluster_agent(leaseExpiresAt=1798031970000)],  # 30 s ago: margin
+            "`leaseExpiresAt` reads 1798031940001": [cluster_agent(leaseExpiresAt=1798031940001)],  # 59.999 s ago
         }
         for text, rows in cases.items():
             with self.subTest(text):
                 self.assertIn(text, self.refused(FakeClusterHub(rows=rows)))
+        # the margin's edge: exactly a minute past goes, on both reads
+        edge = FakeClusterHub(rows=[cluster_agent(leaseExpiresAt=1798031940000)],
+                              worker=rm_worker_view(latestLeaseExpiresAt=1798031940000))
+        self.assertIs(self.remove(edge)["removed"], True)
         for key in ("holdsStorage", "leaseExpiresAt"):
             missing = cluster_agent()
             del missing[key]
@@ -1475,18 +1480,30 @@ class RemoveClusterAgent(unittest.TestCase):
                 linked_env(), linked_env(id="8d8d8d8d-0000-4000-8000-000000000001", current=False, state="stopped",
                                          storageReserved=True)])),
             "unsettled": (200, rm_worker_view(environments=[linked_env(unsettledOperations=1)])),
-            "lacks a text state": (200, rm_worker_view(environments=[linked_env(storageReserved=0)])),
             "latest lease reads 0": (200, rm_worker_view(latestLeaseExpiresAt=0)),
             "latest lease reads 1.5": (200, rm_worker_view(latestLeaseExpiresAt=1.5)),
+            "latest lease reads 1798031940001": (200, rm_worker_view(latestLeaseExpiresAt=1798031940001)),
             "current environment exactly once": (200, rm_worker_view(environments=[])),
         }
         other_env = "8d8d8d8d-0000-4000-8000-000000000001"
         for envs in ([linked_env(id=other_env)],                                    # the current one is missing
-                     [linked_env(), linked_env()],                                  # listed twice
+                     [linked_env(), linked_env()],                                  # listed twice, both current
+                     [linked_env(), linked_env(current=False)],                     # listed twice, one current
                      [linked_env(current=False)],                                   # not marked current
+                     [linked_env(current=False), linked_env(id=other_env, current=True)],  # another one is current
                      [linked_env(state="stopped")],                                 # not destroyed
                      [linked_env(), linked_env(id=other_env, current=True)]):       # two marked current
             cases[f"current environment exactly once: {envs}"] = (200, rm_worker_view(environments=envs))
+        # every linked environment is checked for its shape, not only the current one
+        for bad in (dict(storageReserved=0), dict(id="env-1"), dict(id=None), dict(current=1), dict(current=None),
+                    dict(state=None), dict(unsettledOperations=None), dict(unsettledOperations=False)):
+            other = linked_env(id=other_env, current=False)
+            other.update(bad)
+            cases[f"a linked environment lacks: [{bad}]"] = (200, rm_worker_view(environments=[linked_env(), other]))
+        for key in ("id", "current"):
+            other = linked_env(id=other_env, current=False)
+            del other[key]
+            cases[f"a linked environment lacks: [no {key}]"] = (200, rm_worker_view(environments=[linked_env(), other]))
         for text, (st, view) in cases.items():
             with self.subTest(text):
                 self.assertIn(text.split(": [")[0], self.refused(FakeClusterHub(worker=view, worker_status=st)))
@@ -1537,14 +1554,34 @@ class RemoveClusterAgent(unittest.TestCase):
         self.assertIn('"removed": true', out)
         rc, _, err = run_main(argv, FakeClusterHub(rows=[cluster_agent(removed=True)]))
         self.assertEqual((rc, "nothing sent" in err), (0, True))
-        rc, out, err = run_main(argv, FakeClusterHub(read_back_fails=True))
-        self.assertEqual((rc, "state UNKNOWN" in err, '"before"' in out), (2, True, True))
-        rc, _, err = run_main(argv, FakeClusterHub(post_status=409))
-        self.assertEqual((rc, "does NOT show the agent removed" in err, "deferred" in err), (2, True, False))
-        rc, _, err = run_main(argv, FakeClusterHub(commits=False))
-        self.assertEqual((rc, "deferred" in err, "completes it LATER" in err, "do not rerun" in err), (2, True, True, True))
-        rc, _, err = run_main(argv, FakeClusterHub(rows=[cluster_agent(state="running")]))
+        may_complete = ("It may still complete", "completes it LATER", "do not rerun yet",
+                        "do not treat the agent as kept", "cluster_agent_operations")
+        # Every outcome that is not a definite refusal may be a deferral: the same stop-and-inspect advice, never "rerun".
+        for label, hub, seen in (
+                ("read-back failed", FakeClusterHub(read_back_fails=True), "state UNKNOWN"),
+                ("accepted, read-back failed", FakeClusterHub(commits=False, read_back_fails=True), "state UNKNOWN"),
+                ("accepted, not removed", FakeClusterHub(commits=False), "does NOT show the agent removed yet"),
+                ("no answer, not removed", FakeClusterHub(post_raises=True, commits=False),
+                 "does NOT show the agent removed yet"),
+                ("a 500, not removed", FakeClusterHub(post_status=500, commits=False),
+                 "does NOT show the agent removed yet"),
+                ("ambiguous read-back", FakeClusterHub(after_rows=[]), "state UNKNOWN")):
+            with self.subTest(label):
+                rc, out, err = run_main(argv, hub)
+                self.assertEqual((rc, seen in err, '"before"' in out), (2, True, True))
+                for text in may_complete:
+                    self.assertIn(text, err)
+                self.assertNotIn("Rerun the same command", err)
+                self.assertNotIn("REFUSED", err)
+        rc, _, err = run_main(argv, FakeClusterHub(post_status=409))  # a definite refusal: nothing is pending from it
+        self.assertEqual((rc, "the hub REFUSED it" in err, "re-attempts" in err, "may still complete" in err),
+                         (2, True, True, False))
+        rc, out, err = run_main(argv, FakeClusterHub(rows=[cluster_agent(state="running")]))
         self.assertEqual((rc, "refused, nothing sent" in err), (2, True))
+        self.assertIn('"state": "running"', out)  # a refusal prints what the list showed
+        self.assertIn('"sent": false', out)
+        rc, out, _ = run_main(argv, FakeClusterHub(rows=[cluster_agent(), cluster_agent()]))
+        self.assertEqual((rc, '"before": null' in out), (2, True))
 
     def test_arguments(self):
         base = ["remove-cluster-agent", RM_WORKER, "--expect-name", RM_NAME]

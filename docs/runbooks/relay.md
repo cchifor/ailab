@@ -1307,28 +1307,38 @@ it removes only agents `relay-e2e-admin` added.
   The entry `2026-12-23-relay-1003-ended-researchers` names the six researcher agents the owner approved removing
   on 2026-12-23.
 - **Only the Remove-only entry.** It refuses, sending nothing, unless both reads below pass. A missing or
-  malformed field refuses.
+  malformed field refuses, and a refusal prints what the list showed.
   - **The cluster's agent list:** exactly one row has the worker id, with that name, state `deleted`,
     `removed: false`, `holdsStorage: false`, no pending operation and `leaseExpiresAt` null or at least a minute
     past (a positive integer).
   - **The worker view** (`GET /api/workers/WORKER`): that worker on that installation, not removed, phase
-    `no-environment`, `latestLeaseExpiresAt` null or at least a minute past, no operation unsettled on any linked
-    environment, no storage held by a linked environment that is not destroyed, and the list row's current
-    environment listed exactly once, marked current and destroyed. Remove looks at every linked environment and
-    destroys those that are not destroyed and hold storage, while the list's `holdsStorage` covers only the
-    current one.
+    `no-environment`, `latestLeaseExpiresAt` null or at least a minute past, and every linked environment with a UUID
+    id, a boolean `current`, no operation unsettled, and no storage held unless it is destroyed. The list row's
+    current environment must be listed exactly once, marked current and destroyed, and be the only one marked
+    current. Remove looks at every linked environment that is not destroyed and holds storage: it destroys it, or
+    refuses the Remove when the environment is retained. The list's `holdsStorage` covers only the current one.
+  - **Lease times are integers** (epoch milliseconds, `ms()` in Relay). A first run that refuses every agent on a
+    lease's shape means the hub serializes it differently: stop and look, do not loosen the check.
 - **One Remove, read back.** It sends one `POST /api/clusters/agents/WORKER/remove {operationId}` and lists the
   agents again. Exit 0 only when the worker's one row reads `removed: true`. No row, two rows or a non-boolean
-  `removed` is UNKNOWN (exit 2). The operation id is derived from the decision and the worker, so a rerun after an
-  unknown outcome replays the same Remove. An agent that already reads removed is reported and nothing is sent.
+  `removed` is UNKNOWN (exit 2). The operation id is derived from the decision and the worker. An agent that already
+  reads removed is reported and nothing is sent. A refused attempt does not use the id up: Relay writes the Remove's
+  receipt (`worker_operations`) in the Remove's own transaction, and the `cluster_agent_operations` row binds only the
+  worker and the action.
 - **Why the outcome is known at once.** Relay (v0.28.0, `clusterAgentAction`) runs this Remove inside the request
   unless `claimOperation` sets a final cutoff. That cutoff needs a live lease, and `deleted` does not rule one out
   (`agentState` decides it before the lease), so the op requires the leases expired. With a cutoff, the Remove is
-  deferred: the settlement sweep completes it later as a `cluster-end-job` on behalf of the caller, which needs no
-  admin role (`service.ts`). So revoking the identity does not cancel a deferred Remove.
-- **If the hub accepts but the read-back says not removed: stop.** That is a possible deferral, which will still
-  complete. Do not rerun it, since a rerun replays it, and do not treat the agent as kept. Look at
-  `cluster_agent_operations` (the worker's row, `final_cutoff`, `final_settled_at`) first.
+  deferred: the settlement sweep can complete it later as a `cluster-end-job` on behalf of the caller, which needs no
+  admin role (`service.ts`). So revoking the identity does not cancel a deferred Remove. (The sweep settles without
+  acting when the agent's current environment changed or another removal won.)
+- **Anything but a definite refusal or a confirmed removal: stop.** When the hub accepted, gave no answer
+  (a timeout or reset) or answered 5xx, and the read-back fails or does not show the agent removed, the Remove
+  may still be running or deferred. Do not rerun yet and do not treat the agent as kept. Re-read the inventory and
+  `cluster_agent_operations` (the worker's row, `final_cutoff`, `final_settled_at`) first. A rerun is safe once the
+  agent still reads open with an empty `blocker` and no unsettled `final_cutoff` row. Even against a deferred Remove
+  it only replays the deferral (Relay returns early while the cutoff is set), but the agent list does not show a
+  deferral as pending, so a rerun cannot tell you. A definite refusal (4xx with the agent not removed) left
+  nothing pending: look at its code first.
 - **The database decides.** Before each agent, re-run the #1003 inventory (read-only). The agent's row must still
   read `record = open`, `console_state = deleted`, `ended = t`, `storage_envs = 0`, `holds_storage = f` and an
   empty `blocker`. The op cannot see another actor's pending final Remove (`final_remove_pending`), but the
