@@ -19,6 +19,10 @@ spec = importlib.util.spec_from_file_location("clone", os.path.join(sys.argv[1],
 clone = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(clone)
 
+# 2026-12-23: the production window, checked here; the mechanism below runs on the 12-20 window, set here (its
+# timestamps are written against it).
+check_window = (clone.WINDOW_FROM, clone.BASE_TAKEN) == ("2026-12-20T22:36:00", "2026-12-23T15:58:33")
+clone.WINDOW_FROM, clone.BASE_TAKEN = "2026-12-18T15:20:00", "2026-12-18T18:59:27"
 # The approved values, written out here independently of clone.py: a substitution there fails the first checks.
 PIN = "aded7da712aaf6872359a4274be19e9e8b1d7480143696a504669c55014bffd3"
 OTHER = "0" * 64
@@ -75,6 +79,7 @@ def run(name, *, s_runs=None, h_runs=None, b_runs=None, s_cases=None, snapshot=P
 
 
 # 0. clone.py pins exactly the approved table, digest and keys
+check(check_window, "clone.py's window is the 12-23 one (12-20 snapshot to the 12-23 base)", "literal")
 check(clone.LATE_SNAPSHOT == PIN and clone.LATE_TABLE == "ci_runs" and clone.LATE_KEYS == frozenset(FIVE),
       "clone.py pins the approved table, digest and five keys", f"{clone.LATE_TABLE} {clone.LATE_SNAPSHOT[:12]}")
 # 1. the exact five, for the pinned snapshot: pass, and counted under their own name
@@ -136,10 +141,12 @@ def counts_db(ids):
     return c
 
 
-check(clone.FIRST_COUNTS == {"runs": 29, "requirements": 18198, "ci_cases": 806797, "ci_runs": 1311},
-      "FIRST_COUNTS pins ci_runs 1311", clone.FIRST_COUNTS)
-check(clone.FIRST_CI_RUN_IDS == "9516a097e0f94a08ce2f645480ad2073ec38b71fb8bbd64051bcc470f076c109",
-      "FIRST_CI_RUN_IDS is the 12-18 record's fingerprint", clone.FIRST_CI_RUN_IDS[:12])
+# 2026-12-23: the production values (the 12-20 install), then the mechanism on the 12-20 run's values, set here
+check(clone.FIRST_COUNTS == {"runs": 32, "requirements": 22245, "ci_cases": 1190207, "ci_runs": 1538},
+      "FIRST_COUNTS pins the 12-20 install (ci_runs 1538)", clone.FIRST_COUNTS)
+check(clone.FIRST_CI_RUN_IDS == "dad1885f9747600ea5b2250876ecf7abd6b02ff65952b115a9999f23ce5d09b2",
+      "FIRST_CI_RUN_IDS is the 12-20 snapshot's fingerprint", clone.FIRST_CI_RUN_IDS[:12])
+clone.FIRST_COUNTS = {"runs": 29, "requirements": 18198, "ci_cases": 806797, "ci_runs": 1311}
 first = list(range(50000000000, 50000000000 + 1311))
 synthetic = clone.ci_run_ids_digest(counts_db(first))
 check(synthetic == clone.hashlib.sha256("\n".join(map(str, sorted(first))).encode()).hexdigest(),

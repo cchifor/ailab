@@ -13,7 +13,7 @@ Covered:
   - stubs with other sets change what is skipped;
   - a missing clone.py, or an empty CLEARED, stops with a message;
   - no bytecode is left beside it.
-- The run-id checks are unchanged: a gap, and a LAST below 32 or above the run count, fail.
+- The run-id checks: a gap, and a LAST below 35 (2026-12-23; 32 before) or above the run count, fail.
 
 usage: python3 -I test_runs_compare.py <dir holding runs-compare.py and clone.py>
 """
@@ -51,7 +51,7 @@ check({"seat_parks", "run_lease"} <= emptied and "secrets" in clone.CLEARED and 
       f"emptied {sorted(emptied)}")
 
 
-def side(park=1, last=32):
+def side(park=1, last=35):
     runs = {str(i): [i, "manual", "succeeded", f"2026-12-{10 + i % 9}T08:00:00Z", f"2026-12-{10 + i % 9}T09:00:00Z"]
             for i in range(1, last + 1)}
     return {"cols": ["id", "trigger", "status", "started_at", "finished_at"], "count": last, "runs": runs,
@@ -82,7 +82,7 @@ def hosted(**changes):
     return d
 
 
-def run(name, live=None, snap=None, host=None, last="32", ok=True, has=(), lacks=(), where=DIR):
+def run(name, live=None, snap=None, host=None, last="35", ok=True, has=(), lacks=(), where=DIR):
     global n
     n += 1
     paths = []
@@ -124,7 +124,7 @@ run("standalone without the seat park", live=side(park=0), ok=False,
     has=("live seat_parks.run_id run 31: 0 != snapshot 1",))
 # 5. other hosted differences fail
 run("hosted requirements of run 32 differ", host=hosted(requirements__run_id={
-    **{str(i): 1349 for i in range(1, 32)}, "32": 1348}), ok=False, has=("hosted requirements.run_id run 32: 1348",))
+    **{str(i): 1349 for i in range(1, 36)}, "32": 1348}), ok=False, has=("hosted requirements.run_id run 32: 1348",))
 run("hosted second-level relation outside the cleared tables differs",
     host=hosted(agent_call_members__job_id_GT_jobs__created_run={"31": 9}), ok=False,
     has=("hosted agent_call_members.job_id>jobs.created_run run 31: 9 != snapshot 10",))
@@ -174,11 +174,11 @@ left = [d for d in (stub, carried) if os.path.exists(os.path.join(d, "__pycache_
 check(not left, "no __pycache__ left beside runs-compare.py", left or "none")
 # 8. the run-id checks, unchanged
 gap = hosted()
-gap["runs"].pop("32")
-gap["runs"]["33"] = [33, "manual", "succeeded", "x", "y"]
-run("a gap on the hosted side (1-31 and 33)", host=gap, ok=False, has=("hosted run ids: missing ['32'], unexpected ['33']",))
-run("LAST below 32", last="31", ok=False, has=("LAST 31 is below 32",))
-run("LAST above the run count", last="33", ok=False, has=("run ids: missing ['33']",))
+gap["runs"].pop("35")
+gap["runs"]["36"] = [36, "manual", "succeeded", "x", "y"]
+run("a gap on the hosted side (1-34 and 36)", host=gap, ok=False, has=("hosted run ids: missing ['35'], unexpected ['36']",))
+run("LAST below 35", last="34", ok=False, has=("LAST 34 is below 35",))
+run("LAST above the run count", last="36", ok=False, has=("run ids: missing ['36']",))
 # 9. a hosted run row that differs still fails
 host = hosted()
 host["runs"]["31"] = copy.deepcopy(host["runs"]["31"])

@@ -1,16 +1,21 @@
 # Read-only, inside a SpecPulse container: per-run facts as JSON on stdout. Names, ids, states, times and counts only.
-# usage: python - live|immutable PATH < runs-collect.py
+# usage: python - live|immutable PATH [queue] < runs-collect.py   (run.sh collect runs it through BOOT)
+# stdout: the JSON; stderr: one line, sha256 of the stdout bytes
+import hashlib
 import json
 import sqlite3
 import sys
 from pathlib import Path
 
+(len(sys.argv) == 3 or len(sys.argv) == 4 and sys.argv[3] == "queue") or sys.exit("REFUSE usage: live|immutable PATH [queue]")
 mode, path = sys.argv[1], sys.argv[2]
 if mode == "live":
     from specpulse.db import connect_read_only
     db = connect_read_only(Path(path))
-else:
+elif mode == "immutable":  # a file nothing writes (staged.db)
     db = sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True)
+else:  # 2026-12-23: a changed mode must not fall back to immutable, which ignores a running database's WAL
+    sys.exit(f"REFUSE mode {mode!r}: live or immutable")
 db.execute("begin")
 q = lambda s, *a: db.execute(s, a).fetchall()
 cols = [r[1] for r in q("pragma table_info(runs)")]
@@ -79,4 +84,7 @@ if len(sys.argv) > 3 and sys.argv[3] == "queue":
         "page_access": [list(r) for r in q("select page, mode from page_access order by page")],
     }
 db.execute("commit")
-print(json.dumps(out))
+text = json.dumps(out) + "\n"
+sys.stdout.write(text)
+# 2026-12-23: the sha256 of exactly these bytes, computed where they were collected (run.sh collect records it)
+sys.stderr.write("sha256 " + hashlib.sha256(text.encode()).hexdigest() + "\n")
