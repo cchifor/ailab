@@ -50,8 +50,18 @@ Keep backup retention and any separately saved copies intact.
 ## Metrics MCP
 
 The private installation serves Streamable HTTP at `https://specpulse.chifor.me/mcp`.
-Keep the browser login separate. No keys are issued during deployment. A workspace administrator
-can enable read access and issue a scoped agent key in **Settings → Plugins → Metrics MCP**.
+Keep the browser login separate. No keys are issued during deployment. An administrator controls
+**Enabled** and **Viewers** in **Settings → Plugins → Metrics MCP**. Use **Configure** to
+review the workspace limits. An untouched policy starts with all permissions selected.
+Enabling uses the saved limits without a password prompt. Confirm any suspended workspace
+keys that can resume. New viewers have no MCP access until both switches are enabled.
+
+Generate and revoke keys in **Settings → Access → Metrics MCP**. An administrator can issue
+workspace keys and revoke any key. Viewers can manage their own keys for allowed reports.
+Turning off either switch permanently revokes viewer keys. Disabling MCP suspends workspace
+keys. Revoke them explicitly when retiring an agent. The keyring and workspace policy must
+survive an ordinary upgrade. Check the activation flag, saved limits and existing key records
+against the pre-start backup without printing any credentials.
 See the application repository's `docs/mcp.md` for client configuration and key rotation.
 
 - Keep `metrics-mcp.sops.yaml` encrypted with the cluster SOPS rule. Its Secret holds only
@@ -73,7 +83,10 @@ See the application repository's `docs/mcp.md` for client configuration and key 
   Keep the LAN admin restriction. A plain unauthenticated POST should return 401 with a Bearer
   challenge and no session cookie. GET should return 405. A 403 indicates origin or proxy issues.
   A 404 indicates the plugin is unavailable. Check the keyring mount and startup configuration.
-- For emergency shutdown set `SPECPULSE_MCP_DISABLED` to `"1"` via GitOps and confirm 404.
+- For emergency shutdown set `SPECPULSE_MCP_DISABLED` to `"1"` via GitOps in the
+  `specpulse` container's Deployment environment patch in
+  `kubernetes/apps/apps/specpulse/kustomization.yaml`. Both #173 and #169 honor this
+  setting. Confirm that the rollout completes and that `/mcp` returns 404.
   Before any restore stop schedulers, block agent access and preserve the current database.
   Use the checked restore script from the same release as the image. An older image without
   the matching restore helper can make routine backups but will refuse the restore.
@@ -82,8 +95,43 @@ See the application repository's `docs/mcp.md` for client configuration and key 
   rows. A malformed block list stops the restore. Replace the external epoch with a fresh random value in the
   encrypted keyring even when restoring an older database. Confirm all old keys are revoked and
   the workspace is disabled before removing the shutdown override. Re-enable and reissue only
-  after reviewing permissions. An image rollback to #163 retains 0033, leaves MCP unavailable
-  and prevents history clearing. Never drop the extra tables or revert to a stale keyring.
+  after reviewing permissions. Never drop the extra tables or revert to a stale keyring.
+
+### Rolling back after schema 0034
+
+Prefer a forward fix. Never serve a database upgraded to 0034 with any image older than
+#173. These images cannot enforce viewer ownership. The previous #169 binary can read
+the additive schema but predates the Quality fix in #171 and can incorrectly count
+withdrawn verification evidence as current.
+
+If rollback is unavoidable, block access, use the emergency shutdown above and stop all
+writers and schedulers. Confirm the lease, calls and queues are clear. Preserve the current state
+separately. Check backup space and keep the 35Gi PVC. Verify the pre-upgrade 0033 copy
+offline, including its migration history and MCP schema. The #173 startup script does
+not include the full staged schema checks. For an isolated recovery, pair the verified
+pre-upgrade copy with the #169 image and rendered chart pinned in this repository at
+`367e8f1800ed46cc704665fa1de55891d1d97d95` (PR #2618). Keep the emergency shutdown
+override in place throughout recovery. Follow the restore procedure above,
+including fresh epoch rotation. Reconcile later results, withdrawals, configuration and
+revocations before restoring service. Keep MCP blocked until a compatible release is
+running and the policy and key history have been verified.
+
+### Restore rehearsal for schema 0034
+
+On 2026-12-23 the published #173 image (run 205292) ran the chart backup script as UID
+10001 with a read-only root, no network and an isolated synthetic database. The #169 image
+created an enabled workspace with custom limits and a working key. The pre-start copy retained
+0033. Migrating to 0034 preserved the key, grants, limits and activation with viewers off. After
+opting in, the new reader accepted a personal key. The #169 binary opened the upgraded schema
+and verified the workspace key but rejected the personal key.
+
+The #173 script restored each of the 0033 and 0034 copies separately. Both passed integrity
+and foreign-key checks. The restored workspace was disabled, the previous epoch was blocked
+and the old keys failed authentication even when access was turned back on.
+
+In a separate isolated recovery the 0033 copy passed the offline schema checks from #175.
+The matching #169 image and chart restored the saved limits, disabled MCP, blocked the old
+epoch and revoked the key. Integrity and foreign-key checks passed.
 
 ### Restore rehearsal for schema 0033
 

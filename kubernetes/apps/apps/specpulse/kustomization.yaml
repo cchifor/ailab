@@ -291,11 +291,17 @@ images:
   # Current deployment and rollback
   # Recreate stops any active run. Check the run lease and queued requests before rollout.
   # The scheduler reads its schedule from the database. To switch to classic pages, remove SPECPULSE_UI below.
-  # #169 integrates Metrics MCP with Plugins. Both images use schema 0033 and the same keyring.
-  # Prefer a forward fix. Before rollback, block MCP, stop all schedulers and verify no run lease,
-  # unsettled calls or queued work. Check backup capacity, retain the 35Gi PVC and re-pin #167 below.
-  # Recreate stops the old replica before backup. Keys issued under #169 persist. Review and revoke
-  # unwanted keys at /settings/mcp (available in both releases) before allowing MCP access again.
+  # #173 adds migration 0034_mcp_access. Existing configured workspaces and keys retain their
+  # settings. Viewer access starts off. New personal keys end permanently on either switch off.
+  # Prefer a forward fix. Never serve schema 0034 with any image older than #173. These images
+  # cannot enforce viewer ownership. #169 also predates the Quality fix in #171. Block access,
+  # set SPECPULSE_MCP_DISABLED to "1", stop writers and schedulers, check queues and backup space,
+  # and preserve the current state. Keep the 35Gi PVC. Follow docs/runbooks/specpulse.md
+  # for isolated recovery from the verified pre-upgrade 0033 copy and key epoch rotation.
+  # Previous #169 (publish 204742, main b6c0db62f1342163dc1b2f9c169e845f4dbdffef, schema 0033)
+  # sha256:8efb824af49eaab5b0e58e70afe958bbaa5e4ac8b216112dedde1b376f98ee53
+  # Historical references only. All steps below predate 0034 and apply only to their original
+  # database versions. None applies to an upgraded workspace. #169 and #167 shared schema 0033.
   # Previous #167 (publish 204418, main 0ef985fae57475a65ee7b32c56dc2c49d9afb512, schema 0033)
   # sha256:1f60d0e5fec449751725791b80a956535107a5bd7a4d8a690fb2a6d3e9ac2808
   # #165 introduces schema 0033. The web service starts with agent access disabled and no agent keys.
@@ -480,7 +486,7 @@ images:
   # sha256:5e62bab8ec8e104bac03d0f153132082719aa435c8288a83ac418181571162fa. Never run that image on schema 0022.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:8efb824af49eaab5b0e58e70afe958bbaa5e4ac8b216112dedde1b376f98ee53 # publish run 204742, main b6c0db62f1342163dc1b2f9c169e845f4dbdffef, through #169, schema 0033
+    digest: sha256:a6fa832108e0e5c5cdad6915c86f6dd4291cb665edad762754d99e4599922571 # publish run 205292, main c89ec2615683a58ac5f8936b8f1ee6b5cecb9b10, includes #171-#174, schema 0034
 patches:
   # The private edge overwrites both forwarded headers. Keep the rendered NetworkPolicy
   # selecting the edge namespace AND edge-proxy labels, so only those pods can reach port 8000.
