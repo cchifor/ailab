@@ -132,7 +132,11 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
      stale lock, and with the helper), `probe` with both contexts, and `collect`'s digest handshake (missing,
      malformed, doubled and mismatched digests, a refusal in the pod, and a second collection).
    - All nine suites pass: eight in `python:3.12-slim`, `test_mcp_transform.py` in the image, and `test_boot.py` and
-     `test_guards.py` in both. Runs on the workstation are not evidence (its RAM defect, below); dev-worker-4's are.
+     `test_guards.py` in both. Runs on the workstation are not evidence (its RAM defect, below); dev-worker-4's are:
+     at round 9's tree `baaa23f5`, all nine passed there (115 PASS lines in `test_transfer.sh`), and it repeats them
+     at the merged tree. On dsh itself, at round 9's tree (about 18:16Z, under `env -i` with no `kubectl` and no
+     cluster variables, so the fake `kubectl` is the only one), the eight that need no image pass on its Python 3.11.2
+     and bash 5.2. The run host runs them again at `$m` (below).
 8. **`BOOT` and `collect`** (round 7):
    - every script file `run.sh` streams into a pod is checked there against its pin before it runs;
    - `run.sh collect live|staged|hosted` runs `runs-collect.py` that way, and records the JSON with the sha256 the
@@ -150,6 +154,12 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
    - `KCTX=in-cluster` and `NO_LAN_LOGIN=1` (accepted only in-cluster), for dsh.
 10. **Round 9: dsh is the run host.** The step lock records its holder's pid, and `busy` refuses while that pid still
     runs `run.sh`. `collect` records the digest before it publishes the JSON. `busy` checks Running pods only.
+11. **Round 10:**
+    - `compare live-staged|final` checks each JSON against its pod digest right before reading it;
+    - every `python3` in `run.sh` runs isolated;
+    - `pre-down` and `helper-up` print their uids;
+    - `busy` tells a vanished holder from an unreadable one, and reports a terminated helper instead of exec'ing it;
+    - the `NO_LAN_LOGIN` guard sits at the top of `postcheck`.
 
 ## Carried, and what it means this time
 
@@ -186,9 +196,10 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
        - Each runs `runs-collect.py` in the pod through the checked bootstrap below.
        - Each records `$R/<side>.json` and the sha256 the pod computed of the bytes it wrote (`$R/<side>.sha256`).
        - Each refuses if the received file is not those bytes.
-     - Their `runs` and `children` must be equal:
-       `python3 -c 'import json,sys; a,b=(json.load(open(f)) for f in sys.argv[1:]); sys.exit(0 if all(a[k]==b[k] for k in ("runs","children")) else 1)' "$R/live.json" "$R/staged.json"`.
-       `collect` refuses a side that is already collected, so every comparison uses the first collection.
+     - Their `runs` and `children` must be equal: `run.sh compare live-staged`. It first checks each JSON against
+       the pod's recorded digest, right before reading it (round 10), so a file changed on dsh's shared volume since
+       its collection refuses. `collect` refuses a side that is already collected, so every comparison uses the first
+       collection.
      - Both collections and the comparison run on dsh, the run host (below), and step 1 (`pre-down`) waits for the
        equality.
      - A difference is the source's own activity, decided online before any downtime, with a new snapshot if needed.
@@ -245,64 +256,90 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
        v1.31.4 (`/dsh-home/.local/bin`). `auth can-i` answers yes for pods, `pods/exec` and deployments in
        `specpulse-hosted`, and for `pods/exec` in `specpulse`.
      - **Before the online steps, on dsh:**
-       - the clone at `$m`, in a private directory (mode 700);
-       - `git -C <clone> diff --quiet "$m" -- scripts/specpulse-clone` (exit 0). It runs again before every step,
-         because other dsh sessions share the home volume;
-       - `probe`, which must read `PROBE OK`;
-       - `busy`, which must read `BUSY CHECK: idle`.
+       - a checkout of its own: the clone at `$m`, in `/dsh-home/.specpulse-refresh-1223/`. Every session in dsh runs
+         as the same uid, so no file mode separates them: the checks below do;
+       - the suites, under `env -i` with no `kubectl` reachable (as at 18:16Z above);
+       - `probe`, which must read `PROBE OK`, and `busy`, which must read `BUSY CHECK: idle`;
+       - **no other dsh session** during the online steps and the window. The owner is told, and `ps` in the dsh
+         container shows none before each step;
+       - **no merge that touches `kubernetes/apps/apps/dsh/**`** during the online steps and the window. The Deployment
+         is `Recreate`, so such a merge replaces the pod and kills a running step. None is open at the start, and the
+         dev-workers are told.
+     - **Before every step,** on dsh:
+       - `git update-index -q --really-refresh`, then `git diff --quiet "$m" -- scripts/specpulse-clone` (exit 0);
+       - `git status --porcelain --untracked-files=all --ignored -- scripts/specpulse-clone` lists nothing but
+         `run-$STAMP/`.
+
+       Every `python3` in `run.sh` runs isolated (`-I -B`): no import from the script's directory, no `PYTHON*`
+       variable, no bytecode. The two scripts that run in pods are checked there by `BOOT`. Against a deliberate change
+       by another session of the same uid, these checks are a tripwire, not a wall; the precondition above is the wall.
      - **Each step runs detached,** so a workstation or connection failure does not stop it:
-       `setsid nohup bash run.sh <step> > "run-$STAMP/<step>-<HHMMSS>.log" 2>&1 < /dev/null &`. Its log and exit
-       status are then read. The step records, the logs and the collected JSON stay in `run-$STAMP` on dsh's home
-       volume.
+       ```
+       mkdir -p -m 700 "run-$STAMP"
+       setsid nohup bash -c 'bash run.sh "$@"; echo "EXIT $?"' _ <step> [arg] > "run-$STAMP/<step>-<HHMMSS>.log" 2>&1 < /dev/null &
+       ```
+       - A step passed only when its log has its OK line and `EXIT 0`. A log with no `EXIT` line is an interrupted
+         step: the crash steps below.
+       - `pre-down` and `helper-up` print the uids they record (round 10), so the logs hold every record's value.
+       - The step records, the logs and the collected JSON stay in `run-$STAMP` on dsh's home volume.
      - **The program in the pods is still the reviewed one.**
        - `BOOT` (round 7) checks every script file streamed into a pod against its pin.
        - `clone.py mkstage` makes the stage, and `empty` confirms a failed transfer's removal (round 8).
 
        These now guard against a file changed on dsh, not against the PC's memory.
      - **The tests:** the nine suites are repeated on dev-worker-4 at the merged tree before the online steps.
-     - **A crash mid-window** (the dsh pod restarted, or a step died). Nothing runs again until the state is
-       established, in this order:
+     - **A crash mid-window** (the dsh pod restarted, the workstation failed, or a step died). Nothing runs again
+       until the state is established, in this order:
        1. Read-only:
           - the PRs' merge states and `main`'s head;
           - Flux's `lastAppliedRevision` and Ready for `edge-proxy` and `specpulse-hosted-app`;
           - the marker on every proxy pod;
-          - the app and helper pods.
-       2. On dsh: the `git diff` check of the run copy.
-       3. `run.sh busy`, repeated until it reads `BUSY CHECK: idle`. It takes no lock.
-          - It reads the step lock first. A step records its pid in it, and `busy` refuses while that pid still runs
-            `run.sh` on dsh. It also refuses a lock with no pid: that is a check by hand.
+          - the app and helper pods and their phases.
+       2. **The #2643 cutoff comes first.** If #2643 is merged, or a merge of it may be in flight, nothing offline runs
+          again: no `helper-up`, no `sanitize`, `install`, `rollback` or `status`. Only the after-#2643 path runs:
+          `wait-up`, the readiness check, then `postcheck` and `compare final` for the clone, or the recovery checks for
+          the original. Which of the two is in `install`'s and `status`'s logs from before `helper-down`.
+       3. On dsh: the checks "before every step".
+       4. `run.sh busy`, repeated until it reads `BUSY CHECK: idle`. It takes no lock.
+          - It reads the step lock first. A step records its pid in it.
+          - `busy` refuses:
+            - while that pid still runs `run.sh` on dsh;
+            - when the pid exists but cannot be read;
+            - when the lock holds no pid (a check by hand).
+          - A pid that is gone, or that now runs something else, is a stale lock.
           - Then, through `BOOT`, in the Running source, app and helper pods, it looks for any other process that runs
-            under `BOOT`, names a stage path (the receiver), or holds a stage file open. A process it cannot read
-            counts as running.
+            under `BOOT`, names a stage path (the receiver), or holds a stage file open. A process it cannot read counts
+            as running.
+            - This also catches what a killed holder leaves behind: its `kubectl` children's pod-side processes (the
+              receiver, the source's `cat`, a `BOOT` step).
+            - A helper that is not Running (it has `restartPolicy: Never` and a 3-hour deadline) is reported, not
+              exec'd.
           - A Running pod it cannot exec into is a stop and decide, not a wait.
-       4. If an owner-tool merge was interrupted (on the workstation), its one-shot token's revocation is proven
-          (`docs/runbooks/owner-credentials.md:175-177`), and a token left behind is deleted. The PR's merge state
-          decides the next step.
-       5. The records. `record` does not fsync (`run.sh:35`), so each is compared with the step logs, which print every
-          digest and uid. Then the stale lock (`busy` said so) is removed.
-       6. The helper:
-          - a lost or damaged `helper-uid`: `helper-down`, then `helper-up`;
+       5. If an owner-tool merge was interrupted (on the workstation), its one-shot token is proven gone. The proof is
+          the database no longer listing it, and, when the value is still known, its next use answering 401. When the
+          value was lost with the process, the database's answer alone is the proof, as the tool's own `revoke` accepts
+          (`scripts/gitea-owner-merge.sh:530-545`). A token left behind is deleted. The PR's merge state decides the
+          next step.
+       6. The records. `record` does not fsync (`run.sh:35`), so each is compared with the step logs, which print every
+          digest and uid. Then the stale lock (`busy` said so) is removed: `rm "$R/lock/pid" && rmdir "$R/lock"`.
+       7. Before #2643 only, the helper:
+          - a lost or damaged `helper-uid`, or a helper that is not Running: `helper-down`, then `helper-up`;
           - the app at 0 and no helper: `helper-up` (it needs `precheck-ok` and `old-uid`).
-       7. Then `status`, before #2643 only. After #2643, the app writes the workspace, and `status` can read `neither`.
-          There, the checkpoint comment below decides. `status` shows `| before/ yes|no | rollback temp yes|no`.
-     - **Checkpoint comments, and the owner as the fallback.** Before each of the four merges, the operator posts on
-       that PR the facts that make it ready:
-       - #2640: the online gates, `pre-down` OK and the live and staged equality;
-       - #2642: the marker on (all checks), and the second `pre-down` OK;
-       - #2643, the decision recorded before the scale-up:
-         - `INSTALL OK <digest>` and `status` `published | clone`, or the recovery path's `original`;
-         - `helper-down`, and no pod on the claims;
-         - identity Ready, and the four checks;
-       - #2641: `postcheck` (or the recovery checks), `runs-compare.py`, the worker's health, and sign-in.
 
-       If the workstation does not come back within 30 minutes:
-       - The owner merges only a PR whose checkpoint comment is posted, in the Gitea UI with the owner's own account.
-         The PRs' protections apply.
-       - The steps after the last merged PR run on dsh from this plan, by the owner or an agent in dsh. Its UI is a
-         browser, and so is the LAN check.
-       - Without a checkpoint comment, the state holds. Behind the marker, visitors get the scheduled page, and
-         nothing but the admin tier reaches the app.
-       - With the marker on and the original app up (#2640 merged, #2642 not), the hold is step 3's case (c).
+          Then `status`. It shows `| before/ yes|no | rollback temp yes|no`.
+       8. **Killed during `transfer`:** the trap did not run, and the unsanitized `staged.db` may be left. After
+          `busy` reads idle: `cleanup-target`, `cleanup-source`, then a new STAMP.
+     - **The fallback is a hold.** After each of the four merges, the operator posts on the next PR a status comment:
+       the STAMP, the step reached, its head SHA, and the last records (`d0`, `old-uid`, `helper-uid`, the install
+       digest). These are a record for the owner, not an authorization to merge.
+       - If the workstation does not come back within 30 minutes, the window holds as it stands. A step already
+         running on dsh finishes on its own. Behind the marker, visitors get the scheduled page, and nothing but the
+         admin tier reaches the app.
+       - Nothing is merged from a browser. The merge gates (the four checks, with the owner tool's dry run) need an
+         operator's host with the owner tool and the forge credential: the workstation once it is back, or another one
+         the owner sets up.
+       - The work continues from the crash steps above. Anything else, including ending the outage another way, is an
+         owner decision.
    - **The scale-up (new this time: on 12-20 it was made on the scale-down's merge commit during the window, while
      the helper worked):**
      - **Retargeted right after the scale-down merges,** not after `install`. Its base moves to `main`; the owner tool
@@ -368,7 +405,8 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
           - **(c) The marker is confirmed on.** The second `pre-down` refused (a sign-up is provisioning), or something
             else stopped the refresh. Either wait for provisioning to end and run `pre-down` again, or stop: the
             worker's health (step 6), sign-in through the admin LAN bypass, then #2641 and the marker check (off).
-     4. #2642 merged, `wait-down`, `helper-up`, `sanitize`, `smoke`, `install`, `helper-down`;
+     4. #2642 merged, `wait-down`, `helper-up`, `sanitize`, `smoke`, `install`, then `status` (it must read
+        `published | clone`), then `helper-down`;
      5. identity Ready first: the `specpulse-hosted-identity` Kustomization Ready, and the `identity` and
         `sp-identity-pg` pods Ready. Then:
         - #2643 merged;
@@ -377,7 +415,7 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
         - `postcheck` on dsh (`NO_LAN_LOGIN=1`), then its LAN `/login` 200 from the workstation;
         - `run.sh collect hosted` (the installed workspace, through `BOOT`; `hosted.json` and its pod-computed
           digest);
-        - then `python3 -I "$CLONE_DIR/runs-compare.py" "$R/live.json" "$R/staged.json" "$R/hosted.json" 35 33`.
+        - then `run.sh compare final`: the three digests, then `runs-compare.py live staged hosted 35 33`.
      6. **the worker's health and sign-in, before the marker comes off** (the runbook's "before any sign-in test"):
         - `logs -c provision --tail=100` has no `Provisioning deferred` line;
         - the enrollment stages in `/control/identity.db` (read-only) are all `ready` or `disabled` (today: 13

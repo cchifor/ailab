@@ -11,8 +11,10 @@
 #   after (app up):     wait-up | postcheck | cleanup | cleanup-source | cleanup-target (a failed transfer only)
 #   any time:           collect live|staged|hosted (runs-collect.py; staged after transfer, hosted with the app up)
 #                       probe | busy (read-only, no step lock: busy answers while a crashed step's lock is still there)
-# KCTX: the kube context, default admin@ai (the workstation's). KCTX=in-cluster uses the pod's own service account: dsh,
-#   the window's fallback host (plan 2026-12-23, "If the workstation does not come back").
+#                       compare live-staged|final (each JSON checked against its pod digest right before it is read)
+# KCTX: the kube context, default admin@ai. KCTX=in-cluster uses the pod's own service account: dsh, the run host
+#   (plan 2026-12-23, "The run host is dsh"). Every python3 here runs isolated (-I: no imports from the script's
+#   directory, no PYTHON* variables), since other dsh sessions share the home volume.
 # The scale-down and scale-up are reviewed Git commits (runbook "Maintenance scale-down"), not steps here.
 # Each step requires the previous one's record in $R (bound to the snapshot digest d0); one step runs at a time.
 set -euo pipefail
@@ -42,9 +44,9 @@ kj() { local out; out=$("${K[@]}" "$@" -o json) || die "kubectl $*"; printf '%s'
 one_pod() {
   local ns=$1 lbl=$2 cs=$3 inits=$4 list name uid
   list=$(kj -n "$ns" get pod -l "$lbl")
-  name=$(printf '%s' "$list" | python3 -c 'import json,sys; i=json.load(sys.stdin)["items"]; print(i[0]["metadata"]["name"] if len(i)==1 else "")')
+  name=$(printf '%s' "$list" | python3 -I -c 'import json,sys; i=json.load(sys.stdin)["items"]; print(i[0]["metadata"]["name"] if len(i)==1 else "")')
   [ -n "$name" ] || die "want exactly one $ns pod"
-  uid=$(kj -n "$ns" get pod "$name" | python3 "$D/podcheck.py" pod "$cs" "$inits") || die "$ns pod $name"
+  uid=$(kj -n "$ns" get pod "$name" | python3 -I -B "$D/podcheck.py" pod "$cs" "$inits") || die "$ns pod $name"
   echo "$name $uid"
 }
 src_pod() { read -r SP SP_UID < <(one_pod $NS_S $L_S specpulse -); [ -n "${SP:-}" ] || die "source pod"; }
@@ -52,20 +54,20 @@ tgt_pod() { read -r TP TP_UID < <(one_pod $NS_T $L_T web,provision prepare); [ -
 # the window: Deployment desired 0 and observed, no app pod, nobody but the helper (if given) mounts the claims
 exclusive() {
   local allowed=${1:--} n
-  kj -n $NS_T get deploy specpulse-hosted | python3 "$D/podcheck.py" deploy0 >/dev/null || die "deployment not at 0"
-  n=$(kj -n $NS_T get pod -l $L_T | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["items"]))') || die "app pod listing"
+  kj -n $NS_T get deploy specpulse-hosted | python3 -I -B "$D/podcheck.py" deploy0 >/dev/null || die "deployment not at 0"
+  n=$(kj -n $NS_T get pod -l $L_T | python3 -I -c 'import json,sys; print(len(json.load(sys.stdin)["items"]))') || die "app pod listing"
   [ "$n" = 0 ] || die "$n app pod(s) exist"
-  kj -n $NS_T get pod | python3 "$D/podcheck.py" claims "$allowed" >/dev/null || die "claims in use"
+  kj -n $NS_T get pod | python3 -I -B "$D/podcheck.py" claims "$allowed" >/dev/null || die "claims in use"
 }
 helper_ok() {
   local uid
-  uid=$(kj -n $NS_T get pod $HELPER | python3 "$D/podcheck.py" pod helper -) || die "helper pod"
+  uid=$(kj -n $NS_T get pod $HELPER | python3 -I -B "$D/podcheck.py" pod helper -) || die "helper pod"
   [ "$uid" = "$(cat "$R/helper-uid")" ] || die "helper pod was replaced"
   exclusive "$uid"
 }
-# 2026-12-23, the run host's RAM defect (plan 2026-12-23, "The workstation's RAM defect"): a script streamed into a pod
-# runs there only if the pod's own sha256 of the bytes it received is the reviewed file's. A bit flipped on the way (or
-# in this host's copy) refuses instead of running changed code. test_boot.py pins these to the files and runs BOOT.
+# 2026-12-23 (plan 2026-12-23, rounds 7 and 9): a script streamed into a pod runs there only if the pod's own sha256 of
+# the bytes it received is the reviewed file's. A changed byte on the way, or in the run host's copy (dsh's home volume
+# is shared with its other sessions), refuses instead of running changed code. test_boot.py pins these to the files and runs BOOT.
 CLONE_SHA256=a87dc77244097284a612de57a2ded627f3a40168ce2871503627b9ab901079a0
 COLLECT_SHA256=2bed27fd4a0079b98b875d125e39b68c6f5514d2d04b6cd7e36a52d8c195f3bb
 # BOOT runs the received bytes as `python -` would: sys.argv ["-", ...], __name__ "__main__", __file__ "<stdin>".
@@ -182,7 +184,7 @@ pre-down)  # just before merging the scale-down: record the running pod; nothing
   need precheck-ok; tgt_pod
   tgt pending
   record old-uid "$TP_UID"
-  echo "PRE-DOWN OK: old app pod $TP"
+  echo "PRE-DOWN OK: old app pod $TP uid $TP_UID"  # the uid recorded, in the step's log too
   ;;
 wait-down)
   for _ in $(seq 180); do
@@ -195,15 +197,15 @@ wait-down)
 helper-up)
   need precheck-ok; [ -s "$R/old-uid" ] || die "pre-down has not run for this STAMP (wait-up needs its record)"
   exclusive -
-  n=$(kj -n $NS_T get pod --field-selector metadata.name=$HELPER | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["items"]))')
+  n=$(kj -n $NS_T get pod --field-selector metadata.name=$HELPER | python3 -I -c 'import json,sys; print(len(json.load(sys.stdin)["items"]))')
   [ "$n" = 0 ] || die "a helper pod already exists (helper-down, then helper-up)"
   "${K[@]}" apply -f "$D/helper.yaml" || die "helper apply"
   # two iSCSI attaches and possibly an image pull on a new node
   "${K[@]}" -n $NS_T wait --for=condition=Ready "pod/$HELPER" --timeout=600s || die "helper not ready in 600 s: helper-down, then helper-up"
-  uid=$(kj -n $NS_T get pod $HELPER | python3 "$D/podcheck.py" pod helper -) || die "helper pod"
+  uid=$(kj -n $NS_T get pod $HELPER | python3 -I -B "$D/podcheck.py" pod helper -) || die "helper pod"
   record helper-uid "$uid"
   exclusive "$uid"
-  echo "HELPER UP"
+  echo "HELPER UP uid $uid"
   ;;
 sanitize) need transfer-ok; hlp pending; hlp sanitize "$STAGE/staged.db" "$STAGE/sanitized.db" "$STAGE/manifest.json" "$(cat "$R/d0")" ;;
 smoke)    need transfer-ok; hlp smoke "$STAGE" ;;
@@ -219,15 +221,16 @@ helper-down)
 wait-up)
   old=$(cat "$R/old-uid"); [ -n "$old" ] || die "no old uid"
   for _ in $(seq 180); do
-    if res=$(kj -n $NS_T get pod -l $L_T | python3 "$D/podcheck.py" ready-new "$old" 2>/dev/null); then
+    if res=$(kj -n $NS_T get pod -l $L_T | python3 -I -B "$D/podcheck.py" ready-new "$old" 2>/dev/null); then
       record new-pod "$res"
       echo "UP: new pod uid ${res%% *}, 2/2 ready, web 0 restarts, on the pinned image, started ${res##* }"; exit 0
     fi
     sleep 5
   done
-  kj -n $NS_T get pod -l $L_T | python3 "$D/podcheck.py" ready-new "$old"
+  kj -n $NS_T get pod -l $L_T | python3 -I -B "$D/podcheck.py" ready-new "$old"
   ;;
 postcheck)
+  [ "${NO_LAN_LOGIN:-}" != 1 ] || [ "${KCTX:-}" = in-cluster ] || die "NO_LAN_LOGIN=1 is for the in-cluster run host only"
   tgt_pod
   uid= started=
   read -r uid started < "$R/new-pod" || true  # record writes no trailing newline, so read returns 1 at EOF
@@ -236,10 +239,9 @@ postcheck)
   sleep 30  # the poll loop ticks every ready workspace every 5 s
   tgt postcheck "$STAGE" "$started"
   # NO_LAN_LOGIN=1: from dsh, whose traffic leaves as a node address outside the edge's admin tier (the scheduled 503
-  # while the marker is on); the owner's browser makes this check there
+  # while the marker is on); the workstation makes this check, inside the tier
   lan="LAN /login 200"
-  [ "${NO_LAN_LOGIN:-}" != 1 ] || [ "${KCTX:-}" = in-cluster ] || die "NO_LAN_LOGIN=1 is for the in-cluster run host only"
-  if [ "${NO_LAN_LOGIN:-}" = 1 ]; then lan="LAN /login SKIPPED (NO_LAN_LOGIN=1, the owner's browser makes it)"; echo "$lan"
+  if [ "${NO_LAN_LOGIN:-}" = 1 ]; then lan="LAN /login SKIPPED (NO_LAN_LOGIN=1, the workstation makes it)"; echo "$lan"
   else
     code=$(curl -s -o /dev/null -w '%{http_code}' --resolve specpulse.ai:443:192.168.0.51 https://specpulse.ai/login) || die "curl"
     [ "$code" = 200 ] || die "LAN /login $code"
@@ -281,7 +283,7 @@ collect)  # read-only: runs-collect.py through BOOT -> $R/<side>.json, and the s
   record "$side.sha256" "$pod_sha"; mv "$R/$side.json.tmp" "$R/$side.json"
   echo "COLLECT OK $side $pod_sha"
   ;;
-probe)  # read-only: the target pod is found, and clone.py runs there through BOOT (the fallback host's check)
+probe)  # read-only: the target pod is found, and clone.py runs there through BOOT (the run host's check)
   tgt_pod; tgt free /data 1; echo "PROBE OK $TP"
   ;;
 busy)  # read-only, no lock (crash recovery): may a step still be running in the source, the app or the helper?
@@ -290,19 +292,37 @@ busy)  # read-only, no lock (crash recovery): may a step still be running in the
   if [ -d "$R/lock" ]; then
     hp=$(cat "$R/lock/pid" 2>/dev/null || true)
     if ! [[ "$hp" =~ ^[0-9]+$ ]]; then die "the lock has no holder pid: check by hand that no run.sh step runs on this host"
-    elif tr '\0' ' ' < "/proc/$hp/cmdline" 2>/dev/null | grep -q 'run\.sh'; then die "the step holding the lock (pid $hp) is still running on this host"
-    else echo "lock: stale (its holder, pid $hp, is gone)"; fi
+    elif [ ! -e "/proc/$hp" ]; then echo "lock: stale (its holder, pid $hp, is gone)"
+    elif ! cl=$( { tr '\0' ' ' < "/proc/$hp/cmdline"; } 2>/dev/null ); then die "the lock's holder pid $hp exists but cannot be read: check by hand"
+    elif grep -q 'run\.sh' <<< "$cl"; then die "the step holding the lock (pid $hp) is still running on this host"
+    else echo "lock: stale (pid $hp now runs something else: ${cl:0:60})"; fi
   fi
   b=0
   for spec in "$NS_S $L_S specpulse" "$NS_T $L_T web"; do
     read -r ns lbl c <<< "$spec"
-    names=$(kj -n "$ns" get pod -l "$lbl" | python3 -c 'import json,sys; print(" ".join(i["metadata"]["name"] for i in json.load(sys.stdin)["items"] if i.get("status", {}).get("phase") == "Running"))') || die "$ns pod listing"
+    names=$(kj -n "$ns" get pod -l "$lbl" | python3 -I -c 'import json,sys; print(" ".join(i["metadata"]["name"] for i in json.load(sys.stdin)["items"] if i.get("status", {}).get("phase") == "Running"))') || die "$ns pod listing"
     for p in $names; do py "$ns" "$p" "$c" busy || b=1; done
   done
-  n=$(kj -n $NS_T get pod --field-selector metadata.name=$HELPER | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["items"]))') || die "helper listing"
-  [ "$n" = 0 ] || py $NS_T $HELPER helper busy || b=1
+  hs=$(kj -n $NS_T get pod --field-selector metadata.name=$HELPER | python3 -I -c 'import json,sys; print(" ".join(i.get("status", {}).get("phase", "?") for i in json.load(sys.stdin)["items"]))') || die "helper listing"
+  for ph in $hs; do
+    if [ "$ph" = Running ]; then py $NS_T $HELPER helper busy || b=1
+    else echo "helper pod $ph: nothing runs in it (before #2643: helper-down, then helper-up, replaces it)"; fi
+  done
   [ "$b" = 0 ] || die "a step may still be running, or a pod could not be checked (above): wait, then busy again"
   echo "BUSY CHECK: idle"
+  ;;
+compare)  # on the run host: each JSON must still be the bytes the pod digested, right before it is read
+  chk() { [ -s "$R/$1.json" ] && [ -s "$R/$1.sha256" ] || die "no $1 collection"
+          [ "$(sha256sum < "$R/$1.json" | cut -d' ' -f1)" = "$(cat "$R/$1.sha256")" ] || die "$1.json is not the collected bytes"; }
+  case "${2:-}" in
+    live-staged) chk live; chk staged
+      python3 -I -c 'import json,sys; a,b=(json.load(open(f)) for f in sys.argv[1:]); sys.exit(0 if all(a[k]==b[k] for k in ("runs","children")) else 1)' "$R/live.json" "$R/staged.json" || die "live and staged differ (runs or children)"
+      echo "COMPARE OK live = staged (runs, children)" ;;
+    final) chk live; chk staged; chk hosted
+      python3 -I -B "$D/runs-compare.py" "$R/live.json" "$R/staged.json" "$R/hosted.json" 35 33 || die "runs-compare"
+      echo "COMPARE OK final" ;;
+    *) die "compare live-staged|final" ;;
+  esac
   ;;
 cleanup) tgt_pod; tgt cleanup "$STAGE" ;;
 cleanup-source)  # after a failed snapshot/scan/transfer: the source temp copy

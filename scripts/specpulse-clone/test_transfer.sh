@@ -7,7 +7,7 @@
 # Run in a python:3.12 container: bash test_transfer.sh <dir of run.sh, clone.py, podcheck.py>
 set -uo pipefail
 SRC=$1
-W=$(mktemp -d); mkdir -p "$W/bin" "$W/clone"; cp "$SRC"/run.sh "$SRC"/clone.py "$SRC"/podcheck.py "$SRC"/runs-collect.py "$W/clone/"
+W=$(mktemp -d); mkdir -p "$W/bin" "$W/clone"; cp "$SRC"/run.sh "$SRC"/clone.py "$SRC"/podcheck.py "$SRC"/runs-collect.py "$SRC"/runs-compare.py "$W/clone/"
 D0=$(printf 'a%.0s' $(seq 64))
 export CLONE_PIN=$(sed -n 's/^CLONE_SHA256=\([0-9a-f]\{64\}\)$/\1/p' "$SRC/run.sh")
 [ -n "$CLONE_PIN" ] || { echo "FAIL no CLONE_SHA256 in run.sh"; exit 1; }
@@ -190,7 +190,21 @@ expect "a locked step releases the lock and its pid file" nolock
 stamp=20261215T000049Z; R=$W/clone/run-$stamp; mkdir -p "$R"; export FAKELOG=$W/log-$stamp; : > "$FAKELOG"
 OUT=$(PODPHASE=Failed SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" busy 2>&1); RC=$?
 expect "busy: pods that are not Running are skipped" bash -c "[ $RC = 0 ] && ! grep -q '^BUSY ' '$FAKELOG'"
-# probe, and KCTX (dsh, the fallback host, runs with KCTX=in-cluster: no --context)
+: > "$FAKELOG"
+OUT=$(HELPERPOD=yes PODPHASE=Failed SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" busy 2>&1); RC=$?
+expect "busy: a terminated helper is not exec'd, and says what replaces it" bash -c "[ $RC = 0 ] && ! grep -q '^BUSY ' '$FAKELOG' && grep -q 'helper pod Failed: nothing runs in it' <<< \"\$1\"" _ "$OUT"
+# a step holds the lock with its own pid while it runs (wait-down polls; the fake never shows the deployment at 0)
+stamp=20261215T010059Z; R=$W/clone/run-$stamp; mkdir -p "$R"; export FAKELOG=$W/log-$stamp; : > "$FAKELOG"
+SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" wait-down > /dev/null 2>&1 & held=$!
+for _ in $(seq 50); do [ -s "$R/lock/pid" ] && break; sleep 0.1; done
+expect "a running step records its own pid in the lock" bash -c "[ \"\$(cat '$R/lock/pid')\" = $held ]"
+OUT=$(SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" busy 2>&1); RC=$?
+expect "busy while that step runs: refuses, naming it" bash -c "[ $RC != 0 ] && grep -q '(pid $held) is still running' <<< \"\$1\"" _ "$OUT"
+kill -9 "$held"; wait "$held" 2>/dev/null
+OUT=$(SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" busy 2>&1); RC=$?
+expect "busy after that step was killed: the lock is stale" bash -c "[ $RC = 0 ] && grep -q 'lock: stale' <<< \"\$1\"" _ "$OUT"
+rm -f "$R/lock/pid"; rmdir "$R/lock"
+# probe, and KCTX (dsh, the run host, runs with KCTX=in-cluster: no --context)
 for c in default in-cluster; do
   if [ "$c" = default ]; then stamp=20261215T000051Z; else stamp=20261215T000052Z; fi
   R=$W/clone/run-$stamp; mkdir -p "$R"; export FAKELOG=$W/log-$stamp; : > "$FAKELOG"
@@ -219,6 +233,19 @@ for c in missing malformed duplicate mismatch fails; do
   expect "collect, digest $c: lock released" nolock
 done
 expect "collect, a refusal in the pod: its reason is shown" has "REFUSE mode 'life'"
+# compare: each JSON checked against its recorded pod digest right before it is read
+stamp=20261215T000053Z; R=$W/clone/run-$stamp; export FAKELOG=$W/log-$stamp; printf '%s' "$D0" > "$R/transfer-ok"
+OUT=$(COLLECT=ok SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" collect staged 2>&1); RC=$?
+expect "collect staged: exit 0" test "$RC" -eq 0
+OUT=$(SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" compare live-staged 2>&1); RC=$?
+expect "compare live-staged: equal" bash -c "[ $RC = 0 ] && grep -q 'COMPARE OK live = staged' <<< \"\$1\"" _ "$OUT"
+cp "$R/live.json" "$W/live.keep"; printf ' ' >> "$R/live.json"
+OUT=$(SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" compare live-staged 2>&1); RC=$?
+expect "compare: a JSON changed since its collection refuses" bash -c "[ $RC != 0 ] && grep -q 'live.json is not the collected bytes' <<< \"\$1\"" _ "$OUT"
+cp "$W/live.keep" "$R/live.json"
+OUT=$(SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" compare final 2>&1); RC=$?
+expect "compare final without hosted: refuses" bash -c "[ $RC != 0 ] && grep -q 'no hosted collection' <<< \"\$1\"" _ "$OUT"
+expect "compare: lock released" nolock
 # scan needs SCAN_PRIOR (2026-12-20): unset, empty or blank refuses before reaching a pod, and records nothing
 fresh() { n=$((n + 1)); stamp=20261215T0000${n}Z; R=$W/clone/run-$stamp; mkdir -p "$R"; printf '%s' "$D0" > "$R/d0"
   export FAKELOG=$W/log-$stamp; : > "$FAKELOG"; }
