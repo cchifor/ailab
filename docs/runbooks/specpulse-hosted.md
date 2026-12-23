@@ -1214,6 +1214,31 @@ start check) and #155 (the Quality pages).
   no new table or settings field. The re-pin PR also reverts `IMAGE` in `scripts/tests/test_specpulse_hosted_phase2.py`,
   or its CI fails. The restore point covers a data problem.
 
+2026-12-23 (owner: "Release the latest version, including the database changes (new runs and features) of
+specpulse.chifor.me to specpulse.ai"): moved from `16e7e3c0` (specpulse `1abd7ac5`, #155) to `80bb608e` (specpulse
+`682200b2`, #157 to #183, publish run 206621). That is the standalone's build since its roll at 15:08Z the same day
+(ailab #2635). The data refresh that follows needs one image on both sides.
+- Migrations 0031 to 0035 run on each workspace's next open. All are additive:
+  - 0031 `quality_receipts` and `quality_poll`;
+  - 0032 `quality_defaults`, one row (`risk` when the workspace has runs);
+  - 0033 Metrics MCP: `mcp_config` (one row, `enabled` 0), `mcp_keys`, `mcp_step_up`, `mcp_audit` and
+    `metric_publications`, with three triggers on `settings` that disable MCP when the repository sources change;
+  - 0034 MCP viewer access: two columns on `mcp_keys`, one on `mcp_config`, and triggers on `users`, `mcp_config` and
+    `mcp_keys` that end personal keys. Its one `UPDATE` widens the grants only of an untouched, disabled policy;
+  - 0035 the index `test_results_file` on `test_results(set_id, file, n)`.
+- `compose.hosted.yaml` is unchanged. In `src/specpulse/hosted`, only `gateway.py` changes:
+  - it installs the server plugins (Metrics MCP, at `/mcp`) on the hosted app;
+  - it keeps the broker's `auth_time`, which MCP's administrative actions require to be under five minutes old.
+- **Metrics MCP stays unavailable on specpulse.ai.** No keyring is mounted (`SPECPULSE_MCP_KEYS_FILE` is unset), and
+  specpulse `docs/mcp.md` says a missing keyring at startup leaves MCP unavailable. Each workspace's `mcp_config` also
+  starts disabled. Offering MCP on the public app means a keyring Secret, the env and a workspace admin's switch: a
+  separate decision.
+- The restore point was taken before the merge, as above: `/data/.pre-roll-20261223-80bb608e`, `ok` at
+  `0030_repository_quality` (15:58:33Z; 3,112,517,632 B, sha256 `948b7053…`). The hosted app was idle: no run,
+  request, lease or open Quality job, and all 13 members `ready`. Going back to `16e7e3c0` needs the workspace restored
+  from it.
+- `customers` grows from 40Gi to 60Gi in the same PR, for the refresh's free-space check (`pvc.yaml`).
+
 ## The kartra.com workspace: analyses with the standalone's keys
 
 Enabled 2026-12-15, 14:37Z to 14:39Z (owner: "Enable analysis for kartra on specpulse.ai. Use the same keys that are
