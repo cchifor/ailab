@@ -492,9 +492,13 @@ images:
   # pre-upgrade schema 0020 backup. Preserve the current database and review later writes before any restore.
   # Restore that backup in maintenance with the previous image (main 7db6768, publish run 188637, schema 0020)
   # sha256:5e62bab8ec8e104bac03d0f153132082719aa435c8288a83ac418181571162fa. Never run that image on schema 0022.
+  #
+  # Quality over time (#178) uses the existing history on schema 0034.
+  # For rollback to #179, keep the 35Gi PVC and follow docs/runbooks/specpulse.md.
+  # Previous #179 image sha256:a9cfe5c957c26834272aba180482d47820617976bf2fbfb04d602d50dd73faf1
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:a9cfe5c957c26834272aba180482d47820617976bf2fbfb04d602d50dd73faf1 # publish run 206186, main ed4d5eb2f6a64864ffc1a046d66131834e8a807f, includes #179, schema 0034
+    digest: sha256:ce5a2bfc512033e59e5301e49b649392728f11ec156096c2014916061db4b5a6 # publish run 206366, main 65d1caa9c00520e6c18b75519619c71b9c03ba8b, includes #178, #179, #180, schema 0034
 patches:
   # The private edge overwrites both forwarded headers. Keep the rendered NetworkPolicy
   # selecting the edge namespace AND edge-proxy labels, so only those pods can reach port 8000.
