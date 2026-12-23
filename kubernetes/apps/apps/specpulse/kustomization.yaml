@@ -296,7 +296,7 @@ images:
   # Before rollback to #173, confirm no staged restore, active lease, calls or pending jobs,
   # and verify backup capacity. Keep the 35Gi PVC. Re-pin #173 through GitOps with Recreate.
   # Do not use #173 for a staged restore. See docs/runbooks/specpulse.md for recovery.
-  # Previous #173 (publish 205292, main c89ec2615683a58ac5f8936b8f1ee6b5cecb9b10, schema 0034)
+  # Previous #173 (publish 205292, main c89ec2615683a58ac5f8936b8f1ee6b5cecb9b10, includes #171-#174, schema 0034)
   # sha256:a6fa832108e0e5c5cdad6915c86f6dd4291cb665edad762754d99e4599922571
   # Historical migration notes and recovery for databases predating #173 follow.
   # #173 adds migration 0034_mcp_access. Existing configured workspaces and keys retain their
