@@ -90,6 +90,10 @@ spec:
             # standalone's. The proxy CIDR is trusted only because specpulse-hosted-from-edge admits nothing but the edge
             # namespace AND the edge-proxy pod label on 8000 (networkpolicies.yaml). The edge's edge_upstream overwrites
             # X-Real-IP and X-Forwarded-Proto. 10.244.0.0/16 is the pod CIDR, as for the standalone (apps/specpulse).
+            # Known limit (edge, not this app): the tunnel listener takes the client address from CF-Connecting-IP when
+            # the request comes from the pod CIDR (Caddyfile `servers :8080`). So a pod that reaches it can choose the
+            # X-Real-IP seen here. That affects only MCP's pre-authentication per-address limiter, never the bearer check.
+            # Public, key-protected (owner, 2026-12-23): specpulse.ai is published through the tunnel.
             - { name: SPECPULSE_MCP_KEYS_FILE, value: /run/secrets/keyring.json }
             - { name: SPECPULSE_MCP_PROXY, value: 10.244.0.0/16 }
             - { name: SPECPULSE_MCP_DISABLED, value: "0" }

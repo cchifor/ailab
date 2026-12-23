@@ -380,6 +380,22 @@ class Phase2(unittest.TestCase):
         init = mutated(lambda s: s["initContainers"][0].setdefault("volumeMounts", []).append(
             {"name": "secrets-web", "mountPath": "/run/secrets", "readOnly": True}))
         self.assertNotEqual(secret_mounts(init), secret_mounts(app))
+        # the Metrics MCP keyring reaching the provision container is a different map
+        leaked = mutated(lambda s: vol(s, "secrets-provision")["projected"]["sources"].append(
+            {"secret": {"name": MCP, "items": [{"key": "keyring.json", "path": "keyring.json"}]}}))
+        self.assertNotEqual(secret_mounts(leaked), secret_mounts(app))
+
+    def test_metrics_mcp_env_is_web_only_and_reads_the_projected_keyring(self):
+        env = {c["name"]: {e["name"]: e.get("value") for e in c.get("env", [])} for c in self.pods()["app"]["containers"]}
+        self.assertEqual(env["web"]["SPECPULSE_MCP_KEYS_FILE"], "/run/secrets/keyring.json")
+        self.assertIn((MCP, "keyring.json", "keyring.json"), EXPECTED_SECRETS["web"])
+        self.assertEqual(env["web"]["SPECPULSE_MCP_PROXY"], "10.244.0.0/16")
+        self.assertEqual(env["web"]["SPECPULSE_MCP_DISABLED"], "0")
+        for name, values in env.items():
+            # hosted takes the MCP origin from SP_ORIGIN (hosted/gateway.py); an explicit one would be ignored or wrong
+            self.assertNotIn("SPECPULSE_MCP_ORIGIN", values, name)
+            if name != "web":
+                self.assertFalse([k for k in values if k.startswith("SPECPULSE_MCP_")], name)
 
     def test_the_install_credential_is_the_one_keycloak_reads(self):
         kc = self.find("Deployment", "identity")["spec"]["template"]["spec"]["containers"][0]
@@ -445,7 +461,7 @@ class Phase2(unittest.TestCase):
         self.assertRegex(renamed["metadata"]["name"], INSTALL_JOB)
         self.assertNotRegex("install", INSTALL_JOB)
 
-    def test_a_policy_or_google_edit_has_a_pod_template_revision_to_bump(self):
+    def test_a_policy_google_or_keyring_edit_has_a_pod_template_revision_to_bump(self):
         ann = self.app()["spec"]["template"]["metadata"]["annotations"]["ailab.io/config-revision"]
         self.assertRegex(ann, r"[0-9]+")
 
