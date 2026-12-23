@@ -1233,11 +1233,17 @@ specpulse.chifor.me to specpulse.ai"): moved from `16e7e3c0` (specpulse `1abd7ac
   specpulse `docs/mcp.md` says a missing keyring at startup leaves MCP unavailable. Each workspace's `mcp_config` also
   starts disabled. Offering MCP on the public app means a keyring Secret, the env and a workspace admin's switch: a
   separate decision.
+  - **Checked after the roll:**
+    - the new web log has the line `Metrics MCP unavailable` (`server_plugins/metrics_mcp/transport.py`);
+    - `POST /mcp` from the LAN does not answer 2xx;
+    - each workspace's `mcp_config` has `enabled` 0 and `mcp_keys` is empty.
 - The restore point was taken before the merge, as above: `/data/.pre-roll-20261223-80bb608e`, `ok` at
   `0030_repository_quality` (15:58:33Z; 3,112,517,632 B, sha256 `948b7053…`). The hosted app was idle: no run,
-  request, lease or open Quality job, and all 13 members `ready`. Going back to `16e7e3c0` needs the workspace restored
-  from it.
-- `customers` grows from 40Gi to 60Gi in the same PR, for the refresh's free-space check (`pvc.yaml`).
+  request, lease or open Quality job, and all 13 members `ready`.
+- **Going back to `16e7e3c0`** needs EVERY workspace restored from the restore point, because the migrations run on
+  each one's next open. Today that is one workspace, kartra.com.
+- **`customers` grows from 40Gi to 60Gi** in the same PR, for the refresh's free-space check (`pvc.yaml`). A rollback
+  does not undo it: a claim never shrinks, so `pvc.yaml` stays at 60Gi in any re-pin PR.
 
 ## The kartra.com workspace: analyses with the standalone's keys
 
