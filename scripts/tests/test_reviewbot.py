@@ -7377,6 +7377,88 @@ class CredentialStartGuardTest(unittest.TestCase):
         # Settlement no longer counts the model's answer or a free-text failure as forge evidence.
         self.assertNotIn("`review.posted`, `review.answered`, `review.refused` or", runbook)
 
+    def test_the_runbook_keeps_the_settlement_rules_and_the_missing_source_match(self):
+        """Dropping a settlement rule, the parked peer's resume or the journal's missing-source match fails here."""
+        runbook = (ROOT / "docs/runbooks/dev-workers.md").read_text(encoding="utf-8")
+
+        def at(text, needle, start=0):
+            """text.index, failing with the missing text named instead of a bare ValueError."""
+            self.assertIn(needle, text[start:], f"the runbook lost {needle!r}")
+            return text.index(needle, start)
+
+        start = at(runbook, "**Settle every outstanding POST before any replacement start**")
+        # Line wraps do not matter: every pin is on whitespace-normalized text.
+        settle = " ".join(runbook[start:at(runbook, "\n#### ", start)].split())
+        rules = {
+            # (b) never applies with known or suspected tag loss.
+            "tag loss": ("(b) never applies with known or suspected tag loss",
+                         "`coord-lost` or `forge-fault` for that PR",
+                         "any earlier `coord-state` or journal reading that showed a `pubsent` for that right",
+                         "such a right settles only by (a) or (c)",
+                         "none has a known or suspected tag loss"),
+            # After a refusal, only a fresh coord-state with nothing unresolved settles the PR.
+            "refusal": ("After a refusal, read a fresh `coord-state`",
+                        "if nothing is unresolved, the PR counts as settled",
+                        "if something is, it stays unsettled and the persona stays held"),
+        }
+        for rule, phrases in rules.items():
+            for phrase in phrases:
+                with self.subTest(rule=rule, phrase=phrase):
+                    self.assertIn(phrase, settle)
+        # In the parked-seat case the drained peer is resumed through the API, in that same paragraph.
+        upgrade = at(runbook, "#### Upgrading the packaged reviewer")
+        parked = at(runbook, "In the parked-seat case after a successful activation", upgrade)
+        paragraph = " ".join(runbook[parked:at(runbook, "\n\n", parked)].split())
+        self.assertIn("resume a drained, unchanged peer through the API (`reviewer_resume`)", paragraph)
+        # Every retry interval the upgrade section states is the unit's own RestartSec=, so neither goes stale alone.
+        unit = (self.role / "templates/reviewer.service.j2").read_text(encoding="utf-8")
+        restart_sec, = re.findall(r"^RestartSec=(\d+)$", unit, re.M)
+        section = " ".join(runbook[upgrade:at(runbook, "\n#### ", upgrade + 1)].split())
+        # Any spelling of the unit counts, so rewording one statement cannot drop it from the comparison.
+        stated = re.findall(r"every (\d+) ?(?:s|secs?|seconds?)\b", section)
+        self.assertGreaterEqual(len(stated), 2, "the upgrade section lost a stated retry interval")
+        self.assertEqual({restart_sec}, set(stated))
+        # The journal grep also catches a start that fails before the guard runs: a missing credential source.
+        lines = [line for line in runbook.splitlines() if line.startswith("  | grep -E 'FAIL [a-z_]+|")]
+        self.assertEqual(1, len(lines), "the runbook's credential journal grep is missing or duplicated")
+        argv = shlex.split(lines[0])
+        self.assertEqual(["|", "grep", "-E"], argv[:3])
+        pattern = argv[3]
+        alternatives = pattern.split("|")
+        samples = {"status=243/CREDENTIALS":
+                       "reviewer.service: Control process exited, code=exited, status=243/CREDENTIALS",
+                   "Failed to set up credentials": "reviewer.service: Failed to set up credentials: Protocol error"}
+        for alternative, journal in samples.items():
+            with self.subTest(alternative=alternative):
+                self.assertIn(alternative, alternatives)
+                self.assertRegex(journal, alternative)
+                # The assembled pattern, not only the alternative, must match the sample.
+                self.assertRegex(journal, pattern)
+        self.assertIn("FAIL [a-z_]+", alternatives)
+        # On the deployed hosts a missing source fails the readiness dependency instead, which the grep
+        # cannot see: the paragraph after it must say so and name the journal that can.
+        after = at(runbook, "A missing source, or a source symlink, never reaches the guard on these hosts.")
+        missing = " ".join(runbook[after:at(runbook, "\n\n", after)].split())
+        for phrase in ("`pr_reviewer_packaged_secrets_from_openbao: true`",
+                       "`Restart=on-failure` does not retry",
+                       "The grep above matches nothing in that case",
+                       "journalctl -b -u openbao-agent -u reviewer-secrets-ready",
+                       "Only with the flag off"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, missing)
+        # Nothing may claim the hand pre-flight is the only thing that refuses a source symlink.
+        check_doc = CREDENTIAL_CHECK_PY.read_text(encoding="utf-8")
+        for name, text in (("runbook", " ".join(runbook.split())), ("check", " ".join(check_doc.split()))):
+            with self.subTest(text=name):
+                self.assertNotIn("Only this hand pre-flight", text)
+                self.assertNotIn("Only the hand pre-flight", text)
+                self.assertIn("reviewer-secrets-ready.service", text)
+        # A clean start matches none of it: the pattern is not over-broad.
+        for clean in ("PASS gitea_pat len=40", "Started reviewer.service - reviewer (stateless PR reviewer instance).",
+                      "reviewer instance.start kind=claude"):
+            with self.subTest(clean=clean):
+                self.assertNotRegex(clean, pattern)
+
     def test_the_role_installs_the_check_before_the_unit_that_runs_it(self):
         copy = self.install["ansible.builtin.copy"]
         self.assertTrue((self.role / "files" / copy["src"]).is_file())
