@@ -773,7 +773,7 @@ Use the same `pr_reviewer_mode` on both hosts. Quote `"off"` in YAML.
 | `packaged` | Stopped and disabled | Enabled and running on 127.0.0.1 port 8478 |
 
 **Prepare while both hosts are still in legacy mode.** The owner-reviewed
-`group_vars/reviewers.yml` pins the private reviewer wheel (v0.3.4 since 2026-12-22) and SHA-256 for both hosts.
+`group_vars/reviewers.yml` pins the private reviewer wheel (v0.3.5 since 2026-12-23) and SHA-256 for both hosts.
 The host checks its local wheel first. If the file is missing or fails SHA-256
 verification, a host-local helper reads the packaged bot PAT and downloads over
 HTTPS. The PAT stays on the reviewer. git.chifor.me serves the release download
@@ -891,8 +891,8 @@ verified cache nor the PAT fails its converge with a message pointing here (revi
 but that host's later tasks wait for the fix).
 
 ```bash
-sha=2fa5c5c961c2ea8c8989d3e1fc2f11cb4b1dca94718a6181895bca6133468c23
-wheel=reviewer-0.3.4-py3-none-any.whl
+sha=3a6ffa56ae6240de9c444c5b7fc11cb6c6d3dc85602018657d301fea54434d57
+wheel=reviewer-0.3.5-py3-none-any.whl
 echo "$sha  $wheel" | sha256sum -c -          # the local copy; stop on FAILED
 host=reviewer-1  # repeat with reviewer-2
 # The wheel and the helper need Python >= 3.11 (requires-python, hashlib.file_digest).
@@ -1145,12 +1145,14 @@ One procedure for every release. The table gives each version's wheel and what t
 | [0.3.2](https://git.chifor.me/cchifor/reviewer/releases/tag/v0.3.2) | 2026-12-21 | `65e4bfe8cfcf2608e6fe4105bf65b3be2a831020b04758351ac8efe511cff38b` | multi-page Gitea review lists read backwards so the merge guard cannot miss an objection; a review list without `X-Total-Count` refuses (reviewer #44); refusal cleanup recovers on fresh evidence and parks on throttles, one unreadable PR no longer blocks other rights (#37) | none beyond the common checks: the running-version proof is the unit's start time |
 | [0.3.3](https://git.chifor.me/cchifor/reviewer/releases/tag/v0.3.3) | 2026-12-21 | `e9cccebf04b63c7ea3b9c82ee498ac6c9e5676be3111e5f33290198900fb7eab` | one rejected answer in a large (multipart) review repeats that call once instead of failing the whole review; the prompts state every answer limit; rejections name the limit and part (reviewer #50) | none at startup: `reviewer_multipart_rejections_total` appears only with the first rejection, so the running-version proof is the unit's start time |
 | [0.3.4](https://git.chifor.me/cchifor/reviewer/releases/tag/v0.3.4) | 2026-12-22 | `2fa5c5c961c2ea8c8989d3e1fc2f11cb4b1dca94718a6181895bca6133468c23` | a Gitea CI-status or open-PR list that changes between pages still holds, but the first two in a row are quiet (`forge.list_changed`, `forge_list_changes_total`) instead of a warning and `forge_errors_total` (reviewer #52, ADR 0015 amendment); a refused merge logs `merge.refused` with the PR, head, status and a fixed reason such as `outdated-branch` (#54) | `reviewer_forge_list_changes_total{collection,outcome}`: four series at 0 from startup (new in 0.3.4); `merge.refused` appears only with the first refused merge |
+| [0.3.5](https://git.chifor.me/cchifor/reviewer/releases/tag/v0.3.5) | 2026-12-23 | `3a6ffa56ae6240de9c444c5b7fc11cb6c6d3dc85602018657d301fea54434d57` | an over-deep JSON body from the forge, the policy, a webhook, the router or a CLI seat reads as unparseable instead of raising `RecursionError`; error bodies are read after leaving the HTTP error's handler; a request `http.client` refuses fails as `<method>: invalid request`; MCP answers over-deep bodies, nested or empty batches and ids that are not a string, finite number or null with JSON-RPC errors (reviewer #61, fixes #53); a forge token, `oauth-token` or router key file with whitespace, a control or a non-ASCII character inside is refused where it is read, naming the file and never the value: a bad forge token stops startup, a bad seat credential parks the seat (#62, fixes #58); a coordination tag the forge lost stops its PR as `coord-lost` before any lease wait, claim or model run: nothing is written, it counts once in `forge_errors_total{op="claim"}`, logs once naming the restore procedure and stays in the queue age; a tag create answered 2xx or 409 that never reads back is counted and parked; the chart's claude default is `replicas: 1` (reviewer #65, fixes #63; ADR 0021) | none at startup: `coord-lost` and `forge-fault` appear only on a lost tag or a create that never reads back, so the running-version proof is the unit's start time; also no credential refusal in the journal since the start and no seat parked as a login failure in `reviewer_status` (#62) |
 
 From 0.3.1 on, every wheel is built reproducibly from its tag (two clean builds identical; the served
-asset hashes the same), and no release changes policy, protocol or configuration, so each one
-interoperates with the row above it. These statements do not cover 0.3.0, which introduced the
-multipart policy keys (ADR 0020) through the cut-over; a future release that changes policy or a state
-format gets its own procedure here. The window conditions below (DECISION E, A onward) governed the
+asset hashes the same), and no release changes policy, configuration, the coordination tags or the rules
+between instances (0.3.5 adds a local stop on lost tags to the protocol document), so each one
+interoperates with the row above it. These statements do not cover 0.3.0, which introduced the multipart
+policy keys (ADR 0020) through the cut-over; a future release that changes policy or a state format gets
+its own procedure here. The window conditions below (DECISION E, A onward) governed the
 legacy-to-packaged cut-over, not these upgrades; the operator schedules each one under the owner's
 standing approval for ailab changes.
 
@@ -1174,6 +1176,31 @@ Verification records, each tied to the code it passed at (all commits are ancest
   mismatches against 0.3.3) and
   `/workspace/archive/llmr-tools/runs/r034-zeroinit-codex.md` (the startup counters, MERGE WITH NITS at
   `1e47544`; its nit closed in `5acd299`).
+- 0.3.5 (tag on `09fdab9`):
+  - reviewer #61: `/workspace/archive/llmr-tools/runs/followups-034/r5-a-codex.md` (MERGE WITH NITS at
+    `b831b71`; its nits closed in `4b30d3c`).
+  - reviewer #62 (fixes #58): `/workspace/archive/llmr-tools/runs/followups-034/r5/b-codex.md` (Codex round 2,
+    changes needed at `8d02e8a`; findings 1, 2 and 6 closed in `0b63a46`, the three pre-existing ones tracked
+    in #60). `0b63a46` was re-checked afterwards: `/workspace/archive/r62-recheck/fable-brief-answer.md`
+    (Fable APPROVE: findings 1, 2 and 6 closed with no regression, no credential format that worked on 0.3.4
+    refused, findings 3 to 5 cannot affect a deployed credential file; the credential tests pass at the tag).
+  - reviewer #65 (fixes #63): `/workspace/archive/llmr-tools/briefs/acquire-63-delta-fable-answer.md` and
+    `/workspace/archive/r63dl-attack/` (Fable APPROVE and the adversarial review APPROVE at `f8251d6`, the delta
+    over `16e1342`, whose final gates are `/workspace/archive/llmr-tools/briefs/acquire-63-final-fable-answer.md`
+    and `/workspace/archive/r63fin-attack/`; the remaining nits are reviewer #67).
+  - The combined code: `/workspace/archive/llmr-tools/runs/r035-tag-equiv.log` (merge-gate and discovery
+    differentials at the tagged tree `09fdab9`: byte-identical to 0.3.4, 0 bugs in 400 and 2000 scenarios and
+    2400 sweeps).
+
+**From 0.3.5 on, one process per persona.** reviewer-1 runs claude and reviewer-2 codex, one instance
+each; `scripts/tests/test_reviewbot.py` fails if the inventory gains a second host of either persona. The
+reviewer's precondition (its `docs/operations.md`, "Lost coordination tags"; reviewer #64) also excludes a
+cold restart or an overlapping rollout while a review POST may still be in flight: a coordination tag the
+forge lost in that window can let a second review post. The drain in step 3 is what makes a planned
+restart safe. Restarts that bypass it: a scheduled converge that changes the config, the policy or the
+unit; `Restart=on-failure` after a crash; a host reboot. Keep the scheduled converge suspended across a
+window, and after any undrained restart check `reviewer_attention` and `reviewer_status` for `coord-lost`
+before relying on the instance.
 
 **Merging the pin is the rollout:** the daily converge applies main to both reviewers, so the pin
 lands only after both are drained, with the scheduler suspended from before the merge until the
@@ -1188,11 +1215,18 @@ upgrade, or its rollback, is verified.
    row) is still on both hosts under `/opt/reviewer/<sha256>/` and verifies with `sha256sum -c`, so a
    rollback converge does not depend on the forge (a rollback is when the forge must not be a
    dependency); else pre-seed it too. The role never prunes old wheel directories.
+   Run the credential check ("The credential check" below) on both hosts as a pre-flight: the unit's
+   start guard refuses to start the new version as well as the old one on a file that fails it, so
+   fix any `FAIL` at its source before the window.
 2. Suspend the scheduled converge as in "Suspend the scheduled converge first" above: confirm no
    run is in flight (the `flock` check and the log tail), then disable `ailab-fleet-converge` and
    confirm `Status: Disabled`. This pauses scheduled convergence for the whole fleet: keep it short.
 3. Pause and drain both instances through the admin API (`reviewer_pause`, then `jobs` 0 and the
-   router's open calls 0), as for the CUT converge. **The pause covers only the drain:** it is held
+   router's open calls 0), as for the CUT converge. Also require `reviewer_status` to show empty
+   `held_rights` and `unanswered` for every forge on both: a POST that timed out stays in `unanswered`
+   after its job ends, because the forge may still be processing it. Resolve it on evidence first (its
+   marker landed, or the reviewer's resolve procedure), and restart neither instance while either list
+   is non-empty. **The pause covers only the drain:** it is held
    in memory, so the restart in step 4 clears it, and from that restart both instances run the new
    version with `approve = true` until step 5 passes or fails. Run step 5 at once after the converge.
 4. Only now merge the pin to main, and converge both hosts in one batch from main. A pin change
@@ -1206,19 +1240,252 @@ upgrade, or its rollback, is verified.
    exporter's 60 s textfile write and the next scrape before counting an absence in Prometheus as
    a failure (0.3.1's series showed 9 s after its restart). An instance the converge did not
    restart still runs the old version: that is a failed check, never a reason to resume it.
-6. On any failed check, pause the affected instances again through the API (`reviewer_pause`; the
+6. On any failed check other than a credential refusal (see "A credential refusal is never a reason
+   to roll back" below), pause the affected instances again through the API (`reviewer_pause`; the
    restart cleared it) and roll back (below). Otherwise confirm healthy sweeps and that
    `reviewer_status` reports `paused: false` on both. Every instance that passed step 5 was
    restarted, which cleared its pause; one that reports `paused: true` was paused again by hand
    after the restart, and only that one is resumed through the API.
-7. Re-enable `ailab-fleet-converge` and confirm `Status: Ready`, after step 6 or after a verified
-   rollback, and before the next scheduled window.
+7. Require `/etc/reviewer/restart-pending` to be absent on both hosts (a refused or failed start
+   leaves it), then re-enable `ailab-fleet-converge` and confirm `Status: Ready`, after step 6 or
+   after a verified rollback, and before the next scheduled window.
 
-Rollback, with the scheduler still suspended: pause and drain both (step 3), confirm the rollback
-wheel is pre-seeded and verifies on both (step 1), merge the revert of the pin to main, converge both
-hosts the same way, verify as in step 5 for the previous version (with that row's check), then step
-7. The restart clears the pause again. From 0.3.1 on, each release reads everything the next one
-wrote (no state-format change).
+Rollback, with the scheduler still suspended: pause and drain both (step 3), confirm the rollback wheel
+is pre-seeded and verifies on both (step 1), run the credential check (below) on both hosts as a
+pre-flight (the unit's start guard enforces it at the start), merge the revert of the pin to main,
+converge both hosts the same way, verify as in step 5 for the previous version (with that row's check),
+then step 7. The scheduled converge stays suspended until the revert has merged, even past the window.
+The revert changes the pin values only: the wheel URL and SHA-256 in `group_vars/reviewers.yml`, the two
+test pins, and in this runbook the pre-seed recipe values (`sha=`, `wheel=`, which `test_reviewbot.py`
+holds to the pin) and the current-version line. It keeps this guidance and the inventory test; a full
+revert of the pin PR would remove both. The restart clears the pause again. From 0.3.1 on, each release
+reads everything the next one wrote (no state-format change).
+
+**A credential refusal is never a reason to roll back.** If 0.3.5 refuses a credential, suspend the
+scheduled converge first if it is not already suspended (a seat can park outside an upgrade window; as
+in step 2), then hold that instance (see "Hold and release an instance" below) before repairing
+anything. When its starts are
+refused (the unit fails to start on the forge token or on its start guard), hold it at once: there is
+nothing to pause, and `disable --now` also stops `Restart=on-failure` from retrying the start every
+10 s. When a seat parks as a login failure, the instance is still running: pause and drain it as in
+step 3 first, then hold it. Then repair the credential at its source (OpenBao) and prove the host has
+the repaired file: with the instance held, remove the rendered file, restart `openbao-agent`, wait until
+the file exists again, and run the credential check below. (`-t openbao` with an unchanged agent
+configuration restarts nothing, and its file check reads metadata only; a packaged converge with
+`--limit` fails the fleet assert.) Settle every outstanding POST as in "Settle every outstanding POST"
+below (after a drain that ended with empty `held_rights` and `unanswered`, as in the parked-seat case,
+nothing since that verified drain is outstanding). Then release the hold and end the credential path
+with a drained, successful converge of both hosts, which enables and starts the held unit. A refused
+start leaves `/etc/reviewer/restart-pending` on both hosts (the converge stops on any error), so that
+converge restarts both: require the marker to be absent on both before step 7 restores the scheduler.
+In the parked-seat case after a successful activation the marker is already gone ("Clear the pending
+restart only after successful activation") and the peer's unit is unchanged, so the converge starts
+only the repaired instance and the peer keeps running, still paused from its drain. Verify the repaired
+instance as in step 5, and resume a drained, unchanged peer through the API (`reviewer_resume`) as in
+step 6. The journal of the
+latest attempts shows any refusal, naming the file and never the value (a refused start has no new
+`ActiveEnterTimestamp`, so read the last lines):
+
+```bash
+journalctl -u reviewer.service -n 50 \
+  | grep -E 'FAIL [a-z_]+|contains whitespace, a control or a non-ASCII character|contains a line break|is not UTF-8 text'
+```
+
+**The credential check.** Enforcement is mechanical: the unit's `ExecStartPre=` runs the role's
+credential check (`/opt/reviewer/reviewer-credential-check.py`) over the copies systemd projects into
+`$CREDENTIALS_DIRECTORY` for that start, which are exactly the bytes the main process reads. Any `FAIL`
+fails the start, so it holds on every start, of either version: a converge, `Restart=on-failure`, a
+reboot, a rollback (the revert changes only pin values and keeps the template). It prints only `PASS
+<name> len=N` or `FAIL <name>`, never a value. The rule: a regular file (no symlink), not empty, at most
+one trailing newline, and otherwise printable ASCII only, with no whitespace or control character. That
+is 0.3.5's rule for the forge token, and stricter than 0.3.5 for the others: 0.3.5 accepts spaces in
+`webhook_secret` (they are valid HMAC material) and its router reader strips surrounding whitespace. The
+guard holds all three to the strict rule on purpose, so a value that starts 0.3.5 cleanly but that 0.3.4
+might mishandle never starts either. A clean 0.3.5 journal is not evidence about the current files
+(0.3.5 reads the router key per request, an instance that dies early logs no refusal, and the agent may
+re-render), and 0.3.4 can leak a malformed value in a header error (what reviewer #62 fixed). As a
+pre-flight, before step 1's window and after any repair, run the same check by hand over the rendered
+files. A non-zero exit marks the host failed; the output names files and lengths only:
+
+```bash
+# From ansible/ on the controller, with the pin PR's branch (or main) checked out. It copies the role's
+# check to each host and runs it there, so it works before the converge has installed it.
+ansible reviewers -b -m ansible.builtin.script -a 'executable=/usr/bin/python3 \
+  roles/pr_reviewer/files/reviewer-credential-check.py \
+  /run/reviewer-secrets/gitea_pat /run/reviewer-secrets/router_key /run/reviewer-secrets/webhook_secret'
+# On a host where the role has installed it:
+sudo /usr/bin/python3 -I /opt/reviewer/reviewer-credential-check.py \
+  /run/reviewer-secrets/gitea_pat /run/reviewer-secrets/router_key /run/reviewer-secrets/webhook_secret
+```
+
+Any `FAIL` means that file is fixed at its source, re-rendered and proven as above before anything
+starts on that host. Both hosts' seats are router seats today; a `claude-cli` seat added later brings
+its own `oauth-token` file (seeded by hand, never from OpenBao), which must join both the unit's
+credentials and this list. A start the guard refuses is retried by `Restart=on-failure` every 10 s, one
+`FAIL` line each, until the unit is stopped: on the credential path, hold it first (above).
+
+**Hold and release an instance.** `systemctl stop` or `mask` alone does not keep this unit down. The
+role installs it as a regular file at `/etc/systemd/system/reviewer.service`, so `systemctl mask` fails
+(`Failed to mask unit: File /etc/systemd/system/reviewer.service already exists.`, as for the units at
+the top of this runbook) and the unit stays enabled, so a reboot starts it again; a converge rewrites
+the unit file, enables it and starts it ("Install the packaged reviewer unit", then "Enable and start
+the packaged reviewer"). The hold, as root on that host (it moves the file only from a regular file and
+never over an earlier `.held`, so running it twice cannot replace the saved unit with the mask):
+
+```bash
+u=/etc/systemd/system/reviewer.service held=/etc/reviewer/reviewer.service.held
+if test -f "$u" && test ! -L "$u" && test -d /etc/reviewer && test ! -e "$held"; then
+  # reset-failed: "not loaded" here means the unit had not failed.
+  systemctl disable --now reviewer && { systemctl reset-failed reviewer 2>/dev/null || :; } \
+    && test "$(systemctl is-active reviewer)" = inactive \
+    && mv "$u" "$held" && systemctl daemon-reload && systemctl mask reviewer \
+    || echo "not held: if reviewer is not inactive, run systemctl stop reviewer, then this block again"
+else
+  echo "not moved: $u is not a regular file, /etc/reviewer is missing, or $held exists"
+fi
+systemctl is-enabled reviewer   # must print: masked
+systemctl is-active reviewer    # must print: inactive
+```
+
+Checked on systemd 255 (Ubuntu 24.04): `disable --now` also stops a start that `Restart=on-failure` is
+retrying, and the pending retry never fires; `mask` then warns `Unit reviewer.service does not exist,
+proceeding anyway.` on stderr and succeeds; the masked unit refuses `start`, `restart` and `enable`, and
+stays down across a reboot and `isolate multi-user.target`. `is-enabled` exits 1 and `is-active` exits 3
+in these states, so compare their output, never their exit status. `reset-failed` turns a unit that
+had failed (`is-active` printing `failed`, which the mask alone keeps) into `inactive`; a unit that had
+not failed is already unloaded after `disable --now`, so there it reports `not loaded`, which is
+expected. If the block stops after the move (`$held` exists and `is-enabled` is not `masked`), finish
+the hold by hand with `systemctl daemon-reload && systemctl mask reviewer` and the two checks. A regular
+unit file back at `$u` while `$held` exists means a converge ran during a hold: treat the hold as
+broken (the unit may have started; read `is-active` and the journal, and settle again from the start),
+and remove the stale `$held` before the next hold. A converge ends the hold silently:
+Ansible's template writes the unit file by rename, which replaces the mask's symlink with a regular file
+that `systemctl start` runs at once, even without a `daemon-reload`.
+
+During a hold, run no converge of any kind: `ailab-fleet-converge` stays suspended and nobody converges
+by hand, either host. When the hold starts, and again before the release, confirm the suspension as in
+"Suspend the scheduled converge first" (`schtasks.exe /Query /TN ailab-fleet-converge /V /FO LIST`
+shows `Status: Disabled`). Release only after every outstanding POST is settled (below) and the
+credential check passes as a pre-flight on both hosts (the closing converge may start or restart
+either):
+
+```bash
+u=/etc/systemd/system/reviewer.service held=/etc/reviewer/reviewer.service.held
+if test -f "$held" && test ! -L "$held" && test ! -f "$u"; then
+  systemctl unmask reviewer && mv "$held" "$u" && systemctl daemon-reload
+else
+  echo "not restored: $held is not a regular file, or a unit file is already at $u"
+fi
+systemctl is-enabled reviewer   # must print: disabled
+```
+
+Unmask first: a file copied back with `cp` before the unmask goes through the symlink into `/dev/null`,
+and the unmask then leaves no unit file at all. The released unit is disabled: then run the converge the
+path in hand authorizes (it enables and starts the unit), never a plain `start` and never an unplanned
+converge.
+
+**If an instance cannot run** for a reason other than a credential refusal (which is repaired as above,
+never rolled back), it cannot answer `reviewer_pause`, and a revert PR cannot get both bots' approvals.
+Then, with the scheduled converge still suspended: hold the failed instance (above), and drain the other
+instance as in step 3.
+
+**Settle every outstanding POST before any replacement start** on that host, credential-repair restarts
+included. List every PR the instance claimed since the last verified drain, across all its process
+starts (its journal since that drain, and the claim tags carrying its instance name in the coordination
+repository), with the head it originally claimed, and read each PR's publication rights with
+`coord-state` (below). A right with `pubfin` or `pubvoid` is final. A POST the forge received can land
+late, and the recovery may start 0.3.4, which has no `coord-lost` stop, so every other right settles
+only on one of these, as the reviewer's evidence rule requires (its
+`docs/decisions/0003-evidence-only-resolution-of-unanswered-posts.md`, and the table under "Resolving an
+ambiguous PR" in its `docs/operations.md`):
+
+- (a) **Landed**, for any right: a submitted review (any state but `PENDING`: `APPROVED`, `COMMENTED`,
+  `CHANGES_REQUESTED` or `DISMISSED`) on that PR by that kind's bot account, matching both its login and
+  its numeric user id, whose last marker line is `<!-- review-bot:v1 persona=<id> head=<sha>
+  verdict=<v> -->` with that kind's persona id (`r-c857d09d` for claude, `r-57de4cf4` for codex) and
+  exactly the full 40-character claimed head. A PENDING review is never evidence: Gitea builds the
+  inline comments into the bot's PENDING review while the original POST is still running. Bare
+  `requeue --force` applies exactly this check itself and writes `pubfin`; a reading by hand is only a
+  cross-check.
+- (b) **Never sent**, only for a right with no `pubsent` tag (the reviewer writes it before every POST)
+  whose owner is held, so nothing can send it any more: `requeue --force --owner-stopped <instance>`
+  writes `pubvoid`. (b) never applies with known or suspected tag loss: `coord-lost` or `forge-fault`
+  for that PR, or any earlier `coord-state` or journal reading that showed a `pubsent` for that right;
+  such a right settles only by (a) or (c). No journal line widens (b): `review.answered` is the model's
+  answer, not the forge's,
+  and `review.failed` carries a free-text error that the reviewer's documentation does not define as
+  never sent. A right with `pubsent` but no final tag settles only by (a) or (c), whatever the journal
+  shows.
+- (c) **Attested forge restart**, for a sent right with no landed review: the Gitea pod started later
+  than the right's `pubsent` time, the held process's last journal line and the unit's stop, with a
+  margin for clock skew. Only after that restart has completed, a fresh `coord-state` and the landing
+  check (a); if (a) still finds nothing, `requeue --force --owner-stopped <instance> --forge-restarted`
+  writes `pubvoid`.
+
+`<instance>` is the instance name in the claim tags, `instance.name` in that host's
+`/etc/reviewer/config.toml`; the block below reads it from there rather than having it typed.
+
+**The CLI while held.** The MCP endpoint (`pr_requeue`) is down with the unit, and the credential copies
+under `/run/credentials/reviewer.service/` that the configuration names are gone once the unit stops.
+Run the CLI as in "Export coordination while stopped" below: the held unit's own installed wheel, and a
+protected temporary configuration pointing at the host-local render paths (each credential's
+`LoadCredential=` name is its render file's name, so the path rewrite is exact). As root on that host,
+define the wrapper once. Every call re-checks the hold, the wheel and the rendered files, each with an
+explicit stop (never `set -e`, which bash ignores inside a function called from `||`, `&&` or `if`),
+runs in a subshell (a failed check prints why, returns 1 and leaves your shell open) and removes its
+temporary directory:
+
+```bash
+held_cli() (
+  umask 077
+  fail() { echo "held_cli: $*" >&2; exit 1; }
+  held=/etc/reviewer/reviewer.service.held
+  test "$(systemctl is-enabled reviewer)" = masked || fail "reviewer is not masked"
+  test "$(systemctl is-active reviewer)" = inactive || fail "reviewer is not inactive"
+  V=$(sed -n 's|^ExecStart=\(/opt/reviewer/[0-9a-f]\{64\}\)/bin/reviewer serve .*|\1|p' "$held")
+  test -n "$V" && test -x "$V/bin/reviewer" || fail "no installed wheel named in $held"
+  D=$(mktemp -d /run/reviewer-cli.XXXXXX) || fail "no temporary directory"
+  trap 'rm -rf -- "$D"' EXIT
+  sed -e 's|/run/credentials/reviewer.service/|/run/reviewer-secrets/|g' /etc/reviewer/config.toml \
+    > "$D/config.toml" || fail "cannot copy the configuration"
+  ! grep -q /run/credentials/ "$D/config.toml" || fail "a credential path was not rewritten"
+  files=$(sed -n 's/^[a-z_]*_file = "\(.*\)"$/\1/p' "$D/config.toml")
+  test -n "$files" || fail "no credential file in the configuration"
+  for f in $files; do test -s "$f" || fail "$f is missing or empty"; done
+  "$V/bin/reviewer" --version >&2 || fail "the installed wheel does not run"
+  "$V/bin/reviewer" "$@" -c "$D/config.toml"
+)
+INSTANCE=$(python3 -I -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["instance"]["name"])' \
+  /etc/reviewer/config.toml)
+held_cli coord-state gitea "${REPO:?}" "${PR:?}"
+```
+
+`--force` acts on every unresolved right of the PR at once, so the evidence must hold for every right it
+can touch. Per PR, in this order, with a fresh `coord-state` before each step, and stopping as soon as
+`coord-state` shows no unresolved right:
+
+1. Always first, (a): `held_cli requeue gitea "$REPO" "$PR" --force`. It finishes landed rights on the
+   CLI's own evidence check and refuses for anything else.
+2. (b), only if every right still unresolved has no `pubsent` and none has a known or suspected tag
+   loss (above): `held_cli requeue gitea "$REPO" "$PR" --force --owner-stopped "$INSTANCE"`.
+3. (c), only if the attested forge restart is later than the `pubsent` time of every right still
+   unresolved: `held_cli requeue gitea "$REPO" "$PR" --force --owner-stopped "$INSTANCE" --forge-restarted`.
+
+The requeue needs only the forge token (it never opens the webhook secret or the router key), so on the
+credential path the repaired token comes first. It refuses with `refused: <detail>` on stderr and exit
+2; earlier writes may already have landed. After a refusal, read a fresh `coord-state` and the raw
+refs: if nothing is unresolved, the PR counts as settled; if something is, it stays unsettled and the
+persona stays held. A requeue that resolves exits 0 and ends with `operator right pub<G> finished: the
+PR is open for <kind>`: require both for every requeue that resolved rights, and, for every listed PR
+whether or not a requeue ran, a fresh `coord-state` with no unresolved right before the release.
+
+Until every PR is settled, the persona stays held. Then, for a non-credential failure only (the
+credential path ends as above, never with a revert), run the credential check as a pre-flight on both
+hosts, release the hold (above), and converge both from main
+with only the pin values reverted (a checkout of the revert's branch), never from the commit before the
+pin: the start guard must be in the template that starts 0.3.4. Once both verify as in step 5 for that
+version, get the normal approvals for the revert PR and merge it, so main matches the hosts, before step
+7; the scheduled converge stays suspended until then.
 
 #### Window conditions (DECISION E, 2026-12-20)
 

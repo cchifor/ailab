@@ -25,9 +25,15 @@ pr_reviewer_review_approve: true
 # its part size, which review_chunks.make_plan bounds at 400000, and the role's mode assert refuses those modes above it.
 pr_reviewer_max_diff_bytes: 800000
 
+# One instance per persona (reviewer-1 claude, reviewer-2 codex) is a precondition from reviewer 0.3.5 on
+# (reviewer docs/operations.md, "Lost coordination tags"; reviewer #64). With a second instance of a persona,
+# or a cold restart or overlapping rollout while a review POST is in flight, a coordination tag the forge
+# lost can let a second review post. Do not add a host of either persona before reviewer #64 is settled
+# (scripts/tests/test_reviewbot.py checks one host per persona).
+
 # One reviewed release for both personas. Only staged and packaged consume it.
-pr_reviewer_wheel_url: https://git.chifor.me/cchifor/reviewer/releases/download/v0.3.4/reviewer-0.3.4-py3-none-any.whl
-pr_reviewer_wheel_sha256: 2fa5c5c961c2ea8c8989d3e1fc2f11cb4b1dca94718a6181895bca6133468c23
+pr_reviewer_wheel_url: https://git.chifor.me/cchifor/reviewer/releases/download/v0.3.5/reviewer-0.3.5-py3-none-any.whl
+pr_reviewer_wheel_sha256: 3a6ffa56ae6240de9c444c5b7fc11cb6c6d3dc85602018657d301fea54434d57
 
 # Legacy rollback only. Packaged Forge multipart review is set in policy.json.
 pr_reviewer_chunk_review_repos:

@@ -4969,6 +4969,400 @@ def reviewer_config(host):
     return json.loads(rendered)
 
 
+# The only hosts that may run a reviewer, with their persona, and the only files that may turn one on.
+REVIEWER_PERSONAS = {"reviewer-1": "claude", "reviewer-2": "codex"}
+REVIEWER_ENABLE_FILES = {"ansible/host_vars/reviewer-1.yml", "ansible/host_vars/reviewer-2.yml"}
+# The only files that may set pr_reviewer_persona: each approved host's own file, with its persona, and the
+# role's documented default. A persona anywhere else (play vars, role vars/, inventory, any group_vars) could
+# give both hosts one persona.
+REVIEWER_PERSONA_FILES = {f"ansible/host_vars/{host}.yml": persona for host, persona in REVIEWER_PERSONAS.items()}
+REVIEWER_PERSONA_DEFAULT_FILE = "ansible/roles/pr_reviewer/defaults/main.yml"
+
+
+def _may_enable(value):
+    """Whether `pr_reviewer_enabled: value` could switch the pr_reviewer role on, FAILING CLOSED.
+
+    The role runs under `when: pr_reviewer_enabled | default(false)`, with no `| bool`, so the value is
+    read as Python truth: True, 1 and EVERY non-empty string enable it, quoted "false", 'no', "0" and a
+    bare `n` (YAML 1.1 decodes only yes/no/on/off/true/false to a bool) included. Plainly off is only
+    YAML false, null, the integer 0 and the empty string; anything else (a Jinja expression, a list, a
+    float, any other string) counts as enabling."""
+    if value is None or value is False or value == "":
+        return False
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value != 0
+    return True
+
+
+def _inventory_groups(inventory):
+    """Every group of a YAML inventory: {name: {"hosts": [(host, inline vars)], "children": set, "vars": [mapping]}}.
+
+    A group defined in several places (top level, under `all`, as a child of another group) is merged,
+    as Ansible does; top-level groups are children of `all`. A host range such as `reviewer-[3:4]`
+    stays a literal name, which never equals an approved host, so it fails closed. Any shape Ansible
+    would read differently (a group that is not a mapping, an unknown section) raises."""
+    if not isinstance(inventory, dict):
+        raise AssertionError(f"inventory is not a mapping: {inventory!r}")
+    groups = {}
+
+    def visit(name, node, where):
+        group = groups.setdefault(name, {"hosts": [], "children": set(), "vars": []})
+        if node is None:
+            return
+        if not isinstance(node, dict) or set(node) - {"hosts", "children", "vars"}:
+            raise AssertionError(f"inventory {where}: unexpected group shape {node!r}")
+        hosts, children, values = node.get("hosts") or {}, node.get("children") or {}, node.get("vars")
+        if not isinstance(hosts, dict) or not isinstance(children, dict) or not isinstance(values, (dict, type(None))):
+            raise AssertionError(f"inventory {where}: hosts, children and vars must be mappings")
+        for host, inline in hosts.items():
+            if not isinstance(inline, (dict, type(None))):
+                raise AssertionError(f"inventory {where}.hosts.{host}: host vars must be a mapping")
+            group["hosts"].append((str(host), inline or {}))
+        if values:
+            group["vars"].append(values)
+        for child, child_node in children.items():
+            group["children"].add(child)
+            visit(child, child_node, f"{where}.children.{child}")
+
+    for name, node in inventory.items():
+        visit(name, node, name)
+    groups.setdefault("all", {"hosts": [], "children": set(), "vars": []})["children"].update(
+        name for name in inventory if name != "all")
+    return groups
+
+
+def _group_members(groups, name, path=()):
+    """The EFFECTIVE hosts of a group: its own plus those of every child group, recursively."""
+    if name in path:
+        raise AssertionError(f"inventory group cycle: {' -> '.join((*path, name))}")
+    group = groups.get(name) or {"hosts": [], "children": set()}
+    members = {host for host, _ in group["hosts"]}
+    for child in sorted(group["children"]):
+        members |= _group_members(groups, child, (*path, name))
+    return members
+
+
+def _vars_entity(path):
+    """("group_vars" | "host_vars", group or host name) for a vars file path, else (None, None).
+    Ansible reads `<kind>/<name>`, `<kind>/<name>.yml|.yaml|.json` and every file under `<kind>/<name>/`."""
+    parts = pathlib.PurePosixPath(path).parts
+    for index in range(len(parts) - 2, -1, -1):
+        if parts[index] in ("group_vars", "host_vars"):
+            entity = parts[index + 1]
+            if index + 2 == len(parts):
+                stem, ext = os.path.splitext(entity)
+                entity = stem if ext in (".yml", ".yaml", ".json") else entity
+            return parts[index], entity
+    return None, None
+
+
+def reviewer_enablement_problems(inventory, vars_sources):
+    """Every way `inventory` plus `vars_sources` would run a reviewer beyond the approved two, as messages.
+
+    `inventory` is the decoded inventory/hosts.yml; `vars_sources` is [(repo-relative path, decoded
+    document)] for every vars file Ansible could load (reviewer_enablement_inputs gathers the real ones).
+    An empty list means: the `reviewers` group, child groups included, is exactly reviewer-1 and
+    reviewer-2, pr_reviewer_enabled is switched on nowhere but in REVIEWER_ENABLE_FILES, and
+    pr_reviewer_persona is set nowhere but in REVIEWER_PERSONA_FILES (each with its own host's persona)
+    and the role's REVIEWER_PERSONA_DEFAULT_FILE. ReviewerInstanceCountTest lists what it cannot see."""
+    problems = []
+    groups = _inventory_groups(inventory)
+    approved = set(REVIEWER_PERSONAS)
+    reviewers = _group_members(groups, "reviewers") if "reviewers" in groups else set()
+    if reviewers != approved:
+        problems.append(f"inventory/hosts.yml: group reviewers (child groups included) is {sorted(reviewers)}, "
+                        f"not {sorted(approved)}")
+
+    def group_detail(name):
+        outsiders = sorted(_group_members(groups, name) - approved) if name in groups else []
+        if outsiders:
+            return f"group {name} holds non-reviewer hosts {outsiders}"
+        return f"group {name} vars are not an approved location"
+
+    for name, group in sorted(groups.items()):
+        for host, inline in group["hosts"]:
+            if _may_enable(inline.get("pr_reviewer_enabled")):
+                problems.append(f"inventory/hosts.yml: host {host} under group {name} sets "
+                                f"pr_reviewer_enabled={inline['pr_reviewer_enabled']!r} inline")
+            if "pr_reviewer_persona" in inline:
+                problems.append(f"inventory/hosts.yml: host {host} under group {name} sets "
+                                f"pr_reviewer_persona={inline['pr_reviewer_persona']!r} inline: "
+                                "not an approved persona location")
+        for values in group["vars"]:
+            if _may_enable(values.get("pr_reviewer_enabled")):
+                problems.append(f"inventory/hosts.yml: group {name} vars set pr_reviewer_enabled="
+                                f"{values['pr_reviewer_enabled']!r}: {group_detail(name)}")
+            if "pr_reviewer_persona" in values:
+                problems.append(f"inventory/hosts.yml: group {name} vars set pr_reviewer_persona="
+                                f"{values['pr_reviewer_persona']!r}: not an approved persona location")
+    for path, document in vars_sources:
+        path = pathlib.PurePosixPath(path).as_posix()
+        if document is None:
+            continue
+        if not isinstance(document, dict):
+            problems.append(f"{path}: not a mapping of vars (a whole-file vault?), so it cannot be checked")
+            continue
+        if path in REVIEWER_PERSONA_FILES:
+            if document.get("pr_reviewer_persona", "<unset>") != REVIEWER_PERSONA_FILES[path]:
+                problems.append(f"{path}: pr_reviewer_persona is {document.get('pr_reviewer_persona', '<unset>')!r}, "
+                                f"not {REVIEWER_PERSONA_FILES[path]!r}")
+        elif path != REVIEWER_PERSONA_DEFAULT_FILE and "pr_reviewer_persona" in document:
+            problems.append(f"{path}: sets pr_reviewer_persona={document['pr_reviewer_persona']!r}: "
+                            "not an approved persona location")
+        if path in REVIEWER_ENABLE_FILES or not _may_enable(document.get("pr_reviewer_enabled")):
+            continue
+        kind, entity = _vars_entity(path)
+        detail = (group_detail(entity) if kind == "group_vars"
+                  else f"host {entity} is not an approved location" if kind == "host_vars"
+                  else "not an approved location")
+        problems.append(f"{path}: sets pr_reviewer_enabled={document['pr_reviewer_enabled']!r}: {detail}")
+    return problems
+
+
+def reviewer_enablement_inputs(root=ROOT):
+    """(inventory, vars sources) as Ansible would load them from a checkout at `root`.
+
+    Vars sources: group_vars/ and host_vars/ beside the inventory (inventory/) and beside the playbooks
+    (ansible/), top-level files of any extension and every file in a per-group/per-host directory
+    (hidden and backup~ files skipped, as Ansible does); every role's defaults/ and vars/ (a role's
+    defaults reach the whole play); and each play's `vars:` in the playbooks."""
+    load = AllowlistDefaultsTest._strict_yaml
+    root = pathlib.Path(root)
+    inventory = load((root / "inventory/hosts.yml").read_text(encoding="utf-8"))
+    files = []
+    for top in [root / base / kind for base in ("inventory", "ansible") for kind in ("group_vars", "host_vars")]:
+        if top.is_dir():
+            files += [p for p in top.rglob("*") if p.is_file() and not any(
+                part.startswith(".") or part.endswith("~") for part in p.relative_to(top).parts)]
+    files += [p for p in (root / "ansible/roles").glob("*/*/**/*")
+              if p.is_file() and p.relative_to(root / "ansible/roles").parts[1] in ("defaults", "vars")]
+    sources = [(p.relative_to(root).as_posix(), load(p.read_text(encoding="utf-8"))) for p in sorted(files)]
+    for playbook in sorted((root / "ansible").glob("*.y*ml")):
+        plays = load(playbook.read_text(encoding="utf-8"))
+        for index, play in enumerate(plays if isinstance(plays, list) else []):
+            if isinstance(play, dict) and "vars" in play:
+                sources.append((f"{playbook.relative_to(root).as_posix()}[{index}].vars", play["vars"]))
+    return inventory, sources
+
+
+class ReviewerInstanceCountTest(unittest.TestCase):
+    """From reviewer 0.3.5 on, one process per persona is a precondition until reviewer #64: with a second
+    instance of a persona, a coordination tag the forge lost can let a second review post (runbook
+    "Upgrading the packaged reviewer"). Adding a reviewer host must fail here, not rely on a comment.
+
+    ansible/dev-workers.yml applies the pr_reviewer role to any dev worker whose pr_reviewer_enabled is
+    truthy, so the guard covers every checked-in place that variable can be set, not only the reviewers
+    group; and since one persona on both hosts is the same failure, it holds pr_reviewer_persona to the two
+    host_vars files and the role default.
+
+    What it reads: the inventory (inline host vars, group vars), group_vars/ and host_vars/ beside the
+    inventory and the playbooks, every role's defaults/ and vars/, and each play's `vars:`. What it does NOT
+    cover, so a change there needs a reviewer's eye: `-e` extra vars on the command line, set_fact,
+    a play's vars_files, role params (`- role: pr_reviewer` with `vars:` or inline keys), include_vars,
+    a sops load_vars (community.sops), and a play whose `hosts:` is widened beyond its group (a
+    reviewers.yml play run against `all` or dev_workers)."""
+
+    # The real tree.
+
+    def test_one_reviewer_host_per_persona(self):
+        inventory, _ = reviewer_enablement_inputs()
+        groups = _inventory_groups(inventory)
+        self.assertIn("reviewers", groups)
+        hosts = sorted(_group_members(groups, "reviewers"))
+        self.assertEqual(hosts, ["reviewer-1", "reviewer-2"], "reviewers, child groups included")
+        personas = {}
+        for host in hosts:
+            values = reviewer_vars(host)
+            self.assertIs(values["pr_reviewer_enabled"], True, host)
+            personas.setdefault(values["pr_reviewer_persona"], []).append(host)
+        self.assertEqual(personas, {"claude": ["reviewer-1"], "codex": ["reviewer-2"]})
+
+    def test_no_other_vars_file_enables_a_reviewer(self):
+        inventory, sources = reviewer_enablement_inputs()
+        paths = {path for path, _ in sources}
+        # Not vacuous: the walk reached both approved files and the files that set the role's default.
+        self.assertLessEqual(REVIEWER_ENABLE_FILES | {"ansible/group_vars/reviewers.yml",
+                                                      "ansible/host_vars/dev-worker-1.yml",
+                                                      "ansible/roles/pr_reviewer/defaults/main.yml",
+                                                      "ansible/reviewers.yml[0].vars"}, paths)
+        self.assertEqual(reviewer_enablement_problems(inventory, sources), [])
+
+    # Counterexamples, on a minimal copy of the real shape.
+
+    @staticmethod
+    def baseline():
+        inventory = {"all": {"vars": {"ansible_user": "root"}, "children": {
+            "dev_workers": {"vars": {"ansible_become": True},
+                            "hosts": {"dev-worker-1": {"ansible_host": "192.0.2.8"}, "dev-worker-2": None}},
+            "reviewers": {"vars": {"ansible_become": True},
+                          "hosts": {"reviewer-1": {"ansible_host": "192.0.2.24"},
+                                    "reviewer-2": {"ansible_host": "192.0.2.25"}}}}}}
+        sources = [("ansible/host_vars/reviewer-1.yml", {"pr_reviewer_enabled": True, "pr_reviewer_persona": "claude"}),
+                   ("ansible/host_vars/reviewer-2.yml", {"pr_reviewer_enabled": True, "pr_reviewer_persona": "codex"}),
+                   ("ansible/host_vars/dev-worker-1.yml", {"dev_worker_enabled": True}),
+                   ("ansible/group_vars/reviewers.yml", {"pr_reviewer_mode": "packaged"}),
+                   ("ansible/roles/pr_reviewer/defaults/main.yml",
+                    {"pr_reviewer_enabled": False, "pr_reviewer_persona": "claude"}),
+                   ("ansible/reviewers.yml[0].vars", {"reviewer_node_major": 20})]
+        return inventory, sources
+
+    def assertRejected(self, inventory, sources, pattern):
+        problems = reviewer_enablement_problems(inventory, sources)
+        self.assertTrue(any(re.search(pattern, p) for p in problems), f"{pattern!r} not in {problems}")
+
+    def test_baseline_passes(self):
+        self.assertEqual(reviewer_enablement_problems(*self.baseline()), [])
+
+    def test_rejects_a_reviewer_host_in_a_child_group(self):
+        inventory, sources = self.baseline()
+        reviewers = inventory["all"]["children"]["reviewers"]
+        reviewers["children"] = {"reviewers_extra": {"hosts": {"reviewer-3": {"ansible_host": "192.0.2.26"}}}}
+        self.assertRejected(inventory, sources, r"group reviewers .*\['reviewer-1', 'reviewer-2', 'reviewer-3'\]")
+        # The same child group defined at the top level and only referenced under reviewers.
+        inventory, sources = self.baseline()
+        inventory["all"]["children"]["reviewers"]["children"] = {"reviewers_extra": None}
+        inventory["reviewers_extra"] = {"children": {"deeper": {"hosts": {"reviewer-3": None}}}}
+        self.assertRejected(inventory, sources, r"group reviewers .*'reviewer-3'")
+
+    def test_rejects_pr_reviewer_enabled_inline_under_a_dev_worker(self):
+        inventory, sources = self.baseline()
+        inventory["all"]["children"]["dev_workers"]["hosts"]["dev-worker-2"] = {"pr_reviewer_enabled": True}
+        self.assertRejected(inventory, sources, r"host dev-worker-2 under group dev_workers sets .* inline")
+        # Inline even under an approved host: the approved locations are the two host_vars files only.
+        inventory, sources = self.baseline()
+        inventory["all"]["children"]["reviewers"]["hosts"]["reviewer-1"]["pr_reviewer_enabled"] = True
+        self.assertRejected(inventory, sources, r"host reviewer-1 under group reviewers sets .* inline")
+
+    def test_rejects_group_vars_that_enable_a_reviewer(self):
+        for group in ("all", "dev_workers"):
+            with self.subTest(inventory_group=group):
+                inventory, sources = self.baseline()
+                node = inventory["all"] if group == "all" else inventory["all"]["children"][group]
+                node["vars"]["pr_reviewer_enabled"] = True
+                self.assertRejected(inventory, sources, rf"group {group} vars set .*group {group} holds non-reviewer "
+                                                        r"hosts \['dev-worker-1', 'dev-worker-2'")
+        for path, pattern in (("ansible/group_vars/dev_workers.yml", r"group dev_workers holds non-reviewer hosts"),
+                              ("ansible/group_vars/all.yml", r"group all holds non-reviewer hosts"),
+                              ("inventory/group_vars/all/reviewer.yaml", r"group all holds non-reviewer hosts"),
+                              ("ansible/group_vars/reviewers.yml",
+                               r"group reviewers vars are not an approved location"),
+                              ("ansible/group_vars/not_in_inventory.yml", r"not an approved location")):
+            with self.subTest(path=path):
+                inventory, sources = self.baseline()
+                sources.append((path, {"pr_reviewer_enabled": True}))
+                self.assertRejected(inventory, sources, re.escape(path) + ".*" + pattern)
+        inventory, sources = self.baseline()
+        inventory["all"]["children"]["reviewers"]["vars"]["pr_reviewer_enabled"] = True
+        self.assertRejected(inventory, sources, r"group reviewers vars set .*not an approved location")
+
+    def test_rejects_every_truthy_spelling(self):
+        load = AllowlistDefaultsTest._strict_yaml
+        for spelling in ("true", "on", "On", "ON", "TRUE", "Yes", "yes", "YES", '"true"', "'Yes'", '"on"', '"1"',
+                         "1", "y", "Y", '"{{ true }}"', "[1]"):
+            with self.subTest(spelling=spelling):
+                inventory, sources = self.baseline()
+                sources.append(("ansible/host_vars/dev-worker-1.yml", load(f"pr_reviewer_enabled: {spelling}\n")))
+                self.assertRejected(inventory, sources, r"ansible/host_vars/dev-worker-1\.yml: sets")
+                inventory, sources = self.baseline()
+                inventory["all"]["children"]["dev_workers"]["hosts"]["dev-worker-1"].update(
+                    load(f"pr_reviewer_enabled: {spelling}\n"))
+                self.assertRejected(inventory, sources, r"host dev-worker-1 under group dev_workers sets")
+        # `when:` without `| bool` reads a string by Python truth: every non-empty string enables, even
+        # one that spells off (YAML 1.1 decodes only bare yes/no/on/off/true/false to a bool, so `n` is a string).
+        for spelling in ('"false"', "'no'", '"0"', "n", "N", "'off'", "'False'", '" "'):
+            with self.subTest(quoted_off=spelling):
+                inventory, sources = self.baseline()
+                sources.append(("ansible/host_vars/dev-worker-1.yml", load(f"pr_reviewer_enabled: {spelling}\n")))
+                self.assertRejected(inventory, sources, r"ansible/host_vars/dev-worker-1\.yml: sets")
+        # Plainly-off values stay allowed, so a worker can still say so explicitly: YAML false (bare off/No/
+        # FALSE decode to it), null, the integer 0 and the empty string.
+        for spelling in ("false", "off", "No", "FALSE", "0", "''", '""', "~", "null", ""):
+            with self.subTest(off=spelling):
+                inventory, sources = self.baseline()
+                sources.append(("ansible/host_vars/dev-worker-1.yml", load(f"pr_reviewer_enabled: {spelling}\n")))
+                self.assertEqual(reviewer_enablement_problems(inventory, sources), [])
+
+    def test_rejects_a_vars_file_it_cannot_read(self):
+        inventory, sources = self.baseline()
+        sources.append(("ansible/group_vars/all/vault.yml", "$ANSIBLE_VAULT;1.1;AES256 6162"))
+        self.assertRejected(inventory, sources, r"ansible/group_vars/all/vault\.yml: not a mapping")
+
+    def test_rejects_pr_reviewer_persona_outside_the_host_files(self):
+        """A persona in play vars or role vars/ outranks host_vars (play vars and role vars sit above inventory
+        host vars in Ansible's precedence), so `claude` there would make both hosts Claude."""
+        for path in ("ansible/reviewers.yml[0].vars", "ansible/roles/pr_reviewer/vars/main.yml",
+                     "ansible/group_vars/reviewers.yml", "ansible/group_vars/all.yml",
+                     "inventory/group_vars/reviewers/persona.yml", "inventory/host_vars/reviewer-2.yml",
+                     "ansible/roles/dev_worker/defaults/main.yml"):
+            with self.subTest(path=path):
+                inventory, sources = self.baseline()
+                sources.append((path, {"pr_reviewer_persona": "claude"}))
+                self.assertRejected(inventory, sources,
+                                    "^" + re.escape(path) + r": sets pr_reviewer_persona='claude': not an approved")
+        # Inline in the inventory, on an approved host or in a group's vars.
+        inventory, sources = self.baseline()
+        inventory["all"]["children"]["reviewers"]["hosts"]["reviewer-2"]["pr_reviewer_persona"] = "claude"
+        self.assertRejected(inventory, sources, r"host reviewer-2 under group reviewers sets pr_reviewer_persona")
+        inventory, sources = self.baseline()
+        inventory["all"]["children"]["reviewers"]["vars"]["pr_reviewer_persona"] = "claude"
+        self.assertRejected(inventory, sources, r"group reviewers vars set pr_reviewer_persona='claude'")
+        # An approved host file with the other host's persona, or with none (the role default then applies).
+        for document, shown in (({"pr_reviewer_enabled": True, "pr_reviewer_persona": "claude"}, "'claude'"),
+                                ({"pr_reviewer_enabled": True}, "'<unset>'")):
+            with self.subTest(reviewer_2=document):
+                inventory, sources = self.baseline()
+                sources[1] = ("ansible/host_vars/reviewer-2.yml", document)
+                self.assertRejected(inventory, sources,
+                                    rf"ansible/host_vars/reviewer-2\.yml: pr_reviewer_persona is {shown}, not 'codex'")
+
+    def test_walk_finds_every_vars_location(self):
+        """On a temporary checkout: the walk itself must reach .yaml files, inventory-relative group_vars and
+        host_vars, per-host and per-group directories, role defaults and play vars."""
+        inventory, base_sources = self.baseline()
+        enabled = "pr_reviewer_enabled: on\n"
+        cases = ("ansible/host_vars/dev-worker-2.yaml", "ansible/host_vars/dev-worker-2.json",
+                 "ansible/host_vars/dev-worker-1", "ansible/host_vars/dev-worker-2/reviewer.yml",
+                 "ansible/group_vars/dev_workers/nested/deeper.yml", "inventory/group_vars/dev_workers.yml",
+                 "inventory/group_vars/all.yaml", "inventory/host_vars/dev-worker-1.yml",
+                 "inventory/host_vars/reviewer-1.yml", "ansible/roles/dev_worker/defaults/main.yml",
+                 "ansible/roles/dev_worker/vars/main.yaml")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+
+            def write(rel, text):
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_text(text, encoding="utf-8")
+
+            write("inventory/hosts.yml", json.dumps(inventory))
+            for rel, document in base_sources:
+                if not rel.endswith("].vars"):  # play vars are written as playbooks below
+                    write(rel, json.dumps(document))
+            write("ansible/host_vars/dev-worker-2/.hidden.yml", enabled)  # Ansible skips hidden files
+            write("ansible/host_vars/dev-worker-2/backup.yml~", enabled)  # and backups
+            write("ansible/dev-workers.yml", "- hosts: dev_workers\n  vars:\n    pr_reviewer_enabled: 'yes'\n")
+            got_inventory, sources = reviewer_enablement_inputs(root)
+            self.assertEqual(got_inventory, inventory)
+            self.assertEqual(reviewer_enablement_problems(got_inventory, [s for s in sources if not
+                                                          s[0].startswith("ansible/dev-workers.yml")]), [])
+            self.assertRejected(got_inventory, sources,
+                                r"ansible/dev-workers\.yml\[0\]\.vars: sets pr_reviewer_enabled='yes'")
+            # The walk reaches a persona in reviewers.yml play vars and in a role's vars/.
+            write("ansible/reviewers.yml", "- hosts: reviewers\n  vars:\n    pr_reviewer_persona: claude\n")
+            write("ansible/roles/pr_reviewer/vars/main.yml", "pr_reviewer_persona: claude\n")
+            got_inventory, sources = reviewer_enablement_inputs(root)
+            for rel in (r"ansible/reviewers\.yml\[0\]\.vars", r"ansible/roles/pr_reviewer/vars/main\.yml"):
+                self.assertRejected(got_inventory, sources, "^" + rel + ": sets pr_reviewer_persona='claude'")
+            write("ansible/reviewers.yml", "- hosts: reviewers\n  vars:\n    reviewer_node_major: 20\n")
+            write("ansible/roles/pr_reviewer/vars/main.yml", "{}\n")
+            for rel in cases:
+                with self.subTest(path=rel):
+                    write(rel, enabled)
+                    got_inventory, sources = reviewer_enablement_inputs(root)
+                    self.assertRejected(got_inventory, sources,
+                                        "^" + re.escape(rel) + ": sets pr_reviewer_enabled=True")
+                    (root / rel).write_text("pr_reviewer_enabled: false\n", encoding="utf-8")
+
+
 class ReviewerModeTest(unittest.TestCase):
     """Render the checked-in gates and templates with the same inventory as reviewer_config."""
 
@@ -5073,10 +5467,10 @@ class ReviewerModeTest(unittest.TestCase):
         for host in ("reviewer-1", "reviewer-2"):
             values = reviewer_vars(host)
             self.assertIs(CHECKED_IN_OPENBAO[host], values["pr_reviewer_packaged_secrets_from_openbao"])
-            self.assertEqual("2fa5c5c961c2ea8c8989d3e1fc2f11cb4b1dca94718a6181895bca6133468c23",
+            self.assertEqual("3a6ffa56ae6240de9c444c5b7fc11cb6c6d3dc85602018657d301fea54434d57",
                              values["pr_reviewer_wheel_sha256"])
-            self.assertEqual("https://git.chifor.me/cchifor/reviewer/releases/download/v0.3.4/"
-                             "reviewer-0.3.4-py3-none-any.whl", values["pr_reviewer_wheel_url"])
+            self.assertEqual("https://git.chifor.me/cchifor/reviewer/releases/download/v0.3.5/"
+                             "reviewer-0.3.5-py3-none-any.whl", values["pr_reviewer_wheel_url"])
             self.values.update(values, inventory_hostname=host, pr_reviewer_mode="staged")
             # Staged checks no credential file up front; only a cache miss makes the helper read the PAT.
             self.assertFalse(self.matches(stat["when"]))
@@ -6144,9 +6538,9 @@ class ReviewerModeTest(unittest.TestCase):
             self.values.update(reviewer_vars(host))
             self.values["pr_reviewer_venv"] = self.render(self.values["pr_reviewer_venv"])
             self.values["pr_reviewer_credential_files"]["gitea_pat"] = "/run/test/pat"
-            name = "reviewer-0.3.4-py3-none-any.whl"
-            url = "https://git.chifor.me/cchifor/reviewer/releases/download/v0.3.4/" + name
-            digest = "2fa5c5c961c2ea8c8989d3e1fc2f11cb4b1dca94718a6181895bca6133468c23"
+            name = "reviewer-0.3.5-py3-none-any.whl"
+            url = "https://git.chifor.me/cchifor/reviewer/releases/download/v0.3.5/" + name
+            digest = "3a6ffa56ae6240de9c444c5b7fc11cb6c6d3dc85602018657d301fea54434d57"
             argv = [self.render(a) for a in fetch["ansible.builtin.command"]["argv"]]
             self.assertEqual(["/usr/bin/python3", "-I", install["ansible.builtin.copy"]["dest"],
                               "/run/test/pat", url, digest, f"/opt/reviewer/{digest}/{name}"], argv)
@@ -6681,6 +7075,329 @@ class ReviewerModeTest(unittest.TestCase):
                                      ("router_key", seat["key_file"])):
                     self.assertEqual("/run/credentials/reviewer.service/" + name, target)
                     self.assertIn(f"LoadCredential={name}:{files[name]}", unit)
+
+
+CREDENTIAL_CHECK_PY = ROOT / "ansible/roles/pr_reviewer/files/reviewer-credential-check.py"
+# A synthetic value that must never reach the check's output, whatever the verdict.
+CREDENTIAL_CHECK_SECRET = b"SEKRET123value"
+CREDENTIAL_CHECK_LINE = re.compile(
+    r"^(?:PASS (?P<passed>\S+) len=\d+|FAIL (?P<failed>\S+)(?: (?:unreadable|not a regular file|empty|disallowed byte))?)$")
+
+
+def run_credential_check(*paths, helper=CREDENTIAL_CHECK_PY):
+    # The real subprocess.run (many tests here replace it process-wide), run as the unit runs it: python3 -I.
+    return _SUBPROCESS_RUN_AT_IMPORT([sys.executable, "-I", str(helper), *map(str, paths)], capture_output=True,
+                                     timeout=30, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+
+
+class CredentialCheckTest(unittest.TestCase):
+    """The role's start guard: files/reviewer-credential-check.py, run exactly as ExecStartPre= runs it."""
+
+    SECRET = CREDENTIAL_CHECK_SECRET
+    PASSING = {"clean": SECRET, "one_newline": SECRET + b"\n"}
+    FAILING = {
+        "empty": b"",
+        "only_newline": b"\n",
+        "two_newlines": SECRET + b"\n\n",
+        "crlf": SECRET + b"\r\n",
+        "leading_newline": b"\n" + SECRET,
+        "inner_space": SECRET + b" " + SECRET,
+        "trailing_space": SECRET + b" \n",
+        "tab": SECRET + b"\t" + SECRET,
+        "nul": SECRET + b"\x00" + SECRET,
+        "escape": SECRET + b"\x1b" + SECRET,
+        "delete": SECRET + b"\x7f" + SECRET,
+        "en_dash": SECRET + "–".encode() + SECRET,
+        "latin1": SECRET + b"\xe9",
+    }
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = pathlib.Path(tmp.name)
+
+    def write(self, name, data):
+        path = self.dir / name
+        path.write_bytes(data)
+        return path
+
+    def check(self, *paths):
+        result = run_credential_check(*paths)
+        output = result.stdout + result.stderr
+        self.assertNotIn(self.SECRET, output)
+        self.assertNotIn(self.SECRET[:6], output)
+        return result
+
+    def lines(self, result):
+        lines = result.stdout.decode("ascii").splitlines()
+        for line in lines:
+            self.assertRegex(line, CREDENTIAL_CHECK_LINE)
+        return lines
+
+    def test_clean_tokens_pass_with_their_length_and_at_most_one_newline(self):
+        for name, data in self.PASSING.items():
+            with self.subTest(name=name):
+                result = self.check(self.write(name, data))
+                self.assertEqual(0, result.returncode)
+                self.assertEqual([f"PASS {name} len={len(self.SECRET)}"], self.lines(result))
+                self.assertEqual(b"", result.stderr)
+
+    def test_empty_whitespace_control_and_non_ascii_contents_fail_without_the_value(self):
+        for name, data in self.FAILING.items():
+            with self.subTest(name=name):
+                result = self.check(self.write(name, data))
+                self.assertEqual(1, result.returncode)
+                line, = self.lines(result)
+                self.assertTrue(line.startswith(f"FAIL {name}"), line)
+                self.assertNotIn("len=", line)
+
+    def test_every_byte_outside_printable_ascii_fails(self):
+        allowed = set(range(0x21, 0x7F))
+        for byte in range(256):
+            if byte in allowed:
+                continue
+            with self.subTest(byte=hex(byte)):
+                result = self.check(self.write("byte", self.SECRET + bytes([byte]) + self.SECRET))
+                self.assertEqual(1, result.returncode)
+                self.assertEqual(["FAIL byte disallowed byte"], self.lines(result))
+        result = self.check(self.write("all", bytes(sorted(allowed)) + b"\n"))
+        self.assertEqual((0, [f"PASS all len={len(allowed)}"]), (result.returncode, self.lines(result)))
+
+    def test_a_missing_file_a_directory_a_fifo_and_a_symlink_fail(self):
+        target = self.write("valid", self.SECRET + b"\n")
+        link = self.dir / "link"
+        link.symlink_to(target)
+        directory = self.dir / "directory"
+        directory.mkdir()
+        fifo = self.dir / "fifo"
+        os.mkfifo(fifo)
+        for path, reason in ((self.dir / "missing", "unreadable"), (directory, "not a regular file"),
+                             (fifo, "not a regular file"), (link, "not a regular file")):
+            with self.subTest(path=path.name):
+                result = self.check(path)
+                self.assertEqual(1, result.returncode)
+                self.assertEqual([f"FAIL {path.name} {reason}"], self.lines(result))
+        # The symlink fails on its own type: its target passes.
+        self.assertEqual(0, self.check(target).returncode)
+
+    def test_one_line_per_path_by_basename_and_exit_zero_only_when_all_pass(self):
+        passing = [self.write(name, data) for name, data in self.PASSING.items()]
+        failing = [self.write(name, data) for name, data in self.FAILING.items()] + [self.dir / "missing"]
+        result = self.check(*passing)
+        self.assertEqual(0, result.returncode)
+        self.assertEqual([p.name for p in passing], [CREDENTIAL_CHECK_LINE.match(l)["passed"]
+                                                    for l in self.lines(result)])
+        for bad in failing:
+            with self.subTest(bad=bad.name):
+                paths = [passing[0], bad, passing[1]]
+                result = self.check(*paths)
+                self.assertEqual(1, result.returncode)
+                lines = self.lines(result)
+                self.assertEqual([p.name for p in paths], [l.split()[1] for l in lines])
+                self.assertEqual(["PASS", "FAIL", "PASS"], [l.split()[0] for l in lines])
+        everything = self.check(*passing, *failing)
+        self.assertEqual(1, everything.returncode)
+        self.assertEqual(len(passing) + len(failing), len(self.lines(everything)))
+
+    def test_no_arguments_is_a_failure(self):
+        result = self.check()
+        self.assertNotEqual(0, result.returncode)
+        self.assertEqual(b"", result.stdout)
+
+
+class CredentialStartGuardTest(unittest.TestCase):
+    """reviewer.service checks exactly the credentials it loads before every start; the role installs the check."""
+
+    def setUp(self):
+        # ReviewerModeTest's rendering environment and inventory, without collecting its tests twice.
+        self.mode = ReviewerModeTest("render")
+        self.mode.setUp()
+        self.role = ReviewerModeTest.role
+        self.package = self.mode.tasks("tasks/packaged.yml")
+        self.unit = (self.role / "templates/reviewer.service.j2").read_text(encoding="utf-8")
+        self.install, = [t for t in self.package
+                         if t.get("ansible.builtin.copy", {}).get("src") == "reviewer-credential-check.py"]
+
+    def render(self, host, **overrides):
+        self.mode.values.update(reviewer_vars(host), inventory_hostname=host, **overrides)
+        return self.mode.render(self.unit).splitlines()
+
+    def guard(self, lines):
+        """The ExecStartPre argv, the credential names it checks, and the names the unit loads."""
+        loaded = [line.split("=", 1)[1].split(":", 1)[0] for line in lines if line.startswith("LoadCredential=")]
+        pre = [line for line in lines if line.startswith("ExecStartPre=")]
+        if not pre:
+            return None, [], loaded
+        line, = pre
+        argv = shlex.split(line.split("=", 1)[1])
+        checked = []
+        for arg in argv[3:]:
+            self.assertRegex(arg, r"^\$\{CREDENTIALS_DIRECTORY\}/[a-z_]+$")
+            checked.append(arg.split("/", 1)[1])
+        return argv, checked, loaded
+
+    def test_the_unit_checks_every_loaded_credential_before_every_start(self):
+        required = self.mode.values["pr_reviewer_required_credentials"]
+        self.assertEqual(["gitea_pat", "webhook_secret", "router_key"], required)
+        dest = self.install["ansible.builtin.copy"]["dest"]
+        for host in ("reviewer-1", "reviewer-2"):
+            for openbao in (False, True):
+                with self.subTest(host=host, openbao=openbao):
+                    lines = self.render(host, pr_reviewer_packaged_secrets_from_openbao=openbao)
+                    argv, checked, loaded = self.guard(lines)
+                    self.assertEqual(["/usr/bin/python3", "-I", dest], argv[:3])
+                    self.assertEqual(loaded, checked)
+                    self.assertEqual(len(checked), len(set(checked)))
+                    self.assertEqual(set(required), set(checked))
+                    pre = next(i for i, line in enumerate(lines) if line.startswith("ExecStartPre="))
+                    start = next(i for i, line in enumerate(lines) if line.startswith("ExecStart="))
+                    self.assertLess(lines.index("[Service]"), pre)
+                    self.assertLess(pre, start)
+                    self.assertNotIn("%", lines[pre])
+
+    def test_the_checked_list_tracks_the_loaded_list(self):
+        files = dict(self.mode.values["pr_reviewer_credential_files"], oauth_token="/run/test/oauth_token")
+        for required in (["gitea_pat"], ["router_key", "gitea_pat"], ["gitea_pat", "webhook_secret", "router_key",
+                                                                     "oauth_token"]):
+            with self.subTest(required=required):
+                _, checked, loaded = self.guard(self.render("reviewer-1", pr_reviewer_required_credentials=required,
+                                                            pr_reviewer_credential_files=files))
+                self.assertEqual(required, loaded)
+                self.assertEqual(required, checked)
+        # Nothing loaded, nothing to check: no guard line that would fail every start on no arguments.
+        argv, checked, loaded = self.guard(self.render("reviewer-1", pr_reviewer_required_credentials=[]))
+        self.assertEqual((None, [], []), (argv, checked, loaded))
+
+    def test_the_rendered_guard_refuses_a_start_on_any_malformed_projected_copy(self):
+        argv, checked, _ = self.guard(self.render("reviewer-1"))
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = pathlib.Path(tmp)
+            for name in checked:
+                (directory / name).write_bytes(CREDENTIAL_CHECK_SECRET + b"\n")
+            # systemd expands ${CREDENTIALS_DIRECTORY} into one argument per path.
+            paths = [arg.replace("${CREDENTIALS_DIRECTORY}", tmp) for arg in argv[3:]]
+            helper = self.role / "files" / self.install["ansible.builtin.copy"]["src"]
+            result = run_credential_check(*paths, helper=helper)
+            self.assertEqual(0, result.returncode)
+            self.assertEqual([f"PASS {name} len={len(CREDENTIAL_CHECK_SECRET)}" for name in checked],
+                             result.stdout.decode().splitlines())
+            for name in checked:
+                with self.subTest(name=name):
+                    (directory / name).write_bytes(CREDENTIAL_CHECK_SECRET + b" \n")
+                    result = run_credential_check(*paths, helper=helper)
+                    self.assertEqual(1, result.returncode)
+                    self.assertIn(f"FAIL {name} disallowed byte", result.stdout.decode().splitlines())
+                    self.assertNotIn(CREDENTIAL_CHECK_SECRET, result.stdout + result.stderr)
+                    (directory / name).write_bytes(CREDENTIAL_CHECK_SECRET + b"\n")
+
+    def test_the_runbook_names_the_installed_check(self):
+        """The runbook's pre-flight runs the same file the unit runs, at the path the role installs."""
+        runbook = (ROOT / "docs/runbooks/dev-workers.md").read_text(encoding="utf-8")
+        self.assertIn("sudo /usr/bin/python3 -I /opt/reviewer/reviewer-credential-check.py", runbook)
+        # Before the first converge installs it, the pre-flight runs the role's own copy over Ansible.
+        self.assertIn("roles/pr_reviewer/files/reviewer-credential-check.py", runbook)
+        self.assertTrue((ROOT / "ansible/roles/pr_reviewer/files/reviewer-credential-check.py").is_file())
+        self.assertNotIn("@HELPER@", runbook)
+
+    def test_the_runbook_holds_the_unit_the_role_installs(self):
+        """A regular unit file cannot be masked in place: the hold moves it aside first, and the release restores it."""
+        unit, = [t for t in self.package if t.get("ansible.builtin.template", {}).get("src") == "reviewer.service.j2"
+                 and "check_mode" not in t]
+        self.assertEqual("/etc/systemd/system/reviewer.service", unit["ansible.builtin.template"]["dest"])
+        runbook = (ROOT / "docs/runbooks/dev-workers.md").read_text(encoding="utf-8")
+        paths = 'u=/etc/systemd/system/reviewer.service held=/etc/reviewer/reviewer.service.held'
+        hold = [paths,
+                'if test -f "$u" && test ! -L "$u" && test -d /etc/reviewer && test ! -e "$held"; then',
+                '  # reset-failed: "not loaded" here means the unit had not failed.',
+                "  systemctl disable --now reviewer && { systemctl reset-failed reviewer 2>/dev/null || :; } \\",
+                '    && test "$(systemctl is-active reviewer)" = inactive \\',
+                '    && mv "$u" "$held" && systemctl daemon-reload && systemctl mask reviewer \\',
+                '    || echo "not held: if reviewer is not inactive, run systemctl stop reviewer, then this block again"',
+                "else",
+                '  echo "not moved: $u is not a regular file, /etc/reviewer is missing, or $held exists"',
+                "fi",
+                "systemctl is-enabled reviewer   # must print: masked",
+                "systemctl is-active reviewer    # must print: inactive"]
+        release = [paths,
+                   'if test -f "$held" && test ! -L "$held" && test ! -f "$u"; then',
+                   '  systemctl unmask reviewer && mv "$held" "$u" && systemctl daemon-reload',
+                   "else",
+                   '  echo "not restored: $held is not a regular file, or a unit file is already at $u"',
+                   "fi",
+                   "systemctl is-enabled reviewer   # must print: disabled"]
+        for name, steps in (("hold", hold), ("release", release)):
+            with self.subTest(name):
+                block = "\n".join(steps)
+                self.assertEqual(1, runbook.count(block), block)
+        self.assertLess(runbook.index("\n".join(hold)), runbook.index("\n".join(release)))
+        # The old instruction masked the regular file in place, which systemd refuses.
+        self.assertNotIn("reviewer && systemctl mask reviewer", " ".join(runbook.split()))
+        self.assertNotIn("stopped and\nmasked", runbook)
+        self.assertNotIn("@HOLDNOTES@", runbook)
+
+    def test_the_held_cli_finds_the_held_units_wheel_and_renders(self):
+        """The runbook's held-unit CLI reads the wheel from the rendered unit and the credentials from their renders."""
+        runbook = (ROOT / "docs/runbooks/dev-workers.md").read_text(encoding="utf-8")
+        line, = [line for line in runbook.splitlines() if line.startswith("  V=$(sed -n 's|^ExecStart=")]
+        expression = shlex.split(line.split("$(", 1)[1].rsplit(")", 1)[0])[2]
+        self.assertIn('"$held"', line)
+        # bash ignores set -e inside a function called from ||, && or if: every check stops explicitly.
+        wrapper = runbook[runbook.index("held_cli() ("):runbook.index("\n)\n", runbook.index("held_cli() ("))]
+        self.assertNotIn("set -e", wrapper)
+        statements = wrapper.replace("\\\n", " ").splitlines()
+        checks = [l for l in statements if l.lstrip().startswith(
+            ("test ", "! grep", "D=$(mktemp", "sed -e", "for f in $files", '"$V/bin/reviewer" --version'))]
+        self.assertEqual(9, len(checks), checks)
+        for check in checks:
+            self.assertIn("|| fail ", check)
+        # The one statement without a stop is the call itself, last.
+        self.assertEqual('  "$V/bin/reviewer" "$@" -c "$D/config.toml"', statements[-1])
+        for host in ("reviewer-1", "reviewer-2"):
+            with self.subTest(host=host):
+                # Ansible resolves the nested pin variable; this rendering environment does not.
+                venv = self.mode.render(self.mode.values["pr_reviewer_venv"])
+                self.assertRegex(venv, r"^/opt/reviewer/[0-9a-f]{64}$")
+                lines = self.render(host, pr_reviewer_venv=venv)
+                with tempfile.TemporaryDirectory() as tmp:
+                    held = pathlib.Path(tmp) / "reviewer.service.held"
+                    held.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                    # The real subprocess.run: many tests here replace it process-wide.
+                    found = _SUBPROCESS_RUN_AT_IMPORT(["sed", "-n", expression, str(held)], capture_output=True,
+                                                      text=True, check=True, timeout=30,
+                                                      env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}).stdout.strip()
+                self.assertEqual(venv, found)
+        # The path rewrite is exact only while each credential's ID is its render file's name.
+        files = self.mode.values["pr_reviewer_credential_files"]
+        for name in self.mode.values["pr_reviewer_required_credentials"]:
+            self.assertEqual(f"/run/reviewer-secrets/{name}", files[name])
+        config = (self.role / "templates/config.toml.j2").read_text(encoding="utf-8")
+        for name in self.mode.values["pr_reviewer_required_credentials"]:
+            self.assertIn(f'"/run/credentials/reviewer.service/{name}"', config)
+        self.assertIn("sed -e 's|/run/credentials/reviewer.service/|/run/reviewer-secrets/|g'", runbook)
+        # Settlement no longer counts the model's answer or a free-text failure as forge evidence.
+        self.assertNotIn("`review.posted`, `review.answered`, `review.refused` or", runbook)
+
+    def test_the_role_installs_the_check_before_the_unit_that_runs_it(self):
+        copy = self.install["ansible.builtin.copy"]
+        self.assertTrue((self.role / "files" / copy["src"]).is_file())
+        self.assertEqual(("root", "root", "0755"), (copy["owner"], copy["group"], copy["mode"]))
+        argv, _, _ = self.guard(self.render("reviewer-1"))
+        self.assertEqual(copy["dest"], argv[2])
+        unit, = [t for t in self.package if t.get("ansible.builtin.template", {}).get("src") == "reviewer.service.j2"
+                 and "check_mode" not in t]
+        directories, = [t for t in self.package if t.get("name") == "Create root-owned reviewer directories"]
+        self.assertIn(os.path.dirname(copy["dest"]), [d["path"] for d in directories["loop"]])
+        self.assertLess(self.package.index(directories), self.package.index(self.install))
+        self.assertLess(self.package.index(self.install), self.package.index(unit))
+        # It runs wherever the unit is installed: staged and packaged, outside check mode.
+        prepare, = [t for t in self.mode.block if t.get("ansible.builtin.import_tasks") == "packaged.yml"]
+        for mode in ("legacy", "staged", "off", "packaged"):
+            with self.subTest(mode=mode):
+                self.mode.values.update(pr_reviewer_mode=mode)
+                self.assertEqual(mode in ("staged", "packaged"),
+                                 self.mode.matches(prepare["when"]) and self.mode.matches(self.install["when"]))
+                with mock.patch.dict(self.mode.values, ansible_check_mode=True):
+                    self.assertFalse(self.mode.matches(self.install["when"]))
 
 
 class ReviewerRoutingTest(unittest.TestCase):

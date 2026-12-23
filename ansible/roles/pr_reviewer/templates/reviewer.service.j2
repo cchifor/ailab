@@ -18,6 +18,10 @@ Environment=REVIEWER_CONFIG=/etc/reviewer/config.toml
 {% for name in pr_reviewer_required_credentials %}
 LoadCredential={{ name }}:{{ pr_reviewer_credential_files[name] }}
 {% endfor %}
+{% if pr_reviewer_required_credentials | length > 0 %}
+# Every start checks the projected copies the main process reads, and prints only names and lengths.
+ExecStartPre=/usr/bin/python3 -I /opt/reviewer/reviewer-credential-check.py ${CREDENTIALS_DIRECTORY}/{{ pr_reviewer_required_credentials | join(' ${CREDENTIALS_DIRECTORY}/') }}
+{% endif %}
 ExecStart={{ pr_reviewer_venv }}/bin/reviewer serve --workers 1
 KillSignal=SIGTERM
 TimeoutStopSec=120
