@@ -7308,19 +7308,21 @@ class CredentialStartGuardTest(unittest.TestCase):
         paths = 'u=/etc/systemd/system/reviewer.service held=/etc/reviewer/reviewer.service.held'
         hold = [paths,
                 'if test -f "$u" && test ! -L "$u" && test -d /etc/reviewer && test ! -e "$held"; then',
-                "  systemctl disable --now reviewer",
-                '  systemctl reset-failed reviewer 2>/dev/null || :   # "not loaded" here means it had not failed',
-                '  mv "$u" "$held" && systemctl daemon-reload && systemctl mask reviewer',
+                '  # reset-failed: "not loaded" here means the unit had not failed.',
+                "  systemctl disable --now reviewer && { systemctl reset-failed reviewer 2>/dev/null || :; } \\",
+                '    && test "$(systemctl is-active reviewer)" = inactive \\',
+                '    && mv "$u" "$held" && systemctl daemon-reload && systemctl mask reviewer \\',
+                '    || echo "not held: if reviewer is not inactive, run systemctl stop reviewer, then this block again"',
                 "else",
                 '  echo "not moved: $u is not a regular file, /etc/reviewer is missing, or $held exists"',
                 "fi",
                 "systemctl is-enabled reviewer   # must print: masked",
                 "systemctl is-active reviewer    # must print: inactive"]
         release = [paths,
-                   'if test -f "$held" && test ! -L "$held"; then',
+                   'if test -f "$held" && test ! -L "$held" && test ! -f "$u"; then',
                    '  systemctl unmask reviewer && mv "$held" "$u" && systemctl daemon-reload',
                    "else",
-                   '  echo "not restored: $held is not a regular file"',
+                   '  echo "not restored: $held is not a regular file, or a unit file is already at $u"',
                    "fi",
                    "systemctl is-enabled reviewer   # must print: disabled"]
         for name, steps in (("hold", hold), ("release", release)):
@@ -7329,7 +7331,7 @@ class CredentialStartGuardTest(unittest.TestCase):
                 self.assertEqual(1, runbook.count(block), block)
         self.assertLess(runbook.index("\n".join(hold)), runbook.index("\n".join(release)))
         # The old instruction masked the regular file in place, which systemd refuses.
-        self.assertNotIn("systemctl mask reviewer`", runbook)
+        self.assertNotIn("reviewer && systemctl mask reviewer", " ".join(runbook.split()))
         self.assertNotIn("stopped and\nmasked", runbook)
         self.assertNotIn("@HOLDNOTES@", runbook)
 
@@ -7342,10 +7344,14 @@ class CredentialStartGuardTest(unittest.TestCase):
         # bash ignores set -e inside a function called from ||, && or if: every check stops explicitly.
         wrapper = runbook[runbook.index("held_cli() ("):runbook.index("\n)\n", runbook.index("held_cli() ("))]
         self.assertNotIn("set -e", wrapper)
-        checks = [l for l in wrapper.splitlines() if l.lstrip().startswith(("test ", "! grep", "D=$(mktemp"))]
-        self.assertGreaterEqual(len(checks), 6)
+        statements = wrapper.replace("\\\n", " ").splitlines()
+        checks = [l for l in statements if l.lstrip().startswith(
+            ("test ", "! grep", "D=$(mktemp", "sed -e", "for f in $files", '"$V/bin/reviewer" --version'))]
+        self.assertEqual(9, len(checks), checks)
         for check in checks:
             self.assertIn("|| fail ", check)
+        # The one statement without a stop is the call itself, last.
+        self.assertEqual('  "$V/bin/reviewer" "$@" -c "$D/config.toml"', statements[-1])
         for host in ("reviewer-1", "reviewer-2"):
             with self.subTest(host=host):
                 # Ansible resolves the nested pin variable; this rendering environment does not.
