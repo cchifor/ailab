@@ -1097,7 +1097,8 @@ account with **no Relay membership at rest**:
    `revoke-agent-key ID --expect-name NAME [--expect-host HOST]`, `get-holder-observation CONNECTOR`,
    `retire-holder-observation …`, `revoke-launch-profile …`, `revoke-router-binding …`,
    `list-hosts [--match TEXT]`,
-   `delete-host ID --expect-name NAME --expect-revision N --expect-last-seen TEXT|null` (see below). There is
+   `delete-host ID --expect-name NAME --expect-revision N --expect-last-seen TEXT|null` (see below),
+   `remove-cluster-agent WORKER --expect-name NAME --installation ID --owner-decision KEY` (see below). There is
    no approve, no grant, no policy, no key creation and no key reveal;
 4. `POST /api/auth/logout` with `Origin` (without it the 403 would leave the session alive for 8 h),
    then `/api/auth/me` must answer 401;
@@ -1305,18 +1306,28 @@ it removes only agents `relay-e2e-admin` added.
   worker id with the exact name and installation. Nothing else is removable, and never a dev-worker name.
   The entry `2026-12-23-relay-1003-ended-researchers` names the six researcher agents the owner approved removing
   on 2026-12-23.
-- **Only the Remove-only entry.** It reads the cluster's agent list and refuses, sending nothing, unless exactly
-  one row has the worker id, with that name, state `deleted`, `removed: false`, `holdsStorage: false` and no
-  pending operation. A missing or malformed field refuses.
+- **Only the Remove-only entry.** It refuses, sending nothing, unless both reads below pass. A missing or
+  malformed field refuses.
+  - **The cluster's agent list:** exactly one row has the worker id, with that name, state `deleted`,
+    `removed: false`, `holdsStorage: false`, no pending operation and `leaseExpiresAt` null or past.
+  - **The worker view** (`GET /api/workers/WORKER`): that worker on that installation, not removed, phase
+    `no-environment`, `latestLeaseExpiresAt` null or past, and every linked environment that is not destroyed
+    holds no storage, with no operation unsettled. The list's `holdsStorage` covers only the current
+    environment, while Remove destroys every linked one.
 - **One Remove, read back.** It sends one `POST /api/clusters/agents/WORKER/remove {operationId}` and lists the
-  agents again. Exit 0 only when the row reads `removed: true`. The operation id is derived from the decision
-  and the worker, so a rerun after an unknown outcome replays the same Remove. An agent that already reads
-  removed is reported and nothing is sent.
-- **Why the JIT identity is enough.** Relay (v0.28.0, `clusterAgentAction`) runs this Remove inside the request.
-  The one path that defers a Remove to the settlement sweep, which acts on behalf of the caller, needs a live
-  lease, and an agent in state `deleted` has none. So nothing runs after the call's membership is revoked.
-- **The database decides.** Before each agent, re-run the #1003 inventory (read-only). The agent must still be
-  ended with no data at stake. After the last one, all of them must read `removed`.
+  agents again. Exit 0 only when the row reads `removed: true`. A missing, duplicated or malformed row in the
+  read-back is UNKNOWN (exit 2). The operation id is derived from the decision and the worker, so a rerun after an
+  unknown outcome replays the same Remove. An agent that already reads removed is reported and nothing is sent.
+- **Why the JIT identity is enough.** Relay (v0.28.0, `clusterAgentAction`) runs this Remove inside the request
+  unless `claimOperation` sets a final cutoff. That cutoff defers the Remove to the settlement sweep, which acts
+  on behalf of the caller and fails once the membership is revoked. The cutoff needs a live lease, and `deleted`
+  does not rule one out (`agentState` decides it before the lease), so the op requires the leases expired.
+- **If the hub accepts but the read-back says not removed: stop.** That is a possible deferral. A rerun replays
+  it, so look at `cluster_agent_operations` (the worker's row, `final_cutoff`, `final_settled_at`) first.
+- **The database decides.** Before each agent, re-run the #1003 inventory (read-only). The agent's row must still
+  read `record = open`, `console_state = deleted`, `ended = t`, `storage_envs = 0`, `holds_storage = f` and an
+  empty `blocker`. The op cannot see another actor's pending final Remove (`final_remove_pending`), but the
+  inventory can. After the last one, all of them must read `record = removed`.
 
 **Retiring a parked holder, and its canary credentials.** These OPs serve the retirement of
 dev-worker-1's canary holder (owner decision 2026-12-19). The full procedure lives with the operator.
