@@ -1292,8 +1292,10 @@ journalctl -u reviewer.service -n 50 \
 ```
 
 A missing source (or a symlink pointing nowhere) fails the start before `ExecStartPre=`, so before the
-guard runs, with `status=243/CREDENTIALS` and `Failed to set up credentials: Protocol error`, retried
-every 10 s; that fails closed, and the fix is the same repair at the source.
+guard runs, with `status=243/CREDENTIALS` and `Failed to set up credentials: Protocol error`, and
+`Restart=on-failure` retries it after the unit's `RestartSec=`; that fails closed, and the fix is the same
+repair at the source. Unlike the `FAIL <name>` lines, these two name no file: compare
+`/run/reviewer-secrets/` with the unit's `LoadCredential=` entries to find the missing source.
 
 **The credential check.** Enforcement is mechanical: the unit's `ExecStartPre=` runs the role's
 credential check (`/opt/reviewer/reviewer-credential-check.py`) over the copies systemd projects into

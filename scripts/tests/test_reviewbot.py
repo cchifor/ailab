@@ -7380,10 +7380,15 @@ class CredentialStartGuardTest(unittest.TestCase):
     def test_the_runbook_keeps_the_settlement_rules_and_the_missing_source_match(self):
         """Dropping a settlement rule, the parked peer's resume or the journal's missing-source match fails here."""
         runbook = (ROOT / "docs/runbooks/dev-workers.md").read_text(encoding="utf-8")
-        start = runbook.index("**Settle every outstanding POST before any replacement start**")
+
+        def at(text, needle, start=0):
+            """text.index, failing with the missing text named instead of a bare ValueError."""
+            self.assertIn(needle, text[start:], f"the runbook lost {needle!r}")
+            return text.index(needle, start)
+
+        start = at(runbook, "**Settle every outstanding POST before any replacement start**")
         # Line wraps do not matter: every pin is on whitespace-normalized text.
-        settle = " ".join(runbook[start:runbook.index("\n#### ", start)].split())
-        upgrade = " ".join(runbook[runbook.index("#### Upgrading the packaged reviewer"):start].split())
+        settle = " ".join(runbook[start:at(runbook, "\n#### ", start)].split())
         rules = {
             # (b) never applies with known or suspected tag loss.
             "tag loss": ("(b) never applies with known or suspected tag loss",
@@ -7400,21 +7405,35 @@ class CredentialStartGuardTest(unittest.TestCase):
             for phrase in phrases:
                 with self.subTest(rule=rule, phrase=phrase):
                     self.assertIn(phrase, settle)
-        # In the parked-seat case the drained peer is resumed through the API, never left paused.
-        parked = upgrade.index("In the parked-seat case after a successful activation")
-        self.assertLess(parked, upgrade.index("resume a drained, unchanged peer through the API (`reviewer_resume`)"))
+        # In the parked-seat case the drained peer is resumed through the API, in that same paragraph.
+        upgrade = at(runbook, "#### Upgrading the packaged reviewer")
+        parked = at(runbook, "In the parked-seat case after a successful activation", upgrade)
+        paragraph = " ".join(runbook[parked:at(runbook, "\n\n", parked)].split())
+        self.assertIn("resume a drained, unchanged peer through the API (`reviewer_resume`)", paragraph)
+        # The 10 s the runbook states for the start retries is the unit's own RestartSec=.
+        unit = (self.role / "templates/reviewer.service.j2").read_text(encoding="utf-8")
+        self.assertIn("\nRestartSec=10\n", unit)
+        self.assertIn("every 10 s", " ".join(runbook.split()))
         # The journal grep also catches a start that fails before the guard runs: a missing credential source.
-        line, = [line for line in runbook.splitlines() if line.startswith("  | grep -E 'FAIL [a-z_]+|")]
-        argv = shlex.split(line)
+        lines = [line for line in runbook.splitlines() if line.startswith("  | grep -E 'FAIL [a-z_]+|")]
+        self.assertEqual(1, len(lines), "the runbook's credential journal grep is missing or duplicated")
+        argv = shlex.split(lines[0])
         self.assertEqual(["|", "grep", "-E"], argv[:3])
-        alternatives = argv[3].split("|")
-        for alternative in ("FAIL [a-z_]+", "status=243/CREDENTIALS", "Failed to set up credentials"):
+        pattern = argv[3]
+        alternatives = pattern.split("|")
+        samples = {"status=243/CREDENTIALS":
+                       "reviewer.service: Control process exited, code=exited, status=243/CREDENTIALS",
+                   "Failed to set up credentials": "reviewer.service: Failed to set up credentials: Protocol error"}
+        for alternative, journal in samples.items():
             with self.subTest(alternative=alternative):
                 self.assertIn(alternative, alternatives)
-        for journal in ("reviewer.service: Failed to set up credentials: Protocol error",
-                        "reviewer.service: Control process exited, code=exited, status=243/CREDENTIALS"):
-            with self.subTest(journal=journal):
-                self.assertRegex(journal, argv[3])
+                self.assertRegex(journal, alternative)
+        self.assertIn("FAIL [a-z_]+", alternatives)
+        # A clean start matches none of it: the pattern is not over-broad.
+        for clean in ("PASS gitea_pat len=40", "Started reviewer.service - reviewer (stateless PR reviewer instance).",
+                      "reviewer instance.start kind=claude"):
+            with self.subTest(clean=clean):
+                self.assertNotRegex(clean, pattern)
 
     def test_the_role_installs_the_check_before_the_unit_that_runs_it(self):
         copy = self.install["ansible.builtin.copy"]
