@@ -291,7 +291,15 @@ images:
   # Current deployment and rollback
   # Recreate stops any active run. Check the run lease and queued requests before rollout.
   # The scheduler reads its schedule from the database. To switch to classic pages, remove SPECPULSE_UI below.
-  # #169 integrates Metrics MCP with Plugins. Both images use schema 0033 and the same keyring.
+  # #173 adds migration 0034_mcp_access. Existing configured workspaces and keys retain their
+  # settings. Viewer access starts off. New personal keys end permanently on either switch off.
+  # Prefer a forward fix. Before reverting to #169 block MCP via SPECPULSE_MCP_DISABLED, stop
+  # all schedulers and verify no lease, calls or pending jobs. Verify space for the startup backup.
+  # Keep the 35Gi PVC and schema 0034. Leave MCP blocked until a compatible image is running
+  # and credentials and permissions have been reviewed. See docs/runbooks/specpulse.md.
+  # Previous #169 (publish 204742, main b6c0db62f1342163dc1b2f9c169e845f4dbdffef, schema 0033)
+  # sha256:8efb824af49eaab5b0e58e70afe958bbaa5e4ac8b216112dedde1b376f98ee53
+  # Historical rollback from #169 to #167 follows. Both use schema 0033 and the same keyring.
   # Prefer a forward fix. Before rollback, block MCP, stop all schedulers and verify no run lease,
   # unsettled calls or queued work. Check backup capacity, retain the 35Gi PVC and re-pin #167 below.
   # Recreate stops the old replica before backup. Keys issued under #169 persist. Review and revoke
@@ -480,7 +488,7 @@ images:
   # sha256:5e62bab8ec8e104bac03d0f153132082719aa435c8288a83ac418181571162fa. Never run that image on schema 0022.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:8efb824af49eaab5b0e58e70afe958bbaa5e4ac8b216112dedde1b376f98ee53 # publish run 204742, main b6c0db62f1342163dc1b2f9c169e845f4dbdffef, through #169, schema 0033
+    digest: sha256:a6fa832108e0e5c5cdad6915c86f6dd4291cb665edad762754d99e4599922571 # publish run 205292, main c89ec2615683a58ac5f8936b8f1ee6b5cecb9b10, through #173, schema 0034
 patches:
   # The private edge overwrites both forwarded headers. Keep the rendered NetworkPolicy
   # selecting the edge namespace AND edge-proxy labels, so only those pods can reach port 8000.

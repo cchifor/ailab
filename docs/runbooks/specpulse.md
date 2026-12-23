@@ -50,8 +50,18 @@ Keep backup retention and any separately saved copies intact.
 ## Metrics MCP
 
 The private installation serves Streamable HTTP at `https://specpulse.chifor.me/mcp`.
-Keep the browser login separate. No keys are issued during deployment. A workspace administrator
-can enable read access and issue a scoped agent key in **Settings → Plugins → Metrics MCP**.
+Keep the browser login separate. No keys are issued during deployment. An administrator controls
+**Enabled** and **Viewers** in **Settings → Plugins → Metrics MCP**. Use **Configure** to
+review the workspace limits. An untouched policy starts with all permissions selected.
+Enabling uses the saved limits without a password prompt. Confirm any suspended workspace
+keys that can resume. New viewers have no MCP access until both switches are enabled.
+
+Generate and revoke keys in **Settings → Access → Metrics MCP**. An administrator can issue
+workspace keys and revoke any key. Viewers can manage their own keys for allowed reports.
+Turning off either switch permanently revokes viewer keys. Disabling MCP suspends workspace
+keys. Revoke them explicitly when retiring an agent. The keyring and workspace policy must
+survive an ordinary upgrade. Check the activation flag, saved limits and existing key records
+against the pre-start backup without printing any credentials.
 See the application repository's `docs/mcp.md` for client configuration and key rotation.
 
 - Keep `metrics-mcp.sops.yaml` encrypted with the cluster SOPS rule. Its Secret holds only
@@ -84,6 +94,28 @@ See the application repository's `docs/mcp.md` for client configuration and key 
   the workspace is disabled before removing the shutdown override. Re-enable and reissue only
   after reviewing permissions. An image rollback to #163 retains 0033, leaves MCP unavailable
   and prevents history clearing. Never drop the extra tables or revert to a stale keyring.
+
+### Rolling back after schema 0034
+
+Prefer a forward fix. If a rollback to #169 is necessary, block MCP through the deployment
+override first and keep it blocked. Stop all schedulers and verify the run lease, calls and queues
+are clear. Check space for the startup backup and keep the 35Gi PVC. Re-pin the previous image
+through GitOps and retain the additive schema. The old release cannot enforce viewer ownership.
+Return to a compatible release and verify the policy and key history before reopening access.
+Follow the restore procedure above if any database copy is restored.
+
+### Restore rehearsal for schema 0034
+
+On 2026-12-23 the published #173 image (run 205292) ran the chart backup script as UID
+10001 with a read-only root, no network and an isolated synthetic database. The #169 image
+created an enabled workspace with custom limits and a working key. The pre-start copy retained
+0033. Migrating to 0034 preserved the key, grants, limits and activation with viewers off. After
+opting in, the new reader accepted a personal key. The #169 binary opened the upgraded schema
+and verified the workspace key but rejected the personal key.
+
+The #173 script restored each of the 0033 and 0034 copies separately. Both passed integrity
+and foreign-key checks. The restored workspace was disabled, the previous epoch was blocked
+and the old keys failed authentication even when access was turned back on.
 
 ### Restore rehearsal for schema 0033
 
