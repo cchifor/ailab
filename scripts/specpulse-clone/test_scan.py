@@ -141,6 +141,7 @@ check_forms = STD != B64 and "+" in STD and "-" in B64
 expect("the test root's two spellings differ", ("ok" if check_forms else "same", f"{STD[:6]} {B64[:6]}"), "ok")
 expect("keyring root in the standard alphabet in history", scan(db("snap", cur, text=f"ring {STD}", where="data")), "hit")
 expect("keyring root URL-safe without its padding", scan(db("snap", cur, text=f"ring {B64.rstrip('=')}", where="data")), "hit")
+expect("keyring root standard without its padding", scan(db("snap", cur, text=f"ring {STD.rstrip('=')}", where="data")), "hit")
 expect("keyring root (base64url) in history", scan(db("snap", cur, text=f"ring {B64}", where="data")), "hit")
 expect("keyring root (raw bytes) in a blob", scan(db("snap", cur, blob=b"\x00" + RAW + b"\x00", where="data")), "hit")
 expect("keyring root (hex) in history", scan(db("snap", cur, text=RAW.hex(), where="data")), "hit")

@@ -103,14 +103,15 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
    `FIRST_NEW` 33.
 7. **Tests:**
    - `test_quiet.py` and `test_late_rows.py` check the production pins as literals, then run the mechanism on the 12-20
-     pins, set in the test. `test_quiet.py` also pins `NEW_SINCE_BASE`, `SOURCE_ONLY` (`mcp_keys` before
-     `mcp_audit`), `CARRIED`, `TARGET_EMPTY`, `HOSTED_OWNED_OK`, `BASE` and `BASE_SHA256` as literals.
+     pins, set in the test. `test_quiet.py` also pins `NEW_SINCE_BASE`, `SOURCE_ONLY` (its members; the order
+     is shown by `test_mcp_transform.py`'s mutant), `CARRIED`, `TARGET_EMPTY`, `HOSTED_OWNED_OK`, `BASE` and `BASE_SHA256` as literals.
    - New cases:
      - the empty queue (quiet and expect; 1-34, 1-35, 1-36);
      - `target_state` refuses a workspace MCP row in each cleared table, an enabled policy, a second row, or no row;
        and carries `mcp_config`;
-     - `test_scan.py`: a token in a value, a token zlib-compressed in a blob, and two near misses; a keyring root as
-       text, raw bytes and hex; an unparsable keyring; another keyring path; no keyring named.
+     - `test_scan.py`: a token in a value, a token zlib-compressed in a blob, and two near misses; a keyring root (one
+       whose two base64 spellings differ) as URL-safe and standard text, each padded and not, as raw bytes and as hex;
+       a 31-byte root; an unparsable keyring; another keyring path; no keyring named.
    - **New, `test_mcp_transform.py`, in the real image** (`80bb608e`, `--network none`):
      - It builds a workspace and a source with the image's own `migrate` and `connections.initialize`. The source gets
        an enabled policy open to viewers, a service key, a viewer's personal key, an attempt, audit and a publication.
@@ -147,14 +148,19 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
 4. **Online, app up:**
    - `check`, then `snapshot` (03:00Z to 22:59Z only).
    - Then `scan`, `transfer` and `precheck`.
-     - **`scan`'s acceptance:** its line must show `'mcp-root'`, `'mcp-root-raw': 1` and `'mcp-root-hex': 1`, the
-       standalone's keyring read. A scan without them is not accepted, even if it passes.
+     - **`scan`'s acceptance:** its line must show `'mcp-root'`, and `'mcp-root-raw'` and `'mcp-root-hex'` each equal
+       to the keyring's key count (1 today), the standalone's keyring read. A scan without them is not accepted, even
+       if it passes.
    - **The live side, compared before `pre-down`:**
      - The standalone keeps Quality on, and its poller may add `quality_poll` or `quality_receipts` rows at any time,
        including during `snapshot`'s own checks after the backup.
      - So, after `transfer`: `runs-collect.py live` on the standalone, and `runs-collect.py immutable` on the
-       transferred `staged.db`. Their `runs` and `children` must be equal, compared directly as JSON.
+       transferred `staged.db`. Their `runs` and `children` must be equal:
+       `python3 -c 'import json,sys; a,b=(json.load(open(f)) for f in sys.argv[1:]); sys.exit(0 if all(a[k]==b[k] for k in ("runs","children")) else 1)' live.json staged.json`.
      - A difference is the source's own activity, decided online before any downtime, with a new snapshot if needed.
+     - **A new snapshot abandons this STAMP:** its `staged.db` and `base.db` (about 6.75 GiB) are removed with ordinary
+       `cleanup` on the abandoned STAMP first (`cleanup-target` refuses after a transfer, `run.sh:234`). Then the online
+       gates run again from `check`, on the new STAMP.
      - The final `runs-compare.py` uses that same `live.json`. The hosted side against the snapshot stays strict.
    - **A precheck refusal is stop-and-decide, online, with no downtime,** as on 12-20. Two refusals are possible:
      - (a) the Quality tables of 0029 and 0030 now meet the old-row rule for the first time, so a row the standalone
@@ -170,12 +176,16 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
    `test_mcp_transform.py` covers its purpose (the triggers and the carried row on the real schema) without touching
    the live volume.
 6. **The window:**
-   - **The two PRs**, opened ready for review with `no-automerge` at creation, as on 12-18 and 12-20:
-     - the scale-down PR;
-     - the scale-up PR, opened in advance as a branch on top of the scale-down branch, with that branch as its base.
-       Its CI and reviews finish before the window, and the label keeps the bot from merging it into the scale-down
-       branch.
-   - **Before downtime:** both PRs' reviews (both bots) and CI are green at their heads.
+   - **The four PRs**, each one line, opened ready for review with `no-automerge` at creation:
+     - #2640, the app-only marker on (`data: {specpulse-ai: ""}`), base `main`;
+     - #2642, the scale-down, base `main`;
+     - #2643, the scale-up, opened in advance on top of the scale-down branch, with that branch as its base;
+     - #2641, the marker off (`data: {}`, a forward commit, never a revert), on top of the marker-on branch, with that
+       branch as its base.
+
+     Their CI and reviews finish before the window, and the label keeps the bot from merging a stacked PR into its
+     base branch.
+   - **Before downtime:** all four PRs' reviews (both bots) and CI are green at their heads.
    - **The scale-up (new this time: on 12-20 it was made on the scale-down's merge commit, after `install`):**
      - **Retargeted right after the scale-down merges,** not after `install`. Its base moves to `main`; the owner tool
        merges the scale-down with a merge commit (`"Do":"merge"`).
@@ -183,29 +193,50 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
        - its diff against `main` is exactly the one `replicas` line;
        - Gitea's `mergeable` is true;
        - the owner tool's dry run passes. The tool refuses any base but `main`, so the dry run comes only after the
-         retarget, and it does not read mergeability itself.
+         retarget, and it does not read mergeability itself;
+       - both bots' reviews at the head still read `stale: false` and `dismissed: false`, and no new review has come.
+
+       The dry run is repeated just before the merge.
      - Its approvals and CI are tied to the head SHA, so they stay, and `no-automerge` still holds it.
-     - **Outdated is not a block on ailab:** #2635 merged through the owner tool 6 commits behind main, and #2629 9
-       behind.
+     - **Outdated is not a block on ailab:** #2635 merged through the owner tool 6 commits behind main, and #2629 15
+       behind (3 first-parent).
      - **Merged branches stay:** `refresh-1220-window-down` still exists, so the stacked base survives the merge.
-     - If any check fails, the 12-20 path applies: update, new head, CI, reviews. It is executed only after
-       `helper-down`.
-   - **Steps:** `pre-down`, the scale-down, `wait-down`, `helper-up`, `sanitize`, `smoke`, `install`, `helper-down`,
-     the scale-up, `wait-up`, `postcheck`, `runs-compare.py 35 33`.
-   - **The edge maintenance marker is not set, as on 12-20** (#2575; the record's "not set" lines).
-     - The shared edge proxy is outside this copy's scope, and setting the marker is an edge rollout of its own: two
-       more PRs, and the dev-workers' notice.
-     - Visitors get the edge's outage page during the window, and the Gatus login check pages after five minutes.
-     - This departs from the hosted runbook's maintenance sequence, deliberately and as before.
-   - The 2-minute sustained-readiness check after the scale-up applies (2/2, no `provision` restart).
+     - If any check fails, a replacement head is prepared at once and its CI and reviews start while the helper
+       works. Only its merge waits for `helper-down`. (On 12-20 the scale-up was made at 00:08:38Z, approved by
+       00:09:37Z, and merged after `install` at 00:29:49Z.)
+   - **The marker PR #2641 is retargeted the same way, right after #2640 merges,** with the same checks.
+   - **The app-only edge maintenance marker is set this time,** as the hosted runbook's "Maintenance scale-down"
+     sequence says. On 12-20 it was not set (#2575), with a premise that does not hold:
+     - a marker edit updates the running proxies in place (`docs/standards/edge-ingress.md:113-114`, pinned by
+       `scripts/tests/test_edge_render.py`). It is not a proxy roll, and the 12-19 exercise (#2491, #2494) had no
+       restart;
+     - without it, public traffic resumes before the sustained readiness check and `postcheck`, and a customer write
+       in that gap would make the strict comparison unreadable.
+
+     Visitors get the scheduled maintenance page for the whole window. Admin LAN peers keep the normal routes. The
+     Gatus login check pages after five minutes. That is expected tonight (the window starts after `pre-down`, at about
+     19:00Z to 21:00Z), and its recovery is checked.
+   - **Steps:**
+     1. `pre-down`;
+     2. #2640 merged, then the runbook's "Check the marker in both directions" (on): `edge-proxy` Ready at that
+        revision, `specpulse-ai on` and `specpulse-ai-auth off` on every pod, and the public 503 on `/login`, HTML and
+        JSON. If enabling fails, the keys come off in a new commit and the window goes on with the edge's automatic
+        outage page, as on 12-20;
+     3. #2642 merged, `wait-down`, `helper-up`, `sanitize`, `smoke`, `install`, `helper-down`;
+     4. #2643 merged, `wait-up`, the 2-minute sustained readiness check (2/2, no `provision` restart), `postcheck`,
+        `runs-compare.py 35 33`;
+     5. sign-in through the admin LAN bypass;
+     6. #2641 merged, then the marker check (off): both keys off on every pod, public `/login` 200 with no cached
+        maintenance page, identity discovery 200 with the expected issuer, and Gatus green again.
 7. **After:**
    - the owner's signed-in look at specpulse.ai;
-   - `cleanup` of this stage and of the 12-20 stage (`staged.db` and `base.db`; `before/` is kept);
+   - `cleanup` of every stage used tonight (an abandoned STAMP is already cleaned, above) and of the 12-20 stage
+     (`staged.db` and `base.db`; `before/` is kept);
    - a record PR, which also corrects #2636's MCP check line.
 
 ## Rollback
 
-- **Before `install`:** nothing changed. Scale back up.
+- **Before `install`:** nothing changed. Scale back up, then the marker off.
 - **After `install`, before the app opens the clone:** `status` shows which database is in place. Then `rollback`
   restores `before/app.db` (at 0035), with the app at 0 and no sidecars.
 - **Later:** an owner decision, because the workspace has been written since. The restore points stay:
