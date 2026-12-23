@@ -190,10 +190,38 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
     - `decide` refuses while anything still runs in the helper (an install or rollback whose exec broke can run on,
       and its status is then transient), and `sanitize`, `smoke` and `install` refuse once an outcome is recorded.
 
-    The online steps of 2026-12-23 ran at `2bfcd610`, the owner having asked at about 18:47Z to run the refresh now.
-    The live keyring, read for its shape only at about 18:57Z, holds one 44-character padded base64url root, so the
-    strict decode took it. The run's driver checked the scan line for `'mcp-root-raw': 1` and `'mcp-root-hex': 1`.
-    Round 12 changes nothing those steps did with this keyring.
+    The online steps of 2026-12-23 ran before this round, at round 11's head: "The run of 2026-12-23" below.
+
+## The run of 2026-12-23 (STAMP `20261223T190000Z`)
+
+The owner asked directly at about 18:47Z to run the refresh now ("it is important, top priority"). That is the
+decision to run before this PR merged, and to continue on this STAMP at round 12's head. For this run only, it replaces
+Order step 2 ("this PR" first) and the merge commit `$m` as the run host's checkout. This PR merges after the window,
+with the record.
+
+- **The online steps,** from `check` to `compare live-staged`, ran at round 11's head `2bfcd610` (tree `b201fcaf`), in
+  dsh's own checkout. One driver ran them in order, each detached with its own log and `EXIT` line, and stopped at the
+  first failure. Before each step it checked the gate against `2bfcd610`, not `$m`: `HEAD`, `git diff --quiet`, and the
+  status filter allowing only `run-20261223T190000Z/`. Before them, on dsh at that head: the eight suites (test_transfer
+  146 PASS), `PROBE OK`, and `busy` reading `local: none` and `BUSY CHECK: idle`.
+- **The snapshot:** `d0` = `6288fea4fc3014c13f4fa112a007db49239d4014c5948d9897ec1f3f2e822531`, 4,138,303,488 B in
+  20.2 s, `GATE file QUIET`, and `EXPECT file OK: runs 1 to 35, the pinned queue (0 jobs), no other open job`.
+- **The scan:** `scan` at `2bfcd610` did not yet enforce `MCP_ROOTS`. The driver refused to go on unless the line had
+  `'mcp-root'`, `'mcp-root-raw': 1` and `'mcp-root-hex': 1`. The line, verbatim:
+
+  ```
+  scan values {'secret-key-env': 1, 'session-secret': 1, 'session-secret-hex': 1, 'db-secret': 2, 'key-file': 1, 'mcp-root': 2, 'mcp-root-raw': 1, 'mcp-root-hex': 1} | physical match False | values containing one 0 | MCP tokens: physical False values 0 | 333 s
+  ```
+
+  The live keyring, read for its shape only at about 18:57Z, holds one 44-character padded base64url root. Round 12's
+  re-padding changes nothing for it, so `scan-ok` is what round 12's `scan` would have recorded.
+- **The transfer:** 45 s, digest equal, and the source copy removed (`TRANSFER OK`). The 00:45Z guard is a file, as in
+  round 12, and has nothing left to remove.
+- **The window and after** run at round 12's head `6be7cae8` (tree `ddd75e6d`). Its `clone.py` (`CLONE_SHA256`
+  `53db2e1e…`) differs from `2bfcd610`'s (`595b7399…`) only in the keyring decode, which only `scan` uses. Every record
+  binds to `d0`, not to the tooling, and `need` compares only against `d0`. dsh's checkout moves to `6be7cae8` after
+  `compare live-staged`. The suites, `probe` and `busy` run there again before `pre-down`, and from then on the gate is
+  against `6be7cae8`. This plan-only commit changes nothing under `scripts/specpulse-clone`.
 
 ## Carried, and what it means this time
 
@@ -325,7 +353,8 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
        It is a file, so its own command line names no `run.sh` (round 12: `busy` looks for a process running `run.sh`):
        ```
        cat > "run-$STAMP/guard.sh" <<'G'
-       cd "$A/scripts/specpulse-clone" && export KCTX=in-cluster STAMP=<STAMP>
+       cd /dsh-home/.specpulse-refresh-1223/ailab/scripts/specpulse-clone || exit 1
+       export KCTX=in-cluster STAMP=<STAMP>
        while :; do case "$(date -u +%H%M)" in 004[5-9]|005?|0[12]??) break ;; esac; sleep 30; done
        grep -qs "^TRANSFER OK" run-$STAMP/transfer-*.log && exit 0
        for i in $(seq 100); do bash run.sh cleanup-source && exit 0; sleep 30; done; exit 1
