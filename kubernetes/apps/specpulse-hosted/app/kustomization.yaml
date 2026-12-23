@@ -4,6 +4,7 @@ kind: Kustomization
 # `specpulse-hosted-app`, after the install layer has completed. Ingress from the edge proxy only (phase 3).
 resources:
   - specpulse-hosted-google.sops.yaml # the Google OAuth web client (google_id, google_secret); the provision container only
+  - metrics-mcp.sops.yaml # the Metrics MCP keyring (keyring.json); the web container only, this deployment's own
   - pvc.yaml
   - networkpolicies.yaml
   - service.yaml

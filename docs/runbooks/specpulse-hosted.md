@@ -19,10 +19,35 @@ Secrets (never printed, never regenerated; names only): `specpulse-hosted-instal
 sessions; replacing `clients` changes derived client secrets and realm ownership markers: rotation is its own reviewed
 runbook.
 
+`specpulse-hosted-metrics-mcp` (`keyring.json`, app layer, prune-disabled; 2026-12-23) is the Metrics MCP keyring,
+projected into the `web` container only, at `/run/secrets/keyring.json` (`SPECPULSE_MCP_KEYS_FILE`). It is this deployment's own: never a copy of the standalone's
+`specpulse-metrics-mcp`. It was generated in a throwaway in-memory pod and encrypted there, so no plaintext copy exists
+outside the cluster. It is NOT in the backup records (`scripts/specpulse_backup` records the three Secrets above
+only), as SpecPulse `docs/mcp.md` requires ("keep the MCP root keys separate from database
+backups"). Its `overrides` is empty. Its one epoch was created at 20:43Z, after that evening's clone refresh had
+installed the copied workspace (#2639 run). That refresh copied no MCP keys, step-up attempts, audit rows or
+publications from the source, only the workspace's own disabled `mcp_config` row, so no credential predates the
+keyring.
+- **`/mcp` is on the Internet.** `specpulse.ai` is published through the tunnel (`kubernetes/edge/hostnames.yaml`), so
+  the endpoint is public and key-protected. The owner chose that on 2026-12-23. Each workspace still starts disabled,
+  and only its admin turns MCP on and issues keys. Hosted issuance needs a recent broker sign-in.
+- **After any restore or copy into a workspace**, set a fresh `overrides` entry keyed by that workspace's customer ID
+  (a new random epoch, 1-32 letters, digits, `_` or `-`; never reuse one) BEFORE MCP traffic is allowed, and never
+  bring back an old keyring. A key whose stored epoch is not the current one no longer verifies. The disaster-recovery
+  procedure has this as its own step (step 8, "Disaster recovery"). The SOPS edit bumps `ailab.io/config-revision`, as
+  below.
+- **A clone refresh refuses an MCP-enabled workspace.** `scripts/specpulse-clone/clone.py` stops when the workspace's
+  `mcp_config` is not one row with `enabled` 0 or `mcp_keys` has any row (`TARGET_EMPTY`). So once an admin turns MCP on
+  or issues a key, the next refresh needs a reviewed tooling change first, with the `overrides` step above. Its comment
+  "The hosted app mounts no keyring either" is outdated since #2645; that change corrects it. The file's digest is
+  pinned in `run.sh`, so it was not edited here.
+- **Emergency stop:** set `SPECPULSE_MCP_DISABLED` to `"1"`. The env change alters the pod template, so Flux rolls the
+  pod. Set it back to `"0"` to recover.
+
 **A policy or Google credential change needs a restart that a mounted-Secret update does not do** (the processes read
 the files once at start). So the Deployment's pod template carries `ailab.io/config-revision` (a plain counter,
-`app/deployment.yaml`): **bump it in the SAME commit** as any edit to `specpulse-hosted-keys` (policy) or
-`specpulse-hosted-google`. Flux then rolls `web` and `provision` together even if nobody restarts anything by hand. A
+`app/deployment.yaml`): **bump it in the SAME commit** as any edit to `specpulse-hosted-keys` (policy),
+`specpulse-hosted-google` or `specpulse-hosted-metrics-mcp`. Flux then rolls `web` and `provision` together even if nobody restarts anything by hand. A
 manual `rollout restart` is only a stopgap: Flux reverts it to the template (one rollout becomes two).
 `scripts/tests/test_specpulse_hosted_phase2.py` checks that the annotation exists; it cannot see that you bumped it.
 
@@ -1233,10 +1258,18 @@ specpulse.chifor.me to specpulse.ai"): moved from `16e7e3c0` (specpulse `1abd7ac
   specpulse `docs/mcp.md` says a missing keyring at startup leaves MCP unavailable. Each workspace's `mcp_config` also
   starts disabled. Offering MCP on the public app means a keyring Secret, the env and a workspace admin's switch: a
   separate decision.
+  - **Superseded the same evening** by ailab #2645. The owner decided to enable it, so the keyring and env now exist (see
+    "Secrets" at the top). The checks below were the state between the two PRs. Without a keyring `lifespan` returns
+    before building the server, so it logs nothing and `/mcp` answers 404. The line `Metrics MCP unavailable` means
+    something else: a keyring is installed but the server failed to build.
   - **Checked after the roll:**
-    - the new web log has the line `Metrics MCP unavailable` (`server_plugins/metrics_mcp/transport.py`);
     - `POST /mcp` from the LAN does not answer 2xx;
     - each workspace's `mcp_config` has `enabled` 0 and `mcp_keys` is empty.
+  - **After #2645's roll, check instead:**
+    - the pod carries `ailab.io/config-revision` 4, and the web log has no `Metrics MCP unavailable` line;
+    - `POST /mcp` with no credential, through the edge (`https://specpulse.ai` resolved to the VIP .51), answers 401,
+      not 404, as the standalone does. Sent straight to the pod, without the edge's headers, it answers 403;
+    - Settings -> Metrics MCP no longer shows "Server setup required".
 - The restore point was taken before the merge, as above: `/data/.pre-roll-20261223-80bb608e`, `ok` at
   `0030_repository_quality` (15:58:33Z; 3,112,517,632 B, sha256 `948b7053…`). The hosted app was idle: no run,
   request, lease or open Quality job, and all 13 members `ready`.
@@ -1965,6 +1998,22 @@ right cluster.
 8. Matched configuration. The three SOPS Secrets at the manifest's commits and blobs must be what the cluster holds
    (`sops decrypt` both and compare the fields, never printing them). If Git has moved on, restore the recorded versions by
    a reviewed commit first; none is regenerated.
+   - **Metrics MCP (since 2026-12-23, #2645).** The keyring `specpulse-hosted-metrics-mcp` is NOT in the manifest, on
+     purpose: SpecPulse keeps MCP roots apart from database backups. This restore does none of the chart restore job's MCP
+     steps (SpecPulse `docs/mcp.md`, "Restore safely"): it does not disable the plugin, revoke restored keys or block
+     their epochs. Flux re-applies the current keyring from git, so a key revoked after the backup would verify again.
+     So, BEFORE step 9 resumes the app, commit a keyring edit with the `ailab.io/config-revision` bump. This is required:
+     it is what makes every restored key inert, because a key verifies only at its workspace's current epoch.
+     - For a full restore (every workspace): a new random top-level `epoch`, and a fresh value for every existing
+       `overrides` entry.
+     - For one workspace: a fresh `overrides` entry keyed by its customer ID.
+     Never reuse a retired epoch. Gate: an old credential is rejected (401) and no restored key authenticates. The
+     gate depends only on the epoch edit. Afterwards a workspace admin reviews MCP in Settings, uses **Revoke all
+     keys** on the restored keys, and issues new ones. That step is hygiene, because the epoch edit already made the
+     keys inert, so an admin who can't be reached does not hold the restore. To keep MCP off until that review, also
+     set `SPECPULSE_MCP_DISABLED` to `"1"` in the same commit. While it is `"1"`, Settings cannot enable MCP or issue
+     or rotate keys, and `/mcp` answers 404, so the gate cannot be observed. Set it back to `"0"` before checking the
+     gate and before the admin's review.
 9. Resume in order, by commit: Keycloak (wait Ready), then the app (2/2 Ready). If step 7 found the `kc-admin-api`
    link missing, apply it between the two: Keycloak must be Ready first, then the link, then the check must return 1.
    The procedure is in "Incident 2026-12-20" under "Keycloak administration". Without the link, the app's `provision`

@@ -29,12 +29,14 @@ INSTALL_IMAGE = ("registry.chifor.me/specpulse/specpulse@sha256:"
                  "1a3ff73e93835d299431b24d44b477b6fb86c03f1c5d3b5831a4651bbe94b542")
 MODE_0440 = 0o440
 KEYS, INSTALL, GOOGLE = "specpulse-hosted-keys", "specpulse-hosted-install", "specpulse-hosted-google"
+MCP = "specpulse-hosted-metrics-mcp"  # 2026-12-23: the Metrics MCP keyring, the web container only
 # Exact Secret -> container mappings (Secret, key, file under /run/secrets), as the stack
 # (compose.hosted.yaml at cchifor/specpulse 00da4143) gives each role.
 EXPECTED_SECRETS = {
     "install": {(KEYS, "policy", "policy"), (KEYS, "clients", "clients"), (KEYS, "provision", "provision"),
                 (INSTALL, "install", "install")},
-    "web": {(KEYS, "policy", "policy"), (KEYS, "clients", "clients"), (KEYS, "root", "root")},
+    "web": {(KEYS, "policy", "policy"), (KEYS, "clients", "clients"), (KEYS, "root", "root"),
+            (MCP, "keyring.json", "keyring.json")},
     "provision": {(KEYS, "policy", "policy"), (KEYS, "clients", "clients"), (KEYS, "provision", "provision"),
                   (GOOGLE, "google_id", "google_id"), (GOOGLE, "google_secret", "google_secret")},
     "prepare": set(),
@@ -378,6 +380,26 @@ class Phase2(unittest.TestCase):
         init = mutated(lambda s: s["initContainers"][0].setdefault("volumeMounts", []).append(
             {"name": "secrets-web", "mountPath": "/run/secrets", "readOnly": True}))
         self.assertNotEqual(secret_mounts(init), secret_mounts(app))
+        # the Metrics MCP keyring reaching the provision container is a different map
+        leaked = mutated(lambda s: vol(s, "secrets-provision")["projected"]["sources"].append(
+            {"secret": {"name": MCP, "items": [{"key": "keyring.json", "path": "keyring.json"}]}}))
+        self.assertNotEqual(secret_mounts(leaked), secret_mounts(app))
+
+    def test_metrics_mcp_env_is_web_only_and_reads_the_projected_keyring(self):
+        env = {c["name"]: {e["name"]: e.get("value") for e in c.get("env", [])} for c in self.pods()["app"]["containers"]}
+        self.assertEqual(env["web"]["SPECPULSE_MCP_KEYS_FILE"], "/run/secrets/keyring.json")
+        self.assertIn((MCP, "keyring.json", "keyring.json"), EXPECTED_SECRETS["web"])
+        self.assertEqual(env["web"]["SPECPULSE_MCP_PROXY"], "10.244.0.0/16")
+        # Trusting the whole pod CIDR is sound only while nothing but the edge proxy (namespace AND pod label) can reach
+        # the app pod, across ALL layers' policies (docs/mcp.md: CIDR trust needs enforced proxy isolation).
+        got = ingress_summary(base.ingress_grants_to(self.objs, self.labels(self.app())))
+        self.assertEqual(sorted(map(str, got)), sorted(map(str, APP_INGRESS)))
+        self.assertEqual(env["web"]["SPECPULSE_MCP_DISABLED"], "0")
+        for name, values in env.items():
+            # hosted takes the MCP origin from SP_ORIGIN (hosted/gateway.py); an explicit one would be ignored or wrong
+            self.assertNotIn("SPECPULSE_MCP_ORIGIN", values, name)
+            if name != "web":
+                self.assertFalse([k for k in values if k.startswith("SPECPULSE_MCP_")], name)
 
     def test_the_install_credential_is_the_one_keycloak_reads(self):
         kc = self.find("Deployment", "identity")["spec"]["template"]["spec"]["containers"][0]
@@ -389,8 +411,8 @@ class Phase2(unittest.TestCase):
     def test_secret_ownership_and_prune_protection(self):
         names = {layer: [d["metadata"]["name"] for d in objs if d["kind"] == "Secret"]
                  for layer, objs in self.by_layer.items()}
-        self.assertEqual(names, {"identity": [INSTALL], "install": [KEYS], "app": [GOOGLE]})
-        for name in (INSTALL, KEYS, GOOGLE):
+        self.assertEqual(names, {"identity": [INSTALL], "install": [KEYS], "app": [GOOGLE, MCP]})
+        for name in (INSTALL, KEYS, GOOGLE, MCP):
             self.assertEqual(self.find("Secret", name)["metadata"]["annotations"][base.PRUNE], "disabled", name)
 
     # --- the pod -----------------------------------------------------------------------------------------------
@@ -443,7 +465,7 @@ class Phase2(unittest.TestCase):
         self.assertRegex(renamed["metadata"]["name"], INSTALL_JOB)
         self.assertNotRegex("install", INSTALL_JOB)
 
-    def test_a_policy_or_google_edit_has_a_pod_template_revision_to_bump(self):
+    def test_a_policy_google_or_keyring_edit_has_a_pod_template_revision_to_bump(self):
         ann = self.app()["spec"]["template"]["metadata"]["annotations"]["ailab.io/config-revision"]
         self.assertRegex(ann, r"[0-9]+")
 
