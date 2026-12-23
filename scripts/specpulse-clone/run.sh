@@ -9,6 +9,7 @@
 #   online (app up):    check | snapshot | scan | transfer | precheck | pre-down
 #   window (app at 0):  wait-down | helper-up | sanitize | smoke | install | status | rollback | helper-down
 #   after (app up):     wait-up | postcheck | cleanup | cleanup-source | cleanup-target (a failed transfer only)
+#   any time:           collect live|staged|hosted (runs-collect.py; staged after transfer, hosted with the app up)
 # The scale-down and scale-up are reviewed Git commits (runbook "Maintenance scale-down"), not steps here.
 # Each step requires the previous one's record in $R (bound to the snapshot digest d0); one step runs at a time.
 set -euo pipefail
@@ -60,8 +61,28 @@ helper_ok() {
   [ "$uid" = "$(cat "$R/helper-uid")" ] || die "helper pod was replaced"
   exclusive "$uid"
 }
-# clone.py on stdin: py <ns> <pod> <container> <command> [args...]
-py() { local ns=$1 pod=$2 c=$3; shift 3; "${K[@]}" -n "$ns" exec -i "$pod" -c "$c" -- python - "$@" < "$D/clone.py"; }
+# 2026-12-23, the run host's RAM defect (plan 2026-12-23, "The workstation's RAM defect"): a script streamed into a pod
+# runs there only if the pod's own sha256 of the bytes it received is the reviewed file's. A bit flipped on the way (or
+# in this host's copy) refuses instead of running changed code. test_boot.py pins these to the files and runs BOOT.
+CLONE_SHA256=fde9b4dca3b82d754f8397109f4548129b1a924e8ffd710b1a09e064b34eb140
+COLLECT_SHA256=68d58b88c7407712a583a3c5e50eafb50b329bf6a12674ed3abf7e23a9de8d7a
+# BOOT runs the received bytes as `python -` would: sys.argv ["-", ...], __name__ "__main__", __file__ "<stdin>".
+BOOT='def _boot():
+    import hashlib, sys, __main__
+    s = sys.stdin.buffer.read()
+    h = hashlib.sha256(s).hexdigest()
+    if h != sys.argv[1]:
+        sys.exit("REFUSE streamed script sha256 " + h + " is not the reviewed " + sys.argv[1])
+    sys.argv[:] = ["-"] + sys.argv[2:]
+    g = __main__.__dict__
+    del g["_boot"]
+    g["__file__"] = "<stdin>"
+    exec(compile(s, "<stdin>", "exec"), g)
+_boot()'
+# clone.py on stdin, checked by BOOT in the pod: py <ns> <pod> <container> <command> [args...]
+py() { local ns=$1 pod=$2 c=$3; shift 3; "${K[@]}" -n "$ns" exec -i "$pod" -c "$c" -- python -c "$BOOT" "$CLONE_SHA256" "$@" < "$D/clone.py"; }
+# runs-collect.py the same way: rc <ns> <pod> <container> live|immutable PATH; stdout JSON, stderr its sha256
+rc() { local ns=$1 pod=$2 c=$3; shift 3; "${K[@]}" -n "$ns" exec -i "$pod" -c "$c" -- python -c "$BOOT" "$COLLECT_SHA256" "$@" < "$D/runs-collect.py"; }
 src() { py $NS_S "$SP" specpulse "$@"; }
 # scan and transfer: not while the standalone's daily backup may run (~02:05Z); see snapshot
 backup_window() { case "$(date -u +%H)" in 01|02) die "01:00Z-02:59Z is the standalone's daily backup window: run cleanup-source if the copy is still there" ;; esac; }
@@ -225,6 +246,20 @@ postcheck)
   printf '%s\n' "$probe" | grep -E '^(router|probe router)[: ]' || true
   grep -q "^probe router: passed" <<< "$probe" || die "the router seat's probe did not pass"
   echo "POSTCHECK OK: LAN /login 200, no failure lines, secrets readable, seat probe passed (the owner's signed-in look is the last check)"
+  ;;
+collect)  # read-only: runs-collect.py through BOOT -> $R/<side>.json, and the sha256 the pod computed -> $R/<side>.sha256
+  side=${2:-}
+  case "$side" in
+    live)   src_pod; rc $NS_S "$SP" specpulse live /data/specpulse.db > "$R/$side.json.tmp" 2> "$R/$side.err" || die "collect $side" ;;
+    staged) need transfer-ok; tgt_pod; rc $NS_T "$TP" web immutable "$STAGE/staged.db" > "$R/$side.json.tmp" 2> "$R/$side.err" || die "collect $side" ;;
+    hosted) tgt_pod; rc $NS_T "$TP" web live "$WS/app.db" > "$R/$side.json.tmp" 2> "$R/$side.err" || die "collect $side" ;;
+    *) die "collect live|staged|hosted" ;;
+  esac
+  pod_sha=$(sed -n 's/^sha256 \([0-9a-f]\{64\}\)$/\1/p' "$R/$side.err"); hex64 "$pod_sha" "the pod's digest"
+  got=$(sha256sum "$R/$side.json.tmp" | cut -d' ' -f1)
+  [ "$got" = "$pod_sha" ] || die "collect $side: the received JSON is not what the pod wrote"
+  mv "$R/$side.json.tmp" "$R/$side.json"; record "$side.sha256" "$pod_sha"
+  echo "COLLECT OK $side $pod_sha"
   ;;
 cleanup) tgt_pod; tgt cleanup "$STAGE" ;;
 cleanup-source)  # after a failed snapshot/scan/transfer: the source temp copy

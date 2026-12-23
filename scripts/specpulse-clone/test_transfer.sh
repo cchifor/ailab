@@ -7,6 +7,8 @@ set -uo pipefail
 SRC=$1
 W=$(mktemp -d); mkdir -p "$W/bin" "$W/clone"; cp "$SRC"/run.sh "$SRC"/clone.py "$SRC"/podcheck.py "$W/clone/"
 D0=$(printf 'a%.0s' $(seq 64))
+export CLONE_PIN=$(sed -n 's/^CLONE_SHA256=\([0-9a-f]\{64\}\)$/\1/p' "$SRC/run.sh")
+[ -n "$CLONE_PIN" ] || { echo "FAIL no CLONE_SHA256 in run.sh"; exit 1; }
 # the fake pods run podcheck.py's pinned image, whatever it is
 WANT=$(sed -n 's/^WANT = "\(sha256:[0-9a-f]\{64\}\)".*/\1/p' "$SRC/podcheck.py")
 [ -n "$WANT" ] || { echo "FAIL no WANT in podcheck.py"; exit 1; }
@@ -32,6 +34,11 @@ fi
 # exec: the command after --
 for ((i=0; i<\${#args[@]}; i++)); do [ "\${args[i]}" = -- ] && break; done
 cmd=("\${args[@]:i+1}")
+# 2026-12-23: clone.py arrives through BOOT with run.sh's pin; anything else under BOOT is unexpected here
+if [ "\${cmd[0]} \${cmd[1]:-}" = "python -c" ] && [[ "\${cmd[2]}" == *"streamed script"* ]]; then
+  [ "\${cmd[3]}" = "\$CLONE_PIN" ] || { echo "BOOT without clone.py's pin: \${cmd[3]}" >&2; exit 9; }
+  cmd=(python - "\${cmd[@]:4}")
+fi
 case "\${cmd[0]} \${cmd[1]:-}" in
   "python -c") exit 0 ;;                                   # mkdir of the stage
   "cat "*) echo snapshot-bytes; exit 0 ;;                  # the source stream

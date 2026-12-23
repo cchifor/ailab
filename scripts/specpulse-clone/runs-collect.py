@@ -1,5 +1,7 @@
 # Read-only, inside a SpecPulse container: per-run facts as JSON on stdout. Names, ids, states, times and counts only.
-# usage: python - live|immutable PATH < runs-collect.py
+# usage: python - live|immutable PATH < runs-collect.py   (run.sh collect runs it through BOOT)
+# stdout: the JSON; stderr: one line, sha256 of the stdout bytes
+import hashlib
 import json
 import sqlite3
 import sys
@@ -79,4 +81,7 @@ if len(sys.argv) > 3 and sys.argv[3] == "queue":
         "page_access": [list(r) for r in q("select page, mode from page_access order by page")],
     }
 db.execute("commit")
-print(json.dumps(out))
+text = json.dumps(out) + "\n"
+sys.stdout.write(text)
+# 2026-12-23: the sha256 of exactly these bytes, computed where they were collected (run.sh collect records it)
+sys.stderr.write("sha256 " + hashlib.sha256(text.encode()).hexdigest() + "\n")
