@@ -1097,7 +1097,8 @@ account with **no Relay membership at rest**:
    `revoke-agent-key ID --expect-name NAME [--expect-host HOST]`, `get-holder-observation CONNECTOR`,
    `retire-holder-observation …`, `revoke-launch-profile …`, `revoke-router-binding …`,
    `list-hosts [--match TEXT]`,
-   `delete-host ID --expect-name NAME --expect-revision N --expect-last-seen TEXT|null` (see below). There is
+   `delete-host ID --expect-name NAME --expect-revision N --expect-last-seen TEXT|null` (see below),
+   `remove-cluster-agent WORKER --expect-name NAME --installation ID --owner-decision KEY` (see below). There is
    no approve, no grant, no policy, no key creation and no key reveal;
 4. `POST /api/auth/logout` with `Origin` (without it the 403 would leave the session alive for 8 h),
    then `/api/auth/me` must answer 401;
@@ -1296,6 +1297,58 @@ obsolete has no such activity by definition; if any appears, stop.
 Do not use `relay-e2e-admin` in a validation window for this. That identity's allowlist and its close
 are scoped to the window's test installation and the agents it added, and holding the window would
 block acceptance runs.
+
+**Removing an ended cluster agent (Relay #1003, 2026-12-23).** `remove-cluster-agent WORKER --expect-name
+NAME --installation ID --owner-decision KEY` is the console's Remove (Fleet, the cluster's Details, Agents,
+Remove) for an agent whose Pod is already gone. `relay-e2e-window.py remove` refuses these agents by design:
+it removes only agents `relay-e2e-admin` added.
+- **Only named agents.** `KEY` is a `REMOVE_DECISIONS` entry in `relay-admin-call.py`, and it names its agents by
+  worker id with the exact name and installation. Nothing else is removable, and never a dev-worker name.
+  The entry `2026-12-23-relay-1003-ended-researchers` names the six researcher agents the owner approved removing
+  on 2026-12-23.
+- **Only the Remove-only entry.** It refuses, sending nothing, unless both reads below pass. A missing or
+  malformed field refuses, and a refusal prints what the list showed.
+  - **The cluster's agent list:** exactly one row has the worker id, with that name, state `deleted`,
+    `removed: false`, `holdsStorage: false`, no pending operation and `leaseExpiresAt` null or at least a minute
+    past (a positive integer).
+  - **The worker view** (`GET /api/workers/WORKER`): that worker on that installation, not removed, phase
+    `no-environment`, `latestLeaseExpiresAt` null or at least a minute past, and every linked environment with a UUID
+    id, a boolean `current`, no operation unsettled, and no storage held unless it is destroyed. The list row's
+    current environment must be listed exactly once, marked current and destroyed, and be the only one marked
+    current. Remove looks at every linked environment that is not destroyed and holds storage: it destroys it, or
+    refuses the Remove when the environment is retained. The list's `holdsStorage` covers only the current one.
+  - **Lease times are integers** (epoch milliseconds, `ms()` in Relay). A first run that refuses every agent on a
+    lease's shape means the hub serializes it differently: stop and look, do not loosen the check.
+- **One Remove, read back.** It sends one `POST /api/clusters/agents/WORKER/remove {operationId}` and lists the
+  agents again. Exit 0 only when the worker's one row reads `removed: true`. No row, two rows or a non-boolean
+  `removed` is UNKNOWN (exit 2). The operation id is derived from the decision and the worker. An agent that already
+  reads removed is reported and nothing is sent. A Remove that failed in its own transaction does not use the id up:
+  Relay writes the Remove's receipt (`worker_operations`) in that transaction, and the `cluster_agent_operations` row
+  binds only the worker and the action. A final cutoff does use it up: `claimOperation` returns it even once settled.
+- **Why the outcome is known at once.** Relay (v0.28.0, `clusterAgentAction`) runs this Remove inside the request
+  unless `claimOperation` sets a final cutoff. That cutoff needs a live lease, and `deleted` does not rule one out
+  (`agentState` decides it before the lease), so the op requires the leases expired. With a cutoff, the Remove is
+  deferred: the settlement sweep can complete it later as a `cluster-end-job` on behalf of the caller, which needs no
+  admin role (`service.ts`). So revoking the identity does not cancel a deferred Remove. (The sweep settles without
+  acting when the agent's current environment changed or another removal won.)
+- **Anything but a confirmed removal: stop.** No answer proves that nothing is pending, a 4xx included:
+  `claimOperation` commits the cutoff in its own transaction, and `recorded`'s `operation_conflict` or the
+  role re-check can still answer 4xx after it. So whatever the hub answered (accepted, no answer, a 4xx or a 5xx,
+  whose status and code the message shows), when the read-back fails or does not show the agent removed, the
+  Remove may still be running or deferred. Do not rerun yet and do not treat the agent as kept. Re-read the
+  inventory and `cluster_agent_operations` (the worker's row, `final_cutoff`, `final_settled_at`) first:
+  - **no row for this operation, or one without a `final_cutoff`:** a rerun re-attempts the same Remove;
+  - **an unsettled `final_cutoff`:** wait for the sweep, and read again;
+  - **a settled `final_cutoff` and the agent still open:** the sweep settled without removing it. A rerun under the
+    same decision only replays that deferral, every time, so stop and add a new decision key for the agent.
+
+  The agent list does not show a deferral as pending (`end_requested` is not in `pendingOperationIds`), so a rerun
+  cannot tell these apart by itself. A replay sends no second Remove, but it does cancel the worker's start jobs
+  again (`cancelJobs`).
+- **The database decides.** Before each agent, re-run the #1003 inventory (read-only). The agent's row must still
+  read `record = open`, `console_state = deleted`, `ended = t`, `storage_envs = 0`, `holds_storage = f` and an
+  empty `blocker`. The op cannot see another actor's pending final Remove (`final_remove_pending`), but the
+  inventory can. After the last one, all of them must read `record = removed`.
 
 **Retiring a parked holder, and its canary credentials.** These OPs serve the retirement of
 dev-worker-1's canary holder (owner decision 2026-12-19). The full procedure lives with the operator.

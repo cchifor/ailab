@@ -79,6 +79,22 @@ OPs (the allowlist; nothing else is reachable):
                                         A decision with anyActivity (the owner's remove-all order) skips the
                                         7-day rule and this evidence; dev-workers, pins, offline host and agents,
                                         dependencies, re-read and diff still apply
+    remove-cluster-agent WORKER --expect-name NAME --installation ID --owner-decision KEY
+                                        The console's Remove of an ENDED cluster agent (Fleet -> the cluster's
+                                        Details -> Agents -> Remove), only for an agent the REMOVE_DECISIONS entry
+                                        KEY names with exactly that name and installation (never a dev-worker
+                                        name). GET /api/clusters/ID/agents: exactly one row for WORKER, with NAME,
+                                        state `deleted` (the Remove-only entry), not removed, no storage held, no
+                                        operation pending and its lease expired; GET /api/workers/WORKER: that
+                                        worker on ID, not removed, phase no-environment, its latest lease expired,
+                                        no linked environment holding storage or with an operation unsettled, and
+                                        the current one listed once, current and destroyed. Then ONE POST
+                                        /api/clusters/agents/WORKER/remove {operationId}, the id derived from KEY
+                                        and WORKER, and GET again: done only when the row reads `removed: true`. An
+                                        agent that already reads removed is reported, and nothing is sent. Any
+                                        other outcome, a 4xx included, may still complete (running, or deferred to
+                                        Relay's settlement sweep): stop and read the inventory and
+                                        cluster_agent_operations before a rerun. It cannot be undone
 
 Flow: Relay /api/auth/oidc -> Keycloak login form (#kc-form-login) -> Relay /api/auth/callback ->
 relay_session (memory only) -> /api/auth/me must say role admin -> the OP -> POST /api/auth/logout
@@ -574,6 +590,39 @@ PROTECTED_WORKERS = {  # a Relay environment host's metadata.workerId
     "f13b268f-2c35-421d-914f-7fbbefe3e533": "researcher-new-1",
 }
 PROTECTED_WORKER_NAME = re.compile(r"^researcher", re.IGNORECASE)
+# Owner decisions remove-cluster-agent --owner-decision accepts. Each names the agents it covers by worker id, with
+# the exact name and installation; nothing else is removable by this op. Relay (v0.28.0, server/workers/clusters/
+# lifecycle.ts clusterAgentAction) runs such a Remove inside the request unless claimOperation sets a final cutoff,
+# which defers it to sweepClusterEnds: that can complete it later as a cluster-end-job on behalf of the caller, with no
+# admin role needed (service.ts), so revoking this identity does not cancel it. The cutoff needs a live lease, and
+# `deleted` does NOT imply an expired one (agentState decides it first), so the op itself requires the agent's leases
+# expired. It also checks every linked environment for storage (the cluster list covers only the current one). Run the
+# #1003-style read-only inventory first for a new decision too: the op cannot see another actor's pending final Remove.
+REMOVE_DECISIONS = {
+    "2026-12-23-relay-1003-ended-researchers": {
+        "text": "the owner, 2026-12-23 about 13:10Z, directly to the operator: remove the six ended researcher agents "
+                "Relay #1003 lists (researcher-1..4 on ailab-k8s-2, researcher-agent1 on ailab-k8s-1, "
+                "researcher-new-1 on ailab-k8s-3)",
+        "agents": {
+            "1ffacbef-de47-4d6c-a429-abd83281bd8f": ("researcher-1", "df04a441-05c6-48ce-99bf-24a253efb9bf"),
+            "10efb497-95bc-48ee-905c-5e3fb9ac125b": ("researcher-2", "df04a441-05c6-48ce-99bf-24a253efb9bf"),
+            "9a6f4877-6e04-488d-b496-419faadefc98": ("researcher-3", "df04a441-05c6-48ce-99bf-24a253efb9bf"),
+            "99f9bef6-ecd2-492b-879c-aa541d111b1a": ("researcher-4", "df04a441-05c6-48ce-99bf-24a253efb9bf"),
+            "b75d48d6-0581-4cb3-8110-015b68023dcf": ("researcher-agent1", "581e19fb-34f7-4d7a-83a7-bf6d15651311"),
+            "f13b268f-2c35-421d-914f-7fbbefe3e533": ("researcher-new-1", "bb258def-09c2-43fd-a206-55f01b21577c"),
+        },
+    },
+}
+# The namespace of remove-cluster-agent's operation ids: uuid5(REMOVE_NS, "KEY/WORKER"), so a rerun after an unknown
+# outcome replays the same Remove (the hub keys an operation on the caller and its id). A Remove that failed in its
+# own transaction does not use the id up: its receipt (worker_operations, service.ts record) rolls back with it, and the
+# cluster_agent_operations row binds only the worker and the action (lifecycle.ts claimOperation). A final cutoff does:
+# claimOperation returns it even once settled, so after a deferral the sweep settled without removing, every rerun under
+# this decision only replays it, and the agent needs a new decision key.
+REMOVE_NS = uuid.UUID("0b6f3c1e-5d0a-4c0e-9a51-1003c1a5a9e1")
+# What remove-cluster-agent prints of a ClusterAgentView (lifecycle.ts agentRows); each value is checked for its shape.
+CLUSTER_AGENT_FIELDS = ("workerId", "name", "state", "removed", "holdsStorage", "pendingOperationIds", "deletedAt",
+                        "leaseExpiresAt", "slot")
 
 
 def iso_epoch(v) -> float | None:
@@ -948,6 +997,158 @@ def delete_host(c: Client, hid: str, name: str, revision: int, last_seen: str | 
     return report
 
 
+def cluster_agent_rows(c: Client, installation: str, worker: str) -> list[dict]:
+    """The rows GET /api/clusters/INSTALLATION/agents ({items: [ClusterAgentView]}, the 200 newest) has for WORKER.
+    A reply that is not a list of objects raises: nothing is judged from a partial or malformed list."""
+    st, body = c.api("GET", f"/api/clusters/{installation}/agents")
+    rows = body.get("items") if isinstance(body, dict) else None
+    if st != 200 or not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+        raise Fail(f"the cluster's agent list: HTTP {st}, not a list of agents")
+    return [r for r in rows if r.get("workerId") == worker]
+
+
+def cluster_agent_view(r) -> dict | None:
+    """A ClusterAgentView reduced to CLUSTER_AGENT_FIELDS: scalars as they are, the pending ids as a list of UUIDs
+    (None when it is not a list of UUIDs)."""
+    if not isinstance(r, dict):
+        return None
+    v = {k: _scalar(r.get(k)) for k in CLUSTER_AGENT_FIELDS if k != "pendingOperationIds"}
+    p = r.get("pendingOperationIds")
+    v["pendingOperationIds"] = p if isinstance(p, list) and all(isinstance(x, str) and UUID_RE.fullmatch(x)
+                                                                 for x in p) else None
+    return v
+
+
+EXPIRY_MARGIN_MS = 60_000  # a lease counts as expired only this long after its end, on this host's clock
+
+
+def _expired(row: dict, key: str, now_ms: float) -> bool:
+    """The row carries `key` and it is null or a positive integer epoch-milliseconds time at least EXPIRY_MARGIN_MS
+    before now. A missing key, zero, a negative, a bool, a float or text is not expired (fail closed)."""
+    v = row.get(key)
+    return key in row and (v is None or (type(v) is int and 0 < v <= now_ms - EXPIRY_MARGIN_MS))
+
+
+def cluster_agent_refusal(rows: list[dict], name: str, now_ms: float) -> str | None:
+    """Why the agent is not the console's Remove-only entry (None: it is). Every field is checked for its exact value,
+    so a missing or malformed one refuses."""
+    if len(rows) != 1:
+        return ("the agent is not in its cluster's list (the console lists the 200 newest)" if not rows
+                else "more than one row has this worker id")
+    r = rows[0]
+    if r.get("name") != name:
+        return f"the agent is named {_show(r.get('name'))}, not {name!r}"
+    if r.get("removed") is not False:
+        return f"`removed` reads {_show(r.get('removed'))}, not false"
+    if r.get("state") != "deleted":
+        return f"its state is {_show(r.get('state'))}: only an agent whose Pod is gone (`deleted`) is removed here"
+    if r.get("holdsStorage") is not False:
+        return f"`holdsStorage` reads {_show(r.get('holdsStorage'))}, not false"
+    if r.get("pendingOperationIds") != []:
+        return "operations are pending on it (or the list is malformed)"
+    if not _expired(r, "leaseExpiresAt", now_ms):  # `deleted` is decided before the lease (lifecycle.ts agentState)
+        return (f"`leaseExpiresAt` reads {_show(r.get('leaseExpiresAt'))}: not null or a positive integer at least a "
+                "minute past. A lease that has not expired lets Relay defer the Remove to its settlement sweep, which "
+                "can complete it later on behalf of this identity")
+    return None
+
+
+def worker_refusal(c: Client, worker: str, name: str, installation: str, now_ms: float,
+                   current_env: object = None) -> str | None:
+    """Why the worker view (GET /api/workers/WORKER, service.ts) does not show an ended worker whose Remove destroys
+    nothing (None: it does). Remove queues a destroy for EVERY linked environment that is not destroyed and holds
+    storage (service.ts remove), while the cluster list's holdsStorage covers only the current one, so each linked
+    environment is checked here. A missing or malformed field refuses."""
+    st, w = c.api("GET", f"/api/workers/{worker}")
+    envs = w.get("environments") if isinstance(w, dict) else None
+    if not (st == 200 and isinstance(w, dict) and w.get("id") == worker and w.get("installationId") == installation
+            and isinstance(envs, list) and all(isinstance(e, dict) for e in envs)):
+        return f"GET /api/workers/{worker}: HTTP {st}, or not this agent's worker view on this installation"
+    if w.get("name") != name:
+        return f"the worker view names {_show(w.get('name'))}, not {name!r}"
+    if "removedAt" not in w or w["removedAt"] is not None:
+        return "the worker view says removed (or says nothing) while the cluster list does not: look first"
+    if w.get("phase") != ENDED_PHASE:
+        return f"the worker's phase is {_show(w.get('phase'))}, not {ENDED_PHASE}"
+    if not _expired(w, "latestLeaseExpiresAt", now_ms):
+        return (f"the worker's latest lease reads {_show(w.get('latestLeaseExpiresAt'))}: not null or a positive "
+                "integer at least a minute past")
+    for e in envs:
+        if not (isinstance(e.get("id"), str) and UUID_RE.fullmatch(e["id"]) and type(e.get("current")) is bool
+                and isinstance(e.get("state"), str) and type(e.get("storageReserved")) is bool
+                and type(e.get("unsettledOperations")) is int):
+            return ("a linked environment lacks a UUID id, a boolean current, a text state, a boolean storageReserved "
+                    "or an integer unsettledOperations")
+        if e["unsettledOperations"]:
+            return f"{e['unsettledOperations']} operation(s) are unsettled on a linked environment"
+        if e["state"] != "destroyed" and e["storageReserved"]:
+            return (f"a linked environment ({_show(e['state'])}) still holds storage: the Remove would destroy it, "
+                    "or refuse it if retained")
+    # The cluster row's current environment must be in the view exactly once, marked current, and destroyed: an empty
+    # or contradictory list says nothing about the storage above.
+    cur = [e for e in envs if e.get("id") == current_env]
+    if not (isinstance(current_env, str) and UUID_RE.fullmatch(current_env) and len(cur) == 1
+            and cur[0].get("current") is True and cur[0]["state"] == "destroyed"
+            and sum(e.get("current") is True for e in envs) == 1):
+        return ("the worker view does not list the cluster row's current environment exactly once, marked current "
+                "and destroyed")
+    return None
+
+
+def remove_cluster_agent(c: Client, worker: str, name: str, installation: str, decision: str,
+                         now: float | None = None) -> dict:
+    """Refuses before sending (Fail), or sends ONE Remove and returns a report whose `removed` is decided by the
+    read-back only (True, False, or None when the read-back failed or is ambiguous). It never raises once the POST
+    is sent."""
+    entry = REMOVE_DECISIONS.get(decision)
+    if entry is None:
+        raise Fail("remove-cluster-agent: refused, nothing sent: unknown owner decision")
+    if entry["agents"].get(worker) != (name, installation):
+        raise Fail("remove-cluster-agent: refused, nothing sent: the decision does not name this agent with this name "
+                   "on this installation")
+    if DEV_WORKER_NAME.match(name):  # never lifted: a second check, independent of the decision's list
+        raise Fail("remove-cluster-agent: refused, nothing sent: a dev-worker is never removed by this tool")
+    op_id = str(uuid.uuid5(REMOVE_NS, f"{decision}/{worker}"))
+    report: dict = {"op": "remove-cluster-agent", "workerId": worker, "installationId": installation,
+                    "ownerDecision": decision, "operationId": op_id, "sent": False}
+    rows = cluster_agent_rows(c, installation, worker)
+    report["before"] = cluster_agent_view(rows[0]) if len(rows) == 1 else None
+    if len(rows) == 1 and rows[0].get("name") == name and rows[0].get("removed") is True:
+        report["removed"] = True  # a rerun after the Remove committed: nothing to send
+        return report
+    now_ms = (time.time() if now is None else now) * 1000
+    why = cluster_agent_refusal(rows, name, now_ms)
+    if not why:
+        try:
+            why = worker_refusal(c, worker, name, installation, now_ms, rows[0].get("environmentId"))
+        except Exception as ex:  # noqa: BLE001 - nothing sent yet: refuse, and keep the list's row in the report
+            why = f"the worker view could not be read ({type(ex).__name__})"
+    if why:
+        e = Fail(f"remove-cluster-agent: refused, nothing sent: {why}")
+        e.report = report  # main prints what the list showed, so the operator can look
+        raise e
+    report["sent"] = True
+    try:
+        st, out = c.api("POST", f"/api/clusters/agents/{worker}/remove", {"operationId": op_id})
+        mine = isinstance(out, dict) and out.get("workerId") == worker
+        report.update(status=st, accepted=st == 200 and mine,
+                      answer=cluster_agent_view(out) if mine else
+                      ({"code": _scalar(out.get("code"))} if isinstance(out, dict) else type(out).__name__))
+    except Exception as e:  # noqa: BLE001 - a timeout or reset after sending: the Remove may have committed
+        report.update(status=None, accepted=False, error=f"{type(e).__name__}: {e}"[:200])
+    after, err = _read_back(lambda: cluster_agent_rows(c, installation, worker))
+    if err:
+        report.update(removed=None, readBackError=err)
+        return report
+    if len(after) != 1 or type(after[0].get("removed")) is not bool:  # cannot say either way
+        report.update(after=None, removed=None,
+                      readBackError=f"{len(after)} rows for the worker, or `removed` is not a boolean")
+        return report
+    report["after"] = cluster_agent_view(after[0])
+    report["removed"] = after[0]["removed"]
+    return report
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--relay", default="https://relay.chifor.me")
@@ -978,10 +1179,14 @@ def main() -> int:
     dh.add_argument("--expect-last-seen", required=True, help="the exact last_seen list-hosts printed, or null")
     dh.add_argument("--owner-decision", choices=sorted(OWNER_DECISIONS),
                     help="an owner decision that lifts the researcher refusal and the 7-day rule for ended hosts")
+    ra = sub.add_parser("remove-cluster-agent"); ra.add_argument("id")
+    ra.add_argument("--expect-name", required=True); ra.add_argument("--installation", required=True)
+    ra.add_argument("--owner-decision", required=True, choices=sorted(REMOVE_DECISIONS),
+                    help="the owner decision that names this agent (REMOVE_DECISIONS)")
     a = p.parse_args()
     if getattr(a, "id", None) is not None and not UUID_RE.fullmatch(a.id):
         p.error("ID must be a lowercase UUID")
-    for opt in ("holder", "operation_id", "expect_host"):
+    for opt in ("holder", "operation_id", "expect_host", "installation"):
         v = getattr(a, opt, None)
         if v is not None and a.op != "revoke-agent-key" and not UUID_RE.fullmatch(v):
             p.error(f"--{opt.replace('_', '-')} must be a lowercase UUID")
@@ -999,7 +1204,7 @@ def main() -> int:
         p.error("--expect-revision must be positive; --expect-name and --expect-route non-empty")
     if a.op == "enrollment-token" and not 60 <= a.ttl <= 3600:
         p.error("--ttl must be 60..3600")
-    if a.op in ("revoke-agent-key", "delete-host") and not a.expect_name.strip():
+    if a.op in ("revoke-agent-key", "delete-host", "remove-cluster-agent") and not a.expect_name.strip():
         p.error("--expect-name must not be empty")
     if a.op == "delete-host":
         if a.expect_revision < 1:
@@ -1060,6 +1265,34 @@ def main() -> int:
             if not out["otherHostsUnchanged"]:
                 raise Fail("delete-host: the host is gone, but other hosts changed meanwhile: "
                            f"{json.dumps(out['otherHosts'])}. Stop and look before the next deletion")
+        elif a.op == "remove-cluster-agent":
+            try:
+                out = remove_cluster_agent(c, a.id, a.expect_name, a.installation, a.owner_decision)
+            except Fail as e:
+                if getattr(e, "report", None) is not None:  # a refusal: what the list showed, nothing was sent
+                    print(json.dumps(e.report, indent=1))
+                raise
+            print(json.dumps(out, indent=1))  # before, the Remove's answer and the read-back, whatever happened
+            if not out["sent"]:
+                print("relay-admin-call: remove-cluster-agent: the agent already reads removed: nothing sent",
+                      file=sys.stderr)
+            elif out["removed"] is not True:
+                # No answer proves that nothing is pending: claimOperation commits the cutoff in its own transaction
+                # before anything else can fail, a 4xx included (recorded's operation_conflict, the role re-check).
+                st = out.get("status")
+                code = (out.get("answer") or {}).get("code") if isinstance(out.get("answer"), dict) else None
+                sent = f"the Remove was sent ({st or out.get('error')}" + (f", code {_show(code)})" if code else ")")
+                seen = ("the read-back failed or is ambiguous: state UNKNOWN" if out["removed"] is None
+                        else "the read-back does NOT show the agent removed yet")
+                raise Fail(f"remove-cluster-agent: {sent} and {seen}. It may still complete: the hub may still be "
+                           "running it, or may have deferred it to its settlement sweep, which can complete it LATER "
+                           "on behalf of this identity (a cluster-end-job needs no admin role, service.ts). Stop: do "
+                           "not rerun yet and do not treat the agent as kept. Re-read the inventory and "
+                           "cluster_agent_operations (final_cutoff, final_settled_at) first. With no row there for "
+                           "this operation, or one without a final_cutoff, a rerun re-attempts the same Remove. With "
+                           "an unsettled final_cutoff, wait for the sweep. With a settled final_cutoff and the agent "
+                           "still open, a rerun under this decision only replays the settled deferral: stop and ask "
+                           "for a new decision key")
         elif a.op == "get-holder-observation":
             print(json.dumps({"status": 200, "body": {"observation": get_observation(c, a.id)}}, indent=1))
         elif a.op == "retire-holder-observation":
