@@ -47,7 +47,7 @@ Keep backup retention and any separately saved copies intact.
 4. `kubectl kustomize` the directory with a dummy Secret: no `PLACEHOLDER` may remain.
 5. Open the PR. Flux rolls it as a Recreate, and the `backup` init container copies the database before migrations.
 
-### Verify Quality over time and roll back #178
+### Verify Quality over time and roll back the release with #178 and #180
 
 After the checked startup backup, confirm the ready pod runs the pinned image.
 Check the Quality page assets over HTTPS against that image. In a signed-in test
@@ -56,10 +56,12 @@ workspace, select a period with at least five measured sets. Check the median,
 pin another trace with the searchable list and open **Trace overview**.
 Closing the overview and clearing chart pins must leave the row highlighted.
 
-To roll back to #179, first check backup capacity as above. Confirm there is
+Rolling back to the #179 image removes the new report in #178 and the offline
+review helper in #180. First check backup capacity as above. Confirm there is
 no staged `/data/restore.db`, active run lease, pending request, job or unsettled
-call. Use GitOps to restore the image digest `sha256:a9cfe5c957c26834272aba180482d47820617976bf2fbfb04d602d50dd73faf1`
-from infrastructure revision `d8b6d4d3ffa5bebe5adf141432a94990d4ed51fa`.
+call. In GitOps restore only the `images[0].digest` line from infrastructure
+PR #2631 (`d8b6d4d3ffa5bebe5adf141432a94990d4ed51fa`). Its value is
+`sha256:a9cfe5c957c26834272aba180482d47820617976bf2fbfb04d602d50dd73faf1`.
 Keep schema 0034, the 35Gi volume, keyring and saved access policy. Recreate
 stops the only scheduler before the backup. Check readiness and compare the
 effective policy and key history with the startup backup.
