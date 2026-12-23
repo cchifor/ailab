@@ -494,7 +494,7 @@ images:
   # sha256:5e62bab8ec8e104bac03d0f153132082719aa435c8288a83ac418181571162fa. Never run that image on schema 0022.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:8d3b86a1786bbd4b79b8e950c980b3ef209882ae56285b3b447eebaf1a410297 # publish run 205750, main fd6134fb26742aeac452b310986d947cf920388b, includes #175-#177, schema 0034
+    digest: sha256:a9cfe5c957c26834272aba180482d47820617976bf2fbfb04d602d50dd73faf1 # publish run 206186, main ed4d5eb2f6a64864ffc1a046d66131834e8a807f, includes #179, schema 0034
 patches:
   # The private edge overwrites both forwarded headers. Keep the rendered NetworkPolicy
   # selecting the edge namespace AND edge-proxy labels, so only those pods can reach port 8000.

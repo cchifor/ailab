@@ -53,16 +53,39 @@ The private installation serves Streamable HTTP at `https://specpulse.chifor.me/
 Keep the browser login separate. No keys are issued during deployment. An administrator controls
 **Enabled** and **Viewers** in **Settings → Plugins → Metrics MCP**. Use **Configure** to
 review the workspace limits. An untouched policy starts with all permissions selected.
-Enabling uses the saved limits without a password prompt. Confirm any suspended workspace
+Enabling and saving limits use the active session without a second password. Confirm any suspended workspace
 keys that can resume. New viewers have no MCP access until both switches are enabled.
 
-Generate and revoke keys in **Settings → Access → Metrics MCP**. An administrator can issue
+Generate and revoke keys in **Settings → Access → Metrics MCP**. **Generate key** immediately
+issues a key with the displayed permissions and workspace lifetime. The one-time field clears
+on Done, leaving Access or after 60 seconds. Copying is automatic when the browser permits it.
+If the response is lost, reload Access and revoke the unused key by fingerprint and creation time.
+Do not capture the field or response in screenshots, traces, logs or support requests. The browser
+needs the original Origin, Fetch Metadata and X-Specpulse-MCP request header.
+An administrator can issue
 workspace keys and revoke any key. Viewers can manage their own keys for allowed reports.
 Turning off either switch permanently revokes viewer keys. Disabling MCP suspends workspace
 keys. Revoke them explicitly when retiring an agent. The keyring and workspace policy must
 survive an ordinary upgrade. Check the activation flag, saved limits and existing key records
 against the pre-start backup without printing any credentials.
 See the application repository's `docs/mcp.md` for client configuration and key rotation.
+
+An upgrade preserves a saved delivery-only policy. For a separately authorized change to all
+permissions on a workspace with no key history, first verify the rollout and record the saved
+policy digest, revision and key count. Use the supported application command on the web pod
+with the observed revision. This command never issues a key.
+
+```sh
+kubectl --context admin@ai -n specpulse exec deploy/specpulse -c specpulse -- \
+  specpulse mcp allow-all --db /data/specpulse.db --expected-revision "$revision"
+```
+
+Verify the `allow-all` audit event, the incremented revision and the full permissions list.
+All other policy fields and the key count must be unchanged. The command refuses a stale
+revision, a different selection or any previous issuance. Use Settings for subsequent changes.
+An image rollback to #177 retains the saved policy, the 35Gi PVC, schema 0034 and keyring.
+The older UI uses password confirmation and file downloads. Reverting an image does not
+revoke keys or undo a separately authorized change to the saved policy.
 
 - Keep `metrics-mcp.sops.yaml` encrypted with the cluster SOPS rule. Its Secret holds only
   `keyring.json`, mounted read-only on the web container. Keep it separate from the data PVC,
