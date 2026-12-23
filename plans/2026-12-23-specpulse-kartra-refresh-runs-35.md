@@ -223,6 +223,14 @@ with the record.
   `compare live-staged`. The suites, `probe` and `busy` run there again before `pre-down`, and from then on the gate is
   against `6be7cae8`. This plan-only commit changes nothing under `scripts/specpulse-clone`.
 
+- **The first precheck refused** (19:16:14Z): `quality_collections: 1; quality_jobs: 1; quality_results: 35`. These
+  are the workspace's own Quality recalculation of run 32, made at 19:06:20Z (collection 41 with its 35 results, and run
+  32's quality job), while the owner was testing the Quality page. Everything else in the three-way report was
+  expected. **The owner decided at about 19:20Z to drop exactly those rows:** the source's Quality data (runs 32 to 35)
+  replaces them, and the original database stays in `before/`. `clone.py` pins them (`RECALC_PINNED`) for this snapshot
+  only, as `LATE_KEYS` did on 12-20: any other set in those three tables refuses. `test_recalc_rows.py` covers it.
+  `precheck` then runs again on this STAMP.
+
 ## Carried, and what it means this time
 
 - `page_access` is the workspace's: Quality and Validation stay `off` on specpulse.ai (the standalone has Quality on).

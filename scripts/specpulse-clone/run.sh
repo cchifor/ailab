@@ -72,7 +72,7 @@ helper_ok() {
 # 2026-12-23 (plan 2026-12-23, rounds 7 and 9): a script streamed into a pod runs there only if the pod's own sha256 of
 # the bytes it received is the reviewed file's. A changed byte on the way, or in the run host's copy (dsh's home volume
 # is shared with its other sessions), refuses instead of running changed code. test_boot.py pins these to the files and runs BOOT.
-CLONE_SHA256=53db2e1e44ab7d4cb089fc06f65e8e7d86065e10602727f14f86146dd6a09ba6
+CLONE_SHA256=12c2f99b2373b2183093963de739cf043130c784287d62b94f6e6e72243f25d2
 COLLECT_SHA256=2bed27fd4a0079b98b875d125e39b68c6f5514d2d04b6cd7e36a52d8c195f3bb
 # the standalone's Metrics MCP keyring roots (read 2026-12-23: one); scan refuses unless every one was a needle (round 12)
 MCP_ROOTS=1

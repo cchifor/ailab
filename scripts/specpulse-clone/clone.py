@@ -127,6 +127,14 @@ WS_FILES = {"app.db", "app.db-wal", "app.db-shm", "seats.toml", "router-key"}
 # inserted, edited or deleted since B stops the refresh (row for row, three-way). A row the workspace never touched
 # follows the source, which may have moved it: the source's ledgers are kept (spend_writes adds the call coverage).
 # A hosted write in any OTHER table stops the refresh: dropping it is an owner decision.
+# 2026-12-23, the owner's decision at about 19:16Z (direct): precheck found the workspace's own Quality recalculation of
+# run 32, made at 19:06:20Z (quality collection 41 with its 35 results, and run 32's quality job). It is dropped: the
+# source's Quality data replaces it. For tonight's snapshot only, exactly these hosted writes are not refused; any other
+# set in these three tables (the empty set included, as for LATE_KEYS) refuses, and is counted as usual.
+RECALC_SNAPSHOT = "6288fea4fc3014c13f4fa112a007db49239d4014c5948d9897ec1f3f2e822531"
+RECALC_PINNED = {"quality_collections": (1, lambda k: k == (41,)), "quality_jobs": (1, lambda k: k == (32,)),
+                 "quality_results": (35, lambda k: k[0] == 41)}
+RECALC_LABEL = "hosted write, pinned (the workspace's Quality recalculation of run 32, 2026-12-23; owner decision)"
 # 2026-12-23: mcp_config, the workspace's Metrics MCP policy row. Migration 0033 creates it with a random instance id in
 # each database, so the workspace's row never equals the source's or B's migrated copy's: it is carried (CARRIED).
 HOSTED_OWNED_OK = {"users", "secrets", "secret_generation", "scheduler_state", "settings", "schema_migrations",
@@ -851,7 +859,7 @@ def hosted_writes(H, S, B, snapshot):
                 return out
             s_old = set()
             sk, bk = keyed(S, s_old), keyed(B)
-            seen = set()
+            seen, hw = set(), set()
             for r in H.execute(f"select {sel} from {qi(t)}"):
                 k, row = r[:n], r[n:]
                 seen.add(k)
@@ -864,7 +872,17 @@ def hosted_writes(H, S, B, snapshot):
                     cnt["hosted window write"] += 1
                 else:
                     cnt["hosted write"] += 1
+                    hw.add(k)
             cnt["hosted deletion"] += sum(1 for k in bk if k not in seen and k in sk)
+            if snapshot == RECALC_SNAPSHOT and t in RECALC_PINNED:  # the owner's decision of 2026-12-23 (above)
+                want, ok = RECALC_PINNED[t]
+                if len(hw) == want and all(ok(k) for k in hw) and not cnt["hosted window write"] \
+                        and not cnt["hosted deletion"]:
+                    cnt["hosted write"] -= want
+                    cnt[RECALC_LABEL] += want
+                else:
+                    bad.append(f"{t}: the hosted writes are not exactly the {want} pinned for this snapshot "
+                               f"({len(hw)} found)")
             # a source row that neither the workspace nor B has, though all its timestamps predate the first clone's
             # snapshot: it was in the first clone unless the source wrote it later with old timestamps. Ambiguous.
             # a table new since BASE's schema: the workspace never had it, so it cannot have deleted a source row there
