@@ -1279,5 +1279,181 @@ class OwnerDecision(unittest.TestCase):
             self.assertEqual((rc, "within 7 days" in err), (2, True))
         self.assertEqual(Arguments().run_main("--username", "u@x", *base, "--owner-decision", "nope")[0], 2)
 
+
+RM_DECISION = "2026-12-23-relay-1003-ended-researchers"
+RM_WORKER = "1ffacbef-de47-4d6c-a429-abd83281bd8f"
+RM_NAME = "researcher-1"
+RM_INST = "df04a441-05c6-48ce-99bf-24a253efb9bf"
+
+
+def cluster_agent(**kw):
+    """A ClusterAgentView (lifecycle.ts agentRows) of an ended agent: the console's Remove-only entry."""
+    row = {"workerId": RM_WORKER, "name": RM_NAME, "grantId": "6a6a6a6a-0000-4000-8000-000000000001",
+           "environmentId": "7b7b7b7b-0000-4000-8000-000000000001", "slot": "relay-df04a441-s01", "state": "deleted",
+           "pendingOperationIds": [], "removed": False, "holdsStorage": False, "deletedAt": 1766400000000}
+    row.update(kw)
+    return row
+
+
+class FakeClusterHub:
+    """GET /api/clusters/INST/agents answers {items: rows}; POST .../remove marks the row removed when `commits` and
+    answers `post_status` with the agent's view. Every call is recorded with its payload."""
+
+    def __init__(self, rows=None, post_status=200, commits=None, post_raises=False, read_back_fails=False,
+                 listing=None):
+        self.rows = [cluster_agent()] if rows is None else rows
+        self.post_status, self.post_raises, self.read_back_fails = post_status, post_raises, read_back_fails
+        self.commits = (post_status == 200) if commits is None else commits
+        self.listing, self.calls = listing, []
+
+    def api(self, method, path, payload=None):
+        self.calls.append((method, path, payload))
+        if method == "GET" and path == f"/api/clusters/{RM_INST}/agents":
+            if self.read_back_fails and any(m == "POST" for m, _, _ in self.calls):
+                return 502, None
+            return (200, self.listing) if self.listing is not None else (200, {"items": [dict(r) for r in self.rows]})
+        if method == "POST" and path == f"/api/clusters/agents/{RM_WORKER}/remove":
+            if self.commits:
+                for r in self.rows:
+                    if r["workerId"] == RM_WORKER:
+                        r["removed"] = True
+            if self.post_raises:
+                raise TimeoutError("timed out")
+            if self.post_status != 200:
+                return self.post_status, {"code": "conflict", "message": "no"}
+            return 200, dict(next(r for r in self.rows if r["workerId"] == RM_WORKER))
+        raise AssertionError(f"unexpected call {method} {path}")
+
+    def posts(self):
+        return [c for c in self.calls if c[0] == "POST"]
+
+
+class RemoveClusterAgent(unittest.TestCase):
+    def remove(self, hub, worker=RM_WORKER, name=RM_NAME, inst=RM_INST, decision=RM_DECISION):
+        return rac.remove_cluster_agent(hub, worker, name, inst, decision)
+
+    def refused(self, hub, **kw) -> str:
+        with self.assertRaises(rac.Fail) as cm:
+            self.remove(hub, **kw)
+        self.assertEqual(hub.posts(), [], "a refusal sends nothing")
+        self.assertIn("refused, nothing sent", str(cm.exception))
+        return str(cm.exception)
+
+    def test_the_decision_names_exactly_the_six_agents_of_relay_1003(self):
+        agents = rac.REMOVE_DECISIONS[RM_DECISION]["agents"]
+        self.assertEqual(set(agents), set(rac.PROTECTED_WORKERS))  # the researcher workers, and nothing else
+        self.assertEqual({w: n for w, (n, _) in agents.items()}, rac.PROTECTED_WORKERS)
+        for name, inst in agents.values():
+            self.assertTrue(rac.UUID_RE.fullmatch(inst))
+            self.assertFalse(rac.DEV_WORKER_NAME.match(name))
+
+    def test_an_ended_agent_is_removed_once_and_read_back(self):
+        hub = FakeClusterHub()
+        out = self.remove(hub)
+        self.assertIs(out["removed"], True)
+        self.assertIs(out["accepted"], True)
+        self.assertEqual([(m, p) for m, p, _ in hub.calls],
+                         [("GET", f"/api/clusters/{RM_INST}/agents"),
+                          ("POST", f"/api/clusters/agents/{RM_WORKER}/remove"),
+                          ("GET", f"/api/clusters/{RM_INST}/agents")])
+        op = str(rac.uuid.uuid5(rac.REMOVE_NS, f"{RM_DECISION}/{RM_WORKER}"))
+        self.assertEqual(hub.posts()[0][2], {"operationId": op})  # the console's body, nothing else
+        self.assertEqual(out["operationId"], op)
+        self.assertEqual(out["before"]["state"], "deleted")
+        self.assertIs(out["after"]["removed"], True)
+
+    def test_a_rerun_replays_the_same_operation_id(self):
+        a, b = FakeClusterHub(commits=False, post_status=200), FakeClusterHub()
+        self.remove(a)
+        self.remove(b)
+        self.assertEqual(a.posts()[0][2], b.posts()[0][2])
+
+    def test_an_agent_that_already_reads_removed_sends_nothing(self):
+        hub = FakeClusterHub(rows=[cluster_agent(removed=True)])
+        out = self.remove(hub)
+        self.assertEqual((out["sent"], out["removed"], hub.posts()), (False, True, []))
+
+    def test_only_the_decision_s_agents_with_their_name_and_installation(self):
+        other = "0d0d0d0d-0000-4000-8000-000000000001"
+        for text, kw in (("unknown owner decision", {"decision": "nope"}), ("does not name", {"worker": other}),
+                         ("does not name", {"name": "researcher-2"}),
+                         ("does not name", {"inst": "bb258def-09c2-43fd-a206-55f01b21577c"})):
+            with self.subTest(kw=kw):
+                hub = FakeClusterHub()
+                self.assertIn(text, self.refused(hub, **kw))
+                self.assertEqual(hub.calls, [], "the decision is checked before any read")
+
+    def test_a_dev_worker_is_never_removed_even_if_a_decision_named_it(self):
+        with mock.patch.dict(rac.REMOVE_DECISIONS, {"x": {"text": "", "agents": {RM_WORKER: ("Dev-Worker-1", RM_INST)}}}):
+            hub = FakeClusterHub(rows=[cluster_agent(name="Dev-Worker-1")])
+            self.assertIn("dev-worker", self.refused(hub, name="Dev-Worker-1", decision="x"))
+            self.assertEqual(hub.calls, [])
+
+    def test_anything_but_the_remove_only_entry_refuses(self):
+        cases = {
+            "not in its cluster's list": [],
+            "more than one row": [cluster_agent(), cluster_agent()],
+            "named": [cluster_agent(name="researcher-9")],
+            "`removed` reads": [cluster_agent(removed=None)],
+            "its state is 'terminated'": [cluster_agent(state="terminated")],
+            "its state is 'running'": [cluster_agent(state="running")],
+            "its state is None": [cluster_agent(state=None)],
+            "`holdsStorage` reads True": [cluster_agent(holdsStorage=True)],
+            "`holdsStorage` reads None": [cluster_agent(holdsStorage=None)],
+            "operations are pending": [cluster_agent(pendingOperationIds=["8c8c8c8c-0000-4000-8000-000000000001"])],
+        }
+        for text, rows in cases.items():
+            with self.subTest(text):
+                self.assertIn(text, self.refused(FakeClusterHub(rows=rows)))
+        missing = cluster_agent()
+        del missing["holdsStorage"]
+        self.refused(FakeClusterHub(rows=[missing]))
+        self.refused(FakeClusterHub(rows=[cluster_agent(pendingOperationIds=None)]))
+
+    def test_a_malformed_list_refuses_before_sending(self):
+        for listing in ({"items": None}, {"items": [1]}, [], {"agents": []}):
+            with self.subTest(listing=listing):
+                hub = FakeClusterHub(listing=listing)
+                with self.assertRaises(rac.Fail):
+                    self.remove(hub)
+                self.assertEqual(hub.posts(), [])
+
+    def test_after_sending_the_read_back_decides(self):
+        out = self.remove(FakeClusterHub(post_raises=True))  # no answer, but it committed
+        self.assertEqual((out["accepted"], out["removed"]), (False, True))
+        out = self.remove(FakeClusterHub(post_status=409))  # refused: still listed, not removed
+        self.assertEqual((out["status"], out["accepted"], out["removed"]), (409, False, False))
+        self.assertEqual(out["answer"], {"code": "conflict"})
+        out = self.remove(FakeClusterHub(read_back_fails=True))
+        self.assertIsNone(out["removed"])
+        self.assertIn("readBackError", out)
+
+    def test_main_exit_codes(self):
+        argv = ["remove-cluster-agent", RM_WORKER, "--expect-name", RM_NAME, "--installation", RM_INST,
+                "--owner-decision", RM_DECISION]
+        rc, out, _ = run_main(argv, FakeClusterHub())
+        self.assertEqual(rc, 0)
+        self.assertIn('"removed": true', out)
+        rc, _, err = run_main(argv, FakeClusterHub(rows=[cluster_agent(removed=True)]))
+        self.assertEqual((rc, "nothing sent" in err), (0, True))
+        rc, out, err = run_main(argv, FakeClusterHub(read_back_fails=True))
+        self.assertEqual((rc, "state UNKNOWN" in err, '"before"' in out), (2, True, True))
+        rc, _, err = run_main(argv, FakeClusterHub(post_status=409))
+        self.assertEqual((rc, "does NOT show the agent removed" in err), (2, True))
+        rc, _, err = run_main(argv, FakeClusterHub(rows=[cluster_agent(state="running")]))
+        self.assertEqual((rc, "refused, nothing sent" in err), (2, True))
+
+    def test_arguments(self):
+        base = ["remove-cluster-agent", RM_WORKER, "--expect-name", RM_NAME]
+        A = Arguments()
+        self.assertEqual(A.run_main("--username", "u@x", *base, "--installation", "k8s-2",
+                                    "--owner-decision", RM_DECISION)[0], 2)
+        self.assertEqual(A.run_main("--username", "u@x", *base, "--installation", RM_INST,
+                                    "--owner-decision", "nope")[0], 2)
+        self.assertEqual(A.run_main("--username", "u@x", *base, "--installation", RM_INST)[0], 2)
+        self.assertEqual(A.run_main("--username", "u@x", "remove-cluster-agent", RM_WORKER, "--expect-name", " ",
+                                    "--installation", RM_INST, "--owner-decision", RM_DECISION)[0], 2)
+
+
 if __name__ == "__main__":
     unittest.main()

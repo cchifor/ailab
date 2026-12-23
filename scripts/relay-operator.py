@@ -21,7 +21,7 @@ enrollment-token ID [--ttl S], list-agent-keys [--match TEXT], revoke-agent-key 
 --holder --journal --observed-at --reason --operation-id, revoke-launch-profile ID REVISION --expect-name,
 revoke-router-binding ID --expect-name --expect-route --expect-revision [--expect-host] [--operation-id],
 list-hosts [--match TEXT], delete-host ID --expect-name NAME --expect-revision N --expect-last-seen TEXT|null
-[--owner-decision KEY]);
+[--owner-decision KEY], remove-cluster-agent WORKER --expect-name NAME --installation ID --owner-decision KEY);
 its stdout passes through unchanged (enrollment-token: the raw token only, for piping straight into a
 Secret). The identity holds Relay admin ONLY between the grant and the revoke of one `call`; the revoke
 runs in a finally block and is read back. It must never approve

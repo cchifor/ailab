@@ -1297,6 +1297,27 @@ Do not use `relay-e2e-admin` in a validation window for this. That identity's al
 are scoped to the window's test installation and the agents it added, and holding the window would
 block acceptance runs.
 
+**Removing an ended cluster agent (Relay #1003, 2026-12-23).** `remove-cluster-agent WORKER --expect-name
+NAME --installation ID --owner-decision KEY` is the console's Remove (Fleet, the cluster's Details, Agents,
+Remove) for an agent whose Pod is already gone. `relay-e2e-window.py remove` refuses these agents by design:
+it removes only agents `relay-e2e-admin` added.
+- **Only named agents.** `KEY` is a `REMOVE_DECISIONS` entry in `relay-admin-call.py`, and it names its agents by
+  worker id with the exact name and installation. Nothing else is removable, and never a dev-worker name.
+  The entry `2026-12-23-relay-1003-ended-researchers` names the six researcher agents the owner approved removing
+  on 2026-12-23.
+- **Only the Remove-only entry.** It reads the cluster's agent list and refuses, sending nothing, unless exactly
+  one row has the worker id, with that name, state `deleted`, `removed: false`, `holdsStorage: false` and no
+  pending operation. A missing or malformed field refuses.
+- **One Remove, read back.** It sends one `POST /api/clusters/agents/WORKER/remove {operationId}` and lists the
+  agents again. Exit 0 only when the row reads `removed: true`. The operation id is derived from the decision
+  and the worker, so a rerun after an unknown outcome replays the same Remove. An agent that already reads
+  removed is reported and nothing is sent.
+- **Why the JIT identity is enough.** Relay (v0.28.0, `clusterAgentAction`) runs this Remove inside the request.
+  The one path that defers a Remove to the settlement sweep, which acts on behalf of the caller, needs a live
+  lease, and an agent in state `deleted` has none. So nothing runs after the call's membership is revoked.
+- **The database decides.** Before each agent, re-run the #1003 inventory (read-only). The agent must still be
+  ended with no data at stake. After the last one, all of them must read `removed`.
+
 **Retiring a parked holder, and its canary credentials.** These OPs serve the retirement of
 dev-worker-1's canary holder (owner decision 2026-12-19). The full procedure lives with the operator.
 Retiring the observation needs Relay v0.25.5 or later.
