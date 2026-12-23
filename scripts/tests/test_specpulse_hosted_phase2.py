@@ -390,6 +390,10 @@ class Phase2(unittest.TestCase):
         self.assertEqual(env["web"]["SPECPULSE_MCP_KEYS_FILE"], "/run/secrets/keyring.json")
         self.assertIn((MCP, "keyring.json", "keyring.json"), EXPECTED_SECRETS["web"])
         self.assertEqual(env["web"]["SPECPULSE_MCP_PROXY"], "10.244.0.0/16")
+        # Trusting the whole pod CIDR is sound only while nothing but the edge proxy (namespace AND pod label) can reach
+        # the app pod, across ALL layers' policies (docs/mcp.md: CIDR trust needs enforced proxy isolation).
+        got = ingress_summary(base.ingress_grants_to(self.objs, self.labels(self.app())))
+        self.assertEqual(sorted(map(str, got)), sorted(map(str, APP_INGRESS)))
         self.assertEqual(env["web"]["SPECPULSE_MCP_DISABLED"], "0")
         for name, values in env.items():
             # hosted takes the MCP origin from SP_ORIGIN (hosted/gateway.py); an explicit one would be ignored or wrong
