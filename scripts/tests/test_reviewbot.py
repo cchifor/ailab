@@ -7410,10 +7410,13 @@ class CredentialStartGuardTest(unittest.TestCase):
         parked = at(runbook, "In the parked-seat case after a successful activation", upgrade)
         paragraph = " ".join(runbook[parked:at(runbook, "\n\n", parked)].split())
         self.assertIn("resume a drained, unchanged peer through the API (`reviewer_resume`)", paragraph)
-        # The 10 s the runbook states for the start retries is the unit's own RestartSec=.
+        # Every retry interval the upgrade section states is the unit's own RestartSec=, so neither goes stale alone.
         unit = (self.role / "templates/reviewer.service.j2").read_text(encoding="utf-8")
-        self.assertIn("\nRestartSec=10\n", unit)
-        self.assertIn("every 10 s", " ".join(runbook.split()))
+        restart_sec, = re.findall(r"^RestartSec=(\d+)$", unit, re.M)
+        section = " ".join(runbook[upgrade:at(runbook, "\n#### ", upgrade + 1)].split())
+        stated = re.findall(r"every (\d+) s\b", section)
+        self.assertTrue(stated, "the upgrade section states no retry interval")
+        self.assertEqual({restart_sec}, set(stated))
         # The journal grep also catches a start that fails before the guard runs: a missing credential source.
         lines = [line for line in runbook.splitlines() if line.startswith("  | grep -E 'FAIL [a-z_]+|")]
         self.assertEqual(1, len(lines), "the runbook's credential journal grep is missing or duplicated")
