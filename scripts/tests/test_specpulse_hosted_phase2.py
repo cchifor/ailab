@@ -24,7 +24,7 @@ LAYERS = ("identity", "install", "app")
 # It is force-replaced on any template edit, so a new digest would re-run the
 # one-time installer. A re-run is a new Job name (docs/runbooks/specpulse-hosted.md, "Updating the image").
 IMAGE = ("registry.chifor.me/specpulse/specpulse@sha256:"
-         "16e7e3c084fd3a9c42321992655a01599fd9b3a7a2c197763afb119c91abfcd7")
+         "80bb608e26fd88e580f7d373acedbc1b11b014752c24f705fdd5caeceb864792")
 INSTALL_IMAGE = ("registry.chifor.me/specpulse/specpulse@sha256:"
                  "1a3ff73e93835d299431b24d44b477b6fb86c03f1c5d3b5831a4651bbe94b542")
 MODE_0440 = 0o440
@@ -417,7 +417,7 @@ class Phase2(unittest.TestCase):
         self.assertEqual(pods["app"]["securityContext"]["fsGroupChangePolicy"], "OnRootMismatch")
 
     def test_storage_and_service(self):
-        for name, size in (("control", "1Gi"), ("customers", "40Gi")):
+        for name, size in (("control", "1Gi"), ("customers", "60Gi")):
             pvc = self.find("PersistentVolumeClaim", name)
             self.assertEqual(pvc["metadata"]["annotations"][base.PRUNE], "disabled")
             self.assertEqual(pvc["spec"]["storageClassName"], "qnap-iscsi")
