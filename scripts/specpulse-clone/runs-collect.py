@@ -7,12 +7,15 @@ import sqlite3
 import sys
 from pathlib import Path
 
+len(sys.argv) == 3 or sys.exit("REFUSE usage: live|immutable PATH")
 mode, path = sys.argv[1], sys.argv[2]
 if mode == "live":
     from specpulse.db import connect_read_only
     db = connect_read_only(Path(path))
-else:
+elif mode == "immutable":  # a file nothing writes (staged.db)
     db = sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True)
+else:  # 2026-12-23: a changed mode must not fall back to immutable, which ignores a running database's WAL
+    sys.exit(f"REFUSE mode {mode!r}: live or immutable")
 db.execute("begin")
 q = lambda s, *a: db.execute(s, a).fetchall()
 cols = [r[1] for r in q("pragma table_info(runs)")]

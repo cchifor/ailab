@@ -34,7 +34,15 @@ check(len(py) == 1 and 'python -c "$BOOT" "$CLONE_SHA256" "$@" < "$D/clone.py"' 
 rc = [l for l in RUN.splitlines() if l.startswith("rc() {")]
 check(len(rc) == 1 and 'python -c "$BOOT" "$COLLECT_SHA256" "$@" < "$D/runs-collect.py"' in rc[0],
       "rc() runs runs-collect.py through BOOT")
-check(not re.search(r"exec -i [^\n]*-- python - ", RUN), "no exec streams a script with python - (unchecked)")
+# 2026-12-23 (round 8): every exec that streams stdin into a pod is py(), rc() or the transfer's receiver, and no other
+# line runs inline code in a pod (the stage is made by clone.py mkstage)
+lines = RUN.splitlines()
+allowed = py[:1] + rc[:1]
+streams = [l for l in lines if re.search(r"\bexec -i\b", l)]
+recv = [l for l in streams if "-- sh -c \"umask 077 && cat > '$STAGE/staged.db'\"" in l]
+check(len(recv) == 1 and sorted(streams) == sorted(allowed + recv), "only py(), rc() and the receiver stream stdin into a pod", len(streams))
+inline = [l for l in lines if re.search(r"-- (python[0-9.]*|sh|bash|env)\s(.*\s)?-c\s", l) and l not in allowed + recv]
+check(not inline, "no other inline code runs in a pod", inline)
 
 PROBE = (b"import sys\n"
          b"print(repr(globals().get('__file__')), sys.argv, __name__, sorted(k for k in globals() if not k.startswith('__')))\n"

@@ -10,11 +10,14 @@
 #   window (app at 0):  wait-down | helper-up | sanitize | smoke | install | status | rollback | helper-down
 #   after (app up):     wait-up | postcheck | cleanup | cleanup-source | cleanup-target (a failed transfer only)
 #   any time:           collect live|staged|hosted (runs-collect.py; staged after transfer, hosted with the app up)
+#                       probe | busy (read-only, no step lock: busy answers while a crashed step's lock is still there)
+# KCTX: the kube context, default admin@ai (the workstation's). KCTX=in-cluster uses the pod's own service account: dsh,
+#   the window's fallback host (plan 2026-12-23, "If the workstation does not come back").
 # The scale-down and scale-up are reviewed Git commits (runbook "Maintenance scale-down"), not steps here.
 # Each step requires the previous one's record in $R (bound to the snapshot digest d0); one step runs at a time.
 set -euo pipefail
 [[ "${STAMP:-}" =~ ^20[0-9]{6}T[0-9]{6}Z$ ]] || { echo "REFUSE STAMP must be YYYYmmddTHHMMSSZ" >&2; exit 2; }
-K=(kubectl --context admin@ai)
+case "${KCTX:-admin@ai}" in in-cluster) K=(kubectl) ;; *) K=(kubectl --context "${KCTX:-admin@ai}") ;; esac
 D=${CLONE_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 R=$D/run-$STAMP
 REALM=sp-1c3d4381c297bf3674e8a2b798ff3e5c
@@ -32,8 +35,6 @@ need() { [ -s "$R/$1" ] || die "step '$1' has not passed for this STAMP"; [ "$(c
 record() { printf '%s' "$2" > "$R/$1.tmp" && mv "$R/$1.tmp" "$R/$1"; }
 
 mkdir -p -m 700 "$R"
-mkdir "$R/lock" 2>/dev/null || die "another step holds $R/lock (remove it only if no step is running)"
-trap 'rmdir "$R/lock"' EXIT
 
 kj() { local out; out=$("${K[@]}" "$@" -o json) || die "kubectl $*"; printf '%s' "$out"; }
 # one pod by label: Running, not deleting, every listed container ready (restarts noted), all on podcheck.py's WANT -> "name uid"
@@ -64,8 +65,8 @@ helper_ok() {
 # 2026-12-23, the run host's RAM defect (plan 2026-12-23, "The workstation's RAM defect"): a script streamed into a pod
 # runs there only if the pod's own sha256 of the bytes it received is the reviewed file's. A bit flipped on the way (or
 # in this host's copy) refuses instead of running changed code. test_boot.py pins these to the files and runs BOOT.
-CLONE_SHA256=fde9b4dca3b82d754f8397109f4548129b1a924e8ffd710b1a09e064b34eb140
-COLLECT_SHA256=68d58b88c7407712a583a3c5e50eafb50b329bf6a12674ed3abf7e23a9de8d7a
+CLONE_SHA256=d969e936e9cd307512636251d86662f13edeec469c5f562aa7903861869732d2
+COLLECT_SHA256=93b1b02e296241f4ebd9a8db2780ee6a860f54013eb8cb2174fca2593dcb90ae
 # BOOT runs the received bytes as `python -` would: sys.argv ["-", ...], __name__ "__main__", __file__ "<stdin>".
 BOOT='def _boot():
     import hashlib, sys, __main__
@@ -90,6 +91,11 @@ tgt() { py $NS_T "$TP" web "$@"; }
 hlp() { helper_ok; py $NS_T $HELPER helper "$@"; }
 
 step=${1:?step}
+case "$step" in  # one step at a time; probe and busy are read-only and take no lock
+  probe|busy) ;;
+  *) mkdir "$R/lock" 2>/dev/null || die "another step holds $R/lock (remove it only once run.sh busy says idle)"
+     trap 'rmdir "$R/lock"' EXIT ;;
+esac
 case "$step" in
 check)
   src_pod; tgt_pod
@@ -143,13 +149,15 @@ transfer)
   d0=$(cat "$R/d0")
   size=$(src size "$SNAP"); [[ "$size" =~ ^[0-9]+$ ]] || die "size"
   tgt free /data $((4 * size + (2 << 30)))
-  "${K[@]}" -n $NS_T exec "$TP" -c web -- python -c "import os; os.umask(0o077); os.mkdir('$STAGE', 0o700)" || die "stage exists or cannot be made"
+  tgt mkstage "$STAGE" || die "stage exists or cannot be made"
   # From here until transfer-ok is recorded, ANY exit (a die, a set -e failure, a signal) must not leave the unsanitized
   # copy on the hosted volume: one trap removes it and says whether the removal was confirmed.
   ok=0
+  # Removed means: staged.db gone AND nothing of the stage left in or beside it (clone.py empty; the receiver below is
+  # shell text from this host, and a changed redirection would write the copy under another name).
   drop_staged() {
-    if tgt rm "$STAGE/staged.db" >&2; then echo "transfer failed: the target's staged.db is removed; this STAMP is spent: cleanup-source, then a new STAMP" >&2
-    else echo "transfer failed AND the removal of the target's staged.db is NOT confirmed: run cleanup-target for this STAMP now, then cleanup-source" >&2; fi
+    if tgt rm "$STAGE/staged.db" >&2 && tgt empty "$STAGE" >&2; then echo "transfer failed: the target's staged.db is removed and nothing of the stage is left; this STAMP is spent: cleanup-source, then a new STAMP" >&2
+    else echo "transfer failed AND the removal of the target's staged.db is NOT confirmed: run cleanup-target for this STAMP now, then cleanup-source (anything it reports left: stop and decide)" >&2; fi
   }
   trap '[ "$ok" = 1 ] || drop_staged; rmdir "$R/lock"' EXIT  # keeps the step lock's release (top of file)
   t0=$(date +%s)
@@ -226,8 +234,13 @@ postcheck)
   [ "$uid" = "$TP_UID" ] || die "not the pod wait-up saw"
   sleep 30  # the poll loop ticks every ready workspace every 5 s
   tgt postcheck "$STAGE" "$started"
-  code=$(curl -s -o /dev/null -w '%{http_code}' --resolve specpulse.ai:443:192.168.0.51 https://specpulse.ai/login) || die "curl"
-  [ "$code" = 200 ] || die "LAN /login $code"
+  # NO_LAN_LOGIN=1: from dsh, whose traffic leaves as a node address outside the edge's admin tier (the scheduled 503
+  # while the marker is on); the owner's browser makes this check there
+  if [ "${NO_LAN_LOGIN:-}" = 1 ]; then echo "LAN /login SKIPPED (NO_LAN_LOGIN=1): the owner's browser makes this check"
+  else
+    code=$(curl -s -o /dev/null -w '%{http_code}' --resolve specpulse.ai:443:192.168.0.51 https://specpulse.ai/login) || die "curl"
+    [ "$code" = 200 ] || die "LAN /login $code"
+  fi
   logs=$("${K[@]}" -n $NS_T logs "$TP" -c web) || die "log retrieval"
   n=$(printf '%s\n' "$logs" | grep -c -E 'Workspace tick failed|Workspace polling deferred|Traceback|Request failed' || true)
   [ "$n" = 0 ] || die "web log has $n tick/poll/request failure line(s) since start"
@@ -249,17 +262,35 @@ postcheck)
   ;;
 collect)  # read-only: runs-collect.py through BOOT -> $R/<side>.json, and the sha256 the pod computed -> $R/<side>.sha256
   side=${2:-}
+  case "$side" in live|staged|hosted) ;; *) die "collect live|staged|hosted" ;; esac
+  # the comparisons use the first collection of each side (a new snapshot is a new STAMP, with its own records)
+  [ ! -e "$R/$side.json" ] || die "collect $side: $R/$side.json exists"
   case "$side" in
-    live)   src_pod; rc $NS_S "$SP" specpulse live /data/specpulse.db > "$R/$side.json.tmp" 2> "$R/$side.err" || die "collect $side" ;;
-    staged) need transfer-ok; tgt_pod; rc $NS_T "$TP" web immutable "$STAGE/staged.db" > "$R/$side.json.tmp" 2> "$R/$side.err" || die "collect $side" ;;
-    hosted) tgt_pod; rc $NS_T "$TP" web live "$WS/app.db" > "$R/$side.json.tmp" 2> "$R/$side.err" || die "collect $side" ;;
-    *) die "collect live|staged|hosted" ;;
+    live)   src_pod; set -- $NS_S "$SP" specpulse live /data/specpulse.db ;;
+    staged) need transfer-ok; tgt_pod; set -- $NS_T "$TP" web immutable "$STAGE/staged.db" ;;
+    hosted) tgt_pod; set -- $NS_T "$TP" web live "$WS/app.db" ;;
   esac
+  rc "$@" > "$R/$side.json.tmp" 2> "$R/$side.err" || { cat "$R/$side.err" >&2; die "collect $side"; }
   pod_sha=$(sed -n 's/^sha256 \([0-9a-f]\{64\}\)$/\1/p' "$R/$side.err"); hex64 "$pod_sha" "the pod's digest"
   got=$(sha256sum "$R/$side.json.tmp" | cut -d' ' -f1)
   [ "$got" = "$pod_sha" ] || die "collect $side: the received JSON is not what the pod wrote"
   mv "$R/$side.json.tmp" "$R/$side.json"; record "$side.sha256" "$pod_sha"
   echo "COLLECT OK $side $pod_sha"
+  ;;
+probe)  # read-only: the target pod is found, and clone.py runs there through BOOT (the fallback host's check)
+  tgt_pod; tgt free /data 1; echo "PROBE OK $TP"
+  ;;
+busy)  # read-only, no lock (crash recovery): may a step still be running in the source, the app or the helper?
+  b=0
+  for spec in "$NS_S $L_S specpulse" "$NS_T $L_T web"; do
+    read -r ns lbl c <<< "$spec"
+    names=$(kj -n "$ns" get pod -l "$lbl" | python3 -c 'import json,sys; print(" ".join(i["metadata"]["name"] for i in json.load(sys.stdin)["items"]))') || die "$ns pod listing"
+    for p in $names; do py "$ns" "$p" "$c" busy || b=1; done
+  done
+  n=$(kj -n $NS_T get pod --field-selector metadata.name=$HELPER | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["items"]))') || die "helper listing"
+  [ "$n" = 0 ] || py $NS_T $HELPER helper busy || b=1
+  [ "$b" = 0 ] || die "a step may still be running, or a pod could not be checked (above): wait, then busy again"
+  echo "BUSY CHECK: idle"
   ;;
 cleanup) tgt_pod; tgt cleanup "$STAGE" ;;
 cleanup-source)  # after a failed snapshot/scan/transfer: the source temp copy
@@ -267,7 +298,7 @@ cleanup-source)  # after a failed snapshot/scan/transfer: the source temp copy
   ;;
 cleanup-target)  # after a failed transfer whose own removal was not confirmed: the target's unsanitized staged.db
   [ ! -s "$R/transfer-ok" ] || die "transfer-ok is recorded: staged.db is this run's input (cleanup, after postcheck)"
-  tgt_pod; tgt rm "$STAGE/staged.db"
+  tgt_pod; tgt rm "$STAGE/staged.db"; tgt empty "$STAGE"  # empty refuses, naming it, if anything else is left: stop and decide
   ;;
 *) die "unknown step $step" ;;
 esac

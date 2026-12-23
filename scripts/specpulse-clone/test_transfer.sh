@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 # run.sh's transfer step against a fake kubectl: every failure after staging removes the target's staged.db (or says
 # it could not), the step lock is always released, transfer-ok only on success; cleanup-target's guard. 2026-12-20: scan
-# requires SCAN_PRIOR; snapshot, scan and transfer refuse in the standalone's daily backup window.
+# requires SCAN_PRIOR; snapshot, scan and transfer refuse in the standalone's daily backup window. 2026-12-23: scripts
+# arrive only through BOOT with run.sh's pins; the stage is made by clone.py, and a removal is confirmed only when
+# nothing of the stage is left; collect's digest handshake; busy and probe take no lock; KCTX.
 # Run in a python:3.12 container: bash test_transfer.sh <dir of run.sh, clone.py, podcheck.py>
 set -uo pipefail
 SRC=$1
-W=$(mktemp -d); mkdir -p "$W/bin" "$W/clone"; cp "$SRC"/run.sh "$SRC"/clone.py "$SRC"/podcheck.py "$W/clone/"
+W=$(mktemp -d); mkdir -p "$W/bin" "$W/clone"; cp "$SRC"/run.sh "$SRC"/clone.py "$SRC"/podcheck.py "$SRC"/runs-collect.py "$W/clone/"
 D0=$(printf 'a%.0s' $(seq 64))
 export CLONE_PIN=$(sed -n 's/^CLONE_SHA256=\([0-9a-f]\{64\}\)$/\1/p' "$SRC/run.sh")
 [ -n "$CLONE_PIN" ] || { echo "FAIL no CLONE_SHA256 in run.sh"; exit 1; }
+export COLLECT_PIN=$(sed -n 's/^COLLECT_SHA256=\([0-9a-f]\{64\}\)$/\1/p' "$SRC/run.sh")
+[ -n "$COLLECT_PIN" ] || { echo "FAIL no COLLECT_SHA256 in run.sh"; exit 1; }
 # the fake pods run podcheck.py's pinned image, whatever it is
 WANT=$(sed -n 's/^WANT = "\(sha256:[0-9a-f]\{64\}\)".*/\1/p' "$SRC/podcheck.py")
 [ -n "$WANT" ] || { echo "FAIL no WANT in podcheck.py"; exit 1; }
@@ -16,9 +20,11 @@ WANT=$(sed -n 's/^WANT = "\(sha256:[0-9a-f]\{64\}\)".*/\1/p' "$SRC/podcheck.py")
 grep -q "image: registry.chifor.me/specpulse/specpulse@$WANT\$" "$SRC/helper.yaml" || { echo "FAIL helper.yaml image is not podcheck.py's WANT"; exit 1; }
 cat > "$W/bin/kubectl" <<EOF
 #!/usr/bin/env bash
-# fake: SCEN=ok|digest-fails|digest-bad|digest-mismatch|stream-fails, RM=ok|fails; logs to \$FAKELOG
-ns=; args=("\$@")
-for ((i=0; i<\${#args[@]}; i++)); do [ "\${args[i]}" = -n ] && ns=\${args[i+1]}; done
+# fake: SCEN=ok|digest-fails|digest-bad|digest-mismatch|stream-fails, RM=ok|fails, EMPTY=ok|left, BUSY=<ns>,
+# HELPERPOD=yes, COLLECT=ok|missing|malformed|duplicate|mismatch|fails; logs to \$FAKELOG
+ns=; ctx=none; args=("\$@")
+for ((i=0; i<\${#args[@]}; i++)); do [ "\${args[i]}" = -n ] && ns=\${args[i+1]}; [ "\${args[i]}" = --context ] && ctx=\${args[i+1]}; done
+echo "CTX \$ctx" >> "\$FAKELOG"
 pod() { # \$1 containers (json list) \$2 inits (json list)
   printf '{"metadata":{"name":"p-%s","uid":"u-%s"},"spec":{"containers":%s,"initContainers":%s},"status":{"phase":"Running","containerStatuses":%s,"initContainerStatuses":%s}}' \
     "\$ns" "\$ns" "\$(python3 -c "import json,sys; print(json.dumps([{'name':n,'image':'r@$WANT'} for n in json.loads(sys.argv[1])]))" "\$1")" \
@@ -27,6 +33,10 @@ pod() { # \$1 containers (json list) \$2 inits (json list)
     "\$(python3 -c "import json,sys; print(json.dumps([{'name':n,'imageID':'x@$WANT'} for n in json.loads(sys.argv[1])]))" "\$2")"
 }
 if [[ " \$* " == *" get pod "* ]]; then
+  if [[ " \$* " == *" --field-selector "* ]]; then  # the helper pod by name
+    if [ "\${HELPERPOD:-}" = yes ]; then printf '{"items":[%s]}' "\$(pod '["helper"]' '[]')"; else printf '{"items":[]}'; fi
+    exit 0
+  fi
   if [ "\$ns" = specpulse ]; then p=\$(pod '["specpulse"]' '[]'); else p=\$(pod '["web","provision"]' '["prepare"]'); fi
   if [[ " \$* " == *" -l "* ]]; then printf '{"items":[%s]}' "\$p"; else printf '%s' "\$p"; fi
   exit 0
@@ -34,18 +44,32 @@ fi
 # exec: the command after --
 for ((i=0; i<\${#args[@]}; i++)); do [ "\${args[i]}" = -- ] && break; done
 cmd=("\${args[@]:i+1}")
-# 2026-12-23: clone.py arrives through BOOT with run.sh's pin; anything else under BOOT is unexpected here
+# 2026-12-23: a script arrives only through BOOT with one of run.sh's pins. A bare python - or python -c, or another
+# pin, is unexpected (exit 9), before anything is normalized.
 if [ "\${cmd[0]} \${cmd[1]:-}" = "python -c" ] && [[ "\${cmd[2]}" == *"streamed script"* ]]; then
-  [ "\${cmd[3]}" = "\$CLONE_PIN" ] || { echo "BOOT without clone.py's pin: \${cmd[3]}" >&2; exit 9; }
-  cmd=(python - "\${cmd[@]:4}")
+  case "\${cmd[3]}" in
+    "\$CLONE_PIN") cmd=(clone.py "\${cmd[@]:4}") ;;
+    "\$COLLECT_PIN") cmd=(runs-collect.py "\${cmd[@]:4}") ;;
+    *) echo "BOOT without a pin of run.sh's: \${cmd[3]}" >&2; exit 9 ;;
+  esac
 fi
-case "\${cmd[0]} \${cmd[1]:-}" in
-  "python -c") exit 0 ;;                                   # mkdir of the stage
-  "cat "*) echo snapshot-bytes; exit 0 ;;                  # the source stream
-  "sh -c") cat > /dev/null; [ "\$SCEN" = stream-fails ] && exit 1; exit 0 ;;
-  "python -")
+case "\${cmd[0]}" in
+  cat) echo snapshot-bytes; exit 0 ;;                      # the source stream
+  sh) cat > /dev/null; [ "\$SCEN" = stream-fails ] && exit 1; exit 0 ;;   # the receiver
+  runs-collect.py)
     cat > /dev/null
-    case "\${cmd[2]}" in
+    j='{"children": {}, "runs": {}}'; dj=\$(printf '%s\n' "\$j" | sha256sum | cut -d' ' -f1)
+    case "\${COLLECT:-ok}" in
+      ok) echo "\$j"; echo "sha256 \$dj" >&2 ;;
+      missing) echo "\$j" ;;
+      malformed) echo "\$j"; echo "sha256 xyz" >&2 ;;
+      duplicate) echo "\$j"; echo "sha256 \$dj" >&2; echo "sha256 \$dj" >&2 ;;
+      mismatch) echo "\$j"; echo "sha256 \$(printf x | sha256sum | cut -d' ' -f1)" >&2 ;;
+      fails) echo "REFUSE mode 'life': live or immutable" >&2; exit 1 ;;
+    esac ;;
+  clone.py)
+    cat > /dev/null
+    case "\${cmd[1]}" in
       size) echo 1000 ;;
       free) echo free ok ;;
       digest)
@@ -55,8 +79,13 @@ case "\${cmd[0]} \${cmd[1]:-}" in
           digest-mismatch) printf 'b%.0s' \$(seq 64); echo ;;
           *) echo "$D0" ;;
         esac ;;
-      rm) echo "RM \$ns \${cmd[3]}" >> "\$FAKELOG"; [ "\$RM" = fails ] && { echo "error: rm" >&2; exit 1; }; echo removed ;;
-      *) echo "unexpected clone.py command \${cmd[2]}" >&2; exit 9 ;;
+      rm) echo "RM \$ns \${cmd[2]}" >> "\$FAKELOG"; [ "\$RM" = fails ] && { echo "error: rm" >&2; exit 1; }; echo removed ;;
+      mkstage) echo "MKSTAGE \$ns \${cmd[2]}" >> "\$FAKELOG"; echo stage made ;;
+      empty) echo "EMPTY \$ns \${cmd[2]}" >> "\$FAKELOG"
+        [ "\${EMPTY:-ok}" = left ] && { echo "REFUSE: left: in the stage ['ctaged.db'], beside it []"; exit 2; }; echo stage empty ;;
+      busy) echo "BUSY \${args[*]:0:i}" >> "\$FAKELOG"
+        [ "\${BUSY:-}" = "\$ns" ] && { echo "busy pid 7 install"; echo "REFUSE: 1 process(es) of this procedure may still be running"; exit 2; }; echo idle ;;
+      *) echo "unexpected clone.py command \${cmd[1]}" >&2; exit 9 ;;
     esac ;;
   *) echo "unexpected exec \${cmd[*]}" >&2; exit 9 ;;
 esac
@@ -116,6 +145,61 @@ expect "cleanup-target: nothing removed" bash -c "! grep -q '^RM' '$FAKELOG'"
 run ok ok cleanup-target 44
 expect "cleanup-target removes staged.db" rm_target
 expect "cleanup-target exit 0" test "$RC" -eq 0
+# 2026-12-23 (round 8): clone.py makes the stage; a removal counts only when nothing of the stage is left
+run digest-fails ok transfer 45
+expect "transfer: the stage is made by clone.py" grep -q "^MKSTAGE specpulse-hosted /data/.clone-.*Z$" "$FAKELOG"
+expect "failed transfer: the stage is checked empty" grep -q "^EMPTY specpulse-hosted /data/.clone-.*Z$" "$FAKELOG"
+EMPTY=left run digest-fails ok transfer 46
+expect "something left: removal NOT confirmed" has "NOT confirmed: run cleanup-target"
+expect "something left: no transfer-ok" no_ok
+expect "something left: lock released" nolock
+EMPTY=left run ok ok cleanup-target 47
+expect "cleanup-target, something left: refuses" test "$RC" -ne 0
+expect "cleanup-target, something left: names it" has "ctaged.db"
+# busy: read-only and lock-free, through clone.py in the source, the app and (when it exists) the helper
+stamp=20261215T000048Z; R=$W/clone/run-$stamp; mkdir -p "$R/lock"; export FAKELOG=$W/log-$stamp; : > "$FAKELOG"
+OUT=$(SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" busy 2>&1); RC=$?
+expect "busy with a stale lock: exit 0" test "$RC" -eq 0
+expect "busy: says idle" has "BUSY CHECK: idle"
+expect "busy: leaves the stale lock alone" test -d "$R/lock"
+expect "busy: checks the source and the app" bash -c "grep -q 'BUSY .*-n specpulse exec -i p-specpulse -c specpulse$' '$FAKELOG' && grep -q 'BUSY .*-n specpulse-hosted exec -i p-specpulse-hosted -c web$' '$FAKELOG'"
+expect "busy: no helper, not checked" bash -c "! grep -q 'BUSY .*specpulse-clone-helper' '$FAKELOG'"
+: > "$FAKELOG"
+OUT=$(HELPERPOD=yes BUSY=specpulse-hosted SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" busy 2>&1); RC=$?
+expect "busy, a step running: refuses" test "$RC" -ne 0
+expect "busy: names the process" has "busy pid 7 install"
+expect "busy: checks the helper when it exists" grep -q "BUSY .*exec -i specpulse-clone-helper -c helper$" "$FAKELOG"
+expect "busy, refusing: the stale lock stays" test -d "$R/lock"
+rmdir "$R/lock"
+# probe, and KCTX (dsh, the fallback host, runs with KCTX=in-cluster: no --context)
+for c in default in-cluster; do
+  if [ "$c" = default ]; then stamp=20261215T000051Z; else stamp=20261215T000052Z; fi
+  R=$W/clone/run-$stamp; mkdir -p "$R"; export FAKELOG=$W/log-$stamp; : > "$FAKELOG"
+  if [ "$c" = default ]; then OUT=$(SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" probe 2>&1); RC=$?; want='CTX admin@ai'
+  else OUT=$(KCTX=in-cluster SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" probe 2>&1); RC=$?; want='CTX none'; fi
+  expect "probe ($c context): PROBE OK" bash -c "[ $RC = 0 ] && grep -q 'PROBE OK p-specpulse-hosted' <<< \"\$1\"" _ "$OUT"
+  expect "probe ($c context): every kubectl call has it" bash -c "[ -s '$FAKELOG' ] && ! grep -v '^$want$' '$FAKELOG'"
+done
+# collect: the JSON is kept only when the pod's one digest line matches the received bytes; never twice
+coll() { # COLLECT scenario, stamp seconds
+  stamp=20261215T0000${2}Z; R=$W/clone/run-$stamp; mkdir -p "$R"; printf '%s' "$D0" > "$R/d0"
+  export FAKELOG=$W/log-$stamp; : > "$FAKELOG"
+  OUT=$(COLLECT=$1 SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" collect live 2>&1); RC=$?
+}
+coll ok 53
+expect "collect live: exit 0" test "$RC" -eq 0
+expect "collect live: the JSON and the pod's digest recorded" bash -c "[ -s '$R/live.json' ] && [ \"\$(sha256sum < '$R/live.json' | cut -d' ' -f1)\" = \"\$(cat '$R/live.sha256')\" ]"
+OUT=$(COLLECT=ok SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" collect live 2>&1); RC=$?
+expect "collect live twice: refuses" test "$RC" -ne 0
+expect "collect live twice: says why" has "live.json exists"
+s=54
+for c in missing malformed duplicate mismatch fails; do
+  coll "$c" "$s"; s=$((s + 1))
+  expect "collect, digest $c: refuses" test "$RC" -ne 0
+  expect "collect, digest $c: no JSON kept" test ! -e "$R/live.json"
+  expect "collect, digest $c: lock released" nolock
+done
+expect "collect, a refusal in the pod: its reason is shown" has "REFUSE mode 'life'"
 # scan needs SCAN_PRIOR (2026-12-20): unset, empty or blank refuses before reaching a pod, and records nothing
 fresh() { n=$((n + 1)); stamp=20261215T0000${n}Z; R=$W/clone/run-$stamp; mkdir -p "$R"; printf '%s' "$D0" > "$R/d0"
   export FAKELOG=$W/log-$stamp; : > "$FAKELOG"; }

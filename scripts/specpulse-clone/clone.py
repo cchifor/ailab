@@ -1517,7 +1517,10 @@ def cmd_status(stage):
     which = ("missing" if cur is None else "clone" if cur == m.get("digest") else
              "original" if cur == m.get("target_digest") else "neither (changed or migrated)")
     side = [x for x in SIDECARS if os.path.lexists(str(WS / "app.db") + x)]
-    print("phase", s["phase"], "| workspace db:", which, "| sidecars", side)
+    # 2026-12-23: the two states an interrupted install or rollback can leave, which phase alone does not show
+    yes = lambda p: "yes" if os.path.lexists(p) else "no"
+    print("phase", s["phase"], "| workspace db:", which, "| sidecars", side, "| before/", yes(stage / "before"),
+          "| rollback temp", yes(WS / ".app.db.rollback"))
 
 
 def cmd_postcheck(stage, started):
@@ -1580,10 +1583,69 @@ def cmd_cleanup(stage):
     print("CLEANUP OK: kept before/, manifest.json, state.json")
 
 
+def cmd_mkstage(stage):
+    """2026-12-23: the transfer's stage, new and private. clone.py makes it, so this code too is checked in the pod (it
+    was an inline command from the run host: plan 2026-12-23, "The workstation's RAM defect")."""
+    STAGE_RE.fullmatch(str(stage)) or refuse("stage path")
+    os.path.lexists(stage) and refuse("stage exists")
+    os.mkdir(stage, 0o700)
+    real_dir(stage)
+    print("stage made", Path(stage).name)
+
+
+def cmd_empty(stage):
+    """2026-12-23, after a failed transfer's staged.db is removed: nothing of this stage is left, in it or beside it. A
+    changed redirection in the receiver's command (shell text from the run host) could have written the copy under
+    another name there: 'ctaged.db' in the stage, or '.clone-<STAMP>?staged.db' beside it."""
+    stage = check_stage(stage)
+    inside = sorted(os.listdir(stage))
+    beside = sorted(n for n in os.listdir(stage.parent) if n.startswith(stage.name) and n != stage.name)
+    (inside or beside) and refuse(f"left: in the stage {inside}, beside it {beside}")
+    print("stage empty", stage.name)
+
+
+def fd_links(pid):
+    out = []
+    for f in os.listdir(f"/proc/{pid}/fd"):
+        try:
+            out.append(os.readlink(f"/proc/{pid}/fd/{f}"))
+        except FileNotFoundError:
+            pass  # closed meanwhile
+    return out
+
+
+def cmd_busy():
+    """2026-12-23, read-only (crash recovery): may a step of this procedure still be running in this container? Any
+    other process that runs under run.sh's bootstrap, names a stage path (the transfer's receiver) or holds a file under
+    one open. A process whose details cannot be read counts as running."""
+    me, mark = os.getpid(), str(DATA) + "/.clone-"
+    found = []
+    for p in sorted((x for x in os.listdir("/proc") if x.isdigit()), key=int):
+        if int(p) == me:
+            continue
+        try:
+            argv = Path(f"/proc/{p}/cmdline").read_bytes().split(b"\0")
+            fds = fd_links(p)
+        except FileNotFoundError:
+            continue  # it ended meanwhile
+        except PermissionError:
+            found.append(f"{p} (unreadable)")
+            continue
+        boot = len(argv) > 2 and argv[2].startswith(b"def _boot():")
+        if boot or any(mark.encode() in a for a in argv) or any(f.startswith(mark) for f in fds):
+            what = argv[4] if boot and len(argv) > 4 else argv[0]
+            found.append(f"{p} {what.decode(errors='replace')}")
+    for f in found:
+        print("busy pid", f)
+    found and refuse(f"{len(found)} process(es) of this procedure may still be running")
+    print("idle")
+
+
 COMMANDS = {"gate": cmd_gate, "expect": cmd_expect, "migcheck": cmd_migcheck, "snapshot": cmd_snapshot, "digest": cmd_digest, "free": cmd_free,
             "size": cmd_size, "scan": cmd_scan, "pending": cmd_pending, "base": cmd_base, "precheck": cmd_precheck,
             "sanitize": cmd_sanitize, "smoke": cmd_smoke, "install": cmd_install, "rollback": cmd_rollback,
-            "status": cmd_status, "postcheck": cmd_postcheck, "rm": cmd_rm, "cleanup": cmd_cleanup}
+            "status": cmd_status, "postcheck": cmd_postcheck, "rm": cmd_rm, "cleanup": cmd_cleanup,
+            "mkstage": cmd_mkstage, "empty": cmd_empty, "busy": cmd_busy}
 
 if __name__ == "__main__":
     try:

@@ -122,15 +122,32 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
      - A mutant without `mcp_audit` in `SOURCE_ONLY` fails.
      - 15 of 15 pass.
    - `test_runs_compare.py` moves to 35 runs.
-   - **New, `test_boot.py`** (round 7): the pins and `BOOT`, in `python:3.12-slim` and in the image.
-   - `test_transfer.sh`'s fake `kubectl` now requires `clone.py` to arrive through `BOOT` with `run.sh`'s pin.
-   - All eight suites pass: seven in `python:3.12-slim`, `test_mcp_transform.py` in the image, and `test_boot.py` in
-     both. The PC's runs do not count; see "The workstation's RAM defect".
+   - **New, `test_boot.py`** (round 7): the pins and `BOOT`, in `python:3.12-slim` and in the image. Round 8: every
+     `exec` that streams stdin into a pod is `py()`, `rc()` or the transfer's receiver, and no other line runs inline
+     code in a pod.
+   - **New, `test_guards.py`** (round 8): `clone.py`'s `mkstage`, `empty` and `busy` (against real processes), the
+     `status` fields, and `runs-collect.py`'s modes.
+   - `test_transfer.sh`'s fake `kubectl` takes a script only through `BOOT` with one of `run.sh`'s pins. A bare
+     `python -` or `python -c` exits 9. New cases cover `mkstage`, `empty` after a failed transfer, `busy` (with a
+     stale lock, and with the helper), `probe` with both contexts, and `collect`'s digest handshake (missing,
+     malformed, doubled and mismatched digests, a refusal in the pod, and a second collection).
+   - All nine suites pass: eight in `python:3.12-slim`, `test_mcp_transform.py` in the image, and `test_boot.py` and
+     `test_guards.py` in both. The PC's runs do not count; see "The workstation's RAM defect".
 8. **`BOOT` and `collect`** (round 7):
-   - every script `run.sh` streams into a pod is checked there against its pin before it runs;
+   - every script file `run.sh` streams into a pod is checked there against its pin before it runs;
    - `run.sh collect live|staged|hosted` runs `runs-collect.py` that way, and records the JSON with the sha256 the
      pod computed;
    - `runs-collect.py` writes that digest on stderr.
+9. **Round 8:**
+   - `runs-collect.py` accepts exactly `live` and `immutable`; anything else refuses, so a changed mode cannot fall back
+     to `immutable`, which ignores a running database's WAL;
+   - `clone.py mkstage` makes the stage (it was inline code from the run host);
+   - after a failed transfer, a removal counts only when `clone.py empty` finds nothing of the stage left, in it or
+     beside it (`cleanup-target` too);
+   - `run.sh busy` and `clone.py busy` find a step still running (crash recovery). `busy` and `probe` take no lock;
+   - `status` also shows `before/` and the rollback temp;
+   - `collect` refuses a second collection of a side, and prints the pod's message when it fails;
+   - `KCTX=in-cluster` and `NO_LAN_LOGIN=1`, for dsh as the fallback host.
 
 ## Carried, and what it means this time
 
@@ -168,7 +185,8 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
        - Each records `$R/<side>.json` and the sha256 the pod computed of the bytes it wrote (`$R/<side>.sha256`).
        - Each refuses if the received file is not those bytes.
      - Their `runs` and `children` must be equal:
-       `python3 -c 'import json,sys; a,b=(json.load(open(f)) for f in sys.argv[1:]); sys.exit(0 if all(a[k]==b[k] for k in ("runs","children")) else 1)' live.json staged.json`.
+       `python3 -c 'import json,sys; a,b=(json.load(open(f)) for f in sys.argv[1:]); sys.exit(0 if all(a[k]==b[k] for k in ("runs","children")) else 1)' "$R/live.json" "$R/staged.json"`.
+       `collect` refuses a side that is already collected, so every comparison uses the first collection.
      - **Dev-worker-4's check is a prerequisite for downtime.** The two JSON files are copied to dev-worker-4 with `scp`.
        It checks:
        - each file's sha256 against the pod-computed digest named in the request;
@@ -178,7 +196,7 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
      - A difference is the source's own activity, decided online before any downtime, with a new snapshot if needed.
      - **A new snapshot abandons this STAMP:**
        - its `staged.db` and `base.db` (about 6.75 GiB) are removed with ordinary `cleanup` on the abandoned STAMP
-         first (`cleanup-target` refuses after a transfer, `run.sh:234`);
+         first (`cleanup-target` refuses after a transfer, `run.sh:300`);
        - then the online gates run again from `check`, on the new STAMP.
      - The final `runs-compare.py` uses that same `live.json`. The hosted side against the snapshot stays strict.
    - **A precheck refusal is stop-and-decide, online, with no downtime,** as on 12-20. Two refusals are possible:
@@ -218,7 +236,7 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
      - The edge's admin tier is every LAN address outside `admin_sources.exclude` in `kubernetes/edge/hostnames.yaml`
        (today `.53` and DHCP `.57` and up), plus `.38`, which `admin_sources.include` names. `.86` is in none of the
        excluded ranges.
-     - `postcheck`'s LAN `/login` 200 (`run.sh:208-209`) depends on that while the marker is on. From a dev-worker, a
+     - `postcheck`'s LAN `/login` 200 (`run.sh:241-242`) depends on that while the marker is on. From a dev-worker, a
        runner or any other static in `.0`-`.56`, it gets the scheduled 503.
    - **The workstation's RAM defect** (found 2026-12-17: one bit flips, silently as well; no restores into production
      from that PC until a memory test has passed). Tonight is a bounded exception.
@@ -226,63 +244,112 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
        and giving it one is a credential change. `.38` is the owner's own VM.
      - **The program is the reviewed one: checked in the pod, before it runs** (new in this PR, round 7).
        - `run.sh` pins `CLONE_SHA256` and `COLLECT_SHA256`.
-       - `py()` and `rc()` stream the script into a short bootstrap (`BOOT`). The bootstrap hashes the bytes it
+       - `py()` and `rc()` stream the script file into a short bootstrap (`BOOT`). The bootstrap hashes the bytes it
          received, in the pod, and runs them only if they match the pin. A flip on the way, or in the PC's copy of the
          file or the pin, refuses instead of running changed code.
        - `test_boot.py` pins both digests to the files and runs `BOOT`, checking that it behaves as `python -`
          (argv, `__name__`, `__file__`, exit codes, `clone.py`'s error path). It also checks that a wrong pin and a
          flipped bit refuse, with nothing run.
-       - Checked live, read-only, at about 17:20Z: `clone.py free //data 1` through `BOOT` in the hosted `web` container
-         answered `free 34833 MiB` at the pin. With a wrong pin it answered `REFUSE streamed script sha256 fde9b4dc…`
-         and exit 1.
+       - Checked live, read-only:
+         - at about 17:20Z, `clone.py free //data 1` through `BOOT` in the hosted `web` container answered `free 34833
+           MiB` at the pin. With a wrong pin it answered `REFUSE streamed script sha256 fde9b4dc…` and exit 1;
+         - at about 17:45Z, round 8's `clone.py busy` through `BOOT` answered `idle` in the hosted `web` container and
+           in the standalone's, and `free` answered at the new pin.
+       - **What `BOOT` does not check:** `BOOT` itself, the arguments it passes (the command, paths, digests and pod
+         names), and the transfer receiver's shell text. They come from the PC. A flip there runs only checked code,
+         or refuses:
+         - a changed path fails `STAGE_RE`, `real_dir` or a digest;
+         - a changed redirection in the receiver would leave the copy under another name. `clone.py empty` looks for
+           anything of the stage, in it or beside it, before a removal counts (round 8);
+         - the stage is made by `clone.py mkstage` (`run.sh:152`), no longer by inline code.
        - Only the scripts run in pods are streamed. `run.sh`, `podcheck.py` and `runs-compare.py` run on the PC.
      - **The PC's own copy.** Before the online steps, and again right after the second `pre-down`, the run copy is
-       compared file by file on the host:
-       `git ls-tree <merge> scripts/specpulse-clone/ | while read -r _ _ blob path; do [ "$(git hash-object "$CLONE_DIR/${path##*/}")" = "$blob" ] || echo "DIFFERS ${path##*/}"; done`
-       - The output must be empty.
-       - `run-$STAMP` is not in the tree, so it is not compared.
+       compared file by file, from the checkout at the merge commit `$m`:
+       ```
+       git ls-tree "$m" scripts/specpulse-clone/ > /tmp/tree && [ "$(wc -l < /tmp/tree)" = 17 ] || echo "TREE LIST WRONG"
+       for f in run.sh clone.py runs-collect.py podcheck.py runs-compare.py helper.yaml; do
+         awk '{print $4}' /tmp/tree | grep -qx "scripts/specpulse-clone/$f" || echo "MISSING $f"; done
+       while read -r _ type blob path; do
+         [ "$type" = blob ] && [ "$(git hash-object --no-filters "$CLONE_DIR/${path##*/}")" = "$blob" ] || echo "DIFFERS ${path##*/}"
+       done < /tmp/tree
+       ```
+       - The output must be empty. A failed or short listing prints `TREE LIST WRONG`.
+       - The tree has 17 entries. `run-$STAMP` is not in it, so it is not compared.
      - **The data never depends on the PC unverified.**
-       - `transfer` compares digests end to end (`run.sh:138-139`).
+       - `transfer` compares digests end to end (`run.sh:167-168`).
        - `sanitize`, `smoke`, `install` and `rollback` run in the pod under the manifest's and their own digests
          (`cmd_sanitize`, `cmd_smoke`, `cmd_install`, `cmd_rollback`).
-     - **The tests:** the seven suites, and `test_boot.py`, are repeated on dev-worker-4 at the merged tree before the
-       online steps. The PC's runs do not count. Dev-worker-4 ran the seven at tree `887c0e81` at 17:16Z, all passing;
-       this round changes the tree, so they run again.
+     - **The tests:** the nine suites are repeated on dev-worker-4 at the merged tree before the online steps. The PC's
+       runs do not count. Dev-worker-4 ran round 7's eight at tree `bd70f0cd` at 17:36Z, all passing; this round
+       changes the tree, so they run again.
      - **The verdicts computed on the PC:**
        - the live and staged equality: dev-worker-4 repeats it before downtime, as above;
        - the final `runs-compare.py`: dev-worker-4 repeats it before #2641, step 6;
        - the rest are comparisons whose flip almost always fails closed, an accepted residual: the `podcheck.py` gates,
          the `d1 = d0` compare, `postcheck`'s log grep, and the marker and four-check reads. `exclusive` re-runs before
          each helper step.
-     - **A crash mid-window.** The state is first established, read-only, before any step runs again:
-       - the PRs' merge states and `main`'s head;
-       - Flux's `lastAppliedRevision` and Ready for `edge-proxy` and `specpulse-hosted-app`;
-       - the marker on every proxy pod;
-       - the app and helper pods;
-       - any `clone.py` process still running in the helper. A step whose stream broke may still run there: wait for
-         it to end.
-       - Then `status`, through the helper if it exists.
+     - **`run-$STAMP`** holds:
+       - the step records: digests, uids, and `SCAN_PRIOR`'s value;
+       - the collected JSON (per-run ids, states, times and counts) with the pod-computed digests;
+       - the collector's stderr.
 
-       After that:
-       - The workstation's damage checks: the repository's refs, and NUL bytes in fresh files.
-       - If an owner-tool merge was interrupted, its one-shot token's revocation is proven
-         (`docs/runbooks/owner-credentials.md:175-177`), and a token left behind is deleted. The PR's merge state
-         decides the next step.
-       - The stale `$R/lock` (`run.sh:34`) is removed only once no step runs.
-       - `record` does not fsync (`run.sh:31`). `run-$STAMP` holds digests and uids only, and it is copied to
-         dev-worker-4 right after the second `pre-down`. A damaged `d0`, `scan-ok`, `transfer-ok`, `precheck-ok` or
-         `old-uid` comes back from that copy.
-       - A lost or damaged `helper-uid`: `helper-down`, then `helper-up`, only once no `clone.py` process runs in the
-         helper. Then `status` first.
-     - **If the workstation does not come back within 30 minutes** while the app is at 0, the owner is the fallback. The
-       state stays safe: the app at 0 behind the marker, and no customer writes.
-       - Before the window, the owner gets a short note naming the PRs and this table:
-         - `status` before `install` (no `state.json`), or after a `rollback`: the original is in place. #2643, then
-           the recovery checks, then #2641.
-         - After `install` (`published`): the clone is in place. #2643, then `postcheck`'s checks, then #2641.
-       - Merging needs only forge access; the owner can do it from any host.
-       - The `kubectl` checks do not need the admin tier. Only the LAN `/login` and the sign-in do, and `.38` or the
-         owner can make them.
+       It is copied to dev-worker-4 and to dsh right after the second `pre-down`.
+     - **A crash mid-window.** Nothing runs again until the state is established, in this order:
+       1. Read-only:
+          - the PRs' merge states and `main`'s head;
+          - Flux's `lastAppliedRevision` and Ready for `edge-proxy` and `specpulse-hosted-app`;
+          - the marker on every proxy pod;
+          - the app and helper pods.
+       2. `run.sh busy`, repeated until it reads `BUSY CHECK: idle`.
+          - It takes no lock, so it answers while the crashed step's lock is still there.
+          - Through `BOOT`, in the source, the app and the helper (whichever exist), it looks for any other process
+            that runs under `BOOT`, names a stage path (the receiver), or holds a stage file open. A process it cannot
+            read counts as running.
+          - A step whose stream broke may still run in its pod: this waits for it.
+       3. The workstation's damage checks: the repository's refs, NUL bytes in fresh files, and the run-copy check
+          again.
+       4. If an owner-tool merge was interrupted, its one-shot token's revocation is proven
+          (`docs/runbooks/owner-credentials.md:175-177`), and a token left behind is deleted. The PR's merge state
+          decides the next step.
+       5. The records. `record` does not fsync (`run.sh:35`), so `run-$STAMP` is compared with dev-worker-4's copy,
+          and anything damaged comes back from it. Then the stale `$R/lock` is removed.
+       6. The helper:
+          - a lost or damaged `helper-uid`: `helper-down`, then `helper-up`;
+          - the app at 0 and no helper: `helper-up` (`run.sh:194-206`; it needs `precheck-ok` and `old-uid`).
+       7. Then `status`. Round 8 adds `| before/ yes|no | rollback temp yes|no`: the two things an interrupted
+          `install` or `rollback` leaves that the phase does not show.
+     - **If the workstation does not come back within 30 minutes**, in any state with the marker on, the owner takes
+       over. The host with cluster access for that is dsh (`dsh.chifor.me`; cluster-admin since ADR 0025).
+       - **dsh is checked before downtime:**
+         - Read-only, at about 17:44Z: dsh has `bash`, `python3`, `git`, `curl`, `sha256sum` and `kubectl` v1.31.4 (at
+           `/dsh-home/.local/bin`). `auth can-i` answers yes for pods, `pods/exec` and deployments in
+           `specpulse-hosted`, and for `pods/exec` in `specpulse`.
+         - After the merge: the merged tree is fetched in dsh from the GitHub mirror at `$m`, the run-copy check runs
+           there, and `KCTX=in-cluster STAMP=$STAMP bash run.sh probe` must read `PROBE OK`.
+         - `run-$STAMP` is copied there with the copy to dev-worker-4.
+       - **dsh's traffic leaves as a node's address**, outside the admin tier. There:
+         - `postcheck` runs with `NO_LAN_LOGIN=1`;
+         - the owner's browser makes the LAN `/login` and sign-in checks.
+       - **dsh is not the defective PC,** so its own comparisons count, with no dev-worker-4 repeat.
+       - **The owner gets this table before the window,** by the forge's state:
+         - **#2640 not merged:** nothing has started.
+         - **#2640 merged, #2642 not merged** (the original app up, behind the marker): #2641, retargeted to `main`,
+           then the off check and the owner's sign-in. No cluster access is needed.
+         - **#2642 merged, #2643 not merged** (the app at 0): on dsh, the crash steps above, then `status`, then the
+           Rollback section's case for it. Both cases that go on start as step 5 does: `helper-down`, the claims
+           check (`wait-down`), identity Ready, then #2643 after the four checks:
+           - the clone `published`: then `wait-up`, the readiness check, and `postcheck`'s path below;
+           - the original in place: the recovery sequence;
+           - anything else: hold.
+         - **#2643 merged, #2641 not merged** (the app up, behind the marker): on dsh, `wait-up` and `status`. Then:
+           - `postcheck` with `NO_LAN_LOGIN=1` for the clone, or the recovery checks for the original;
+           - `collect hosted` and `runs-compare.py` for the clone;
+           - the owner's sign-in;
+           - #2641.
+         - **A `status` outside these, or `rollback temp yes`:** hold. The app stays as it is behind the marker, an
+           owner decision.
+       - **Every row is safe while it waits.** Behind the marker, visitors get the scheduled page, and nothing but the
+         admin tier reaches the app.
    - **The scale-up (new this time: on 12-20 it was made on the scale-down's merge commit during the window, while
      the helper worked):**
      - **Retargeted right after the scale-down merges,** not after `install`. Its base moves to `main`; the owner tool
@@ -357,7 +424,7 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
         - `postcheck`;
         - `run.sh collect hosted` (the installed workspace, through `BOOT`; `hosted.json` and its pod-computed
           digest);
-        - then `python3 -I runs-compare.py live.json staged.json hosted.json 35 33`.
+        - then `python3 -I "$CLONE_DIR/runs-compare.py" "$R/live.json" "$R/staged.json" "$R/hosted.json" 35 33`.
      6. **the worker's health and sign-in, before the marker comes off** (the runbook's "before any sign-in test"):
         - `logs -c provision --tail=100` has no `Provisioning deferred` line;
         - the enrollment stages in `/control/identity.db` (read-only) are all `ready` or `disabled` (today: 13
@@ -377,14 +444,16 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
 
 - **Before #2642 merges:** step 3's recovery, cases (a) to (c).
 - **After #2642, before `install`:** nothing changed in the workspace. After `sanitize`, `status` reads `phase none |
-  workspace db: original | sidecars []`. Before it there is no manifest to compare with, so it reads `neither`.
+  workspace db: original | sidecars [] | before/ no | rollback temp no`. Before it there is no manifest to compare
+  with, so it reads `neither`.
 - **After `install`:** `status` shows which database is in place. Then `rollback` restores `before/app.db` (at 0035),
   with the app at 0 and no sidecars. `status` again must read `phase rolled-back | workspace db: original | sidecars
-  []` (`clone.py:1511-1520`).
+  [] | before/ yes | rollback temp no` (`clone.py:1511-1523`).
   - `status` and `rollback` need the helper. If `helper-down` has already run, `helper-up` again first, with the app
-    still at 0 (`run.sh:165-188`).
-- **An interrupted `install` or `rollback`.** `status` decides:
-  - `none | original | []` with `before/` present: `install` stopped after copying the original and before writing
+    still at 0 (`run.sh:194-206`).
+- **An interrupted `install` or `rollback`.** `status` decides (phase | workspace db | sidecars | `before/` | rollback
+  temp):
+  - `none | original | [] | yes`: `install` stopped after copying the original and before writing
     `state.json` (`clone.py:1462-1470`). The workspace is the original. Then:
     - a retried `install` refuses (`before/ exists`), and `rollback` needs `state.json`;
     - so this is the recovery sequence below, with the original in place. A retry needs a new STAMP.
@@ -392,8 +461,8 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
   - `publishing | original` or `published | original` (a rollback replaced the file and stopped before writing its
     state): `rollback` again. It finds the original in place and records `rolled-back` (`clone.py:1493-1494, 1507`).
   - `rolled-back | original | []`: the rollback has completed. Go to the recovery sequence.
-  - `.app.db.rollback` left beside a clone (a rollback stopped before its `os.replace`): `rollback` refuses
-    (`rollback temp exists`). No step removes that file. It is a stop and decide, with the app at 0.
+  - `rollback temp yes` (a rollback stopped before its `os.replace`, leaving `.app.db.rollback` beside the clone):
+    `rollback` refuses (`rollback temp exists`). No step removes that file. It is a stop and decide, with the app at 0.
 - **The cutoff:** this rollback applies only until #2643 is submitted for merge.
   - Once it is, Flux may scale the app up at any moment, and `exclusive` cannot hold it off.
   - First the actual state is established: the PR's merge state, `main`'s head, Flux's `lastAppliedRevision`, and
@@ -408,7 +477,7 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
   2. identity Ready, as in step 5. Then #2643 merged (the four checks first), `wait-up`, and the 2-minute sustained
      readiness check;
   3. the recovery checks in place of `postcheck` and `runs-compare.py`. Those do not apply: `postcheck` requires the
-     `published` phase (`clone.py:1529`), and the original workspace has 32 runs. The checks:
+     `published` phase (`clone.py:1532`), and the original workspace has 32 runs. The checks:
      - schema 0035 and runs 1 to 32, read-only in `web` on `file:/data/workspaces/<realm>/app.db?mode=ro`:
        - `select max(name), count(*) from schema_migrations` reads `0035_manifest_files`, 35;
        - `select min(id), max(id), count(*) from runs` reads 1, 32, 32;
@@ -423,7 +492,7 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
   gate's review check then reads the reviews as they stand after those edits.
 - **An abandoned stage after `sanitize`** keeps `sanitized.db`.
   - Ordinary `cleanup` removes `staged.db`, `work.db`, `base.db` and `smoke/`, then refuses with `left in the stage:
-    ['sanitized.db']` (exit 2, expected; `clone.py:1569-1580`). It is run once, and the stage is recorded as left.
+    ['sanitized.db']` (exit 2, expected; `clone.py:1572-1583`). It is run once, and the stage is recorded as left.
   - `sanitized.db` is the sanitized copy, with the source's secrets cleared: about 3 GiB on the target volume, which
     has 34 GiB free.
   - Its removal goes into the follow-up tooling PR.
