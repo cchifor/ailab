@@ -494,11 +494,15 @@ images:
   # sha256:5e62bab8ec8e104bac03d0f153132082719aa435c8288a83ac418181571162fa. Never run that image on schema 0022.
   #
   # Quality over time (#178) uses the existing history on schema 0034.
-  # For rollback to #179, keep the 35Gi PVC and follow docs/runbooks/specpulse.md.
-  # Previous #179 image sha256:a9cfe5c957c26834272aba180482d47820617976bf2fbfb04d602d50dd73faf1
+  # Historical #179 image, unverified on 0035. Follow docs/runbooks/specpulse.md for rollback.
+  # sha256:a9cfe5c957c26834272aba180482d47820617976bf2fbfb04d602d50dd73faf1
+  #
+  # The release adds the test_results_file index (#182) and removes the Quality attention card (#183).
+  # Keep 0035 for image rollback. Restore 0035 backups only with a compatible image.
+  # Previous image (infrastructure #2633) sha256:ce5a2bfc512033e59e5301e49b649392728f11ec156096c2014916061db4b5a6
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:ce5a2bfc512033e59e5301e49b649392728f11ec156096c2014916061db4b5a6 # publish run 206366, main 65d1caa9c00520e6c18b75519619c71b9c03ba8b, includes #178, #179, #180, schema 0034
+    digest: sha256:80bb608e26fd88e580f7d373acedbc1b11b014752c24f705fdd5caeceb864792 # publish run 206621, main 682200b2a44b24e0bbb795f191188b8ac55ec887, includes #182, #183, schema 0035
 patches:
   # The private edge overwrites both forwarded headers. Keep the rendered NetworkPolicy
   # selecting the edge namespace AND edge-proxy labels, so only those pods can reach port 8000.
