@@ -1,6 +1,8 @@
 """clone.py's gate (quiet, cmd_gate) and cmd_expect on synthetic databases: the queued jobs pinned in QUEUED_OK
 (2026-12-20 20:12Z, "Copy run 32 as it is") pass, and nothing else open does; expect requires runs 1 to RUN_LAST and the
-whole pinned queue. Run in a python:3.12 container: python -I test_quiet.py <dir of clone.py>."""
+whole pinned queue. 2026-12-23: the production pins are empty (no open job) and run 35; they are checked first and
+at the end, and the mechanism runs on the 12-20 pins, set here. Run in a python:3.12 container:
+python -I test_quiet.py <dir of clone.py>."""
 import contextlib
 import importlib.util
 import inspect
@@ -20,8 +22,10 @@ clone = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(clone)
 MIGS = ["0001_init", "0030_repository_quality"]
 clone.image_migrations = lambda: MIGS
+PROD = (clone.QUEUED_OK, clone.RUN_LAST)
+assert PROD == ({}, 35), PROD  # 2026-12-23: no open job is copied; runs 1 to 35
+clone.QUEUED_OK, clone.RUN_LAST = {31: 1237, 32: 112}, 32  # the 12-20 pins: the mechanism below
 PIN = clone.QUEUED_OK
-assert PIN == {31: 1237, 32: 112} and clone.RUN_LAST == 32, (PIN, clone.RUN_LAST)
 KEPT = sum(PIN.values())
 n = 0
 
@@ -193,10 +197,14 @@ def workspace(cron):
         create table secrets (name text primary key); create table model_plugins (name text primary key);
         create table page_access (page text primary key, level text);
         create table settings (class text primary key, json text, updated_at text);
+        create table mcp_config (id integer primary key, enabled integer);
+        create table mcp_keys (selector text primary key); create table mcp_step_up (attempt text primary key);
+        create table mcp_audit (operation text primary key); create table metric_publications (id integer primary key);
     """)
     c.executemany("insert into schema_migrations values (?)", [(m,) for m in MIGS])
     c.execute("insert into users (username, password_hash, role) values ('oidc-founder', x'', 'admin')")
     c.execute("insert into secret_generation values (1, 3)")
+    c.execute("insert into mcp_config values (1, 0)")
     c.execute("insert into settings values ('judgement', '{}', 'now')")
     c.execute("insert into settings values ('operational', ?, 'now')",
               (json.dumps({"schedule_cron": cron, "contributors_visibility": "all"}),))
@@ -209,10 +217,38 @@ for cron, ok in (("", True), ("0 4 * * 0", False)):
     code, out = run(clone.target_state, {"oidc-founder"}, "oidc-founder")
     check((code == 0) == ok and (ok or "not paused" in out), f"target_state with cron {cron!r}", out or "ok")
 
+# 2026-12-23: target_state refuses a workspace with Metrics MCP rows of its own in a table the refresh clears
+for t, row in (("mcp_keys", "('k1')"), ("mcp_audit", "('op1')"), ("mcp_step_up", "('a1')"), ("metric_publications", "(1)")):
+    workspace("")
+    c = sqlite3.connect(os.path.join(WSD, "app.db"))
+    c.execute(f"insert into {t} values {row}")
+    c.commit()
+    c.close()
+    code, out = run(clone.target_state, {"oidc-founder"}, "oidc-founder")
+    check(code == 2 and t in out, f"target_state refuses a workspace {t} row", out)
+workspace("")
+cols_rows = None
+code, out = run(lambda: globals().__setitem__("cols_rows", clone.target_state({"oidc-founder"}, "oidc-founder")[-1]))
+check(code == 0 and cols_rows["mcp_config"] == (["id", "enabled"], [(1, 0)]), "target_state carries the workspace's mcp_config",
+      out or repr(cols_rows and cols_rows.get("mcp_config")))
+
 # the wiring: precheck, sanitize and install reach require_paused through target_state; postcheck calls both checks
 src = {f: inspect.getsource(getattr(clone, f)) for f in ("target_state", "cmd_postcheck", "cmd_expect")}
 for f, calls in (("target_state", ("require_paused(",)), ("cmd_postcheck", ("require_queue(c)", "require_paused(cron)")),
                  ("cmd_expect", ("require_queue(c)",))):
     check(all(x in src[f] for x in calls), f"{f} calls {', '.join(calls)}", "source")
+# 2026-12-23, the production pins: no open job passes, any open job refuses; expect needs runs 1 to 35 and no open job
+clone.QUEUED_OK, clone.RUN_LAST = PROD
+q35 = [("queued", 35, None, 0, None, None)]
+for name, jobs, ok in (("no open job", done, True), ("one queued job of run 35", done + q35, False),
+                       ("the 12-20 queue", pinned({31: 1237, 32: 112}), False),
+                       ("one sent job", done + [("sent", 35, 35, 1, None, None)], False)):
+    p = clone.quiet(clone.ro(db(jobs, runs=35)), integrity=True)
+    check((not p) == ok and p.kept == 0, "production pin, quiet: " + name, f"{list(p) or 'quiet'} kept {p.kept}")
+for name, path, ok in (("runs 1-35, no open job", db(done, runs=35), True), ("runs 1-34", db(done, runs=34), False),
+                       ("runs 1-36", db(done, runs=36), False),
+                       ("runs 1-35, one queued job", db(done + q35, runs=35), False)):
+    code, out = run(clone.cmd_expect, path, "live")
+    check((code == 0) == ok, "production pin, expect: " + name, out)
 print("ALL PASS" if not fails else f"{fails} FAILED")
 sys.exit(1 if fails else 0)

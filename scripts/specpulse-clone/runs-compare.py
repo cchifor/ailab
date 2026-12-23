@@ -2,8 +2,8 @@
 # workspace. The owner's check (2026-12-18 ~15:53Z): the new runs present with the same trigger, status, started_at and
 # finished_at, the run count, and every run's dependent row counts equal to the standalone's at the snapshot.
 # usage: python3 -I runs-compare.py live.json staged.json hosted.json LAST [FIRST_NEW]
-#   LAST: the snapshot's last run id; every side must hold exactly runs 1..LAST. FIRST_NEW (default 30, the first run
-#   after the 2026-12-18 refresh): the runs printed in detail are FIRST_NEW..LAST. 2026-12-18 ran it with 29 and 24.
+#   LAST: the snapshot's last run id; every side must hold exactly runs 1..LAST. FIRST_NEW (default 33, the first run
+#   after the 2026-12-20 refresh): the runs printed in detail are FIRST_NEW..LAST. 2026-12-18 ran it with 29 and 24.
 #   It reads SOURCE_ONLY, CARRIED and CLEARED from the clone.py beside it, so it needs that file.
 import importlib.util
 import json
@@ -38,10 +38,11 @@ def tables_of(key):
 
 live, snap, host = (json.load(open(p)) for p in sys.argv[1:4])
 LAST = int(sys.argv[4])
-FIRST_NEW = int(sys.argv[5]) if len(sys.argv) > 5 else 30
+FIRST_NEW = int(sys.argv[5]) if len(sys.argv) > 5 else 33
 1 <= FIRST_NEW <= LAST or sys.exit("FIRST_NEW must be within 1..LAST")
-# 2026-12-20: the standalone held 32 runs before the copy, so a smaller LAST is a typo, not a run (codex r1)
-MIN_LAST = 32
+# 2026-12-20: the standalone held 32 runs before the copy, so a smaller LAST is a typo, not a run (codex r1).
+# 2026-12-23: it holds 35.
+MIN_LAST = 35
 LAST >= MIN_LAST or sys.exit(f"LAST {LAST} is below {MIN_LAST}, the standalone's run count before this refresh")
 bad = []
 RUNS = [str(i) for i in range(FIRST_NEW, LAST + 1)]

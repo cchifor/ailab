@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Clone specpulse.chifor.me's database into the hosted kartra.com workspace. Plan:
 # plans/2026-12-14-specpulse-standalone-clone-plan.md; record: docs/runbooks/specpulse-standalone-clone-20261214.md.
-# Refreshes: plans/2026-12-18-specpulse-kartra-refresh-plan.md, then plans/2026-12-20-specpulse-kartra-refresh-delta.md.
+# Refreshes: plans/2026-12-18-specpulse-kartra-refresh-plan.md, plans/2026-12-20-specpulse-kartra-refresh-delta.md, then
+# plans/2026-12-23-specpulse-kartra-refresh-runs-35.md.
 # Usage (a tools container with kubectl + python3, bash): STAMP=<YYYYmmddTHHMMSSZ> bash <dir>/run.sh <step>
 #   CLONE_DIR defaults to this script's own directory, which must be writable: step records go to $CLONE_DIR/run-$STAMP.
 #   On 2026-12-14 it ran from a scratch copy mounted at /s/sp3/clone.
@@ -17,7 +18,7 @@ D=${CLONE_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 R=$D/run-$STAMP
 REALM=sp-1c3d4381c297bf3674e8a2b798ff3e5c
 WS=/data/workspaces/$REALM
-BASE_DB=/data/.pre-roll-20261218-ca70b60e/$REALM.db  # clone.py BASE (the refresh's three-way base)
+BASE_DB=/data/.pre-roll-20261223-80bb608e/$REALM.db  # clone.py BASE (the refresh's three-way base; 12-20: 20261218-ca70b60e)
 SNAP=/data/.clone-$STAMP.db
 STAGE=/data/.clone-$STAMP
 NS_S=specpulse NS_T=specpulse-hosted
@@ -78,7 +79,7 @@ check)
   bsize=$(tgt size "$BASE_DB"); [[ "$bsize" =~ ^[0-9]+$ ]] || die "base size"
   tgt free /data $((4 * size + bsize + (2 << 30)))  # staged + work + sanitized + smoke copy + precheck's migrated base
   src gate /data/specpulse.db live
-  src expect /data/specpulse.db live  # 2026-12-20: run 32's state (runs 1-32, the pinned queue; clone.py RUN_LAST)
+  src expect /data/specpulse.db live  # 2026-12-23: run 35's state (runs 1-35, no open job; clone.py RUN_LAST, QUEUED_OK)
   tgt pending
   tgt base
   echo "CHECK OK (source $((size >> 20)) MiB with WAL)"
@@ -96,7 +97,7 @@ snapshot)
   echo "$out"
   d0=$(sed -n 's/^digest //p' <<< "$out"); hex64 "$d0" "snapshot digest"
   src gate "$SNAP" file
-  src expect "$SNAP" file || die "the snapshot is not run 32's state: cleanup-source, then report"
+  src expect "$SNAP" file || die "the snapshot is not run 35's state: cleanup-source, then report"
   [ "$(src digest "$SNAP")" = "$d0" ] || die "snapshot digest changed"
   record d0 "$d0"
   echo "SNAPSHOT OK $d0"

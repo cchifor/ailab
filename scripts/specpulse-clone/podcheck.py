@@ -9,7 +9,9 @@
 import json
 import sys
 
-WANT = "sha256:16e7e3c084fd3a9c42321992655a01599fd9b3a7a2c197763afb119c91abfcd7"  # 2026-12-20 refresh, the standalone's build (planned 73d75774, then 6d07f0db; 12-18: 85cf3cb1; 12-14: d1c8efb8)
+# 2026-12-23 refresh: the standalone's build since 15:08Z (ailab #2635), and the hosted's since #2636.
+# (2026-12-20: 16e7e3c0.)
+WANT = "sha256:80bb608e26fd88e580f7d373acedbc1b11b014752c24f705fdd5caeceb864792"
 CLAIMS = {"control", "customers"}
 
 

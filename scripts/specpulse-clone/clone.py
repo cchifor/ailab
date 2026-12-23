@@ -11,6 +11,12 @@ result, as the workspace's restore point from 2026-12-18 18:59Z keeps it. That f
 an empty -wal and a -shm beside it): it is pinned by digest and byte-copied into the stage, and only the copy is opened.
 At 20:12Z the owner chose to copy run 32 as it is: its queued assessment jobs are copied queued (QUEUED_OK).
 
+2026-12-23, the third refresh (plans/2026-12-23-specpulse-kartra-refresh-runs-35.md), with the release to 80bb608e
+(migrations 0031 to 0035: Quality receipts and defaults, Metrics MCP): the base is the workspace's restore point from
+2026-12-23 15:58Z, taken before that release. The source's Metrics MCP state (service and personal keys, step-up
+attempts, audit, publications) is never copied; the workspace's own mcp_config row is carried. The source has no open
+job, so nothing is copied queued (QUEUED_OK is empty).
+
 One file, fed on stdin:  kubectl exec -i <pod> -- python - <command> [args...] < clone.py
 Every command fails closed (nonzero exit) and prints only counts, digests, booleans, table and route names, and exception
 TYPES. Never row contents, repository names, settings values or secret values.
@@ -49,26 +55,38 @@ KEY_DIRS = (ROOT / "run/specpulse/keys", ROOT / "mnt/github-token")
 STAMP = r"20\d{6}T\d{6}Z"
 SNAP_RE = re.compile(re.escape(str(DATA)) + rf"/\.clone-{STAMP}\.db")
 STAGE_RE = re.compile(re.escape(str(DATA)) + rf"/\.clone-{STAMP}")
-# The refresh's three-way base. 2026-12-20: the workspace's restore point from before its 2026-12-18 ca70b60e roll
-# (taken 18:59:26Z, schema 0028; #2475). The 12-18 refresh's clone came up at 16:18Z, so B holds the hosted's writes of
-# 16:18-18:59Z: a row there that carries a timestamp after that refresh's snapshot (STAMP 20261218T152000Z) is counted
-# as the hosted's (WINDOW_FROM..BASE_TAKEN). The file has an empty -wal and a -shm beside it (the roll's own integrity
-# check opened it), so it is never opened here: BASE_SHA256 pins its bytes, and make_base byte-copies it into the stage
+# The refresh's three-way base. 2026-12-23: the workspace's restore point from before its 80bb608e roll (taken
+# 15:53:57Z to 15:58:33Z, schema 0030; ailab #2636; sha256 948b7053...). The 12-20 refresh's clone came up at 12-21
+# 01:00Z, so B holds the hosted's writes since then: a row there that carries a timestamp after that refresh's
+# snapshot (STAMP 20261220T223600Z) is counted as the hosted's (WINDOW_FROM..BASE_TAKEN). Read-only at 16:0xZ, B was
+# compared table by table (row count and an order-independent digest of every row) with that refresh's own snapshot
+# (/data/.clone-20261220T223600Z/staged.db, digest aded7da7..., the recorded one): 95 tables identical; the 11 that
+# differ are the ones that refresh cleared or carried, or the workspace owns (connection_audit, model_accounts,
+# model_plugins, page_access, scheduler_state, seat_parks, secret_generation, secrets, settings, users,
+# workspace_connections). The file has an empty -wal and a -shm beside it (the restore point's own integrity check
+# opened it), so it is never opened here: BASE_SHA256 pins its bytes, and make_base byte-copies it into the stage
 # (stage/base.db) and migrates the COPY to this image's schema, so all three compare over the same columns.
-# (2026-12-18: the base was .pre-roll-20261215-8f9983e2, window 2026-12-14T21:51:30..2026-12-15T07:29:00.)
-BASE = DATA / ".pre-roll-20261218-ca70b60e" / f"{REALM}.db"
+# (2026-12-20: .pre-roll-20261218-ca70b60e, e0f7e739..., window 2026-12-18T15:20:00..2026-12-18T18:59:27.
+#  2026-12-18: .pre-roll-20261215-8f9983e2, window 2026-12-14T21:51:30..2026-12-15T07:29:00.)
+BASE = DATA / ".pre-roll-20261223-80bb608e" / f"{REALM}.db"
 BASE_SHA256 = os.environ.get("CLONE_BASE_SHA256") if os.environ.get("CLONE_ROOT") else \
-    "e0f7e739d2d66437ab923aa11b5720e1084da8535f14168681298ecb9b89f50c"
-WINDOW_FROM = "2026-12-18T15:20:00"
-BASE_TAKEN = "2026-12-18T18:59:27"
-# The previous refresh as installed (record docs/runbooks/specpulse-kartra-refresh-20261218.md): BASE must still hold
-# these counts, so nothing was added to or removed from them in the window. CLONE_FIRST_COUNTS is for the rehearsal only.
+    "948b7053248fde44a74b1451d4f089b02bcc825b0653c2ab717911c2c4804bfd"
+WINDOW_FROM = "2026-12-20T22:36:00"
+BASE_TAKEN = "2026-12-23T15:58:33"
+# The previous refresh as installed: BASE must still hold these counts, so nothing was added to or removed from them in
+# the window. CLONE_FIRST_COUNTS is for the rehearsal only.
+# 2026-12-23: the 12-20 refresh as installed (record docs/runbooks/specpulse-kartra-refresh-20261220.md: sanitize and
+# postcheck, 32 runs, 22,245 requirements, 1,190,207 CI cases). ci_runs: 1,538, and FIRST_CI_RUN_IDS their fingerprint,
+# both read from that refresh's snapshot (staged.db, digest aded7da7..., verified before the read). sanitize changes no
+# row count outside CLEARED, and ci_runs is not in it, so the installed clone held exactly the snapshot's ci_runs. They
+# are never taken from B (B gave the same 1,538 ids on 12-23, as a cross-check only).
+# The 2026-12-20 values, kept for the record: runs 29, requirements 18198, ci_cases 806797, ci_runs 1311, ids 9516a097....
 # ci_runs (added 2026-12-20, with LATE_KEYS below): 1,311 rows, from the 12-18 refresh's runs check of the installed
 # workspace (runs-collect.py at 16:22:39Z; the record's "runs check 16:22:40Z OK"). Before it, postcheck had matched
 # the workspace's counts to sanitize's manifest, for every table except users and scheduler_state. The count is never
 # taken from B. A count shows cardinality only, not membership. FIRST_CI_RUN_IDS shows membership.
 FIRST_COUNTS = json.loads(os.environ["CLONE_FIRST_COUNTS"]) if os.environ.get("CLONE_ROOT") and os.environ.get(
-    "CLONE_FIRST_COUNTS") else {"runs": 29, "requirements": 18198, "ci_cases": 806797, "ci_runs": 1311}
+    "CLONE_FIRST_COUNTS") else {"runs": 32, "requirements": 22245, "ci_cases": 1190207, "ci_runs": 1538}
 # 2026-12-20, the refresh that copies run 32 as it is. precheck refused at 22:58:03Z on "ci_runs: old source row missing
 # 5". The five are kartrainc/kartra-ai CI runs that GitHub created on 12-18 from 13:48Z to 14:46Z, and they finished
 # before the 12-18 snapshot (15:20Z). The standalone collected them only in runs 30 to 32: in this snapshot their
@@ -82,17 +100,22 @@ FIRST_COUNTS = json.loads(os.environ["CLONE_FIRST_COUNTS"]) if os.environ.get("C
 # The fingerprint of those 1,311 ids: sha256 of the ids as decimal strings, sorted numerically, joined by "\n". It was
 # computed from the record (the runs check's hosted.json, 16:22:39Z; its snapshot and live outputs give the same),
 # never from B.
-FIRST_CI_RUN_IDS = "9516a097e0f94a08ce2f645480ad2073ec38b71fb8bbd64051bcc470f076c109"
+# 2026-12-23: the fingerprint of the 12-20 snapshot's 1,538 ci_runs ids (the rule below, unchanged).
+FIRST_CI_RUN_IDS = "dad1885f9747600ea5b2250876ecf7abd6b02ff65952b115a9999f23ce5d09b2"
+# 2026-12-23: LATE_KEYS apply only to snapshot LATE_SNAPSHOT (the 12-20 one), so they never match another refresh's
+# snapshot. The five rows are in the 12-20 install, so they are in B and in FIRST_CI_RUN_IDS now.
 LATE_SNAPSHOT = "aded7da712aaf6872359a4274be19e9e8b1d7480143696a504669c55014bffd3"
 LATE_TABLE = "ci_runs"
 LATE_KEYS = frozenset({("kartrainc/kartra-ai", 50308544414), ("kartrainc/kartra-ai", 50309536025),
                        ("kartrainc/kartra-ai", 50314726940), ("kartrainc/kartra-ai", 50318847779),
                        ("kartrainc/kartra-ai", 50318849038)})
-# Tables this image's migrations add to BASE's schema (0029 and 0030: Quality). The workspace never had them before its
-# roll to this image, so it cannot have deleted a source row there: "old source row missing" does not count in them.
-# make_base refuses unless migrating the base copy adds exactly these tables.
-NEW_SINCE_BASE = {"quality_config", "quality_runs", "quality_sets", "quality_jobs", "quality_collections",
-                  "quality_results", "quality_line_facts", "quality_file_facts"}
+# Tables this image's migrations add to BASE's schema. The workspace never had them before its roll to this image, so it
+# cannot have deleted a source row there: "old source row missing" does not count in them. make_base refuses unless
+# migrating the base copy adds exactly these tables. 2026-12-23 (0030 to 0035): 0031 quality_receipts and quality_poll,
+# 0032 quality_defaults, 0033 the Metrics MCP tables. 0034 adds columns and triggers only; 0035 an index.
+# (2026-12-20, 0028 to 0030: the eight Quality tables.)
+NEW_SINCE_BASE = {"quality_receipts", "quality_poll", "quality_defaults", "mcp_config", "mcp_keys", "mcp_step_up",
+                  "mcp_audit", "metric_publications"}
 # Files a workspace directory may hold. seats.toml and router-key are the hosted analyses' seat (runbook "The kartra.com
 # workspace: analyses with the standalone's keys"); the refresh replaces app.db only. No api-key.
 WS_FILES = {"app.db", "app.db-wal", "app.db-shm", "seats.toml", "router-key"}
@@ -103,21 +126,32 @@ WS_FILES = {"app.db", "app.db-wal", "app.db-shm", "seats.toml", "router-key"}
 # inserted, edited or deleted since B stops the refresh (row for row, three-way). A row the workspace never touched
 # follows the source, which may have moved it: the source's ledgers are kept (spend_writes adds the call coverage).
 # A hosted write in any OTHER table stops the refresh: dropping it is an owner decision.
+# 2026-12-23: mcp_config, the workspace's Metrics MCP policy row. Migration 0033 creates it with a random instance id in
+# each database, so the workspace's row never equals the source's or B's migrated copy's: it is carried (CARRIED).
 HOSTED_OWNED_OK = {"users", "secrets", "secret_generation", "scheduler_state", "settings", "schema_migrations",
-                   "model_plugins", "page_access", "api_budget", "token_budget"}  # not the spend ledgers (codex r2)
+                   "model_plugins", "page_access", "api_budget", "token_budget", "mcp_config"}  # not the spend ledgers (codex r2)
 # The source's own bindings (its credentials, seats, runs in flight, guided connections and accounts): never copied.
+# 2026-12-23: the source's Metrics MCP state too: its service and personal keys (verifiers bound to the source's keyring
+# and instance), step-up attempts, audit trail and metric publications (bound to the source's instance generation).
+# Cleared AFTER the users are replaced, so whatever 0034's user triggers write into mcp_keys and mcp_audit is cleared too.
 SOURCE_ONLY = ("secrets", "seat_parks", "run_lease", "scheduler_state", "workspace_connections", "connection_audit",
-               "model_accounts", "pending_route_removals")
-# Carried whole from the workspace into the clone.
-CARRIED = ("users", "secrets", "model_plugins", "page_access")
+               "model_accounts", "pending_route_removals", "mcp_keys", "mcp_step_up", "mcp_audit", "metric_publications")
+# Carried whole from the workspace into the clone. 2026-12-23: mcp_config, the workspace's one Metrics MCP policy row
+# (its instance id, enabled flag, grants and epochs), in place of the source's.
+CARRIED = ("users", "secrets", "model_plugins", "page_access", "mcp_config")
 OPERATIONAL_CARRY = ("schedule_cron", "contributors_visibility")
 # Tables without a run column whose rows a run records: (the recording table, the key columns it shares). A source row
 # missing from the workspace and B counts as the hosted's deletion only if one of the first clone's runs used it.
 USED_BY_RUN = {"requirement_versions": ("run_requirement_status", ("req_key", "version_hash"))}
 # Must be empty in the workspace: a guided setup, connection or account would change its seat path (legacy seats file).
-TARGET_EMPTY = ("workspace_setup", "workspace_connections", "model_accounts", "pending_route_removals")
+# 2026-12-23: and no Metrics MCP key, step-up attempt, audit row or publication of its own, because the refresh clears
+# those tables (SOURCE_ONLY): a workspace that has any stops here, before anything of its own could be dropped.
+TARGET_EMPTY = ("workspace_setup", "workspace_connections", "model_accounts", "pending_route_removals", "mcp_keys",
+                "mcp_step_up", "mcp_audit", "metric_publications")
 # The only tables whose row counts the transformation may change.
 CLEARED = set(SOURCE_ONLY) | set(CARRIED)
+# sanitize replaces the users first, then clears SOURCE_ONLY, then refills these from the workspace (secrets included)
+CARRIED_TABLES = tuple(n for n in CARRIED if n != "users")
 SETTINGS_CLASSES = {"judgement", "operational", "retrieval", "scoring", "sources"}
 REQUEST_TABLES = ("run_requests", "validation_requests", "insight_requests", "test_review_requests")
 # Terminal job states: everything outside the app's own open set (migration 0004's jobs_active index: queued, deferred,
@@ -127,12 +161,14 @@ TERMINAL_JOBS = ("done", "failed", "superseded", "cancelled", "lost")
 # was parked; run 32 had no agents stage), and the copy keeps them queued. A queued job is not in flight: only a run's
 # agents stage takes one (agent/runner.py). quiet() accepts exactly these: state 'queued', never dispatched, no attempt,
 # no reservation, counted by the run that created them. Any other count, run or open state still refuses.
-QUEUED_OK = {31: 1237, 32: 112}
-# The copy is run 32's state: `expect` requires runs 1 to RUN_LAST exactly and the whole pinned queue, on the live source
-# (check) and on the snapshot (snapshot), and postcheck requires that queue in the installed workspace. quiet() alone
-# would also pass a later run that left the queue intact or drained it (codex 2026-12-20 20:26Z). The workspace's
-# schedule must stay paused (empty cron), so nothing takes the queue until someone starts a run there.
-RUN_LAST = 32
+# 2026-12-23: the source has no open job (runs 33 to 35 finished, and run 31's and 32's queue was settled there), so the
+# pin is empty: any open job anywhere refuses. (2026-12-20: {31: 1237, 32: 112}.)
+QUEUED_OK = {}
+# The copy is run 35's state: `expect` requires runs 1 to RUN_LAST exactly and the whole pinned queue (now: no open job),
+# on the live source (check) and on the snapshot (snapshot), and postcheck requires it in the installed workspace.
+# quiet() alone would also pass a later run (codex 2026-12-20 20:26Z). The workspace's schedule must stay paused (empty
+# cron), as the owner set it on 12-18. (2026-12-20: 32.)
+RUN_LAST = 35
 QUEUED_SQL = ("select created_run, count(*) from jobs where state = 'queued' and dispatched_run is null and attempts = 0"
               " and reservation_tokens is null and reserved_usd is null group by created_run")
 OPEN_JOBS_SQL = f"select count(*) from jobs where state is null or state not in ({','.join(repr(s) for s in TERMINAL_JOBS)})"
@@ -973,7 +1009,7 @@ def cmd_precheck(stage, want):
     t0 = time.monotonic()
     bindings, names = source_names(c)
     needles = bindings + names + source_values(c)
-    hits = logical_hits(c, needles, skip=SOURCE_ONLY + ("users",)) if needles else 0
+    hits = logical_hits(c, needles, skip=tuple(CLEARED)) if needles else 0  # 2026-12-23: the carried mcp_config too
     hits and refuse(f"a source binding, account name, password hash or ciphertext is in {hits} value(s) the clone keeps")
     print(f"source bindings, account names, password hashes and ciphertexts outside the cleared tables: 0 hits for "
           f"{len(needles)} needles, stored or inflated ({time.monotonic() - t0:.0f} s)")
@@ -1026,11 +1062,20 @@ def source_names(c):
 
 
 def source_values(c):
-    """The source's password hashes and stored ciphertexts, as needles (the plaintexts are scan's)."""
+    """The source's password hashes, stored ciphertexts, Metrics MCP key verifiers and MCP instance id, as needles (the
+    plaintexts are scan's)."""
     v = [r[0] for r in c.execute("select password_hash from users where length(password_hash) > 0")]
     v += [r[0] for r in c.execute("select ciphertext from secrets")]
+    v += mcp_values(c)
     v = [bytes(x) if isinstance(x, (bytes, memoryview)) else str(x).encode() for x in v]
     return [x for x in v if len(x) >= MIN_SECRET]
+
+
+def mcp_values(c):
+    """The source's Metrics MCP key verifiers (32 bytes each) and its instance id: what binds a key to the source."""
+    v = [r[0] for r in c.execute("select verifier from mcp_keys")]
+    v += [r[0] for r in c.execute("select instance from mcp_config")]
+    return v
 
 
 def settings_report(c, carry):
@@ -1089,6 +1134,7 @@ def cmd_sanitize(staged, sanitized, manifest, want):
     S.execute("pragma secure_delete").fetchone()[0] == 1 or refuse("secure_delete")
     gone = [r[0] for r in S.execute("select password_hash from users where length(password_hash) > 0")]
     gone += [r[0] for r in S.execute("select ciphertext from secrets")]
+    gone += mcp_values(S)  # 2026-12-23
     gone = [bytes(g) if isinstance(g, (bytes, memoryview)) else str(g).encode() for g in gone]
     carried_names = {r[0] for r in carry["secrets"][1]}
     # the source's guided connection binding and account secret names (precheck scanned them logically on the staged
@@ -1102,7 +1148,7 @@ def cmd_sanitize(staged, sanitized, manifest, want):
         S.executemany(f"insert into users({','.join(qi(x) for x in ucols)}) values({','.join('?' * len(ucols))})", urows)
         for name in SOURCE_ONLY:
             S.execute(f"delete from {qi(name)}")
-        for name in ("secrets", "model_plugins", "page_access"):
+        for name in CARRIED_TABLES:
             cols, rows = carry[name]
             S.execute(f"delete from {qi(name)}")
             S.executemany(f"insert into {qi(name)}({','.join(qi(x) for x in cols)}) values({','.join('?' * len(cols))})", rows)
@@ -1128,7 +1174,7 @@ def cmd_sanitize(staged, sanitized, manifest, want):
     S.execute("pragma integrity_check").fetchone()[0] == "ok" or refuse("integrity after transform")
     S.execute("pragma foreign_key_check").fetchall() and refuse("foreign keys")
     S.execute("insert into chunk_fts(chunk_fts) values('integrity-check')")
-    for name in ("secrets", "model_plugins", "page_access"):
+    for name in CARRIED_TABLES:
         table_rows(S, name) == carry[name] or refuse(f"{name} not as carried")
     jcols = carry["judgement"][0]
     S.execute(f"select {','.join(qi(x) for x in jcols)} from settings where class = 'judgement'").fetchall() == carry["judgement"][1] or refuse("judgement not as carried")
