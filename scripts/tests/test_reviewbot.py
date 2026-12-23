@@ -7414,8 +7414,9 @@ class CredentialStartGuardTest(unittest.TestCase):
         unit = (self.role / "templates/reviewer.service.j2").read_text(encoding="utf-8")
         restart_sec, = re.findall(r"^RestartSec=(\d+)$", unit, re.M)
         section = " ".join(runbook[upgrade:at(runbook, "\n#### ", upgrade + 1)].split())
-        stated = re.findall(r"every (\d+) s\b", section)
-        self.assertTrue(stated, "the upgrade section states no retry interval")
+        # Any spelling of the unit counts, so rewording one statement cannot drop it from the comparison.
+        stated = re.findall(r"every (\d+) ?(?:s|secs?|seconds?)\b", section)
+        self.assertGreaterEqual(len(stated), 2, "the upgrade section lost a stated retry interval")
         self.assertEqual({restart_sec}, set(stated))
         # The journal grep also catches a start that fails before the guard runs: a missing credential source.
         lines = [line for line in runbook.splitlines() if line.startswith("  | grep -E 'FAIL [a-z_]+|")]
@@ -7431,7 +7432,27 @@ class CredentialStartGuardTest(unittest.TestCase):
             with self.subTest(alternative=alternative):
                 self.assertIn(alternative, alternatives)
                 self.assertRegex(journal, alternative)
+                # The assembled pattern, not only the alternative, must match the sample.
+                self.assertRegex(journal, pattern)
         self.assertIn("FAIL [a-z_]+", alternatives)
+        # On the deployed hosts a missing source fails the readiness dependency instead, which the grep
+        # cannot see: the paragraph after it must say so and name the journal that can.
+        after = at(runbook, "A missing source, or a source symlink, never reaches the guard on these hosts.")
+        missing = " ".join(runbook[after:at(runbook, "\n\n", after)].split())
+        for phrase in ("`pr_reviewer_packaged_secrets_from_openbao: true`",
+                       "`Restart=on-failure` does not retry",
+                       "The grep above matches nothing in that case",
+                       "journalctl -b -u openbao-agent -u reviewer-secrets-ready",
+                       "Only with the flag off"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, missing)
+        # Nothing may claim the hand pre-flight is the only thing that refuses a source symlink.
+        check_doc = CREDENTIAL_CHECK_PY.read_text(encoding="utf-8")
+        for name, text in (("runbook", " ".join(runbook.split())), ("check", " ".join(check_doc.split()))):
+            with self.subTest(text=name):
+                self.assertNotIn("Only this hand pre-flight", text)
+                self.assertNotIn("Only the hand pre-flight", text)
+                self.assertIn("reviewer-secrets-ready.service", text)
         # A clean start matches none of it: the pattern is not over-broad.
         for clean in ("PASS gitea_pat len=40", "Started reviewer.service - reviewer (stateless PR reviewer instance).",
                       "reviewer instance.start kind=claude"):
