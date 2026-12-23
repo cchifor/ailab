@@ -1246,8 +1246,9 @@ upgrade, or its rollback, is verified.
    `reviewer_status` reports `paused: false` on both. Every instance that passed step 5 was
    restarted, which cleared its pause; one that reports `paused: true` was paused again by hand
    after the restart, and only that one is resumed through the API.
-7. Re-enable `ailab-fleet-converge` and confirm `Status: Ready`, after step 6 or after a verified
-   rollback, and before the next scheduled window.
+7. Require `/etc/reviewer/restart-pending` to be absent on both hosts (a refused or failed start
+   leaves it), then re-enable `ailab-fleet-converge` and confirm `Status: Ready`, after step 6 or
+   after a verified rollback, and before the next scheduled window.
 
 Rollback, with the scheduler still suspended: pause and drain both (step 3), confirm the rollback wheel
 is pre-seeded and verifies on both (step 1), run the credential check (below) on both hosts as a
@@ -1261,31 +1262,39 @@ revert of the pin PR would remove both. The restart clears the pause again. From
 reads everything the next one wrote (no state-format change).
 
 **A credential refusal is never a reason to roll back.** If 0.3.5 refuses a credential (the unit fails
-to start on the forge token or on its start guard, or a seat parks as a login failure), repair it at its
-source (OpenBao) and prove the host has the repaired file before restarting 0.3.5: drain a running
-publisher first (step 3); always restart `openbao-agent` after the repair (`-t openbao` with an
-unchanged agent configuration restarts nothing, and its file check reads metadata only); require the
-repaired file's mtime to be newer than that restart (`stat -c %Y`); then run the credential check. A
-packaged converge with `--limit` fails the fleet assert, and an unchanged converge re-renders nothing.
-The journal of the current start shows any refusal, naming the file and never the value:
+to start on the forge token or on its start guard, or a seat parks as a login failure), first stop the
+unit (`systemctl stop reviewer`: that also disarms `Restart=on-failure`, which would otherwise retry the
+start every 10 s). Then repair the credential at its source (OpenBao) and prove the host has the
+repaired file: with the unit stopped, remove the rendered file, restart `openbao-agent`, wait until the
+file exists again, and run the credential check below. (`-t openbao` with an unchanged agent
+configuration restarts nothing, and its file check reads metadata only; a packaged converge with
+`--limit` fails the fleet assert.) Settle every outstanding POST as in "If an instance cannot run"
+below, then start the unit. A refused start leaves `/etc/reviewer/restart-pending` on both hosts (the
+converge stops on any error): end the credential path with a drained, successful converge of both hosts,
+and require the marker to be absent on both before step 7 restores the scheduler. The journal of the
+latest attempts shows any refusal, naming the file and never the value (a refused start has no new
+`ActiveEnterTimestamp`, so read the last lines):
 
 ```bash
-journalctl -u reviewer.service --since "$(systemctl show -p ActiveEnterTimestamp --value reviewer)" \
-  | grep -E 'contains whitespace, a control or a non-ASCII character|contains a line break|is not UTF-8 text'
+journalctl -u reviewer.service -n 50 \
+  | grep -E 'FAIL [a-z_]+|contains whitespace, a control or a non-ASCII character|contains a line break|is not UTF-8 text'
 ```
 
 **The credential check.** Enforcement is mechanical: the unit's `ExecStartPre=` runs the role's
-credential check (`/opt/reviewer/reviewer-credential-check.py`) over the copies systemd projects into `$CREDENTIALS_DIRECTORY` for that
-start, which are exactly the bytes the main process reads. Any `FAIL` fails the start, so it holds on
-every start, of either version: a converge, `Restart=on-failure`, a reboot, a rollback (the revert
-changes only pin values and keeps the template). It prints only `PASS <name> len=N` or `FAIL <name>`,
-never a value. The rule is the one 0.3.5 enforces for these files: a regular file (no symlink), not
-empty, at most one trailing newline, and otherwise printable ASCII only, with no whitespace or control
-character. A clean 0.3.5 journal is not evidence about the current files (0.3.5 reads the router key per
-request, an instance that dies early logs no refusal, and the agent may re-render), and 0.3.4 can leak a
-malformed value in a header error (what reviewer #62 fixed). As a pre-flight, before step 1's window and
-after any repair, run the same check by hand over the rendered files. A non-zero exit marks the host
-failed; the output names files and lengths only:
+credential check (`/opt/reviewer/reviewer-credential-check.py`) over the copies systemd projects into
+`$CREDENTIALS_DIRECTORY` for that start, which are exactly the bytes the main process reads. Any `FAIL`
+fails the start, so it holds on every start, of either version: a converge, `Restart=on-failure`, a
+reboot, a rollback (the revert changes only pin values and keeps the template). It prints only `PASS
+<name> len=N` or `FAIL <name>`, never a value. The rule: a regular file (no symlink), not empty, at most
+one trailing newline, and otherwise printable ASCII only, with no whitespace or control character. That
+is 0.3.5's rule for the forge token, and stricter than 0.3.5 for the others: 0.3.5 accepts spaces in
+`webhook_secret` (they are valid HMAC material) and its router reader strips surrounding whitespace. The
+guard holds all three to the strict rule on purpose, so a value that starts 0.3.5 cleanly but that 0.3.4
+might mishandle never starts either. A clean 0.3.5 journal is not evidence about the current files
+(0.3.5 reads the router key per request, an instance that dies early logs no refusal, and the agent may
+re-render), and 0.3.4 can leak a malformed value in a header error (what reviewer #62 fixed). As a
+pre-flight, before step 1's window and after any repair, run the same check by hand over the rendered
+files. A non-zero exit marks the host failed; the output names files and lengths only:
 
 ```bash
 # From ansible/ on the controller, with the pin PR's branch (or main) checked out. It copies the role's
@@ -1301,25 +1310,41 @@ sudo /usr/bin/python3 -I /opt/reviewer/reviewer-credential-check.py \
 Any `FAIL` means that file is fixed at its source, re-rendered and proven as above before anything
 starts on that host. Both hosts' seats are router seats today; a `claude-cli` seat added later brings
 its own `oauth-token` file (seeded by hand, never from OpenBao), which must join both the unit's
-credentials and this list. A start the guard refuses is retried by `Restart=on-failure` every 10 s, with
-one `FAIL` line in the journal per retry; each retry takes fresh copies, so once the file is repaired
-and re-rendered the next retry starts the service with no manual step.
+credentials and this list. A start the guard refuses is retried by `Restart=on-failure` every 10 s, one
+`FAIL` line each, until the unit is stopped: on the credential path, stop it first (above).
 
 **If an instance cannot run** for a reason other than a credential refusal (which is repaired as above,
 never rolled back), it cannot answer `reviewer_pause`, and a revert PR cannot get both bots' approvals.
-Then, with the scheduled converge still suspended: stop the failed unit (`systemctl stop reviewer`) and
-drain the other instance as in step 3. Before any replacement start on that host, credential-repair
-restarts included, account for every review POST the instance may have left in flight: for every PR it
-claimed since the last verified drain, across all its process starts (its journal since that drain, and
-the claim tags carrying its instance name in the coordination repository), check the forge at the head
-it originally claimed. Require conclusive evidence for each: its review of that kind exists at that
-head, or it does not and no POST is pending (no PENDING review of the bot, no unanswered right).
-Ambiguous answers do not count; resolve each such PR on evidence first (the reviewer's operator requeue,
-`pr_requeue`, as its `docs/operations.md` describes). Run the credential check as a pre-flight on both
-hosts, then converge both from main with only the pin values reverted (a checkout of the revert's
-branch), never from the commit before the pin: the start guard must be in the template that starts
-0.3.4. Once both verify as in step 5 for that version, get the normal approvals for the revert PR and
-merge it, so main matches the hosts, before step 7; the scheduled converge stays suspended until then.
+Then, with the scheduled converge still suspended: stop the failed unit and mask it (`systemctl stop
+reviewer && systemctl mask reviewer`; a packaged converge sets the unit enabled and started, so
+"stopped" holds only while it is masked or the scheduler stays suspended), and drain the other instance
+as in step 3.
+
+**Settle every outstanding POST before any replacement start** on that host, credential-repair restarts
+included. List every PR the instance claimed since the last verified drain, across all its process
+starts (its journal since that drain, and the claim tags carrying its instance name in the coordination
+repository), with the head it originally claimed. A POST the forge received can land late, and the
+recovery starts 0.3.4, which has no `coord-lost` stop, so a PR counts as settled only on one of these,
+as the reviewer's evidence rule (its
+`docs/decisions/0003-evidence-only-resolution-of-unanswered-posts.md` and plan) requires:
+
+- (a) a review of that kind exists at exactly the claimed head;
+- (b) affirmative proof that nothing was sent or that the forge answered: the journal shows that job's
+  explicit terminal event before the crash (`review.posted`, `review.answered`, `review.refused` or
+  `review.failed` for that PR and head). A `review.unanswered`, or a missing line, does not count, and a
+  host reboot can lose the journal's tail;
+- (c) an attested restart of the forge: the Gitea pod started later than both the crashed process's last
+  journal line and the unit's stop, with a margin for clock skew. Then, only after that restart has
+  completed, a fresh reconciliation and the landing check.
+
+Resolve a PR settled by (b) or (c) with the reviewer's own requeue procedure (its `docs/operations.md`,
+"Requeue": `--owner-stopped <instance>`, with `--forge-restarted` only under (c); over MCP `pr_requeue`
+with `owner_stopped` and `forge_restarted`). Until every PR is settled, the persona stays stopped and
+masked. Then run the credential check as a pre-flight on both hosts, unmask, and converge both from main
+with only the pin values reverted (a checkout of the revert's branch), never from the commit before the
+pin: the start guard must be in the template that starts 0.3.4. Once both verify as in step 5 for that
+version, get the normal approvals for the revert PR and merge it, so main matches the hosts, before step
+7; the scheduled converge stays suspended until then.
 
 #### Window conditions (DECISION E, 2026-12-20)
 
