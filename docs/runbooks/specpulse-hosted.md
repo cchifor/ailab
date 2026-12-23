@@ -1267,7 +1267,8 @@ specpulse.chifor.me to specpulse.ai"): moved from `16e7e3c0` (specpulse `1abd7ac
     - each workspace's `mcp_config` has `enabled` 0 and `mcp_keys` is empty.
   - **After #2645's roll, check instead:**
     - the pod carries `ailab.io/config-revision` 4, and the web log has no `Metrics MCP unavailable` line;
-    - `POST /mcp` with no credential (LAN, `Host: specpulse.ai`) answers 401, not 404, as the standalone does;
+    - `POST /mcp` with no credential, through the edge (`https://specpulse.ai` resolved to the VIP .51), answers 401,
+      not 404, as the standalone does. Sent straight to the pod, without the edge's headers, it answers 403;
     - Settings -> Metrics MCP no longer shows "Server setup required".
 - The restore point was taken before the merge, as above: `/data/.pre-roll-20261223-80bb608e`, `ok` at
   `0030_repository_quality` (15:58:33Z; 3,112,517,632 B, sha256 `948b7053…`). The hosted app was idle: no run,
@@ -2006,10 +2007,12 @@ right cluster.
      - For a full restore (every workspace): a new random top-level `epoch`, and a fresh value for every existing
        `overrides` entry.
      - For one workspace: a fresh `overrides` entry keyed by its customer ID.
-     After the app is up, a workspace admin reviews MCP in Settings, uses **Revoke all** on the restored keys, and
-     issues new ones. Confirm an old credential is rejected (401). Gate: no restored key authenticates. To keep MCP
-     off until that review, also set `SPECPULSE_MCP_DISABLED` to `"1"` in the same commit and back to `"0"` before the
-     review. Settings cannot manage keys while it is `"1"`.
+     Never reuse a retired epoch. Gate: an old credential is rejected (401) and no restored key authenticates. The
+     gate depends only on the epoch edit. Afterwards a workspace admin reviews MCP in Settings, uses **Revoke all
+     keys** on the restored keys, and issues new ones. That step is hygiene, because the epoch edit already made the
+     keys inert, so an admin who can't be reached does not hold the restore. To keep MCP off until that review, also
+     set `SPECPULSE_MCP_DISABLED` to `"1"` in the same commit. While it is `"1"`, Settings cannot enable MCP or issue
+     or rotate keys.
 9. Resume in order, by commit: Keycloak (wait Ready), then the app (2/2 Ready). If step 7 found the `kc-admin-api`
    link missing, apply it between the two: Keycloak must be Ready first, then the link, then the check must return 1.
    The procedure is in "Incident 2026-12-20" under "Keycloak administration". Without the link, the app's `provision`
