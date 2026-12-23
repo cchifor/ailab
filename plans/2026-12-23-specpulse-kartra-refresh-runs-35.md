@@ -103,8 +103,8 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
    `FIRST_NEW` 33.
 7. **Tests:**
    - `test_quiet.py` and `test_late_rows.py` check the production pins as literals, then run the mechanism on the 12-20
-     pins, set in the test. `test_quiet.py` also pins `NEW_SINCE_BASE`, `SOURCE_ONLY` (its members; the order
-     is shown by `test_mcp_transform.py`'s mutant), `CARRIED`, `TARGET_EMPTY`, `HOSTED_OWNED_OK`, `BASE` and `BASE_SHA256` as literals.
+     pins, set in the test. `test_quiet.py` also pins `NEW_SINCE_BASE`, `SOURCE_ONLY` (the ordered tuple;
+     `test_mcp_transform.py`'s mutant shows what leaving out `mcp_audit` does), `CARRIED`, `TARGET_EMPTY`, `HOSTED_OWNED_OK`, `BASE` and `BASE_SHA256` as literals.
    - New cases:
      - the empty queue (quiet and expect; 1-34, 1-35, 1-36);
      - `target_state` refuses a workspace MCP row in each cleared table, an enabled policy, a second row, or no row;
@@ -185,26 +185,40 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
 
      Their CI and reviews finish before the window, and the label keeps the bot from merging a stacked PR into its
      base branch.
-   - **Before downtime:** all four PRs' reviews (both bots) and CI are green at their heads.
-   - **The scale-up (new this time: on 12-20 it was made on the scale-down's merge commit, after `install`):**
+   - **Before downtime:** all four PRs' reviews (both bots) are approved, and the three contexts the owner tool
+     requires (`manifests`, `rules-lint`, `script-tests`) are green on each of the four heads, the two stacked ones
+     included.
+   - **The run host is the workstation** (`192.168.0.86`, a DHCP address in the edge's admin tier: not in
+     `kubernetes/edge/hostnames.yaml` `admin_sources.exclude`). `run.sh`, the marker checks and the LAN sign-in run
+     there. `postcheck`'s LAN `/login` 200 (`run.sh:208-209`) depends on it while the marker is on: from a dev-worker,
+     a runner or any static in `.0`-`.56` it gets the scheduled 503.
+   - **The scale-up (new this time: on 12-20 it was made on the scale-down's merge commit during the window, while
+     the helper worked):**
      - **Retargeted right after the scale-down merges,** not after `install`. Its base moves to `main`; the owner tool
        merges the scale-down with a merge commit (`"Do":"merge"`).
-     - Then three checks, while `sanitize` runs:
-       - its diff against `main` is exactly the one `replicas` line;
+     - Then four checks, while `sanitize` runs:
+       - its diff from the merge base with `main` (`git diff $(git merge-base gitea/main HEAD) HEAD`, so unrelated
+         changes on `main` do not count) is exactly the one `replicas` line;
        - Gitea's `mergeable` is true;
        - the owner tool's dry run passes. The tool refuses any base but `main`, so the dry run comes only after the
          retarget, and it does not read mergeability itself;
        - both bots' reviews at the head still read `stale: false` and `dismissed: false`, and no new review has come.
+         The owner tool filters dismissed reviews but does not read `stale` (`scripts/gitea-owner-merge.sh:383-392`).
 
-       The dry run is repeated just before the merge.
+       **All four are repeated immediately before the merge,** not only the dry run.
      - Its approvals and CI are tied to the head SHA, so they stay, and `no-automerge` still holds it.
-     - **Outdated is not a block on ailab:** #2635 merged through the owner tool 6 commits behind main, and #2629 15
-       behind (3 first-parent).
+     - **Outdated is not a block on ailab:** counted from each merge commit's parents
+       (`git rev-list --count <head-parent>..<main-parent>`), #2635 merged through the owner tool 6 commits behind
+       main and #2629 9 behind (1 first-parent each).
      - **Merged branches stay:** `refresh-1220-window-down` still exists, so the stacked base survives the merge.
      - If any check fails, a replacement head is prepared at once and its CI and reviews start while the helper
        works. Only its merge waits for `helper-down`. (On 12-20 the scale-up was made at 00:08:38Z, approved by
        00:09:37Z, and merged after `install` at 00:29:49Z.)
-   - **The marker PR #2641 is retargeted the same way, right after #2640 merges,** with the same checks.
+   - **The marker PR #2641 is retargeted the same way, right after #2640 merges,** with the same four checks; its
+     diff is the one `data: {}` line. Its base then moves on through #2642 and #2643, so the four checks are repeated
+     immediately before its merge. Its gate is step 6 below, not `helper-down`.
+   - **Flux after each of the four merges:** reconcile the Git source and the affected Kustomization (`edge-proxy`, or
+     `specpulse-hosted-app`), then check Ready and `lastAppliedRevision` at the merge commit, as the runbook says.
    - **The app-only edge maintenance marker is set this time,** as the hosted runbook's "Maintenance scale-down"
      sequence says. On 12-20 it was not set (#2575), with a premise that does not hold:
      - a marker edit updates the running proxies in place (`docs/standards/edge-ingress.md:113-114`, pinned by
@@ -216,17 +230,31 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
      Visitors get the scheduled maintenance page for the whole window. Admin LAN peers keep the normal routes. The
      Gatus login check pages after five minutes. That is expected tonight (the window starts after `pre-down`, at about
      19:00Z to 21:00Z), and its recovery is checked.
+   - **The runbook's step 2 (`just sp-backup-baseline`) is not used.** It belongs to the offline backup procedure.
+     This refresh is app-only, identity keeps running, and the window writes only the one workspace's `app.db`, whose
+     original `install` copies durably and verifies before the atomic swap (`clone.py:1458-1477`). B stays the
+     release's restore point.
    - **Steps:**
-     1. `pre-down`;
+     1. `pre-down` (nothing mid-provisioning, so the page does not go up over a sign-up in progress);
      2. #2640 merged, then the runbook's "Check the marker in both directions" (on): `edge-proxy` Ready at that
         revision, `specpulse-ai on` and `specpulse-ai-auth off` on every pod, and the public 503 on `/login`, HTML and
-        JSON. If enabling fails, the keys come off in a new commit and the window goes on with the edge's automatic
-        outage page, as on 12-20;
-     3. #2642 merged, `wait-down`, `helper-up`, `sanitize`, `smoke`, `install`, `helper-down`;
-     4. #2643 merged, `wait-up`, the 2-minute sustained readiness check (2/2, no `provision` restart), `postcheck`,
+        JSON. Also the LAN `/login` from the run host: 200 while the public side gives 503, which proves `postcheck`'s
+        path before any downtime.
+        - **If enabling fails, the refresh stops here, before #2642.** The keys come off through #2641, retargeted to
+          `main` and merged, then the runbook's full off check and recovery. Tonight's window does not go on without
+          the marker: the automatic outage page lets customer writes in as soon as the app recovers, before
+          `postcheck`.
+     3. `pre-down` again, immediately before #2642: the runbook's "confirm no provisioning is running" comes after the
+        marker has converged;
+     4. #2642 merged, `wait-down`, `helper-up`, `sanitize`, `smoke`, `install`, `helper-down`;
+     5. #2643 merged, `wait-up`, the 2-minute sustained readiness check (2/2, no `provision` restart), `postcheck`,
         `runs-compare.py 35 33`;
-     5. sign-in through the admin LAN bypass;
-     6. #2641 merged, then the marker check (off): both keys off on every pod, public `/login` 200 with no cached
+     6. **the worker's health and sign-in, before the marker comes off** (the runbook's "before any sign-in test"):
+        - `logs -c provision --tail=100` has no `Provisioning deferred` line;
+        - the enrollment stages in `/control/identity.db` (read-only) are all `ready` or `disabled` (today: 13
+          `ready`);
+        - then sign-in through the admin LAN bypass;
+     7. #2641 merged, then the marker check (off): both keys off on every pod, public `/login` 200 with no cached
         maintenance page, identity discovery 200 with the expected issuer, and Gatus green again.
 7. **After:**
    - the owner's signed-in look at specpulse.ai;
@@ -236,9 +264,26 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
 
 ## Rollback
 
-- **Before `install`:** nothing changed. Scale back up, then the marker off.
+- **Before `install`:** nothing changed in the workspace.
 - **After `install`, before the app opens the clone:** `status` shows which database is in place. Then `rollback`
-  restores `before/app.db` (at 0035), with the app at 0 and no sidecars.
+  restores `before/app.db` (at 0035), with the app at 0 and no sidecars. `status` and `rollback` need the helper: if
+  `helper-down` has already run, `helper-up` again first, with the app still at 0 (`run.sh:164-187`).
+- **The recovery sequence, for either:**
+  1. `helper-down`;
+  2. #2643 merged (the four checks first), `wait-up`, the 2-minute sustained readiness check;
+  3. the recovery checks. `postcheck` and `runs-compare.py` do not apply: `postcheck` requires the `published`
+     phase (`clone.py:1529`), and the original workspace has 32 runs. Instead:
+     - schema 0035 and runs 1 to 32;
+     - `secret-check` readable (`github_token 310274`);
+     - LAN `/login` 200 and no failure lines in `web`;
+     - the worker's health, as in step 6;
+  4. sign-in through the admin LAN bypass;
+  5. #2641 merged, then the marker check (off).
+
+  The markers stay on until the app is 2/2 and sign-in works, as the runbook says. #2643's and #2641's descriptions
+  name this recovery exception.
+- **If disabling the marker fails:** hold the window, unblock Flux, remove the keys again in a forward commit, and
+  repeat all checks. Never revert #2641 (a revert turns the page back on).
 - **Later:** an owner decision, because the workspace has been written since. The restore points stay:
   - `before/app.db` is the refresh's rollback point;
   - B (at 0030) is the release's.
