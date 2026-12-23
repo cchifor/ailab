@@ -494,8 +494,8 @@ images:
   # sha256:5e62bab8ec8e104bac03d0f153132082719aa435c8288a83ac418181571162fa. Never run that image on schema 0022.
   #
   # Quality over time (#178) uses the existing history on schema 0034.
-  # For rollback to #179, keep the 35Gi PVC and follow docs/runbooks/specpulse.md.
-  # Previous #179 image sha256:a9cfe5c957c26834272aba180482d47820617976bf2fbfb04d602d50dd73faf1
+  # Historical #179 image, unverified on 0035. Follow docs/runbooks/specpulse.md for rollback.
+  # sha256:a9cfe5c957c26834272aba180482d47820617976bf2fbfb04d602d50dd73faf1
   #
   # The release adds the test_results_file index (#182) and removes the Quality attention card (#183).
   # Keep 0035 for image rollback. Restore 0035 backups only with a compatible image.

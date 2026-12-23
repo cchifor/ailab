@@ -49,12 +49,39 @@ Keep backup retention and any separately saved copies intact.
 
 ### Deploy the full-width Quality report and index (application #182 and #183)
 
-Confirm only the web pod runs a scheduler and the deployment uses Recreate.
-Defer replacement while an analysis, lease, pending request, job or unsettled
-call is active. Check the next scheduled run and backup space as above.
-Confirm there is no staged `/data/restore.db`. Before upgrading from 0034,
-check that `test_results` has `set_id`, `file` and `n`, and that no database object
-already uses the name `test_results_file`.
+Flux can replace the web pod as soon as the PR merges. Use `no-automerge`
+to hold automatic merge during review. **Immediately before allowing merge**, confirm
+that Recreate will stop the only scheduler, that no analysis, lease, pending
+request, job or unsettled call is active and that no `/data/restore.db` is staged.
+Recheck the next scheduled run and backup space as above. If the checks fail
+or a merge is delayed, hold the rollout and repeat the checks. Remove your
+hold when the checks pass and the window is clear.
+
+Run this read-only check on the web pod before merge and again after startup.
+
+```sh
+kubectl --context admin@ai -n specpulse exec -i deploy/specpulse -c specpulse -- python - <<'PY'
+import sqlite3
+db = sqlite3.connect("file:/data/specpulse.db?mode=ro", uri=True)
+db.execute("BEGIN")
+print(db.execute("SELECT max(name) FROM schema_migrations").fetchone()[0])
+print([r[1] for r in db.execute("PRAGMA table_info(test_results)")])
+print(db.execute("SELECT type, tbl_name FROM sqlite_schema WHERE name='test_results_file' COLLATE NOCASE").fetchall())
+print([r[2] for r in db.execute("PRAGMA index_info(test_results_file)")])
+db.close()
+PY
+```
+
+Confirm `test_results` has `set_id`, `file` and `n`. The index and migration
+record commit in one transaction. After an interrupted startup, fix the
+underlying problem and let the same image retry in either consistent state.
+
+- At `0034_mcp_access` the last two results must be empty. Startup creates the index.
+- At `0035_manifest_files` expect one index on `test_results` with columns
+  `set_id`, `file`, `n` in order. Startup skips the completed migration.
+
+If the results disagree, stop and investigate before continuing. Avoid manual
+schema edits. A checked pre-start backup shows only the state before that startup.
 
 Recreate stops the previous scheduler before the backup init container checks
 a copy. The new server applies `0035_manifest_files` at startup. Verify the
@@ -66,16 +93,17 @@ is gone. Open a row by name to check the evidence and runtime warnings.
 
 For an application rollback, follow the MCP rollback precautions in the
 application's `docs/mcp.md`. Block MCP access during the rollback,
-repeat the idle and capacity checks and restore only the `images[0].digest`
-line from infrastructure #2633 (`2b50d0048e60bf22185f83f345fd5cf79eb0e3f0`).
+repeat the idle and capacity checks and restore only the `digest` line,
+including its provenance comment, for `REGISTRY_PLACEHOLDER/specpulse/specpulse`
+from infrastructure #2633 (`2b50d0048e60bf22185f83f345fd5cf79eb0e3f0`).
 The previous digest is `sha256:ce5a2bfc512033e59e5301e49b649392728f11ec156096c2014916061db4b5a6`.
 That image supports the same MCP access schema. It can run with the additive
 index in place. Keep 0035, the 35Gi PVC, keyring and saved policy. Verify
 readiness, access and key history again before resuming normal traffic.
 
 **Database recovery is separate.** The previous image refuses a staged 0035
-backup. Use an image that supports 0035 for those restores and follow the
-MCP recovery procedure. Restoring a database disables MCP and revokes keys.
+backup. Use this release (publish run 206621) or a later image supporting
+0035 and follow the MCP recovery procedure. Restoring a database disables MCP and revokes keys.
 Never delete the migration row or the index to roll back the UI.
 
 ### Verify Quality over time and roll back the release with #178 and #180
