@@ -37,7 +37,19 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
 - **What the release adds** (0031 to 0035, all additive): `quality_receipts`, `quality_poll`, `quality_defaults`; Metrics
   MCP (`mcp_config`, `mcp_keys`, `mcp_step_up`, `mcp_audit`, `metric_publications`, with triggers on `settings`,
   `users`, `mcp_config` and `mcp_keys`); and an index.
-  - Metrics MCP is unavailable on specpulse.ai: no keyring is mounted, and each `mcp_config` starts disabled (#2636).
+  - Metrics MCP is unavailable on specpulse.ai: the hosted app mounts no keyring and sets no `SPECPULSE_MCP_KEYS_FILE`,
+    and each `mcp_config` starts disabled (#2636). The **standalone does mount one** (`/run/metrics-mcp/keyring.json`,
+    `kubernetes/apps/apps/specpulse/kustomization.yaml`), so its roots are scan needles (below).
+- **Stored credentials since the 12-20 scan** (read-only, 16:50Z):
+  - The 12-20 snapshot's two stored secrets, decrypted in the source pod with the source's own store, EQUAL the live
+    values. Only the comparison was printed.
+  - `github_token`'s ciphertext differs, so it was re-encrypted, not replaced. The model account's ciphertext is
+    byte-identical.
+  - All five current standalone backups hold the live values.
+  - So nothing was replaced since the 12-20 scan. That scan searched the 12-20 snapshot for the key replaced that day,
+    with the backup that held it (now rotated out).
+  - `pre-model-accounts-0027-20261218.db` predates `model_accounts`, so `scan` cannot take it as a prior. It is only
+    read, and never deleted.
 
 ## What changes in the tooling (this PR)
 
@@ -46,76 +58,138 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
    - `WINDOW_FROM = 2026-12-20T22:36:00` is the 12-20 STAMP. `BASE_TAKEN = 2026-12-23T15:58:33`.
    - `FIRST_COUNTS` and `FIRST_CI_RUN_IDS` take the 12-20 install's values.
    - `LATE_KEYS` stay pinned to the 12-20 snapshot's digest, so they match nothing now: the five rows are in B.
+   - The tool does not check the 95-table evidence; the record carries the comparison's output.
 2. **`NEW_SINCE_BASE`** is what migrating B from 0030 to 0035 adds: the three Quality tables and the five MCP tables.
    `make_base` refuses any other set.
 3. **Metrics MCP: the source's state is never copied.**
-   - **Cleared** (`SOURCE_ONLY`): `mcp_keys` (verifiers bound to the source's keyring and instance), `mcp_step_up`,
-     `mcp_audit`, `metric_publications` (bound to the source's instance generation; the app writes them again at its
-     next analysis).
-     - They are cleared AFTER sanitize replaces the users, so anything 0034's user triggers write to `mcp_keys` or
-       `mcp_audit` while the source's users are deleted is cleared too.
-     - `invariants` requires them empty in the clone.
+   - **Cleared** (`SOURCE_ONLY`):
+     - `mcp_keys`: verifiers bound to the source's keyring and instance;
+     - `mcp_step_up`;
+     - `mcp_audit`;
+     - `metric_publications`: operator-published offline (`reporting/offline.py`), bound to the source's instance.
+
+     The hosted app does not write them.
+     - They are cleared AFTER sanitize replaces the users. While the source's users are deleted, 0034's
+       `mcp_remove_viewer` revokes the personal keys, and `mcp_personal_revoked` writes an audit row; both go with the
+       clearing.
+     - `invariants` requires the four tables empty in the clone.
    - **Carried** (`CARRIED`, `HOSTED_OWNED_OK`): `mcp_config`, the workspace's own policy row.
      - 0033 gives each database a random `instance`, so the workspace's row never equals the source's or B's
        migrated copy.
-     - It is deleted and inserted as a row, so neither 0034's `UPDATE` trigger on `mcp_config` nor 0033's
-       `settings` triggers fire on it. sanitize changes no `sources` settings row.
+     - It is deleted and inserted as a row, so no trigger fires on it. sanitize changes no `sources` settings row, so
+       0033's `settings` triggers do not fire either.
+     - **New:** `target_state` requires it to be exactly one row with `enabled` 0. A refresh never turns MCP on.
    - **Needles:** the source's MCP verifiers and its instance id join `source_values`.
      - precheck refuses them in any table the clone keeps outside the cleared and carried ones (`skip=CLEARED`, which
        now covers `mcp_config`).
      - sanitize requires them absent from the clone's bytes.
    - **`TARGET_EMPTY`** adds the four cleared MCP tables. A workspace with an MCP key, attempt, audit row or
      publication of its own stops at `target_state`, before anything of its own could be dropped.
+     - A Disable, Revoke-all or viewer-switch change on specpulse.ai writes `mcp_audit`, so the hosted MCP admin page
+       stays untouched until the install.
+   - **New, the scan** (source pod):
+     - The keyring's roots become needles, as written (base64url), as raw bytes and as hex. When
+       `SPECPULSE_MCP_KEYS_FILE` names the keyring, it must parse.
+     - Any whole MCP bearer token (`spmcp1_…`, the pattern `keys.py` accepts) in the snapshot's bytes, or in any value
+       as stored or zlib-inflated, is a hit. The app stores only verifiers, so a token in the history would be a leak.
 4. **The queue.** The source has no open job, so `QUEUED_OK = {}` and `RUN_LAST = 35`.
-   - `expect` (live and snapshot) and `postcheck` require runs 1 to 35 and no open job.
+   - `expect` (live and snapshot) requires runs 1 to 35 exactly and no open job.
+   - `postcheck` requires the manifest's counts and no open job. `runs-compare.py` checks the run ids.
    - The workspace's 1,349 copied queued jobs are replaced by the source's settled ones.
    - The schedule stays paused (the owner's 12-18 setting, carried).
-5. **The image:** `podcheck.py` `WANT` and `helper.yaml` move to `80bb608e`. `runs-compare.py`: `MIN_LAST` 35,
+5. **`transform()`:** sanitize's one transaction becomes a function, with the same statements in the same order, so
+   the new real-image test runs exactly them.
+6. **The image:** `podcheck.py` `WANT` and `helper.yaml` move to `80bb608e`. `runs-compare.py`: `MIN_LAST` 35,
    `FIRST_NEW` 33.
-6. **Tests:**
+7. **Tests:**
    - `test_quiet.py` and `test_late_rows.py` check the production pins as literals, then run the mechanism on the 12-20
-     pins, set in the test.
-   - New cases: the empty queue (quiet and expect, 1-34, 1-35, 1-36); `target_state` refuses a workspace MCP row in each
-     cleared table and carries `mcp_config`.
+     pins, set in the test. `test_quiet.py` also pins `NEW_SINCE_BASE`, `SOURCE_ONLY` (`mcp_keys` before
+     `mcp_audit`), `CARRIED`, `TARGET_EMPTY`, `HOSTED_OWNED_OK`, `BASE` and `BASE_SHA256` as literals.
+   - New cases:
+     - the empty queue (quiet and expect; 1-34, 1-35, 1-36);
+     - `target_state` refuses a workspace MCP row in each cleared table, an enabled policy, a second row, or no row;
+       and carries `mcp_config`;
+     - `test_scan.py`: a token in a value, a token zlib-compressed in a blob, and two near misses; a keyring root as
+       text, raw bytes and hex; an unparsable keyring; another keyring path; no keyring named.
+   - **New, `test_mcp_transform.py`, in the real image** (`80bb608e`, `--network none`):
+     - It builds a workspace and a source with the image's own `migrate` and `connections.initialize`. The source gets
+       an enabled policy open to viewers, a service key, a viewer's personal key, an attempt, audit and a publication.
+     - It shows 0034's triggers fire on the users deletion.
+     - It runs `transform`, then checks: the four MCP tables empty; `mcp_config` the workspace's in every column; the
+       users the workspace's; no count change outside `CLEARED`; integrity; the source's verifiers and instance id gone
+       from the `VACUUM INTO` bytes (present in the source's, as a control).
+     - A mutant without `mcp_audit` in `SOURCE_ONLY` fails.
+     - 15 of 15 pass.
    - `test_runs_compare.py` moves to 35 runs.
-   - All six suites pass in `python:3.12-slim`.
+   - All seven suites pass: six in `python:3.12-slim`, one in the image.
 
 ## Carried, and what it means this time
 
 - `page_access` is the workspace's: Quality and Validation stay `off` on specpulse.ai (the standalone has Quality on).
   Turning them on is the owner's setting, in the workspace's Settings. The data is copied either way.
 - `users` (13), `secrets` (`github_token`), `model_plugins`, the judgement row, the two operational fields (the
-  schedule stays paused) and `mcp_config`.
+  schedule stays paused) and `mcp_config` (disabled).
 
 ## Order
 
-1. **The release** (#2636): restore point (done), pin, roll, the runbook's checks, and the Metrics MCP check.
-   - Then read the workspace's Quality and MCP counts. The new build's Quality worker may write `quality_receipts` or
-     `quality_poll`, and precheck would refuse a hosted write there. If it does, stop and decide.
+1. **The release** (#2636): restore point (done), pin, roll, and the runbook's checks.
+   - **The Metrics MCP check:**
+     - the hosted web container has no `SPECPULSE_MCP_KEYS_FILE` and no keyring mount;
+     - `POST /mcp` from the LAN answers 404;
+     - `mcp_config` has `enabled` 0 and `mcp_keys` is empty.
+
+     #2636's runbook line expects a log line that this path does not print (a missing keyring returns before the SDK
+     starts). The record PR corrects it.
+   - Then read the workspace's Quality and MCP counts. The Quality workers are gated by the workspace's Quality
+     setting, which is off, so none are expected. A hosted write there would stop precheck: stop and decide.
 2. **This PR,** reviewed by Codex and Fable on the plan and the code, then by both bots.
-3. **`SCAN_PRIOR`:** read-only in the source pod, compare each standalone backup's stored secrets (names and digests)
-   with the live ones.
-   - Name the backups that hold a replaced key, or set `SCAN_PRIOR=none` if none does.
-   - Never delete `pre-model-accounts-0027-20261218.db`.
-4. **Online, app up:** `check`, `snapshot` (03:00Z to 22:59Z only), `scan`, `transfer`, `precheck`.
-5. **Rehearsal, app up** (new this time; no downtime). In a scratch root on the `customers` volume
-   (`CLONE_ROOT=/data/.rehearsal-<STAMP>`, `CLONE_BASE_SHA256`, `CLONE_FIRST_COUNTS`):
-   - an online-backup copy of the live workspace and of the registry;
-   - hard links to B and to the transferred `staged.db`;
-   - then precheck, sanitize, smoke and install there, so the MCP triggers, the carried row and the new routes meet the
-     real data before any downtime.
-   - Removed after. It needs about 18 GiB.
-6. **The window.**
-   - The scale-down PR is ready before the window. The scale-up PR is opened in advance against the scale-down branch,
-     titled `WIP:`, so its CI and reviews finish early. After `install`, its base moves to `main` (same head).
-   - Both are merged by the owner tool at their approved heads.
-   - Then `pre-down`, `wait-down`, `helper-up`, `sanitize`, `smoke`, `install`, `helper-down`, the scale-up,
-     `wait-up`, `postcheck`, `runs-compare.py 35 33`.
-7. **After:** the owner's signed-in look at specpulse.ai; `cleanup` of this stage and of the 12-20 stage (`staged.db`
-   and `base.db`; `before/` is kept); a record PR.
+3. **`SCAN_PRIOR=none`,** for the reason above (nothing replaced since the 12-20 scan), recorded with `scan`.
+4. **Online, app up:**
+   - `check`, then `snapshot` (03:00Z to 22:59Z only).
+   - Then, at once, `runs-collect.py live` on the standalone. The standalone keeps Quality on, and its poller may add
+     `quality_poll` or `quality_receipts` rows later. The live side is therefore read right after the snapshot, and a
+     later difference between live and the snapshot is the source's own activity. The hosted side against the snapshot
+     stays strict.
+   - Then `scan`, `transfer` and `precheck`.
+   - **A precheck refusal is stop-and-decide, online, with no downtime,** as on 12-20. Two refusals are possible:
+     - (a) the Quality tables of 0029 and 0030 now meet the old-row rule for the first time, so a row the standalone
+       backfilled after 12-20 for a run up to 32 can read as an old source row missing from B;
+     - (b) a `ci_runs` row created before 12-20 22:36Z but collected only in runs 33 to 35, as the five of 12-20.
+
+     Each needs a decision and a reviewed pin.
+5. **No live rehearsal.** Both reviewers found the drafted one unworkable:
+   - `real_file()` refuses hard links;
+   - byte copies need about 20 GiB more, on the volume of the running public app;
+   - `run.sh`'s offline steps need the app at 0.
+
+   `test_mcp_transform.py` covers its purpose (the triggers and the carried row on the real schema) without touching
+   the live volume.
+6. **The window:**
+   - **The two PRs**, opened ready for review with `no-automerge` at creation, as on 12-18 and 12-20:
+     - the scale-down PR;
+     - the scale-up PR, opened in advance as a branch on top of the scale-down branch, with that branch as its base.
+       Its CI and reviews finish before the window, and the label keeps the bot from merging it into the scale-down
+       branch.
+   - **The scale-up after `install`:**
+     - Its base moves to `main`. The owner tool merges with a merge commit (`"Do":"merge"`), so the diff stays the one
+       line, and the scale-down branch stays until then.
+     - Before the window, a dry run of the owner tool on it shows whether the new base leaves it mergeable. If it
+       reads as outdated, the 12-20 path applies: update, new head, CI, reviews.
+   - **Steps:** `pre-down`, the scale-down, `wait-down`, `helper-up`, `sanitize`, `smoke`, `install`, `helper-down`,
+     the scale-up, `wait-up`, `postcheck`, `runs-compare.py 35 33`.
+   - The hosted runbook's maintenance marker and its 2-minute sustained-readiness check apply, as on 12-20.
+7. **After:**
+   - the owner's signed-in look at specpulse.ai;
+   - `cleanup` of this stage and of the 12-20 stage (`staged.db` and `base.db`; `before/` is kept);
+   - a record PR, which also corrects #2636's MCP check line.
 
 ## Rollback
 
 - **Before `install`:** nothing changed. Scale back up.
-- **After `install`, before the app opens the clone:** `rollback` restores `before/app.db`.
-- **Later:** an owner decision, because the workspace has been written since. The restore points stay.
+- **After `install`, before the app opens the clone:** `status` shows which database is in place. Then `rollback`
+  restores `before/app.db` (at 0035), with the app at 0 and no sidecars.
+- **Later:** an owner decision, because the workspace has been written since. The restore points stay:
+  - `before/app.db` is the refresh's rollback point;
+  - B (at 0030) is the release's.
+- **MCP stays blocked through any of these.** A future activation needs a keyring, a workspace admin's switch and a
+  fresh external epoch (specpulse `docs/mcp.md`): a separate decision.

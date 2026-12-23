@@ -58,7 +58,7 @@ GH, OLD, NEW = "ghp_stub_github_" + "g" * 20, "sk-stub-old-account-" + "o" * 20,
 n = 0
 
 
-def db(name, secrets, accounts=("account_6ac8",), text="ordinary history", where="data/backups"):
+def db(name, secrets, accounts=("account_6ac8",), text="ordinary history", where="data/backups", blob=None):
     global n
     n += 1
     p = os.path.join(ROOT, where, f"{name}-{n}.db")
@@ -69,6 +69,8 @@ def db(name, secrets, accounts=("account_6ac8",), text="ordinary history", where
     c.executemany("insert into model_accounts (secret_name) values (?)", [(a,) for a in accounts])
     c.execute("create table agent_calls (id integer primary key, body text)")
     c.execute("insert into agent_calls (body) values (?)", (text,))
+    c.execute("create table artifacts (id integer primary key, data blob)")
+    blob is None or c.execute("insert into artifacts (data) values (?)", (blob,))
     c.commit()
     c.close()
     return p
@@ -112,6 +114,36 @@ expect("old key in the snapshot's history, with the prior: found", scan(leaky, d
 expect("short stored secret in the snapshot", scan(db("snap", {"github_token": GH, "account_6ac8": "short"}, where="data")), "refuse: db-secret*")
 expect("short stored secret in the prior", scan(snap, db("pre", {"github_token": "tiny", "account_6ac8": OLD})), "refuse: prior-db-secret*")
 expect("prior outside /data/backups", scan(snap, db("pre", {"github_token": GH, "account_6ac8": OLD}, where="data")), "refuse: prior: not a source backup path")
+
+# 2026-12-23 (#2639 review): a whole Metrics MCP token anywhere in the snapshot, stored or zlib-inflated, is a hit; a
+# near miss is not. No real token: the parts are made here, the pattern is keys.py's.
+import base64, zlib  # noqa: E402
+TOKEN = "spmcp1_k2026a." + "0123456789abcdef" * 2 + "." + "N" * 43
+expect("MCP token in a history value", scan(db("snap", cur, text=f"Authorization: Bearer {TOKEN}", where="data")), "hit")
+expect("MCP token zlib-compressed in a blob", scan(db("snap", cur, blob=zlib.compress(f"x {TOKEN} y".encode()), where="data")), "hit")
+expect("near miss: a 31-hex selector", scan(db("snap", cur, text=TOKEN.replace("0123456789abcdef.", "0123456789abcde.", 1), where="data")), "ok")
+expect("near miss: a 42-character nonce", scan(db("snap", cur, text=TOKEN[:-1], where="data")), "ok")
+# the keyring the environment names: each root is a needle, as base64url text, raw bytes and hex
+ring_dir = os.path.join(ROOT, "run/metrics-mcp")
+os.makedirs(ring_dir)
+RAW = bytes(range(7, 39))
+B64 = base64.urlsafe_b64encode(RAW).decode()
+with open(os.path.join(ring_dir, "keyring.json"), "w") as f:
+    f.write('{"active": "k2026a", "epoch": "e1", "keys": {"k2026a": "%s"}}' % B64)
+os.environ["SPECPULSE_MCP_KEYS_FILE"] = "/run/metrics-mcp/keyring.json"
+expect("keyring present, clean snapshot", scan(snap), "ok")
+got = scan(snap)
+expect("keyring roots are counted as needles", ("ok" if "'mcp-root': 1" in got[1] and "'mcp-root-hex': 1" in got[1] else "missing", got[1]), "ok")
+expect("keyring root (base64url) in history", scan(db("snap", cur, text=f"ring {B64}", where="data")), "hit")
+expect("keyring root (raw bytes) in a blob", scan(db("snap", cur, blob=b"\x00" + RAW + b"\x00", where="data")), "hit")
+expect("keyring root (hex) in history", scan(db("snap", cur, text=RAW.hex(), where="data")), "hit")
+with open(os.path.join(ring_dir, "keyring.json"), "w") as f:
+    f.write("{not json")
+expect("keyring named but unparsable", scan(snap), "refuse: the Metrics MCP keyring does not parse")
+os.environ["SPECPULSE_MCP_KEYS_FILE"] = "/elsewhere/keyring.json"
+expect("keyring at another path", scan(snap), "refuse: keyring path")
+del os.environ["SPECPULSE_MCP_KEYS_FILE"]
+expect("no keyring named: scanned without it", scan(snap), "ok")
 print()
 print("ALL PASS" if not fails else f"{fails} FAILED")
 sys.exit(fails)

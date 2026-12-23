@@ -232,6 +232,31 @@ code, out = run(lambda: globals().__setitem__("cols_rows", clone.target_state({"
 check(code == 0 and cols_rows["mcp_config"] == (["id", "enabled"], [(1, 0)]), "target_state carries the workspace's mcp_config",
       out or repr(cols_rows and cols_rows.get("mcp_config")))
 
+# 2026-12-23 (review): the carried Metrics MCP policy must be one disabled row
+for name, sql in (("enabled", "update mcp_config set enabled = 1"), ("a second row", "insert into mcp_config values (2, 0)"),
+                  ("no row", "delete from mcp_config")):
+    workspace("")
+    c = sqlite3.connect(os.path.join(WSD, "app.db"))
+    c.execute(sql)
+    c.commit()
+    c.close()
+    code, out = run(clone.target_state, {"oidc-founder"}, "oidc-founder")
+    check(code == 2 and "Metrics MCP policy" in out, f"target_state refuses a workspace mcp_config: {name}", out)
+# the production class literals (both reviewers, #2639): what the refresh clears, carries and expects, as merged
+check(clone.NEW_SINCE_BASE == {"quality_receipts", "quality_poll", "quality_defaults", "mcp_config", "mcp_keys",
+                               "mcp_step_up", "mcp_audit", "metric_publications"}, "pin: NEW_SINCE_BASE", "literal")
+check(clone.SOURCE_ONLY == ("secrets", "seat_parks", "run_lease", "scheduler_state", "workspace_connections",
+                            "connection_audit", "model_accounts", "pending_route_removals", "mcp_keys", "mcp_step_up",
+                            "mcp_audit", "metric_publications"), "pin: SOURCE_ONLY (mcp_keys before mcp_audit)", "literal")
+check(clone.CARRIED == ("users", "secrets", "model_plugins", "page_access", "mcp_config"), "pin: CARRIED", "literal")
+check(set(clone.TARGET_EMPTY) == {"workspace_setup", "workspace_connections", "model_accounts", "pending_route_removals",
+                                  "mcp_keys", "mcp_step_up", "mcp_audit", "metric_publications"}, "pin: TARGET_EMPTY", "literal")
+check("mcp_config" in clone.HOSTED_OWNED_OK and not {"mcp_keys", "mcp_audit", "mcp_step_up", "metric_publications"}
+      & clone.HOSTED_OWNED_OK, "pin: HOSTED_OWNED_OK owns mcp_config only", "literal")
+src_clone = open(clone.__file__, encoding="utf-8").read()
+check('".pre-roll-20261223-80bb608e"' in src_clone and
+      '"948b7053248fde44a74b1451d4f089b02bcc825b0653c2ab717911c2c4804bfd"' in src_clone, "pin: BASE and BASE_SHA256", "literal")
+
 # the wiring: precheck, sanitize and install reach require_paused through target_state; postcheck calls both checks
 src = {f: inspect.getsource(getattr(clone, f)) for f in ("target_state", "cmd_postcheck", "cmd_expect")}
 for f, calls in (("target_state", ("require_paused(",)), ("cmd_postcheck", ("require_queue(c)", "require_paused(cron)")),

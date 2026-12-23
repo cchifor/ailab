@@ -30,6 +30,7 @@ Stage directory /data/.clone-<STAMP> (0700, owned by the app user) holds, over i
   before/app.db  install's copy of the workspace's original database (digest in before/digest)
   state.json     install/rollback phase
 """
+import base64
 import hashlib
 import json
 import os
@@ -349,13 +350,12 @@ def require_queue(c):
 
 def require_paused(cron):
     """The carried schedule must be paused: exactly the empty cron, as the owner's 12-18 pause saved it."""
-    cron == "" or refuse("the workspace's schedule is not paused (empty cron): the copied queue would wait for an "
-                         "unattended run")
+    cron == "" or refuse("the workspace's schedule is not paused (empty cron): the owner's pause must carry")
 
 
 def cmd_expect(db, mode):
-    """Run 32's state, as the owner chose (20:12Z): runs 1 to RUN_LAST exactly, and the whole pinned queue with no other
-    open job. mode live: the source in place; mode file: a finished copy (immutable). One read transaction."""
+    """The snapshot's state: runs 1 to RUN_LAST exactly, and the open jobs exactly QUEUED_OK (2026-12-23: none). mode
+    live: the source in place; mode file: a finished copy (immutable). One read transaction."""
     c = ro(db, immutable=(mode == "file"))
     c.execute("begin")
     try:
@@ -523,6 +523,59 @@ def logical_hits(c, needles, skip=()):
 
 
 BACKUP_RE = re.compile(re.escape(str(DATA)) + r"/backups/[A-Za-z0-9._-]+\.db")
+# 2026-12-23 (review): a whole Metrics MCP bearer credential, as specpulse 682200b2 metrics_mcp/keys.py issue() writes
+# it and resolve() accepts it. The app stores only verifiers; a token in the history would be a leak.
+MCP_TOKEN = re.compile(rb"spmcp1_[A-Za-z0-9_-]{1,32}\.[0-9a-f]{32}\.[A-Za-z0-9_=-]{43,512}")
+MCP_TOKEN_MAX = 7 + 32 + 1 + 32 + 1 + 512
+# The source's keyring (kustomization: SPECPULSE_MCP_KEYS_FILE, mounted in the web container only).
+MCP_KEYRING = ROOT / "run/metrics-mcp/keyring.json"
+
+
+def token_present(path):
+    """Whether a whole MCP token occurs in the file's bytes; buffers overlap by the longest token. Never prints one."""
+    tail = b""
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(8 << 20), b""):
+            buf = tail + block
+            if MCP_TOKEN.search(buf):
+                return True
+            tail = buf[-MCP_TOKEN_MAX:]
+    return False
+
+
+def token_hits(c):
+    """Values (any table, any column) holding a whole MCP token, as stored or after zlib inflation (in full)."""
+    hits = 0
+    for t in tables(c):
+        cols = [r[1] for r in c.execute(f"pragma table_info({qi(t)})")]
+        for row in c.execute(f"select {','.join(qi(x) for x in cols)} from {qi(t)}"):
+            for v in row:
+                b = v.encode("utf-8", "surrogatepass") if isinstance(v, str) else v if isinstance(v, bytes) else None
+                if b is None:
+                    continue
+                if MCP_TOKEN.search(b) or (isinstance(v, bytes) and len(v) > 2 and inflated_match(v, MCP_TOKEN.search, MCP_TOKEN_MAX)):
+                    hits += 1
+    return hits
+
+
+def inflated_match(v, hit, over):
+    """inflated_has with a predicate: True if hit(buffer) holds for some buffer of v's zlib inflation (in full, 8 MiB at
+    a time, each buffer overlapping the previous by `over` bytes). Not zlib: only the output read so far counts."""
+    d, data, tail = zlib.decompressobj(), v, b""
+    try:
+        while True:
+            out = d.decompress(data, 8 << 20)
+            data = d.unconsumed_tail
+            if not data:
+                out += d.flush()
+            buf = tail + out
+            if hit(buf):
+                return True
+            if not data:
+                return False
+            tail = buf[-over:] if over else b""
+    except zlib.error:
+        return False
 
 
 def cmd_scan(snapshot, *prior):
@@ -590,15 +643,30 @@ def cmd_scan(snapshot, *prior):
                 add_file(f.read_text(errors="replace"))
     if (DATA / "api-key").is_file():
         add_file((DATA / "api-key").read_text(errors="replace"))
+    # 2026-12-23 (review): the Metrics MCP keyring's root keys, as written (base64url) and decoded (raw bytes and hex).
+    # The environment names the file; when it does, the file must parse and give at least one root.
+    if os.environ.get("SPECPULSE_MCP_KEYS_FILE"):
+        Path(os.environ["SPECPULSE_MCP_KEYS_FILE"]) == Path("/") / MCP_KEYRING.relative_to(ROOT) or refuse("keyring path")
+        try:
+            roots = json.loads(MCP_KEYRING.read_bytes())["keys"]
+            raw = {k: base64.b64decode(v, altchars=b"-_", validate=True) for k, v in roots.items()}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            refuse("the Metrics MCP keyring does not parse")
+        raw or refuse("the Metrics MCP keyring has no root")
+        for k, v in roots.items():
+            add("mcp-root", v)
+            values.append(raw[k])
+            add("mcp-root-hex", raw[k].hex())
     short and refuse(f"{short} credential value(s) shorter than {MIN_SECRET}: not scanned, decide first")
     # the source keeps its GitHub token in the database and its router key in a file: a scan without both is no scan
     (labels.get("db-secret", 0) >= 1 and labels.get("key-file", 0) >= 1) or refuse(f"expected credentials not found: {labels}")
     t0 = time.monotonic()
     physical = present(snapshot, values)
     logical = logical_hits(ro(snapshot, immutable=True), values)
+    tokens = token_present(snapshot), token_hits(ro(snapshot, immutable=True))
     print("scan values", labels, "| physical match", physical, "| values containing one", logical,
-          f"| {time.monotonic() - t0:.0f} s")
-    (physical or logical) and sys.exit(4)
+          "| MCP tokens: physical", tokens[0], "values", tokens[1], f"| {time.monotonic() - t0:.0f} s")
+    (physical or logical or any(tokens)) and sys.exit(4)
 
 
 def registry_members():
@@ -695,6 +763,10 @@ def target_state(ready, founder, live=False):
     [dict(zip(cols, r))["role"] for r in rows if dict(zip(cols, r))["username"] == founder] == ["admin"] or refuse("founder row / role")
     g = t.execute("select n from secret_generation where id = 1").fetchone()
     carry = {name: table_rows(t, name) for name in CARRIED if name != "users"}
+    # 2026-12-23 (review): the carried Metrics MCP policy must be the workspace's disabled one. The hosted app mounts no
+    # keyring either; turning MCP on is a separate decision, never a side effect of a refresh.
+    mcols, mrows = carry["mcp_config"]
+    (len(mrows) == 1 and dict(zip(mcols, mrows[0]))["enabled"] == 0) or refuse("the workspace's Metrics MCP policy is not one disabled row")
     scols = [r[1] for r in t.execute("pragma table_info(settings)")]
     jrow = t.execute(f"select {','.join(qi(x) for x in scols)} from settings where class = 'judgement'").fetchall()
     len(jrow) == 1 or refuse("workspace judgement settings row")
@@ -1090,6 +1162,40 @@ def settings_report(c, carry):
           sorted(k for k in OPERATIONAL_CARRY if so.get(k) != carry["operational"][k]))
 
 
+def transform(S, ucols, urows, carry, target_gen):
+    """sanitize's one transaction on work.db, unchanged in substance since 12-18; a function since 2026-12-23 so
+    test_mcp_transform.py runs these exact statements on the image's real schema and triggers. The workspace's users
+    replace the source's FIRST, then SOURCE_ONLY is cleared: 0034's triggers on users write mcp_keys and mcp_audit
+    while the source's users are deleted, and those rows go with the clearing. Then the CARRIED tables are refilled
+    from the workspace (delete and insert: no UPDATE trigger fires on mcp_config), the judgement row and the
+    operational fields are carried, and secret_generation moves past both sides'."""
+    S.execute("begin immediate")
+    try:
+        S.execute("delete from users")
+        S.executemany(f"insert into users({','.join(qi(x) for x in ucols)}) values({','.join('?' * len(ucols))})", urows)
+        for name in SOURCE_ONLY:
+            S.execute(f"delete from {qi(name)}")
+        for name in CARRIED_TABLES:
+            cols, rows = carry[name]
+            S.execute(f"delete from {qi(name)}")
+            S.executemany(f"insert into {qi(name)}({','.join(qi(x) for x in cols)}) values({','.join('?' * len(cols))})", rows)
+        cols, rows = carry["judgement"]
+        S.execute("delete from settings where class = 'judgement'").rowcount == 1 or refuse("judgement row")
+        S.executemany(f"insert into settings({','.join(qi(x) for x in cols)}) values({','.join('?' * len(cols))})", rows)
+        ops = S.execute("select json from settings where class = 'operational'").fetchall()
+        len(ops) == 1 or refuse(f"operational settings rows {len(ops)}")
+        op = json.loads(ops[0][0])
+        op.update(carry["operational"])
+        S.execute("update settings set json = ? where class = 'operational'", (json.dumps(op),)).rowcount == 1 or refuse("op update")
+        g = S.execute("select n from secret_generation where id = 1").fetchone()
+        g or refuse("secret_generation row")
+        S.execute("update secret_generation set n = ? where id = 1", (max(g[0], target_gen) + 1,))
+        S.execute("commit")
+    except BaseException:
+        S.execute("rollback")
+        raise
+
+
 def cmd_sanitize(staged, sanitized, manifest, want):
     """Helper pod, app at 0 replicas. staged.db (untouched; digest must be `want`) -> work.db (byte copy, transformed)
     -> sanitized.db (fresh VACUUM INTO) + manifest.json. Re-runnable after a failure."""
@@ -1142,31 +1248,7 @@ def cmd_sanitize(staged, sanitized, manifest, want):
     bindings, names = source_names(S)
     gone += bindings + [x for x in names if x.decode() not in carried_names]
     before = counts(S)
-    S.execute("begin immediate")
-    try:
-        S.execute("delete from users")
-        S.executemany(f"insert into users({','.join(qi(x) for x in ucols)}) values({','.join('?' * len(ucols))})", urows)
-        for name in SOURCE_ONLY:
-            S.execute(f"delete from {qi(name)}")
-        for name in CARRIED_TABLES:
-            cols, rows = carry[name]
-            S.execute(f"delete from {qi(name)}")
-            S.executemany(f"insert into {qi(name)}({','.join(qi(x) for x in cols)}) values({','.join('?' * len(cols))})", rows)
-        cols, rows = carry["judgement"]
-        S.execute("delete from settings where class = 'judgement'").rowcount == 1 or refuse("judgement row")
-        S.executemany(f"insert into settings({','.join(qi(x) for x in cols)}) values({','.join('?' * len(cols))})", rows)
-        ops = S.execute("select json from settings where class = 'operational'").fetchall()
-        len(ops) == 1 or refuse(f"operational settings rows {len(ops)}")
-        op = json.loads(ops[0][0])
-        op.update(carry["operational"])
-        S.execute("update settings set json = ? where class = 'operational'", (json.dumps(op),)).rowcount == 1 or refuse("op update")
-        g = S.execute("select n from secret_generation where id = 1").fetchone()
-        g or refuse("secret_generation row")
-        S.execute("update secret_generation set n = ? where id = 1", (max(g[0], target_gen) + 1,))
-        S.execute("commit")
-    except BaseException:
-        S.execute("rollback")
-        raise
+    transform(S, ucols, urows, carry, target_gen)
     after = counts(S)
     changed = sorted(t for t in after if before.get(t) != after[t])
     bad = [t for t in changed if t not in CLEARED]
