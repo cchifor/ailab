@@ -1442,6 +1442,9 @@ class RemoveClusterAgent(unittest.TestCase):
             "`leaseExpiresAt` reads 1798032060000": [cluster_agent(leaseExpiresAt=1798032060000)],  # a minute ahead
             "`leaseExpiresAt` reads '2026-12-12'": [cluster_agent(leaseExpiresAt="2026-12-12")],
             "`leaseExpiresAt` reads True": [cluster_agent(leaseExpiresAt=True)],
+            "`leaseExpiresAt` reads 0": [cluster_agent(leaseExpiresAt=0)],
+            "`leaseExpiresAt` reads -5": [cluster_agent(leaseExpiresAt=-5)],
+            "`leaseExpiresAt` reads 1798031970000": [cluster_agent(leaseExpiresAt=1798031970000)],  # 30 s ago: margin
         }
         for text, rows in cases.items():
             with self.subTest(text):
@@ -1473,10 +1476,22 @@ class RemoveClusterAgent(unittest.TestCase):
                                          storageReserved=True)])),
             "unsettled": (200, rm_worker_view(environments=[linked_env(unsettledOperations=1)])),
             "lacks a text state": (200, rm_worker_view(environments=[linked_env(storageReserved=0)])),
+            "latest lease reads 0": (200, rm_worker_view(latestLeaseExpiresAt=0)),
+            "latest lease reads 1.5": (200, rm_worker_view(latestLeaseExpiresAt=1.5)),
+            "current environment exactly once": (200, rm_worker_view(environments=[])),
         }
+        other_env = "8d8d8d8d-0000-4000-8000-000000000001"
+        for envs in ([linked_env(id=other_env)],                                    # the current one is missing
+                     [linked_env(), linked_env()],                                  # listed twice
+                     [linked_env(current=False)],                                   # not marked current
+                     [linked_env(state="stopped")],                                 # not destroyed
+                     [linked_env(), linked_env(id=other_env, current=True)]):       # two marked current
+            cases[f"current environment exactly once: {envs}"] = (200, rm_worker_view(environments=envs))
         for text, (st, view) in cases.items():
             with self.subTest(text):
-                self.assertIn(text, self.refused(FakeClusterHub(worker=view, worker_status=st)))
+                self.assertIn(text.split(": [")[0], self.refused(FakeClusterHub(worker=view, worker_status=st)))
+        no_env = cluster_agent(environmentId=None)  # the cluster row names no current environment
+        self.assertIn("current environment exactly once", self.refused(FakeClusterHub(rows=[no_env])))
         for key in ("removedAt", "latestLeaseExpiresAt"):
             v = rm_worker_view()
             del v[key]
@@ -1527,7 +1542,7 @@ class RemoveClusterAgent(unittest.TestCase):
         rc, _, err = run_main(argv, FakeClusterHub(post_status=409))
         self.assertEqual((rc, "does NOT show the agent removed" in err, "deferred" in err), (2, True, False))
         rc, _, err = run_main(argv, FakeClusterHub(commits=False))
-        self.assertEqual((rc, "deferred" in err, "Stop" in err), (2, True, True))
+        self.assertEqual((rc, "deferred" in err, "completes it LATER" in err, "do not rerun" in err), (2, True, True, True))
         rc, _, err = run_main(argv, FakeClusterHub(rows=[cluster_agent(state="running")]))
         self.assertEqual((rc, "refused, nothing sent" in err), (2, True))
 

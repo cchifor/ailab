@@ -1012,11 +1012,14 @@ def cluster_agent_view(r) -> dict | None:
     return v
 
 
+EXPIRY_MARGIN_MS = 60_000  # a lease counts as expired only this long after its end, on this host's clock
+
+
 def _expired(row: dict, key: str, now_ms: float) -> bool:
-    """The row carries `key` and it is null or an integer epoch-milliseconds time at or before now. A missing key, a
-    bool, a float or text is not expired (fail closed)."""
+    """The row carries `key` and it is null or a positive integer epoch-milliseconds time at least EXPIRY_MARGIN_MS
+    before now. A missing key, zero, a negative, a bool, a float or text is not expired (fail closed)."""
     v = row.get(key)
-    return key in row and (v is None or (type(v) is int and v <= now_ms))
+    return key in row and (v is None or (type(v) is int and 0 < v <= now_ms - EXPIRY_MARGIN_MS))
 
 
 def cluster_agent_refusal(rows: list[dict], name: str, now_ms: float) -> str | None:
@@ -1042,7 +1045,8 @@ def cluster_agent_refusal(rows: list[dict], name: str, now_ms: float) -> str | N
     return None
 
 
-def worker_refusal(c: Client, worker: str, name: str, installation: str, now_ms: float) -> str | None:
+def worker_refusal(c: Client, worker: str, name: str, installation: str, now_ms: float,
+                   current_env: object = None) -> str | None:
     """Why the worker view (GET /api/workers/WORKER, service.ts) does not show an ended worker whose Remove destroys
     nothing (None: it does). Remove queues a destroy for EVERY linked environment that is not destroyed and holds
     storage (service.ts remove), while the cluster list's holdsStorage covers only the current one, so each linked
@@ -1069,6 +1073,14 @@ def worker_refusal(c: Client, worker: str, name: str, installation: str, now_ms:
         if e["state"] != "destroyed" and e["storageReserved"]:
             return (f"a linked environment ({_show(e['state'])}) still holds storage: the Remove would destroy it, "
                     "or refuse it if retained")
+    # The cluster row's current environment must be in the view exactly once, marked current, and destroyed: an empty
+    # or contradictory list says nothing about the storage above.
+    cur = [e for e in envs if e.get("id") == current_env]
+    if not (isinstance(current_env, str) and UUID_RE.fullmatch(current_env) and len(cur) == 1
+            and cur[0].get("current") is True and cur[0]["state"] == "destroyed"
+            and sum(e.get("current") is True for e in envs) == 1):
+        return ("the worker view does not list the cluster row's current environment exactly once, marked current "
+                "and destroyed")
     return None
 
 
@@ -1094,7 +1106,8 @@ def remove_cluster_agent(c: Client, worker: str, name: str, installation: str, d
         report["removed"] = True  # a rerun after the Remove committed: nothing to send
         return report
     now_ms = (time.time() if now is None else now) * 1000
-    why = cluster_agent_refusal(rows, name, now_ms) or worker_refusal(c, worker, name, installation, now_ms)
+    why = cluster_agent_refusal(rows, name, now_ms) or worker_refusal(c, worker, name, installation, now_ms,
+                                                                       rows[0].get("environmentId"))
     if why:
         raise Fail(f"remove-cluster-agent: refused, nothing sent: {why}")
     report["sent"] = True
@@ -1248,9 +1261,10 @@ def main() -> int:
             elif not out["removed"]:
                 raise Fail(f"remove-cluster-agent: the Remove was sent ({out.get('status') or out.get('error')}) and "
                            "the read-back does NOT show the agent removed"
-                           + (". The hub accepted it: Relay may have deferred it to its settlement sweep, which acts "
-                              "on behalf of this identity and fails once its membership is revoked. Stop: rerunning "
-                              "replays the same deferral; look at cluster_agent_operations first"
+                           + (". The hub accepted it: Relay may have deferred it to its settlement sweep, which "
+                              "completes it LATER on behalf of this identity (a cluster-end-job needs no admin role, "
+                              "service.ts). Stop: do not rerun (it replays the same deferral) and do not treat the "
+                              "agent as kept; look at cluster_agent_operations (final_cutoff, final_settled_at) first"
                               if out.get("accepted") else ""))
         elif a.op == "get-holder-observation":
             print(json.dumps({"status": 200, "body": {"observation": get_observation(c, a.id)}}, indent=1))
