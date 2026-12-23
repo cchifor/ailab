@@ -31,9 +31,10 @@ spec:
         app.kubernetes.io/part-of: specpulse-hosted
       annotations:
         # D5: mounted Secret updates never reach running processes. Bump this in the SAME commit as any edit to the
-        # policy (specpulse-hosted-keys) or the Google credential (specpulse-hosted-google): the changed pod template
-        # makes Flux restart web and provision together. Not a secret; a plain counter.
-        ailab.io/config-revision: "3"
+        # policy (specpulse-hosted-keys), the Google credential (specpulse-hosted-google) or the Metrics MCP keyring
+        # (specpulse-hosted-metrics-mcp): the changed pod template makes Flux restart web and provision together. Not a
+        # secret; a plain counter.
+        ailab.io/config-revision: "4"
     spec:
       automountServiceAccountToken: false
       # Phase 3 (plan D6/D8): the web container reaches its public authority (token exchange, JWKS, userinfo) and its own
@@ -84,6 +85,14 @@ spec:
             - { name: SP_AUTHORITY, value: "https://auth.specpulse.ai" }
             - { name: SPECPULSE_UI, value: all }
             - { name: HOME, value: /data/home }
+            # Metrics MCP (docs/mcp.md in the SpecPulse repo). Hosted takes its origin from SP_ORIGIN
+            # (hosted/gateway.py), so SPECPULSE_MCP_ORIGIN is not set. The keyring is this deployment's own, not the
+            # standalone's. The proxy CIDR is trusted only because specpulse-hosted-from-edge admits nothing but the edge
+            # namespace AND the edge-proxy pod label on 8000 (networkpolicies.yaml). The edge's edge_upstream overwrites
+            # X-Real-IP and X-Forwarded-Proto. 10.244.0.0/16 is the pod CIDR, as for the standalone (apps/specpulse).
+            - { name: SPECPULSE_MCP_KEYS_FILE, value: /run/secrets/keyring.json }
+            - { name: SPECPULSE_MCP_PROXY, value: 10.244.0.0/16 }
+            - { name: SPECPULSE_MCP_DISABLED, value: "0" }
           ports:
             - { name: http, containerPort: 8000, protocol: TCP }
           # /healthz answers by Host: the stack's own check sends the configured origin's host. No liveness probe: the
@@ -137,7 +146,7 @@ spec:
           emptyDir: {}
         - name: tmp-provision
           emptyDir: {}
-        # web: policy clients root
+        # web: policy clients root keyring.json (the Metrics MCP keyring, web only)
         - name: secrets-web
           projected:
             defaultMode: 288 # 0440, decimal on purpose: YAML parsers disagree on a leading-zero octal
@@ -148,6 +157,10 @@ spec:
                     - { key: policy, path: policy }
                     - { key: clients, path: clients }
                     - { key: root, path: root }
+              - secret:
+                  name: specpulse-hosted-metrics-mcp
+                  items:
+                    - { key: keyring.json, path: keyring.json }
         # provision: policy clients provision google_id google_secret
         - name: secrets-provision
           projected:

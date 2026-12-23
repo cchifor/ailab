@@ -19,10 +19,21 @@ Secrets (never printed, never regenerated; names only): `specpulse-hosted-instal
 sessions; replacing `clients` changes derived client secrets and realm ownership markers: rotation is its own reviewed
 runbook.
 
+`specpulse-hosted-metrics-mcp` (`keyring.json`, app layer, prune-disabled; 2026-12-23) is the Metrics MCP keyring,
+projected into the `web` container only, at `/run/secrets/keyring.json` (`SPECPULSE_MCP_KEYS_FILE`). It is this deployment's own: never a copy of the standalone's
+`specpulse-metrics-mcp`. It was generated in a throwaway in-memory pod and encrypted there, so no plaintext copy exists
+outside the cluster. It is NOT in the backup records (`scripts/specpulse_backup` records the three Secrets above
+only), as SpecPulse `docs/mcp.md` requires ("keep the MCP root keys separate from database
+backups"). **After any restore or copy into a workspace** (a backup restore, a clone refresh), the keyring needs a fresh
+`overrides` entry keyed by that workspace's customer ID (a new random epoch) before MCP traffic is allowed, and never the old
+keyring. The SOPS edit bumps `ailab.io/config-revision`, as below. The clone refresh (`scripts/specpulse-clone`) copies
+no MCP keys, step-up attempts, audit rows or publications from the source, only the workspace's own `mcp_config`
+row. `SPECPULSE_MCP_DISABLED` is `"0"`. Set it to `"1"` (and bump the revision) for an emergency stop.
+
 **A policy or Google credential change needs a restart that a mounted-Secret update does not do** (the processes read
 the files once at start). So the Deployment's pod template carries `ailab.io/config-revision` (a plain counter,
-`app/deployment.yaml`): **bump it in the SAME commit** as any edit to `specpulse-hosted-keys` (policy) or
-`specpulse-hosted-google`. Flux then rolls `web` and `provision` together even if nobody restarts anything by hand. A
+`app/deployment.yaml`): **bump it in the SAME commit** as any edit to `specpulse-hosted-keys` (policy),
+`specpulse-hosted-google` or `specpulse-hosted-metrics-mcp`. Flux then rolls `web` and `provision` together even if nobody restarts anything by hand. A
 manual `rollout restart` is only a stopgap: Flux reverts it to the template (one rollout becomes two).
 `scripts/tests/test_specpulse_hosted_phase2.py` checks that the annotation exists; it cannot see that you bumped it.
 

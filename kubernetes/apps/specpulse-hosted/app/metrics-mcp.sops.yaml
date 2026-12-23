@@ -1,0 +1,25 @@
+apiVersion: v1
+kind: Secret
+metadata:
+    name: specpulse-hosted-metrics-mcp
+    namespace: specpulse-hosted
+    annotations:
+        kustomize.toolkit.fluxcd.io/prune: disabled
+type: Opaque
+stringData:
+    keyring.json: ENC[AES256_GCM,data:mWbiybVxDdxN2UyhmmH352fT+aSMy3Fbg4wOM0jfG9cKOuX+Wr3/jR4CvTSV96VmdYHSsaV3hPweyOjr18dhMudFBaaDhU222XKoP8i9mTWqNc1ouvqmAntsiEQgzgrFZeY6grB/Oql1CiENjAaDQhgH/9Uzb4FzHOycssiSiHOarHAhuc0=,iv:RwrG768uwzCI4mPelupunR43Im+3+AnnUW8MA1tNEpY=,tag:wSOgA9QtugH/nY+WEs1NFw==,type:str]
+sops:
+    age:
+        - recipient: age1g0exjqgq9l52m8g7hqkqelc3kcam4wwlkngzjhn5wv6dzxfjdceqdyfl4t
+          enc: |
+            -----BEGIN AGE ENCRYPTED FILE-----
+            YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBJOU1BVVh1WkZSSFNqd2VS
+            WURNV2lBb2tSV0NINEFxalViYTNlSDdiUndjCkFZaXJCNWNJbTJsOWt4SnJzeWdq
+            WE1uY3RwZ2JkdEdqNEJBbzRDbGk2Q0EKLS0tIHNQWkVEL29mbTBwbDMzK0V5cWF4
+            Q3c4NzNKelFrY3hEUVlBWnZ4WHJaa0UKF6e0nIcbgNH7by+7D51Em8/CZUoKWupL
+            riy9hf8hJ66MOX2jf1XZhH4zfLbcKPEGN6Kuxq0bTT7bikMe1L3nmw==
+            -----END AGE ENCRYPTED FILE-----
+    lastmodified: "2026-12-23T20:43:51Z"
+    mac: ENC[AES256_GCM,data:SB74u3rkZvqrKenpLUhsp3rIM9msEHVzMdMoXjc+92b2S1RSlrRcAab8odFqzniUcxRuXS+G+u2PpboZ67PzJHEq99lK1eRfB3r5ArQ9eOBC+6f2PVMi0TVxNpaiGNvTdaZxO8v+ayvhVGljBypxe9zgjPr/lCz0aT9lohnLDM8=,iv:63J2hLTj5hW+BxoQqbgQ/9/RsVW7oYdDZCISteEJ/ZQ=,tag:e/fGNDqsYs4BS3iV7gENoQ==,type:str]
+    encrypted_regex: ^(data|stringData)$
+    version: 3.10.2

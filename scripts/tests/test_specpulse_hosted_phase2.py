@@ -29,12 +29,14 @@ INSTALL_IMAGE = ("registry.chifor.me/specpulse/specpulse@sha256:"
                  "1a3ff73e93835d299431b24d44b477b6fb86c03f1c5d3b5831a4651bbe94b542")
 MODE_0440 = 0o440
 KEYS, INSTALL, GOOGLE = "specpulse-hosted-keys", "specpulse-hosted-install", "specpulse-hosted-google"
+MCP = "specpulse-hosted-metrics-mcp"  # 2026-12-23: the Metrics MCP keyring, the web container only
 # Exact Secret -> container mappings (Secret, key, file under /run/secrets), as the stack
 # (compose.hosted.yaml at cchifor/specpulse 00da4143) gives each role.
 EXPECTED_SECRETS = {
     "install": {(KEYS, "policy", "policy"), (KEYS, "clients", "clients"), (KEYS, "provision", "provision"),
                 (INSTALL, "install", "install")},
-    "web": {(KEYS, "policy", "policy"), (KEYS, "clients", "clients"), (KEYS, "root", "root")},
+    "web": {(KEYS, "policy", "policy"), (KEYS, "clients", "clients"), (KEYS, "root", "root"),
+            (MCP, "keyring.json", "keyring.json")},
     "provision": {(KEYS, "policy", "policy"), (KEYS, "clients", "clients"), (KEYS, "provision", "provision"),
                   (GOOGLE, "google_id", "google_id"), (GOOGLE, "google_secret", "google_secret")},
     "prepare": set(),
@@ -389,8 +391,8 @@ class Phase2(unittest.TestCase):
     def test_secret_ownership_and_prune_protection(self):
         names = {layer: [d["metadata"]["name"] for d in objs if d["kind"] == "Secret"]
                  for layer, objs in self.by_layer.items()}
-        self.assertEqual(names, {"identity": [INSTALL], "install": [KEYS], "app": [GOOGLE]})
-        for name in (INSTALL, KEYS, GOOGLE):
+        self.assertEqual(names, {"identity": [INSTALL], "install": [KEYS], "app": [GOOGLE, MCP]})
+        for name in (INSTALL, KEYS, GOOGLE, MCP):
             self.assertEqual(self.find("Secret", name)["metadata"]["annotations"][base.PRUNE], "disabled", name)
 
     # --- the pod -----------------------------------------------------------------------------------------------
