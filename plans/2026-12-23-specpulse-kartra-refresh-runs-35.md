@@ -185,13 +185,47 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
 
      Their CI and reviews finish before the window, and the label keeps the bot from merging a stacked PR into its
      base branch.
-   - **Before downtime:** all four PRs' reviews (both bots) are approved, and the three contexts the owner tool
-     requires (`manifests`, `rules-lint`, `script-tests`) are green on each of the four heads, the two stacked ones
-     included.
-   - **The run host is the workstation** (`192.168.0.86`, a DHCP address in the edge's admin tier: not in
-     `kubernetes/edge/hostnames.yaml` `admin_sources.exclude`). `run.sh`, the marker checks and the LAN sign-in run
-     there. `postcheck`'s LAN `/login` 200 (`run.sh:208-209`) depends on it while the marker is on: from a dev-worker,
-     a runner or any static in `.0`-`.56` it gets the scheduled 503.
+   - **Before downtime:** all four PRs' reviews (both bots) are approved, and the three contexts `manifests`,
+     `rules-lint` and `script-tests` read `success` (not `skipped`, not missing) on each of the four heads, the two
+     stacked ones included.
+     - **This is the operator's own gate, not the owner tool's.** `scripts/owner-ops/required-contexts-ailab.txt`
+       lists no pattern, so the tool accepts a missing context and counts `skipped` as passed
+       (`scripts/gitea-owner-merge.sh:394-413`; `script-tests.yaml:17-18` warns about it).
+     - It is checked again immediately before each merge, and on any replacement head.
+   - **The run host is the workstation** (`192.168.0.86`).
+     - `run.sh` runs in the tools container its header names, and the container's traffic leaves with the
+       workstation's address. So the marker checks, the LAN sign-in and step 2's LAN `/login` run from the same
+       container.
+     - The edge's admin tier is DHCP `.57` and up plus `.38`, which `admin_sources.include` names. `.86` is in no
+       `admin_sources.exclude` range of `kubernetes/edge/hostnames.yaml`.
+     - `postcheck`'s LAN `/login` 200 (`run.sh:208-209`) depends on that while the marker is on. From a dev-worker, a
+       runner or any static in `.0`-`.56`, it gets the scheduled 503.
+   - **The workstation's RAM defect** (found 2026-12-17: one bit flips, silently as well; no restores into production
+     from that PC until a memory test has passed). Tonight is a bounded exception.
+     - **Why:** it is the only host with the cluster's admin context inside the admin tier. A dev-worker has neither,
+       and giving it one is a credential change. `.38` is the owner's own VM.
+     - **The data never depends on the PC unverified.** `transfer` compares digests end to end (`run.sh:138-139`).
+       `sanitize`, `smoke`, `install` and `rollback` run in the pod, under their own digests
+       (`clone.py:1454-1506`).
+     - **The code.** The run copy of `scripts/specpulse-clone` is checked against the merged tree id
+       (`git rev-parse <merge>:scripts/specpulse-clone`, re-hashed in the tools container):
+       - before the online steps;
+       - again right after the second `pre-down`.
+
+       A flip in transit is a residual risk, because `clone.py` is streamed on stdin at every step (`run.sh:64`). Most
+       such flips break the parse or a check, and that step refuses.
+     - **The tests:** the seven suites are repeated on dev-worker-4 at the same tree before the online steps. The PC's
+       runs do not count.
+     - **The verdicts computed on the PC** are repeated on dev-worker-4 from the same JSON files, for the record:
+       - the live and staged equality;
+       - the final `runs-compare.py`.
+
+       A disagreement found after the window has the rollback point `before/app.db`.
+     - **A crash mid-window** leaves the safe state: the app at 0, the marker on, and no customer writes.
+       - After the reboot: the workstation's damage checks (the repository's refs, NUL bytes in fresh files).
+       - Then the stale `$R/lock` (`run.sh:34`) is removed, only once no step runs, and the run resumes from the
+         records.
+       - `run-$STAMP` holds digests and uids only. It is copied to dev-worker-4 right after the second `pre-down`.
    - **The scale-up (new this time: on 12-20 it was made on the scale-down's merge commit during the window, while
      the helper worked):**
      - **Retargeted right after the scale-down merges,** not after `install`. Its base moves to `main`; the owner tool
@@ -240,15 +274,29 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
         revision, `specpulse-ai on` and `specpulse-ai-auth off` on every pod, and the public 503 on `/login`, HTML and
         JSON. Also the LAN `/login` from the run host: 200 while the public side gives 503, which proves `postcheck`'s
         path before any downtime.
-        - **If enabling fails, the refresh stops here, before #2642.** The keys come off through #2641, retargeted to
-          `main` and merged, then the runbook's full off check and recovery. Tonight's window does not go on without
-          the marker: the automatic outage page lets customer writes in as soon as the app recovers, before
-          `postcheck`.
+        - **If enabling fails, the refresh stops here, before #2642.** Tonight's window does not go on without the
+          marker: the automatic outage page lets customer writes in as soon as the app recovers, before `postcheck`.
+          - If Flux did not converge, unblock Flux first, as the runbook says.
+          - If #2640 merged, the keys come off through #2641, retargeted to `main` and merged. Then the runbook's full
+            off check, and the recovery before #2642 below.
+          - If #2640 did not merge, there is nothing to take off, and #2641 stays open.
      3. `pre-down` again, immediately before #2642: the runbook's "confirm no provisioning is running" comes after the
-        marker has converged;
+        marker has converged.
+        - **The recovery before #2642 merges** applies when this refuses (a sign-up is provisioning), or when anything
+          else stops the refresh before #2642:
+          - the original app keeps running, with no helper, and #2643 stays open;
+          - either wait for provisioning to end and run `pre-down` again, or stop the refresh;
+          - to stop it: the worker's health (step 6), sign-in through the admin LAN bypass, then #2641 and the
+            marker check (off).
      4. #2642 merged, `wait-down`, `helper-up`, `sanitize`, `smoke`, `install`, `helper-down`;
-     5. #2643 merged, `wait-up`, the 2-minute sustained readiness check (2/2, no `provision` restart), `postcheck`,
-        `runs-compare.py 35 33`;
+     5. identity Ready first: the `specpulse-hosted-identity` Kustomization Ready, and the `identity` and
+        `sp-identity-pg` pods Ready. Then:
+        - #2643 merged;
+        - `wait-up`;
+        - the 2-minute sustained readiness check (2/2, no `provision` restart);
+        - `postcheck`;
+        - `runs-collect.py live` on the hosted workspace, saved as `hosted.json`;
+        - then `python3 -I runs-compare.py live.json staged.json hosted.json 35 33`.
      6. **the worker's health and sign-in, before the marker comes off** (the runbook's "before any sign-in test"):
         - `logs -c provision --tail=100` has no `Provisioning deferred` line;
         - the enrollment stages in `/control/identity.db` (read-only) are all `ready` or `disabled` (today: 13
@@ -264,24 +312,38 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
 
 ## Rollback
 
-- **Before `install`:** nothing changed in the workspace.
-- **After `install`, before the app opens the clone:** `status` shows which database is in place. Then `rollback`
-  restores `before/app.db` (at 0035), with the app at 0 and no sidecars. `status` and `rollback` need the helper: if
-  `helper-down` has already run, `helper-up` again first, with the app still at 0 (`run.sh:164-187`).
-- **The recovery sequence, for either:**
-  1. `helper-down`;
-  2. #2643 merged (the four checks first), `wait-up`, the 2-minute sustained readiness check;
-  3. the recovery checks. `postcheck` and `runs-compare.py` do not apply: `postcheck` requires the `published`
-     phase (`clone.py:1529`), and the original workspace has 32 runs. Instead:
-     - schema 0035 and runs 1 to 32;
-     - `secret-check` readable (`github_token 310274`);
-     - LAN `/login` 200 and no failure lines in `web`;
+- **Before #2642 merges:** step 3's recovery.
+- **After #2642, before `install`:** nothing changed in the workspace.
+- **After `install`:** `status` shows which database is in place. Then `rollback` restores `before/app.db` (at 0035),
+  with the app at 0 and no sidecars, and `status` again must read `phase rolled-back | workspace db: original |
+  sidecars []` (`clone.py:1511-1520`).
+  - `status` and `rollback` need the helper. If `helper-down` has already run, `helper-up` again first, with the app
+    still at 0 (`run.sh:165-188`).
+- **The cutoff:** this rollback applies only until #2643 is submitted for merge.
+  - Once it is, Flux may scale the app up at any moment, and `exclusive` cannot hold it off.
+  - After that, the actual state is established first: the merge, Flux's `lastAppliedRevision`, and the pod.
+  - Then any rollback needs another reviewed scale-down: an owner decision, as "Later" below.
+- **The recovery sequence after #2642:**
+  1. `helper-down`, only if a helper pod exists; then `wait-down`'s check that no pod mounts the claims;
+  2. identity Ready, as in step 5. Then #2643 merged (the four checks first), `wait-up`, and the 2-minute sustained
+     readiness check;
+  3. the recovery checks in place of `postcheck` and `runs-compare.py`. Those do not apply: `postcheck` requires the
+     `published` phase (`clone.py:1529`), and the original workspace has 32 runs. The checks:
+     - schema 0035 and runs 1 to 32, read-only in `web` with `select max(name), count(*) from schema_migrations` and
+       `select count(*), max(id) from runs` on `file:/data/workspaces/<realm>/app.db?mode=ro`;
+     - `python -m specpulse.hosted secret-check <realm>` in `web`, reading `github_token 310274 readable`;
+     - LAN `/login` 200, and no failure lines in `web`'s log since the start;
      - the worker's health, as in step 6;
   4. sign-in through the admin LAN bypass;
   5. #2641 merged, then the marker check (off).
+- **An abandoned stage after `sanitize`** keeps `sanitized.db`.
+  - Ordinary `cleanup` neither removes it nor accepts it (`clone.py:1569-1580`), so that stage is recorded as left.
+  - It is the sanitized copy, with the source's secrets cleared, about 3 GiB on the target volume (34 GiB free).
+  - Its removal goes into the follow-up tooling PR.
 
   The markers stay on until the app is 2/2 and sign-in works, as the runbook says. #2643's and #2641's descriptions
-  name this recovery exception.
+  were edited on 12-23 at about 17:05Z, before the "Before downtime" gate, to name this recovery exception. The
+  gate's review check then reads the reviews as they stand after those edits.
 - **If disabling the marker fails:** hold the window, unblock Flux, remove the keys again in a forward commit, and
   repeat all checks. Never revert #2641 (a revert turns the page back on).
 - **Later:** an owner decision, because the workspace has been written since. The restore points stay:
