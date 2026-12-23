@@ -146,6 +146,12 @@ expect("keyring root (base64url) in history", scan(db("snap", cur, text=f"ring {
 expect("keyring root (raw bytes) in a blob", scan(db("snap", cur, blob=b"\x00" + RAW + b"\x00", where="data")), "hit")
 expect("keyring root (hex) in history", scan(db("snap", cur, text=RAW.hex(), where="data")), "hit")
 with open(os.path.join(ring_dir, "keyring.json"), "w") as f:
+    f.write('{"active": "k2026a", "epoch": "e1", "keys": {"k2026a": "%s"}}' % B64.rstrip("="))
+got = scan(snap)
+expect("keyring root written without its padding: decoded and counted",
+       ("ok" if got[0] == "ok" and "'mcp-root-raw': 1" in got[1] else "missing", got[1]), "ok")
+expect("keyring root written without its padding, in history", scan(db("snap", cur, text=f"ring {B64}", where="data")), "hit")
+with open(os.path.join(ring_dir, "keyring.json"), "w") as f:
     f.write('{"active": "k2026a", "epoch": "e1", "keys": {"k2026a": "%s"}}' % base64.urlsafe_b64encode(RAW[:31]).decode())
 expect("keyring root of 31 bytes", scan(snap), "refuse: the Metrics MCP keyring has a root that is not 32 bytes")
 with open(os.path.join(ring_dir, "keyring.json"), "w") as f:

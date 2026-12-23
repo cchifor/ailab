@@ -38,6 +38,8 @@ hex64() { [[ "$1" =~ ^[0-9a-f]{64}$ ]] || die "$2 is not a sha256"; }
 need() { [ -s "$R/$1" ] || die "step '$1' has not passed for this STAMP"; [ "$(cat "$R/$1")" = "$(cat "$R/d0")" ] || die "record $1 is for another snapshot"; }
 record() { printf '%s' "$2" > "$R/$1.tmp" && mv "$R/$1.tmp" "$R/$1"; }
 unlock() { rm -f "$R/lock/pid"; rmdir "$R/lock"; }
+# round 12: once decide has recorded the outcome, nothing may change what it describes
+no_outcome() { [ ! -e "$R/outcome" ] || die "an outcome is recorded ($(cat "$R/outcome")): $1 now would change what it describes (an owner decision)"; }
 
 mkdir -p -m 700 "$R"
 
@@ -70,8 +72,10 @@ helper_ok() {
 # 2026-12-23 (plan 2026-12-23, rounds 7 and 9): a script streamed into a pod runs there only if the pod's own sha256 of
 # the bytes it received is the reviewed file's. A changed byte on the way, or in the run host's copy (dsh's home volume
 # is shared with its other sessions), refuses instead of running changed code. test_boot.py pins these to the files and runs BOOT.
-CLONE_SHA256=595b739959439f75fb7fee99271987ab62536e2a57ba1ab15ccb5132eb71fb38
+CLONE_SHA256=53db2e1e44ab7d4cb089fc06f65e8e7d86065e10602727f14f86146dd6a09ba6
 COLLECT_SHA256=2bed27fd4a0079b98b875d125e39b68c6f5514d2d04b6cd7e36a52d8c195f3bb
+# the standalone's Metrics MCP keyring roots (read 2026-12-23: one); scan refuses unless every one was a needle (round 12)
+MCP_ROOTS=1
 # runs-compare.py runs here, on the run host: compare final checks it, and clone.py it imports, first
 COMPARE_SHA256=e213ee8c1aa0dd83eb6a4081ec8981a2b711ccb3665598af4af9bbf93cf57763
 # BOOT runs the received bytes as `python -` would: sys.argv ["-", ...], __name__ "__main__", __file__ "<stdin>".
@@ -146,7 +150,13 @@ scan)
   backup_window
   src_pod; [ -s "$R/d0" ] || die "no snapshot"
   [ "$(src digest "$SNAP")" = "$(cat "$R/d0")" ] || die "snapshot digest changed"
-  src scan "$SNAP" ${prior[@]+"${prior[@]}"}
+  out=$(src scan "$SNAP" ${prior[@]+"${prior[@]}"}) || { echo "$out"; die "scan"; }
+  echo "$out"
+  # round 12: the plan's acceptance, here rather than by reading the line: every keyring root, in every form
+  for l in mcp-root-raw mcp-root-hex; do
+    grep -q "'$l': $MCP_ROOTS[,}]" <<< "$out" || die "scan: the keyring's $MCP_ROOTS root(s) were not all searched for ($l)"
+  done
+  grep -q "'mcp-root': [1-9]" <<< "$out" || die "scan: no spelling of a keyring root was searched for"
   record scan-prior "${SCAN_PRIOR}"
   record scan-ok "$(cat "$R/d0")"
   echo "SCAN OK"
@@ -211,10 +221,10 @@ helper-up)
   exclusive "$uid"
   echo "HELPER UP uid $uid"
   ;;
-sanitize) need transfer-ok; hlp pending; hlp sanitize "$STAGE/staged.db" "$STAGE/sanitized.db" "$STAGE/manifest.json" "$(cat "$R/d0")" ;;
-smoke)    need transfer-ok; hlp smoke "$STAGE" ;;
+sanitize) need transfer-ok; no_outcome sanitize; hlp pending; hlp sanitize "$STAGE/staged.db" "$STAGE/sanitized.db" "$STAGE/manifest.json" "$(cat "$R/d0")" ;;
+smoke)    need transfer-ok; no_outcome smoke; hlp smoke "$STAGE" ;;
 install)  # install-started (synced) first: decide trusts "the workspace was never written" only without it
-  need transfer-ok; hlp pending
+  need transfer-ok; no_outcome install; hlp pending
   record install-started "$(cat "$R/d0")"; sync "$R/install-started" "$R" 2>/dev/null || sync
   hlp install "$STAGE" ;;
 status)   # read-only: through the helper while it exists, else through the running app's web container
@@ -227,6 +237,8 @@ decide)  # in the window, before #2643 is submitted: the outcome from the curren
   if [ ! -e "$R/install-started" ]; then
     out=original; why="install never started for this STAMP: the workspace was not written"
   elif [ "$h" = 1 ]; then
+    # round 12: an install or rollback whose exec broke may still run in the helper, and its status is then transient
+    py $NS_T $HELPER helper busy || die "something may still run in the helper (above): wait, then decide again"
     st=$(py $NS_T $HELPER helper status "$STAGE") || { echo "$st"; die "status"; }
     echo "$st"
     case "$st" in

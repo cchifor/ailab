@@ -180,6 +180,20 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
       running, as root too (a new case);
     - the plan: crash recovery dispatches online steps first (a table), the owner token at once, the source copy's
       00:45Z guard on dsh, the checkout checks anchored with `git -C`, and the suites on a copy.
+13. **Round 12 (the two bots, at `2bfcd610`):**
+    - `podcheck.py local` matches a process's program or its script (its first argument that is not an option), not
+      any text. The guard's `bash -c` text mentioned `run.sh`, which would have kept `busy` from ever reading idle
+      while the guard lived. A zombie leader with live threads counts there too, as in `clone.py busy`;
+    - `scan` refuses unless every keyring root was a needle (`MCP_ROOTS`), instead of leaving that to the reader;
+    - a keyring root written without its padding is re-padded before it is decoded;
+    - the guard is a file;
+    - `decide` refuses while anything still runs in the helper (an install or rollback whose exec broke can run on,
+      and its status is then transient), and `sanitize`, `smoke` and `install` refuse once an outcome is recorded.
+
+    The online steps of 2026-12-23 ran at `2bfcd610`, the owner having asked at about 18:47Z to run the refresh now.
+    The live keyring, read for its shape only at about 18:57Z, holds one 44-character padded base64url root, so the
+    strict decode took it. The run's driver checked the scan line for `'mcp-root-raw': 1` and `'mcp-root-hex': 1`.
+    Round 12 changes nothing those steps did with this keyring.
 
 ## Carried, and what it means this time
 
@@ -206,8 +220,8 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
    - `check`, then `snapshot` (03:00Z to 22:59Z only).
    - Then `scan`, `transfer` and `precheck`.
      - **`scan`'s acceptance:** its line must show `'mcp-root'`, and `'mcp-root-raw'` and `'mcp-root-hex'` each equal
-       to the keyring's key count (1 today), the standalone's keyring read. A scan without them is not accepted, even
-       if it passes.
+       to the keyring's key count (1 today), the standalone's keyring read. `scan` itself refuses without them and
+       records no `scan-ok` (round 12, `MCP_ROOTS=1` in `run.sh`).
    - **The live side, compared before `pre-down`:**
      - The standalone keeps Quality on, and its poller may add `quality_poll` or `quality_receipts` rows at any time,
        including during `snapshot`'s own checks after the backup.
@@ -225,7 +239,7 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
      - A difference is the source's own activity, decided online before any downtime, with a new snapshot if needed.
      - **A new snapshot abandons this STAMP:**
        - its `staged.db` and `base.db` (about 6.75 GiB) are removed with ordinary `cleanup` on the abandoned STAMP
-         first (`cleanup-target` refuses after a transfer, `run.sh:378`);
+         first (`cleanup-target` refuses after a transfer, `run.sh:390`);
        - then the online gates run again from `check`, on the new STAMP.
      - The final `runs-compare.py` uses that same `live.json`. The hosted side against the snapshot stays strict.
    - **A precheck refusal is stop-and-decide, online, with no downtime,** as on 12-20. Two refusals are possible:
@@ -307,11 +321,16 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
        setsid nohup bash -c 'bash run.sh "$@"; echo "EXIT $?"' _ <step> [arg] > "run-$STAMP/<step>-$(date -u +%H%M%S).log" 2>&1 < /dev/null &
        ```
        A missing `KCTX` fails closed: dsh has no `admin@ai` context.
-     - **The source copy's deadline does not depend on the workstation.** Right after `snapshot`, the same way, a guard:
+     - **The source copy's deadline does not depend on the workstation.** Right after `snapshot`, the same way, a guard.
+       It is a file, so its own command line names no `run.sh` (round 12: `busy` looks for a process running `run.sh`):
        ```
-       setsid nohup bash -c 'while :; do case "$(date -u +%H%M)" in 004[5-9]|005?|0[12]??) break ;; esac; sleep 30; done
-         grep -qs "^TRANSFER OK" run-$STAMP/transfer-*.log && exit 0
-         for i in $(seq 100); do bash run.sh cleanup-source && exit 0; sleep 30; done; exit 1' > "run-$STAMP/guard.log" 2>&1 < /dev/null &
+       cat > "run-$STAMP/guard.sh" <<'G'
+       cd "$A/scripts/specpulse-clone" && export KCTX=in-cluster STAMP=<STAMP>
+       while :; do case "$(date -u +%H%M)" in 004[5-9]|005?|0[12]??) break ;; esac; sleep 30; done
+       grep -qs "^TRANSFER OK" run-$STAMP/transfer-*.log && exit 0
+       for i in $(seq 100); do bash run.sh cleanup-source && exit 0; sleep 30; done; exit 1
+       G
+       setsid nohup bash "run-$STAMP/guard.sh" > "run-$STAMP/guard.log" 2>&1 < /dev/null &
        ```
        At 00:45Z, unless `transfer` has already removed the copy, it runs `cleanup-source`, retrying while another step
        holds the lock. `cleanup-source` removes nothing but this STAMP's copy, and an absent copy is no error.
@@ -348,9 +367,11 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
           - The step lock first. A step records its pid in it. `busy` refuses while that pid still runs `run.sh` on
             dsh, when the pid exists but cannot be read, and when the lock holds no pid (a check by hand). A pid that
             is gone, or that no longer runs `run.sh`, is a stale lock.
-          - Then dsh itself (round 11): any other process there that names `run.sh` or is a `kubectl` refuses. A
-            killed step can leave a local `kubectl` whose remote exec has not started, which no pod shows. With no
-            other dsh session (above), nothing else names them.
+          - Then dsh itself (round 11): any other process there that is a `kubectl` or runs `run.sh` refuses, and so
+            does a zombie leader with live threads. A process is matched by its program or its script (its first
+            argument that is not an option), never by text (round 12), so the guard's loop is not a step. A killed step
+            can leave a local `kubectl` whose remote exec has not started, which no pod shows. With no other dsh
+            session (above), nothing else is one.
           - Then, through `BOOT`, the source, app and helper pods:
             - a Running pod: any other process that runs under `BOOT`, names a stage path (the receiver), or holds a
               stage file open. A process it cannot read counts as running, and so does a zombie leader whose other
@@ -371,12 +392,16 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
           | `transfer`, `transfer-ok` recorded, no `TRANSFER OK` | verified on the target; the source copy may remain | `cleanup-source`, then `precheck` on this STAMP |
           | `precheck`, `collect`, `compare` or `pre-down` | read-only | the step again |
 
-          `cleanup-target` refuses once `transfer-ok` is recorded (`run.sh:378`). An abandoned STAMP after a transfer
+          `cleanup-target` refuses once `transfer-ok` is recorded (`run.sh:390`). An abandoned STAMP after a transfer
           gets ordinary `cleanup` (above).
        8. **In the window, before #2643** (the app at 0):
           - a lost or damaged `helper-uid`, or a helper that is not Running: `helper-down`, then `helper-up`;
           - the app at 0 and no helper: `helper-up` (it needs `precheck-ok` and `old-uid`);
-          - then the sequence from the first step without its OK line and `EXIT 0`. `decide` is the only gate to #2643.
+          - then the sequence from the first step without its OK line and `EXIT 0`. `decide` is the only gate to #2643;
+          - once `$R/outcome` exists, nothing but `helper-down` runs: `sanitize`, `smoke`, `install` and `rollback`
+            refuse (round 12), and changing the outcome is an owner decision;
+          - an `install` or `rollback` without its OK line and `EXIT 0` may still run in the helper: `decide` refuses
+            while the helper's `busy` finds anything (round 12), so wait, then `decide` again.
        9. **After #2643** (merged, or it may be): the path follows `$R/outcome`, which `decide` recorded before #2643
           was submitted, never the logs. It resumes at the first gate below without its OK line and `EXIT 0`:
           - `clone`: `wait-up`; the sustained readiness check; `postcheck`; the workstation's LAN `/login`; `collect
@@ -505,7 +530,7 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
   with the app at 0 and no sidecars. `status` again must read `phase rolled-back | workspace db: original | sidecars
   [] | before/ yes | rollback temp no` (`clone.py:1511-1523`).
   - `status` and `rollback` need the helper. If `helper-down` has already run, `helper-up` again first, with the app
-    still at 0 (`run.sh:201-213`).
+    still at 0 (`run.sh:211-223`).
 - **An interrupted `install` or `rollback`.** `decide` refuses every state but the complete clone and original ones,
   so each state below follows its own line (phase | workspace db | sidecars | `before/` | rollback temp):
   - `none | original | [] | yes`: `install` stopped after copying the original and before writing

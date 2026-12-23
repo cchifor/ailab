@@ -649,7 +649,8 @@ def cmd_scan(snapshot, *prior):
         Path(os.environ["SPECPULSE_MCP_KEYS_FILE"]) == Path("/") / MCP_KEYRING.relative_to(ROOT) or refuse("keyring path")
         try:
             roots = json.loads(MCP_KEYRING.read_bytes())["keys"]
-            raw = {k: base64.b64decode(v, altchars=b"-_", validate=True) for k, v in roots.items()}
+            # re-padded first: secrets.token_urlsafe writes none (round 12)
+            raw = {k: base64.b64decode(v + "=" * (-len(v) % 4), altchars=b"-_", validate=True) for k, v in roots.items()}
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             refuse("the Metrics MCP keyring does not parse")
         raw or refuse("the Metrics MCP keyring has no root")

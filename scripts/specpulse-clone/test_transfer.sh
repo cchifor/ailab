@@ -104,6 +104,7 @@ case "\${cmd[0]}" in
       status) echo "\${STATUS:-phase none | workspace db: neither (changed or migrated) | sidecars [] | before/ no | rollback temp no}" ;;
       pending) echo "nothing pending" ;;
       install) echo "INSTALL OK $D0" ;;
+      scan) echo "scan values {'db-secret': 1, 'key-file': 1, 'mcp-root': 4, 'mcp-root-raw': \${MCPROOTS:-1}, 'mcp-root-hex': \${MCPROOTS:-1}} | physical match False | values containing one 0 | MCP tokens: physical False values 0 | 1 s" ;;
       *) echo "unexpected clone.py command \${cmd[1]}" >&2; exit 9 ;;
     esac ;;
   *) echo "unexpected exec \${cmd[*]}" >&2; exit 9 ;;
@@ -235,6 +236,12 @@ for name in kubectl run.sh; do
   kill "$lp"; wait "$lp" 2>/dev/null
   expect "busy: a $name still running on this host refuses, before any pod" bash -c "[ $RC != 0 ] && grep -q 'local: $lp $name' <<< \"\$1\" && ! grep -q '^BUSY ' '$FAKELOG'" _ "$OUT"
 done
+# round 12: a process whose text only mentions run.sh (the 00:45Z guard's shape) is not a step: busy reads idle
+python3 -c 'import time; time.sleep(30)' 'while :; do bash run.sh cleanup-source; done' & gp=$!; sleep 0.5
+: > "$FAKELOG"
+OUT=$(SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" busy 2>&1); RC=$?
+kill "$gp"; wait "$gp" 2>/dev/null
+expect "busy: a guard-shaped text naming run.sh is not a step: idle" bash -c "[ $RC = 0 ] && grep -q 'BUSY CHECK: idle' <<< \"\$1\" && ! grep -q 'local: $gp' <<< \"\$1\"" _ "$OUT"
 # busy: a phase that cannot say whether anything runs refuses
 for ph in Pending Unknown; do
   : > "$FAKELOG"
@@ -324,6 +331,14 @@ for st in "clone|phase published | workspace db: clone | sidecars [] | before/ y
   if [ "$want" = - ]; then expect "decide refuses: $line" bash -c "[ $RC != 0 ] && [ ! -e '$R/outcome' ] && grep -q 'not a complete clone or original state' <<< \"\$1\"" _ "$OUT"
   else expect "decide: $line -> $want" bash -c "[ $RC = 0 ] && [ \"\$(cat '$R/outcome')\" = $want ]"; fi
 done
+dec 19; printf '%s' "$D0" > "$R/install-started"; printf u-specpulse-hosted > "$R/helper-uid"
+OUT=$(WINDOW=yes HELPERPOD=yes BUSY=specpulse-hosted STATUS="phase none | workspace db: original | sidecars [] | before/ no | rollback temp no" SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" decide 2>&1); RC=$?
+expect "decide while something still runs in the helper: refuses, records nothing" bash -c "[ $RC != 0 ] && [ ! -e '$R/outcome' ] && grep -q 'something may still run in the helper' <<< \"\$1\"" _ "$OUT"
+for s in sanitize smoke install; do
+  dec "2$((${#s} % 10))"; printf original > "$R/outcome"; printf u-specpulse-hosted > "$R/helper-uid"; rm -f "$R/install-started"
+  OUT=$(WINDOW=yes HELPERPOD=yes SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" $s 2>&1); RC=$?
+  expect "$s after decide: refuses" bash -c "[ $RC != 0 ] && [ ! -e '$R/install-started' ] && grep -q 'an outcome is recorded' <<< \"\$1\"" _ "$OUT"
+done
 dec 20; printf u-specpulse-hosted > "$R/helper-uid"
 OUT=$(WINDOW=yes HELPERPOD=yes SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" install 2>&1); RC=$?
 expect "install records install-started before it runs" bash -c "[ $RC = 0 ] && [ \"\$(cat '$R/install-started')\" = '$D0' ]"
@@ -345,6 +360,14 @@ for v in unset empty blank; do
   expect "scan SCAN_PRIOR $v: no scan-ok" test ! -e "$R/scan-ok"
   expect "scan SCAN_PRIOR $v: no kubectl call" test ! -s "$FAKELOG"
   expect "scan SCAN_PRIOR $v: lock released" nolock
+done
+# scan's own acceptance (round 12): every keyring root was a needle, or it refuses and records no scan-ok
+for v in 1 0 2; do
+  stamp=20261215T01020${v}Z; R=$W/clone/run-$stamp; mkdir -p "$R"; printf '%s' "$D0" > "$R/d0"
+  export FAKELOG=$W/log-$stamp; : > "$FAKELOG"
+  OUT=$(MCPROOTS=$v SCAN_PRIOR=none SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" scan 2>&1); RC=$?
+  if [ "$v" = 1 ]; then expect "scan: the keyring's one root searched for: SCAN OK, scan-ok" bash -c "[ $RC = 0 ] && [ -s '$R/scan-ok' ] && grep -q '^SCAN OK' <<< \"\$1\"" _ "$OUT"
+  else expect "scan: $v keyring root(s) searched for, not 1: refuses, no scan-ok" bash -c "[ $RC != 0 ] && [ ! -e '$R/scan-ok' ] && grep -q 'were not all searched for' <<< \"\$1\"" _ "$OUT"; fi
 done
 # the daily backup window: snapshot refuses 23:00Z-02:59Z, scan and transfer 01:00Z-02:59Z, before reaching a pod
 for case in "snapshot 23" "snapshot 02" "scan 01" "transfer 02"; do

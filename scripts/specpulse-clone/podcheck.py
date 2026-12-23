@@ -5,8 +5,9 @@
   claims <allowed-uid|->                  no pod but <allowed-uid> mounts the control or customers claim -> prints count
   ready-new <old-uid>                     the label's listing: exactly one pod, new uid, as `pod web,provision prepare`,
                                           and web without a restart -> prints "uid startTime"
-  local                                   (no stdin) this host: no other process names run.sh or is a kubectl; this
-                                          process's own ancestors are not counted, nor zombies with one thread
+  local                                   (no stdin) this host: no other process is a kubectl or runs run.sh (its
+                                          program, or its script: the first argument that is not an option), and no
+                                          zombie leader with live threads; this process's own ancestors are not counted
 """
 import json
 import sys
@@ -102,9 +103,14 @@ elif mode == "local":
         except PermissionError:
             found.append(f"{q} (unreadable)")
             continue
-        if st[:1] == [b"Z"] and st[17:18] == [b"1"]:
-            continue  # a zombie: it has ended
-        hit = [a for a in argv if os.path.basename(a) in (b"run.sh", b"kubectl") or b"run.sh " in a]
+        if st[:1] == [b"Z"]:  # st[17] is num_threads, as in clone.py busy
+            if st[17:18] != [b"1"]:
+                found.append(f"{q} (a zombie leader with live threads)")
+            continue  # one thread: it has ended
+        # round 12: the program, or the script it runs, never any text: a bash -c text that only mentions run.sh (the
+        # plan's 00:45Z guard) is not a step, and the step it starts is a process of its own, found here by its name
+        prog = [argv[0]] + [a for a in argv[1:] if a and not a.startswith(b"-")][:1]
+        hit = [a for a in prog if os.path.basename(a) in (b"run.sh", b"kubectl")]
         hit and found.append(f"{q} {os.path.basename(hit[0]).decode(errors='replace')[:40]}")
     for f in found:
         print("local:", f)
