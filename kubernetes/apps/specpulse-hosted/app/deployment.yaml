@@ -15,7 +15,7 @@ metadata:
     app.kubernetes.io/name: specpulse-hosted
     app.kubernetes.io/part-of: specpulse-hosted
 spec:
-  replicas: 0
+  replicas: 1
   # Cold start on a fresh volume: two qnap-iscsi attaches, the image pull, the prepare container and the startup
   # probe (36 x 5s = 180s). Explicit, and below the Flux timeout of the app Kustomization (20m).
   progressDeadlineSeconds: 900
