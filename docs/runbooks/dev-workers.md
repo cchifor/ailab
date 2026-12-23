@@ -1288,8 +1288,12 @@ latest attempts shows any refusal, naming the file and never the value (a refuse
 
 ```bash
 journalctl -u reviewer.service -n 50 \
-  | grep -E 'FAIL [a-z_]+|contains whitespace, a control or a non-ASCII character|contains a line break|is not UTF-8 text'
+  | grep -E 'FAIL [a-z_]+|contains whitespace, a control or a non-ASCII character|contains a line break|is not UTF-8 text|status=243/CREDENTIALS|Failed to set up credentials'
 ```
+
+A missing source (or a symlink pointing nowhere) fails the start before `ExecStartPre=`, so before the
+guard runs, with `status=243/CREDENTIALS` and `Failed to set up credentials: Protocol error`, retried
+every 10 s; that fails closed, and the fix is the same repair at the source.
 
 **The credential check.** Enforcement is mechanical: the unit's `ExecStartPre=` runs the role's
 credential check (`/opt/reviewer/reviewer-credential-check.py`) over the copies systemd projects into
@@ -1305,7 +1309,10 @@ might mishandle never starts either. A clean 0.3.5 journal is not evidence about
 (0.3.5 reads the router key per request, an instance that dies early logs no refusal, and the agent may
 re-render), and 0.3.4 can leak a malformed value in a header error (what reviewer #62 fixed). As a
 pre-flight, before step 1's window and after any repair, run the same check by hand over the rendered
-files. A non-zero exit marks the host failed; the output names files and lengths only:
+files. `LoadCredential=` follows a symlink at the source path and projects the target as a regular file,
+so the start guard never sees a symlink; it still checks the target's bytes. Only this hand pre-flight
+over `/run/reviewer-secrets/*`, which lstats the source, refuses a source symlink. A non-zero exit marks
+the host failed; the output names files and lengths only:
 
 ```bash
 # From ansible/ on the controller, with the pin PR's branch (or main) checked out. It copies the role's

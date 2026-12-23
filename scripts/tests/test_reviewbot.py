@@ -7377,6 +7377,45 @@ class CredentialStartGuardTest(unittest.TestCase):
         # Settlement no longer counts the model's answer or a free-text failure as forge evidence.
         self.assertNotIn("`review.posted`, `review.answered`, `review.refused` or", runbook)
 
+    def test_the_runbook_keeps_the_settlement_rules_and_the_missing_source_match(self):
+        """Dropping a settlement rule, the parked peer's resume or the journal's missing-source match fails here."""
+        runbook = (ROOT / "docs/runbooks/dev-workers.md").read_text(encoding="utf-8")
+        start = runbook.index("**Settle every outstanding POST before any replacement start**")
+        # Line wraps do not matter: every pin is on whitespace-normalized text.
+        settle = " ".join(runbook[start:runbook.index("\n#### ", start)].split())
+        upgrade = " ".join(runbook[runbook.index("#### Upgrading the packaged reviewer"):start].split())
+        rules = {
+            # (b) never applies with known or suspected tag loss.
+            "tag loss": ("(b) never applies with known or suspected tag loss",
+                         "`coord-lost` or `forge-fault` for that PR",
+                         "any earlier `coord-state` or journal reading that showed a `pubsent` for that right",
+                         "such a right settles only by (a) or (c)",
+                         "none has a known or suspected tag loss"),
+            # After a refusal, only a fresh coord-state with nothing unresolved settles the PR.
+            "refusal": ("After a refusal, read a fresh `coord-state`",
+                        "if nothing is unresolved, the PR counts as settled",
+                        "if something is, it stays unsettled and the persona stays held"),
+        }
+        for rule, phrases in rules.items():
+            for phrase in phrases:
+                with self.subTest(rule=rule, phrase=phrase):
+                    self.assertIn(phrase, settle)
+        # In the parked-seat case the drained peer is resumed through the API, never left paused.
+        parked = upgrade.index("In the parked-seat case after a successful activation")
+        self.assertLess(parked, upgrade.index("resume a drained, unchanged peer through the API (`reviewer_resume`)"))
+        # The journal grep also catches a start that fails before the guard runs: a missing credential source.
+        line, = [line for line in runbook.splitlines() if line.startswith("  | grep -E 'FAIL [a-z_]+|")]
+        argv = shlex.split(line)
+        self.assertEqual(["|", "grep", "-E"], argv[:3])
+        alternatives = argv[3].split("|")
+        for alternative in ("FAIL [a-z_]+", "status=243/CREDENTIALS", "Failed to set up credentials"):
+            with self.subTest(alternative=alternative):
+                self.assertIn(alternative, alternatives)
+        for journal in ("reviewer.service: Failed to set up credentials: Protocol error",
+                        "reviewer.service: Control process exited, code=exited, status=243/CREDENTIALS"):
+            with self.subTest(journal=journal):
+                self.assertRegex(journal, argv[3])
+
     def test_the_role_installs_the_check_before_the_unit_that_runs_it(self):
         copy = self.install["ansible.builtin.copy"]
         self.assertTrue((self.role / "files" / copy["src"]).is_file())

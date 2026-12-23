@@ -9,6 +9,10 @@ regular file (not a symlink), not empty, at most one trailing newline, and other
 rule for the forge token, and stricter than 0.3.5 for webhook_secret (0.3.5 accepts spaces) and
 the router key (0.3.5 strips surrounding whitespace), on purpose.
 
+LoadCredential= follows a symlink at the source path and projects the target as a regular file,
+so as ExecStartPre= this never sees a symlink; it still checks the target's bytes. Only the hand
+pre-flight over /run/reviewer-secrets/*, which lstats the source, refuses a source symlink.
+
 Prints one line per path, naming only the file's basename: `PASS <name> len=N` (N excludes the
 trailing newline) or `FAIL <name> <reason>` with a fixed reason. Exits 1 if any file fails and
 2 without arguments. Stdlib only; run it with `python3 -I`.
