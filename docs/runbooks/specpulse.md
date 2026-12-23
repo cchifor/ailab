@@ -97,12 +97,19 @@ See the application repository's `docs/mcp.md` for client configuration and key 
 
 ### Rolling back after schema 0034
 
-Prefer a forward fix. If a rollback to #169 is necessary, block MCP through the deployment
-override first and keep it blocked. Stop all schedulers and verify the run lease, calls and queues
-are clear. Check space for the startup backup and keep the 35Gi PVC. Re-pin the previous image
-through GitOps and retain the additive schema. The old release cannot enforce viewer ownership.
-Return to a compatible release and verify the policy and key history before reopening access.
-Follow the restore procedure above if any database copy is restored.
+Prefer a forward fix. Never serve post-upgrade data with #169. The older binary can read
+the additive schema but cannot enforce viewer ownership. It also predates the Quality fix
+in #171 and can incorrectly count withdrawn verification evidence as current.
+
+If rollback is unavoidable, block access, set `SPECPULSE_MCP_DISABLED` and stop all writers
+and schedulers. Confirm the lease, calls and queues are clear. Preserve the current state
+separately. Check backup space and keep the 35Gi PVC. Verify the pre-upgrade 0033 copy
+offline, including its migration history and MCP schema. The #173 startup script does
+not include the full staged schema checks. Use the matching #169 image and chart with
+the verified pre-upgrade copy in an isolated recovery. Follow the restore procedure above,
+including fresh epoch rotation. Reconcile later results, withdrawals, configuration and
+revocations before restoring service. Keep MCP blocked until a compatible release is
+running and the policy and key history have been verified.
 
 ### Restore rehearsal for schema 0034
 
@@ -116,6 +123,10 @@ and verified the workspace key but rejected the personal key.
 The #173 script restored each of the 0033 and 0034 copies separately. Both passed integrity
 and foreign-key checks. The restored workspace was disabled, the previous epoch was blocked
 and the old keys failed authentication even when access was turned back on.
+
+In a separate isolated recovery the 0033 copy passed the offline schema checks from #175.
+The matching #169 image and chart restored the saved limits, disabled MCP, blocked the old
+epoch and revoked the key. Integrity and foreign-key checks passed.
 
 ### Restore rehearsal for schema 0033
 
