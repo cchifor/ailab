@@ -7077,6 +7077,251 @@ class ReviewerModeTest(unittest.TestCase):
                     self.assertIn(f"LoadCredential={name}:{files[name]}", unit)
 
 
+CREDENTIAL_CHECK_PY = ROOT / "ansible/roles/pr_reviewer/files/reviewer-credential-check.py"
+# A synthetic value that must never reach the check's output, whatever the verdict.
+CREDENTIAL_CHECK_SECRET = b"SEKRET123value"
+CREDENTIAL_CHECK_LINE = re.compile(
+    r"^(?:PASS (?P<passed>\S+) len=\d+|FAIL (?P<failed>\S+)(?: (?:unreadable|not a regular file|empty|disallowed byte))?)$")
+
+
+def run_credential_check(*paths, helper=CREDENTIAL_CHECK_PY):
+    # The real subprocess.run (many tests here replace it process-wide), run as the unit runs it: python3 -I.
+    return _SUBPROCESS_RUN_AT_IMPORT([sys.executable, "-I", str(helper), *map(str, paths)], capture_output=True,
+                                     timeout=30, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+
+
+class CredentialCheckTest(unittest.TestCase):
+    """The role's start guard: files/reviewer-credential-check.py, run exactly as ExecStartPre= runs it."""
+
+    SECRET = CREDENTIAL_CHECK_SECRET
+    PASSING = {"clean": SECRET, "one_newline": SECRET + b"\n"}
+    FAILING = {
+        "empty": b"",
+        "only_newline": b"\n",
+        "two_newlines": SECRET + b"\n\n",
+        "crlf": SECRET + b"\r\n",
+        "leading_newline": b"\n" + SECRET,
+        "inner_space": SECRET + b" " + SECRET,
+        "trailing_space": SECRET + b" \n",
+        "tab": SECRET + b"\t" + SECRET,
+        "nul": SECRET + b"\x00" + SECRET,
+        "escape": SECRET + b"\x1b" + SECRET,
+        "delete": SECRET + b"\x7f" + SECRET,
+        "en_dash": SECRET + "–".encode() + SECRET,
+        "latin1": SECRET + b"\xe9",
+    }
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = pathlib.Path(tmp.name)
+
+    def write(self, name, data):
+        path = self.dir / name
+        path.write_bytes(data)
+        return path
+
+    def check(self, *paths):
+        result = run_credential_check(*paths)
+        output = result.stdout + result.stderr
+        self.assertNotIn(self.SECRET, output)
+        self.assertNotIn(self.SECRET[:6], output)
+        return result
+
+    def lines(self, result):
+        lines = result.stdout.decode("ascii").splitlines()
+        for line in lines:
+            self.assertRegex(line, CREDENTIAL_CHECK_LINE)
+        return lines
+
+    def test_clean_tokens_pass_with_their_length_and_at_most_one_newline(self):
+        for name, data in self.PASSING.items():
+            with self.subTest(name=name):
+                result = self.check(self.write(name, data))
+                self.assertEqual(0, result.returncode)
+                self.assertEqual([f"PASS {name} len={len(self.SECRET)}"], self.lines(result))
+                self.assertEqual(b"", result.stderr)
+
+    def test_empty_whitespace_control_and_non_ascii_contents_fail_without_the_value(self):
+        for name, data in self.FAILING.items():
+            with self.subTest(name=name):
+                result = self.check(self.write(name, data))
+                self.assertEqual(1, result.returncode)
+                line, = self.lines(result)
+                self.assertTrue(line.startswith(f"FAIL {name}"), line)
+                self.assertNotIn("len=", line)
+
+    def test_every_byte_outside_printable_ascii_fails(self):
+        allowed = set(range(0x21, 0x7F))
+        for byte in range(256):
+            if byte in allowed:
+                continue
+            with self.subTest(byte=hex(byte)):
+                result = self.check(self.write("byte", self.SECRET + bytes([byte]) + self.SECRET))
+                self.assertEqual(1, result.returncode)
+                self.assertEqual(["FAIL byte disallowed byte"], self.lines(result))
+        result = self.check(self.write("all", bytes(sorted(allowed)) + b"\n"))
+        self.assertEqual((0, [f"PASS all len={len(allowed)}"]), (result.returncode, self.lines(result)))
+
+    def test_a_missing_file_a_directory_a_fifo_and_a_symlink_fail(self):
+        target = self.write("valid", self.SECRET + b"\n")
+        link = self.dir / "link"
+        link.symlink_to(target)
+        directory = self.dir / "directory"
+        directory.mkdir()
+        fifo = self.dir / "fifo"
+        os.mkfifo(fifo)
+        for path, reason in ((self.dir / "missing", "unreadable"), (directory, "not a regular file"),
+                             (fifo, "not a regular file"), (link, "not a regular file")):
+            with self.subTest(path=path.name):
+                result = self.check(path)
+                self.assertEqual(1, result.returncode)
+                self.assertEqual([f"FAIL {path.name} {reason}"], self.lines(result))
+        # The symlink fails on its own type: its target passes.
+        self.assertEqual(0, self.check(target).returncode)
+
+    def test_one_line_per_path_by_basename_and_exit_zero_only_when_all_pass(self):
+        passing = [self.write(name, data) for name, data in self.PASSING.items()]
+        failing = [self.write(name, data) for name, data in self.FAILING.items()] + [self.dir / "missing"]
+        result = self.check(*passing)
+        self.assertEqual(0, result.returncode)
+        self.assertEqual([p.name for p in passing], [CREDENTIAL_CHECK_LINE.match(l)["passed"]
+                                                    for l in self.lines(result)])
+        for bad in failing:
+            with self.subTest(bad=bad.name):
+                paths = [passing[0], bad, passing[1]]
+                result = self.check(*paths)
+                self.assertEqual(1, result.returncode)
+                lines = self.lines(result)
+                self.assertEqual([p.name for p in paths], [l.split()[1] for l in lines])
+                self.assertEqual(["PASS", "FAIL", "PASS"], [l.split()[0] for l in lines])
+        everything = self.check(*passing, *failing)
+        self.assertEqual(1, everything.returncode)
+        self.assertEqual(len(passing) + len(failing), len(self.lines(everything)))
+
+    def test_no_arguments_is_a_failure(self):
+        result = self.check()
+        self.assertNotEqual(0, result.returncode)
+        self.assertEqual(b"", result.stdout)
+
+
+class CredentialStartGuardTest(unittest.TestCase):
+    """reviewer.service checks exactly the credentials it loads before every start; the role installs the check."""
+
+    def setUp(self):
+        # ReviewerModeTest's rendering environment and inventory, without collecting its tests twice.
+        self.mode = ReviewerModeTest("render")
+        self.mode.setUp()
+        self.role = ReviewerModeTest.role
+        self.package = self.mode.tasks("tasks/packaged.yml")
+        self.unit = (self.role / "templates/reviewer.service.j2").read_text(encoding="utf-8")
+        self.install, = [t for t in self.package
+                         if t.get("ansible.builtin.copy", {}).get("src") == "reviewer-credential-check.py"]
+
+    def render(self, host, **overrides):
+        self.mode.values.update(reviewer_vars(host), inventory_hostname=host, **overrides)
+        return self.mode.render(self.unit).splitlines()
+
+    def guard(self, lines):
+        """The ExecStartPre argv, the credential names it checks, and the names the unit loads."""
+        loaded = [line.split("=", 1)[1].split(":", 1)[0] for line in lines if line.startswith("LoadCredential=")]
+        pre = [line for line in lines if line.startswith("ExecStartPre=")]
+        if not pre:
+            return None, [], loaded
+        line, = pre
+        argv = shlex.split(line.split("=", 1)[1])
+        checked = []
+        for arg in argv[3:]:
+            self.assertRegex(arg, r"^\$\{CREDENTIALS_DIRECTORY\}/[a-z_]+$")
+            checked.append(arg.split("/", 1)[1])
+        return argv, checked, loaded
+
+    def test_the_unit_checks_every_loaded_credential_before_every_start(self):
+        required = self.mode.values["pr_reviewer_required_credentials"]
+        self.assertEqual(["gitea_pat", "webhook_secret", "router_key"], required)
+        dest = self.install["ansible.builtin.copy"]["dest"]
+        for host in ("reviewer-1", "reviewer-2"):
+            for openbao in (False, True):
+                with self.subTest(host=host, openbao=openbao):
+                    lines = self.render(host, pr_reviewer_packaged_secrets_from_openbao=openbao)
+                    argv, checked, loaded = self.guard(lines)
+                    self.assertEqual(["/usr/bin/python3", "-I", dest], argv[:3])
+                    self.assertEqual(loaded, checked)
+                    self.assertEqual(len(checked), len(set(checked)))
+                    self.assertEqual(set(required), set(checked))
+                    pre = next(i for i, line in enumerate(lines) if line.startswith("ExecStartPre="))
+                    start = next(i for i, line in enumerate(lines) if line.startswith("ExecStart="))
+                    self.assertLess(lines.index("[Service]"), pre)
+                    self.assertLess(pre, start)
+                    self.assertNotIn("%", lines[pre])
+
+    def test_the_checked_list_tracks_the_loaded_list(self):
+        files = dict(self.mode.values["pr_reviewer_credential_files"], oauth_token="/run/test/oauth_token")
+        for required in (["gitea_pat"], ["router_key", "gitea_pat"], ["gitea_pat", "webhook_secret", "router_key",
+                                                                     "oauth_token"]):
+            with self.subTest(required=required):
+                _, checked, loaded = self.guard(self.render("reviewer-1", pr_reviewer_required_credentials=required,
+                                                            pr_reviewer_credential_files=files))
+                self.assertEqual(required, loaded)
+                self.assertEqual(required, checked)
+        # Nothing loaded, nothing to check: no guard line that would fail every start on no arguments.
+        argv, checked, loaded = self.guard(self.render("reviewer-1", pr_reviewer_required_credentials=[]))
+        self.assertEqual((None, [], []), (argv, checked, loaded))
+
+    def test_the_rendered_guard_refuses_a_start_on_any_malformed_projected_copy(self):
+        argv, checked, _ = self.guard(self.render("reviewer-1"))
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = pathlib.Path(tmp)
+            for name in checked:
+                (directory / name).write_bytes(CREDENTIAL_CHECK_SECRET + b"\n")
+            # systemd expands ${CREDENTIALS_DIRECTORY} into one argument per path.
+            paths = [arg.replace("${CREDENTIALS_DIRECTORY}", tmp) for arg in argv[3:]]
+            helper = self.role / "files" / self.install["ansible.builtin.copy"]["src"]
+            result = run_credential_check(*paths, helper=helper)
+            self.assertEqual(0, result.returncode)
+            self.assertEqual([f"PASS {name} len={len(CREDENTIAL_CHECK_SECRET)}" for name in checked],
+                             result.stdout.decode().splitlines())
+            for name in checked:
+                with self.subTest(name=name):
+                    (directory / name).write_bytes(CREDENTIAL_CHECK_SECRET + b" \n")
+                    result = run_credential_check(*paths, helper=helper)
+                    self.assertEqual(1, result.returncode)
+                    self.assertIn(f"FAIL {name} disallowed byte", result.stdout.decode().splitlines())
+                    self.assertNotIn(CREDENTIAL_CHECK_SECRET, result.stdout + result.stderr)
+                    (directory / name).write_bytes(CREDENTIAL_CHECK_SECRET + b"\n")
+
+    def test_the_runbook_names_the_installed_check(self):
+        """The runbook's pre-flight runs the same file the unit runs, at the path the role installs."""
+        runbook = (ROOT / "docs/runbooks/dev-workers.md").read_text(encoding="utf-8")
+        self.assertIn("sudo /usr/bin/python3 -I /opt/reviewer/reviewer-credential-check.py", runbook)
+        # Before the first converge installs it, the pre-flight runs the role's own copy over Ansible.
+        self.assertIn("roles/pr_reviewer/files/reviewer-credential-check.py", runbook)
+        self.assertTrue((ROOT / "ansible/roles/pr_reviewer/files/reviewer-credential-check.py").is_file())
+        self.assertNotIn("@HELPER@", runbook)
+
+    def test_the_role_installs_the_check_before_the_unit_that_runs_it(self):
+        copy = self.install["ansible.builtin.copy"]
+        self.assertTrue((self.role / "files" / copy["src"]).is_file())
+        self.assertEqual(("root", "root", "0755"), (copy["owner"], copy["group"], copy["mode"]))
+        argv, _, _ = self.guard(self.render("reviewer-1"))
+        self.assertEqual(copy["dest"], argv[2])
+        unit, = [t for t in self.package if t.get("ansible.builtin.template", {}).get("src") == "reviewer.service.j2"
+                 and "check_mode" not in t]
+        directories, = [t for t in self.package if t.get("name") == "Create root-owned reviewer directories"]
+        self.assertIn(os.path.dirname(copy["dest"]), [d["path"] for d in directories["loop"]])
+        self.assertLess(self.package.index(directories), self.package.index(self.install))
+        self.assertLess(self.package.index(self.install), self.package.index(unit))
+        # It runs wherever the unit is installed: staged and packaged, outside check mode.
+        prepare, = [t for t in self.mode.block if t.get("ansible.builtin.import_tasks") == "packaged.yml"]
+        for mode in ("legacy", "staged", "off", "packaged"):
+            with self.subTest(mode=mode):
+                self.mode.values.update(pr_reviewer_mode=mode)
+                self.assertEqual(mode in ("staged", "packaged"),
+                                 self.mode.matches(prepare["when"]) and self.mode.matches(self.install["when"]))
+                with mock.patch.dict(self.mode.values, ansible_check_mode=True):
+                    self.assertFalse(self.mode.matches(self.install["when"]))
+
+
 class ReviewerRoutingTest(unittest.TestCase):
     def test_both_hosts_share_the_forge_policy_and_report_their_primary_tier(self):
         policies = []
