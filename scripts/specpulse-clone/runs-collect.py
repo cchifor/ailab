@@ -1,5 +1,5 @@
 # Read-only, inside a SpecPulse container: per-run facts as JSON on stdout. Names, ids, states, times and counts only.
-# usage: python - live|immutable PATH < runs-collect.py   (run.sh collect runs it through BOOT)
+# usage: python - live|immutable PATH [queue] < runs-collect.py   (run.sh collect runs it through BOOT)
 # stdout: the JSON; stderr: one line, sha256 of the stdout bytes
 import hashlib
 import json
@@ -7,7 +7,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-len(sys.argv) == 3 or sys.exit("REFUSE usage: live|immutable PATH")
+(len(sys.argv) == 3 or len(sys.argv) == 4 and sys.argv[3] == "queue") or sys.exit("REFUSE usage: live|immutable PATH [queue]")
 mode, path = sys.argv[1], sys.argv[2]
 if mode == "live":
     from specpulse.db import connect_read_only

@@ -33,6 +33,7 @@ die() { echo "FAIL $*" >&2; exit 1; }
 hex64() { [[ "$1" =~ ^[0-9a-f]{64}$ ]] || die "$2 is not a sha256"; }
 need() { [ -s "$R/$1" ] || die "step '$1' has not passed for this STAMP"; [ "$(cat "$R/$1")" = "$(cat "$R/d0")" ] || die "record $1 is for another snapshot"; }
 record() { printf '%s' "$2" > "$R/$1.tmp" && mv "$R/$1.tmp" "$R/$1"; }
+unlock() { rm -f "$R/lock/pid"; rmdir "$R/lock"; }
 
 mkdir -p -m 700 "$R"
 
@@ -65,8 +66,8 @@ helper_ok() {
 # 2026-12-23, the run host's RAM defect (plan 2026-12-23, "The workstation's RAM defect"): a script streamed into a pod
 # runs there only if the pod's own sha256 of the bytes it received is the reviewed file's. A bit flipped on the way (or
 # in this host's copy) refuses instead of running changed code. test_boot.py pins these to the files and runs BOOT.
-CLONE_SHA256=d969e936e9cd307512636251d86662f13edeec469c5f562aa7903861869732d2
-COLLECT_SHA256=93b1b02e296241f4ebd9a8db2780ee6a860f54013eb8cb2174fca2593dcb90ae
+CLONE_SHA256=a87dc77244097284a612de57a2ded627f3a40168ce2871503627b9ab901079a0
+COLLECT_SHA256=2bed27fd4a0079b98b875d125e39b68c6f5514d2d04b6cd7e36a52d8c195f3bb
 # BOOT runs the received bytes as `python -` would: sys.argv ["-", ...], __name__ "__main__", __file__ "<stdin>".
 BOOT='def _boot():
     import hashlib, sys, __main__
@@ -93,8 +94,8 @@ hlp() { helper_ok; py $NS_T $HELPER helper "$@"; }
 step=${1:?step}
 case "$step" in  # one step at a time; probe and busy are read-only and take no lock
   probe|busy) ;;
-  *) mkdir "$R/lock" 2>/dev/null || die "another step holds $R/lock (remove it only once run.sh busy says idle)"
-     trap 'rmdir "$R/lock"' EXIT ;;
+  *) mkdir "$R/lock" 2>/dev/null || die "another step holds $R/lock (run.sh busy says whether its holder still runs)"
+     trap unlock EXIT; echo $$ > "$R/lock/pid" ;;  # the holder's pid, which busy reads
 esac
 case "$step" in
 check)
@@ -159,7 +160,7 @@ transfer)
     if tgt rm "$STAGE/staged.db" >&2 && tgt empty "$STAGE" >&2; then echo "transfer failed: the target's staged.db is removed and nothing of the stage is left; this STAMP is spent: cleanup-source, then a new STAMP" >&2
     else echo "transfer failed AND the removal of the target's staged.db is NOT confirmed: run cleanup-target for this STAMP now, then cleanup-source (anything it reports left: stop and decide)" >&2; fi
   }
-  trap '[ "$ok" = 1 ] || drop_staged; rmdir "$R/lock"' EXIT  # keeps the step lock's release (top of file)
+  trap '[ "$ok" = 1 ] || drop_staged; unlock' EXIT  # keeps the step lock's release (taken before the dispatch)
   t0=$(date +%s)
   "${K[@]}" -n $NS_S exec "$SP" -c specpulse -- cat "$SNAP" \
     | "${K[@]}" -n $NS_T exec -i "$TP" -c web -- sh -c "umask 077 && cat > '$STAGE/staged.db'" \
@@ -168,7 +169,7 @@ transfer)
   [ "$d1" = "$d0" ] || die "digest mismatch after transfer"
   echo "transferred in $(( $(date +%s) - t0 )) s, digest equal"
   record transfer-ok "$d0"
-  ok=1; trap 'rmdir "$R/lock"' EXIT
+  ok=1; trap unlock EXIT
   src rm "$SNAP" || die "transfer recorded, but the source temp copy remains: run cleanup-source"
   echo "TRANSFER OK (source temp removed)"
   ;;
@@ -236,7 +237,9 @@ postcheck)
   tgt postcheck "$STAGE" "$started"
   # NO_LAN_LOGIN=1: from dsh, whose traffic leaves as a node address outside the edge's admin tier (the scheduled 503
   # while the marker is on); the owner's browser makes this check there
-  if [ "${NO_LAN_LOGIN:-}" = 1 ]; then echo "LAN /login SKIPPED (NO_LAN_LOGIN=1): the owner's browser makes this check"
+  lan="LAN /login 200"
+  [ "${NO_LAN_LOGIN:-}" != 1 ] || [ "${KCTX:-}" = in-cluster ] || die "NO_LAN_LOGIN=1 is for the in-cluster run host only"
+  if [ "${NO_LAN_LOGIN:-}" = 1 ]; then lan="LAN /login SKIPPED (NO_LAN_LOGIN=1, the owner's browser makes it)"; echo "$lan"
   else
     code=$(curl -s -o /dev/null -w '%{http_code}' --resolve specpulse.ai:443:192.168.0.51 https://specpulse.ai/login) || die "curl"
     [ "$code" = 200 ] || die "LAN /login $code"
@@ -251,14 +254,14 @@ postcheck)
   grep -q "^github_token ${SECRET_FP:-310274} readable" <<< "$sc" || die "github_token is not readable with its fingerprint"
   # NO_SEAT_PROBE=1 skips the seat probe (the 2026-12-18 window: the owner asked that nothing reach a model seat)
   if [ "${NO_SEAT_PROBE:-}" = 1 ]; then
-    echo "POSTCHECK OK: LAN /login 200, no failure lines, secrets readable; seat probe SKIPPED (NO_SEAT_PROBE=1) (the owner's signed-in look is the last check)"
+    echo "POSTCHECK OK: $lan, no failure lines, secrets readable; seat probe SKIPPED (NO_SEAT_PROBE=1) (the owner's signed-in look is the last check)"
     exit 0
   fi
   # its exit also covers the diagnostic `claude doctor`; the router seat's own probe line is the check
   probe=$("${K[@]}" -n $NS_T exec "$TP" -c web -- env SPECPULSE_SEATS_FILE="$WS/seats.toml" specpulse seat status --db "$WS/app.db" --probe 2>&1) || true
   printf '%s\n' "$probe" | grep -E '^(router|probe router)[: ]' || true
   grep -q "^probe router: passed" <<< "$probe" || die "the router seat's probe did not pass"
-  echo "POSTCHECK OK: LAN /login 200, no failure lines, secrets readable, seat probe passed (the owner's signed-in look is the last check)"
+  echo "POSTCHECK OK: $lan, no failure lines, secrets readable, seat probe passed (the owner's signed-in look is the last check)"
   ;;
 collect)  # read-only: runs-collect.py through BOOT -> $R/<side>.json, and the sha256 the pod computed -> $R/<side>.sha256
   side=${2:-}
@@ -274,17 +277,26 @@ collect)  # read-only: runs-collect.py through BOOT -> $R/<side>.json, and the s
   pod_sha=$(sed -n 's/^sha256 \([0-9a-f]\{64\}\)$/\1/p' "$R/$side.err"); hex64 "$pod_sha" "the pod's digest"
   got=$(sha256sum "$R/$side.json.tmp" | cut -d' ' -f1)
   [ "$got" = "$pod_sha" ] || die "collect $side: the received JSON is not what the pod wrote"
-  mv "$R/$side.json.tmp" "$R/$side.json"; record "$side.sha256" "$pod_sha"
+  # the digest first: a crash between the two leaves no JSON, so the side can simply be collected again
+  record "$side.sha256" "$pod_sha"; mv "$R/$side.json.tmp" "$R/$side.json"
   echo "COLLECT OK $side $pod_sha"
   ;;
 probe)  # read-only: the target pod is found, and clone.py runs there through BOOT (the fallback host's check)
   tgt_pod; tgt free /data 1; echo "PROBE OK $TP"
   ;;
 busy)  # read-only, no lock (crash recovery): may a step still be running in the source, the app or the helper?
+  # Running pods only: no process runs in a Pending, Succeeded or Failed one. A Running pod that cannot be checked fails.
+  # First the step lock: its holder records its pid; while that pid still runs run.sh here, a step is running.
+  if [ -d "$R/lock" ]; then
+    hp=$(cat "$R/lock/pid" 2>/dev/null || true)
+    if ! [[ "$hp" =~ ^[0-9]+$ ]]; then die "the lock has no holder pid: check by hand that no run.sh step runs on this host"
+    elif tr '\0' ' ' < "/proc/$hp/cmdline" 2>/dev/null | grep -q 'run\.sh'; then die "the step holding the lock (pid $hp) is still running on this host"
+    else echo "lock: stale (its holder, pid $hp, is gone)"; fi
+  fi
   b=0
   for spec in "$NS_S $L_S specpulse" "$NS_T $L_T web"; do
     read -r ns lbl c <<< "$spec"
-    names=$(kj -n "$ns" get pod -l "$lbl" | python3 -c 'import json,sys; print(" ".join(i["metadata"]["name"] for i in json.load(sys.stdin)["items"]))') || die "$ns pod listing"
+    names=$(kj -n "$ns" get pod -l "$lbl" | python3 -c 'import json,sys; print(" ".join(i["metadata"]["name"] for i in json.load(sys.stdin)["items"] if i.get("status", {}).get("phase") == "Running"))') || die "$ns pod listing"
     for p in $names; do py "$ns" "$p" "$c" busy || b=1; done
   done
   n=$(kj -n $NS_T get pod --field-selector metadata.name=$HELPER | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["items"]))') || die "helper listing"

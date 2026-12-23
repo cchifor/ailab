@@ -26,7 +26,7 @@ ns=; ctx=none; args=("\$@")
 for ((i=0; i<\${#args[@]}; i++)); do [ "\${args[i]}" = -n ] && ns=\${args[i+1]}; [ "\${args[i]}" = --context ] && ctx=\${args[i+1]}; done
 echo "CTX \$ctx" >> "\$FAKELOG"
 pod() { # \$1 containers (json list) \$2 inits (json list)
-  printf '{"metadata":{"name":"p-%s","uid":"u-%s"},"spec":{"containers":%s,"initContainers":%s},"status":{"phase":"Running","containerStatuses":%s,"initContainerStatuses":%s}}' \
+  printf '{"metadata":{"name":"p-%s","uid":"u-%s"},"spec":{"containers":%s,"initContainers":%s},"status":{"phase":"'"\${PODPHASE:-Running}"'","containerStatuses":%s,"initContainerStatuses":%s}}' \
     "\$ns" "\$ns" "\$(python3 -c "import json,sys; print(json.dumps([{'name':n,'image':'r@$WANT'} for n in json.loads(sys.argv[1])]))" "\$1")" \
     "\$(python3 -c "import json,sys; print(json.dumps([{'name':n,'image':'r@$WANT'} for n in json.loads(sys.argv[1])]))" "\$2")" \
     "\$(python3 -c "import json,sys; print(json.dumps([{'name':n,'imageID':'x@$WANT','ready':True} for n in json.loads(sys.argv[1])]))" "\$1")" \
@@ -158,8 +158,10 @@ expect "cleanup-target, something left: refuses" test "$RC" -ne 0
 expect "cleanup-target, something left: names it" has "ctaged.db"
 # busy: read-only and lock-free, through clone.py in the source, the app and (when it exists) the helper
 stamp=20261215T000048Z; R=$W/clone/run-$stamp; mkdir -p "$R/lock"; export FAKELOG=$W/log-$stamp; : > "$FAKELOG"
+sleep 0 & dead=$!; wait "$dead"; printf '%s' "$dead" > "$R/lock/pid"  # a holder that is gone
 OUT=$(SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" busy 2>&1); RC=$?
 expect "busy with a stale lock: exit 0" test "$RC" -eq 0
+expect "busy: says the lock is stale" has "lock: stale (its holder, pid $dead, is gone)"
 expect "busy: says idle" has "BUSY CHECK: idle"
 expect "busy: leaves the stale lock alone" test -d "$R/lock"
 expect "busy: checks the source and the app" bash -c "grep -q 'BUSY .*-n specpulse exec -i p-specpulse -c specpulse$' '$FAKELOG' && grep -q 'BUSY .*-n specpulse-hosted exec -i p-specpulse-hosted -c web$' '$FAKELOG'"
@@ -170,7 +172,24 @@ expect "busy, a step running: refuses" test "$RC" -ne 0
 expect "busy: names the process" has "busy pid 7 install"
 expect "busy: checks the helper when it exists" grep -q "BUSY .*exec -i specpulse-clone-helper -c helper$" "$FAKELOG"
 expect "busy, refusing: the stale lock stays" test -d "$R/lock"
+# the lock's holder still running on this host, and a lock with no holder recorded
+bash -c 'exec -a run.sh sleep 30' & live=$!; sleep 0.5; printf '%s' "$live" > "$R/lock/pid"
+OUT=$(SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" busy 2>&1); RC=$?
+expect "busy, the lock's holder still runs here: refuses" test "$RC" -ne 0
+expect "busy: names the holder" has "(pid $live) is still running on this host"
+kill "$live"; wait "$live" 2>/dev/null
+rm -f "$R/lock/pid"
+OUT=$(SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" busy 2>&1); RC=$?
+expect "busy, a lock with no holder pid: refuses" test "$RC" -ne 0
+expect "busy: says to check by hand" has "no holder pid"
 rmdir "$R/lock"
+# a step's lock records its pid while it runs, and is released whole
+stamp=20261215T000050Z; R=$W/clone/run-$stamp; mkdir -p "$R"; export FAKELOG=$W/log-$stamp; : > "$FAKELOG"
+OUT=$(SCEN=ok RM=ok STAMP=$stamp bash -c 'bash "$1" cleanup-target & p=$!; wait $p' _ "$W/clone/run.sh" 2>&1); RC=$?
+expect "a locked step releases the lock and its pid file" nolock
+stamp=20261215T000049Z; R=$W/clone/run-$stamp; mkdir -p "$R"; export FAKELOG=$W/log-$stamp; : > "$FAKELOG"
+OUT=$(PODPHASE=Failed SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" busy 2>&1); RC=$?
+expect "busy: pods that are not Running are skipped" bash -c "[ $RC = 0 ] && ! grep -q '^BUSY ' '$FAKELOG'"
 # probe, and KCTX (dsh, the fallback host, runs with KCTX=in-cluster: no --context)
 for c in default in-cluster; do
   if [ "$c" = default ]; then stamp=20261215T000051Z; else stamp=20261215T000052Z; fi

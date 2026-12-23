@@ -1609,7 +1609,7 @@ def fd_links(pid):
     for f in os.listdir(f"/proc/{pid}/fd"):
         try:
             out.append(os.readlink(f"/proc/{pid}/fd/{f}"))
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             pass  # closed meanwhile
     return out
 
@@ -1626,7 +1626,7 @@ def cmd_busy():
         try:
             argv = Path(f"/proc/{p}/cmdline").read_bytes().split(b"\0")
             fds = fd_links(p)
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             continue  # it ended meanwhile
         except PermissionError:
             found.append(f"{p} (unreadable)")
