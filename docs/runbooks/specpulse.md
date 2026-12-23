@@ -83,7 +83,10 @@ See the application repository's `docs/mcp.md` for client configuration and key 
   Keep the LAN admin restriction. A plain unauthenticated POST should return 401 with a Bearer
   challenge and no session cookie. GET should return 405. A 403 indicates origin or proxy issues.
   A 404 indicates the plugin is unavailable. Check the keyring mount and startup configuration.
-- For emergency shutdown set `SPECPULSE_MCP_DISABLED` to `"1"` via GitOps and confirm 404.
+- For emergency shutdown set `SPECPULSE_MCP_DISABLED` to `"1"` via GitOps in the
+  `specpulse` container's Deployment environment patch in
+  `kubernetes/apps/apps/specpulse/kustomization.yaml`. Both #173 and #169 honor this
+  setting. Confirm that the rollout completes and that `/mcp` returns 404.
   Before any restore stop schedulers, block agent access and preserve the current database.
   Use the checked restore script from the same release as the image. An older image without
   the matching restore helper can make routine backups but will refuse the restore.
@@ -92,21 +95,23 @@ See the application repository's `docs/mcp.md` for client configuration and key 
   rows. A malformed block list stops the restore. Replace the external epoch with a fresh random value in the
   encrypted keyring even when restoring an older database. Confirm all old keys are revoked and
   the workspace is disabled before removing the shutdown override. Re-enable and reissue only
-  after reviewing permissions. An image rollback to #163 retains 0033, leaves MCP unavailable
-  and prevents history clearing. Never drop the extra tables or revert to a stale keyring.
+  after reviewing permissions. Never drop the extra tables or revert to a stale keyring.
 
 ### Rolling back after schema 0034
 
-Prefer a forward fix. Never serve post-upgrade data with #169. The older binary can read
-the additive schema but cannot enforce viewer ownership. It also predates the Quality fix
-in #171 and can incorrectly count withdrawn verification evidence as current.
+Prefer a forward fix. Never serve a database upgraded to 0034 with any image older than
+#173. These images cannot enforce viewer ownership. The previous #169 binary can read
+the additive schema but predates the Quality fix in #171 and can incorrectly count
+withdrawn verification evidence as current.
 
-If rollback is unavoidable, block access, set `SPECPULSE_MCP_DISABLED` and stop all writers
-and schedulers. Confirm the lease, calls and queues are clear. Preserve the current state
+If rollback is unavoidable, block access, use the emergency shutdown above and stop all
+writers and schedulers. Confirm the lease, calls and queues are clear. Preserve the current state
 separately. Check backup space and keep the 35Gi PVC. Verify the pre-upgrade 0033 copy
 offline, including its migration history and MCP schema. The #173 startup script does
-not include the full staged schema checks. Use the matching #169 image and chart with
-the verified pre-upgrade copy in an isolated recovery. Follow the restore procedure above,
+not include the full staged schema checks. For an isolated recovery, pair the verified
+pre-upgrade copy with the #169 image and rendered chart pinned in this repository at
+`367e8f1800ed46cc704665fa1de55891d1d97d95` (PR #2618). Keep the emergency shutdown
+override in place throughout recovery. Follow the restore procedure above,
 including fresh epoch rotation. Reconcile later results, withdrawals, configuration and
 revocations before restoring service. Keep MCP blocked until a compatible release is
 running and the policy and key history have been verified.
