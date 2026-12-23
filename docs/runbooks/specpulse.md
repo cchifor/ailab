@@ -47,6 +47,37 @@ Keep backup retention and any separately saved copies intact.
 4. `kubectl kustomize` the directory with a dummy Secret: no `PLACEHOLDER` may remain.
 5. Open the PR. Flux rolls it as a Recreate, and the `backup` init container copies the database before migrations.
 
+### Deploy the full-width Quality report and index (application #182 and #183)
+
+Confirm only the web pod runs a scheduler and the deployment uses Recreate.
+Defer replacement while an analysis, lease, pending request, job or unsettled
+call is active. Check the next scheduled run and backup space as above.
+Confirm there is no staged `/data/restore.db`. Before upgrading from 0034,
+check that `test_results` has `set_id`, `file` and `n`, and that no database object
+already uses the name `test_results_file`.
+
+Recreate stops the previous scheduler before the backup init container checks
+a copy. The new server applies `0035_manifest_files` at startup. Verify the
+index on `test_results(set_id, file, n)`, readiness, the pinned image and the
+HTTPS assets. Compare the MCP policy and key records with the checked
+pre-start backup without printing credentials. In Quality, check that the
+chart spans the width of **Feature sets** and the **Needs attention** card
+is gone. Open a row by name to check the evidence and runtime warnings.
+
+For an application rollback, follow the MCP rollback precautions in the
+application's `docs/mcp.md`. Block MCP access during the rollback,
+repeat the idle and capacity checks and restore only the `images[0].digest`
+line from infrastructure #2633 (`2b50d0048e60bf22185f83f345fd5cf79eb0e3f0`).
+The previous digest is `sha256:ce5a2bfc512033e59e5301e49b649392728f11ec156096c2014916061db4b5a6`.
+That image supports the same MCP access schema. It can run with the additive
+index in place. Keep 0035, the 35Gi PVC, keyring and saved policy. Verify
+readiness, access and key history again before resuming normal traffic.
+
+**Database recovery is separate.** The previous image refuses a staged 0035
+backup. Use an image that supports 0035 for those restores and follow the
+MCP recovery procedure. Restoring a database disables MCP and revokes keys.
+Never delete the migration row or the index to roll back the UI.
+
 ### Verify Quality over time and roll back the release with #178 and #180
 
 After the checked startup backup, confirm the ready pod runs the pinned image.
