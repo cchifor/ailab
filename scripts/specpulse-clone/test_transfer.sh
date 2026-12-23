@@ -25,6 +25,8 @@ cat > "$W/bin/kubectl" <<EOF
 ns=; ctx=none; args=("\$@")
 for ((i=0; i<\${#args[@]}; i++)); do [ "\${args[i]}" = -n ] && ns=\${args[i+1]}; [ "\${args[i]}" = --context ] && ctx=\${args[i+1]}; done
 echo "CTX \$ctx" >> "\$FAKELOG"
+# the lock-holder test: the first call waits here until the test writes to the FIFO (no child process, no orphan)
+if [ -n "\${FAKEBLOCK:-}" ] && [ -p "\$FAKEBLOCK" ]; then read -r _ < "\$FAKEBLOCK"; rm -f "\$FAKEBLOCK"; fi
 pod() { # \$1 containers (json list) \$2 inits (json list)
   printf '{"metadata":{"name":"p-%s","uid":"u-%s"},"spec":{"containers":%s,"initContainers":%s},"status":{"phase":"'"\${PODPHASE:-Running}"'","containerStatuses":%s,"initContainerStatuses":%s}}' \
     "\$ns" "\$ns" "\$(python3 -c "import json,sys; print(json.dumps([{'name':n,'image':'r@$WANT'} for n in json.loads(sys.argv[1])]))" "\$1")" \
@@ -193,17 +195,17 @@ expect "busy: pods that are not Running are skipped" bash -c "[ $RC = 0 ] && ! g
 : > "$FAKELOG"
 OUT=$(HELPERPOD=yes PODPHASE=Failed SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" busy 2>&1); RC=$?
 expect "busy: a terminated helper is not exec'd, and says what replaces it" bash -c "[ $RC = 0 ] && ! grep -q '^BUSY ' '$FAKELOG' && grep -q 'helper pod Failed: nothing runs in it' <<< \"\$1\"" _ "$OUT"
-# a step holds the lock with its own pid while it runs (wait-down polls; the fake never shows the deployment at 0)
+# a step holds the lock with its own pid while it runs: its first kubectl call waits on a FIFO until released. Nothing
+# is killed, so no orphan is left (on dsh, pid 1 never reaps one)
 stamp=20261215T010059Z; R=$W/clone/run-$stamp; mkdir -p "$R"; export FAKELOG=$W/log-$stamp; : > "$FAKELOG"
-SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" wait-down > /dev/null 2>&1 & held=$!
+F=$W/block-$stamp; mkfifo "$F"
+FAKEBLOCK=$F SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" check > /dev/null 2>&1 & held=$!
 for _ in $(seq 50); do [ -s "$R/lock/pid" ] && break; sleep 0.1; done
 expect "a running step records its own pid in the lock" bash -c "[ \"\$(cat '$R/lock/pid')\" = $held ]"
 OUT=$(SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" busy 2>&1); RC=$?
 expect "busy while that step runs: refuses, naming it" bash -c "[ $RC != 0 ] && grep -q '(pid $held) is still running' <<< \"\$1\"" _ "$OUT"
-kill -9 "$held"; wait "$held" 2>/dev/null
-OUT=$(SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" busy 2>&1); RC=$?
-expect "busy after that step was killed: the lock is stale" bash -c "[ $RC = 0 ] && grep -q 'lock: stale' <<< \"\$1\"" _ "$OUT"
-rm -f "$R/lock/pid"; rmdir "$R/lock"
+timeout 20 sh -c "echo go > '$F'"; wait "$held" 2>/dev/null
+expect "that step, released, ends and frees its lock" nolock
 # probe, and KCTX (dsh, the run host, runs with KCTX=in-cluster: no --context)
 for c in default in-cluster; do
   if [ "$c" = default ]; then stamp=20261215T000051Z; else stamp=20261215T000052Z; fi

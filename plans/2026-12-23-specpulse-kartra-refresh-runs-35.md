@@ -159,7 +159,14 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
     - every `python3` in `run.sh` runs isolated;
     - `pre-down` and `helper-up` print their uids;
     - `busy` tells a vanished holder from an unreadable one, and reports a terminated helper instead of exec'ing it;
-    - the `NO_LAN_LOGIN` guard sits at the top of `postcheck`.
+    - the `NO_LAN_LOGIN` guard sits at the top of `postcheck`;
+    - `clone.py busy` skips a zombie (state Z, no other thread). A zombie's fd directory cannot be read, which counted
+      as running. In dsh, whose pid 1 never reaps, four zombies from this round's own test runs made `test_guards`
+      answer busy (18:31Z). The tests no longer leave orphans, and a real zombie is a new case. The kernel gives a
+      zombie's fd directory to root, so the case is a regression test only when not root: as uid 1000 in
+      `python:3.12-slim`, round 9's `clone.py` answers `busy pid N (unreadable)` and this one answers `idle`. The
+      app pods run as uid 10001, so a zombie there would have made recovery's `busy` refuse.
+      `test_guards.py` therefore also runs with `docker run --user 1000:1000`.
 
 ## Carried, and what it means this time
 
@@ -258,7 +265,8 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
      - **Before the online steps, on dsh:**
        - a checkout of its own: the clone at `$m`, in `/dsh-home/.specpulse-refresh-1223/`. Every session in dsh runs
          as the same uid, so no file mode separates them: the checks below do;
-       - the suites, under `env -i` with no `kubectl` reachable (as at 18:16Z above);
+       - the suites, under `env -i` with no `kubectl` reachable (as at 18:16Z above). dsh's pid 1 (node) does not
+         reap orphans, so zombies collect there. `busy` skips a true zombie (round 10), and the tests leave no orphan;
        - `probe`, which must read `PROBE OK`, and `busy`, which must read `BUSY CHECK: idle`;
        - **no other dsh session** during the online steps and the window. The owner is told, and `ps` in the dsh
          container shows none before each step;

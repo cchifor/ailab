@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Round 8 of #2639 (2026-12-23, the run host's RAM defect): clone.py's mkstage, empty and busy; status's before/ and
 rollback-temp fields; runs-collect.py's modes. usage: python3 -I test_guards.py <dir of clone.py, runs-collect.py>
-(python:3.12-slim; busy reads this container's /proc)."""
+(python:3.12-slim, or dsh; busy reads this container's /proc, and a process of another session that it cannot read
+counts as running, by design)."""
 import os
 import subprocess
 import sys
@@ -61,7 +62,8 @@ with tempfile.TemporaryDirectory() as root:
     held = os.path.join(stage, "staged.db")
     procs = {
         "under BOOT": [sys.executable, "-c", "def _boot():\n    pass\nimport time; time.sleep(30)", "0" * 64, "install", "x"],
-        "naming a stage path": ["sh", "-c", f"sleep 30; : '{held}'"],
+        # no grandchild: a killed sh would leave its sleep to pid 1, which on dsh never reaps it (a zombie for good)
+        "naming a stage path": [sys.executable, "-c", "import time; time.sleep(30)", held],
         "holding a stage file open": [sys.executable, "-c", "import os, time; f = open(os.environ['HELD'], 'wb'); time.sleep(30)"],
     }
     for name, argv in procs.items():
@@ -75,6 +77,17 @@ with tempfile.TemporaryDirectory() as root:
     os.path.exists(held) and os.unlink(held)
     rc, out = clone(root, "busy")
     check(rc == 0 and out.strip().endswith("idle"), "busy: idle again", out.strip()[:150])
+    # a zombie: this test's own child, ended and not yet reaped. A regression test only when not root, as dsh (uid 1000)
+    # and the app (uid 10001) run: the kernel gives a zombie's fd directory to root, so root can read it
+    z = subprocess.Popen(["true"])
+    for _ in range(50):
+        time.sleep(0.1)
+        if open(f"/proc/{z.pid}/stat", "rb").read().rsplit(b")", 1)[-1].split()[:1] == [b"Z"]:
+            break
+    zombie = open(f"/proc/{z.pid}/stat", "rb").read().rsplit(b")", 1)[-1].split()[:1] == [b"Z"]
+    rc, out = clone(root, "busy")
+    z.wait()
+    check(zombie and rc == 0 and out.strip().endswith("idle"), "busy: a zombie has ended, it is skipped", out.strip()[:150])
 
 # runs-collect.py: only live and immutable; anything else refuses before opening anything
 rc_py = os.path.join(D, "runs-collect.py")

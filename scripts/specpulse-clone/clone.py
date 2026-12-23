@@ -1617,13 +1617,18 @@ def fd_links(pid):
 def cmd_busy():
     """2026-12-23, read-only (crash recovery): may a step of this procedure still be running in this container? Any
     other process that runs under run.sh's bootstrap, names a stage path (the transfer's receiver) or holds a file under
-    one open. A process whose details cannot be read counts as running."""
+    one open. A process whose details cannot be read counts as running. A zombie (state Z, no other thread) has ended:
+    it runs nothing and holds no file, and its fd directory cannot be read, so it is skipped. Containers whose pid 1 is
+    not an init (dsh's is node; the app's is Python) keep orphans as zombies for good."""
     me, mark = os.getpid(), str(DATA) + "/.clone-"
     found = []
     for p in sorted((x for x in os.listdir("/proc") if x.isdigit()), key=int):
         if int(p) == me:
             continue
         try:
+            state = Path(f"/proc/{p}/stat").read_bytes().rsplit(b")", 1)[-1].split()[:1]
+            if state == [b"Z"] and len(os.listdir(f"/proc/{p}/task")) <= 1:
+                continue  # a zombie
             argv = Path(f"/proc/{p}/cmdline").read_bytes().split(b"\0")
             fds = fd_links(p)
         except (FileNotFoundError, ProcessLookupError):

@@ -68,7 +68,7 @@ helper_ok() {
 # 2026-12-23 (plan 2026-12-23, rounds 7 and 9): a script streamed into a pod runs there only if the pod's own sha256 of
 # the bytes it received is the reviewed file's. A changed byte on the way, or in the run host's copy (dsh's home volume
 # is shared with its other sessions), refuses instead of running changed code. test_boot.py pins these to the files and runs BOOT.
-CLONE_SHA256=a87dc77244097284a612de57a2ded627f3a40168ce2871503627b9ab901079a0
+CLONE_SHA256=e520b06a5b4b7f7967ec8c60e7cee5e460e337d1aac82db460bf2de08b810b46
 COLLECT_SHA256=2bed27fd4a0079b98b875d125e39b68c6f5514d2d04b6cd7e36a52d8c195f3bb
 # BOOT runs the received bytes as `python -` would: sys.argv ["-", ...], __name__ "__main__", __file__ "<stdin>".
 BOOT='def _boot():
@@ -295,7 +295,7 @@ busy)  # read-only, no lock (crash recovery): may a step still be running in the
     elif [ ! -e "/proc/$hp" ]; then echo "lock: stale (its holder, pid $hp, is gone)"
     elif ! cl=$( { tr '\0' ' ' < "/proc/$hp/cmdline"; } 2>/dev/null ); then die "the lock's holder pid $hp exists but cannot be read: check by hand"
     elif grep -q 'run\.sh' <<< "$cl"; then die "the step holding the lock (pid $hp) is still running on this host"
-    else echo "lock: stale (pid $hp now runs something else: ${cl:0:60})"; fi
+    else echo "lock: stale (pid $hp no longer runs run.sh${cl:+; it now runs: ${cl:0:60}})"; fi
   fi
   b=0
   for spec in "$NS_S $L_S specpulse" "$NS_T $L_T web"; do
