@@ -39,8 +39,22 @@ if [[ " \$* " == *" get pod "* ]]; then
     if [ "\${HELPERPOD:-}" = yes ]; then printf '{"items":[%s]}' "\$(pod '["helper"]' '[]')"; else printf '{"items":[]}'; fi
     exit 0
   fi
+  if [[ " \$* " == *" specpulse-clone-helper "* ]]; then  # the helper pod by its name (helper_ok, decide, status)
+    [ "\${HELPERPOD:-}" = yes ] || { echo 'Error from server (NotFound): pods "specpulse-clone-helper" not found' >&2; exit 1; }
+    printf '%s' "\$(pod '["helper"]' '[]')"; exit 0
+  fi
+  if [ "\${WINDOW:-}" = yes ] && [ "\$ns" = specpulse-hosted ]; then  # the app at 0: no app pod; the helper, if any
+    if [[ " \$* " == *" -l "* ]]; then printf '{"items":[]}'
+    elif [ "\${HELPERPOD:-}" = yes ]; then printf '{"items":[%s]}' "\$(pod '["helper"]' '[]')"; else printf '{"items":[]}'; fi
+    exit 0
+  fi
   if [ "\$ns" = specpulse ]; then p=\$(pod '["specpulse"]' '[]'); else p=\$(pod '["web","provision"]' '["prepare"]'); fi
   if [[ " \$* " == *" -l "* ]]; then printf '{"items":[%s]}' "\$p"; else printf '%s' "\$p"; fi
+  exit 0
+fi
+if [[ " \$* " == *" get deploy "* ]]; then  # the app Deployment: at 0 in the window
+  if [ "\${WINDOW:-}" = yes ]; then printf '{"metadata":{"generation":2},"spec":{"replicas":0},"status":{"observedGeneration":2}}'
+  else printf '{"metadata":{"generation":1},"spec":{"replicas":1},"status":{"observedGeneration":1,"replicas":1}}'; fi
   exit 0
 fi
 # exec: the command after --
@@ -87,6 +101,9 @@ case "\${cmd[0]}" in
         [ "\${EMPTY:-ok}" = left ] && { echo "REFUSE: left: in the stage ['ctaged.db'], beside it []"; exit 2; }; echo stage empty ;;
       busy) echo "BUSY \${args[*]:0:i}" >> "\$FAKELOG"
         [ "\${BUSY:-}" = "\$ns" ] && { echo "busy pid 7 install"; echo "REFUSE: 1 process(es) of this procedure may still be running"; exit 2; }; echo idle ;;
+      status) echo "\${STATUS:-phase none | workspace db: neither (changed or migrated) | sidecars [] | before/ no | rollback temp no}" ;;
+      pending) echo "nothing pending" ;;
+      install) echo "INSTALL OK $D0" ;;
       *) echo "unexpected clone.py command \${cmd[1]}" >&2; exit 9 ;;
     esac ;;
   *) echo "unexpected exec \${cmd[*]}" >&2; exit 9 ;;
@@ -204,8 +221,28 @@ for _ in $(seq 50); do [ -s "$R/lock/pid" ] && break; sleep 0.1; done
 expect "a running step records its own pid in the lock" bash -c "[ \"\$(cat '$R/lock/pid')\" = $held ]"
 OUT=$(SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" busy 2>&1); RC=$?
 expect "busy while that step runs: refuses, naming it" bash -c "[ $RC != 0 ] && grep -q '(pid $held) is still running' <<< \"\$1\"" _ "$OUT"
-timeout 20 sh -c "echo go > '$F'"; wait "$held" 2>/dev/null
-expect "that step, released, ends and frees its lock" nolock
+timeout 20 sh -c "echo go > '$F'"; rel=$?
+for _ in $(seq 100); do kill -0 "$held" 2>/dev/null || break; sleep 0.1; done
+if kill -0 "$held" 2>/dev/null; then ended=no; kill "$held"; else ended=yes; fi
+wait "$held" 2>/dev/null
+expect "that step, released, ends and frees its lock" bash -c "[ $rel = 0 ] && [ $ended = yes ] && [ ! -e '$R/lock' ]"
+# busy on the run host itself (round 11): a run.sh step or a kubectl still running here refuses, with no lock at all
+stamp=20261215T010058Z; R=$W/clone/run-$stamp; mkdir -p "$R"; export FAKELOG=$W/log-$stamp
+for name in kubectl run.sh; do
+  : > "$FAKELOG"
+  bash -c "exec -a $name sleep 30" & lp=$!; sleep 0.5
+  OUT=$(SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" busy 2>&1); RC=$?
+  kill "$lp"; wait "$lp" 2>/dev/null
+  expect "busy: a $name still running on this host refuses, before any pod" bash -c "[ $RC != 0 ] && grep -q 'local: $lp $name' <<< \"\$1\" && ! grep -q '^BUSY ' '$FAKELOG'" _ "$OUT"
+done
+# busy: a phase that cannot say whether anything runs refuses
+for ph in Pending Unknown; do
+  : > "$FAKELOG"
+  OUT=$(PODPHASE=$ph SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" busy 2>&1); RC=$?
+  expect "busy: a $ph pod refuses" bash -c "[ $RC != 0 ] && grep -q 'phase $ph: cannot tell' <<< \"\$1\" && ! grep -q '^BUSY ' '$FAKELOG'" _ "$OUT"
+done
+OUT=$(HELPERPOD=yes PODPHASE=Unknown SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" busy 2>&1); RC=$?
+expect "busy: a helper of unknown phase refuses" bash -c "[ $RC != 0 ] && grep -q 'helper pod phase Unknown: cannot tell' <<< \"\$1\"" _ "$OUT"
 # probe, and KCTX (dsh, the run host, runs with KCTX=in-cluster: no --context)
 for c in default in-cluster; do
   if [ "$c" = default ]; then stamp=20261215T000051Z; else stamp=20261215T000052Z; fi
@@ -246,8 +283,53 @@ OUT=$(SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" compare live-staged 2>&1
 expect "compare: a JSON changed since its collection refuses" bash -c "[ $RC != 0 ] && grep -q 'live.json is not the collected bytes' <<< \"\$1\"" _ "$OUT"
 cp "$W/live.keep" "$R/live.json"
 OUT=$(SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" compare final 2>&1); RC=$?
+expect "compare final without the outcome clone: refuses" bash -c "[ $RC != 0 ] && grep -q 'recorded outcome is none' <<< \"\$1\"" _ "$OUT"
+printf clone > "$R/outcome"
+OUT=$(SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" compare final 2>&1); RC=$?
 expect "compare final without hosted: refuses" bash -c "[ $RC != 0 ] && grep -q 'no hosted collection' <<< \"\$1\"" _ "$OUT"
+OUT=$(COLLECT=ok SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" collect hosted 2>&1); RC=$?
+expect "collect hosted: exit 0" test "$RC" -eq 0
+cp "$W/clone/runs-compare.py" "$W/rc.keep"; printf '\n' >> "$W/clone/runs-compare.py"
+OUT=$(SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" compare final 2>&1); RC=$?
+expect "compare final: a changed runs-compare.py refuses" bash -c "[ $RC != 0 ] && grep -q 'runs-compare.py is not the reviewed file' <<< \"\$1\"" _ "$OUT"
+cp "$W/rc.keep" "$W/clone/runs-compare.py"
 expect "compare: lock released" nolock
+# decide (round 11): the outcome from the current state, recorded before #2643 is submitted; never from a log
+dec() { stamp=20261215T0101${1}Z; R=$W/clone/run-$stamp; mkdir -p "$R"; printf '%s' "$D0" > "$R/d0"; printf '%s' "$D0" > "$R/transfer-ok"
+  export FAKELOG=$W/log-$stamp; : > "$FAKELOG"; }
+dec 01
+OUT=$(WINDOW=yes SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" decide 2>&1); RC=$?
+expect "decide, install never started, no helper: original" bash -c "[ $RC = 0 ] && [ \"\$(cat '$R/outcome')\" = original ] && grep -q 'DECIDE OK original' <<< \"\$1\"" _ "$OUT"
+OUT=$(WINDOW=yes SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" decide 2>&1); RC=$?
+expect "decide twice: refuses" bash -c "[ $RC != 0 ] && grep -q 'outcome already recorded' <<< \"\$1\"" _ "$OUT"
+OUT=$(SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" postcheck 2>&1); RC=$?
+expect "postcheck with the outcome original: refuses" bash -c "[ $RC != 0 ] && grep -q 'postcheck is for the clone' <<< \"\$1\"" _ "$OUT"
+dec 02; printf '%s' "$D0" > "$R/install-started"
+OUT=$(WINDOW=yes SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" decide 2>&1); RC=$?
+expect "decide, install started, no helper: refuses, records nothing" bash -c "[ $RC != 0 ] && [ ! -e '$R/outcome' ] && grep -q 'install was started' <<< \"\$1\"" _ "$OUT"
+dec 03
+OUT=$(SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" decide 2>&1); RC=$?
+expect "decide with the app up: refuses, records nothing" bash -c "[ $RC != 0 ] && [ ! -e '$R/outcome' ] && grep -q 'deployment not at 0' <<< \"\$1\"" _ "$OUT"
+i=4
+for st in "clone|phase published | workspace db: clone | sidecars [] | before/ yes | rollback temp no" \
+          "original|phase rolled-back | workspace db: original | sidecars [] | before/ yes | rollback temp no" \
+          "original|phase none | workspace db: original | sidecars [] | before/ yes | rollback temp no" \
+          "-|phase published | workspace db: clone | sidecars [] | before/ yes | rollback temp yes" \
+          "-|phase publishing | workspace db: clone | sidecars [] | before/ yes | rollback temp no" \
+          "-|phase published | workspace db: clone | sidecars ['-wal'] | before/ yes | rollback temp no" \
+          "-|phase published | workspace db: original | sidecars [] | before/ yes | rollback temp no"; do
+  want=${st%%|*}; line=${st#*|}
+  dec "$(printf %02d $i)"; i=$((i + 1)); printf '%s' "$D0" > "$R/install-started"; printf u-specpulse-hosted > "$R/helper-uid"
+  OUT=$(WINDOW=yes HELPERPOD=yes STATUS="$line" SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" decide 2>&1); RC=$?
+  if [ "$want" = - ]; then expect "decide refuses: $line" bash -c "[ $RC != 0 ] && [ ! -e '$R/outcome' ] && grep -q 'not a complete clone or original state' <<< \"\$1\"" _ "$OUT"
+  else expect "decide: $line -> $want" bash -c "[ $RC = 0 ] && [ \"\$(cat '$R/outcome')\" = $want ]"; fi
+done
+dec 20; printf u-specpulse-hosted > "$R/helper-uid"
+OUT=$(WINDOW=yes HELPERPOD=yes SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" install 2>&1); RC=$?
+expect "install records install-started before it runs" bash -c "[ $RC = 0 ] && [ \"\$(cat '$R/install-started')\" = '$D0' ]"
+dec 21; printf clone > "$R/outcome"; printf u-specpulse-hosted > "$R/helper-uid"
+OUT=$(WINDOW=yes HELPERPOD=yes SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" rollback 2>&1); RC=$?
+expect "rollback after decide: refuses (an owner decision)" bash -c "[ $RC != 0 ] && grep -q 'an outcome is recorded' <<< \"\$1\"" _ "$OUT"
 # scan needs SCAN_PRIOR (2026-12-20): unset, empty or blank refuses before reaching a pod, and records nothing
 fresh() { n=$((n + 1)); stamp=20261215T0000${n}Z; R=$W/clone/run-$stamp; mkdir -p "$R"; printf '%s' "$D0" > "$R/d0"
   export FAKELOG=$W/log-$stamp; : > "$FAKELOG"; }

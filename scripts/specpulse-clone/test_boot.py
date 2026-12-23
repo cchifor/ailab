@@ -23,9 +23,10 @@ def sha(p):
     return hashlib.sha256(open(os.path.join(D, p), "rb").read()).hexdigest()
 
 
-pins = dict(re.findall(r"^(CLONE_SHA256|COLLECT_SHA256)=([0-9a-f]{64})$", RUN, re.M))
+pins = dict(re.findall(r"^(CLONE_SHA256|COLLECT_SHA256|COMPARE_SHA256)=([0-9a-f]{64})$", RUN, re.M))
 check(pins.get("CLONE_SHA256") == sha("clone.py"), "pin: CLONE_SHA256 is clone.py's sha256", pins.get("CLONE_SHA256"))
 check(pins.get("COLLECT_SHA256") == sha("runs-collect.py"), "pin: COLLECT_SHA256 is runs-collect.py's sha256")
+check(pins.get("COMPARE_SHA256") == sha("runs-compare.py"), "pin: COMPARE_SHA256 is runs-compare.py's sha256")
 m = re.search(r"^BOOT='(.*?)'$", RUN, re.M | re.S)
 check(bool(m) and "'" not in m.group(1), "BOOT is one single-quoted block")
 BOOT = m.group(1)

@@ -88,6 +88,21 @@ with tempfile.TemporaryDirectory() as root:
     rc, out = clone(root, "busy")
     z.wait()
     check(zombie and rc == 0 and out.strip().endswith("idle"), "busy: a zombie has ended, it is skipped", out.strip()[:150])
+    # a zombie leader whose other thread still runs (the main thread left through pthread_exit): running, as root too
+    code = ("import ctypes, threading, time; threading.Thread(target=time.sleep, args=(30,)).start(); time.sleep(0.2); "
+            "ctypes.CDLL(None).pthread_exit(None)")
+    zl = subprocess.Popen([sys.executable, "-c", code])
+    for _ in range(50):
+        time.sleep(0.1)
+        f = open(f"/proc/{zl.pid}/stat", "rb").read().rsplit(b")", 1)[-1].split()
+        if f[0] == b"Z":
+            break
+    leader = f[0] == b"Z" and int(f[17]) > 1
+    rc, out = clone(root, "busy")
+    zl.kill()
+    zl.wait()
+    check(leader and rc == 2 and f"busy pid {zl.pid} (a zombie leader with live threads)" in out,
+          "busy: a zombie leader with a live thread counts as running", out.strip()[:150])
 
 # runs-collect.py: only live and immutable; anything else refuses before opening anything
 rc_py = os.path.join(D, "runs-collect.py")

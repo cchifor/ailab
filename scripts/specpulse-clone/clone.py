@@ -1617,18 +1617,21 @@ def fd_links(pid):
 def cmd_busy():
     """2026-12-23, read-only (crash recovery): may a step of this procedure still be running in this container? Any
     other process that runs under run.sh's bootstrap, names a stage path (the transfer's receiver) or holds a file under
-    one open. A process whose details cannot be read counts as running. A zombie (state Z, no other thread) has ended:
+    one open. A process whose details cannot be read counts as running. A zombie whose stat shows one thread has ended:
     it runs nothing and holds no file, and its fd directory cannot be read, so it is skipped. Containers whose pid 1 is
-    not an init (dsh's is node; the app's is Python) keep orphans as zombies for good."""
+    not an init (dsh's is node; the app's is Python) keep orphans as zombies for good. A zombie leader whose other
+    threads still run counts as running: its own fd directory and cmdline say nothing about theirs."""
     me, mark = os.getpid(), str(DATA) + "/.clone-"
     found = []
     for p in sorted((x for x in os.listdir("/proc") if x.isdigit()), key=int):
         if int(p) == me:
             continue
         try:
-            state = Path(f"/proc/{p}/stat").read_bytes().rsplit(b")", 1)[-1].split()[:1]
-            if state == [b"Z"] and len(os.listdir(f"/proc/{p}/task")) <= 1:
-                continue  # a zombie
+            st = Path(f"/proc/{p}/stat").read_bytes().rsplit(b")", 1)[-1].split()
+            if st[:1] == [b"Z"]:  # st[17] is stat field 20, num_threads, from the same read
+                if st[17:18] != [b"1"]:
+                    found.append(f"{p} (a zombie leader with live threads)")
+                continue
             argv = Path(f"/proc/{p}/cmdline").read_bytes().split(b"\0")
             fds = fd_links(p)
         except (FileNotFoundError, ProcessLookupError):

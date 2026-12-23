@@ -7,7 +7,9 @@
 #   CLONE_DIR defaults to this script's own directory, which must be writable: step records go to $CLONE_DIR/run-$STAMP.
 #   On 2026-12-14 it ran from a scratch copy mounted at /s/sp3/clone.
 #   online (app up):    check | snapshot | scan | transfer | precheck | pre-down
-#   window (app at 0):  wait-down | helper-up | sanitize | smoke | install | status | rollback | helper-down
+#   window (app at 0):  wait-down | helper-up | sanitize | smoke | install | status | decide | rollback | helper-down
+#                       (decide records which database the app will serve: #2643's gate, and what every step after it
+#                       follows; it reads the current status, never a log)
 #   after (app up):     wait-up | postcheck | cleanup | cleanup-source | cleanup-target (a failed transfer only)
 #   any time:           collect live|staged|hosted (runs-collect.py; staged after transfer, hosted with the app up)
 #                       probe | busy (read-only, no step lock: busy answers while a crashed step's lock is still there)
@@ -68,8 +70,10 @@ helper_ok() {
 # 2026-12-23 (plan 2026-12-23, rounds 7 and 9): a script streamed into a pod runs there only if the pod's own sha256 of
 # the bytes it received is the reviewed file's. A changed byte on the way, or in the run host's copy (dsh's home volume
 # is shared with its other sessions), refuses instead of running changed code. test_boot.py pins these to the files and runs BOOT.
-CLONE_SHA256=e520b06a5b4b7f7967ec8c60e7cee5e460e337d1aac82db460bf2de08b810b46
+CLONE_SHA256=595b739959439f75fb7fee99271987ab62536e2a57ba1ab15ccb5132eb71fb38
 COLLECT_SHA256=2bed27fd4a0079b98b875d125e39b68c6f5514d2d04b6cd7e36a52d8c195f3bb
+# runs-compare.py runs here, on the run host: compare final checks it, and clone.py it imports, first
+COMPARE_SHA256=e213ee8c1aa0dd83eb6a4081ec8981a2b711ccb3665598af4af9bbf93cf57763
 # BOOT runs the received bytes as `python -` would: sys.argv ["-", ...], __name__ "__main__", __file__ "<stdin>".
 BOOT='def _boot():
     import hashlib, sys, __main__
@@ -209,11 +213,37 @@ helper-up)
   ;;
 sanitize) need transfer-ok; hlp pending; hlp sanitize "$STAGE/staged.db" "$STAGE/sanitized.db" "$STAGE/manifest.json" "$(cat "$R/d0")" ;;
 smoke)    need transfer-ok; hlp smoke "$STAGE" ;;
-install)  need transfer-ok; hlp pending; hlp install "$STAGE" ;;
+install)  # install-started (synced) first: decide trusts "the workspace was never written" only without it
+  need transfer-ok; hlp pending
+  record install-started "$(cat "$R/d0")"; sync "$R/install-started" "$R" 2>/dev/null || sync
+  hlp install "$STAGE" ;;
 status)   # read-only: through the helper while it exists, else through the running app's web container
   if [ -s "$R/helper-uid" ] && "${K[@]}" -n $NS_T get pod $HELPER >/dev/null 2>&1; then hlp status "$STAGE"
   else tgt_pod; tgt status "$STAGE"; fi ;;
-rollback) hlp rollback "$STAGE" ;;
+decide)  # in the window, before #2643 is submitted: the outcome from the current state, never from a log
+  need transfer-ok
+  [ ! -e "$R/outcome" ] || die "outcome already recorded: $(cat "$R/outcome") (changing it is an owner decision)"
+  if [ -s "$R/helper-uid" ] && "${K[@]}" -n $NS_T get pod $HELPER >/dev/null 2>&1; then helper_ok; h=1; else exclusive -; h=0; fi
+  if [ ! -e "$R/install-started" ]; then
+    out=original; why="install never started for this STAMP: the workspace was not written"
+  elif [ "$h" = 1 ]; then
+    st=$(py $NS_T $HELPER helper status "$STAGE") || { echo "$st"; die "status"; }
+    echo "$st"
+    case "$st" in
+      "phase published | workspace db: clone | sidecars [] | before/ yes | rollback temp no") out=clone ;;
+      "phase none | workspace db: original | sidecars [] | before/ yes | rollback temp no"|\
+      "phase none | workspace db: original | sidecars [] | before/ no | rollback temp no"|\
+      "phase rolled-back | workspace db: original | sidecars [] | before/ yes | rollback temp no") out=original ;;
+      *) die "not a complete clone or original state: stop and decide (the app stays at 0)" ;;
+    esac
+    why="status: $st"
+  else die "install was started for this STAMP: helper-up (the app at 0), then decide from status"; fi
+  record outcome "$out"; sync "$R/outcome" "$R" 2>/dev/null || sync
+  echo "DECIDE OK $out ($why)"
+  ;;
+rollback)
+  [ ! -e "$R/outcome" ] || die "an outcome is recorded ($(cat "$R/outcome")): a rollback now is an owner decision (remove the record by hand first)"
+  hlp rollback "$STAGE" ;;
 helper-down)
   "${K[@]}" -n $NS_T delete pod $HELPER --wait=true --timeout=120s
   echo "HELPER DOWN"
@@ -230,6 +260,7 @@ wait-up)
   kj -n $NS_T get pod -l $L_T | python3 -I -B "$D/podcheck.py" ready-new "$old"
   ;;
 postcheck)
+  [ "$(cat "$R/outcome" 2>/dev/null)" = clone ] || die "postcheck is for the clone: the recorded outcome is $(cat "$R/outcome" 2>/dev/null || echo none)"
   [ "${NO_LAN_LOGIN:-}" != 1 ] || [ "${KCTX:-}" = in-cluster ] || die "NO_LAN_LOGIN=1 is for the in-cluster run host only"
   tgt_pod
   uid= started=
@@ -287,7 +318,7 @@ probe)  # read-only: the target pod is found, and clone.py runs there through BO
   tgt_pod; tgt free /data 1; echo "PROBE OK $TP"
   ;;
 busy)  # read-only, no lock (crash recovery): may a step still be running in the source, the app or the helper?
-  # Running pods only: no process runs in a Pending, Succeeded or Failed one. A Running pod that cannot be checked fails.
+  # Running pods are checked; Succeeded and Failed ones have ended; any other phase cannot say, so it refuses.
   # First the step lock: its holder records its pid; while that pid still runs run.sh here, a step is running.
   if [ -d "$R/lock" ]; then
     hp=$(cat "$R/lock/pid" 2>/dev/null || true)
@@ -297,16 +328,27 @@ busy)  # read-only, no lock (crash recovery): may a step still be running in the
     elif grep -q 'run\.sh' <<< "$cl"; then die "the step holding the lock (pid $hp) is still running on this host"
     else echo "lock: stale (pid $hp no longer runs run.sh${cl:+; it now runs: ${cl:0:60}})"; fi
   fi
+  # Then this host: a killed step can leave a kubectl whose remote exec has not started, which no pod shows.
+  python3 -I -B "$D/podcheck.py" local < /dev/null || die "a run.sh step or a kubectl may still run on this host (above): wait, then busy again"
   b=0
   for spec in "$NS_S $L_S specpulse" "$NS_T $L_T web"; do
     read -r ns lbl c <<< "$spec"
-    names=$(kj -n "$ns" get pod -l "$lbl" | python3 -I -c 'import json,sys; print(" ".join(i["metadata"]["name"] for i in json.load(sys.stdin)["items"] if i.get("status", {}).get("phase") == "Running"))') || die "$ns pod listing"
-    for p in $names; do py "$ns" "$p" "$c" busy || b=1; done
+    pods=$(kj -n "$ns" get pod -l "$lbl" | python3 -I -c 'import json,sys; print(" ".join(i["metadata"]["name"] + "=" + (i.get("status", {}).get("phase") or "none") for i in json.load(sys.stdin)["items"]))') || die "$ns pod listing"
+    for e in $pods; do
+      case "${e#*=}" in
+        Running) py "$ns" "${e%%=*}" "$c" busy || b=1 ;;
+        Succeeded|Failed) echo "$ns pod ${e%%=*} ${e#*=}: its containers have ended" ;;
+        *) echo "$ns pod ${e%%=*} phase ${e#*=}: cannot tell whether anything runs there"; b=1 ;;
+      esac
+    done
   done
-  hs=$(kj -n $NS_T get pod --field-selector metadata.name=$HELPER | python3 -I -c 'import json,sys; print(" ".join(i.get("status", {}).get("phase", "?") for i in json.load(sys.stdin)["items"]))') || die "helper listing"
+  hs=$(kj -n $NS_T get pod --field-selector metadata.name=$HELPER | python3 -I -c 'import json,sys; print(" ".join((i.get("status", {}).get("phase") or "none") for i in json.load(sys.stdin)["items"]))') || die "helper listing"
   for ph in $hs; do
-    if [ "$ph" = Running ]; then py $NS_T $HELPER helper busy || b=1
-    else echo "helper pod $ph: nothing runs in it (before #2643: helper-down, then helper-up, replaces it)"; fi
+    case "$ph" in
+      Running) py $NS_T $HELPER helper busy || b=1 ;;
+      Succeeded|Failed) echo "helper pod $ph: nothing runs in it (before #2643: helper-down, then helper-up, replaces it)" ;;
+      *) echo "helper pod phase $ph: cannot tell whether anything runs there"; b=1 ;;
+    esac
   done
   [ "$b" = 0 ] || die "a step may still be running, or a pod could not be checked (above): wait, then busy again"
   echo "BUSY CHECK: idle"
@@ -318,7 +360,11 @@ compare)  # on the run host: each JSON must still be the bytes the pod digested,
     live-staged) chk live; chk staged
       python3 -I -c 'import json,sys; a,b=(json.load(open(f)) for f in sys.argv[1:]); sys.exit(0 if all(a[k]==b[k] for k in ("runs","children")) else 1)' "$R/live.json" "$R/staged.json" || die "live and staged differ (runs or children)"
       echo "COMPARE OK live = staged (runs, children)" ;;
-    final) chk live; chk staged; chk hosted
+    final)
+      [ "$(cat "$R/outcome" 2>/dev/null)" = clone ] || die "compare final is for the clone: the recorded outcome is $(cat "$R/outcome" 2>/dev/null || echo none)"
+      [ "$(sha256sum < "$D/clone.py" | cut -d' ' -f1)" = "$CLONE_SHA256" ] || die "clone.py is not the reviewed file"
+      [ "$(sha256sum < "$D/runs-compare.py" | cut -d' ' -f1)" = "$COMPARE_SHA256" ] || die "runs-compare.py is not the reviewed file"
+      chk live; chk staged; chk hosted
       python3 -I -B "$D/runs-compare.py" "$R/live.json" "$R/staged.json" "$R/hosted.json" 35 33 || die "runs-compare"
       echo "COMPARE OK final" ;;
     *) die "compare live-staged|final" ;;

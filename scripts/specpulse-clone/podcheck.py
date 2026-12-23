@@ -5,6 +5,8 @@
   claims <allowed-uid|->                  no pod but <allowed-uid> mounts the control or customers claim -> prints count
   ready-new <old-uid>                     the label's listing: exactly one pod, new uid, as `pod web,provision prepare`,
                                           and web without a restart -> prints "uid startTime"
+  local                                   (no stdin) this host: no other process names run.sh or is a kubectl; this
+                                          process's own ancestors are not counted, nor zombies with one thread
 """
 import json
 import sys
@@ -49,7 +51,7 @@ def check_pod(p, containers, inits, no_restarts=()):
 
 
 mode, args = sys.argv[1], sys.argv[2:]
-doc = json.load(sys.stdin)
+doc = None if mode == "local" else json.load(sys.stdin)
 if mode == "pod":
     inits = None if args[1] == "-" else [x for x in args[1].split(",") if x]
     print(check_pod(doc, args[0].split(","), inits))
@@ -73,5 +75,40 @@ elif mode == "ready-new":
     uid = check_pod(items[0], ["web", "provision"], ["prepare"], no_restarts=("web",))  # web opens the clone
     uid != args[0] or fail("the old pod")
     print(uid, items[0]["status"]["startTime"])
+elif mode == "local":
+    # 2026-12-23 (round 11), crash recovery on the run host: a killed step can leave a local kubectl whose remote exec
+    # has not started, which no pod shows. With no other session on the run host, nothing else names these.
+    import os
+
+    def stat(p):
+        return open(f"/proc/{p}/stat", "rb").read().rsplit(b")", 1)[-1].split()
+
+    anc, p = set(), os.getpid()
+    while p > 0 and p not in anc:  # pid 1 too, when it is an ancestor (a container whose pid 1 runs the step)
+        anc.add(p)
+        try:
+            p = int(stat(p)[1])
+        except (OSError, ValueError, IndexError):
+            break
+    found = []
+    for q in sorted((x for x in os.listdir("/proc") if x.isdigit()), key=int):
+        if int(q) in anc:
+            continue
+        try:
+            st = stat(q)
+            argv = open(f"/proc/{q}/cmdline", "rb").read().split(b"\0")
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except PermissionError:
+            found.append(f"{q} (unreadable)")
+            continue
+        if st[:1] == [b"Z"] and st[17:18] == [b"1"]:
+            continue  # a zombie: it has ended
+        hit = [a for a in argv if os.path.basename(a) in (b"run.sh", b"kubectl") or b"run.sh " in a]
+        hit and found.append(f"{q} {os.path.basename(hit[0]).decode(errors='replace')[:40]}")
+    for f in found:
+        print("local:", f)
+    found and fail(f"{len(found)} run.sh step(s) or kubectl process(es) still run on this host")
+    print("local: none")
 else:
     fail("mode")
