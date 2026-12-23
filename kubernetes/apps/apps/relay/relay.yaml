@@ -149,8 +149,8 @@ spec:
       # No pre-roll backup SET for v0.28.0: skipped on the release driver's "no backup", the owner's standing rule of
       #   2026-12-22. Same schema 125, no migration, and the hub gains no new write path (#1028 is read-only; #1026's
       #   repair runs only as a separate operator Job). Every hub Pod start still runs the backup-database init
-      #   (backup.yaml) before migrate. The v0.27.0 set below (20261222T225139Z-ed22063b, Velero 584/584) stays the
-      #   latest coordinated Relay backup set.
+      #   (backup.yaml) before migrate. The two v0.27.0 pre-roll sets below (2026-12-22 22:51Z and 23:40Z) are
+      #   historical; the 23:40Z set is the newer of the two.
       # REQUIRED before the first repair-start-jobs apply batch (relay #1026): a new coordinated backup SET with its
       #   Velero copy, VERIFIED, its ID recorded on relay #1011 before apply.
       # The older v0.27.0 rollback below applies only when going further back.
@@ -169,9 +169,11 @@ spec:
       #   after a revert. No rule reads holders_parked.
       # Pre-roll backup SET for v0.27.0 (2026-12-22): set 20261222T225139Z-ed22063b-c831-418d-905b-fdbdf004a9c6
       #   (VERIFIED, COMPLETE 2026-12-22T22:52:08Z) and its Velero copy relay-preroll-v0270-20261222-2252 (584/584,
-      #   kept to 2027-01-21), taken as the default because the release driver passed no "no backup". It is the
-      #   latest coordinated Relay backup set. Every hub Pod start also runs the backup-database init (backup.yaml)
-      #   before migrate.
+      #   kept to 2027-01-21), taken as the default because the release driver passed no "no backup". A second
+      #   pre-roll set followed: 20261222T234040Z-49dbf6e0-6ed1-4c2a-840d-e71f09d7c78d (VERIFIED, COMPLETE
+      #   2026-12-22T23:41:15Z) and its Velero copy relay-preroll-v0270-20261222-2341 (601/601, kept to 2027-01-21;
+      #   ailab #2622 comment 197756). Both are historical pre-roll sets. Every hub Pod start also runs the
+      #   backup-database init (backup.yaml) before migrate.
       # The older v0.26.4 rollback below applies only when going further back.
       # Rollback from v0.26.4: a HUB-ONLY revert. Settle pending final uploads, seals and transitions, then revert
       #   the three CP image pins, both hub annotations (chifor.me/release, chifor.me/source-commit) and the
@@ -729,11 +731,12 @@ spec:
       # release v0.28.0 / run 205327; HUB ONLY; schema 1..125 unchanged (no migration; PostgreSQL >=14).
       # Start-job repair command (relay #1026, #1011): node dist/scripts/repair-start-jobs.js, run only as an
       # operator Job with owner-approved input (relay docs/runbooks/start-job-repair.md); the hub never runs it.
+      # A new VERIFIED backup set with its Velero copy is REQUIRED before its first apply (see the rollback block).
       # Health follow-ups (relay #1028): holders_parked in the console, and the oldest-omitted-recipient gauge that
       # ailab #2616 alerts on (per-recipient series limit 10 to 9, at most 160 samples).
       # Carried from v0.27.0 (relay #1025, #1023, #1022): ended cluster agents retire automatically after a 10-minute
       # grace (an agent not live at a tenant's first sweep only through the operator's list with owner approval);
-      # launches whose holder session ended settle as unknown; holders_parked and the per-recipient
+      # accepted or open launches whose holder session ended settle as unknown; holders_parked and the per-recipient
       # oldest-unacknowledged gauge that ailab #2612 alerts on.
       # The bundled Buses artifact is unchanged (same digest).
       # Carried from v0.26.4 (relay #1011/#1016, #1021): deleting, removing or stopping an agent settles its start job
@@ -865,11 +868,12 @@ spec:
       # release v0.28.0 / run 205327; HUB ONLY; schema 1..125 unchanged (no migration; PostgreSQL >=14).
       # Start-job repair command (relay #1026, #1011): node dist/scripts/repair-start-jobs.js, run only as an
       # operator Job with owner-approved input (relay docs/runbooks/start-job-repair.md); the hub never runs it.
+      # A new VERIFIED backup set with its Velero copy is REQUIRED before its first apply (see the rollback block).
       # Health follow-ups (relay #1028): holders_parked in the console, and the oldest-omitted-recipient gauge that
       # ailab #2616 alerts on (per-recipient series limit 10 to 9, at most 160 samples).
       # Carried from v0.27.0 (relay #1025, #1023, #1022): ended cluster agents retire automatically after a 10-minute
       # grace (an agent not live at a tenant's first sweep only through the operator's list with owner approval);
-      # launches whose holder session ended settle as unknown; holders_parked and the per-recipient
+      # accepted or open launches whose holder session ended settle as unknown; holders_parked and the per-recipient
       # oldest-unacknowledged gauge that ailab #2612 alerts on.
       # The bundled Buses artifact is unchanged (same digest).
       # Carried from v0.26.4 (relay #1011/#1016, #1021): deleting, removing or stopping an agent settles its start job
