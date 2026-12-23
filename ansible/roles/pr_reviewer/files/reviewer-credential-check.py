@@ -3,9 +3,11 @@
 
 reviewer.service runs this as ExecStartPre= over the copies systemd projects into
 $CREDENTIALS_DIRECTORY for that start, so every start of either release checks the exact bytes
-the main process reads. The rule is the one reviewer 0.3.5 enforces for these files: a regular
-file (not a symlink), not empty, at most one trailing newline, and otherwise only bytes
-0x21..0x7e (printable ASCII with no whitespace or control character).
+the main process reads. The rule is this deployment's, applied to every file it is given: a
+regular file (not a symlink), not empty, at most one trailing newline, and otherwise only bytes
+0x21..0x7e (printable ASCII with no whitespace or control character). That is reviewer 0.3.5's
+rule for the forge token, and stricter than 0.3.5 for webhook_secret (0.3.5 accepts spaces) and
+the router key (0.3.5 strips surrounding whitespace), on purpose.
 
 Prints one line per path, naming only the file's basename: `PASS <name> len=N` (N excludes the
 trailing newline) or `FAIL <name> <reason>` with a fixed reason. Exits 1 if any file fails and

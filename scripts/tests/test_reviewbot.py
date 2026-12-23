@@ -7299,6 +7299,78 @@ class CredentialStartGuardTest(unittest.TestCase):
         self.assertTrue((ROOT / "ansible/roles/pr_reviewer/files/reviewer-credential-check.py").is_file())
         self.assertNotIn("@HELPER@", runbook)
 
+    def test_the_runbook_holds_the_unit_the_role_installs(self):
+        """A regular unit file cannot be masked in place: the hold moves it aside first, and the release restores it."""
+        unit, = [t for t in self.package if t.get("ansible.builtin.template", {}).get("src") == "reviewer.service.j2"
+                 and "check_mode" not in t]
+        self.assertEqual("/etc/systemd/system/reviewer.service", unit["ansible.builtin.template"]["dest"])
+        runbook = (ROOT / "docs/runbooks/dev-workers.md").read_text(encoding="utf-8")
+        paths = 'u=/etc/systemd/system/reviewer.service held=/etc/reviewer/reviewer.service.held'
+        hold = [paths,
+                'if test -f "$u" && test ! -L "$u" && test -d /etc/reviewer && test ! -e "$held"; then',
+                "  systemctl disable --now reviewer",
+                '  systemctl reset-failed reviewer 2>/dev/null || :   # "not loaded" here means it had not failed',
+                '  mv "$u" "$held" && systemctl daemon-reload && systemctl mask reviewer',
+                "else",
+                '  echo "not moved: $u is not a regular file, /etc/reviewer is missing, or $held exists"',
+                "fi",
+                "systemctl is-enabled reviewer   # must print: masked",
+                "systemctl is-active reviewer    # must print: inactive"]
+        release = [paths,
+                   'if test -f "$held" && test ! -L "$held"; then',
+                   '  systemctl unmask reviewer && mv "$held" "$u" && systemctl daemon-reload',
+                   "else",
+                   '  echo "not restored: $held is not a regular file"',
+                   "fi",
+                   "systemctl is-enabled reviewer   # must print: disabled"]
+        for name, steps in (("hold", hold), ("release", release)):
+            with self.subTest(name):
+                block = "\n".join(steps)
+                self.assertEqual(1, runbook.count(block), block)
+        self.assertLess(runbook.index("\n".join(hold)), runbook.index("\n".join(release)))
+        # The old instruction masked the regular file in place, which systemd refuses.
+        self.assertNotIn("systemctl mask reviewer`", runbook)
+        self.assertNotIn("stopped and\nmasked", runbook)
+        self.assertNotIn("@HOLDNOTES@", runbook)
+
+    def test_the_held_cli_finds_the_held_units_wheel_and_renders(self):
+        """The runbook's held-unit CLI reads the wheel from the rendered unit and the credentials from their renders."""
+        runbook = (ROOT / "docs/runbooks/dev-workers.md").read_text(encoding="utf-8")
+        line, = [line for line in runbook.splitlines() if line.startswith("  V=$(sed -n 's|^ExecStart=")]
+        expression = shlex.split(line.split("$(", 1)[1].rsplit(")", 1)[0])[2]
+        self.assertIn('"$held"', line)
+        # bash ignores set -e inside a function called from ||, && or if: every check stops explicitly.
+        wrapper = runbook[runbook.index("held_cli() ("):runbook.index("\n)\n", runbook.index("held_cli() ("))]
+        self.assertNotIn("set -e", wrapper)
+        checks = [l for l in wrapper.splitlines() if l.lstrip().startswith(("test ", "! grep", "D=$(mktemp"))]
+        self.assertGreaterEqual(len(checks), 6)
+        for check in checks:
+            self.assertIn("|| fail ", check)
+        for host in ("reviewer-1", "reviewer-2"):
+            with self.subTest(host=host):
+                # Ansible resolves the nested pin variable; this rendering environment does not.
+                venv = self.mode.render(self.mode.values["pr_reviewer_venv"])
+                self.assertRegex(venv, r"^/opt/reviewer/[0-9a-f]{64}$")
+                lines = self.render(host, pr_reviewer_venv=venv)
+                with tempfile.TemporaryDirectory() as tmp:
+                    held = pathlib.Path(tmp) / "reviewer.service.held"
+                    held.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                    # The real subprocess.run: many tests here replace it process-wide.
+                    found = _SUBPROCESS_RUN_AT_IMPORT(["sed", "-n", expression, str(held)], capture_output=True,
+                                                      text=True, check=True, timeout=30,
+                                                      env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}).stdout.strip()
+                self.assertEqual(venv, found)
+        # The path rewrite is exact only while each credential's ID is its render file's name.
+        files = self.mode.values["pr_reviewer_credential_files"]
+        for name in self.mode.values["pr_reviewer_required_credentials"]:
+            self.assertEqual(f"/run/reviewer-secrets/{name}", files[name])
+        config = (self.role / "templates/config.toml.j2").read_text(encoding="utf-8")
+        for name in self.mode.values["pr_reviewer_required_credentials"]:
+            self.assertIn(f'"/run/credentials/reviewer.service/{name}"', config)
+        self.assertIn("sed -e 's|/run/credentials/reviewer.service/|/run/reviewer-secrets/|g'", runbook)
+        # Settlement no longer counts the model's answer or a free-text failure as forge evidence.
+        self.assertNotIn("`review.posted`, `review.answered`, `review.refused` or", runbook)
+
     def test_the_role_installs_the_check_before_the_unit_that_runs_it(self):
         copy = self.install["ansible.builtin.copy"]
         self.assertTrue((self.role / "files" / copy["src"]).is_file())
