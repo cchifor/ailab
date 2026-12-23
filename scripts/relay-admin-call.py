@@ -92,9 +92,9 @@ OPs (the allowlist; nothing else is reachable):
                                         /api/clusters/agents/WORKER/remove {operationId}, the id derived from KEY
                                         and WORKER, and GET again: done only when the row reads `removed: true`. An
                                         agent that already reads removed is reported, and nothing is sent. Any
-                                        other outcome but a definite 4xx refusal may still complete (running, or
-                                        deferred to Relay's settlement sweep): stop and read the inventory before a
-                                        rerun. It cannot be undone
+                                        other outcome, a 4xx included, may still complete (running, or deferred to
+                                        Relay's settlement sweep): stop and read the inventory and
+                                        cluster_agent_operations before a rerun. It cannot be undone
 
 Flow: Relay /api/auth/oidc -> Keycloak login form (#kc-form-login) -> Relay /api/auth/callback ->
 relay_session (memory only) -> /api/auth/me must say role admin -> the OP -> POST /api/auth/logout
@@ -593,7 +593,7 @@ PROTECTED_WORKER_NAME = re.compile(r"^researcher", re.IGNORECASE)
 # Owner decisions remove-cluster-agent --owner-decision accepts. Each names the agents it covers by worker id, with
 # the exact name and installation; nothing else is removable by this op. Relay (v0.28.0, server/workers/clusters/
 # lifecycle.ts clusterAgentAction) runs such a Remove inside the request unless claimOperation sets a final cutoff,
-# which defers it to sweepClusterEnds: that completes it later as a cluster-end-job on behalf of the caller, with no
+# which defers it to sweepClusterEnds: that can complete it later as a cluster-end-job on behalf of the caller, with no
 # admin role needed (service.ts), so revoking this identity does not cancel it. The cutoff needs a live lease, and
 # `deleted` does NOT imply an expired one (agentState decides it first), so the op itself requires the agent's leases
 # expired. It also checks every linked environment for storage (the cluster list covers only the current one). Run the
@@ -614,9 +614,11 @@ REMOVE_DECISIONS = {
     },
 }
 # The namespace of remove-cluster-agent's operation ids: uuid5(REMOVE_NS, "KEY/WORKER"), so a rerun after an unknown
-# outcome replays the same Remove (the hub keys an operation on the caller and its id). A refused attempt does not use
-# the id up: the Remove's receipt (worker_operations, service.ts record) is written in the Remove's own transaction, and
-# the cluster_agent_operations row binds only the worker and the action (lifecycle.ts claimOperation).
+# outcome replays the same Remove (the hub keys an operation on the caller and its id). A Remove that failed in its
+# own transaction does not use the id up: its receipt (worker_operations, service.ts record) rolls back with it, and the
+# cluster_agent_operations row binds only the worker and the action (lifecycle.ts claimOperation). A final cutoff does:
+# claimOperation returns it even once settled, so after a deferral the sweep settled without removing, every rerun under
+# this decision only replays it, and the agent needs a new decision key.
 REMOVE_NS = uuid.UUID("0b6f3c1e-5d0a-4c0e-9a51-1003c1a5a9e1")
 # What remove-cluster-agent prints of a ClusterAgentView (lifecycle.ts agentRows); each value is checked for its shape.
 CLUSTER_AGENT_FIELDS = ("workerId", "name", "state", "removed", "holdsStorage", "pendingOperationIds", "deletedAt",
@@ -1047,7 +1049,7 @@ def cluster_agent_refusal(rows: list[dict], name: str, now_ms: float) -> str | N
     if not _expired(r, "leaseExpiresAt", now_ms):  # `deleted` is decided before the lease (lifecycle.ts agentState)
         return (f"`leaseExpiresAt` reads {_show(r.get('leaseExpiresAt'))}: not null or a positive integer at least a "
                 "minute past. A lease that has not expired lets Relay defer the Remove to its settlement sweep, which "
-                "completes it later on behalf of this identity")
+                "can complete it later on behalf of this identity")
     return None
 
 
@@ -1115,8 +1117,12 @@ def remove_cluster_agent(c: Client, worker: str, name: str, installation: str, d
         report["removed"] = True  # a rerun after the Remove committed: nothing to send
         return report
     now_ms = (time.time() if now is None else now) * 1000
-    why = cluster_agent_refusal(rows, name, now_ms) or worker_refusal(c, worker, name, installation, now_ms,
-                                                                       rows[0].get("environmentId"))
+    why = cluster_agent_refusal(rows, name, now_ms)
+    if not why:
+        try:
+            why = worker_refusal(c, worker, name, installation, now_ms, rows[0].get("environmentId"))
+        except Exception as ex:  # noqa: BLE001 - nothing sent yet: refuse, and keep the list's row in the report
+            why = f"the worker view could not be read ({type(ex).__name__})"
     if why:
         e = Fail(f"remove-cluster-agent: refused, nothing sent: {why}")
         e.report = report  # main prints what the list showed, so the operator can look
@@ -1271,24 +1277,22 @@ def main() -> int:
                 print("relay-admin-call: remove-cluster-agent: the agent already reads removed: nothing sent",
                       file=sys.stderr)
             elif out["removed"] is not True:
+                # No answer proves that nothing is pending: claimOperation commits the cutoff in its own transaction
+                # before anything else can fail, a 4xx included (recorded's operation_conflict, the role re-check).
                 st = out.get("status")
-                sent = f"the Remove was sent ({st or out.get('error')})"
-                if out["removed"] is False and not out.get("accepted") and type(st) is int and 400 <= st < 500:
-                    # A definite refusal: Relay throws before recording the Remove, so nothing is pending from it.
-                    raise Fail(f"remove-cluster-agent: {sent} and the hub REFUSED it; the read-back shows the agent "
-                               "not removed. Stop and look at the answer's code first. The refusal did not use the "
-                               "operation id up: a rerun re-attempts the same Remove")
+                code = (out.get("answer") or {}).get("code") if isinstance(out.get("answer"), dict) else None
+                sent = f"the Remove was sent ({st or out.get('error')}" + (f", code {_show(code)})" if code else ")")
                 seen = ("the read-back failed or is ambiguous: state UNKNOWN" if out["removed"] is None
                         else "the read-back does NOT show the agent removed yet")
                 raise Fail(f"remove-cluster-agent: {sent} and {seen}. It may still complete: the hub may still be "
-                           "running it, or may have deferred it to its settlement sweep, which completes it LATER on "
-                           "behalf of this identity (a cluster-end-job needs no admin role, service.ts). Stop: do not "
-                           "rerun yet and do not treat the agent as kept. Re-read the inventory and "
-                           "cluster_agent_operations (final_cutoff, final_settled_at) first; rerun only when the "
-                           "agent still reads open with an empty blocker and no unsettled final_cutoff row. A rerun "
-                           "replays the same operation id: it sends nothing for an agent that already reads removed, "
-                           "and against a deferred Remove it only replays the deferral (Relay returns early while the "
-                           "cutoff is set; the agent list does not show it as pending)")
+                           "running it, or may have deferred it to its settlement sweep, which can complete it LATER "
+                           "on behalf of this identity (a cluster-end-job needs no admin role, service.ts). Stop: do "
+                           "not rerun yet and do not treat the agent as kept. Re-read the inventory and "
+                           "cluster_agent_operations (final_cutoff, final_settled_at) first. With no row there for "
+                           "this operation, or one without a final_cutoff, a rerun re-attempts the same Remove. With "
+                           "an unsettled final_cutoff, wait for the sweep. With a settled final_cutoff and the agent "
+                           "still open, a rerun under this decision only replays the settled deferral: stop and ask "
+                           "for a new decision key")
         elif a.op == "get-holder-observation":
             print(json.dumps({"status": 200, "body": {"observation": get_observation(c, a.id)}}, indent=1))
         elif a.op == "retire-holder-observation":

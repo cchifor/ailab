@@ -1546,17 +1546,27 @@ class RemoveClusterAgent(unittest.TestCase):
         out = self.remove(FakeClusterHub(post_status=500, commits=True))  # a 500 that committed
         self.assertEqual((out["accepted"], out["removed"]), (False, True))
 
+    RM_ARGV = ["remove-cluster-agent", RM_WORKER, "--expect-name", RM_NAME, "--installation", RM_INST,
+               "--owner-decision", RM_DECISION]
+
+    def run_rm(self, hub):
+        with mock.patch.object(rac.time, "time", return_value=RM_NOW):  # the leases' clock, not the wall clock
+            return run_main(self.RM_ARGV, hub)
+
     def test_main_exit_codes(self):
-        argv = ["remove-cluster-agent", RM_WORKER, "--expect-name", RM_NAME, "--installation", RM_INST,
-                "--owner-decision", RM_DECISION]
-        rc, out, _ = run_main(argv, FakeClusterHub())
+        rc, out, _ = self.run_rm(FakeClusterHub())
         self.assertEqual(rc, 0)
         self.assertIn('"removed": true', out)
-        rc, _, err = run_main(argv, FakeClusterHub(rows=[cluster_agent(removed=True)]))
+        rc, _, err = self.run_rm(FakeClusterHub(rows=[cluster_agent(removed=True)]))
         self.assertEqual((rc, "nothing sent" in err), (0, True))
-        may_complete = ("It may still complete", "completes it LATER", "do not rerun yet",
-                        "do not treat the agent as kept", "cluster_agent_operations")
-        # Every outcome that is not a definite refusal may be a deferral: the same stop-and-inspect advice, never "rerun".
+        rc, _, _ = self.run_rm(FakeClusterHub(rows=[cluster_agent(leaseExpiresAt=1798031970000)]))
+        self.assertEqual(rc, 2)  # the patched clock decides: 30 s past is inside the margin
+
+    def test_main_never_reads_an_unconfirmed_remove_as_refused(self):
+        # No answer proves nothing is pending (claimOperation commits the cutoff first): every outcome but a confirmed
+        # removal gets the same stop-and-inspect advice, a 4xx included, and never a bare "rerun".
+        may_complete = ("It may still complete", "can complete it LATER", "do not rerun yet",
+                        "do not treat the agent as kept", "cluster_agent_operations", "a new decision key")
         for label, hub, seen in (
                 ("read-back failed", FakeClusterHub(read_back_fails=True), "state UNKNOWN"),
                 ("accepted, read-back failed", FakeClusterHub(commits=False, read_back_fails=True), "state UNKNOWN"),
@@ -1565,23 +1575,38 @@ class RemoveClusterAgent(unittest.TestCase):
                  "does NOT show the agent removed yet"),
                 ("a 500, not removed", FakeClusterHub(post_status=500, commits=False),
                  "does NOT show the agent removed yet"),
+                ("a 409, not removed", FakeClusterHub(post_status=409), "does NOT show the agent removed yet"),
+                ("a 403, read-back failed", FakeClusterHub(post_status=403, read_back_fails=True), "state UNKNOWN"),
                 ("ambiguous read-back", FakeClusterHub(after_rows=[]), "state UNKNOWN")):
             with self.subTest(label):
-                rc, out, err = run_main(argv, hub)
+                rc, out, err = self.run_rm(hub)
                 self.assertEqual((rc, seen in err, '"before"' in out), (2, True, True))
                 for text in may_complete:
                     self.assertIn(text, err)
                 self.assertNotIn("Rerun the same command", err)
                 self.assertNotIn("REFUSED", err)
-        rc, _, err = run_main(argv, FakeClusterHub(post_status=409))  # a definite refusal: nothing is pending from it
-        self.assertEqual((rc, "the hub REFUSED it" in err, "re-attempts" in err, "may still complete" in err),
-                         (2, True, True, False))
-        rc, out, err = run_main(argv, FakeClusterHub(rows=[cluster_agent(state="running")]))
+        _, _, err = self.run_rm(FakeClusterHub(post_status=409))
+        self.assertIn("(409, code 'conflict')", err)  # the hub's code is shown, so the operator can look it up
+
+    def test_main_prints_what_the_list_showed_on_a_refusal(self):
+        rc, out, err = self.run_rm(FakeClusterHub(rows=[cluster_agent(state="running")]))
         self.assertEqual((rc, "refused, nothing sent" in err), (2, True))
-        self.assertIn('"state": "running"', out)  # a refusal prints what the list showed
+        self.assertIn('"state": "running"', out)
         self.assertIn('"sent": false', out)
-        rc, out, _ = run_main(argv, FakeClusterHub(rows=[cluster_agent(), cluster_agent()]))
+        rc, out, _ = self.run_rm(FakeClusterHub(rows=[cluster_agent(), cluster_agent()]))
         self.assertEqual((rc, '"before": null' in out), (2, True))
+
+        class WorkerViewRaises(FakeClusterHub):
+            def api(self, method, path, payload=None):
+                if path == f"/api/workers/{RM_WORKER}":
+                    self.calls.append((method, path, payload))
+                    raise TimeoutError("timed out")
+                return super().api(method, path, payload)
+
+        hub = WorkerViewRaises()
+        rc, out, err = self.run_rm(hub)
+        self.assertEqual((rc, "the worker view could not be read (TimeoutError)" in err, hub.posts()), (2, True, []))
+        self.assertIn('"state": "deleted"', out)  # the list's row is still printed
 
     def test_arguments(self):
         base = ["remove-cluster-agent", RM_WORKER, "--expect-name", RM_NAME]

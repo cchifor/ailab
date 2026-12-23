@@ -1322,23 +1322,29 @@ it removes only agents `relay-e2e-admin` added.
 - **One Remove, read back.** It sends one `POST /api/clusters/agents/WORKER/remove {operationId}` and lists the
   agents again. Exit 0 only when the worker's one row reads `removed: true`. No row, two rows or a non-boolean
   `removed` is UNKNOWN (exit 2). The operation id is derived from the decision and the worker. An agent that already
-  reads removed is reported and nothing is sent. A refused attempt does not use the id up: Relay writes the Remove's
-  receipt (`worker_operations`) in the Remove's own transaction, and the `cluster_agent_operations` row binds only the
-  worker and the action.
+  reads removed is reported and nothing is sent. A Remove that failed in its own transaction does not use the id up:
+  Relay writes the Remove's receipt (`worker_operations`) in that transaction, and the `cluster_agent_operations` row
+  binds only the worker and the action. A final cutoff does use it up: `claimOperation` returns it even once settled.
 - **Why the outcome is known at once.** Relay (v0.28.0, `clusterAgentAction`) runs this Remove inside the request
   unless `claimOperation` sets a final cutoff. That cutoff needs a live lease, and `deleted` does not rule one out
   (`agentState` decides it before the lease), so the op requires the leases expired. With a cutoff, the Remove is
   deferred: the settlement sweep can complete it later as a `cluster-end-job` on behalf of the caller, which needs no
   admin role (`service.ts`). So revoking the identity does not cancel a deferred Remove. (The sweep settles without
   acting when the agent's current environment changed or another removal won.)
-- **Anything but a definite refusal or a confirmed removal: stop.** When the hub accepted, gave no answer
-  (a timeout or reset) or answered 5xx, and the read-back fails or does not show the agent removed, the Remove
-  may still be running or deferred. Do not rerun yet and do not treat the agent as kept. Re-read the inventory and
-  `cluster_agent_operations` (the worker's row, `final_cutoff`, `final_settled_at`) first. A rerun is safe once the
-  agent still reads open with an empty `blocker` and no unsettled `final_cutoff` row. Even against a deferred Remove
-  it only replays the deferral (Relay returns early while the cutoff is set), but the agent list does not show a
-  deferral as pending, so a rerun cannot tell you. A definite refusal (4xx with the agent not removed) left
-  nothing pending: look at its code first.
+- **Anything but a confirmed removal: stop.** No answer proves that nothing is pending, a 4xx included:
+  `claimOperation` commits the cutoff in its own transaction, and `recorded`'s `operation_conflict` or the
+  role re-check can still answer 4xx after it. So whatever the hub answered (accepted, no answer, a 4xx or a 5xx,
+  whose status and code the message shows), when the read-back fails or does not show the agent removed, the
+  Remove may still be running or deferred. Do not rerun yet and do not treat the agent as kept. Re-read the
+  inventory and `cluster_agent_operations` (the worker's row, `final_cutoff`, `final_settled_at`) first:
+  - **no row for this operation, or one without a `final_cutoff`:** a rerun re-attempts the same Remove;
+  - **an unsettled `final_cutoff`:** wait for the sweep, and read again;
+  - **a settled `final_cutoff` and the agent still open:** the sweep settled without removing it. A rerun under the
+    same decision only replays that deferral, every time, so stop and add a new decision key for the agent.
+
+  The agent list does not show a deferral as pending (`end_requested` is not in `pendingOperationIds`), so a rerun
+  cannot tell these apart by itself. A replay sends no second Remove, but it does cancel the worker's start jobs
+  again (`cancelJobs`).
 - **The database decides.** Before each agent, re-run the #1003 inventory (read-only). The agent's row must still
   read `record = open`, `console_state = deleted`, `ended = t`, `storage_envs = 0`, `holds_storage = f` and an
   empty `blocker`. The op cannot see another actor's pending final Remove (`final_remove_pending`), but the
