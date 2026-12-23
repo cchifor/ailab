@@ -126,17 +126,27 @@ expect("near miss: a 42-character nonce", scan(db("snap", cur, text=TOKEN[:-1], 
 # the keyring the environment names: each root is a needle, as base64url text, raw bytes and hex
 ring_dir = os.path.join(ROOT, "run/metrics-mcp")
 os.makedirs(ring_dir)
-RAW = bytes(range(7, 39))
+RAW = bytes([0xFB, 0xFF, 0xBF] * 10 + [0xFE, 0xFF])  # its standard and URL-safe spellings differ (+/ against -_)
 B64 = base64.urlsafe_b64encode(RAW).decode()
 with open(os.path.join(ring_dir, "keyring.json"), "w") as f:
     f.write('{"active": "k2026a", "epoch": "e1", "keys": {"k2026a": "%s"}}' % B64)
 os.environ["SPECPULSE_MCP_KEYS_FILE"] = "/run/metrics-mcp/keyring.json"
 expect("keyring present, clean snapshot", scan(snap), "ok")
 got = scan(snap)
-expect("keyring roots are counted as needles", ("ok" if "'mcp-root': 1" in got[1] and "'mcp-root-hex': 1" in got[1] else "missing", got[1]), "ok")
+expect("keyring roots are counted as needles: 4 spellings, raw, hex",
+       ("ok" if "'mcp-root': 4" in got[1] and "'mcp-root-raw': 1" in got[1] and "'mcp-root-hex': 1" in got[1]
+        else "missing", got[1]), "ok")
+STD = base64.b64encode(RAW).decode()
+check_forms = STD != B64 and "+" in STD and "-" in B64
+expect("the test root's two spellings differ", ("ok" if check_forms else "same", f"{STD[:6]} {B64[:6]}"), "ok")
+expect("keyring root in the standard alphabet in history", scan(db("snap", cur, text=f"ring {STD}", where="data")), "hit")
+expect("keyring root URL-safe without its padding", scan(db("snap", cur, text=f"ring {B64.rstrip('=')}", where="data")), "hit")
 expect("keyring root (base64url) in history", scan(db("snap", cur, text=f"ring {B64}", where="data")), "hit")
 expect("keyring root (raw bytes) in a blob", scan(db("snap", cur, blob=b"\x00" + RAW + b"\x00", where="data")), "hit")
 expect("keyring root (hex) in history", scan(db("snap", cur, text=RAW.hex(), where="data")), "hit")
+with open(os.path.join(ring_dir, "keyring.json"), "w") as f:
+    f.write('{"active": "k2026a", "epoch": "e1", "keys": {"k2026a": "%s"}}' % base64.urlsafe_b64encode(RAW[:31]).decode())
+expect("keyring root of 31 bytes", scan(snap), "refuse: the Metrics MCP keyring has a root that is not 32 bytes")
 with open(os.path.join(ring_dir, "keyring.json"), "w") as f:
     f.write("{not json")
 expect("keyring named but unparsable", scan(snap), "refuse: the Metrics MCP keyring does not parse")

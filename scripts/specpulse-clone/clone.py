@@ -653,9 +653,16 @@ def cmd_scan(snapshot, *prior):
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             refuse("the Metrics MCP keyring does not parse")
         raw or refuse("the Metrics MCP keyring has no root")
+        # keys.py installation() accepts only 32-byte roots: anything else is not this keyring
+        all(len(x) == 32 for x in raw.values()) or refuse("the Metrics MCP keyring has a root that is not 32 bytes")
         for k, v in roots.items():
-            add("mcp-root", v)
+            # both canonical base64 spellings (transport.py redacts both), padded and not, then raw bytes and hex
+            url = base64.urlsafe_b64encode(raw[k]).decode()
+            std = base64.b64encode(raw[k]).decode()
+            for form in dict.fromkeys((v, url, url.rstrip("="), std, std.rstrip("="))):
+                add("mcp-root", form)
             values.append(raw[k])
+            labels["mcp-root-raw"] = labels.get("mcp-root-raw", 0) + 1
             add("mcp-root-hex", raw[k].hex())
     short and refuse(f"{short} credential value(s) shorter than {MIN_SECRET}: not scanned, decide first")
     # the source keeps its GitHub token in the database and its router key in a file: a scan without both is no scan

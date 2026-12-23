@@ -247,7 +247,7 @@ check(clone.NEW_SINCE_BASE == {"quality_receipts", "quality_poll", "quality_defa
                                "mcp_step_up", "mcp_audit", "metric_publications"}, "pin: NEW_SINCE_BASE", "literal")
 check(clone.SOURCE_ONLY == ("secrets", "seat_parks", "run_lease", "scheduler_state", "workspace_connections",
                             "connection_audit", "model_accounts", "pending_route_removals", "mcp_keys", "mcp_step_up",
-                            "mcp_audit", "metric_publications"), "pin: SOURCE_ONLY (mcp_keys before mcp_audit)", "literal")
+                            "mcp_audit", "metric_publications"), "pin: SOURCE_ONLY", "literal")
 check(clone.CARRIED == ("users", "secrets", "model_plugins", "page_access", "mcp_config"), "pin: CARRIED", "literal")
 check(set(clone.TARGET_EMPTY) == {"workspace_setup", "workspace_connections", "model_accounts", "pending_route_removals",
                                   "mcp_keys", "mcp_step_up", "mcp_audit", "metric_publications"}, "pin: TARGET_EMPTY", "literal")

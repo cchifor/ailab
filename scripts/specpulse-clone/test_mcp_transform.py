@@ -134,7 +134,7 @@ check(S.execute("pragma integrity_check").fetchone()[0] == "ok" and not S.execut
 out = os.path.join(ROOT, "sanitized.db")
 S.execute("VACUUM INTO ?", (out,))
 S.close()
-check(clone.present(SRC, gone), "control: the needles are in the source's bytes")
+check(all(clone.present(SRC, [g]) for g in gone), "control: each needle is in the source's bytes", len(gone))
 check(not clone.present(out, gone), "the source's verifiers and instance id are absent from the sanitized bytes")
 
 # mutant: SOURCE_ONLY without mcp_audit keeps the source's audit and the trigger's row

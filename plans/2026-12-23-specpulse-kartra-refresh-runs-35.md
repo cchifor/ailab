@@ -146,11 +146,16 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
 3. **`SCAN_PRIOR=none`,** for the reason above (nothing replaced since the 12-20 scan), recorded with `scan`.
 4. **Online, app up:**
    - `check`, then `snapshot` (03:00Z to 22:59Z only).
-   - Then, at once, `runs-collect.py live` on the standalone. The standalone keeps Quality on, and its poller may add
-     `quality_poll` or `quality_receipts` rows later. The live side is therefore read right after the snapshot, and a
-     later difference between live and the snapshot is the source's own activity. The hosted side against the snapshot
-     stays strict.
    - Then `scan`, `transfer` and `precheck`.
+     - **`scan`'s acceptance:** its line must show `'mcp-root'`, `'mcp-root-raw': 1` and `'mcp-root-hex': 1`, the
+       standalone's keyring read. A scan without them is not accepted, even if it passes.
+   - **The live side, compared before `pre-down`:**
+     - The standalone keeps Quality on, and its poller may add `quality_poll` or `quality_receipts` rows at any time,
+       including during `snapshot`'s own checks after the backup.
+     - So, after `transfer`: `runs-collect.py live` on the standalone, and `runs-collect.py immutable` on the
+       transferred `staged.db`. Their `runs` and `children` must be equal, compared directly as JSON.
+     - A difference is the source's own activity, decided online before any downtime, with a new snapshot if needed.
+     - The final `runs-compare.py` uses that same `live.json`. The hosted side against the snapshot stays strict.
    - **A precheck refusal is stop-and-decide, online, with no downtime,** as on 12-20. Two refusals are possible:
      - (a) the Quality tables of 0029 and 0030 now meet the old-row rule for the first time, so a row the standalone
        backfilled after 12-20 for a run up to 32 can read as an old source row missing from B;
@@ -170,14 +175,29 @@ transfer, sanitize, smoke, install, rollback, the Git scale-down and scale-up, p
      - the scale-up PR, opened in advance as a branch on top of the scale-down branch, with that branch as its base.
        Its CI and reviews finish before the window, and the label keeps the bot from merging it into the scale-down
        branch.
-   - **The scale-up after `install`:**
-     - Its base moves to `main`. The owner tool merges with a merge commit (`"Do":"merge"`), so the diff stays the one
-       line, and the scale-down branch stays until then.
-     - Before the window, a dry run of the owner tool on it shows whether the new base leaves it mergeable. If it
-       reads as outdated, the 12-20 path applies: update, new head, CI, reviews.
+   - **Before downtime:** both PRs' reviews (both bots) and CI are green at their heads.
+   - **The scale-up (new this time: on 12-20 it was made on the scale-down's merge commit, after `install`):**
+     - **Retargeted right after the scale-down merges,** not after `install`. Its base moves to `main`; the owner tool
+       merges the scale-down with a merge commit (`"Do":"merge"`).
+     - Then three checks, while `sanitize` runs:
+       - its diff against `main` is exactly the one `replicas` line;
+       - Gitea's `mergeable` is true;
+       - the owner tool's dry run passes. The tool refuses any base but `main`, so the dry run comes only after the
+         retarget, and it does not read mergeability itself.
+     - Its approvals and CI are tied to the head SHA, so they stay, and `no-automerge` still holds it.
+     - **Outdated is not a block on ailab:** #2635 merged through the owner tool 6 commits behind main, and #2629 9
+       behind.
+     - **Merged branches stay:** `refresh-1220-window-down` still exists, so the stacked base survives the merge.
+     - If any check fails, the 12-20 path applies: update, new head, CI, reviews. It is executed only after
+       `helper-down`.
    - **Steps:** `pre-down`, the scale-down, `wait-down`, `helper-up`, `sanitize`, `smoke`, `install`, `helper-down`,
      the scale-up, `wait-up`, `postcheck`, `runs-compare.py 35 33`.
-   - The hosted runbook's maintenance marker and its 2-minute sustained-readiness check apply, as on 12-20.
+   - **The edge maintenance marker is not set, as on 12-20** (#2575; the record's "not set" lines).
+     - The shared edge proxy is outside this copy's scope, and setting the marker is an edge rollout of its own: two
+       more PRs, and the dev-workers' notice.
+     - Visitors get the edge's outage page during the window, and the Gatus login check pages after five minutes.
+     - This departs from the hosted runbook's maintenance sequence, deliberately and as before.
+   - The 2-minute sustained-readiness check after the scale-up applies (2/2, no `provision` restart).
 7. **After:**
    - the owner's signed-in look at specpulse.ai;
    - `cleanup` of this stage and of the 12-20 stage (`staged.db` and `base.db`; `before/` is kept);
