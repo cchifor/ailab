@@ -97,6 +97,23 @@ See the application repository's `docs/mcp.md` for client configuration and key 
   the workspace is disabled before removing the shutdown override. Re-enable and reissue only
   after reviewing permissions. Never drop the extra tables or revert to a stale keyring.
 
+### Rollback from #177 to #173 on schema 0034
+
+Images from #175 onward, including #177, check the staged backup's migration history and
+MCP schema before a restore. An invalid upload stays available and the current database stays
+in place. Never downgrade to bypass a restore check. Use a verified workspace copy and
+the current restore procedure.
+
+For an application rollback without a restore, confirm that `/data/restore.db` is absent.
+Check the run lease, calls, queues and backup capacity as for an upgrade. Retain the 35Gi
+volume, schema 0034, chart, keyring and saved policy. Re-pin the #173 image via GitOps
+using `sha256:a6fa832108e0e5c5cdad6915c86f6dd4291cb665edad762754d99e4599922571`.
+The infrastructure commit for PR #2628 is `efca547ee68f39a7625f1fe423bb36ad0a68df42`.
+Recreate stops the only scheduler before the checked backup. Confirm readiness,
+the effective access policy
+and key history afterward. The #173 confirmation can incorrectly say nothing changed
+after a permission change. Reload Settings and check the saved switches.
+
 ### Rolling back after schema 0034
 
 Prefer a forward fix. Never serve a database upgraded to 0034 with any image older than

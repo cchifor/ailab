@@ -291,6 +291,14 @@ images:
   # Current deployment and rollback
   # Recreate stops any active run. Check the run lease and queued requests before rollout.
   # The scheduler reads its schedule from the database. To switch to classic pages, remove SPECPULSE_UI below.
+  # #177 fixes save confirmations for MCP and page permissions. #175 adds schema checks before
+  # a staged restore. Both the new image and #173 use 0034, the same chart and the same keyring.
+  # Before rollback to #173, confirm no staged restore, active lease, calls or pending jobs,
+  # and verify backup capacity. Keep the 35Gi PVC. Re-pin #173 through GitOps with Recreate.
+  # Do not use #173 for a staged restore. See docs/runbooks/specpulse.md for recovery.
+  # Previous #173 (publish 205292, main c89ec2615683a58ac5f8936b8f1ee6b5cecb9b10, includes #171-#174, schema 0034)
+  # sha256:a6fa832108e0e5c5cdad6915c86f6dd4291cb665edad762754d99e4599922571
+  # Historical migration notes and recovery for databases predating #173 follow.
   # #173 adds migration 0034_mcp_access. Existing configured workspaces and keys retain their
   # settings. Viewer access starts off. New personal keys end permanently on either switch off.
   # Prefer a forward fix. Never serve schema 0034 with any image older than #173. These images
@@ -486,7 +494,7 @@ images:
   # sha256:5e62bab8ec8e104bac03d0f153132082719aa435c8288a83ac418181571162fa. Never run that image on schema 0022.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:a6fa832108e0e5c5cdad6915c86f6dd4291cb665edad762754d99e4599922571 # publish run 205292, main c89ec2615683a58ac5f8936b8f1ee6b5cecb9b10, includes #171-#174, schema 0034
+    digest: sha256:8d3b86a1786bbd4b79b8e950c980b3ef209882ae56285b3b447eebaf1a410297 # publish run 205750, main fd6134fb26742aeac452b310986d947cf920388b, includes #175-#177, schema 0034
 patches:
   # The private edge overwrites both forwarded headers. Keep the rendered NetworkPolicy
   # selecting the edge namespace AND edge-proxy labels, so only those pods can reach port 8000.
