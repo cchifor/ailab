@@ -2012,7 +2012,8 @@ right cluster.
      keys** on the restored keys, and issues new ones. That step is hygiene, because the epoch edit already made the
      keys inert, so an admin who can't be reached does not hold the restore. To keep MCP off until that review, also
      set `SPECPULSE_MCP_DISABLED` to `"1"` in the same commit. While it is `"1"`, Settings cannot enable MCP or issue
-     or rotate keys.
+     or rotate keys, and `/mcp` answers 404, so the gate cannot be observed. Set it back to `"0"` before checking the
+     gate and before the admin's review.
 9. Resume in order, by commit: Keycloak (wait Ready), then the app (2/2 Ready). If step 7 found the `kc-admin-api`
    link missing, apply it between the two: Keycloak must be Ready first, then the link, then the check must return 1.
    The procedure is in "Incident 2026-12-20" under "Keycloak administration". Without the link, the app's `provision`
