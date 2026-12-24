@@ -48,7 +48,156 @@ Keep backup retention and any separately saved copies intact.
 3. Copy `deploy/manifests/manifests.yaml` from that commit over `kubernetes/apps/apps/specpulse/manifests.yaml`. Set
    `images[0].digest` in `kustomization.yaml`. Check that the specpulse README lists no new placeholder.
 4. `kubectl kustomize` the directory with a dummy Secret: no `PLACEHOLDER` may remain.
-5. Open the PR. Flux rolls it as a Recreate, and the `backup` init container copies the database before migrations.
+5. Open the PR. Flux rolls it as a Recreate. The `backup` init container copies the database, then the `migrate` init
+   container applies the migrations, and only then does the server start.
+
+### Deploy the migrations' own init container (application #209, with #205, #210, #212 and #215)
+
+Roll this only after the switch that stops new work, the next section, is
+live. The image (specpulse main `e7f24f84`, digest prefix `2aecf021`) is
+that release plus these changes, and the pin replaces that release's digest.
+
+- #209 adds the init container `migrate`, which runs
+  `specpulse migrate --db /data/specpulse.db`. The order is now `prepare`,
+  `backup`, `migrate`, `github-token`, and then the server. No probe watches an
+  init container, so a long migration is no longer cut off by the server's
+  startup probe.
+- #205 adds `serve --role` and `specpulse worker`, which run the pages and the
+  scheduler apart. The chart passes no role, so this site runs both in one
+  process, as before.
+- #210 writes a batch of the code index in one call per table. The rows and
+  their order are the same.
+- #212 names the two time limits of a Metrics MCP request. Their values are the
+  same.
+- #215 makes the Metrics MCP review page follow a System theme, and writes one
+  line, `Metrics MCP refused: <check>`, to the server's log when these controls
+  refuse a request. Its fresh sign-in is for the hosted site only.
+
+#185, documents only, is in the image's history too.
+
+**No migration**: the schema stays `0037_work_state`, so `migrate` runs for the
+first time here with nothing to apply. There is no new setting, dependency,
+environment variable or Secret key.
+
+`manifests.yaml` changes with this pin: copy it from the commit (step 3 above).
+It gains the `migrate` container, and `checksum/scripts` follows a comment in
+`backup.sh`. No patch in `kustomization.yaml` names `migrate`; the comment by
+the image pin says why.
+
+**The older migration steps stay.** Until this release, the `github-token` init
+container applied the pending migrations of this site: the Secret has the key
+`github-token`, and `specpulse secret set` migrates first. `serve` migrated as
+well, and found nothing to do. Both still do so and now find nothing, because
+`migrate` runs before them.
+
+**If a migration fails, the server does not start.** `migrate` then ends with a
+status other than 0, and neither `github-token` nor the server starts after it.
+Each migration and its record commit in one transaction, so a failed one leaves
+nothing of itself, and the ones before it stay. Recreate has already stopped the
+previous pod: nothing serves a half-migrated database, and visitors see 503.
+
+Use `no-automerge` to hold the merge. **Before the merge**, in this order:
+
+1. Make the capacity checks above.
+2. Confirm that no analysis, lease, pending request, job or unsettled call is
+   active, that Recreate will stop the only scheduler and that no
+   `/data/restore.db` is staged.
+3. Give the users ten minutes' notice, through the operator. The `backup` init
+   container copies and checks the whole database while nothing serves. That
+   took about 7 minutes at 3.6 GB (2026-12-22), so expect 8 minutes or more.
+4. Take the restore point: a checked copy, by the pod's own backup script.
+
+   ```sh
+   kubectl --context admin@ai -n specpulse exec deploy/specpulse -c specpulse -- \
+     env SPECPULSE_DB=/data/specpulse.db SPECPULSE_BACKUP_DIR=/data/backups SPECPULSE_BACKUP_KEEP=3 \
+     SPECPULSE_BACKUP_LOCK_WAIT=60 sh /opt/specpulse/scripts/backup.sh
+   ```
+
+   It names the file, after `copied /data/specpulse.db to` or `unchanged since`.
+   Note the name in the pull request. If the script fails, do not merge. The copy
+   is one of the three rotating ones and takes the place of the oldest. Three
+   newer copies rotate it out, the daily one included.
+5. Run the read-only check of the first roll of the PostgreSQL preparation,
+   below, on the web pod: the `kubectl ... exec` block that prints the newest
+   name in `schema_migrations` and one line each for `run_feature_sets` and
+   `run_stages`. Keep its output. The first line must be `0037_work_state`.
+6. **Immediately before allowing merge**, repeat steps 1 and 2.
+
+The `backup` init container then takes its own copy, after the previous server
+has stopped. It holds everything written until then, so for a restore it is the
+better of the two. When nothing was written since step 4, it keeps the copy of
+step 4 and prints `unchanged since`.
+
+**While the pod starts**, look at it and at its init containers:
+
+```sh
+kubectl --context admin@ai -n specpulse get pod
+kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse -o jsonpath='{range .items[*].status.initContainerStatuses[*]}{.name} {.imageID} {.restartCount} {.state}{"\n"}{end}'
+kubectl --context admin@ai -n specpulse logs deploy/specpulse -c migrate
+```
+
+- `get pod` shows `Init:1/4` while `backup` runs, and `Init:2/4` while `migrate`
+  runs.
+- When the pod is `1/1 Running`, the second command prints four lines in the
+  order above. Each has the pinned digest, the restart count 0 and a
+  `terminated` state with `"exitCode":0`.
+- The log of `migrate` is one line, `database is up to date`. `applied:` with a
+  name is wrong in this roll: stop and find out which migration it was. Before
+  `migrate` has started, the command answers that the container is waiting to
+  start.
+
+**After startup** run the check of step 5 again. The first line and the three
+values of each table's line are the noted ones: this release has no migration
+and rewrites no row. Compare before the next run starts: a run adds rows, and
+the digest then differs by design. Ask the switch too, as in the next section:
+the first line must be `not stopped`, and `triggers: intact` must follow. Then
+verify readiness, the pinned image and the sign-in page, and open the dashboard
+and **Runs**. With the theme set to System, the Metrics MCP review page must
+have the light or dark colours of the browser.
+
+**If `migrate` fails**, `get pod` shows `Init:Error` and then
+`Init:CrashLoopBackOff`. Read the failed attempt and the container's last state:
+
+```sh
+kubectl --context admin@ai -n specpulse logs deploy/specpulse -c migrate --previous
+kubectl --context admin@ai -n specpulse describe pod -l app.kubernetes.io/name=specpulse
+```
+
+Without `--previous` the first command shows the current attempt, often empty.
+`OOMKilled` stands only in the second one's output. The kubelet runs `migrate`
+again by itself, with a growing pause, until the cause is removed. In the same
+pod it does not run `backup` again. After 15 minutes Flux marks the `apps` layer
+failed (`timeout` in `clusters/ai/apps.yaml`). It does not stop the pod. In a
+later release with a long migration, do not restart or delete the pod while
+`migrate` runs: the migration would be rolled back and begin again.
+
+In this roll there is nothing to apply, so a failure is about the database file,
+the volume or the container itself. If the cause cannot be removed at once, go
+back by reverting the **whole** pull request, `manifests.yaml` included: under
+the new manifests the previous image runs the same `migrate` container, and may
+fail there in the same way. Flux may first wait for the failed roll, up to that
+same timeout.
+
+**For an application rollback when the pod runs**, repeat the idle and capacity
+checks and restore only the `digest` line, including its provenance comment, for
+`REGISTRY_PLACEHOLDER/specpulse/specpulse` from infrastructure #2652. The
+previous digest is
+`sha256:847565644080a89a651fd3f22e8c8e1c5619d5db4425e7ecd6f52fa6b8998220`.
+That image has the same migration files, so it starts on the database and applies
+nothing, and this release stores nothing that it cannot read.
+
+- `manifests.yaml` may stay as this pin has it: the previous image has the same
+  `specpulse migrate` command, and it prints `database is up to date` there too.
+- With the older `manifests.yaml` the `migrate` container is gone. `github-token`
+  and `serve` then apply pending migrations again, as before this release.
+  Between these two images none is pending, so both ways end in the same state.
+- The previous image has the `specpulse work` commands as well, so a stopped
+  database needs no resume before this rollback, unlike in the next section. It
+  stays stopped until `work resume`.
+- Either image restores a backup taken on 0037. A restore disables Metrics MCP
+  and revokes its keys ("Metrics MCP" below).
+
+Keep 0037, the 35Gi PVC, the keyring and the saved policy.
 
 ### Deploy the switch that stops new work (application #197, with #206)
 
