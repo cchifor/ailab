@@ -16,8 +16,9 @@ pr_reviewer_llm_sudo_user: ""
 # previously visible only by SSHing to this host.
 journal_ship_enabled: true
 # Seat r sends X-Router-Route: pool-codex-api and the selected model ID in the body. pool-codex-api is
-# the smart pool over the OpenAI API accounts codex-api-1/2/3 (openai-2, openai-3, openai), billed per
-# token from metered API credit. Owner request 2026-12-24: every Codex subscription seat in pool-codex
+# the smart pool over the OpenAI API accounts codex-api-2 and codex-api-3 (openai-3, openai), billed per
+# token from metered API credit. codex-api-1 (openai-2) refuses gpt-6.3-astra with 400 unsupported_value,
+# so it is not in the pool. Owner request 2026-12-24: every Codex subscription seat in pool-codex
 # is exhausted until 12-26/27. The models stay gpt-6.3-astra and gpt-6-luna, both in the pool's allow
 # list. A non-busy 429 parks only that tier, so Luna can serve while Astra is parked. If both park,
 # the job waits. The key must list the route before convergence: a route it does not list is 403

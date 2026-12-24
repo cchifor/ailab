@@ -1421,10 +1421,15 @@ Nothing else changes: no schema change, no new setting. The `codex` concurrency 
 subscription account in `pool-codex` (`codex` to `codex-4`) is `quota_exhausted` until 12-26/27, and from about
 06:07 UTC every review request was deferred with `CAPACITY_UNAVAILABLE`.
 - **The pool** (smart-pools setting, created at router config revision 3050): `pool-codex-api`, providers `openai`,
-  access `api`, include `openai`, `openai-2` and `openai-3` (`codex-api-3`, `codex-api-1`, `codex-api-2`),
-  `models: { openai: "*" }`, allow `gpt-6.3-astra`, `gpt-6-luna`, `gpt-6-sol`, `gpt-6.1-sol` and `gpt-6.1-terra`,
-  default `gpt-6.3-astra`, placement `conversation`, `maxAttempts: 3`. It is billed per token from metered API
-  credit. The seat's models stay `gpt-6.3-astra` and `gpt-6-luna`.
+  access `api`, include `openai` and `openai-3` (`codex-api-3`, `codex-api-2`), `models: { openai: "*" }`, allow
+  `gpt-6.3-astra`, `gpt-6-luna`, `gpt-6-sol`, `gpt-6.1-sol` and `gpt-6.1-terra`, default `gpt-6.3-astra`, placement
+  `conversation`, `maxAttempts: 3`. It is billed per token from metered API credit. The seat's models stay
+  `gpt-6.3-astra` and `gpt-6-luna`.
+- **`openai-2` (`codex-api-1`) is not in the pool** (include narrowed at config revision 3051, 08:15 UTC). It refused
+  every `gpt-6.3-astra` request with upstream 400 `unsupported_value` (trajectories `b6eb51fa`, `6fb17d82`,
+  `ef4104b9`), which the router classes as non-retryable, so the pool did not fail over and each such request
+  failed. It served `gpt-6-luna`. This is the same gap as its 2026-11-19 exclusion for `gpt-6-astra` (below). To
+  re-admit it, set include back to `["openai-2","openai-3","openai"]` once it streams `gpt-6.3-astra`.
 - **The keys:** `key_aaf98a32f70f` (packaged reviewer) and `key_4fdbe2b833fe` (legacy reviewbot) carry
   `{"routes":["pool-codex-api","pool-codex"],"defaultRoute":"pool-codex-api"}`. Both routes stay listed until the
   first verified review on the pool.
