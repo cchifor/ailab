@@ -30,12 +30,15 @@ for the bound capacity and filesystem to grow. Allow space for a full checked co
 and another after rotation for rollback. When reverting an image pin, keep the 35Gi request.
 Kubernetes cannot shrink this volume.
 
-Check capacity again when the database reaches 3.75 GiB or other usage increases. At 35Gi with
-the observed overhead, roughly 30 GiB is available for the database, five retained copies and one
-copy in progress. Seven full copies of a 4.3 GiB database would exceed that estimate. Use actual
+Check capacity again when the database reaches 3.75 GiB or other usage increases. Since
+2026-12-24 the backups keep three rotating copies, not five (owner decision; the retention patch in
+`kustomization.yaml` sets `SPECPULSE_BACKUP_KEEP=3` for the init container, the server container
+and the Velero hook). Velero's daily pre-backup hook (about 02:13Z) also makes a rotating copy, so
+expect three copies at any time. At 35Gi with the observed overhead, roughly 30 GiB is available for
+the database, three retained copies, the separately saved copies and one copy in progress. Use actual
 free bytes and file sizes for the decision. Verify that the next copy fits before pruning and that
 free bytes plus any space reclaimed by that rotation exceed twice the database size for a
-subsequent rollback. Count the oldest rotating copy only when five copies are already retained.
+subsequent rollback. Count the oldest rotating copy only when three copies are already retained.
 If either check fails, defer replacement and arrange an owner-approved capacity increase.
 Keep backup retention and any separately saved copies intact.
 
@@ -46,6 +49,80 @@ Keep backup retention and any separately saved copies intact.
    `images[0].digest` in `kustomization.yaml`. Check that the specpulse README lists no new placeholder.
 4. `kubectl kustomize` the directory with a dummy Secret: no `PLACEHOLDER` may remain.
 5. Open the PR. Flux rolls it as a Recreate, and the `backup` init container copies the database before migrations.
+
+### Deploy the Quality page changes (application #195, with #198)
+
+Roll this only after the first roll of the PostgreSQL preparation, the next
+section, is live. The image is that release plus two changes, and the pin
+replaces that release's digest.
+
+- #195 changes the Quality page only. **Feature sets** sorts by a click on a
+  column heading, ends with a **Score** column and opens ordered by it.
+  **Quality over time** starts with six pinned sets and holds the feature-set
+  picker. A summary tile selects the chart's metric. The All, Capped and
+  Incomplete tabs are gone. On every page a help tip opens only for a pointer
+  that moves onto its button.
+- #198 adds totals of floating-point amounts in Python where they are stored
+  or compared with a budget. It rewrites no stored figure. Two totals can
+  differ from the former aggregates in their last bits: the spend of a run,
+  when a lost call is charged to the run among its own calls, and the cost
+  the seats report, when the run's calls differ in cache, model or seat. Both
+  are next computed in the next run, where the spend is compared with the
+  budget by `<=`. Pages show amounts to the cent.
+
+No migration: the schema stays `0036_row_ids`. The chart and `manifests.yaml`
+are unchanged, and the application adds no setting or Secret key.
+
+The same roll applies the backup retention of three rotating copies (owner
+decision 2026-12-24; the retention patch in `kustomization.yaml`). That patch
+changes the pod template, so both go out in one restart, and the `backup`
+init container of this start already rotates with three.
+
+Use `no-automerge` to hold the merge. **Immediately before allowing merge**,
+make the capacity checks of **Update to a new specpulse release**, above
+(`kubectl -n specpulse get pvc specpulse-data` and `df -h /data` in the web
+container). Confirm that Recreate will stop the only scheduler, that no
+analysis, lease, pending request, job or unsettled call is active and that no
+`/data/restore.db` is staged. Note the **Cost** that **Runs** shows for the
+newest finished run.
+
+Run the read-only check of the next section on the web pod before the merge
+and again after startup: the `kubectl ... exec` block that prints the newest
+name in `schema_migrations` and one line each for `run_feature_sets` and
+`run_stages`.
+
+- Before and after, the first line is `0036_row_ids` and the first column of
+  both tables is `id`.
+- The three values of each table's line (the row count, the largest row
+  number and the digest) are the same before and after. This release has no
+  migration and rewrites no row.
+- A run or a validation that starts after the roll adds rows, and the digest
+  then differs by design. Accept a difference only if the row count and the
+  largest row number have both grown and a run or a validation that started
+  after the roll is shown. Any other difference is a failure: a smaller count
+  or largest number, or another digest with the same count. Start no run
+  then; the copy that the `backup` init container took at this roll holds the
+  rows as they were.
+
+After startup verify readiness, the pinned image and the sign-in page. In
+**Quality**, **Feature sets** must open ordered by **Score**, its last column,
+and a click on another column heading must sort by that column. **Quality
+over time** must show six pinned sets where the period has at least six
+scored sets. For #198, **Runs** must show the noted **Cost** for the same run:
+that page's total is not one of the changed ones, and a changed total can
+differ only past the cent.
+
+For an application rollback repeat the idle and capacity checks and restore
+the `images` entry for `REGISTRY_PLACEHOLDER/specpulse/specpulse` as
+infrastructure #2647 (`694746aba32bbba787c78c4e9baea83ca8b79502`) left it:
+the `digest` line with its provenance comment, and without the comment block
+that this release added above the entry (from "This release adds application
+#195" to the previous image's digest). The previous digest is
+`sha256:5dbffbe60f1c0ca2aea6106813bf123187a80f25d590887003f5519877b52bf0`.
+Both images hold the same migration files, so either starts on the database
+and either restores a backup taken on 0036. Leave the retention patch in
+place: `SPECPULSE_BACKUP_KEEP=3` is no part of the application release and
+stays on a re-pin. Keep 0036, the 35Gi PVC, the keyring and the saved policy.
 
 ### Deploy the first roll of the PostgreSQL preparation (application #181, #184, #186 to #188, #190, #194)
 
@@ -352,12 +429,12 @@ read-only and immutable (`--at-rest`: no lock, no other file created) and refuse
 `-journal` beside it.
 
 1. Check that no analysis is running (**Runs**), and the backup space as in "Update to a new specpulse release". A new
-   copy rotates out the oldest of the five.
+   copy rotates out the oldest of the three.
 2. Make a checked backup copy (the pod's own backup script):
 
    ```sh
    kubectl --context admin@ai -n specpulse exec deploy/specpulse -c specpulse -- \
-     env SPECPULSE_DB=/data/specpulse.db SPECPULSE_BACKUP_DIR=/data/backups SPECPULSE_BACKUP_KEEP=5 \
+     env SPECPULSE_DB=/data/specpulse.db SPECPULSE_BACKUP_DIR=/data/backups SPECPULSE_BACKUP_KEEP=3 \
      SPECPULSE_BACKUP_LOCK_WAIT=60 sh /opt/specpulse/scripts/backup.sh
    ```
 
