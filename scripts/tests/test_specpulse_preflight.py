@@ -542,24 +542,31 @@ class NulCount(Case):
 
 
 class OverLimit(Case):
-    def schema(self):
+    def schema(self, without=()):
         columns = {}
-        for table, limits in p4.LIMITS:
-            columns.setdefault(table, {}).update(dict.fromkeys(column for column, _ in limits))
-        return "".join(f"CREATE TABLE {t}({', '.join(c + ' TEXT' for c in cs)});" for t, cs in columns.items())
+        for table, checks in p4.CHECKS.items():
+            for _, _, needs, _ in checks:
+                columns.setdefault(table, {}).update(dict.fromkeys(needs))
+        return "".join(f"CREATE TABLE {t}({', '.join(c + ' TEXT' for c in cs if f'{t}.{c}' not in without)});"
+                       for t, cs in columns.items() if t not in without)
+
+    def lines(self, out):
+        """The count lines of an output: what is printed before the number, and the number."""
+        return dict(line.rsplit("|", 1) for line in out.splitlines() if "|" in line)
 
     def value(self, length):
         return ("CANARY" + "x" * length)[:length]
 
     def test_a_clean_database_with_values_at_the_limit(self):
         rows = [(f"INSERT INTO {t}({c}) VALUES(?)", (self.value(n),))
-                for t, limits in p4.LIMITS for c, n in limits if (t, c, n) != ("users", "username", 2600)]
+                for t, limits in p4.LIMITS for c, n in limits if (t, c, n) != ("users", "username", 2600)
+                and c not in p4.NAMES.get(t, ())]
         self.build(self.schema(), rows)
         code, out = self.counted(P4_SCRIPT)
         self.assertEqual(code, 0, out)
-        self.assertEqual([line.rsplit("|", 1)[1] for line in out.splitlines()[:-1] if "2600" not in line],
-                         ["0"] * (len(out.splitlines()) - 2))
-        self.assertIn("columns_over=0 not_finished=0 expected_tables=23/23 expected_columns=27/27 ", out)
+        self.assertEqual({n for what, n in self.lines(out).items() if "2600" not in what}, {"0"})
+        self.assertIn("counts_over=0 not_finished=0 not_looked=0 expected_tables=27/27 ", out)
+        self.assertNotIn("PARTIAL", out)
 
     def test_one_value_over_each_limit(self):
         expected, rows = [], []
@@ -567,14 +574,126 @@ class OverLimit(Case):
             longest = {}
             for column, n in limits:
                 longest[column] = max(n, longest.get(column, 0))
-                expected.append(f"{table}|{column}|{n}|1")
+                expected.append(f"{table}|{column}|{n}")
             for column, n in longest.items():  # one row a column; the longest is over both limits of users
                 rows.append((f"INSERT INTO {table}({column}) VALUES(?)", (self.value(n + 1),)))
         self.build(self.schema(), rows)
         code, out = self.counted(P4_SCRIPT)
         self.assertEqual(code, 1, out)
-        self.assertEqual(out.splitlines()[:-1], expected)
-        self.assertIn(f"columns_over={len(expected)} ", out)
+        lines = self.lines(out)
+        self.assertEqual({what: lines[what] for what in expected}, dict.fromkeys(expected, "1"))
+
+    def one_value_cases(self):
+        """For each new count: the lines that one bad value raises, a row near the edge that raises none, the bad one."""
+        def row(table, **values):
+            return (f"INSERT INTO {table}({', '.join(values)}) VALUES({', '.join('?' * len(values))})",
+                    tuple(values.values()))
+
+        def sources(branch="main", impl="main", spec="", url=""):
+            return row("settings", **{"class": "sources", "json": json.dumps({
+                "branches": [{"name": branch, "label": "CANARY"}], "impl_branch": impl, "spec_repo_url": spec,
+                "impl_repo_url": url, "feature_sets": []})})
+
+        cases = []
+        for table, limits in p4.LIMITS:
+            for column, n in dict(limits).items() if table != "users" else [("username", 255), ("username", 2600)]:
+                name = f"{table}|{column}|{n} once U+0000 is U+FFFD"
+                # One U+0000 adds two bytes: n-2 bytes with it stay within n, n-1 do not.
+                if column in p4.NAMES.get(table, ()):  # two-byte characters: under 1,000 of them
+                    def filled(size):
+                        return "é" * ((size - 1) // 2) + "x" * ((size - 1) % 2) + "\0"
+                else:
+                    def filled(size):
+                        return self.value(size - 1) + "\0"
+                cases.append(([name], row(table, **{column: filled(n - 2)}), row(table, **{column: filled(n - 1)})))
+        for table, columns in p4.NAMES.items():
+            for column in columns:
+                for bad in ("x" * 1001, "\0" + "x" * 1000):  # under the byte limit: this count alone
+                    once = [f"{table}|{column}|1200 once U+0000 is U+FFFD"] if "\0" in bad and len(bad) > 1198 else []
+                    cases.append(([f"{table}|{column}|1000 characters", *once],
+                                  row(table, **{column: "x" * 999}), row(table, **{column: bad})))
+        both = "ci_case_names|classname,name|"
+        for column in ("classname", "name"):
+            for bad in ("x" * 1000, "x" * 500 + "\0" + "y" * 499):  # SQLite's length() stops at the U+0000
+                cases.append(([both + "exactly 1000 characters"], row("ci_case_names", **{column: "x" * 999}),
+                              row("ci_case_names", **{column: bad})))
+            cases.append(([both + "holds [redacted]"], row("ci_case_names", **{column: "CANARY [redacted"}),
+                          row("ci_case_names", **{column: "CANARY [redacted] CANARY"})))
+        for table, columns in p4.TIMES.items():
+            for column in columns:
+                for bad in ("2026-01-01T10:00:00+00:00", "2026-01-01T10:00:00Z\0CANARY", "1767261600"):
+                    cases.append(([f"{table}|{column}|not YYYY-MM-DDTHH:MM:SSZ"],
+                                  row(table, **{column: "2026-01-01T10:00:00Z"}), row(table, **{column: bad})))
+        branch, owner, name = (f"settings|{column}|{what}" for column, what in p4.SETTINGS)
+        cases += [
+            ([branch], sources(branch="é" * 256), sources(branch="é" * 257)),
+            ([branch], sources(impl="b" * 512), sources(impl="b" * 513)),
+            ([owner], sources(url="https://h/" + "o" * 100 + "/r"), sources(url="https://h/" + "o" * 101 + "/r")),
+            ([name], sources(spec="https://h/o/" + "r" * 100 + ".git"), sources(spec="https://h/o/" + "r" * 101)),
+        ]
+        return cases
+
+    def test_each_new_count_with_one_value_and_with_none(self):
+        self.build(self.schema())
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
+            empty = conn.serialize()
+        covered = set()
+        for expected, good, bad in self.one_value_cases():
+            # A name over 2,600 bytes, or nearly, is over the 255 bytes of a new user too.
+            also = ["users|username|255"] if expected[0].startswith("users|username|2600 ") else []
+            for row, raised in ((good, also), (bad, expected + also)):
+                with self.subTest(expected[0], bad=row is bad):
+                    self.db.write_bytes(empty)
+                    with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+                        conn.execute(*row)
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out):
+                        code = p4.main(["--at-rest", str(self.db)])
+                    self.assertNotIn("CANARY", out.getvalue())
+                    lines = self.lines(out.getvalue())
+                    over = {what for what, n in lines.items() if n != "0"}
+                    self.assertEqual(over, set(raised))
+                    self.assertEqual(code, int(any(n != "0" for n in lines.values())))
+            covered.update(expected)
+        counts = {f"{t}|{column}|{what}" for t, checks in p4.CHECKS.items() for column, what, _, _ in checks}
+        limits = {f"{t}|{c}|{n}" for t, pairs in p4.LIMITS for c, n in pairs}
+        groups = "ci_report_entries|path|groups equal in the first 1000 characters"
+        self.assertEqual(counts - limits - covered, {groups})
+
+    def test_groups_of_entries_that_would_merge(self):
+        entry = "INSERT INTO ci_report_entries(repository, artifact_id, path) VALUES(?,?,?)"
+        head = "CANARY" + "é" * 994
+        what = "ci_report_entries|path|groups equal in the first 1000 characters"
+        apart = [(entry, ("o/r", 1, head + "a")), (entry, ("o/r", 2, head + "b")), (entry, ("o/s", 1, head + "c")),
+                 (entry, ("o/r", 1, head[:-1] + "a")), (entry, ("o/r", 1, head[:-1] + "b"))]
+        self.build(self.schema(), apart)
+        self.assertEqual(self.lines(self.counted(P4_SCRIPT)[1])[what], "0")
+        for pair in ((head + "a", head + "b"), ("x\0" + head + "a", "x\ufffd" + head + "b")):
+            self.db.unlink()
+            self.build(self.schema(), [*apart, *((entry, ("o/r", 7, path)) for path in pair)])
+            code, out = self.counted(P4_SCRIPT)
+            self.assertEqual((code, self.lines(out)[what]), (1, "1"), out)
+
+    def test_stored_sources_that_cannot_be_read_are_not_a_zero(self):
+        for text in ("CANARY not json", '{"CANARY": 1}', "[]"):
+            self.db.unlink(missing_ok=True)
+            self.build(self.schema(), [("INSERT INTO settings VALUES('sources', ?)", (text,))])
+            code, out = self.counted(P4_SCRIPT)
+            self.assertEqual(code, 2, out)
+            self.assertIn("settings|sources repository name|100 characters|unreadable", out)
+            self.assertIn("NOT LOOKED (missing or unreadable): settings (unreadable)", out)
+            self.assertIn("PARTIAL", out)
+
+    def test_a_missing_table_or_column_is_named_and_exits_2(self):
+        for gone, line in (("run_feature_sets", "run_feature_sets|key|1100|absent"),
+                           ("ci_newest.created_at", "ci_newest|created_at|not YYYY-MM-DDTHH:MM:SSZ|absent")):
+            self.db.unlink(missing_ok=True)
+            self.build(self.schema(without=(gone,)))
+            code, out = self.counted(P4_SCRIPT)
+            self.assertEqual(code, 2, out)
+            self.assertIn(line, out.splitlines())
+            self.assertIn(f"NOT LOOKED (missing or unreadable): {gone}\n", out)
+            self.assertIn("counts_over=0 not_finished=0 not_looked=1 ", out)
 
     def test_bytes_are_counted_and_not_characters(self):
         self.build(self.schema(), [("INSERT INTO ci_runs(branch) VALUES(?)", ("é" * 257,))])
@@ -603,9 +722,10 @@ class OverLimit(Case):
     def test_a_partly_wrong_file_is_visible(self):
         self.build("CREATE TABLE users(username TEXT); CREATE TABLE ci_runs(workflow_key TEXT);")
         code, out = self.counted(P4_SCRIPT)
-        self.assertEqual(code, 0, out)
+        self.assertEqual(code, 2, out)
         self.assertIn("ci_runs|branch|512|absent", out)
-        self.assertIn("expected_tables=2/23 expected_columns=2/27 ", out)
+        self.assertIn("NOT LOOKED (missing or unreadable): ", out)
+        self.assertIn("expected_tables=2/27 ", out)
 
     def large(self, table, column):
         return ("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<100000)"

@@ -308,8 +308,8 @@ read-only and immutable (`--at-rest`: no lock, no other file created) and refuse
    echo "p4_over_limit exit $?"
    ```
 
-   Expect some minutes each: about 6 for the second on a 6 GB file with a cold cache, and likely similar for the first
-   (measured on synthetic files). They read the backup file from the same volume the server uses, so pages may be slower
+   Expect some minutes each on a 6 GB file with a cold cache, perhaps 10 or more for the second (from synthetic files:
+   an earlier form of it, with fewer counts, took 6). They read the backup file from the same volume the server uses, so pages may be slower
    meanwhile; the server's own file is not opened.
 
 **An interrupted run may go on.** Without a terminal, Ctrl-C or a dropped connection ends only your `kubectl`: the
@@ -341,7 +341,7 @@ for f in glob.glob("/proc/[0-9]*/cmdline"):
 files, peak resident size of `nul_count.py`: about 15 MiB, plus about four times the largest single value it
 decompresses (281 MiB with values of 64 MiB), plus under 1 KiB for each chunk of the current snapshot and each row
 with a finding (160 MiB with 200,000 of both). The largest value in production is not known. `p4_over_limit.py`
-holds counts only, and SQLite one value at a time. Do not run beside an analysis (step 1).
+holds counts, the stored sources settings and one value at a time; SQLite groups the report entries in a temporary file. Do not run beside an analysis (step 1).
 
 ### On a fetched copy (when the pod must not carry the read)
 
@@ -373,6 +373,9 @@ holds counts only, and SQLite one value at a time. Do not run beside an analysis
 The **whole output** of both, with the two exit lines. It holds counts and table and column names only. Exit 0 means
 nothing found. **Exit 1 is a result, not a failure**: something was found. Exit 2 is an error or an unfinished run; send
 that too. In the `summary:` line, `expected_tables` and `expected_columns` should be complete.
+
+A line of `p4_over_limit.py` is `table|column|what is counted|number`. A `NOT LOOKED` line names tables or columns that
+were not there, or settings that could not be read; those counts were not taken, and the exit is 2.
 
 `nul_count.py` also says how it split the counts. `successful_run=` and `validation_base_run=` in the `summary:` line are
 the ids of the two runs whose rows count as `current` (`none` when there is no such run). The line
