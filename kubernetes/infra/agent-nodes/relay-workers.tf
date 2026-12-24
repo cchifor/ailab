@@ -13,13 +13,17 @@ variable "relay_worker_nodes" {
     disk_gb    = number
   }))
   default = {}
+  # disk_gb: 200 is the 2026-11-08 rollout; 250 is the grow for one fleet agent and its workspace (relay#1027 A0,
+  # docs/runbooks/relay-worker-capacity.md "Workspace storage"). Both stay valid so that merging this does not
+  # break an agent-nodes plan before the operator's gitignored relay-workers.auto.tfvars changes. bpg only grows
+  # a disk in place (a smaller value fails), and Talos grows EPHEMERAL (/var) at the next boot.
   validation {
     condition = alltrue([for k, v in var.relay_worker_nodes :
       k == "relay-worker-1" && v.node_name == "ai-node3" && v.vm_id == 4304 &&
       v.ip == "192.168.0.52" && v.host_ip == "192.168.0.4" &&
-      v.cores == 12 && v.memory_mib == 24576 && v.disk_gb == 200
+      v.cores == 12 && v.memory_mib == 24576 && contains([200, 250], v.disk_gb)
     ])
-    error_message = "Only the measured ai-node3 pilot (4304, .52, 12 CPU/24 GiB/200 GiB) is approved by this capacity proposal; widening requires a reviewed change."
+    error_message = "Only the measured ai-node3 pilot (4304, .52, 12 CPU/24 GiB, a 200 or 250 GiB disk) is approved by this capacity proposal; widening requires a reviewed change."
   }
 }
 

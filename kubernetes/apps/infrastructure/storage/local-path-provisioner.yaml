@@ -3,6 +3,8 @@
 # node's local NVMe under /var (the Talos writable+persistent partition). Vendored for
 # rebuild-from-scratch. StorageClass `local-path` (NOT default — nfs-csi stays default for RWX).
 # Network block storage (QNAP iSCSI/Trident) is the documented alternative — see k8s-followups.md #2.
+# A second class, `relay-workspace` (below), serves the Relay fleet agents' workspaces on relay-worker-1
+# only, with reclaim policy Retain; its disposal is relay-workspace.yaml's reaper.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -91,17 +93,65 @@ volumeBindingMode: WaitForFirstConsumer
 reclaimPolicy: Delete
 allowVolumeExpansion: false
 ---
+# The Relay fleet workspace class (relay#1027 item A0; fleet-parity threat model, "Storage" and Pod-contract
+# item 2). One PVC per logical agent, adopted by UID across restarts of whatever runs the agent (the design's
+# KubeVirt VM, or the runtime relay#1051 chooses), so the data must outlive its consumer: reclaim policy Retain.
+# Nothing here depends on the runtime: any Pod or VM mounts a Filesystem PVC. Its PVs live ONLY on relay-worker-1's
+# local disk, in their own
+# directory /var/relay-workspaces (Talos EPHEMERAL, writable and persistent like /var/local-path-provisioner),
+# never on the QNAP and never on a control plane. Three independent fences hold that:
+#   1. allowedTopologies: the scheduler places a WaitForFirstConsumer claim's first Pod on relay-worker-1 only;
+#   2. config.json below: this class's nodePathMap lists relay-worker-1 and no DEFAULT_PATH_FOR_NON_LISTED_NODES,
+#      so the provisioner refuses any other node ("config doesn't contain node ...");
+#   3. relay-workspace.yaml's relay-workspace-pv-guard: a PV of this class is admitted only from this
+#      provisioner, at /var/relay-workspaces/<pv>_..., pinned to relay-worker-1.
+# Never the default class: the annotation says false explicitly, and nfs-csi stays the default.
+# A Released PV of this class is never rebound (the PV guard keeps its claimRef) and is wiped and deleted by the
+# reaper in relay-workspace.yaml, through this provisioner's own teardown below.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: relay-workspace
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "false"
+provisioner: rancher.io/local-path
+parameters:
+  nodePath: /var/relay-workspaces # must be one of the class's nodePathMap paths, or provisioning fails
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Retain
+allowVolumeExpansion: false
+allowedTopologies:
+  - matchLabelExpressions:
+      - key: kubernetes.io/hostname
+        values: [relay-worker-1]
+---
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: local-path-config
   namespace: local-path-storage
 data:
+  # One nodePathMap per StorageClass. With storageClassConfigs set, v0.0.39 ignores the top-level nodePathMap
+  # (its README asks for []) and refuses a class that is not listed ("BUG: Got request for unexpected storage
+  # class"), so `local-path` is listed with exactly its previous map: its behaviour is unchanged.
+  # The provisioner re-reads this file every 30 s and keeps its previous config if a new one is invalid; a
+  # restart with an invalid one fails to start. scripts/tests/relay-workspace-apiserver/ runs this exact file
+  # under the pinned image.
   config.json: |
     {
-      "nodePathMap": [
-        { "node": "DEFAULT_PATH_FOR_NON_LISTED_NODES", "paths": ["/var/local-path-provisioner"] }
-      ]
+      "nodePathMap": [],
+      "storageClassConfigs": {
+        "local-path": {
+          "nodePathMap": [
+            { "node": "DEFAULT_PATH_FOR_NON_LISTED_NODES", "paths": ["/var/local-path-provisioner"] }
+          ]
+        },
+        "relay-workspace": {
+          "nodePathMap": [
+            { "node": "relay-worker-1", "paths": ["/var/relay-workspaces"] }
+          ]
+        }
+      }
     }
   setup: |
     #!/bin/sh
@@ -109,6 +159,8 @@ data:
     mkdir -p "$VOL_DIR"
     chmod 0777 "$VOL_DIR"   # explicit: `mkdir -m 0777` is masked by the helper umask -> 0755,
                             # which a non-root pod (Prometheus uid 1000) can't write to.
+  # Runs only for a PV whose OWN reclaim policy is Delete (v0.0.39 logs "Retained volume" and keeps the data
+  # otherwise). It is also the relay-workspace wipe: the reaper flips a Released PV of that class to Delete.
   teardown: |
     #!/bin/sh
     set -eu

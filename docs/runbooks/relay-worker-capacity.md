@@ -262,6 +262,61 @@ and 20:34Z on cp2 (ai-node2).
   - the removal, in `removal-20261110\`: `SHA256SUMS` over 4 files,
     `7e9ec10091ba2feb245e6f239d06caba120d94ee40b5c07ae40946f34e0662db`.
 
+## Workspace storage
+
+relay#1027 item A0. Nothing here depends on the fleet runtime (relay#1051): any Pod or VM mounts the claim.
+
+**The class.** `relay-workspace` (`kubernetes/apps/infrastructure/storage/local-path-provisioner.yaml`):
+- Retain, WaitForFirstConsumer, never the default.
+- relay-worker-1 only, twice: `allowedTopologies` and the provisioner's per-class node map.
+- One directory per PV, `/var/relay-workspaces/<pv>_<namespace>_<claim>`, on the node's EPHEMERAL (`/var`). That
+  is its only disk, a thin volume on ai-node3's `local-lvm`: never the QNAP, never a control plane.
+
+**Disposal.** `relay-workspace.yaml`:
+- An hourly reaper switches a Released PV of the class from Retain to Delete, one hour after its release. The
+  provisioner's own teardown (`rm -rf`) then wipes the directory and deletes the PV.
+- The reaper may list and patch PVs and read the Node `relay-worker-1`, nothing else. One admission policy confines
+  its writes to that one switch. A second binds every principal: only the provisioner creates a PV of the class, its
+  class and claim never change, and it is deleted only through the teardown.
+- So a released workspace is never rebound. To stop a hand-over, suspend the CronJob through git within the
+  hour. Recovering the data is break-glass.
+- A workspace survives restarts of its consumer; it is not a backup. Velero's file-system backup does not take
+  hostPath volumes.
+
+**Capacity, measured 2026-12-24 (read-only).**
+
+| What | Value | Source |
+|---|---|---|
+| relay-worker-1 `/var` | 195.9 GiB capacity; 176.06 GiB allocatable; 15.5 GiB used (images 11.35 GiB) | `kubectl get node`, the kubelet's stats summary |
+| ai-node3 `local-lvm` | 1754.7 GiB; data 67.75 % (1188.8 GiB), metadata 2.51 % | `pvesm status`, `lvs pve/data` |
+| ai-node3 allocations | 1556.0 GiB: 3 × 250 runners, 60 agent node, 200 relay-worker-1, 2 × 25 reviewers, 496 registry. 198.7 GiB unallocated | `pvesm list local-lvm` |
+
+One agent needs about 153 GiB: 8 scratch, 40 cache, about 24 root and an 80 GiB workspace. Only one fits by CPU
+(8000 m of 11950 m), so the disk is sized for one.
+- **On the 200 GiB disk:** 15.5 + 153 + about 2 for the runtime is about 170.5 GiB, 87 % of 195.9.
+  - That is above the image-GC high threshold (85 %) and about 6 GiB from eviction (`nodefs.available<10%`).
+  - The workspace is a hostPath on the same filesystem, so the scheduler's ephemeral-storage accounting does not see
+    it, and allocatable does not protect against it.
+- **At 250 GiB:** `/var` is about 246 GiB.
+  - About 69 % steady, and about 74 % during a 12 GiB image roll.
+  - That stays below the GC low threshold (80 %), with about 51 GiB to eviction.
+- **The pool:** +50 GiB brings allocations to 1606.0 of 1754.7 GiB, with no overcommit.
+  - The `registry-lxc` "CEILING" note (14 GiB unallocated) predates the 12-08 removal of the Qwen LXC.
+  - The 198.7 GiB is shared between this grow and any future registry grow.
+
+**Growing the disk to 250 GiB (operator; not done).** The module's validation accepts 200 or 250.
+1. Get the owner's approval: relay-worker-1 reboots, and its pods with it.
+2. Set `disk_gb = 250` for relay-worker-1 in the gitignored `kubernetes/infra/agent-nodes/relay-workers.auto.tfvars`.
+3. Plan with `just agent-nodes-plan`. From the workstation, plan only in docker.
+   - It must show one in-place change: `disk` size 200 → 250 on `proxmox_virtual_environment_vm.relay_worker["relay-worker-1"]`.
+   - If it shows anything else, stop.
+4. Apply with `just agent-nodes-apply`. Do not apply from the workstation while its memory fault stands.
+   The provider resizes the disk online.
+5. Talos grows EPHEMERAL at boot, as with the control planes' 2026-09-27 resize. Drain relay-worker-1, run
+   `talosctl -n 192.168.0.52 reboot` with `_out/talosctl-1142.exe`, then uncordon.
+6. Check: `talosctl -n 192.168.0.52 get volumestatus EPHEMERAL`, and `kubectl --context admin@ai get node
+   relay-worker-1` shows an ephemeral-storage capacity of about 246 GiB.
+
 ## Pool rule: no workload before an egress policy
 
 Before the first workload on the pool (spike step S2 included), its namespace carries a default-deny

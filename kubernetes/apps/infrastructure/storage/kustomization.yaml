@@ -4,6 +4,7 @@ resources:
   - csi-driver-nfs.yaml
   - storageclass-nfs.yaml
   - local-path-provisioner.yaml
+  - relay-workspace.yaml # the relay-workspace class's reaper and PV admission guards (relay#1027 A0)
   - qnap-csi.yaml
   - snapshot-controller # external-snapshotter v8 (CRDs + controller) — enables the VolumeSnapshot API
   - volumesnapshotclass-nfs.yaml # nfs.csi.k8s.io class; without it every nfs-csi PVC failed to snapshot, so each scheduled backup was PartiallyFailed with the volume DATA uncaptured

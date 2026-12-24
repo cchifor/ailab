@@ -1,0 +1,83 @@
+# A throwaway control plane for the relay-workspace StorageClass (relay#1027 A0): etcd, the cluster's
+# kube-apiserver and kube-controller-manager (v1.35.9) and the cluster's local-path-provisioner (v0.0.39, the live
+# digest), all by digest. driver.py applies the repo's manifests to it and runs the class's whole life cycle,
+# acting as the kubelet for the provisioner's helper Pods. Nothing here reaches the estate.
+#
+#   docker compose -f scripts/tests/relay-workspace-apiserver/compose.yaml run --rm driver
+#   docker compose -f scripts/tests/relay-workspace-apiserver/compose.yaml down -v
+# (scripts/tests/test-relay-workspace-apiserver.sh runs both.)
+#
+# Every service shares etcd's network namespace, so they talk over 127.0.0.1. The network is pinned to
+# 10.251.27.0/24: Docker's default pools can overlap the LAN. The driver's only outside call is pip (PyYAML).
+name: relay-workspace-apiserver
+
+x-shared: &shared
+  network_mode: "service:etcd"
+  volumes: ["state:/state"]
+
+services:
+  etcd:
+    image: registry.k8s.io/etcd:3.6.6-0@sha256:60a30b5d81b2217555e2cfb9537f655b7ba97220b99c39ee2e162a7127225890
+    command: ["etcd", "--data-dir=/var/lib/etcd", "--log-level=warn",
+              "--listen-client-urls=http://127.0.0.1:2379", "--advertise-client-urls=http://127.0.0.1:2379",
+              "--listen-peer-urls=http://127.0.0.1:2380", "--initial-advertise-peer-urls=http://127.0.0.1:2380",
+              "--initial-cluster=default=http://127.0.0.1:2380"]
+    networks:
+      t: { ipv4_address: 10.251.27.10 }
+
+  init:
+    <<: *shared
+    image: mirror.gcr.io/library/python:3.15-slim@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f
+    volumes: ["state:/state", "./init.sh:/init.sh:ro"]
+    entrypoint: ["sh", "/init.sh"]
+    depends_on: [etcd]
+
+  kapi:
+    <<: *shared
+    image: registry.k8s.io/kube-apiserver:v1.35.9@sha256:32abf8e4e2ae679b35c719a04902c2ae1a98a5b8648ac034a4672e39660f8a73
+    restart: on-failure
+    depends_on:
+      init: { condition: service_completed_successfully }
+    command: ["kube-apiserver", "--etcd-servers=http://127.0.0.1:2379",
+              "--advertise-address=10.251.27.10", "--bind-address=0.0.0.0", "--secure-port=6443",
+              "--tls-cert-file=/state/server.crt", "--tls-private-key-file=/state/server.key",
+              "--token-auth-file=/state/tokens.csv", "--authorization-mode=RBAC",
+              "--service-account-issuer=https://kubernetes.default.svc",
+              "--service-account-key-file=/state/sa.pub", "--service-account-signing-key-file=/state/sa.key",
+              "--service-cluster-ip-range=10.96.0.0/16", "--allow-privileged=true"]
+
+  kcm:
+    <<: *shared
+    image: registry.k8s.io/kube-controller-manager:v1.35.9@sha256:d7e4983f79ee763f7c56226395ab9c55261ff6035df5ed23eef9bd26b63eb140
+    restart: on-failure
+    depends_on: [kapi]
+    # Only what the class's life cycle needs: binding and release, the two protection finalizers, and the VAP
+    # type-checking status the driver asserts. No node lifecycle (no kubelet heartbeats here), no scheduler.
+    command: ["kube-controller-manager", "--kubeconfig=/state/kcm.kubeconfig", "--leader-elect=false",
+              "--use-service-account-credentials=false", "--bind-address=127.0.0.1", "--secure-port=10257",
+              "--controllers=persistentvolume-binder-controller,persistentvolume-protection-controller,persistentvolumeclaim-protection-controller,validatingadmissionpolicy-status-controller"]
+
+  lpp:
+    <<: *shared
+    image: docker.io/rancher/local-path-provisioner:v0.0.39@sha256:1032cd465cdc5be1a30ac0516d19faa853effcb8affba6b5a3d9c71779dc54a7
+    restart: on-failure # until the driver has written its config.json (the ConfigMap's own bytes)
+    depends_on: [kapi]
+    command: ["local-path-provisioner", "--debug", "start", "--config", "/state/lpp/config.json",
+              "--kubeconfig", "/state/lpp.kubeconfig", "--namespace", "local-path-storage"]
+
+  driver:
+    <<: *shared
+    image: mirror.gcr.io/library/python:3.15-slim@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f
+    depends_on: [kapi, kcm, lpp]
+    volumes: ["state:/state", "../../..:/repo:ro"]
+    environment: { PIP_DISABLE_PIP_VERSION_CHECK: "1", PYTHONDONTWRITEBYTECODE: "1" }
+    entrypoint: ["sh", "-c", "pip install -q --root-user-action=ignore PyYAML==6.0.3 && exec python3 -u /repo/scripts/tests/relay-workspace-apiserver/driver.py"]
+
+volumes:
+  state: {}
+
+networks:
+  t:
+    ipam:
+      config:
+        - subnet: 10.251.27.0/24

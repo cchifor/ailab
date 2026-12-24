@@ -1,0 +1,508 @@
+# Disposal and admission guards for the `relay-workspace` StorageClass (local-path-provisioner.yaml; relay#1027
+# item A0; fleet-parity threat model, "Storage": "a reaper wipes and deletes the released PV so that it can never
+# be rebound").
+#
+# WHY A REAPER. The class is Retain, so the workspace outlives the agent's VM or Pod and a successor adopts it by
+# UID. (Runtime-neutral: the reaper and the guards see only PVs.)
+# local-path-provisioner v0.0.39 runs its `teardown` only for a PV whose own reclaim policy is Delete; on a
+# Retain PV it logs "Retained volume" and keeps the data. When a logical agent is removed, the installation
+# deletes its PVC (under a purge permit) and the PV turns Released. Nothing would ever wipe it.
+#
+# THE MECHANISM, chosen as the smallest one with no new privilege on the node: the CronJob below flips a Released
+# PV of this class from Retain to Delete, and nothing else. The provisioner's existing Delete path then runs the
+# same `teardown` (rm -rf "$VOL_DIR") in its own helper Pod on relay-worker-1 and deletes the PV object. The
+# reaper holds no Pod, hostPath or delete authority, and never sees the workspace's bytes. A reaper with its own
+# helper Pods would need Pod create plus a privileged namespace for hostPath on the node: a second copy of what
+# the provisioner already is.
+#
+# AUTHORITY. RBAC cannot select PVs by class or phase (they are cluster-scoped, with generated names), so the
+# ClusterRole grants list and patch on persistentvolumes, and get on the one Node. The write half is closed by
+# relay-workspace-reaper-scope below: this ServiceAccount may only UPDATE a PV whose class is relay-workspace and
+# whose phase is Released, and only to change its reclaim policy from Retain to Delete; no create, delete or
+# status write, no Bound PV, no other class, no other field. The read half is an accepted residual: `list`
+# shows every PV's spec (paths, CSI volume handles, Secret NAMES), never a Secret value.
+#
+# NEVER REBOUND. relay-workspace-pv-guard below applies to every principal, cluster admins and controllers
+# included:
+#   - CREATE: a PV of this class only from the local-path provisioner, as a hostPath at
+#     /var/relay-workspaces/<pv>_<namespace>_<claim>, pinned to relay-worker-1, Retain, claimRef with a UID;
+#   - UPDATE: its class and its claimRef (name, namespace, UID) never change once set. A Released PV keeps the
+#     deleted claim's UID, so the binder can never give it to another claim, and nobody can clear it;
+#   - DELETE: only once its reclaim policy is Delete, i.e. through the teardown. `kubectl delete pv` on a
+#     Retain PV would otherwise drop the object and orphan the data on the node.
+# The binder, the protection controllers and the provisioner never change a dynamically provisioned PV's
+# class or claimRef, so the guard costs them nothing (scripts/tests/relay-workspace-apiserver/ proves the whole
+# life cycle against a real kube-apiserver and controller-manager).
+#
+# GRACE. A PV is handed over only an hour after its release (GRACE_SECONDS), so an accidental claim deletion
+# can be stopped: suspend this CronJob through git (a kubectl patch is reverted by Flux). Recovering the data
+# itself is break-glass: it needs the PV guard removed, which is a reviewed change.
+#
+# RESIDUALS. If the Node object relay-worker-1 is deleted between the reaper's check and the teardown, v0.0.39
+# skips the wipe and still deletes the PV; the directory stays on the node's disk until the node is rebuilt.
+# A failed run (exit 1: a refusal, a stalled teardown, an API error) is a failed Job, which KubeJobFailed reports.
+#
+# DORMANT until R5: no PVC of the class exists, so each run lists the PVs and changes nothing.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: relay-workspace-reaper
+  labels:
+    app.kubernetes.io/name: relay-workspace-reaper
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: relay-workspace-reaper
+  namespace: relay-workspace-reaper
+  labels: { app.kubernetes.io/name: relay-workspace-reaper }
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: relay-workspace-reaper
+  labels: { app.kubernetes.io/name: relay-workspace-reaper }
+rules:
+  - apiGroups: [""]
+    resources: ["persistentvolumes"]
+    verbs: ["list", "patch"] # patch is confined by relay-workspace-reaper-scope below
+  - apiGroups: [""]
+    resources: ["nodes"]
+    resourceNames: ["relay-worker-1"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: relay-workspace-reaper
+  labels: { app.kubernetes.io/name: relay-workspace-reaper }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: relay-workspace-reaper }
+subjects:
+  - { kind: ServiceAccount, name: relay-workspace-reaper, namespace: relay-workspace-reaper }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: relay-workspace-reaper-script
+  namespace: relay-workspace-reaper
+  labels: { app.kubernetes.io/name: relay-workspace-reaper }
+data:
+  reap.py: |
+    """Hand Released relay-workspace PVs to the local-path provisioner's teardown. Stdlib only.
+
+    Never wipes or deletes anything itself. For a PV that passes every check it sends ONE JSON merge patch,
+    spec.persistentVolumeReclaimPolicy Retain -> Delete, with the listed metadata.resourceVersion as a
+    precondition (409 if the PV changed since the list). The provisioner then runs its teardown in a helper Pod
+    on the PV's node and deletes the PV object.
+
+    A PV of another class is never touched. A relay-workspace PV is handed over only when ALL hold:
+      - phase Released, no deletionTimestamp, reclaim policy Retain;
+      - provisioned by rancher.io/local-path, a hostPath (and no local) at
+        /var/relay-workspaces/<pv name>_<namespace>_<claim name>;
+      - node affinity exactly kubernetes.io/hostname In [relay-worker-1];
+      - a claimRef with a UID;
+      - released (status.lastPhaseTransitionTime) at least GRACE_SECONDS ago;
+      - the Node relay-worker-1 exists, is Ready and is not being deleted (v0.0.39 skips the wipe, and still
+        deletes the PV, when the Node object is gone).
+    Bound, Pending and Available PVs are kept. Any other state of the class is REFUSED. A PV already flipped to
+    Delete and still present STALL_SECONDS after its grace is STALLED: its teardown keeps failing.
+    Exit 0 when nothing was refused, stalled or failed; 1 otherwise. KUBE_API, SA_DIR and NOW_EPOCH exist for
+    the tests; the CronJob sets none of them.
+    """
+    import datetime, json, os, re, ssl, sys, time, urllib.error, urllib.parse, urllib.request
+
+    SA = os.environ.get("SA_DIR", "/var/run/secrets/kubernetes.io/serviceaccount")
+    API = os.environ.get("KUBE_API", "https://kubernetes.default.svc").rstrip("/")
+    CLASS, NODE, BASE = "relay-workspace", "relay-worker-1", "/var/relay-workspaces/"
+    PROVISIONER = "rancher.io/local-path"
+    GRACE = int(os.environ.get("GRACE_SECONDS", "3600"))
+    STALL = int(os.environ.get("STALL_SECONDS", "21600"))
+    LABEL = r"[a-z0-9]([-a-z0-9]*[a-z0-9])?"
+
+
+    def call(method, path, ctx, token, body=None):
+        """(HTTP status or None, parsed JSON or None). Never raises for an HTTP or network error."""
+        headers = {"Authorization": "Bearer " + token, "Accept": "application/json"}
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/merge-patch+json"
+            data = json.dumps(body).encode()
+        req = urllib.request.Request(API + path, method=method, headers=headers, data=data)
+        try:
+            with urllib.request.urlopen(req, context=ctx, timeout=20) as r:
+                return r.status, json.loads(r.read() or b"null")
+        except urllib.error.HTTPError as e:
+            try:
+                return e.code, json.loads(e.read() or b"null")
+            except ValueError:
+                return e.code, None
+        except (urllib.error.URLError, OSError, ValueError):
+            return None, None
+
+
+    def why(code, doc):
+        msg = doc.get("message", "") if isinstance(doc, dict) else ""
+        return f"HTTP {code}" + (f": {msg[:300]}" if msg else "") if code else "the kube-apiserver is unreachable"
+
+
+    def list_pvs(ctx, token):
+        items, cont = [], ""
+        while True:
+            q = "?limit=250" + ("&continue=" + urllib.parse.quote(cont) if cont else "")
+            code, doc = call("GET", "/api/v1/persistentvolumes" + q, ctx, token)
+            if code != 200 or not isinstance(doc, dict) or not isinstance(doc.get("items"), list):
+                return None, why(code, doc)
+            items += doc["items"]
+            cont = (doc.get("metadata") or {}).get("continue") or ""
+            if not cont:
+                return items, None
+
+
+    def released_at(pv):
+        t = (pv.get("status") or {}).get("lastPhaseTransitionTime")
+        try:
+            return datetime.datetime.strptime(t, "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=datetime.timezone.utc).timestamp()
+        except (TypeError, ValueError):
+            return None
+
+
+    def problems(pv):
+        """Why this Released Retain PV must not be handed to the teardown; [] when it may."""
+        meta, spec = pv.get("metadata") or {}, pv.get("spec") or {}
+        name, out = meta.get("name") or "", []
+        if (meta.get("annotations") or {}).get("pv.kubernetes.io/provisioned-by") != PROVISIONER:
+            out.append(f"not provisioned by {PROVISIONER}")
+        path = (spec.get("hostPath") or {}).get("path")
+        if spec.get("local") is not None or not isinstance(path, str) or not re.fullmatch(
+                re.escape(BASE + name) + "_" + LABEL + "_" + r"[a-z0-9]([-a-z0-9.]*[a-z0-9])?", path):
+            out.append(f"its volume is not a hostPath {BASE}{name}_<namespace>_<claim>")
+        terms = ((spec.get("nodeAffinity") or {}).get("required") or {}).get("nodeSelectorTerms")
+        if terms != [{"matchExpressions": [{"key": "kubernetes.io/hostname", "operator": "In", "values": [NODE]}]}]:
+            out.append(f"its node affinity is not exactly kubernetes.io/hostname In [{NODE}]")
+        if not (spec.get("claimRef") or {}).get("uid"):
+            out.append("it has no claimRef UID")
+        if released_at(pv) is None:
+            out.append("status.lastPhaseTransitionTime is missing or unreadable")
+        return out
+
+
+    def node_ready(ctx, token):
+        code, node = call("GET", f"/api/v1/nodes/{NODE}", ctx, token)
+        if code != 200 or not isinstance(node, dict):
+            return why(code, node)
+        if (node.get("metadata") or {}).get("deletionTimestamp"):
+            return "it is being deleted"
+        ready = [c for c in (node.get("status") or {}).get("conditions") or [] if c.get("type") == "Ready"]
+        return None if ready and ready[0].get("status") == "True" else "it is not Ready"
+
+
+    def main():
+        now = float(os.environ.get("NOW_EPOCH") or time.time())
+        ctx = ssl.create_default_context(cafile=f"{SA}/ca.crt") if API.startswith("https://") else None
+        with open(f"{SA}/token") as f:
+            token = f.read().strip()
+        pvs, err = list_pvs(ctx, token)
+        if pvs is None:
+            print(f"FAIL: cannot list PersistentVolumes: {err}")
+            return 1
+        bad, mine, candidates = 0, 0, []
+        for pv in pvs:
+            meta, spec, status = pv.get("metadata") or {}, pv.get("spec") or {}, pv.get("status") or {}
+            if spec.get("storageClassName") != CLASS:
+                continue  # another class: never touched, never named
+            mine += 1
+            name, phase, policy = meta.get("name"), status.get("phase"), spec.get("persistentVolumeReclaimPolicy")
+            age = None if released_at(pv) is None else now - released_at(pv)
+            if meta.get("deletionTimestamp"):
+                print(f"{name}: being deleted")
+            elif phase in ("Bound", "Pending", "Available"):
+                print(f"{name}: kept ({phase})")
+            elif phase != "Released":
+                print(f"REFUSED: {name}: phase {phase!r}, not Released")
+                bad += 1
+            elif policy == "Delete":
+                if age is None or age > GRACE + STALL:
+                    print(f"STALLED: {name}: handed to the teardown, still present {STALL}s after its grace")
+                    bad += 1
+                else:
+                    print(f"{name}: teardown pending")
+            elif policy != "Retain":
+                print(f"REFUSED: {name}: reclaim policy {policy!r}")
+                bad += 1
+            elif problems(pv):
+                print(f"REFUSED: {name}: " + "; ".join(problems(pv)))
+                bad += 1
+            elif age < GRACE:
+                print(f"{name}: released {int(age)}s ago, inside the {GRACE}s grace")
+            else:
+                candidates.append(pv)
+        if candidates:
+            err = node_ready(ctx, token)
+            if err:
+                for pv in candidates:
+                    print(f"REFUSED: {pv['metadata']['name']}: node {NODE}: {err}")
+                return 1
+        for pv in candidates:
+            name = pv["metadata"]["name"]
+            body = {"metadata": {"resourceVersion": pv["metadata"]["resourceVersion"]},
+                    "spec": {"persistentVolumeReclaimPolicy": "Delete"}}
+            code, doc = call("PATCH", f"/api/v1/persistentvolumes/{name}", ctx, token, body)
+            if code == 200 and ((doc or {}).get("spec") or {}).get("persistentVolumeReclaimPolicy") == "Delete":
+                print(f"{name}: handed to the provisioner's teardown (reclaim policy Retain -> Delete)")
+            elif code == 409:
+                print(f"{name}: changed since the list; left for the next run")
+            else:
+                print(f"FAIL: {name}: the patch was not applied: {why(code, doc)}")
+                bad += 1
+        print(f"summary: {len(pvs)} PVs, {mine} of class {CLASS}, {len(candidates)} to hand over, "
+              f"{bad} refused, stalled or failed")
+        return 1 if bad else 0
+
+
+    if __name__ == "__main__":
+        sys.exit(main())
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: relay-workspace-reaper
+  namespace: relay-workspace-reaper
+  labels: { app.kubernetes.io/name: relay-workspace-reaper }
+spec:
+  # Hourly: each run is a Job and a Pod, i.e. etcd writes on the control-plane disks that live on the QNAP
+  # (ADR 0043). With the hour's grace, a released workspace is gone within about two hours.
+  schedule: "17 * * * *"
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 600
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 300
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels: { app.kubernetes.io/name: relay-workspace-reaper }
+        spec:
+          restartPolicy: Never
+          enableServiceLinks: false
+          serviceAccountName: relay-workspace-reaper
+          automountServiceAccountToken: false # a short-lived projected token below instead
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            seccompProfile: { type: RuntimeDefault }
+          containers:
+            - name: reap
+              image: mirror.gcr.io/library/python:3.15-slim@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f # digest-pinned, the openbao labeller's image
+              command: ["python3", "-I", "-u", "/scripts/reap.py"]
+              volumeMounts:
+                - { name: script, mountPath: /scripts, readOnly: true }
+                - { name: kube-api, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
+              resources:
+                requests: { cpu: 10m, memory: 32Mi }
+                limits: { cpu: 200m, memory: 128Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities: { drop: ["ALL"] }
+                readOnlyRootFilesystem: true
+                seccompProfile: { type: RuntimeDefault }
+          volumes:
+            - name: script
+              configMap:
+                name: relay-workspace-reaper-script
+                defaultMode: 0444
+            - name: kube-api
+              projected:
+                sources:
+                  - serviceAccountToken:
+                      path: token
+                      expirationSeconds: 600
+                  - configMap:
+                      name: kube-root-ca.crt
+                      items:
+                        - { key: ca.crt, path: ca.crt }
+---
+# Default-deny egress: selecting the endpoint for egress puts it into egress default-deny, so this allow-list is
+# its COMPLETE reach: DNS and the kube-apiserver. (Same shape as openbao-backup-exclusion.)
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: relay-workspace-reaper
+  namespace: relay-workspace-reaper
+  labels: { app.kubernetes.io/name: relay-workspace-reaper }
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: relay-workspace-reaper
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - { port: "53", protocol: UDP }
+            - { port: "53", protocol: TCP }
+          rules:
+            dns:
+              - matchPattern: "*"
+    - toEntities:
+        - kube-apiserver
+      toPorts:
+        - ports:
+            - { port: "6443", protocol: TCP }
+  egressDeny:
+    - toEntities:
+        - world
+    - toCIDR:
+        - 169.254.169.254/32
+        - 169.254.0.0/16
+        - ::/0
+---
+# The reaper's write half. RBAC grants patch on every PV; this narrows it to the one change the reaper exists
+# to make, on the one kind of PV it may make it on. Every operation of this ServiceAccount on persistentvolumes
+# is matched (status and DELETE included), so a wider RBAC grant later still cannot widen what it does.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: relay-workspace-reaper-scope
+  labels: { app.kubernetes.io/name: relay-workspace-reaper }
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["persistentvolumes", "persistentvolumes/status"]
+  matchConditions:
+    - name: the-reaper-only
+      expression: request.userInfo.username == 'system:serviceaccount:relay-workspace-reaper:relay-workspace-reaper'
+  validations:
+    # request.subResource is absent, not '', on the main resource.
+    - expression: request.operation == 'UPDATE' && (!has(request.subResource) || request.subResource == '')
+      message: the relay-workspace reaper may only update a PersistentVolume's spec (no create, delete or status write)
+    - expression: >-
+        has(oldObject.spec.storageClassName) && oldObject.spec.storageClassName == 'relay-workspace'
+      message: the relay-workspace reaper may not touch a PersistentVolume of another class
+    - expression: has(oldObject.status.phase) && oldObject.status.phase == 'Released'
+      message: the relay-workspace reaper may only touch a Released PersistentVolume, never a Bound one
+    - expression: >-
+        oldObject.spec.persistentVolumeReclaimPolicy == 'Retain' &&
+        object.spec.persistentVolumeReclaimPolicy == 'Delete'
+      message: the relay-workspace reaper may only change the reclaim policy from Retain to Delete
+    # spec.capacity is not a field the CEL type checker exposes on a PersistentVolume ("undefined field"), so it
+    # is not compared; a capacity edit on a PV being torn down changes nothing. The volume source is immutable.
+    - expression: >-
+        has(object.spec.storageClassName) && object.spec.storageClassName == oldObject.spec.storageClassName &&
+        has(object.spec.claimRef) == has(oldObject.spec.claimRef) &&
+        (!has(object.spec.claimRef) || object.spec.claimRef == oldObject.spec.claimRef) &&
+        has(object.spec.nodeAffinity) == has(oldObject.spec.nodeAffinity) &&
+        (!has(object.spec.nodeAffinity) || object.spec.nodeAffinity == oldObject.spec.nodeAffinity) &&
+        has(object.spec.hostPath) == has(oldObject.spec.hostPath) &&
+        (!has(object.spec.hostPath) || object.spec.hostPath == oldObject.spec.hostPath) &&
+        (has(object.spec.accessModes) ? object.spec.accessModes : []) ==
+          (has(oldObject.spec.accessModes) ? oldObject.spec.accessModes : []) &&
+        (has(object.spec.mountOptions) ? object.spec.mountOptions : []) ==
+          (has(oldObject.spec.mountOptions) ? oldObject.spec.mountOptions : []) &&
+        (has(object.metadata.labels) ? object.metadata.labels : {}) ==
+          (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}) &&
+        (has(object.metadata.annotations) ? object.metadata.annotations : {}) ==
+          (has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}) &&
+        (has(object.metadata.finalizers) ? object.metadata.finalizers : []) ==
+          (has(oldObject.metadata.finalizers) ? oldObject.metadata.finalizers : []) &&
+        (has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []) ==
+          (has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : [])
+      message: the relay-workspace reaper may change nothing on a PersistentVolume but its reclaim policy
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: relay-workspace-reaper-scope
+  labels: { app.kubernetes.io/name: relay-workspace-reaper }
+spec:
+  policyName: relay-workspace-reaper-scope
+  validationActions: ["Deny"]
+---
+# The class's invariants, for EVERY principal (header: "NEVER REBOUND"). Matched only for a PV whose class, old
+# or new, is relay-workspace: every other PV in the cluster is outside it (has() guards, so a PV without a class
+# never errors into failurePolicy).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: relay-workspace-pv-guard
+  labels: { app.kubernetes.io/name: relay-workspace-reaper }
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["persistentvolumes"]
+  matchConditions:
+    - name: relay-workspace-class
+      expression: >-
+        (request.operation != 'DELETE' && has(object.spec.storageClassName) &&
+          object.spec.storageClassName == 'relay-workspace') ||
+        (request.operation != 'CREATE' && has(oldObject.spec.storageClassName) &&
+          oldObject.spec.storageClassName == 'relay-workspace')
+  validations:
+    - expression: >-
+        request.operation != 'CREATE' ||
+        request.userInfo.username == 'system:serviceaccount:local-path-storage:local-path-provisioner-service-account'
+      message: a relay-workspace PersistentVolume is created only by the local-path provisioner
+    - expression: >-
+        request.operation != 'CREATE' ||
+        (has(object.spec.hostPath) && !has(object.spec.local) &&
+          object.spec.hostPath.path.matches('^/var/relay-workspaces/' + object.metadata.name +
+            '_[a-z0-9]([-a-z0-9]*[a-z0-9])?_[a-z0-9]([-a-z0-9.]*[a-z0-9])?$') &&
+          object.spec.persistentVolumeReclaimPolicy == 'Retain' &&
+          has(object.spec.claimRef) && has(object.spec.claimRef.uid) && object.spec.claimRef.uid != '')
+      message: a relay-workspace PersistentVolume is a Retain hostPath under /var/relay-workspaces/<pv>_, pre-bound to its claim by UID
+    - expression: >-
+        request.operation != 'CREATE' ||
+        (has(object.spec.nodeAffinity) && has(object.spec.nodeAffinity.required) &&
+          object.spec.nodeAffinity.required.nodeSelectorTerms.size() == 1 &&
+          !has(object.spec.nodeAffinity.required.nodeSelectorTerms[0].matchFields) &&
+          has(object.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions) &&
+          object.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions.size() == 1 &&
+          object.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].key == 'kubernetes.io/hostname' &&
+          object.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].operator == 'In' &&
+          has(object.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].values) &&
+          object.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].values == ['relay-worker-1'])
+      message: a relay-workspace PersistentVolume is pinned to relay-worker-1 alone
+    - expression: >-
+        request.operation != 'UPDATE' ||
+        ((has(object.spec.storageClassName) ? object.spec.storageClassName : '') ==
+           (has(oldObject.spec.storageClassName) ? oldObject.spec.storageClassName : '') &&
+         (!has(oldObject.spec.claimRef) ||
+           (has(object.spec.claimRef) &&
+            (has(object.spec.claimRef.name) ? object.spec.claimRef.name : '') ==
+              (has(oldObject.spec.claimRef.name) ? oldObject.spec.claimRef.name : '') &&
+            (has(object.spec.claimRef.namespace) ? object.spec.claimRef.namespace : '') ==
+              (has(oldObject.spec.claimRef.namespace) ? oldObject.spec.claimRef.namespace : '') &&
+            (has(object.spec.claimRef.uid) ? object.spec.claimRef.uid : '') ==
+              (has(oldObject.spec.claimRef.uid) ? oldObject.spec.claimRef.uid : ''))))
+      message: a relay-workspace PersistentVolume keeps its class and its claim (name, namespace, UID) for life; it is never rebound
+    - expression: >-
+        request.operation != 'DELETE' || oldObject.spec.persistentVolumeReclaimPolicy == 'Delete'
+      message: a relay-workspace PersistentVolume is deleted only through the provisioner's teardown (reclaim policy Delete), never with its data left on the node
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: relay-workspace-pv-guard
+  labels: { app.kubernetes.io/name: relay-workspace-reaper }
+spec:
+  policyName: relay-workspace-pv-guard
+  validationActions: ["Deny"]
