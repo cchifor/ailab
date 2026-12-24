@@ -71,7 +71,12 @@ replaces that release's digest.
   budget by `<=`. Pages show amounts to the cent.
 
 No migration: the schema stays `0036_row_ids`. The chart and `manifests.yaml`
-are unchanged, and there is no new setting or Secret key.
+are unchanged, and the application adds no setting or Secret key.
+
+The same roll applies the backup retention of three rotating copies (owner
+decision 2026-12-24; the retention patch in `kustomization.yaml`). That patch
+changes the pod template, so both go out in one restart, and the `backup`
+init container of this start already rotates with three.
 
 Use `no-automerge` to hold the merge. **Immediately before allowing merge**,
 make the capacity checks of **Update to a new specpulse release**, above
@@ -115,8 +120,9 @@ that this release added above the entry (from "This release adds application
 #195" to the previous image's digest). The previous digest is
 `sha256:5dbffbe60f1c0ca2aea6106813bf123187a80f25d590887003f5519877b52bf0`.
 Both images hold the same migration files, so either starts on the database
-and either restores a backup taken on 0036. Keep 0036, the 35Gi PVC, the
-keyring and the saved policy.
+and either restores a backup taken on 0036. Leave the retention patch in
+place: `SPECPULSE_BACKUP_KEEP=3` is no part of the application release and
+stays on a re-pin. Keep 0036, the 35Gi PVC, the keyring and the saved policy.
 
 ### Deploy the first roll of the PostgreSQL preparation (application #181, #184, #186 to #188, #190, #194)
 
