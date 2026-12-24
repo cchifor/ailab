@@ -1126,6 +1126,51 @@ The hosted app and the standalone specpulse.chifor.me (`docs/runbooks/specpulse.
   copy it over that workspace's `app.db` and delete its `app.db-wal` and `app.db-shm`. Delete the directory once the
   next roll is verified. After the phase 2.5 drill passes, the encrypted backup is the durable restore point;
   this copy is only for the roll.
+- **When the roll carries an identity migration** (a new file under `src/specpulse/migrations/identity/` in the
+  application), the procedure above is not enough: it copies the workspace databases only. `web` and `provision` both
+  migrate `/control/identity.db` as they start, before anyone opens a page. Take this second restore point as well,
+  with the same label and under the same rules. Substitute the **old** last identity migration (for example
+  `0001_identity`):
+
+  ```sh
+  K exec -i deploy/specpulse-hosted -c web -- python -I - '<label>' '<old-last-identity-migration>' <<'PY'
+  from contextlib import closing
+  import os, pathlib, re, shutil, sqlite3, sys
+
+  label, expected = sys.argv[1:]
+  if not re.fullmatch(r"[0-9]{8}-[0-9a-f]{8}(-[0-9]+)?", label):
+      raise SystemExit("Check the backup label")
+  src = pathlib.Path("/control/identity.db")
+  if src.is_symlink() or not src.is_file():
+      raise SystemExit("Check the identity database")
+  if shutil.disk_usage("/control").free < 4 * src.stat().st_size:
+      raise SystemExit("Not enough room on the control volume")
+  os.umask(0o077)
+  out = pathlib.Path("/control/.pre-roll-" + label)
+  out.mkdir(mode=0o700)
+  out.chmod(0o700)
+  dst = out / "identity.db"
+  with closing(sqlite3.connect(src.as_uri() + "?mode=ro", uri=True)) as db, closing(sqlite3.connect(dst)) as copy:
+      db.backup(copy, pages=512)
+  with closing(sqlite3.connect(dst.as_uri() + "?mode=ro", uri=True)) as copy:
+      migration = copy.execute("SELECT max(name) FROM schema_migrations").fetchone()[0]
+      if migration != expected:
+          raise SystemExit("The identity database has an unexpected migration")
+      if copy.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+          raise SystemExit("The identity copy failed its integrity check")
+      if copy.execute("PRAGMA foreign_key_check").fetchall():
+          raise SystemExit("The identity copy failed its foreign key check")
+      members = copy.execute("SELECT count(*) FROM members").fetchone()[0]
+  print("identity ok", migration, "members", members)
+  PY
+  ```
+
+  It must print `identity ok` and the old build's last identity migration, or don't roll. `web` has `/control` mounted
+  writable, and the copy stays on that volume in an owner-only dot directory. The app opens only the one file
+  `/control/identity.db` there. The copy holds members and encrypted sign-in tickets: never take it off the volume.
+  Restore it only with the app stopped ("Maintenance scale-down"): copy it over `/control/identity.db`, delete
+  `identity.db-wal` and `identity.db-shm`, and delete every row of `tickets`, so that no sign-in from before the copy
+  comes back and everyone signs in again. Delete the directory once the next roll is verified.
 - **Pins:** change the digest in `app/deployment.yaml` only, in all three places: `prepare`, `web` and `provision`. Update
   `IMAGE` in `scripts/tests/test_specpulse_hosted_phase2.py` to match.
 - **Never the install Job.** `install/job.yaml` keeps the digest it ran with. It carries the force annotation, so a
@@ -1277,6 +1322,175 @@ specpulse.chifor.me to specpulse.ai"): moved from `16e7e3c0` (specpulse `1abd7ac
   each one's next open. Today that is one workspace, kartra.com.
 - **`customers` grows from 40Gi to 60Gi** in the same PR, for the refresh's free-space check (`pvc.yaml`). A rollback
   does not undo it: a claim never shrinks, so `pvc.yaml` stays at 60Gi in any re-pin PR.
+
+2026-12-24: moves from `80bb608e` (specpulse `682200b2`, publish run 206621) to `534a11a7` (specpulse `f3175eb3`, #181,
+#184, #186 to #188, #190, #194, #195 and #198, publish run 208102). That is the standalone's build once its second
+roll (ailab #2650) is verified: the hosted site takes both of the standalone's rolls in one, so it restarts once.
+**Do not merge the hosted roll before that.** Use `no-automerge` to hold it. The merge restarts the site
+(Recreate): visitors see 503 until the new pod is Ready.
+- SQLite stays the only store. The build rewrites statements so that they will mean the same on PostgreSQL (application
+  issue #168) and fixes the run-deadline message (#181). `compose.hosted.yaml` is unchanged, so the env and the Secrets
+  stay as they are. In `src/specpulse/hosted`, only the database statements and imports change.
+- The second roll's two changes carry no migration and touch nothing under `src/specpulse/hosted`. #195 changes the
+  Quality page only (the Feature sets table sorts and ends with a Score column, Quality over time starts with six
+  pinned sets). #198 adds totals of floating-point amounts in Python where they are stored or compared with a
+  budget. It rewrites no stored figure; a run's spend and the cost the seats report can differ from the former
+  aggregates in their last bits from the next run on, and pages show amounts to the cent
+  (`docs/runbooks/specpulse.md`, "Deploy the Quality page changes").
+- **Two migrations. Neither is additive: each one rebuilds tables.** It copies the rows into a new table, drops the old
+  one and renames the new one, in one transaction with its record. An interrupted one leaves the old state, and the
+  same image retries it at the next start.
+  - `0002_member_ids`, on `/control/identity.db`: `members` gets a stored `id` with the value of its row number.
+    `web` and `provision` both open the database as they start. A lock file lets one of them migrate, and the other one
+    finds it done.
+  - `0036_row_ids`, on each workspace's `app.db`: `run_feature_sets` and `run_stages` get the same kind of `id`. The
+    rows are the same and the former composite keys stay unique.
+- **No visitor is needed for 0036.** About five seconds after its start, the scheduler of `web` opens every workspace
+  that has a `ready` member of an admitted domain, one after the other, and migrates it. Any other workspace migrates
+  when a member first opens it.
+- **What users see meanwhile.** Readiness and the sign-in page do not wait for 0036. Signed-in pages do, and so does the
+  last step of a sign-in: one lock covers all customers (`Workspaces` in `hosted/runtime.py`), so while one workspace
+  migrates, every customer's signed-in requests wait. Today there is one workspace. The requests are delayed, not
+  refused, unless the edge or the browser gives up first. With about 40 of them waiting, the web's worker threads are
+  used up, and the sign-in page and `/healthz` wait too.
+- **How long 0036 takes.** It reads and writes only its two tables, so the size of the rest of the file does not count.
+  Measured with the real images on synthetic data, on a dev worker's disk that was busy at the time:
+
+  | Synthetic workspace | Rows in `run_stages` + `run_feature_sets` | 0036 | Written |
+  |---|---|---|---|
+  | 40 runs (about today's size) | 520 + 1,600 | under 0.5 s | 5 MB |
+  | 1,000 runs, in a 4.4 GB file (upper bound) | 13,000 + 100,000 | 34 to 36 s | 456 MB |
+  | the same rows, on a memory disk | 13,000 + 100,000 | 2 to 8 s | 456 MB |
+
+  The upper bound assumes 13 stages and 100 feature sets in every run, and 16 KiB of detail in every stage. The time is
+  the disk's, so expect a second or so for the current workspace. The `customers` volume was not measured.
+
+**Before the merge**, in this order, with the label `20261224-534a11a7` (use the real date):
+
+1. Both of the standalone's rolls are verified (`docs/runbooks/specpulse.md`, "Deploy the first roll of the
+   PostgreSQL preparation" and "Deploy the Quality page changes"), and the standalone runs `534a11a7`.
+2. Run the roll check below. Go on only if every `open work` line says `none`, no member is `reserved` or `linked`, and
+   the volume lines show room: for the copies on `/data`, all the workspace databases once more plus 1 GiB. Expect about
+   4 GB for the kartra.com workspace: the refresh of 2026-12-23 installed a copy of the standalone's larger file.
+3. Take both restore points of this section: the workspace databases, ending at `0035_manifest_files`, and the identity
+   database, ending at `0001_identity`. This release needs both.
+4. Run the roll check again, and **note its output in the PR**. Merge at once. If the merge waits, repeat from step 2
+   with a fresh label (`-2`).
+
+**The roll check.** It only reads, and it runs before and after the roll. Workspaces are positions in sorted directory
+order, as in the restore point. It prints no name, no identity and no path.
+
+```sh
+K exec -i deploy/specpulse-hosted -c web -- python -I - <<'PY'
+from contextlib import closing
+import hashlib, pathlib, shutil, sqlite3
+
+OPEN = {
+    "runs": "runs WHERE status='running'",
+    "leases": "run_lease",
+    "run requests": "run_requests WHERE state IN ('pending','started')",
+    "validation requests": "validation_requests WHERE state IN ('pending','started')",
+    "insight requests": "insight_requests WHERE state IN ('pending','started')",
+    "test review requests": "test_review_requests WHERE state IN ('pending','started')",
+    "schedule fires": "schedule_fires WHERE state='started'",
+    "jobs": "jobs WHERE state IN ('queued','deferred','reserved','sent','received')",
+    "validation calls": "validation_calls WHERE settled=0",
+    "agent calls": "agent_calls WHERE state IN ('prepared','sent')",
+    "token reservations": "token_spend WHERE state='held'",
+    "quality jobs": "quality_jobs WHERE state IN ('queued','running') OR (state='failed' AND attempts<3)",
+}
+
+
+def read(path):
+    db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+    db.execute("BEGIN")
+    return closing(db)
+
+
+def last(db):
+    return db.execute("SELECT max(name) FROM schema_migrations").fetchone()[0]
+
+
+def table(db, name, columns):
+    first = db.execute(f"PRAGMA table_info({name})").fetchone()[1]
+    rows = db.execute(f"SELECT rowid, {columns} FROM {name} ORDER BY rowid").fetchall()
+    digest = hashlib.sha256(repr(rows).encode()).hexdigest()[:16]
+    print(" ", name, first, len(rows), rows[-1][0] if rows else None, digest)
+
+
+identity = pathlib.Path("/control/identity.db")
+workspaces = [ws / "app.db" for ws in sorted(pathlib.Path("/data/workspaces").glob("sp-*"))]
+for volume, files in (("/control", [identity]), ("/data", workspaces)):
+    size = sum(f.stat().st_size for f in files if f.is_file())
+    print("volume", volume, "free MiB", shutil.disk_usage(volume).free >> 20, "databases MiB", size >> 20)
+with read(identity) as db:
+    print("identity", last(db))
+    table(db, "members", "subject")
+    print("  stages", db.execute("SELECT stage, count(*) FROM members GROUP BY stage ORDER BY stage").fetchall())
+for i, path in enumerate(workspaces, 1):
+    with read(path) as db:
+        print("workspace", i, last(db))
+        table(db, "run_feature_sets", "run_id, key")
+        table(db, "run_stages", "run_id, stage")
+        counts = {name: db.execute("SELECT count(*) FROM " + rows).fetchone()[0] for name, rows in OPEN.items()}
+        print("  open work", {name: n for name, n in counts.items() if n} or "none")
+PY
+```
+
+Each table's line gives its first column, the row count, the largest row number, and a digest of every row's number and
+key in the order of the row numbers. For `members` the key is the subject. After the migration the row number *is* the
+stored `id`, so the same statement reads both states, and an equal digest shows that no row was lost, added or
+renumbered.
+
+**After the merge:**
+
+- The pod is on the new digest in all three containers, and it stays 2/2 Ready with 0 restarts for at least 2 minutes:
+
+  ```sh
+  K get pod -l app.kubernetes.io/name=specpulse-hosted -o jsonpath='{range .items[*].status.initContainerStatuses[*]}{.name} {.imageID} {.restartCount}{"\n"}{end}{range .items[*].status.containerStatuses[*]}{.name} {.imageID} {.restartCount}{"\n"}{end}'
+  ```
+
+- Run the roll check again and compare it with the noted output:
+
+  | Line | Before | After |
+  |---|---|---|
+  | `identity` | `0001_identity` | `0002_member_ids` |
+  | `members` | first column `subject` | first column `id`, the same three values |
+  | `workspace <n>` | `0035_manifest_files` | `0036_row_ids` |
+  | `run_feature_sets`, `run_stages` | first column `run_id` | first column `id`, the same three values |
+
+  - A workspace still at 0035 a minute after the start has not been opened. If it has a `ready` member, read the web log
+    for `Workspace tick failed`. Otherwise it migrates when a member opens it: check it again then.
+  - Compare before the next sign-up and the next run. Each adds rows, and then the digest differs by design.
+- `/login` answers 200 from the LAN. Sign in through the edge, then open the dashboard, **Runs** and the newest run's
+  detail: its stages must stand in the order they ran.
+- The web log has no `Request failed`, `Workspace tick failed` or `Root mark unavailable` line, and `provision`'s has no
+  `Provisioning deferred` line.
+- `POST /mcp` with no credential, through the edge, still answers 401.
+
+**Going back to `80bb608e`:**
+
+- **A re-pin alone is enough for a fault in the new build.** Put the old digest back in the three places, and in `IMAGE`
+  in `scripts/tests/test_specpulse_hosted_phase2.py`. Leave both migrations in place. The old image was run on migrated
+  copies of both databases: it starts, applies nothing, and reads and writes them. It reads a member's columns by name,
+  it adds a member with a column list, and SQLite fills the `id`. The same holds for the two workspace tables. No row
+  written since the roll is lost. Make the idle check first: this is a restart too.
+- **The restore points are for damaged data only**, a wrong digest in the roll check for example. They undo everything
+  since the copy: runs, settings and accounts in a workspace, and in the identity database every sign-up. Restore only
+  the database that is damaged, with the app at 0, as this section says for each. The pod for it is
+  `scripts/specpulse-clone/helper.yaml`, which mounts both volumes and runs `80bb608e`.
+  - Pin the image to run next BEFORE the app starts again: `534a11a7` migrates the restored copy once more, and
+    `80bb608e` leaves it as it was.
+  - After a workspace restore, give the workspace a fresh Metrics MCP `overrides` entry before MCP traffic is allowed
+    ("Secrets" at the top): a key revoked since the copy would work again.
+  - After an identity restore, compare the number of workspace directories with the number of customers. A customer who
+    signed up since the copy has a workspace and a realm that no member points to: stop and decide.
+- **A copy taken after the migration** (0036, 0002) opens in either image here. The hosted site has no staged restore:
+  `/data/restore.db` and its history check belong to the standalone's chart. That check is why the standalone's old
+  image refuses a 0036 backup. Never upload a hosted copy there with the old image pinned.
+- The offline backup ("Offline backup and restore drill") records the image it ran with, and restores with that image.
+- `scripts/specpulse-clone/` still names `80bb608e`. Its pod check refuses the new image, which is right: a data refresh
+  after this roll needs its own reviewed change there first.
 
 ## The kartra.com workspace: analyses with the standalone's keys
 
