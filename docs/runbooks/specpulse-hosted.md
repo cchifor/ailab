@@ -1450,13 +1450,22 @@ roll (ailab #2650) is verified: the hosted site takes both of the standalone's r
    installed a copy of the standalone's larger file.
 3. Take both restore points of this section under one label: the workspace databases, ending at `0035_manifest_files`,
    and the identity database, ending at `0001_identity`. This release needs both.
-4. Run the roll check again, then the comparison below with the label of step 3. Go on only if all of this holds:
+4. Run the roll check again, then the comparison below with the label of step 3 and the word `whole` after it. Go on
+   only if all of this holds:
    - every `open work` line says `none` again, and no member is `reserved` or `linked`;
    - every line except the two `volume` lines equals the line of step 2: migrations, counts, digests and stages;
-   - the comparison says `new 0`, `missing 0` and `changed 0` for every table, and `RESULT no damage`.
+   - the comparison says `new 0`, `missing 0` and `changed 0` for every table, `RESULT no damage` and `WHOLE equal`. A
+     `volatile:` line may be there (see the comparison).
+
+   This shows that both restore points equal the live data at step 4, settings and accounts included. It does not cover
+   what is written between step 4 and the start of the new pod. A restore still loses that, so the merge follows at
+   once.
 5. If anything in step 4 differs, do not merge. Something was written while the copies were made, so they are not a
    restore point for this roll: never restore from them. Repeat from step 2 with a fresh label (`-2`, then `-3`) for
-   **both** copies. The older pair stays until a newer pair has passed step 4. Then delete the older pair, both
+   **both** copies. If `WHOLE differs` names `mcp_keys` each time, a Metrics MCP client is at work, and each use of a
+   key is recorded there: have its owner pause it first. If any other table differs on every attempt with nobody
+   acting, stop and do not merge: something writes it that this entry does not know. Name the table to the
+   developers. The older pair stays until a newer pair has passed step 4. Then delete the older pair, both
    directories by their exact label:
 
    ```sh
@@ -1536,15 +1545,40 @@ renumbered.
 **The comparison with the restore point.** It only reads. It takes the label of the pair, and looks up every row of the
 copies, by its number, in the live databases: in `members`, and in each workspace's `run_feature_sets` and `run_stages`.
 It compares every column except the new `id`, so it works before and after the migrations. It prints counts, row
-numbers, column names and digests, never a value. Workspaces are positions in the sorted names of the live directories
-and the copies together.
+numbers, table and column names, and digests, never a value. Workspaces are positions in the sorted names of the live
+directories and the copies together.
+
+**Before the merge, add the word `whole`**: the first line then ends in `'<label>' whole <<'PY'`. The script also reads
+every table of every copy and of its live database, all rows and columns, and compares them by content. Both databases
+must have the same last migration. Once one has migrated, the script answers `REFUSED`, because this part cannot tell
+the migration's own changes from others. Never use it after the merge, when each setting saved is a difference by
+design.
+
+- The last lines are `WHOLE equal`, or `WHOLE differs` with the names of the tables, and then `RESULT`. The exit code is
+  0 only if both are good. A row that is written again with the same content is no difference.
+- The full-text index is compared through the tables that hold its content. `sqlite_sequence` is compared like any other
+  table. `sqlite_stat1` and its like are left out: they hold the query planner's statistics, no data.
+- Two tables change with nobody acting. The script prints a `volatile:` line when one differs, and the gate stays open:
+
+  | Table | Who writes it | What a restore does to it |
+  |---|---|---|
+  | `tickets` (identity) | an open page renews its sign-in; a new ticket deletes expired ones | all go: sign in again |
+  | `quality_poll` (workspace) | the scheduler: when to look next for a run's CI results | it looks again, early |
+
+  If such a look finds new CI results, they are stored in other tables, and then `WHOLE differs` rightly.
+- **It takes minutes and prints nothing until the end.** A synthetic workspace of 1.4 GB (2.3 million rows) took 38 and
+  48 s with nothing in the file cache, on a dev worker's busy disk. Expect three to five minutes for the 4 GB of the
+  kartra.com workspace; the `customers` volume was not measured. The site stays up: the script only reads, on one CPU of
+  the two that `web` may use, so pages can be slower meanwhile.
 
 ```sh
 K exec -i deploy/specpulse-hosted -c web -- python -I - '<label>' <<'PY'
 from contextlib import closing
 import hashlib, pathlib, re, sqlite3, sys
 
-label = sys.argv[1]
+label, whole = sys.argv[1], sys.argv[2:] == ["whole"]
+if len(sys.argv) > 2 and not whole:
+    raise SystemExit("The second argument is `whole`, or nothing")
 if not re.fullmatch(r"[0-9]{8}-[0-9a-f]{8}(-[0-9]+)?", label):
     raise SystemExit("Check the backup label")
 identity = pathlib.Path("/control/.pre-roll-" + label) / "identity.db"
@@ -1552,7 +1586,13 @@ copies = {path.stem: path for path in pathlib.Path("/data/.pre-roll-" + label).g
 live = {ws.name: ws / "app.db" for ws in pathlib.Path("/data/workspaces").glob("sp-*")}
 if not identity.is_file() or not copies:
     raise SystemExit("This label does not have both restore points")
-damage, unclear = [], []
+damage, unclear, differs = [], [], []
+# Tables that the old build writes with nobody acting. They are compared and printed, and do not fail the gate.
+# Keep this list short: a table needs a reason from the application's code.
+VOLATILE = {
+    "tickets",  # identity: an open page renews its sign-in ticket, and issuing a ticket deletes the expired ones
+    "quality_poll",  # workspace: the time of the next automatic check of a run's CI results, up to every 10 minutes
+}
 
 
 def read(path, mode):
@@ -1614,21 +1654,73 @@ def compare(copy, db, table):
         unclear.append(table)
 
 
+def tables(db):
+    # Real tables and the shadow tables that hold a virtual table's content. sqlite_sequence counts as data: it keeps
+    # used ids from coming back. sqlite_stat* is left out: only the query planner's statistics, rebuilt by a run.
+    rows = db.execute("SELECT name, wr FROM pragma_table_list WHERE schema='main' AND type IN ('table','shadow')")
+    return {name: wr for name, wr in rows if not name.startswith(("sqlite_stat", "sqlite_schema", "sqlite_temp"))}
+
+
+def digest(db, query):
+    count, total = 0, hashlib.sha256()
+    for row in db.execute(query):
+        count += 1
+        total.update(repr(row).encode())
+    return count, total.hexdigest()[:16]
+
+
+def compare_whole(copy, db, where):
+    queries = {"the schema": "SELECT type, name, tbl_name, sql FROM sqlite_schema "
+                             "WHERE name NOT LIKE 'sqlite_stat%' ORDER BY type, name"}
+    saved, now = tables(copy), tables(db)
+    for table in sorted(saved.keys() & now.keys()):
+        if saved[table]:  # WITHOUT ROWID: in the order of its primary key
+            keys = [(row[5], row[1]) for row in copy.execute(f'PRAGMA table_info("{table}")') if row[5]]
+            order = ", ".join(f'"{name}"' for _, name in sorted(keys))
+            queries[table] = f'SELECT * FROM "{table}" ORDER BY {order}'
+        else:
+            queries[table] = f'SELECT rowid, * FROM "{table}" ORDER BY rowid'
+    rows, total = 0, hashlib.sha256()
+    for table, query in queries.items():
+        old, new = digest(copy, query), digest(db, query)
+        rows += old[0]
+        total.update(repr((table, old)).encode())
+        if old != new:
+            kind = "volatile:" if table in VOLATILE else "whole:"
+            print(" ", kind, table, "differs, rows", old[0], "->", new[0], "digest", old[1], "->", new[1])
+            if table not in VOLATILE:
+                differs.append(f"{where} {table}")
+    print("  whole: read", len(queries) - 1, "tables and the schema,", rows, "rows, digest of the copy",
+          total.hexdigest()[:16])
+
+
 # immutable=1 reads the file of the copy alone, as a restore would, and creates nothing beside it.
 with read(identity, "mode=ro&immutable=1") as copy, read(pathlib.Path("/control/identity.db"), "mode=ro") as db:
     print("identity", last(copy), "->", last(db))
+    if whole and last(copy) != last(db):
+        raise SystemExit("REFUSED: the live identity database has migrated. `whole` is for before the merge only")
     compare(copy, db, "members")
+    if whole:
+        compare_whole(copy, db, "identity")
 for i, name in enumerate(sorted(copies.keys() | live.keys()), 1):
     if name not in copies:
         print("workspace", i, "is new since the copy")
+        differs.append(f"workspace {i} (no copy)")
     elif name not in live or not live[name].is_file():
         print("workspace", i, "has a copy and no live database")
         damage.append(name)
+        differs.append(f"workspace {i} (no live database)")
     else:
         with read(copies[name], "mode=ro&immutable=1") as copy, read(live[name], "mode=ro") as db:
             print("workspace", i, last(copy), "->", last(db))
+            if whole and last(copy) != last(db):
+                raise SystemExit(f"REFUSED: live workspace {i} has migrated. `whole` is for before the merge only")
             compare(copy, db, "run_feature_sets")
             compare(copy, db, "run_stages")
+            if whole:
+                compare_whole(copy, db, f"workspace {i}")
+if whole:
+    print(f"WHOLE differs: {len(differs)} table(s): {', '.join(differs)}" if differs else "WHOLE equal")
 if damage:
     print("RESULT damage: something the copies hold is missing or changed")
     raise SystemExit(1)
@@ -1636,6 +1728,7 @@ if unclear:
     print("RESULT unclear: every copied row is there, unchanged, but new rows are out of place")
     raise SystemExit(1)
 print("RESULT no damage: every copied row is there, unchanged")
+raise SystemExit(1 if whole and differs else 0)
 PY
 ```
 
@@ -1672,6 +1765,7 @@ PY
   | `RESULT damage` | a row of the copy is missing or changed, or its table or database is gone | see below |
   | no `RESULT` line | the comparison was not made | restore nothing, find the cause, run it again |
 
+  - Leave out the word `whole` here: it is for before the merge only.
   - *New rows* get numbers above the last one of the copy, and belong to runs that the copy does not have. The
     comparison checks both and counts the rows that break either rule as `out of place`. Note both outputs in the PR.
   - *`RESULT damage`:* the lines above it name the database, the table, the rows and the changed columns. With step 4
