@@ -47,6 +47,75 @@ Keep backup retention and any separately saved copies intact.
 4. `kubectl kustomize` the directory with a dummy Secret: no `PLACEHOLDER` may remain.
 5. Open the PR. Flux rolls it as a Recreate, and the `backup` init container copies the database before migrations.
 
+### Deploy the first roll of the PostgreSQL preparation (application #181, #184, #186 to #188, #190, #194)
+
+SQLite stays the only store. The release rewrites statements so that they will mean
+the same on PostgreSQL (application issue #168), fixes the run-deadline message (#181)
+and applies one migration, `0036_row_ids`. It rebuilds `run_feature_sets` and
+`run_stages` with a stored `id` that holds the order their rows were written in.
+The rows are the same and the former composite keys stay unique. The chart and
+`manifests.yaml` are unchanged.
+
+Use `no-automerge` to hold the merge. **Immediately before allowing merge**, make
+the idle and capacity checks of the next section. Run this read-only check on the
+web pod before the merge and again after startup.
+
+```sh
+kubectl --context admin@ai -n specpulse exec -i deploy/specpulse -c specpulse -- python - <<'PY'
+import hashlib, sqlite3
+db = sqlite3.connect("file:/data/specpulse.db?mode=ro", uri=True)
+db.execute("BEGIN")
+print(db.execute("SELECT max(name) FROM schema_migrations").fetchone()[0])
+for table, key in (("run_feature_sets", "key"), ("run_stages", "stage")):
+    columns = [r[1] for r in db.execute(f"PRAGMA table_info({table})")]
+    rows = db.execute(f"SELECT rowid, run_id, {key} FROM {table} ORDER BY rowid").fetchall()
+    digest = hashlib.sha256(repr(rows).encode()).hexdigest()[:16]
+    print(table, columns[0], len(rows), rows[-1][0] if rows else None, digest)
+db.close()
+PY
+```
+
+Each table's line gives its first column, the row count, the largest row number
+and a digest of every row's number, run and key in the order of the row numbers.
+
+- Before: `0035_manifest_files`, and the first columns are `run_id`. Note the
+  three values of each line. Both tables are ordinary row-number tables, so the
+  statement reads them as it stands.
+- After: `0036_row_ids`, and the first columns are `id`. The three values of each
+  line must be the noted ones. The migration copies each row's number into the
+  new column (`INSERT ... (id, ...) SELECT rowid, ...`) and declares it
+  `INTEGER PRIMARY KEY`, so afterwards the same statement reads the stored ids:
+  an equal digest shows that no row was lost, added or renumbered. Compare before
+  the next run starts: a run adds rows, and the digest then differs by design
+  (the count and the largest number only grow).
+
+The migration and its record commit in one transaction. After an interrupted
+startup, fix the underlying problem and let the same image retry.
+
+After startup verify readiness, the pinned image and the sign-in page. Open the
+dashboard, **Runs** and the newest run's detail: its stages must stand in the
+order they ran.
+
+For an application rollback repeat the idle and capacity checks and restore only
+the `digest` line, including its provenance comment, for
+`REGISTRY_PLACEHOLDER/specpulse/specpulse` from infrastructure #2635
+(`f759ad0441c529c34f3287ab4b29cbdd41fe0252`). The previous digest is
+`sha256:80bb608e26fd88e580f7d373acedbc1b11b014752c24f705fdd5caeceb864792`.
+That image starts and runs on a database that is already at 0036: its `migrate()`
+applies only its own unapplied files, it writes the two rebuilt tables by column
+name, and the stored `id` stands where SQLite's own row number stood. Keep 0036,
+the 35Gi PVC, the keyring and the saved policy.
+
+**Database recovery is separate, and the previous image cannot do it.** Running on
+the live database and restoring a backup are two things: before it takes a staged
+`/data/restore.db`, an image compares the copy's migration history with its own
+files, and the previous image refuses a history that names `0036_row_ids`
+("unknown or incomplete workspace migration history"). So after a rollback to
+the previous image, a backup taken on 0036 cannot be restored until this release
+(publish run 207709) or a later image is pinned again. A backup taken on 0035,
+before this roll, can be restored by either image; this release then applies 0036
+at its next start.
+
 ### Deploy the full-width Quality report and index (application #182 and #183)
 
 Flux can replace the web pod as soon as the PR merges. Use `no-automerge`
