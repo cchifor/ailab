@@ -67,15 +67,21 @@ db = sqlite3.connect("file:/data/specpulse.db?mode=ro", uri=True)
 db.execute("BEGIN")
 print(db.execute("SELECT max(name) FROM schema_migrations").fetchone()[0])
 for table in ("run_feature_sets", "run_stages"):
-    print(table, [r[1] for r in db.execute(f"PRAGMA table_info({table})")],
-          db.execute(f"SELECT count(*), max(rowid) FROM {table}").fetchone())
+    columns = [r[1] for r in db.execute(f"PRAGMA table_info({table})")]
+    stored = ", max(id), count(DISTINCT id)" if "id" in columns else ""
+    print(table, columns, db.execute(f"SELECT count(*), max(rowid){stored} FROM {table}").fetchone())
 db.close()
 PY
 ```
 
-- Before: `0035_manifest_files`, and neither table has a column `id`.
-- After: `0036_row_ids`, both tables begin with `id`, and each count and maximum
-  equals the value before, plus the rows of any run since.
+- Before: `0035_manifest_files`, neither table has a column `id`, and each line
+  ends with the row count and the largest row number.
+- After: `0036_row_ids`, both tables begin with `id`, and each line ends with four
+  numbers: the row count, the largest row number, the largest stored `id` and the
+  number of different ids. The second and third must be equal (the migration
+  declares `id INTEGER PRIMARY KEY`, which is SQLite's row number under a name),
+  the first and fourth must be equal, and the first two must be the values noted
+  before, plus the rows of any run since.
 
 The migration and its record commit in one transaction. After an interrupted
 startup, fix the underlying problem and let the same image retry.
@@ -89,13 +95,20 @@ the `digest` line, including its provenance comment, for
 `REGISTRY_PLACEHOLDER/specpulse/specpulse` from infrastructure #2635
 (`f759ad0441c529c34f3287ab4b29cbdd41fe0252`). The previous digest is
 `sha256:80bb608e26fd88e580f7d373acedbc1b11b014752c24f705fdd5caeceb864792`.
-That image starts and runs on schema 0036: its `migrate()` applies only its own
-unapplied files, it writes the two rebuilt tables by column name, and the stored
-`id` stands where SQLite's own row number stood. Keep 0036, the 35Gi PVC, the
-keyring and the saved policy.
+That image starts and runs on a database that is already at 0036: its `migrate()`
+applies only its own unapplied files, it writes the two rebuilt tables by column
+name, and the stored `id` stands where SQLite's own row number stood. Keep 0036,
+the 35Gi PVC, the keyring and the saved policy.
 
-**Database recovery is separate.** Restore a backup taken on 0036 only with this
-release (publish run 207709) or a later image.
+**Database recovery is separate, and the previous image cannot do it.** Running on
+the live database and restoring a backup are two things: before it takes a staged
+`/data/restore.db`, an image compares the copy's migration history with its own
+files, and the previous image refuses a history that names `0036_row_ids`
+("unknown or incomplete workspace migration history"). So after a rollback to
+the previous image, a backup taken on 0036 cannot be restored until this release
+(publish run 207709) or a later image is pinned again. A backup taken on 0035,
+before this roll, can be restored by either image; this release then applies 0036
+at its next start.
 
 ### Deploy the full-width Quality report and index (application #182 and #183)
 
