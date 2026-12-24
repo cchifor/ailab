@@ -425,7 +425,8 @@ data:
     # Storing the same value again is harmless: it re-encrypts the value, sets the token's update time (Settings shows it)
     # and bumps the redaction cache's generation; no run input, hash or skip check reads the secrets table. The command
     # reads the file itself (no owner-only rule applies to this value file), migrates the database first, and prints only
-    # the fingerprint. It runs after the `backup` init container, so its migration never precedes the pre-start copy.
+    # the fingerprint. While work is stopped (`specpulse work stop`) the command writes nothing and exits 3: the stored token
+    # is kept and the pod starts. It runs after the `backup` init container, so its migration never precedes the pre-start copy.
     #
     # Environment:
     #   SPECPULSE_GITHUB_TOKEN_FROM  the mounted token file (optional key of the Secret)
@@ -440,7 +441,13 @@ data:
         echo "github-token: the Secret has no key github-token; the stored token, if any, is kept"
         exit 0
     fi
-    specpulse secret set github_token --value-file "$SPECPULSE_GITHUB_TOKEN_FROM" --db "$db"
+    status=0
+    specpulse secret set github_token --value-file "$SPECPULSE_GITHUB_TOKEN_FROM" --db "$db" || status=$?
+    if [ "$status" -eq 3 ]; then
+        echo "github-token: work is stopped; the stored token, if any, is kept"
+        exit 0
+    fi
+    exit "$status"
 ---
 # Source: specpulse/templates/configmap-seats.yaml
 # The seats file (it names files, never a secret): the router seat, whose key the `prepare` init container copies
@@ -543,7 +550,7 @@ spec:
         app.kubernetes.io/name: specpulse
         app.kubernetes.io/instance: specpulse
       annotations:
-        checksum/scripts: 804dc71e6c759eba6163538b28aac121a3f55c72dc867cef702bdda67eec139e
+        checksum/scripts: 9280a3d88551e0957465cbfd5f2c424a474a6e44687a608ed934a3ac802ac235
         checksum/seats: 7530d247fbd1e1c0e9f26ef805067a36f666b128a88c4bb1255ef8ac237d2b67
         # Before each volume backup: the app-consistent backup in the server container (exits non-zero on failure).
         pre.hook.backup.velero.io/container: specpulse
