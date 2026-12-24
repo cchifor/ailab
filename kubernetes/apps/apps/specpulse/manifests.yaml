@@ -86,8 +86,8 @@ metadata:
 automountServiceAccountToken: false
 ---
 # Source: specpulse/templates/configmap-scripts.yaml
-# The init containers' scripts (files/), mounted read-only at /opt/specpulse/scripts in every container, so
-# `kubectl exec ... -- sh /opt/specpulse/scripts/backup.sh` also works in the server's container.
+# The init containers' scripts (files/), mounted read-only at /opt/specpulse/scripts in every container that
+# runs one and in the server's, so `kubectl exec ... -- sh /opt/specpulse/scripts/backup.sh` also works there.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -187,7 +187,7 @@ data:
     # timestamped copy it did not make. Under the lock no other run is alive, so a temporary file found there was left by a
     # run that was killed: it is removed.
     #
-    # The chart's `backup` init container runs it before the server starts, and so before `serve` applies a forward-only
+    # The chart's `backup` init container runs it before the `migrate` init container applies a forward-only
     # migration: every upgrade has a pre-migration copy. The pre-backup hook and `kubectl exec ... -- sh
     # /opt/specpulse/scripts/backup.sh` run it in the server container. A failure exits non-zero, so the init container
     # stops the pod from starting (fail closed).
@@ -550,7 +550,7 @@ spec:
         app.kubernetes.io/name: specpulse
         app.kubernetes.io/instance: specpulse
       annotations:
-        checksum/scripts: 9280a3d88551e0957465cbfd5f2c424a474a6e44687a608ed934a3ac802ac235
+        checksum/scripts: dab65fbbdcd3e22e62afd63f1a6a464dbca2463c30997d3de707511de1a18419
         checksum/seats: 7530d247fbd1e1c0e9f26ef805067a36f666b128a88c4bb1255ef8ac237d2b67
         # Before each volume backup: the app-consistent backup in the server container (exits non-zero on failure).
         pre.hook.backup.velero.io/container: specpulse
@@ -660,6 +660,41 @@ spec:
             - name: scripts
               mountPath: /opt/specpulse/scripts
               readOnly: true
+        # Applies the database migrations, after the pre-start copy (and a restore) and before the server starts. No probe
+        # watches an init container, so a long migration is never cut off by the server's startup probe. It reads no
+        # secret and runs no script: the data volume, and /tmp for SQLite's temporary files.
+        - name: migrate
+          image: REGISTRY_PLACEHOLDER/specpulse/specpulse@sha256:DIGEST_PLACEHOLDER
+          imagePullPolicy: IfNotPresent
+          # The image's entry point is `specpulse`.
+          args:
+            - migrate
+            - --db
+            - /data/specpulse.db
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            limits:
+              cpu: "1"
+              memory: 768Mi
+            requests:
+              cpu: 50m
+              memory: 128Mi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
         # Stores the Secret's github-token (when present) in the encrypted secret store, after the backup.
         - name: github-token
           image: REGISTRY_PLACEHOLDER/specpulse/specpulse@sha256:DIGEST_PLACEHOLDER
