@@ -2185,17 +2185,18 @@ scripts of "Updating the image" are used as they stand there.
 - Run the switch check again. Only `SWITCH all working` passes.
 - The checks of `/login`, the pages, the logs and `/mcp` are those of the two entries above, the
   `Workspace tick skipped` count included.
-- **The fresh sign-in of #215.** It needs an administrator of a workspace who signed in more than five minutes ago. It
-  needs no secret and changes nothing:
-  1. Note the time first, in UTC, for step 3: `date -u +%Y-%m-%dT%H:%M:%SZ`. Then open **Settings**, **Plugins**,
-     **Configure** at Metrics MCP. If MCP is enabled there, change one number under
+- **The fresh sign-in of #215: the owner's step.** No command stands in for it. It needs a person who administers a
+  workspace, in a browser, with a sign-in more than five minutes old. It needs no secret and changes nothing. The
+  operator notes the time, asks the owner for steps 1 and 2, and reads the log of step 3:
+  1. The operator notes the time first, in UTC, for step 3: `date -u +%Y-%m-%dT%H:%M:%SZ`. Then the owner opens
+     **Settings**, **Plugins**, **Configure** at Metrics MCP. If MCP is enabled there, change one number under
      **Workspace limits** (it is not saved) and choose **Review limits**. If it is disabled, choose
      **Review and enable**, which only opens a page.
   2. The page must say **Sign in again**, and that nothing was changed. Choose **Cancel**. If the page says **Review
      changes** instead, the sign-in is not five minutes old yet: do not confirm. Choose **Cancel**, wait, and begin
      again.
-  3. Read the log of the container `web` in the pod of `deploy/specpulse-hosted`. The container `provision` never writes
-     this line:
+  3. The operator reads the log of the container `web` in the pod of `deploy/specpulse-hosted`. The container
+     `provision` never writes this line:
 
      ```sh
      K logs deploy/specpulse-hosted -c web --since-time='<the time noted in step 1>' | grep 'Metrics MCP refused'
@@ -2206,7 +2207,7 @@ scripts of "Updating the image" are used as they stand there.
      other administrators' refusals in the same minutes, and no fault. Another word after the colon names another
      check, which the application's `docs/mcp.md` explains ("Access and lifecycle"). No line at all, with the page
      shown, is a fault.
-  4. If the administrator wishes, choose **Sign in again** in place of **Cancel**: after the Google sign-in the browser
+  4. If the owner wishes, choose **Sign in again** in place of **Cancel**: after the Google sign-in the browser
      must return to Metrics MCP in Settings. That changes the session only.
 
 **Going back to `84756564`:**
