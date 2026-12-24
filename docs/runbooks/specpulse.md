@@ -146,28 +146,80 @@ about a release is what it answered before the roll: it reads the file.
   the idle check gives one pass 30 seconds. On this site's repository one report
   is about 3 MB.
 - The idle check revisits the analyses that finished between an hour and 31
-  days ago, the newest of each commit and 32 commits at most, one per pass and
-  each at most every six hours. It did so before this release, for the CI
-  results; now the same visit looks for the scan report too. So within six
-  hours of the roll each of them was asked once.
-  A report that was read is stored with its analysis and never fetched again.
+  days ago, the newest of each commit and 32 commits at most, one per pass. It
+  did so before this release, for the CI results; now the same visit looks for
+  the scan report too. After a finished visit, the next one of that analysis is
+  six hours later. After an interrupted one it is ten minutes later.
+- A report that was read is stored with its analysis and never fetched again.
   A commit without a report is asked again at that pace while it is recent.
 - A stored result makes the scheduler calculate that analysis's Quality figures
   again, one analysis per tick, from what the database already holds.
 - It calls no model and starts no run. It keeps counts only: no finding text,
   code or package name. A fault in it is contained and never fails an analysis.
 
-So the Security column fills in by itself, the newest analysis within six
-hours. Until then it shows a dash with "Not scanned: no security scan report
-was found for this revision". A failed read is not logged: it is tried again at
-the next pass. If every set still shows that dash a day later, check that the
-stored token still reads the repository's Actions runs and artifacts. The CI
-results on the Validation page come through the same reads.
+**When the Security column fills in.** Six hours is the pace of the visits, not
+a deadline. The previous release already set each analysis's next visit, at
+most six hours after its last one, and a pass takes seconds. So on a site that
+stays idle, each recent analysis is asked within about six hours of the roll,
+in the order of those times and not newest first. While an analysis runs, or
+while Quality figures wait to be calculated, no visit happens, and the visits
+follow afterwards. Until an analysis was asked, its Security cells show a dash
+with "Not scanned: no security scan report was found for this revision".
+
+To see where it stands, read what is stored for the newest analyses. The check
+is read-only and prints states, counts and times, nothing of a report:
+
+```sh
+kubectl --context admin@ai -n specpulse exec -i deploy/specpulse -c specpulse -- python - <<'PY'
+import json, sqlite3
+db = sqlite3.connect("file:/data/specpulse.db?mode=ro", uri=True)
+for run, finished, first, last, visit in db.execute(
+        "SELECT r.id, r.finished_at, q.provenance,"
+        " (SELECT inputs FROM quality_receipts WHERE run_id = r.id ORDER BY id DESC LIMIT 1),"
+        " (SELECT next_at FROM quality_poll WHERE run_id = r.id)"
+        " FROM runs r JOIN quality_runs q ON q.run_id = r.id ORDER BY r.id DESC LIMIT 8"):
+    scan = (json.loads(last or first).get("observations") or {}).get("scans") or {}
+    print(run, (finished or "")[:16], "|", scan.get("state", "none"), scan.get("files", ""), scan.get("reason", ""),
+          "| next visit", (visit or "none")[:16])
+db.close()
+PY
+```
+
+Each line is one analysis: its number, when it finished, the scan result and
+the next visit.
+
+- `read` with a number of scanned files: done. Once the figures were calculated
+  again, the page shows a percentage for each set that the scan covers.
+- `unreadable` with a reason: a report was found and refused. The page then
+  says "The security scan report could not be read". The next visit asks again,
+  and a later report of that commit may be read.
+- `none`, with a next visit earlier than six hours after the roll's start:
+  this release has not asked yet. Wait.
+- `none`, with a later next visit: this release asked and stored nothing.
+  Either there is no report, or the read failed. A failed read is not logged
+  and is tried again at the next visit.
+
+If every recent analysis stays at `none` after it was asked:
+
+- Look for the report on the code host. Open the CI runs of the analysed
+  commit: the run of the security workflow must list a scan artifact that has
+  not expired. A commit can be without such a run because the workflow ignores
+  every path it changed. Then the report of the nearest earlier commit that
+  the workflow ran on is taken, and that run must list the artifact.
+- Check that the stored token still reads the repository's Actions runs and
+  artifacts. The CI results on the Validation page come through the same reads,
+  so they would be missing as well.
+- The network is the one those reads already use. The NetworkPolicy allows
+  HTTPS to every public address, and a download goes to the code host's
+  artifact storage, as the CI evidence downloads of this site do.
 
 **For an application rollback when the pod runs**, repeat the idle and capacity
-checks and restore only the `digest` line, including its provenance comment, for
-`REGISTRY_PLACEHOLDER/specpulse/specpulse` from infrastructure #2656. The
-previous digest is
+checks and restore the `images` entry for
+`REGISTRY_PLACEHOLDER/specpulse/specpulse` as infrastructure #2656 left it: the
+`digest` line with its provenance comment, and without the comment block that
+this pin adds above the entry. Left in place, that block would describe the
+image that was rolled back from as the current one. Reverting this pin's change
+to `kustomization.yaml` does exactly that. The previous digest is
 `sha256:2aecf02152cd0b8567392f78becd6322fe6800faf6792d15b47bdce63d9cfa4b`.
 `manifests.yaml` stays: it did not change.
 
