@@ -8,8 +8,11 @@
 # vendoring plus a new qualification, not a tag bump.
 #
 # As upstream ships it, this is NOT a namespaced install: virt-operator manages cluster-scoped CRDs, webhooks, an
-# APIService and component RBAC. The CRD, PriorityClass, ClusterRoles and ClusterRoleBinding stay unchanged; the
+# APIService and component RBAC. The CRD, PriorityClass, ClusterRoleBinding and RBAC rules stay unchanged; the one RBAC
+# change is the aggregate-to-admin label taken off `kubevirt.io:operator` (operator-clusterrole-patch.yaml). The
 # `kubevirt` Namespace keeps upstream's PSA `privileged` label (virt-handler is a privileged DaemonSet).
+# The PriorityClass `kubevirt-cluster-critical` (1000000000) outranks `platform-critical` (1000000): KubeVirt's pods
+# can preempt platform pods. Accepted, because virt-api gates every eviction in the cluster (ADR 0049).
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
@@ -23,6 +26,12 @@ patches:
       kind: Deployment
       name: virt-operator
       namespace: kubevirt
+  - path: operator-clusterrole-patch.yaml
+    target:
+      group: rbac.authorization.k8s.io
+      version: v1
+      kind: ClusterRole
+      name: kubevirt.io:operator
   # Removing this tree from git must not delete the KubeVirt CRD (which deletes every KubeVirt CR, and with it the
   # install) or the namespace. Uninstall is a deliberate, ordered operator procedure (ADR 0049, "Removal").
   - patch: |-

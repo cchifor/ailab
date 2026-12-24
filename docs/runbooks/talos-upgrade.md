@@ -28,6 +28,12 @@ Where the cluster can go next, and what blocks it: issue #1197 ("Kubernetes 1.36
   exactly one `-n <cp>`). Check the support matrix first: Talos 1.14 supports Kubernetes 1.33+.
 - **One control plane at a time.** Between CPs: etcd 3/3 (`talosctl etcd status`) and every CNPG
   cluster at `readyInstances == instances`.
+  - **Once KubeVirt is installed:** virt-api Ready on all replicas
+    (`kubectl --context admin@ai -n kubevirt get deploy virt-api` reads `3/3`). The drained CP's replica stays
+    Pending until it is back. Without virt-api, every eviction fails, and namespace deletions can stall on its
+    APIService ([ADR 0049](../decisions/0049-kubevirt-for-the-relay-worker-pool.md)).
+  - **Not in the wrapper.** `scripts/talos-upgrade-node.sh` reads only talosctl and has no kubectl pre-check to
+    extend, so this check stays a manual gate here.
 - **If the target CP leads etcd**, forfeit first: `talosctl -n <cp> etcd forfeit-leadership`.
 - **Never `--force`**, and never restart a survivor while a CP is absent.
 - **Take an etcd snapshot** (`talosctl -n <survivor> etcd snapshot _out/etcd-snapshots/<name>.db`)
@@ -52,7 +58,8 @@ Where the cluster can go next, and what blocks it: issue #1197 ("Kubernetes 1.36
    **client-side** (cp3, 1.12->1.13): the node still upgraded. Check `talosctl version` /
    `get machinestatus` before any retry.
 6. Gates: version, extensions plus the schematic (`get extensions`), Ready, then an **explicit
-   `kubectl uncordon`** (Talos <= 1.12 never uncordons a kubectl-cordoned node), etcd 3/3, CNPG full.
+   `kubectl uncordon`** (Talos <= 1.12 never uncordons a kubectl-cordoned node), etcd 3/3, CNPG full,
+   and, once KubeVirt is installed, virt-api `3/3`.
 
 Workers have no CNPG instances and can go in parallel. CPs never can.
 

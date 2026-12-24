@@ -103,6 +103,10 @@
 # control plane ran on relay-worker-1). Upstream requires control-plane OR master; here ONE term, so every condition
 # must hold. The pool and agent labels are matched by value (NotIn "true"): the agent nodes carry
 # ailab.io/relay-worker-pool=false. The two replicas must land on different nodes (upstream only prefers it).
+# `matchLabelKeys: [pod-template-hash]` makes only pods of the same ReplicaSet revision repel each other, so a rolling
+# update's surge pod can still start while one control-plane node is away. Two replicas, as upstream ships it: the
+# operator is leader-elected and on neither the eviction nor the API discovery path, so one running replica is enough
+# while a node is away (ADR 0049).
 - op: replace
   path: /spec/template/spec/affinity
   value:
@@ -123,6 +127,8 @@
         - labelSelector:
             matchLabels:
               kubevirt.io: virt-operator
+          matchLabelKeys:
+            - pod-template-hash
           topologyKey: kubernetes.io/hostname
 - op: test
   path: /spec/template/spec/nodeSelector

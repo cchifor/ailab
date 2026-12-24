@@ -73,6 +73,10 @@ they run: `etcdHighFsyncDurations` (WAL fsync p99 > 0.5 s / 1 s for 10 min), `et
 ```bash
 # 0. quorum green?                                   3/3 in-sync
 _out/talosctl-1142.exe -n 192.168.0.41 etcd status
+# 0b. once KubeVirt is installed (ADR 0049): virt-api Ready on all replicas, one per CP   READY 3/3
+#     virt-api serves cluster-wide pods/eviction webhooks and the subresources.kubevirt.io APIService. The drained
+#     node's replica stays Pending until the node is back. Start the next CP only after this reads 3/3 again.
+kubectl --context admin@ai -n kubevirt get deploy virt-api
 
 # 1. where do the CNPG primaries sit? If one is on the node you're taking down, you can (optionally)
 #    switch it away first for a deterministic hand-off. The operator ALSO does this automatically

@@ -91,21 +91,29 @@
 # the agent nodes (record F5). Setting nodePlacement replaces upstream's default (require control-plane OR master,
 # with their tolerations), so the control-plane toleration is restated. One term: every condition must hold.
 #
-# Two replicas of each, on different nodes (record F4: virt-api's two cluster-wide pods/eviction webhooks fail closed,
-# so one virt-api replica made every eviction in the cluster depend on one node). The PodDisruptionBudget is
-# virt-operator's own: it creates `<deployment>-pdb` with minAvailable = replicas - 1 for each of these Deployments
-# (v1.9.1 generate/components/deployments.go NewPodDisruptionBudgetForDeployment, SHA-256 in runtime-pins.json), so
-# `virt-api-pdb` has minAvailable 1. A second PDB from git would make every eviction of a virt-api pod fail.
-# `replicas` pins the count: without it, virt-api scales with the node count.
-# The anti-affinity term spreads each Deployment's own pods: `matchLabelKeys: [kubevirt.io]` adds the incoming pod's
-# kubevirt.io value (virt-api, virt-controller, ...) to the selector, so the three Deployments (six pods) can share
-# the three control-plane nodes while two pods of one Deployment never share a node. The selector key must differ
-# from the matchLabelKeys key (Kubernetes validation); every pod virt-operator deploys carries
-# app.kubernetes.io/managed-by=virt-operator (apply/reconcile.go injectOperatorMetadata).
+# Three replicas of each, one per control-plane node (record F4: virt-api's two cluster-wide pods/eviction webhooks
+# fail closed, and it serves the subresources.kubevirt.io APIService, so one virt-api replica made every eviction in
+# the cluster depend on one node). Three, not two: with two, one node outage left a single virt-api, and the replica
+# it displaced had to pull its image on the third node, through the zot mirror on ai-node3, the host of cp3. With
+# one per node, every control-plane node holds the images, and a displaced replica waits for its own node.
+# `replicas` pins the count for virt-api, virt-controller and virt-exportproxy (apply/apps.go syncDeployment; it
+# logs an AdvancedFeatureUse warning event, since upstream's default is 2 and virt-api otherwise scales with the
+# node count). The PodDisruptionBudget is virt-operator's own: it creates `<deployment>-pdb` with minAvailable =
+# replicas - 1 for each of these Deployments (v1.9.1 generate/components/deployments.go
+# NewPodDisruptionBudgetForDeployment, SHA-256 in runtime-pins.json), so `virt-api-pdb` has minAvailable 2: one CP
+# drain at a time. A second PDB from git would make every eviction of a virt-api pod fail.
+# The anti-affinity term spreads each Deployment's own pods. `matchLabelKeys` adds the incoming pod's values of
+# those keys to the selector:
+#   - kubevirt.io (virt-api, virt-controller, ...): the Deployments share the nodes, one Deployment's pods do not.
+#   - pod-template-hash: only pods of the same ReplicaSet revision repel each other. Without it, three replicas on
+#     three nodes would deadlock every rolling update: the surge pod fits no node, and the default maxUnavailable
+#     (25% of 3, rounded down: 0) removes no old pod first.
+# The selector key must differ from the matchLabelKeys keys (Kubernetes validation); every pod virt-operator deploys
+# carries app.kubernetes.io/managed-by=virt-operator (apply/reconcile.go injectOperatorMetadata).
 - op: add
   path: /spec/infra
   value:
-    replicas: 2
+    replicas: 3
     nodePlacement:
       nodeSelector:
         node-role.kubernetes.io/control-plane: ""
@@ -129,6 +137,7 @@
                   app.kubernetes.io/managed-by: virt-operator
               matchLabelKeys:
                 - kubevirt.io
+                - pod-template-hash
               topologyKey: kubernetes.io/hostname
       tolerations:
         - key: node-role.kubernetes.io/control-plane

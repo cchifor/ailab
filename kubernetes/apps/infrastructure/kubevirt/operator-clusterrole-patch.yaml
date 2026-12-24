@@ -1,0 +1,18 @@
+# JSON 6902 patch for the upstream ClusterRole `kubevirt.io:operator` in upstream/kubevirt-operator.yaml. ADR 0049.
+#
+# Upstream labels it aggregate-to-admin, so every holder of the default `admin` ClusterRole (any namespace admin by
+# RoleBinding) could create, update and delete KubeVirt CRs in their namespace. The KubeVirt CR configures the whole
+# install, so that right stays with whoever is granted it explicitly. Same intent as the CR's
+# `roleAggregationStrategy: Manual`, which covers the roles virt-operator itself creates (kubevirt.io:admin, edit,
+# view). This one ships only in the manifest: virt-operator's install strategy does not contain it (v1.9.1
+# generate/install/strategy.go builds its RBAC from rbac.GetAllCluster and the per-component sets; rbac/cluster.go
+# defines kubevirt.io:default, admin, edit, view and migrate, and instancetype.kubevirt.io:view), so nothing puts the
+# label back.
+# No binding to `admin` exists today (checked 2026-12-24).
+- op: test
+  path: /metadata/labels
+  value:
+    operator.kubevirt.io: ""
+    rbac.authorization.k8s.io/aggregate-to-admin: "true"
+- op: remove
+  path: /metadata/labels/rbac.authorization.k8s.io~1aggregate-to-admin

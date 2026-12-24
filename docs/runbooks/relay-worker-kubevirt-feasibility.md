@@ -28,10 +28,13 @@ review (ADR 0049, below). Flux applies it on merge; until then the cluster has n
     `kubevirt` namespace's default-deny egress policy.
   - `kubernetes/apps/infrastructure/kubevirt-config`: the KubeVirt CR.
 
-  Unlike the spike, virt-operator, virt-api, virt-controller and virt-exportproxy run on the control-plane nodes,
-  two replicas each on different nodes (record F4, F5). virt-handler alone runs on the pool. It creates no VM.
-  The VM namespace's own egress policy (with F1's kube-dns `/32`) is still required before the first VM. It
-  belongs to the Relay change that renders VMs.
+  Unlike the spike, the KubeVirt control plane runs on the control-plane nodes (record F4, F5):
+  - virt-api, virt-controller and virt-exportproxy: three replicas each, one per node.
+  - virt-operator: two replicas, on different nodes.
+
+  virt-handler alone runs on the pool. It creates no VM. The VM namespace's own egress policy (with F1's kube-dns
+  `/32`) is still required before the first VM. It belongs to the Relay change that renders VMs. The operator's
+  gates for this install are under [Flux install: operator gates](#flux-install-operator-gates-adr-0049).
 - **Before the install:**
   - **cainjector headroom (record F15):** #1701 raised cert-manager's cainjector limit from 128 Mi to 256 Mi.
     Checked again on 2026-12-24: 256 Mi in `cert-manager/helmrelease.yaml`, and 256 Mi on the live pod.
@@ -56,6 +59,80 @@ review (ADR 0049, below). Flux applies it on merge; until then the cluster has n
 This work is **new**. It does not revive the retired test pool (ADR 0037) or AgentForge (ADR 0041).
 Do not reuse their names, namespaces, node labels, LUNs, OpenBao paths or Gitea identities: no
 `testpool`, `agent-sandbox`, `tep`, `env-node`, `agentforge-*` or `af-*` names for new objects.
+
+## Flux install: operator gates (ADR 0049)
+
+The operator runs these gates, in this order. Record each result in the PR, or in the evidence store, with the
+date.
+
+### Gate 1: before the merge
+
+1. **Apply the zot allowlist.** Run `just registry` in a quiet window. It changes zot's `sync` section, so zot
+   **restarts**. Run the retention dry run first ([registry-cache runbook](registry-cache.md), "Reload or
+   restart").
+2. **Pull the deployed digests through the mirror**, and record the output. Six images are deployed: virt-operator,
+   virt-api, virt-controller, virt-exportproxy, virt-handler and virt-launcher. virt-exportproxy is deployed
+   unconditionally in v1.9.1: VMExport has no feature gate any more. Each pin is a multi-arch index, so both the
+   index and its `linux/amd64` child must resolve.
+
+   The requests below are anonymous, as the kubelet's containerd pulls are. A docker client gets 401 from zot
+   without a login. Run them from any LAN host with `curl` and `jq`, at the repo root:
+
+```bash
+IDX='application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json'
+MAN='application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json'
+tmp=$(mktemp)
+jq -r '.kubevirt.spike_bundle.components[]
+       | select(.env | test("^VIRT_(OPERATOR|API|CONTROLLER|EXPORTPROXY|HANDLER|LAUNCHER)_IMAGE$")) | .image' \
+   docs/relay-workers/runtime-pins.json | tr -d '\r' |
+while read -r pin; do
+  repo=${pin#quay.io/}; repo=${repo%@*}; idx=${pin#*@}
+  # The index, byte for byte: its SHA-256 must be the pin.
+  curl -fsS -o "$tmp" -H "Accept: $IDX" "https://registry.chifor.me/v2/$repo/manifests/$idx" || { echo "FAIL $repo index"; continue; }
+  got=sha256:$(sha256sum "$tmp" | cut -d' ' -f1)
+  child=$(jq -r '.manifests[] | select(.platform.os=="linux" and .platform.architecture=="amd64") | .digest' "$tmp" | tr -d '\r')
+  code=$(curl -sS -o /dev/null -w '%{http_code}' -H "Accept: $MAN" "https://registry.chifor.me/v2/$repo/manifests/$child")
+  echo "$repo index $([ "$got" = "$idx" ] && echo OK || echo "MISMATCH $got") amd64 $child HTTP $code"
+done
+rm -f "$tmp"
+```
+
+   Pass: six lines, each with `index OK`, one amd64 child digest and `HTTP 200`. Anything else is a stop: do not
+   merge. With the allowlist unapplied, the kubelet's pulls would 404 and `kubevirt` would fail
+   its health check.
+3. **Then merge.**
+
+### Gate 2: after the install, before the first VM
+
+1. **Wait for the Flux Kustomizations:** `kubevirt` and `kubevirt-config` Ready.
+2. **Run the acceptance check:**
+   `python3 scripts/kubevirt-acceptance.py` (read-only: `kubectl --context admin@ai get` only). It must exit 0.
+   It checks:
+   - the CR is Deployed and Available, at v1.9.1;
+   - exactly the four expected Deployments exist, and each one's ready pods sit on distinct control-plane nodes;
+   - virt-api and its `subresources.kubevirt.io` APIService are Available;
+   - `virt-api-pdb` is the only PDB over virt-api, with minAvailable 2, and allows a disruption;
+   - virt-handler runs only on `relay-worker-1` (`192.168.0.52`);
+   - every image in the namespace is a mirror digest.
+3. **Record the eviction webhooks.** The acceptance check prints each `pods/eviction` webhook served from
+   `kubevirt`, with its `failurePolicy` and `timeoutSeconds` (record F4). Copy those `INFO` lines into the
+   evidence.
+
+The VM namespace's own egress policy (F1) and the Relay renderer's re-qualification of a VM come after these gates.
+They are not part of this install.
+
+### Rolling the control-plane nodes with KubeVirt installed
+
+Each control-plane node runs one virt-api, virt-controller and virt-exportproxy replica. The replicas of a drained
+node stay `Pending` until it returns, because the other nodes already hold one each.
+- **Before each CP:** check that virt-api is Ready on all replicas, beside etcd 3/3:
+  `kubectl --context admin@ai -n kubevirt get deploy virt-api` must read `3/3`. If one replica is missing,
+  `virt-api-pdb` refuses the next eviction of virt-api: a `kubectl drain` waits on it, but Talos's own drain
+  gives up at its timeout and the node goes down anyway. With all virt-api replicas down, every eviction in the
+  cluster fails, and namespace deletions can stall on API discovery (the `subresources.kubevirt.io` APIService).
+- **During the roll:** `kubevirt-config` flaps to not-Ready. It recovers by itself once the node is back.
+
+[node-maintenance](node-maintenance.md) and [talos-upgrade](talos-upgrade.md) carry the same check.
 
 ## What can be checked now, and by whom
 
@@ -542,11 +619,11 @@ In the spike, KubeVirt's control plane went down with the dedicated node (virt-a
 virt-controller and virt-operator ran only there): VMI status stayed stale until the node
 returned, and cluster-wide evictions failed (see the blast-radius note under the spike bundle).
 The Flux install ([ADR 0049](../decisions/0049-kubevirt-for-the-relay-worker-pool.md)) runs that
-control plane on the control-plane nodes instead, two replicas each on different nodes, with
-virt-operator's `virt-api-pdb` (minAvailable 1). While the pool node is down, only its VMs and its
-virt-handler are down, and evictions elsewhere keep working. Evictions now fail only if both virt-api
-replicas are down. The control-plane nodes' disks are on the QNAP (ADR 0043), so a QNAP outage stops
-KubeVirt's control plane together with etcd.
+control plane on the control-plane nodes instead: one virt-api, virt-controller and virt-exportproxy
+replica per node, and two virt-operator replicas. virt-operator's `virt-api-pdb` has minAvailable 2. While
+the pool node is down, only its VMs and its virt-handler are down, and evictions elsewhere keep working.
+Evictions now fail only if all three virt-api replicas are down. The control-plane nodes' disks are on the
+QNAP (ADR 0043), so a QNAP outage stops KubeVirt's control plane together with etcd.
 
 Recover a wedged node the way ADR 0037 describes: a `qm reset` of that node only. Do not run
 `talosctl reboot` on it.

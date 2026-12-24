@@ -48,6 +48,9 @@ spec:
   wait: true
   # kstatus does not know the KubeVirt CR. Require virt-operator's own verdict: phase Deployed and Available=True.
   # No `failed` expression: Degraded/Progressing flap during a rollout, and fail-fast would abort on a transient.
+  # Expect this Kustomization to flap not-Ready during control-plane rolls: the drained node's virt-api,
+  # virt-controller and virt-exportproxy replicas stay Pending until it returns (one per node, ADR 0049), and the CR
+  # can report itself not Available meanwhile. It recovers by itself once the node is back.
   healthCheckExprs:
     - apiVersion: kubevirt.io/v1
       kind: KubeVirt
