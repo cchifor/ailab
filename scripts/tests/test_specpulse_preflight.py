@@ -169,12 +169,19 @@ class BothScripts(Case):
                    "CREATE TABLE chunk_store(id INTEGER PRIMARY KEY, other TEXT, text_z BLOB);"
                    "CREATE TABLE ci_case_names(classname TEXT, name TEXT);"
                    "CREATE VIEW ci_report_entries AS SELECT CAST(abs(-9223372036854775807 - 1) AS TEXT) AS path;", self.ROWS)
-        for script, args, counted in self.BEFORE:
-            code, out, err = self.run_script(script, *args, "--at-rest")
-            self.assertEqual((code, err), (2, ""), out)
-            self.assertIn(counted, out)
-            self.assertTrue(out.endswith("error: OperationalError SQLITE_ERROR\n" + self.PARTIAL), out)
-            self.assertNotIn("summary:", out)
+        nul_case, _ = self.BEFORE
+        script, args, counted = nul_case
+        code, out, err = self.run_script(script, *args, "--at-rest")
+        self.assertEqual((code, err), (2, ""), out)
+        self.assertIn(counted, out)
+        self.assertTrue(out.endswith("error: OperationalError SQLITE_ERROR\n" + self.PARTIAL), out)
+        self.assertNotIn("summary:", out)
+        # The size count goes on: the failing table is named, and the run is still not a finished one.
+        code, out, err = self.run_script(P4_SCRIPT, "--at-rest")
+        self.assertEqual((code, err), (2, ""), out)
+        self.assertIn("ci_report_entries (failed: OperationalError SQLITE_ERROR)", out)
+        self.assertIn("ci_case_names|name|1200|0\n", out)
+        self.assertIn("PARTIAL: the counts above are not complete\nsummary: ", out)
 
     def test_counts_before_an_unexpected_error_are_labelled_partial(self):
         self.build("CREATE TABLE chunk_signals(value TEXT, path TEXT);"
@@ -612,13 +619,13 @@ class OverLimit(Case):
                     once = [f"{table}|{column}|1200 once U+0000 is U+FFFD"] if "\0" in bad and len(bad) > 1198 else []
                     cases.append(([f"{table}|{column}|1000 characters", *once],
                                   row(table, **{column: "x" * 999}), row(table, **{column: bad})))
-        both = "ci_case_names|classname,name|"
-        for column in ("classname", "name"):
+        for table, column in [(table, column) for table, columns in p4.NAMES.items() for column in columns]:
+            both = f"{table}|{','.join(p4.NAMES[table])}|"
             for bad in ("x" * 1000, "x" * 500 + "\0" + "y" * 499):  # SQLite's length() stops at the U+0000
-                cases.append(([both + "exactly 1000 characters"], row("ci_case_names", **{column: "x" * 999}),
-                              row("ci_case_names", **{column: bad})))
-            cases.append(([both + "holds [redacted]"], row("ci_case_names", **{column: "CANARY [redacted"}),
-                          row("ci_case_names", **{column: "CANARY [redacted] CANARY"})))
+                cases.append(([both + "exactly 1000 characters"], row(table, **{column: "x" * 999}),
+                              row(table, **{column: bad})))
+            cases.append(([both + "holds [redacted]"], row(table, **{column: "CANARY [redacted"}),
+                          row(table, **{column: "CANARY [redacted] CANARY"})))
         for table, columns in p4.TIMES.items():
             for column in columns:
                 for bad in ("2026-01-01T10:00:00+00:00", "2026-01-01T10:00:00Z\0CANARY", "1767261600"):
@@ -668,7 +675,9 @@ class OverLimit(Case):
                  (entry, ("o/r", 1, head[:-1] + "a")), (entry, ("o/r", 1, head[:-1] + "b"))]
         self.build(self.schema(), apart)
         self.assertEqual(self.lines(self.counted(P4_SCRIPT)[1])[what], "0")
-        for pair in ((head + "a", head + "b"), ("x\0" + head + "a", "x\ufffd" + head + "b")):
+        for pair in ((head + "a", head + "b"), ("x\0" + head + "a", "x\ufffd" + head + "b"),
+                     ("\0" + "x" * 999, "\0" + "x" * 1000),  # 1,000 bytes, and one that is cut to the same
+                     ("\0" + "x" * 999, "\ufffd" + "x" * 999), ("CANARY\0", "CANARY\ufffd")):
             self.db.unlink()
             self.build(self.schema(), [*apart, *((entry, ("o/r", 7, path)) for path in pair)])
             code, out = self.counted(P4_SCRIPT)
@@ -681,8 +690,53 @@ class OverLimit(Case):
             code, out = self.counted(P4_SCRIPT)
             self.assertEqual(code, 2, out)
             self.assertIn("settings|sources repository name|100 characters|unreadable", out)
-            self.assertIn("NOT LOOKED (missing or unreadable): settings (unreadable)", out)
+            self.assertIn("NOT LOOKED (missing, unreadable or failed): settings (unreadable)", out)
             self.assertIn("PARTIAL", out)
+
+    def stored_sources(self, url):
+        self.db.unlink(missing_ok=True)
+        self.build(self.schema(), [("INSERT INTO settings VALUES('sources', ?)", (json.dumps(
+            {"branches": [{"name": "main"}], "impl_branch": "b" * 513, "spec_repo_url": "", "impl_repo_url": url}),))])
+        code, out = self.counted(P4_SCRIPT)
+        lines = self.lines(out)
+        return code, out, [lines[f"settings|{column}|{what}"] for column, what in p4.SETTINGS]
+
+    def test_a_repository_url_that_the_product_accepts_is_read(self):
+        long = "https://github.com/" + "o" * 101 + "/" + "r" * 101
+        for url in (long, long + ".git", long + "/", "HTTPS://GitHub.com:443/" + "o" * 101 + "/" + "r" * 101):
+            with self.subTest(url[-8:]):
+                self.assertEqual(self.stored_sources(url)[2], ["1", "1", "1"])
+        for url in ("https://github.com/o/" + "r" * 100 + ".git", "", "  "):
+            self.assertEqual(self.stored_sources(url)[2], ["1", "0", "0"])
+
+    def test_a_repository_url_that_gives_no_owner_and_name_is_not_a_zero(self):
+        for url in ("git@github.com:CANARY/name.git", "CANARY/name", "https://github.com/CANARY",
+                    "https://github.com/a/b/CANARY", "ssh://git@github.com/CANARY/name", "http://github.com/CANARY/name",
+                    "https://token@github.com/CANARY/name", "https://github.com/CANARY/name?x",
+                    "<rejected by the repository URL policy>", "https://[CANARY/name/x"):
+            with self.subTest(url):
+                code, out, numbers = self.stored_sources(url)
+                self.assertEqual((code, numbers), (2, ["1", "unreadable", "unreadable"]))
+                self.assertIn("NOT LOOKED (missing, unreadable or failed): settings (unreadable)\n", out)
+
+    def test_a_count_that_fails_loses_no_other(self):
+        """The groups statement, then the sums of one table."""
+        rows = [("INSERT INTO ci_report_entries(path) VALUES(?)", ("CANARY" + "x" * 1200,)),
+                ("INSERT INTO users(username) VALUES(?)", ("CANARY" + "x" * 300,))]
+        self.build(self.schema(), rows)
+        for how in ("SELECT missing_function()", "missing_function(path)"):
+            checks = list(p4.CHECKS["ci_report_entries"])
+            position = next(i for i, c in enumerate(checks) if c[3].startswith("SELECT") == how.startswith("SELECT"))
+            checks[position] = (*checks[position][:3], how)
+            out = io.StringIO()
+            with mock.patch.dict(p4.CHECKS, {"ci_report_entries": checks}), contextlib.redirect_stdout(out):
+                self.assertEqual(p4.main(["--at-rest", str(self.db)]), 2)
+            text = out.getvalue()
+            self.assertIn("ci_report_entries (failed: OperationalError SQLITE_ERROR)", text)
+            self.assertEqual(self.lines(text)["users|username|255"], "1")
+            self.assertEqual(self.lines(text)[f"ci_report_entries|{checks[position][0]}|{checks[position][1]}"], "failed")
+            self.assertNotIn("CANARY", text)
+            self.assertNotIn("missing_function", text)
 
     def test_a_missing_table_or_column_is_named_and_exits_2(self):
         for gone, line in (("run_feature_sets", "run_feature_sets|key|1100|absent"),
@@ -692,7 +746,7 @@ class OverLimit(Case):
             code, out = self.counted(P4_SCRIPT)
             self.assertEqual(code, 2, out)
             self.assertIn(line, out.splitlines())
-            self.assertIn(f"NOT LOOKED (missing or unreadable): {gone}\n", out)
+            self.assertIn(f"NOT LOOKED (missing, unreadable or failed): {gone}\n", out)
             self.assertIn("counts_over=0 not_finished=0 not_looked=1 ", out)
 
     def test_bytes_are_counted_and_not_characters(self):
@@ -724,7 +778,7 @@ class OverLimit(Case):
         code, out = self.counted(P4_SCRIPT)
         self.assertEqual(code, 2, out)
         self.assertIn("ci_runs|branch|512|absent", out)
-        self.assertIn("NOT LOOKED (missing or unreadable): ", out)
+        self.assertIn("NOT LOOKED (missing, unreadable or failed): ", out)
         self.assertIn("expected_tables=2/27 ", out)
 
     def large(self, table, column):

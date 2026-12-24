@@ -14,20 +14,41 @@ Run it on a COPY of a backup that no process has open, with `--at-rest`. That op
 file stands beside the database. Without `--at-rest` the file is opened with `mode=ro` only, for a running server's file;
 each statement then holds a read mark, and the write-ahead log grows meanwhile. That form is not advised.
 
-Output, one line for each count: table|column|what is counted|number. What is counted:
+Output, one line for each count: table|column|what is counted|number. What is counted, and where:
 
-  a number             values longer than that many bytes (for `settings` branches: bytes; for owner and name: characters)
-  N once U+0000 ...    values of at most N bytes that pass N when each U+0000 (1 byte) is written as U+FFFD (3 bytes)
-  1000 characters      values longer than 1,000 characters
-  exactly ...          rows with a text of exactly 1,000 characters: today's reader may have cut it
-  holds [redacted]     rows with the redaction's marker in a text
-  groups ...           groups of entries of one artifact whose paths are equal in their first 1,000 characters
-  not ...              times that are neither empty nor of the form YYYY-MM-DDTHH:MM:SSZ
+  a number             values longer than that many bytes:
+                         1200  ci_case_names.classname, .name; ci_report_entries.path
+                         1024  chunk_signals.value, .path; `path` of file_index, file_chunks, snapshot_files, run_churn,
+                               run_commit_files, spec_changes, spec_docs, test_declarations, test_inventory_files,
+                               quality_file_facts, quality_line_facts; requirements.doc_path; `workflow_key` of ci_runs
+                               and ci_workflows
+                         1100  requirement_versions.req_key; run_feature_sets.key
+                          512  `branch` of ci_runs, ci_ingest, ci_ingest_gaps, ci_newest
+                          256  agent_calls.served_model;  128  agent_calls.stop_reason
+                          201  `repository` of ci_ingest, ci_ingest_gaps, ci_runs, ci_workflows, ci_artifacts,
+                               ci_report_entries, ci_newest, test_result_sets
+                          255 and 2600  users.username
+  N once U+0000 ...    in each column above: values of at most N bytes that pass N when each U+0000 (1 byte) is written
+                       as U+FFFD (3 bytes)
+  1000 characters      values longer than 1,000 characters: ci_case_names.classname, .name; ci_report_entries.path
+  exactly ...          rows with a text of exactly 1,000 characters, which today's reader may have cut: ci_case_names
+                       (classname or name, one count of rows); ci_report_entries.path
+  holds [redacted]     rows with the redaction's marker: the same two, counted the same way
+  groups ...           ci_report_entries: groups of entries of one artifact whose paths are equal in their first 1,000
+                       characters
+  not ...              times that are neither empty nor of the form YYYY-MM-DDTHH:MM:SSZ: ci_runs.created_at,
+                       .updated_at; ci_artifacts.created_at; ci_newest.created_at; ci_ingest.cursor;
+                       ci_ingest_gaps.created_from, .created_to
+  settings             the stored sources (settings.json): names in `branches` and `impl_branch` over 512 bytes; owner and
+                       repository name of `spec_repo_url` and `impl_repo_url` over 100 characters. The branch and pin of a
+                       feature set are not looked at
 
 Characters are Python's (code points, a U+0000 included); SQLite's `length` stops at U+0000. Each table is read once,
-and `ci_report_entries` a second time for its groups. A count whose table or column is not there is printed with `absent`,
-named in a `NOT LOOKED` line and makes the exit 2: a 0 always means looked. The stored sources (`settings`) are read into
-memory and never printed. The last line says how many of the expected tables and columns were read, the time and the
+and `ci_report_entries` a second time for its groups: only paths of 1,000 bytes or more, or holding U+0000 or U+FFFD, can
+be in one, and they are sorted in memory (`temp_store`), so no temporary file is written. A count that was not taken is
+printed with `absent` (no table or column), `unreadable` (the stored sources, or a repository URL the product would not
+accept) or `failed` (its statement), is named in a `NOT LOOKED` line and makes the exit 2: a 0 always means looked. The
+other tables are still counted. The stored sources are read into memory and never printed. The last line says how many of the expected tables and columns were read, the time and the
 longest table. `--limit-seconds` (default 1800) ends the run.
 """
 
@@ -35,12 +56,13 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import signal
 import sqlite3
 import sys
 import time
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 LIMITS = [
     ("ci_case_names", [("classname", 1200), ("name", 1200)]),
@@ -98,16 +120,20 @@ def _checks():
             value = _bytes(column)  # a text of fewer bytes than that cannot have that many characters
             add(table, column, f"{CHARACTERS} characters",
                 f"CASE WHEN length({value})>{CHARACTERS} THEN characters({value})>{CHARACTERS} ELSE 0 END")
-    names = NAMES["ci_case_names"]
-    add("ci_case_names", ",".join(names), f"exactly {CHARACTERS} characters", " OR ".join(
-        f"CASE WHEN length({_bytes(c)})>={CHARACTERS} THEN characters({_bytes(c)})={CHARACTERS} ELSE 0 END"
-        for c in names), *names)
-    add("ci_case_names", ",".join(names), "holds [redacted]",
-        " OR ".join(f"instr({_bytes(c)},CAST('[redacted]' AS BLOB))>0" for c in names), *names)
+    for table, columns in NAMES.items():
+        add(table, ",".join(columns), f"exactly {CHARACTERS} characters", " OR ".join(
+            f"CASE WHEN length({_bytes(c)})>={CHARACTERS} THEN characters({_bytes(c)})={CHARACTERS} ELSE 0 END"
+            for c in columns), *columns)
+        add(table, ",".join(columns), "holds [redacted]",
+            " OR ".join(f"instr({_bytes(c)},CAST('[redacted]' AS BLOB))>0" for c in columns), *columns)
     add("ci_report_entries", "path", f"groups equal in the first {CHARACTERS} characters",
-        "SELECT count(*) FROM (SELECT 1 FROM ci_report_entries GROUP BY repository, artifact_id,"
-        f" CASE WHEN length({_bytes('path')})>{CHARACTERS} THEN head({_bytes('path')}) ELSE {_bytes('path')} END"
-        " HAVING count(*)>1)", "repository", "artifact_id", "path")
+        # The table's key forbids two equal paths of one artifact, so only a path that head() changes, or one equal to
+        # such a result (1,000 characters, or a U+FFFD), can be in a group.
+        "SELECT count(*) FROM (SELECT 1 FROM ci_report_entries"
+        f" WHERE length({_bytes('path')})>={CHARACTERS} OR instr({_bytes('path')},X'00')>0"
+        f" OR instr({_bytes('path')},X'EFBFBD')>0 GROUP BY repository, artifact_id,"
+        f" CASE WHEN length({_bytes('path')})>{CHARACTERS} OR instr({_bytes('path')},X'00')>0"
+        f" THEN head({_bytes('path')}) ELSE {_bytes('path')} END HAVING count(*)>1)", "repository", "artifact_id", "path")
     for table, columns in TIMES.items():
         for column in columns:
             value = _bytes(column)  # GLOB stops at U+0000: the length says that nothing follows
@@ -120,6 +146,7 @@ def _checks():
 
 CHECKS = _checks()
 SIBLINGS = ("-wal", "-shm", "-journal")
+SEGMENT = re.compile(r"[A-Za-z0-9._-]+")
 
 
 def _authorize(action, first, second, database, source):
@@ -138,20 +165,42 @@ def _head(data):
     return _text(data).replace("\0", "\ufffd")[:CHARACTERS].encode("utf-8", "surrogateescape")
 
 
+def owner_and_name(url):
+    """The owner and name of a repository URL, in the forms the product accepts (`gitio/urlpolicy.py`; the allowed hosts
+    apart). Raises ValueError for any other: no `repository` value can be told from it."""
+    text = url.strip()
+    if text.lower().startswith("https://") and not any(ord(c) < 0x20 or ord(c) == 0x7F for c in text):
+        parts = urlsplit(text)
+        if parts.hostname and "@" not in parts.netloc and parts.port in (None, 443) and "?" not in text and "#" not in text:
+            segments = parts.path.strip("/").split("/")
+            if len(segments) == 2:
+                found = segments[0], segments[1].removesuffix(".git")
+                if all(SEGMENT.fullmatch(s) and s not in (".", "..") for s in found):
+                    return found
+    raise ValueError("not a repository URL")
+
+
 def long_settings(stored):
-    """The counts of `SETTINGS` in the stored sources (one JSON text, or none: the defaults, which are short). Raises
-    ValueError, KeyError, TypeError or AttributeError when the text is not what the product writes."""
+    """The numbers of `SETTINGS`, by label, in the stored sources (one JSON text, or none: the defaults, which are
+    short). The owner and name numbers are None when a URL gives neither. Raises ValueError, KeyError, TypeError or
+    AttributeError when the text is not what the product writes."""
     branches = owners = names = 0
+    unread = False
     for data in stored:
         sources = json.loads(_text(data))
         for branch in [b["name"] for b in sources["branches"]] + [sources["impl_branch"]]:
             branches += len(branch.encode("utf-8", "surrogatepass")) > 512
         for url in (sources["spec_repo_url"], sources["impl_repo_url"]):
-            segments = url.strip().rstrip("/").split("/")
-            if len(segments) >= 3:
-                owners += len(segments[-2]) > 100
-                names += len(segments[-1].removesuffix(".git")) > 100
-    return branches, owners, names
+            if not url.strip():
+                continue
+            try:
+                owner, name = owner_and_name(url)
+            except ValueError:
+                unread = True
+                continue
+            owners += len(owner) > 100
+            names += len(name) > 100
+    return dict(zip(SETTINGS, (branches, None if unread else owners, None if unread else names), strict=True))
 
 
 def open_database(path, at_rest):
@@ -161,32 +210,53 @@ def open_database(path, at_rest):
                            ("head", _head)):
         conn.create_function(name, 1, function, deterministic=True)
     conn.execute("PRAGMA query_only=ON")
+    conn.execute("PRAGMA temp_store=MEMORY")  # the sort of the groups writes no file
     conn.set_authorizer(_authorize)
     return conn
 
 
+def _attempt(work):
+    """What `work` returns, or "failed" with the error's type and code: one statement that fails must not lose the other
+    counts. An interruption is passed on."""
+    try:
+        return work()
+    except sqlite3.Error as exc:
+        code = getattr(exc, "sqlite_errorname", "")
+        if code == "SQLITE_INTERRUPT":
+            raise
+        return f"failed: {type(exc).__name__} {code}".rstrip()
+
+
+def _stored(conn):
+    """The numbers of the stored sources by label; "unreadable" where they cannot be told."""
+    rows = conn.execute("SELECT CAST(json AS BLOB) FROM settings WHERE class='sources'").fetchall()
+    try:
+        numbers = long_settings([row[0] for row in rows])
+    except (ValueError, KeyError, TypeError, AttributeError):  # never its text: it quotes the settings
+        numbers = dict.fromkeys(SETTINGS)
+    return {label: "unreadable" if number is None else number for label, number in numbers.items()}
+
+
 def _look(conn, table, checks):
-    """The numbers of the counts, in their order; None for one that could not be read."""
+    """The number of each count, in their order; a text that says why for one that was not taken."""
     conditions = [how for *_, how in checks if how is not None and not how.startswith("SELECT")]
-    sums = iter(())
+    sums = None
     if conditions:
-        sums = iter(conn.execute(
-            f"SELECT {', '.join(f'coalesce(sum({c}),0)' for c in conditions)} FROM {table}").fetchone())
+        statement = f"SELECT {', '.join(f'coalesce(sum({c}),0)' for c in conditions)} FROM {table}"
+        sums = _attempt(lambda: conn.execute(statement).fetchone())
+        if not isinstance(sums, str):
+            sums = iter(sums)
     stored = None
     numbers = []
-    for position, (*_, how) in enumerate(checks):
+    for column, what, _, how in checks:
         if how is None:
             if stored is None:
-                rows = conn.execute("SELECT CAST(json AS BLOB) FROM settings WHERE class='sources'").fetchall()
-                try:
-                    stored = long_settings([row[0] for row in rows])
-                except (ValueError, KeyError, TypeError, AttributeError):  # never its text: it quotes the settings
-                    stored = (None,) * len(SETTINGS)
-            numbers.append(stored[position])
+                stored = _attempt(lambda: _stored(conn))
+            numbers.append(stored if isinstance(stored, str) else stored[column, what])
         elif how.startswith("SELECT"):
-            numbers.append(conn.execute(how).fetchone()[0])
+            numbers.append(_attempt(lambda how=how: conn.execute(how).fetchone()[0]))
         else:
-            numbers.append(next(sums))
+            numbers.append(sums if isinstance(sums, str) else next(sums))
     return numbers
 
 
@@ -217,9 +287,11 @@ def count(conn, limit):
             if not asked:
                 continue
             numbers = _look(conn, table, asked)
-        except sqlite3.OperationalError as exc:
-            if getattr(exc, "sqlite_errorname", "") != "SQLITE_INTERRUPT":
-                raise
+        except sqlite3.Error as exc:
+            code = getattr(exc, "sqlite_errorname", "")
+            if code != "SQLITE_INTERRUPT":
+                missing.append(f"{table} (failed: {type(exc).__name__} {code})")
+                continue
             unfinished.append(table)
             continue
         tables_read.add(table)
@@ -227,16 +299,16 @@ def count(conn, limit):
         if spent > longest:
             longest, slowest = spent, table
         for (column, what, needs, _), rows in zip(asked, numbers, strict=True):
-            if rows is None:
-                print(f"{table}|{column}|{what}|unreadable", flush=True)
-                if f"{table} (unreadable)" not in missing:
-                    missing.append(f"{table} (unreadable)")
+            if isinstance(rows, str):
+                print(f"{table}|{column}|{what}|{rows.split(':')[0]}", flush=True)
+                if f"{table} ({rows})" not in missing:
+                    missing.append(f"{table} ({rows})")
                 continue
             columns_read.update((table, c) for c in needs)
             print(f"{table}|{column}|{what}|{rows}", flush=True)
             over += bool(rows)
     if missing:
-        print("NOT LOOKED (missing or unreadable): " + ", ".join(missing))
+        print("NOT LOOKED (missing, unreadable or failed): " + ", ".join(missing))
     if unfinished:
         print("NOT FINISHED (time limit): " + ", ".join(unfinished))
     if missing or unfinished:

@@ -308,8 +308,9 @@ read-only and immutable (`--at-rest`: no lock, no other file created) and refuse
    echo "p4_over_limit exit $?"
    ```
 
-   Expect some minutes each on a 6 GB file with a cold cache, perhaps 10 or more for the second (from synthetic files:
-   an earlier form of it, with fewer counts, took 6). They read the backup file from the same volume the server uses, so pages may be slower
+   Expect some minutes for the first and 10 to 20 for the second on a 6 GB file with a cold cache (not measured; an
+   earlier form of it, with fewer counts, took 6 on a synthetic file). If the second ends `NOT FINISHED` at its limit of
+   30 minutes, run it again with `--limit-seconds 3600`. They read the backup file from the same volume the server uses, so pages may be slower
    meanwhile; the server's own file is not opened.
 
 **An interrupted run may go on.** Without a terminal, Ctrl-C or a dropped connection ends only your `kubectl`: the
@@ -341,7 +342,8 @@ for f in glob.glob("/proc/[0-9]*/cmdline"):
 files, peak resident size of `nul_count.py`: about 15 MiB, plus about four times the largest single value it
 decompresses (281 MiB with values of 64 MiB), plus under 1 KiB for each chunk of the current snapshot and each row
 with a finding (160 MiB with 200,000 of both). The largest value in production is not known. `p4_over_limit.py`
-holds counts, the stored sources settings and one value at a time; SQLite groups the report entries in a temporary file. Do not run beside an analysis (step 1).
+holds counts, the stored sources settings and one value at a time; SQLite sorts in memory the report paths of 1,000
+bytes or more, or holding U+0000 or U+FFFD, to group them. Do not run beside an analysis (step 1).
 
 ### On a fetched copy (when the pod must not carry the read)
 
@@ -375,7 +377,28 @@ nothing found. **Exit 1 is a result, not a failure**: something was found. Exit 
 that too. In the `summary:` line, `expected_tables` and `expected_columns` should be complete.
 
 A line of `p4_over_limit.py` is `table|column|what is counted|number`. A `NOT LOOKED` line names tables or columns that
-were not there, or settings that could not be read; those counts were not taken, and the exit is 2.
+were not there, statements that failed, or settings that could not be read (a repository URL that is not of the form
+the product accepts included); those counts were not taken, the others were, and the exit is 2. It counts:
+
+- **Bytes over a limit**, each also "only once U+0000 is written as U+FFFD":
+  - 1200: `ci_case_names.classname`, `.name`; `ci_report_entries.path`
+  - 1024: `chunk_signals.value`, `.path`; `path` of `file_index`, `file_chunks`, `snapshot_files`, `run_churn`,
+    `run_commit_files`, `spec_changes`, `spec_docs`, `test_declarations`, `test_inventory_files`, `quality_file_facts`,
+    `quality_line_facts`; `requirements.doc_path`; `workflow_key` of `ci_runs`, `ci_workflows`
+  - 1100: `requirement_versions.req_key`; `run_feature_sets.key`
+  - 512: `branch` of `ci_runs`, `ci_ingest`, `ci_ingest_gaps`, `ci_newest`
+  - 256: `agent_calls.served_model`; 128: `agent_calls.stop_reason`
+  - 201: `repository` of `ci_ingest`, `ci_ingest_gaps`, `ci_runs`, `ci_workflows`, `ci_artifacts`, `ci_report_entries`,
+    `ci_newest`, `test_result_sets`
+  - 255 and 2600: `users.username`
+- **Over 1,000 characters:** `ci_case_names.classname`, `.name`; `ci_report_entries.path`.
+- **Exactly 1,000 characters**, and **holds `[redacted]`:** rows of `ci_case_names` (class or test name, one count) and,
+  apart from them, of `ci_report_entries.path`.
+- **Equal in the first 1,000 characters:** groups of `ci_report_entries.path` within one artifact.
+- **Times not empty and not `YYYY-MM-DDTHH:MM:SSZ`:** `ci_runs.created_at`, `.updated_at`; `ci_artifacts.created_at`;
+  `ci_newest.created_at`; `ci_ingest.cursor`; `ci_ingest_gaps.created_from`, `.created_to`.
+- **Stored sources (`settings`):** names in `branches` and `impl_branch` over 512 bytes; owner and repository name of the
+  two repository URLs over 100 characters. The branch and pin of a feature set are not looked at.
 
 `nul_count.py` also says how it split the counts. `successful_run=` and `validation_base_run=` in the `summary:` line are
 the ids of the two runs whose rows count as `current` (`none` when there is no such run). The line
