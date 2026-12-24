@@ -518,9 +518,21 @@ images:
   # Previous image (infrastructure #2647, publish run 207709, main 968f1777d3699a314b1c06023d27dd12ef916dd1,
   # includes #181, #184, #186-#188, #190, #194, schema 0036)
   # sha256:5dbffbe60f1c0ca2aea6106813bf123187a80f25d590887003f5519877b52bf0
+  #
+  # This release adds application #197 (`specpulse work`: a switch in the database that stops new work, and a
+  # command that says when the database is drained; part of #168) and #206 (a text is redacted before it is
+  # cut). One migration, 0037_work_state: a new table with one row, seeded as not stopped, and two triggers on
+  # run_lease; no existing table is rebuilt. manifests.yaml changes: the github-token init script keeps the
+  # stored token when work is stopped, and checksum/scripts follows. Checks and rollback:
+  # docs/runbooks/specpulse.md.
+  # Keep 0037 for an image rollback, and resume work first if it is stopped: the triggers refuse the lease under
+  # every image, and the previous image cannot turn the switch back. It starts and runs on a database already
+  # at 0037, and cannot restore a backup taken on 0037.
+  # Previous image (infrastructure #2650, publish run 208102, main f3175eb3dd17ff8fcb5922888e33288dd4af6b9a,
+  # includes #195, #198, schema 0036) sha256:534a11a7f7f84682d0a7c2fdde2550662cd3395deb7401bbdf756e430d580573
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:534a11a7f7f84682d0a7c2fdde2550662cd3395deb7401bbdf756e430d580573 # publish run 208102, main f3175eb3dd17ff8fcb5922888e33288dd4af6b9a, includes #195, #198, schema 0036
+    digest: sha256:847565644080a89a651fd3f22e8c8e1c5619d5db4425e7ecd6f52fa6b8998220 # publish run 208399, main 9f8441f83dd4c8d7d66e23d3b98c327049192bd6, includes #197, #206, schema 0037
 patches:
   # The private edge overwrites both forwarded headers. Keep the rendered NetworkPolicy
   # selecting the edge namespace AND edge-proxy labels, so only those pods can reach port 8000.
