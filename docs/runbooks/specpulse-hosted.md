@@ -1554,6 +1554,9 @@ must have the same last migration. Once one has migrated, the script answers `RE
 the migration's own changes from others. Never use it after the merge, when each setting saved is a difference by
 design.
 
+- **For a roll without an identity migration** only the workspace databases are copied. Add the word `workspaces` then:
+  `'<label>' whole workspaces <<'PY'` before the merge, `'<label>' workspaces <<'PY'` after it. The identity database is
+  not compared. Without the word, a label with no identity copy is refused, so a forgotten copy is noticed.
 - The last lines are `WHOLE equal`, or `WHOLE differs` with the names of the tables, and then `RESULT`. The exit code is
   0 only if both are good. A row that is written again with the same content is no difference.
 - The full-text index is compared through the tables that hold its content. `sqlite_sequence` is compared like any other
@@ -1576,16 +1579,19 @@ K exec -i deploy/specpulse-hosted -c web -- python -I - '<label>' <<'PY'
 from contextlib import closing
 import hashlib, pathlib, re, sqlite3, sys
 
-label, whole = sys.argv[1], sys.argv[2:] == ["whole"]
-if len(sys.argv) > 2 and not whole:
-    raise SystemExit("The second argument is `whole`, or nothing")
+label, words = sys.argv[1], set(sys.argv[2:])
+if words - {"whole", "workspaces"}:
+    raise SystemExit("After the label come `whole`, `workspaces`, both or nothing")
+whole, only = "whole" in words, "workspaces" in words
 if not re.fullmatch(r"[0-9]{8}-[0-9a-f]{8}(-[0-9]+)?", label):
     raise SystemExit("Check the backup label")
 identity = pathlib.Path("/control/.pre-roll-" + label) / "identity.db"
 copies = {path.stem: path for path in pathlib.Path("/data/.pre-roll-" + label).glob("sp-*.db")}
 live = {ws.name: ws / "app.db" for ws in pathlib.Path("/data/workspaces").glob("sp-*")}
-if not identity.is_file() or not copies:
-    raise SystemExit("This label does not have both restore points")
+if only and identity.exists():
+    raise SystemExit("This label has an identity copy: leave out `workspaces`")
+if not copies or not (only or identity.is_file()):
+    raise SystemExit("This label does not have the restore points. `workspaces` is for one without an identity copy")
 damage, unclear, differs = [], [], []
 # Tables that the old build writes with nobody acting. They are compared and printed, and do not fail the gate.
 # Keep this list short: a table needs a reason from the application's code.
@@ -1695,13 +1701,16 @@ def compare_whole(copy, db, where):
 
 
 # immutable=1 reads the file of the copy alone, as a restore would, and creates nothing beside it.
-with read(identity, "mode=ro&immutable=1") as copy, read(pathlib.Path("/control/identity.db"), "mode=ro") as db:
-    print("identity", last(copy), "->", last(db))
-    if whole and last(copy) != last(db):
-        raise SystemExit("REFUSED: the live identity database has migrated. `whole` is for before the merge only")
-    compare(copy, db, "members")
-    if whole:
-        compare_whole(copy, db, "identity")
+if only:
+    print("identity not compared")
+else:
+    with read(identity, "mode=ro&immutable=1") as copy, read(pathlib.Path("/control/identity.db"), "mode=ro") as db:
+        print("identity", last(copy), "->", last(db))
+        if whole and last(copy) != last(db):
+            raise SystemExit("REFUSED: the live identity database has migrated. `whole` is for before the merge only")
+        compare(copy, db, "members")
+        if whole:
+            compare_whole(copy, db, "identity")
 for i, name in enumerate(sorted(copies.keys() | live.keys()), 1):
     if name not in copies:
         print("workspace", i, "is new since the copy")
@@ -1804,6 +1813,298 @@ PY
 - The offline backup ("Offline backup and restore drill") records the image it ran with, and restores with that image.
 - `scripts/specpulse-clone/` still names `80bb608e`. Its pod check refuses the new image, which is right: a data refresh
   after this roll needs its own reviewed change there first.
+
+2026-12-24, the next roll: moves from `534a11a7` (specpulse `f3175eb3`, publish run 208102) to `84756564` (specpulse
+`9f8441f8`, #197 and #206, publish run 208399). It is the standalone's build since ailab #2652
+(`docs/runbooks/specpulse.md`, "Deploy the switch that stops new work"). Use `no-automerge` to hold it. The merge
+restarts the site (Recreate): visitors see 503 until the new pod is Ready.
+- **The rollback rule: before any image rollback, no workspace may be stopped.** This build brings a switch that stops
+  new work in one workspace. Two triggers in the workspace's database enforce it under every image, and `534a11a7` has
+  no command that turns it back. Follow "Going back to `534a11a7`" below **before** the PR that restores the digest is
+  merged.
+- #197 adds the `specpulse work` commands (`stop`, `drain`, `status`, `resume`, `interrupt`, `repair`; the application's
+  `docs/operations.md`, section 16). **Nothing turns the switch in this roll**: the migration seeds it as not stopped.
+- #206 redacts a text before it is cut to its length. It changes no schema.
+- **One migration, `0037_work_state`, on each workspace's `app.db`.** It creates the table `work_state` with one row,
+  and two triggers on `run_lease`. It rebuilds no table and rewrites no row, so the size of the file does not matter: it
+  took 16 ms on a synthetic workspace of 1.4 GB, and the file did not grow. There is no identity migration.
+- **When a workspace gets it:** as 0036 before it. About five seconds after its start, the scheduler of `web` opens
+  every workspace with a `ready` member of an admitted domain, one after the other. A run that is due in one of them
+  runs first and delays the next, unless a member opens that one. A workspace without such a member stays at 0036 until
+  a member first opens it. It has no switch until then, so it cannot be stopped.
+- `compose.hosted.yaml` is unchanged, so the env and the Secrets stay as they are. The standalone's `github-token` init
+  container, which this build changes, has no counterpart here: the only init container is `prepare`, which makes a
+  directory. A workspace's token is written by `secret-set` or in Settings ("While a workspace is stopped" below).
+
+**Before the merge.** The six steps of the entry above apply, with the label `20261224-84756564` (use the real date) and
+these changes. The roll check, the comparison and the scripts of "Updating the image" are used as they stand there.
+
+1. The standalone runs `84756564` and its roll is verified.
+2. Every workspace must be at `0036_row_ids` and the identity database at `0002_member_ids`. The first column of
+   `members`, `run_feature_sets` and `run_stages` is `id` already.
+3. Take the restore point of the workspace databases only, ending at `0036_row_ids`. The identity copy is for a roll
+   that carries an identity migration, and this one does not.
+4. Run the comparison with **both words**, `whole` and `workspaces`: the first line ends in
+   `'<label>' whole workspaces <<'PY'`. It then prints `identity not compared`, and `WHOLE equal` speaks for the
+   workspaces. Without `workspaces` it stops, because the label has no identity copy.
+5. If anything differs, the fresh label is for the workspace copy alone. Delete the older copy with:
+
+   ```sh
+   K exec deploy/specpulse-hosted -c web -- sh -c 'rm -r -- "/data/.pre-roll-<older-label>"'
+   ```
+
+6. As above.
+
+**After the merge:**
+
+- The pod check of the entry above, on `84756564`: 2/2 Ready with 0 restarts for at least 2 minutes.
+- Run the roll check again. Each `workspace` line now reads `0037_work_state`. Nothing else changes: `identity` stays at
+  `0002_member_ids`, and every first column, count, last number and digest is the noted one. A workspace that no
+  `ready` member has opened may still read `0036_row_ids`. For new rows and for any other difference, the rules of the
+  entry above hold. The comparison, with the word `workspaces` and without `whole`, tells new rows from damage; with
+  `whole` it now answers `REFUSED`.
+- **Ask the switch of every workspace.** It only reads, and prints no path and no name. Each workspace has its position
+  in sorted directory order, as in the roll check, and a mark: the first 12 hex digits of the SHA-256 of its directory's
+  name. The mark is not the name, and the name cannot be read back from it. It stays the same when workspaces are added:
+
+  ```sh
+  K exec -i deploy/specpulse-hosted -c web -- python -I - <<'PY'
+  from contextlib import closing
+  import hashlib, pathlib, sqlite3, subprocess
+
+  try:
+      with closing(sqlite3.connect("file:/control/identity.db?mode=ro", uri=True)) as db:
+          ready = {row[0] for row in db.execute("SELECT customer FROM members WHERE stage='ready'")}
+  except sqlite3.Error:
+      ready = None
+  working, waiting, wrong = 0, 0, []
+  for i, ws in enumerate(sorted(pathlib.Path("/data/workspaces").glob("sp-*")), 1):
+      mark, path = hashlib.sha256(ws.name.encode()).hexdigest()[:12], ws / "app.db"
+      try:
+          with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+              last = db.execute("SELECT max(name) FROM schema_migrations").fetchone()[0]
+      except sqlite3.Error as error:
+          print("workspace", i, "mark", mark, "cannot be read:", type(error).__name__)
+          wrong.append(f"workspace {i} cannot be read")
+          continue
+      print("workspace", i, "mark", mark, last)
+      if last == "0036_row_ids":
+          member = "unknown" if ready is None else "yes" if ws.name in ready else "no"
+          print("  not migrated yet, ready member:", member)
+          waiting += 1
+          continue
+      if last != "0037_work_state":
+          wrong.append(f"workspace {i} newest migration {last}")
+          continue
+      try:
+          done = subprocess.run(["specpulse", "work", "status", "--db", str(path)],
+                                capture_output=True, text=True, timeout=120)
+      except (OSError, subprocess.TimeoutExpired) as error:
+          print("  work status failed:", type(error).__name__)
+          wrong.append(f"workspace {i} work status failed")
+          continue
+      lines = done.stdout.replace(ws.name, mark).splitlines()
+      errors = done.stderr.replace(ws.name, mark).splitlines()
+      for line in [*lines, *errors, f"exit {done.returncode}"]:
+          print(" ", line)
+      seen = []
+      if done.returncode not in (0, 1) or errors:
+          seen.append(f"work status failed (exit {done.returncode})")
+      elif lines[:1] != ["not stopped"]:
+          seen.append("stopped" if lines and lines[0].startswith("stopped") else "unexpected first line")
+      if seen in ([], ["stopped"]) and "triggers: intact" not in lines:
+          seen.append("triggers not intact")
+      if seen:
+          wrong.append(f"workspace {i} " + ", ".join(seen))
+      else:
+          working += 1
+  if not working + waiting + len(wrong):
+      wrong.append("no workspace found")
+  if wrong:
+      print("SWITCH NOT all working:", "; ".join(wrong))
+      raise SystemExit(1)
+  print(f"SWITCH all working: {working} at 0037, {waiting} not migrated yet")
+  PY
+  ```
+
+  **The verdict is the last line and the script's own exit status.** `SWITCH all working: <n> at 0037, <m> not migrated
+  yet`, exit 0, is the only pass. `SWITCH NOT all working`, exit 1, names each other workspace and what was seen. No
+  `SWITCH` line at all means that the check was not made: that is not a pass either.
+  - A workspace at 0037 passes only if `work status` ran, its first line is `not stopped`, and `triggers: intact`
+    follows. `not drained` and the indented `exit 1`, the status of `work status` itself, are the ordinary state of a
+    workspace that works: its 0 means stopped and idle. A run in progress shows as a `lease:` with its owner and a
+    `running:` line.
+  - A workspace still at 0036 prints `not migrated yet` and is counted apart. It has no switch, so it cannot be stopped.
+    With `ready member: no`, leave it: it migrates when a member opens it.
+- **When these checks count.** The scheduler opens the workspaces one after the other, and a run that is due in one
+  delays the next. The web log has no line for the end of this first pass. In the rehearsal it began five seconds after
+  the start and took about two seconds per small workspace with no run due. So the pass is over only when the switch
+  check shows no `ready member: yes`, and the roll check shows no run in progress. Before that, a workspace at 0036 is
+  no fault, and a 0 from the `grep -c` below proves nothing. Run both again then, and take those results. If a workspace
+  stays at `ready member: yes` with no run in progress, read the web log for `Workspace tick failed`. A member of a
+  domain that is no longer admitted also leaves it there.
+- From Git Bash on Windows, a path given directly to `kubectl exec` is rewritten on the way (MSYS), for example
+  `--db /data/specpulse.db`, and `work status` then answers "the database does not exist" with exit 2; wrapped, as
+  `-- sh -c 'specpulse work status --db /data/specpulse.db'`, it arrives unchanged. The commands of this entry have
+  their paths inside such a wrapped command or inside the script.
+- The checks of `/login`, the pages, the logs and `/mcp` are those of the entry above. No page may say that work is
+  stopped, and the web log must have no `Workspace tick skipped` line, so this must print 0 once the first pass is over:
+
+  ```sh
+  K logs deploy/specpulse-hosted -c web | grep -c 'Workspace tick skipped'
+  ```
+
+**While a workspace is stopped** (nobody stops one in this roll):
+
+- The site stays up, but no run, check or Quality job starts in that workspace. A page that would queue one answers
+  "Work is stopped for maintenance". The other workspaces work on. The web log says nothing about it: ask the switch.
+- `secret-set` writes nothing, prints `error: work is stopped (specpulse work resume)` and exits 3. A secret that is
+  already stored stays. Run the command again after the resume.
+
+**If the web log has a `Workspace tick skipped` line** (it names the realm and says that it needs
+`specpulse work repair`), a trigger is missing or changed in that workspace's database, and the switch would stop
+nothing. So no run starts there, and `secret-set` exits 2. The line comes once per start of `web`; the other workspaces
+work on. The switch check shows `triggers: NOT intact` under that workspace. The repair needs every process that writes
+the database stopped:
+
+1. Bring the app to 0 by its own commit ("Maintenance scale-down"), and check that its pod is gone.
+2. Apply the helper pod (below).
+3. Run the switch check **in the helper pod**, and take the mark of the workspace that shows `triggers: NOT intact`
+   there. Do not use a mark or a position from before the stop.
+4. Repair that workspace, with its mark for `<mark>`:
+
+   ```sh
+   K exec -i specpulse-clone-helper -- python -I - '<mark>' <<'PY'
+   import hashlib, pathlib, subprocess, sys
+
+   mark = sys.argv[1]
+   hits = [ws for ws in pathlib.Path("/data/workspaces").glob("sp-*")
+           if hashlib.sha256(ws.name.encode()).hexdigest()[:12] == mark]
+   if len(hits) != 1:
+       raise SystemExit(f"REFUSED: {len(hits)} workspaces have this mark; nothing was changed")
+   command = ["specpulse", "work", "repair", "--processes-stopped", "--db", str(hits[0] / "app.db")]
+   raise SystemExit(subprocess.run(command).returncode)
+   PY
+   ```
+
+   It must print `created again:` with the names of the triggers, and exit 0. `REFUSED` means that not exactly one
+   workspace has the mark, and that nothing was written. `both triggers were intact already` means that the mark was of
+   another workspace, or that the repair ran before. It does no harm: the triggers are the same as before. The repair
+   changes nothing else, the switch included.
+5. Run the switch check in the helper pod again. Go on only on `SWITCH all working`.
+6. Delete the helper pod (below). Then bring the app back to 1 by its own commit, and do the checks after the merge.
+
+Find out what removed the triggers: nothing in the application does.
+
+**The helper pod on this build's digest.** The repair and one way back below need it. It mounts the app's volumes, so
+use it only with the app at 0. `scripts/specpulse-clone/helper.yaml` names an older image, which has no
+`specpulse work`. From the repository's root:
+
+```sh
+D=sha256:847565644080a89a651fd3f22e8c8e1c5619d5db4425e7ecd6f52fa6b8998220
+Y=$(sed "s|@sha256:[0-9a-f]*|@$D|" scripts/specpulse-clone/helper.yaml)
+images=$(printf '%s\n' "$Y" | grep -cE '^ *(- )?image:')
+pinned=$(printf '%s\n' "$Y" | grep -cE "^ *(- )?image: .*@$D")
+digests=$(printf '%s\n' "$Y" | grep -o 'sha256:[0-9a-f]*' | sort -u)
+if [ "$images" -lt 1 ] || [ "$pinned" != "$images" ] || [ "$digests" != "$D" ]; then
+  echo "STOP: helper.yaml does not take this digest; nothing was applied"
+elif ! printf '%s\n' "$Y" | K apply -f - ||
+  ! K wait --for=condition=Ready pod/specpulse-clone-helper --timeout=300s; then
+  echo "STOP: the helper pod is not ready"
+elif [ "$(K get pod specpulse-clone-helper -o jsonpath='{.spec.containers[*].image}')" != \
+  "registry.chifor.me/specpulse/specpulse@$D" ]; then
+  echo "STOP: the helper pod runs another image"
+else
+  echo "HELPER ready on this build"
+fi
+```
+
+Go on only on `HELPER ready on this build`. To run a script of this entry in the helper pod, put
+`specpulse-clone-helper` in place of `deploy/specpulse-hosted -c web` in its first line. **Delete the pod before the app
+starts again**, and wait until it is gone:
+
+```sh
+K delete pod specpulse-clone-helper --wait=true --timeout=300s
+K get pod specpulse-clone-helper
+```
+
+The second command must answer `NotFound`.
+
+**Going back to `534a11a7`:**
+
+This list is for a new pod that runs. If it does not stay up, use the next list instead.
+
+1. **On the running new pod**, ask the switch of every workspace (above).
+2. Resume each workspace that the verdict calls `stopped`, with its mark for `<mark>`. Never choose it by its
+   position: a workspace added since the check moves the positions, and the mark stays.
+
+   ```sh
+   K exec -i deploy/specpulse-hosted -c web -- python -I - '<mark>' <<'PY'
+   import hashlib, pathlib, subprocess, sys
+
+   mark = sys.argv[1]
+   hits = [ws for ws in pathlib.Path("/data/workspaces").glob("sp-*")
+           if hashlib.sha256(ws.name.encode()).hexdigest()[:12] == mark]
+   if len(hits) != 1:
+       raise SystemExit(f"REFUSED: {len(hits)} workspaces have this mark; nothing was changed")
+   command = ["specpulse", "work", "resume", "--db", str(hits[0] / "app.db")]
+   raise SystemExit(subprocess.run(command).returncode)
+   PY
+   ```
+
+   It must print `work is resumed`, and exit 0. `REFUSED` means that not exactly one workspace has the mark, and that
+   nothing was written. A scheduled run that was missed meanwhile is recorded as skipped and does not start.
+3. Ask the switch again. **Go on only on `SWITCH all working`, exit 0.** Anything else stops the rollback: a workspace
+   that could not be asked may be stopped. For `triggers not intact`, do the repair above first.
+4. Make the idle check of the roll check. Then merge the PR that puts the old digest back in the three places, and in
+   `IMAGE` in `scripts/tests/test_specpulse_hosted_phase2.py`. Leave 0037 in place.
+5. Do the checks after the roll back (below).
+
+**Going back when the new pod does not stay up:**
+
+1. Bring the app to 0 with a commit that changes only `replicas: 1` to `replicas: 0` in `app/deployment.yaml`
+   ("Maintenance scale-down", with its marker if visitors shall see the maintenance page). Do not use `kubectl scale`:
+   Flux puts the replicas of Git back at its next reconcile, every 10 minutes, and the app would start beside the
+   helper pod. With the commit merged, Flux keeps the app at 0 however long the next PR is open. Flux may still be
+   waiting for the failed roll, for up to 20 minutes (the Kustomization's `timeout`).
+2. Check that `specpulse-hosted-app` applied that commit, and that the app's pod is gone. This must print nothing:
+
+   ```sh
+   K get pod -l app.kubernetes.io/name=specpulse-hosted -o name
+   ```
+
+3. Apply the helper pod (above). Go on only on `HELPER ready on this build`.
+4. Run the switch check in the helper pod.
+5. Resume each workspace that its verdict calls `stopped`, in the helper pod, with the mark printed there. For
+   `triggers not intact`, run the repair there too.
+6. Run the switch check in the helper pod again. **Go on only on `SWITCH all working`, exit 0.**
+7. Run the roll check in the helper pod and keep its output. All of it runs there, and so does the comparison: they read
+   only the two volumes. With the app at 0 nothing is in progress: an `open work` line shows what the failed pod left,
+   and is no reason to wait. The pod check, the web log, `/login`, the pages and `/mcp` need `web`: they come last.
+8. Delete the helper pod and wait until it is gone (above).
+9. Merge the PR that puts the old digest back, as in step 4 of the list above. The app stays at 0. Check that Flux
+   applied it.
+10. Bring the app back with a second commit that changes only `replicas: 0` to `replicas: 1`. Nothing else does it.
+    Then do the checks after the roll back, and remove the marker if it was set.
+
+**The checks after the roll back:** the pod check of the entry above, on `534a11a7`; the roll check, in which each
+workspace keeps its migration; `/login`, the pages and `/mcp`; and a web log without `Workspace tick failed` and without
+`IntegrityError`. The switch check does not run on `534a11a7`, which has no `specpulse work`.
+
+- **On a workspace at 0037 that is not stopped**, `534a11a7` starts, applies nothing, takes the lease and writes its
+  runs. It never reads `work_state`. No row written since the roll is lost.
+- **On a workspace that is stopped**, `534a11a7` starts too, and `/healthz` answers 200, but no run starts there. A run
+  that is due or requested is tried at every tick and stays undone. It leaves only
+  `ERROR:specpulse.scheduler_process:scheduler: IntegrityError` in the web log, every few seconds, without the
+  workspace. `specpulse work` is an unknown command there, and `secret-set` does not see the switch and stores. The cure
+  is to pin `84756564` again, to resume as above and only then to go back. Never change the row or drop the triggers by
+  hand.
+- **The restore points** are for damaged data only, by the rules of the entry above. The hosted site has no staged
+  restore, so no image compares migration histories here: `534a11a7` runs on a restored copy at 0036 or at 0037, and
+  `84756564` applies 0037 to a copy at 0036, not stopped. A copy keeps the switch as it was when it was taken: after
+  restoring one at 0037, ask the switch. The standalone's chart does compare: there `534a11a7` refuses a
+  history that names `0037_work_state`. Never upload a hosted copy there with the old image pinned.
+- `scripts/specpulse-clone/` still names `80bb608e`, as the entry above says.
 
 ## The kartra.com workspace: analyses with the standalone's keys
 
