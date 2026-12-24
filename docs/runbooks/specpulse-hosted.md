@@ -2106,6 +2106,122 @@ workspace keeps its migration; `/login`, the pages and `/mcp`; and a web log wit
   history that names `0037_work_state`. Never upload a hosted copy there with the old image pinned.
 - `scripts/specpulse-clone/` still names `80bb608e`, as the entry above says.
 
+2026-12-24, the third roll of the day (use the real date): moves from `84756564` (specpulse `9f8441f8`, publish run
+208399) to `2aecf021` (specpulse `e7f24f84`, #205, #209, #210, #212 and #215; #185 is documents only). It is the
+standalone's build since its own roll of this release (`docs/runbooks/specpulse.md`, "Deploy the migrations' own init
+container"). Use `no-automerge` to hold it. The merge changes the digest in the Deployment's pod template, so it
+restarts the site (Recreate): visitors see 503 until the new pod is Ready. On 2026-12-18, also without a migration, that
+was 33 seconds ("2026-12-18 release verification"). A node that does not have the image yet must pull it first, with the
+old pod already stopped, so it can take some minutes. The operator gives the users ten minutes' notice.
+- **No migration**, neither for the workspaces (`0037_work_state`) nor for the identity database (`0002_member_ids`).
+  There is no new setting, dependency, environment variable or Secret, and `compose.hosted.yaml` is unchanged.
+- **#215 is the change that matters here.** Turning on Metrics MCP, saving its limits, and issuing or rotating a key
+  need a sign-in of the last five minutes. For a change that goes through a review page, and for **Save settings**, an
+  administrator with an older sign-in is now offered **Sign in again** instead of a bare refusal. It signs the session
+  out, starts the ordinary Google sign-in (`POST /auth/again`) and returns to the page. **Generate key** in Access has
+  no such offer: with an older sign-in it is refused as before. Each refusal writes one line to the web's stderr,
+  `Metrics MCP refused: <check>`. It names the check and nothing of the request.
+- **#209 does not reach this site, and it needs no init container for migrations.** #209 changes the standalone's chart.
+  This Deployment is written by hand and runs `python -m specpulse.hosted`, which #209 does not touch:
+  - `web` and `provision` each migrate `/control/identity.db` as they start. A lock file lets one of them do it.
+  - Each workspace's `app.db` migrates when it is first opened, by the scheduler or by a member, after `web` serves. The
+    startup probe normally has succeeded by then, and `web` has no liveness probe. New workspaces appear while the site
+    runs, so a step before the start could not replace this.
+  - `specpulse migrate` applies the workspace migrations to one named file. It does not know the identity database.
+- #205 (`serve --role`, `specpulse worker`) is for `specpulse serve`, which this site does not run. #210 writes the code
+  index in fewer calls, with the same rows in the same order. #212 gives two time limits a name and keeps their values.
+
+**The restore points that lie on the volumes.** List them before the merge and note the output in the PR. It only reads,
+and prints each directory with its size, never what is in it:
+
+```sh
+K exec -i deploy/specpulse-hosted -c web -- python -I - <<'PY'
+import pathlib
+
+total = 0
+for root in ("/data/", "/control/"):
+    for copy in sorted(pathlib.Path(root).glob(".pre-roll-*")):
+        size = sum(file.stat().st_size for file in copy.rglob("*") if file.is_file())
+        total += size
+        print(copy, "MiB", size >> 20)
+print("restore points in all, MiB", total >> 20)
+PY
+```
+
+**Delete none of them without the owner's decision.** The operator reported five older ones on `/data`, about 12 GB. The
+PR lists them by name, as an open point for the owner. The rule above, "Delete the directory once the next roll is
+verified", waits for that decision too. Only a failed copy of this same roll may go (step 5).
+
+**Before the merge.** The six steps of the entry for `534a11a7` apply ("moves from `80bb608e`", above), with the label
+`20261224-2aecf021` (use the real date) and these changes. The roll check, the comparison, the switch check and the
+scripts of "Updating the image" are used as they stand there.
+
+1. The standalone runs `2aecf021` and its roll is verified. List the restore points (above).
+2. Every workspace must be at `0037_work_state` and the identity database at `0002_member_ids`. A workspace still at
+   `0036_row_ids` has not been opened since the last roll, and the copy of step 3 refuses it: a member must open it
+   first. Run the switch check of the entry above as well, and go on only on `SWITCH all working`.
+3. Have the operator give the ten minutes' notice. Then take the restore point of the workspace databases only, ending
+   at `0037_work_state`. This release has no identity migration.
+4. Run the comparison with **both words**: the first line ends in `'<label>' whole workspaces <<'PY'`. Go on only on
+   `RESULT no damage` and `WHOLE equal`.
+5. If anything differs, take a fresh label for the workspace copy. Delete the older copy **of this roll only**, by its
+   exact label, never one that the listing showed before step 3:
+
+   ```sh
+   K exec deploy/specpulse-hosted -c web -- sh -c 'rm -r -- "/data/.pre-roll-<older-label-of-this-roll>"'
+   ```
+
+6. As there: note the output of step 4 and the label in the PR, and merge at once.
+
+**After the merge:**
+
+- The pod check of the entry for `534a11a7`, on `2aecf021`: 2/2 Ready with 0 restarts for at least 2 minutes.
+- Run the roll check again. **Nothing changes in this roll**: every migration, first column, count, last number and
+  digest is the noted one. For new rows and for any other difference, the rules of that entry hold. The comparison,
+  with the word `workspaces` and without `whole`, tells new rows from damage. `whole` does not answer `REFUSED` this
+  time, because nothing migrated, but it is still for before the merge only: each setting saved since is a difference by
+  design.
+- Run the switch check again. Only `SWITCH all working` passes.
+- The checks of `/login`, the pages, the logs and `/mcp` are those of the two entries above, the
+  `Workspace tick skipped` count included.
+- **The fresh sign-in of #215.** It needs an administrator of a workspace who signed in more than five minutes ago. It
+  needs no secret and changes nothing:
+  1. Open **Settings**, **Plugins**, **Configure** at Metrics MCP. If MCP is enabled there, change one number under
+     **Workspace limits** (it is not saved) and choose **Review limits**. If it is disabled, choose
+     **Review and enable**, which only opens a page.
+  2. The page must say **Sign in again**, and that nothing was changed. Choose **Cancel**. If the page says **Review
+     changes** instead, the sign-in is not five minutes old yet: do not confirm. Choose **Cancel**, wait, and begin
+     again.
+  3. Read the log of the container `web` in the pod of `deploy/specpulse-hosted`. The container `provision` never writes
+     this line:
+
+     ```sh
+     K logs deploy/specpulse-hosted -c web --since=15m | grep 'Metrics MCP refused'
+     ```
+
+     It must print `Metrics MCP refused: fresh_login`, once for each try. Another word after the colon names another
+     check, which the application's `docs/mcp.md` explains ("Access and lifecycle"). No line at all, with the page
+     shown, is a fault.
+  4. If the administrator wishes, choose **Sign in again** in place of **Cancel**: after the Google sign-in the browser
+     must return to Metrics MCP in Settings. That changes the session only.
+
+**Going back to `84756564`:**
+
+- **A re-pin is enough, also when the new pod does not stay up.** Put the old digest back in the three places, and in
+  `IMAGE` in `scripts/tests/test_specpulse_hosted_phase2.py`. Make the idle check of the roll check first if the pod
+  runs: this is a restart too. If the pod does not stay up, Flux may still be waiting for the failed roll, for up to 20
+  minutes (the Kustomization's `timeout`).
+- **No workspace needs a resume first**, unlike in the entry above. `84756564` has the `specpulse work` commands too. A
+  stopped workspace stays stopped under it, and it can resume it. So neither the helper pod nor the way over 0 replicas
+  is needed.
+- Both images have the same migrations, and this build stores nothing in a workspace that the older one cannot read. A
+  sign-in that is under way carries one more field in its short-lived ticket, which `84756564` ignores: the browser then
+  lands on the dashboard. **Sign in again** is gone after the re-pin. An administrator signs out and in instead.
+- Then do the checks after the merge, on `84756564`, without the one for #215.
+- **The restore point** is for damaged data only, by the rules of the entry for `534a11a7`. Either image runs on a copy
+  at 0037. A copy keeps the switch as it was when it was taken: after a restore, ask the switch.
+- `scripts/specpulse-clone/` still names `80bb608e`, as the entries above say.
+
 ## The kartra.com workspace: analyses with the standalone's keys
 
 Enabled 2026-12-15, 14:37Z to 14:39Z (owner: "Enable analysis for kartra on specpulse.ai. Use the same keys that are
