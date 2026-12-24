@@ -26,13 +26,13 @@ import test_specpulse_hosted_identity as base  # noqa: E402  (a module import: i
 
 ROOT = base.REPO / "kubernetes/apps/specpulse-hosted"
 LAYERS = ("identity", "install", "app")
-# The standalone's build since ailab #2652: SpecPulse main 9f8441f8 (cchifor/specpulse#197 and #206, publish run 208399,
-# workspace migrations to 0037, identity migrations to 0002).
+# The standalone's build: SpecPulse main e7f24f84, digest prefix 2aecf021 (cchifor/specpulse#205, #209, #210, #212
+# and #215; workspace migrations to 0037, identity migrations to 0002, as in the build before it).
 # The install Job keeps its original digest, 1a3ff73e (the build of specpulse commit 00da414).
 # It is force-replaced on any template edit, so a new digest would re-run the
 # one-time installer. A re-run is a new Job name (docs/runbooks/specpulse-hosted.md, "Updating the image").
 IMAGE = ("registry.chifor.me/specpulse/specpulse@sha256:"
-         "847565644080a89a651fd3f22e8c8e1c5619d5db4425e7ecd6f52fa6b8998220")
+         "2aecf02152cd0b8567392f78becd6322fe6800faf6792d15b47bdce63d9cfa4b")
 INSTALL_IMAGE = ("registry.chifor.me/specpulse/specpulse@sha256:"
                  "1a3ff73e93835d299431b24d44b477b6fb86c03f1c5d3b5831a4651bbe94b542")
 MODE_0440 = 0o440
@@ -503,7 +503,7 @@ class Phase2(unittest.TestCase):
 
 
 class RunbookScripts(unittest.TestCase):
-    """The comparison, the switch check and the resume, as docs/runbooks/specpulse-hosted.md has them."""
+    """The comparison, the switch check, the resume and the listing, as docs/runbooks/specpulse-hosted.md has them."""
 
     def setUp(self):
         made = tempfile.TemporaryDirectory()
@@ -574,6 +574,16 @@ class RunbookScripts(unittest.TestCase):
         self.assertEqual(self.run_script('"work", "resume"', mark), (0, f"work resume --db {self.live}\n"))
         code, out = self.run_script('"work", "resume"', "0" * 12)
         self.assertEqual((code, out[:20]), (1, "REFUSED: 0 workspace"))
+
+    def test_the_listing_names_every_restore_point_and_nothing_in_it(self):
+        self.assertEqual(self.run_script("restore points in all"), (0, "restore points in all, MiB 0\n"))
+        sizes = {"data/.pre-roll-20261220-73d75774": 2, "data/.pre-roll-20261224-84756564": 1,
+                 "control/.pre-roll-20261224-534a11a7": 1}
+        for path, size in sizes.items():
+            (self.root / path).mkdir()
+            (self.root / path / "sp-a.db").write_bytes(bytes(size << 20))
+        lines = [f"{self.root}/{path} MiB {size}" for path, size in sizes.items()] + ["restore points in all, MiB 4"]
+        self.assertEqual(self.run_script("restore points in all"), (0, "\n".join(lines) + "\n"))
 
     def stub(self, answer):
         path = self.root / "bin/specpulse"
