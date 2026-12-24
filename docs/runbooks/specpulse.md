@@ -47,6 +47,57 @@ Keep backup retention and any separately saved copies intact.
 4. `kubectl kustomize` the directory with a dummy Secret: no `PLACEHOLDER` may remain.
 5. Open the PR. Flux rolls it as a Recreate, and the `backup` init container copies the database before migrations.
 
+### Deploy the Quality page changes (application #195, with #198)
+
+Roll this only after the first roll of the PostgreSQL preparation, the next
+section, is live. The image is that release plus two changes, and the pin
+replaces that release's digest.
+
+- #195 changes the Quality page only. **Feature sets** sorts by a click on a
+  column heading, ends with a **Score** column and opens ordered by it.
+  **Quality over time** starts with six pinned sets and holds the feature-set
+  picker. A summary tile selects the chart's metric. The All, Capped and
+  Incomplete tabs are gone. On every page a help tip opens only for a pointer
+  that moves onto its button.
+- #198 adds totals of floating-point amounts in Python where they are stored
+  or compared with a budget. Its pull request names the two totals whose last
+  bits can differ from the former aggregates.
+
+No migration: the schema stays `0036_row_ids`. The chart and `manifests.yaml`
+are unchanged, and there is no new setting or Secret key.
+
+Use `no-automerge` to hold the merge. **Immediately before allowing merge**,
+make the capacity checks above and confirm that Recreate will stop the only
+scheduler, that no analysis, lease, pending request, job or unsettled call is
+active and that no `/data/restore.db` is staged.
+
+Run the read-only check of the next section on the web pod before the merge
+and again after startup: the `kubectl ... exec` block that prints the newest
+name in `schema_migrations` and one line each for `run_feature_sets` and
+`run_stages`.
+
+- Before and after, the first line is `0036_row_ids` and the first column of
+  both tables is `id`.
+- The three values of each table's line (the row count, the largest row
+  number and the digest) are the same before and after. This release has no
+  migration and rewrites no row. Compare before the next run starts: a run
+  adds rows, and the digest then differs by design.
+
+After startup verify readiness, the pinned image and the sign-in page. In
+**Quality**, **Feature sets** must open ordered by **Score**, its last column,
+and a click on another column heading must sort by that column. **Quality
+over time** must show six pinned sets where the period has at least six
+scored sets.
+
+For an application rollback repeat the idle and capacity checks and restore
+only the `digest` line, including its provenance comment, for
+`REGISTRY_PLACEHOLDER/specpulse/specpulse` from infrastructure #2647
+(`694746aba32bbba787c78c4e9baea83ca8b79502`). The previous digest is
+`sha256:5dbffbe60f1c0ca2aea6106813bf123187a80f25d590887003f5519877b52bf0`.
+Both images hold the same migration files, so either starts on the database
+and either restores a backup taken on 0036. Keep 0036, the 35Gi PVC, the
+keyring and the saved policy.
+
 ### Deploy the first roll of the PostgreSQL preparation (application #181, #184, #186 to #188, #190, #194)
 
 SQLite stays the only store. The release rewrites statements so that they will mean

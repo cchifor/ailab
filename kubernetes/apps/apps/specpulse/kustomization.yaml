@@ -510,9 +510,17 @@ images:
   # 0036 backup only with this image or a later one.
   # Previous image (infrastructure #2635, publish run 206621, main 682200b2a44b24e0bbb795f191188b8ac55ec887,
   # includes #182, #183, schema 0035) sha256:80bb608e26fd88e580f7d373acedbc1b11b014752c24f705fdd5caeceb864792
+  #
+  # This release adds application #195 (the Quality page: Feature sets sorts by column and ends with a Score
+  # column, Quality over time starts with six pinned sets; user interface only) and #198 (totals of
+  # floating-point amounts are added in Python where they are stored or compared). No migration: the schema
+  # stays 0036. The chart and manifests.yaml are unchanged. Checks and rollback: docs/runbooks/specpulse.md.
+  # Previous image (infrastructure #2647, publish run 207709, main 968f1777d3699a314b1c06023d27dd12ef916dd1,
+  # includes #181, #184, #186-#188, #190, #194, schema 0036)
+  # sha256:5dbffbe60f1c0ca2aea6106813bf123187a80f25d590887003f5519877b52bf0
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:5dbffbe60f1c0ca2aea6106813bf123187a80f25d590887003f5519877b52bf0 # publish run 207709, main 968f1777d3699a314b1c06023d27dd12ef916dd1, includes #181, #184, #186-#188, #190, #194, schema 0036
+    digest: sha256:534a11a7f7f84682d0a7c2fdde2550662cd3395deb7401bbdf756e430d580573 # publish run 208102, main f3175eb3dd17ff8fcb5922888e33288dd4af6b9a, includes #195, #198, schema 0036
 patches:
   # The private edge overwrites both forwarded headers. Keep the rendered NetworkPolicy
   # selecting the edge namespace AND edge-proxy labels, so only those pods can reach port 8000.
