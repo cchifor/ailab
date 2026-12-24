@@ -99,16 +99,40 @@ kubectl --context admin@ai -n specpulse exec deploy/specpulse -c specpulse -- sp
 
 Its first line must be `not stopped`, and it must print `triggers: intact`. It
 ends with `not drained` and exit status 1: that is the ordinary state of a site
-that works, since 0 means stopped and idle. Then verify readiness, the pinned
-image and the sign-in page, and open the dashboard and **Runs**: no page may
-say that work is stopped.
+that works, since 0 means stopped and idle. `kubectl exec` passes that status
+on and prints `command terminated with exit code 1`. The check passes by the
+two printed lines, not by the exit status: do not run it under `set -e`. Then
+verify readiness, the pinned image and the sign-in page, and open the dashboard
+and **Runs**: no page may say that work is stopped.
+
+**A token changed while work is stopped is not stored.** While work is stopped,
+`specpulse secret set` writes nothing and exits 3. In the application that
+status means only "work is stopped" (its `docs/operations.md`, section 16, and
+its tests hold every refused command to it); an unreadable file or a wrong key
+ends with another status, and the init container then fails as before. On 3 the
+`github-token` init container prints
+`github-token: work is stopped; the stored token, if any, is kept` and the pod
+starts with the token that the database already holds. `work resume` starts no
+init container. So if `github-token` changed in the Secret during a stop,
+restart the pod after `work resume`
+(`kubectl -n specpulse rollout restart deploy/specpulse`) and read the init
+container's log: it must print the new token's fingerprint, not the line above.
+Until then the site uses the older token, and if that one was revoked, clones
+and CI reads fail with an authentication error.
 
 **Before an application rollback, make sure that work is not stopped.** The two
 triggers stay in the database and refuse the lease under every image, and the
-previous image has no command that turns the switch back. If `work status` says
-`stopped`, run `specpulse work resume --db /data/specpulse.db` with this image
-first. Then repeat the idle and capacity checks and restore only the `digest`
-line, including its provenance comment, for
+previous image has no command that turns the switch back. Only this image can
+resume, in a running pod, so do it **before the pull request that restores the
+digest is merged**, not after. If `work status` says `stopped`:
+
+```sh
+kubectl --context admin@ai -n specpulse exec deploy/specpulse -c specpulse -- specpulse work resume --db /data/specpulse.db
+```
+
+Then run `work status` again, the command above, and go on only when its first
+line is `not stopped`. Then repeat the idle and capacity checks and restore only
+the `digest` line, including its provenance comment, for
 `REGISTRY_PLACEHOLDER/specpulse/specpulse` from infrastructure #2650. The
 previous digest is
 `sha256:534a11a7f7f84682d0a7c2fdde2550662cd3395deb7401bbdf756e430d580573`.
