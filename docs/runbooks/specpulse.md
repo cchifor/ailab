@@ -105,6 +105,11 @@ two printed lines, not by the exit status: do not run it under `set -e`. Then
 verify readiness, the pinned image and the sign-in page, and open the dashboard
 and **Runs**: no page may say that work is stopped.
 
+From Git Bash on Windows, a path given directly to `kubectl exec` is rewritten
+on the way (MSYS), such as `--db /data/specpulse.db`, and `work status` then
+answers "the database does not exist" with exit 2; wrapped, as
+`-- sh -c 'specpulse work status --db /data/specpulse.db'`, it arrives unchanged.
+
 **A token changed while work is stopped is not stored.** While work is stopped,
 `specpulse secret set` writes nothing and exits 3. In the application that
 status means only "work is stopped" (its `docs/operations.md`, section 16, and
