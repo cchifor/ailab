@@ -116,9 +116,19 @@ Use `no-automerge` to hold the merge. **Before the merge**, in this order:
    ```
 
    It names the file, after `copied /data/specpulse.db to` or `unchanged since`.
-   Note the name in the pull request. If the script fails, do not merge. The copy
-   is one of the three rotating ones and takes the place of the oldest. Three
-   newer copies rotate it out, the daily one included.
+   The script keeps a new copy only after `PRAGMA quick_check` passed on it, and
+   `unchanged since` names a copy that passed it when it was made. If the script
+   fails, do not merge. Then take the copy's SHA-256, with the name the script
+   gave:
+
+   ```sh
+   kubectl --context admin@ai -n specpulse exec deploy/specpulse -c specpulse -- sha256sum /data/backups/<name>
+   ```
+
+   Note the name and the SHA-256 in the pull request. The copy is one of the
+   three rotating ones and takes the place of the oldest. Make no further copy
+   that stays: the site keeps three. Three newer copies rotate this one out,
+   the daily one included: see "Keep the restore point" below.
 5. Run the read-only check of the first roll of the PostgreSQL preparation,
    below, on the web pod: the `kubectl ... exec` block that prints the newest
    name in `schema_migrations` and one line each for `run_feature_sets` and
@@ -130,6 +140,21 @@ The `backup` init container then takes its own copy, after the previous server
 has stopped. It holds everything written until then, so for a restore it is the
 better of the two. When nothing was written since step 4, it keeps the copy of
 step 4 and prints `unchanged since`.
+
+**Keep the restore point.** Three copies are kept. Every run of the script that
+prints `copied` adds one, and the third such run after step 4 removes that
+step's copy (`removed the older copy`, with its name). `unchanged since` adds
+none. Each new pod runs the script once, in `backup`:
+
+```sh
+kubectl --context admin@ai -n specpulse logs deploy/specpulse -c backup
+```
+
+So if this roll fails, **revert the pull request first**, and let nothing else
+create a pod: no restart of the rollout, no deleted pod, no other merge into
+this directory. The roll's pod is the first after step 4, and the revert's is
+the second. If the pod of the revert fails too, stop and tell the operator
+before anything creates a third.
 
 **While the pod starts**, look at it and at its init containers:
 
@@ -179,11 +204,12 @@ later release with a long migration, do not restart or delete the pod while
 `migrate` runs: the migration would be rolled back and begin again.
 
 In this roll there is nothing to apply, so a failure is about the database file,
-the volume or the container itself. If the cause cannot be removed at once, go
-back by reverting the **whole** pull request, `manifests.yaml` included: under
+the volume or the container itself. Go back first, and look for the cause
+afterwards: revert the **whole** pull request, `manifests.yaml` included. Under
 the new manifests the previous image runs the same `migrate` container, and may
 fail there in the same way. Flux may first wait for the failed roll, up to that
-same timeout.
+same timeout. The revert's pod is the second since the restore point was taken:
+"Keep the restore point" above says why nothing may create a third.
 
 **For an application rollback when the pod runs**, repeat the idle and capacity
 checks and restore only the `digest` line, including its provenance comment, for
