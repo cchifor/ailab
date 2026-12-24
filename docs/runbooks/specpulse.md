@@ -69,8 +69,9 @@ three changes, and the pin replaces that release's digest.
   specpulse: the process did not end within 20 s and was cut after the server had stopped with no request in flight
   ```
 
-  The first means that requests were cut. The second means that no answer was
-  lost: the process's own ending took the time.
+  The first means that the server was cut: N requests lost their answer, and N
+  can be 0. The second means that no answer was lost: the process's own ending
+  took the time.
 - #207 also counts the requests in flight. `GET /healthz/requests` answers
   `{"in_flight":N,"streams":M}` to a client on the pod's own loopback
   address and 404 to any other. `specpulse work drain` takes
@@ -138,20 +139,23 @@ curl -sS -o /dev/null -w '%{http_code}\n' https://specpulse.chifor.me/healthz/re
 Do not run `work drain` as a check. It stops work first and would leave the
 site stopped.
 
-One look for #196, read-only as well. The pod's log must hold no
-`StatementError`, the error of a statement that misuses a helper:
-
-```sh
-kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse | grep -c 'StatementError'
-```
-
-It prints `0`. A line names the helper and never the statement, for example
-`sp_x: not a typed helper of the store`. The page that ran the statement
-answered 500: tell the owner of #196.
-
 Ask the switch as in the section of #197: the first line must be `not stopped`,
 and `triggers: intact` must follow. Then verify readiness, the pinned image and
-the sign-in page, and open the dashboard and **Runs**.
+the sign-in page, and open the dashboard, **Runs** and **Quality**.
+
+Then one look for #196, read-only as well. Take it after those pages were
+opened: a statement that misuses a helper fails only when it runs. The pod's
+log must hold no `StatementError`:
+
+```sh
+kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse | awk '/StatementError/{n++} END{print NR " lines read, " n+0 " with StatementError"}'
+```
+
+It prints how many lines it read and `0 with StatementError`. `0 lines read`
+means that the log was not read: see the error of `kubectl` and repeat. A line
+with the error names the helper and never the statement, for example
+`sp_x: not a typed helper of the store`. The page that ran the statement
+answered 500: tell the owner of #196.
 
 **What #222 does by itself after the roll.** Nobody has to start anything.
 
@@ -177,20 +181,29 @@ published figures. The check is read-only and prints states only:
 
 ```sh
 kubectl --context admin@ai -n specpulse exec -i deploy/specpulse -c specpulse -- python - <<'PY'
-import json, sqlite3
+import sqlite3
 db = sqlite3.connect("file:/data/specpulse.db?mode=ro", uri=True)
-for run, state, scan in db.execute(
-        "SELECT j.run_id, j.state, json_extract(c.provenance, '$.scan')"
-        " FROM quality_jobs j LEFT JOIN quality_collections c ON c.id = j.published"
-        " ORDER BY j.run_id DESC LIMIT 8"):
-    scan = json.loads(scan) if scan else {}
-    print(run, state, "|", scan.get("state", "none"), scan.get("rule", "no rule"))
+scan = ("coalesce(json_extract(c.provenance, '$.scan.state'), 'none'),"
+        " coalesce(json_extract(c.provenance, '$.scan.rule'), 'no rule')")
+source = (" FROM quality_jobs j JOIN runs r ON r.id = j.run_id"
+          " LEFT JOIN quality_collections c ON c.id = j.published")
+print("the last 31 days:")
+for row in db.execute("SELECT count(*), j.state, " + scan + source
+                      + " WHERE julianday(r.finished_at) >= julianday('now') - 31"
+                      " GROUP BY 2, 3, 4 ORDER BY 2, 3, 4"):
+    print("%d x %s | %s %s" % row)
+print("the newest eight:")
+for row in db.execute("SELECT j.run_id, j.state, " + scan + source + " ORDER BY j.run_id DESC LIMIT 8"):
+    print("%d %s | %s %s" % row)
 db.close()
 PY
 ```
 
-Each line is one analysis: its number, the state of its calculation, the scan
-result its figures used and the rule that scored them.
+The first part counts the analyses that finished in the last 31 days, which
+are the ones this release calculates again: how many have which state of
+their calculation, which scan result their figures used and which rule scored
+them. The second part lists the newest eight analyses one by one, in the same
+words after the analysis's number.
 
 - `done | read scan-2`: calculated by this release.
 - `done | read no rule`: figures of the previous release that wait their turn.
@@ -204,6 +217,10 @@ result its figures used and the rule that scored them.
 - `unreadable` in the third place: a report was found and refused. No set was
   scored from it, so there is nothing to calculate again either.
 
+It is done when the first part has no line `done | read no rule` and none
+with `queued` or `running`. The newest eight alone do not show that: the
+older analyses come after them. A `failed` line stays as it is.
+
 **At the next roll**, the first stop of the new code: Recreate deletes the pod,
 so follow its log while it stops.
 
@@ -214,6 +231,10 @@ kubectl --context admin@ai -n specpulse logs -f deploy/specpulse -c specpulse
 No line of the two above is a clean stop. One of them is a cut. Note it in the
 pull request of that roll: it is not a failed roll, and the next start recovers
 the run.
+
+Note also how long the stop took. A clean stop ends well within the 20
+seconds. A pod that took the whole 30 seconds and printed neither line was
+killed by the kubelet before the server cut itself: tell the owner of #207.
 
 **For an application rollback when the pod runs**, repeat the idle and capacity
 checks and restore the `images` entry for
