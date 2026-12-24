@@ -420,10 +420,18 @@ def _say(text):
         print(text, file=sys.stderr, flush=True)
 
 
+def _partial():
+    """An error ended the run: what was counted before it is not the whole. Said on stdout, where the counts are."""
+    with contextlib.suppress(Exception):
+        print("PARTIAL: the run ended on an error; any counts above are not complete", flush=True)
+
+
 def _stopped(signum, frame):
     """SIGINT or SIGTERM: leave at once. An exception raised here could be swallowed inside an SQLite callback."""
     with contextlib.suppress(Exception):
         sys.stdout.flush()
+    with contextlib.suppress(OSError):
+        os.write(1, b"PARTIAL: the run ended on an error; any counts above are not complete\n")
     with contextlib.suppress(OSError):
         os.write(2, b"error: stopped before the end; any counts above are partial\n")
     os._exit(2)
@@ -434,9 +442,11 @@ def main(argv=None):
     try:
         return _run(argv)
     except KeyboardInterrupt:
+        _partial()
         _say("error: stopped before the end; any counts above are partial")
         return 2
     except Exception as exc:
+        _partial()
         _say(f"error: {type(exc).__name__}")
         return 2
 
@@ -463,6 +473,7 @@ def _run(argv):
         return count(conn, compressed=args.compressed, limit=args.limit_seconds)
     except sqlite3.Error as exc:  # the name alone: a message may quote the file
         print(f"error: {type(exc).__name__} {getattr(exc, 'sqlite_errorname', '')}".rstrip())
+        _partial()
         return 2
     finally:
         if conn is not None:

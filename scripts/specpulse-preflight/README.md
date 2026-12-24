@@ -18,7 +18,8 @@ repository path is bytes) is counted like any other.
 | 1 | finished, something found (a result, not a failure) |
 | 2 | an error, or not finished: any counts printed are partial |
 
-A file that holds none of the expected tables exits 2. The last line says how many of the expected tables and columns
+A run that an error or a signal ends prints `PARTIAL` after whatever it had counted, and no summary. A file that
+holds none of the expected tables exits 2. The last line says how many of the expected tables and columns
 were read (`expected_tables`, `expected_columns`): fewer than all means an older schema or a wrong file.
 
 Duration, measured on synthetic files and so only a guide: `p4_over_limit.py` took 383 s on 6.1 GB with a cold cache.

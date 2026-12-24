@@ -87,9 +87,10 @@ class Case(unittest.TestCase):
         self.assertEqual([p.name for p in self.folder.iterdir()], [self.db.name])
         return code, out
 
-    def patched(self, script, patch):
+    def patched(self, script, patch, *args):
         """The script as __main__, after `patch` has changed sqlite3 in that process."""
-        program = (f"import os, runpy, signal, sqlite3, sys\n{patch}\nsys.argv = [sys.argv[1], '--at-rest', sys.argv[2]]\n"
+        program = (f"import os, runpy, signal, sqlite3, sys\n{patch}\n"
+                   f"sys.argv = [sys.argv[1], *{list(args)!r}, '--at-rest', sys.argv[2]]\n"
                    "runpy.run_path(sys.argv[0], run_name='__main__')\n")
         done = subprocess.run([sys.executable, "-I", "-c", program, str(script), str(self.db)],
                               capture_output=True, text=True, timeout=120)
@@ -98,6 +99,7 @@ class Case(unittest.TestCase):
 
 class BothScripts(Case):
     SCRIPTS = (NUL_SCRIPT, P4_SCRIPT)
+    PARTIAL = "PARTIAL: the run ended on an error; any counts above are not complete\n"
 
     def test_a_missing_file(self):
         for script in self.SCRIPTS:
@@ -107,7 +109,7 @@ class BothScripts(Case):
     def test_a_file_that_is_not_a_database(self):
         self.db.write_text("CANARY is no database " * 100)
         for script in self.SCRIPTS:
-            self.assertEqual(self.counted(script), (2, "error: DatabaseError SQLITE_NOTADB\n"))
+            self.assertEqual(self.counted(script), (2, "error: DatabaseError SQLITE_NOTADB\n" + self.PARTIAL))
 
     def test_an_empty_file_and_a_wrong_database_never_look_clean(self):
         expected = (2, "error: none of the expected tables is in this file\n")
@@ -146,7 +148,7 @@ class BothScripts(Case):
                      "sqlite3.connect = connect")
             for script in self.SCRIPTS:
                 self.assertEqual(self.patched(script, patch),
-                                 (2, "", "error: stopped before the end; any counts above are partial\n"))
+                                 (2, self.PARTIAL, "error: stopped before the end; any counts above are partial\n"))
 
     def test_an_unexpected_error_shows_its_type_only(self):
         self.build("CREATE TABLE users(username TEXT);")
@@ -154,7 +156,47 @@ class BothScripts(Case):
                                ("KeyboardInterrupt", "error: stopped before the end; any counts above are partial\n")):
             patch = f"def connect(*a, **k):\n    raise {kind}('CANARY')\nsqlite3.connect = connect"
             for script in self.SCRIPTS:
-                self.assertEqual(self.patched(script, patch), (2, "", expected))
+                self.assertEqual(self.patched(script, patch), (2, self.PARTIAL, expected))
+
+    # Each script with a count it prints before the statement that fails: a finding in a text table, then the
+    # compressed column; the limits of the table before, then the next table.
+    BEFORE = ((NUL_SCRIPT, ("--chunks",), "chunk_signals.value: rows=1 "), (P4_SCRIPT, (), "ci_case_names|name|1200|0\n"))
+    ROWS = [("INSERT INTO chunk_signals VALUES(?, 'p')", ("a\0b",))]
+
+    def test_counts_before_an_error_of_sqlite_are_labelled_partial(self):
+        # The compressed table lacks a column the count names; the view fails when a row of it is read (integer overflow).
+        self.build("CREATE TABLE chunk_signals(value TEXT, path TEXT);"
+                   "CREATE TABLE chunk_store(id INTEGER PRIMARY KEY, other TEXT, text_z BLOB);"
+                   "CREATE TABLE ci_case_names(classname TEXT, name TEXT);"
+                   "CREATE VIEW ci_report_entries AS SELECT CAST(abs(-9223372036854775807 - 1) AS TEXT) AS path;", self.ROWS)
+        for script, args, counted in self.BEFORE:
+            code, out, err = self.run_script(script, *args, "--at-rest")
+            self.assertEqual((code, err), (2, ""), out)
+            self.assertIn(counted, out)
+            self.assertTrue(out.endswith("error: OperationalError SQLITE_ERROR\n" + self.PARTIAL), out)
+            self.assertNotIn("summary:", out)
+
+    def test_counts_before_an_unexpected_error_are_labelled_partial(self):
+        self.build("CREATE TABLE chunk_signals(value TEXT, path TEXT);"
+                   "CREATE TABLE chunk_store(id INTEGER PRIMARY KEY, content_hash TEXT, text_z BLOB);"
+                   "CREATE TABLE ci_case_names(classname TEXT, name TEXT); CREATE TABLE ci_report_entries(path TEXT);", self.ROWS)
+        patch = ("real = sqlite3.connect\n"
+                 "class Proxy:\n"
+                 "    def __init__(self, conn):\n        object.__setattr__(self, 'conn', conn)\n"
+                 "    def __getattr__(self, name):\n        return getattr(self.conn, name)\n"
+                 "    def __setattr__(self, name, value):\n        setattr(self.conn, name, value)\n"
+                 "    def execute(self, sql, *rest):\n"
+                 "        if sql.startswith('SELECT') and ('FROM ci_report_entries' in sql or 'FROM chunk_store' in sql):\n"
+                 "            raise RuntimeError('CANARY')\n"
+                 "        return self.conn.execute(sql, *rest)\n"
+                 "sqlite3.connect = lambda *a, **k: Proxy(real(*a, **k))")
+        for script, args, counted in self.BEFORE:
+            code, out, err = self.patched(script, patch, *args)
+            self.assertEqual((code, err), (2, "error: RuntimeError\n"), out)
+            self.assertIn(counted, out)
+            self.assertTrue(out.endswith(self.PARTIAL), out)
+            self.assertNotIn("summary:", out)
+            self.assertNotIn("CANARY", out + err)
 
 
 class NulCount(Case):
@@ -413,7 +455,8 @@ class NulCount(Case):
                    "UPDATE sqlite_schema SET sql=CAST(replace(CAST(sql AS BLOB), 'zzz', X'fffefd') AS TEXT);")
         done = subprocess.run([sys.executable, "-I", str(NUL_SCRIPT), "--at-rest", str(self.db)],
                               capture_output=True, timeout=120)
-        self.assertEqual((done.returncode, done.stdout, done.stderr), (2, b"", b"error: UnicodeEncodeError\n"))
+        self.assertEqual((done.returncode, done.stdout, done.stderr),
+                         (2, b"PARTIAL: the run ended on an error; any counts above are not complete\n", b"error: UnicodeEncodeError\n"))
 
     def test_a_database_in_another_encoding_exits_2(self):
         self.build("PRAGMA encoding='UTF-16le'; CREATE TABLE test_judgments(note TEXT);")
@@ -421,7 +464,8 @@ class NulCount(Case):
 
     def test_an_error_of_sqlite_exits_2_with_its_type_only(self):
         self.build("CREATE TABLE chunk_store(id INTEGER PRIMARY KEY, other TEXT, text_z BLOB);")  # no content_hash
-        self.assertEqual(self.counted(NUL_SCRIPT, "--chunks"), (2, "error: OperationalError SQLITE_ERROR\n"))
+        self.assertEqual(self.counted(NUL_SCRIPT, "--chunks"),
+                         (2, "error: OperationalError SQLITE_ERROR\nPARTIAL: the run ended on an error; any counts above are not complete\n"))
 
 
 class OverLimit(Case):
