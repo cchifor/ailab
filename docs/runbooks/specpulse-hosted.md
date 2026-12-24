@@ -1085,43 +1085,72 @@ The hosted app and the standalone specpulse.chifor.me (`docs/runbooks/specpulse.
   Substitute the label and the **old** last migration (for example `0028_model_accounts`).
   Output uses positions in sorted workspace-directory order to keep identities private.
   Compare the count with the known workspace inventory. If a copy fails, halt the release.
-  Inspect the incomplete directory before retrying. Keep it separate and use a fresh label
-  with a numeric retry suffix, for example `20261218-ca70b60e-2`. Never reuse a directory.
+
+  **After a failed run:** the script compares every migration name before it creates anything, and a run that fails
+  later removes the directory it made. Fix the cause it names, then run it again with the same label. Two cases can
+  leave a directory that you must not use: the run says that its copies could NOT be removed, or it ends with neither
+  its last line nor a message (a dropped connection). Then use a fresh label with a numeric retry suffix, for example
+  `20261218-ca70b60e-2`, and delete the leftover directory once the new copies are verified. Never reuse a directory.
+  The workspace copy and the identity copy (next bullet) of one attempt share a label: when one of them needs a fresh
+  label, take both again under it.
 
   ```sh
   K exec -i deploy/specpulse-hosted -c web -- python -I - '<label>' '<old-last-migration>' <<'PY'
   from contextlib import closing
-  import os, pathlib, re, sqlite3, sys
+  import os, pathlib, re, shutil, sqlite3, sys
 
   label, expected = sys.argv[1:]
   if not re.fullmatch(r"[0-9]{8}-[0-9a-f]{8}(-[0-9]+)?", label):
       raise SystemExit("Check the backup label")
+
+
+  def read(path):
+      return closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True))
+
+
+  def last(db):
+      return db.execute("SELECT max(name) FROM schema_migrations").fetchone()[0]
+
+
   workspaces = sorted(pathlib.Path("/data/workspaces").glob("sp-*"))
   if not workspaces:
       raise SystemExit("No workspaces found. Check the mount and inventory before upgrading.")
-  os.umask(0o077)
-  out = pathlib.Path("/data/.pre-roll-" + label)
-  out.mkdir(mode=0o700)
-  out.chmod(0o700)
   for i, ws in enumerate(workspaces, 1):
       src = ws / "app.db"
       if ws.is_symlink() or src.is_symlink() or not src.is_file():
-          raise SystemExit(f"Check workspace database {i}")
-      dst = out / (ws.name + ".db")
-      with closing(sqlite3.connect(src.as_uri() + "?mode=ro", uri=True)) as db, closing(sqlite3.connect(dst)) as copy:
-          db.backup(copy, pages=512)
-      with closing(sqlite3.connect(dst.as_uri() + "?mode=ro", uri=True)) as copy:
-          migration = copy.execute("SELECT max(name) FROM schema_migrations").fetchone()[0]
-          if migration != expected:
-              raise SystemExit(f"Workspace {i} has an unexpected migration")
-          if copy.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
-              raise SystemExit(f"Workspace {i} failed integrity check")
-          print(i, "ok", migration)
+          raise SystemExit(f"Check workspace database {i}. Nothing was created")
+      with read(src) as db:
+          if last(db) != expected:
+              raise SystemExit(f"Workspace {i} has an unexpected migration. Nothing was created")
+  os.umask(0o077)
+  out = pathlib.Path("/data/.pre-roll-" + label)
+  try:
+      out.mkdir(mode=0o700)
+  except FileExistsError:
+      raise SystemExit("This label has a directory already, which was left as it is. Use a fresh label") from None
+  try:
+      out.chmod(0o700)
+      for i, ws in enumerate(workspaces, 1):
+          dst = out / (ws.name + ".db")
+          with read(ws / "app.db") as db, closing(sqlite3.connect(dst)) as copy:
+              db.backup(copy, pages=512)
+          with read(dst) as copy:
+              migration = last(copy)
+              if migration != expected:
+                  raise SystemExit(f"Workspace {i} has an unexpected migration")
+              if copy.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                  raise SystemExit(f"Workspace {i} failed integrity check")
+              print(i, "ok", migration)
+  except BaseException as error:
+      shutil.rmtree(out, ignore_errors=True)
+      cause = error if isinstance(error, SystemExit) else type(error).__name__
+      raise SystemExit(f"{cause}. This run's copies {'could NOT be' if out.exists() else 'were'} removed") from None
   print("Verified workspace copies", len(workspaces))
   PY
   ```
 
-  Each workspace must print `ok` and the old build's last migration, or don't roll. The copy is a dotfile directory
+  Each workspace must print `ok` and the old build's last migration, and the last line must be
+  `Verified workspace copies` with their count, or don't roll. The copy is a dotfile directory
   at the data root, which the app never lists. Restore one workspace with web stopped ("Maintenance scale-down"):
   copy it over that workspace's `app.db` and delete its `app.db-wal` and `app.db-shm`. Delete the directory once the
   next roll is verified. After the phase 2.5 drill passes, the encrypted backup is the durable restore point;
@@ -1140,32 +1169,54 @@ The hosted app and the standalone specpulse.chifor.me (`docs/runbooks/specpulse.
   label, expected = sys.argv[1:]
   if not re.fullmatch(r"[0-9]{8}-[0-9a-f]{8}(-[0-9]+)?", label):
       raise SystemExit("Check the backup label")
+
+
+  def read(path):
+      return closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True))
+
+
+  def last(db):
+      return db.execute("SELECT max(name) FROM schema_migrations").fetchone()[0]
+
+
   src = pathlib.Path("/control/identity.db")
   if src.is_symlink() or not src.is_file():
-      raise SystemExit("Check the identity database")
+      raise SystemExit("Check the identity database. Nothing was created")
+  with read(src) as db:
+      if last(db) != expected:
+          raise SystemExit("The identity database has an unexpected migration. Nothing was created")
   if shutil.disk_usage("/control").free < 4 * src.stat().st_size:
-      raise SystemExit("Not enough room on the control volume")
+      raise SystemExit("Not enough room on the control volume. Nothing was created")
   os.umask(0o077)
   out = pathlib.Path("/control/.pre-roll-" + label)
-  out.mkdir(mode=0o700)
-  out.chmod(0o700)
-  dst = out / "identity.db"
-  with closing(sqlite3.connect(src.as_uri() + "?mode=ro", uri=True)) as db, closing(sqlite3.connect(dst)) as copy:
-      db.backup(copy, pages=512)
-  with closing(sqlite3.connect(dst.as_uri() + "?mode=ro", uri=True)) as copy:
-      migration = copy.execute("SELECT max(name) FROM schema_migrations").fetchone()[0]
-      if migration != expected:
-          raise SystemExit("The identity database has an unexpected migration")
-      if copy.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
-          raise SystemExit("The identity copy failed its integrity check")
-      if copy.execute("PRAGMA foreign_key_check").fetchall():
-          raise SystemExit("The identity copy failed its foreign key check")
-      members = copy.execute("SELECT count(*) FROM members").fetchone()[0]
+  try:
+      out.mkdir(mode=0o700)
+  except FileExistsError:
+      raise SystemExit("This label has a directory already, which was left as it is. Use a fresh label") from None
+  try:
+      out.chmod(0o700)
+      dst = out / "identity.db"
+      with read(src) as db, closing(sqlite3.connect(dst)) as copy:
+          db.backup(copy, pages=512)
+      with read(dst) as copy:
+          migration = last(copy)
+          if migration != expected:
+              raise SystemExit("The identity copy has an unexpected migration")
+          if copy.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+              raise SystemExit("The identity copy failed its integrity check")
+          if copy.execute("PRAGMA foreign_key_check").fetchall():
+              raise SystemExit("The identity copy failed its foreign key check")
+          members = copy.execute("SELECT count(*) FROM members").fetchone()[0]
+  except BaseException as error:
+      shutil.rmtree(out, ignore_errors=True)
+      cause = error if isinstance(error, SystemExit) else type(error).__name__
+      raise SystemExit(f"{cause}. This run's copy {'could NOT be' if out.exists() else 'was'} removed") from None
   print("identity ok", migration, "members", members)
   PY
   ```
 
-  It must print `identity ok` and the old build's last identity migration, or don't roll. `web` has `/control` mounted
+  It must print `identity ok` and the old build's last identity migration, or don't roll. It checks the name before it
+  creates anything, and "After a failed run" above holds here too. `web` has `/control` mounted
   writable, and the copy stays on that volume in an owner-only dot directory. The app opens only the one file
   `/control/identity.db` there. The copy holds members and encrypted sign-in tickets: never take it off the volume.
   Restore it only with the app stopped ("Maintenance scale-down"): copy it over `/control/identity.db`, delete
@@ -1364,18 +1415,58 @@ roll (ailab #2650) is verified: the hosted site takes both of the standalone's r
 
   The upper bound assumes 13 stages and 100 feature sets in every run, and 16 KiB of detail in every stage. The time is
   the disk's, so expect a second or so for the current workspace. The `customers` volume was not measured.
+- **No probe stops 0036.** `web` has no liveness probe (`app/deployment.yaml`), so a `/healthz` that waits cannot get a
+  started container killed. Two other probes read `/healthz`:
+
+  | Probe of `web` | Period | Timeout | Failures | Budget (period x failures) | When it is used up |
+  |---|---|---|---|---|---|
+  | startup | 5 s | 3 s | 36 | 180 s | the container is killed and starts again |
+  | readiness | 15 s | 5 s | 5 | 75 s | visitors see 503 until one check passes; the container runs on |
+
+  The upper bound of 36 s fits inside both. The startup probe ends with its first success, normally before 0036 starts.
+  If it had not succeeded by then, 36 s would still fit inside its 180 s. `provision` has no probe.
+- **If `web` restarts during 0036 all the same** (its memory limit or the node, for example), restore nothing. The
+  unfinished transaction is rolled back: the roll check below shows the workspace at `0035_manifest_files` with
+  `run_id` as the first column. The next start tries again by itself after about five seconds.
+  - Read the cause: the container's `Last State`, and the log of the run before:
+
+    ```sh
+    K describe pod -l app.kubernetes.io/name=specpulse-hosted
+    K logs deploy/specpulse-hosted -c web --previous
+    ```
+
+  - Run the roll check a minute after the restart. If the workspace is at `0036_row_ids`, note the restart and its cause
+    in the PR, count the two minutes below from that restart, and go on with the restart count at 1.
+  - If the workspace is still at 0035, or `web` restarts a second time, do not let it loop: re-pin the old digest
+    ("Going back" below). The old build runs on a workspace at 0035 or at 0036.
 
 **Before the merge**, in this order, with the label `20261224-534a11a7` (use the real date):
 
 1. Both of the standalone's rolls are verified (`docs/runbooks/specpulse.md`, "Deploy the first roll of the
    PostgreSQL preparation" and "Deploy the Quality page changes"), and the standalone runs `534a11a7`.
-2. Run the roll check below. Go on only if every `open work` line says `none`, no member is `reserved` or `linked`, and
-   the volume lines show room: for the copies on `/data`, all the workspace databases once more plus 1 GiB. Expect about
-   4 GB for the kartra.com workspace: the refresh of 2026-12-23 installed a copy of the standalone's larger file.
-3. Take both restore points of this section: the workspace databases, ending at `0035_manifest_files`, and the identity
-   database, ending at `0001_identity`. This release needs both.
-4. Run the roll check again, and **note its output in the PR**. Merge at once. If the merge waits, repeat from step 2
-   with a fresh label (`-2`).
+2. Run the roll check below and keep its output. Go on only if every `open work` line says `none`, the `stages` line
+   counts no member as `reserved` or `linked`, and the volume lines show room: for the copies on `/data`, all the
+   workspace databases once more plus 1 GiB. Expect about 4 GB for the kartra.com workspace: the refresh of 2026-12-23
+   installed a copy of the standalone's larger file.
+3. Take both restore points of this section under one label: the workspace databases, ending at `0035_manifest_files`,
+   and the identity database, ending at `0001_identity`. This release needs both.
+4. Run the roll check again, then the comparison below with the label of step 3. Go on only if all of this holds:
+   - every `open work` line says `none` again, and no member is `reserved` or `linked`;
+   - every line except the two `volume` lines equals the line of step 2: migrations, counts, digests and stages;
+   - the comparison says `new 0`, `missing 0` and `changed 0` for every table, and `RESULT no damage`.
+5. If anything in step 4 differs, do not merge. Something was written while the copies were made, so they are not a
+   restore point for this roll: never restore from them. Repeat from step 2 with a fresh label (`-2`, then `-3`) for
+   **both** copies. The older pair stays until a newer pair has passed step 4. Then delete the older pair, both
+   directories by their exact label:
+
+   ```sh
+   K exec deploy/specpulse-hosted -c web -- rm -r -- '/data/.pre-roll-<older-label>' '/control/.pre-roll-<older-label>'
+   ```
+
+   If step 2 shows no room for one more pair, delete the older pair first. The old build still runs on its own data, so
+   nothing depends on that pair.
+6. **Note in the PR** the output of step 4 and the label that passed it. Merge at once. If the merge waits, do step 5 as
+   if something had differed.
 
 **The roll check.** It only reads, and it runs before and after the roll. Workspaces are positions in sorted directory
 order, as in the restore point. It prints no name, no identity and no path.
@@ -1442,6 +1533,112 @@ key in the order of the row numbers. For `members` the key is the subject. After
 stored `id`, so the same statement reads both states, and an equal digest shows that no row was lost, added or
 renumbered.
 
+**The comparison with the restore point.** It only reads. It takes the label of the pair, and looks up every row of the
+copies, by its number, in the live databases: in `members`, and in each workspace's `run_feature_sets` and `run_stages`.
+It compares every column except the new `id`, so it works before and after the migrations. It prints counts, row
+numbers, column names and digests, never a value. Workspaces are positions in the sorted names of the live directories
+and the copies together.
+
+```sh
+K exec -i deploy/specpulse-hosted -c web -- python -I - '<label>' <<'PY'
+from contextlib import closing
+import hashlib, pathlib, re, sqlite3, sys
+
+label = sys.argv[1]
+if not re.fullmatch(r"[0-9]{8}-[0-9a-f]{8}(-[0-9]+)?", label):
+    raise SystemExit("Check the backup label")
+identity = pathlib.Path("/control/.pre-roll-" + label) / "identity.db"
+copies = {path.stem: path for path in pathlib.Path("/data/.pre-roll-" + label).glob("sp-*.db")}
+live = {ws.name: ws / "app.db" for ws in pathlib.Path("/data/workspaces").glob("sp-*")}
+if not identity.is_file() or not copies:
+    raise SystemExit("This label does not have both restore points")
+damage, unclear = [], []
+
+
+def read(path, mode):
+    db = sqlite3.connect(path.as_uri() + "?" + mode, uri=True)
+    db.execute("BEGIN")
+    return closing(db)
+
+
+def last(db):
+    return db.execute("SELECT max(name) FROM schema_migrations").fetchone()[0]
+
+
+def columns(db, table):
+    return [row[1] for row in db.execute(f"PRAGMA table_info({table})") if row[1] != "id"]
+
+
+def span(ids):
+    return f"{len(ids)} (rows {ids[0]} to {ids[-1]})" if ids else "0"
+
+
+def compare(copy, db, table):
+    names = columns(copy, table)
+    if not names or set(names) - set(columns(db, table)):
+        print(" ", table, "does not have the columns of the copy")
+        damage.append(table)
+        return
+    query = f"SELECT rowid, {', '.join(names)} FROM {table} ORDER BY rowid"
+    saved, now = copy.execute(query), db.execute(query)
+    digests = hashlib.sha256(), hashlib.sha256()
+    new, missing, changed, where, count = [], [], [], set(), 0
+    top = copy.execute(f"SELECT max(rowid) FROM {table}").fetchone()[0] or 0
+    runs = {run for run, in copy.execute("SELECT id FROM runs")} if "run_id" in names else set()
+    misplaced = 0
+    old, row = saved.fetchone(), now.fetchone()
+    while old or row:
+        if not old or (row and row[0] < old[0]):
+            new.append(row[0])
+            misplaced += row[0] <= top or (bool(runs) and row[1 + names.index("run_id")] in runs)
+            row = now.fetchone()
+            continue
+        count += 1
+        digests[0].update(repr(old).encode())
+        if not row or old[0] < row[0]:
+            missing.append(old[0])
+        else:
+            digests[1].update(repr(row).encode())
+            if repr(old) != repr(row):
+                changed.append(old[0])
+                where.update(name for name, a, b in zip(names, old[1:], row[1:]) if repr(a) != repr(b))
+            row = now.fetchone()
+        old = saved.fetchone()
+    print(" ", table, "copied", count, "digest in the copy", digests[0].hexdigest()[:16],
+          "live", digests[1].hexdigest()[:16])
+    print("    new", span(new), "missing", span(missing), "changed", span(changed), *sorted(where),
+          "out of place", misplaced)
+    if missing or changed:
+        damage.append(table)
+    if misplaced:
+        unclear.append(table)
+
+
+# immutable=1 reads the file of the copy alone, as a restore would, and creates nothing beside it.
+with read(identity, "mode=ro&immutable=1") as copy, read(pathlib.Path("/control/identity.db"), "mode=ro") as db:
+    print("identity", last(copy), "->", last(db))
+    compare(copy, db, "members")
+for i, name in enumerate(sorted(copies.keys() | live.keys()), 1):
+    if name not in copies:
+        print("workspace", i, "is new since the copy")
+    elif name not in live or not live[name].is_file():
+        print("workspace", i, "has a copy and no live database")
+        damage.append(name)
+    else:
+        with read(copies[name], "mode=ro&immutable=1") as copy, read(live[name], "mode=ro") as db:
+            print("workspace", i, last(copy), "->", last(db))
+            compare(copy, db, "run_feature_sets")
+            compare(copy, db, "run_stages")
+if damage:
+    print("RESULT damage: something the copies hold is missing or changed")
+    raise SystemExit(1)
+if unclear:
+    print("RESULT unclear: every copied row is there, unchanged, but new rows are out of place")
+    raise SystemExit(1)
+print("RESULT no damage: every copied row is there, unchanged")
+PY
+```
+
 **After the merge:**
 
 - The pod is on the new digest in all three containers, and it stays 2/2 Ready with 0 restarts for at least 2 minutes:
@@ -1461,7 +1658,26 @@ renumbered.
 
   - A workspace still at 0035 a minute after the start has not been opened. If it has a `ready` member, read the web log
     for `Workspace tick failed`. Otherwise it migrates when a member opens it: check it again then.
-  - Compare before the next sign-up and the next run. Each adds rows, and then the digest differs by design.
+  - A count, a last row number or a digest that differs is **not yet damage**. The site takes requests from the moment
+    it is Ready, and each sign-up and each run adds rows, so these values then differ by design. Do the next step.
+- **Before any restore, tell new writes from damage.** Run the comparison with the label noted in the PR, on the running
+  site. Run it when the roll check matches too: the digests of the roll check cover the keys only, the comparison covers
+  every column.
+
+  | Comparison | Meaning | What to do |
+  |---|---|---|
+  | `RESULT no damage`, every `new` is 0 | nothing was added to these tables since the copy | go on |
+  | `RESULT no damage`, a `new` above 0, or a workspace `is new since the copy` | writes since the copy | note, go on |
+  | `RESULT unclear` | a new row stands where a new sign-up or run does not put one | restore nothing, ask the owner |
+  | `RESULT damage` | a row of the copy is missing or changed, or its table or database is gone | see below |
+  | no `RESULT` line | the comparison was not made | restore nothing, find the cause, run it again |
+
+  - *New rows* get numbers above the last one of the copy, and belong to runs that the copy does not have. The
+    comparison checks both and counts the rows that break either rule as `out of place`. Note both outputs in the PR.
+  - *`RESULT damage`:* the lines above it name the database, the table, the rows and the changed columns. With step 4
+    passed, no run was open and every enrollment was finished, so the application itself does not change or delete these
+    rows. Two acts by hand do: clearing a workspace's run history, and changing a member's `stage`. Rule both out with
+    the owner. Only then is a restore authorised, and only of the database named ("Going back" below).
 - `/login` answers 200 from the LAN. Sign in through the edge, then open the dashboard, **Runs** and the newest run's
   detail: its stages must stand in the order they ran.
 - The web log has no `Request failed`, `Workspace tick failed` or `Root mark unavailable` line, and `provision`'s has no
@@ -1475,10 +1691,13 @@ renumbered.
   copies of both databases: it starts, applies nothing, and reads and writes them. It reads a member's columns by name,
   it adds a member with a column list, and SQLite fills the `id`. The same holds for the two workspace tables. No row
   written since the roll is lost. Make the idle check first: this is a restart too.
-- **The restore points are for damaged data only**, a wrong digest in the roll check for example. They undo everything
-  since the copy: runs, settings and accounts in a workspace, and in the identity database every sign-up. Restore only
-  the database that is damaged, with the app at 0, as this section says for each. The pod for it is
-  `scripts/specpulse-clone/helper.yaml`, which mounts both volumes and runs `80bb608e`.
+- **The restore points are for damaged data only, and only after the comparison above printed `RESULT damage`** and the
+  two acts by hand are ruled out. A digest that differs in the roll check is not enough. If the new pod does not stay
+  up, re-pin first and run the comparison on the old build: it reads both states. A restore undoes everything since the
+  copy: runs, settings and accounts in a workspace, and in the identity database every sign-up, the `new` rows of the
+  comparison included. Restore only the database that is damaged, from the label noted in the PR, with the app at 0, as
+  this section says for each. The pod for it is `scripts/specpulse-clone/helper.yaml`, which mounts both volumes and
+  runs `80bb608e`.
   - Pin the image to run next BEFORE the app starts again: `534a11a7` migrates the restored copy once more, and
     `80bb608e` leaves it as it was.
   - After a workspace restore, give the workspace a fresh Metrics MCP `overrides` entry before MCP traffic is allowed
