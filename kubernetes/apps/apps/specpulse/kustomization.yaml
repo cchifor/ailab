@@ -500,9 +500,18 @@ images:
   # The release adds the test_results_file index (#182) and removes the Quality attention card (#183).
   # Keep 0035 for image rollback. Restore 0035 backups only with a compatible image.
   # Previous image (infrastructure #2633) sha256:ce5a2bfc512033e59e5301e49b649392728f11ec156096c2014916061db4b5a6
+  #
+  # This release prepares the move of the storage to PostgreSQL (application #168: #184, #186, #187, #188, #190,
+  # #194) and carries #181 (the run-deadline message). SQLite stays the only store. One migration, 0036_row_ids,
+  # rebuilds run_feature_sets and run_stages with a stored id (the same rows; the former composite keys stay unique).
+  # The chart and manifests.yaml are unchanged. Checks and rollback: docs/runbooks/specpulse.md.
+  # Keep 0036 for an image rollback: the previous image starts and runs on it. Restore a 0036 backup only with this
+  # image or a later one.
+  # Previous image (infrastructure #2635, publish run 206621, main 682200b2a44b24e0bbb795f191188b8ac55ec887,
+  # includes #182, #183, schema 0035) sha256:80bb608e26fd88e580f7d373acedbc1b11b014752c24f705fdd5caeceb864792
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:80bb608e26fd88e580f7d373acedbc1b11b014752c24f705fdd5caeceb864792 # publish run 206621, main 682200b2a44b24e0bbb795f191188b8ac55ec887, includes #182, #183, schema 0035
+    digest: sha256:5dbffbe60f1c0ca2aea6106813bf123187a80f25d590887003f5519877b52bf0 # publish run 207709, main 968f1777d3699a314b1c06023d27dd12ef916dd1, includes #181, #184, #186-#188, #190, #194, schema 0036
 patches:
   # The private edge overwrites both forwarded headers. Keep the rendered NetworkPolicy
   # selecting the edge namespace AND edge-proxy labels, so only those pods can reach port 8000.

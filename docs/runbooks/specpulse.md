@@ -47,6 +47,56 @@ Keep backup retention and any separately saved copies intact.
 4. `kubectl kustomize` the directory with a dummy Secret: no `PLACEHOLDER` may remain.
 5. Open the PR. Flux rolls it as a Recreate, and the `backup` init container copies the database before migrations.
 
+### Deploy the first roll of the PostgreSQL preparation (application #181, #184, #186 to #188, #190, #194)
+
+SQLite stays the only store. The release rewrites statements so that they will mean
+the same on PostgreSQL (application issue #168), fixes the run-deadline message (#181)
+and applies one migration, `0036_row_ids`. It rebuilds `run_feature_sets` and
+`run_stages` with a stored `id` that holds the order their rows were written in.
+The rows are the same and the former composite keys stay unique. The chart and
+`manifests.yaml` are unchanged.
+
+Use `no-automerge` to hold the merge. **Immediately before allowing merge**, make
+the idle and capacity checks of the next section. Run this read-only check on the
+web pod before the merge and again after startup.
+
+```sh
+kubectl --context admin@ai -n specpulse exec -i deploy/specpulse -c specpulse -- python - <<'PY'
+import sqlite3
+db = sqlite3.connect("file:/data/specpulse.db?mode=ro", uri=True)
+db.execute("BEGIN")
+print(db.execute("SELECT max(name) FROM schema_migrations").fetchone()[0])
+for table in ("run_feature_sets", "run_stages"):
+    print(table, [r[1] for r in db.execute(f"PRAGMA table_info({table})")],
+          db.execute(f"SELECT count(*), max(rowid) FROM {table}").fetchone())
+db.close()
+PY
+```
+
+- Before: `0035_manifest_files`, and neither table has a column `id`.
+- After: `0036_row_ids`, both tables begin with `id`, and each count and maximum
+  equals the value before, plus the rows of any run since.
+
+The migration and its record commit in one transaction. After an interrupted
+startup, fix the underlying problem and let the same image retry.
+
+After startup verify readiness, the pinned image and the sign-in page. Open the
+dashboard, **Runs** and the newest run's detail: its stages must stand in the
+order they ran.
+
+For an application rollback repeat the idle and capacity checks and restore only
+the `digest` line, including its provenance comment, for
+`REGISTRY_PLACEHOLDER/specpulse/specpulse` from infrastructure #2635
+(`f759ad0441c529c34f3287ab4b29cbdd41fe0252`). The previous digest is
+`sha256:80bb608e26fd88e580f7d373acedbc1b11b014752c24f705fdd5caeceb864792`.
+That image starts and runs on schema 0036: its `migrate()` applies only its own
+unapplied files, it writes the two rebuilt tables by column name, and the stored
+`id` stands where SQLite's own row number stood. Keep 0036, the 35Gi PVC, the
+keyring and the saved policy.
+
+**Database recovery is separate.** Restore a backup taken on 0036 only with this
+release (publish run 207709) or a later image.
+
 ### Deploy the full-width Quality report and index (application #182 and #183)
 
 Flux can replace the web pod as soon as the PR merges. Use `no-automerge`
