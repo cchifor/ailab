@@ -6,10 +6,18 @@ key lands at which path in which container; the shared image digest; the Flux ch
 a negative fixture. PyYAML is the runner's system package.
 """
 import copy
+import hashlib
+import os
 import pathlib
 import re
+import shutil
+import sqlite3
+import subprocess
 import sys
+import tempfile
+import textwrap
 import unittest
+from contextlib import closing
 
 import yaml
 
@@ -492,6 +500,85 @@ class Phase2(unittest.TestCase):
                                 job["activeDeadlineSeconds"] + 300)
         deadline = self.app()["spec"]["progressDeadlineSeconds"]  # explicit: KeyError if it is left to the default
         self.assertGreaterEqual(duration_seconds(ks["specpulse-hosted-app"]["timeout"]), deadline + 300)
+
+
+class RunbookScripts(unittest.TestCase):
+    """The comparison, the switch check and the resume, as docs/runbooks/specpulse-hosted.md has them."""
+
+    def setUp(self):
+        made = tempfile.TemporaryDirectory()
+        self.addCleanup(made.cleanup)
+        self.root = pathlib.Path(made.name)
+        self.live = self.root / "data/workspaces/sp-a/app.db"
+        self.identity = self.root / "control/identity.db"
+        for path, tables in ((self.live, ("runs", "run_feature_sets", "run_stages")), (self.identity, ("members",))):
+            path.parent.mkdir(parents=True)
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("CREATE TABLE schema_migrations(name)")
+                db.execute("INSERT INTO schema_migrations VALUES('0037_work_state')")
+                for name in tables:
+                    columns = "subject, customer, stage" if name == "members" else "run_id, key, stage"
+                    db.execute(f"CREATE TABLE {name}(id INTEGER PRIMARY KEY, {columns})")
+                    db.execute(f"INSERT INTO {name}({columns}) VALUES(1, 'sp-a', 'ready')")
+        (self.root / "bin").mkdir()
+
+    def run_script(self, marker, *args):
+        book = (base.REPO / "docs/runbooks/specpulse-hosted.md").read_text(encoding="utf-8")
+        found = [m[2] for m in re.finditer(r"(?ms)^( *)K exec -i [^\n]*<<'PY'\n(.*?)^\1PY$", book) if marker in m[2]]
+        self.assertEqual(len(found), 1, marker)
+        code = textwrap.dedent(found[0])
+        for volume in ("/data/", "/control/"):
+            code = code.replace(volume, f"{self.root}{volume}")
+        env = {**os.environ, "PATH": f"{self.root}/bin:{os.environ['PATH']}"}
+        done = subprocess.run([sys.executable, "-I", "-", *args], input=code, env=env, capture_output=True, text=True)
+        return done.returncode, done.stdout + done.stderr
+
+    def test_the_comparison_reads_the_identity_copy_unless_told_not_to(self):
+        for pair in (False, True):
+            label = f"20261224-84756564-{1 + pair}"
+            copy = self.root / f"data/.pre-roll-{label}/sp-a.db"
+            copy.parent.mkdir()
+            shutil.copy(self.live, copy)
+            if pair:
+                (self.root / f"control/.pre-roll-{label}").mkdir()
+                shutil.copy(self.identity, self.root / f"control/.pre-roll-{label}/identity.db")
+            for words in ((), ("whole",), ("workspaces",), ("whole", "workspaces")):
+                with self.subTest(identity_copy=pair, words=words):
+                    code, out = self.run_script("misplaced", label, *words)
+                    passes = pair != ("workspaces" in words)
+                    self.assertEqual((code == 0, "RESULT no damage" in out), (passes, passes), out)
+                    self.assertEqual("WHOLE equal" in out, passes and "whole" in words, out)
+        with closing(sqlite3.connect(self.live)) as db, db:
+            db.execute("UPDATE run_stages SET key='x'")
+        self.assertIn("RESULT damage", self.run_script("misplaced", "20261224-84756564-1", "workspaces")[1])
+
+    def test_the_switch_check_passes_only_on_a_positive_answer(self):
+        good = "echo not stopped; echo triggers: intact; exit 1"
+        for answer, verdict in ((good, "SWITCH all working: 1 at 0037, 0 not migrated yet"),
+                                ("echo stopped since x; echo triggers: intact", "workspace 1 stopped"),
+                                ("echo not stopped; echo triggers: NOT intact; exit 1", "triggers not intact"),
+                                ("echo not stopped; echo triggers: intact; exit 2", "work status failed (exit 2)"),
+                                ("exit 1", "unexpected first line")):
+            with self.subTest(answer=answer):
+                self.stub(answer)
+                code, out = self.run_script("SWITCH all working:")
+                self.assertEqual(code, int(answer != good), out)
+                self.assertIn(verdict, out.splitlines()[-1])
+        self.live.write_bytes(b"no database")
+        self.assertIn("NOT all working: workspace 1 cannot be read", self.run_script("SWITCH all working:")[1])
+
+    def test_the_resume_acts_on_the_one_workspace_with_the_mark(self):
+        self.stub('echo "$@"')
+        (self.root / "data/workspaces/sp-0").mkdir()
+        mark = hashlib.sha256(b"sp-a").hexdigest()[:12]
+        self.assertEqual(self.run_script('"work", "resume"', mark), (0, f"work resume --db {self.live}\n"))
+        code, out = self.run_script('"work", "resume"', "0" * 12)
+        self.assertEqual((code, out[:20]), (1, "REFUSED: 0 workspace"))
+
+    def stub(self, answer):
+        path = self.root / "bin/specpulse"
+        path.write_text(f"#!/bin/sh\n{answer}\n")
+        path.chmod(0o755)
 
 
 if __name__ == "__main__":
