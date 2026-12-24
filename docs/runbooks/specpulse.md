@@ -102,9 +102,11 @@ Use `no-automerge` to hold the merge. **Before the merge**, in this order:
 2. Confirm that no analysis, lease, pending request, job or unsettled call is
    active, that Recreate will stop the only scheduler and that no
    `/data/restore.db` is staged.
-3. Give the users ten minutes' notice, through the operator. The `backup` init
-   container copies and checks the whole database while nothing serves. That
-   took about 7 minutes at 3.6 GB (2026-12-22), so expect 8 minutes or more.
+3. Give the users ten minutes' notice, through the operator, and note the time.
+   The merge comes no earlier than ten minutes after it: wait out the rest
+   before step 6 if steps 4 and 5 were quicker. The `backup` init container
+   copies and checks the whole database while nothing serves. That took about
+   7 minutes at 3.6 GB (2026-12-22), so expect 8 minutes or more.
 4. Take the restore point: a checked copy, by the pod's own backup script.
 
    ```sh
@@ -121,7 +123,8 @@ Use `no-automerge` to hold the merge. **Before the merge**, in this order:
    below, on the web pod: the `kubectl ... exec` block that prints the newest
    name in `schema_migrations` and one line each for `run_feature_sets` and
    `run_stages`. Keep its output. The first line must be `0037_work_state`.
-6. **Immediately before allowing merge**, repeat steps 1 and 2.
+6. **Immediately before allowing merge**, and not before the ten minutes of
+   step 3 have passed, repeat steps 1 and 2.
 
 The `backup` init container then takes its own copy, after the previous server
 has stopped. It holds everything written until then, so for a restore it is the
@@ -132,15 +135,19 @@ step 4 and prints `unchanged since`.
 
 ```sh
 kubectl --context admin@ai -n specpulse get pod
-kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse -o jsonpath='{range .items[*].status.initContainerStatuses[*]}{.name} {.imageID} {.restartCount} {.state}{"\n"}{end}'
+kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse -o jsonpath='{range .items[*].spec.initContainers[*]}{.name} {.image}{"\n"}{end}'
+kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse -o jsonpath='{range .items[*].status.initContainerStatuses[*]}{.name} {.restartCount} {.state}{"\n"}{end}'
 kubectl --context admin@ai -n specpulse logs deploy/specpulse -c migrate
 ```
 
 - `get pod` shows `Init:1/4` while `backup` runs, and `Init:2/4` while `migrate`
   runs.
-- When the pod is `1/1 Running`, the second command prints four lines in the
-  order above. Each has the pinned digest, the restart count 0 and a
-  `terminated` state with `"exitCode":0`.
+- The second command prints four lines in the order above, each with the
+  pinned digest: it reads what the pod was asked to run. The image ID in a
+  container's status is the runtime's own and may be another digest, because
+  the pin names an index of images: do not compare that one.
+- When the pod is `1/1 Running`, the third command prints the same four names.
+  Each has the restart count 0 and a `terminated` state with `"exitCode":0`.
 - The log of `migrate` is one line, `database is up to date`. `applied:` with a
   name is wrong in this roll: stop and find out which migration it was. Before
   `migrate` has started, the command answers that the container is waiting to
