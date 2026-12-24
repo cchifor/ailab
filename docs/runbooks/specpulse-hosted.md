@@ -2160,8 +2160,9 @@ scripts of "Updating the image" are used as they stand there.
 2. Every workspace must be at `0037_work_state` and the identity database at `0002_member_ids`. A workspace still at
    `0036_row_ids` has not been opened since the last roll, and the copy of step 3 refuses it: a member must open it
    first. Run the switch check of the entry above as well, and go on only on `SWITCH all working`.
-3. Have the operator give the ten minutes' notice. Then take the restore point of the workspace databases only, ending
-   at `0037_work_state`. This release has no identity migration.
+3. Have the operator give the ten minutes' notice, and **let the ten minutes pass**: step 6 merges at once after the
+   comparison, and the copy and the comparison can take less than that. Then take the restore point of the workspace
+   databases only, ending at `0037_work_state`. This release has no identity migration.
 4. Run the comparison with **both words**: the first line ends in `'<label>' whole workspaces <<'PY'`. Go on only on
    `RESULT no damage` and `WHOLE equal`.
 5. If anything differs, take a fresh label for the workspace copy. Delete the older copy **of this roll only**, by its
@@ -2186,7 +2187,8 @@ scripts of "Updating the image" are used as they stand there.
   `Workspace tick skipped` count included.
 - **The fresh sign-in of #215.** It needs an administrator of a workspace who signed in more than five minutes ago. It
   needs no secret and changes nothing:
-  1. Open **Settings**, **Plugins**, **Configure** at Metrics MCP. If MCP is enabled there, change one number under
+  1. Note the time first, in UTC, for step 3: `date -u +%Y-%m-%dT%H:%M:%SZ`. Then open **Settings**, **Plugins**,
+     **Configure** at Metrics MCP. If MCP is enabled there, change one number under
      **Workspace limits** (it is not saved) and choose **Review limits**. If it is disabled, choose
      **Review and enable**, which only opens a page.
   2. The page must say **Sign in again**, and that nothing was changed. Choose **Cancel**. If the page says **Review
@@ -2196,10 +2198,12 @@ scripts of "Updating the image" are used as they stand there.
      this line:
 
      ```sh
-     K logs deploy/specpulse-hosted -c web --since=15m | grep 'Metrics MCP refused'
+     K logs deploy/specpulse-hosted -c web --since-time='<the time noted in step 1>' | grep 'Metrics MCP refused'
      ```
 
-     It must print `Metrics MCP refused: fresh_login`, once for each try. Another word after the colon names another
+     It must print `Metrics MCP refused: fresh_login` once for each time the page said **Sign in again** since the
+     noted time. A try that reached **Review changes** was not refused and has no line. More lines than that are
+     other administrators' refusals in the same minutes, and no fault. Another word after the colon names another
      check, which the application's `docs/mcp.md` explains ("Access and lifecycle"). No line at all, with the page
      shown, is a fault.
   4. If the administrator wishes, choose **Sign in again** in place of **Cancel**: after the Google sign-in the browser
