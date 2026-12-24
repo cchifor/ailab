@@ -62,26 +62,32 @@ web pod before the merge and again after startup.
 
 ```sh
 kubectl --context admin@ai -n specpulse exec -i deploy/specpulse -c specpulse -- python - <<'PY'
-import sqlite3
+import hashlib, sqlite3
 db = sqlite3.connect("file:/data/specpulse.db?mode=ro", uri=True)
 db.execute("BEGIN")
 print(db.execute("SELECT max(name) FROM schema_migrations").fetchone()[0])
-for table in ("run_feature_sets", "run_stages"):
+for table, key in (("run_feature_sets", "key"), ("run_stages", "stage")):
     columns = [r[1] for r in db.execute(f"PRAGMA table_info({table})")]
-    stored = ", max(id), count(DISTINCT id)" if "id" in columns else ""
-    print(table, columns, db.execute(f"SELECT count(*), max(rowid){stored} FROM {table}").fetchone())
+    rows = db.execute(f"SELECT rowid, run_id, {key} FROM {table} ORDER BY rowid").fetchall()
+    digest = hashlib.sha256(repr(rows).encode()).hexdigest()[:16]
+    print(table, columns[0], len(rows), rows[-1][0] if rows else None, digest)
 db.close()
 PY
 ```
 
-- Before: `0035_manifest_files`, neither table has a column `id`, and each line
-  ends with the row count and the largest row number.
-- After: `0036_row_ids`, both tables begin with `id`, and each line ends with four
-  numbers: the row count, the largest row number, the largest stored `id` and the
-  number of different ids. The second and third must be equal (the migration
-  declares `id INTEGER PRIMARY KEY`, which is SQLite's row number under a name),
-  the first and fourth must be equal, and the first two must be the values noted
-  before, plus the rows of any run since.
+Each table's line gives its first column, the row count, the largest row number
+and a digest of every row's number, run and key in the order of the row numbers.
+
+- Before: `0035_manifest_files`, and the first columns are `run_id`. Note the
+  three values of each line. Both tables are ordinary row-number tables, so the
+  statement reads them as it stands.
+- After: `0036_row_ids`, and the first columns are `id`. The three values of each
+  line must be the noted ones. The migration copies each row's number into the
+  new column (`INSERT ... (id, ...) SELECT rowid, ...`) and declares it
+  `INTEGER PRIMARY KEY`, so afterwards the same statement reads the stored ids:
+  an equal digest shows that no row was lost, added or renumbered. Compare before
+  the next run starts: a run adds rows, and the digest then differs by design
+  (the count and the largest number only grow).
 
 The migration and its record commit in one transaction. After an interrupted
 startup, fix the underlying problem and let the same image retry.
