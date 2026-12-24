@@ -40,7 +40,8 @@ def main():
     ap.add_argument("out")
     ap.add_argument("vars_files", nargs="*")
     ap.add_argument("--host", default="dev-worker-3")
-    a = ap.parse_args()
+    # Intermixed: the suite passes --host between OUT and the VARS files, which plain parse_args refuses.
+    a = ap.parse_intermixed_args()
     roles_dir = os.path.abspath(a.roles_dir)
     # Before ansible is imported: its configuration is read once, at import.
     os.environ["ANSIBLE_ROLES_PATH"] = roles_dir
