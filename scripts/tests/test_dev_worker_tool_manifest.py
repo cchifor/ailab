@@ -102,6 +102,27 @@ def resolve(text):
     return re.sub(r"\{\{ (dev_worker_[a-z0-9_]+) \}\}", sub, text)
 
 
+def outside_readers(root):
+    """file:line under root/ansible, outside the dev_worker role, that READS a manifest-derived variable. A line
+    that only defines one (`dev_worker_yq_version: "4.45.0"`, an inventory override) is not a reader; a
+    definition whose value uses one is."""
+    names = [v for v, _, _ in DERIVED] + list(APT_LISTS) + ["dev_worker_tool_manifest", "dev_worker_tools"]
+    alt = "|".join(re.escape(n) for n in names)
+    used = re.compile(r"\b(%s)\b" % alt)
+    defined = re.compile(r"^\s*(?:-\s+)?(?:%s)\s*:" % alt)
+    role = root / "ansible" / "roles" / "dev_worker"
+    hits = []
+    for path in sorted((root / "ansible").rglob("*")):
+        if path.suffix not in (".yml", ".yaml", ".j2", ".json") or role in path.parents:
+            continue
+        for n, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            if line.lstrip().startswith("#"):
+                continue
+            if used.search(defined.sub("", line, count=1)):
+                hits.append("%s:%d" % (path.relative_to(root).as_posix(), n))
+    return hits
+
+
 def walk(tasks):
     for t in tasks or []:
         if not isinstance(t, dict):
@@ -421,21 +442,55 @@ class Coverage(unittest.TestCase):
                 self.assertEqual(env, {k: exported[k] for k in ("RUSTUP_HOME", "CARGO_HOME")})
                 self.assertEqual(TOOLS[name]["probe"]["search_paths"], [env["CARGO_HOME"] + "/bin"])
 
+    def test_the_pi_probe_runs_pi_on_its_private_node(self):
+        """The pi probe runs <qwen root>/current/bin/pi --version, the very command the role runs on every
+        converge (qwen_agent.yml, "The staged Pi runs"). bin/pi is files/qwen-pi-bin, which execs the release's
+        own node/bin/node by a path relative to itself, never `env node`: no PATH decides which Node runs Pi
+        (it needs >= 22.19; the system Node is 20)."""
+        tasks = list(walk(yaml.safe_load((ROLE / "tasks" / "qwen_agent.yml").read_text(encoding="utf-8"))))
+        copies = [module(t)[1] for t in tasks if module(t)[0] == "copy" and str(module(t)[1].get("dest", "")).endswith("/bin/pi")]
+        self.assertEqual([(c["src"], c["dest"]) for c in copies], [("qwen-pi-bin", "{{ stage }}/bin/pi")])
+        runs = [module(t)[1].get("argv") for t in tasks if module(t)[0] == "command"]
+        self.assertIn(["{{ stage }}/bin/pi", "--version"], runs)
+        current = [module(t)[1] for t in tasks if module(t)[0] == "file" and module(t)[1].get("state") == "link"]
+        self.assertIn("{{ dev_worker_qwen_pi_root }}/current", [c.get("dest") for c in current])
+        wrapper = (ROLE / "files" / "qwen-pi-bin").read_text(encoding="utf-8")
+        self.assertTrue(wrapper.startswith("#!/bin/sh\n"))
+        self.assertRegex(wrapper, r'(?m)^exec "\$d/node/bin/node" "\$d/node_modules/@earendil-works/pi-coding-agent/')
+        self.assertNotRegex(wrapper, r"env\s+node|\bnode\s+\"\$d/|^\s*node\b")
+        root = DEFAULTS["dev_worker_qwen_pi_root"]
+        self.assertEqual(TOOLS["pi"]["probe"], {"command": ["pi", "--version"], "search_paths": [root + "/current/bin"],
+                                                "path_only": True})
+        self.assertEqual(TOOLS["qwen-node"]["probe"]["search_paths"], [root + "/current/node/bin"])
+
     def test_nothing_outside_the_role_reads_the_manifest_derived_variables(self):
         """defaults/main.yml reads them through a lookup of `tool-manifest.json`, which resolves only where the
         role's files/ is on the search path: the role's own tasks and the roles they import (openbao_agent gets
         the bao pins handed over as task vars). A play's pre_tasks, another role or a hostvars[...] read would
-        get a file-not-found, so none may read them; read files/tool-manifest.json directly instead."""
-        names = [v for v, _, _ in DERIVED] + list(APT_LISTS) + ["dev_worker_tool_manifest", "dev_worker_tools"]
-        pattern = re.compile(r"\b(%s)\b" % "|".join(re.escape(n) for n in names))
-        hits = []
-        for path in sorted((REPO / "ansible").rglob("*")):
-            if path.suffix not in (".yml", ".yaml", ".j2", ".json") or ROLE in path.parents:
-                continue
-            for n, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-                if pattern.search(line) and not line.lstrip().startswith("#"):
-                    hits.append("%s:%d" % (path.relative_to(REPO), n))
-        self.assertEqual(hits, [])
+        get a file-not-found, so none may read them; read files/tool-manifest.json directly instead. DEFINING
+        one (an override in host_vars or group_vars, which the role promises) is fine: it replaces the lookup."""
+        self.assertEqual(outside_readers(REPO), [])
+
+    def test_the_reader_scan_tells_an_override_from_a_reader(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = {
+                "ansible/host_vars/dev-worker-9.yml": 'dev_worker_yq_version: "4.45.0"\n'
+                                                      "dev_worker_openbao_version: '2.5.6'\n",
+                "ansible/group_vars/dev_workers.yml": "dev_worker_base_packages:\n  - jq\n",
+                "ansible/host_vars/dev-worker-8.yml": 'other_pin: "{{ dev_worker_codex_version }}"\n',
+                "ansible/site.yml": "- hosts: all\n  pre_tasks:\n    - debug: {msg: x}\n      when: dev_worker_tools | length > 0\n",
+                "ansible/host_vars/dev-worker-7.yml": 'dev_worker_helm_version: "{{ dev_worker_tools.helm.version }}"\n',
+                "ansible/roles/dev_worker/tasks/x.yml": 'name: "{{ dev_worker_yq_version }}"\n',
+            }
+            for rel, text in files.items():
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_text(text, encoding="utf-8")
+            self.assertEqual(outside_readers(root), [
+                "ansible/host_vars/dev-worker-7.yml:1",  # an override that itself reads the lookup
+                "ansible/host_vars/dev-worker-8.yml:1",
+                "ansible/site.yml:4",
+            ])
 
     def test_the_openbao_agent_role_downloads_the_manifests_bao(self):
         bao = TOOLS["bao"]
@@ -777,13 +832,27 @@ class ParityOnAFakeMachine(unittest.TestCase):
                 ("env value a number", dict(tool(), probe=dict(cmd, env={"RUSTUP_HOME": 1}))),
                 ("env a list", dict(tool(), probe=dict(cmd, env=["RUSTUP_HOME=/x"]))),
                 ("a misspelt probe field", dict(tool(), probe=dict(cmd, serach_paths=["/opt/bin"]))),
-                ("tool not an object", "thing")):
+                ("tool not an object", "thing"),
+                # A NUL cannot reach exec, a path or an environment: the OS refuses it with a ValueError at run
+                # time, after the tools before it were probed.
+                ("NUL in a command argument", dict(tool(), probe={"command": ["exacttool", "--version\x00"]})),
+                ("NUL in the command", dict(tool(), probe={"command": ["exact\x00tool", "--version"]})),
+                ("NUL in an env value", dict(tool(), probe=dict(cmd, env={"RUSTUP_HOME": "/opt/rust\x00/rustup"}))),
+                ("NUL in a search path", dict(tool(), probe=dict(cmd, search_paths=["/opt/\x00bin"]))),
+                ("NUL in a name", dict(tool(), probe=dict(cmd, names=["bat\x00"]))),
+                ("NUL in a file", dict(tool(), probe={"file": "/opt/x\x00"})),
+                ("NUL in exists", dict(tool(), probe={"exists": "grow\x00part"}))):
             with self.subTest(broken=what):
-                rc, out, err = self.check(tools={"x": broken})
+                seen = self.m.home / "env-seen.txt"
+                if seen.exists():
+                    seen.unlink()
+                # A valid, installed tool first: the whole manifest is checked before the first probe runs.
+                rc, out, err = self.check(tools={"exact-ok": self.tools["exact-ok"], "x": broken})
                 self.assertEqual(rc, 2, out + err)
                 self.assertNotIn("Traceback", err)
                 self.assertRegex(err, r"^tools-parity: tool x: ")
                 self.assertEqual(out, "", "nothing is probed before the whole manifest is valid")
+                self.assertFalse(seen.exists(), "the valid tool's probe ran before the manifest was refused")
         r = subprocess.run([sys.executable, str(PARITY), "--check", "--manifest", str(self.m.tmp / "absent.json")],
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
         self.assertEqual(r.returncode, 2)

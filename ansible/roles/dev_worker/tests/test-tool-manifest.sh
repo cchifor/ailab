@@ -8,9 +8,11 @@
 # only Ansible resolves the lookup's search path (ansible-macro-output-differs-from-jinja2 is the same family).
 # And daemon.json with no address pools (the default) must stay the file the live workers have, byte for byte.
 #
-# [A] render-role.py renders the whole role (defaults alone; the fleet's group_vars with dev-worker-3 and -4):
-#     every manifest-derived variable resolves to the manifest's value with the same type, and the tasks using
-#     them render: yq's URL, bao's URL and checksum inside openbao_agent, the three apt lists.
+# [A] render-role.py renders the whole role (defaults alone; the fleet's group_vars with dev-worker-3 and -4;
+#     an override fixture): every manifest-derived variable resolves to the manifest's value with the same type,
+#     unless the inventory sets it, when the inventory's value wins (host_vars/group_vars overrides stay
+#     supported), and the tasks using them render: yq's URL, bao's URL and checksum inside openbao_agent, the
+#     three apt lists.
 # [B] daemon.json: with no pools, exactly the template minus its pools block (= the file before this variable
 #     existed); with pools, valid JSON that differs only by default-address-pools.
 # [C] the pools check in tasks/docker.yml through ansible-playbook: dockerd's shape is accepted; a range that
@@ -57,7 +59,13 @@ fleet_args dev-worker-4 FLEET4
 printf '%s\n' 'dev_worker_docker_address_pools:' '  - {base: 10.251.0.0/16, size: 24}' '  - {base: 10.252.0.0/16, size: 26}' \
 	>"$T/pools.yml"
 printf '%s\n' 'dev_worker_docker_address_pools:' >"$T/pools-null.yml"
+# An inventory override of manifest-derived variables (the defaults promise host_vars/-e still win): a pin, the
+# bao pin and checksum handed to openbao_agent, and an apt list.
+printf '%s\n' 'dev_worker_yq_version: "4.45.0"' 'dev_worker_openbao_version: "2.5.6"' \
+	'dev_worker_openbao_sha256: "0000000000000000000000000000000000000000000000000000000000000abc"' \
+	'dev_worker_base_packages: [jq, git]' >"$T/override.yml"
 render "$ROLES" "$T/defaults.json" || { echo "FATAL: render-role.py failed on the role's defaults"; exit 1; }
+render "$ROLES" "$T/override.json" "$T/override.yml" || { echo "FATAL: render-role.py failed with an override"; exit 1; }
 render "$ROLES" "$T/fleet3.json" "${FLEET3[@]}" || { echo "FATAL: render-role.py failed with the fleet's variables (dev-worker-3)"; exit 1; }
 render "$ROLES" "$T/fleet4.json" "${FLEET4[@]}" || { echo "FATAL: render-role.py failed with the fleet's variables (dev-worker-4)"; exit 1; }
 render "$ROLES" "$T/pools.json" "$T/pools.yml" || { echo "FATAL: render-role.py failed with address pools set"; exit 1; }
@@ -65,10 +73,14 @@ render "$ROLES" "$T/pools-null.json" "$T/pools-null.yml" || { echo "FATAL: rende
 
 # ---- [A] the manifest-derived variables and the tasks that use them, under real Ansible ------------------------
 echo "[A] manifest-derived defaults resolve under ansible-core"
-out="$(python3 - "$ROLE" "$T" <<'PY'
+join() { local IFS=:; printf '%s' "$*"; }
+# Each render and the variable files it was given (their values win over the manifest, as in a converge).
+out="$(python3 - "$ROLE" "$T" "defaults=" "fleet3=$(join "${FLEET3[@]:2}")" "fleet4=$(join "${FLEET4[@]:2}")" \
+	"override=$T/override.yml" <<'PY'
 import json, re, sys
 import yaml
-role, t = sys.argv[1:]
+role, t = sys.argv[1:3]
+sets = dict(a.split("=", 1) for a in sys.argv[3:])
 manifest = json.load(open(role + "/files/tool-manifest.json"))
 tools = manifest["tools"]
 defaults = yaml.safe_load(open(role + "/defaults/main.yml"))
@@ -92,43 +104,65 @@ def expected(expr):
 derived = {k: v for k, v in defaults.items() if isinstance(v, str) and re.search(r"dev_worker_(tools|tool_manifest)\b|tool-manifest", v)}
 if len(derived) < 20:
     problems.append("only %d manifest-derived defaults found" % len(derived))
-for name in ("defaults", "fleet3", "fleet4"):
-    dump = json.load(open("%s/%s.json" % (t, name)))
+overridden = 0
+for name, files in sets.items():
+    given = {}
+    for f in filter(None, files.split(":")):
+        given.update(yaml.safe_load(open(f)) or {})
+    if {"dev_worker_tools", "dev_worker_tool_manifest"} & set(given):
+        problems.append("%s: overrides the manifest itself; this check cannot tell what to expect" % name)
+        continue
+    effective = {}
     for k, expr in derived.items():
+        if k in given:
+            effective[k] = given[k]  # the inventory's value wins over the lookup, as the defaults promise
+            overridden += 1
+        else:
+            try:
+                effective[k] = expected(expr)
+            except KeyError:
+                problems.append("%s: cannot work out what %s should be: %s" % (name, k, expr))
+    dump = json.load(open("%s/%s.json" % (t, name)))
+    for k, want in effective.items():
         got = dump["variables"].get(k, {})
-        try:
-            want = expected(expr)
-        except KeyError:
-            problems.append("%s: cannot work out what %s should be: %s" % (name, k, expr))
-            continue
+        if isinstance(want, str) and "{{" in want:
+            continue  # an override that is itself a template: Ansible's business
         if "ok" not in got:
             problems.append("%s: %s did not render under ansible" % (name, k))
         elif got["ok"] != want or type(got["ok"]) is not type(want):
-            problems.append("%s: %s rendered %r, the manifest says %r" % (name, k, got["ok"], want))
+            problems.append("%s: %s rendered %r, expected %r" % (name, k, got["ok"], want))
     tasks = {x["key"]: x for x in dump["tasks"]}
     def args(key):
         x = tasks.get(key)
         a = x["items"][0]["args"] if x and x["items"] else {}
         return a.get("ok")
-    bao = tools["bao"]
+    v = effective.get
     a = args("openbao_agent/main.yml:Fetch the pinned bao release tarball")
-    if not a or a.get("url") != bao["url"].replace("{version}", bao["version"]) or a.get("checksum") != "sha256:" + bao["sha256"]:
-        problems.append("%s: openbao_agent's bao download did not render the manifest's URL and checksum: %r" % (name, a))
-    yq = tools["yq"]
+    if not a or a.get("url") != tools["bao"]["url"].replace("{version}", v("dev_worker_openbao_version")) \
+            or a.get("checksum") != "sha256:" + v("dev_worker_openbao_sha256"):
+        problems.append("%s: openbao_agent's bao download is not the expected URL and checksum: %r" % (name, a))
     a = args("dev_worker/packages.yml:Install yq {{ dev_worker_yq_version }}")
-    if not a or a.get("url") != yq["url"].replace("{version}", yq["version"]):
-        problems.append("%s: yq's download did not render the manifest's URL: %r" % (name, a))
+    if not a or a.get("url") != tools["yq"]["url"].replace("{version}", v("dev_worker_yq_version")):
+        problems.append("%s: yq's download is not the expected URL: %r" % (name, a))
     for key, var in (("dev_worker/packages.yml:Install base packages", "dev_worker_base_packages"),
                      ("dev_worker/toolchains.yml:Install Python + Go toolchains", "dev_worker_toolchain_packages"),
                      ("dev_worker/docker.yml:Install Docker engine + CLI + Buildx + Compose", "dev_worker_docker_packages")):
         a = args(key)
-        if not a or a.get("name") != expected(defaults[var]):
-            problems.append("%s: %s did not install the manifest's list: %r" % (name, key, a))
-print("ok %d" % len(derived) if not problems else "\n".join(problems))
+        if not a or a.get("name") != v(var):
+            problems.append("%s: %s did not install the expected list: %r" % (name, key, a))
+# The override fixture must have exercised the precedence, not matched the manifest by accident.
+fixture = yaml.safe_load(open(sets["override"]))
+for k, val in fixture.items():
+    if expected(derived[k]) == val:
+        problems.append("override: %s equals the manifest's value, so it proves nothing" % k)
+print("ok %d %d %d" % (len(derived), len(sets), overridden) if not problems else "\n".join(problems))
 PY
 )"
 case "$out" in
-ok\ *) ok "${out#ok } manifest-derived defaults render to the manifest's values, three variable sets; bao, yq and the apt lists render from them" ;;
+ok\ *)
+	set -- ${out#ok }
+	ok "$1 manifest-derived defaults render as expected in $2 variable sets ($3 inventory overrides win over the manifest); bao, yq and the apt lists render from them"
+	;;
 *) bad "manifest-derived defaults" "$out" ;;
 esac
 

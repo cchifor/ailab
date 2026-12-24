@@ -49,24 +49,30 @@ class ManifestError(Exception):
     pass
 
 
+def _text(v):
+    """A string that can reach exec, a path or an environment: non-empty and without a NUL (which the OS
+    refuses with a ValueError at run time, after other probes have run)."""
+    return isinstance(v, str) and v != "" and "\x00" not in v
+
+
 def _strings(v, nonempty=True):
-    return isinstance(v, list) and (v or not nonempty) and all(isinstance(a, str) and a for a in v)
+    return isinstance(v, list) and (v or not nonempty) and all(_text(a) for a in v)
 
 
 # probe field -> (check, what it must be)
 PROBE_FIELDS = {
-    "command": (lambda v: _strings(v), "a non-empty list of non-empty strings"),
-    "exists": (lambda v: isinstance(v, str) and v and "/" not in v, "a command name"),
-    "file": (lambda v: isinstance(v, str) and v.startswith(("/", "~/")), "an absolute or ~/ path"),
-    "names": (lambda v: _strings(v), "a non-empty list of command names"),
+    "command": (lambda v: _strings(v), "a non-empty list of non-empty strings without NUL"),
+    "exists": (lambda v: _text(v) and "/" not in v, "a command name"),
+    "file": (lambda v: _text(v) and v.startswith(("/", "~/")), "an absolute or ~/ path"),
+    "names": (lambda v: _strings(v) and all("/" not in n for n in v), "a non-empty list of command names"),
     "search_paths": (lambda v: _strings(v, nonempty=False) and all(d.startswith(("/", "~/")) for d in v),
                      "a list of absolute or ~/ directories"),
     "path_only": (lambda v: isinstance(v, bool), "true or false"),
     "missing_on_error": (lambda v: isinstance(v, bool), "true or false"),
     "regex": (lambda v: isinstance(v, str), "a string"),
     "env": (lambda v: isinstance(v, dict) and all(isinstance(k, str) and ENV_NAME.fullmatch(k) and k not in FIXED_ENV
-                                                  and isinstance(x, str) for k, x in v.items()),
-            "an object of NAME: string, not one of " + ", ".join(FIXED_ENV)),
+                                                  and isinstance(x, str) and "\x00" not in x for k, x in v.items()),
+            "an object of NAME: string without NUL, not one of " + ", ".join(FIXED_ENV)),
 }
 
 
@@ -204,7 +210,7 @@ def probe_tool(t):
                            timeout=TIMEOUT_S, check=False)
     except subprocess.TimeoutExpired:
         return True, None, "version command timed out"
-    except OSError as e:
+    except (OSError, ValueError) as e:  # ValueError: a value the OS cannot take (load_manifest refuses those)
         return True, None, "version command did not start (%s)" % e.__class__.__name__
     out = r.stdout[:65536].decode("utf-8", "replace")
     m = re.search(p.get("regex", DEFAULT_REGEX), out)
