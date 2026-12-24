@@ -3,13 +3,13 @@
     python nul_count.py [--chunks | --compressed] [--at-rest] [--limit-seconds N] DATABASE
 
 Python's standard library only. Output on stdout: one line for each (table, column) with a finding, then the tables
-left out, then a summary. It prints counts and names from the schema, never a value, a row id or stored text. An error
+left out, then a summary. It prints counts and names from the schema, never a value or stored text, and no row id but those of the two runs. An error
 is shown by its type and SQLite's code only, never by its text, which can quote stored data.
 Exit: 0 finished, no finding; 1 finished, findings; 2 an error, or a run that was not finished (its counts are printed
 and are partial). A file that holds none of the expected tables is an error. The summary says how many of the expected
 tables and columns were read (`expected_tables`, `expected_columns`).
 
-What it counts, in every column whose declared type is text (CHAR, CLOB, TEXT) or missing:
+What it counts, in every column of every ordinary table, whatever its declared type (SQLite stores text in any):
 
   raw     rows whose text holds the character U+0000. The test is on the bytes, `instr(CAST(c AS BLOB), X'00')`,
           because SQLite's `length` and `quote` stop at the first NUL.
@@ -18,11 +18,14 @@ What it counts, in every column whose declared type is text (CHAR, CLOB, TEXT) o
           so only a backslash that begins an escape is left. JSON columns are those of `JSON_COLUMNS` below. In any other
           column a text counts when it begins with { or [ and `json_valid` accepts it; the line then says `guessed`.
 
-Each count is split when the schema allows it: `current` are rows the newest successful analysis run refers to, `history` is
-the rest. The run is the newest one with status succeeded or succeeded_with_warnings that is neither a gate nor a
-validation. `SPLIT` holds the condition of each table. "not split" stands where no cheap reference exists (`agent_calls`, the
+Each count is split when the schema allows it: `current` are rows that either of two runs refers to, `history` is the
+rest. `successful_run` is the newest analysis run (neither a gate nor a validation) with status succeeded or
+succeeded_with_warnings. `validation_base_run` is the newest analysis run with a validation summary, `partial` ones too:
+a validation builds the pairs of its base run again. The summary gives both ids, or `none`. `SPLIT` holds the condition of each table. "not split" stands where no cheap reference exists (`agent_calls`, the
 CI report tables, `validation_attempts`, `validation_calls`, the quality results, the logs of requests), or where there
-is no such run. The split is a second statement, over the columns with a finding only, so a clean database costs nothing more;
+is no such run; "split failed" means that the statement of the split did not work, which is a fault to look into. Every
+statement of the split is compiled before the count, without reading rows: the line `split_statements=N/M compiled` names
+those that did not. The split is a second statement, over the columns with a finding only, so a clean database costs nothing more;
 beside a writer the two statements may see different rows, and history is then never shown below zero.
 
 Compressed columns are read with `--chunks` (`chunk_store.text_z` alone) or `--compressed` (all of `COMPRESSED`). Each value is
@@ -56,7 +59,7 @@ beside the file, and leaves them there. So:
 
 Each table is one statement, so a read mark is held for one table at a time, not for the whole run; the tables are therefore
 not all of one instant. While a mark is held the server's writes go on, but the WAL cannot be restarted and grows. The compressed
-columns are read in small batches. Measured on a synthetic file of 1.15 GB whose largest table has 4 million rows, SQLite 3.40.1: 31 s for
+columns are read in small batches, one row in memory at a time. Measured on a synthetic file of 1.15 GB whose largest table has 4 million rows, SQLite 3.40.1: 31 s for
 the run and 24 s for the longest statement with a cold cache, 8.5 s and 7 s with a warm one. In proportion, about 85 s for the
 longest statement on a 4 GB file (an estimate; slower storage takes longer). The summary gives the longest single statement of
 the run. `--limit-seconds` (default 600) ends the run,
@@ -120,7 +123,7 @@ REFERRED = {
     "validation_revisions": "SELECT :run",
 }
 
-# The rows (alias t) that the newest successful analysis run refers to.
+# The rows (alias t) that one run refers to; `either` asks it of both runs.
 IN_SNAPSHOT = ("EXISTS (SELECT 1 FROM snapshot_files f WHERE f.snapshot_id=:snapshot AND f.path=t.path"
                " AND f.blob_sha=t.blob_sha)")
 OF_FILE = f"t.chunk_key=:chunk_key AND {IN_SNAPSHOT}"
@@ -193,7 +196,7 @@ def _bind(sql, parameters):
 
 
 def tables(conn):
-    """The ordinary tables with their text columns, and the names left out with the reason."""
+    """The ordinary tables with their columns, and the names left out with the reason."""
     kept, left = [], []
     listed = conn.execute("PRAGMA table_list").fetchall()
     for _, table, kind, *_ in sorted((r for r in listed if r[0] == "main"), key=lambda r: r[1]):
@@ -203,8 +206,8 @@ def tables(conn):
         elif kind in LEFT_OUT:
             left.append((table, LEFT_OUT[kind]))
         else:
-            columns = [name for _, name, declared, _, _, _, hidden in conn.execute(f"PRAGMA table_xinfo({_name(table)})")
-                       if hidden != 1 and (not declared or any(t in declared.upper() for t in ("CHAR", "CLOB", "TEXT")))]
+            columns = [name for _, name, _, _, _, _, hidden in conn.execute(f"PRAGMA table_xinfo({_name(table)})")
+                       if hidden != 1]
             for column in columns:
                 column.encode()
             if columns:
@@ -230,11 +233,47 @@ def statement(table, columns, only=None):
     return f"SELECT {', '.join(['count(*)', *sums])} FROM {_name(table)} AS t"
 
 
-def newest_run(conn):
-    """The parameters of `SPLIT` for the newest successful analysis run; None when there is none."""
+ANALYSIS = "coalesce(r.trigger,'') NOT IN ('gate','validation')"
+SUCCESSFUL_RUN = ("SELECT r.id, r.code_snapshot_id FROM runs r WHERE r.status IN ('succeeded','succeeded_with_warnings')"
+                  f" AND {ANALYSIS} ORDER BY r.id DESC LIMIT 1")
+# As the product chooses what a validation checks.
+VALIDATION_BASE_RUN = ("SELECT r.id, r.code_snapshot_id FROM runs r JOIN run_validation_summary s ON s.run_id=r.id"
+                       f" WHERE r.status IN ('succeeded','succeeded_with_warnings','partial') AND {ANALYSIS}"
+                       " ORDER BY r.id DESC LIMIT 1")
+PARAMETERS = ("run", "snapshot", "chunk_key", "inventory_key")
+
+
+def either(table, runs):
+    """The condition of `SPLIT` for the rows that one of the two runs refers to, and its parameters."""
+    condition = SPLIT[table]
+    other = re.sub(r":(\w+)", r":base_\1", condition)
+    first, second = (run or dict.fromkeys(PARAMETERS) for run in runs)
+    return f"({condition}) OR ({other})", {**first, **{f"base_{name}": value for name, value in second.items()}}
+
+
+def compile_splits(conn, present):
+    """Every statement of the split for the tables in the file, compiled and not run: how many, and which failed."""
+    nothing = dict.fromkeys(PARAMETERS)
+    statements = []
+    for table in sorted(set(SPLIT) & present):
+        condition, parameters = either(table, (None, None))
+        statements.append((table, f"SELECT count(*) FROM {_name(table)} AS t WHERE {condition}", parameters))
+    statements += [(f"{table} (referred)", REFERRED[table], nothing) for table in sorted(set(REFERRED) & present)]
+    failed = []
+    for label, sql, parameters in statements:
+        try:
+            conn.execute(f"EXPLAIN {sql}", parameters).fetchall()
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorname", "") != "SQLITE_ERROR":
+                raise
+            failed.append(label)
+    return len(statements), failed
+
+
+def newest_run(conn, query):
+    """The parameters of `SPLIT` for the run that `query` chooses; None when there is none."""
     try:
-        row = conn.execute("SELECT id, code_snapshot_id FROM runs WHERE status IN ('succeeded','succeeded_with_warnings')"
-                           " AND trigger NOT IN ('gate','validation') ORDER BY id DESC LIMIT 1").fetchone()
+        row = conn.execute(query).fetchone()
         if row is None:
             return None
         run, snapshot = row
@@ -284,20 +323,31 @@ class Report:
             if spent > self.longest:
                 self.longest, self.slowest = spent, name
 
-    def split(self, table, columns, run):
+    def rows(self, name, sql, parameters):
+        """The rows one at a time: a compressed value can be large, and a batch of them larger."""
+        start = time.monotonic()
+        try:
+            yield from self.conn.execute(*_bind(sql, parameters))
+        finally:
+            spent = time.monotonic() - start
+            if spent > self.longest:
+                self.longest, self.slowest = spent, name
+
+    def split(self, table, columns, runs):
         """For each column its current counts, or the words for "none"."""
-        if run is None or table not in SPLIT:
+        if not any(runs) or table not in SPLIT:
             return dict.fromkeys(columns, "not split")
         try:
-            _, *counts = self.ask(table, statement(table, columns, SPLIT[table]), run)[0]
+            condition, parameters = either(table, runs)
+            _, *counts = self.ask(table, statement(table, columns, condition), parameters)[0]
         except sqlite3.OperationalError as exc:
             if _interrupted(exc):
                 self.unfinished.append(f"{table} (split)")
                 return dict.fromkeys(columns, "split not finished")
-            return dict.fromkeys(columns, "not split")
+            return dict.fromkeys(columns, "split failed")
         return dict(zip(columns, zip(counts[::2], counts[1::2], strict=True), strict=True))
 
-    def table(self, table, columns, run):
+    def table(self, table, columns, runs):
         if self.late():
             self.unfinished.append(table)
             return
@@ -314,7 +364,7 @@ class Report:
         found = {column: pair for column, *pair in zip(columns, counts[::2], counts[1::2], strict=True) if any(pair)}
         if not found:
             return
-        current = self.split(table, list(found), run)
+        current = self.split(table, list(found), runs)
         for column, pair in found.items():
             self.findings += 1
             guessed = " (guessed)" if pair[1] and (table, column) not in JSON_COLUMNS else ""
@@ -322,7 +372,7 @@ class Report:
             print(f"{table}.{column}: rows={rows} {_shown(names, pair)}{guessed}{split_text(names, pair, current[column])}",
                   flush=True)
 
-    def compressed(self, table, column, key, naming, wanted, size, run):
+    def compressed(self, table, column, key, naming, wanted, size, runs):
         name, order = f"{table}.{column}", ",".join(key)
         rows = broken = 0
         hits = []  # the naming columns of each finding, and what was found: kept in memory only
@@ -333,13 +383,12 @@ class Report:
                     state = " (not finished)"
                     break
                 where = "" if after is None else f" AND ({order})>({','.join('?' * len(key))})"
-                batch = self.ask(name, f"SELECT {column},{','.join((*key, *naming))} FROM {table} WHERE {column} IS NOT NULL"
-                                       f"{where} ORDER BY {order} LIMIT {size}", after or ())
-                if not batch:
-                    break
-                after = tuple(batch[-1][1:1 + len(key)])
-                rows += len(batch)
-                for data, *names in batch:
+                sql = (f"SELECT {column},{','.join((*key, *naming))} FROM {table} WHERE {column} IS NOT NULL"
+                       f"{where} ORDER BY {order} LIMIT {size}")
+                before = rows
+                for data, *names in self.rows(name, sql, after or ()):
+                    after = tuple(names[:len(key)])
+                    rows += 1
                     try:
                         text = zlib.decompress(data)
                     except (zlib.error, TypeError):
@@ -349,6 +398,8 @@ class Report:
                             and b"\\u0000" in text.replace(b"\\\\", b"..")}
                     if any(seen[w] for w in wanted):
                         hits.append((tuple(names[len(key):]), [int(seen[w]) for w in wanted]))
+                if rows == before:
+                    break
         except sqlite3.OperationalError as exc:
             if not _interrupted(exc):
                 raise
@@ -362,12 +413,12 @@ class Report:
         self.findings += 1
         totals = [sum(found[i] for _, found in hits) for i in range(len(wanted))]
         current = "not split"
-        if hits and naming and run is not None:
+        if hits and naming and any(runs):
             try:
-                referred = {tuple(row) for row in self.ask(name, REFERRED[table], run)}
+                referred = {tuple(row) for run in runs if run for row in self.rows(name, REFERRED[table], run)}
                 current = [sum(found[i] for named, found in hits if named in referred) for i in range(len(wanted))]
             except sqlite3.OperationalError as exc:
-                current = "not split"
+                current = "split failed"
                 if _interrupted(exc):
                     self.unfinished.append(f"{name} (split)")
                     current = "split not finished"
@@ -390,26 +441,32 @@ def count(conn, *, compressed, limit):
     report = Report(conn, began + limit)
     conn.set_progress_handler(report.late, 20000)
     kept, left = tables(conn)
-    try:
-        run = newest_run(conn)
-    except sqlite3.OperationalError as exc:
-        if not _interrupted(exc):
-            raise
-        run = None  # the time is over already: every table is reported as not finished
+    statements, failed = compile_splits(conn, present)
+    runs = []
+    for query in (SUCCESSFUL_RUN, VALIDATION_BASE_RUN):
+        try:
+            runs.append(newest_run(conn, query))
+        except sqlite3.OperationalError as exc:
+            if not _interrupted(exc):
+                raise
+            runs.append(None)  # the time is over already: every table is reported as not finished
     for table, columns in kept:
-        report.table(table, columns, run)
+        report.table(table, columns, runs)
     held = {table for table, _ in kept}
     for part in asked:
         if part[0] in held:
-            report.compressed(*part, run)
+            report.compressed(*part, runs)
     print("left out: " + ("; ".join(f"{name} ({why})" for name, why in left) or "none"))
+    print(f"split_statements={statements - len(failed)}/{statements} compiled"
+          + (f"; not compiled: {', '.join(failed)}" if failed else ""))
+    successful, base = (run["run"] if run else "none" for run in runs)
     if report.unfinished:
         print("NOT FINISHED (time limit): " + ", ".join(report.unfinished))
         print("PARTIAL: the counts above are not complete")
     print(f"summary: findings={report.findings} tables_read={report.read} not_finished={len(report.unfinished)}"
           f" expected_tables={len(expected_tables & report.tables_done)}/{len(expected_tables)}"
           f" expected_columns={len(expected_columns & report.columns_done)}/{len(expected_columns)}"
-          f" compressed={compressed} successful_run={'found' if run else 'none'} seconds={time.monotonic() - began:.1f}"
+          f" compressed={compressed} successful_run={successful} validation_base_run={base} seconds={time.monotonic() - began:.1f}"
           f" longest_statement={report.longest:.2f}s ({report.slowest}) sqlite={sqlite3.sqlite_version}")
     return 2 if report.unfinished else 1 if report.findings else 0
 

@@ -73,6 +73,9 @@ def count(conn, limit):
     over, longest, slowest, unfinished = 0, 0.0, "none", []
     for table, columns in LIMITS:
         start = time.monotonic()
+        if start > ends:  # the progress handler alone lets every small table be counted in full
+            unfinished.append(table)
+            continue
         try:
             present = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
             asked = [(c, n) for c, n in columns if c in present]

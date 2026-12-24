@@ -285,7 +285,7 @@ class NulCount(Case):
         self.runs_database()
         code, out = self.counted(NUL_SCRIPT, "--compressed")
         self.assertEqual(code, 1, out)
-        self.assertEqual(out.splitlines()[:-2], [
+        self.assertEqual(out.splitlines()[:-3], [
             "agent_calls.stop_reason: rows=3 raw=1 escape=0 | not split",
             "file_chunks.symbol: rows=3 raw=3 escape=0 | current raw=1 escape=0 | history raw=2 escape=0",
             "run_logs.message: rows=4 raw=4 escape=0 | current raw=1 escape=0 | history raw=3 escape=0",
@@ -298,7 +298,7 @@ class NulCount(Case):
             "agent_calls.request_z: rows=2 escape=1 not_decompressed=0 | not split",
             "agent_calls.response_z: rows=2 raw=1 escape=1 not_decompressed=0 | not split",
         ])
-        self.assertIn("compressed=all successful_run=found", out)
+        self.assertIn("compressed=all successful_run=2 validation_base_run=none ", out)
         only = self.counted(NUL_SCRIPT, "--chunks")[1]
         self.assertIn("chunk_store.text_z", only)
         self.assertNotIn("response_z", only)
@@ -311,7 +311,80 @@ class NulCount(Case):
         out = self.counted(NUL_SCRIPT, "--compressed")[1]
         self.assertNotIn("current", out)
         self.assertEqual(out.count("| not split"), 11)
-        self.assertIn("successful_run=none", out)
+        self.assertIn("successful_run=none validation_base_run=none ", out)
+
+    def summaries(self, *rows):
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("CREATE TABLE run_validation_summary(run_id INTEGER PRIMARY KEY, counts_json TEXT)")
+            conn.executemany("INSERT INTO run_validation_summary VALUES(?, '{}')", [(run,) for run in rows])
+
+    def test_current_covers_the_validation_base_run_too(self):
+        """Run 5 is partial and has a validation summary: what it refers to is current as well as what run 2 does."""
+        self.runs_database()
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("INSERT INTO runs VALUES(5, 'partial', 'manual', 1)")
+            conn.execute("INSERT INTO run_logs VALUES(5, 'CANARY' || char(0))")
+        self.summaries(1, 5)
+        code, out = self.counted(NUL_SCRIPT, "--compressed")
+        self.assertEqual(code, 1, out)
+        self.assertIn("successful_run=2 validation_base_run=5 ", out)
+        for line in ("run_logs.message: rows=5 raw=5 escape=0 | current raw=2 escape=0 | history raw=3 escape=0",
+                     "file_chunks.symbol: rows=3 raw=3 escape=0 | current raw=2 escape=0 | history raw=1 escape=0",
+                     "chunk_store.text_z: rows=4 raw=3 not_decompressed=0 | current raw=2 | history raw=1",
+                     "test_source_files.text_z: rows=3 raw=1 not_decompressed=1 | current raw=1 | history raw=0",
+                     "quality_file_facts.facts: rows=2 escape=2 not_decompressed=0 | current escape=2 | history escape=0",
+                     "validation_revisions.snapshot: rows=3 escape=2 not_decompressed=0 | current escape=1 | history escape=1"):
+            self.assertIn(line, out.splitlines())
+
+    def test_the_validation_base_run_without_a_successful_run(self):
+        self.build(RUNS, [("INSERT INTO runs VALUES(1, 'partial', 'manual', 1)", ()),
+                          ("INSERT INTO run_logs VALUES(1, 'CANARY' || char(0))", ())])
+        self.summaries(1)
+        out = self.counted(NUL_SCRIPT)[1]
+        self.assertIn("run_logs.message: rows=1 raw=1 escape=0 | current raw=1 escape=0 | history raw=0 escape=0", out)
+        self.assertIn("successful_run=none validation_base_run=1 ", out)
+
+    def test_a_run_without_a_trigger_is_an_analysis_run(self):
+        self.build(RUNS, [("INSERT INTO runs VALUES(7, 'succeeded', NULL, 1)", ()),
+                          ("INSERT INTO run_logs VALUES(7, 'CANARY' || char(0))", ())])
+        self.summaries(7)
+        self.assertIn("successful_run=7 validation_base_run=7 ", self.counted(NUL_SCRIPT)[1])
+
+    def test_text_in_a_column_of_any_declared_type_is_counted(self):
+        self.build("CREATE TABLE settings(n INTEGER, r REAL, b BLOB, d DATETIME, json TEXT);",
+                   [("INSERT INTO settings VALUES(?,?,?,?,'{}')", ("CANARY\0",) * 4),
+                    ("INSERT INTO settings VALUES(1, 1.5, ?, 2, '{}')", (b"CANARY\0",))])
+        code, out = self.counted(NUL_SCRIPT)
+        self.assertEqual(code, 1, out)
+        for column in "nrbd":
+            self.assertIn(f"settings.{column}: rows=2 raw=1 escape=0 |", out)
+
+    def test_a_split_that_does_not_compile_is_named(self):
+        """A column of the split renamed: seen without a finding, and said apart from "not split" with one."""
+        self.runs_database()
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("ALTER TABLE run_logs RENAME COLUMN run_id TO run")
+        out = self.counted(NUL_SCRIPT, "--compressed")[1]
+        self.assertIn("run_logs.message: rows=4 raw=4 escape=0 | split failed", out)
+        line = next(line for line in out.splitlines() if line.startswith("split_statements="))
+        self.assertRegex(line, r"^split_statements=(\d+)/(\d+) compiled; not compiled: .*\brun_logs\b")
+        clean = self.folder / "clean"
+        clean.mkdir()
+        self.folder, self.db = clean, clean / "copy.db"
+        self.build("CREATE TABLE run_logs(run INTEGER, message TEXT); CREATE TABLE snapshot_files(snapshot_id INTEGER);"
+                   "CREATE TABLE chunk_store(content_hash TEXT);")
+        code, out = self.counted(NUL_SCRIPT)
+        self.assertEqual(code, 0, out)
+        self.assertIn("split_statements=1/3 compiled; not compiled: run_logs, chunk_store (referred)", out)
+
+    def test_a_referred_statement_that_fails_is_named(self):
+        self.runs_database()
+        with mock.patch.dict(nul.REFERRED, {"chunk_store": "SELECT missing FROM snapshot_files"}):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(nul.main(["--compressed", "--at-rest", str(self.db)]), 1)
+        self.assertIn("chunk_store.text_z: rows=4 raw=3 not_decompressed=0 | split failed", out.getvalue())
+        self.assertIn("not compiled: chunk_store (referred)", out.getvalue())
 
     def test_batches_reach_every_row(self):
         self.runs_database()
@@ -397,7 +470,7 @@ class NulCount(Case):
         self.build(RUNS, rows)
         code, out = self.bytes_run("--compressed")
         self.assertEqual(code, 1, out)
-        self.assertEqual(out.splitlines()[:-2], [
+        self.assertEqual(out.splitlines()[:-3], [
             "run_logs.message: rows=1050 raw=2 escape=0 | not split",
             "chunk_store.text_z: rows=1050 raw=2 not_decompressed=0 | not split",
             "test_source_files.text_z: rows=1050 raw=2 not_decompressed=0 | not split",
@@ -514,6 +587,18 @@ class OverLimit(Case):
         code, out = self.counted(P4_SCRIPT)
         self.assertEqual(code, 1, out)
         self.assertIn("file_index|path|1024|1", out)
+
+    def test_no_table_is_counted_after_the_time_limit(self):
+        """Small tables never reach the progress handler: the deadline is looked at before each."""
+        self.build(self.schema(), [(f"INSERT INTO {t}(path) VALUES(?)", (self.value(1201),))
+                                   for t in ("ci_report_entries", "file_index")])
+        out = io.StringIO()
+        clock = types.SimpleNamespace(monotonic=lambda: 1e9 if "ci_report_entries|path" in out.getvalue() else 0.0)
+        with mock.patch.object(p4, "time", clock), contextlib.redirect_stdout(out):
+            self.assertEqual(p4.main(["--at-rest", str(self.db)]), 2)
+        self.assertIn("ci_report_entries|path|1200|1", out.getvalue())
+        self.assertNotIn("file_index|path", out.getvalue())
+        self.assertIn("NOT FINISHED (time limit): chunk_signals, file_index, ", out.getvalue())
 
     def test_a_partly_wrong_file_is_visible(self):
         self.build("CREATE TABLE users(username TEXT); CREATE TABLE ci_runs(workflow_key TEXT);")

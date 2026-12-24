@@ -9,8 +9,12 @@ repository path is bytes) is counted like any other.
 
 | Script | Counts |
 |---|---|
-| `nul_count.py` | rows that hold the character U+0000, which PostgreSQL text cannot store: raw, and as the JSON escape. With `--compressed` also inside the compressed columns. Split into current and history where the schema allows. |
+| `nul_count.py` | rows that hold the character U+0000, which PostgreSQL text cannot store: raw, and as the JSON escape. In every column of every ordinary table, and with `--compressed` inside the compressed columns. Split into current and history where the schema allows. |
 | `p4_over_limit.py` | values longer, in bytes, than the planned limits of paths, names, branches and keys. |
+
+`current` means the rows that either of two runs refers to: the newest successful analysis run (`successful_run=`) and
+the newest analysis run with a validation summary (`validation_base_run=`). `split_statements=N/M compiled` checks the
+statements of the split before the count; `split failed` on a line means its counts are complete but not split.
 
 | Exit | Meaning |
 |---|---|
@@ -25,7 +29,7 @@ were read (`expected_tables`, `expected_columns`): fewer than all means an older
 Duration, measured on synthetic files and so only a guide: `p4_over_limit.py` took 383 s on 6.1 GB with a cold cache.
 `nul_count.py --compressed` took under a minute on 1.15 GB, or about 5 minutes in proportion for 6 GB (an estimate).
 
-Both read their file in batches (`nul_count.py`: 500 rows of one compressed column at a time), so they can run
+`nul_count.py` holds one stored value at a time (the runbook gives the memory figures), so both can run
 where the backup is: in the pod, with the script on stdin and nothing written (the runbook's first form):
 
 ```sh
@@ -34,6 +38,8 @@ kubectl --context admin@ai -n specpulse exec -i deploy/specpulse -c specpulse --
 kubectl --context admin@ai -n specpulse exec -i deploy/specpulse -c specpulse -- \
     python -I - --at-rest "$FILE" < scripts/specpulse-preflight/p4_over_limit.py
 ```
+
+An interrupted `kubectl exec` can leave the script running in the pod; the runbook says how to find and stop it.
 
 Or on a fetched copy, from the repository root, with the copy as `$DIR/specpulse.db`:
 

@@ -312,6 +312,37 @@ read-only and immutable (`--at-rest`: no lock, no other file created) and refuse
    (measured on synthetic files). They read the backup file from the same volume the server uses, so pages may be slower
    meanwhile; the server's own file is not opened.
 
+**An interrupted run may go on.** Without a terminal, Ctrl-C or a dropped connection ends only your `kubectl`: the
+script in the pod normally runs on until it finishes or reaches `--limit-seconds` (1800 s for both), still reading
+the volume and using the server container's memory. The output and exit code of an interrupted `exec` are **not a
+result**. Before you run again, wait out the limit, or look for it (no output means none runs):
+
+```sh
+kubectl --context admin@ai -n specpulse exec deploy/specpulse -c specpulse -- \
+  python -I -c 'import glob
+for f in glob.glob("/proc/[0-9]*/cmdline"):
+    try: a = open(f, "rb").read().split(b"\0")
+    except OSError: continue
+    if b"--at-rest" in a: print(f.split("/")[2], b" ".join(a).decode(errors="replace"))'
+```
+
+and stop it (the script then ends with exit 2):
+
+```sh
+kubectl --context admin@ai -n specpulse exec deploy/specpulse -c specpulse -- \
+  python -I -c 'import glob, os, signal
+for f in glob.glob("/proc/[0-9]*/cmdline"):
+    try:
+        if b"--at-rest" in open(f, "rb").read().split(b"\0"): os.kill(int(f.split("/")[2]), signal.SIGTERM); print("stopped", f.split("/")[2])
+    except OSError: continue'
+```
+
+**Memory.** The scripts run inside the server container and count against its limit (2Gi). Measured on synthetic
+files, peak resident size of `nul_count.py`: about 15 MiB, plus about four times the largest single value it
+decompresses (281 MiB with values of 64 MiB), plus under 1 KiB for each chunk of the current snapshot and each row
+with a finding (160 MiB with 200,000 of both). The largest value in production is not known. `p4_over_limit.py`
+holds counts only, and SQLite one value at a time. Do not run beside an analysis (step 1).
+
 ### On a fetched copy (when the pod must not carry the read)
 
 3. Fetch the file. It holds production data: keep it private. Both checksums must match.
@@ -342,6 +373,11 @@ read-only and immutable (`--at-rest`: no lock, no other file created) and refuse
 The **whole output** of both, with the two exit lines. It holds counts and table and column names only. Exit 0 means
 nothing found. **Exit 1 is a result, not a failure**: something was found. Exit 2 is an error or an unfinished run; send
 that too. In the `summary:` line, `expected_tables` and `expected_columns` should be complete.
+
+`nul_count.py` also says how it split the counts. `successful_run=` and `validation_base_run=` in the `summary:` line are
+the ids of the two runs whose rows count as `current` (`none` when there is no such run). The line
+`split_statements=N/M compiled` should have N equal to M; if not, it names the tables, and a finding there may read
+`split failed`. The counts are still complete; only the current and history split is missing.
 
 ## Dependencies to keep in mind
 - **The Router seat hairpins through Cloudflare.** `https://router.chifor.me` resolves from pods to Cloudflare public addresses
