@@ -18,13 +18,13 @@ import test_specpulse_hosted_identity as base  # noqa: E402  (a module import: i
 
 ROOT = base.REPO / "kubernetes/apps/specpulse-hosted"
 LAYERS = ("identity", "install", "app")
-# The standalone's build since 2026-12-20 20:55Z: SpecPulse main 1abd7ac5 (cchifor/specpulse#155, publish run 200209,
-# migrations to 0030). It contains the hosted login (#148, 76908a29) and the provision worker's start check (#154).
+# The standalone's build since ailab #2650: SpecPulse main f3175eb3 (cchifor/specpulse#181, #184, #186 to #188, #190,
+# #194, #195 and #198, publish run 208102, workspace migrations to 0036, identity migrations to 0002).
 # The install Job keeps its original digest, 1a3ff73e (the build of specpulse commit 00da414).
 # It is force-replaced on any template edit, so a new digest would re-run the
 # one-time installer. A re-run is a new Job name (docs/runbooks/specpulse-hosted.md, "Updating the image").
 IMAGE = ("registry.chifor.me/specpulse/specpulse@sha256:"
-         "80bb608e26fd88e580f7d373acedbc1b11b014752c24f705fdd5caeceb864792")
+         "534a11a7f7f84682d0a7c2fdde2550662cd3395deb7401bbdf756e430d580573")
 INSTALL_IMAGE = ("registry.chifor.me/specpulse/specpulse@sha256:"
                  "1a3ff73e93835d299431b24d44b477b6fb86c03f1c5d3b5831a4651bbe94b542")
 MODE_0440 = 0o440
