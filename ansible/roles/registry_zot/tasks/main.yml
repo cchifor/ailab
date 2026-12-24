@@ -25,6 +25,25 @@
     quiet: true
   loop: "{{ registry_zot_sync_dockerhub_prefixes }}"
 
+# The quay.io allowlist (ADR 0014; kubevirt/** for ADR 0049) under the same rules: non-empty, literal namespaces, none
+# that registry.chifor.me publishes itself.
+- name: Refuse an empty quay.io sync allowlist
+  ansible.builtin.assert:
+    that: registry_zot_sync_quay_prefixes | length > 0
+    fail_msg: registry_zot_sync_quay_prefixes is empty -- see defaults/main.yml.
+    quiet: true
+
+- name: Refuse a quay.io sync prefix that is a catch-all or matches a local namespace
+  ansible.builtin.assert:
+    that:
+      - item.split('/')[0] is match('^[a-z0-9][a-z0-9._-]*$')
+      - item.split('/')[0] not in registry_zot_local_namespaces
+    fail_msg: >-
+      registry_zot_sync_quay_prefixes entry {{ item | to_json }} would sync a namespace
+      registry.chifor.me publishes itself (or everything) -- see defaults/main.yml.
+    quiet: true
+  loop: "{{ registry_zot_sync_quay_prefixes }}"
+
 - name: Install packages (certbot DNS-01, htpasswd, ufw)
   ansible.builtin.apt:
     name:

@@ -182,6 +182,14 @@
       "minimumGroupSize": 2
     },
     {
+      "description": "Never update anything in the KubeVirt trees (kubernetes/apps/infrastructure/kubevirt and kubevirt-config; ADR 0049). upstream/ holds the v1.9.1 release assets byte for byte, their SHA-256 pinned in docs/relay-workers/runtime-pins.json; their `quay.io/kubevirt/virt-operator:v1.9.1` tag is replaced by the patches, and the patches pin every component to the digest the spike qualified. A Renovate bump of either would break the pin check (scripts/tests/test_kubevirt_flux.py) or move one component without the rest. A KubeVirt upgrade is a new reviewed vendoring of both files, new digests and a new qualification, in one PR.",
+      "matchFileNames": [
+        "kubernetes/apps/infrastructure/kubevirt/**",
+        "kubernetes/apps/infrastructure/kubevirt-config/**"
+      ],
+      "enabled": false
+    },
+    {
       "description": "Move the bpg/proxmox OpenTofu provider in EVERY module at once, as one PR that a human merges: kubernetes/infra (Talos CPs), runners, dev-workers, agent-nodes, reviewers, registry-lxc and the root tofu/ module, with the committed lockfiles (agent-nodes, reviewers). The versions.tf comments require one shared pin. Ungrouped, Renovate split the 0.127 bump: the five lockfile-less modules merged on 2026-12-19 (75dc361d) and the two with lockfiles followed a day later as #2525, so for a day the modules disagreed, and the merged constraints ran ahead of the locks actually applied on the workstation. A provider bump is only complete once tofu has been applied by hand on every stack, so this PR never auto-merges: `automerge` false for Renovate, and the `no-automerge` label so the PR reviewers hold it for a human (they merge on clean verdicts otherwise). No allowedVersions cap on purpose: the grouped PR is where the upgrade is decided. Grouping only couples updates proposed in the same run: as the five lockfile-less modules already say ~> 0.127, the FIRST grouped PR carries only agent-nodes and reviewers (the content of #2525); from the next provider release on it moves all seven. Operator-directed 2026-12-20; pinned by scripts/tests/test_renovate_config.py (test_proxmox_provider_moves_as_one_reviewed_group).",
       "matchManagers": [
         "terraform"

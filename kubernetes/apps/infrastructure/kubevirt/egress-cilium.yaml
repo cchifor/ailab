@@ -1,0 +1,73 @@
+# Default-deny egress for every pod in namespace `kubevirt` (ADR 0049), shipped in the same Flux Kustomization as the
+# Namespace, so no KubeVirt pod ever runs without it.
+#
+# Why: virt-handler runs on relay-worker-1, so this namespace has a pod on the relay-worker pool, and the pool rule
+# applies (docs/runbooks/relay-worker-capacity.md, "Pool rule: no workload before an egress policy"): its namespace
+# carries a default-deny egress CiliumNetworkPolicy that allows only DNS and the approved endpoints. Cilium runs
+# enable-policy=default with no clusterwide default deny, so a namespace without a policy is wide open: from the pool
+# node that means the LAN 192.168.0.0/23, every node address, cloud-power's hostNetwork WoL listener (:8127) and the NAS
+# storage IP 10.55.0.254. None of those is allowed below; neither is the internet. virt-handler is privileged with
+# hostPID but not hostNetwork, so it has a pod identity and this policy applies to it.
+#
+# Allowed, and nothing else:
+#   1. DNS: the CoreDNS pods (k8s-app=kube-dns), UDP and TCP 53. Socket LB is off, so a pod's query to the kube-dns
+#      ClusterIP is translated per packet before policy and matches these backends.
+#   2. The API server: the `kube-apiserver` entity, 443 and 6443. CIDR rules never match it under Cilium
+#      (apps/ci-rerun-watchdog/api-egress-cilium.yaml has the measurement).
+#   3. Any pod in this namespace: the component traffic upstream's own policy set describes (v1.9.1
+#      pkg/virt-operator/resource/generate/components/networkpolicy.go): virt-api to virt-operator, virt-controller,
+#      virt-handler and virt-api; virt-handler to virt-handler. KubeVirt v1.9.1 ships those policies but does not
+#      deploy them.
+#   4. virt-api to the virt-launcher pods, in any namespace (upstream's kubevirt-allow-virt-api-to-launchers): the
+#      second policy below, because it selects virt-api only.
+# Deliberately NOT allowed: virt-exportproxy to export servers in other namespaces (upstream's
+# kubevirt-allow-virt-exportproxy-communications egress). VMExport is unused; a VM export would need a reviewed rule.
+#
+# Egress only, on purpose. Ingress stays unenforced: the API server calls virt-api's admission webhooks, among them two
+# cluster-wide pods/eviction interceptors with failurePolicy Fail (record F4), and its aggregated API. An ingress rule
+# that missed the API server's source identity would fail every eviction in the cluster. Ingress hardening is a
+# separate, measured change.
+#
+# Spike finding F1 does not concern this namespace: a VM's masquerade traffic reaches Cilium as the untranslated
+# kube-dns ClusterIP, so the per-slot VM policy (a later Relay change, in the VM's own namespace) must also allow DNS to
+# that ClusterIP as a /32. Nothing here allows it, and nothing here admits VM traffic.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: kubevirt-egress
+  namespace: kubevirt
+spec:
+  endpointSelector: {}
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - { port: "53", protocol: UDP }
+            - { port: "53", protocol: TCP }
+    - toEntities: [kube-apiserver]
+      toPorts:
+        - ports:
+            - { port: "443", protocol: TCP }
+            - { port: "6443", protocol: TCP }
+    - toEndpoints:
+        - {}
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: kubevirt-virt-api-to-launchers
+  namespace: kubevirt
+spec:
+  endpointSelector:
+    matchLabels:
+      kubevirt.io: virt-api
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            kubevirt.io: virt-launcher
+          matchExpressions:
+            - key: k8s:io.kubernetes.pod.namespace
+              operator: Exists

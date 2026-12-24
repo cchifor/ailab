@@ -126,6 +126,10 @@ EXPECTED_LOCAL_PATHS = frozenset(
         # 2026-12-14 - hosted SpecPulse, phase 2: the install Job (after identity) and the app (after install).
         "./kubernetes/apps/specpulse-hosted/install",
         "./kubernetes/apps/specpulse-hosted/app",
+        # 2026-12-24 - ADR 0049: KubeVirt v1.9.1 for the relay-worker pool, the operator (with its namespace's egress
+        # policy) and, after it, the KubeVirt CR. Added deliberately.
+        "./kubernetes/apps/infrastructure/kubevirt",
+        "./kubernetes/apps/infrastructure/kubevirt-config",
     }
 )
 

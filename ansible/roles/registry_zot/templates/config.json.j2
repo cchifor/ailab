@@ -175,7 +175,7 @@
           "urls": ["https://quay.io"],
           "onDemand": true,
           "tlsVerify": true,
-          "content": [{ "prefix": "keycloak/**" }]
+          "content": [{% for p in registry_zot_sync_quay_prefixes %}{ "prefix": {{ p | to_json }} }{% if not loop.last %}, {% endif %}{% endfor %}]
         },
         {
           "urls": ["https://mcr.microsoft.com"],

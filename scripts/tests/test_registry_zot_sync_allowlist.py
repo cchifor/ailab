@@ -90,8 +90,28 @@ class RegistryZotSyncAllowlistTest(unittest.TestCase):
     def test_other_upstreams_unchanged(self):
         regs = {r["urls"][0]: [c["prefix"] for c in r["content"]]
                 for r in self.parsed["extensions"]["sync"]["registries"]}
-        self.assertEqual(regs["https://quay.io"], ["keycloak/**"])
+        # kubevirt/**: KubeVirt v1.9.1's components, pulled by digest (ADR 0049).
+        self.assertEqual(regs["https://quay.io"], ["keycloak/**", "kubevirt/**"])
         self.assertEqual(regs["https://mcr.microsoft.com"], ["playwright", "playwright/**"])
+
+    def test_quay_allowlist_follows_the_same_rules(self):
+        # tasks/main.yml asserts these at apply time, as for docker.io.
+        quay = [r for r in self.parsed["extensions"]["sync"]["registries"] if r["urls"] == ["https://quay.io"]]
+        self.assertEqual(len(quay), 1)
+        prefixes = [c["prefix"] for c in quay[0]["content"]]
+        self.assertTrue(prefixes)
+        self.assertEqual(prefixes, _load_defaults()["registry_zot_sync_quay_prefixes"])
+        for p in prefixes:
+            self.assertRegex(p.split("/", 1)[0], NAMESPACE_RE, f"{p!r}: namespace must be literal")
+            self.assertNotIn(p.split("/", 1)[0], LOCAL_NAMESPACES, f"{p!r} would sync a namespace we publish")
+
+    def test_kubevirt_is_mirrored_from_quay_only(self):
+        # registry.chifor.me/kubevirt/* must resolve to quay.io/kubevirt/* (the pinned digests), never to Docker Hub's
+        # kubevirt/* namespace: zot tries every registry whose content filter matches.
+        matching = [r["urls"][0] for r in self.parsed["extensions"]["sync"]["registries"]
+                    if any(c["prefix"] in ("kubevirt/**", "kubevirt") or c["prefix"].startswith("kubevirt/")
+                           for c in r["content"])]
+        self.assertEqual(matching, ["https://quay.io"])
 
 
 if __name__ == "__main__":

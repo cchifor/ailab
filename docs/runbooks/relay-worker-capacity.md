@@ -280,6 +280,11 @@ isolation from:
 S5 proves the policy: the WoL path must be refused both through the Service and through a node
 address, and `10.55.0.254` must be unreachable.
 
+KubeVirt's own namespace is one of these namespaces: virt-handler runs on the pool. Its policy ships in
+the same Flux Kustomization as the namespace (`kubernetes/apps/infrastructure/kubevirt/egress-cilium.yaml`,
+ADR 0049). It allows DNS, the API server, the namespace's own pods and virt-api to the launcher pods,
+and nothing else. Each VM's namespace still needs its own policy before its first VM.
+
 ## Rollback and evidence
 
 Before a VM exists, rollback can remove the opt-in configuration. Keep `.52` excluded from edge trust

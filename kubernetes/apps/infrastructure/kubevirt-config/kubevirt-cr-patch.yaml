@@ -1,0 +1,169 @@
+# JSON 6902 patch for the upstream KubeVirt CR in upstream/kubevirt-cr.yaml (v1.9.1, byte-exact). ADR 0049.
+# One reason per setting. The `test` ops pin upstream's shape: if it changes, the build fails instead of patching blind.
+# scripts/tests/test_kubevirt_flux.py applies these ops to the vendored file, checks every setting, and validates the
+# result against the pinned CRD's structural schema.
+#
+# Not set, on purpose, so the deny-by-default stays:
+#   - developerConfiguration.useEmulation: KubeVirt uses hardware KVM only (/dev/kvm from kvm_amd on relay-worker-1);
+#     a node without it is not schedulable for VMs. No software-emulation fallback.
+#   - permittedHostDevices and mediatedDevicesConfiguration: no host, PCI, USB or mediated device is permitted.
+#   - featureGates stays upstream's empty list: no Alpha gate is enabled, so HostDisk, HostDevices, Sidecar, Root,
+#     VirtIO-FS storage volumes, DownwardMetrics, VSOCK, CPUManager and the rest stay off.
+#   - customizeComponents stays upstream's empty object: no patch of any generated component.
+- op: test
+  path: /spec/configuration
+  value:
+    developerConfiguration:
+      featureGates: []
+    imagePullPolicy: IfNotPresent
+- op: test
+  path: /spec/customizeComponents
+  value: {}
+
+# Beta gates are ON by default in v1.9.1 (pkg/virt-config/featuregate/feature-gates.go IsEnabled). Every Beta gate is
+# disabled except the two this install needs:
+#   - NodeRestriction (kept): a virt-handler may only modify the objects of its own node, as the kubelet's
+#     NodeRestriction. Protective. Needs Kubernetes ServiceAccountTokenPodNodeInfo, GA since 1.32 (cluster: 1.35).
+#   - OptOutRoleAggregation (kept): required for roleAggregationStrategy Manual below.
+# Disabled, with the reason:
+#   - DeclarativeHotplugVolumes, ImageVolume, Snapshot, Template: disabled in the spike too (record, K1 bundle). No
+#     hotplug, the containerDisk path the spike qualified, no snapshots, no virt-template components.
+#   - GPUsWithDRA, HostDevicesWithDRA: device passthrough through DRA. Passthrough is forbidden (B1).
+#   - PasstBinding: a second pod-network binding. Masquerade only (B1).
+#   - PodSecondaryInterfaceNamingUpgrade, ExternalNetResourceInjection: secondary networks (Multus) and the RBAC
+#     virt-operator deploys for their resource injection. No Multus (B1).
+#   - LibvirtHooksServerAndClient: pre-migration hooks on the target launcher. No live migration.
+#   - WorkloadEncryptionSEV: AMD SEV guests. Not used.
+#   - KubevirtSeccompProfile: KubeVirt's own launcher seccomp profile, installed on the node. Not configured here; the
+#     spike's launcher ran without it. Enabling it is a separate, measured hardening change.
+#   - RebootPolicy, VmiMemoryOverheadReport: VMI fields and status the Relay renderer does not use.
+# The spike exercised none of the additionally disabled features, and a VM on this install is re-qualified before an
+# agent depends on it (ADR 0049).
+- op: add
+  path: /spec/configuration/developerConfiguration/disabledFeatureGates
+  value:
+    - DeclarativeHotplugVolumes
+    - ExternalNetResourceInjection
+    - GPUsWithDRA
+    - HostDevicesWithDRA
+    - ImageVolume
+    - KubevirtSeccompProfile
+    - LibvirtHooksServerAndClient
+    - PasstBinding
+    - PodSecondaryInterfaceNamingUpgrade
+    - RebootPolicy
+    - Snapshot
+    - Template
+    - VmiMemoryOverheadReport
+    - WorkloadEncryptionSEV
+# Every virt-launcher pod (every VM) gets this nodeSelector: a VM can only be scheduled onto the relay-worker pool,
+# whatever its own spec says. virt-handler runs only there anyway (spec.workloads below).
+- op: add
+  path: /spec/configuration/developerConfiguration/nodeSelectors
+  value:
+    ailab.io/relay-worker-pool: "true"
+# No live migration: a drain shuts the VM down instead of migrating it (as in the spike). With one pool node there is
+# no target, and migration traffic would need policy this install does not have.
+- op: add
+  path: /spec/configuration/evictionStrategy
+  value: None
+# The kubevirt.io:admin/edit/view ClusterRoles are NOT aggregated into the default admin/edit/view roles, so no existing
+# or future namespace admin gains VM rights by accident. KubeVirt verbs are granted explicitly, per Relay slot (fleet
+# parity threat model, pod-contract item 3).
+- op: add
+  path: /spec/configuration/roleAggregationStrategy
+  value: Manual
+# Pod network: masquerade only. Upstream defaults to `bridge` and permits it on the pod network; here a VM that asks
+# for bridge on the pod network is refused by virt-api, and one that names no binding gets masquerade.
+- op: add
+  path: /spec/configuration/network
+  value:
+    defaultNetworkInterface: masquerade
+    permitBridgeInterfaceOnPodNetwork: false
+# No common-instancetypes objects (cluster-wide instancetypes and preferences): the Relay renderer sets every VM's
+# resources explicitly, and the spike did not use them.
+- op: add
+  path: /spec/configuration/commonInstancetypesDeployment
+  value:
+    enabled: false
+
+# Control plane (virt-api, virt-controller, virt-exportproxy): the control-plane nodes, never the relay-worker pool or
+# the agent nodes (record F5). Setting nodePlacement replaces upstream's default (require control-plane OR master,
+# with their tolerations), so the control-plane toleration is restated. One term: every condition must hold.
+#
+# Two replicas of each, on different nodes (record F4: virt-api's two cluster-wide pods/eviction webhooks fail closed,
+# so one virt-api replica made every eviction in the cluster depend on one node). The PodDisruptionBudget is
+# virt-operator's own: it creates `<deployment>-pdb` with minAvailable = replicas - 1 for each of these Deployments
+# (v1.9.1 generate/components/deployments.go NewPodDisruptionBudgetForDeployment, SHA-256 in runtime-pins.json), so
+# `virt-api-pdb` has minAvailable 1. A second PDB from git would make every eviction of a virt-api pod fail.
+# `replicas` pins the count: without it, virt-api scales with the node count.
+# The anti-affinity term spreads each Deployment's own pods: `matchLabelKeys: [kubevirt.io]` adds the incoming pod's
+# kubevirt.io value (virt-api, virt-controller, ...) to the selector, so the three Deployments (six pods) can share
+# the three control-plane nodes while two pods of one Deployment never share a node. The selector key must differ
+# from the matchLabelKeys key (Kubernetes validation); every pod virt-operator deploys carries
+# app.kubernetes.io/managed-by=virt-operator (apply/reconcile.go injectOperatorMetadata).
+- op: add
+  path: /spec/infra
+  value:
+    replicas: 2
+    nodePlacement:
+      nodeSelector:
+        node-role.kubernetes.io/control-plane: ""
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: ailab.io/relay-worker-pool
+                    operator: NotIn
+                    values: ["true"]
+                  - key: ailab.io/agent-pool
+                    operator: NotIn
+                    values: ["true"]
+                  - key: node-role.kubernetes.io/control-plane
+                    operator: Exists
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/managed-by: virt-operator
+              matchLabelKeys:
+                - kubevirt.io
+              topologyKey: kubernetes.io/hostname
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+
+# virt-handler (the DaemonSet; spec.workloads applies to it, not to VMs): the relay-worker pool only, tolerating its
+# taint and nothing else. Matched by value: the agent nodes carry ailab.io/relay-worker-pool=false.
+- op: add
+  path: /spec/workloads
+  value:
+    nodePlacement:
+      nodeSelector:
+        ailab.io/relay-worker-pool: "true"
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: ailab.io/relay-worker-pool
+                    operator: In
+                    values: ["true"]
+                  - key: ailab.io/agent-pool
+                    operator: NotIn
+                    values: ["true"]
+                  - key: node-role.kubernetes.io/control-plane
+                    operator: DoesNotExist
+      tolerations:
+        - key: dedicated
+          operator: Equal
+          value: relay-worker
+          effect: NoSchedule
+
+# Deleting this CR while any VM exists is refused (stated explicitly; it is also upstream's default), so a stray prune
+# or delete cannot take running VMs with it.
+- op: add
+  path: /spec/uninstallStrategy
+  value: BlockUninstallIfWorkloadsExist

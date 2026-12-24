@@ -1,0 +1,148 @@
+# JSON 6902 patch for the upstream virt-operator Deployment in upstream/kubevirt-operator.yaml (v1.9.1, byte-exact,
+# SHA-256 pinned in docs/relay-workers/runtime-pins.json). ADR 0049.
+#
+# Each `test` op pins the upstream shape this patch was reviewed against: if upstream changes, `kustomize build` (CI's
+# manifest lint, and Flux) fails instead of patching the wrong field. scripts/tests/test_kubevirt_flux.py applies these
+# same ops to the vendored file and checks the result.
+- op: test
+  path: /spec/replicas
+  value: 2
+- op: test
+  path: /spec/template/spec/containers/0/name
+  value: virt-operator
+
+# Images: the zot mirror's transparent quay.io path (registry.chifor.me/kubevirt/* syncs from quay.io/kubevirt/*,
+# ansible/roles/registry_zot), by the digest the spike qualified (runtime-pins.json kubevirt.spike_bundle.components).
+- op: test
+  path: /spec/template/spec/containers/0/image
+  value: quay.io/kubevirt/virt-operator:v1.9.1
+- op: replace
+  path: /spec/template/spec/containers/0/image
+  value: registry.chifor.me/kubevirt/virt-operator@sha256:a8adf7b772e9ce0bf7e2ce889910fc41ebadf552c9dbe843e9b86641e34f5df9
+- op: test
+  path: /spec/template/spec/containers/0/env/0
+  value:
+    name: VIRT_OPERATOR_IMAGE
+    value: quay.io/kubevirt/virt-operator:v1.9.1
+- op: replace
+  path: /spec/template/spec/containers/0/env/0/value
+  value: registry.chifor.me/kubevirt/virt-operator@sha256:a8adf7b772e9ce0bf7e2ce889910fc41ebadf552c9dbe843e9b86641e34f5df9
+- op: test
+  path: /spec/template/spec/containers/0/env/1/name
+  value: WATCH_NAMESPACE
+- op: test
+  path: /spec/template/spec/containers/0/env/2
+  value:
+    name: KUBEVIRT_VERSION
+    value: v1.9.1
+# Every other image env that v1.9.1 pkg/virt-operator/util/config.go reads. An unset one makes the operator derive
+# `<registry>/<name>:v1.9.1`, a mutable tag. All of them, even for components this install never deploys (virt-template,
+# the synchronization controller), so no image of this install is ever pulled by tag.
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: VIRT_API_IMAGE
+    value: registry.chifor.me/kubevirt/virt-api@sha256:d341c751dbe632d183989cce78203a888293e0e2a32719f32461bd6273322485
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: VIRT_CONTROLLER_IMAGE
+    value: registry.chifor.me/kubevirt/virt-controller@sha256:75c94c787eec15458729848e00fe0b421ca8998c6219de8c2d3cae72ff0bd287
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: VIRT_HANDLER_IMAGE
+    value: registry.chifor.me/kubevirt/virt-handler@sha256:c23b635ea4aff7f0779c6c061c431da0469c7796255e6de90a5970236b5ea61b
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: VIRT_LAUNCHER_IMAGE
+    value: registry.chifor.me/kubevirt/virt-launcher@sha256:53e6d12197761cda653201f82e295ac6098d689a58bc2c68df0970c248d61fa6
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: VIRT_EXPORTPROXY_IMAGE
+    value: registry.chifor.me/kubevirt/virt-exportproxy@sha256:fe9a0a297e7b407c3a322c6f5fccba5313c668907c30cb0b80b8c51bcdea640a
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: VIRT_EXPORTSERVER_IMAGE
+    value: registry.chifor.me/kubevirt/virt-exportserver@sha256:76c01dca74921eb5fd74d00b82e77a60d58e8213c72d84cc66a3bc92679690b8
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: VIRT_SYNCHRONIZATIONCONTROLLER_IMAGE
+    value: registry.chifor.me/kubevirt/virt-synchronization-controller@sha256:5f3da789a7b7a4febb1ece9f4a085ceb73aabcd468af84563ea7b6809341eb10
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: GS_IMAGE
+    value: registry.chifor.me/kubevirt/libguestfs-tools@sha256:08df144de2a77ad8259f93df3dca7e13e73669651ce8fbe63f58c23e4fdd6427
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: PR_HELPER_IMAGE
+    value: registry.chifor.me/kubevirt/pr-helper@sha256:c7724681efa3297091d0ce0edf4fda52c062455fb83b76484499a46ae261f61d
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: SIDECAR_SHIM_IMAGE
+    value: registry.chifor.me/kubevirt/sidecar-shim@sha256:d48c6af64305c28de7e9a5509a11737b115cc0193f57f2a0f42faff85bebe5cd
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: VIRT_TEMPLATE_APISERVER_IMAGE
+    value: registry.chifor.me/kubevirt/virt-template-apiserver@sha256:27defde24b4a4705d6096a86d134df0dc324243b56be8f0c057e1882c6da338b
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: VIRT_TEMPLATE_CONTROLLER_IMAGE
+    value: registry.chifor.me/kubevirt/virt-template-controller@sha256:b45ac55de5fc9dbbee14974b45718c41eaed4d4979f92677dab3500598e33d22
+
+# Placement: the control-plane nodes, never the relay-worker pool or the agent nodes (record F5: in the spike the whole
+# control plane ran on relay-worker-1). Upstream requires control-plane OR master; here ONE term, so every condition
+# must hold. The pool and agent labels are matched by value (NotIn "true"): the agent nodes carry
+# ailab.io/relay-worker-pool=false. The two replicas must land on different nodes (upstream only prefers it).
+- op: replace
+  path: /spec/template/spec/affinity
+  value:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - key: ailab.io/relay-worker-pool
+                operator: NotIn
+                values: ["true"]
+              - key: ailab.io/agent-pool
+                operator: NotIn
+                values: ["true"]
+              - key: node-role.kubernetes.io/control-plane
+                operator: Exists
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - labelSelector:
+            matchLabels:
+              kubevirt.io: virt-operator
+          topologyKey: kubernetes.io/hostname
+- op: test
+  path: /spec/template/spec/nodeSelector
+  value:
+    kubernetes.io/os: linux
+# The control-plane role label as a nodeSelector too: nodeSelector is ANDed with the affinity above whatever is merged
+# into it later.
+- op: add
+  path: /spec/template/spec/nodeSelector/node-role.kubernetes.io~1control-plane
+  value: ""
+# Upstream's tolerations stay: CriticalAddonsOnly and the control-plane/master NoSchedule taints. No toleration for
+# `dedicated` (relay-worker or agent) is added, so the tainted pools stay out of reach.
+- op: test
+  path: /spec/template/spec/tolerations
+  value:
+    - key: CriticalAddonsOnly
+      operator: Exists
+    - effect: NoSchedule
+      key: node-role.kubernetes.io/control-plane
+      operator: Exists
+    - effect: NoSchedule
+      key: node-role.kubernetes.io/master
+      operator: Exists

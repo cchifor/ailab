@@ -1,0 +1,19 @@
+# KubeVirt v1.9.1, the KubeVirt CR (ADR 0049). Flux Kustomization `kubevirt-config` (clusters/ai/kubevirt.yaml), after
+# `kubevirt` has the CRD and a ready virt-operator.
+#
+# upstream/kubevirt-cr.yaml is the release asset, byte for byte
+# (https://github.com/kubevirt/kubevirt/releases/download/v1.9.1/kubevirt-cr.yaml), SHA-256 pinned in
+# docs/relay-workers/runtime-pins.json (kubevirt.upstream_manifests). Never edit it: every ailab setting is in
+# kubevirt-cr-patch.yaml, one reason per setting. This creates no VM.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - upstream/kubevirt-cr.yaml
+patches:
+  - path: kubevirt-cr-patch.yaml
+    target:
+      group: kubevirt.io
+      version: v1
+      kind: KubeVirt
+      name: kubevirt
+      namespace: kubevirt

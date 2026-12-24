@@ -1,7 +1,8 @@
 # Runbook: KubeVirt feasibility spike for Relay developer workers (operator-run; run 2026-11-09 to 11-10)
 
-**Status as of 2026-11-10: the spike has run. Result: pass, with one deviation the owner accepted
-(the S8 soak). KubeVirt has been removed.**
+**Status as of 2026-12-24: the spike has run (2026-11-09 to 11-10). Result: pass, with one deviation
+the owner accepted (the S8 soak). KubeVirt was removed afterwards. A Flux install of the same pins is in
+review (ADR 0049, below). Flux applies it on merge; until then the cluster has no KubeVirt.**
 - **What ran:** the operator ran S1–S9 on `relay-worker-1` (`192.168.0.52`, ai-node3, 12 vCPU,
   24 GiB memory, 200 GiB disk). Existing dev workers are unchanged.
 - **The record:** the [run record](../relay-workers/kubevirt-spike-record-2026-11-09.md) has the
@@ -20,16 +21,37 @@
   - The `developer_vm` headroom tier now covers the measured launcher request (ephemeral
     storage 30 Gi to 31 Gi).
   - Every other capability stays `pending` or `unsupported`.
-- **Before any KubeVirt install:** check cert-manager's cainjector headroom (record F15). #1701
-  raised its limit from 128 Mi to 256 Mi. Record F12 (disk I/O shared with cp3) is open: the
-  worker's disk has no I/O limit ([capacity runbook](relay-worker-capacity.md#disk-io-limits)).
-  Nothing here installs KubeVirt through Flux. The Relay plan gates its KubeVirt renderer on this
-  evidence (`docs/plans/2026-11-08-infrastructure-workers/plan.md`, phases 1 and 5).
+- **Flux install (2026-12-24, [ADR 0049](../decisions/0049-kubevirt-for-the-relay-worker-pool.md); in review, not
+  merged, and it needs the owner's decision and the operator's go):** KubeVirt v1.9.1 is installed through Flux,
+  with the K1 pins, every image by digest through the zot mirror:
+  - `kubernetes/apps/infrastructure/kubevirt`: the upstream operator manifest, byte for byte, plus the
+    `kubevirt` namespace's default-deny egress policy.
+  - `kubernetes/apps/infrastructure/kubevirt-config`: the KubeVirt CR.
+
+  Unlike the spike, virt-operator, virt-api, virt-controller and virt-exportproxy run on the control-plane nodes,
+  two replicas each on different nodes (record F4, F5). virt-handler alone runs on the pool. It creates no VM.
+  The VM namespace's own egress policy (with F1's kube-dns `/32`) is still required before the first VM. It
+  belongs to the Relay change that renders VMs.
+- **Before the install:**
+  - **cainjector headroom (record F15):** #1701 raised cert-manager's cainjector limit from 128 Mi to 256 Mi.
+    Checked again on 2026-12-24: 256 Mi in `cert-manager/helmrelease.yaml`, and 256 Mi on the live pod.
+  - **Record F12 (disk I/O shared with cp3):** the control-plane disks moved to the QNAP on 2026-11-20
+    ([ADR 0043](../decisions/0043-talos-control-plane-disks-on-qnap-nfs.md)). cp3 no longer shares
+    relay-worker-1's `local-lvm` disk, so the etcd coupling the spike measured is gone. The worker still shares
+    ai-node3's NVMe with two CI runners and has no I/O limit
+    ([capacity runbook](relay-worker-capacity.md#disk-io-limits)). Measure it once VMs run, and set a limit if
+    the runners suffer. QNAP maintenance is now control-plane maintenance (ADR 0043), and so it is KubeVirt
+    control-plane maintenance too.
+
+  The Relay plan gates its KubeVirt renderer on this evidence
+  (`docs/plans/2026-11-08-infrastructure-workers/plan.md`, phases 1 and 5).
 - **History:** the [rollout record](relay-worker-capacity.md#operator-rollout-record-2026-11-08)
   supersedes the initial failed preflight retained below. Capacity PRs #1675, #1676 and #1681 are
   merged; #1677 was closed as a duplicate of #1676.
 - **For any re-run:** the operator owns it. Install and verify the prescribed namespace egress
-  policy **before the first workload or VM**.
+  policy **before the first workload or VM**. Under the Flux install the `kubevirt` namespace already
+  carries its own (`kubernetes/apps/infrastructure/kubevirt/egress-cilium.yaml`). The workload
+  namespace still needs its own.
 
 This work is **new**. It does not revive the retired test pool (ADR 0037) or AgentForge (ADR 0041).
 Do not reuse their names, namespaces, node labels, LUNs, OpenBao paths or Gitea identities: no
@@ -181,7 +203,9 @@ It also has fresh reports from before S1, after S1 and after the removal.
 
 KubeVirt itself goes in its own namespace, `kubevirt`. It is installed by hand from the pinned K1
 manifests, not by Flux. If it is kept after the spike, a separate reviewed Flux PR adds it with the
-same pins.
+same pins. That PR is [ADR 0049](../decisions/0049-kubevirt-for-the-relay-worker-pool.md). Once it is
+merged, a re-run uses the Flux install and does not apply the K1 operator bundle by hand. KubeVirt
+supports one install per cluster.
 
 **Bounds:**
 - **Guest:** 4 vCPU and 8 GiB memory. The guest must not be overcommitted. Set
@@ -514,9 +538,15 @@ the next soak, decide whether a leader change or restart wave counts only when t
 worker's disk lost leadership, or had a WAL fsync over 1 s in the same 10 minutes. See the
 [run record](../relay-workers/kubevirt-spike-record-2026-11-09.md) for why both soak runs stopped.
 
-While the dedicated node is down, KubeVirt's control plane is down with it (virt-api,
-virt-controller and virt-operator run only there): VMI status stays stale until the node
-returns, and cluster-wide evictions fail (see the blast-radius note under the spike bundle).
+In the spike, KubeVirt's control plane went down with the dedicated node (virt-api,
+virt-controller and virt-operator ran only there): VMI status stayed stale until the node
+returned, and cluster-wide evictions failed (see the blast-radius note under the spike bundle).
+The Flux install ([ADR 0049](../decisions/0049-kubevirt-for-the-relay-worker-pool.md)) runs that
+control plane on the control-plane nodes instead, two replicas each on different nodes, with
+virt-operator's `virt-api-pdb` (minAvailable 1). While the pool node is down, only its VMs and its
+virt-handler are down, and evictions elsewhere keep working. Evictions now fail only if both virt-api
+replicas are down. The control-plane nodes' disks are on the QNAP (ADR 0043), so a QNAP outage stops
+KubeVirt's control plane together with etcd.
 
 Recover a wedged node the way ADR 0037 describes: a `qm reset` of that node only. Do not run
 `talosctl reboot` on it.

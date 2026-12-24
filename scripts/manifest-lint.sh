@@ -75,7 +75,12 @@ KUBECONFORM_IMAGE="ghcr.io/yannh/kubeconform:v0.6.7@sha256:0925177fb05b44ce18574
 #   the opaque `tep-dw*-token` Secrets of the since-retired testpool tree, ADR 0037) — accepted,
 #   since kubeconform has no way to skip only the encrypted ones. Revisit if kubeconform ever grows
 #   a per-document skip.
-SKIP_ARGS=(-skip Secret)
+#
+#   kubevirt.io/v1/KubeVirt (2026-12-24, ADR 0049) — the datreeio catalog's KubeVirt schema predates the pinned v1.9.1
+#   CRD: -strict refused `developerConfiguration.disabledFeatureGates`, a v1.9.1 field. Skipped by GVK, so only that
+#   one kind. The CR is validated against the PINNED CRD's own structural schema instead (vendored in
+#   kubernetes/apps/infrastructure/kubevirt/upstream/, SHA-256 pinned): scripts/tests/test_kubevirt_flux.py.
+SKIP_ARGS=(-skip Secret,kubevirt.io/v1/KubeVirt)
 
 "$PY" --version
 

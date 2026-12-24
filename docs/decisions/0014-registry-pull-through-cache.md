@@ -30,7 +30,9 @@ into any Dockerfile `FROM` line (images stay portable; local dev is unaffected).
    serves each upstream at the exact requested path (`/v2/library/python/...`, `/v2/keycloak/...`,
    `/v2/playwright/...`) — which is what a Docker daemon `registry-mirrors` and a BuildKit
    `[registry."docker.io"] mirrors` require:
-   - `quay.io` → `keycloak/**`
+   - `quay.io` → `keycloak/**`, and since 2026-12-24 `kubevirt/**` (ADR 0049: the KubeVirt v1.9.1 components,
+     which the cluster pulls by digest). The list is `registry_zot_sync_quay_prefixes`, asserted at apply time
+     like the docker.io allowlist.
    - `mcr.microsoft.com` → `playwright`, `playwright/**`
    - `registry-1.docker.io` → `library/**`, `nginxinc/**`  (no global `**` — avoids flat-namespace
      ambiguity across upstreams)

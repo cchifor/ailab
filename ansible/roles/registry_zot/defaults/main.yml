@@ -126,8 +126,8 @@ registry_zot_manage_ufw: true
 # Images are served at the TRANSPARENT upstream path (registry.chifor.me/v2/library/python/... etc),
 # which is what a Docker daemon `registry-mirrors` and a BuildKit `[registry."docker.io"] mirrors`
 # require — proven end-to-end by cchifor/platform's scripts/ci/verify-registry-mirror.sh.
-# Prefix layering (config.json.j2): quay.io (keycloak/**) and mcr (playwright*) keep SPECIFIC
-# prefixes and are listed FIRST; docker.io is listed LAST with the explicit allowlist below.
+# Prefix layering (config.json.j2): quay.io (registry_zot_sync_quay_prefixes) and mcr (playwright*) keep
+# SPECIFIC prefixes and are listed FIRST; docker.io is listed LAST with the explicit allowlist below.
 # See docs/decisions/0014-registry-pull-through-cache.md.
 #
 # docker.io is an ALLOWLIST, NEVER "**" (ailab#420; recurred 2026-09-26). A "**" catch-all also
@@ -187,7 +187,19 @@ registry_zot_sync_dockerhub_prefixes:
   - "velero/**"
   - "verdaccio/**"
 
-# Namespaces CI/agents PUSH to this registry. None may appear in the sync allowlist above — the
+# quay.io is an allowlist too, for the same reason (literal namespaces, never "**"):
+#   - keycloak/**: the Keycloak images (ADR 0014).
+#   - kubevirt/**: KubeVirt v1.9.1 for the relay-worker pool (ADR 0049). The cluster pulls every component BY DIGEST
+#     from registry.chifor.me/kubevirt/<name>@sha256:... (kubernetes/apps/infrastructure/kubevirt); zot syncs a
+#     digest reference on demand like a tag. Docker Hub's kubevirt/* namespace is NOT mirrored (not in the docker.io
+#     list above), so registry.chifor.me/kubevirt/* can only ever be quay.io's.
+# A change here changes `sync`, which is not on the reload allowlist: applying it RESTARTS zot (an outage; see
+# docs/runbooks/registry-cache.md "Reload or restart"). Apply it in a quiet window, with the retention dry run first.
+registry_zot_sync_quay_prefixes:
+  - "keycloak/**"
+  - "kubevirt/**"
+
+# Namespaces CI/agents PUSH to this registry. None may appear in a sync allowlist above — the
 # role fails the play if one does (tasks/main.yml).
 registry_zot_local_namespaces:
   - strive

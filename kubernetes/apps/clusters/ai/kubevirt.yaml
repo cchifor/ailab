@@ -1,0 +1,56 @@
+# KubeVirt v1.9.1 for the relay-worker pool (ADR 0049): a cluster-wide, privileged operator. Two DEDICATED Flux
+# Kustomizations, the cert-manager / cert-manager-config and metallb / metallb-config split:
+#   - `kubevirt`: the upstream operator manifest (CRD, RBAC, Namespace, virt-operator) and the namespace's egress
+#     policy. dependsOn `infrastructure`: cert-manager's cainjector watches every CRD and OOMed at 128 Mi when KubeVirt
+#     added its CRDs (spike record F15); infrastructure carries its 256 Mi limit (#1701), so that is reconciled first.
+#     wait: true, so the CRD is Established and both virt-operator replicas are Ready before the CR is applied.
+#   - `kubevirt-config`: the KubeVirt CR. virt-operator then deploys virt-api, virt-controller, virt-exportproxy (on
+#     the control-plane nodes) and virt-handler (on relay-worker-1). The health check waits for KubeVirt's own
+#     Available condition, i.e. the whole install rolled out, virt-handler included.
+# Neither creates a VM. The CRD and the Namespace are prune-disabled (infrastructure/kubevirt/kustomization.yaml):
+# removing these files does not uninstall KubeVirt; ADR 0049 has the ordered removal.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: kubevirt
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 2m
+  timeout: 10m
+  dependsOn:
+    - name: infrastructure
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  path: ./kubernetes/apps/infrastructure/kubevirt
+  prune: true
+  wait: true
+---
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: kubevirt-config
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 2m
+  # First install: virt-operator's install-strategy Job, then virt-api, virt-controller and virt-exportproxy, then
+  # virt-handler and its image pulls through the zot mirror (first pulls sync from quay.io on demand).
+  timeout: 20m
+  dependsOn:
+    - name: kubevirt
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  path: ./kubernetes/apps/infrastructure/kubevirt-config
+  prune: true
+  wait: true
+  # kstatus does not know the KubeVirt CR. Require virt-operator's own verdict: phase Deployed and Available=True.
+  # No `failed` expression: Degraded/Progressing flap during a rollout, and fail-fast would abort on a transient.
+  healthCheckExprs:
+    - apiVersion: kubevirt.io/v1
+      kind: KubeVirt
+      current: >-
+        has(status.phase) && status.phase == 'Deployed' && has(status.conditions) &&
+        status.conditions.exists(e, e.type == 'Available' && e.status == 'True')
