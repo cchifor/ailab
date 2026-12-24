@@ -124,12 +124,18 @@ kubectl --context admin@ai -n specpulse exec deploy/specpulse -c specpulse -- sh
 - If the site has none, the first line is `missing None None None` and the
   second command answers that there is no such file. That is the state of a
   site without a release policy, not a fault of the roll.
+- `unreadable None None None`: the file is there and could not be read, or it
+  changed during the read at three passes in a row. `oversize None None None`:
+  the file is over 65,536 bytes. Like `missing`, both describe the file and not
+  the roll.
 - `None` for the time is right on this site. Only `specpulse worker` writes it,
   and this site runs `serve` alone. Nothing here reads the row.
 - The seeded row, `unknown None None None`, is right only for a few seconds:
   the server writes the row before it serves, and looks again every 5 seconds
-  if the database was busy then. If it stays, the server's log has a line that
-  starts with `release policy:`.
+  if the database was busy then. If it stays for more than five minutes, the
+  server's log has a line that starts with `release policy:`. A failure other
+  than a busy database is logged at its first pass, a busy database only after
+  60 passes in a row.
 
 Ask the switch as in the section of #197: the first line must be `not stopped`,
 and `triggers: intact` must follow. Then verify readiness, the pinned image and
@@ -231,6 +237,10 @@ to `kustomization.yaml` does exactly that. The previous digest is
   then empty as before.
 - A stopped database needs no resume before this rollback: both images have the
   `specpulse work` commands.
+- One command of that image refuses on a database at 0038. Its
+  `specpulse history clear` exits 2 and changes nothing, with
+  `error: table release_policy_file is not classified for the history clear`.
+  It works again when this release or a later one is pinned.
 
 Keep 0038, the 35Gi PVC, the keyring and the saved policy.
 
