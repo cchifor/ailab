@@ -530,9 +530,32 @@ images:
   # at 0037, and cannot restore a backup taken on 0037.
   # Previous image (infrastructure #2650, publish run 208102, main f3175eb3dd17ff8fcb5922888e33288dd4af6b9a,
   # includes #195, #198, schema 0036) sha256:534a11a7f7f84682d0a7c2fdde2550662cd3395deb7401bbdf756e430d580573
+  #
+  # This release (main e7f24f84, image digest prefix 2aecf021) adds application #205 (`serve --role` and
+  # `specpulse worker`; the chart passes no role, so `serve` runs the pages and the scheduler as before), #209 (an
+  # init container of its own for the migrations), #210 (an index batch is written in one call per table; the same
+  # rows in the same order), #212 (the Metrics MCP's two time limits have names; the same values) and #215 (the
+  # Metrics MCP review page follows a System theme, and one stderr line names the check that refused a request; its
+  # fresh sign-in is for the hosted site only). #185 is documents only. No migration: the schema stays 0037. No new
+  # setting, dependency, environment variable or Secret key.
+  # manifests.yaml changes: the init container `migrate` (`specpulse migrate --db /data/specpulse.db`) stands between
+  # `backup` and `github-token`, and checksum/scripts follows a comment in backup.sh. The image override below covers
+  # all five containers: prepare, backup, migrate, github-token and the server.
+  # `migrate` has no patch here, on purpose. Its limit, 768Mi, is the chart's limit for the server, under which the
+  # chart's migrations ran. The 2Gi patch below is for analysis runs, which `migrate` does not do. Until this release
+  # the migrations of this site ran under less: `specpulse secret set` migrates first, so the `github-token` container
+  # (192Mi) applied them before `serve` started. If a later release needs more, use a JSON patch with a `test` op on
+  # the container's name, as the retention patch below does: a strategic merge that names an init container moves it.
+  # Checks and rollback: docs/runbooks/specpulse.md.
+  # The previous image starts and runs on a database that this image has used, and either image restores a backup
+  # taken on 0037. For a rollback re-pin the digest below. manifests.yaml may stay: the previous image has the same
+  # `specpulse migrate` command. With the older manifests.yaml `migrate` is gone, and pending migrations are applied
+  # by `github-token` and `serve` again, as before this release. Between these two images none is pending.
+  # Previous image (infrastructure #2652, publish run 208399, main 9f8441f83dd4c8d7d66e23d3b98c327049192bd6,
+  # includes #197, #206, schema 0037) sha256:847565644080a89a651fd3f22e8c8e1c5619d5db4425e7ecd6f52fa6b8998220
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:847565644080a89a651fd3f22e8c8e1c5619d5db4425e7ecd6f52fa6b8998220 # publish run 208399, main 9f8441f83dd4c8d7d66e23d3b98c327049192bd6, includes #197, #206, schema 0037
+    digest: sha256:2aecf02152cd0b8567392f78becd6322fe6800faf6792d15b47bdce63d9cfa4b # publish run 209596, main e7f24f84cfa46e1066907ccd486dad01fbeebd25, includes #205, #209, #210, #212, #215, schema 0037
 patches:
   # The private edge overwrites both forwarded headers. Keep the rendered NetworkPolicy
   # selecting the edge namespace AND edge-proxy labels, so only those pods can reach port 8000.
