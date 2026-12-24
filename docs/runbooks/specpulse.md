@@ -60,16 +60,23 @@ replaces that release's digest.
   Incomplete tabs are gone. On every page a help tip opens only for a pointer
   that moves onto its button.
 - #198 adds totals of floating-point amounts in Python where they are stored
-  or compared with a budget. Its pull request names the two totals whose last
-  bits can differ from the former aggregates.
+  or compared with a budget. It rewrites no stored figure. Two totals can
+  differ from the former aggregates in their last bits: the spend of a run,
+  when a lost call is charged to the run among its own calls, and the cost
+  the seats report, when the run's calls differ in cache, model or seat. Both
+  are next computed in the next run, where the spend is compared with the
+  budget by `<=`. Pages show amounts to the cent.
 
 No migration: the schema stays `0036_row_ids`. The chart and `manifests.yaml`
 are unchanged, and there is no new setting or Secret key.
 
 Use `no-automerge` to hold the merge. **Immediately before allowing merge**,
-make the capacity checks above and confirm that Recreate will stop the only
-scheduler, that no analysis, lease, pending request, job or unsettled call is
-active and that no `/data/restore.db` is staged.
+make the capacity checks of **Update to a new specpulse release**, above
+(`kubectl -n specpulse get pvc specpulse-data` and `df -h /data` in the web
+container). Confirm that Recreate will stop the only scheduler, that no
+analysis, lease, pending request, job or unsettled call is active and that no
+`/data/restore.db` is staged. Note the **Cost** that **Runs** shows for the
+newest finished run.
 
 Run the read-only check of the next section on the web pod before the merge
 and again after startup: the `kubectl ... exec` block that prints the newest
@@ -80,19 +87,29 @@ name in `schema_migrations` and one line each for `run_feature_sets` and
   both tables is `id`.
 - The three values of each table's line (the row count, the largest row
   number and the digest) are the same before and after. This release has no
-  migration and rewrites no row. Compare before the next run starts: a run
-  adds rows, and the digest then differs by design.
+  migration and rewrites no row.
+- A run or a validation that starts after the roll adds rows, and the digest
+  then differs by design. Accept a difference only if the row count and the
+  largest row number have both grown and a run or a validation that started
+  after the roll is shown. Any other difference is a failure: a smaller count
+  or largest number, or another digest with the same count. Start no run
+  then; the copy that the `backup` init container took at this roll holds the
+  rows as they were.
 
 After startup verify readiness, the pinned image and the sign-in page. In
 **Quality**, **Feature sets** must open ordered by **Score**, its last column,
 and a click on another column heading must sort by that column. **Quality
 over time** must show six pinned sets where the period has at least six
-scored sets.
+scored sets. For #198, **Runs** must show the noted **Cost** for the same run:
+that page's total is not one of the changed ones, and a changed total can
+differ only past the cent.
 
 For an application rollback repeat the idle and capacity checks and restore
-only the `digest` line, including its provenance comment, for
-`REGISTRY_PLACEHOLDER/specpulse/specpulse` from infrastructure #2647
-(`694746aba32bbba787c78c4e9baea83ca8b79502`). The previous digest is
+the `images` entry for `REGISTRY_PLACEHOLDER/specpulse/specpulse` as
+infrastructure #2647 (`694746aba32bbba787c78c4e9baea83ca8b79502`) left it:
+the `digest` line with its provenance comment, and without the comment block
+that this release added above the entry (from "This release adds application
+#195" to the previous image's digest). The previous digest is
 `sha256:5dbffbe60f1c0ca2aea6106813bf123187a80f25d590887003f5519877b52bf0`.
 Both images hold the same migration files, so either starts on the database
 and either restores a backup taken on 0036. Keep 0036, the 35Gi PVC, the
