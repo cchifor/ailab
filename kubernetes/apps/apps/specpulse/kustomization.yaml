@@ -553,9 +553,27 @@ images:
   # by `github-token` and `serve` again, as before this release. Between these two images none is pending.
   # Previous image (infrastructure #2652, publish run 208399, main 9f8441f83dd4c8d7d66e23d3b98c327049192bd6,
   # includes #197, #206, schema 0037) sha256:847565644080a89a651fd3f22e8c8e1c5619d5db4425e7ecd6f52fa6b8998220
+  #
+  # This release (main ee72b95f, image digest prefix 92f28a6c) adds application #208 (a copy of the release policy
+  # file in the database, for a web process that will run without the data volume; `serve` without a role, as on
+  # this site, still reads the file itself and copies it into the new table) and #219 (the Quality page's Security
+  # column is a percentage per feature set, from the security scan reports that the analysed repository's CI
+  # already publishes; a set that was not scanned shows a dash that says so). One migration, 0038_release_policy:
+  # a new table with one row, seeded `unknown`; no existing table is rebuilt. No new setting, dependency,
+  # environment variable or Secret key. The chart and manifests.yaml are unchanged.
+  # #219 at run time: during an analysis, on a Validation refresh and in the idle check, the server lists the CI
+  # runs of the analysed commit with the stored GitHub token and downloads at most two scan artifacts per try, of
+  # at most 32 MiB each, with no new request after 20 seconds. After the roll the idle check revisits the analyses
+  # of the last 31 days by itself: 32 commits at most, one per pass, each at most every six hours. It calls no
+  # model and starts no run. Checks and rollback: docs/runbooks/specpulse.md.
+  # Keep 0038 for an image rollback. The previous image starts and runs on a database already at 0038 and ignores
+  # the scan results stored with an analysis. It cannot restore a backup taken on 0038.
+  # Previous image (infrastructure #2656, publish run 209596, main e7f24f84cfa46e1066907ccd486dad01fbeebd25,
+  # includes #205, #209, #210, #212, #215, schema 0037)
+  # sha256:2aecf02152cd0b8567392f78becd6322fe6800faf6792d15b47bdce63d9cfa4b
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:2aecf02152cd0b8567392f78becd6322fe6800faf6792d15b47bdce63d9cfa4b # publish run 209596, main e7f24f84cfa46e1066907ccd486dad01fbeebd25, includes #205, #209, #210, #212, #215, schema 0037
+    digest: sha256:92f28a6c40db02f1b2e3a38f583ae42436af219d689529b56ac9d229ad56b0e4 # publish run 209714, main ee72b95f17650c297d624bbc43b817e8f1510504, includes #208, #219, schema 0038
 patches:
   # The private edge overwrites both forwarded headers. Keep the rendered NetworkPolicy
   # selecting the edge namespace AND edge-proxy labels, so only those pods can reach port 8000.

@@ -51,6 +51,147 @@ Keep backup retention and any separately saved copies intact.
 5. Open the PR. Flux rolls it as a Recreate. The `backup` init container copies the database, then the `migrate` init
    container applies the migrations, and only then does the server start.
 
+### Deploy the release policy's copy and Security from scan reports (application #208 and #219)
+
+Roll this only after the migrations' own init container, the next section, is
+live. The image (specpulse main `ee72b95f`, digest prefix `92f28a6c`) is that
+release plus these two changes, and the pin replaces that release's digest.
+
+- #208 keeps a copy of the release policy file in the database, for a web
+  process that will run without the data volume. This site runs `serve` without
+  a role, so it still reads the file itself, `/data/specpulse.db.release.json`,
+  and answers from it as before. It also copies the file into the new table,
+  once before it serves and again when the file changes.
+- #219 makes the Quality page's Security column a percentage per feature set,
+  from the security scan reports that the analysed repository's CI already
+  publishes. A set with no reported issue scores 100. A set that was not scanned
+  shows a dash that says so.
+
+One migration, `0038_release_policy`. It creates the table
+`release_policy_file` with one row, seeded as `unknown`. It rebuilds and
+rewrites no existing table, so it needs neither time nor space worth planning
+for.
+
+There is no new setting, dependency, environment variable or Secret key. The
+chart and `manifests.yaml` are unchanged: only the `digest` line and its comment
+change.
+
+Use `no-automerge` to hold the merge. **Before the merge**, follow steps 1 to 6
+of the next section as they stand: the capacity checks, the idle checks, the
+ten minutes' notice, the restore point with its name and SHA-256 noted in the
+pull request, the read-only check, and the repeat of steps 1 and 2 immediately
+before the merge. The first line of the read-only check must be
+`0037_work_state`. "Keep the restore point" of that section holds here too: if
+this roll fails, revert the pull request first and let nothing else create a
+pod.
+
+**While the pod starts**, use the four commands of the next section. The four
+init containers are the same, each with the pinned digest. The log of `migrate`
+is one line:
+
+```text
+applied: 0038_release_policy
+```
+
+`database is up to date` is wrong in this roll: the database was already at
+0038, so find out what applied it. Any other name beside 0038 is wrong too.
+
+**After startup** run the read-only check again.
+
+- The first line is `0038_release_policy`.
+- The three values of each table's line are the noted ones: the migration
+  rewrites no row of them. Compare before the next run starts.
+
+Then read the new row. It prints the state, the length of the copy, the first
+twelve characters of its SHA-256 and the time a worker last looked, and never
+the policy itself:
+
+```sh
+kubectl --context admin@ai -n specpulse exec -i deploy/specpulse -c specpulse -- python - <<'PY'
+import sqlite3
+db = sqlite3.connect("file:/data/specpulse.db?mode=ro", uri=True)
+print(*db.execute("SELECT state, length(body), substr(sha256, 1, 12), seen_at"
+                  " FROM release_policy_file WHERE id = 1").fetchone())
+db.close()
+PY
+kubectl --context admin@ai -n specpulse exec deploy/specpulse -c specpulse -- sh -c 'sha256sum /data/specpulse.db.release.json | cut -c1-12'
+```
+
+- If the site has a release policy file, the first line is `present`, a
+  length, twelve characters and `None`. The twelve characters are the ones the
+  second command prints: the copy is the file. This file is not the saved
+  policy of Metrics MCP.
+- If the site has none, the first line is `missing None None None` and the
+  second command answers that there is no such file. That is the state of a
+  site without a release policy, not a fault of the roll.
+- `None` for the time is right on this site. Only `specpulse worker` writes it,
+  and this site runs `serve` alone. Nothing here reads the row.
+- The seeded row, `unknown None None None`, is right only for a few seconds:
+  the server writes the row before it serves, and looks again every 5 seconds
+  if the database was busy then. If it stays, the server's log has a line that
+  starts with `release policy:`.
+
+Ask the switch as in the section of #197: the first line must be `not stopped`,
+and `triggers: intact` must follow. Then verify readiness, the pinned image and
+the sign-in page, and open the dashboard and **Runs**. What the site answers
+about a release is what it answered before the roll: it reads the file.
+
+**What #219 does by itself after the roll.** Nobody has to start anything.
+
+- It reads at three moments: during an analysis, on a Validation refresh, and in
+  the idle check, the pass the scheduler makes while no analysis runs.
+- One try lists the CI runs of the analysed commit with the stored GitHub token,
+  the same reads the CI evidence already makes, and downloads at most two scan
+  artifacts of at most 32 MiB each. It starts no request after 20 seconds, and
+  the idle check gives one pass 30 seconds. On this site's repository one report
+  is about 3 MB.
+- The idle check revisits the analyses that finished between an hour and 31
+  days ago, the newest of each commit and 32 commits at most, one per pass and
+  each at most every six hours. It did so before this release, for the CI
+  results; now the same visit looks for the scan report too. So within six
+  hours of the roll each of them was asked once.
+  A report that was read is stored with its analysis and never fetched again.
+  A commit without a report is asked again at that pace while it is recent.
+- A stored result makes the scheduler calculate that analysis's Quality figures
+  again, one analysis per tick, from what the database already holds.
+- It calls no model and starts no run. It keeps counts only: no finding text,
+  code or package name. A fault in it is contained and never fails an analysis.
+
+So the Security column fills in by itself, the newest analysis within six
+hours. Until then it shows a dash with "Not scanned: no security scan report
+was found for this revision". A failed read is not logged: it is tried again at
+the next pass. If every set still shows that dash a day later, check that the
+stored token still reads the repository's Actions runs and artifacts. The CI
+results on the Validation page come through the same reads.
+
+**For an application rollback when the pod runs**, repeat the idle and capacity
+checks and restore only the `digest` line, including its provenance comment, for
+`REGISTRY_PLACEHOLDER/specpulse/specpulse` from infrastructure #2656. The
+previous digest is
+`sha256:2aecf02152cd0b8567392f78becd6322fe6800faf6792d15b47bdce63d9cfa4b`.
+`manifests.yaml` stays: it did not change.
+
+- That image starts and runs on a database that is already at 0038. Its
+  `migrate` applies only its own unapplied files and prints
+  `database is up to date`, and it never reads `release_policy_file`.
+- It ignores the scan results stored with an analysis. Security figures that
+  this release calculated stay until that analysis is calculated again, and are
+  then empty as before.
+- A stopped database needs no resume before this rollback: both images have the
+  `specpulse work` commands.
+
+Keep 0038, the 35Gi PVC, the keyring and the saved policy.
+
+**Database recovery is separate, as for the earlier migrations.** Before it
+takes a staged `/data/restore.db`, an image compares the copy's migration
+history with its own files, and the previous image refuses a history that names
+`0038_release_policy`. So after a rollback, a backup taken on 0038 cannot be
+restored until this release (publish run 209714) or a later image is pinned
+again. A backup taken on 0037, the restore point of this roll included, can be
+restored by either image; this release then applies 0038 at its next start. A
+restore through the chart resets the row to `unknown`, and the server brings it
+up to date again before it serves.
+
 ### Deploy the migrations' own init container (application #209, with #205, #210, #212 and #215)
 
 Roll this only after the switch that stops new work, the next section, is
