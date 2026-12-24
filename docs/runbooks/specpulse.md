@@ -30,12 +30,15 @@ for the bound capacity and filesystem to grow. Allow space for a full checked co
 and another after rotation for rollback. When reverting an image pin, keep the 35Gi request.
 Kubernetes cannot shrink this volume.
 
-Check capacity again when the database reaches 3.75 GiB or other usage increases. At 35Gi with
-the observed overhead, roughly 30 GiB is available for the database, five retained copies and one
-copy in progress. Seven full copies of a 4.3 GiB database would exceed that estimate. Use actual
+Check capacity again when the database reaches 3.75 GiB or other usage increases. Since
+2026-12-24 the backups keep three rotating copies, not five (owner decision; the retention patch in
+`kustomization.yaml` sets `SPECPULSE_BACKUP_KEEP=3` for the init container, the server container
+and the Velero hook). Velero's daily pre-backup hook (about 02:13Z) also makes a rotating copy, so
+expect three copies at any time. At 35Gi with the observed overhead, roughly 30 GiB is available for
+the database, three retained copies, the separately saved copies and one copy in progress. Use actual
 free bytes and file sizes for the decision. Verify that the next copy fits before pruning and that
 free bytes plus any space reclaimed by that rotation exceed twice the database size for a
-subsequent rollback. Count the oldest rotating copy only when five copies are already retained.
+subsequent rollback. Count the oldest rotating copy only when three copies are already retained.
 If either check fails, defer replacement and arrange an owner-approved capacity increase.
 Keep backup retention and any separately saved copies intact.
 
@@ -352,12 +355,12 @@ read-only and immutable (`--at-rest`: no lock, no other file created) and refuse
 `-journal` beside it.
 
 1. Check that no analysis is running (**Runs**), and the backup space as in "Update to a new specpulse release". A new
-   copy rotates out the oldest of the five.
+   copy rotates out the oldest of the three.
 2. Make a checked backup copy (the pod's own backup script):
 
    ```sh
    kubectl --context admin@ai -n specpulse exec deploy/specpulse -c specpulse -- \
-     env SPECPULSE_DB=/data/specpulse.db SPECPULSE_BACKUP_DIR=/data/backups SPECPULSE_BACKUP_KEEP=5 \
+     env SPECPULSE_DB=/data/specpulse.db SPECPULSE_BACKUP_DIR=/data/backups SPECPULSE_BACKUP_KEEP=3 \
      SPECPULSE_BACKUP_LOCK_WAIT=60 sh /opt/specpulse/scripts/backup.sh
    ```
 
