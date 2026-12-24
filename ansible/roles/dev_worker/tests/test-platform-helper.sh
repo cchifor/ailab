@@ -236,7 +236,15 @@ grep -q 'dev_worker_platform_fields_present' "$TASKS" || fail "openbao.yml must 
 # grepping for "cacheable" would fail on its own documentation.
 grep -qE '^\s*cacheable:\s*(true|yes)' "$TASKS" && fail "the pre-flight fact must NOT be cacheable (it must be re-derived every run)"
 grep -q 'src: platform$' "$TASKS" || fail "openbao.yml must install the platform helper"
-grep -q 'postgresql-client' "$PACKAGES" || fail "packages.yml must install postgresql-client (platform psql needs it)"
+# packages.yml installs the manifest's apt list (files/tool-manifest.json), so the package is checked there:
+# an apt entry of packages.yml, and packages.yml installs that list.
+grep -q 'dev_worker_base_packages' "$PACKAGES" || fail "packages.yml must install the manifest's apt list (dev_worker_base_packages)"
+"$PY" - "$ROLE/files/tool-manifest.json" <<'PY' || fail "the tool manifest must install postgresql-client through packages.yml (platform psql needs it)"
+import json, sys
+tool = json.load(open(sys.argv[1], encoding="utf-8"))["tools"].get("postgresql-client") or {}
+ok = tool.get("task_file") == "packages.yml" and tool.get("install") == "apt" and "postgresql-client" in tool.get("packages", [])
+sys.exit(0 if ok else 1)
+PY
 pass "ctmpl fields, gated agent stanzas, pre-flight fact, helper install, package"
 
 echo "[F] the render chain produces a usable pgpass and kubeconfig"

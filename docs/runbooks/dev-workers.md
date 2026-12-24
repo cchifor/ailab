@@ -173,7 +173,8 @@ ssh c4@192.168.0.8 'claude --version && codex --version'   # both resolve from ~
 ```
 
 **Codex version + model are ansible-managed** (role `dev_worker`, `tasks/codex.yml`, tag `codex`):
-`dev_worker_codex_version` is a floor — an older CLI is upgraded to exactly it, a newer one is left
+`dev_worker_codex_version` (read from the tool manifest's `codex` entry, § "Tool manifest", which is where a
+bump goes) is a floor — an older CLI is upgraded to exactly it, a newer one is left
 alone (the CLI the role installs does not self-update; only the app-server daemon's package does, see
 "Codex upgrades and the app-server daemon". New models are gated on the CLI version upstream:
 `gpt-6.3-astra` is refused from 0.172.0 and served from 0.177.4, measured 2026-12-13) —
@@ -3259,7 +3260,7 @@ one-person company — so it gets one host, a memory cap, and a kill switch.
   A `-t herdr` run needs an already-provisioned worker (it asserts `/workspace/c4` rather than
   creating it).
 - **What it installs:** pinned static binary `/usr/local/bin/herdr-<version>` + `herdr` symlink
-  (sha256-pinned in the role defaults — upstream ships no checksum file, so a version bump must
+  (sha256-pinned in the tool manifest — upstream ships no checksum file, so a version bump must
   recompute the hash), an ansible-managed `~c4/.config/herdr/config.toml` (pane-history off:
   secrets; agent-resume on: the point of the pilot), the `herdr.service` system unit (runs
   `herdr server` headless as c4, memory-capped like agentforge), and the `herdr-pilot-reset` hatch.
@@ -3317,7 +3318,8 @@ live in the agentforge `AGENTS.md`.
   pool that used to take PW-class runs off the worker was retired, ADR 0037).
 - **Teardown:** `herdr worktree remove --workspace <ws>` only after verification (never
   `--force` first); keep briefs/reports out of product commits.
-- **Upgrade:** bump `dev_worker_herdr_version` + `dev_worker_herdr_sha256` together. A herdr server
+- **Upgrade:** bump the tool manifest's `herdr` `version` and `sha256` together (the role reads them as
+  `dev_worker_herdr_version` and `dev_worker_herdr_sha256`; § "Tool manifest"). A herdr server
   restart kills every pane process (pre-1.0, no compatibility guarantee across versions), so treat
   a bump as a maintenance action on the pilot host, not a background refresh.
 - **Rollback:** flip the toggle off (or delete `host_vars/dev-worker-4.yml`), then on the VM:
@@ -3728,9 +3730,71 @@ whose new slot has passed (in both cases), and the stock timer started with a 30
 The role's slot changes and kill switch start nothing. The alert's fixtures are in `thin-pool-rules.test.yaml`
 (`scripts/rules-lint.sh`).
 
+## Tool manifest (`files/tool-manifest.json`) and `tools-parity.py`
+
+`ansible/roles/dev_worker/files/tool-manifest.json` is the one list of the third-party tools the role installs.
+Each entry gives the task file, how the tool is installed (an apt package, a pinned download and its checksum,
+an npm package, rustup, a TPM plugin, the `openbao_agent` role), the pin and how to match it (`exact`, `floor`,
+`minor`, `major`, `any`), whether every fleet worker has it (`required`, from the role defaults and
+`group_vars/dev_workers.yml`; the herdr pilot, restic and cloudflared are optional), and a probe that prints the
+version. The role reads it: `defaults/main.yml` takes every version, checksum and npm package, and the base,
+toolchain and Docker apt lists, from the manifest. A bump is one edit there, and the daily converge carries it
+to every worker. A `dev_worker_*_version` in host_vars or group_vars still overrides it. The download URLs stay
+in the tasks; the manifest's `url` (with `{version}`) is what the tests compare them with. Two other consumers
+read the same file: the fleet guest image (relay#1027) installs from it, and `scripts/tools-parity.py` checks a
+machine against it. Playwright is not in it, because the role does not install it (agents fetch it at run time;
+the manifest's `not_installed` says so).
+
+**Check a machine.** Run it as `c4`, from a checkout of this repo:
+
+```bash
+python3 scripts/tools-parity.py --check                  # one line per tool; exit 1 if any line fails
+python3 scripts/tools-parity.py --check --require herdr  # dev-worker-4, the herdr pilot
+python3 scripts/tools-parity.py --list                   # the manifest's tool names
+```
+
+Each line gives the tool, present or absent, the version found, what the manifest asks for, and ok or fail. An
+optional tool may be absent, but if it is present at the wrong version, the line fails. `--skip NAME` leaves out
+a part of the role that a machine does not take (for example `rust` and `cargo` with
+`dev_worker_install_toolchains: false`). The script works offline, reads only, and needs nothing beyond the
+Python standard library. It runs each tool's own version command from `/` with a minimal environment (PATH with
+the tool's own directory first, HOME, a C locale, plus the probe's fixed `env` from the manifest, such as
+rustup's `RUSTUP_HOME=/opt/rust/rustup`), and the Python probes use `python3 -I`, so a module in your checkout
+never answers for an installed package. It prints only the version it extracts: never a command's output, never
+an environment value. A malformed manifest exits 2 before anything runs.
+
+**Change a tool.** Edit its manifest entry, and its task as well if the tool or its URL is new.
+`scripts/tests/test_dev_worker_tool_manifest.py` fails until the two agree. It checks that every install site in
+the role's task files is an entry for that file and that every entry has one. It also checks that the URLs,
+checksums and npm versions are the manifest's, that no pin is repeated in the defaults or the tasks, that `when`
+and `required` match `tasks/main.yml` and the fleet's variables, and it runs the checker's pass and fail paths on
+a fake machine. A new tool with a version command also needs a sample output line in that test's `SAMPLES`.
+`ansible/roles/dev_worker/tests/test-tool-manifest.sh` runs under real Ansible: the lookup resolves in the role
+and in the `openbao_agent` import, `daemon.json` comes out right, and the pool check below works. To show that a
+role refactor changes nothing for the live workers, render the role from main and from the branch, and compare:
+
+```bash
+mkdir /tmp/base && git archive origin/main ansible/roles/dev_worker ansible/roles/openbao_agent | tar -x -C /tmp/base
+BASE_ROLES=/tmp/base/ansible/roles bash ansible/roles/dev_worker/tests/test-tool-manifest.sh
+```
+
+`tests/render-role.py` renders every task, loop item and template of the role offline, for the defaults and for
+the fleet's variables (dev-worker-3 and dev-worker-4). Section [D] fails on any change other than an added
+variable or an added task that renders nothing.
+
+**Docker address pools.** `dev_worker_docker_address_pools` (default `[]`) writes dockerd's
+`default-address-pools`. The fleet guest sets `[{base: 10.251.0.0/16, size: 24}]`. With `[]`, `daemon.json` is the
+same file as before the variable existed. `tasks/docker.yml` refuses an entry that is not `{base, size}`, or one
+that overlaps `dev_worker_docker_pool_forbidden_cidrs` (`vars/main.yml`: the LAN, `192.168.0.0/23`), because a
+Docker network there cuts every container off the LAN. A change reaches dockerd the way any `daemon.json` change
+does (`tasks/docker.yml`): at the weekly docker restart, or at once with `-t docker_daemon -e
+dev_worker_docker_restart_on_config_change=true`. Networks that already exist keep their subnets; only new
+networks are drawn from the pool.
+
 ## Verify
 
 - `/workspace` mounted: `mountpoint -q /workspace && echo ok`
+- tools: `python3 scripts/tools-parity.py --check` from a checkout prints `0 failed` (§ "Tool manifest")
 - docker: `docker run --rm hello-world`
 - tmux: `tmux ls` shows `main`; the dashboard is the `sessions` session (`claude-dashboard`)
 - ttyd: `https://dwN.chifor.me` (CF Access login) from anywhere, or `https://192.168.0.N/` on

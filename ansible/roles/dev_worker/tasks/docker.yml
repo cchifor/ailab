@@ -21,14 +21,10 @@
     signed_by: /etc/apt/keyrings/docker.asc
     enabled: true
 
+# The list is the manifest's (files/tool-manifest.json: its apt tools of docker.yml).
 - name: Install Docker engine + CLI + Buildx + Compose
   ansible.builtin.apt:
-    name:
-      - docker-ce
-      - docker-ce-cli
-      - containerd.io
-      - docker-buildx-plugin
-      - docker-compose-plugin
+    name: "{{ dev_worker_docker_packages }}"
     state: present
     update_cache: true
 
@@ -51,6 +47,55 @@
 # worker: --tags docker_daemon. The restart keeps containers (live-restore) but fails any in-flight
 # build or pull, so it only happens with dev_worker_docker_restart_on_config_change=true; otherwise
 # the run warns and the weekly docker restart (Sun 04:00) applies the change.
+# dev_worker_docker_address_pools (defaults/main.yml; [] = no key, the file as before) in dockerd's shape,
+# checked before the file is rendered, and never a range that overlaps the LAN: a Docker network there
+# cuts every container on the host off the LAN. `dockerd --validate` below checks the file's syntax, not
+# that. No item, no check: with the default the task is skipped. A bare `dev_worker_docker_address_pools:`
+# (YAML null) means none, as [] does; a single string or mapping is checked as one entry, so it gets this
+# task's message rather than a loop type error.
+- name: Check dev_worker_docker_address_pools (dockerd's shape, never the LAN)
+  ansible.builtin.assert:
+    that:
+      - item is mapping
+      - item.base is defined and item.size is defined
+      - item.base is string
+      - item.base is match('^([0-9]{1,3}[.]){3}[0-9]{1,3}/[0-9]{1,2}$')
+      - (item.base.split('/')[0].split('.') | map('int') | max) <= 255
+      - (item.base.split('/')[1] | int) <= 32
+      - (item.size | string) is match('^[0-9]{1,2}$')
+      - (item.size | int) >= (item.base.split('/')[1] | int)
+      - (item.size | int) <= 30
+      - (dev_worker_docker_pool_overlaps | int) == 0
+    fail_msg: >-
+      dev_worker_docker_address_pools entry {{ item }}: each entry is {base: <IPv4 CIDR>, size: <the prefix
+      length of each network, from the base's own to 30>}, and no base may overlap
+      {{ dev_worker_docker_pool_forbidden_cidrs | join(', ') }} (the LAN).
+    quiet: true
+  vars:
+    # How many of the forbidden ranges this entry's base overlaps (0 = none). Integer arithmetic on the
+    # addresses; a namespace, never a macro's output (Ansible templating).
+    dev_worker_docker_pool_overlaps: >-
+      {%- set ns = namespace(hits=0) -%}
+      {%- set po = item.base.split('/')[0].split('.') | map('int') | list -%}
+      {%- set pn = 2 ** (32 - (item.base.split('/')[1] | int)) -%}
+      {%- set pip = po[0] * 16777216 + po[1] * 65536 + po[2] * 256 + po[3] -%}
+      {%- set ps = pip - (pip % pn) -%}
+      {%- for f in dev_worker_docker_pool_forbidden_cidrs -%}
+      {%- set fo = f.split('/')[0].split('.') | map('int') | list -%}
+      {%- set fn = 2 ** (32 - (f.split('/')[1] | int)) -%}
+      {%- set fip = fo[0] * 16777216 + fo[1] * 65536 + fo[2] * 256 + fo[3] -%}
+      {%- set fs = fip - (fip % fn) -%}
+      {%- if ps <= fs + fn - 1 and ps + pn - 1 >= fs -%}
+      {%- set ns.hits = ns.hits + 1 -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ ns.hits }}
+  loop: >-
+    {{ [dev_worker_docker_address_pools]
+    if dev_worker_docker_address_pools is string or dev_worker_docker_address_pools is mapping
+    else dev_worker_docker_address_pools | default([], true) }}
+  tags: [docker_daemon]
+
 # validate: a daemon.json dockerd rejects is never installed. The first start with a new file can be
 # the unattended weekly restart on every worker at once, so a bad one must not get that far.
 - name: Lay down /etc/docker/daemon.json (data-root, log rotation, live-restore, BuildKit GC)
