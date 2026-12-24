@@ -1415,6 +1415,29 @@ Nothing else changes: no schema change, no new setting. The `codex` concurrency 
 
 ## Reviewer routes (2026-10-13)
 
+### Codex reviewer on the OpenAI API pool (2026-12-24)
+
+**2026-12-24 (owner request):** reviewer-2's seat `r` moves from `pool-codex` to `pool-codex-api`. Every Codex
+subscription account in `pool-codex` (`codex` to `codex-4`) is `quota_exhausted` until 12-26/27, and from about
+06:07 UTC every review request was deferred with `CAPACITY_UNAVAILABLE`.
+- **The pool** (smart-pools setting, created at router config revision 3050): `pool-codex-api`, providers `openai`,
+  access `api`, include `openai`, `openai-2` and `openai-3` (`codex-api-3`, `codex-api-1`, `codex-api-2`),
+  `models: { openai: "*" }`, allow `gpt-6.3-astra`, `gpt-6-luna`, `gpt-6-sol`, `gpt-6.1-sol` and `gpt-6.1-terra`,
+  default `gpt-6.3-astra`, placement `conversation`, `maxAttempts: 3`. It is billed per token from metered API
+  credit. The seat's models stay `gpt-6.3-astra` and `gpt-6-luna`.
+- **The keys:** `key_aaf98a32f70f` (packaged reviewer) and `key_4fdbe2b833fe` (legacy reviewbot) carry
+  `{"routes":["pool-codex-api","pool-codex"],"defaultRoute":"pool-codex-api"}`. Both routes stay listed until the
+  first verified review on the pool.
+- **Order:** the seat names its route in `X-Router-Route`, so a key that does not list that route refuses every
+  request with 403 `ROUTE_NOT_ALLOWED`. The reviewer reads that as an unserveable model and parks both tiers for 6 h.
+  The key's default route plays no part. On 2026-12-24 the keys lost `pool-codex` before the seat moved (07:41 UTC),
+  and reviewer-2 parked both tiers to 13:41 UTC (a restart clears the parks). So grant the new route on the keys
+  first, then converge the seat (`route` in `ansible/host_vars/reviewer-2.yml`, both hosts, dev-workers.md), then
+  verify: the key's trajectories show route `pool-codex-api`, status `complete` and an `openai*` account. Only then
+  drop `pool-codex` from the keys.
+- **Rollback:** while the keys still list `pool-codex`, set the seat's `route` back to `pool-codex` and converge.
+  If `pool-codex` was already dropped, re-add it to both keys first (keys before the seat), then converge.
+
 ### Codex reviewer on the subscription pool (2026-12-18 rollout)
 
 Reviewer-2's only seat, `r`, sends `X-Router-Route: pool-codex` on streamed
@@ -1436,7 +1459,8 @@ its park expires. A busy 429 gets retries in place first. A provider-wide overlo
 Until llm-router deploys latest-family aliases, keep the concrete IDs in the seat's `models` map
 in `ansible/host_vars/reviewer-2.yml`. Check the pool allowlist and each account before changing
 an ID. Once the pool serves both aliases, use `{astra: astra, luna: luna}` or remove the map.
-Keep `route: pool-codex` and the tier names in the ladder, pins and Forge profile.
+Keep the tier names in the ladder, pins and Forge profile. The seat's `route` is `pool-codex-api` since 2026-12-24
+(above).
 
 **Operator rollout.** The daily converge takes main, so arrange steps 0 and 1 before merge (the PR carries
 `no-automerge` until the operator merges it).
