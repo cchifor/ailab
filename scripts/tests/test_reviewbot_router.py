@@ -163,7 +163,7 @@ class RouterSeatTest(unittest.TestCase):
         self.assertEqual(["gpt-6.3-astra", "gpt-6-luna"], [r["body"]["model"] for r in Router.seen])
         for req in Router.seen:
             headers = {k.lower(): v for k, v in req["headers"].items()}
-            self.assertEqual("pool-codex", headers.get("x-router-route"))
+            self.assertEqual("pool-codex-api", headers.get("x-router-route"))
         self.assertEqual(("r", "luna"), m.active_choice())
         self.assertEqual(("r", "astra"), m.active_choice(now=m.model_parked_until("r", "astra")))
 

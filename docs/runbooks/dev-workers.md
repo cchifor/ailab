@@ -2835,7 +2835,7 @@ cchifor/llm-router) instead of a CLI login: an entry in `pr_reviewer_llm_seats` 
 
 | persona | seat | key | route | state |
 |---|---|---|---|---|
-| codex (reviewer-2) | `r` | `key_4fdbe2b833fe` | `X-Router-Route: pool-codex` with `gpt-6.3-astra` then `gpt-6-luna` in `model` | Only seat since 2026-10-26. See the [pool cutover](llm-router.md#reviewer-routes-2026-10-13) before converging. |
+| codex (reviewer-2) | `r` | `key_4fdbe2b833fe` | `X-Router-Route: pool-codex-api` (the OpenAI API pool since 2026-12-24; `pool-codex` before) with `gpt-6.3-astra` then `gpt-6-luna` in `model` | Only seat since 2026-10-26. See the [pool cutover](llm-router.md#reviewer-routes-2026-10-13) before converging. |
 | claude (reviewer-1) | `r` | `key_f856495c9b0c` (expires 2027-01-05) | the smart pool `pool-claude` in `X-Router-Route` (seat `route`), the tier's model in `model` (seat `models`): `fable`, then `opus`; never `sonnet` | **serving** since 2026-10-26 (`claude-reviewer` 2026-10-13..26); the ONLY seat since 2026-10-26 |
 
 **Router only since 2026-10-26 (owner request).** Each persona has seat `r` and nothing else, so a

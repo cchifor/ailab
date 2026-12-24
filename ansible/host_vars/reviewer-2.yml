@@ -15,18 +15,23 @@ pr_reviewer_llm_sudo_user: ""
 # Ship journald to Loki (roles/journal_ship) — the reviewer failure REASON was
 # previously visible only by SSHing to this host.
 journal_ship_enabled: true
-# Seat r sends X-Router-Route: pool-codex and the selected model ID in the body. The smart
-# pool picks a subscription account. A non-busy 429 parks only that tier, so Luna can serve
-# while Astra is parked. If both park, the job waits. This replaces codex-reviewer and its
-# codex-reviewer-failover target. Allow pool-codex on key_4fdbe2b833fe before convergence
-# (llm-router.md, "Reviewer routes").
+# Seat r sends X-Router-Route: pool-codex-api and the selected model ID in the body. pool-codex-api is
+# the smart pool over the OpenAI API accounts codex-api-2 and codex-api-3 (openai-3, openai), billed per
+# token from metered API credit. codex-api-1 (openai-2) refuses gpt-6.3-astra with 400 unsupported_value,
+# so it is not in the pool. Owner request 2026-12-24: every Codex subscription seat in pool-codex
+# is exhausted until 12-26/27. The models stay gpt-6.3-astra and gpt-6-luna, both in the pool's allow
+# list. A non-busy 429 parks only that tier, so Luna can serve while Astra is parked. If both park,
+# the job waits. The key must list the route before convergence: a route it does not list is 403
+# ROUTE_NOT_ALLOWED, which parks both tiers for 6 h. llm-router.md, "Reviewer routes".
+# Rollback: set route back to pool-codex and converge. Keep pool-codex on the keys until pool reviews
+# are verified.
 # Before changing an ID, check the pool allowlist and the accounts (llm-router.md, step 0): on 2026-12-13 a
 # model missing from the route failed every review with 400 MODEL_NOT_SUPPORTED, which does not fall back.
 # Latest today means gpt-6.3-astra and gpt-6-luna. Once llm-router serves the latest-family
 # aliases, remove the map or set models: {astra: astra, luna: luna}.
 pr_reviewer_llm_seats:
   - { name: r, sudo_user: "", router_url: "https://router.chifor.me",
-      key_file: "{{ pr_reviewer_router_key_file }}", route: pool-codex,
+      key_file: "{{ pr_reviewer_router_key_file }}", route: pool-codex-api,
       models: { astra: gpt-6.3-astra, luna: gpt-6-luna } }
 pr_reviewer_retired_seat_users: [codexrun, codexrun2, codexrun3]
 # No subscription seat left to read, so no usage watchdog.

@@ -7485,8 +7485,9 @@ class CredentialStartGuardTest(unittest.TestCase):
 class ReviewerRoutingTest(unittest.TestCase):
     def test_both_hosts_share_the_forge_policy_and_report_their_primary_tier(self):
         policies = []
-        for host, persona, tiers in (("reviewer-1", "claude", ["fable", "opus"]),
-                                     ("reviewer-2", "codex", ["astra", "luna"])):
+        # reviewer-2 is on the OpenAI API pool since 2026-12-24 (owner request; llm-router.md "Reviewer routes").
+        for host, persona, tiers, route in (("reviewer-1", "claude", ["fable", "opus"], "pool-claude"),
+                                            ("reviewer-2", "codex", ["astra", "luna"], "pool-codex-api")):
             with tempfile.TemporaryDirectory() as tmp:
                 cfg = reviewer_config(host)
                 self.assertEqual(persona, cfg["persona"])
@@ -7499,7 +7500,7 @@ class ReviewerRoutingTest(unittest.TestCase):
                 # policy() also refuses a local profile that differs from this host.
                 policies.append(bot.chunk_call("policy"))
                 self.assertEqual(["r"], [s["name"] for s in bot.SEATS])
-                self.assertEqual(f"pool-{persona}", bot.router_header_route("r"))
+                self.assertEqual(route, bot.router_header_route("r"))
                 self.assertIn(f'reviewbot_llm_primary_model_info{{persona="{persona}",model="{tiers[0]}"}}',
                               _exported(bot))
         self.assertEqual(policies[0], policies[1])

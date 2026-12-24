@@ -321,7 +321,8 @@ def qtable(title, x, y, w, h, expr, rename, exclude, overrides=None, order=None,
 # ── the packaged reviewer: helpers for the PR Reviewers row ───────────────────────────────
 # The two review bots are the packaged reviewer since the 2026-12-20 cutover (cchifor/reviewer 0.3.0; role
 # pr_reviewer, mode packaged): reviewer-1 is kind `claude` on the router smart pool pool-claude (fable, then
-# opus), reviewer-2 is kind `codex` on pool-codex (astra, then luna). Each reviews through ONE seat, `router`,
+# opus), reviewer-2 is kind `codex` on the OpenAI API pool pool-codex-api since 2026-12-24 (astra, then luna;
+# pool-codex before). Each reviews through ONE seat, `router`,
 # its llm-router key; the router owns the accounts. Source: the reviewer_* series reviewer-metrics.timer copies
 # from the loopback API into the node_exporter textfile (job reviewer-node, label `kind`), and the
 # reviewer.service journal. The legacy reviewbot_* textfile stays on the nodes after the stop and keeps
@@ -804,7 +805,7 @@ panels += [
 #   * Liveness is FRESHNESS, not presence: a stopped process leaves its textfile behind.
 #   * Counters are increase() over the time picker's range ($__range), round()ed: increase() extrapolates.
 #   * STALLED beats a green heartbeat (2026-10-26: heartbeat green, queue 2, no review for 4 h).
-panels.append(row("PR Reviewers (packaged reviewer: claude on pool-claude, codex on pool-codex; "
+panels.append(row("PR Reviewers (packaged reviewer: claude on pool-claude, codex on pool-codex-api; "
                   "counts are over the selected range)", 136))
 panels += [
     multistat("Reviewers", 0, 137, 6, 4,
