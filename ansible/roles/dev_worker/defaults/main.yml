@@ -71,6 +71,11 @@ dev_worker_npm_dir: .npm-global
 # scripts/tools-parity.py --check compares a machine with the manifest, and the fleet guest image is
 # built from it (docs/runbooks/dev-workers.md, "Tool manifest"). Each variable can still be overridden
 # (host_vars, -e) like any default.
+# The lookup resolves `tool-manifest.json` through the search path of the task that first uses one of
+# these variables, which holds this role's files/ in the role's own tasks and in the roles they import
+# (openbao_agent is handed the bao pins as task vars). Outside the role (a play's pre_tasks, another
+# role, hostvars[...]) it is a file-not-found, so nothing there reads them; read the manifest itself.
+# scripts/tests/test_dev_worker_tool_manifest.py fails on such a reader under ansible/.
 dev_worker_tool_manifest: "{{ lookup('ansible.builtin.file', 'tool-manifest.json') | from_json }}"
 dev_worker_tools: "{{ dev_worker_tool_manifest.tools }}"
 dev_worker_node_major: "{{ dev_worker_tools.nodejs.version }}"

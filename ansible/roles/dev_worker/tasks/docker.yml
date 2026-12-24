@@ -50,7 +50,9 @@
 # dev_worker_docker_address_pools (defaults/main.yml; [] = no key, the file as before) in dockerd's shape,
 # checked before the file is rendered, and never a range that overlaps the LAN: a Docker network there
 # cuts every container on the host off the LAN. `dockerd --validate` below checks the file's syntax, not
-# that. No item, no check: with the default the task is skipped.
+# that. No item, no check: with the default the task is skipped. A bare `dev_worker_docker_address_pools:`
+# (YAML null) means none, as [] does; a single string or mapping is checked as one entry, so it gets this
+# task's message rather than a loop type error.
 - name: Check dev_worker_docker_address_pools (dockerd's shape, never the LAN)
   ansible.builtin.assert:
     that:
@@ -88,7 +90,10 @@
       {%- endif -%}
       {%- endfor -%}
       {{ ns.hits }}
-  loop: "{{ dev_worker_docker_address_pools }}"
+  loop: >-
+    {{ [dev_worker_docker_address_pools]
+    if dev_worker_docker_address_pools is string or dev_worker_docker_address_pools is mapping
+    else dev_worker_docker_address_pools | default([], true) }}
   tags: [docker_daemon]
 
 # validate: a daemon.json dockerd rejects is never installed. The first start with a new file can be

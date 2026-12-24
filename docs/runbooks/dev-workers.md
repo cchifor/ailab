@@ -3757,8 +3757,11 @@ Each line gives the tool, present or absent, the version found, what the manifes
 optional tool may be absent, but if it is present at the wrong version, the line fails. `--skip NAME` leaves out
 a part of the role that a machine does not take (for example `rust` and `cargo` with
 `dev_worker_install_toolchains: false`). The script works offline, reads only, and needs nothing beyond the
-Python standard library. It runs each tool's own version command with a minimal environment (PATH, HOME, a C
-locale), and it prints only the version it extracts: never a command's output, never an environment value.
+Python standard library. It runs each tool's own version command from `/` with a minimal environment (PATH with
+the tool's own directory first, HOME, a C locale, plus the probe's fixed `env` from the manifest, such as
+rustup's `RUSTUP_HOME=/opt/rust/rustup`), and the Python probes use `python3 -I`, so a module in your checkout
+never answers for an installed package. It prints only the version it extracts: never a command's output, never
+an environment value. A malformed manifest exits 2 before anything runs.
 
 **Change a tool.** Edit its manifest entry, and its task as well if the tool or its URL is new.
 `scripts/tests/test_dev_worker_tool_manifest.py` fails until the two agree. It checks that every install site in

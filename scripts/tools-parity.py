@@ -19,9 +19,12 @@ for a machine that does not take that part of the role. Exit 0 when every line i
 fails, 2 when the manifest cannot be read or is malformed, or --require/--skip names an unknown tool.
 
 Offline and read-only. Each probe runs the tool's own version command with a fixed minimal environment
-(PATH, HOME, a C locale, TERM=dumb; nothing else of the caller's environment is passed on), no stdin and
-a timeout. Only the version that the probe's pattern extracts is printed: never a command's output and
-never an environment value. Python 3.8+ standard library only, so it runs in a bare container.
+(PATH with the tool's own directory first, HOME, a C locale, TERM=dumb, and the probe's own fixed `env`
+from the manifest, such as rustup's RUSTUP_HOME; nothing else of the caller's environment is passed on),
+from the root directory (never the caller's, so a module in a checkout cannot stand in for an installed
+one), with no stdin and a timeout. Only the version that the probe's pattern extracts is printed: never a
+command's output and never an environment value. Python 3.8+ standard library only, so it runs in a bare
+container.
 """
 import argparse
 import json
@@ -36,10 +39,66 @@ MATCHES = ("exact", "floor", "minor", "major", "any")
 DEFAULT_REGEX = r"([0-9]+[.][0-9]+(?:[.][0-9]+)?)"
 TIMEOUT_S = 15
 SAFE_VERSION = re.compile(r"[0-9A-Za-z.+-]{1,32}")
+VERSION = re.compile(r"v?[0-9]+(?:[.][0-9]+)*")
+ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
+FIXED_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TERM", "NO_COLOR", "DISABLE_AUTOUPDATER")
+NEUTRAL_CWD = os.path.abspath(os.sep)
 
 
 class ManifestError(Exception):
     pass
+
+
+def _strings(v, nonempty=True):
+    return isinstance(v, list) and (v or not nonempty) and all(isinstance(a, str) and a for a in v)
+
+
+# probe field -> (check, what it must be)
+PROBE_FIELDS = {
+    "command": (lambda v: _strings(v), "a non-empty list of non-empty strings"),
+    "exists": (lambda v: isinstance(v, str) and v and "/" not in v, "a command name"),
+    "file": (lambda v: isinstance(v, str) and v.startswith(("/", "~/")), "an absolute or ~/ path"),
+    "names": (lambda v: _strings(v), "a non-empty list of command names"),
+    "search_paths": (lambda v: _strings(v, nonempty=False) and all(d.startswith(("/", "~/")) for d in v),
+                     "a list of absolute or ~/ directories"),
+    "path_only": (lambda v: isinstance(v, bool), "true or false"),
+    "missing_on_error": (lambda v: isinstance(v, bool), "true or false"),
+    "regex": (lambda v: isinstance(v, str), "a string"),
+    "env": (lambda v: isinstance(v, dict) and all(isinstance(k, str) and ENV_NAME.fullmatch(k) and k not in FIXED_ENV
+                                                  and isinstance(x, str) for k, x in v.items()),
+            "an object of NAME: string, not one of " + ", ".join(FIXED_ENV)),
+}
+
+
+def check_tool(name, t):
+    """Raise ManifestError unless the entry has the shape --check relies on."""
+    if not isinstance(t, dict):
+        raise ManifestError("tool %s: not an object" % name)
+    if t.get("match") not in MATCHES:
+        raise ManifestError("tool %s: match must be one of %s" % (name, ", ".join(MATCHES)))
+    if "version" in t and not isinstance(t["version"], str):
+        raise ManifestError("tool %s: version must be a string" % name)
+    if t["match"] != "any" and not (isinstance(t.get("version"), str) and VERSION.fullmatch(t["version"])):
+        raise ManifestError("tool %s: match %s needs a version of numbers and dots" % (name, t["match"]))
+    if "required" in t and not isinstance(t["required"], bool):
+        raise ManifestError("tool %s: required must be true or false" % name)
+    p = t.get("probe")
+    if not isinstance(p, dict):
+        raise ManifestError("tool %s: probe must be an object" % name)
+    unknown = sorted(set(p) - set(PROBE_FIELDS))
+    if unknown:
+        raise ManifestError("tool %s: unknown probe field(s) %s" % (name, ", ".join(unknown)))
+    if len([k for k in ("command", "exists", "file") if k in p]) != 1:
+        raise ManifestError("tool %s: probe needs exactly one of command, exists, file" % name)
+    for field, value in p.items():
+        ok, what = PROBE_FIELDS[field]
+        if not ok(value):
+            raise ManifestError("tool %s: probe.%s must be %s" % (name, field, what))
+    try:
+        if re.compile(p.get("regex", DEFAULT_REGEX)).groups != 1:
+            raise ManifestError("tool %s: probe.regex needs exactly one group" % name)
+    except re.error:
+        raise ManifestError("tool %s: probe.regex does not compile" % name)
 
 
 def load_manifest(path):
@@ -52,24 +111,7 @@ def load_manifest(path):
     if not isinstance(tools, dict) or not tools:
         raise ManifestError("the manifest has no `tools` object")
     for name, t in tools.items():
-        if not isinstance(t, dict):
-            raise ManifestError("tool %s: not an object" % name)
-        if t.get("match") not in MATCHES:
-            raise ManifestError("tool %s: match must be one of %s" % (name, ", ".join(MATCHES)))
-        if t["match"] != "any" and not isinstance(t.get("version"), str):
-            raise ManifestError("tool %s: match %s needs a version" % (name, t["match"]))
-        p = t.get("probe")
-        kinds = [k for k in ("command", "exists", "file") if isinstance(p, dict) and k in p]
-        if len(kinds) != 1:
-            raise ManifestError("tool %s: probe needs exactly one of command, exists, file" % name)
-        if "command" in p and not (isinstance(p["command"], list) and p["command"]
-                                   and all(isinstance(a, str) for a in p["command"])):
-            raise ManifestError("tool %s: probe.command must be a list of strings" % name)
-        try:
-            if re.compile(p.get("regex", DEFAULT_REGEX)).groups != 1:
-                raise ManifestError("tool %s: probe.regex needs exactly one group" % name)
-        except re.error:
-            raise ManifestError("tool %s: probe.regex does not compile" % name)
+        check_tool(name, t)
     return tools
 
 
@@ -125,9 +167,15 @@ def find(names, probe):
     return None
 
 
-def child_env():
-    return {
-        "PATH": os.environ.get("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+def child_env(exe, probe):
+    """The probe's whole environment: the fixed variables, PATH with the tool's own directory first (a tool in
+    a private directory that runs a sibling finds it, as it does in use), and the manifest's fixed `env` for
+    the probe (rustup's proxies need RUSTUP_HOME). Nothing else of the caller's environment."""
+    path = [d for d in os.environ.get("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+            .split(os.pathsep) if d]
+    own = os.path.dirname(exe)
+    env = {
+        "PATH": os.pathsep.join([own] + [d for d in path if d != own]),
         "HOME": os.path.expanduser("~"),
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
@@ -135,6 +183,8 @@ def child_env():
         "NO_COLOR": "1",
         "DISABLE_AUTOUPDATER": "1",  # Claude Code: a version probe must never start a self-update
     }
+    env.update(probe.get("env", {}))
+    return env
 
 
 def probe_tool(t):
@@ -150,7 +200,8 @@ def probe_tool(t):
         return False, None, ""
     try:
         r = subprocess.run([exe] + cmd[1:], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.STDOUT, env=child_env(), timeout=TIMEOUT_S, check=False)
+                           stderr=subprocess.STDOUT, env=child_env(exe, p), cwd=NEUTRAL_CWD,
+                           timeout=TIMEOUT_S, check=False)
     except subprocess.TimeoutExpired:
         return True, None, "version command timed out"
     except OSError as e:
@@ -170,7 +221,7 @@ def check(tools, require, skip):
     for name, t in tools.items():
         if name in skip:
             continue
-        required = bool(t.get("required", True)) or name in require
+        required = t.get("required", True) or name in require
         present, version, note = probe_tool(t)
         want = wanted(t)
         if not present:

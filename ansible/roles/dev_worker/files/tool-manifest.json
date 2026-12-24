@@ -8,7 +8,10 @@
     "match: exact = that version; floor = that version or newer; minor / major = the same X.Y / X; any = present.",
     "required = installed on every dev-worker as the fleet is configured (role defaults + group_vars/dev_workers.yml);",
     "when = the role toggles that must all be true for the role to install it.",
-    "url / uri: {version} stands for the tool's version."
+    "url / uri: {version} stands for the tool's version.",
+    "probe: how tools-parity.py finds the tool (command, exists or file; names, search_paths, path_only) and reads its",
+    "version (regex; missing_on_error = a failing command means absent). env = fixed variables the probe needs, as the",
+    "role sets them for users (rustup's proxies need RUSTUP_HOME). Python probes run python3 -I: installed modules only."
   ],
   "platform": "linux/amd64 Ubuntu 24.04 (noble)",
   "apt_repos": {
@@ -218,12 +221,12 @@
     "python3-venv": {
       "task_file": "toolchains.yml", "install": "apt", "packages": ["python3-venv"], "match": "any", "required": true,
       "when": ["dev_worker_install_toolchains"],
-      "probe": {"command": ["python3", "-c", "import ensurepip; print(ensurepip.version())"], "missing_on_error": true}
+      "probe": {"command": ["python3", "-I", "-c", "import ensurepip; print(ensurepip.version())"], "missing_on_error": true}
     },
     "python3-pip": {
       "task_file": "toolchains.yml", "install": "apt", "packages": ["python3-pip"], "match": "any", "required": true,
       "when": ["dev_worker_install_toolchains"],
-      "probe": {"command": ["python3", "-m", "pip", "--version"], "missing_on_error": true}
+      "probe": {"command": ["python3", "-I", "-m", "pip", "--version"], "missing_on_error": true}
     },
     "pipx": {
       "task_file": "toolchains.yml", "install": "apt", "packages": ["pipx"], "match": "any", "required": true,
@@ -240,12 +243,14 @@
       "when": ["dev_worker_install_toolchains"],
       "url": "https://sh.rustup.rs",
       "purpose": "rustup's stable toolchain, shared under /opt/rust (RUSTUP_HOME=/opt/rust/rustup, CARGO_HOME=/opt/rust/cargo).",
-      "probe": {"command": ["rustc", "--version"], "search_paths": ["/opt/rust/cargo/bin"]}
+      "probe": {"command": ["rustc", "--version"], "search_paths": ["/opt/rust/cargo/bin"],
+                "env": {"RUSTUP_HOME": "/opt/rust/rustup", "CARGO_HOME": "/opt/rust/cargo"}}
     },
     "cargo": {
       "task_file": "toolchains.yml", "install": "bundled", "bundled_with": "rust", "match": "any", "required": true,
       "when": ["dev_worker_install_toolchains"],
-      "probe": {"command": ["cargo", "--version"], "search_paths": ["/opt/rust/cargo/bin"]}
+      "probe": {"command": ["cargo", "--version"], "search_paths": ["/opt/rust/cargo/bin"],
+                "env": {"RUSTUP_HOME": "/opt/rust/rustup", "CARGO_HOME": "/opt/rust/cargo"}}
     },
     "kubectl": {
       "task_file": "k8s_tools.yml", "install": "apt", "apt_repo": "kubernetes", "packages": ["kubectl"],
@@ -295,13 +300,13 @@
       "task_file": "web_gate.yml", "install": "apt", "packages": ["python3-jwt"], "match": "any", "required": true,
       "when": ["dev_worker_enable_ttyd"],
       "purpose": "dw-access-verify (the web terminal's Cloudflare Access JWT validator).",
-      "probe": {"command": ["python3", "-c", "import jwt; print(jwt.__version__)"], "missing_on_error": true}
+      "probe": {"command": ["python3", "-I", "-c", "import jwt; print(jwt.__version__)"], "missing_on_error": true}
     },
     "python3-cryptography": {
       "task_file": "web_gate.yml", "install": "apt", "packages": ["python3-cryptography"], "match": "any", "required": true,
       "when": ["dev_worker_enable_ttyd"],
       "purpose": "dw-access-verify (the web terminal's Cloudflare Access JWT validator).",
-      "probe": {"command": ["python3", "-c", "import cryptography; print(cryptography.__version__)"], "missing_on_error": true}
+      "probe": {"command": ["python3", "-I", "-c", "import cryptography; print(cryptography.__version__)"], "missing_on_error": true}
     },
     "tpm": {
       "task_file": "tmux.yml", "install": "git", "version": "v3.1.0", "match": "exact", "required": true,

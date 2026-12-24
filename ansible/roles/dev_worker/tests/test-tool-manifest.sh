@@ -41,14 +41,27 @@ bad() { echo "  FAIL: $1"; fails=$((fails + 1)); [ -z "${2:-}" ] || printf '    
 render() { python3 "$HERE/render-role.py" "$@" >/dev/null; }
 
 FLEET="$ANSIBLE_DIR/group_vars/dev_workers.yml"
+# The fleet's variables for a host, as render-role.py arguments: group_vars, and the host's host_vars file
+# when it has one (the herdr rollback deletes host_vars/dev-worker-4.yml; that must not break this suite).
+fleet_args() { # HOST NAME_OF_ARRAY
+	local -n out="$2"
+	out=(--host "$1" "$FLEET")
+	if [ -f "$ANSIBLE_DIR/host_vars/$1.yml" ]; then
+		out+=("$ANSIBLE_DIR/host_vars/$1.yml")
+	else
+		echo "  note: no host_vars/$1.yml; $1 renders with group_vars/dev_workers.yml alone"
+	fi
+}
+fleet_args dev-worker-3 FLEET3
+fleet_args dev-worker-4 FLEET4
 printf '%s\n' 'dev_worker_docker_address_pools:' '  - {base: 10.251.0.0/16, size: 24}' '  - {base: 10.252.0.0/16, size: 26}' \
 	>"$T/pools.yml"
+printf '%s\n' 'dev_worker_docker_address_pools:' >"$T/pools-null.yml"
 render "$ROLES" "$T/defaults.json" || { echo "FATAL: render-role.py failed on the role's defaults"; exit 1; }
-render "$ROLES" "$T/fleet3.json" --host dev-worker-3 "$FLEET" "$ANSIBLE_DIR/host_vars/dev-worker-3.yml" ||
-	{ echo "FATAL: render-role.py failed with the fleet's variables (dev-worker-3)"; exit 1; }
-render "$ROLES" "$T/fleet4.json" --host dev-worker-4 "$FLEET" "$ANSIBLE_DIR/host_vars/dev-worker-4.yml" ||
-	{ echo "FATAL: render-role.py failed with the fleet's variables (dev-worker-4)"; exit 1; }
+render "$ROLES" "$T/fleet3.json" "${FLEET3[@]}" || { echo "FATAL: render-role.py failed with the fleet's variables (dev-worker-3)"; exit 1; }
+render "$ROLES" "$T/fleet4.json" "${FLEET4[@]}" || { echo "FATAL: render-role.py failed with the fleet's variables (dev-worker-4)"; exit 1; }
 render "$ROLES" "$T/pools.json" "$T/pools.yml" || { echo "FATAL: render-role.py failed with address pools set"; exit 1; }
+render "$ROLES" "$T/pools-null.json" "$T/pools-null.yml" || { echo "FATAL: render-role.py failed with a null address pools"; exit 1; }
 
 # ---- [A] the manifest-derived variables and the tasks that use them, under real Ansible ------------------------
 echo "[A] manifest-derived defaults resolve under ansible-core"
@@ -185,16 +198,16 @@ def rendered(name):
     return x["items"][0]["template"]["ok"]
 problems = []
 text = open(role + "/templates/daemon.json.j2").read()
-block = re.compile(r"(?ms)^\{% if dev_worker_docker_address_pools \| length > 0 %\}\n.*?^\{% endif %\}\n")
+block = re.compile(r"(?ms)^\{% if dev_worker_docker_address_pools \| default\(\[\], true\) \| length > 0 %\}\n.*?^\{% endif %\}\n")
 if len(block.findall(text)) != 1:
-    problems.append("the template has no single `{% if dev_worker_docker_address_pools | length > 0 %}` block")
+    problems.append("the template has no single `{% if dev_worker_docker_address_pools | default([], true) | length > 0 %}` block")
 before = block.sub("", text)
 defaults = yaml.safe_load(open(role + "/defaults/main.yml"))
 for var in ("dev_worker_buildkit_gc_reserved", "dev_worker_buildkit_gc_max_used", "dev_worker_buildkit_gc_min_free"):
     before = before.replace("{{ %s }}" % var, defaults[var])
 if "{{" in before or "{%" in before:
     problems.append("the template outside the pools block has other expressions; extend this check")
-for name in ("defaults", "fleet3", "fleet4"):
+for name in ("defaults", "fleet3", "fleet4", "pools-null"):
     if rendered(name) != before:
         problems.append("%s: daemon.json is not byte-identical to the template without the pools block" % name)
 base = json.loads(rendered("defaults"))
@@ -211,7 +224,7 @@ print("ok" if not problems else "\n".join(problems))
 PY
 )"
 if [ "$out" = ok ]; then
-	ok "no pools: byte-identical to the template without its pools block; pools: valid JSON, only default-address-pools added"
+	ok "no pools ([] or a bare key): byte-identical to the template without its pools block; pools: valid JSON, only default-address-pools added"
 else
 	bad "daemon.json" "$out"
 fi
@@ -243,12 +256,15 @@ check_pools() { # EXPECT(pass|fail) JSON DESCRIPTION
 	fi
 }
 check_pools pass '[]' "no pools: nothing to check"
+check_pools pass 'null' "a bare key (YAML null) is no pools, as [] is"
 check_pools pass '[{"base": "10.251.0.0/16", "size": 24}]' "the fleet guest's 10.251.0.0/16 in /24s is accepted"
 check_pools pass '[{"base": "192.168.2.0/24", "size": 26}, {"base": "172.30.0.0/16", "size": 24}]' "ranges next to the LAN are accepted"
 check_pools fail '[{"base": "192.168.0.0/16", "size": 20}]' "dockerd's own 192.168.0.0/16 pool (it holds the LAN) is refused"
 check_pools fail '[{"base": "192.168.1.128/25", "size": 28}]' "a range inside the LAN's second /24 is refused"
 check_pools fail '[{"base": "10.251.0.0/16", "size": 24}, {"base": "0.0.0.0/0", "size": 24}]' "a pool covering everything is refused, after a good one"
 check_pools fail '["10.251.0.0/16"]' "a bare CIDR string (not dockerd's {base, size}) is refused"
+check_pools fail '"10.251.0.0/16"' "a CIDR string instead of a list is refused with the check's message"
+check_pools fail '{"base": "192.168.0.0/16", "size": 24}' "a single mapping instead of a list is checked as one entry"
 check_pools fail '[{"base": "10.251.0.0/16"}]' "an entry without size is refused"
 check_pools fail '[{"base": "10.251.0.0/16", "size": 8}]' "a size shorter than the base's prefix is refused"
 check_pools fail '[{"base": "10.251.0.0/33", "size": 33}]' "a prefix over 32 is refused"
@@ -263,8 +279,8 @@ else
 	for n in defaults fleet3 fleet4; do
 		case "$n" in
 		defaults) set -- ;;
-		fleet3) set -- --host dev-worker-3 "$FLEET" "$ANSIBLE_DIR/host_vars/dev-worker-3.yml" ;;
-		fleet4) set -- --host dev-worker-4 "$FLEET" "$ANSIBLE_DIR/host_vars/dev-worker-4.yml" ;;
+		fleet3) set -- "${FLEET3[@]}" ;;
+		fleet4) set -- "${FLEET4[@]}" ;;
 		esac
 		render "$BASE_ROLES" "$T/$n.base.json" "$@" || { bad "render-role.py failed on the base tree ($n)"; continue; }
 		out="$(python3 - "$T/$n.base.json" "$T/$n.json" <<'PY'

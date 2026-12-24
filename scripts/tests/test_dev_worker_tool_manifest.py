@@ -16,6 +16,7 @@ scripts/tools-parity.py checks a machine against it. These tests keep the three 
 The real-Ansible side (the lookup resolving in every context, daemon.json, the address-pool check) is
 ansible/roles/dev_worker/tests/test-tool-manifest.sh. Stdlib + PyYAML, like the rest of scripts/tests.
 """
+import importlib.util
 import json
 import os
 import re
@@ -41,7 +42,7 @@ INSTALLS = {"apt", "deb", "binary", "tarball", "npm", "runtime", "script", "git"
 MATCHES = {"exact", "floor", "minor", "major", "any"}
 TOOL_KEYS = {"task_file", "also_in", "install", "apt_repo", "packages", "version", "match", "required", "when", "url",
              "sha256", "checksum_url", "checksum_algorithm", "bundled_with", "via_role", "purpose", "probe"}
-PROBE_KEYS = {"command", "exists", "file", "names", "search_paths", "path_only", "regex", "missing_on_error"}
+PROBE_KEYS = {"command", "exists", "file", "names", "search_paths", "path_only", "regex", "missing_on_error", "env"}
 
 # Every pin the defaults read from the manifest: (variable, tool, field). A new pinned tool adds a row.
 DERIVED = [
@@ -186,6 +187,22 @@ class ManifestShape(unittest.TestCase):
                 if "command" in p:
                     self.assertTrue(p["command"] and all(isinstance(a, str) for a in p["command"]))
                 self.assertEqual(re.compile(p.get("regex", r"(x)")).groups, 1)
+
+    def test_python_probes_see_installed_modules_only(self):
+        """`python3 -c` / `-m` puts the working directory first on sys.path; -I leaves it (and PYTHONPATH and
+        the user site) out, so the probe answers for the installed package."""
+        for name, t in TOOLS.items():
+            cmd = t["probe"].get("command", [])
+            if cmd and re.fullmatch(r"python3?(\.[0-9]+)?", cmd[0]) and ("-c" in cmd or "-m" in cmd):
+                with self.subTest(tool=name):
+                    self.assertEqual(cmd[1], "-I")
+
+    def test_the_parity_checker_accepts_the_manifest(self):
+        """The checker's own validation (types of every probe field), on the role's manifest."""
+        spec = importlib.util.spec_from_file_location("tools_parity", PARITY)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertEqual(list(mod.load_manifest(str(MANIFEST_PATH))), list(TOOLS))
 
     def test_no_apt_package_twice(self):
         pkgs = [p for t in TOOLS.values() if t["install"] == "apt" for p in t["packages"]]
@@ -387,6 +404,39 @@ class Coverage(unittest.TestCase):
             if "apt_repo" in t:
                 self.assertIn(t["task_file"], self.repo_files.get(t["apt_repo"], set()), name)
 
+    def test_the_rust_probe_env_is_the_roles(self):
+        """rustc and cargo in /opt/rust/cargo/bin are rustup proxies: they need RUSTUP_HOME, which the role sets
+        for the install and for users (profile.d). The probes' fixed env must be those same values."""
+        tasks = list(walk(yaml.safe_load((ROLE / "tasks" / "toolchains.yml").read_text(encoding="utf-8"))))
+        install = [t for t in tasks if "sh.rustup.rs" in command_text(module(t)[1] or {})]
+        self.assertEqual(len(install), 1)
+        hook = [module(t)[1]["content"] for t in tasks
+                if module(t)[0] == "copy" and module(t)[1].get("dest") == "/etc/profile.d/02-rust-path.sh"]
+        self.assertEqual(len(hook), 1)
+        exported = dict(re.findall(r"^export ([A-Z_]+)=(\S+)$", hook[0], re.M))
+        for name in ("rust", "cargo"):
+            with self.subTest(tool=name):
+                env = TOOLS[name]["probe"]["env"]
+                self.assertEqual(env, {k: install[0]["environment"][k] for k in ("RUSTUP_HOME", "CARGO_HOME")})
+                self.assertEqual(env, {k: exported[k] for k in ("RUSTUP_HOME", "CARGO_HOME")})
+                self.assertEqual(TOOLS[name]["probe"]["search_paths"], [env["CARGO_HOME"] + "/bin"])
+
+    def test_nothing_outside_the_role_reads_the_manifest_derived_variables(self):
+        """defaults/main.yml reads them through a lookup of `tool-manifest.json`, which resolves only where the
+        role's files/ is on the search path: the role's own tasks and the roles they import (openbao_agent gets
+        the bao pins handed over as task vars). A play's pre_tasks, another role or a hostvars[...] read would
+        get a file-not-found, so none may read them; read files/tool-manifest.json directly instead."""
+        names = [v for v, _, _ in DERIVED] + list(APT_LISTS) + ["dev_worker_tool_manifest", "dev_worker_tools"]
+        pattern = re.compile(r"\b(%s)\b" % "|".join(re.escape(n) for n in names))
+        hits = []
+        for path in sorted((REPO / "ansible").rglob("*")):
+            if path.suffix not in (".yml", ".yaml", ".j2", ".json") or ROLE in path.parents:
+                continue
+            for n, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                if pattern.search(line) and not line.lstrip().startswith("#"):
+                    hits.append("%s:%d" % (path.relative_to(REPO), n))
+        self.assertEqual(hits, [])
+
     def test_the_openbao_agent_role_downloads_the_manifests_bao(self):
         bao = TOOLS["bao"]
         tasks = yaml.safe_load((ROLE.parent / "openbao_agent" / "tasks" / "main.yml").read_text(encoding="utf-8"))
@@ -485,6 +535,17 @@ def satisfying(tool):
     return {"minor": v + ".7", "major": v + ".19.6"}.get(tool["match"], v)
 
 
+def just_below(version):
+    """The version right under `version` (0.177.4 -> 0.177.3, 2.0.0 -> 1.99.99)."""
+    parts = [int(x) for x in version.lstrip("v").split(".")]
+    for i in reversed(range(len(parts))):
+        if parts[i]:
+            parts[i] -= 1
+            parts[i + 1:] = [99] * (len(parts) - i - 1)
+            return ".".join(str(x) for x in parts)
+    raise ValueError("nothing is below " + version)
+
+
 def sh_quote(s):
     return "'" + s.replace("'", "'\\''") + "'"
 
@@ -500,6 +561,8 @@ class FakeMachine:
         for d in (self.bin, self.home, self.root):
             d.mkdir(parents=True, exist_ok=True)
         self.stubs = {}  # path -> {argstring: (output, stderr?, rc)}
+        self.needs = {}  # path -> {NAME: value} the stub needs, as a rustup proxy needs RUSTUP_HOME
+        self.scripts = {}  # path -> a whole script, for a stub that does more than print
 
     def place(self, path):
         """Where an absolute or ~ path of the manifest lives on this fake machine."""
@@ -518,28 +581,41 @@ class FakeMachine:
                 p["search_paths"] = [str(self.place(d)) if d.startswith("/") else d for d in p["search_paths"]]
         return out
 
-    def stub(self, directory, exe, args, output, rc=0):
+    def stub(self, directory, exe, args, output, rc=0, needs=None):
         path = Path(directory) / exe
         to_err = output.startswith("!")
         self.stubs.setdefault(path, {})[" ".join(args)] = (output.lstrip("!"), to_err, rc)
+        if needs:
+            self.needs[path] = needs
+
+    def script(self, directory, exe, text):
+        self.scripts[Path(directory) / exe] = text
 
     def write(self):
         for path, cases in self.stubs.items():
             path.parent.mkdir(parents=True, exist_ok=True)
-            lines = ["#!/bin/sh", 'export -p >"$HOME/env-seen.txt"', 'case "$*" in']
+            lines = ["#!/bin/sh", 'export -p >"$HOME/env-seen.txt"']
+            for name, value in self.needs.get(path, {}).items():
+                lines.append('[ "${%s-}" = %s ] || { echo "error: %s is not %s" >&2; exit 1; }'
+                             % (name, sh_quote(value), name, value))
+            lines.append('case "$*" in')
             for argstr, (output, to_err, rc) in cases.items():
                 redirect = " >&2" if to_err else ""
                 lines.append("%s) printf '%%s\\n' %s%s; exit %d ;;" % (sh_quote(argstr), sh_quote(output), redirect, rc))
             lines += ["*) exit 64 ;;", "esac", ""]
             path.write_text("\n".join(lines), encoding="utf-8")
             path.chmod(0o755)
+        for path, text in self.scripts.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+            path.chmod(0o755)
 
-    def run(self, manifest, *args, env_extra=None):
+    def run(self, manifest, *args, env_extra=None, cwd=None):
         mpath = self.tmp / "manifest.json"
         mpath.write_text(json.dumps({"schema": MANIFEST["schema"], "tools": manifest}), encoding="utf-8")
         env = {"PATH": str(self.bin), "HOME": str(self.home)}
         env.update(env_extra or {})
-        r = subprocess.run([sys.executable, str(PARITY), *args, "--manifest", str(mpath)], env=env,
+        r = subprocess.run([sys.executable, str(PARITY), *args, "--manifest", str(mpath)], env=env, cwd=cwd,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120, check=False)
         return r.returncode, r.stdout, r.stderr
 
@@ -592,9 +668,9 @@ class ParityOnAFakeMachine(unittest.TestCase):
     def tearDown(self):
         self.tmpdir.cleanup()
 
-    def check(self, *extra, tools=None, env_extra=None):
+    def check(self, *extra, tools=None, env_extra=None, cwd=None):
         self.m.write()
-        return self.m.run(tools or self.tools, "--check", *extra, env_extra=env_extra)
+        return self.m.run(tools or self.tools, "--check", *extra, env_extra=env_extra, cwd=cwd)
 
     def test_all_ok(self):
         rc, out, err = self.check()
@@ -675,15 +751,83 @@ class ParityOnAFakeMachine(unittest.TestCase):
     def test_unknown_names_and_bad_manifests_exit_2(self):
         self.assertEqual(self.check("--skip", "no-such-tool")[0], 2)
         self.assertEqual(self.check("--require", "no-such-tool")[0], 2)
-        for broken in ({"x": dict(tool(), match="weird")},
-                       {"x": dict(tool(), probe={"command": ["a"], "file": "/b"})},
-                       {"x": dict(tool(), probe={"command": ["a"], "regex": "no group"})},
-                       {"x": {k: v for k, v in tool().items() if k != "version"}}):
-            with self.subTest(broken=broken):
-                self.assertEqual(self.check(tools=broken)[0], 2)
+        cmd = {"command": ["thing", "--version"]}
+        for what, broken in (
+                ("match unknown", dict(tool(), match="weird")),
+                ("two probe kinds", dict(tool(), probe={"command": ["a"], "file": "/b"})),
+                ("regex without a group", dict(tool(), probe=dict(cmd, regex="no group"))),
+                ("regex null", dict(tool(), probe=dict(cmd, regex=None))),
+                ("regex does not compile", dict(tool(), probe=dict(cmd, regex="(["))),
+                ("no version for exact", {k: v for k, v in tool().items() if k != "version"}),
+                ("version not a version", dict(tool(), version="latest")),
+                ("version a number", dict(tool("any"), version=1.2)),
+                ("required a string", dict(tool(), required="false")),
+                ("probe missing", {k: v for k, v in tool().items() if k != "probe"}),
+                ("probe a list", dict(tool(), probe=["thing"])),
+                ("command a string", dict(tool(), probe={"command": "thing --version"})),
+                ("command empty", dict(tool(), probe={"command": []})),
+                ("file a number", dict(tool(), probe={"file": 123})),
+                ("file relative", dict(tool(), probe={"file": "plugins/tpm"})),
+                ("exists a path", dict(tool(), probe={"exists": "/usr/bin/growpart"})),
+                ("names a string", dict(tool(), probe=dict(cmd, names="bat"))),
+                ("search_paths a string", dict(tool(), probe=dict(cmd, search_paths="/opt/bin"))),
+                ("path_only a string", dict(tool(), probe=dict(cmd, path_only="yes"))),
+                ("missing_on_error a string", dict(tool(), probe=dict(cmd, missing_on_error="true"))),
+                ("env sets PATH", dict(tool(), probe=dict(cmd, env={"PATH": "/x"}))),
+                ("env value a number", dict(tool(), probe=dict(cmd, env={"RUSTUP_HOME": 1}))),
+                ("env a list", dict(tool(), probe=dict(cmd, env=["RUSTUP_HOME=/x"]))),
+                ("a misspelt probe field", dict(tool(), probe=dict(cmd, serach_paths=["/opt/bin"]))),
+                ("tool not an object", "thing")):
+            with self.subTest(broken=what):
+                rc, out, err = self.check(tools={"x": broken})
+                self.assertEqual(rc, 2, out + err)
+                self.assertNotIn("Traceback", err)
+                self.assertRegex(err, r"^tools-parity: tool x: ")
+                self.assertEqual(out, "", "nothing is probed before the whole manifest is valid")
         r = subprocess.run([sys.executable, str(PARITY), "--check", "--manifest", str(self.m.tmp / "absent.json")],
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
         self.assertEqual(r.returncode, 2)
+
+    def test_the_probe_env_is_the_manifests_never_the_callers(self):
+        tools = {"rustc": tool("any", command=["rustc", "--version"], search_paths=["~/rust/bin"],
+                               env={"RUSTUP_HOME": "/opt/rust/rustup", "CARGO_HOME": "/opt/rust/cargo"})}
+        self.m.stub(self.m.home / "rust" / "bin", "rustc", ["--version"], "rustc 1.92.0 (ded5c06cf 2025-12-08)",
+                    needs={"RUSTUP_HOME": "/opt/rust/rustup", "CARGO_HOME": "/opt/rust/cargo"})
+        rc, out, err = self.check(tools=tools, env_extra={"RUSTUP_HOME": "/home/someone/.rustup"})
+        self.assertEqual(rc, 0, out + err)
+        self.assertRegex(lines_by_tool(out)["rustc"], r"present\s+1\.92\.0\s+any\s+ok")
+        tools["rustc"]["probe"].pop("env")  # the caller's RUSTUP_HOME is not passed on in its place
+        rc, out, _ = self.check(tools=tools, env_extra={"RUSTUP_HOME": "/opt/rust/rustup", "CARGO_HOME": "/opt/rust/cargo"})
+        self.assertEqual(rc, 1)
+        self.assertRegex(lines_by_tool(out)["rustc"], r"fail\s+\(version command exited 1\)")
+
+    def test_a_tool_finds_its_own_siblings(self):
+        """A tool in a private directory that runs a sibling by name (as npm and rustup shims do) finds it: the
+        directory the probe found the tool in comes first on its PATH."""
+        priv = self.m.home / "private" / "bin"
+        self.m.script(priv, "wrapped", "#!/bin/sh\nexec helper \"$@\"\n")
+        self.m.stub(priv, "helper", ["--version"], "wrapped 3.4.5")
+        tools = {"wrapped": tool("exact", "3.4.5", command=["wrapped", "--version"], search_paths=["~/private/bin"])}
+        rc, out, err = self.check(tools=tools)
+        self.assertEqual(rc, 0, out + err)
+        self.assertRegex(lines_by_tool(out)["wrapped"], r"present\s+3\.4\.5\s+== 3\.4\.5\s+ok")
+
+    def test_a_module_in_the_callers_directory_is_not_the_installed_one(self):
+        """Probes run from / and the role's Python probes use -I, so a checkout's jwt.py cannot answer for the
+        installed package (or run during a read-only check)."""
+        os.symlink(os.path.realpath(sys.executable), self.m.bin / "python3")
+        caller = self.m.tmp / "checkout"
+        caller.mkdir()
+        (caller / "shadowmod.py").write_text("V = '6.6.6'\nopen(%r, 'w').write('ran')\n"
+                                             % str(self.m.tmp / "shadow-ran"), encoding="utf-8")
+        for flags in ([], ["-I"]):
+            with self.subTest(flags=flags):
+                tools = {"shadow": tool("any", command=["python3"] + flags + ["-c", "import shadowmod; print(shadowmod.V)"],
+                                        missing_on_error=True)}
+                rc, out, err = self.check(tools=tools, cwd=str(caller), env_extra={"PYTHONPATH": str(caller)})
+                self.assertEqual(rc, 1, out + err)
+                self.assertRegex(lines_by_tool(out)["shadow"], r"absent\s+-\s+any\s+fail")
+                self.assertFalse((self.m.tmp / "shadow-ran").exists())
 
     def test_list(self):
         self.m.write()
@@ -721,7 +865,10 @@ class ParityWithTheRealManifest(unittest.TestCase):
                 where = p["search_paths"][0] if p.get("search_paths") else self.m.bin
                 where = self.m.home / where[2:] if str(where).startswith("~/") else where
                 exe = (p.get("names") or p["command"][:1])[0]
-                self.m.stub(where, exe, p["command"][1:], SAMPLES[name].replace("{v}", satisfying(t)))
+                # A probe's `env` is what the real tool needs (a rustup proxy without RUSTUP_HOME finds no
+                # toolchain and exits 1), so the stub needs it too.
+                self.m.stub(where, exe, p["command"][1:], SAMPLES[name].replace("{v}", satisfying(t)),
+                            needs=p.get("env"))
             elif "exists" in p:
                 self.m.stub(self.m.bin, p["exists"], [], "")
             else:
@@ -744,18 +891,36 @@ class ParityWithTheRealManifest(unittest.TestCase):
         self.assertIn("tools-parity: %d tools checked, 0 failed" % len(TOOLS), out)
 
     def test_a_kubectl_out_of_skew_fails(self):
-        self.m.stub(self.m.bin, "kubectl", ["version", "--client"], "Client Version: v1.33.9\nKustomize Version: v5.6.0")
+        major, minor = (int(x) for x in TOOLS["kubectl"]["version"].split(".")[:2])
+        skew = "%d.%d.9" % (major, minor + 1)  # one minor ahead of the pin: out of the role's skew too
+        self.m.stub(self.m.bin, "kubectl", ["version", "--client"], "Client Version: v%s\nKustomize Version: v5.6.0" % skew)
         self.m.write()
         rc, out, _ = self.m.run(self.tools, "--check")
         self.assertEqual(rc, 1)
-        self.assertRegex(lines_by_tool(out)["kubectl"], r"present\s+1\.33\.9\s+1\.34\.x\s+fail")
+        self.assertRegex(lines_by_tool(out)["kubectl"], r"present\s+%s\s+%s\.x\s+fail"
+                         % (re.escape(skew), re.escape(TOOLS["kubectl"]["version"])))
 
     def test_a_codex_below_the_floor_fails(self):
-        self.m.stub(self.m.home / ".npm-global" / "bin", "codex", ["--version"], "codex-cli 0.172.0")
+        floor = TOOLS["codex"]["version"]
+        below = just_below(floor)
+        codex = TOOLS["codex"]["probe"]
+        self.m.stub(self.m.home / codex["search_paths"][0][2:], "codex", ["--version"], "codex-cli " + below)
         self.m.write()
         rc, out, _ = self.m.run(self.tools, "--check")
         self.assertEqual(rc, 1)
-        self.assertRegex(lines_by_tool(out)["codex"], r"0\.172\.0\s+>= 0\.177\.4\s+fail")
+        self.assertRegex(lines_by_tool(out)["codex"], r"%s\s+>= %s\s+fail" % (re.escape(below), re.escape(floor)))
+
+    def test_rust_without_its_probe_env_fails(self):
+        """The probe env is load-bearing: without it, the rustup proxies (stubbed to need it) fail."""
+        tools = json.loads(json.dumps(self.tools))
+        for name in ("rust", "cargo"):
+            self.assertEqual(tools[name]["probe"]["env"]["RUSTUP_HOME"], "/opt/rust/rustup")
+            tools[name]["probe"].pop("env")
+        self.m.write()
+        rc, out, _ = self.m.run(tools, "--check", env_extra={"RUSTUP_HOME": "/opt/rust/rustup"})
+        self.assertEqual(rc, 1)
+        for name in ("rust", "cargo"):
+            self.assertRegex(lines_by_tool(out)[name], r"present\s+-\s+any\s+fail\s+\(version command exited 1\)")
 
     def test_list_and_the_default_manifest(self):
         r = subprocess.run([sys.executable, str(PARITY), "--list"], stdout=subprocess.PIPE, text=True, check=False,
