@@ -1,29 +1,10 @@
 ---
 # Section 1 (homelab): base packages + yq + qemu-guest-agent. gh + gh-dash live in tooling_extras.yml.
+# The list is the manifest's (files/tool-manifest.json: its apt tools of packages.yml, in its order; an
+# entry's `purpose` says why that package is here). Add or remove a base package there.
 - name: Install base packages
   ansible.builtin.apt:
-    name:
-      - build-essential
-      - curl
-      - wget
-      - git
-      - jq
-      - ripgrep
-      - fzf
-      - bat
-      - tmux
-      - htop
-      - ncdu
-      - unzip
-      - ca-certificates
-      - gnupg
-      - lsb-release
-      - ufw
-      - acl # lets ansible `become` an unprivileged user (per-user npm + ACL tasks)
-      - postgresql-client # `platform psql` (ADR 0028): psql + pg_isready against the platform's CNPG cluster
-      - qemu-guest-agent # not in the minimal cloud image; gives PVE graceful shutdown + guest info
-      - poppler-utils # pdftotext/pdftoppm: agents read PDFs pasted into the web terminal (codex has no PDF reader)
-      - pandoc # docx/odt/html -> text for the same pasted documents
+    name: "{{ dev_worker_base_packages }}"
     state: present
     update_cache: true
     cache_valid_time: 3600

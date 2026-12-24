@@ -12,3 +12,8 @@ dev_worker_openbao_switch_files:
   - helmtest-kubeconfig.ctmpl
   - platform-kubeconfig.ctmpl
   - platform-pgpass.ctmpl
+
+# Ranges no dev_worker_docker_address_pools entry may overlap (tasks/docker.yml): the home LAN, which
+# is a /23 (docs/network-plan.md). A Docker network on it makes the LAN unreachable from every container.
+dev_worker_docker_pool_forbidden_cidrs:
+  - 192.168.0.0/23

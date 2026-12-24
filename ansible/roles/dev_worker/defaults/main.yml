@@ -64,30 +64,46 @@ dev_worker_workspace_mount: /workspace
 # ---- per-user npm global prefix (so `npm install -g` needs no sudo) ----
 dev_worker_npm_dir: .npm-global
 
-# ---- pinned tool versions (bump deliberately) ----
-dev_worker_node_major: "20"
-dev_worker_yq_version: "4.44.5"
-dev_worker_gh_dash_version: "4.24.1"
-dev_worker_oxker_version: "0.13.2"
-dev_worker_helm_version: "v3.22.0" # newest Helm 3 (2026-10-09); Helm 4 is a separate, deliberate move
-dev_worker_k9s_version: "v0.51.0"
-dev_worker_kubectl_minor: "1.34" # kubectl is supported within +-1 minor of the apiserver: 1.34 covers the cluster's 1.33 -> 1.34 -> 1.35 program (2026-10-09). Bump with the cluster.
-dev_worker_ttyd_version: "1.7.7"
-dev_worker_caddy_version: "2.11.4" # GitHub release .deb (tasks/ttyd_caddy.yml); equals what every worker runs (2026-10-09)
-dev_worker_tpm_version: "v3.1.0"
+# ---- pinned tool versions: files/tool-manifest.json (bump deliberately, THERE) ----
+# The manifest lists every third-party tool this role installs, with its pin, floor or checksum. The
+# version, checksum, npm package and apt list variables of this file read it, so a bump is one edit
+# there, and like any default here it reaches every worker with the next daily converge.
+# scripts/tools-parity.py --check compares a machine with the manifest, and the fleet guest image is
+# built from it (docs/runbooks/dev-workers.md, "Tool manifest"). Each variable can still be overridden
+# (host_vars, -e) like any default.
+dev_worker_tool_manifest: "{{ lookup('ansible.builtin.file', 'tool-manifest.json') | from_json }}"
+dev_worker_tools: "{{ dev_worker_tool_manifest.tools }}"
+dev_worker_node_major: "{{ dev_worker_tools.nodejs.version }}"
+dev_worker_yq_version: "{{ dev_worker_tools.yq.version }}"
+dev_worker_gh_dash_version: "{{ dev_worker_tools['gh-dash'].version }}"
+dev_worker_oxker_version: "{{ dev_worker_tools.oxker.version }}"
+dev_worker_helm_version: "{{ dev_worker_tools.helm.version }}" # newest Helm 3 (2026-10-09); Helm 4 is a separate, deliberate move
+dev_worker_k9s_version: "{{ dev_worker_tools.k9s.version }}"
+# kubectl is supported within +-1 minor of the apiserver: 1.34 covers the cluster's 1.33 -> 1.34 -> 1.35 program
+# (2026-10-09). Bump with the cluster.
+dev_worker_kubectl_minor: "{{ dev_worker_tools.kubectl.version }}"
+dev_worker_ttyd_version: "{{ dev_worker_tools.ttyd.version }}"
+dev_worker_caddy_version: "{{ dev_worker_tools.caddy.version }}" # GitHub release .deb (tasks/ttyd_caddy.yml); equals what every worker runs (2026-10-09)
+dev_worker_tpm_version: "{{ dev_worker_tools.tpm.version }}"
+# The apt lists of packages.yml, toolchains.yml and docker.yml: the manifest's `apt` tools of that task file,
+# in manifest order. (A one-package apt task names its package itself; scripts/tests/test_dev_worker_tool_manifest.py
+# holds every apt task, download and npm install of the role to a manifest entry.)
+dev_worker_base_packages: "{{ dev_worker_tools | dict2items | selectattr('value.task_file', 'eq', 'packages.yml') | selectattr('value.install', 'eq', 'apt') | map(attribute='value.packages') | flatten }}"
+dev_worker_toolchain_packages: "{{ dev_worker_tools | dict2items | selectattr('value.task_file', 'eq', 'toolchains.yml') | selectattr('value.install', 'eq', 'apt') | map(attribute='value.packages') | flatten }}"
+dev_worker_docker_packages: "{{ dev_worker_tools | dict2items | selectattr('value.task_file', 'eq', 'docker.yml') | selectattr('value.install', 'eq', 'apt') | map(attribute='value.packages') | flatten }}"
 
 # ---- npm package ids ----
 # Claude Code self-updates at runtime, so it only needs a floor (below). Codex does NOT (it only nags),
 # and a model can require a newer CLI than the one on disk, so codex carries a version pin (below).
-dev_worker_claude_code_pkg: "@anthropic-ai/claude-code"
-dev_worker_codex_pkg: "@openai/codex"
+dev_worker_claude_code_pkg: "{{ dev_worker_tools['claude-code'].packages[0] }}"
+dev_worker_codex_pkg: "{{ dev_worker_tools.codex.packages[0] }}"
 
-# ---- Claude Code version floor (tasks/claude_code.yml) ----
+# ---- Claude Code version floor (tasks/claude_code.yml; the value: the manifest's claude-code) ----
 # A user whose installed claude is OLDER than this is reinstalled at @latest (never downgraded). Not a
 # pin: the CLI keeps updating itself; the floor catches a copy that stopped, or that a bare npm install put
 # back at 2.1.197 (the last release whose `engines` accept the fleet's Node 20). 2.1.311 = npm's `stable`
 # tag on 2026-11-12. Bump only to pull a stuck fleet forward.
-dev_worker_claude_code_min_version: "2.1.311"
+dev_worker_claude_code_min_version: "{{ dev_worker_tools['claude-code'].version }}"
 
 # claude.ai-synced skills turned off for every worker user (tasks/claude_code.yml). Keep
 # `anthropic-skills:docs`: dev-worker-2's agents use the Claude Docs connector it goes with. Empty = no-op.
@@ -127,7 +143,7 @@ dev_worker_codex_scout_reasoning_effort: "low"
 # The read-only usage report (files/agent-usage-report): plan Phase 0 baseline and the Phase 2 comparison.
 dev_worker_agent_usage_report_path: /usr/local/bin/agent-usage-report
 
-# ---- Codex CLI version + model (bump deliberately; tasks/codex.yml) ----
+# ---- Codex CLI version + model (bump deliberately; tasks/codex.yml; the version: the manifest's codex) ----
 # Any user whose installed codex is OLDER than this is upgraded to exactly it (never downgraded).
 # gpt-6-astra needs >= 0.153.0 (measured 2026-09-05: 0.152.1 rejected, 0.153.0 accepted): an
 # older CLI is rejected upstream with `400 The 'gpt-6-astra' model requires a newer version of Codex`.
@@ -142,7 +158,7 @@ dev_worker_agent_usage_report_path: /usr/local/bin/agent-usage-report
 # supported when using Codex with a ChatGPT account") and 0.177.4 accepted. This floor reaches `codex exec`
 # (it runs its own app server). A TUI's model requests come from the managed app-server daemon, whose
 # package codex updates itself and the role does not manage (tasks/codex.yml, runbook dev-workers.md).
-dev_worker_codex_version: "0.177.4"
+dev_worker_codex_version: "{{ dev_worker_tools.codex.version }}"
 # Written as TOP-LEVEL keys into each user's ~/.codex/config.toml (edit-in-place, see codex.yml).
 # Empty string = leave that key unmanaged. The latest Astra (owner, 2026-12-13): bump it with each new Astra,
 # with the CLI floor above. Merge the bump only once the router serves the model (a `codex exec -m <model>`
@@ -234,10 +250,11 @@ dev_worker_qwen_agent_noprogress_s: 900
 # not 10. The total deadline starts once a slot is taken.
 dev_worker_qwen_agent_slot_wait_s: 120
 dev_worker_qwen_pi_root: /opt/qwen-pi
-dev_worker_qwen_pi_version: "1.8.0" # @earendil-works/pi-coding-agent
-# Node 22 LTS linux-x64 (Pi needs >= 22.19). sha256 from https://nodejs.org/dist/v22.23.5/SHASUMS256.txt
-dev_worker_qwen_node_version: "22.23.5"
-dev_worker_qwen_node_sha256: "c54118104acc524633b5abe106bbf44a53126ec8b4e5fa105cb92b5d7de8a1a1"
+dev_worker_qwen_pi_version: "{{ dev_worker_tools.pi.version }}" # @earendil-works/pi-coding-agent
+# Node 22 LTS linux-x64 (Pi needs >= 22.19), the manifest's qwen-node. sha256 from
+# https://nodejs.org/dist/v<version>/SHASUMS256.txt
+dev_worker_qwen_node_version: "{{ dev_worker_tools['qwen-node'].version }}"
+dev_worker_qwen_node_sha256: "{{ dev_worker_tools['qwen-node'].sha256 }}"
 dev_worker_qwen_node_url: "https://nodejs.org/dist/v{{ dev_worker_qwen_node_version }}/node-v{{ dev_worker_qwen_node_version }}-linux-x64.tar.gz"
 
 # ---- feature toggles ----
@@ -397,10 +414,10 @@ dev_worker_enable_herdr: false
 # Config converges apply via live reload (no pane kills). Flip this true for ONE run when a
 # changed key genuinely needs a server restart, then revert — see handlers/main.yml.
 dev_worker_herdr_force_restart: false
-dev_worker_herdr_version: "0.8.2"
-# Upstream releases ship no checksum file; this is the sha256 of herdr-linux-x86_64 as hashed at
+dev_worker_herdr_version: "{{ dev_worker_tools.herdr.version }}"
+# Upstream releases ship no checksum file; the manifest's sha256 of herdr-linux-x86_64 was hashed at
 # pin time (2026-08-31). Recompute whenever the version bumps.
-dev_worker_herdr_sha256: "976150a14d490c94b243ea2e1a7eb2dfb67f12e36b182db90936f6728e6aecf4"
+dev_worker_herdr_sha256: "{{ dev_worker_tools.herdr.sha256 }}"
 # Same idea as dev_worker_job_memory_* above: one cgroup for the server + the pane processes
 # it spawns, so a leak is contained inside the unit instead of starving the VM.
 dev_worker_herdr_memory_high: "6G"
@@ -427,10 +444,10 @@ dev_worker_openbao_hosts_entries:
 # once the agent has run on this host, so the Gitea pre-flight defers its vault reads until then
 # (tasks/openbao_gitea_preflight.yml).
 dev_worker_openbao_sink_token: /run/openbao-agent/token
-# Pinned like herdr, but upstream DOES publish per-release checksums: this is the sha256 of
-# bao_<version>_Linux_x86_64.tar.gz from the release's checksums-linux.txt. Re-read it on a bump.
-dev_worker_openbao_version: "2.5.5"
-dev_worker_openbao_sha256: "2c5577707e97fc95c2086950f39880ead5e45b356c94388e5cb606f5a5c2b697"
+# Pinned like herdr, but upstream DOES publish per-release checksums: the manifest's `bao` sha256 is
+# that of bao_<version>_Linux_x86_64.tar.gz from the release's checksums-linux.txt. Re-read it on a bump.
+dev_worker_openbao_version: "{{ dev_worker_tools.bao.version }}"
+dev_worker_openbao_sha256: "{{ dev_worker_tools.bao.sha256 }}"
 
 # ---- secrets (provided by SOPS via the playbook pre_task; "" so asserts can detect "unset") ----
 dev_worker_restic_password: ""
@@ -485,6 +502,15 @@ dev_worker_buildx_cache_max: "20GB"
 dev_worker_buildkit_gc_max_used: "20GB"
 dev_worker_buildkit_gc_min_free: "20GB"
 dev_worker_buildkit_gc_reserved: "2GB"
+
+# dockerd's `default-address-pools` (templates/daemon.json.j2): the ranges new Docker networks are cut
+# from, in dockerd's own shape: [{base: <CIDR>, size: <prefix length of each network>}]. [] = the key is
+# not written, and daemon.json stays what the live workers have: dockerd's built-in pools, whose last one
+# is 192.168.0.0/16 in /20s. The LAN (192.168.0.0/23) is inside it, and once the 172.17-31 pool is used up
+# a network can get 192.168.0.0/20, which cuts every container on the host off the LAN (seen on a
+# workstation on 2026-12-14). The fleet guest image sets [{base: 10.251.0.0/16, size: 24}]. tasks/docker.yml
+# refuses a pool that overlaps dev_worker_docker_pool_forbidden_cidrs (vars/main.yml).
+dev_worker_docker_address_pools: []
 
 # A daemon.json change needs a dockerd restart. live-restore keeps containers running, but any
 # in-flight build or pull fails, so a playbook run does NOT restart docker unless this is true: it

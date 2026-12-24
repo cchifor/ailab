@@ -33,6 +33,7 @@ set -uo pipefail
 ROLE="$(cd "$(dirname "$0")/.." && pwd)"
 TASKS="$ROLE/tasks/claude_code.yml"
 DEFAULTS="$ROLE/defaults/main.yml"
+MANIFEST="$ROLE/files/tool-manifest.json"
 command -v ansible-playbook >/dev/null 2>&1 || { echo "FATAL: ansible-playbook not found"; exit 2; }
 command -v python3 >/dev/null 2>&1 || { echo "FATAL: python3 not found"; exit 2; }
 T="$(mktemp -d)"
@@ -47,11 +48,11 @@ INSTALL='Install or upgrade Claude Code per user (absent, or below the version f
 SKILLS='Ensure the per-user Claude config directory (synced-skill overrides)|Read each user'"'"'s Claude settings.json (synced-skill overrides)|Turn off the unused claude.ai-synced skills per user'
 
 # ---- extract guard + probe + install, in file order, into a playbook --------------------------------
-found="$(python3 - "$TASKS" "$DEFAULTS" "$T" "$GUARD" "$PROBE" "$INSTALL" "$SKILLS" <<'PY'
-import os, sys
+found="$(python3 - "$TASKS" "$DEFAULTS" "$T" "$GUARD" "$PROBE" "$INSTALL" "$SKILLS" "$MANIFEST" <<'PY'
+import json, os, sys
 import yaml
 
-tasks_path, defaults_path, t, guard, probe, install, skills = sys.argv[1:]
+tasks_path, defaults_path, t, guard, probe, install, skills, manifest_path = sys.argv[1:]
 skill_names = skills.split("|")
 tasks = yaml.safe_load(open(tasks_path)) or []
 picked = []
@@ -80,6 +81,9 @@ else:
     status = "ok"
 print(status + ";become_user=" + guard_become_user)
 defaults = yaml.safe_load(open(defaults_path))
+# The package and its floor are the tool manifest's (the defaults read them from it with a lookup, which needs
+# the role around it; this play has none).
+claude = json.load(open(manifest_path))["tools"]["claude-code"]
 users = [{"name": "u%d" % n, "home": os.path.join(t, "home%d" % n)} for n in (1, 2, 3)]
 play = [{
     "hosts": "localhost",
@@ -88,8 +92,8 @@ play = [{
     "vars": {
         "dev_worker_users": users,
         "dev_worker_npm_dir": defaults["dev_worker_npm_dir"],
-        "dev_worker_claude_code_pkg": defaults["dev_worker_claude_code_pkg"],
-        "dev_worker_claude_code_min_version": defaults["dev_worker_claude_code_min_version"],
+        "dev_worker_claude_code_pkg": claude["packages"][0],
+        "dev_worker_claude_code_min_version": claude["version"],
         "dev_worker_claude_synced_skills_off": defaults["dev_worker_claude_synced_skills_off"],
     },
     "tasks": picked,
@@ -97,7 +101,7 @@ play = [{
 yaml.safe_dump(play, open(os.path.join(t, "play.yml"), "w"))
 open(os.path.join(t, "npm_dir"), "w").write(defaults["dev_worker_npm_dir"])
 PY
-)" || { echo "FATAL: could not read $TASKS / $DEFAULTS"; exit 2; }
+)" || { echo "FATAL: could not read $TASKS / $DEFAULTS / $MANIFEST"; exit 2; }
 
 # A wrong order is reported but the run goes on: the checks below then show what it breaks.
 status="${found%%;*}"

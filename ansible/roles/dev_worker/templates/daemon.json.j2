@@ -6,6 +6,13 @@
     "max-file": "3"
   },
   "live-restore": true,
+{% if dev_worker_docker_address_pools | length > 0 %}
+  "default-address-pools": [
+{% for pool in dev_worker_docker_address_pools %}
+    {"base": {{ pool.base | string | to_json }}, "size": {{ pool.size | int }}}{{ '' if loop.last else ',' }}
+{% endfor %}
+  ],
+{% endif %}
   "builder": {
     "gc": {
       "enabled": true,

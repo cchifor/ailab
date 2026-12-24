@@ -1,14 +1,10 @@
 ---
 # Section 4 (homelab): language toolchains. Python + Go from apt; Rust to a shared /opt/rust via
-# rustup, both users PATH'd to /opt/rust/cargo/bin through profile.d.
+# rustup, both users PATH'd to /opt/rust/cargo/bin through profile.d. The apt list is the manifest's
+# (files/tool-manifest.json: its apt tools of toolchains.yml).
 - name: Install Python + Go toolchains
   ansible.builtin.apt:
-    name:
-      - python3
-      - python3-venv
-      - python3-pip
-      - pipx
-      - golang-go
+    name: "{{ dev_worker_toolchain_packages }}"
     state: present
     update_cache: true
     cache_valid_time: 3600

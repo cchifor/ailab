@@ -26,7 +26,8 @@
 # Cloudsmith apt repo, which answers 402 since 2026-10-09 (caddyserver/caddy#8184). The repo/key
 # cleanup is the first task of main.yml (tags: always), because the role's first apt cache update
 # would fail before reaching this file. Pinned to the version every worker runs; bump
-# dev_worker_caddy_version deliberately. The role asserts x86_64 at the top, hence linux_amd64.
+# dev_worker_caddy_version (the tool manifest's `caddy` entry) deliberately. The role asserts x86_64 at the
+# top, hence linux_amd64.
 - name: Read the installed Caddy version
   ansible.builtin.package_facts:
     manager: apt
