@@ -60,6 +60,20 @@ variable "talos_version" {
   type    = string
   default = "v1.14.2"
 }
+# The relay-worker pool's own Talos version (relay-workers.tf). It may run AHEAD of talos_version, which
+# stays what the CPs and agent-node-1..3 run. See docs/runbooks/talos-upgrade.md, "Tofu after an upgrade".
+variable "relay_worker_talos_version" {
+  description = <<-EOT
+    The RUNNING Talos of the relay-worker pool only: it builds that pool's machine.install.image and its
+    staged image name. It may run ahead of talos_version. The gVisor fix for the escape chain Xint
+    published on 2026-12-08 ships only with Talos v1.15.0 (gVisor 20261207.1); no v1.14.x gvisor
+    extension carries it. So relay-worker-1 moves to v1.15.0 alone (scripts/talos-upgrade-node.sh,
+    v1.14.2 -> v1.14.9 -> v1.15.0), while the CPs and agent-node-1..3 stay on talos_version. The two
+    re-converge in the cluster-wide 1.15 move.
+  EOT
+  type        = string
+  default     = "v1.15.0"
+}
 variable "kubernetes_version" {
   type    = string
   default = "v1.35.9" # live since the 2026-10-09 hop (upgrade-k8s + per-node kubelet roll); bump right after every hop

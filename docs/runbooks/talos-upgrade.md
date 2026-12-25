@@ -208,13 +208,27 @@ needs a separate owner decision. It restores control-plane metadata only.
 ## Tofu after an upgrade (never apply blindly)
 
 - `talos_version` / `kubernetes_version` = what runs. Bump `talos_version` in **both** modules (infra,
-  agent-nodes) in the same change as a Talos upgrade, and `kubernetes_version` right after each
-  `upgrade-k8s` hop. `machine.install.image` (the reinstall/reset image) is derived from `talos_version` plus
-  each node's schematic (`image.tf` for the CPs, `talos-schematics.yaml` for kata/gvisor), so a lagging
-  variable would make a reset install an older Talos. A node whose extensions change needs its schematic
+  agent-nodes) in the same change as a Talos upgrade (the relay-worker pool has its own version, next
+  bullet), and `kubernetes_version` right after each `upgrade-k8s` hop. `machine.install.image` (the
+  reinstall/reset image) is derived from `talos_version` plus each node's schematic (`image.tf` for the
+  CPs, `talos-schematics.yaml` for kata/gvisor), so a lagging variable would make a reset install an
+  older Talos. A node whose extensions change needs its schematic
   updated in `talos-schematics.yaml` (or `agent-nodes/talos.tf` `install_schematics`) in the same change. `talos_config_contract` stays `v1.11.2` (the
   value in state; it feeds `talos_machine_secrets` and the rendered config). Moving it is its own
   reviewed migration.
+- **One exception: the relay-worker pool has its own version**, `relay_worker_talos_version`
+  (`agent-nodes/variables.tf`). `relay-workers.tf` builds that pool's `machine.install.image` and its staged
+  image name from it, and every other agent-nodes resource keeps `talos_version`.
+  - It may run ahead of `talos_version`. It was added to do so: gVisor's fix for the escape chain Xint
+    published on 2026-12-08 ships only with Talos v1.15.0 (gVisor 20261207.1), and no v1.14.x gvisor
+    extension carries it. So relay-worker-1 moves to v1.15.0 alone (`scripts/talos-upgrade-node.sh`,
+    v1.14.2 -> v1.14.9 -> v1.15.0), while the CPs and agent-node-1..3 stay on v1.14.2.
+  - Apply a new value after that node's upgrade, with the same plan and rendered-config gates as below.
+    Every agent-nodes apply carries it, whatever the apply was run for. Talos applies `.machine.install`
+    without a reboot (it is read only at install and upgrade), so an early apply changes only what a
+    reset or reinstall of that node would install.
+  - **They re-converge in the cluster-wide 1.15 move.** There `talos_version` reaches the relay pool's
+    version, and from then on the two are bumped together, by the rule above.
 - VM disks ignore `disk[0].import_from` (create-only), so a version bump is not a disk diff.
 - Before any apply: the plan must show 0 destroy / 0 replace, and the rendered machine config must be
   diffed against live (`talosctl get machineconfig`, the `v1alpha1` document) for **every** node.
