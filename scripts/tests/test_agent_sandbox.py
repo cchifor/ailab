@@ -4,7 +4,8 @@
    and its controller, no extension kind, no --extensions, and the controller image through zot by digest. No PVC
    data source (clone or snapshot restore) on a Sandbox or on any PVC in workbricks-c1-sandbox.
 2. and 3. A Sandbox only in workbricks-c1-sandbox, only on the gvisor RuntimeClass (whose nodeSelector keeps it on
-   the sandbox runtime nodes), never pinned to a node. The controller reads cluster-wide but writes only in
+   the sandbox runtime nodes), never pinned to a node; host-level pod fields are refused by the namespace's Pod
+   Security `restricted`. The controller reads cluster-wide (every kind it lists or watches) but writes only in
    workbricks-c1-sandbox (and its leader-election Lease and events in agent-sandbox-system).
 4. The CRD and the admission policies are prune-disabled, so removing the unit (the rollback) keeps every Sandbox
    and every check on it.
@@ -47,8 +48,9 @@ def kustomization(tree: Path = TREE) -> dict:
     return yaml.safe_load((tree / "kustomization.yaml").read_text(encoding="utf-8"))
 
 
-def rendered(tree: Path = TREE) -> list[dict]:
-    """The tree's objects after its `$patch: delete` patches (the manifests CI job renders the full build).
+def after_delete_patches(tree: Path = TREE) -> list[dict]:
+    """The tree's resources with its `$patch: delete` patches applied, and nothing else: not the images
+    transform and not the other patches (the manifests CI job renders and validates the full build).
 
     Each delete patch must remove exactly one object, as kustomize requires."""
     k = kustomization(tree)
@@ -59,7 +61,8 @@ def rendered(tree: Path = TREE) -> list[dict]:
             continue
         key = (body["kind"], body["metadata"].get("namespace"), body["metadata"]["name"])
         kept = [o for o in objects if (o["kind"], o["metadata"].get("namespace"), o["metadata"]["name"]) != key]
-        assert len(kept) == len(objects) - 1, key
+        if len(kept) != len(objects) - 1:
+            raise AssertionError(f"delete patch {key} must remove exactly one object")
         objects = kept
     return objects
 
@@ -107,7 +110,7 @@ class KustomizationTest(unittest.TestCase):
 
     def test_no_admission_policy_is_in_the_agent_sandbox_unit(self):
         # They are the agent-sandbox-admission unit, applied first; in this unit they would be applied after the CRD.
-        self.assertEqual([o["metadata"]["name"] for o in rendered() if o["kind"] in ADMISSION_KINDS], [])
+        self.assertEqual([o["metadata"]["name"] for o in after_delete_patches() if o["kind"] in ADMISSION_KINDS], [])
 
     def test_controller_image_comes_through_zot_by_digest(self):
         self.assertEqual(self.kustomization["images"], [{"name": CONTROLLER, "newName": MIRRORED, "digest": DIGEST}])
@@ -126,14 +129,14 @@ class KustomizationTest(unittest.TestCase):
         self.assertEqual(len(self.kustomization["patches"]), 2)
         upstream = by_key(docs(MANIFEST))
         self.assertIn(("ClusterRoleBinding", None, "agent-sandbox-controller"), upstream)
-        self.assertNotIn(("ClusterRoleBinding", None, "agent-sandbox-controller"), by_key(rendered()))
+        self.assertNotIn(("ClusterRoleBinding", None, "agent-sandbox-controller"), by_key(after_delete_patches()))
 
 
 class ControllerRbacTest(unittest.TestCase):
     """The controller reads cluster-wide and writes only in workbricks-c1-sandbox (ADR 0050, condition 2)."""
 
     def setUp(self):
-        self.objects = by_key(rendered())
+        self.objects = by_key(after_delete_patches())
 
     def role_of(self, binding: dict) -> dict:
         ref = binding["roleRef"]
@@ -176,6 +179,25 @@ class ControllerRbacTest(unittest.TestCase):
                     (INSTANCES, "agent-sandbox-controller"),
                     ("agent-sandbox-system", "agent-sandbox-controller-leader-election")})
 
+    def test_cluster_wide_reads_cover_every_kind_upstream_lists_or_watches(self):
+        # The controller's informers list and watch cluster-wide: a kind upstream's ClusterRole lists or watches
+        # that the read role lacks would never sync. Leases are the leader-election Role's, in its own namespace.
+        upstream = self.objects[("ClusterRole", None, "agent-sandbox-controller")]["rules"]
+        read = self.objects[("ClusterRole", None, "agent-sandbox-controller-read")]["rules"]
+        election = self.objects[("Role", "agent-sandbox-system", "agent-sandbox-controller-leader-election")]["rules"]
+        listed = sorted({(g, r) for rule in upstream if {"list", "watch"} & set(rule["verbs"])
+                         for g in rule["apiGroups"] for r in rule["resources"]})
+        self.assertEqual(listed, [("", "persistentvolumeclaims"), ("", "pods"), ("", "services"),
+                                  ("agents.x-k8s.io", "sandboxes"), ("coordination.k8s.io", "leases")])
+        for group, resource in listed:
+            upstream_verbs = {v for rule in upstream if group in rule["apiGroups"] and resource in rule["resources"]
+                              for v in rule["verbs"]}
+            holder = election if resource == "leases" else read
+            needed = upstream_verbs if resource == "leases" else READ_VERBS
+            held = {v for rule in holder if group in rule["apiGroups"] and resource in rule["resources"]
+                    for v in rule["verbs"]}
+            self.assertLessEqual(needed, held, (group, resource))
+
     def test_leader_election_is_leases_and_events_in_the_controller_namespace(self):
         role = self.objects[("Role", "agent-sandbox-system", "agent-sandbox-controller-leader-election")]
         self.assertEqual(role["rules"], [
@@ -193,7 +215,7 @@ class AdmissionPoliciesTest(unittest.TestCase):
     prune-disabled, and nothing else (in particular no CRD, so it can be applied before the Sandbox API exists)."""
 
     def setUp(self):
-        self.objects = rendered(ADMISSION)
+        self.objects = after_delete_patches(ADMISSION)
 
     def test_admission_tree_is_the_two_policies_and_their_bindings_only(self):
         self.assertEqual(kustomization(ADMISSION)["resources"],
@@ -271,6 +293,28 @@ class PlacementPolicyTest(unittest.TestCase):
             self.assertLessEqual({"dataSource", "dataSourceRef"}, set(fields))
 
 
+    def test_gvisor_class_keeps_pods_on_the_sandbox_runtime_nodes(self):
+        classes = {d["metadata"]["name"]: d for d in
+                   docs(ROOT / "kubernetes/apps/infrastructure/agentforge-runtimeclasses/runtimeclasses.yaml")}
+        scheduling = classes["gvisor"]["scheduling"]
+        self.assertEqual(scheduling["nodeSelector"], {"ailab.io/agent-pool": "true", "ailab.io/runtime-gvisor": "true"})
+        self.assertEqual(scheduling["tolerations"], [
+            {"key": "dedicated", "operator": "Equal", "value": "agent", "effect": "NoSchedule"}])
+
+    def test_the_instance_namespace_enforces_pod_security_restricted(self):
+        # Host-level pod fields (hostPath, hostNetwork, hostPID, hostIPC, privileged, host ports, added
+        # capabilities) are refused where the controller creates the Sandbox's Pod: workbricks-c1-sandbox enforces
+        # Pod Security `restricted` (OR-5). The policy does not repeat that; this pins the label it relies on.
+        operator = ROOT / "kubernetes/apps/infrastructure/workbricks-c1-operator"
+        self.assertIn("namespaces.yaml", kustomization(operator)["resources"])
+        (namespace,) = [d for d in docs(operator / "namespaces.yaml")
+                        if d["kind"] == "Namespace" and d["metadata"]["name"] == INSTANCES]
+        labels = namespace["metadata"]["labels"]
+        for mode in ("enforce", "warn", "audit"):
+            self.assertEqual(labels.get(f"pod-security.kubernetes.io/{mode}"), "restricted", mode)
+        self.assertNotIn("pod-security.kubernetes.io/enforce-version", labels)
+
+
 class NoVolumeSourcesPolicyTest(unittest.TestCase):
     """No PVC in workbricks-c1-sandbox is a clone or a snapshot restore (ADR 0050, condition 1)."""
 
@@ -296,14 +340,6 @@ class NoVolumeSourcesPolicyTest(unittest.TestCase):
                          ["!has(object.spec.dataSource) && !has(object.spec.dataSourceRef)"])
         self.assertIn("ADR 0050", validations[0]["message"])
 
-    def test_gvisor_class_keeps_pods_on_the_sandbox_runtime_nodes(self):
-        classes = {d["metadata"]["name"]: d for d in
-                   docs(ROOT / "kubernetes/apps/infrastructure/agentforge-runtimeclasses/runtimeclasses.yaml")}
-        scheduling = classes["gvisor"]["scheduling"]
-        self.assertEqual(scheduling["nodeSelector"], {"ailab.io/agent-pool": "true", "ailab.io/runtime-gvisor": "true"})
-        self.assertEqual(scheduling["tolerations"], [
-            {"key": "dedicated", "operator": "Equal", "value": "agent", "effect": "NoSchedule"}])
-
 
 class UnitTest(unittest.TestCase):
     def test_flux_unit_applies_the_tree_once_unsuspended(self):
@@ -323,8 +359,22 @@ class UnitTest(unittest.TestCase):
     def test_flux_unit_waits_for_the_admission_unit(self):
         unit = yaml.safe_load(UNIT.read_text(encoding="utf-8"))
         admission = yaml.safe_load(ADMISSION_UNIT.read_text(encoding="utf-8"))
-        self.assertEqual(unit["spec"]["dependsOn"], [{"name": admission["metadata"]["name"]}])
-        self.assertEqual(unit["spec"]["dependsOn"], [{"name": "agent-sandbox-admission"}])
+        self.assertEqual(unit["spec"]["dependsOn"][0], {"name": admission["metadata"]["name"]})
+        self.assertEqual(unit["spec"]["dependsOn"], [{"name": "agent-sandbox-admission"},
+                                                     {"name": "workbricks-c1-operator"}])
+
+    def test_flux_unit_waits_for_the_unit_that_owns_the_instance_namespace(self):
+        # The controller's write RoleBinding is in workbricks-c1-sandbox, which workbricks-c1-operator creates.
+        operator = yaml.safe_load((ROOT / "kubernetes/apps/clusters/ai/workbricks-c1-operator.yaml").read_text(
+            encoding="utf-8"))
+        self.assertEqual(operator["metadata"]["name"], "workbricks-c1-operator")
+        tree = ROOT / operator["spec"]["path"]
+        namespaces = [d["metadata"]["name"] for d in docs(tree / "namespaces.yaml") if d["kind"] == "Namespace"]
+        self.assertIn(INSTANCES, namespaces)
+        self.assertIn({"name": operator["metadata"]["name"]},
+                      yaml.safe_load(UNIT.read_text(encoding="utf-8"))["spec"]["dependsOn"])
+        bindings = [o for o in after_delete_patches() if o["kind"] == "RoleBinding"]
+        self.assertIn(INSTANCES, {b["metadata"]["namespace"] for b in bindings})
 
     def test_admission_unit_applies_its_tree_unsuspended(self):
         admission = yaml.safe_load(ADMISSION_UNIT.read_text(encoding="utf-8"))

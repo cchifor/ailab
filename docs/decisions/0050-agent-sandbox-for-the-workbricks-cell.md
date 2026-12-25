@@ -56,6 +56,13 @@ in code where it can be, and `scripts/tests/test_agent_sandbox.py` pins every on
    - ValidatingAdmissionPolicy `agent-sandbox-placement` (`failurePolicy: Fail`, Deny) refuses a Sandbox that is
      outside `workbricks-c1-sandbox`, that does not set `spec.podTemplate.spec.runtimeClassName: gvisor`, or that
      sets `spec.podTemplate.spec.nodeName`.
+   - Host-level pod fields are refused by Pod Security, not by the policy. `workbricks-c1-sandbox` enforces
+     Pod Security `restricted` (OR-5, `workbricks-c1-operator/namespaces.yaml`), and this repo's Talos
+     configuration sets no PodSecurity exemption. The controller creates each Sandbox's Pod in that namespace, so a
+     Pod asking for `hostPath`, `hostNetwork`, `hostPID`, `hostIPC`, a privileged container, a host port or an added
+     capability is refused at Pod admission. gVisor does not neutralise those fields, which is why they matter. A
+     Sandbox that asks for them is stored, but it never gets a Pod. The test
+     `test_the_instance_namespace_enforces_pod_security_restricted` pins the label.
 
    The controller itself cannot place a workload elsewhere either. Upstream binds its ClusterRole (pod, service
    and PVC writes) cluster-wide. The overlay deletes that ClusterRoleBinding and `controller-rbac.yaml` grants
@@ -98,6 +105,10 @@ Two things fix the order.
   kind it matches, so the policies are their own unit, `agent-sandbox-admission`, and `agent-sandbox`
   `dependsOn` it. Flux reconciles `agent-sandbox` only while `agent-sandbox-admission` is Ready, so the policies
   already enforce when the Sandbox CRD appears.
+- **The namespace before the controller's RoleBinding.** The controller's write RoleBinding lives in
+  `workbricks-c1-sandbox`, which `workbricks-c1-operator` owns. `agent-sandbox` also `dependsOn` that unit, so it
+  is never applied before the namespace exists. The admission unit holds no namespaced object, so it never waits
+  on that namespace.
 - **The image before the controller.** The controller image is pinned to the zot mirror only, and the
   `registry.k8s.io` sync entry that carries it takes effect only when zot restarts. Merging therefore cannot
   make the image pullable, so `agent-sandbox` ships with `suspend: true`.

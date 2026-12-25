@@ -21,9 +21,13 @@ spec:
   # The admission policies first (ADR 0050, Rollout). A ValidatingAdmissionPolicy can exist before the CRD it
   # matches, so agent-sandbox-admission is applied and Ready before this unit creates the Sandbox CRD: no
   # Sandbox can be written before the policies enforce. This deliberately departs from the estate's
-  # no-dependsOn habit, which is about retries converging; here the ORDER is the control.
+  # no-dependsOn habit, which is about retries converging; here the ORDER is the control. And the cell's
+  # namespaces first: the controller's write RoleBinding lives in workbricks-c1-sandbox, which
+  # workbricks-c1-operator owns (with its Pod Security `restricted` labels), so this unit never applies
+  # before that namespace exists.
   dependsOn:
     - name: agent-sandbox-admission
+    - name: workbricks-c1-operator
   # SUSPENDED UNTIL THE CONTROLLER IMAGE IS IN THE MIRROR (ADR 0050, Rollout). The image is pinned to
   # registry.chifor.me only, and the zot sync entry that carries it applies only on a registry restart, so
   # merging this cannot pull it. The operator first runs
