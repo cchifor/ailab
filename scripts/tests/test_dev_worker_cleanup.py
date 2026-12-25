@@ -386,8 +386,9 @@ class OddInspectEntryTest(unittest.TestCase):
         # read as unknown (kept), not as year 1 (ancient, removable).
         fake = FakeDocker(images=[{"Id": "sha256:art", "RepoTags": [],
                                    "Metadata": {"LastTagTime": "0001-01-01T00:00:00Z"}}])
+        before = datetime.now(timezone.utc)
         ims = self.load(cl.load_images, fake)
-        self.assertGreater(ims[0].created, NOW)
+        self.assertGreaterEqual(ims[0].created, before)
         p = cl.build_plan([], ims, [], build_cache_bytes=0, tool_caches=[], opts=OPTS,
                           now=datetime.now(timezone.utc), dir_exists=lambda p: False)
         self.assertFalse([a for a in p if a.kind == "image"])
@@ -406,13 +407,36 @@ class OddInspectEntryTest(unittest.TestCase):
                           now=now, dir_exists=lambda p: False)
         self.assertFalse([a for a in p if a.kind == "image"])
 
+    def test_epoch_created_with_zero_tag_time_is_unknown_and_kept(self):
+        # Docker emits Go's zero time when it has no tag time: that is unknown, not year 1.
+        fake = FakeDocker(images=[{"Id": "sha256:repro", "RepoTags": ["localhost/x:1"],
+                                   "Created": "1970-01-01T00:00:00Z",
+                                   "Metadata": {"LastTagTime": "0001-01-01T00:00:00Z"}}])
+        ims = self.load(cl.load_images, fake)
+        self.assertGreater(ims[0].created, NOW)
+
+    def test_normal_created_with_zero_tag_time_is_judged_by_created(self):
+        fake = FakeDocker(images=[{"Id": "sha256:a", "RepoTags": ["app:1"],
+                                   "Created": "2026-09-01T00:00:00Z",
+                                   "Metadata": {"LastTagTime": "0001-01-01T00:00:00Z"}}])
+        ims = self.load(cl.load_images, fake)
+        self.assertEqual(ims[0].created, datetime(2026, 9, 1, tzinfo=timezone.utc))
+
+    def test_go_formatted_tag_time_with_nanoseconds_and_offset_parses(self):
+        fake = FakeDocker(images=[{"Id": "sha256:a", "RepoTags": ["app:1"],
+                                   "Created": "1970-01-01T00:00:00Z",
+                                   "Metadata": {"LastTagTime": "2026-12-22T20:10:53.123456789+01:00"}}])
+        ims = self.load(cl.load_images, fake)
+        self.assertEqual(ims[0].created, datetime(2026, 12, 22, 19, 10, 53, 123456, tzinfo=timezone.utc))
+
     def test_epoch_created_without_tag_time_is_unknown_and_kept(self):
         # A pre-2000 Created is a reproducible-build stamp, not an age: with no tag time either,
         # the age is unknown, and unknown is kept.
         fake = FakeDocker(images=[{"Id": "sha256:repro", "RepoTags": ["localhost/x:1"],
                                    "Created": "1970-01-01T00:00:00Z"}])
+        before = datetime.now(timezone.utc)
         ims = self.load(cl.load_images, fake)
-        self.assertGreater(ims[0].created, NOW)
+        self.assertGreaterEqual(ims[0].created, before)
 
     def test_image_age_is_the_later_of_build_and_tag(self):
         # An old build retagged here recently is young; a recent build tagged long ago is judged

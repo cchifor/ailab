@@ -343,7 +343,8 @@ def _created(d):
 # image with SOURCE_DATE_EPOCH=0, so `Created` is the epoch. Loaded into kind and used by no
 # docker container, the image-days rule read it as 56 years old and removed its tag mid-run,
 # twice in one evening. An image's age is the LATER of when it was built and when it was last
-# tagged here (a build, pull or load); a pre-2000 `Created` is a build stamp, not an age, and
+# tagged here (`docker build -t` or `docker tag`; parse_time reads Docker's zero
+# LastTagTime, 0001-01-01, as unknown); a pre-2000 `Created` is a build stamp, not an age, and
 # counts as unknown. Unknown -> now, which the age rule keeps. Containers keep `_created`.
 _STAMP_BEFORE = datetime(2000, 1, 1, tzinfo=timezone.utc)
 
