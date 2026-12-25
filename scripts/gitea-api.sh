@@ -27,6 +27,13 @@
 #   scripts/gitea-api.sh POST /repos/cchifor/ailab/issues/1/comments body.json
 set -euo pipefail
 
+# Git Bash: curl and python here are NATIVE Windows programs, so the MSYS runtime must convert the temp-file
+# paths it hands them. A caller's MSYS_NO_PATHCONV or MSYS2_ARG_CONV_EXCL (agents export them for
+# `git show ref:path`) passes /tmp/tmp.X as-is: curl wrote C:\tmp\tmp.X while `cat` read the empty MSYS
+# file, so a call printed HTTP 200 with NO body, and the EXIT trap never removed the C:\tmp copies (the
+# run-marked comment JSON included). Cleared for this process only; elsewhere neither name means anything.
+unset MSYS_NO_PATHCONV MSYS2_ARG_CONV_EXCL
+
 ORIGIN="https://git.chifor.me/api/v1"
 EXPECTED_USER="workstation-bot"
 PATH_RE='^/[A-Za-z0-9/_.,-]+(\?[A-Za-z0-9=&_.,-]*)?$'
