@@ -103,16 +103,21 @@ the repeat of steps 1 and 2 immediately before the merge. The first line of
 the read-only check must be `0038_release_policy`. "Keep the restore point" of
 that section holds here too.
 
-**While the pod stops**, follow its log. The pod that this roll replaces runs
-#207, so this is the first stop with the deadline:
+**Before the merge, start to follow the log** of the pod that runs now, by its
+name and in a terminal of its own. The pod that this roll replaces runs #207,
+so this is the first stop with the deadline. A follow that starts after the
+merge can attach to the new pod, or to none:
 
 ```sh
-kubectl --context admin@ai -n specpulse logs -f deploy/specpulse -c specpulse
+pod=$(kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse -o name)
+echo "$pod"
+kubectl --context admin@ai -n specpulse logs -f "$pod" -c specpulse
 ```
 
-A clean stop prints neither of the two lines that the next section quotes. One
-of them is a cut: note it in the pull request. It is not a failed roll, and the
-next start recovers the run.
+The second line names exactly one pod. A clean stop prints neither of the two
+lines that the next section quotes. If either line appears, the stop was a
+cut: note the line in the pull request. It is not a failed roll, and the next
+start recovers the run.
 
 **While the pod starts**, use the four commands of the section about the
 migrations' own init container. The four init containers are the same, each
@@ -128,17 +133,6 @@ Any `applied:` line is wrong in this roll: this release has no migration.
 `0038_release_policy`, and the three values of each table's line are the noted
 ones. Compare before the next run starts.
 
-One look for the helpers, read-only as well. The pod's log must hold no
-`StatementError`, the error of a statement that misuses a helper:
-
-```sh
-kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse | grep -c 'StatementError'
-```
-
-It prints `0`. A line names the helper and never the statement, for example
-`sp_x: not a typed helper of the store`. The page that ran
-the statement answered 500: tell the owner of #199.
-
 Ask the switch as in the section of #197: the first line must be `not stopped`,
 and `triggers: intact` must follow. Then verify readiness, the pinned image and
 the sign-in page. Signed in, open these pages, which read through the new
@@ -149,14 +143,55 @@ helpers or edit JSON in Python. Each must load without a 500:
 - **Validation**, which shows the latest run's test results. It is the page
   that edits a stored document in Python before it shows it.
 
-Then count the 500 answers of the pod since its start:
+Only then count what the pod's log holds. The store writes a helper out when
+its statement first runs, so a count before the pages says nothing:
 
 ```sh
-kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse | grep -c '" 500 '
+logs=$(kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse) && printf '%s\n' "$logs" | awk '/StatementError/ {s++} /" 500 / {f++} END {print "StatementError", s+0, "status 500", f+0}'
+kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse -o jsonpath='{.items[*].status.containerStatuses[?(@.name=="specpulse")].restartCount}{"\n"}'
 ```
 
-It prints `0`. A line names the path: tell the owner of #199 with the path and
-the time, and never with a page's content.
+- The first prints `StatementError 0 status 500 0`. When the log cannot be
+  read it prints kubectl's error and no counts: that is no result, so ask
+  again.
+- The second prints `0`: the container has not restarted, so the log is whole
+  since the start. `kubectl logs` shows the running instance only. With
+  another number, count the instance before it too (the first command with
+  `logs --previous`) and tell the owner of #199.
+- A `StatementError` line names the helper and never the statement, for
+  example `sp_x: not a typed helper of the store`. The page that ran the
+  statement answered 500. A line with status 500 names the path. Tell the
+  owner of #199 with the path and the time, and never with a page's content.
+
+Note two numbers for later. The check is read-only:
+
+```sh
+kubectl --context admin@ai -n specpulse exec -i deploy/specpulse -c specpulse -- python - <<'PY'
+import sqlite3
+db = sqlite3.connect("file:/data/specpulse.db?mode=ro", uri=True)
+print(*db.execute("SELECT count(*), coalesce(max(id), 0) FROM validation_attempts").fetchone())
+db.close()
+PY
+```
+
+It prints the number of a validation's checkpoints and the newest one's id.
+
+**After the first analysis on the new image has ended**, run the three
+commands again. The four pages only read. The places that write, which #201 and
+#202 changed, first run with an analysis: the progress that a run's stages
+record, the priority of the Quality jobs, the save of a release observation
+and, where **Settings > Validation** names a workflow, the validation's
+documents and its checkpoints.
+
+- The counts are still `StatementError 0 status 500 0`, with 0 restarts.
+- The analysis ended as analyses on this site end. One that failed with a
+  database error in its log goes to the owner of #201, with the stage's name
+  and the time.
+- The two numbers of the checkpoints are larger when the validation wrote at
+  least one answer. A validation that reused every answer of its cache writes
+  none, and neither does a site without a validation workflow: equal numbers
+  are right then. Smaller numbers are wrong at any time: nothing deletes a
+  checkpoint. Tell the owner of #202.
 
 **A validation that the roll interrupts** needs nothing. The idle checks keep
 the roll away from a run. If one is cut all the same, the checkpoints that the

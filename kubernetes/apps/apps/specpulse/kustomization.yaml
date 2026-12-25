@@ -590,10 +590,11 @@ images:
   # This release (main 993cb0d5, image digest prefix b437c5ec) adds application #199 (stored JSON is read through
   # typed helpers of the store, written out as the native SQLite expression; one statement has a new form and gives
   # the same rows), #200 (an optional bound tested for NULL names its type: sixteen statements, the same rows),
-  # #201 (stored JSON is edited in Python inside one write transaction where json_set, json_patch and json_remove
-  # did it, with the bytes SQLite 3.40.1 wrote) and #202 (a validation's checkpoints are written by the code that
-  # writes the answer, in the same transaction, where two temporary triggers per staged table wrote them; the same
-  # payload). #192, #203 and #223 change tests and CI; #203 adds a read-only module that the server does not call.
+  # #201 (stored JSON is edited in Python inside one write transaction where json_set, json_patch, json_remove and
+  # json(..) did it, with the bytes SQLite 3.40.1 wrote; outside the migrations no statement builds JSON in SQL now)
+  # and #202 (a validation's checkpoints are written by the code that writes the answer, in the same transaction,
+  # where two temporary triggers per staged table wrote them; the same payload). #192, #203 and #223 change tests
+  # and CI; #203 adds a read-only module that the server does not call.
   # All of it prepares the PostgreSQL move (#168); the site keeps SQLite and no page or figure is meant to change.
   # No migration: the schema stays at 0038_release_policy. No new setting, dependency, environment variable or
   # Secret key. manifests.yaml is unchanged. Nothing stored has a new form, so the previous image reads everything
