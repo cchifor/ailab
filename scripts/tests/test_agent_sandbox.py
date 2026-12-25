@@ -349,9 +349,9 @@ class UnitTest(unittest.TestCase):
         self.assertEqual(unit["spec"]["sourceRef"], {"kind": "GitRepository", "name": "flux-system"})
         self.assertIs(unit["spec"]["prune"], True)
         self.assertIs(unit["spec"]["wait"], True)
-        # Suspended until the operator has restarted zot and seen the pinned digest through the mirror (ADR 0050,
-        # Rollout); dropping it is a reviewed PR.
-        self.assertIs(unit["spec"]["suspend"], True)
+        # Unsuspended in a reviewed PR once the operator had restarted zot and seen the pinned digest through the
+        # mirror (ADR 0050, Rollout, steps 3 to 5); the unit keeps the commands that showed it.
+        self.assertIs(unit["spec"]["suspend"], False)
         text = UNIT.read_text(encoding="utf-8")
         self.assertIn("just registry -e registry_zot_config_allow_restart=true", text)
         self.assertIn(f"https://registry.chifor.me/v2/agent-sandbox/agent-sandbox-controller/manifests/{DIGEST}", text)
