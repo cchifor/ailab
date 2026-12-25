@@ -417,10 +417,12 @@ data:
     write_role workbricks-c1-audit audit workbricks-c1 "$AUDIT_POLICY"
     write_role workbricks-c1-secrets secret-delivery workbricks-c1,workbricks-c1-data "$SECRETS_POLICY"
     # ADR 0051. The image signer: its audience only, a 10-minute token that cannot be renewed past 10
-    # minutes, no `default` policy, at most 40 uses (a release signs two units; cosign's hashivault
-    # signer reads the key and signs, a few calls per image; the signer revokes its token when done).
+    # minutes, no `default` policy, at most 13 uses: one signer run (workbricks-release/signer.py,
+    # USES_PER_UNIT and USES_FIXED) makes 5 per unit, measured with cosign 3.1.3 (sign: key read + sign;
+    # attest: key read + sign; publish_image's verify: key read), for two units, plus its two key reads
+    # and its revoke-self. The signer refuses before signing when the login's use cap is short.
     write_role workbricks-c1-image-signer workbricks-image-signer workbricks-release "$IMAGE_POLICY" \
-      "$IMAGE_SIGNER_AUDIENCE" 600 600 40 true
+      "$IMAGE_SIGNER_AUDIENCE" 600 600 13 true
     write_role workbricks-release-secrets release-secrets workbricks-release "$RELSEC_POLICY" "$RELSEC_AUDIENCE"
 
     # ---- 6. Retire workbricks-c1-signing: the role first, then the policy -------------------------
