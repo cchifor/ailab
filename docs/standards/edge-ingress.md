@@ -49,7 +49,7 @@ CNAME target of direct hosts in every zone. Every entry MUST declare:
 | `access_gated` | bool | relies on Cloudflare Access while in tunnel mode |
 | `zone`, `name` | optional | the host's zone (default `zone`, `chifor.me`) and its record name (default: the id; `@` is the apex; a leftmost `*` label is a wildcard, matching one label) |
 | `publish` | bool, optional (default true) | false: no Cloudflare record and no tunnel route; a staging state on a public host, lasting on a private one (§4) |
-| `backend` | URL (+ TLS and Host options) or a fixed response | where requests go; `strip_cookies` drops `Cookie` upstream and `Set-Cookie` downstream |
+| `backend` | URL (+ TLS and Host options) or a fixed response | where requests go; `strip_cookies` drops `Cookie` upstream and `Set-Cookie` and `Clear-Site-Data` downstream |
 | `routes` | ordered path rules | exceptions: path guards, splits, restricted paths |
 | `lan_dns` | bool | the gateway serves a local record for it |
 | `cluster_access` | bool, optional (default false) | admits the cluster tier (pods) besides the LAN on the direct listener (§5.3); `auth: native`, not `access_gated`, not admin-tier; listed in `lan-hosts.json` `cluster_access_hosts` |

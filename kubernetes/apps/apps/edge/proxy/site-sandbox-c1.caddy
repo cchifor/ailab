@@ -23,6 +23,7 @@ https://*.c1.sandbox.chifor.me:8443 {
 		handle @h_sandbox_c1_apps {
 			route {
 				header -Set-Cookie
+				header -Clear-Site-Data
 				respond @not_admin 403
 				reverse_proxy http://sandbox-router.workbricks-c1.svc.cluster.local:8080 {
 					import edge_upstream
