@@ -211,7 +211,9 @@ wildcard names, and nothing kept cookies from an App.
 - **`publish: false` on a private host** is a lasting state: no Cloudflare record, not even the A record to the VIP.
   The host is served only on the LAN, through the gateway's local record.
 - **`strip_cookies`.** The request's `Cookie` never reaches the upstream. No `Set-Cookie` reaches the client, a 101
-  Switching Protocols included, which is why the host-level `header -Set-Cookie` sits next to `header_down`. It is
+  Switching Protocols included, which is why the host-level `header -Set-Cookie` sits next to `header_down`. No
+  `Clear-Site-Data` does either (host-level `header -Clear-Site-Data`): its `"cookies"` type clears the cookies of the
+  answer's registrable domain, so one App answer would sign the browser out of every `chifor.me` service. It is
   required for every name at or under `sandbox.chifor.me`, whatever its zone (Workbricks decision 0012), and so is
   private with `publish: false`.
 - **The host** `sandbox-c1-apps` (`*.c1.sandbox.chifor.me`) uses certificate `edge/sandbox-c1` in the layer
