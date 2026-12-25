@@ -17,8 +17,10 @@ v1.0.7. The cluster serves no `agents.x-k8s.io` API today: 0037 removed the cont
 ## Decision
 
 Install upstream's v1.0.7 **core** release manifest (`sandbox.yaml`) as its own Flux unit,
-`clusters/ai/agent-sandbox.yaml` over `infrastructure/agent-sandbox/`. Each condition is enforced in code
-where it can be, and `scripts/tests/test_agent_sandbox.py` pins every one.
+`clusters/ai/agent-sandbox.yaml` over `infrastructure/agent-sandbox/`. The admission policies that constrain
+every Sandbox are a second unit, `clusters/ai/agent-sandbox-admission.yaml` over
+`infrastructure/agent-sandbox-admission/`, which the first `dependsOn` (see Rollout). Each condition is enforced
+in code where it can be, and `scripts/tests/test_agent_sandbox.py` pins every one.
 
 1. **The controller and its CRD only.**
    - The vendored file is byte-identical to the release asset, with sha256
@@ -74,7 +76,8 @@ where it can be, and `scripts/tests/test_agent_sandbox.py` pins every one.
    Envoy Gateway CRDs do (OR-7). So do both admission policies (`agent-sandbox-placement`,
    `agent-sandbox-no-volume-sources`) and their bindings.
    - The rollback is to delete `clusters/ai/agent-sandbox.yaml`. Flux then removes the controller, its
-     namespace and its RBAC, but never the CRD and never the placement policies.
+     namespace and its RBAC, but never the CRD. The policies are in the `agent-sandbox-admission` unit, which
+     the rollback does not touch, and they are prune-disabled, so even deleting that unit keeps them.
    - So no Sandbox object of the cell is garbage-collected. Its pods keep running, without a controller,
      until the cell removes them.
    - And no unconstrained Sandbox write is possible during a rollback: while the CRD serves Sandboxes, the
@@ -87,18 +90,37 @@ where it can be, and `scripts/tests/test_agent_sandbox.py` pins every one.
 
 ## Rollout
 
-The controller image is pinned to the zot mirror only, and the `registry.k8s.io` sync entry that carries it
-takes effect only when zot restarts. Merging therefore cannot make the image pullable, so the Flux unit ships
-with `suspend: true`. The order is:
+Two things fix the order.
+
+- **Admission before the API.** In one unit, Flux applies the CRD in its first stage and the policies after
+  it, so a writer the cell's RBAC (#2677) already authorizes could store a Sandbox in between. Admission is not
+  retroactive, so the controller would then reconcile it. A ValidatingAdmissionPolicy can exist before the
+  kind it matches, so the policies are their own unit, `agent-sandbox-admission`, and `agent-sandbox`
+  `dependsOn` it. Flux reconciles `agent-sandbox` only while `agent-sandbox-admission` is Ready, so the policies
+  already enforce when the Sandbox CRD appears.
+- **The image before the controller.** The controller image is pinned to the zot mirror only, and the
+  `registry.k8s.io` sync entry that carries it takes effect only when zot restarts. Merging therefore cannot
+  make the image pullable, so `agent-sandbox` ships with `suspend: true`.
+
+The order is:
 
 1. Merge this change and the cell's Sandbox RBAC (#2677: Role `workbricks-c1-sandbox-runtime` in
-   `workbricks-c1-sandbox`). Nothing is applied: the unit is suspended.
-2. The operator applies the zot configuration and restarts the registry:
+   `workbricks-c1-sandbox`). `agent-sandbox-admission` applies at once: the two policies and their bindings,
+   while no Sandbox API exists. `agent-sandbox` is suspended, so there is no CRD and no controller yet.
+2. The operator confirms `agent-sandbox-admission` is Ready and both bindings exist, and runs the server-side
+   negative dry-run probe that needs no CRD: a PVC in `workbricks-c1-sandbox` with a VolumeSnapshot
+   `dataSourceRef` is refused (runbook, "Before the cell is operational", step 1).
+3. The operator applies the zot configuration and restarts the registry:
    `just registry -e registry_zot_config_allow_restart=true`.
-3. The operator checks that the pinned digest answers 200 through the mirror:
+4. The operator checks that the pinned digest answers 200 through the mirror:
    `curl -sSI -H 'Accept: application/vnd.oci.image.index.v1+json' https://registry.chifor.me/v2/agent-sandbox/agent-sandbox-controller/manifests/sha256:f254384c24605436ce35d7077427559e24bda8f5691cff5a54a4c2e030d81083`.
-4. The operator drops `suspend: true` in a reviewed PR. Flux then applies the CRD, the controller, its RBAC
-   and the policies, and the runbook's checks (`docs/runbooks/workbricks-cell.md`) confirm them.
+5. The operator drops `suspend: true` from `agent-sandbox` in a reviewed PR. Flux applies the CRD, the
+   controller and its RBAC, under policies that were already enforcing.
+6. Before the cell is declared operational, the runbook's steps 2 and 3 must pass:
+   - the Sandbox probes, which need the CRD: a valid gVisor Sandbox is admitted, and each forbidden one is
+     refused;
+   - `kubectl auth can-i` for the reconciler and the `sandbox` ServiceAccount: Sandbox verbs in
+     `workbricks-c1-sandbox` only.
 
 ## Upgrades
 

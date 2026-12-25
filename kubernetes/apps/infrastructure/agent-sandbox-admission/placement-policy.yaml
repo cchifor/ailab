@@ -14,8 +14,10 @@
 #     resulting PVC itself, whoever creates it.
 # Status writes (the sandboxes/status subresource) are not matched, so the controller is never blocked.
 #
-# PRUNE IS DISABLED here and on the binding, as on the CRD: deleting the Flux unit (the rollback) keeps the
-# CRD, so it must keep the policy too, or a Sandbox write during a rollback would go unchecked.
+# Its own Flux unit, agent-sandbox-admission, which the agent-sandbox unit dependsOn: the policy enforces
+# before the CRD makes the Sandbox API exist, and the rollback (deleting the agent-sandbox unit) leaves it in
+# place. PRUNE IS DISABLED here and on the binding, as on the CRD, so even removing this unit keeps the
+# policy while the CRD can still serve a Sandbox write.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:

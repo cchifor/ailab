@@ -4,7 +4,8 @@
 # directly. agent-sandbox-placement refuses the same fields on the Sandbox, for earlier feedback.
 # Status writes (the persistentvolumeclaims/status subresource) are not matched.
 #
-# PRUNE IS DISABLED here and on the binding, as on the CRD and the placement policy: the rollback keeps it.
+# PRUNE IS DISABLED here and on the binding, as on the CRD and the placement policy: neither the rollback
+# (deleting the agent-sandbox unit) nor removing this unit deletes it.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:

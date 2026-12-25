@@ -15,13 +15,15 @@
 # Upgrades: read the release notes between the versions BEFORE bumping; v1beta1 only, never skip a
 # storage-version migration. A new release is adopted after Workbricks' upgrade test passes (their
 # decision 0013).
+#
+# The admission policies that constrain every Sandbox are NOT here: they are the agent-sandbox-admission unit
+# (infrastructure/agent-sandbox-admission/), which this unit's Flux Kustomization dependsOn, so they are
+# enforcing before this tree's CRD makes the Sandbox API exist (ADR 0050, Rollout).
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
   - sandbox-v1.0.7.yaml
   - controller-rbac.yaml
-  - placement-policy.yaml
-  - no-volume-sources-policy.yaml
 images:
   # Through the zot pull-through mirror (registry_zot sync, registry.k8s.io entry), pinned by the v1.0.7
   # multi-arch index digest (read from registry.k8s.io 2026-12-25; the same digest Workbricks pins).
@@ -30,7 +32,7 @@ images:
     digest: sha256:f254384c24605436ce35d7077427559e24bda8f5691cff5a54a4c2e030d81083
 patches:
   # PRUNE IS DISABLED ON THE CRD: removing this unit (the rollback, ADR 0050) deletes the controller, its
-  # namespace and the placement policy but never the CRD, whose deletion would cascade-delete every
+  # namespace and its RBAC but never the CRD, whose deletion would cascade-delete every
   # Sandbox in the cell. Removing it is an explicit `kubectl delete crd`, as for the Envoy Gateway CRDs.
   - target:
       kind: CustomResourceDefinition

@@ -1,0 +1,22 @@
+# The admission policies for agent-sandbox Sandboxes in the Workbricks cell c1 (ADR 0050): ValidatingAdmissionPolicies
+# agent-sandbox-placement and agent-sandbox-no-volume-sources and their Deny bindings. A unit of its own so
+# that it is applied and Ready BEFORE the agent-sandbox unit (which dependsOn it) creates the Sandbox CRD:
+# a policy can exist before the kind it matches, so the policies enforce from the first moment the Sandbox
+# API exists. Not suspended: the policies match nothing until the CRD exists, apart from refusing PVC data
+# sources in workbricks-c1-sandbox. The policies and bindings are prune-disabled, so deleting this unit
+# leaves them in place.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: agent-sandbox-admission
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 1m
+  timeout: 5m
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  path: ./kubernetes/apps/infrastructure/agent-sandbox-admission
+  prune: true
+  wait: true

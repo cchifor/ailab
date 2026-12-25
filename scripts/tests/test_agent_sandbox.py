@@ -9,7 +9,9 @@
 4. The CRD and the admission policies are prune-disabled, so removing the unit (the rollback) keeps every Sandbox
    and every check on it.
 5. The leftover half-manifest of the old install is gone.
-Rollout: the Flux unit ships suspended until the controller image is in the zot mirror.
+Rollout: the admission policies are their own unit, agent-sandbox-admission, which the agent-sandbox unit dependsOn,
+so they enforce before the Sandbox CRD exists; the agent-sandbox unit ships suspended until the controller image is
+in the zot mirror.
 """
 from __future__ import annotations
 
@@ -22,6 +24,9 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 TREE = ROOT / "kubernetes/apps/infrastructure/agent-sandbox"
 UNIT = ROOT / "kubernetes/apps/clusters/ai/agent-sandbox.yaml"
+ADMISSION = ROOT / "kubernetes/apps/infrastructure/agent-sandbox-admission"
+ADMISSION_UNIT = ROOT / "kubernetes/apps/clusters/ai/agent-sandbox-admission.yaml"
+ADMISSION_KINDS = {"ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"}
 MANIFEST = TREE / "sandbox-v1.0.7.yaml"
 MANIFEST_SHA256 = "437e6875cf7dfbd1c1230de3641f73bb9dad595a581366ef7f98f9b2813dd686"
 CONTROLLER = "registry.k8s.io/agent-sandbox/agent-sandbox-controller"
@@ -38,17 +43,17 @@ def docs(path: Path) -> list[dict]:
     return [d for d in yaml.safe_load_all(path.read_text(encoding="utf-8")) if d]
 
 
-def kustomization() -> dict:
-    return yaml.safe_load((TREE / "kustomization.yaml").read_text(encoding="utf-8"))
+def kustomization(tree: Path = TREE) -> dict:
+    return yaml.safe_load((tree / "kustomization.yaml").read_text(encoding="utf-8"))
 
 
-def rendered() -> list[dict]:
+def rendered(tree: Path = TREE) -> list[dict]:
     """The tree's objects after its `$patch: delete` patches (the manifests CI job renders the full build).
 
     Each delete patch must remove exactly one object, as kustomize requires."""
-    k = kustomization()
-    objects = [o for resource in k["resources"] for o in docs(TREE / resource)]
-    for patch in k["patches"]:
+    k = kustomization(tree)
+    objects = [o for resource in k["resources"] for o in docs(tree / resource)]
+    for patch in k.get("patches", []):
         body = yaml.safe_load(patch["patch"])
         if body.get("$patch") != "delete":
             continue
@@ -95,12 +100,14 @@ class KustomizationTest(unittest.TestCase):
     def setUp(self):
         self.kustomization = kustomization()
 
-    def test_resources_are_the_core_manifest_the_controller_rbac_and_the_policies(self):
-        self.assertEqual(self.kustomization["resources"], ["sandbox-v1.0.7.yaml", "controller-rbac.yaml",
-                                                           "placement-policy.yaml", "no-volume-sources-policy.yaml"])
+    def test_resources_are_the_core_manifest_and_the_controller_rbac(self):
+        self.assertEqual(self.kustomization["resources"], ["sandbox-v1.0.7.yaml", "controller-rbac.yaml"])
         self.assertEqual(sorted(p.name for p in TREE.iterdir()),
-                         ["controller-rbac.yaml", "kustomization.yaml", "no-volume-sources-policy.yaml",
-                          "placement-policy.yaml", "sandbox-v1.0.7.yaml"])
+                         ["controller-rbac.yaml", "kustomization.yaml", "sandbox-v1.0.7.yaml"])
+
+    def test_no_admission_policy_is_in_the_agent_sandbox_unit(self):
+        # They are the agent-sandbox-admission unit, applied first; in this unit they would be applied after the CRD.
+        self.assertEqual([o["metadata"]["name"] for o in rendered() if o["kind"] in ADMISSION_KINDS], [])
 
     def test_controller_image_comes_through_zot_by_digest(self):
         self.assertEqual(self.kustomization["images"], [{"name": CONTROLLER, "newName": MIRRORED, "digest": DIGEST}])
@@ -182,10 +189,23 @@ class ControllerRbacTest(unittest.TestCase):
 
 
 class AdmissionPoliciesTest(unittest.TestCase):
-    """Each policy has one Deny binding by its own name, and both survive a rollback (prune disabled)."""
+    """The agent-sandbox-admission tree: the two policies, each with one Deny binding by its own name, both
+    prune-disabled, and nothing else (in particular no CRD, so it can be applied before the Sandbox API exists)."""
 
     def setUp(self):
-        self.objects = rendered()
+        self.objects = rendered(ADMISSION)
+
+    def test_admission_tree_is_the_two_policies_and_their_bindings_only(self):
+        self.assertEqual(kustomization(ADMISSION)["resources"],
+                         ["placement-policy.yaml", "no-volume-sources-policy.yaml"])
+        self.assertEqual(sorted(p.name for p in ADMISSION.iterdir()),
+                         ["kustomization.yaml", "no-volume-sources-policy.yaml", "placement-policy.yaml"])
+        self.assertEqual(sorted((o["kind"], o["metadata"]["name"]) for o in self.objects), [
+            ("ValidatingAdmissionPolicy", "agent-sandbox-no-volume-sources"),
+            ("ValidatingAdmissionPolicy", "agent-sandbox-placement"),
+            ("ValidatingAdmissionPolicyBinding", "agent-sandbox-no-volume-sources"),
+            ("ValidatingAdmissionPolicyBinding", "agent-sandbox-placement"),
+        ])
 
     def test_each_policy_has_exactly_one_deny_binding_naming_it(self):
         policies = [o for o in self.objects if o["kind"] == "ValidatingAdmissionPolicy"]
@@ -208,7 +228,7 @@ class AdmissionPoliciesTest(unittest.TestCase):
 
 class PlacementPolicyTest(unittest.TestCase):
     def setUp(self):
-        self.objects = {o["kind"]: o for o in docs(TREE / "placement-policy.yaml")}
+        self.objects = {o["kind"]: o for o in docs(ADMISSION / "placement-policy.yaml")}
 
     def test_policy_matches_sandbox_writes_and_denies(self):
         policy = self.objects["ValidatingAdmissionPolicy"]
@@ -255,7 +275,7 @@ class NoVolumeSourcesPolicyTest(unittest.TestCase):
     """No PVC in workbricks-c1-sandbox is a clone or a snapshot restore (ADR 0050, condition 1)."""
 
     def setUp(self):
-        self.objects = {o["kind"]: o for o in docs(TREE / "no-volume-sources-policy.yaml")}
+        self.objects = {o["kind"]: o for o in docs(ADMISSION / "no-volume-sources-policy.yaml")}
 
     def test_policy_matches_pvc_writes_in_the_instance_namespace(self):
         policy = self.objects["ValidatingAdmissionPolicy"]
@@ -299,6 +319,24 @@ class UnitTest(unittest.TestCase):
         text = UNIT.read_text(encoding="utf-8")
         self.assertIn("just registry -e registry_zot_config_allow_restart=true", text)
         self.assertIn(f"https://registry.chifor.me/v2/agent-sandbox/agent-sandbox-controller/manifests/{DIGEST}", text)
+
+    def test_flux_unit_waits_for_the_admission_unit(self):
+        unit = yaml.safe_load(UNIT.read_text(encoding="utf-8"))
+        admission = yaml.safe_load(ADMISSION_UNIT.read_text(encoding="utf-8"))
+        self.assertEqual(unit["spec"]["dependsOn"], [{"name": admission["metadata"]["name"]}])
+        self.assertEqual(unit["spec"]["dependsOn"], [{"name": "agent-sandbox-admission"}])
+
+    def test_admission_unit_applies_its_tree_unsuspended(self):
+        admission = yaml.safe_load(ADMISSION_UNIT.read_text(encoding="utf-8"))
+        self.assertEqual(admission["kind"], "Kustomization")
+        self.assertEqual(admission["metadata"], {"name": "agent-sandbox-admission", "namespace": "flux-system"})
+        self.assertEqual(admission["spec"]["path"], "./kubernetes/apps/infrastructure/agent-sandbox-admission")
+        self.assertEqual(admission["spec"]["sourceRef"], {"kind": "GitRepository", "name": "flux-system"})
+        self.assertIs(admission["spec"]["prune"], True)
+        self.assertIs(admission["spec"]["wait"], True)
+        # Applied at once (it must be Ready before agent-sandbox can reconcile), and never waits on another unit.
+        self.assertNotIn("suspend", admission["spec"])
+        self.assertNotIn("dependsOn", admission["spec"])
 
     def test_the_leftover_half_manifest_is_gone(self):
         self.assertFalse((TREE / "agent-sandbox-v1.0.0.yaml").exists())
