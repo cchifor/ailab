@@ -1,0 +1,96 @@
+# Estate pin table for Relay agent VMs: every estate endpoint an agent VM may reach, and nothing else.
+# Stage S20a of the VM-per-agent provider plan (relay repository, docs/plans/2026-12-25-vm-provider/plan.md,
+# section A5 "Estate pins" and "Policy content, in order"). Runbook: docs/runbooks/relay-agent-vm-pins.md.
+#
+# This file is data. Merging it changes nothing on the estate: no firewall rule, no edge rule and no DNS record
+# is made from it until a later stage's own change reads it and an operator applies that change.
+#
+# Readers (each one must go through scripts/edge/agent_pins.py, which refuses a table that breaks a rule below):
+#   - S20d  scripts/edge/render.py           the hosts of the `edge` rows are the hosts that get `agent_access: true`
+#   - S21b  the firewall module               the `relay-agent-egress` group's estate allows, compiled in the order of A5
+#   - S48   the forge live proof              the `git` row (and a gateway row, if owner decision O17 adds one)
+#   - D8    the relay pin validator           the VNet gateway is a resolver only, never a pin on another port
+#   - D14   the host guard                    hashes what S21b compiled from this file
+#
+# Rules, enforced by scripts/edge/agent_pins.py and scripts/tests/test_agent_pins.py (CI: script-tests):
+#   - two kinds of row and no third: `vnet-gateway` (one per Proxmox host) and `edge` (one per edge host name);
+#   - an `edge` row's address is the edge VIP (`vip` in hostnames.yaml), tcp/443 only, tier `agent`;
+#   - the `edge` rows are exactly relay, git and router. Adding a host is an owner decision (OA3, O17): change
+#     AGENT_EDGE_HOSTS in agent_pins.py in the same pull request, so the addition is visible in review;
+#   - a `vnet-gateway` row carries DNS (udp and tcp 53) and DHCP (udp 67) only. DHCP is not a firewall rule:
+#     the VM-level `dhcp` option admits it (A5, policy content 3);
+#   - no row is a control-plane, Kubernetes node, NAS or hypervisor address, or any address on the S25a negative
+#     list; no row names OpenBao. No agent VM reaches OpenBao (plan decisions O6 and O11 are removed).
+#
+# `address: null` on a `vnet-gateway` row means "not chosen yet". The operator picks the three /24s in S20b, after
+# the S21a inventory, and the pull request of S20b sets the three gateway addresses here. No address is invented
+# in this file. `agent_pins.py check` accepts null; `agent_pins.py check --complete` refuses it, and every reader
+# that turns this table into a rule (S21b, D14) must use the complete form.
+version: 1
+
+# Must equal `vip` in kubernetes/edge/hostnames.yaml (192.168.0.51, the MetalLB pool `edge`).
+edge_vip: 192.168.0.51
+
+pins:
+  # ---- the VNet gateway of each host: the only resolver and the DHCP server of that host's agent VNet ----------
+  # `node` scopes the row: it applies to agent VMs on that host only. Another host's gateway is not a pin (S25a
+  # negative row "another host's VNet").
+  - id: vnet-gateway-ai-node1
+    kind: vnet-gateway
+    node: ai-node1
+    endpoint: agent VNet gateway on ai-node1 (dnsmasq, DNS and DHCP)
+    address: null # set by S20b
+    edge_tier: none
+    services:
+      - { name: dns, proto: udp, port: 53, via: security-group-rule }
+      - { name: dns, proto: tcp, port: 53, via: security-group-rule }
+      - { name: dhcp, proto: udp, port: 67, via: vm-dhcp-option }
+  - id: vnet-gateway-ai-node2
+    kind: vnet-gateway
+    node: ai-node2
+    endpoint: agent VNet gateway on ai-node2 (dnsmasq, DNS and DHCP)
+    address: null # set by S20b
+    edge_tier: none
+    services:
+      - { name: dns, proto: udp, port: 53, via: security-group-rule }
+      - { name: dns, proto: tcp, port: 53, via: security-group-rule }
+      - { name: dhcp, proto: udp, port: 67, via: vm-dhcp-option }
+  - id: vnet-gateway-ai-node3
+    kind: vnet-gateway
+    node: ai-node3
+    endpoint: agent VNet gateway on ai-node3 (dnsmasq, DNS and DHCP)
+    address: null # set by S20b
+    edge_tier: none
+    services:
+      - { name: dns, proto: udp, port: 53, via: security-group-rule }
+      - { name: dns, proto: tcp, port: 53, via: security-group-rule }
+      - { name: dhcp, proto: udp, port: 67, via: vm-dhcp-option }
+
+  # ---- the edge VIP, tcp/443, for the host names admitted to the agent tier (S20d) -------------------------------
+  # One address and one port for all three: the firewall group holds ONE allow (192.168.0.51/32 tcp 443), and the
+  # edge decides by host name. Agents reach the VIP as their host's LAN address (SNAT), which is why S20d adds the
+  # agent tier in the same change that takes .2/.3/.4 out of the LAN tier.
+  - id: edge-relay
+    kind: edge
+    host: relay
+    endpoint: the Relay hub (connector channel, nonce redemption, brokered credentials)
+    address: 192.168.0.51
+    edge_tier: agent
+    services:
+      - { name: https, proto: tcp, port: 443, via: security-group-rule }
+  - id: edge-git
+    kind: edge
+    host: git
+    endpoint: the forge (Gitea); live proof in S48
+    address: 192.168.0.51
+    edge_tier: agent
+    services:
+      - { name: https, proto: tcp, port: 443, via: security-group-rule }
+  - id: edge-router
+    kind: edge
+    host: router
+    endpoint: the LLM Router edge (inference with a hub-brokered key)
+    address: 192.168.0.51
+    edge_tier: agent
+    services:
+      - { name: https, proto: tcp, port: 443, via: security-group-rule }

@@ -11,7 +11,9 @@ Three source networks give the proxy three kinds of TCP peer (each run picks fre
 benchmarking range 198.18.0.0/15, and every container and network carries this run's random id as a
 label, so concurrent runs on one docker daemon never share or delete each other's resources):
   trusted    stands in for the LAN (the profile's allow range); .99 is the excluded address,
-             standing in for the gateway's NAT-loopback source
+             standing in for the gateway's NAT-loopback source; .98 is excluded too and is the
+             profile's agent tier, standing in for a Proxmox host's address, which a Relay agent VM
+             arrives as (SNAT)
   untrusted  stands in for the internet
   tunnel     stands in for the cloudflared pods (the tunnel's trusted proxies)
 HTTP backends become one echo server, HTTPS backends one TLS echo that also reports the SNI it got,
@@ -207,11 +209,13 @@ class Fixture:
         PROXY_IP.update({n: f"{prefixes[n]}.10" for n in ("trusted", "untrusted", "tunnel", "cluster")})
         # trusted = an admin-tier device; automation = inside the LAN but in the excluded statics block
         CLIENT_IP.update({"trusted": f"{prefixes['trusted']}.100", "automation": f"{prefixes['trusted']}.20",
-                          "excluded": f"{prefixes['trusted']}.99",
+                          "excluded": f"{prefixes['trusted']}.99", "agent": f"{prefixes['trusted']}.98",
                           "untrusted": f"{prefixes['untrusted']}.20", "tunnel": f"{prefixes['tunnel']}.20",
                           "cluster": f"{prefixes['cluster']}.20"})
         PROFILE.update({"echo": "http://echo:8080", "echo_tls": "https://echotls:8443", "authelia": "auth:9091",
-                        "allow": [f"{prefixes['trusted']}.0/24"], "exclude": [f"{prefixes['trusted']}.99/32"],
+                        "allow": [f"{prefixes['trusted']}.0/24"],
+                        "exclude": [f"{prefixes['trusted']}.99/32", f"{prefixes['trusted']}.98/32"],
+                        "agent": [f"{prefixes['trusted']}.98/32"],
                         "admin_exclude": [f"{prefixes['trusted']}.0/27"], "admin_include": [],
                         "tunnel_trusted": [f"{prefixes['tunnel']}.0/24"],
                         "cluster": [f"{prefixes['cluster']}.0/24"]})
@@ -324,7 +328,7 @@ class Fixture:
         return "edge_cert_reloads_total 0" not in m
 
     def request(self, source, cases):
-        net = "trusted" if source in ("excluded", "automation") else source
+        net = "trusted" if source in ("excluded", "automation", "agent") else source
         f = self.work / f"cases-{source}.json"
         f.write_text(json.dumps(cases))
         r = docker("run", "--rm", *labels(), "--network", f"{P}-{net}", "--ip", CLIENT_IP[source],
@@ -723,6 +727,31 @@ def suite_committed(reg):
         ("cluster", direct("git-cluster", "git.chifor.me"), lambda r: expect(r, 403)),
         ("cluster", direct("dsh-cluster", "dsh.chifor.me", headers=[["X-Test-Auth", "allow"]]), lambda r: not_backend(r, 403)),
         ("excluded", direct("router-gw", "router.chifor.me"), lambda r: expect(r, 403)),
+        # agent tier (a Proxmox host's address: its Relay agent VMs behind SNAT, and the host itself): relay, git and
+        # router admit it on the direct listener, with the peer as the client and the header policy; every other
+        # host refuses it, as do the admin surfaces, a restricted path and the HTTP redirect
+        ("agent", direct("relay-agent", "relay.chifor.me", headers=SPOOF + CF_SPOOF),
+         lambda r: expect(r, 200, be("relay"), CLIENT_IP["agent"], absent=["Cf-Ray", "Cf-Access-Jwt-Assertion", "Forwarded",
+                                                                          "True-Client-IP", "Remote-User", "Cdn-Loop"],
+                          present={"X-Forwarded-Host": "relay.chifor.me"})),
+        ("agent", direct("git-agent", "git.chifor.me"), lambda r: expect(r, 200, be("git"), CLIENT_IP["agent"])),
+        ("agent", direct("router-agent", "router.chifor.me"), lambda r: expect(r, 200, be("router"), CLIENT_IP["agent"])),
+        ("agent", direct("sso-agent", "sso.chifor.me"), lambda r: not_backend(r, 403)),
+        ("agent", direct("ntfy-agent", "ntfy.chifor.me"), lambda r: not_backend(r, 403)),
+        ("agent", direct("id-agent", "id.chifor.me", "/realms/relay"), lambda r: not_backend(r, 403)),
+        ("agent", direct("dsh-agent", "dsh.chifor.me", headers=[["X-Test-Auth", "allow"]]), lambda r: not_backend(r, 403)),
+        ("agent", direct("proxmox-agent", "proxmox.chifor.me"), lambda r: not_backend(r, 403)),
+        ("agent", direct("openbao-agent", "openbao.chifor.me"), lambda r: not_backend(r, 403)),
+        ("agent", direct("specpulse-agent", "specpulse.chifor.me"), lambda r: not_backend(r, 403)),  # the private host
+        ("agent", direct("vault-agent", "vault.chifor.me", "/api/sync"), lambda r: not_backend(r, 403)),
+        ("agent", direct("vault-admin-agent", "vault.chifor.me", "/admin"), lambda r: not_backend(r, 403)),
+        ("agent", {"id": "redir-agent", "port": 8081, "host": "relay.chifor.me", "target": "/"}, lambda r: expect(r, 403)),
+        ("agent", direct("canary-agent", "edge-canary.chifor.me"),  # a direct host serves every source
+         lambda r: [] if r.get("status") == 200 and f"peer={CLIENT_IP['agent']}" in r["body"] else [f"canary {r}"]),
+        # the two other tiers do not widen with it: a pod is still refused on git, the gateway's NAT source on relay
+        ("excluded", direct("relay-gw", "relay.chifor.me"), lambda r: expect(r, 403)),
+        ("excluded", direct("git-gw", "git.chifor.me"), lambda r: expect(r, 403)),
+        ("untrusted", direct("git-wan", "git.chifor.me"), lambda r: expect(r, 403)),
         # automation (a dev-worker or CI runner): the LAN tier reaches tunnel-mode hosts, never admin surfaces
         ("automation", direct("router-automation", "router.chifor.me"),
          lambda r: expect(r, 200, be("router"), CLIENT_IP["automation"])),
@@ -1101,6 +1130,11 @@ def suite_direct(reg):
         ("untrusted", direct("d-priv-wan", "test-private.chifor.me", headers=SPOOF), lambda r: expect(r, 403)),
         ("excluded", direct("d-priv-gw", "test-private.chifor.me"), lambda r: expect(r, 403)),
         ("automation", direct("d-priv-automation", "test-private.chifor.me"), lambda r: not_backend(r, 403)),
+        # the agent tier never reaches a private host or a restricted path, whatever the mode; a direct host is public
+        ("agent", direct("d-priv-agent", "test-private.chifor.me"), lambda r: not_backend(r, 403)),
+        ("agent", direct("d-dsh-agent", "dsh.chifor.me", headers=[["X-Test-Auth", "allow"]]), lambda r: not_backend(r, 403)),
+        ("agent", direct("d-vault-admin-agent", "vault.chifor.me", "/admin"), lambda r: not_backend(r, 403)),
+        ("agent", direct("d-vault-agent", "vault.chifor.me", "/api/sync"), lambda r: expect(r, 200, be("vault"))),
         ("automation", direct("d-router-automation", "router.chifor.me"),
          lambda r: expect(r, 200, be("router"), CLIENT_IP["automation"])),
         ("tunnel", tunnel("d-priv-tun", "test-private.chifor.me"), lambda r: expect(r, 404)),
@@ -1133,6 +1167,9 @@ def suite_specpulse_pinned(reg, label):
         ("untrusted", direct(f"{label}-sp-wan", SP), lambda r: not_backend(r, 403)),
         ("untrusted", direct(f"{label}-spa-wan", SPA, DISCOVERY), lambda r: not_backend(r, 403)),
         ("excluded", direct(f"{label}-sp-gw", SP), lambda r: not_backend(r, 403)),
+        # no agent_access: the agent tier is refused, published or not (`publish: false` in the flipped variant)
+        ("agent", direct(f"{label}-sp-agent", SP), lambda r: not_backend(r, 403)),
+        ("agent", direct(f"{label}-spa-agent", SPA, DISCOVERY), lambda r: not_backend(r, 403)),
         *sp_tunnel_cases(reg, label),
         ("trusted", direct(f"{label}-sp-lan", SP), lambda r: expect(r, 200, app)),
         ("cluster", direct(f"{label}-spa-cluster", SPA, DISCOVERY), lambda r: expect(r, 200, idp)),
