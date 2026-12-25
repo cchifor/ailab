@@ -3,7 +3,8 @@
     python client.py cases.json [proxy-address]   -> prints one JSON result per case, in order
 
 A case is {"id", "port", "tls", "sni" (empty: none sent), "host", "target", "headers": [[k, v], ...]}, optionally
-"method" (default GET) and "body" (sent with its Content-Length). The request line carries `target` byte for byte (no normalisation, like curl --path-as-is) and header lines are
+"method" (default GET), "body" (sent with its Content-Length) and "upgrade" (true: `Connection: Upgrade` and
+`Upgrade: websocket` in place of `Connection: close`; the result is the 101's head once the proxy closes). The request line carries `target` byte for byte (no normalisation, like curl --path-as-is) and header lines are
 sent exactly as listed, duplicates included, so the proxy sees what an attacker would send. Every
 failure, including a refused connection, is reported as that case's result and never aborts the run,
 so the harness can retry a proxy that is still starting.
@@ -28,7 +29,8 @@ def run(case, proxy):
             der = raw.getpeercert(binary_form=True)  # with CERT_NONE still the leaf, unverified
             peer = hashlib.sha256(der).hexdigest() if der else None
         body = case.get("body", "").encode()
-        lines = [f"{case.get('method', 'GET')} {case['target']} HTTP/1.1", f"Host: {case['host']}", "Connection: close"]
+        conn = ["Connection: Upgrade", "Upgrade: websocket"] if case.get("upgrade") else ["Connection: close"]
+        lines = [f"{case.get('method', 'GET')} {case['target']} HTTP/1.1", f"Host: {case['host']}", *conn]
         lines += [f"{k}: {v}" for k, v in case.get("headers", [])]
         if body:
             lines.append(f"Content-Length: {len(body)}")

@@ -1,0 +1,251 @@
+# ADR 0051: admission guards for workbricks-release. OpenBao lets the image signer's k8s-auth role sign
+# for ServiceAccount workbricks-image-signer in this namespace, so the way to sign without review is to
+# run a pod as that account, or to mint a token for it. RBAC alone does not stop either: Flux's
+# controllers, several operators and the controller-manager may create pods or tokens in every
+# namespace. These policies decide WHO may, whatever RBAC grants:
+#
+#   workloads  pods only from the job-controller, for a Job it controls; Jobs only from Flux
+#              (kustomize-controller) or the cronjob-controller for a CronJob it controls; CronJobs
+#              only from Flux. UPDATEs also from those controllers and the garbage collector. No manual
+#              run, not even by the operator: a hand-made Job could carry any image or command as the
+#              signer's ServiceAccount, and nothing here could pin it to the reviewed CronJob's template
+#              (an ownerReference is client-set). The CronJob's schedule runs the signer.
+#              No exec, attach, port-forward or ephemeral container for anyone: the signer's pod holds
+#              a signing token. No Deployments, StatefulSets, DaemonSets, ReplicaSets or
+#              ReplicationControllers at all: the signer is a Job, never a service.
+#   tokens     a TokenRequest for any ServiceAccount here only from a kubelet, bound to a Pod (the
+#              projected token of a pod the rules above admitted; NodeRestriction ties it to that
+#              node's pods), or from External Secrets for `release-secrets` alone, and only for the
+#              audience C7's role checks. Nobody else, Flux and the operator included, can mint the
+#              signer's token.
+#   secret-stores  SecretStores, ExternalSecrets and PushSecrets here only from Flux (UPDATEs also from
+#              External Secrets and the garbage collector), and no ClusterSecretStore may name a
+#              ServiceAccount of this namespace (vault kubernetes or jwt login, kubernetes provider): the
+#              C5/C6 credentials are read only through the reviewed store.
+#   no-sa-token-secrets  no legacy kubernetes.io/service-account-token Secret, which would mint a
+#              non-expiring token for any account here.
+#
+# What this does not cover, by design (ADR 0051, R4): cluster-admin can delete these policies, and
+# the controllers named here are part of the control plane. Measured on a kind cluster before merge
+# (see the PR).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: workbricks-release-workloads
+  labels:
+    workbricks/release: "true"
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: workbricks-release
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods", "pods/ephemeralcontainers", "replicationcontrollers"]
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: ["CONNECT"]
+        resources: ["pods/exec", "pods/attach", "pods/portforward"]
+      - apiGroups: ["batch"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["jobs", "cronjobs"]
+      - apiGroups: ["apps"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["deployments", "statefulsets", "daemonsets", "replicasets"]
+  variables:
+    - name: user
+      expression: "request.userInfo.username"
+    # subResource is ABSENT (not empty) on a request for the object itself.
+    - name: sub
+      expression: "has(request.subResource) ? request.subResource : ''"
+    - name: flux
+      expression: "variables.user == 'system:serviceaccount:flux-system:kustomize-controller'"
+    - name: controllerUpdate
+      expression: >-
+        request.operation == 'UPDATE' && variables.user in [
+          'system:serviceaccount:kube-system:job-controller',
+          'system:serviceaccount:kube-system:cronjob-controller',
+          'system:serviceaccount:kube-system:generic-garbage-collector']
+    - name: owners
+      expression: "request.operation == 'CONNECT' || !has(object.metadata.ownerReferences) ? [] : object.metadata.ownerReferences"
+  validations:
+    - expression: "!(variables.sub in ['exec', 'attach', 'portforward', 'ephemeralcontainers'])"
+      message: "No exec, attach, port-forward or ephemeral container in workbricks-release: the signer's pod holds a signing token."
+    - expression: >-
+        !(request.kind.kind in ['Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet', 'ReplicationController'])
+      message: "workbricks-release runs Jobs only."
+    - expression: >-
+        request.kind.kind != 'Pod' || variables.sub != '' || variables.controllerUpdate ||
+        (request.operation == 'CREATE' && variables.user == 'system:serviceaccount:kube-system:job-controller' &&
+         variables.owners.exists(r, r.apiVersion == 'batch/v1' && r.kind == 'Job' && has(r.controller) && r.controller))
+      message: "Pods in workbricks-release come only from the job-controller, for a Job it controls."
+    - expression: >-
+        request.kind.kind != 'Job' || variables.flux || variables.controllerUpdate ||
+        (request.operation == 'CREATE' && variables.user == 'system:serviceaccount:kube-system:cronjob-controller' &&
+         variables.owners.exists(r, r.apiVersion == 'batch/v1' && r.kind == 'CronJob' && has(r.controller) && r.controller))
+      message: "Jobs in workbricks-release come only from Flux or the cronjob-controller for a CronJob it controls."
+    - expression: "request.kind.kind != 'CronJob' || variables.flux || variables.controllerUpdate"
+      message: "CronJobs in workbricks-release come only from Flux."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: workbricks-release-workloads
+  labels:
+    workbricks/release: "true"
+spec:
+  policyName: workbricks-release-workloads
+  validationActions: ["Deny"]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: workbricks-release-tokens
+  labels:
+    workbricks/release: "true"
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: workbricks-release
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: ["CREATE"]
+        resources: ["serviceaccounts/token"]
+  validations:
+    - expression: >-
+        (request.userInfo.username.startsWith('system:node:') && 'system:nodes' in request.userInfo.groups &&
+         has(object.spec.boundObjectRef) && object.spec.boundObjectRef.kind == 'Pod') ||
+        (request.userInfo.username == 'system:serviceaccount:external-secrets:external-secrets' &&
+         request.name == 'release-secrets' && has(object.spec.audiences) &&
+         'openbao-workbricks-release-secrets' in object.spec.audiences &&
+         object.spec.audiences.all(a, a in ['openbao-workbricks-release-secrets', 'vault']))
+      message: "Tokens for workbricks-release ServiceAccounts come only from a kubelet for a Pod, or from External Secrets for release-secrets with audience openbao-workbricks-release-secrets."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: workbricks-release-tokens
+  labels:
+    workbricks/release: "true"
+spec:
+  policyName: workbricks-release-tokens
+  validationActions: ["Deny"]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: workbricks-release-no-sa-token-secrets
+  labels:
+    workbricks/release: "true"
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: workbricks-release
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["secrets"]
+  validations:
+    - expression: "!has(object.type) || object.type != 'kubernetes.io/service-account-token'"
+      message: "No ServiceAccount token Secrets in workbricks-release; pods use projected tokens."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: workbricks-release-no-sa-token-secrets
+  labels:
+    workbricks/release: "true"
+spec:
+  policyName: workbricks-release-no-sa-token-secrets
+  validationActions: ["Deny"]
+---
+# ClusterSecretStores and ClusterGenerators are cluster-scoped: a namespaceSelector never skips them, so
+# this one policy sees both the namespaced objects here and every ClusterSecretStore and ClusterGenerator
+# in the cluster. Both cluster kinds come only from Flux (none exists today): either can ask External
+# Secrets for a token of a ServiceAccount in another namespace and send it to an endpoint it names, on
+# more provider and generator paths than a policy can list (ESO v2.7.0 has dozens), so the rule is by
+# author, not by path. The three listed paths are still refused even from Flux.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: workbricks-release-secret-stores
+  labels:
+    workbricks/release: "true"
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: workbricks-release
+    resourceRules:
+      - apiGroups: ["external-secrets.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["secretstores", "externalsecrets", "pushsecrets", "clustersecretstores"]
+      - apiGroups: ["generators.external-secrets.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["clustergenerators"]
+  variables:
+    - name: user
+      expression: "request.userInfo.username"
+    - name: clusterKind
+      expression: "request.kind.kind in ['ClusterSecretStore', 'ClusterGenerator']"
+    - name: fromFlux
+      expression: >-
+        variables.user == 'system:serviceaccount:flux-system:kustomize-controller' ||
+        (request.operation == 'UPDATE' && variables.user in [
+          'system:serviceaccount:external-secrets:external-secrets',
+          'system:serviceaccount:kube-system:generic-garbage-collector'])
+    # The namespaces of the ServiceAccounts a ClusterSecretStore asks a token for, on the three paths
+    # that hand the token to an endpoint the store itself names: the vault provider's kubernetes and
+    # jwt logins, and the kubernetes provider. (A ref without a namespace resolves in the namespace of
+    # the ExternalSecret that uses the store, and ExternalSecrets here come only from Flux.) The field
+    # is `namespace`, unescaped: measured on kind 1.31 with ESO v2.7.0's CRDs, `__namespace__` never
+    # matches in a ValidatingAdmissionPolicy, so a guard written with it admits everything.
+    - name: saNamespaces
+      expression: >-
+        (has(object.spec) && has(object.spec.provider) && has(object.spec.provider.vault) &&
+         has(object.spec.provider.vault.auth) && has(object.spec.provider.vault.auth.kubernetes) &&
+         has(object.spec.provider.vault.auth.kubernetes.serviceAccountRef) &&
+         has(object.spec.provider.vault.auth.kubernetes.serviceAccountRef.namespace) ?
+         [object.spec.provider.vault.auth.kubernetes.serviceAccountRef.namespace] : []) +
+        (has(object.spec) && has(object.spec.provider) && has(object.spec.provider.vault) &&
+         has(object.spec.provider.vault.auth) && has(object.spec.provider.vault.auth.jwt) &&
+         has(object.spec.provider.vault.auth.jwt.kubernetesServiceAccountToken) &&
+         has(object.spec.provider.vault.auth.jwt.kubernetesServiceAccountToken.serviceAccountRef) &&
+         has(object.spec.provider.vault.auth.jwt.kubernetesServiceAccountToken.serviceAccountRef.namespace) ?
+         [object.spec.provider.vault.auth.jwt.kubernetesServiceAccountToken.serviceAccountRef.namespace] : []) +
+        (has(object.spec) && has(object.spec.provider) && has(object.spec.provider.kubernetes) &&
+         has(object.spec.provider.kubernetes.auth) && has(object.spec.provider.kubernetes.auth.serviceAccount) &&
+         has(object.spec.provider.kubernetes.auth.serviceAccount.namespace) ?
+         [object.spec.provider.kubernetes.auth.serviceAccount.namespace] : [])
+  validations:
+    - expression: "variables.clusterKind || variables.fromFlux"
+      message: "SecretStores, ExternalSecrets and PushSecrets in workbricks-release come only from Flux."
+    - expression: "!variables.clusterKind || variables.fromFlux"
+      message: "ClusterSecretStores and ClusterGenerators come only from Flux: either can ask a token for a workbricks-release ServiceAccount on a path this policy does not list."
+    - expression: >-
+        request.kind.kind != 'ClusterSecretStore' || !variables.saNamespaces.exists(n, n == 'workbricks-release')
+      message: "No ClusterSecretStore may name a workbricks-release ServiceAccount."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: workbricks-release-secret-stores
+  labels:
+    workbricks/release: "true"
+spec:
+  policyName: workbricks-release-secret-stores
+  validationActions: ["Deny"]

@@ -252,8 +252,16 @@ spec:
           # with a server-side dry run as kustomize-controller). Only nodes that already ran a connector
           # hold the image; a replica rescheduled elsewhere still pulls once, since there is no
           # node-level registry mirror.
-          image: cloudflare/cloudflared:2026.12.1@sha256:f982e967f083fdb1c6da08954f21e839e117c269f914ec84bfb364f944788cc7
+          image: cloudflare/cloudflared:2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4
           imagePullPolicy: IfNotPresent
+          # TLS 1.3: from 2026.12.2 on, cloudflared enforces TLS 1.3 as the minimum on its tunnel
+          # connections to the edge. This tunnel meets that already. config.yaml above sets no
+          # `protocol`, so cloudflared picks QUIC, and QUIC runs only on TLS 1.3 (RFC 9001). Checked
+          # 2026-12-25 on 2026.12.1: every connection the two replicas registered since they started
+          # on 2026-12-16 logged `protocol=quic` with `key_exchange=X25519MLKEM768`, a key exchange
+          # defined only for TLS 1.3, and none fell back to http2 (TLS over TCP, used when QUIC is
+          # blocked). After an image bump, check that the new pods log
+          # `Registered tunnel connection ... protocol=quic`.
           args: ["tunnel", "--config", "/etc/cloudflared/config/config.yaml", "run"]
           ports:
             - { name: metrics, containerPort: 2000 }

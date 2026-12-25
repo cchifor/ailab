@@ -7,7 +7,8 @@
 
 Each host gets an anonymous `GET` over TLS to the VIP with SNI and Host set to its name, like
 `curl --resolve <name>:443:<vip>`, for each outcome its registry `smoke` lists (one, or a list, each
-for its `path`, default /). The certificate must verify against the system trust store and cover
+for its `path`, default /). A wildcard host is probed by one concrete name under it, edge-smoke in place
+of the `*` (render.probe_name). The certificate must verify against the system trust store and cover
 the name. The answer must match the outcome (status, optional Location fragment). Paths and Locations are
 printed without their query and fragment. `--as untrusted`
 instead expects 403 for every host that is not direct, and the normal outcome for direct ones: run
@@ -103,7 +104,7 @@ def main(argv=None) -> int:
     failed = 0
     for name in names:
         h = reg["hosts"][name]
-        fqdn = render.fqdn(reg, name)
+        fqdn = render.probe_name(reg, name)  # the host's name, or edge-smoke.<rest> for a wildcard
         mode = render.effective_mode(reg, name)
         for expect in h["smoke"] if isinstance(h["smoke"], list) else [h["smoke"]]:
             path = expect.get("path", "/")

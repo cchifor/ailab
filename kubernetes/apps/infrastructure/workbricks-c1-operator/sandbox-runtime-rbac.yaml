@@ -1,0 +1,95 @@
+# Workbricks base sandbox release (2026-12-25): what the cell's `sandbox` service needs from the
+# operator, split by scope so each grant reaches only where it is used.
+#
+# 1. Role workbricks-c1-sandbox-runtime, in workbricks-c1-sandbox ONLY, bound to the cell's reconciler
+#    (reconciler-rbac.yaml). The sandbox chart renders a namespaced Role in its instance namespace
+#    (workbricks-c1-sandbox) for its `sandbox` ServiceAccount, and the reconciler can create a Role
+#    only if it already holds every rule in it (no `escalate`, reconciler-rbac.yaml). This Role holds
+#    the chart Role's rules the deployer ClusterRole does not, and nothing in the other two namespaces:
+#      - agents.x-k8s.io sandboxes: exactly the chart's verbs (the cell declares no Sandbox itself);
+#      - cilium.io ciliumnetworkpolicies: `get` on `cell-default-deny` ONLY, exactly the chart's rule. That
+#        policy is the operator's default deny for the instance namespace; the cluster backend only reads it
+#        to check the start prerequisite (workbricks packages/sandbox-cluster-backend, "no writes"). The
+#        per-instance policies are networking.k8s.io NetworkPolicies (the deployer ClusterRole). The
+#        reconciler holds NO write verb on any cilium.io kind, so the cell can neither delete nor override
+#        the default deny, nor add a Cilium-only allow (toEntities, toFQDNs, toCIDR) for sandbox pods. The
+#        policy, like every CiliumNetworkPolicy of the cell, is operator-owned: cilium-policies.yaml;
+#      - pods/log get and pods/proxy create: the instance pods' logs and HTTP probes.
+#    The Role and its binding are operator-owned (cell-admission-guards.yaml): the unit, which may
+#    write Roles in its namespaces, cannot change or delete them.
+# 2. ClusterRole workbricks-c1-sandbox-cluster-reader, bound to workbricks-c1/sandbox: the two
+#    cluster-scoped reads the cluster backend makes (a runtime class's handler, and the nodes that take
+#    instances). It replaces the ClusterRole the chart would otherwise render, since the cell's charts
+#    contain no cluster-scoped objects. Read-only; runtime classes by name, the two OR-1 classes only.
+#
+# The rules the chart renders are pinned in scripts/tests/test_workbricks_c1_rbac.py, which checks that
+# the reconciler holds every one of them in workbricks-c1-sandbox and nowhere else gains them.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: workbricks-c1-sandbox-runtime
+  namespace: workbricks-c1-sandbox
+  labels:
+    workbricks/cell: c1
+    workbricks/operator-owned: "true" # the unit cannot edit or delete it
+rules:
+  - apiGroups: [agents.x-k8s.io]
+    resources: [sandboxes]
+    verbs: [get, list, create, patch, delete]
+  - apiGroups: [cilium.io]
+    resources: [ciliumnetworkpolicies]
+    resourceNames: [cell-default-deny] # operator-owned default deny: read it, never write it
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [pods/proxy]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: workbricks-c1-sandbox-runtime
+  namespace: workbricks-c1-sandbox
+  labels:
+    workbricks/cell: c1
+    workbricks/operator-owned: "true" # the unit cannot edit or delete its own binding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: workbricks-c1-sandbox-runtime
+subjects:
+  - kind: ServiceAccount
+    name: workbricks-c1-reconciler
+    namespace: flux-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: workbricks-c1-sandbox-cluster-reader
+  labels:
+    workbricks/cell: c1
+rules:
+  - apiGroups: [node.k8s.io]
+    resources: [runtimeclasses]
+    resourceNames: [kata, gvisor] # agentforge-runtimeclasses (OR-1); another class is an operator change
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: workbricks-c1-sandbox-cluster-reader
+  labels:
+    workbricks/cell: c1
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: workbricks-c1-sandbox-cluster-reader
+subjects:
+  - kind: ServiceAccount
+    name: sandbox
+    namespace: workbricks-c1

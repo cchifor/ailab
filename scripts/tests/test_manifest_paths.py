@@ -53,6 +53,11 @@ REAL_CLUSTER_AI = pathlib.Path(mp.CLUSTER_AI)
 #: The local paths below are checked against actual kustomization.yaml files.
 EXPECTED_LOCAL_PATHS = frozenset(
     {
+        # 2026-12-25 — agent-sandbox v1.0.7 (core) for the Workbricks cell, re-installed by ADR 0050
+        # (amending ADR 0037, which removed the previous install). Added deliberately.
+        "./kubernetes/apps/infrastructure/agent-sandbox",
+        # Its admission policies, a unit of their own applied first (agent-sandbox dependsOn it; ADR 0050).
+        "./kubernetes/apps/infrastructure/agent-sandbox-admission",
         "./kubernetes/apps/infrastructure/agentforge-runtimeclasses",
         "./kubernetes/apps/apps",
         # Optional session key delivery must not gate the shared apps reconciliation.
@@ -85,6 +90,10 @@ EXPECTED_LOCAL_PATHS = frozenset(
         "./kubernetes/apps/infrastructure/workbricks-c1-gateway",
         # 2026-10-22 — the read-only deploy key for the cell's own Flux unit (workbricks-c1-git-auth).
         "./kubernetes/apps/workbricks-c1-bootstrap",
+        # 2026-12-25 - ADR 0051: the Workbricks image signer's namespace (workbricks-release: PSA
+        # restricted, default deny, the VAPs that decide who may run pods or mint tokens there).
+        # Added deliberately.
+        "./kubernetes/apps/infrastructure/workbricks-release",
         # 2026-11-14 — the independent Relay worker budget ledger (activation overlay over
         # kubernetes/optional/relay-budget-authority) and its ESO credential delivery
         # (docs/runbooks/relay-worker-budget-authority.md). Added deliberately.

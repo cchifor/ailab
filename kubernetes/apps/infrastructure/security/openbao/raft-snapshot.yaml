@@ -434,7 +434,7 @@ spec:
                 - { name: HOME, value: /work }
                 # The owner's escrow recipient (docs/runbooks/owner-escrow.md). A re-key changes it here too: the
                 # script test fails while this differs from scripts/escrow/recipient.txt.
-                - { name: RECIPIENT, value: age1mmjk3f06njenmc0cthvn5ulv8ck845lhrurl2cxmdjvfvfpraess6e2g8q }
+                - { name: RECIPIENT, value: age19376n7gyfnrl0tfwzjwxu5mfjqr89ls53fjq5r34ewltlcrwmy5q9dnjdw }
               volumeMounts:
                 - { name: work, mountPath: /work }
                 - { name: script, mountPath: /scripts, readOnly: true }
