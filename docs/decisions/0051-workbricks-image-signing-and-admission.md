@@ -34,14 +34,16 @@ the way:
    - The namespace is guarded by ValidatingAdmissionPolicies: its pods come only from the job-controller
      for a Job; its Jobs only from Flux or the cronjob-controller (no manual run, not even by the
      operator: a hand-made Job could run any image as the signer, and admission cannot pin it to the
-     CronJob's template); its CronJobs only from Flux; tokens for its ServiceAccounts only from a
+     CronJob's template); its CronJobs only from Flux; a Job or CronJob Flux writes must carry the label
+     `kustomize.toolkit.fluxcd.io/name: workbricks-release`, which stops a misdirected apply from another
+     Kustomization and nothing more (any Flux source can set the label, R4); tokens for its ServiceAccounts only from a
      kubelet for a Pod, or from External Secrets for `release-secrets` with C7's audience; its
      SecretStores, ExternalSecrets and PushSecrets only from Flux; every ClusterSecretStore and
      ClusterGenerator in the cluster only from Flux (none exists today; either can ask External Secrets
      for a token of a ServiceAccount here on more provider paths than a policy can list), and none
      names one of its ServiceAccounts on the three paths that hand the token to an endpoint the store
-     names (vault kubernetes and jwt logins, the kubernetes provider); no exec, attach, port-forward or
-     ephemeral container.
+     names (vault kubernetes and jwt logins, the kubernetes provider); no exec, attach, port-forward,
+     proxy or ephemeral container.
    - It ports the checks of `docs/runbooks/relay-image-signing.md`: the run is a successful `push` run of
      `release.yml` on `refs/heads/main` (job `build`); the SHA is on main's first-parent chain; it is the
      merge of a PR whose head is its second parent and which the bots (or the owner, on owner-approval
@@ -122,7 +124,43 @@ hand-copied logs. A Flux `dependsOn` is not a gate: the cell unit takes none.
 - **R4, trust roots.** OpenBao admin, the breakglass token and raft snapshots; Gitea admins (they can
   alter main, its protection, or the runs the signer reads); cluster-admin, the controller-manager's
   controllers and Kyverno's own ServiceAccounts; the platform's Kyverno HelmRelease (a namespace
-  exclusion or the webhook set to `Ignore`); ailab's Flux source (the GitHub mirror) and the signer image.
+  exclusion or the webhook set to `Ignore`); the signer image. And Flux, named in full because the guards
+  trust its identity:
+  - **`system:serviceaccount:flux-system:kustomize-controller`.** The workload and secret-store guards
+    admit it (`admission-guards.yaml`, variables `flux` and `fromFlux`), and every Flux Kustomization
+    without `spec.serviceAccountName` applies as it. So each such Kustomization's source can ship a Job
+    into `workbricks-release` that runs as `workbricks-image-signer`, or a ClusterSecretStore. In this
+    repository (checked on main at 22ce7330; `scripts/tests/test_workbricks_release.py` reads every
+    manifest under `kubernetes/apps` and pins this list exactly) those are every unit sourced from ailab
+    itself (GitRepository `flux-system/flux-system`, the GitHub mirror), and these, all on `clusters/ai`,
+    sourced from other repositories:
+    - from `trueswarm-admin`: `trueswarm-admin`, `trueswarm-admin-foundation`, `trueswarm-admin-security`,
+      `trueswarm-admin-migration`, `trueswarm-admin-qualification`, `trueswarm-admin-live-checks`,
+      `trueswarm-admin-monitoring`, `trueswarm-platform-migration`, `trueswarm-platform-owner-rotation`
+      and `trueswarm`;
+    - from `cloudlab`: `cloudlab-monitoring`;
+    - from `muse-stream`: `muse-stream`;
+    - from `platform` (cchifor/platform on GitHub): `platform`;
+    - and every Kustomization those trees create in turn without a serviceAccountName. Platform's
+      `deploy/gitops/flux/clusters/ailab` creates nine (its main, 2026-12-25): `platform-sources`, `platform-secrets`,
+      `platform-edge`, `platform-cnpg-operator`, `platform-valkey`, `platform-hatchet`,
+      `platform-kyverno`, `platform-app` and `platform-gatekeeper`.
+
+    On `clusters/ai` only `envoy-gateway-crds-upstream` and `workbricks-c1` apply as a ServiceAccount of
+    their own. The label check stops an accident only: any of these sources can write the label.
+  - **Whoever can change a Flux object.** Headlamp's ServiceAccount may `patch` every Kustomization,
+    HelmRelease and source (ClusterRole `headlamp-flux-safeops`, `apps/headlamp/rbac-flux.yaml`, ADR 0015),
+    so anyone past its Cloudflare Access can point a Kustomization or a GitRepository anywhere, or clear
+    a serviceAccountName. Flux aggregates its write verbs into the built-in `admin` and `edit` roles
+    (ClusterRole `flux-edit-flux-system`, `gotk-components.yaml`), and kustomize-controller runs without
+    `--default-service-account`. So a subject bound to `cluster-admin`, `admin` or `edit`, in any
+    namespace, is a trust root too: a Kustomization it creates there without a serviceAccountName
+    applies as kustomize-controller. In this repository that is ClusterRoleBinding `dsh-k8s-admin`
+    (`cluster-admin` for ServiceAccount `dsh/dsh-k8s-admin`, `apps/dsh/k8s-admin.yaml`), besides Flux's
+    own controllers. The test inventories the RBAC in this repository's manifests only: what a
+    HelmRelease's chart renders, and what the trees of other repositories bind, are not in it.
+  - **`nodes/proxy`.** The kubelet's own exec, attach and port-forward never reach API admission, so the
+    no-exec rule does not bind a holder of `nodes/proxy`.
 - **R5, availability.** If Kyverno or the registry is down, cell pods fail closed.
 - **R6, signature overwrite.** Workbricks' CI (`workbricks-ci`) can overwrite a `.sig` with garbage:
   denial of service only (admission refuses the image). It has no delete, and the global `ci` user only

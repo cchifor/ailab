@@ -64,6 +64,17 @@ in code where it can be, and `scripts/tests/test_agent_sandbox.py` pins every on
      Sandbox that asks for them is stored, but it never gets a Pod. The test
      `test_the_instance_namespace_enforces_pod_security_restricted` pins the label.
 
+   The controller runs on those nodes too, never on a control plane or relay-worker-1. Upstream's Deployment
+   has no nodeSelector, affinity or toleration, and the first rollout put the controller on talos-cp2. A
+   kustomize patch on the vendored Deployment (the file stays byte-identical) adds the gvisor class's
+   `ailab.io/agent-pool: "true"` nodeSelector and its one `dedicated=agent` toleration. It leaves out
+   `ailab.io/runtime-gvisor`, because the controller itself runs on runc. The test
+   `test_controller_is_pinned_to_the_agent_pool_like_the_gvisor_class` pins it. The trade-off is taken on
+   purpose: the controller shares those nodes with the gVisor sandboxes, and its token can write pods in
+   `workbricks-c1-sandbox`, so an escape from a sandbox to its node lands next to that token. And its one
+   replica depends on the agent pool: with the pool drained or empty it stays Pending, and no new Sandbox
+   gets a Pod until it schedules again.
+
    The controller itself cannot place a workload elsewhere either. Upstream binds its ClusterRole (pod, service
    and PVC writes) cluster-wide. The overlay deletes that ClusterRoleBinding and `controller-rbac.yaml` grants
    instead:
