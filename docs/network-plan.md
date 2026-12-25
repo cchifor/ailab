@@ -11,6 +11,10 @@ Keep them in sync.
 | `192.168.0.0/23` | UniFi network `Home` (gateway `.0.1`, a UniFi UXG) | ONE /23, verified on the UniFi controller 2026-10-27. The lower half is the Proxmox management LAN (nodes `.2/.3/.4`, UI `https://192.168.0.2:8006`) and this file's static registry; the upper half holds the QNAP (`ai-storage` = `192.168.1.225`), the UniFi Cloud Key (`192.168.1.152`) and DHCP clients. Same L2 segment, not routed |
 | `192.168.2.0/24`, `.20`, `.25`, `.30`, `.40`, `.50`, `.60`, `.99` | UniFi VLANs Lab, Smarthome, Automation, Appliances, Cameras, Trusted, Guest, Mgmt | Routed through the UXG. Trusted (`.50`) and Mgmt (`.99`) are trusted sources for the edge's private hosts (`docs/standards/edge-ingress.md`) |
 
+The eight VLANs (`192.168.2.0/24`, `.20`, `.25`, `.30`, `.40`, `.50`, `.60` and `.99`, each a `/24`; the UniFi
+controller's network list, 2026-12-25) all lie outside ailab's `/23`. The home network owns them (the
+`cchifor/home` repo): ailab tooling must not allocate addresses in them.
+
 ### Lab statics in the lower half of `192.168.0.0/23` — static allocations (IPAM registry)
 
 **This table is the IPAM registry. Verified against the live estate 2026-09-03** (every ailab
@@ -20,7 +24,8 @@ update this table in the SAME change that allocates the address.
 Static reservations are `.2`–`.56`; the **router DHCP pool starts at `.57`** (`192.168.0.57`–`192.168.1.254`).
 Applied 2026-12-21 (`gateway.py` plan `e7a1248188c72b276463`, owner order: reserve the addresses for more cloud2 CI
 runners). The live lease check found one client in `.53`–`.56`, `mxchip` on `.53`, and the apply acknowledged it
-(`--ack-dhcp-leases`): it keeps `.53` until its lease renews, then takes a pool address. The previous start, `.53`,
+(`--ack-dhcp-leases`): it keeps `.53` until its lease renews, then takes a pool address. It had moved into the pool by
+2026-12-25, when `.53` was verified free (see its row). The previous start, `.53`,
 was applied on 2026-11-08 (`gateway.py` plan `1255431b5b8215b942fc`); that lease check found no client
 on `.52`. `.52` is `relay-worker-1`; see [Relay worker capacity rollout](runbooks/relay-worker-capacity.md).
 Until 2026-10-27 the controller's pool actually started at `.50` (this file said `.51`), so it could
@@ -43,12 +48,15 @@ lease cloud-ci-11's static `.50`; the edge work moved it to `.52` and took `.51`
 > console and reserved on the controller (`Home`, by MAC). It runs only UniFi Network.
 > `kubernetes/edge/gateway.yaml` pins its certificate.
 
-> **UniFi NVR: reserved `192.168.0.96`** (UniFi fixed-IP reservation on `Home`, set 2026-12-06). The
-> UNVR Gen 2 (MAC `1c:0b:8b:fe:83:c2`, hostname `UNVR-Gen-2`) runs UniFi Protect and Access, which
-> moved there from the Cloud Key on 2026-12-05. The G6 Pro Entry, the door hub and the Viewport
-> connect to the NVR at this address. The reservation sits inside the DHCP pool (the controller never
-> leases a reserved address to another client) and, like the smart-home reservations, is set on the
-> controller by hand: `kubernetes/edge/gateway.yaml` does not manage client reservations.
+> **UniFi NVR: on the Cameras VLAN, reserved `192.168.40.10`** (since 2026-12-25). The UNVR Gen 2
+> (MAC `1c:0b:8b:fe:83:c2`, hostname `UNVR-Gen-2`) runs UniFi Protect and Access, which moved there
+> from the Cloud Key on 2026-12-05. It was reserved at `192.168.0.96` on `Home` from 2026-12-06; in
+> stage 5 of the home network's work, on 2026-12-25, it moved to the Cameras VLAN (VLAN 40,
+> `192.168.40.0/24`) and is reserved there at `192.168.40.10`. `192.168.0.96` is no longer reserved or
+> used. Home can reach the Cameras VLAN, but the Cameras VLAN cannot start connections to Home or to the
+> gateway's admin ports. Anything in ailab that would reach Protect must use `192.168.40.10`; nothing in
+> ailab references the NVR today (a repo grep, 2026-12-25). The reservation is the home network's
+> (`cchifor/home`), not ailab's: `kubernetes/edge/gateway.yaml` does not manage client reservations.
 
 > ⚠️ **This LAN is SHARED with the `cloudlab` GPU cluster** (separate Proxmox cluster, separate repo
 > `../cloudlab`). Its hosts and LXCs hold `.20`–`.22` and `.26`–`.28` and are **invisible to ailab's
@@ -88,18 +96,20 @@ lease cloud-ci-11's static `.50`; the edge work moved it to `.52` and took `.51`
 | `.50` | 🔒 **cloudlab** CI runner VM `cloud-ci-11` (cloud2, third; 2026-10-04, disk on `local-nvme`) | 6111 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
 | `.51` | **Edge ingress VIP** — reserved 2026-10-27 for MetalLB pool `edge`, the `edge-proxy` front door for `*.chifor.me` (ADR 0040; deployed in its P2, and the gateway's WAN 443 forward points here from P3) | — | `kubernetes/apps/infrastructure/metallb-config/`, `kubernetes/edge/hostnames.yaml` |
 | `.52` | Talos relay-worker node `relay-worker-1` (ai-node3; the dedicated Relay worker pool, #1676). Provisioned 2026-11-08 after the DHCP pool start moved to `.53`. Its pod and VM egress is SNATed to this address, so it is in `kubernetes/edge/hostnames.yaml` `trusted_sources.exclude` like every Talos node | 4304 | `kubernetes/infra/agent-nodes/relay-workers.tf` (opt-in, gitignored `relay-workers.tfvars`) |
-| `.53` | **held: NOT free until verified.** It left the DHCP pool on 2026-12-21, but a home device (`mxchip`) still held a lease on it then. It frees when that client renews into the pool. Before anyone allocates it, check the UniFi controller's client list for `.53` and run an ARP/ping sweep. Do NOT use `gateway.py plan --only dhcp`: it checks leases only when it shrinks the pool, so with the pool already at `.57` it reports `no changes` and names no holder. Re-check on or after 2026-12-22; once it is clear, change this row to `free` in its own change. | — | — |
+| `.53` | **free** — verified 2026-12-25 (about 21:27Z) on the UniFi controller's client list and by a ping and ARP check: no reservation, no client listed, no DNS record, no ping answer. It left the DHCP pool on 2026-12-21 while a home device (`mxchip`) still held a lease on it; that device has since moved into the pool. The edge still counts `.53` as an admin source (it is not in `kubernetes/edge/hostnames.yaml` `admin_sources.exclude`), so the change that allocates it must take it out of that tier: into `admin_sources.exclude`, or into `trusted_sources.exclude` for a Kubernetes node (the rule below the table). | — | — |
 | `.54 / .55 / .56` | **reserved 2026-12-21** for three more 🔒 **cloudlab** CI runner VMs on cloud2 (`cloud-ci-16/17/18` in the CI capacity report, `/workspace/archive/ci-runner-capacity-2026-12-21/report.md` on dev-worker-2). Not provisioned yet. Use them only for those runners, and move each to its VM's row when it is created. CI runners run PR code, so all three are already in `kubernetes/edge/hostnames.yaml` `admin_sources.exclude` (added with this reservation, before the VMs exist), and the edge never treats them as admin sources. | — | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` (when provisioned) |
 | `.57`–`.1.254` | router DHCP pool (see the warning above: it also holds unreserved non-lab devices) | — | UniFi controller (`kubernetes/edge/gateway.yaml` from P3) |
 
-**Free static space: NONE** since 2026-10-12 (`.45`/`.46` were released 2026-12-08 but stay reserved until 2027-01-07, ADR 0044), when `.37`/`.39` went to the cloud1 CI runners
+**Free static space: `.53`**, the one free lab static (verified free 2026-12-25 on the UniFi controller's
+client list and by a ping and ARP check; see its row). Until then there was none since 2026-10-12
+(`.45`/`.46` were released 2026-12-08 but stay reserved until 2027-01-07, ADR 0044), when `.37`/`.39` went to the cloud1 CI runners
 `cloud-ci-14`/`15` (they had been released 2026-10-10 with the test-env pool, ADR 0037). Before
 that there was none since 2026-10-04, when the last five — `.7`, `.12`, `.13`, `.44`, `.50` — went to the
 cloudlab CI runner VMs `cloud-ci-9..13`; `.29`, `.30` and `.32`–`.35` went to cloud runners on
 2026-09-23, `.5`/`.6` on 2026-09-30, and `.38` to the cloudlab Windows VM `constantin-win-01` on
 2026-09-30. `.52` came from a pool shrink on 2026-11-08 (`relay-worker-1`), and `.53`–`.56` from another on
-2026-12-21 (`.54`–`.56` reserved for cloud2 CI runners, `.53` held until verified free). The next static address
-needs either a release (a retired guest's row going back to free) or another deliberate shrink of the
+2026-12-21 (`.54`–`.56` reserved for cloud2 CI runners; `.53` stayed held by a home device's lease until it was
+verified free on 2026-12-25). After `.53`, the next static address needs either a release (a retired guest's row going back to free) or another deliberate shrink of the
 router's DHCP pool — never an address from `.57`+ while the router can still lease it. A Kubernetes
 node's address also goes into `kubernetes/edge/hostnames.yaml` `trusted_sources.exclude` in the same
 change: above `.51` the edge would otherwise treat its pods as an admin source. Any other static above `.51`
