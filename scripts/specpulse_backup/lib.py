@@ -22,6 +22,10 @@ FLUX_KUSTOMIZATIONS = ("specpulse-hosted-identity", "specpulse-hosted-install", 
 PG_POD_RE = re.compile(r"^sp-identity-pg-[0-9]+$")
 COPY_LABEL = {"ailab.io/purpose": "specpulse-backup-copy"}
 CLAIMS = ("control", "customers")
+# The nightly dump of the identity database (specpulse-hosted/identity/pg-dump-cronjob.yaml): its volume and its pods.
+DUMP_CLAIM = "sp-identity-pg-dumps"
+DUMP_HOLDER_RE = re.compile(r"^sp-identity-pg-dumps-holder-[0-9a-z]+$")
+DUMP_JOB_RE = re.compile(r"^sp-identity-pg-dump-(hand-)?[0-9]+$")
 # The two stop commits may change exactly these Deployments' replica counts, in this order.
 STOP_FILES = ("kubernetes/apps/specpulse-hosted/app/deployment.yaml", "kubernetes/apps/specpulse-hosted/identity/keycloak.yaml")
 CALLBACK = "https://specpulse.ai/auth/callback"
@@ -174,6 +178,17 @@ def _claim_codes(snap, baseline, bad):
             bad.append("claim-pv-changed")
 
 
+def is_idle_dump_pod(pod):
+    """The pod that holds the dumps' volume, or the pod of a dump that has ENDED. Neither can write anything of the set:
+    the only volume is the dumps' own. A dump that still runs is no exception, because it holds a database session."""
+    if pod.get("claims") != [DUMP_CLAIM] or len(pod.get("owner_refs", [])) != 1:
+        return False
+    kind, name = pod["owner_refs"][0][:2]
+    if kind == "ReplicaSet":
+        return bool(DUMP_HOLDER_RE.match(name))
+    return kind == "Job" and bool(DUMP_JOB_RE.match(name)) and pod["phase"] in ("Succeeded", "Failed")
+
+
 def check_quiesced(snap, baseline, run, expected_revs):
     """Violation codes for a cluster snapshot; empty means quiesced.
 
@@ -228,6 +243,8 @@ def check_quiesced(snap, baseline, run, expected_revs):
         if (pod.get("job") == baseline["installer_job"] and pod["phase"] == "Succeeded"
                 and ("Job", baseline["installer_job"], job.get("uid")) in [tuple(r) for r in refs]
                 and uid in baseline.get("installer_pod_uids", [])):
+            continue
+        if is_idle_dump_pod(pod):
             continue
         bad.append("unexpected-pod")
     pg = snap["primary"]

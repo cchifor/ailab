@@ -10,3 +10,6 @@ resources:
   - specpulse-hosted-install.sops.yaml # Keycloak's bootstrap client secret (key `install`); generated once, never rotated by a commit
   - cnpg.yaml
   - keycloak.yaml
+  - openbao-ca.yaml
+  - pg-dump-cronjob.yaml # the nightly dump of sp-identity-pg, its volume and the pod that Velero reads it through
+  - pg-open-cronjob.yaml # the weekly restore drill, and by hand the load of a real restore

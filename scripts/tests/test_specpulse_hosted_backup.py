@@ -537,6 +537,42 @@ class LibTests(unittest.TestCase):
         snap["pods"][2]["uid"] = "u-impostor"  # same job name, a pod the baseline never saw
         self.assertIn("unexpected-pod", lib.check_quiesced(snap, dict(BASE, installer_job="install-r2"), None, REVS))
 
+    # The nightly dump's pods (specpulse-hosted/identity/pg-dump-cronjob.yaml): which may stand beside a capture.
+    def with_dump_pod(self, owner, phase="Running", claims=("sp-identity-pg-dumps",)):
+        snap = good_snap()
+        snap["pods"].append({"uid": "u-dump", "name": "x", "phase": phase, "labels": {}, "job": None,
+                             "claims": list(claims), "owner_refs": [owner] if owner else []})
+        return lib.check_quiesced(snap, BASE, None, REVS)
+
+    HOLDER = ("ReplicaSet", "sp-identity-pg-dumps-holder-7c9f", "rs")
+    DUMPS = (("Job", "sp-identity-pg-dump-29420100", "j"), ("Job", "sp-identity-pg-dump-hand-20261225223000", "j"))
+
+    def test_the_holder_of_the_dumps_volume_is_allowed(self):
+        self.assertEqual(self.with_dump_pod(self.HOLDER), [])
+
+    def test_the_pod_of_an_ended_dump_job_is_allowed(self):
+        for owner in self.DUMPS:
+            for phase in ("Succeeded", "Failed"):
+                self.assertEqual(self.with_dump_pod(owner, phase), [], (owner, phase))
+
+    def test_the_pod_of_a_running_dump_job_is_refused(self):
+        for owner in self.DUMPS:
+            for phase in ("Pending", "Running", "Unknown"):
+                self.assertEqual(self.with_dump_pod(owner, phase), ["unexpected-pod"], (owner, phase))
+
+    def test_a_dump_pod_with_a_second_claim_is_refused(self):
+        for owner, phase in ((self.HOLDER, "Running"), (self.DUMPS[0], "Succeeded")):
+            self.assertEqual(self.with_dump_pod(owner, phase, ("sp-identity-pg-dumps", "other")),
+                             ["unexpected-pod"], owner)
+            self.assertEqual(self.with_dump_pod(owner, phase, ("sp-identity-pg-dumps", "control")),
+                             ["unexpected-pod", "writer-names-claim"], owner)
+
+    def test_a_pod_that_only_looks_like_the_dump_s_is_refused(self):
+        for owner in (None, ("ReplicaSet", "identity-7c9f", "rs"), ("Job", "other-1", "j"),
+                      ("Job", "sp-identity-pg-open-20261225223000", "j")):  # the drill opens dumps, and can write
+            self.assertEqual(self.with_dump_pod(owner, "Succeeded"), ["unexpected-pod"], owner)
+        self.assertEqual(self.with_dump_pod(self.HOLDER, claims=()), ["unexpected-pod"])
+
     def test_each_precondition_fails_with_its_code(self):
         def mutate(fn, run=None, base=None):
             snap = with_copy_pod(good_snap()) if run else good_snap()
