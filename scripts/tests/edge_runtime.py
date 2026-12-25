@@ -24,10 +24,10 @@ rollout phase. While specpulse.ai and auth.specpulse.ai are `publish: false`, a 
 them published (phase 4 ahead of its flip). Each registry zone's certificate pair is mounted where the DaemonSet
 mounts it, and the certificate reloader runs beside Caddy as in the pod (it stages and activates the other zones'
 sites), so SNI selection is real. The Workbricks Apps wildcard *.c1.sandbox.chifor.me gets its own suite (one label,
-the admin tier only, both cookie removals, never the tunnel), and its pair the same reloader cases, probed by one
-concrete name under it (render.probe_name). The reloader's own cases (renewals, broken and missing pairs, a cold start without
-another zone's Secret, a Caddy restart on the staged copies) and log redaction are tested last, after the
-failure cases that make Caddy write error logs.
+the admin tier only, both cookie removals and the Clear-Site-Data one, never the tunnel), and its pair the same
+reloader cases, probed by one concrete name under it (render.probe_name). The reloader's own cases (renewals, broken
+and missing pairs, a cold start without another zone's Secret, a Caddy restart on the staged copies) and log redaction
+are tested last, after the failure cases that make Caddy write error logs.
 
 NOT covered here, by construction: Kubernetes NetworkPolicy (docker networks do not apply it).
 scripts/edge/netpol-check.sh exercises the tunnel listener's policy in the cluster.
@@ -856,6 +856,9 @@ def sentinel_cases(reg):
 APPS = "app1.c1.sandbox.chifor.me"  # one label under the Workbricks cell c1's wildcard (registry sandbox-c1-apps)
 APPS_COOKIES = [["Cookie", f"wb_x={SIGNIN_SENTINELS[1]}"], ["X-Test-Reply", "oauth"]]
 APPS_UPGRADE = [["Cookie", f"wb_x={SIGNIN_SENTINELS[1]}"], ["X-Test-Reply", "upgrade"]]
+APPS_SITE_DATA = [["X-Test-Reply", "clear-site-data"]]
+# what the echo's `X-Test-Reply: clear-site-data` (a 200) and `upgrade` (the 101) answers carry (edge_runtime/servers.py)
+CLEAR_SITE_DATA = '"cookies", "storage"'
 
 
 def cookies_stripped(res, backend, host):
@@ -871,15 +874,30 @@ def cookies_stripped(res, backend, host):
     return errs
 
 
-def upgraded(res, set_cookie, cookie_seen):
-    """A 101 from the echo: whether its Set-Cookie reached the client, and whether the request's Cookie reached it."""
+def site_data_kept(res, backend, kept):
+    """The echo's 200 with a Clear-Site-Data: on an App host the client never sees it, on any other host it arrives as
+    sent. Its "cookies" type clears the cookies of the answer's registrable domain, chifor.me with every name under it,
+    so an App that sent one would sign the browser out of every admin service."""
+    errs = expect(res, 200, backend, CLIENT_IP["trusted"])
+    if errs:
+        return errs
+    want, got = [CLEAR_SITE_DATA] if kept else [], res["headers"].get("clear-site-data", [])
+    if got != want:
+        errs.append(f"Clear-Site-Data {got} reached the client (want {want or 'none'})")
+    return errs
+
+
+def upgraded(res, kept, cookie_seen):
+    """A 101 from the echo: whether its Set-Cookie and Clear-Site-Data reached the client (both or neither: they are
+    one host's rule), and whether the request's Cookie reached it."""
     if res.get("error"):
         return [f"transport error {res['error']}"]
     if res["status"] != 101:
         return [f"status {res['status']} != 101 (body {res['body'][:120]!r})"]
     errs = []
-    if bool(res["headers"].get("set-cookie")) != set_cookie:
-        errs.append(f"Set-Cookie on the 101: {res['headers'].get('set-cookie')} (want {'one' if set_cookie else 'none'})")
+    for h in ("set-cookie", "clear-site-data"):
+        if bool(res["headers"].get(h)) != kept:
+            errs.append(f"{h} on the 101: {res['headers'].get(h)} (want {'one' if kept else 'none'})")
     if res["headers"].get("x-test-cookie") != [cookie_seen]:
         errs.append(f"the backend saw Cookie {res['headers'].get('x-test-cookie')} (want {cookie_seen})")
     return errs
@@ -899,12 +917,17 @@ def suite_sandbox(reg):
         ("trusted", direct("apps-probe", render.probe_name(reg, "sandbox-c1-apps")),
          lambda r: expect(r, 200, router) + served(r, "sandbox-c1")),
         ("trusted", direct("apps-cookies", APPS, headers=APPS_COOKIES), lambda r: cookies_stripped(r, router, APPS)),
-        # an Upgrade (a WebSocket handshake): the 101 carries no Set-Cookie either, and the Cookie never reaches the
-        # router; the same exchange with router.chifor.me (no strip_cookies) keeps both, so the case can fail
+        # the router's Clear-Site-Data never reaches the browser; router.chifor.me (no strip_cookies) passes it, so the
+        # case can fail
+        ("trusted", direct("apps-site-data", APPS, headers=APPS_SITE_DATA), lambda r: site_data_kept(r, router, False)),
+        ("trusted", direct("apps-site-data-control", "router.chifor.me", headers=APPS_SITE_DATA),
+         lambda r: site_data_kept(r, reg["hosts"]["router"]["backend"]["url"], True)),
+        # an Upgrade (a WebSocket handshake): the 101 carries no Set-Cookie or Clear-Site-Data either, and the Cookie
+        # never reaches the router; the same exchange with router.chifor.me keeps all three, so the case can fail
         ("trusted", dict(direct("apps-upgrade", APPS, headers=APPS_UPGRADE), upgrade=True),
-         lambda r: upgraded(r, set_cookie=False, cookie_seen="absent")),
+         lambda r: upgraded(r, kept=False, cookie_seen="absent")),
         ("trusted", dict(direct("apps-upgrade-control", "router.chifor.me", headers=APPS_UPGRADE), upgrade=True),
-         lambda r: upgraded(r, set_cookie=True, cookie_seen="present")),
+         lambda r: upgraded(r, kept=True, cookie_seen="present")),
         ("automation", direct("apps-automation", APPS), lambda r: not_backend(r, 403)),
         ("excluded", direct("apps-gw", APPS), lambda r: not_backend(r, 403)),
         ("untrusted", direct("apps-wan", APPS, headers=SPOOF), lambda r: not_backend(r, 403)),
