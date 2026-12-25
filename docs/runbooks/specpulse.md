@@ -51,6 +51,140 @@ Keep backup retention and any separately saved copies intact.
 5. Open the PR. Flux rolls it as a Recreate. The `backup` init container copies the database, then the `migrate` init
    container applies the migrations, and only then does the server start.
 
+### Deploy typed JSON readers, JSON edited in Python and checkpoints without triggers (application #199 to #202, with #192, #203 and #223)
+
+Roll this only after the release of the next section is live. The image
+(specpulse main `993cb0d5`, digest prefix `b437c5ec`) is that release plus
+these changes, and the pin replaces that release's digest.
+
+All of them prepare the move of the storage to PostgreSQL (application #168).
+The site keeps SQLite. No page, figure or command is meant to change: what
+changes is how the server writes its SQL and where it edits stored JSON.
+
+- #199 reads stored JSON through typed helpers of the store (`sp_json_text`,
+  `sp_json_int`, `sp_json_valid`, `sp_json_type` and `sp_json_length`; a list
+  for `IN` is bound through `sp_values`, and a document is listed by
+  `sp_json_each`). The store writes each out as the native SQLite expression
+  before a statement runs, as it does the helpers of #196. One statement has a
+  new form: the one that finds the earlier runs of the same repositories. It
+  gives the same rows.
+- #200 names the type of an optional bound that a statement tests for NULL
+  (`sp_int(?) IS NULL`, `sp_text(?) IS NULL`): sixteen statements, the same
+  rows. The password change chooses between two statements in Python.
+- #201 edits stored JSON in Python where SQLite's `json_set`, `json_patch`,
+  `json_remove` and `json(..)` did: ten places, each of which reads the text,
+  edits it and writes it back inside one write transaction. The text written is
+  byte for byte what SQLite 3.40.1, the image's release, wrote. The save of a
+  release observation wrote in autocommit and now has such a transaction, with
+  its lease check inside.
+- #202 writes a validation's checkpoints in Python. While a validation stages
+  its cache, two temporary triggers per staged table copied each answer into
+  `validation_attempts`. The code that writes the answer now writes the
+  checkpoint in the same transaction, with the same payload byte for byte.
+- #192, #203 and #223 change the tests and CI. #203 also adds one read-only
+  module, `store/audit.py`, which nothing in the server calls. The PostgreSQL
+  driver is a test dependency only: it is not in the image.
+
+What it costs: editing in Python is slower than inside SQLite for a large
+document. The largest one edited for a page is a test result's detail, about 40
+ms for a 0.7 MB detail against about 1 ms before, once per page view. The
+Quality page makes one more read on a request that is not cached.
+
+No migration: the schema stays at `0038_release_policy`. There is no new
+setting, dependency, environment variable or Secret key, and the chart did not
+change, so `manifests.yaml` is unchanged: only the `digest` line and its
+comment change.
+
+Use `no-automerge` to hold the merge. **Before the merge**, follow steps 1 to 6
+of the section about the migrations' own init container as they stand: the
+capacity checks, the idle checks, the ten minutes' notice, the restore point
+with its name and SHA-256 noted in the pull request, the read-only check, and
+the repeat of steps 1 and 2 immediately before the merge. The first line of
+the read-only check must be `0038_release_policy`. "Keep the restore point" of
+that section holds here too.
+
+**While the pod stops**, follow its log. The pod that this roll replaces runs
+#207, so this is the first stop with the deadline:
+
+```sh
+kubectl --context admin@ai -n specpulse logs -f deploy/specpulse -c specpulse
+```
+
+A clean stop prints neither of the two lines that the next section quotes. One
+of them is a cut: note it in the pull request. It is not a failed roll, and the
+next start recovers the run.
+
+**While the pod starts**, use the four commands of the section about the
+migrations' own init container. The four init containers are the same, each
+with the pinned digest. The log of `migrate` is one line:
+
+```text
+database is up to date
+```
+
+Any `applied:` line is wrong in this roll: this release has no migration.
+
+**After startup** run the read-only check again. The first line is still
+`0038_release_policy`, and the three values of each table's line are the noted
+ones. Compare before the next run starts.
+
+One look for the helpers, read-only as well. The pod's log must hold no
+`StatementError`, the error of a statement that misuses a helper:
+
+```sh
+kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse | grep -c 'StatementError'
+```
+
+It prints `0`. A line names the helper and never the statement, for example
+`sp_x: not a typed helper of the store`. The page that ran
+the statement answered 500: tell the owner of #199.
+
+Ask the switch as in the section of #197: the first line must be `not stopped`,
+and `triggers: intact` must follow. Then verify readiness, the pinned image and
+the sign-in page. Signed in, open these pages, which read through the new
+helpers or edit JSON in Python. Each must load without a 500:
+
+- the dashboard and **Runs**;
+- **Quality**, with its history;
+- **Validation**, which shows the latest run's test results. It is the page
+  that edits a stored document in Python before it shows it.
+
+Then count the 500 answers of the pod since its start:
+
+```sh
+kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse | grep -c '" 500 '
+```
+
+It prints `0`. A line names the path: tell the owner of #199 with the path and
+the time, and never with a page's content.
+
+**A validation that the roll interrupts** needs nothing. The idle checks keep
+the roll away from a run. If one is cut all the same, the checkpoints that the
+previous release wrote are the ones this release reads: the continuation
+replays them and asks no model again for an answer it has.
+
+**For an application rollback when the pod runs**, repeat the idle and capacity
+checks and restore the `images` entry for
+`REGISTRY_PLACEHOLDER/specpulse/specpulse` as infrastructure #2663 left it: the
+`digest` line with its provenance comment, and without the comment block that
+this pin adds above the entry. Reverting this pin's change to
+`kustomization.yaml` does exactly that. The previous digest is
+`sha256:04567414bbf95e957aa40d85a38c27af85a13b11af7fbc0172f47ff954767c34`.
+`manifests.yaml` stays: it did not change.
+
+- Both images are at 0038. The previous image's `migrate` prints
+  `database is up to date`.
+- Nothing stored has a new form. The JSON that this release edited is the text
+  the previous release would have written, and so are the checkpoints of a
+  validation: the previous image reads both.
+- A stopped database needs no resume before this rollback: both images have
+  the `specpulse work` commands, `work drain --http` included.
+
+**Database recovery needs no order here.** Both images accept a backup taken
+on 0038, the restore point of this roll included.
+
+Keep the 35Gi PVC, the keyring and the saved policy.
+
 ### Deploy the server's stop deadline, typed SQL helpers and the half-coverage rule of Security (application #207, #196 and #222)
 
 Roll this only after the release of the next section is live. The image

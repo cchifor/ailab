@@ -586,9 +586,24 @@ images:
   # Previous image (infrastructure #2658, publish run 209714, main ee72b95f17650c297d624bbc43b817e8f1510504,
   # includes #208, #219, schema 0038)
   # sha256:92f28a6c40db02f1b2e3a38f583ae42436af219d689529b56ac9d229ad56b0e4
+  #
+  # This release (main 993cb0d5, image digest prefix b437c5ec) adds application #199 (stored JSON is read through
+  # typed helpers of the store, written out as the native SQLite expression; one statement has a new form and gives
+  # the same rows), #200 (an optional bound tested for NULL names its type: sixteen statements, the same rows),
+  # #201 (stored JSON is edited in Python inside one write transaction where json_set, json_patch and json_remove
+  # did it, with the bytes SQLite 3.40.1 wrote) and #202 (a validation's checkpoints are written by the code that
+  # writes the answer, in the same transaction, where two temporary triggers per staged table wrote them; the same
+  # payload). #192, #203 and #223 change tests and CI; #203 adds a read-only module that the server does not call.
+  # All of it prepares the PostgreSQL move (#168); the site keeps SQLite and no page or figure is meant to change.
+  # No migration: the schema stays at 0038_release_policy. No new setting, dependency, environment variable or
+  # Secret key. manifests.yaml is unchanged. Nothing stored has a new form, so the previous image reads everything
+  # this one writes. Checks and rollback: docs/runbooks/specpulse.md.
+  # Previous image (infrastructure #2663, publish run 210206, main fb3d34f3760f755911bce14f6ef63c1bb40475ce,
+  # includes #196, #207, #222, schema 0038)
+  # sha256:04567414bbf95e957aa40d85a38c27af85a13b11af7fbc0172f47ff954767c34
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:04567414bbf95e957aa40d85a38c27af85a13b11af7fbc0172f47ff954767c34 # publish run 210206, main fb3d34f3760f755911bce14f6ef63c1bb40475ce, includes #196, #207, #222, schema 0038
+    digest: sha256:b437c5eceaacda2c870e4fb78b5edea057e810d38c38ec002a5aa27a6620a04a # publish run 210798, main 993cb0d51f796d959115a949234378bdf308e666, includes #192, #199 to #203, #223, schema 0038
 patches:
   # The private edge overwrites both forwarded headers. Keep the rendered NetworkPolicy
   # selecting the edge namespace AND edge-proxy labels, so only those pods can reach port 8000.
