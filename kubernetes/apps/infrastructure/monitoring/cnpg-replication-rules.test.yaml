@@ -343,3 +343,45 @@ tests:
               summary: "CNPG specpulse-hosted primary has ZERO streaming replicas"
               description: "The primary specpulse-hosted/sp-identity-pg-1 has had no streaming replica for over 30 minutes, in a cluster declared with more than one instance. That cluster has no HA: losing this pod means promoting a stale replica or taking an outage. This is the cluster-level twin of CNPGReplicationSlotInactive — if both fire, treat this one as the impact statement and that one as the cause."
 
+
+  # specpulse-pg (private SpecPulse, one instance): its volume is specpulse-pg-<n>; the volume of its dumps is not
+  # matched, and a cluster without a standby stays quiet on the replica rules.
+  - interval: 1m
+    name: specpulse-pg - the data volume is covered, the dumps' volume is not, and no replica rule fires
+    input_series:
+      - series: 'kubelet_volume_stats_used_bytes{namespace="specpulse", persistentvolumeclaim="specpulse-pg-1"}'
+        values: "90+0x60"
+      - series: 'kubelet_volume_stats_capacity_bytes{namespace="specpulse", persistentvolumeclaim="specpulse-pg-1"}'
+        values: "100+0x60"
+      - series: 'kubelet_volume_stats_used_bytes{namespace="specpulse", persistentvolumeclaim="specpulse-pg-dumps"}'
+        values: "95+0x60"
+      - series: 'kubelet_volume_stats_capacity_bytes{namespace="specpulse", persistentvolumeclaim="specpulse-pg-dumps"}'
+        values: "100+0x60"
+      - series: 'cnpg_pg_replication_in_recovery{namespace="specpulse", pod="specpulse-pg-1"}'
+        values: "0+0x60"
+      - series: 'cnpg_pg_replication_streaming_replicas{namespace="specpulse", pod="specpulse-pg-1"}'
+        values: "0+0x60"
+      - series: 'cnpg_pg_replication_is_wal_receiver_up{namespace="specpulse", pod="specpulse-pg-1"}'
+        values: "0+0x60"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: CNPGVolumeNearlyFull
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              namespace: specpulse
+              persistentvolumeclaim: specpulse-pg-1
+            exp_annotations:
+              summary: "CNPG volume specpulse/specpulse-pg-1 is 90% full"
+              description: >-
+                A Postgres data/WAL volume is over 85% full. A WAL surge (lagging checkpoints, a retained
+                slot) can take it to 100% within hours, and CNPG then refuses to start the instance
+                ("Detected low-disk space condition") — on 2026-09-29 that took down both infra-pg instances.
+                Expand now: raise spec.storage.size in the Cluster manifest (qnap-iscsi expands online; the
+                PVCs can be patched directly during an incident), then find what grew.
+      - eval_time: 50m
+        alertname: CNPGReplicaNotStreaming
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: CNPGClusterHasNoStreamingReplica
+        exp_alerts: []

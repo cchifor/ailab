@@ -1,0 +1,73 @@
+# specpulse-pg's pods, the one that runs initdb included (it has the same label). This namespace has no default deny:
+# these policies select the database's pods only, and the application's own policy is in manifests.yaml. That one admits
+# no egress to 5432, so the application cannot connect before the cutover's change adds it.
+#
+# Ingress: 5432 from the application and from the dump, 8000 (the instance manager's status) from the operator, 9187
+# (metrics) from Prometheus. Egress: DNS, and the Kubernetes API in the CiliumNetworkPolicy below. Nothing between
+# instances, because there is one: a second would need 5432 both ways (specpulse-hosted/identity/networkpolicies.yaml).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: specpulse-pg
+  namespace: specpulse
+spec:
+  podSelector:
+    matchLabels:
+      cnpg.io/cluster: specpulse-pg
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        # Both labels, as the chart renders them on the application's pod.
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: specpulse
+              app.kubernetes.io/instance: specpulse
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: specpulse-pg-dump
+      ports:
+        - { protocol: TCP, port: 5432 }
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: cnpg-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: cloudnative-pg
+      ports:
+        - { protocol: TCP, port: 8000 }
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+              app.kubernetes.io/instance: kube-prometheus-stack-prometheus
+      ports:
+        - { protocol: TCP, port: 9187 }
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+---
+# The instance manager talks to the Kubernetes API, which under Cilium only the `kube-apiserver` entity matches.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: specpulse-pg-api-egress
+  namespace: specpulse
+spec:
+  endpointSelector:
+    matchLabels:
+      cnpg.io/cluster: specpulse-pg
+  egress:
+    - toEntities: [kube-apiserver]
+      toPorts:
+        - ports:
+            - { port: "443", protocol: TCP }
+            - { port: "6443", protocol: TCP }

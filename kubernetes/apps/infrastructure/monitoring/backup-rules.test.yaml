@@ -571,3 +571,155 @@ tests:
                 openbao-snapshot Job of the same date. Re-run with
                 `kubectl -n backup-offsite create job --from=cronjob/rclone-openbao rclone-openbao-$(date -u +%s)`.
                 See docs/runbooks/openbao-recovery.md "Raft snapshot".
+
+  # ------------------------------------------------- specpulse-pg's nightly dump (specpulse-pg-dump, 23:00Z)
+  # interval 5m, not 10m: samples older than 5 minutes are stale, and a gap would start the alert's `for` again.
+  # A new instance, the worst case: the CronJob is made at t=0, just after 23:00Z, so its first run is 24h later. Nothing
+  # fires before that run, nor while it may still work (26h30m). With no success by then it fires.
+  - interval: 5m
+    name: specpulse-pg-dump - a new CronJob is silent until its first night has passed, then reported if none succeeded
+    input_series:
+      - series: 'kube_cronjob_created{namespace="specpulse", cronjob="specpulse-pg-dump"}'
+        values: "0+0x400"
+    alert_rule_test:
+      - eval_time: 31m
+        alertname: SpecpulsePgDumpStale
+        exp_alerts: []
+      - eval_time: 26h
+        alertname: SpecpulsePgDumpStale
+        exp_alerts: []
+      - eval_time: 26h20m
+        alertname: SpecpulsePgDumpStale
+        exp_alerts: []
+      - eval_time: 27h
+        alertname: SpecpulsePgDumpStale
+        exp_alerts: &specpulse_dump_stale
+          - exp_labels:
+              severity: warning
+              namespace: specpulse
+              cronjob: specpulse-pg-dump
+            exp_annotations:
+              summary: "No successful dump of specpulse-pg in >26h"
+              description: >-
+                The nightly specpulse-pg-dump CronJob (23:00Z) has not succeeded for over 26 hours, or never has since it was
+                made. The database has one instance and no other backup, so a loss now loses more than a day. Check
+                `kubectl -n specpulse get cronjob,jobs` and the newest Job's log; see docs/runbooks/specpulse.md,
+                "PostgreSQL instance".
+      - eval_time: 27h
+        alertname: SpecpulsePgDumpFailed
+        exp_alerts: []
+
+  # Created at t=0, first success at 24h: silent at the age that fired above, and still at 49h30m (25.5h old).
+  - interval: 5m
+    name: specpulse-pg-dump - the first success ends the count from the creation
+    input_series:
+      - series: 'kube_cronjob_created{namespace="specpulse", cronjob="specpulse-pg-dump"}'
+        values: "0+0x640"
+      - series: 'kube_cronjob_status_last_successful_time{namespace="specpulse", cronjob="specpulse-pg-dump"}'
+        values: "_x288 86400+0x352"
+    alert_rule_test:
+      - eval_time: 27h
+        alertname: SpecpulsePgDumpStale
+        exp_alerts: []
+      - eval_time: 49h30m
+        alertname: SpecpulsePgDumpStale
+        exp_alerts: []
+      # One missed night.
+      - eval_time: 51h
+        alertname: SpecpulsePgDumpStale
+        exp_alerts: *specpulse_dump_stale
+
+  - interval: 1m
+    name: specpulse-pg-dump - before the instance exists neither alert fires
+    input_series:
+      - series: 'kube_cronjob_created{namespace="openbao", cronjob="openbao-snapshot"}'
+        values: "0+0x60"
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: SpecpulsePgDumpStale
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: SpecpulsePgDumpFailed
+        exp_alerts: []
+
+  - interval: 1m
+    name: specpulse-pg-dump - a failed run newer than the last success is reported, and the next success clears it
+    input_series:
+      - series: 'kube_cronjob_status_last_successful_time{namespace="specpulse", cronjob="specpulse-pg-dump"}'
+        values: "1000+0x20 3000+0x20"
+      - series: 'kube_job_status_start_time{namespace="specpulse", job_name="specpulse-pg-dump-29420100"}'
+        values: "2000+0x41"
+      - series: 'kube_job_failed{namespace="specpulse", job_name="specpulse-pg-dump-29420100", condition="true"}'
+        values: "1+0x41"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: SpecpulsePgDumpFailed
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: SpecpulsePgDumpFailed
+        exp_alerts: &specpulse_dump_failed
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "The latest dump of specpulse-pg failed"
+              description: >-
+                A specpulse-pg-dump Job failed after the CronJob's last success (or before its first). The older dumps are
+                untouched. Read the Job's log: its last lines name the step. `FATAL: under 4 GiB free` means that the
+                dumps' volume is full. `FATAL: no database here holds the application's data` means that the server is an
+                empty one: leave the dumps alone and follow "If the whole server is lost" in the runbook. Otherwise
+                run one by hand as docs/runbooks/specpulse.md, "PostgreSQL instance", says; this alert clears with the
+                next scheduled success.
+      - eval_time: 30m
+        alertname: SpecpulsePgDumpFailed
+        exp_alerts: []
+
+  - interval: 1m
+    name: specpulse-pg-dump - a first run that fails is reported although nothing ever succeeded
+    input_series:
+      - series: 'kube_job_status_start_time{namespace="specpulse", job_name="specpulse-pg-dump-29420100"}'
+        values: "2000+0x30"
+      - series: 'kube_job_failed{namespace="specpulse", job_name="specpulse-pg-dump-29420100", condition="true"}'
+        values: "1+0x30"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: SpecpulsePgDumpFailed
+        exp_alerts: *specpulse_dump_failed
+
+  # A first attempt that failed while the Job retries (backoffLimit: 1), and a failed run by hand.
+  - interval: 1m
+    name: specpulse-pg-dump - a retried attempt and a failed run by hand are not reported
+    input_series:
+      - series: 'kube_cronjob_status_last_successful_time{namespace="specpulse", cronjob="specpulse-pg-dump"}'
+        values: "1000+0x30"
+      - series: 'kube_job_status_start_time{namespace="specpulse", job_name="specpulse-pg-dump-29420100"}'
+        values: "2000+0x30"
+      - series: 'kube_job_status_failed{namespace="specpulse", job_name="specpulse-pg-dump-29420100"}'
+        values: "1+0x30"
+      - series: 'kube_job_failed{namespace="specpulse", job_name="specpulse-pg-dump-29420100", condition="true"}'
+        values: "0+0x30"
+      - series: 'kube_job_status_start_time{namespace="specpulse", job_name="specpulse-pg-dump-hand-20261225120000"}'
+        values: "2500+0x30"
+      - series: 'kube_job_failed{namespace="specpulse", job_name="specpulse-pg-dump-hand-20261225120000", condition="true"}'
+        values: "1+0x30"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: SpecpulsePgDumpFailed
+        exp_alerts: []
+
+  # The longest gap between two good nights: a success right at 23:00Z, then a run that starts 30 minutes late and takes its
+  # whole 2 hours, so 26.5h. Silent throughout.
+  - interval: 5m
+    name: specpulse-pg-dump - the latest that a good night can end is not reported
+    input_series:
+      - series: 'kube_cronjob_status_last_successful_time{namespace="specpulse", cronjob="specpulse-pg-dump"}'
+        values: "0+0x317 95400+0x60"
+    alert_rule_test:
+      - eval_time: 26h25m
+        alertname: SpecpulsePgDumpStale
+        exp_alerts: []
+      - eval_time: 26h30m
+        alertname: SpecpulsePgDumpStale
+        exp_alerts: []
+      - eval_time: 27h
+        alertname: SpecpulsePgDumpStale
+        exp_alerts: []
