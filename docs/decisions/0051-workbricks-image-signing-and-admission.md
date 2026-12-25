@@ -134,3 +134,10 @@ Four ailab PRs, in order: (i) this record, the keys and roles (C1, C2, C7) and t
 (ii) the `ImageValidatingPolicy` and the negative-test Job; (iii) the signer Job; (iv) zot (the global
 `ci` user read-only on `workbricks/**`) and the forge user (C6). The Workbricks side (`publish_image.py sign`, `release.yml`, `release-publish.yml`,
 `deploy/keys/`) is the Workbricks repository's.
+
+(iii) as built: the CronJob runs a stock Python image and copies cosign 3.1.3 out of the mirrored
+`ghcr.io/sigstore/cosign/cosign` (both by digest through `registry.chifor.me`). It fetches Workbricks'
+`publish_image.py` at a commit it pins and runs it only when the file's sha256 is the pinned one, so no
+signer image is built or published. It signs at most one release per run, so the role's use cap is
+that run's measured count, 13. It stays suspended until P1 is on Workbricks main and (ii) is live
+(`docs/runbooks/workbricks-cell.md`).

@@ -171,6 +171,82 @@ leaves the copy as it was. Every write of the copy is check-and-set on the versi
 whose current version was deleted (`bao kv delete`) or destroyed gets a new version, and a run that
 cannot read the copy's metadata fails rather than overwrite a document it did not read.
 
+## ADR 0051: the image signer
+
+CronJob `workbricks-image-signer` in `workbricks-release` (`infrastructure/workbricks-release/signer-cronjob.yaml`,
+the checks in `signer.py` beside it). Every 10 minutes its Job takes the oldest push run of Workbricks' `release.yml`
+on main, among the newest 20, whose job `build` succeeded and whose images carry no signature that verifies under the
+pinned keys (`keys/`). It signs that run only if:
+
+- its commit is on main's first-parent chain;
+- the commit is a merge of a PR whose head is its second parent, merged by a review bot or the owner;
+- both review bots approved that head;
+- main's protection is no weaker than the pinned form;
+- the build's log has exactly one `IMAGE`/`MANIFEST` pair per unit, with the commit as each manifest's revision;
+- the registry serves each digest.
+
+It then logs in to OpenBao (role `workbricks-c1-image-signer`, the pod's projected token), checks that the vault's
+public keys are the pinned ones, and runs Workbricks' `publish_image.py sign`. It fetches that script at the commit
+`signer.py` pins, runs it only if its sha256 matches, and revokes its token at the end. One run signs at most one
+release, so one token covers it: 13 uses, 5 per unit plus 3 (measured; the role's `token_num_uses`). A refused run is
+in the Job's JSON line, and the Job fails.
+
+| Credential | Where |
+| --- | --- |
+| C5, registry login `workbricks-ci` | ExternalSecret `workbricks-release-registry`, from `af/workbricks/release/registry` `password` (the derived copy above) |
+| C6, forge reader `workbricks-release-reader` (`read:repository`, read collaborator on `cchifor/workbricks` only) | ExternalSecret `workbricks-release-forge`, from `af/workbricks/release/forge` `token`, which the operator writes |
+| C7, the store's login | SecretStore `workbricks-release-store`, SA `release-secrets`, audience `openbao-workbricks-release-secrets` |
+
+**It stays suspended until all of these hold. Then a reviewed change sets `suspend: false`:**
+
+1. Workbricks P1 (the `publish_image.py` build-push/sign split) and `release.yml` are on main. `signer.py`'s `PIN`
+   moves to P1's merge commit, and to the files' new sha256 if review changed them. When the pinned code changes,
+   measure the vault requests per unit again (`USES_PER_UNIT`).
+2. The cell's ImageValidatingPolicy (PR ii) is live and refused an unsigned image.
+3. `just registry` has applied the `ghcr.io` sync entry (`sigstore/cosign/cosign` only), so the init container's image
+   comes through the mirror.
+4. C6 exists, and both ExternalSecrets are `Ready`.
+5. The provision Job has run with `token_num_uses=13`.
+
+```bash
+$K -n workbricks-release get cronjob,jobs,externalsecret,secretstore
+$K -n workbricks-release logs job/<newest> -c signer        # {"refused": [], "signed": [...], "skipped": [...]}
+cosign verify --key kubernetes/apps/infrastructure/workbricks-release/keys/workbricks-c1-image.pub \
+  --insecure-ignore-tlog registry.chifor.me/workbricks/sandbox@<digest>   # annotations commit, run, ref
+```
+
+No one can start a Job by hand, the operator included (`admission-guards.yaml`). A missed release is signed by the
+next scheduled run.
+
+### RELEASE_BOT_TOKEN (Workbricks' `release-publish.yml`)
+
+The release-publish workflow writes the release record and opens the deploy PR with the Actions secret
+`RELEASE_BOT_TOKEN` of `cchifor/workbricks`.
+
+- **Account:** the dedicated `workbricks-release-bot`: a write collaborator on `cchifor/workbricks` only, not an admin,
+  in no team, and NOT on main's merge or approval whitelists.
+- **Token:** scope `write:repository` only.
+- **When:** the operator creates it once the signer and the keys are in.
+
+1. Create the user in the Gitea pod: `gitea admin user create --username workbricks-release-bot --email <...>
+   --random-password --restricted`. Check the flags against the running version, and discard the password.
+2. Add the user as a write collaborator on `cchifor/workbricks` with an owner operation.
+3. Mint the token in the Gitea pod and pipe it straight into the stdin-secret owner tool (ailab#2681). It never lands
+   in a file or a terminal:
+
+   ```bash
+   gitea admin user generate-access-token --username workbricks-release-bot \
+     --token-name workbricks-release-publish-<YYYYMMDD> --scopes write:repository --raw \
+     | scripts/gitea-owner-op.sh scripts/owner-ops/actions-secret-set.ops \
+         --var REPO=workbricks --var SECRET=RELEASE_BOT_TOKEN --execute
+   ```
+
+**Rotation** (as for `mirror-reader-bot` in `docs/runbooks/owner-credentials.md`):
+
+1. Mint a new token under a new dated name and `PUT` it over the secret the same way.
+2. Check that the next release-publish run opens its PR.
+3. Only then delete the old token by name on the infra-pg primary, and confirm that its next use answers 401.
+
 ## Rules that protect the platform
 
 - **Priority.** A pod that names no PriorityClass gets the global default `platform-normal`
