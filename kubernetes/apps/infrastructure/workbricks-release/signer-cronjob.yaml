@@ -15,8 +15,9 @@
 #   cosign  ghcr.io/sigstore/cosign/cosign:v3.1.3-dev (ghcr.io, mirrored by registry_zot: sigstore/cosign/cosign
 #           only). The -dev variant carries busybox, so the init container can copy the binary out; the signing
 #           container never runs that image's shell.
-# publish_image.py is NOT baked into an image: signer.py fetches it at PIN's commit with the reader's token and runs
-# it only when its sha256 is PIN's (no image to build, publish or re-pin when the signing code moves).
+# publish_image.py is NOT baked into an image: signer.py fetches it and the modules it loads at PIN's commit with the
+# reader's token and runs it only when each file's sha256 is PIN's (no image to build, publish or re-pin when the
+# signing code moves).
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -38,7 +39,9 @@ spec:
         app.kubernetes.io/name: workbricks-image-signer
     spec:
       backoffLimit: 0 # the next schedule is the retry; a failed Job stays visible
-      # The vault token lives 10 minutes (role workbricks-c1-image-signer); the Job never outlives it.
+      # The vault token lives 10 minutes (role workbricks-c1-image-signer); the Job never outlives it. The deadline
+      # kills the pod without running any `finally`, so signer.py stops on its own budget first (BUDGET_SECONDS, 420):
+      # the revoke and the JSON line always happen.
       activeDeadlineSeconds: 540
       template:
         metadata:

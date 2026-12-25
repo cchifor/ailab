@@ -186,15 +186,17 @@ pinned keys (`keys/`). It signs that run only if:
 - the registry serves each digest.
 
 It then logs in to OpenBao (role `workbricks-c1-image-signer`, the pod's projected token), checks that the vault's
-public keys are the pinned ones, and runs Workbricks' `publish_image.py sign`. It fetches that script at the commit
-`signer.py` pins, runs it only if its sha256 matches, and revokes its token at the end. One run signs at most one
-release, so one token covers it: 13 uses, 5 per unit plus 3 (measured; the role's `token_num_uses`). A refused run is
-in the Job's JSON line, and the Job fails.
+public keys are the pinned ones, and runs Workbricks' `publish_image.py sign`. It fetches that script and the modules
+it loads at the commit `signer.py` pins, runs it only if each file's sha256 matches and the script loads, and revokes
+its token at the end. One run signs at most one release, so one token covers it: 13 uses, 5 per unit plus 3 (measured;
+the role's `token_num_uses`). A digest counts as signed only when its attestation is of that run's build manifest. The
+script keeps its own time budget (420 s) inside the Job's `activeDeadlineSeconds` (540 s), so the revoke and the JSON
+line always happen. A refused run, whatever the error, is in the Job's JSON line, and the Job fails.
 
 | Credential | Where |
 | --- | --- |
 | C5, registry login `workbricks-ci` | ExternalSecret `workbricks-release-registry`, from `af/workbricks/release/registry` `password` (the derived copy above) |
-| C6, forge reader `workbricks-release-reader` (`read:repository`, read collaborator on `cchifor/workbricks` only) | ExternalSecret `workbricks-release-forge`, from `af/workbricks/release/forge` `token`, which the operator writes |
+| C6, forge reader `workbricks-release-reader` (`read:repository` only, read collaborator on `cchifor/workbricks` only; the signer refuses a credential that can push to or administer that repository) | ExternalSecret `workbricks-release-forge`, from `af/workbricks/release/forge` `token`, which the operator writes |
 | C7, the store's login | SecretStore `workbricks-release-store`, SA `release-secrets`, audience `openbao-workbricks-release-secrets` |
 
 **It stays suspended until all of these hold. Then a reviewed change sets `suspend: false`:**

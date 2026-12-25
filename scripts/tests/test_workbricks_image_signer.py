@@ -2,18 +2,25 @@
 and the CronJob that runs it.
 
 A fake forge serves one consistent reviewed main merge and its release.yml run; each test breaks exactly one fact and
-expects a refusal naming it. The vault, cosign and publish_image.py are faked at their call sites; the vault request
-count they stand for was measured for real (signer.py, USES_PER_UNIT).
+expects a refusal naming it. The vault, cosign and publish_image.py's signing are faked at their call sites; the vault
+request count they stand for was measured for real (signer.py, USES_PER_UNIT). The pinned code's load check runs a real
+interpreter; against PIN's real files when WORKBRICKS_GIT names a Workbricks clone holding PIN's commit.
 """
 import base64
+import contextlib
 import copy
+import io
 import hashlib
 import importlib.util
 import json
+import os
 import re
+import subprocess
 import sys
 import tempfile
+import threading
 import types
+import http.server
 import unittest
 from pathlib import Path
 
@@ -27,6 +34,11 @@ sys.modules["workbricks_image_signer"] = signer
 spec.loader.exec_module(signer)
 
 SHA, HEAD, BASE, OLD = "a" * 40, "b" * 40, "c" * 40, "d" * 40
+
+
+def setUpModule():
+    """The budget starts when this module's tests do, not when a discovery run imported it."""
+    signer.BUDGET = signer.Budget(signer.BUDGET_SECONDS)
 RUN, JOB, PR = 9001, 77, 812
 DIGESTS = {"sandbox": "sha256:" + "1" * 64, "sandbox-router": "sha256:" + "2" * 64}
 
@@ -50,11 +62,14 @@ def review(bot_id, commit=HEAD, state="APPROVED", rid=1, at="2026-12-25T09:00:00
             "commit_id": commit, "submitted_at": at, "dismissed": False, "stale": False, **kw}
 
 
+READER = {"admin": False, "push": False, "pull": True}
+
+
 def world():
     """One consistent reviewed merge: main = SHA (merge of PR head HEAD onto BASE)."""
     wb = "/repos/cchifor/workbricks"
     return {
-        "/user": {"login": signer.EXPECTED_FORGE_USER, "is_admin": False},
+        wb: {"full_name": "cchifor/workbricks", "permissions": dict(READER)},
         f"{wb}/branches/main": {"name": "main", "protected": True, "required_approvals": 2,
                                 "enable_status_check": True, "status_check_contexts": ["CI / verify (pull_request)"],
                                 "commit": {"id": SHA}},
@@ -88,8 +103,13 @@ class FakeForge(signer.Forge):
         if key not in self.routes:
             raise signer.Refused(f"GET {key} answered 404")
         value = self.routes[key]
-        if isinstance(value, list) and "page=" in path and int(re.search(r"page=(\d+)", path)[1]) > 1:
+        page = int(re.search(r"[?&]page=(\d+)", path)[1]) if re.search(r"[?&]page=\d", path) else 1
+        if f"{key}?page={page}" in self.routes:      # a route that spells out a later page
+            value = self.routes[f"{key}?page={page}"]
+        elif page > 1 and isinstance(value, list):
             value = []
+        elif page > 1 and isinstance(value, dict) and "jobs" in value:
+            value = dict(value, jobs=[])
         return value if isinstance(value, bytes) else (value if isinstance(value, str) else json.dumps(value)).encode()
 
 
@@ -97,10 +117,15 @@ def registry_ok(repo, digest):
     return digest
 
 
+def candidates(forge):
+    """[(run, its build job)] as main takes them: release.yml push runs whose single build succeeded."""
+    return [(r, j) for r in signer.release_runs(forge) if (j := signer.build_job(forge, r)) is not None]
+
+
 class Plan(unittest.TestCase):
     def plan(self, routes=None, registry=registry_ok):
         forge = FakeForge(routes or world())
-        runs = signer.release_runs(forge)
+        runs = candidates(forge)
         self.assertEqual(len(runs), 1)
         chain = signer.first_parents(forge, SHA)
         return signer.check_run(forge, runs[0][0], runs[0][1], chain, registry)
@@ -128,13 +153,42 @@ class Plan(unittest.TestCase):
         runs = w["/repos/cchifor/workbricks/actions/runs"]["workflow_runs"]
         runs.append(dict(runs[1], id=RUN - 1, path="release.yml@refs/heads/feat/x"))
         runs.append(dict(runs[1], id=RUN - 2, event="workflow_dispatch"))
-        self.assertEqual([r["id"] for r, _ in signer.release_runs(FakeForge(w))], [RUN])
+        self.assertEqual([r["id"] for r in signer.release_runs(FakeForge(w))], [RUN])
         w["/repos/cchifor/workbricks/actions/runs/9001/jobs"]["jobs"][0]["status"] = "in_progress"
-        self.assertEqual(signer.release_runs(FakeForge(w)), [])
+        self.assertEqual(candidates(FakeForge(w)), [])
         w = world()
         jobs = w["/repos/cchifor/workbricks/actions/runs/9001/jobs"]["jobs"]
         jobs.append(dict(jobs[0], id=JOB + 2))
-        self.assertEqual(signer.release_runs(FakeForge(w)), [], "two jobs named build: none is the build")
+        with self.assertRaises(signer.Refused) as cm:
+            candidates(FakeForge(w))
+        self.assertIn("has 2 jobs named build", str(cm.exception))
+
+    def test_every_page_of_a_runs_jobs_is_read(self):
+        """A second job named build on page 2 is found and refused; a listing short of its total_count, or one that
+        never ends, is refused, never read in part."""
+        jobs_path = "/repos/cchifor/workbricks/actions/runs/9001/jobs"
+        w = world()
+        page1 = w[jobs_path]
+        page1["total_count"] = 3
+        w[f"{jobs_path}?page=2"] = {"jobs": [dict(page1["jobs"][0], id=JOB + 9)], "total_count": 3}
+        with self.assertRaises(signer.Refused) as cm:
+            candidates(FakeForge(w))
+        self.assertIn("has 2 jobs named build", str(cm.exception))
+        w = world()
+        w[jobs_path]["total_count"] = 3
+        with self.assertRaises(signer.Refused) as cm:
+            candidates(FakeForge(w))
+        self.assertIn("listed 2 of its 3 jobs", str(cm.exception))
+        w = world()
+        for page in range(2, signer.JOB_PAGES + 2):
+            w[f"{jobs_path}?page={page}"] = {"jobs": [{"id": 1000 + page, "name": f"lint-{page}"}]}
+        with self.assertRaises(signer.Refused) as cm:
+            candidates(FakeForge(w))
+        self.assertIn("lists more than", str(cm.exception))
+        forge = FakeForge(world())
+        self.assertEqual([j["id"] for _, j in candidates(forge)], [JOB])
+        self.assertEqual([c for c in forge.calls if c.startswith(jobs_path)],
+                         [f"{jobs_path}?limit=50&page=1", f"{jobs_path}?limit=50&page=2"])
 
     def test_the_build_job_at_another_commit_is_refused(self):
         w = world()
@@ -247,31 +301,66 @@ class Protection(unittest.TestCase):
                 signer.check_protection(self.branch(**kw))
             self.assertIn(words, str(cm.exception))
 
-    def test_the_forge_credential_must_be_the_non_admin_reader(self):
-        for me in ({"login": "dev-worker-2-bot", "is_admin": False}, {"login": signer.EXPECTED_FORGE_USER, "is_admin": True}):
-            with self.subTest(me=me), self.assertRaises(signer.Refused):
-                FakeForge({**world(), "/user": me})
+    def test_the_forge_credential_must_be_a_read_only_reader(self):
+        """Read from the repository's own answer (scope read:repository), never GET /user (read:user)."""
+        FakeForge(world())
+        for perms in ({**READER, "push": True}, {**READER, "admin": True}, {**READER, "pull": False}, {}, None):
+            routes = world()
+            routes["/repos/cchifor/workbricks"]["permissions"] = perms
+            with self.subTest(perms=perms), self.assertRaises(signer.Refused) as cm:
+                FakeForge(routes)
+            self.assertIn("is not a read-only reader of cchifor/workbricks", str(cm.exception))
+        self.assertNotIn("/user", FakeForge(world()).calls)
+
+
+def envelope(predicate, digest=DIGESTS["sandbox"], kind=signer.PREDICATE_TYPE) -> str:
+    """One line of cosign verify-attestation's output: a DSSE envelope around an in-toto statement."""
+    statement = {"_type": "https://in-toto.io/Statement/v0.1", "predicateType": kind,
+                 "subject": [{"name": "registry.chifor.me/workbricks/sandbox", "digest": {"sha256": digest[7:]}}],
+                 "predicate": json.loads(predicate) if isinstance(predicate, str) else predicate}
+    return json.dumps({"payloadType": "application/vnd.in-toto+json",
+                       "payload": base64.b64encode(json.dumps(statement).encode()).decode(), "signatures": [{"sig": "x"}]})
 
 
 class Signed(unittest.TestCase):
     REF = f"registry.chifor.me/workbricks/sandbox@{DIGESTS['sandbox']}"
 
-    def run_fake(self, verify_rc=0, commit=SHA, kind=signer.LEGACY_SIGNATURE_TYPE, attest_rc=0):
+    def run_fake(self, verify_rc=0, commit=SHA, kind=signer.LEGACY_SIGNATURE_TYPE, attest_rc=0, attestations=None):
+        lines = [envelope(manifest())] if attestations is None else attestations
+
         def run(argv, **kw):
             if argv[1] == "verify":
                 out = [{"critical": {"type": kind, "image": {"docker-manifest-digest": DIGESTS["sandbox"]}},
                         "optional": {"commit": commit}}]
                 return types.SimpleNamespace(returncode=verify_rc, stdout=json.dumps(out).encode())
-            return types.SimpleNamespace(returncode=attest_rc, stdout=b"")
+            return types.SimpleNamespace(returncode=attest_rc, stdout="\n".join(lines).encode())
         return run
 
+    def is_signed(self, **kw):
+        return signer.signed("/tools/cosign", self.REF, SHA, manifest().encode(), ["k1", "k2"], run=self.run_fake(**kw))
+
     def test_a_verifying_signature_and_attestation_for_the_commit_count(self):
-        self.assertTrue(signer.signed("/tools/cosign", self.REF, SHA, ["k1", "k2"], run=self.run_fake()))
+        self.assertTrue(self.is_signed())
+        self.assertTrue(self.is_signed(attestations=[envelope(manifest(OLD)), "not json", envelope(manifest())]))
 
     def test_anything_less_is_unsigned(self):
         for kw in ({"verify_rc": 1}, {"commit": HEAD}, {"kind": "https://sigstore.dev/cosign/sign/v1"}, {"attest_rc": 1}):
             with self.subTest(kw=kw):
-                self.assertFalse(signer.signed("/tools/cosign", self.REF, SHA, ["k1", "k2"], run=self.run_fake(**kw)))
+                self.assertFalse(self.is_signed(**kw))
+
+    def test_an_interrupted_signing_is_attested_again(self):
+        """The digest was signed for SHA but signing stopped before the attestation; an attestation of the same digest
+        from another commit's build (OLD) verifies. That is not this run's attestation: the digest stays unsigned."""
+        self.assertFalse(self.is_signed(attestations=[envelope(manifest(OLD))]))
+        self.assertFalse(self.is_signed(attestations=[]))
+
+    def test_an_attestation_must_be_of_this_manifest_and_digest_alone(self):
+        other_set = json.dumps({"build_revision": SHA, "set": "kind-test"})
+        for lines in ([envelope(other_set)], [envelope(manifest(), digest=DIGESTS["sandbox-router"])],
+                      [envelope(manifest(), kind="https://slsa.dev/provenance/v1")], [envelope("[1]")],
+                      [json.dumps({"payload": "%%%"})]):
+            with self.subTest(lines=lines):
+                self.assertFalse(self.is_signed(attestations=lines))
 
 
 class PinnedCode(unittest.TestCase):
@@ -301,11 +390,79 @@ class PinnedCode(unittest.TestCase):
             signer.PIN = old
         self.assertTrue(all(f"ref={pin['commit']}" in c for c in forge.calls if "/raw/" in c))
 
-    def test_the_pin_names_a_commit_and_both_files(self):
+    def test_the_pin_names_a_commit_and_every_module_publish_image_loads(self):
         self.assertRegex(signer.PIN["commit"], r"^[0-9a-f]{40}$")
-        self.assertEqual(set(signer.PIN["files"]), {"scripts/publish_image.py", "scripts/guards/check_vulnerabilities.py"})
+        self.assertEqual(set(signer.PIN["files"]), {
+            "scripts/publish_image.py", "scripts/guards/check_vulnerabilities.py", "scripts/advisory_snapshot.py",
+            "scripts/workspaces.py", "scripts/guards/check_contracts.py", "scripts/guards/owner_approval.py"})
         for h in signer.PIN["files"].values():
             self.assertRegex(h, r"^[0-9a-f]{64}$")
+
+
+def tree(root: Path, files: dict) -> Path:
+    for rel, text in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    return root / "scripts" / "publish_image.py"
+
+
+USAGE = "import sys\nif __name__ == '__main__':\n    print('usage: publish_image.py ...', file=sys.stderr)\n    sys.exit(2)\n"
+
+
+class PinnedCodeLoads(unittest.TestCase):
+    """The load check and the signing step run the fetched publish_image.py through LAUNCH, with a real interpreter."""
+
+    def check(self, files: dict, cwd=None) -> str:
+        with tempfile.TemporaryDirectory() as tmp:
+            script = tree(Path(tmp) / "w", files)
+            old = os.getcwd()
+            os.chdir(cwd or tmp)
+            try:
+                signer.check_loads(script, {"PATH": "/usr/bin:/bin", "HOME": tmp})
+                return "loads"
+            except signer.Refused as e:
+                return str(e)
+            finally:
+                os.chdir(old)
+
+    def test_a_module_beside_the_script_is_found_as_by_python3_script(self):
+        """`python3 -I script` leaves the script's directory off sys.path (3.11+); LAUNCH puts it first."""
+        self.assertEqual(self.check({"scripts/publish_image.py": "import sibling\n" + USAGE,
+                                     "scripts/sibling.py": "X = 1\n"}), "loads")
+
+    def test_a_tree_that_misses_a_module_does_not_load(self):
+        got = self.check({"scripts/publish_image.py": "import missing_module\n" + USAGE})
+        self.assertIn("does not load (exit 1)", got)
+        self.assertIn("ModuleNotFoundError: No module named 'missing_module'", got)
+
+    def test_the_working_directory_stays_out(self):
+        with tempfile.TemporaryDirectory() as cwd:
+            (Path(cwd) / "planted.py").write_text("X = 1\n")
+            got = self.check({"scripts/publish_image.py": "import planted\n" + USAGE}, cwd=cwd)
+        self.assertIn("No module named 'planted'", got)
+
+    def test_a_script_that_does_not_print_its_usage_does_not_load(self):
+        self.assertIn("does not load (exit 0)", self.check({"scripts/publish_image.py": "print('hi')\n"}))
+
+    def test_pins_real_files_load_under_the_signers_command_line(self):
+        """PIN's real files, fetched through fetch_pinned (hash checks included) from a FakeForge fed by a Workbricks
+        clone (WORKBRICKS_GIT), pass the load check, and `sign` without its arguments reaches its own usage (exit 2)."""
+        clone = os.environ.get("WORKBRICKS_GIT")
+        have = clone and subprocess.run(["git", "-C", clone, "cat-file", "-e", signer.PIN["commit"]],
+                                        capture_output=True).returncode == 0
+        if not have:
+            self.skipTest("WORKBRICKS_GIT does not name a Workbricks clone holding PIN's commit")
+        routes = world()
+        for rel in signer.PIN["files"]:
+            routes[f"/repos/cchifor/workbricks/raw/{rel}"] = subprocess.run(
+                ["git", "-C", clone, "show", f"{signer.PIN['commit']}:{rel}"], capture_output=True, check=True).stdout
+        with tempfile.TemporaryDirectory() as tmp:
+            script = signer.fetch_pinned(FakeForge(routes), Path(tmp) / "workbricks")
+            env = {"PATH": "/usr/bin:/bin", "HOME": tmp}
+            signer.check_loads(script, env)
+            p = subprocess.run(signer.pinned_argv(script, "sign"), env=env, capture_output=True, cwd=tmp, timeout=60)
+            self.assertEqual(p.returncode, 2, p.stderr.decode())
+            self.assertIn("usage: scripts/publish_image.py sign", p.stderr.decode())
 
 
 class FakeVault(signer.Vault):
@@ -313,7 +470,7 @@ class FakeVault(signer.Vault):
         self.addr, self.token, self.calls, self.uses = "https://vault.invalid", "", [], uses
         self.keys = keys
 
-    def call(self, method, path, body=None):
+    def call(self, method, path, body=None, timeout=None):
         self.calls.append((method, path))
         if path == "auth/kubernetes/login":
             self.assertion = body
@@ -323,8 +480,12 @@ class FakeVault(signer.Vault):
             pem = "-----BEGIN PUBLIC KEY-----\n" + base64.b64encode(der).decode() + "\n-----END PUBLIC KEY-----\n"
             return {"data": {"keys": {"1": {"public_key": pem}}}}
         if path == "auth/token/revoke-self":
+            if self.revoke_error:
+                raise self.revoke_error
             return {}
         raise AssertionError(path)
+
+    revoke_error = None
 
 
 class Signing(unittest.TestCase):
@@ -337,7 +498,7 @@ class Signing(unittest.TestCase):
 
         def run(argv, env, **kw):
             calls.append((argv, env))
-            return types.SimpleNamespace(returncode=rc, stdout=(argv[4] + "\n").encode() if rc == 0 else b"", stderr=b"")
+            return types.SimpleNamespace(returncode=rc, stdout=(argv[6] + "\n").encode() if rc == 0 else b"", stderr=b"")
         with tempfile.TemporaryDirectory() as tmp:
             try:
                 return signer.sign_plan(self.PLAN, self.UNSIGNED, vault, "jwt", self.PINNED, Path("/w/publish_image.py"),
@@ -351,8 +512,8 @@ class Signing(unittest.TestCase):
         self.assertEqual(out, [f"{r}@{d}" for r, d, _ in self.UNSIGNED])
         self.assertEqual(vault.assertion, {"role": "workbricks-c1-image-signer", "jwt": "jwt"})
         for (argv, env), (repo, digest, _) in zip(calls, self.UNSIGNED):
-            self.assertEqual(argv[1:5], ["-I", "/w/publish_image.py", "sign", f"{repo}@{digest}"])
-            self.assertEqual(argv[6:], [SHA, f"run={RUN}", "ref=refs/heads/main"])
+            self.assertEqual(argv[1:7], ["-I", "-c", signer.LAUNCH, "/w/publish_image.py", "sign", f"{repo}@{digest}"])
+            self.assertEqual(argv[8:], [SHA, f"run={RUN}", "ref=refs/heads/main"])
             self.assertEqual((env["VAULT_TOKEN"], env["PUBLISH_TRANSIT_KEY"]), ("s.tok", "workbricks-c1-image"))
         self.assertEqual(vault.calls[-1], ("POST", "auth/token/revoke-self"))
         self.assertEqual(vault.token, "")
@@ -380,6 +541,23 @@ class Signing(unittest.TestCase):
         self.assertIsInstance(out, signer.Refused)
         self.assertEqual(len(calls), 1)
         self.assertEqual(vault.calls[-1], ("POST", "auth/token/revoke-self"))
+
+    def test_a_failed_revoke_never_replaces_the_outcome(self):
+        vault = FakeVault(keys=self.PINNED)
+        vault.revoke_error = signer.Refused("vault POST auth/token/revoke-self answered 403")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            out, calls = self.go(vault)
+        self.assertEqual(out, [f"{r}@{d}" for r, d, _ in self.UNSIGNED], "the images are signed: the run says so")
+        self.assertEqual(vault.token, "")
+        self.assertIn("revoking the vault token failed: Refused: vault POST auth/token/revoke-self answered 403",
+                      err.getvalue())
+        vault = FakeVault(keys=self.PINNED)
+        vault.revoke_error = OSError("network unreachable")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            out, _ = self.go(vault, rc=1)
+        self.assertIsInstance(out, signer.Refused)
+        self.assertIn("publish_image.py sign", str(out), "the signing failure is reported, not the revoke's")
+        self.assertIn("revoking the vault token failed: OSError: network unreachable", err.getvalue())
 
     def test_the_docker_config_is_private(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -417,6 +595,14 @@ class Manifests(unittest.TestCase):
         self.assertIs(s["suspend"], True)
         self.assertEqual((s["concurrencyPolicy"], s["jobTemplate"]["spec"]["backoffLimit"]), ("Forbid", 0))
         self.assertLess(s["jobTemplate"]["spec"]["activeDeadlineSeconds"], 600)
+
+    def test_the_scripts_budget_fits_inside_the_jobs_deadline(self):
+        """The deadline kills without a `finally`: the script stops first, with a minute left for the pod's start."""
+        deadline = self.cron["spec"]["jobTemplate"]["spec"]["activeDeadlineSeconds"]
+        self.assertLessEqual(signer.BUDGET_SECONDS + 60, deadline)
+        need = signer.LOAD_TIMEOUT + signer.SIGN_TIMEOUT * len(signer.UNITS) + signer.REVOKE_RESERVE
+        self.assertLessEqual(need, signer.BUDGET_SECONDS, "a run can still be signed within the budget")
+        self.assertLess(signer.REVOKE_TIMEOUT, signer.REVOKE_RESERVE)
 
     def test_the_pod_is_the_signer_with_only_its_projected_token(self):
         self.assertEqual(self.pod["serviceAccountName"], "workbricks-image-signer")
@@ -466,6 +652,163 @@ class Manifests(unittest.TestCase):
             signer.pem_der(ours.decode())
             for other in ROOT.glob(f"docs/keys/{name}"):
                 self.assertEqual(other.read_bytes(), ours, other)
+
+
+class _Redirecting(http.server.BaseHTTPRequestHandler):
+    seen = []
+
+    def do_GET(self):
+        _Redirecting.seen.append((self.path, self.headers.get("X-Vault-Token")))
+        if self.path.startswith("/v1/"):
+            self.send_response(307)
+            self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/elsewhere")
+        else:
+            self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+class Clients(unittest.TestCase):
+    def test_the_vault_never_follows_a_redirect_with_its_token(self):
+        server = http.server.HTTPServer(("127.0.0.1", 0), _Redirecting)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            vault = signer.Vault(f"http://127.0.0.1:{server.server_port}", None)
+            vault.token = "s.secret"
+            with self.assertRaises(signer.Refused) as cm:
+                vault.call("GET", "transit/keys/workbricks-c1-image")
+            self.assertIn("answered 307", str(cm.exception))
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(_Redirecting.seen, [("/v1/transit/keys/workbricks-c1-image", "s.secret")])
+        handlers = vault._open.__self__.handlers
+        self.assertTrue(any(isinstance(h, signer._NoRedirect) for h in handlers))
+        https = [h for h in handlers if isinstance(h, signer.urllib.request.HTTPSHandler)]
+        self.assertEqual([h._context for h in https], [vault._ctx])
+
+    def test_the_registry_is_asked_for_images_and_indexes(self):
+        seen = []
+
+        def open_(req, timeout):
+            seen.append(req.get_header("Accept"))
+            raise signer.urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+        with self.assertRaises(signer.Refused):
+            signer.manifest_digest("registry.chifor.me/workbricks/sandbox", DIGESTS["sandbox"],
+                                   opener=types.SimpleNamespace(open=open_))
+        self.assertEqual([t.strip() for t in seen[0].split(",")], [
+            "application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json",
+            "application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json"])
+
+
+class Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+
+class Backlog(unittest.TestCase):
+    """sign_backlog: which runs are reported, skipped or signed, and when it stops."""
+
+    def setUp(self):
+        self.clock, self.old_budget = Clock(), signer.BUDGET
+        signer.BUDGET = signer.Budget(signer.BUDGET_SECONDS, now=self.clock)
+
+    def tearDown(self):
+        signer.BUDGET = self.old_budget
+
+    def two_runs(self):
+        """World with an older run RUN - 5 (same commit, its own job) before RUN."""
+        w = world()
+        runs = w["/repos/cchifor/workbricks/actions/runs"]["workflow_runs"]
+        runs.append(dict(runs[1], id=RUN - 5))
+        w[f"/repos/cchifor/workbricks/actions/runs/{RUN - 5}/jobs"] = {"jobs": [dict(
+            w[f"/repos/cchifor/workbricks/actions/runs/{RUN}/jobs"]["jobs"][0], id=JOB - 5)]}
+        w[f"/repos/cchifor/workbricks/actions/jobs/{JOB - 5}/logs"] = log()
+        return w
+
+    def go(self, routes, sign_run=None, is_signed=lambda *a: False, registry=registry_ok):
+        report, signed_runs = {"signed": [], "refused": [], "skipped": []}, []
+
+        def default_sign(plan, unsigned):
+            signed_runs.append(plan["run"])
+            return [f"{r}@{d}" for r, d, _ in unsigned]
+        signer.sign_backlog(FakeForge(routes), report, "/tools/cosign", ["k"], sign_run or default_sign,
+                            registry_check=registry, is_signed=is_signed)
+        return report, signed_runs
+
+    def test_the_oldest_unsigned_run_is_signed_and_nothing_more(self):
+        report, signed_runs = self.go(self.two_runs())
+        self.assertEqual(signed_runs, [RUN - 5])
+        self.assertEqual(([s["run"] for s in report["signed"]], report["refused"]), ([RUN - 5], []))
+
+    def test_any_error_in_one_runs_checks_is_reported_and_the_next_run_checked(self):
+        errors = [subprocess.TimeoutExpired(["cosign"], 45), ValueError("Expecting value"), KeyError("sha"),
+                  TypeError("'NoneType' object is not subscriptable"), FileNotFoundError(2, "No such file", "/tools/cosign"),
+                  UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")]
+        for err in errors:
+            calls = []
+
+            def registry(repo, digest, err=err):
+                calls.append(repo)
+                if len(calls) == 1:        # the older run's first registry read
+                    raise err
+                return digest
+            with self.subTest(err=type(err).__name__):
+                report, signed_runs = self.go(self.two_runs(), registry=registry)
+                self.assertEqual(signed_runs, [RUN])
+                self.assertEqual(len(report["refused"]), 1)
+                self.assertEqual(report["refused"][0]["run"], RUN - 5)
+                self.assertTrue(report["refused"][0]["why"].startswith(type(err).__name__ + ":"), report["refused"][0])
+
+    def test_a_failed_signing_is_reported_with_its_run_and_nothing_more_is_taken(self):
+        tried = []
+
+        def sign_run(plan, unsigned):
+            tried.append(plan["run"])
+            raise subprocess.TimeoutExpired(["publish_image.py"], 120)
+        report, _ = self.go(self.two_runs(), sign_run=sign_run)
+        self.assertEqual(tried, [RUN - 5])
+        self.assertEqual(report["refused"], [{"run": RUN - 5, "why": "TimeoutExpired: Command '['publish_image.py']' "
+                                                                     "timed out after 120 seconds"}])
+        self.assertEqual(report["signed"], [])
+
+    def test_a_signed_run_is_skipped(self):
+        report, signed_runs = self.go(world(), is_signed=lambda *a: True)
+        self.assertEqual((report["skipped"], signed_runs, report["refused"]), ([RUN], [], []))
+
+    def test_it_stops_before_signing_when_the_budget_is_short(self):
+        need = signer.LOAD_TIMEOUT + signer.SIGN_TIMEOUT * 2 + signer.REVOKE_RESERVE
+        self.clock.t = signer.BUDGET_SECONDS - need + 1
+        report, signed_runs = self.go(self.two_runs())
+        self.assertEqual(signed_runs, [])
+        self.assertEqual([r["run"] for r in report["refused"]], [RUN - 5], "the newer run is not even checked")
+        self.assertIn(f"signing needs {need} s", report["refused"][0]["why"])
+
+    def test_steps_get_what_is_left_and_none_starts_inside_the_reserve(self):
+        self.assertEqual(signer.BUDGET.timeout(signer.SIGN_TIMEOUT), signer.SIGN_TIMEOUT)
+        self.clock.t = signer.BUDGET_SECONDS - signer.REVOKE_RESERVE - 10
+        self.assertEqual(signer.BUDGET.timeout(signer.SIGN_TIMEOUT), 10)
+        self.clock.t = signer.BUDGET_SECONDS - signer.REVOKE_RESERVE
+        with self.assertRaises(signer.OutOfTime):
+            signer.BUDGET.timeout(signer.HTTP_TIMEOUT)
+
+
+class Main(unittest.TestCase):
+    def test_the_report_is_printed_whatever_fails(self):
+        env = {"HOME": "/nonexistent", "SIGNER_KEYS": "/nonexistent/keys"}
+        p = subprocess.run([sys.executable, "-I", str(RELEASE / "signer.py")], env=env, capture_output=True, timeout=60)
+        self.assertEqual(p.returncode, 1, p.stderr.decode())
+        report = json.loads(p.stdout)
+        self.assertEqual((report["signed"], report["skipped"]), ([], []))
+        self.assertEqual(len(report["refused"]), 1)
+        self.assertTrue(report["refused"][0]["why"].startswith("FileNotFoundError:"), report)
+        self.assertNotIn("Traceback", p.stderr.decode())
 
 
 if __name__ == "__main__":

@@ -4,24 +4,27 @@
 It runs as the Job of CronJob workbricks-image-signer (signer-cronjob.yaml), as ServiceAccount
 workbricks-image-signer, and never builds or runs Workbricks code beyond the pinned signing command. Each run:
 
-  1. reads the forge as the read-only reader (C6) and refuses unless main's protection is no weaker than PROTECTION;
-  2. lists the newest LOOKBACK push runs of Workbricks' release.yml on main whose job `build` succeeded, and takes
-     their IMAGE/MANIFEST lines (exactly one pair per unit, in UNITS order);
-  3. skips a run whose every digest already carries a signature and an attestation that verify under a pinned key
-     (keys/, the keys admission pins) for that commit;
+  1. reads the forge as the reader (C6), refuses unless that credential can read cchifor/workbricks but neither push
+     to it nor administer it, and refuses unless main's protection is no weaker than PROTECTION;
+  2. lists the newest LOOKBACK push runs of Workbricks' release.yml on main whose job `build` succeeded (every page of
+     a run's jobs), and takes their IMAGE/MANIFEST lines (exactly one pair per unit, in UNITS order);
+  3. skips a run whose every digest already carries a signature for that commit and an attestation of that run's
+     build manifest, both verifying under a pinned key (keys/, the keys admission pins);
   4. checks the oldest unsigned run as Relay's plan does (docs/runbooks/relay-image-signing.md): its SHA is on main's
      first-parent chain; it is the merge of a PR whose head is its second parent, merged by a review bot or the owner,
      whose head both review bots approved, by account id; each manifest's build_revision is the SHA; the registry
      serves each digest at its unit's repository. A refused run is reported and the next one is checked;
-  5. fetches publish_image.py (and the one module it imports) at PIN's commit and refuses unless each file's sha256
-     is PIN's;
+  5. fetches publish_image.py and every module it loads at PIN's commit, refuses unless each file's sha256 is PIN's,
+     and refuses unless the fetched publish_image.py loads (LAUNCH);
   6. logs in to OpenBao with the pod's projected token (role workbricks-c1-image-signer), refuses unless the token's
      use cap covers the run and the vault's public keys are the pinned ones, then runs
      `publish_image.py sign <repo>@<digest> <manifest file> <SHA> run=<id> ref=refs/heads/main` per unsigned unit;
   7. revokes its token, whatever happened.
 
-At most one run is signed per invocation, so one token's use cap covers it (uses_needed). Exit 0 when nothing needed
-signing or the run was signed; 1 when a run was refused or a step failed (the Job fails, so it is seen).
+At most one run is signed per invocation, so one token's use cap covers it (uses_needed). A run whose checks fail, for
+any reason, is reported and the next one is checked; after a signing attempt, or when the time budget runs short
+(BUDGET_SECONDS), no further run is taken. The JSON report is always printed. Exit 0 when nothing needed signing or
+the run was signed; 1 when a run was refused or a step failed (the Job fails, so it is seen).
 """
 from __future__ import annotations
 
@@ -34,13 +37,13 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
 WORKBRICKS = "cchifor/workbricks"
-EXPECTED_FORGE_USER = "workbricks-release-reader"
 WORKFLOW_PATH = "release.yml@refs/heads/main"
 BUILD_JOB = "build"
 REGISTRY = "registry.chifor.me"
@@ -55,6 +58,19 @@ PROTECTION = {"required_approvals": 2, "status_check_contexts": ("CI / verify (p
 LOOKBACK = 20          # release.yml push runs considered per invocation, newest first
 FIRST_PARENT_HOPS = 100  # how far down main's first-parent chain a candidate may sit
 COMMIT_PAGES = 30       # commits-listing pages read to walk that chain
+JOB_PAGE = 50           # jobs per page of a run's jobs listing
+JOB_PAGES = 5           # pages of a run's jobs read at most: a longer listing is refused, never read in part
+# Time (seconds). The Job's activeDeadlineSeconds (540, signer-cronjob.yaml) kills the pod without running any
+# `finally`, so this script keeps its own budget well inside it: pod start-up, the revoke and the report fit in the
+# rest. Every network call and subprocess gets min(its cap, what is left of the budget less REVOKE_RESERVE); a run is
+# signed only when LOAD_TIMEOUT + SIGN_TIMEOUT per unit + REVOKE_RESERVE is left, otherwise nothing more is taken.
+BUDGET_SECONDS = 420
+HTTP_TIMEOUT = 20       # one forge, registry or vault request
+VERIFY_TIMEOUT = 45     # one cosign verify or verify-attestation
+LOAD_TIMEOUT = 30       # the pinned code's load check
+SIGN_TIMEOUT = 120      # one unit's `publish_image.py sign` (cosign sign and attest through the vault, then verify)
+REVOKE_TIMEOUT = 10
+REVOKE_RESERVE = 30     # kept back for the revoke and the report
 TRANSIT_KEY = "workbricks-c1-image"
 KEY_FILES = {"workbricks-c1-image": "workbricks-c1-image.pub",
              "workbricks-c1-image-standby": "workbricks-c1-image-standby.pub"}
@@ -68,14 +84,29 @@ USES_FIXED = 3
 # The Workbricks code that signs: fetched at this commit and run only when each file's sha256 matches. A change is a
 # reviewed ailab change (and a re-measure of USES_PER_UNIT). The commit is P1's head (workbricks
 # feat/publish-image-build-push-sign); the unsuspend sets it to P1's merge commit on main (signer-cronjob.yaml).
+# The files are every module publish_image.py loads at that commit (measured with `python3 -X importtime` in the
+# signer's image): it imports guards/check_vulnerabilities.py, which imports advisory_snapshot.py, check_contracts.py
+# and owner_approval.py, and advisory_snapshot.py imports workspaces.py. Modules imported only inside functions the
+# `sign` path never calls are not fetched; the load check (LAUNCH) refuses a tree that misses a module.
 PIN = {
     "commit": "56be2cb19e6680e1b84596305ae83ee26c1d2e54",
     "files": {
         "scripts/publish_image.py": "9f6744619b3dfbf18fbb0f19370baa13821ee50d3299773f30eda637e72ee6b9",
         "scripts/guards/check_vulnerabilities.py": "4b3e317b479d0f79148a2498d6ae16c8c065e48eb7d832b608a66bb76b788a0d",
+        "scripts/advisory_snapshot.py": "3ac2d71a8e8783397af28050fa997f2e10aa99428d054772e8270fa72e245ee1",
+        "scripts/workspaces.py": "2bce4ffc4c10c3815761a0a380369af10155571e694d9069c83c901d30a5ffe2",
+        "scripts/guards/check_contracts.py": "58362a0bcddf0a5147a57bf334c92c86725c7e7b0a563156cd239af54d7ccfe3",
+        "scripts/guards/owner_approval.py": "2202af76b1f7773918f5c3ef88b0e52f7842f06cdbc818ece44858123156109f",
     },
 }
+# How the fetched publish_image.py runs: as `python3 <script>` would, with its own directory first on sys.path, but
+# isolated (-I: no working directory on sys.path, no PYTHON* variables, no user site directory).
+LAUNCH = ("import runpy, sys; sys.argv = sys.argv[1:]; sys.path.insert(0, sys.argv[0].rpartition('/')[0]); "
+          "runpy.run_path(sys.argv[0], run_name='__main__')")
 PREDICATE_TYPE = "urn:workbricks:build-manifest:v1"
+# Registry manifest types asked for: an image manifest, or an index or list (a multi-arch or provenance build).
+MANIFEST_TYPES = ("application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json",
+                  "application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json")
 SYSTEM_CA = "/etc/ssl/certs/ca-certificates.crt"
 LEGACY_SIGNATURE_TYPE = "cosign container image signature"
 
@@ -89,9 +120,34 @@ class Refused(Exception):
     """A check failed: nothing is signed for that run."""
 
 
+class OutOfTime(Refused):
+    """The time budget is too short for the next step: nothing more is taken in this invocation."""
+
+
 def require(cond: bool, msg: str) -> None:
     if not cond:
         raise Refused(msg)
+
+
+class Budget:
+    """This invocation's time: BUDGET_SECONDS from its start (main resets it)."""
+
+    def __init__(self, seconds: float, now=time.monotonic):
+        self._now, self._end = now, now() + seconds
+
+    def left(self) -> float:
+        return self._end - self._now()
+
+    def timeout(self, cap: float) -> float:
+        """A step's timeout: its cap, or what is left less REVOKE_RESERVE; OutOfTime when nothing is left."""
+        t = min(cap, self.left() - REVOKE_RESERVE)
+        if t <= 0:
+            raise OutOfTime(f"out of time: {max(0, int(self.left()))} s of the budget left, {REVOKE_RESERVE} s kept "
+                            "for the revoke and the report")
+        return t
+
+
+BUDGET = Budget(BUDGET_SECONDS)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -102,21 +158,26 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 # ---- forge -----------------------------------------------------------------------------------------------------------
 
 class Forge:
-    """Read-only Gitea access as EXPECTED_FORGE_USER. The token never leaves this object."""
+    """Read-only Gitea access as the reader C6 (workbricks-release-reader, a token of scope read:repository only).
+    The token never leaves this object."""
 
     def __init__(self, base: str, token: str, opener=None):
         self._api = base.rstrip("/") + "/api/v1"
         self._token = token
         self._open = (opener or urllib.request.build_opener(_NoRedirect)).open
-        me = self.api("/user")
-        require(me.get("login") == EXPECTED_FORGE_USER and me.get("is_admin") is False,
-                f"the forge credential is not the non-admin {EXPECTED_FORGE_USER}")
+        # The repository answer carries the caller's own permissions on it (read:repository suffices; GET /user would
+        # need read:user). A site admin reads admin: true on every repository, a writer push: true; both are refused.
+        repo = self.api(f"/repos/{WORKBRICKS}")
+        perms = repo.get("permissions") if isinstance(repo, dict) else None
+        require(isinstance(perms, dict) and perms.get("pull") is True and perms.get("push") is False
+                and perms.get("admin") is False,
+                f"the forge credential is not a read-only reader of {WORKBRICKS} (its permissions: {perms})")
 
     def get(self, path: str) -> bytes:
         req = urllib.request.Request(self._api + path, headers={"Authorization": "token " + self._token,
                                                                 "User-Agent": "workbricks-image-signer/1.0"})
         try:
-            with self._open(req, timeout=60) as r:
+            with self._open(req, timeout=BUDGET.timeout(HTTP_TIMEOUT)) as r:
                 require(r.status == 200, f"GET {path.split('?')[0]} answered {r.status}")
                 return r.read()
         except urllib.error.HTTPError as e:
@@ -125,7 +186,10 @@ class Forge:
             raise Refused(f"GET {path.split('?')[0]} failed: {getattr(e, 'reason', e)}") from None
 
     def api(self, path: str):
-        return json.loads(self.get(path).decode("utf-8"))
+        try:
+            return json.loads(self.get(path).decode("utf-8"))
+        except ValueError:   # UnicodeDecodeError too
+            raise Refused(f"GET {path.split('?')[0]} answered no JSON") from None
 
 
 def check_protection(branch: dict) -> None:
@@ -175,8 +239,7 @@ def check_manifest(manifest: bytes, sha: str, repo: str) -> None:
 # ---- candidates and the plan ------------------------------------------------------------------------------------------
 
 def release_runs(forge: Forge) -> list:
-    """The newest LOOKBACK push runs of release.yml on main, newest first, each with its single job `build` if that
-    job succeeded; a run without one is left out."""
+    """The newest LOOKBACK push runs of release.yml on main, newest first."""
     runs, page = [], 1
     while len(runs) < LOOKBACK and page <= 10:
         batch = forge.api(f"/repos/{WORKBRICKS}/actions/runs?event=push&branch=main&limit=50&page={page}")
@@ -185,13 +248,31 @@ def release_runs(forge: Forge) -> list:
         if len(items) < 50:
             break
         page += 1
-    out = []
-    for run in runs[:LOOKBACK]:
-        jobs = forge.api(f"/repos/{WORKBRICKS}/actions/runs/{int(run['id'])}/jobs").get("jobs") or []
-        builds = [j for j in jobs if j.get("name") == BUILD_JOB]
-        if len(builds) == 1 and builds[0].get("status") == "completed" and builds[0].get("conclusion") == "success":
-            out.append((run, builds[0]))
-    return out
+    return runs[:LOOKBACK]
+
+
+def build_job(forge: Forge, run: dict):
+    """The run's single job `build` once it succeeded; None while it has not (the run is left out, not refused).
+    Every page of the run's jobs is read, until an empty one: Refused when two jobs are named `build`, when the listing
+    runs past JOB_PAGES, or when it holds fewer jobs than its total_count."""
+    run_id, jobs, total = int(run["id"]), [], None
+    for page in range(1, JOB_PAGES + 2):
+        require(page <= JOB_PAGES, f"run {run_id} lists more than {JOB_PAGES * JOB_PAGE} jobs")
+        batch = forge.api(f"/repos/{WORKBRICKS}/actions/runs/{run_id}/jobs?limit={JOB_PAGE}&page={page}")
+        require(isinstance(batch, dict) and isinstance(batch.get("jobs") or [], list),
+                f"run {run_id}'s jobs listing is malformed")
+        items = batch.get("jobs") or []
+        if isinstance(batch.get("total_count"), int):
+            total = batch["total_count"]
+        if not items:
+            break
+        jobs += items
+    require(total is None or total == len(jobs), f"run {run_id} listed {len(jobs)} of its {total} jobs")
+    builds = [j for j in jobs if isinstance(j, dict) and j.get("name") == BUILD_JOB]
+    require(len(builds) <= 1, f"run {run_id} has {len(builds)} jobs named {BUILD_JOB}")
+    if builds and builds[0].get("status") == "completed" and builds[0].get("conclusion") == "success":
+        return builds[0]
+    return None
 
 
 def first_parents(forge: Forge, head: str) -> dict:
@@ -272,11 +353,10 @@ def check_run(forge: Forge, run: dict, job: dict, chain: dict, registry_check) -
 def manifest_digest(repo: str, digest: str, opener=None) -> str:
     """Anonymous manifest read at the registry; returns its Docker-Content-Digest."""
     host, _, path = repo.partition("/")
-    accept = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
     req = urllib.request.Request(f"https://{host}/v2/{path}/manifests/{digest}", method="HEAD",
-                                 headers={"Accept": accept, "User-Agent": "workbricks-image-signer/1.0"})
+                                 headers={"Accept": ", ".join(MANIFEST_TYPES), "User-Agent": "workbricks-image-signer/1.0"})
     try:
-        with (opener or urllib.request.build_opener(_NoRedirect)).open(req, timeout=60) as r:
+        with (opener or urllib.request.build_opener(_NoRedirect)).open(req, timeout=BUDGET.timeout(HTTP_TIMEOUT)) as r:
             require(r.status == 200, f"{repo}@{digest} answered {r.status}")
             return r.headers.get("Docker-Content-Digest", "")
     except urllib.error.HTTPError as e:
@@ -293,14 +373,34 @@ def pem_der(pem: str) -> bytes:
     return base64.b64decode("".join(lines[1:-1]), validate=True)
 
 
-def signed(cosign, reference: str, sha: str, key_paths: list, run=subprocess.run) -> bool:
-    """Whether `reference` carries a legacy signature for commit `sha` and an attestation of its build manifest that
-    verify under one of the pinned keys (anonymous reads; no vault). A `.sig` that does not verify is not a signature:
-    the release CI's registry user can push one (ADR 0051, R6)."""
+def attested(stdout: bytes, digest: str, manifest: bytes) -> bool:
+    """Whether one of the verified DSSE envelopes cosign verify-attestation printed (one per line) is an in-toto
+    statement of PREDICATE_TYPE about `digest` alone whose predicate is `manifest` (so names its build_revision). An
+    attestation of another build of the same digest, e.g. one left from another commit, does not count."""
+    want = json.loads(manifest)
+    for line in stdout.decode("utf-8", "replace").splitlines():
+        try:
+            statement = json.loads(base64.b64decode(json.loads(line)["payload"]))
+            subjects = {"sha256:" + s["digest"]["sha256"] for s in statement["subject"]}
+            kind, predicate = statement["predicateType"], statement["predicate"]
+        except (ValueError, KeyError, TypeError):   # binascii.Error is a ValueError
+            continue
+        if (kind == PREDICATE_TYPE and subjects == {digest} and isinstance(predicate, dict)
+                and predicate.get("build_revision") == want.get("build_revision") and predicate == want):
+            return True
+    return False
+
+
+def signed(cosign, reference: str, sha: str, manifest: bytes, key_paths: list, run=subprocess.run) -> bool:
+    """Whether `reference` carries a legacy signature for commit `sha` and an attestation of `manifest` (the build
+    manifest of `sha`, checked by check_run) that verify under one of the pinned keys (anonymous reads; no vault). A
+    `.sig` that does not verify is not a signature: the release CI's registry user can push one (ADR 0051, R6). When
+    signing was cut off after the signature, the digest has no matching attestation and is signed and attested again."""
     digest = reference.partition("@")[2]
     for key in key_paths:
         common = ["--key", str(key), "--insecure-ignore-tlog"]
-        p = run([cosign, "verify", *common, "--output", "json", reference], capture_output=True, timeout=120)
+        p = run([cosign, "verify", *common, "--output", "json", reference], capture_output=True,
+                timeout=BUDGET.timeout(VERIFY_TIMEOUT))
         try:
             entries = json.loads(p.stdout.decode("utf-8") or "[]") if p.returncode == 0 else []
         except ValueError:
@@ -308,8 +408,11 @@ def signed(cosign, reference: str, sha: str, key_paths: list, run=subprocess.run
         ok = any(isinstance(e, dict) and (e.get("critical") or {}).get("type") == LEGACY_SIGNATURE_TYPE
                  and ((e.get("critical") or {}).get("image") or {}).get("docker-manifest-digest") == digest
                  and (e.get("optional") or {}).get("commit") == sha for e in entries)
-        if ok and run([cosign, "verify-attestation", *common, "--type", PREDICATE_TYPE, reference],
-                      capture_output=True, timeout=120).returncode == 0:
+        if not ok:
+            continue
+        a = run([cosign, "verify-attestation", *common, "--type", PREDICATE_TYPE, reference], capture_output=True,
+                timeout=BUDGET.timeout(VERIFY_TIMEOUT))
+        if a.returncode == 0 and attested(a.stdout, digest, manifest):
             return True
     return False
 
@@ -329,22 +432,39 @@ def fetch_pinned(forge: Forge, dest: Path) -> Path:
     return dest / "scripts" / "publish_image.py"
 
 
+def pinned_argv(publish_image: Path, *args: str) -> list:
+    """The command line that runs the fetched publish_image.py with `args` (LAUNCH)."""
+    return [sys.executable, "-I", "-c", LAUNCH, str(publish_image), *args]
+
+
+def check_loads(publish_image: Path, env: dict, run=subprocess.run) -> None:
+    """Refused unless the fetched publish_image.py loads: run without arguments, it imports every module it needs and
+    prints its usage (exit 2). Checked before the vault login, so a tree that misses a module costs no token use."""
+    p = run(pinned_argv(publish_image), env=env, capture_output=True, timeout=BUDGET.timeout(LOAD_TIMEOUT))
+    err = p.stderr.decode("utf-8", "replace")
+    require(p.returncode == 2 and err.startswith("usage: "),
+            f"the pinned publish_image.py does not load (exit {p.returncode}): {(err.strip().splitlines() or [''])[-1]}")
+
+
 class Vault:
     """OpenBao over TLS with the namespace's CA. The token never leaves this object and the signing subprocess."""
 
     def __init__(self, addr: str, cafile: str):
         self.addr, self.token = addr.rstrip("/"), ""
         self._ctx = ssl.create_default_context(cafile=cafile)
+        # As the forge's and the registry's: a redirect (a standby's 307) would replay X-Vault-Token elsewhere.
+        self._open = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=self._ctx)).open
 
-    def call(self, method: str, path: str, body=None) -> dict:
+    def call(self, method: str, path: str, body=None, timeout=None) -> dict:
         data = json.dumps(body).encode() if body is not None else None
         headers = {"Content-Type": "application/json", **({"X-Vault-Token": self.token} if self.token else {})}
         req = urllib.request.Request(f"{self.addr}/v1/{path}", data=data, method=method, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=30, context=self._ctx) as r:
+            with self._open(req, timeout=timeout or BUDGET.timeout(HTTP_TIMEOUT)) as r:
                 raw = r.read()
                 return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as e:
+            e.close()
             raise Refused(f"vault {method} {path} answered {e.code}") from None
         except (urllib.error.URLError, OSError) as e:
             raise Refused(f"vault {method} {path} failed: {getattr(e, 'reason', e)}") from None
@@ -362,9 +482,13 @@ class Vault:
         return pem_der(keys[str(max(int(v) for v in keys))]["public_key"])
 
     def revoke_self(self) -> None:
+        """Revoke the token (out of the budget's reserve, REVOKE_RESERVE). A failure is logged and never replaces the
+        run's outcome: the token's TTL (600 s) and use cap still bound it."""
         if self.token:
             try:
-                self.call("POST", "auth/token/revoke-self", {})
+                self.call("POST", "auth/token/revoke-self", {}, timeout=REVOKE_TIMEOUT)
+            except Exception as err:   # noqa: BLE001: whatever it is, the run's own result stands
+                sys.stderr.write(f"workbricks-image-signer: revoking the vault token failed: {type(err).__name__}: {err}\n")
             finally:
                 self.token = ""
 
@@ -403,12 +527,12 @@ def sign_plan(plan: dict, unsigned: list, vault: Vault, jwt: str, pinned: dict, 
                 path = Path(tmp) / "manifest.json"
                 path.write_bytes(manifest)
                 reference = f"{repo}@{digest}"
-                p = run([sys.executable, "-I", str(publish_image), "sign", reference, str(path), plan["commit"],
-                         f"run={plan['run']}", "ref=refs/heads/main"],
+                p = run(pinned_argv(publish_image, "sign", reference, str(path), plan["commit"], f"run={plan['run']}",
+                                    "ref=refs/heads/main"),
                         env={**env, "VAULT_TOKEN": vault.token, "PUBLISH_TRANSIT_KEY": TRANSIT_KEY},
-                        capture_output=True, timeout=300)
+                        capture_output=True, timeout=BUDGET.timeout(SIGN_TIMEOUT))
                 sys.stderr.write(p.stderr.decode("utf-8", "replace"))
-                require(p.returncode == 0 and p.stdout.decode().strip() == reference,
+                require(p.returncode == 0 and p.stdout.decode("utf-8", "replace").strip() == reference,
                         f"publish_image.py sign {reference} exited {p.returncode}")
                 out.append(reference)
     finally:
@@ -418,31 +542,60 @@ def sign_plan(plan: dict, unsigned: list, vault: Vault, jwt: str, pinned: dict, 
 
 # ---- main -------------------------------------------------------------------------------------------------------------
 
-def main() -> int:
-    e = os.environ
-    home = Path(e["HOME"])
-    cosign = e.get("COSIGN", "/tools/cosign")
-    keys_dir = Path(e.get("SIGNER_KEYS", "/signer/keys"))
-    key_paths = [keys_dir / f for f in KEY_FILES.values()]
-    pinned = {k: pem_der((keys_dir / f).read_text(encoding="utf-8")) for k, f in KEY_FILES.items()}
-    report = {"signed": [], "refused": [], "skipped": []}
-    try:
-        forge = Forge(e["FORGE_URL"], Path(e["FORGE_TOKEN_FILE"]).read_text(encoding="utf-8").strip())
-        branch = forge.api(f"/repos/{WORKBRICKS}/branches/main")
-        check_protection(branch)
-        head = (branch.get("commit") or {}).get("id") or ""
-        require(SHA_RE.fullmatch(head) is not None, "main's head is not a 40-hex SHA")
-        chain = first_parents(forge, head)
-        for run, job in reversed(release_runs(forge)):   # oldest first, so a backlog drains in order
-            try:
-                plan = check_run(forge, run, job, chain, manifest_digest)
-            except Refused as err:
-                report["refused"].append({"run": run.get("id"), "why": str(err)})
+def why(err: BaseException) -> str:
+    return str(err) if isinstance(err, Refused) else f"{type(err).__name__}: {err}"
+
+
+def sign_backlog(forge: Forge, report: dict, cosign: str, key_paths: list, sign_run, registry_check=manifest_digest,
+                 is_signed=signed) -> None:
+    """Steps 1 to 4 and the choice of the run to sign, into `report`; `sign_run(plan, unsigned)` (steps 5 to 7)
+    signs the chosen run and returns its references. A run whose checks fail, with any error, is reported and the next
+    one is checked; after a signing attempt, or OutOfTime, nothing more is taken."""
+    branch = forge.api(f"/repos/{WORKBRICKS}/branches/main")
+    check_protection(branch)
+    head = (branch.get("commit") or {}).get("id") or ""
+    require(SHA_RE.fullmatch(head) is not None, "main's head is not a 40-hex SHA")
+    chain = first_parents(forge, head)
+    for run in reversed(release_runs(forge)):   # oldest first, so a backlog drains in order
+        attempted = False
+        try:
+            job = build_job(forge, run)
+            if job is None:
                 continue
-            unsigned = [i for i in plan["images"] if not signed(cosign, f"{i[0]}@{i[1]}", plan["commit"], key_paths)]
+            plan = check_run(forge, run, job, chain, registry_check)
+            unsigned = [i for i in plan["images"] if not is_signed(cosign, f"{i[0]}@{i[1]}", plan["commit"], i[2], key_paths)]
             if not unsigned:
                 report["skipped"].append(plan["run"])
                 continue
+            need = LOAD_TIMEOUT + SIGN_TIMEOUT * len(unsigned) + REVOKE_RESERVE
+            if BUDGET.left() < need:
+                raise OutOfTime(f"{int(BUDGET.left())} s of the budget left, signing needs {need} s: the next "
+                                "scheduled run signs it")
+            attempted = True
+            refs = sign_run(plan, unsigned)
+            report["signed"].append({"run": plan["run"], "commit": plan["commit"], "pr": plan["pr"],
+                                     "mergedBy": plan["mergedBy"], "approvals": plan["approvals"], "images": refs})
+            return   # one run per invocation: one token's use cap covers it
+        except Exception as err:   # noqa: BLE001: one bad candidate is reported, not a traceback that hides the rest
+            report["refused"].append({"run": run.get("id") if isinstance(run, dict) else None, "why": why(err)})
+            if attempted or isinstance(err, OutOfTime):
+                return
+
+
+def main() -> int:
+    global BUDGET
+    BUDGET = Budget(BUDGET_SECONDS)
+    report = {"signed": [], "refused": [], "skipped": []}
+    try:
+        e = os.environ
+        home = Path(e["HOME"])
+        cosign = e.get("COSIGN", "/tools/cosign")
+        keys_dir = Path(e.get("SIGNER_KEYS", "/signer/keys"))
+        key_paths = [keys_dir / f for f in KEY_FILES.values()]
+        pinned = {k: pem_der((keys_dir / f).read_text(encoding="utf-8")) for k, f in KEY_FILES.items()}
+        forge = Forge(e["FORGE_URL"], Path(e["FORGE_TOKEN_FILE"]).read_text(encoding="utf-8").strip())
+
+        def sign_run(plan: dict, unsigned: list) -> list:
             publish_image = fetch_pinned(forge, home / "workbricks")
             password = Path(e["REGISTRY_PASSWORD_FILE"]).read_text(encoding="utf-8").strip()
             env = {"PATH": f"{Path(cosign).parent}:/usr/local/bin:/usr/bin:/bin", "HOME": str(home), "TMPDIR": str(home),
@@ -450,14 +603,13 @@ def main() -> int:
                    "SSL_CERT_FILE": str(ca_bundle(home / "ca-bundle.pem", Path(e.get("SYSTEM_CA_FILE", SYSTEM_CA)),
                                                   Path(e["VAULT_CACERT"]))),
                    "DOCKER_CONFIG": str(docker_config(home / "docker", password)), "PYTHONDONTWRITEBYTECODE": "1"}
+            check_loads(publish_image, env)
             jwt = Path(e["VAULT_JWT_FILE"]).read_text(encoding="utf-8").strip()
-            vault = Vault(e["VAULT_ADDR"], e["VAULT_CACERT"])
-            refs = sign_plan(plan, unsigned, vault, jwt, pinned, publish_image, env)
-            report["signed"].append({"run": plan["run"], "commit": plan["commit"], "pr": plan["pr"],
-                                     "mergedBy": plan["mergedBy"], "approvals": plan["approvals"], "images": refs})
-            break   # one run per invocation: one token's use cap covers it
-    except Refused as err:
-        report["refused"].append({"run": None, "why": str(err)})
+            return sign_plan(plan, unsigned, Vault(e["VAULT_ADDR"], e["VAULT_CACERT"]), jwt, pinned, publish_image, env)
+
+        sign_backlog(forge, report, cosign, key_paths, sign_run)
+    except Exception as err:   # noqa: BLE001: the report is printed whatever happened
+        report["refused"].append({"run": None, "why": why(err)})
     print(json.dumps(report, sort_keys=True))
     return 1 if report["refused"] else 0
 
