@@ -32,9 +32,12 @@ the way:
      policy, a use cap. The policy grants `update` on `transit/sign/workbricks-c1-image/sha2-256`,
      `read` on both image keys (public keys) and `revoke-self`. Nothing else.
    - The namespace is guarded by ValidatingAdmissionPolicies: its pods come only from the job-controller
-     for a Job; its Jobs only from Flux, the cronjob-controller or the named operator; its CronJobs
-     only from Flux; tokens for its ServiceAccounts only from a kubelet for a Pod, or from External
-     Secrets for `release-secrets`; no exec, attach, port-forward or ephemeral container.
+     for a Job; its Jobs only from Flux or the cronjob-controller (no manual run, not even by the
+     operator: a hand-made Job could run any image as the signer, and admission cannot pin it to the
+     CronJob's template); its CronJobs only from Flux; tokens for its ServiceAccounts only from a
+     kubelet for a Pod, or from External Secrets for `release-secrets` with C7's audience; its
+     SecretStores, ExternalSecrets and PushSecrets only from Flux, and no ClusterSecretStore names
+     one of its ServiceAccounts; no exec, attach, port-forward or ephemeral container.
    - It ports the checks of `docs/runbooks/relay-image-signing.md`: the run is a successful `push` run of
      `release.yml` on `refs/heads/main` (job `build`); the SHA is on main's first-parent chain; it is the
      merge of a PR whose head is its second parent and which the bots (or the owner, on owner-approval
@@ -58,7 +61,7 @@ the way:
 |---|---|---|
 | C1 | transit keys `workbricks-c1-image` and `workbricks-c1-image-standby`, ecdsa-p256, not exportable, `deletion_allowed=false`. NOT `workbricks-c1-release`: the cell's `app-control` signs release manifests with that one | `security/openbao/workbricks-c1-provision-job.yaml`, which also logs both public keys |
 | C2 | k8s-auth role and policy `workbricks-c1-image-signer` (above) | same Job |
-| C5 | the signer's registry login: the existing zot user `workbricks-ci` (`workbricks/**`, no delete). Its password is copied to KV `af/workbricks/release/registry`, which C7 reads. Never `af/estate/registry`: a KV policy grants a whole secret, and that one also holds the global `ci` password | the operator writes the copy; `ansible/roles/registry_zot` takes delete on `workbricks/**` away from the global `ci` user |
+| C5 | the signer's registry login: the existing zot user `workbricks-ci` (`workbricks/**`, no delete). Its password is copied to KV `af/workbricks/release/registry` field `password`, which C7 reads. Never `af/estate/registry`: a KV policy grants a whole secret, and that one also holds the global `ci` password | the provision Job makes the copy from `af/estate/registry` `workbricks_ci_password`, only when absent or different, and a rotation's next run follows it (the copy is derived, never set by hand; `docs/runbooks/workbricks-cell.md` lists the four homes); `ansible/roles/registry_zot` takes delete on `workbricks/**` away from the global `ci` user |
 | C6 | a read-only forge user for the signer (runs, logs, PRs, reviews, branch protection of `cchifor/workbricks`) | KV `af/workbricks/release/*` |
 | C7 | k8s-auth role and policy `workbricks-release-secrets`: read `af/workbricks/release/*`, for the namespace's SecretStore (SA `release-secrets`, audience `openbao-workbricks-release-secrets`) | provision Job |
 

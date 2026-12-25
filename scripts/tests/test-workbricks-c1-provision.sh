@@ -23,6 +23,11 @@
 #      wrote them: both deleted (role first), the app-control + audit roles in place; a re-run is a
 #      no-op for the retirement.
 #   9. (fresh vault) the retired policy changed by hand: REFUSED before any write.
+#  10. the registry copy (ADR 0051, C5): af/estate/registry workbricks_ci_password reaches
+#      af/workbricks/release/registry password when absent; an equal copy is not rewritten (KV version
+#      unchanged, other fields kept); a rotated source is followed; a copy set by hand is put back; a
+#      missing source field fails the Job and leaves the copy alone; neither seeded value ever
+#      appears in the Job's output, and the global ci password never reaches the copy.
 # Requires docker. Exit non-zero on the first broken expectation.
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -54,7 +59,13 @@ fresh_vault() {
   i=0; until bao status >/dev/null 2>&1; do i=$((i + 1)); [ $i -lt 50 ] || fail "dev server did not start"; sleep 0.2; done
   bao secrets enable -path=af kv-v2 >/dev/null
   bao auth enable kubernetes >/dev/null
+  # The registry document as the estate holds it: the global ci password beside workbricks-ci's.
+  printf '%s' "$CI_SEED" | bao kv put -mount=af estate/registry ci_password=- >/dev/null
+  printf '%s' "$WBCI_SEED" | bao kv patch -mount=af estate/registry workbricks_ci_password=- >/dev/null
 }
+CI_SEED=seed-global-ci-Qm4T7v
+WBCI_SEED=seed-wbci-Hx82Lp
+WBCI_ROTATED=seed-wbci-rotated-Vb51Nc
 N=0
 run() { N=$((N + 1)); sh /w/provision.sh >/tmp/run.$N 2>&1; }
 expect() { grep -q "$2" /tmp/run.$1 || { cat /tmp/run.$1 >&2; fail "run $1: expected '$2'"; }; }
@@ -143,6 +154,56 @@ expect $N "policy workbricks-c1-audit matches a reviewed form"
 for k in $KEYS; do keyj "$k" | grep -q '"latest_version": 1' || fail "a re-run changed key $k"; done
 echo "2: re-run -> everything re-asserted, keys unchanged"
 
+# 10. the registry copy. Runs 1 and 2 above: written once, then left alone.
+copyv() { bao kv metadata get -mount=af -format=json workbricks/release/registry | sed -n 's/^ *"current_version": \([0-9]*\).*/\1/p'; }
+copy() { bao kv get -mount=af -field="${1:-password}" workbricks/release/registry; }
+expect 1 "registry copy af/workbricks/release/registry password: absent; written"
+expect 2 "registry copy af/workbricks/release/registry password: equal to af/estate/registry workbricks_ci_password; unchanged"
+[ "$(copy)" = "$WBCI_SEED" ] || fail "copy: not the source's value after the first run"
+[ "$(copyv)" = 1 ] || fail "copy: an equal re-run rewrote it (version $(copyv))"
+bao kv patch -mount=af workbricks/release/registry username=workbricks-ci >/dev/null
+run || { cat /tmp/run.$N >&2; fail "run with an equal copy"; }
+expect $N "password: equal to af/estate/registry workbricks_ci_password; unchanged"
+[ "$(copyv)" = 2 ] || fail "copy: an equal run rewrote it (version $(copyv), want 2)"
+printf '%s' "$WBCI_ROTATED" | bao kv patch -mount=af estate/registry workbricks_ci_password=- >/dev/null
+run || { cat /tmp/run.$N >&2; fail "run after a rotation"; }
+expect $N "password: differed from its source; rewritten"
+[ "$(copy)" = "$WBCI_ROTATED" ] || fail "copy: did not follow the rotated source"
+[ "$(copyv)" = 3 ] || fail "copy: version $(copyv) after the rotation, want 3"
+[ "$(copy username)" = workbricks-ci ] || fail "copy: the rewrite dropped another field"
+printf '%s' hand-set | bao kv patch -mount=af workbricks/release/registry password=- >/dev/null
+run || { cat /tmp/run.$N >&2; fail "run over a hand-set copy"; }
+expect $N "password: differed from its source; rewritten"
+[ "$(copy)" = "$WBCI_ROTATED" ] || fail "copy: a hand-set value survived a run"
+bao kv metadata delete -mount=af workbricks/release/registry >/dev/null
+run || { cat /tmp/run.$N >&2; fail "run with the copy deleted"; }
+expect $N "password: absent; written"
+[ "$(copy)" = "$WBCI_ROTATED" ] || fail "copy: not re-created after a delete"
+before="$(copyv)"
+printf '%s' "$CI_SEED" | bao kv put -mount=af estate/registry ci_password=- >/dev/null
+if run; then fail "a missing source field must fail the Job"; fi
+expect $N "af/estate/registry field workbricks_ci_password cannot be read (absent?); the registry copy is not made; aborting"
+if grep -q "provisioning complete" /tmp/run.$N; then fail "a run without the source field completed"; fi
+[ "$(copy)" = "$WBCI_ROTATED" ] && [ "$(copyv)" = "$before" ] || fail "copy: changed by a run without the source"
+printf '' | bao kv patch -mount=af estate/registry workbricks_ci_password=- >/dev/null
+if run; then fail "an empty source field must fail the Job"; fi
+expect $N "af/estate/registry field workbricks_ci_password is empty; the registry copy is not made; aborting"
+[ "$(copy)" = "$WBCI_ROTATED" ] || fail "copy: changed by a run with an empty source"
+if bao kv get -mount=af -format=json workbricks/release/registry | grep -q "$CI_SEED"; then fail "the global ci password reached the copy"; fi
+no_value_printed() {
+  i=1
+  while [ "$i" -le "$N" ]; do
+    for v in "$WBCI_SEED" "$WBCI_ROTATED" "$CI_SEED"; do
+      if grep -q "$v" "/tmp/run.$i"; then fail "run $i printed a seeded registry password"; fi
+    done
+    i=$((i + 1))
+  done
+}
+no_value_printed
+# Put the source back for the scenarios below.
+printf '%s' "$WBCI_ROTATED" | bao kv patch -mount=af estate/registry workbricks_ci_password=- >/dev/null
+echo "10: registry copy -> written when absent, equal not rewritten (version kept, other fields kept), rotation followed, hand-set put back, missing/empty source fails, no value in any output"
+
 # 3. drift on a ROLE (a role write keeps omitted fields) is cleared: the login-widening fields and
 # the token fields alike.
 bao write auth/kubernetes/role/workbricks-c1-secrets bound_service_account_namespace_selector='{"matchLabels":{"any":"ns"}}' audience=other token_bound_cidrs=10.0.0.0/8 \
@@ -201,7 +262,13 @@ deny "image-signer signs with the standby key" "$IS" bao write transit/sign/work
 deny "image-signer signs with the standby key (base path)" "$IS" bao write transit/sign/workbricks-c1-image-standby input=$IN
 deny "image-signer signs on image's base path" "$IS" bao write transit/sign/workbricks-c1-image input=$IN
 deny "image-signer signs with sha2-512" "$IS" bao write transit/sign/workbricks-c1-image/sha2-512 input=$IN
-deny "image-signer verifies" "$IS" bao write transit/verify/workbricks-c1-image/sha2-256 input=$IN signature=vault:v1:AAAA
+# A REAL signature (root signs), so the only reason the signer's verify can fail is the missing capability.
+SIG=$(bao write -field=signature transit/sign/workbricks-c1-image/sha2-256 input=$IN)
+[ "$(bao write -field=valid transit/verify/workbricks-c1-image/sha2-256 input=$IN signature="$SIG")" = true ] ||
+  fail "control: root cannot verify a real signature"
+deny "image-signer verifies" "$IS" bao write transit/verify/workbricks-c1-image/sha2-256 input=$IN signature="$SIG"
+out=$(env BAO_TOKEN="$IS" bao write transit/verify/workbricks-c1-image/sha2-256 input=$IN signature="$SIG" 2>&1) || true
+case "$out" in *"permission denied"*) ;; *) fail "image-signer verify fails for a reason other than permission: $out" ;; esac
 for k in workbricks-c1-jwks-root workbricks-c1-release workbricks-c1-audit; do
   deny "image-signer signs with $k" "$IS" bao write "transit/sign/$k/sha2-256" input=$IN
   deny "image-signer reads $k's keys" "$IS" bao read "transit/keys/$k"
@@ -235,6 +302,8 @@ printf '%s' v | bao kv put -mount=af workbricks/release/probe value=- >/dev/null
 allow "release-secrets cannot read af/workbricks/release/*" "$RS" bao kv get -mount=af workbricks/release/probe
 deny "release-secrets reads the cell's KV" "$RS" bao kv get -mount=af workbricks/c1/probe
 deny "release-secrets reads af/estate" "$RS" bao kv get -mount=af estate/probe
+deny "release-secrets reads af/estate/registry (the copy's source)" "$RS" bao kv get -mount=af estate/registry
+allow "release-secrets cannot read the registry copy" "$RS" bao kv get -mount=af workbricks/release/registry
 deny "release-secrets writes af/workbricks/release/*" "$RS" bao kv put -mount=af workbricks/release/probe value=x
 deny "release-secrets signs" "$RS" bao write transit/sign/workbricks-c1-image/sha2-256 input=$IN
 deny "the cell's secrets policy reads af/workbricks/release/*" "$SC" bao kv get -mount=af workbricks/release/probe
@@ -330,6 +399,7 @@ bao list auth/kubernetes/role | grep -qx workbricks-c1-signing || fail "the reti
 if bao policy list | grep -qx workbricks-c1-app-control; then fail "a policy was written after the refusal"; fi
 if bao secrets list | grep -q '^transit/'; then fail "transit/ was enabled after the refusal"; fi
 echo "9: drifted retired policy -> refused before any write"
+no_value_printed
 echo "driver: all scenarios passed"
 DRIVER
 
@@ -337,4 +407,4 @@ HOSTWORK="$WORK"
 if command -v cygpath >/dev/null 2>&1; then HOSTWORK="$(cygpath -m "$WORK")"; export MSYS_NO_PATHCONV=1; fi
 chmod 755 "$WORK"; chmod 644 "$WORK/provision.sh" "$WORK/driver.sh"
 docker run --rm -u 100:1000 -v "$HOSTWORK:/w:ro" -e HOME=/tmp --entrypoint sh "$IMAGE" /w/driver.sh
-echo "test-workbricks-c1-provision: OK (create, keep, role drift, image-signer drift, least privilege, policy drift, foreign mount, exportable key, signing retirement, drifted retirement)"
+echo "test-workbricks-c1-provision: OK (create, keep, registry copy, role drift, image-signer drift, least privilege, policy drift, foreign mount, exportable key, signing retirement, drifted retirement)"

@@ -30,7 +30,7 @@
 #                                  af/data/workbricks/release/* (the signer's registry and forge
 #                                  credentials, C5/C6), audience-bound. No other policy here reads it.
 #     No cell role names an image key: the cell's app-control, which signs release manifests, cannot
-#     sign an image (ADR 0051, T7).
+#     sign an image (ADR 0051, keys table row C1).
 #   * RETIRED 2026-10-22: policy + role workbricks-c1-signing (SA signing@workbricks-c1, release AND
 #     audit). Workbricks: `signing` is a library, not a service, and each caller signs with its own
 #     key, so the one role became app-control (release) and audit (audit). Section 6 deletes the old
@@ -38,9 +38,13 @@
 #     (RETIRED_SIGN_FORM); a drifted one means a human changed it, and the Job refuses before any write.
 #     The sandbox namespace (workbricks-c1-sandbox) gets NO vault access: its runners are
 #     credential-free by design (Workbricks decision 9).
-#   * KV: nothing is created. af/workbricks/c1/ is the prefix the secrets role may read; documents
-#     under it are written by operators (e.g. the identity-provider client secrets, OR-9).
-#     af/workbricks/release/ is the release-secrets role's prefix, also operator-written.
+#   * KV: one DERIVED field, nothing else. af/workbricks/c1/ is the prefix the secrets role may read;
+#     documents under it are written by operators (e.g. the identity-provider client secrets, OR-9).
+#     af/workbricks/release/ is the release-secrets role's prefix: its `forge` document (C6) is
+#     operator-written; `registry` field `password` (C5) is THIS JOB'S COPY of af/estate/registry
+#     `workbricks_ci_password` (section 7), never set by hand: the signer pushes signatures as
+#     workbricks-ci, and af/estate/registry, which also holds the global `ci` password, stays
+#     unreadable to every role here. A rotation changes the source; the next run follows it.
 #
 # Signing goes through the vault on purpose: `read` on transit/keys/<key> returns PUBLIC keys only,
 # and no policy here grants export, backup, rotate, config or delete. Rotation is an operator act
@@ -74,9 +78,10 @@ metadata:
 data:
   provision.sh: |
     #!/bin/sh
-    # Idempotent and fail-closed: `set -eu`, no blanket `|| true`. Nothing here is credential
-    # material: policies are printed before they are replaced (the audit trail), and the transit
-    # read-back prints PUBLIC key metadata only.
+    # Idempotent and fail-closed: `set -eu`, no blanket `|| true`. Nothing printed here is credential
+    # material: policies are printed before they are replaced (the audit trail), the transit
+    # read-back prints PUBLIC key metadata only, and the registry copy (section 7) passes the
+    # password through stdin and compares sha256 digests without printing the value or a digest.
     set -eu
 
     TRANSIT=transit
@@ -240,9 +245,16 @@ data:
         echo "transit key $key could not be read back for its public key; aborting" >&2
         exit 1
       }
+      # Fail closed: these lines pin admission's trust roots, so an empty or malformed extraction (say a
+      # changed CLI JSON layout after an image bump) aborts instead of logging empty markers.
+      pems="$(echo "$kj" | sed -n 's/^ *"public_key": "\(-----BEGIN PUBLIC KEY-----.*\)",\{0,1\}$/\1/p' |
+        while IFS= read -r pem; do printf '%b' "$pem"; done)"
+      case "$pems" in
+        "-----BEGIN PUBLIC KEY-----"*"-----END PUBLIC KEY-----") ;;
+        *) echo "no PEM public key extracted for $key; aborting" >&2; exit 1 ;;
+      esac
       echo "--- public keys of $key (PEM, public) ---"
-      echo "$kj" | sed -n 's/^ *"public_key": "\(-----BEGIN PUBLIC KEY-----.*\)",\{0,1\}$/\1/p' |
-        while IFS= read -r pem; do printf '%b' "$pem"; done
+      printf '%s\n' "$pems"
       echo "--- end public keys of $key ---"
     done
 
@@ -448,6 +460,59 @@ data:
     else
       echo "retired policy $RETIRED_SIGN absent; nothing to delete"
     fi
+
+    # ---- 7. The signer's registry password: a DERIVED copy (ADR 0051, C5) ------------------------
+    # Source af/estate/registry `workbricks_ci_password` (its home with the SOPS file and the Actions
+    # secret; docs/runbooks/workbricks-cell.md lists all four); copy af/workbricks/release/registry
+    # `password`, read by C7. Written only when absent or different, so an unchanged run leaves the
+    # copy's KV version alone and a run after a rotation follows the source. `kv patch` keeps any
+    # other field of an existing document. A missing or empty source field fails the Job (after
+    # sections 1-6 converged). The value travels through stdin only (printf is a shell builtin:
+    # never in an argv), and neither it nor its digest is printed.
+    REG_SRC=estate/registry
+    REG_SRC_FIELD=workbricks_ci_password
+    REG_COPY=workbricks/release/registry
+    reg_src="$(bao kv get -mount=af -field="$REG_SRC_FIELD" "$REG_SRC" 2>/dev/null)" || {
+      echo "af/${REG_SRC} field ${REG_SRC_FIELD} cannot be read (absent?); the registry copy is not made; aborting" >&2
+      exit 1
+    }
+    [ -n "$reg_src" ] || {
+      echo "af/${REG_SRC} field ${REG_SRC_FIELD} is empty; the registry copy is not made; aborting" >&2
+      exit 1
+    }
+    digest() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
+    want_digest="$(digest "$reg_src")"
+    # Absent (no document or no field) and unreadable both read as "no copy": the write below then
+    # creates it, or fails loudly if the vault is the problem.
+    if reg_copy="$(bao kv get -mount=af -field=password "$REG_COPY" 2>/dev/null)"; then
+      copy_state=present
+    else
+      copy_state=absent
+      reg_copy=
+    fi
+    if [ "$copy_state" = present ] && [ "$(digest "$reg_copy")" = "$want_digest" ]; then
+      echo "registry copy af/${REG_COPY} password: equal to af/${REG_SRC} ${REG_SRC_FIELD}; unchanged"
+    else
+      if bao kv metadata get -mount=af "$REG_COPY" >/dev/null 2>&1; then
+        printf '%s' "$reg_src" | bao kv patch -mount=af "$REG_COPY" password=- >/dev/null
+      else
+        printf '%s' "$reg_src" | bao kv put -mount=af "$REG_COPY" password=- >/dev/null
+      fi
+      reg_back="$(bao kv get -mount=af -field=password "$REG_COPY" 2>/dev/null)" || {
+        echo "registry copy af/${REG_COPY} cannot be read back after the write; aborting" >&2
+        exit 1
+      }
+      [ "$(digest "$reg_back")" = "$want_digest" ] || {
+        echo "registry copy af/${REG_COPY} read back differs from its source; aborting" >&2
+        exit 1
+      }
+      if [ "$copy_state" = present ]; then
+        echo "registry copy af/${REG_COPY} password: differed from its source; rewritten"
+      else
+        echo "registry copy af/${REG_COPY} password: absent; written"
+      fi
+    fi
+    unset reg_src reg_copy reg_back want_digest
     echo "workbricks-c1 provisioning complete"
 ---
 apiVersion: batch/v1

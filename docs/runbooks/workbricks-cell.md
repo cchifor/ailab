@@ -22,7 +22,7 @@ DNS and GitOps change, is requested by the Workbricks team in their `operator-re
 | OR-11 | VAPs `workbricks-c1-{gateway-attachment,service-exposure,no-sa-token-secrets,scrape-scope,secret-store-scope,operator-owned}`: the paths other controllers would carry outside the cell | `infrastructure/workbricks-c1-operator/cell-admission-guards.yaml` |
 | OR-12 | zot push user `workbricks-ci` (`workbricks/**`, no delete); Actions secrets on `cchifor/workbricks` | `ansible/roles/registry_zot/defaults/main.yml`, `docs/runbooks/registry-cache.md` |
 | ADR 0051 | Image signing, vault side: transit keys `workbricks-c1-image` and `-standby` (the Job logs both public keys), k8s-auth roles `workbricks-c1-image-signer` (SA `workbricks-image-signer`, audience `openbao-workbricks-image-signer`) and `workbricks-release-secrets` (KV `af/workbricks/release/*`) | `infrastructure/security/openbao/workbricks-c1-provision-job.yaml` |
-| ADR 0051 | Namespace `workbricks-release` for the image signer Job: PSA `restricted`, default deny, no `workbricks/cell` label; VAPs `workbricks-release-{workloads,tokens,no-sa-token-secrets}` decide who may run pods or mint tokens there | `infrastructure/workbricks-release/`, `clusters/ai/workbricks-release.yaml` |
+| ADR 0051 | Namespace `workbricks-release` for the image signer Job: PSA `restricted`, default deny, no `workbricks/cell` label; VAPs `workbricks-release-{workloads,tokens,no-sa-token-secrets,secret-stores}` decide who may run pods, mint tokens or define secret stores there | `infrastructure/workbricks-release/`, `clusters/ai/workbricks-release.yaml` |
 | OR-13 | Cilium socket LB pinned off | `kubernetes/infra/bootstrap/cilium-values.yaml` |
 
 **Broken since 2026-10-24 (OR-11 deploy key, OR-12 Actions secrets):** `cchifor/workbricks` was recreated, and
@@ -54,7 +54,28 @@ $K auth can-i escalate roles -n workbricks-c1 --as=$R                 # no
 # ADR 0051: the image keys' public keys (PEM, public), from the provision Job's last run
 $K -n openbao logs job/openbao-workbricks-c1-provision | sed -n '/^--- public keys of workbricks-c1-image/,/^--- end public keys/p'
 $K -n workbricks-release create token workbricks-image-signer          # refused by workbricks-release-tokens
+$K -n openbao logs job/openbao-workbricks-c1-provision | grep 'registry copy'   # written / unchanged, never a value
 ```
+
+## ADR 0051: the signer's registry password has four homes
+
+The image signer pushes signatures as the zot user `workbricks-ci`, so its password lives in four places:
+
+| Home | Set by |
+| --- | --- |
+| SOPS `registry_scoped_push_passwords[workbricks-ci]` (`ansible/secrets/registry.sops.yaml`), zot's htpasswd | the operator; `just registry` applies it |
+| OpenBao `af/estate/registry` field `workbricks_ci_password` (the escrow) | the operator |
+| Actions secret `REGISTRY_PASSWORD` on `cchifor/workbricks` | the operator |
+| OpenBao `af/workbricks/release/registry` field `password`, read by C7 (`workbricks-release-secrets`) | **DERIVED**: the provision Job copies it from `af/estate/registry` (section 7). Never set it by hand: the next run puts the source back |
+
+The copy exists because a KV policy grants a whole secret, and `af/estate/registry` also holds the global
+`ci` password: no role in `workbricks-release` may read it. To rotate: set the new password in SOPS, run
+`just registry`, write it to `af/estate/registry` (`printf '%s' "$NEW" | bao kv patch -mount=af
+estate/registry workbricks_ci_password=-`) and to the Actions secret. The copy follows on the provision
+Job's next run (Flux re-creates the Job a day after it finished). To follow at once, delete the finished
+Job (`$K -n openbao delete job openbao-workbricks-c1-provision`) and reconcile the `openbao` Kustomization;
+the log then says `registry copy ... rewritten`. A run whose source field is missing or empty fails and
+leaves the copy as it was.
 
 ## Rules that protect the platform
 
