@@ -3,10 +3,23 @@ kind: Kustomization
 # The Workbricks image signer's namespace (ADR 0051; clusters/ai/workbricks-release.yaml). It signs
 # the cell's container images with OpenBao transit key workbricks-c1-image, through the k8s-auth role
 # workbricks-c1-image-signer (security/openbao/workbricks-c1-provision-job.yaml), and only for
-# reviewed main merges. This first step holds the guarded, empty namespace; the signer CronJob, its
-# egress and its ExternalSecrets land with the signer itself.
+# reviewed main merges.
 resources:
   - namespace.yaml # PSA restricted; NOT labelled workbricks/cell (the cell's admission policy is for cell images)
   - serviceaccounts.yaml # workbricks-image-signer (C2) and release-secrets (C7), no automounted token
   - network-policy.yaml # default deny, both directions
   - admission-guards.yaml # who may create workloads and mint tokens here
+  - secrets.yaml # the OpenBao CA, the SecretStore (C7) and the registry (C5) and forge (C6) ExternalSecrets
+  - signer-network-policy.yaml # the signer's egress: DNS, OpenBao, the forge, the registry
+  - signer-cronjob.yaml # the signer, SUSPENDED until P1 is on Workbricks main and the cell's image policy is live
+
+configMapGenerator:
+  # Generated, so the name carries a content hash: a change to the script or a pinned key renames the
+  # ConfigMap and the CronJob's next Job runs the new one. The keys are the public halves admission pins
+  # (the provision Job's log); signer.py refuses to sign unless the vault's keys equal them.
+  - name: workbricks-image-signer
+    namespace: workbricks-release
+    files:
+      - signer.py
+      - keys/workbricks-c1-image.pub
+      - keys/workbricks-c1-image-standby.pub

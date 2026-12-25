@@ -1,0 +1,130 @@
+# The Workbricks image signer (ADR 0051, PR iii): every 10 minutes a Job signs the images of the oldest reviewed
+# main merge whose release.yml build is not signed yet. signer.py holds the checks; this file the identity and reach.
+#
+# SUSPENDED until both hold, then a reviewed change sets `suspend: false`:
+#   1. Workbricks' publish_image.py has the build-push/sign split (P1) and release.yml on main: signer.py's PIN then
+#      moves to P1's merge commit on main (its file hashes too, if review changed the files);
+#   2. the cell's ImageValidatingPolicy (PR ii) is live and refused an unsigned image.
+#
+# Admission (admission-guards.yaml) admits exactly this shape: the CronJob from Flux, its Jobs from the
+# cronjob-controller (owner: this CronJob), their pods from the job-controller, and the pod's projected token from
+# the kubelet. No one can start a Job by hand, so a manual signing run waits for the schedule.
+#
+# Images, both by digest through the registry mirror (registry.chifor.me):
+#   python  library/python:3.12-slim (docker.io, mirrored); runs signer.py and the pinned publish_image.py, stdlib only.
+#   cosign  ghcr.io/sigstore/cosign/cosign:v3.1.3-dev (ghcr.io, mirrored by registry_zot: sigstore/cosign/cosign
+#           only). The -dev variant carries busybox, so the init container can copy the binary out; the signing
+#           container never runs that image's shell.
+# publish_image.py is NOT baked into an image: signer.py fetches it at PIN's commit with the reader's token and runs
+# it only when its sha256 is PIN's (no image to build, publish or re-pin when the signing code moves).
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: workbricks-image-signer
+  namespace: workbricks-release
+  labels:
+    app.kubernetes.io/name: workbricks-image-signer
+    app.kubernetes.io/part-of: workbricks
+spec:
+  suspend: true
+  schedule: "*/10 * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 300
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/name: workbricks-image-signer
+    spec:
+      backoffLimit: 0 # the next schedule is the retry; a failed Job stays visible
+      # The vault token lives 10 minutes (role workbricks-c1-image-signer); the Job never outlives it.
+      activeDeadlineSeconds: 540
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: workbricks-image-signer
+        spec:
+          serviceAccountName: workbricks-image-signer
+          automountServiceAccountToken: false # never talks to kube-apiserver; the vault token is the projected one
+          enableServiceLinks: false
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            seccompProfile: { type: RuntimeDefault }
+          initContainers:
+            - name: cosign
+              image: registry.chifor.me/sigstore/cosign/cosign:v3.1.3-dev@sha256:3b1a2e2742351ab440255626f079a337e6c263249644800a52f5eaa389a5b730
+              command: ["/busybox/cp", "/ko-app/cosign", "/tools/cosign"]
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: { drop: ["ALL"] }
+              resources:
+                requests: { cpu: 10m, memory: 16Mi }
+                limits: { memory: 64Mi }
+              volumeMounts:
+                - { name: tools, mountPath: /tools }
+          containers:
+            - name: signer
+              image: registry.chifor.me/library/python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
+              command: ["python3", "-I", "/signer/signer.py"]
+              env:
+                - { name: HOME, value: /work }
+                - { name: TMPDIR, value: /work } # the root filesystem is read-only
+                - { name: PYTHONDONTWRITEBYTECODE, value: "1" }
+                - { name: COSIGN, value: /tools/cosign }
+                - { name: SIGNER_KEYS, value: /signer/keys }
+                - { name: FORGE_URL, value: "http://gitea-http.gitea.svc.cluster.local:3000" }
+                - { name: FORGE_TOKEN_FILE, value: /secrets/forge/token }
+                - { name: REGISTRY_PASSWORD_FILE, value: /secrets/registry/password }
+                - { name: VAULT_ADDR, value: "https://openbao.openbao.svc:8200" }
+                - { name: VAULT_CACERT, value: /openbao-ca/ca.crt }
+                - { name: VAULT_JWT_FILE, value: /var/run/openbao/token }
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: { drop: ["ALL"] }
+              resources:
+                requests: { cpu: 50m, memory: 128Mi }
+                limits: { memory: 512Mi }
+              volumeMounts:
+                - { name: tools, mountPath: /tools, readOnly: true }
+                - { name: work, mountPath: /work }
+                - { name: signer, mountPath: /signer, readOnly: true }
+                - { name: openbao-ca, mountPath: /openbao-ca, readOnly: true }
+                - { name: forge, mountPath: /secrets/forge, readOnly: true }
+                - { name: registry, mountPath: /secrets/registry, readOnly: true }
+                - { name: vault-token, mountPath: /var/run/openbao, readOnly: true }
+          volumes:
+            - name: tools
+              emptyDir: { sizeLimit: 256Mi }
+            # The docker config (registry password), the fetched code and the manifests: memory only.
+            - name: work
+              emptyDir: { medium: Memory, sizeLimit: 64Mi }
+            - name: signer
+              configMap:
+                name: workbricks-image-signer
+                items:
+                  - { key: signer.py, path: signer.py }
+                  - { key: workbricks-c1-image.pub, path: keys/workbricks-c1-image.pub }
+                  - { key: workbricks-c1-image-standby.pub, path: keys/workbricks-c1-image-standby.pub }
+            - name: openbao-ca
+              secret:
+                secretName: workbricks-release-openbao-tls
+                items: [{ key: ca.crt, path: ca.crt }]
+            - name: forge
+              secret: { secretName: workbricks-release-forge }
+            - name: registry
+              secret: { secretName: workbricks-release-registry }
+            # The login token: audience openbao-workbricks-image-signer only (the role demands it), 10 minutes (the
+            # kubelet's minimum), minted by the kubelet for this pod alone (admission-guards.yaml).
+            - name: vault-token
+              projected:
+                sources:
+                  - serviceAccountToken:
+                      audience: openbao-workbricks-image-signer
+                      expirationSeconds: 600
+                      path: token
