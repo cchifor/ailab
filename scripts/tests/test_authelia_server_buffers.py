@@ -1,15 +1,24 @@
 #!/usr/bin/env python3
-"""Authelia's request-header limit is at least the edge proxy's (kubernetes/apps/apps/auth/configuration.yml).
+"""Authelia's request-header limit holds every request the edge proxy passes on to it
+(kubernetes/apps/apps/auth/configuration.yml).
 
 WHY THIS EXISTS. Authelia's `server.buffers.read` is also its request-header limit: fasthttp refuses a
 request whose request line and headers do not fit in the read buffer, and Authelia answers 431. At the
 4096 default about 3-4 KB of cookies is enough, and script on an App under *.c1.sandbox.chifor.me can
 plant that many `Domain=chifor.me` cookies (workbricks#723). The browser is then locked out of
 sso.chifor.me and of every forward-auth host, because the edge's /api/authz/forward-auth call carries
-the same Cookie header. The edge proxy refuses headers over its own `max_header_size` for every host,
-so the buffer must reach that cap; above it, a bigger one only changes which of the two answers 431.
+the same Cookie header. The edge proxy refuses a head over its own limit for every host. When the
+buffer is at least that limit plus what the edge adds to the copy it sends, a flood big enough for a
+431 gets it from the edge, the same on every host, and Authelia never refuses a request the edge let
+through. A buffer below that sum, even one at `max_header_size` itself, leaves a band of head sizes
+where the other hosts still work and only Authelia's hosts answer 431.
 Authelia's startup validation accepts any value (a `server:` with no buffers at all is valid) and
 kubeconform never reads this file, so nothing else notices a lower one.
+
+The bound is HTTP/1.1's. On h2 (the `direct` listener) Go caps the header list at max_header_size +
+320 and counts 32 bytes per field on top of each name and value, and the edge forwards to Authelia
+over HTTP/1.1, where a field costs 4; so an h2 request reaches Authelia smaller than the h1 bound.
+(#2694's probe: over h2 the edge refused first even with a 65536 buffer.)
 
 Run:
 
@@ -29,6 +38,17 @@ CADDYFILE = ROOT / "kubernetes" / "apps" / "apps" / "edge" / "proxy" / "Caddyfil
 
 # schema.DefaultServerConfiguration.Buffers in Authelia v4.39.28; its validator also uses it for <= 0.
 AUTHELIA_DEFAULT = 4096
+# Caddy's max_header_size sets Go's http.Server.MaxHeaderBytes, and net/http reads an HTTP/1.1 request
+# head up to MaxHeaderBytes + 4096 (Server.initialReadLimitSize, the "bufio slop"). The edge therefore
+# passes heads up to cap + 4096 bytes; the docker probe in #2694 measured exactly 68096 for 64KB.
+GO_HTTP1_SLACK = 4096
+# What the copy the edge sends Authelia has on top of the client's head: forward_auth's
+# X-Forwarded-Method and X-Forwarded-Uri (the original URI moves there, and the request line carries
+# /api/authz/forward-auth instead) and the header_up lines (CF-Connecting-IP, X-Real-IP,
+# X-Forwarded-For, -Proto and -Host). #2694's docker probes measured 225 and 234 bytes for IPv4
+# clients (the sso.chifor.me reverse_proxy adds less, 167). 512 also covers an IPv6 client address in
+# the three headers that carry it and a longer host name.
+EDGE_ADDED_HEADERS = 512
 # Edge listeners that only redirect and never proxy to Authelia. Every other `servers` block must set a
 # cap: without one Go's 1 MiB default applies, far above any buffer here.
 REDIRECT_ONLY = {"redirect"}
@@ -49,7 +69,11 @@ def edge_header_caps(caddyfile_text):
     """{server name: max_header_size in bytes} for each proxying server in the global options."""
     caps, name, size, inside = {}, None, None, False
     for line in caddyfile_text.splitlines():
-        if re.fullmatch(r"\tservers \S+ \{", line):
+        if m := re.fullmatch(r"\tservers(?: (\S+))? \{", line):
+            if m.group(1) is None:
+                # A bare block applies to every listener without one of its own, so its cap belongs
+                # to no single named server here. Fail closed rather than skip it.
+                raise ValueError("a bare `servers {` block in the edge Caddyfile: name its listener")
             inside, name, size = True, None, None
         elif inside and line == "\t}":
             if name is None:
@@ -70,9 +94,15 @@ def edge_header_caps(caddyfile_text):
     return caps
 
 
+def required_read(caddyfile_text):
+    """The largest head, in bytes, that the edge can send Authelia for a request it accepted."""
+    return max(edge_header_caps(caddyfile_text).values()) + GO_HTTP1_SLACK + EDGE_ADDED_HEADERS
+
+
 def problems(config, caddyfile_text):
     """Why Authelia's buffers would refuse a request the edge accepts; empty when they do not."""
     cap = max(edge_header_caps(caddyfile_text).values())
+    need = required_read(caddyfile_text)
     buffers = (config.get("server") or {}).get("buffers") or {}
     found, sizes = [], {}
     for key in ("read", "write"):
@@ -81,9 +111,14 @@ def problems(config, caddyfile_text):
             found.append(f"server.buffers.{key} is {value!r}: give a bare integer of bytes")
         else:
             sizes[key] = value if value > 0 else AUTHELIA_DEFAULT
-    if "read" in sizes and sizes["read"] < cap:
-        found.append(f"server.buffers.read is {sizes['read']} bytes, below the edge's max_header_size of "
-                     f"{cap} bytes: Authelia answers 431 to requests the edge passes")
+    if "read" in sizes and sizes["read"] < need:
+        found.append(f"server.buffers.read is {sizes['read']} bytes, below {need}: the edge's max_header_size "
+                     f"of {cap} + {GO_HTTP1_SLACK} that Go lets an HTTP/1.1 head run past it + "
+                     f"{EDGE_ADDED_HEADERS} for the headers the edge adds. Authelia answers 431 to "
+                     f"requests the edge passes")
+    if len(sizes) == 2 and sizes["write"] != sizes["read"]:
+        found.append(f"server.buffers.write is {sizes['write']} bytes and read is {sizes['read']}: keep "
+                     f"them equal, as upstream's server docs advise and configuration.yml says")
     return found
 
 
@@ -92,8 +127,14 @@ def committed():
             CADDYFILE.read_text(encoding="utf-8"))
 
 
+def with_buffers(config, **buffers):
+    changed = copy.deepcopy(config)
+    changed["server"]["buffers"] = buffers
+    return changed
+
+
 class AutheliaBuffers(unittest.TestCase):
-    def test_committed_read_buffer_reaches_the_edge_cap(self):
+    def test_committed_buffers_hold_what_the_edge_passes(self):
         config, caddyfile = committed()
         self.assertEqual(problems(config, caddyfile), [])
 
@@ -104,30 +145,46 @@ class AutheliaBuffers(unittest.TestCase):
         for name, cap in caps.items():
             with self.subTest(server=name):
                 self.assertGreater(cap, AUTHELIA_DEFAULT)
+        self.assertEqual(required_read(committed()[1]), max(caps.values()) + 4096 + 512)
 
-    def test_fails_on_the_default_and_on_values_below_the_cap(self):
+    def test_fails_below_the_cap_plus_the_slack(self):
         config, caddyfile = committed()
         cap = max(edge_header_caps(caddyfile).values())
+        need = required_read(caddyfile)
         no_buffers = copy.deepcopy(config)
         no_buffers["server"].pop("buffers", None)  # the state before 2026-12-25
-        self.assertTrue(problems(no_buffers, caddyfile))
-        for read in (AUTHELIA_DEFAULT, cap - 1, 0, -1):
+        self.assertEqual(len(problems(no_buffers, caddyfile)), 1)
+        self.assertIn("server.buffers.read is 4096 bytes", problems(no_buffers, caddyfile)[0])
+        # cap itself and 65536 (this change's first value) fail too: the edge passes heads up to
+        # cap + 4096, and at 65536 Authelia refused the top 2.8 KB of that range (#2694).
+        for read in (AUTHELIA_DEFAULT, cap, 65536, cap + GO_HTTP1_SLACK, need - 1, 0, -1):
             with self.subTest(read=read):
-                low = copy.deepcopy(config)
-                low["server"].setdefault("buffers", {})["read"] = read
-                self.assertTrue(problems(low, caddyfile))
-        exact = copy.deepcopy(config)
-        exact["server"].setdefault("buffers", {})["read"] = cap
-        self.assertEqual(problems(exact, caddyfile), [])
+                found = problems(with_buffers(config, read=read, write=read), caddyfile)
+                self.assertEqual(len(found), 1, found)
+                self.assertIn("server.buffers.read is", found[0])
+        self.assertEqual(problems(with_buffers(config, read=need, write=need), caddyfile), [])
+
+    def test_fails_when_write_differs_from_read(self):
+        config, caddyfile = committed()
+        read = required_read(caddyfile)
+        for write in (None, AUTHELIA_DEFAULT, read - 1, read + 4096, 0):
+            with self.subTest(write=write):
+                buffers = {"read": read} if write is None else {"read": read, "write": write}
+                found = problems(with_buffers(config, **buffers), caddyfile)
+                self.assertEqual(len(found), 1, found)
+                self.assertIn("server.buffers.write is", found[0])
 
     def test_fails_on_a_value_that_is_not_a_bare_integer(self):
         config, caddyfile = committed()
+        need = required_read(caddyfile)
         for key in ("read", "write"):
-            for value in ("65536", "64KB", True, 65536.0):
+            for value in ("69632", "68KiB", True, 69632.0):
                 with self.subTest(key=key, value=value):
-                    bad = copy.deepcopy(config)
-                    bad["server"].setdefault("buffers", {})[key] = value
-                    self.assertTrue(problems(bad, caddyfile))
+                    bad = with_buffers(config, read=need, write=need)
+                    bad["server"]["buffers"][key] = value
+                    found = problems(bad, caddyfile)
+                    self.assertEqual(len(found), 1, found)
+                    self.assertIn(f"server.buffers.{key} is {value!r}", found[0])
 
     def test_sizes_are_read_as_caddy_reads_them(self):
         for text, size in (("64KB", 64000), ("64KiB", 65536), ("64 kb", 64000), ("1MB", 1000000),
@@ -148,6 +205,13 @@ class AutheliaBuffers(unittest.TestCase):
         capped = ("{\n\tservers :8443 {\n\t\tname direct\n\t\ttimeouts {\n\t\t\tidle 5m\n\t\t}\n"
                   "\t\tmax_header_size 1MiB\n\t}\n\tservers :8081 {\n\t\tname redirect\n\t}\n}\n")
         self.assertEqual(edge_header_caps(capped), {"direct": 1048576})
+
+    def test_a_bare_servers_block_fails(self):
+        # Its cap would apply to listeners this test cannot name, so it is not silently skipped.
+        bare = ("{\n\tservers :8443 {\n\t\tname direct\n\t\tmax_header_size 64KB\n\t}\n"
+                "\tservers {\n\t\tmax_header_size 1MiB\n\t}\n}\n")
+        with self.assertRaises(ValueError):
+            edge_header_caps(bare)
 
 
 if __name__ == "__main__":

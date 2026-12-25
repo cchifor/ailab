@@ -9,21 +9,22 @@ server:
   # to sso.chifor.me and every forward-auth call the edge makes for alertmanager, dsh, hubble, k8s, pi
   # and prometheus, so a few KB of them locked the browser out of all of those.
   #
-  # 65536 puts the threshold at the edge proxy's own cap (`max_header_size 64KB`, which Caddy reads as
-  # 64000 bytes; scripts/edge/render.py). Past that the edge refuses the request for every host, so a
-  # bigger buffer here would only change which of the two answers 431. Not exact: Go lets a request
-  # head run 4096 bytes past the cap on HTTP/1.1, and forward_auth adds its X-Forwarded-* headers to
-  # the copy it sends here. Measured in docker (4.39.28 behind the edge's caddy 2.11.9, 2026-12-25):
-  # the edge passes heads up to 68096 bytes, and Authelia now evaluates a forward-auth request up to
-  # 65311 (3871 before). Between the two, the 431 comes from Authelia instead of the edge.
-  # scripts/tests/test_authelia_server_buffers.py holds `read` at or above the edge's cap.
+  # So the buffer has to hold every request head the edge proxy passes on. The edge caps headers at
+  # `max_header_size 64KB`, which Caddy reads as 64000 bytes (scripts/edge/render.py). Go lets an
+  # HTTP/1.1 head run 4096 bytes past that cap, and the edge adds headers of its own (forward_auth's
+  # X-Forwarded-Method and -Uri, and the header_up lines) to the copy it sends here. 69632 is the
+  # first multiple of 4 KiB at or above 64000 + 4096 + 512, the 512 being room for those added
+  # headers. A head too big for Authelia is then refused by the edge first, the same for every host,
+  # so a cookie flood can no longer lock the browser out of sso.chifor.me and the forward-auth hosts
+  # while the other hosts still work. scripts/tests/test_authelia_server_buffers.py holds `read` at
+  # or above that sum, and `write` equal to `read`.
   #
   # `write` matches `read`, as upstream's server docs advise. Bare integers, in bytes: 4.39.28 has no
-  # upper bound and treats a value <= 0 as the 4096 default. Cost: up to 64 KiB per buffer per open
-  # connection, small against the 192Mi limit (the pods used 30-50Mi on 2026-12-25).
+  # upper bound and treats a value <= 0 as the 4096 default. Cost: up to 68 KiB per buffer per open
+  # connection, small against the pods' 192Mi memory limit.
   buffers:
-    read: 65536
-    write: 65536
+    read: 69632
+    write: 69632
 log:
   level: 'info'
   format: 'text'
