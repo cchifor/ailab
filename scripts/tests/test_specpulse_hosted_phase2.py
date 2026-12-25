@@ -7,6 +7,7 @@ a negative fixture. PyYAML is the runner's system package.
 """
 import copy
 import hashlib
+import json
 import os
 import pathlib
 import re
@@ -18,6 +19,7 @@ import tempfile
 import textwrap
 import unittest
 from contextlib import closing
+from datetime import UTC, datetime, timedelta
 
 import yaml
 
@@ -26,13 +28,13 @@ import test_specpulse_hosted_identity as base  # noqa: E402  (a module import: i
 
 ROOT = base.REPO / "kubernetes/apps/specpulse-hosted"
 LAYERS = ("identity", "install", "app")
-# The standalone's build: SpecPulse main e7f24f84, digest prefix 2aecf021 (cchifor/specpulse#205, #209, #210, #212
-# and #215; workspace migrations to 0037, identity migrations to 0002, as in the build before it).
+# The standalone's build: SpecPulse main 993cb0d5, digest prefix b437c5ec (cchifor/specpulse#208, #219, #207, #196, #222
+# and #199 to #202; workspace migrations to 0038, the only new one, and identity migrations to 0002, as before).
 # The install Job keeps its original digest, 1a3ff73e (the build of specpulse commit 00da414).
 # It is force-replaced on any template edit, so a new digest would re-run the
 # one-time installer. A re-run is a new Job name (docs/runbooks/specpulse-hosted.md, "Updating the image").
 IMAGE = ("registry.chifor.me/specpulse/specpulse@sha256:"
-         "2aecf02152cd0b8567392f78becd6322fe6800faf6792d15b47bdce63d9cfa4b")
+         "b437c5eceaacda2c870e4fb78b5edea057e810d38c38ec002a5aa27a6620a04a")
 INSTALL_IMAGE = ("registry.chifor.me/specpulse/specpulse@sha256:"
                  "1a3ff73e93835d299431b24d44b477b6fb86c03f1c5d3b5831a4651bbe94b542")
 MODE_0440 = 0o440
@@ -503,7 +505,8 @@ class Phase2(unittest.TestCase):
 
 
 class RunbookScripts(unittest.TestCase):
-    """The comparison, the switch check, the resume and the listing, as docs/runbooks/specpulse-hosted.md has them."""
+    """The comparison, the switch, scheduler, Security and listing checks, the count of the web log and the resume, as
+    docs/runbooks/specpulse-hosted.md has them."""
 
     def setUp(self):
         made = tempfile.TemporaryDirectory()
@@ -522,7 +525,7 @@ class RunbookScripts(unittest.TestCase):
                     db.execute(f"INSERT INTO {name}({columns}) VALUES(1, 'sp-a', 'ready')")
         (self.root / "bin").mkdir()
 
-    def run_script(self, marker, *args):
+    def run_script(self, marker, *args, before=""):
         book = (base.REPO / "docs/runbooks/specpulse-hosted.md").read_text(encoding="utf-8")
         found = [m[2] for m in re.finditer(r"(?ms)^( *)K exec -i [^\n]*<<'PY'\n(.*?)^\1PY$", book) if marker in m[2]]
         self.assertEqual(len(found), 1, marker)
@@ -530,7 +533,8 @@ class RunbookScripts(unittest.TestCase):
         for volume in ("/data/", "/control/"):
             code = code.replace(volume, f"{self.root}{volume}")
         env = {**os.environ, "PATH": f"{self.root}/bin:{os.environ['PATH']}"}
-        done = subprocess.run([sys.executable, "-I", "-", *args], input=code, env=env, capture_output=True, text=True)
+        done = subprocess.run([sys.executable, "-I", "-", *args], input=before + code, env=env, capture_output=True,
+                              text=True)
         return done.returncode, done.stdout + done.stderr
 
     def test_the_comparison_reads_the_identity_copy_unless_told_not_to(self):
@@ -554,7 +558,7 @@ class RunbookScripts(unittest.TestCase):
 
     def test_the_switch_check_passes_only_on_a_positive_answer(self):
         good = "echo not stopped; echo triggers: intact; exit 1"
-        for answer, verdict in ((good, "SWITCH all working: 1 at 0037, 0 not migrated yet"),
+        for answer, verdict in ((good, "SWITCH all working: 1 at 0037 or 0038, 0 not migrated yet"),
                                 ("echo stopped since x; echo triggers: intact", "workspace 1 stopped"),
                                 ("echo not stopped; echo triggers: NOT intact; exit 1", "triggers not intact"),
                                 ("echo not stopped; echo triggers: intact; exit 2", "work status failed (exit 2)"),
@@ -564,8 +568,232 @@ class RunbookScripts(unittest.TestCase):
                 code, out = self.run_script("SWITCH all working:")
                 self.assertEqual(code, int(answer != good), out)
                 self.assertIn(verdict, out.splitlines()[-1])
+        self.stub(good)
+        for name, passes in (("0038_release_policy", True), ("0039_unknown", False)):
+            with self.subTest(migration=name):
+                self.migrated(name)
+                code, out = self.run_script("SWITCH all working:")
+                self.assertEqual((code == 0, "SWITCH all working: 1 at" in out), (passes, passes), out)
         self.live.write_bytes(b"no database")
         self.assertIn("NOT all working: workspace 1 cannot be read", self.run_script("SWITCH all working:")[1])
+
+    def test_the_scheduler_questions_pass_only_when_every_workspace_answers(self):
+        """Stubs stand for the application: that the real questions exist and read a real workspace, only a run in the
+        image shows."""
+        stubs = textwrap.dedent("""
+            import sqlite3, sys, types
+
+            class StatementError(ValueError):
+                pass
+
+            def connect_read_only(path):
+                return sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+
+            def ask(name):
+                def question(db, now):
+                    assert now.tzinfo
+                    db.execute("SELECT 1 FROM runs").fetchone()
+                    if db.execute("SELECT 1 FROM schema_migrations WHERE name = ?", (name,)).fetchone():
+                        raise FAULT
+                return question
+
+            jobs = types.SimpleNamespace(due=ask("due"), _next=ask("_next"))
+            late = types.SimpleNamespace(_stale=ask("_stale"), _target=ask("_target"))
+            store = types.SimpleNamespace(DbError=sqlite3.Error, StatementError=StatementError,
+                                          connect_read_only=connect_read_only)
+            sys.modules.update({"specpulse": types.ModuleType("specpulse"), "specpulse.store": store,
+                                "specpulse.quality": types.SimpleNamespace(jobs=jobs, late=late)})
+            """)
+
+        def ask(fault="None"):
+            return self.run_script("QUESTIONS all answered:", before=f"{stubs}FAULT = {fault}\n")
+
+        last = self.root / "data/workspaces/sp-b/app.db"
+        last.parent.mkdir()
+        shutil.copy(self.live, last)
+        self.assertEqual(ask(), (0, "workspace 1 answered\nworkspace 2 answered\nQUESTIONS all answered: 2\n"))
+        verdict = "workspace 2 answered\nQUESTIONS NOT all answered: workspace 1\n"
+        for question in ("due", "_next", "_stale", "_target"):
+            with self.subTest(question=question):
+                self.migrated(question)
+                self.assertEqual(ask("StatementError('sp_x:\\n' + 'y' * 200)"),
+                                 (1, f"workspace 1 failed: StatementError sp_x: {'y' * 154}\n{verdict}"))
+                self.assertEqual(ask("KeyError('private')"), (1, f"workspace 1 failed: KeyError \n{verdict}"))
+                with closing(sqlite3.connect(self.live)) as db, db:
+                    db.execute("DELETE FROM schema_migrations WHERE name = ?", (question,))
+        self.live.unlink()
+        self.assertEqual(ask(), (1, f"workspace 1 failed: OperationalError unable to open database file\n{verdict}"))
+        shutil.rmtree(self.root / "data/workspaces")
+        self.assertEqual(ask(), (1, "QUESTIONS NOT all answered: no workspace found\n"))
+        code, out = self.run_script("QUESTIONS all answered:", before="import sys; sys.modules['specpulse'] = None\n")
+        self.assertEqual((code, "QUESTIONS" in out), (1, False), out)
+
+    def test_the_count_of_the_web_log_names_each_line_that_is_no_pass(self):
+        book = (base.REPO / "docs/runbooks/specpulse-hosted.md").read_text(encoding="utf-8")
+        found = re.findall(r"(?ms)^  (logs=\$\(K logs deploy/specpulse-hosted -c web\) && [^\n]*awk '\n.*?^    \}')$",
+                           book)
+        self.assertEqual(len(found), 1)
+        names = ("Request failed", "StatementError", "Traceback", "Workspace tick", "Workspace polling", "Root mark",
+                 "ERROR")
+
+        def count(*lines):
+            (self.root / "log").write_text("".join(f"{line}\n" for line in lines))
+            script = f'K() {{ cat "{self.root}/log"; }}\n{found[0]}\n'
+            done = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=True)
+            return done.stdout.splitlines()
+
+        def expected(**counts):
+            return " ".join(f"{name} {counts.get(name.replace(' ', '_'), 0)}" for name in names)
+
+        read = "to read, no part of the pass: Quality collection deferred {} Quality pending {}"
+        self.assertEqual(count("nothing"), [expected(), read.format(0, 0)])
+        self.assertIn(f"  `{expected()}`.\n", book)
+        for line, name in (("Request failed KeyError /x", "Request_failed"), ("a StatementError", "StatementError"),
+                           ("Traceback (most recent call last):", "Traceback"),
+                           ("Workspace tick failed OSError", "Workspace_tick"),
+                           ("Workspace tick skipped sp-a needs", "Workspace_tick"),
+                           ("Workspace polling deferred OSError", "Workspace_polling"),
+                           ("Root mark unavailable OSError", "Root_mark"), ("ERROR:x:scheduler: KeyError", "ERROR")):
+            with self.subTest(line=line):
+                self.assertEqual(count(line), [expected(**{name: 1}), read.format(0, 0)])
+        prefix = "WARNING:specpulse.quality.jobs:Quality"
+        self.assertEqual(count(f"{prefix} collection deferred for run 1 (KeyError)",
+                               f"{prefix} pending for run 1 (KeyError)"), [expected(), read.format(1, 1)])
+
+    def test_the_security_check_reads_both_migrations_and_prints_states_only(self):
+        with closing(sqlite3.connect(self.live)) as db, db:
+            db.executescript("""
+                ALTER TABLE runs ADD COLUMN finished_at; ALTER TABLE runs ADD COLUMN as_of;
+                ALTER TABLE runs ADD COLUMN manifest_json DEFAULT '{}';
+                UPDATE runs SET finished_at='2026-12-25T01:02:03+00:00';
+                CREATE TABLE settings(class, json);
+                CREATE TABLE scheduler_state(id, cron); INSERT INTO scheduler_state VALUES(1, '');
+                CREATE TABLE page_access(page, mode); INSERT INTO page_access VALUES('quality', 'viewers');
+                CREATE TABLE quality_runs(run_id, provenance); INSERT INTO quality_runs VALUES(1, '{}');
+                CREATE TABLE quality_receipts(id, run_id, inputs);
+                CREATE TABLE quality_jobs(run_id, published, state, attempts, reconstructed DEFAULT 0);
+                CREATE TABLE quality_collections(id, provenance);
+                CREATE TABLE quality_poll(run_id, next_at);""")
+        before = ("workspace 1 schedule off Quality page viewers policy copy none\n"
+                  "  1 2026-12-25T01:02 | report none   | figures by none | job none 0 | next visit none"
+                  " | idle check no: no CI inventory\n"
+                  "workspaces read: 1 could not be read: 0 \n")
+        self.assertEqual(self.run_script("figures by"), (0, before))
+        self.migrated("0038_release_policy")
+        with closing(sqlite3.connect(self.live)) as db, db:
+            db.executescript("""
+                CREATE TABLE release_policy_file(id, state, body);
+                INSERT INTO release_policy_file VALUES(1, 'unknown', 'private');
+                UPDATE scheduler_state SET cron='0 6 * * 0';
+                INSERT INTO quality_receipts VALUES(1, 1, '{"observations":{"scans":{"state":"unreadable"}}}');
+                INSERT INTO quality_receipts VALUES(2, 1, '{"observations":{"scans":{"state":"read","files":7}}}');
+                INSERT INTO quality_jobs VALUES(1, 5, 'done', 0, 0);
+                INSERT INTO quality_collections VALUES(5, '{"scan":{"rule":"scan-2"}}');
+                INSERT INTO quality_poll VALUES(1, '2026-12-25T07:08:09+00:00');""")
+            # Eight newer analyses push the first one out of the list. The newest has failed for good.
+            for run in range(2, 10):
+                db.execute("INSERT INTO runs(id, finished_at) VALUES(?, ?)", (run, f"2026-12-25T02:0{run}:00+00:00"))
+                db.execute("INSERT INTO quality_runs SELECT ?, inputs FROM quality_receipts WHERE id=2", (run,))
+            db.execute("INSERT INTO quality_jobs VALUES(9, NULL, 'failed', 3, 0)")
+            db.execute("INSERT INTO quality_receipts VALUES(3, 8, '{}')")
+        code, out = self.run_script("figures by")
+        lines = out.splitlines()
+        self.assertEqual((code, lines[0]), (0, "workspace 1 schedule on Quality page viewers policy copy unknown"))
+        self.assertEqual([line.split()[0] for line in lines[1:-1]], list("98765432"))
+        self.assertEqual([line.split(" | idle check ")[0] for line in lines[1:4]], [
+            "  9 2026-12-25T02:09 | report read 7  | figures by none | job failed 3 | next visit none",
+            "  8 2026-12-25T02:08 | report none   | figures by none | job none 0 | next visit none",
+            "  7 2026-12-25T02:07 | report read 7  | figures by none | job none 0 | next visit none"])
+        with closing(sqlite3.connect(self.live)) as db, db:
+            db.execute("DELETE FROM quality_runs WHERE run_id > 1")
+            db.execute("DELETE FROM quality_jobs WHERE run_id > 1")
+        self.assertEqual(self.run_script("figures by")[1].splitlines()[1].split(" | idle check ")[0],
+                         "  1 2026-12-25T01:02 | report read 7  | figures by scan-2 | job done 0"
+                         " | next visit 2026-12-25T07:08")
+
+    def test_the_security_check_says_why_the_idle_check_reads_no_report(self):
+        """The conditions of the application's own question (`late._target`), one analysis each. That they are those of
+        the build, only a run in the image shows."""
+        sources = {"impl_repo_url": "https://private.example/r", "spec_repo_url": "s", "impl_branch": "main"}
+        inputs, own = {"ci": {}}, {"ci": {}, "profile": "x"}
+        cases = (  # hours since its end, commit, past date, stored inputs, job, tries, reconstructed, branch; answer
+            (3, "a", None, inputs, "done", 0, 0, "main", "yes"),
+            (3, "b", None, None, "done", 0, 1, "main", "no: no inputs stored"),
+            (3, "c", "2026-01-01", inputs, "done", 0, 0, "main", "no: as of a past date"),
+            (3, "d", None, own, None, 0, 0, "main", "no: has a report of its own from CI"),
+            (3, "e", None, {}, "done", 0, 0, "main", "no: no CI inventory"),
+            (32 * 24, "f", None, inputs, "done", 0, 0, "main", "no: over 31 days old"),
+            (0.5, "g", None, inputs, "done", 0, 0, "main", "no: ended under an hour ago"),
+            (3, "h", None, inputs, "failed", 3, 0, "main", "no: job not done"),
+            (3, "i", None, inputs, "done", 0, 0, "old", "no: repository settings changed"),
+            (4, "j", None, inputs, "done", 0, 0, "main", "no: newer analysis of the same code"),
+            (3, "j", None, inputs, "done", 0, 0, "main", "yes"),
+            # A newer one that the idle check does not take leaves the older one of its commit.
+            (4, "k", None, inputs, "done", 0, 0, "main", "yes"),
+            (3, "k", None, inputs, "queued", 0, 0, "main", "no: job not done"),
+            # Neither inputs nor a calculation: not listed.
+            (3, "l", None, None, None, 0, 0, "main", None))
+        with closing(sqlite3.connect(self.live)) as db, db:
+            db.executescript("""
+                DROP TABLE runs; CREATE TABLE runs(id INTEGER PRIMARY KEY, finished_at, as_of, manifest_json);
+                CREATE TABLE settings(class, json); CREATE TABLE scheduler_state(id, cron);
+                INSERT INTO scheduler_state VALUES(1, '0 6 * * 0');
+                CREATE TABLE page_access(page, mode); INSERT INTO page_access VALUES('quality', 'admins');
+                CREATE TABLE quality_runs(run_id, provenance); CREATE TABLE quality_receipts(id, run_id, inputs);
+                CREATE TABLE quality_jobs(run_id, published, state, attempts, reconstructed);
+                CREATE TABLE quality_collections(id, provenance); CREATE TABLE quality_poll(run_id, next_at);""")
+            db.execute("INSERT INTO settings VALUES('sources', ?)", (json.dumps(sources),))
+
+        def answers(chosen):
+            with closing(sqlite3.connect(self.live)) as db, db:
+                for table in ("runs", "quality_runs", "quality_jobs"):
+                    db.execute(f"DELETE FROM {table}")
+                for run, (hours, commit, past, stored, job, tries, rebuilt, branch, _) in enumerate(chosen, 1):
+                    end = (datetime.now(UTC) - timedelta(hours=hours)).isoformat()
+                    manifest = {"impl_head": commit, "settings": {"sources": {**sources, "impl_branch": branch}}}
+                    db.execute("INSERT INTO runs VALUES(?, ?, ?, ?)", (run, end, past, json.dumps(manifest)))
+                    if stored is not None:
+                        db.execute("INSERT INTO quality_runs VALUES(?, ?)", (run, json.dumps(stored)))
+                    if job:
+                        db.execute("INSERT INTO quality_jobs VALUES(?, NULL, ?, ?, ?)", (run, job, tries, rebuilt))
+            code, out = self.run_script("figures by")
+            self.assertEqual((code, "private" in out), (0, False), out)
+            return [line.split(" | idle check ")[1] for line in reversed(out.splitlines()[1:-1])]
+
+        for part in (cases[:8], cases[8:]):  # eight are listed at most
+            self.assertEqual(answers(part), [case[-1] for case in part if case[-1]])
+        yes, final = cases[0], cases[4]
+        for change, reason in (("UPDATE scheduler_state SET cron=''", "no: schedule off"),
+                               ("UPDATE page_access SET mode='off'", "no: Quality page off")):
+            with closing(sqlite3.connect(self.live)) as db, db:
+                db.execute(change)
+            self.assertEqual(answers((yes, final)), [reason, "no: no CI inventory"])
+        # Each reason has its reading on the page.
+        book = (base.REPO / "docs/runbooks/specpulse-hosted.md").read_text(encoding="utf-8")
+        for reason in {case[-1] for case in cases if case[-1]} | {"no: schedule off", "no: Quality page off"}:
+            self.assertIn(f"`{reason.removeprefix('no: ')}`" if reason != "yes" else "`idle check yes`", book)
+
+    def test_the_security_check_counts_a_workspace_that_it_cannot_read(self):
+        (self.root / "data/workspaces/sp-0").mkdir()
+        self.live.unlink()
+        shutil.copy(self.identity, self.live)
+        self.assertEqual(self.run_script("figures by"), (1, (
+            "workspace 1 cannot be read: OperationalError\nworkspace 2 cannot be read: OperationalError\n"
+            "workspaces read: 0 could not be read: 2 \n")))
+        shutil.rmtree(self.root / "data/workspaces")
+        self.assertEqual(self.run_script("figures by"),
+                         (1, "workspaces read: 0 could not be read: 0 NO WORKSPACE FOUND\n"))
+
+    def test_the_reading_checks_open_each_database_read_only(self):
+        book = (base.REPO / "docs/runbooks/specpulse-hosted.md").read_text(encoding="utf-8")
+        scripts = [m[2] for m in re.finditer(r"(?ms)^( *)K exec -i [^\n]*<<'PY'\n(.*?)^\1PY$", book)]
+        (security,) = [s for s in scripts if "figures by" in s]
+        (questions,) = [s for s in scripts if "QUESTIONS all answered:" in s]
+        self.assertEqual(re.findall(r"\bconnect\w*\((.*)\)\) as db", security),
+                         ['(ws / "app.db").as_uri() + "?mode=ro", uri=True'])
+        self.assertEqual(re.findall(r"\bconnect\w*\(", questions), ["connect_read_only("])
+        for script in (security, questions):
+            self.assertIsNone(re.search(r"(?i)\b(insert|update|delete|create|drop|alter|pragma|commit)\b", script))
 
     def test_the_resume_acts_on_the_one_workspace_with_the_mark(self):
         self.stub('echo "$@"')
@@ -584,6 +812,10 @@ class RunbookScripts(unittest.TestCase):
             (self.root / path / "sp-a.db").write_bytes(bytes(size << 20))
         lines = [f"{self.root}/{path} MiB {size}" for path, size in sizes.items()] + ["restore points in all, MiB 4"]
         self.assertEqual(self.run_script("restore points in all"), (0, "\n".join(lines) + "\n"))
+
+    def migrated(self, name):
+        with closing(sqlite3.connect(self.live)) as db, db:
+            db.execute("INSERT INTO schema_migrations VALUES(?)", (name,))
 
     def stub(self, answer):
         path = self.root / "bin/specpulse"
