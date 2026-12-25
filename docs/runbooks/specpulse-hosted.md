@@ -3692,7 +3692,11 @@ If OpenBao is lost, step 5 has another way.
    `DROP DATABASE identity_restored;` and start this step again.
 
 6. End the sessions, and compare. Keycloak 26 keeps its sessions in these two tables, online ones too, so without the
-   `TRUNCATE` a session that ended after the dump would be valid again *(to verify in the rehearsal)*:
+   `TRUNCATE` a session that ended after the dump would be valid again *(to verify in the rehearsal)*.
+   **The weekly drill does not prove this step.** It restores into a scratch server and compares counts; it starts
+   no Keycloak. That Keycloak starts normally on a database whose two session tables were emptied is checked on
+   the first real restore: in step 8, once Keycloak is Ready, make one sign-in to a workspace before the
+   site is opened to people, and note the result here:
 
    ```sh
    K exec -i "$P" -c postgres -- psql -X -U postgres -v ON_ERROR_STOP=1 -d identity_restored <<'SQL'
