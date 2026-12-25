@@ -92,6 +92,13 @@ class RegistryZotSyncAllowlistTest(unittest.TestCase):
                 for r in self.parsed["extensions"]["sync"]["registries"]}
         self.assertEqual(regs["https://quay.io"], ["keycloak/**"])
         self.assertEqual(regs["https://mcr.microsoft.com"], ["playwright", "playwright/**"])
+        # ADR 0050: exactly the agent-sandbox controller, the one registry.k8s.io image the cluster pulls.
+        self.assertEqual(regs["https://registry.k8s.io"], ["agent-sandbox/agent-sandbox-controller"])
+        self.assertEqual(set(regs), {"https://quay.io", "https://mcr.microsoft.com", "https://registry.k8s.io",
+                                     "https://mirror.gcr.io"})
+
+    def test_agent_sandbox_is_not_a_local_namespace(self):
+        self.assertNotIn("agent-sandbox", LOCAL_NAMESPACES)
 
 
 if __name__ == "__main__":
