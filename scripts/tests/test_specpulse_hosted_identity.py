@@ -5,7 +5,15 @@ Google Secret, lost a prune protection, exposed port 9000 or weakened a containe
 PyYAML is the runner's system package, as for the other manifest tests.
 """
 import copy
+import fcntl
+import os
 import pathlib
+import re
+import shutil
+import subprocess
+import tempfile
+import textwrap
+import time
 import unittest
 
 import yaml
@@ -253,6 +261,22 @@ class IdentityLayer(unittest.TestCase):
                     and selects({"matchLabels": want}, d["spec"]["template"]["metadata"]["labels"])]
         self.assertEqual(selected, ["sp-identity-pg-dumps-holder"])
 
+    def test_the_alert_on_velero_reads_the_volume_s_own_copy(self):
+        monitoring = REPO / "kubernetes/apps/infrastructure/monitoring"
+        release = next(d for d in load(monitoring / "kube-prometheus-stack.yaml") if d["kind"] == "HelmRelease")
+        state = release["spec"]["values"]["kube-state-metrics"]
+        self.assertIn({"apiGroups": ["velero.io"], "resources": ["podvolumebackups"], "verbs": ["list", "watch"]},
+                      state["rbac"]["extraRules"])
+        copy = next(r for r in state["customResourceState"]["config"]["spec"]["resources"]
+                    if r["groupVersionKind"]["kind"] == "PodVolumeBackup")
+        series = f"{copy['metricNamePrefix']}_{copy['metrics'][0]['name']}"
+        rules = {r["alert"]: r["expr"] for d in load(monitoring / "backup-rules.yaml")
+                 for g in d["spec"]["groups"] for r in g["rules"] if "alert" in r}
+        used = re.findall(r"(velero_\w+)\{([^}]*)\}", rules["VeleroSpecpulseIdentityBackupStale"])
+        self.assertEqual({name for name, _ in used}, {series})
+        for _, matchers in used:
+            self.assertEqual(set(re.findall(r"(\w+)=", matchers)), set(copy["metrics"][0]["labelsFromPath"]))
+
     def test_podmonitor_selects_the_cluster_and_has_its_own_name(self):
         pm = self.find("PodMonitor", "sp-identity-pg-metrics")
         self.assertEqual(pm["metadata"]["labels"]["release"], "kube-prometheus-stack")
@@ -349,6 +373,143 @@ class IdentityDumpEncryption(unittest.TestCase):
         self.assertIs(box["securityContext"]["readOnlyRootFilesystem"], True)
         self.assertEqual([m["name"] for m in box["volumeMounts"] if not m.get("readOnly")], ["scratch"])
         self.assertEqual(box["env"][0], {"name": "MODE", "value": "drill"})
+
+
+class IdentityDumpScripts(unittest.TestCase):
+    """The two Jobs' own scripts, run by bash on a temporary directory. Every program that needs a server or a key is a
+    stand-in; the lock, the staging, the retention and the exit statuses are the real ones."""
+
+    SQL = """
+        case "$*" in
+          *"$FAIL"*) echo "psql: error" >&2; exit 2 ;;
+          *"from pg_database"*) echo identity ;;
+          *"select exists"* | *"is not null"*) echo t ;;
+          *" realms, "*) echo "3 realms, 9 clients" ;;
+        esac"""
+    # Each use notes how many complete dumps there are. Space is short while there are three or more.
+    DF = """
+        n=$(ls -d "$ROOT"/dumps/[0-9]*/COMPLETE 2>/dev/null | wc -l)
+        echo "$n" >> "$ROOT/seen"
+        echo header
+        if [ "$n" -ge 3 ] && [ -n "$LOW" ]; then echo "fs 0 0 100"; else echo "fs 0 0 9000"; fi"""
+    SOPS = """
+        cat > /dev/null
+        [ "$1" = encrypt ] || exit 0
+        printf '\\t"data": "ENC[AES256_GCM,data:x]",\\n"enc": 1\\n"enc": 2\\n'
+        printf '"key_name": "k"\\n"recipient": "r"\\n'"""
+    # The dump that finds a gate waits there, so a second Job can come while it holds the lock.
+    PG_DUMP = """
+        if mv "$ROOT/gate" "$ROOT/held" 2>/dev/null; then while [ -e "$ROOT/held" ]; do sleep 0.05; done; fi
+        echo data"""
+
+    def setUp(self):
+        for tool in ("bash", "flock"):
+            self.assertIsNotNone(shutil.which(tool), f"{tool} is needed to run the Jobs' scripts")
+        self.root = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        for name in ("bin", "dumps", "tools", "openbao-token", "scratch"):
+            (self.root / name).mkdir()
+        (self.root / "openbao-token/token").write_text("t", encoding="utf-8")
+        for name, body in (("bin/psql", self.SQL), ("bin/df", self.DF), ("bin/pg_dump", self.PG_DUMP),
+                           ("bin/pg_dumpall", "echo roles"), ("bin/pg_restore", "cat > /dev/null"),
+                           ("tools/sops", self.SOPS)):
+            stub = self.root / name
+            stub.write_text("#!/bin/bash\n" + textwrap.dedent(body).strip() + "\n", encoding="utf-8")
+            stub.chmod(0o755)
+        jobs = {d["metadata"]["name"]: d["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["args"][0]
+                for _, d in objects()[1] if d["kind"] == "CronJob"}
+        self.dump, self.open = jobs["sp-identity-pg-dump"], jobs["sp-identity-pg-open"]
+
+    def start(self, script, **env):
+        script = re.sub(r"/(?=(?:dumps|tools|openbao-token|scratch)\b)", f"{self.root}/", script)
+        env = {"PATH": f"{self.root}/bin:{os.environ['PATH']}", "ROOT": str(self.root), "FAIL": "no such query",
+               "LOW": "", "TRANSIT_KEY": "https://x/k", "ESCROW": "r", "DUMP": "", "MODE": "drill", **env}
+        process = subprocess.Popen(["bash", "-c", script], env=env, text=True, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        return process
+
+    def run_to_end(self, script, **env):
+        process = self.start(script, **env)
+        out, _ = process.communicate(timeout=60)
+        return process.returncode, out
+
+    def old_dumps(self, count):
+        for n in range(1, count + 1):
+            dump = self.root / f"dumps/2020010{n}T000000Z"
+            dump.mkdir()
+            (dump / "identity.dump.sops").write_text("x", encoding="utf-8")
+            (dump / "COMPLETE").write_text("", encoding="utf-8")
+            subprocess.run("sha256sum ./*.sops > SHA256SUMS", shell=True, cwd=dump, check=True)
+
+    def names(self):
+        return sorted(p.name for p in (self.root / "dumps").iterdir())
+
+    def test_two_overlapping_dumps_run_one_after_the_other_and_never_leave_fewer_than_two(self):
+        self.old_dumps(3)
+        gate, held = self.root / "gate", self.root / "held"
+        gate.touch()
+        first = self.start(self.dump, LOW="1")
+        for _ in range(600):
+            if held.exists():
+                break
+            time.sleep(0.05)
+        self.assertTrue(held.exists(), "the first run never came to its pg_dump")
+        seen = (self.root / "seen").read_text(encoding="utf-8")
+        second = self.start(self.dump, LOW="1")
+        time.sleep(1.5)
+        self.assertIsNone(second.poll(), "the second run did not wait")
+        self.assertEqual((self.root / "seen").read_text(encoding="utf-8"), seen, "the second run did not wait")
+        held.unlink()
+        for run in (first, second):
+            out, _ = run.communicate(timeout=60)
+            self.assertEqual(run.returncode, 0, out)
+            self.assertIn("DUMP_OK", out)
+        counts = [int(n) for n in (self.root / "seen").read_text(encoding="utf-8").split()]
+        self.assertGreaterEqual(min(counts), 2)
+        self.assertEqual([n for n in self.names() if n.startswith("2020")], ["20200103T000000Z"])
+        self.assertEqual(len([n for n in self.names() if n[0] == "2"]), 3)
+        self.assertEqual([n for n in self.names() if n.startswith(".staging")], [])
+
+    def test_a_dump_that_never_gets_the_lock_fails_and_changes_nothing(self):
+        self.assertEqual(self.dump.count("flock -w 1200 9"), 1)
+        self.old_dumps(3)
+        with open(self.root / "dumps/.lock", "w", encoding="utf-8") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            before = self.names()
+            code, out = self.run_to_end(self.dump.replace("flock -w 1200 9", "flock -w 0.2 9"), LOW="1")
+            self.assertNotEqual(code, 0)
+            self.assertIn("FATAL: another dump has held the lock", out)
+            self.assertEqual(self.names(), before)
+
+    def test_a_failed_query_ends_the_dump_and_publishes_nothing(self):
+        for query in ("public.realm') is not null", "select exists", "public.client') is not null", " realms, "):
+            code, out = self.run_to_end(self.dump, FAIL=query)
+            self.assertNotEqual(code, 0, query)
+            self.assertNotIn("DUMP_OK", out)
+            self.assertEqual(self.names(), [".lock"], query)
+
+    def test_a_load_whose_check_fails_is_a_failed_job(self):
+        self.old_dumps(1)
+        code, out = self.run_to_end(self.open, MODE="load")
+        self.assertEqual(code, 0, out)
+        self.assertIn("LOAD_OK 20200101T000000Z: 3 realms, 9 clients", out)
+        code, out = self.run_to_end(self.open, MODE="load", FAIL=" realms, ")
+        self.assertNotEqual(code, 0)
+        self.assertNotIn("LOAD_OK", out)
+
+    def test_a_drill_without_a_dump_is_a_failed_job(self):
+        code, out = self.run_to_end(self.open)
+        self.assertNotEqual(code, 0)
+        self.assertIn("FATAL: no complete dump", out)
+
+    def test_no_message_hides_the_status_of_a_command(self):
+        for script in (self.dump, self.open):
+            self.assertIn("shopt -s inherit_errexit", script)
+            for line in script.splitlines():
+                self.assertNotRegex(line, r"^\s*(echo|printf)\b.*\$\(")
 
 
 if __name__ == "__main__":

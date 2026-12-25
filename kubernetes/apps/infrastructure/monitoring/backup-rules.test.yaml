@@ -939,6 +939,10 @@ tests:
         values: "0+0x460"
       - series: 'velero_backup_last_successful_timestamp{schedule="velero-specpulse-identity"}'
         values: "0+0x287 86400+0x172"
+      - series: 'velero_podvolumebackup_completion_timestamp{backup="velero-specpulse-identity-1", pod_namespace="specpulse-hosted", volume="dumps", phase="Completed"}'
+        values: "0+0x460"
+      - series: 'velero_podvolumebackup_completion_timestamp{backup="velero-specpulse-identity-2", pod_namespace="specpulse-hosted", volume="dumps", phase="Completed"}'
+        values: "_x287 86400+0x172"
       - series: 'velero_backup_last_successful_timestamp{schedule=""}'
         values: "0+300x460"
     alert_rule_test:
@@ -962,12 +966,21 @@ tests:
         exp_alerts: []
 
   - interval: 5m
-    name: velero-specpulse-identity - a schedule that stops is reported, although the daily succeeds
+    name: velero-specpulse-identity - backups that complete without copying the volume are reported
     input_series:
       - series: 'velero_backup_last_successful_timestamp{schedule="velero-daily"}'
         values: "0+300x460"
       - series: 'velero_backup_last_successful_timestamp{schedule="velero-specpulse-identity"}'
+        values: "0+300x460"
+      - series: 'velero_podvolumebackup_completion_timestamp{backup="velero-specpulse-identity-1", pod_namespace="specpulse-hosted", volume="dumps", phase="Completed"}'
         values: "0+0x460"
+      # A copy that failed, another volume and another schedule's copy of a volume of that name are no copy of it.
+      - series: 'velero_podvolumebackup_completion_timestamp{backup="velero-specpulse-identity-2", pod_namespace="specpulse-hosted", volume="dumps", phase="Failed"}'
+        values: "0+300x460"
+      - series: 'velero_podvolumebackup_completion_timestamp{backup="velero-specpulse-identity-3", pod_namespace="specpulse-hosted", volume="other", phase="Completed"}'
+        values: "0+300x460"
+      - series: 'velero_podvolumebackup_completion_timestamp{backup="velero-daily-3", pod_namespace="specpulse", volume="dumps", phase="Completed"}'
+        values: "0+300x460"
     alert_rule_test:
       - eval_time: 36h
         alertname: VeleroSpecpulseIdentityBackupStale
@@ -980,21 +993,24 @@ tests:
             exp_annotations: &identity_velero_stale_text
               summary: "No Velero copy of the identity database's dumps in >36h"
               description: >-
-                The Velero schedule velero-specpulse-identity (01:30Z) has not succeeded for over 36 hours, or never
-                has. The dumps of specpulse.ai's Keycloak database are then only on their own volume, on the same QNAP
-                as the database. Check `kubectl -n velero get backups.velero.io -l
-                velero.io/schedule-name=velero-specpulse-identity` and that deploy/sp-identity-pg-dumps-holder in
-                specpulse-hosted is Ready.
+                No backup of the Velero schedule velero-specpulse-identity (01:30Z) has copied the volume of the dumps
+                for over 36 hours, or none ever has, even if the backup itself says Completed. The dumps of
+                specpulse.ai's Keycloak database are then only on their own volume, on the same QNAP as the database.
+                Check that deploy/sp-identity-pg-dumps-holder in specpulse-hosted is Ready, and `kubectl -n velero get
+                podvolumebackups.velero.io -l velero.io/backup-name=<the newest velero-specpulse-identity backup>`: it
+                must list the volume dumps as Completed.
       - eval_time: 37h
         alertname: VeleroBackupStale
         exp_alerts: []
 
-  # New at t=0 and never a success: quiet until its first nights have passed.
+  # New at t=0 and never a copy, although every backup completes: quiet until its first nights have passed.
   - interval: 5m
-    name: velero-specpulse-identity - a new schedule is silent at first, then reported if it never succeeded
+    name: velero-specpulse-identity - a new schedule is silent at first, then reported if it never copied
     input_series:
       - series: 'kube_cronjob_created{namespace="specpulse-hosted", cronjob="sp-identity-pg-dump"}'
         values: "0+0x460"
+      - series: 'velero_backup_last_successful_timestamp{schedule="velero-specpulse-identity"}'
+        values: "0+300x460"
     alert_rule_test:
       - eval_time: 24h
         alertname: VeleroSpecpulseIdentityBackupStale
@@ -1004,5 +1020,7 @@ tests:
         exp_alerts:
           - exp_labels:
               severity: warning
-              schedule: velero-specpulse-identity
+              pod_namespace: specpulse-hosted
+              volume: dumps
+              phase: Completed
             exp_annotations: *identity_velero_stale_text

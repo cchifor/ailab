@@ -366,7 +366,7 @@ spec:
               database", has that case and how to run a dump by hand; this alert clears with the next scheduled
               success.
         # 8 days: the weekly drill (Sunday 23:30Z) and a day. Never succeeded counts from the CronJob's creation. A run
-        # that finds no dump yet also counts as a success; SpecpulseIdentityPgDumpStale reports missing dumps.
+        # that finds no dump fails, so only a proven restore clears this.
         - alert: SpecpulseIdentityPgDrillStale
           expr: |
             (time() - kube_cronjob_status_last_successful_time{namespace="specpulse-hosted", cronjob="sp-identity-pg-open"}) > 691200
@@ -388,15 +388,18 @@ spec:
               OpenBao is sealed or its role is missing. docs/runbooks/specpulse-hosted.md, "The restore drill", has how
               to run it by hand; a pass clears this.
         # The dumps' way out of the cluster. VeleroBackupStale leaves this schedule out, so it needs its own staleness.
+        # Of the TRANSFER, not of the schedule: a backup that finds no holder pod, or no volume in it, also completes.
+        # There is one series for each PodVolumeBackup object, from kube-state-metrics (kube-prometheus-stack.yaml). An
+        # object lasts as long as its backup, 7 days; after that the second part takes over.
         # "Never succeeded" counts from the creation of the dump's CronJob, which arrives with the schedule: absent()
         # alone would fire until the first 01:30Z. An attempt that fails raises VeleroBackupFailing or
         # VeleroBackupPartiallyFailing.
         - alert: VeleroSpecpulseIdentityBackupStale
           expr: |
-            (time() - max(velero_backup_last_successful_timestamp{schedule="velero-specpulse-identity"})) > 129600
+            (time() - max(velero_podvolumebackup_completion_timestamp{backup=~"velero-specpulse-identity-.+", pod_namespace="specpulse-hosted", volume="dumps", phase="Completed"})) > 129600
             or
             (
-              absent(velero_backup_last_successful_timestamp{schedule="velero-specpulse-identity"})
+              absent(velero_podvolumebackup_completion_timestamp{backup=~"velero-specpulse-identity-.+", pod_namespace="specpulse-hosted", volume="dumps", phase="Completed"})
               and on ()
               (time() - kube_cronjob_created{namespace="specpulse-hosted", cronjob="sp-identity-pg-dump"}) > 129600
             )
@@ -405,11 +408,12 @@ spec:
           annotations:
             summary: "No Velero copy of the identity database's dumps in >36h"
             description: >-
-              The Velero schedule velero-specpulse-identity (01:30Z) has not succeeded for over 36 hours, or never has.
-              The dumps of specpulse.ai's Keycloak database are then only on their own volume, on the same QNAP as the
-              database. Check `kubectl -n velero get backups.velero.io -l
-              velero.io/schedule-name=velero-specpulse-identity` and that deploy/sp-identity-pg-dumps-holder in
-              specpulse-hosted is Ready.
+              No backup of the Velero schedule velero-specpulse-identity (01:30Z) has copied the volume of the dumps for
+              over 36 hours, or none ever has, even if the backup itself says Completed. The dumps of specpulse.ai's
+              Keycloak database are then only on their own volume, on the same QNAP as the database. Check that
+              deploy/sp-identity-pg-dumps-holder in specpulse-hosted is Ready, and `kubectl -n velero get
+              podvolumebackups.velero.io -l velero.io/backup-name=<the newest velero-specpulse-identity backup>`: it
+              must list the volume dumps as Completed.
         # ── versitygw round-trip probe (W4) ────────────────────────────────────────────────────────
         # These two alerts exist because on 2026-09-08 versitygw was unusable for ~4.5h and NOTHING
         # said so. The first alert of the whole incident was GiteaForgeDown, 1.5h in — a downstream

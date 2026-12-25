@@ -192,11 +192,19 @@ spec:
                   # Any failure ends the run before the rename and the prune, so a broken run never replaces or
                   # deletes a good dump. Every pipe counts (pipefail).
                   set -euo pipefail
+                  shopt -s inherit_errexit # in $( ) too
                   umask 077
                   KEEP=7
                   SEEN=/dumps/.application-data
+                  # One run at a time: concurrencyPolicy does not count a Job made by hand. Two at once could each
+                  # remove an oldest dump for want of space, and leave one. The lock ends with this process. A run that
+                  # waits starts afterwards, with its own count of the dumps and of the space.
+                  exec 9>> /dumps/.lock
+                  if ! flock -w 1200 9; then
+                    echo "FATAL: another dump has held the lock for 20 minutes, nothing started"; exit 1
+                  fi
                   STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-                  STAGE="/dumps/.staging-${STAMP}"
+                  STAGE=""
                   FINAL="/dumps/${STAMP}"
                   WORK="$(mktemp -d)" # one named pipe, no data
                   trap '[ -z "$STAGE" ] || rm -rf "$STAGE"; rm -rf "$WORK"' EXIT
@@ -222,7 +230,9 @@ spec:
                   }
                   # What the drill compares: how many realms and clients the live database has. Nothing without tables.
                   tally() {
-                    if [ "$(sql -d identity -c "select to_regclass('public.client') is not null")" = t ]; then
+                    local has # an assignment, not a test: a query that fails must end the run
+                    has="$(sql -d identity -c "select to_regclass('public.client') is not null")"
+                    if [ "$has" = t ]; then
                       sql -d identity -c "select (select count(*) from public.realm) || ' realms, '
                         || (select count(*) from public.client) || ' clients'"
                     fi
@@ -272,7 +282,8 @@ spec:
                   # would be all there is. If that one is damaged, or already has the fault to go back from, nothing is
                   # left. The rename makes the sweep above finish a removal that was killed.
                   while [ "$AVAIL_MB" -lt 4096 ]; do
-                    if [ "$(complete | wc -l)" -le 2 ]; then
+                    have="$(complete | wc -l)"
+                    if [ "$have" -le 2 ]; then
                       echo "FATAL: under 4 GiB free with two or fewer complete dumps, nothing started"; exit 1
                     fi
                     old="$(complete | sed -n 1p)"
@@ -282,7 +293,7 @@ spec:
                     AVAIL_MB="$(free_mb)"
                     echo "    free: ${AVAIL_MB} MiB"
                   done
-                  mkdir "$STAGE"
+                  STAGE="$(mktemp -d "/dumps/.staging-${STAMP}-XXXXXX")"
 
                   # Roles and their settings. No password is in it, which also is why no superuser is needed.
                   pg_dumpall --globals-only --no-role-passwords | seal "$STAGE/globals.sql.sops"
@@ -302,7 +313,8 @@ spec:
                       AFTER="$(tally)"
                       printf '%s\n' "$BEFORE" "$AFTER" | seal "$STAGE/counts.sops"
                     fi
-                    echo "    $db: $(stat -c %s "$STAGE/$db.dump.sops") bytes, encrypted"
+                    size="$(stat -c %s "$STAGE/$db.dump.sops")"
+                    echo "    $db: $size bytes, encrypted"
                   done <<< "$NAMES"
 
                   # Publish: checksums, the marker, then one rename.
@@ -319,7 +331,8 @@ spec:
                   complete | head -n -"$KEEP" | while IFS= read -r old; do
                     echo "    removing $old"; rm -rf "$old"
                   done
-                  echo "    free after: $(free_mb) MiB"
+                  AVAIL_MB="$(free_mb)"
+                  echo "    free after: ${AVAIL_MB} MiB"
                   echo "DUMP_OK ${FINAL}"
               env:
                 # Both are written into every dump: a later change here counts for new dumps only.

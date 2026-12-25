@@ -3543,7 +3543,8 @@ Alerts:
 - `SpecpulseIdentityPgDumpStale`: no dump has succeeded for 26 hours.
 - `SpecpulseIdentityPgDumpFailed`: the newest scheduled dump failed. A failed dump by hand raises only `KubeJobFailed`.
 - `SpecpulseIdentityPgDrillStale`: no restore drill has passed for 8 days.
-- `VeleroSpecpulseIdentityBackupStale`: the dumps have not left their volume for 36 hours.
+- `VeleroSpecpulseIdentityBackupStale`: Velero has not copied the dumps' volume for 36 hours. It reads the copy of the
+  volume itself, not the schedule's success: a backup that found no holder also says `Completed`.
 
 ### Run an identity dump by hand
 
@@ -3561,7 +3562,8 @@ It succeeded only if `wait` answers `condition met` **and** the last line of the
 failed Job leaves `wait` standing until its timeout, so look at the log from a second terminal. It counts as one of the
 7 and so removes the oldest. Keep the name's form: the offline backup's check of the namespace's pods knows ended dumps
 by it. A dump that runs during an offline capture makes it refuse, so start no capture between 22:25 and the end of
-the night's dump.
+the night's dump. Two dumps never run at once: the second waits up to 20 minutes for the first, then fails with
+`FATAL: another dump has held the lock` and has changed nothing.
 
 ### The restore drill
 
@@ -3574,8 +3576,8 @@ The last line of its log says how it ended:
 
 - `DRILL_OK <time>`: passed. If somebody signed up since the dump, the line before says that live has changed: the dump
   is then compared with the numbers that were live when it was made, which it holds.
-- `no dump yet: nothing to drill`: also a success, before the first dump only. The first drill after it is the proof.
-- Anything else: failed. `SpecpulseIdentityPgDrillStale` fires when no drill has passed for 8 days.
+- Anything else: failed, also when there is no dump yet (`FATAL: no complete dump`). `SpecpulseIdentityPgDrillStale`
+  fires when no drill has passed for 8 days.
 
 **The offline backup and the drill keep apart.** `just sp-backup` refuses to run beside the drill's pod. That backup has
 no fixed window: it is started by hand. So start none between Sunday 22:25 and Monday 01:15 UTC, and let none run into

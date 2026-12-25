@@ -99,16 +99,14 @@ spec:
               args:
                 - |
                   set -euo pipefail
+                  shopt -s inherit_errexit # in $( ) too
                   umask 077
                   PATH="$PATH:/usr/lib/postgresql/17/bin"
                   if [ -z "$DUMP" ]; then
                     DUMP="$(for d in /dumps/[0-9]*; do
                       if [ -f "$d/COMPLETE" ]; then printf '%s\n' "${d##*/}"; fi; done | sort | tail -n 1)"
                   fi
-                  if [ -z "$DUMP" ] && [ ! -e /dumps/.application-data ]; then
-                    echo "no dump yet: nothing to drill"
-                    exit 0
-                  fi
+                  # Without a dump the drill fails: a success here would tell the alert that a restore was proven.
                   case "$DUMP" in ''|*[!0-9TZ]*) echo "FATAL: no complete dump, or a bad name"; exit 1 ;; esac
                   echo "=== $MODE ${DUMP} ==="
                   [ -f "/dumps/$DUMP/COMPLETE" ] || { echo "FATAL: this dump is not complete"; exit 1; }
@@ -141,7 +139,8 @@ spec:
 
                   if [ "$MODE" = load ]; then
                     load identity_restored
-                    echo "LOAD_OK ${DUMP}: $(count identity_restored)"
+                    GOT="$(count identity_restored)" # on a line of its own: inside echo, a failed query would be lost
+                    echo "LOAD_OK ${DUMP}: $GOT"
                     exit 0
                   fi
                   [ "$MODE" = drill ] || { echo "FATAL: MODE is drill or load"; exit 1; }
