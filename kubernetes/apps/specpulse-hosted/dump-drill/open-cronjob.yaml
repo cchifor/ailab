@@ -1,0 +1,165 @@
+# Opens a nightly dump of the identity database with R1 (r1-eso.yaml). Two uses, both started by hand and both in
+# docs/runbooks/specpulse-hosted.md, "Nightly dump of the identity database":
+#   MODE=drill  (as it stands here) restores a dump into a scratch database, compares the numbers of realms and of
+#               clients with the live database, and drops the scratch database.
+#   MODE=load   loads a dump into the new database `identity_restored` of the live server, for a real restore.
+#
+# A CronJob that is suspended for ever, not a Job: a Job in Git would run at the merge, before any dump exists, and
+# again after every change of its text. Here Git holds the text, and `kubectl create job --from` starts one run.
+#
+# The drill's scratch database is in a server of its own, inside this pod and in memory. So the drill needs no right to
+# make a database on the live server, leaves nothing there when it is killed, and no disk ever holds plaintext.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: sp-identity-pg-open
+  namespace: specpulse-hosted
+spec:
+  schedule: "0 12 1 1 *" # never used
+  suspend: true
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 3600
+      ttlSecondsAfterFinished: 86400 # until it is gone, the offline backup refuses to run beside it, as it should
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: sp-identity-pg-open # networkpolicies.yaml admits this label to 5432
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          affinity:
+            podAffinity: # the dumps' volume is ReadWriteOnce: on the holder's node
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - labelSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: sp-identity-pg-dumps-holder
+                  topologyKey: kubernetes.io/hostname
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 26 # postgres in the CNPG image
+            runAsGroup: 26
+            fsGroup: 26
+            fsGroupChangePolicy: OnRootMismatch
+            seccompProfile: { type: RuntimeDefault }
+          initContainers:
+            - name: age # as in ../identity/pg-dump-cronjob.yaml: change both
+              image: registry.chifor.me/ailab/age@sha256:0000000000000000000000000000000000000000000000000000000000000000
+              command: ["cp", "/usr/local/bin/age", "/tools/age"]
+              resources:
+                requests: { cpu: 10m, memory: 16Mi }
+                limits: { memory: 32Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: { drop: ["ALL"] }
+              volumeMounts:
+                - { name: tools, mountPath: /tools }
+          containers:
+            - name: open
+              image: ghcr.io/cloudnative-pg/postgresql:17.11 # the server's own build: as ../identity/cnpg.yaml
+              command: ["/bin/bash", "-c"]
+              args:
+                - |
+                  set -euo pipefail
+                  umask 077
+                  PATH="$PATH:/usr/lib/postgresql/17/bin"
+                  if [ -z "$DUMP" ]; then
+                    DUMP="$(for d in /dumps/[0-9]*; do
+                      if [ -f "$d/COMPLETE" ]; then printf '%s\n' "${d##*/}"; fi; done | sort | tail -n 1)"
+                  fi
+                  case "$DUMP" in ''|*[!0-9TZ]*) echo "FATAL: no complete dump, or a bad name"; exit 1 ;; esac
+                  echo "=== $MODE ${DUMP} ==="
+                  [ -f "/dumps/$DUMP/COMPLETE" ] || { echo "FATAL: this dump is not complete"; exit 1; }
+                  ( cd "/dumps/$DUMP" && sha256sum -c SHA256SUMS )
+
+                  # A pipe, never a file.
+                  opened() { /tools/age -d -i /run/secrets/r1/identity "/dumps/$DUMP/identity.dump.age"; }
+                  # First the whole file, to nowhere: a wrong key or a damaged file ends here, before a server sees it.
+                  opened > /dev/null
+
+                  # One transaction, so an error anywhere leaves an empty database. PostgreSQL's messages can quote a
+                  # row (a signing key), and this log is collected: they stay in memory, only harmless ones are shown.
+                  load() {
+                    if ! opened | pg_restore --no-owner --no-privileges --single-transaction --exit-on-error \
+                      -d "$1" 2> /scratch/errors; then
+                      grep -E 'already exists$|does not exist$|permission denied|must be owner' /scratch/errors || true
+                      echo "FATAL: the restore failed, nothing was loaded"
+                      exit 1
+                    fi
+                  }
+                  count() {
+                    psql -XAtq -v ON_ERROR_STOP=1 -d "$1" -c \
+                      "select (select count(*) from public.realm) || ' realms, '
+                        || (select count(*) from public.client) || ' clients'"
+                  }
+
+                  if [ "$MODE" = load ]; then
+                    load identity_restored
+                    echo "LOAD_OK ${DUMP}: $(count identity_restored)"
+                    exit 0
+                  fi
+                  [ "$MODE" = drill ] || { echo "FATAL: MODE is drill or load"; exit 1; }
+
+                  # Before the restore, so that a refused login ends it early.
+                  LIVE="$(PGOPTIONS='-c default_transaction_read_only=on' count identity)"
+                  # From here on: the server in this pod, by its socket. No client can reach the live one by mistake.
+                  export PGHOST=/scratch PGUSER=postgres PGDATABASE=postgres
+                  unset PGPASSWORD
+                  initdb -D /scratch/pg -U postgres --auth=trust --encoding=UTF8 --locale=C > /dev/null
+                  trap 'pg_ctl -D /scratch/pg -m immediate stop > /dev/null 2>&1 || true' EXIT
+                  cat >> /scratch/pg/postgresql.conf <<'CONF'
+                  listen_addresses = ''
+                  unix_socket_directories = '/scratch'
+                  fsync = off
+                  shared_buffers = 64MB
+                  max_wal_size = 128MB
+                  max_parallel_maintenance_workers = 0
+                  CONF
+                  pg_ctl -D /scratch/pg -w -l /scratch/log start > /dev/null
+                  psql -XAtq -v ON_ERROR_STOP=1 -c "create database scratch template template0"
+                  load scratch
+                  GOT="$(count scratch)"
+                  psql -XAtq -v ON_ERROR_STOP=1 -c "drop database scratch"
+                  echo "    the dump: $GOT"
+                  echo "    live now: $LIVE"
+                  if [ "$GOT" != "$LIVE" ]; then
+                    echo "FATAL: the counts differ. Was a workspace made since the dump? Then dump by hand first."
+                    exit 1
+                  fi
+                  echo "DRILL_OK ${DUMP}"
+              env: # the runbook sets MODE and DUMP for a real restore
+                - { name: MODE, value: drill }
+                - { name: DUMP, value: "" } # empty: the newest complete one
+                - { name: PGHOST, value: sp-identity-pg-rw.specpulse-hosted.svc.cluster.local }
+                - name: PGUSER
+                  valueFrom: { secretKeyRef: { name: sp-identity-pg-app, key: username } }
+                - name: PGPASSWORD
+                  valueFrom: { secretKeyRef: { name: sp-identity-pg-app, key: password } }
+              resources:
+                requests: { cpu: 200m, memory: 512Mi }
+                limits: { memory: 3Gi } # the scratch volume counts in it
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: { drop: ["ALL"] }
+              volumeMounts:
+                - { name: dumps, mountPath: /dumps, readOnly: true }
+                - { name: tools, mountPath: /tools, readOnly: true }
+                - { name: r1, mountPath: /run/secrets/r1, readOnly: true }
+                - { name: scratch, mountPath: /scratch }
+          volumes:
+            - name: dumps
+              persistentVolumeClaim:
+                claimName: sp-identity-pg-dumps
+            - name: tools
+              emptyDir: {}
+            - name: scratch
+              emptyDir: { medium: Memory, sizeLimit: 2Gi } # plaintext: never on a disk
+            - name: r1
+              secret:
+                secretName: sp-identity-dump-r1
+                defaultMode: 288 # 0440, decimal on purpose: YAML parsers disagree on a leading-zero octal
