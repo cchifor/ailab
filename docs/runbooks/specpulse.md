@@ -1290,6 +1290,122 @@ a **fresh SQLite connection** to verify each installed file.
    upload was retained. The #163 binary paired with the newer script also refused a restore
    cleanly while remaining able to take a routine backup.
 
+## PostgreSQL instance
+
+`specpulse-pg` is a PostgreSQL server for this site (application issue #168). **Nothing uses it yet.** The site stays on
+SQLite in `/data/specpulse.db`, no manifest of the application names the server, and the application's NetworkPolicy
+admits no connection to it. The cutover is a later change.
+
+With a nightly dump, a loss of the instance loses up to a day of data. That is the same class as today's daily backup of
+the SQLite file. Hourly dumps are a later option.
+
+| What | Where |
+|---|---|
+| Server | `pg-cluster.yaml`: CloudNativePG `Cluster` `specpulse-pg`, namespace `specpulse`, **one** instance, no standby and no failover. 40Gi on `qnap-iscsi`, 2Gi memory. |
+| Database | `specpulse`, encoding UTF8, collation and character type C. The application refuses any other. |
+| Owner's role | `specpulse_owner`, for migrations and the dump. The operator generates its password into the Secret `specpulse-pg-app`. In spite of its name, that Secret is **not** the application's. |
+| Application's role | `specpulse_app`. Its password is in the Secret `specpulse-pg-role-app` (`specpulse-pg-role-app.sops.yaml`: type `kubernetes.io/basic-auth`, label `cnpg.io/reload: "true"`, keys `username`, which must be `specpulse_app`, and `password`). It has no right on any table until the application's migration gives it. |
+| Network | `pg-networkpolicies.yaml`: the application and the dump on 5432, the CNPG operator on 8000, Prometheus on 9187. Nothing else. |
+| Dumps | `pg-dump-cronjob.yaml`: nightly at 23:00 UTC, the newest 7 complete ones, on the volume `specpulse-pg-dumps` (20Gi). Velero's daily copies that volume at 02:00 and `rclone-offsite` takes it off site at 04:00. Velero skips the server's own volume. |
+
+**Never raise `instances` alone.** The application is opened for a server without a standby. A standby needs an
+application step and more network rules.
+
+### Check that it is healthy
+
+```sh
+kubectl --context admin@ai -n specpulse get cluster specpulse-pg
+kubectl --context admin@ai -n specpulse get cluster specpulse-pg -o jsonpath='{.status.managedRolesStatus}{"\n"}'
+pod=$(kubectl --context admin@ai -n specpulse get pod -l cnpg.io/cluster=specpulse-pg,cnpg.io/instanceRole=primary -o name); echo "$pod"
+kubectl --context admin@ai -n specpulse exec -i "$pod" -c postgres -- psql -X -At <<'SQL'
+SELECT datname, pg_encoding_to_char(encoding), datcollate, datctype, datlocprovider, pg_get_userbyid(datdba)
+  FROM pg_database WHERE datname = 'specpulse';
+SELECT count(*) || ' physical slots' FROM pg_replication_slots WHERE slot_type = 'physical' AND NOT temporary;
+SELECT rolname, rolcanlogin, rolconnlimit FROM pg_roles WHERE rolname LIKE 'specpulse%' ORDER BY 1;
+SELECT datname, pg_size_pretty(pg_database_size(datname)) FROM pg_database WHERE NOT datistemplate;
+SQL
+kubectl --context admin@ai -n specpulse exec "$pod" -c postgres -- df -h /var/lib/postgresql/data
+```
+
+- The cluster shows 1 instance, 1 ready, `Cluster in healthy state`.
+- `specpulse_app` is under `reconciled`. Under `cannotReconcile`, or absent: the Secret `specpulse-pg-role-app` is
+  missing, or its `username` is another name.
+- The queries print `specpulse|UTF8|C|C|c|specpulse_owner`, then `0 physical slots`, then `specpulse_app|t|80` and
+  `specpulse_owner|t|-1`. With any other first line or a slot, do not cut over: the application would refuse it.
+
+Alerts:
+
+- `SpecpulsePostgresPodCountLow`: the instance has not been ready for 10 minutes, or is gone.
+- `CNPGVolumeNearlyFull`: its volume is over 85% full.
+- `PostgresMetricsMissing` and `PostgresMetricsTargetDown`: it runs, but its metrics do not arrive.
+- The stock `KubeJobFailed`: a dump failed. **No alert watches the age of the newest dump**, so a dump that never started
+  raises nothing. Look at the newest directory now and then:
+  `kubectl --context admin@ai -n specpulse exec deploy/specpulse-pg-dumps-holder -- ls /dumps`.
+
+### Run a dump by hand, before a release that carries a migration
+
+```sh
+job=specpulse-pg-dump-hand-$(date -u +%Y%m%d%H%M%S)
+kubectl --context admin@ai -n specpulse create job --from=cronjob/specpulse-pg-dump "$job"
+kubectl --context admin@ai -n specpulse wait --for=condition=complete --timeout=60m "job/$job"
+kubectl --context admin@ai -n specpulse logs "job/$job"
+```
+
+It succeeded only if `wait` answers `condition met` **and** the last line of the log is `DUMP_OK /dumps/<time>`. A failed
+Job leaves `wait` standing until its timeout, so look at the log from a second terminal. After any other end, do not
+merge the release: nothing was published, and the older dumps are untouched.
+
+Then check the files, and note the directory's name in the pull request:
+
+```sh
+kubectl --context admin@ai -n specpulse exec deploy/specpulse-pg-dumps-holder -- \
+  sh -c 'cd /dumps/<time> && cat COMPLETE && sha256sum -c SHA256SUMS && ls -l'
+```
+
+A dump by hand counts as one of the 7 and so removes the oldest. It is off the volume only after the next Velero daily.
+
+### Restore a dump into a new database
+
+**Forbidden: `pg_restore --clean`, or any load into the database that the dump came from.** The application's gate knows a
+restored database by the server and the database it was opened in. In the same database both still match, so it would
+admit the old state without a word: ended sessions, revoked keys and spent budget would be valid again. Always load into
+a **new** database. The old one stays until the owner says otherwise.
+
+1. Stop the application, and check that the volume has room for a second copy (`df` above).
+2. Check the dump (`COMPLETE` and `SHA256SUMS`, as above).
+3. Make the new database. Its name has letters, digits, `_` and `-` only, or the nightly dump fails on it:
+
+   ```sh
+   kubectl --context admin@ai -n specpulse exec -i "$pod" -c postgres -- psql -X -v ON_ERROR_STOP=1 <<'SQL'
+   CREATE DATABASE specpulse_r1 OWNER specpulse_owner TEMPLATE template0 ENCODING 'UTF8' LOCALE_PROVIDER libc LOCALE 'C';
+   SQL
+   ```
+
+4. Load it. It is one transaction: it ends with exit 0, or nothing was loaded.
+
+   ```sh
+   set -o pipefail
+   kubectl --context admin@ai -n specpulse exec deploy/specpulse-pg-dumps-holder -- cat /dumps/<time>/specpulse.dump |
+     kubectl --context admin@ai -n specpulse exec -i "$pod" -c postgres -- pg_restore --no-owner --no-privileges \
+       --role=specpulse_owner --single-transaction --exit-on-error -d specpulse_r1; echo "exit $?"
+   ```
+
+5. The load brings no rights, on purpose. The application's own `migrate`, run as the owner with the roles named, gives
+   them again. How it is run here comes with the cutover's change.
+6. > **PLACEHOLDER, to be completed by the cutover's change: after a restore, the product needs one step as the owner.**
+   >
+   > ```sql
+   > BEGIN; SELECT sp.write_gate(5000); SELECT sp.admit_reconciled(); COMMIT;
+   > ```
+   >
+   > Until then the application refuses the database. **Every sign-in and key ends with it:** people sign in again, and
+   > keys are issued again.
+
+7. Point the application at the new name in Git, and start it.
+
+If the whole server is lost, the manifests make an empty one with the same roles. Restore into it in the same way, with
+the dumps from `specpulse-pg-dumps` or, if that volume is lost too, from Velero.
+
 ## Preflight counts before the PostgreSQL design is fixed
 
 Run this once. The two counts (`scripts/specpulse-preflight/`) only read, and print counts with table and column names:

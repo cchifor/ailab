@@ -1,0 +1,101 @@
+# specpulse-pg: the private site's own PostgreSQL server, ONE CloudNativePG instance (application issue #168).
+# NOTHING USES IT YET: the site stays on SQLite, and its NetworkPolicy (manifests.yaml) admits no egress to it. The
+# cutover is a later change. docs/runbooks/specpulse.md, "PostgreSQL instance".
+#
+# One instance, on the owner's word: no standby and no failover. The way back from a lost volume is the nightly dump
+# (pg-dump-cronjob.yaml). Not a database on infra-pg, so that a restore or a full volume here never touches Gitea.
+# Operator 1.30.1 and the image are those of specpulse-hosted/identity/cnpg.yaml, which has the lessons this file
+# follows. As there, there is no `Database` resource: bootstrap.initdb makes the one database, once.
+#
+# With one instance a node drain or an image change is an outage of about a pod restart, as for the site's own pod.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: specpulse-pg
+  namespace: specpulse
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled # the stored data must survive any Git change
+spec:
+  instances: 1
+  imageName: ghcr.io/cloudnative-pg/postgresql:17.11 # pg-dump-cronjob.yaml uses the same one: change both together
+  # `supervised` waits for a person to switch over to a standby, and there is none.
+  primaryUpdateStrategy: unsupervised
+  # The operator's budget for a primary allows no eviction, because it expects to switch over first. Without a standby
+  # it would only block every drain of the node.
+  enablePDB: false
+  # `replicationSlots` stays at the operator's default ON PURPOSE. By default the operator makes one permanent physical
+  # slot per STANDBY, so none here. The application is opened with "0 standbys" and refuses that while the server has a
+  # permanent physical slot (sp.refuse_zero in its 15_sp_state.sql). Were the slots switched off, a second instance
+  # added later would go unnoticed by that guard. So: never raise `instances` alone, and make no physical slot by hand.
+  inheritedMetadata:
+    labels:
+      # Velero skips a volume whose claim has this label (backup/velero/volume-policy.yaml). A file copy of a running
+      # data directory is no consistent backup; the dumps are, and Velero takes those.
+      ailab.io/velero-skip: always
+  storage:
+    # Data and WAL share this volume (walStorage cannot be added later). The SQLite file was 4.14 GB on 2026-12-24.
+    # Its size on PostgreSQL is not measured; 8 GB is assumed. A restore goes into a NEW database beside the old one, so
+    # two copies must fit: 2 x 8 + about 3 GB of WAL = 19 GB, about half. CHECK BEFORE THE CUTOVER against the size of
+    # the rehearsal's database. Expansion is online and one-way; never lower this number.
+    size: 40Gi
+    storageClass: qnap-iscsi
+  resources:
+    requests: { cpu: 250m, memory: 2Gi }
+    # req=lim on memory. The limit also bounds the page cache, which a too small one leaves cold (infra-pg,
+    # 2026-08-05). 2Gi is an estimate for a database of 4 to 8 GB with one web process and one analysis at a time.
+    limits: { memory: 2Gi }
+  postgresql:
+    parameters:
+      shared_buffers: 512MB # a quarter of the memory; the default is 128MB
+      # Fewer checkpoints during the load at the cutover. A soft target, not a bound: pg_wal can pass it.
+      max_wal_size: 2GB
+      wal_compression: zstd
+      # The application's own budget (its ADR 0030): 40 connections at the cutover, 79 later, of 100. The operator's
+      # default is 100 too; it is written out because that budget depends on it.
+      max_connections: "100"
+  bootstrap:
+    initdb:
+      database: specpulse
+      # Owns the schema and runs the migrations. No `secret:`, so the operator generates the password into the Secret
+      # `specpulse-pg-app`. That name is the operator's: it holds the OWNER, not the application's role below.
+      owner: specpulse_owner
+      # The application orders and compares text by its bytes, as SQLite does, and refuses any other database
+      # (application ADR 0030, "Decision"; the check is at the top of its 0038_baseline/20_schema.sql). Fixed at
+      # creation: a wrong value means a new cluster.
+      encoding: UTF8
+      localeCollate: C
+      localeCType: C
+      # Finds damage on the volume. No standby has a second copy, and it is chosen at creation.
+      dataChecksums: true
+  managed:
+    roles:
+      # What the web process and the worker sign in as. It gets no right here: the application's `migrate --app-role`
+      # gives them, and it refuses a database where a role has a membership or an attribute beyond its list. So no
+      # `inRoles`, and no pg_read_all_data or bypassrls as infra-pg's dump role has.
+      - name: specpulse_app
+        ensure: present
+        login: true
+        superuser: false
+        createdb: false
+        createrole: false
+        replication: false
+        bypassrls: false
+        connectionLimit: 80 # application ADR 0030: a leak ends here and not at max_connections
+        passwordSecret:
+          name: specpulse-pg-role-app # specpulse-pg-role-app.sops.yaml, which the operator adds
+---
+# monitoring.enablePodMonitor stays off: the generated one lacks the `release` label that Prometheus selects.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  # NOT named `specpulse-pg`: with enablePodMonitor off, the operator deletes a PodMonitor of the cluster's own name.
+  name: specpulse-pg-metrics
+  namespace: specpulse
+  labels:
+    release: kube-prometheus-stack
+spec:
+  selector:
+    matchLabels:
+      cnpg.io/cluster: specpulse-pg
+  podMetricsEndpoints:
+    - port: metrics # the instance's exporter, 9187
