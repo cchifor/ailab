@@ -1,0 +1,13 @@
+# The Workbricks release namespace (ADR 0051). The image signer runs here as a Job, never as a
+# service. Pod Security `restricted`. Deliberately NOT labelled workbricks/cell=c1: the cell's
+# reconciler has no RoleBinding here, and the cell's image admission policy is about the cell's
+# images, not the signer's.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: workbricks-release
+  labels:
+    workbricks/release: "true"
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted

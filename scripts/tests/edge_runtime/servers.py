@@ -11,6 +11,9 @@ with a Location and a Set-Cookie carrying fixed sentinels (REPLY_SENTINELS), the
 callback's answer, so the harness can assert they reach the client and never the proxy's logs.
 `X-Test-Reply: no-store` / `cacheable` answer with that Cache-Control, and every answer carries
 X-Test-Seq, a per-server counter, so two identical requests are seen to reach the backend twice.
+`X-Test-Reply: upgrade` answers 101 Switching Protocols (Upgrade: websocket) with the same Set-Cookie and
+X-Test-Cookie naming whether a Cookie header arrived, then closes: a 101 has no echo body, so the harness reads what
+reached the backend from that header.
 
 The auth stand-in answers by the request's `X-Test-Auth` header:
   allow -> 200 with Remote-* identity headers. Remote-Name carries what the auth service itself
@@ -48,6 +51,16 @@ class Echo(BaseHTTPRequestHandler):
                            "body": received.decode(errors="replace")}).encode()
         reply = self.headers.get("X-Test-Reply")
         if reply == "reset":
+            self.close_connection = True
+            return
+        if reply == "upgrade":
+            self.send_response(101)
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Set-Cookie", f"sp_session={REPLY_SENTINELS[2]}; Path=/; Secure; HttpOnly")
+            self.send_header("X-Test-Cookie", "present" if "Cookie" in self.headers else "absent")
+            self.end_headers()
+            self.wfile.flush()
             self.close_connection = True
             return
         if reply == "interrupt":

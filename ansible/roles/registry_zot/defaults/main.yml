@@ -128,6 +128,8 @@ registry_zot_manage_ufw: true
 # require — proven end-to-end by cchifor/platform's scripts/ci/verify-registry-mirror.sh.
 # Prefix layering (config.json.j2): quay.io (keycloak/**) and mcr (playwright*) keep SPECIFIC
 # prefixes and are listed FIRST; docker.io is listed LAST with the explicit allowlist below.
+# registry.k8s.io carries ONE repository, agent-sandbox/agent-sandbox-controller (ADR 0050: the cluster pulls
+# the controller as registry.chifor.me/agent-sandbox/agent-sandbox-controller@sha256:..., never upstream).
 # See docs/decisions/0014-registry-pull-through-cache.md.
 #
 # docker.io is an ALLOWLIST, NEVER "**" (ailab#420; recurred 2026-09-26). A "**" catch-all also

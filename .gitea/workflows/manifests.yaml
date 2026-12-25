@@ -226,6 +226,15 @@ jobs:
           bash scripts/tests/test-strive-pg-harness-bootstrap.sh
           bash scripts/tests/test-strive-pg-harness-provision.sh
 
+      # The same for the transit key of hosted SpecPulse's identity dumps and its two roles (created once, never
+      # changed, one role encrypts only and the other decrypts only, drift cleared or refused), and its manifest.
+      - name: identity dump key - OpenBao provision under its Job image
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest scripts.tests.test_sp_identity_dump_key
+          bash scripts/tests/test-sp-identity-dump-provision.sh
+
       # The Relay worker budget ledger's activation (docs/runbooks/relay-worker-budget-authority.md):
       # its OpenBao provision script under the Job's image against a real `bao server -dev` (two
       # policies + two k8s-auth roles, NO KV document, operator documents untouched, least privilege,
