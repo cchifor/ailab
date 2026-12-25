@@ -178,25 +178,31 @@ before the next analysis ends:
     ends in it, so its line says `not observed` before and after and no line
     is expected to change. The author read this on 25 December 2026 as the
     viewer, on **Iterations** with **All time**.
-- At least one line that had `forecast 0 | score 0` in the noted output has a
-  number above 0 after `forecast` and a number above 0 after `score`. The data
-  is the same, so only the new rule can give both. This is the proof that the
-  new rule runs and that a score comes of it: a forecast alone is not enough.
-  Such a line is one that says `outside the mean`, or one that says
-  `in the mean` and has a line that does not within the two before it. The
-  second measured iteration is one too: it has only one iteration before it.
+- The new rule has two halves. Each is proven by a line that had
+  `forecast 0 | score 0` in the noted output and has a number above 0 after
+  `forecast` and after `score` now. The data is the same, so only the new rule
+  can give both, and a forecast alone is not enough.
+  - A partial iteration or one with a warning keeps its score: the line is one
+    that says `outside the mean`.
+  - One usable iteration is enough for a forecast: the line is one that says
+    `in the mean` and has a line that does not within the two before it. The
+    second measured iteration is such a line too: it has only one before it.
+
+  Each half that the noted output has such a line for must show. Name in the
+  pull request a half that it has no line for: that half is then not verified
+  on this site's data.
 - No line has a smaller number after `forecast` or `score` than before, and
   the number after `mean` is not smaller.
 - The first line that has a number above 0 after `delivery` still has
   `forecast 0`: nothing earlier exists to forecast it from.
 
-When the second point does not hold, the roll is not proven. Do not call it
-done: tell the owner of #229 with the two outputs, which hold counts only.
-Three readings say that the data could not prove it, and the owner then reads
-the page:
+When a half does not show, the roll is not proven. Do not call it done: tell
+the owner of #229 with the two outputs, which hold counts only. Three readings
+say that the data could not prove that half, and the owner then reads the
+page:
 
-- no line but the first measured iteration had `forecast 0` in the noted
-  output: nothing was missing, so nothing can appear;
+- the noted output has no line of that half's kind with `forecast 0`, the
+  first measured iteration apart: nothing was missing, so nothing can appear;
 - a line keeps `forecast 0` and neither of the two lines before it says
   `in the mean`. A forecast leaves out an iteration that was not observed, a
   partial one and one with a gap or without full credit. The count cannot
