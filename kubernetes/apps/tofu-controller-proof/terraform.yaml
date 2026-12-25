@@ -3,7 +3,7 @@ apiVersion: infra.contrib.fluxcd.io/v1alpha2
 kind: Terraform
 metadata:
   name: noop-proof
-  namespace: tofu-controller
+  namespace: tofu-controller-proof
   labels:
     app.kubernetes.io/part-of: tofu-controller
 spec:
@@ -12,6 +12,9 @@ spec:
   # approval left in place would also approve a later plan. Never `auto` and never a shortened id: the controller
   # accepts any prefix (scripts/tests/test_tofu_controller.py refuses both).
   approvePlan: ""
+  # THE DURABLE STOP, by a reviewed commit: with `true` the controller neither plans nor applies this object. A stop by
+  # hand comes first and does not last (runbook, "Stop it"). Written out, so Flux owns the field.
+  suspend: false
   interval: 1h # a new plan, and so a drift check, every hour
   retryInterval: 5m
   sourceRef:
@@ -22,7 +25,8 @@ spec:
   storeReadablePlan: human
   # Deleting this object forgets the module; it never runs a destroy.
   destroyResourcesOnDeletion: false
-  # State: Secret tfstate-default-noop-proof in this namespace, encrypted by TF_ENCRYPTION below.
+  # State: Secret tfstate-default-noop-proof in this namespace, encrypted by TF_ENCRYPTION below. The runner may write
+  # that name and no other (rbac.yaml and admission.yaml of the controller unit), so the two change together.
   backendConfig:
     inClusterConfig: true
     secretSuffix: noop-proof

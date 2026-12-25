@@ -1,14 +1,25 @@
-# Default deny for the namespace, then exactly what the two pods open (read in the v0.17.0 sources).
+# Default deny for both namespaces, then exactly what the two pods open (read in the v0.17.0 sources).
 #   controller -> kube-apiserver, source-controller:9090 (the artifact), runner:30000 (gRPC, mTLS), CoreDNS
 #   runner     -> kube-apiserver (state, plan, lock), CoreDNS;   runner <- controller:30000
 # No internet, no Proxmox, no OpenBao, no registry (the kubelet pulls), no notification-controller, no metrics
 # ingress. The kubelet's probes come from the node, which Cilium always admits. The proof module has no
-# provider, so its runner needs nothing more; a workspace that does brings its own rules in its own namespace.
+# provider, so its runner needs nothing more; a workspace that does brings its own rules in its own namespaces.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: default-deny
   namespace: tofu-controller
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: tofu-controller-proof
   labels:
     app.kubernetes.io/part-of: tofu-controller
 spec:
@@ -32,7 +43,8 @@ spec:
           podSelector: { matchLabels: { app: source-controller } }
       ports: [{ port: 9090, protocol: TCP }]
     - to:
-        - podSelector: { matchLabels: { app.kubernetes.io/name: tf-runner } }
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: tofu-controller-proof } }
+          podSelector: { matchLabels: { app.kubernetes.io/name: tf-runner } }
       ports: [{ port: 30000, protocol: TCP }]
     - to:
         - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
@@ -43,7 +55,7 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: tf-runner
-  namespace: tofu-controller
+  namespace: tofu-controller-proof
   labels:
     app.kubernetes.io/part-of: tofu-controller
 spec:
@@ -52,7 +64,8 @@ spec:
   policyTypes: [Ingress, Egress]
   ingress:
     - from:
-        - podSelector:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: tofu-controller } }
+          podSelector:
             matchLabels: { app.kubernetes.io/name: tofu-controller, app.kubernetes.io/instance: tofu-controller }
       ports: [{ port: 30000, protocol: TCP }]
   egress:
@@ -72,8 +85,24 @@ metadata:
     app.kubernetes.io/part-of: tofu-controller
 spec:
   endpointSelector:
-    matchExpressions:
-      - { key: app.kubernetes.io/name, operator: In, values: [tofu-controller, tf-runner] }
+    matchLabels: { app.kubernetes.io/name: tofu-controller, app.kubernetes.io/instance: tofu-controller }
+  egress:
+    - toEntities: [kube-apiserver]
+      toPorts:
+        - ports:
+            - { port: "443", protocol: TCP }
+            - { port: "6443", protocol: TCP }
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: kube-apiserver-egress
+  namespace: tofu-controller-proof
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+spec:
+  endpointSelector:
+    matchLabels: { app.kubernetes.io/name: tf-runner }
   egress:
     - toEntities: [kube-apiserver]
       toPorts:

@@ -1,37 +1,46 @@
 # OpenBao -> ESO delivery of the client-side state encryption: af/tofu-controller/state-encryption, field
-# `passphrase`, generated in the vault by openbao-provision-job.yaml. The estate's usual four objects.
-# The rendered Secret is excluded from backups; the state Secrets are not, and are ciphertext.
+# `passphrase`, generated in the vault by openbao-provision-job.yaml.
+# The rendered Secret is excluded from backups; the state Secret is not, and is ciphertext. In the cluster the two sit
+# in one namespace, so this protects a COPY of the state, not the state from a reader of this namespace's Secrets (ADR
+# 0052). If the document disappears from the vault, the last rendered Secret stays (ESO's default deletionPolicy, Retain).
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: tofu-controller-state-eso
-  namespace: tofu-controller
+  namespace: tofu-controller-proof
   labels:
     app.kubernetes.io/part-of: tofu-controller
 automountServiceAccountToken: false # ESO mints its own token
 ---
-# Only its ca.crt is used: the CA that signed OpenBao's server certificate.
-apiVersion: cert-manager.io/v1
-kind: Certificate
+# The public CA that signed OpenBao's server certificate, the same bytes as
+# ansible/roles/openbao_agent/files/ailab-root-ca.crt (test_tofu_controller.py compares them). Not the usual throwaway
+# Certificate of ClusterIssuer ailab-ca: its Secret would put a private key with a certificate of the estate's own CA in
+# the namespace whose Secrets module code can read.
+apiVersion: v1
+kind: ConfigMap
 metadata:
-  name: tofu-controller-openbao-ca
-  namespace: tofu-controller
+  name: openbao-ca
+  namespace: tofu-controller-proof
   labels:
     app.kubernetes.io/part-of: tofu-controller
-spec:
-  secretName: tofu-controller-openbao-tls
-  duration: 8760h
-  renewBefore: 720h
-  commonName: openbao-ca-ref
-  dnsNames: ["openbao-ca-ref.tofu-controller.svc"]
-  privateKey: { algorithm: ECDSA, size: 256 }
-  issuerRef: { name: ailab-ca, kind: ClusterIssuer, group: cert-manager.io }
+data:
+  ca.crt: |
+    -----BEGIN CERTIFICATE-----
+    MIIBdDCCARqgAwIBAgIUJQrYpVSKOXi3XStpfcHEXtpP9XYwCgYIKoZIzj0EAwIw
+    GDEWMBQGA1UEAxMNYWlsYWItcm9vdC1jYTAeFw0yNjA2MTgxNjAxMjZaFw0zNjA2
+    MTUxNjAxMjZaMBgxFjAUBgNVBAMTDWFpbGFiLXJvb3QtY2EwWTATBgcqhkjOPQIB
+    BggqhkjOPQMBBwNCAAQ5S+4Id3d76XxAMxGnNGAsx5wwTEBy7/bbDB5xNzmd1EB+
+    /3QtzTwE+UKKzwrd1tX0bt5zShY0ppiFKAIBAgqio0IwQDAOBgNVHQ8BAf8EBAMC
+    AqQwDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4EFgQUdQVfmgnDuh5At8rquET8Kvit
+    CiowCgYIKoZIzj0EAwIDSAAwRQIhANZLA7YR4GUeTHkk5CoMJ2plHbuZgKXb3mSe
+    f2OXnY3hAiA+pOE9+1E+RlQ/8nAhlqXXqOoNgo84sYR9LlGPtPvA1A==
+    -----END CERTIFICATE-----
 ---
 apiVersion: external-secrets.io/v1
 kind: SecretStore
 metadata:
   name: tofu-controller-state
-  namespace: tofu-controller
+  namespace: tofu-controller-proof
   labels:
     app.kubernetes.io/part-of: tofu-controller
 spec:
@@ -45,13 +54,13 @@ spec:
           mountPath: kubernetes
           role: af-app-tofu-controller-state
           serviceAccountRef: { name: tofu-controller-state-eso }
-      caProvider: { type: Secret, name: tofu-controller-openbao-tls, key: ca.crt }
+      caProvider: { type: ConfigMap, name: openbao-ca, key: ca.crt }
 ---
 apiVersion: external-secrets.io/v1
 kind: ExternalSecret
 metadata:
   name: tofu-controller-state-encryption
-  namespace: tofu-controller
+  namespace: tofu-controller-proof
   labels:
     app.kubernetes.io/part-of: tofu-controller
 spec:

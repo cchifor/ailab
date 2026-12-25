@@ -40,14 +40,30 @@ spec:
     crds: CreateReplace
   upgrade:
     crds: CreateReplace
+  # THE WATCHED NAMESPACE IS NOT THE CONTROLLER'S OWN (namespace.yaml says why). With `watchAllNamespaces: false` the
+  # controller watches $RUNTIME_NAMESPACE (cmd/manager/main.go), which the chart always sets to the pod's own namespace.
+  # The chart has no value for it, and `extraEnv` would put a second variable of the same name next to it, so the
+  # rendered one is replaced. Its lease stays in the pod's own namespace. `test` fails the release, and nothing is
+  # installed, if a new chart moves the variable.
+  postRenderers:
+    - kustomize:
+        patches:
+          - target: { kind: Deployment, name: tofu-controller }
+            patch: |
+              - op: test
+                path: /spec/template/spec/containers/0/env/0/name
+                value: RUNTIME_NAMESPACE
+              - op: replace
+                path: /spec/template/spec/containers/0/env/0
+                value: { name: RUNTIME_NAMESPACE, value: tofu-controller-proof }
   values:
-    # THIS NAMESPACE AND NOTHING ELSE. With `true` (the chart default) the controller's cache lists every
-    # Secret of the cluster, so it needs a ClusterRole that reads them all. With `false` it is confined to its
-    # own namespace and the Roles of rbac.yaml are enough.
+    # ONE NAMESPACE AND NOTHING ELSE. With `true` (the chart default) the controller's cache lists every
+    # Secret of the cluster, so it needs a ClusterRole that reads them all. With `false` it is confined to
+    # $RUNTIME_NAMESPACE and the Roles of rbac.yaml are enough.
     watchAllNamespaces: false
     allowCrossNamespaceRefs: false
     rbac:
-      create: false # rbac.yaml: two namespaced Roles instead of the chart's three ClusterRoles
+      create: false # rbac.yaml: namespaced Roles instead of the chart's three ClusterRoles
     runner:
       image:
         repository: registry.chifor.me/flux-iac/tf-runner

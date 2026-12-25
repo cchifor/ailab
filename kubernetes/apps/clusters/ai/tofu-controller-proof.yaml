@@ -15,9 +15,8 @@ spec:
   retryInterval: 2m
   timeout: 5m
   dependsOn:
-    - name: tofu-controller # the Terraform CRD and the namespace
+    - name: tofu-controller # the Terraform CRD, the namespace and the runner's rights
     - name: external-secrets
-    - name: cert-manager-config
   sourceRef:
     kind: GitRepository
     name: flux-system

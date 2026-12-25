@@ -1,10 +1,10 @@
 # Provisions the OpenBao side of the applier's state encryption (ADR 0052), the way the other
 # `openbao-*-provision` Jobs own theirs (security/openbao/kustomization.yaml):
 #   * policy `af-app-tofu-controller-state`: read on af/data/tofu-controller/state-encryption, nothing else;
-#   * k8s-auth role of the same name: ServiceAccount tofu-controller-state-eso in ns tofu-controller, only;
+#   * k8s-auth role of the same name: ServiceAccount tofu-controller-state-eso in ns tofu-controller-proof, only;
 #   * KV `af/tofu-controller/state-encryption`, field `passphrase`: 64 hex characters from /dev/urandom, created
-#     ONCE and never written again. A wipe loses it, and with it every state it encrypted
-#     (docs/runbooks/openbao-recovery.md, GENERATED-ONCE).
+#     ONCE and never written again, and only while MAY_GENERATE is `yes`. After a wipe it comes back from a raft
+#     snapshot or from the rendered Secret, never from here (docs/runbooks/openbao-recovery.md, GENERATED-ONCE).
 # It creates no provider credential, no token and no user.
 #
 # It lives in this unit and not in security/openbao/ so that merging the applier writes nothing to the vault: the
@@ -27,6 +27,10 @@ data:
     name=af-app-tofu-controller-state
     role="auth/kubernetes/role/$name"
     doc=tofu-controller/state-encryption
+    # `yes` only until the first apply: the change that approves it sets `no`, for good (the test enforces the pair).
+    # From then on a state exists under this passphrase. If the document is missing then, the vault was wiped, and a new
+    # passphrase would replace the last copy of the old one in the cluster at the next ExternalSecret refresh.
+    MAY_GENERATE=yes
     bao token lookup >/dev/null
 
     # Drift guard: a policy changed outside git stops the Job before anything is written. On a policy change here,
@@ -57,7 +61,7 @@ data:
     # Updates keep omitted fields, so every field that decides who may log in is written, the empty ones too.
     bao write "$role" \
       bound_service_account_names=tofu-controller-state-eso \
-      bound_service_account_namespaces=tofu-controller \
+      bound_service_account_namespaces=tofu-controller-proof \
       bound_service_account_namespace_selector="" \
       audience="" \
       token_bound_cidrs="" \
@@ -73,7 +77,7 @@ data:
     }
     verify_field token_policies "[$name]"
     verify_field bound_service_account_names "[tofu-controller-state-eso]"
-    verify_field bound_service_account_namespaces "[tofu-controller]"
+    verify_field bound_service_account_namespaces "[tofu-controller-proof]"
     verify_field bound_service_account_namespace_selector ""
 
     # The passphrase, once. `bao kv get` answers exit 0 with "data": null for a deleted version, so readability is
@@ -86,6 +90,9 @@ data:
     }
     if readable; then
       echo "af/$doc exists and is left untouched"
+    elif [ "$MAY_GENERATE" != yes ]; then
+      echo "REFUSING: af/$doc is missing and generation is closed. Restore the old passphrase (openbao-recovery.md)." >&2
+      exit 1
     else
       value="$(od -An -v -tx1 -N32 /dev/urandom | tr -d ' \n')"
       [ "${#value}" -eq 64 ] || {
@@ -102,7 +109,7 @@ data:
         exit 1
       fi
     fi
-    echo "verified $name for tofu-controller/tofu-controller-state-eso"
+    echo "verified $name for tofu-controller-proof/tofu-controller-state-eso"
 ---
 apiVersion: batch/v1
 kind: Job

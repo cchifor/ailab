@@ -8,7 +8,7 @@ apiVersion: source.toolkit.fluxcd.io/v1
 kind: GitRepository
 metadata:
   name: noop-proof
-  namespace: tofu-controller
+  namespace: tofu-controller-proof
   labels:
     app.kubernetes.io/part-of: tofu-controller
 spec:

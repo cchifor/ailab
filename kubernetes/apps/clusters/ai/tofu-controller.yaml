@@ -1,7 +1,7 @@
 # tofu-controller: the in-cluster, PULL-based OpenTofu applier (ADR 0052, docs/runbooks/tofu-controller.md).
 #
-# Installs the controller, its CRD, two namespaced Roles and its network policies. It holds no provider
-# credential and no Terraform object: the only workspace of this change is the no-op proof, its own unit
+# Installs the controller, its CRD, its two namespaces with their Roles, admission rule and network policies. It holds no
+# provider credential and no Terraform object: the only workspace of this change is the no-op proof, its own unit
 # (tofu-controller-proof.yaml). The Talos control planes (kubernetes/infra, the root module) never get one.
 #
 # wait: true, because a workspace unit `dependsOn` this one and needs the CRD the chart installs.

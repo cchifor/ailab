@@ -37,7 +37,11 @@ jobs:
     # minutes. Keep headroom for the proxy image pull and the remaining suite.
     timeout-minutes: 20
     steps:
+      # Full history: test_tofu_controller.py reads the applier's module at the commit it is pinned to (ADR 0052),
+      # which is what the cluster executes. It fails, and does not skip, when that commit is not in the clone.
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       # The owner acceptance driver is a dependency-free browser script. Its
       # network-isolated contract tests run through the Python test suite.
