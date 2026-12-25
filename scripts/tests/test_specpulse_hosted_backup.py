@@ -537,7 +537,7 @@ class LibTests(unittest.TestCase):
         snap["pods"][2]["uid"] = "u-impostor"  # same job name, a pod the baseline never saw
         self.assertIn("unexpected-pod", lib.check_quiesced(snap, dict(BASE, installer_job="install-r2"), None, REVS))
 
-    # The nightly dump's pods (specpulse-hosted/identity/pg-dump-cronjob.yaml): which may stand beside a capture.
+    # The nightly dump's pods (specpulse-hosted/identity-dump/pg-dump-cronjob.yaml): which may stand beside a capture.
     def with_dump_pod(self, owner, phase="Running", claims=("sp-identity-pg-dumps",)):
         snap = good_snap()
         snap["pods"].append({"uid": "u-dump", "name": "x", "phase": phase, "labels": {}, "job": None,

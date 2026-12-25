@@ -1,0 +1,11 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# The nightly dump of hosted SpecPulse's identity database, its way off the cluster and its restore drill. Reconciled by
+# `specpulse-hosted-identity-dump` (clusters/ai/specpulse-hosted.yaml), after the identity layer. Nothing depends on it,
+# so a holder that cannot start holds nothing back.
+resources:
+  - networkpolicies.yaml
+  - openbao-ca.yaml
+  - pg-role-dump.yaml # the password of the read-only role (the role itself: ../identity/cnpg.yaml)
+  - pg-dump-cronjob.yaml # the nightly dump of sp-identity-pg, its volume and the pod that Velero reads it through
+  - pg-open-cronjob.yaml # the weekly restore drill, and by hand the load of a real restore

@@ -22,7 +22,7 @@ FLUX_KUSTOMIZATIONS = ("specpulse-hosted-identity", "specpulse-hosted-install", 
 PG_POD_RE = re.compile(r"^sp-identity-pg-[0-9]+$")
 COPY_LABEL = {"ailab.io/purpose": "specpulse-backup-copy"}
 CLAIMS = ("control", "customers")
-# The nightly dump of the identity database (specpulse-hosted/identity/pg-dump-cronjob.yaml): its volume and its pods.
+# The nightly dump of the identity database (specpulse-hosted/identity-dump/pg-dump-cronjob.yaml): its volume and pods.
 DUMP_CLAIM = "sp-identity-pg-dumps"
 DUMP_HOLDER_RE = re.compile(r"^sp-identity-pg-dumps-holder-[0-9a-z]+$")
 DUMP_JOB_RE = re.compile(r"^sp-identity-pg-dump-(hand-)?[0-9]+$")

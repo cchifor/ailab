@@ -57,6 +57,24 @@ spec:
       owner: identity
       # No `secret:` -> the operator generates the password into `sp-identity-pg-app` (key `password`), which
       # Keycloak reads. Nobody ever sees it.
+  managed:
+    roles:
+      # The nightly dump and the restore drill (../identity-dump): reads every table, changes nothing. No bypassrls, as
+      # Keycloak has no row-level security: pg_dump would fail on it, not leave rows out.
+      - name: identity_dump
+        ensure: present
+        login: true
+        superuser: false
+        createdb: false
+        createrole: false
+        replication: false
+        bypassrls: false
+        inRoles:
+          - pg_read_all_data
+        passwordSecret:
+          # Made by ../identity-dump/pg-role-dump.yaml, so after this layer. Until then the role has no password and
+          # nobody can sign in as it; the site does not need it.
+          name: sp-identity-pg-role-dump
   # NB: monitoring.enablePodMonitor stays OFF: the generated PodMonitor lacks the `release` label the kps Prometheus
   # selects. The hand-written one below carries it.
 ---

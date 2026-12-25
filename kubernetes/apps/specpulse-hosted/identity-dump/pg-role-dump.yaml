@@ -1,0 +1,45 @@
+# The password of the managed role identity_dump (../identity/cnpg.yaml), made in the cluster by external-secrets. No
+# person sees it and Git does not hold it. The CNPG operator gives the role this password; the dump and the drill sign
+# in with it. The shape and its reasons: apps/specpulse/pg-role-app.yaml.
+apiVersion: generators.external-secrets.io/v1alpha1
+kind: Password
+metadata:
+  name: sp-identity-pg-role-dump
+  namespace: specpulse-hosted
+spec:
+  length: 40
+  digits: 10
+  symbols: 0 # letters and digits only, so that no connection string ever needs escaping
+  noUpper: false
+  allowRepeat: true
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: sp-identity-pg-role-dump
+  namespace: specpulse-hosted
+  annotations:
+    # `Owner` below makes Kubernetes delete the Secret with this object, and a new one has ANOTHER password.
+    kustomize.toolkit.fluxcd.io/prune: disabled
+spec:
+  refreshPolicy: CreatedOnce # the default would make a new password at every refresh
+  target:
+    name: sp-identity-pg-role-dump
+    creationPolicy: Owner
+    deletionPolicy: Retain
+    template:
+      engineVersion: v2
+      mergePolicy: Replace
+      type: kubernetes.io/basic-auth
+      metadata:
+        labels:
+          cnpg.io/reload: "true" # without it the CNPG operator does not take over a changed password
+      data:
+        username: identity_dump # must be the role's name
+        password: "{{ .password }}"
+  dataFrom:
+    - sourceRef:
+        generatorRef:
+          apiVersion: generators.external-secrets.io/v1alpha1
+          kind: Password
+          name: sp-identity-pg-role-dump

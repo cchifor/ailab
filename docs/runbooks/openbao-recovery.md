@@ -110,7 +110,7 @@ seed the answer is always "the live value wins over the seed".
 ### Privileged consumers to account for before a wipe
 
 The bootstrap workloads listed in the ceremony below (`openbao-init`, `openbao-unsealer`,
-`openbao-provision`) all run the orchestrator image and are covered by the repin in step 1. Four
+`openbao-provision`) all run the orchestrator image and are covered by the repin in step 1. Five
 more privileged consumers do **not** ride that image:
 
 - **`openbao-devworker-provision`** (ns `openbao`, `kubernetes/apps/infrastructure/security/openbao/
@@ -130,6 +130,10 @@ more privileged consumers do **not** ride that image:
   creates `af/litellm/chatgpt` once (empty `CHATGPT_*` keys + canary; the contents are the
   reviewer-2 publisher's). Breakglass token, `optional: false`; no seeds Secret. These two are what
   step (1) of the PUBLISHER-OWNED row above depends on.
+- **`openbao-sp-identity-dump-provision`** (same directory, `sp-identity-dump-provision-job.yaml`) — owns transit key
+  `sp-identity-dump`, policies `sp-identity-dump-encrypt` and `sp-identity-dump-decrypt` and the two k8s-auth roles of
+  the same names (the dumps of hosted SpecPulse's identity database). Breakglass token, `optional: false`; no seeds
+  Secret. What a wipe does to its key is in the TRANSIT row above.
 - **The breakglass token is scoped to the CURRENT vault state — a wipe kills it.** After a fresh
   `openbao-init` the old root token is meaningless, and there is no way to make a new one later:
   2.5.5 disables `generate-root`, `openbao-keys` carries only `cluster_id` + `unseal_key` (no root

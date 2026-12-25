@@ -323,7 +323,7 @@ spec:
               empty one: leave the dumps alone and follow "If the whole server is lost" in the runbook. Otherwise run
               one by hand as docs/runbooks/specpulse.md, "PostgreSQL instance", says; this alert clears with the next
               scheduled success.
-        # ── sp-identity-pg's nightly dump (specpulse-hosted/identity/pg-dump-cronjob.yaml, 22:30Z) ─────────
+        # ── sp-identity-pg's nightly dump (specpulse-hosted/identity-dump/pg-dump-cronjob.yaml, 22:30Z) ─────────
         # As the pair above, with the same deadlines. Rules of their own: each text names its runbook and its case.
         - alert: SpecpulseIdentityPgDumpStale
           expr: |
