@@ -4,6 +4,7 @@ OpenBao is in test-sp-identity-dump-provision.sh. The two CronJobs that log in a
 test pins the same names."""
 import pathlib
 import re
+import subprocess
 import unittest
 
 import yaml
@@ -34,8 +35,32 @@ class IdentityDumpKey(unittest.TestCase):
 
     def test_the_key_is_created_and_never_changed_or_exported(self):
         self.assertIn("key=sp-identity-dump\n", self.script)
-        self.assertEqual(re.findall(r'bao \S+(?: -\S+)* "?(transit/\S*?)"? ', self.script), ["transit/keys/$key"])
+        self.assertEqual(re.findall(r'bao (\S+)(?: -\S+)* "?(transit/\S*?)"? ', self.script),
+                         [("write", "transit/keys/$key"), ("read", "transit/keys/$key")])
         self.assertNotRegex(self.script, r"transit/(export|backup)|/rotate|/config|\bbao (kv|delete)\b")
+
+    def test_the_version_floor_is_pinned_and_the_latest_version_is_not(self):
+        wants = re.search(r'kj="\$\(.*?for want in (.*?); do', self.script, re.S).group(1)
+        self.assertIn('"min_decryption_version":1', wants)
+        self.assertIn('"min_available_version":0', wants)
+        self.assertNotIn("latest_version", wants)
+
+    def test_a_number_that_only_starts_alike_does_not_pass(self):
+        function = re.search(r"^has\(\) \{.*?^\}", self.script, re.S | re.M).group(0)
+
+        def has(document, want):
+            return subprocess.run(["sh", "-c", function + '\nhas "$1" "$2"', "sh", document, want]).returncode == 0
+
+        for field, right, wrong in (("min_decryption_version", "1", ("0", "2", "10", "11")),
+                                    ("min_available_version", "0", ("1", "2", "10")),
+                                    ("token_ttl", "1800", ("18000", "180"))):
+            for document in ('{"%s":%s,"x":1}', '{"x":1,"%s":%s}'):
+                self.assertTrue(has(document % (field, right), f'"{field}":{right}'))
+                for value in wrong:
+                    self.assertFalse(has(document % (field, value), f'"{field}":{right}'), value)
+        # Every field is compared by it, none as a part of the text.
+        self.assertEqual(self.script.count('has "$'), 2)
+        self.assertNotIn('grep -qF "$want"', self.script)
 
 
 if __name__ == "__main__":

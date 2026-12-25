@@ -8,7 +8,10 @@
 #   4. each policy does its one thing: no other operation, no other key, no reading of the key, no export.
 #   5. a selector, an audience, CIDRs and a longer life added to a role by hand are cleared.
 #   6. a policy changed by hand: refused before anything is rewritten.
-#   7. an exportable key under this name: refused.
+#   7. a plain rotation: passes, and an old ciphertext still opens.
+#   8. a raised min_decryption_version (2, and 10, which must not pass for 1), then a trim: refused, nothing changed.
+#   9. an exportable key under this name: refused.
+#   A role life of 18000 s must not pass for 1800 s either: the unit test runs the script's own comparison.
 # Requires docker.
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -102,10 +105,38 @@ bao policy read $KEY-decrypt | grep -qF 'transit/+/' || fail "the drifted policy
 echo "6: drifted policy -> refused, nothing rewritten"
 
 bao policy delete $KEY-decrypt >/dev/null
+bao write -f transit/keys/$KEY/rotate >/dev/null
+ok
+[ "$(bao read -field=latest_version transit/keys/$KEY)" = 2 ] || fail "the key was not rotated"
+[ "$(bao write -field=plaintext transit/decrypt/$KEY ciphertext="$CT")" = "eA==" ] || fail "an old ciphertext is lost"
+echo "7: plain rotation -> passes"
+
+# Refused with this message, and neither the key nor a role nor a policy is written (a role life of 60 s stays, and
+# the policy deleted here stays away).
+bao write auth/kubernetes/role/$KEY-encrypt token_ttl=1m >/dev/null
+bao policy delete $KEY-decrypt >/dev/null
+refused() {
+  key_before="$(bao read -format=json -field=data transit/keys/$KEY)"
+  if run; then fail "must be refused: $1"; fi
+  expect "REFUSING: .*it has $1: nothing changed"
+  [ "$(bao read -format=json -field=data transit/keys/$KEY)" = "$key_before" ] || fail "the key was changed: $1"
+  [ "$(bao read -field=token_ttl auth/kubernetes/role/$KEY-encrypt)" = 60 ] || fail "a role was written: $1"
+  if bao policy list | grep -q "$KEY-decrypt"; then fail "a policy was written: $1"; fi
+}
+bao write transit/keys/$KEY/config min_decryption_version=2 >/dev/null
+refused '"min_decryption_version":2'
+i=2; while [ $i -lt 10 ]; do i=$((i + 1)); bao write -f transit/keys/$KEY/rotate >/dev/null; done
+bao write transit/keys/$KEY/config min_decryption_version=10 min_encryption_version=10 >/dev/null
+refused '"min_decryption_version":10'
+bao write transit/keys/$KEY/trim min_available_version=2 >/dev/null
+bao write transit/keys/$KEY/config min_decryption_version=2 >/dev/null
+refused '"min_decryption_version":2'
+echo "8: raised minimum, trimmed key -> refused, nothing changed"
+
+bao delete transit/keys/$KEY >/dev/null 2>&1 && fail "the key could be deleted"
 bao write transit/keys/$KEY/config exportable=true >/dev/null
-if run; then fail "an exportable key must be refused"; fi
-expect "exists without"
-echo "7: exportable key -> refused"
+refused '"exportable":true'
+echo "9: exportable key -> refused"
 echo "driver: all scenarios passed"
 DRIVER
 chmod -R a+rX "$WORK"

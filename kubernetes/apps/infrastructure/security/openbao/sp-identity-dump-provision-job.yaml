@@ -48,6 +48,11 @@ data:
     normalise() {
       sed -e 's/^[[:space:]]*#.*$//' | tr -d '[:space:]'
     }
+    # One whole field of a document without whitespace: the value ends there, so 1 does not pass for 10.
+    has() {
+      case "$1" in *"$2,"* | *"$2}"*) return 0 ;; esac
+      return 1
+    }
     desired() {
       echo "path\"transit/$1/$key\"{capabilities=[\"update\"]}"
     }
@@ -63,17 +68,21 @@ data:
       fi
     done
 
-    # The key. Creating one that exists changes nothing.
+    # The key. Creating one that exists changes nothing. The two minimum versions are pinned because a dump stays
+    # wrapped with the version of its night: raising min_decryption_version closes the older dumps, and a trim (which
+    # raises min_available_version) loses them for good. latest_version is not pinned: a plain rotation is allowed.
     bao write -f "transit/keys/$key" type=aes256-gcm96 exportable=false allow_plaintext_backup=false >/dev/null
-    kj="$(bao read -format=json "transit/keys/$key")"
-    for want in '"type": "aes256-gcm96"' '"exportable": false' '"allow_plaintext_backup": false' \
-      '"deletion_allowed": false' '"derived": false'; do
-      echo "$kj" | grep -qF "$want" || {
-        echo "REFUSING: transit key $key exists without $want: an operator must decide" >&2
+    kj="$(bao read -format=json "transit/keys/$key" | tr -d '[:space:]')"
+    for want in '"type":"aes256-gcm96"' '"exportable":false' '"allow_plaintext_backup":false' \
+      '"deletion_allowed":false' '"derived":false' '"min_decryption_version":1' '"min_available_version":0'; do
+      has "$kj" "$want" || {
+        found="$(echo "$kj" | grep -oE "${want%%:*}:[^,}]*" || echo "no such field")"
+        echo "REFUSING: transit key $key exists without $want, it has $found: nothing changed," \
+          "an operator must decide (docs/runbooks/openbao-recovery.md)" >&2
         exit 1
       }
     done
-    echo "transit key $key present: not exportable, no plaintext backup, deletion not allowed"
+    echo "transit key $key present: not exportable, no plaintext backup, deletion not allowed, every version opens"
 
     bao policy write sp-identity-dump-encrypt - <<'EOF'
     path "transit/encrypt/sp-identity-dump" { capabilities = ["update"] }
@@ -112,7 +121,7 @@ data:
         '"bound_service_account_namespaces":["specpulse-hosted"]' '"bound_service_account_namespace_selector":""' \
         '"token_bound_cidrs":[]' '"token_ttl":1800' '"token_max_ttl":1800' '"token_period":0' \
         '"token_type":"batch"' '"token_no_default_policy":true'; do
-        echo "$rj" | grep -qF "$want" || {
+        has "$rj" "$want" || {
           echo "$role does not read back $want" >&2
           exit 1
         }
