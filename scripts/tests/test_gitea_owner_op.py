@@ -36,6 +36,7 @@ TEMPLATE = os.path.join(PRESETS, "repository-template-settings.ops")
 REVIEWER = os.path.join(PRESETS, "reviewer-onboard.ops")
 REVIEWER_CHECK = os.path.join(PRESETS, "reviewer-onboard-check.ops")
 WB_OUTDATED = os.path.join(PRESETS, "workbricks-main-allow-outdated.ops")
+SP_VERIFY_PG = os.path.join(PRESETS, "specpulse-main-require-verify-pg.ops")
 RELEASE_READ = os.path.join(PRESETS, "reviewer-release-read.ops")
 # The bots-only `main` rule, as read from the live protected_branch rows of cchifor/workbricks-apps and cchifor/relay on
 # 2026-11-25 (identical but for relay's status context): reviewer-claude=47, reviewer-codex=48, chifor=3.
@@ -440,6 +441,9 @@ class GiteaOwnerOpTest(unittest.TestCase):
             (WB_OUTDATED, [], "owner-op-workbricks-main-allow-outdated",
              ["1. PATCH /repos/cchifor/workbricks/branch_protections/main  body workbricks-main-allow-outdated.json "
               "{block_on_outdated_branch}  expect 200"]),
+            (SP_VERIFY_PG, [], "owner-op-specpulse-main-require-verify-pg",
+             ["1. PATCH /repos/cchifor/specpulse/branch_protections/main  body "
+              "specpulse-main-require-verify-pg.json {enable_status_check, status_check_contexts}  expect 200"]),
             # Read on one repository, and nothing else: no --var can point it at another repository.
             (RELEASE_READ, [], "owner-op-reviewer-release-read",
              ["1. PUT /repos/cchifor/reviewer/collaborators/reviewer-claude  body "
@@ -469,7 +473,9 @@ class GiteaOwnerOpTest(unittest.TestCase):
                      "reviewer-onboard-protection.json", "reviewer-onboard-check.ops",
                      "reviewer-onboard-protection-check.json", "required-contexts-home.txt",
                      "workbricks-main-allow-outdated.ops", "workbricks-main-allow-outdated.json",
-                     "reviewer-release-read.ops", "reviewer-release-read-collaborator.json"):
+                     "reviewer-release-read.ops", "reviewer-release-read-collaborator.json",
+                     "specpulse-main-require-verify-pg.ops", "specpulse-main-require-verify-pg.json",
+                     "required-contexts-specpulse.txt"):
             with open(os.path.join(PRESETS, name), "rb") as f:
                 self.assertNotIn(b"\r", f.read(), name)
         # ONE field: a partial PATCH keeps every other setting of the rule.
@@ -477,6 +483,16 @@ class GiteaOwnerOpTest(unittest.TestCase):
             body = json.load(f)
         self.assertEqual(list(body), ["block_on_outdated_branch"])
         self.assertIs(body["block_on_outdated_branch"], False)  # the JSON boolean, not 0
+        # The whole list: Gitea replaces status_check_contexts whole, so dropping one here would stop requiring it.
+        with open(os.path.join(PRESETS, "specpulse-main-require-verify-pg.json"), encoding="utf-8") as f:
+            body = json.load(f)
+        self.assertEqual(body, {"enable_status_check": True, "status_check_contexts": [
+            "CI / verify (pull_request)", "CI / browser (pull_request)", "CI / verify-pg (pull_request)"]})
+        self.assertIs(body["enable_status_check"], True)  # the JSON boolean, not 1
+        # The owner merge gate knows every context the PATCH makes required (it may know more).
+        with open(os.path.join(PRESETS, "required-contexts-specpulse.txt"), encoding="utf-8") as f:
+            listed = {line.strip() for line in f if line.strip() and not line.lstrip().startswith("#")}
+        self.assertLessEqual(set(body["status_check_contexts"]), listed)
         with open(os.path.join(PRESETS, "reviewer-release-read-collaborator.json"), encoding="utf-8") as f:
             self.assertEqual(json.load(f), {"permission": "read"})
         with open(os.path.join(PRESETS, "repository-template-settings.json"), encoding="utf-8") as f:
