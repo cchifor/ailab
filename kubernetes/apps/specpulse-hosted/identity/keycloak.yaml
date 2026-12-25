@@ -48,8 +48,10 @@ spec:
           type: RuntimeDefault
       initContainers:
         - name: wait-for-db
-          # A pg_isready client only (the -U/-d flags below make it work as uid 1000). Upgraded by hand, on its own:
-          # renovate.json's specpulse-hosted rule keeps it out of every other postgres group, so its tag and digest
+          # A pg_isready client only (the -U/-d flags below make it work as uid 1000). Never automerged: under
+          # renovate.json's specpulse-hosted rule (automerge false, label no-automerge) Renovate proposes each new tag
+          # or digest as its own PR, and a person merges it in a quiet window, because the merge restarts Keycloak
+          # (one replica, Recreate). The same rule keeps it out of every other postgres group, so its tag and digest
           # need not match the relay postgres clients'.
           image: docker.io/library/postgres:17.12-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
           command:
