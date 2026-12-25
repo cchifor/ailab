@@ -1,8 +1,8 @@
 # The age identity R1, which opens the nightly dumps of the identity database, from OpenBao through External Secrets:
 # the shape of apps/llm-router/sessions/router-sessions.yaml. Only the Job of open-cronjob.yaml mounts it.
 #
-# The operator owns the KV document and its recovery copy. The policy and the login role (read on that one path, for
-# this ServiceAccount only) are made by security/openbao/sp-identity-dump-provision-job.yaml.
+# security/openbao/sp-identity-dump-provision-job.yaml makes the document, once, with the policy and the login role
+# (read on that one path, for this ServiceAccount only).
 #
 # With R1 in this namespace, a person who can read its Secrets can open the dumps. That person can read the database
 # as well (sp-identity-pg-app is here too). What R1 protects is every copy that leaves: Velero's and the off-site one.
@@ -65,4 +65,4 @@ spec:
           velero.io/exclude-from-backup: "true" # it must never travel with the dumps that it opens
   data:
     - secretKey: identity # the line that starts with AGE-SECRET-KEY-1
-      remoteRef: { key: R1-KV-PATH-IS-NOT-SET, property: identity } # PLACEHOLDER: the operator's path under af/
+      remoteRef: { key: specpulse-hosted/identity-dump, property: identity }

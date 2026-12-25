@@ -182,6 +182,13 @@ spec:
                       echo "FATAL: $1 is not an age file for two recipients"; return 1
                     fi
                   }
+                  # What the drill compares: how many realms and clients the live database has. Nothing without tables.
+                  tally() {
+                    if [ "$(sql -d identity -c "select to_regclass('public.client') is not null")" = t ]; then
+                      sql -d identity -c "select (select count(*) from public.realm) || ' realms, '
+                        || (select count(*) from public.client) || ' clients'"
+                    fi
+                  }
                   sql() { psql -XAtq -v ON_ERROR_STOP=1 "$@" < /dev/null; }
 
                   R1="$(cat /recipients/r1)"
@@ -251,12 +258,17 @@ spec:
                     # Nothing can read the dump once it is on the volume. So pg_restore reads all of it on the way,
                     # through the named pipe, and an archive that it refuses ends the run. The proof is the drill
                     # (the runbook).
+                    if [ "$db" = identity ]; then BEFORE="$(tally)"; fi
                     mkfifo "$WORK/check"
                     pg_restore -f /dev/null < "$WORK/check" &
                     check=$!
                     pg_dump -Fc -d "$db" < /dev/null | tee "$WORK/check" | seal "$STAGE/$db.dump.age"
                     wait "$check"
                     rm "$WORK/check"
+                    if [ "$db" = identity ]; then
+                      AFTER="$(tally)"
+                      printf '%s\n' "$BEFORE" "$AFTER" | seal "$STAGE/counts.age"
+                    fi
                     echo "    $db: $(stat -c %s "$STAGE/$db.dump.age") bytes, encrypted"
                   done <<< "$NAMES"
 

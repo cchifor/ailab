@@ -1,6 +1,7 @@
 # Who can open the nightly dumps of the identity database (pg-dump-cronjob.yaml). Public keys: anyone can encrypt TO
 # them. Either identity opens every dump that was made while its key stood here.
-#   r1  the key made for these dumps. Its identity is in OpenBao and needs no passphrase
+#   r1  the key made for these dumps, in the cluster, by openbao/sp-identity-dump-provision-job.yaml. The last line of
+#       that Job's log is this value. The identity is in OpenBao and needs no passphrase
 #       (docs/runbooks/specpulse-hosted.md, "Restore an identity dump").
 #   r2  the owner escrow, the way back when OpenBao is lost too: a copy of scripts/escrow/recipient.txt, and a test
 #       compares them. Its identity needs the owner's passphrase (docs/runbooks/owner-escrow.md).
@@ -12,5 +13,5 @@ metadata:
   name: sp-identity-pg-dump-recipients
   namespace: specpulse-hosted
 data:
-  r1: AGE-RECIPIENT-R1-IS-NOT-SET # PLACEHOLDER: the operator's public key. The dump refuses to run until it is here.
+  r1: AGE-RECIPIENT-R1-IS-NOT-SET # PLACEHOLDER: from that log. The dump refuses to run without it.
   r2: age1mmjk3f06njenmc0cthvn5ulv8ck845lhrurl2cxmdjvfvfpraess6e2g8q

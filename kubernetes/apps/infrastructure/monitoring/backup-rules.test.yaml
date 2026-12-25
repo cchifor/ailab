@@ -724,6 +724,59 @@ tests:
         alertname: SpecpulsePgDumpStale
         exp_alerts: []
 
+  # ------------------------------------------------- sp-identity-pg's weekly restore drill (sp-identity-pg-open)
+  # 8 days are 192h. The worst new CronJob, made just after a Sunday's 23:30Z, has its first run after 7 days (168h).
+  - interval: 5m
+    name: sp-identity-pg-open - a new CronJob is silent for its first week, then reported if no drill passed
+    input_series:
+      - series: 'kube_cronjob_created{namespace="specpulse-hosted", cronjob="sp-identity-pg-open"}'
+        values: "0+0x2400"
+    alert_rule_test:
+      - eval_time: 169h
+        alertname: SpecpulseIdentityPgDrillStale
+        exp_alerts: []
+      - eval_time: 192h20m
+        alertname: SpecpulseIdentityPgDrillStale
+        exp_alerts: []
+      - eval_time: 193h
+        alertname: SpecpulseIdentityPgDrillStale
+        exp_alerts: &identity_drill_stale
+          - exp_labels:
+              severity: warning
+              namespace: specpulse-hosted
+              cronjob: sp-identity-pg-open
+            exp_annotations:
+              summary: "No successful restore drill of sp-identity-pg in >8d"
+              description: >-
+                The weekly sp-identity-pg-open CronJob (Sunday 23:30Z) decrypts the newest dump of specpulse.ai's
+                Keycloak database, restores it and compares it with the live one. It has not succeeded for over 8 days,
+                or never has since it was made, so the dumps are not proven. Its Job is gone an hour after it ended:
+                read the log in Loki (namespace specpulse-hosted, container open), and that the ExternalSecret
+                sp-identity-dump-r1 is Ready. docs/runbooks/specpulse-hosted.md, "The restore drill", has how to run it
+                by hand; a pass clears this.
+
+  # The first success at 24h ends the count from the creation. One missed Sunday is reported a day later (24h + 192h).
+  - interval: 5m
+    name: sp-identity-pg-open - the age of the last success counts, and the next success clears it
+    input_series:
+      - series: 'kube_cronjob_created{namespace="specpulse-hosted", cronjob="sp-identity-pg-open"}'
+        values: "0+0x2800"
+      - series: 'kube_cronjob_status_last_successful_time{namespace="specpulse-hosted", cronjob="sp-identity-pg-open"}'
+        values: "_x288 86400+0x2350 792000+0x100"
+    alert_rule_test:
+      - eval_time: 193h
+        alertname: SpecpulseIdentityPgDrillStale
+        exp_alerts: []
+      - eval_time: 216h20m
+        alertname: SpecpulseIdentityPgDrillStale
+        exp_alerts: []
+      - eval_time: 217h
+        alertname: SpecpulseIdentityPgDrillStale
+        exp_alerts: *identity_drill_stale
+      - eval_time: 221h
+        alertname: SpecpulseIdentityPgDrillStale
+        exp_alerts: []
+
   # ------------------------------------------------- sp-identity-pg's nightly dump (sp-identity-pg-dump, 22:30Z)
   # interval 5m, not 10m: samples older than 5 minutes are stale, and a gap would start the alert's `for` again.
   # A new instance, the worst case: the CronJob is made at t=0, just after 22:30Z, so its first run is 24h later.

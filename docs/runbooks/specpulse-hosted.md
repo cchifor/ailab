@@ -3525,8 +3525,9 @@ It is the way back from a broken or lost identity database, with the application
 reaches the volume. The volume, Velero's copy and the off-site copy hold ciphertext only. Two keys can open it
 (`identity/pg-dump-recipients.yaml`):
 
-- **R1**, made for these dumps. Its identity is in OpenBao, at `af/R1-KV-PATH-IS-NOT-SET`, field `identity`
-  (PLACEHOLDER, the operator's path). It needs no passphrase. Every command below uses it, through a Job in the cluster.
+- **R1**, made for these dumps by the Job `openbao-sp-identity-dump-provision`, once, in the cluster. Its identity is in
+  OpenBao, at `af/specpulse-hosted/identity-dump`, field `identity`. It needs no passphrase. Every command below uses
+  it, through a Job in the cluster. If OpenBao was lost and made a new key: `docs/runbooks/openbao-recovery.md`.
 - **R2**, the owner escrow, for the day when OpenBao and every copy of R1 are lost. It opens the same files and needs
   the owner's passphrase (`docs/runbooks/owner-escrow.md`). No command below uses it.
 
@@ -3539,6 +3540,7 @@ Alerts:
 
 - `SpecpulseIdentityPgDumpStale`: no dump has succeeded for 26 hours.
 - `SpecpulseIdentityPgDumpFailed`: the newest scheduled dump failed. A failed dump by hand raises only `KubeJobFailed`.
+- `SpecpulseIdentityPgDrillStale`: no restore drill has passed for 8 days.
 - `VeleroSpecpulseIdentityBackupStale`: the dumps have not left their volume for 36 hours.
 
 ### Run an identity dump by hand
@@ -3561,12 +3563,24 @@ the night's dump.
 
 ### The restore drill
 
-**The backup counts as done only when this has passed once**, after the merge and again after a change of the recipient,
-of the server's version or of Keycloak's. It runs in the cluster, never on a workstation. The Job reads the identity R1
-from OpenBao (`af/R1-KV-PATH-IS-NOT-SET`, field `identity`; PLACEHOLDER, the operator's path) through the ExternalSecret
-`sp-identity-dump-r1`. **It needs no passphrase.** It decrypts the newest dump, restores it into a new scratch database,
-compares the number of realms and of clients with the live database, and drops the scratch database. The scratch
-database is in a server inside the Job's own pod, in memory: the live server is only read.
+The CronJob `sp-identity-pg-open` runs it **every Sunday at 23:30 UTC**, an hour after the dump, in the cluster and
+never on a workstation. It reads the identity R1 from OpenBao (`af/specpulse-hosted/identity-dump`, field `identity`)
+through the ExternalSecret `sp-identity-dump-r1`. **It needs no passphrase.** It decrypts the newest dump, restores it
+into a new scratch database, compares the numbers of realms and of clients with the live database, and drops the scratch
+database. The scratch database is in a server inside the Job's own pod, in memory: the live server is only read.
+
+The last line of its log says how it ended:
+
+- `DRILL_OK <time>`: passed. If somebody signed up since the dump, the line before says that live has changed: the dump
+  is then compared with the numbers that were live when it was made, which it holds.
+- `no dump yet: nothing to drill`: also a success, before the first dump only. The first drill after it is the proof.
+- Anything else: failed. `SpecpulseIdentityPgDrillStale` fires when no drill has passed for 8 days.
+
+**The offline backup and the drill keep apart.** `just sp-backup` refuses to run beside the drill's pod. That backup has
+no fixed window: it is started by hand. So start none between Sunday 22:25 and Monday 01:15 UTC, and let none run into
+that time. The drill has 30 minutes, starts 15 minutes late at most, and its pod is removed an hour after it ended.
+
+By hand, after a change of the recipient, of the server's version or of Keycloak's, and to clear the alert:
 
 ```sh
 K() { kubectl --context admin@ai -n specpulse-hosted "$@"; }
@@ -3578,10 +3592,8 @@ K logs "job/$job"
 K delete job "$job"
 ```
 
-Take a dump by hand first (above): a workspace made since the last dump makes the counts differ. The first command
-prints `True`. The drill passed only if `wait` answers `condition met` **and** the last line of the log is
-`DRILL_OK <time>`. Write the line and the two counts into the pull request or issue that asked for it. Delete the Job
-as shown: until it is gone, the offline backup refuses to run beside it.
+The first command prints `True`. It passed only if `wait` answers `condition met` **and** the last line is
+`DRILL_OK <time>`. The last command makes room for an offline backup at once.
 
 ### Restore an identity dump
 

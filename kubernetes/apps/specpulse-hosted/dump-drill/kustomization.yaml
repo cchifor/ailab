@@ -6,4 +6,4 @@ kind: Kustomization
 resources:
   - r1-eso.yaml # the identity that opens the dumps, from OpenBao
   - networkpolicies.yaml
-  - open-cronjob.yaml # suspended for ever: its Job is started by hand
+  - open-cronjob.yaml # the weekly drill, and by hand the load of a real restore

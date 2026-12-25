@@ -6,7 +6,6 @@ PyYAML is the runner's system package, as for the other manifest tests.
 """
 import copy
 import pathlib
-import re
 import unittest
 
 import yaml
@@ -15,7 +14,6 @@ REPO = pathlib.Path(__file__).resolve().parents[2]
 IDENTITY = REPO / "kubernetes/apps/specpulse-hosted/identity"
 FLUX = REPO / "kubernetes/apps/clusters/ai/specpulse-hosted.yaml"
 DRILL = REPO / "kubernetes/apps/specpulse-hosted/dump-drill"
-OPENBAO = REPO / "kubernetes/apps/infrastructure/security/openbao"
 RUNBOOK = REPO / "docs/runbooks/specpulse-hosted.md"
 AGE_RECIPIENT = r"\Aage1[a-z0-9]{58}\Z"
 VELERO = REPO / "kubernetes/apps/backup/velero/helmrelease.yaml"
@@ -284,18 +282,13 @@ class IdentityDumpEncryption(unittest.TestCase):
         self.open = next(d for d in self.drill if d["kind"] == "CronJob")["spec"]
         self.secret = next(d for d in self.drill if d["kind"] == "ExternalSecret")["spec"]
 
-    # --- what the operator sends. These three FAIL until it is in Git, and so hold back the merge. ---
+    # --- not known yet. These two FAIL until it is in Git, and so hold back the merge. ---
     def test_the_recipient_r1_is_set(self):
         self.assertRegex(self.recipients["r1"], AGE_RECIPIENT,
-                         "the recipient R1 is not set: put the operator's public key into "
+                         "the recipient R1 is not set: put the last line of the log of the Job "
+                         "openbao/openbao-sp-identity-dump-provision into "
                          "kubernetes/apps/specpulse-hosted/identity/pg-dump-recipients.yaml, key r1")
         self.assertNotEqual(self.recipients["r1"], self.recipients["r2"])
-
-    def test_the_openbao_path_of_r1_is_set(self):
-        path = self.secret["data"][0]["remoteRef"]["key"]
-        self.assertNotIn("NOT-SET", path, "the OpenBao path of R1 is not set: r1-eso.yaml, the provision Job and the "
-                                          "runbook hold a placeholder")
-        self.assertNotIn("R1-KV-PATH", RUNBOOK.read_text(encoding="utf-8"))
 
     def test_the_age_image_is_set(self):
         image = self.dump["initContainers"][0]["image"]
@@ -327,8 +320,15 @@ class IdentityDumpEncryption(unittest.TestCase):
         names = {d["metadata"]["name"] for _, d in objects()[1]}
         self.assertNotIn("sp-identity-dump-r1", names)
 
-    def test_the_drill_is_started_by_hand_and_keeps_plaintext_in_memory(self):
-        self.assertIs(self.open["suspend"], True)
+    def test_the_drill_is_weekly_and_out_of_the_way_soon(self):
+        self.assertEqual(self.open["schedule"], "30 23 * * 0")
+        self.assertNotIn("suspend", self.open)
+        job = self.open["jobTemplate"]["spec"]
+        late = self.open["startingDeadlineSeconds"] + job["activeDeadlineSeconds"] + job["ttlSecondsAfterFinished"]
+        self.assertLessEqual(late, 105 * 60)  # 01:15 UTC, as the runbook says: the offline backup refuses beside it
+        self.assertIn("Monday 01:15 UTC", RUNBOOK.read_text(encoding="utf-8"))
+
+    def test_the_drill_keeps_plaintext_in_memory(self):
         spec = self.open["jobTemplate"]["spec"]["template"]["spec"]
         volumes = {v["name"]: v for v in spec["volumes"]}
         self.assertEqual(volumes["scratch"]["emptyDir"]["medium"], "Memory")
@@ -342,20 +342,14 @@ class IdentityDumpEncryption(unittest.TestCase):
         self.assertEqual(spec["initContainers"][0]["image"], self.dump["initContainers"][0]["image"])
         self.assertEqual(box["image"], self.dump["containers"][0]["image"])
 
-    def test_the_reader_of_r1_can_read_that_one_document_only(self):
+    def test_r1_comes_from_openbao_and_never_travels_with_the_dumps(self):
+        # The other side, openbao/sp-identity-dump-provision-job.yaml, has a test that pins the same names.
         store = next(d for d in self.drill if d["kind"] == "SecretStore")["spec"]["provider"]["vault"]
         auth = store["auth"]["kubernetes"]
-        cm, job = load(OPENBAO / "sp-identity-dump-provision-job.yaml")
-        self.assertIn("sp-identity-dump-provision-job.yaml", load(OPENBAO / "kustomization.yaml")[0]["resources"])
-        script = cm["data"]["provision.sh"]
-        self.assertNotRegex(script, r"\bbao kv\b")
-        self.assertIn(f'name={auth["role"]}\n', script)
-        policies = re.findall(r"bao policy write (\S+) - <<'EOF'\n(.*?)\nEOF", script, re.S)
-        grant = f'path "af/data/{self.secret["data"][0]["remoteRef"]["key"]}" {{ capabilities = ["read"] }}'
-        self.assertEqual(policies, [(auth["role"], grant)])
-        self.assertIn("DESIRED='" + grant.replace(" ", "") + "'", script)
-        self.assertIn(f'bound_service_account_names={auth["serviceAccountRef"]["name"]} ', script)
-        self.assertIn("bound_service_account_namespaces=specpulse-hosted ", script)
+        self.assertEqual((store["path"], auth["role"], auth["serviceAccountRef"]["name"]),
+                         ("af", "af-app-sp-identity-dump", "sp-identity-dump-eso"))
+        self.assertEqual([d["remoteRef"] for d in self.secret["data"]],
+                         [{"key": "specpulse-hosted/identity-dump", "property": "identity"}])
         labels = self.secret["target"]["template"]["metadata"]["labels"]
         self.assertEqual(labels["velero.io/exclude-from-backup"], "true")
 

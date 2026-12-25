@@ -1,11 +1,12 @@
-# Opens a nightly dump of the identity database with R1 (r1-eso.yaml). Two uses, both started by hand and both in
+# Opens a nightly dump of the identity database with R1 (r1-eso.yaml). Both uses are in
 # docs/runbooks/specpulse-hosted.md, "Nightly dump of the identity database":
-#   MODE=drill  (as it stands here) restores a dump into a scratch database, compares the numbers of realms and of
-#               clients with the live database, and drops the scratch database.
-#   MODE=load   loads a dump into the new database `identity_restored` of the live server, for a real restore.
+#   MODE=drill  (as it stands here, every Sunday) restores the newest dump into a scratch database, compares the numbers
+#               of realms and of clients with the live database, and drops the scratch database.
+#   MODE=load   (by hand) loads a dump into the new database `identity_restored` of the live server, for a real restore.
 #
-# A CronJob that is suspended for ever, not a Job: a Job in Git would run at the merge, before any dump exists, and
-# again after every change of its text. Here Git holds the text, and `kubectl create job --from` starts one run.
+# Sunday 23:30Z, an hour after the dump. It ends by 00:15Z at the latest, and its pod is gone an hour later: the offline
+# backup (`just sp-backup`) refuses to run beside it. SpecpulseIdentityPgDrillStale fires when none has passed for 8
+# days.
 #
 # The drill's scratch database is in a server of its own, inside this pod and in memory. So the drill needs no right to
 # make a database on the live server, leaves nothing there when it is killed, and no disk ever holds plaintext.
@@ -15,14 +16,14 @@ metadata:
   name: sp-identity-pg-open
   namespace: specpulse-hosted
 spec:
-  schedule: "0 12 1 1 *" # never used
-  suspend: true
+  schedule: "30 23 * * 0"
+  startingDeadlineSeconds: 900
   concurrencyPolicy: Forbid
   jobTemplate:
     spec:
       backoffLimit: 0
-      activeDeadlineSeconds: 3600
-      ttlSecondsAfterFinished: 86400 # until it is gone, the offline backup refuses to run beside it, as it should
+      activeDeadlineSeconds: 1800
+      ttlSecondsAfterFinished: 3600 # its log stays in Loki for 7 days
       template:
         metadata:
           labels:
@@ -70,6 +71,10 @@ spec:
                   if [ -z "$DUMP" ]; then
                     DUMP="$(for d in /dumps/[0-9]*; do
                       if [ -f "$d/COMPLETE" ]; then printf '%s\n' "${d##*/}"; fi; done | sort | tail -n 1)"
+                  fi
+                  if [ -z "$DUMP" ] && [ ! -e /dumps/.application-data ]; then
+                    echo "no dump yet: nothing to drill"
+                    exit 0
                   fi
                   case "$DUMP" in ''|*[!0-9TZ]*) echo "FATAL: no complete dump, or a bad name"; exit 1 ;; esac
                   echo "=== $MODE ${DUMP} ==="
@@ -127,8 +132,13 @@ spec:
                   echo "    the dump: $GOT"
                   echo "    live now: $LIVE"
                   if [ "$GOT" != "$LIVE" ]; then
-                    echo "FATAL: the counts differ. Was a workspace made since the dump? Then dump by hand first."
-                    exit 1
+                    # People go on signing up. So the dump also holds what was live just before and just after it.
+                    THEN="$(/tools/age -d -i /run/secrets/r1/identity "/dumps/$DUMP/counts.age")"
+                    if ! printf '%s\n' "$THEN" | grep -xF "$GOT" > /dev/null; then
+                      echo "FATAL: the dump holds neither what is live now nor what was live when it was made"
+                      exit 1
+                    fi
+                    echo "    live has changed since the dump, which holds what was live when it was made"
                   fi
                   echo "DRILL_OK ${DUMP}"
               env: # the runbook sets MODE and DUMP for a real restore
@@ -141,7 +151,7 @@ spec:
                   valueFrom: { secretKeyRef: { name: sp-identity-pg-app, key: password } }
               resources:
                 requests: { cpu: 200m, memory: 512Mi }
-                limits: { memory: 3Gi } # the scratch volume counts in it
+                limits: { memory: 1Gi } # the scratch volume counts in it
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true
@@ -158,7 +168,7 @@ spec:
             - name: tools
               emptyDir: {}
             - name: scratch
-              emptyDir: { medium: Memory, sizeLimit: 2Gi } # plaintext: never on a disk
+              emptyDir: { medium: Memory, sizeLimit: 512Mi } # the database is about 22 MB. Plaintext: never on a disk
             - name: r1
               secret:
                 secretName: sp-identity-dump-r1

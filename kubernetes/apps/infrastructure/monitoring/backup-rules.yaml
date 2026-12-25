@@ -365,6 +365,28 @@ spec:
               empty one: leave the dumps alone. docs/runbooks/specpulse-hosted.md, "Nightly dump of the identity
               database", has that case and how to run a dump by hand; this alert clears with the next scheduled
               success.
+        # 8 days: the weekly drill (Sunday 23:30Z) and a day. Never succeeded counts from the CronJob's creation. A run
+        # that finds no dump yet also counts as a success; SpecpulseIdentityPgDumpStale reports missing dumps.
+        - alert: SpecpulseIdentityPgDrillStale
+          expr: |
+            (time() - kube_cronjob_status_last_successful_time{namespace="specpulse-hosted", cronjob="sp-identity-pg-open"}) > 691200
+            or
+            (
+              (time() - kube_cronjob_created{namespace="specpulse-hosted", cronjob="sp-identity-pg-open"}) > 691200
+              unless on (namespace, cronjob)
+              kube_cronjob_status_last_successful_time{namespace="specpulse-hosted", cronjob="sp-identity-pg-open"}
+            )
+          for: 30m
+          labels: { severity: warning }
+          annotations:
+            summary: "No successful restore drill of sp-identity-pg in >8d"
+            description: >-
+              The weekly sp-identity-pg-open CronJob (Sunday 23:30Z) decrypts the newest dump of specpulse.ai's Keycloak
+              database, restores it and compares it with the live one. It has not succeeded for over 8 days, or never
+              has since it was made, so the dumps are not proven. Its Job is gone an hour after it ended: read the log
+              in Loki (namespace specpulse-hosted, container open), and that the ExternalSecret sp-identity-dump-r1 is
+              Ready. docs/runbooks/specpulse-hosted.md, "The restore drill", has how to run it by hand; a pass clears
+              this.
         # The dumps' way out of the cluster. VeleroBackupStale leaves this schedule out, so it needs its own staleness.
         # "Never succeeded" counts from the creation of the dump's CronJob, which arrives with the schedule: absent()
         # alone would fire until the first 01:30Z. An attempt that fails raises VeleroBackupFailing or
