@@ -6,3 +6,6 @@
 # The gate also refuses if the live protection starts requiring a context that is not listed here.
 CI / verify (pull_request)
 CI / browser (pull_request)
+# 2026-12-25: verify-pg too (specpulse-main-require-verify-pg.ops, specpulse #168). Listed here before the live rule
+# requires it, so the gate never meets a required context it does not know.
+CI / verify-pg (pull_request)

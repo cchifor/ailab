@@ -1,0 +1,16 @@
+# specpulse-main-require-verify-pg: cchifor/specpulse `main` also requires `CI / verify-pg (pull_request)`, the
+# PostgreSQL suite (2026-12-25, specpulse #168, the storage move to PostgreSQL). Until now a pull request merged on
+# `CI / verify` and `CI / browser` alone, so a red verify-pg did not stop the review bots' merge. The move's new test
+# modules are left out of the review size count (ansible/roles/pr_reviewer/defaults/main.yml, until 2027-01-15), and
+# 14 of them run in verify-pg only, so verify-pg is what holds them. It took about 2 minutes on #230's head.
+#   scripts/gitea-owner-op.sh scripts/owner-ops/specpulse-main-require-verify-pg.ops             # dry run
+#   scripts/gitea-owner-op.sh scripts/owner-ops/specpulse-main-require-verify-pg.ops --execute
+# Run it only after required-contexts-specpulse.txt lists the new context on ailab `main`: gitea-owner-merge.sh
+# refuses a live rule that requires a context the file lacks.
+# The PATCH body names two fields: Gitea's EditBranchProtection applies only the fields present, and a list it is
+# given replaces the old one whole, so the body repeats the two contexts already required. Every other setting of the
+# rule (two approvals by the two reviewers, the merge whitelist, push off) is EXPECTED to stay. Read the rule before
+# and after from the Gitea database (its API read needs repository admin), as workbricks-main-allow-outdated.ops
+# describes. The inverse is the same call with the first two contexts only.
+# scopes: write:repository
+PATCH /repos/cchifor/specpulse/branch_protections/main specpulse-main-require-verify-pg.json 200
