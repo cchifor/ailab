@@ -1,0 +1,82 @@
+# ADR 0050: agent-sandbox comes back, core only, for the Workbricks cell
+
+**Status:** ACCEPTED (2026-12-25), operator decision (option 1 of the Workbricks coordinator's question,
+14:44Z): re-install agent-sandbox for the cell, under the conditions below.
+**Amends:** [ADR 0037](0037-retire-the-test-env-pool.md), which removed the `agent-sandbox` Flux tree with the
+test-env pool. The rest of 0037 stands: no test-env pool, no `tep`, no env node, no golden images.
+**Relates to:** `docs/runbooks/workbricks-cell.md` (cell `c1`), Workbricks decision 0013 (the sandbox runtime).
+
+## Context
+
+The Workbricks `sandbox` service runs untrusted App code as `agents.x-k8s.io/v1beta1` Sandbox objects. Its
+cluster backend uses only the core Sandbox kind (cchifor/workbricks `7a3b62da`: no extension kind appears in
+its sources, and the chart's instance Role grants only `sandboxes`). Workbricks decision 0013 pins agent-sandbox
+v1.0.7. The cluster serves no `agents.x-k8s.io` API today: 0037 removed the controller and its CRDs on
+2026-10-10, and only an unreferenced half of the old vendored manifest stayed in the tree.
+
+## Decision
+
+Install upstream's v1.0.7 **core** release manifest (`sandbox.yaml`) as its own Flux unit,
+`clusters/ai/agent-sandbox.yaml` over `infrastructure/agent-sandbox/`. Each condition is enforced in code
+where it can be, and `scripts/tests/test_agent_sandbox.py` pins every one.
+
+1. **The controller and its CRD only.**
+   - The vendored file is byte-identical to the release asset, with sha256
+     `437e6875cf7dfbd1c1230de3641f73bb9dad595a581366ef7f98f9b2813dd686`.
+   - The controller image is pinned to the v1.0.7 index digest `sha256:f254384c24605436ce35d7077427559e24bda8f5691cff5a54a4c2e030d81083`
+     (unchanged from Workbricks' pin). It is pulled through zot as
+     `registry.chifor.me/agent-sandbox/agent-sandbox-controller`, from a new `registry.k8s.io` sync entry that
+     carries that one repository.
+   - The condition holds **by construction**:
+     - The SandboxTemplate, SandboxClaim and SandboxWarmPool CRDs are never installed, and the controller runs
+       without `--extensions`.
+     - So no warm pool, template snapshot or golden clone can exist. Nothing here uses a VolumeSnapshot or a
+       qnap-iscsi clone either.
+   - Production pins the core manifest's sha. The Workbricks dev stack keeps the `sandbox-with-extensions.yaml`
+     superset (its `pins.json`, decision 0013), so production is a strict subset of what Workbricks tests.
+   - The with-extensions file (428,264 bytes) is also over the review bots' 400 KB cap. The core file is
+     206,412 bytes.
+2. **Placement.** A Sandbox pod runs only on the labelled sandbox runtime nodes (`ailab.io/agent-pool` and
+   `ailab.io/runtime-gvisor`, from `kubernetes/infra/agent-nodes`). It never runs on a control plane, and never on
+   relay-worker-1, which has no `agent-pool` label and is tainted `dedicated=relay-worker`. Two things enforce it:
+   - The `gvisor` RuntimeClass's scheduling block injects that nodeSelector and only the `dedicated=agent`
+     toleration.
+   - ValidatingAdmissionPolicy `agent-sandbox-placement` (`failurePolicy: Fail`, Deny) refuses a Sandbox that is
+     outside `workbricks-c1-sandbox`, that does not set `spec.podTemplate.spec.runtimeClassName: gvisor`, or that
+     sets `spec.podTemplate.spec.nodeName`.
+3. **Runtime.** gVisor is the runtime for untrusted App code.
+   - For the first release, the cell offers isolation level `standard` on gVisor only.
+   - microvm (Kata) is **not enabled**: the policy refuses a `kata` Sandbox. Decision 0013's microvm tier does
+     not need it for the base release.
+   - The Kata guest freezes 0037 records (a virtio-fs stall wedging the kubelet; a reaper and an in-guest
+     readiness check as the remedies) are unresolved. Enabling Kata is a new decision, with those remedies in
+     place, and a reviewed change to the policy.
+4. **Rollback.** The CRD is cluster-scoped and carries `kustomize.toolkit.fluxcd.io/prune: disabled`, as the
+   Envoy Gateway CRDs do (OR-7).
+   - The rollback is to delete `clusters/ai/agent-sandbox.yaml`. Flux then removes the controller, its
+     namespace, its RBAC and the placement policy, but never the CRD.
+   - So no Sandbox object of the cell is garbage-collected. Its pods keep running, without a controller,
+     until the cell removes them.
+   - Removing the CRD is an explicit `kubectl delete crd sandboxes.agents.x-k8s.io`, done only after the cell
+     holds no Sandbox.
+5. **The leftover half-manifest** of the old install (`agent-sandbox-v1.0.0.yaml`, "PENDING DELETION") is
+   deleted in the same change.
+
+## Upgrades
+
+- Read upstream's release notes between the two versions before bumping.
+- Stay on v1beta1, and never skip a storage-version migration.
+- Adopt a new release only after Workbricks' upgrade test passes on it (decision 0013: the v1beta1 round trip
+  and the wake suite).
+- Re-vendor the release's `sandbox.yaml` and update the sha256 and digest pins together.
+- Upstream's v1.0.14 changes Service selectors (`agents.x-k8s.io/sandbox-uid`), so that bump needs its own
+  review.
+
+## Consequences
+
+- One more cluster operator (one controller replica in `agent-sandbox-system`) and one CRD.
+- The cell's reconciler and `sandbox` ServiceAccount get their Sandbox RBAC in a separate change, in
+  `workbricks-c1-sandbox` only.
+- zot needs `just registry` with `-e registry_zot_config_allow_restart=true` before the unit can pull the
+  controller. Until then the controller pod stays in ImagePullBackOff and the unit is not Ready. Nothing depends
+  on it.

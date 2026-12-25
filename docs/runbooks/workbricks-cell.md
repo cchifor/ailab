@@ -9,6 +9,7 @@ DNS and GitOps change, is requested by the Workbricks team in their `operator-re
 | --- | --- | --- |
 | OR-1, OR-2 | Sandbox runtime labels + user namespaces on the kata/gVisor nodes | `kubernetes/infra/agent-nodes/talos.tf`, `docs/runbooks/agent-nodes.md` § Sandbox runtime nodes |
 | OR-1 | RuntimeClasses `kata`/`gvisor` select `ailab.io/runtime-*` | `kubernetes/apps/infrastructure/agentforge-runtimeclasses/` |
+| Base sandbox release | agent-sandbox v1.0.7, core only (the Sandbox CRD, prune-disabled, and its controller, through zot by digest); VAP `agent-sandbox-placement`: a Sandbox only in `workbricks-c1-sandbox`, only on `gvisor`, no `nodeName` (ADR 0050) | `clusters/ai/agent-sandbox.yaml`, `infrastructure/agent-sandbox/` |
 | OR-4 | `system:auth-delegator` for `workbricks-c1/gatekeeper` (TokenReview) | `infrastructure/workbricks-c1-operator/gatekeeper-auth-delegator.yaml` |
 | OR-5 | Namespaces `workbricks-c1`, `-data`, `-sandbox` (PSA `restricted`, prune disabled) + `compute` quotas | `infrastructure/workbricks-c1-operator/` |
 | OR-6 | PriorityClass `workbricks-low` (500, `Never`) + a `priority-guard` quota refusing any other class | same |
@@ -40,6 +41,8 @@ $K get ns -l workbricks/cell=c1                               # 3 namespaces
 $K get resourcequota -A -l workbricks/cell=c1                 # compute + priority-guard per namespace
 $K get priorityclass workbricks-low
 $K get crd | grep gateway.envoyproxy.io                       # 8 CRDs
+$K get crd sandboxes.agents.x-k8s.io                          # agent-sandbox core (ADR 0050)
+$K -n agent-sandbox-system get deploy agent-sandbox-controller  # 1/1
 $K get gatewayclass workbricks-c1                             # Accepted once the cell's controller runs
 $K auth can-i create tokenreviews --as=system:serviceaccount:workbricks-c1:gatekeeper   # yes
 $K auth can-i update gatewayclasses/traefik --as=system:serviceaccount:workbricks-c1:envoy-gateway  # no

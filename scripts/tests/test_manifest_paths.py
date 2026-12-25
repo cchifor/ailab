@@ -53,6 +53,9 @@ REAL_CLUSTER_AI = pathlib.Path(mp.CLUSTER_AI)
 #: The local paths below are checked against actual kustomization.yaml files.
 EXPECTED_LOCAL_PATHS = frozenset(
     {
+        # 2026-12-25 — agent-sandbox v1.0.7 (core) for the Workbricks cell, re-installed by ADR 0050
+        # (amending ADR 0037, which removed the previous install). Added deliberately.
+        "./kubernetes/apps/infrastructure/agent-sandbox",
         "./kubernetes/apps/infrastructure/agentforge-runtimeclasses",
         "./kubernetes/apps/apps",
         # Optional session key delivery must not gate the shared apps reconciliation.
