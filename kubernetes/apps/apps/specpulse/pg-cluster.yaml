@@ -31,6 +31,7 @@ spec:
     labels:
       # Velero skips a volume whose claim has this label (backup/velero/volume-policy.yaml). A file copy of a running
       # data directory is no consistent backup; the dumps are, and Velero takes those.
+      # Only what the operator makes gets it: the claim of the dumps must never carry it, or no copy leaves the cluster.
       ailab.io/velero-skip: always
   storage:
     # Data and WAL share this volume (walStorage cannot be added later). The SQLite file was 4.14 GB on 2026-12-24.
@@ -82,7 +83,7 @@ spec:
         bypassrls: false
         connectionLimit: 80 # application ADR 0030: a leak ends here and not at max_connections
         passwordSecret:
-          name: specpulse-pg-role-app # specpulse-pg-role-app.sops.yaml, which the operator adds
+          name: specpulse-pg-role-app # made by pg-role-app.yaml
 ---
 # monitoring.enablePodMonitor stays off: the generated one lacks the `release` label that Prometheus selects.
 apiVersion: monitoring.coreos.com/v1

@@ -10,7 +10,7 @@ resources:
   - specpulse-secrets.sops.yaml # SOPS: Fernet key, session secret, Router key (claude-sub-opus), optional GitHub token
   - metrics-mcp.sops.yaml # Only the web container can read the agent credential keyring.
   # The PostgreSQL instance (application issue #168). Nothing uses it yet: docs/runbooks/specpulse.md, "PostgreSQL instance".
-  - specpulse-pg-role-app.sops.yaml # SOPS: password of the managed role specpulse_app. NOT IN GIT YET: the build fails until the operator adds it
+  - pg-role-app.yaml # external-secrets makes the password of the managed role specpulse_app; no SOPS file
   - pg-cluster.yaml
   - pg-networkpolicies.yaml
   - pg-dump-cronjob.yaml

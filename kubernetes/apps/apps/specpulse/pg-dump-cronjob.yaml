@@ -8,8 +8,10 @@
 # bucket. That is the path of the site's SQLite copies too. Not /data/backups on their own volume: it is ReadWriteOnce
 # and the application's pod holds it.
 #
-# NIGHTLY, not hourly. Hourly needs what this structure lacks: retention in tiers, a copy off the volume every hour, and
-# an alert on the newest dump's age. docs/runbooks/specpulse.md has how to run one by hand before a migration.
+# This claim must never carry the label ailab.io/velero-skip: it is the copy that leaves the cluster.
+#
+# NIGHTLY, not hourly. Hourly needs what this structure lacks: retention in tiers and a copy off the volume every hour.
+# Alerts: SpecpulsePgDumpStale and SpecpulsePgDumpFailed (monitoring/backup-rules.yaml). docs/runbooks/specpulse.md has how to run one by hand before a migration.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -22,8 +24,12 @@ spec:
   storageClassName: qnap-iscsi
   resources:
     requests:
-      # 7 kept + 1 being written. infra-pg's 12 GB gave 2.2 to 2.5 GB per night, so at most about 2 GB is expected here:
-      # 16 GB, and the script's 4 GiB of required free space. Check against the first real dump. One-way, never lower.
+      # What keeps 20Gi (about 20 GB for files) from filling, at 2 GB per database, which infra-pg's dumps suggest as the
+      # most (2.2 to 2.5 GB of 12 GB). CHECK against the first real dump. One-way, never lower.
+      #   one database: 7 kept + 1 being written = 16 GB.
+      #   two, after a restore, until the old one is dropped: 4 GB a night, and 7 do not fit. The script then removes
+      #     the oldest before it starts, until 4 GiB are free. That settles at 4 dumps, and the peak is about 18 GB.
+      # It holds while one dump of all databases is under those 4 GiB: the runbook has that checked in every restore.
       storage: 20Gi
 ---
 # Keeps the dumps mounted for Velero, read-only, and is where a person reads them from. It has no credential.
@@ -138,11 +144,32 @@ spec:
                   trap 'exit 1' INT TERM
                   echo "=== specpulse-pg dump ${STAMP} ==="
 
+                  complete() { # the complete dumps, oldest first
+                    for d in /dumps/[0-9]*; do
+                      if [ -f "$d/COMPLETE" ]; then printf '%s\n' "$d"; fi
+                    done | sort
+                  }
+                  free_mb() { df -Pm /dumps | awk 'NR==2{print $4}'; }
+
                   # Before the space check: what a killed run left could fail that check for ever.
                   find /dumps -maxdepth 1 -name '.staging-*' -type d -mmin +480 -exec rm -rf {} +
-                  AVAIL_MB="$(df -Pm /dumps | awk 'NR==2{print $4}')"
+                  AVAIL_MB="$(free_mb)"
                   echo "    free: ${AVAIL_MB} MiB"
-                  if [ "$AVAIL_MB" -lt 4096 ]; then echo "FATAL: under 4 GiB free, nothing started"; exit 1; fi
+                  # The prune below runs only after a dump was published, so without this a full volume would stop every
+                  # later dump. The oldest go first, and never below TWO: this run may still fail, and then one dump
+                  # would be all there is. If that one is damaged, or already has the fault to go back from, nothing is
+                  # left. The rename makes the sweep above finish a removal that was killed.
+                  while [ "$AVAIL_MB" -lt 4096 ]; do
+                    if [ "$(complete | wc -l)" -le 2 ]; then
+                      echo "FATAL: under 4 GiB free with two or fewer complete dumps, nothing started"; exit 1
+                    fi
+                    old="$(complete | sed -n 1p)"
+                    echo "    low on space, removing $old"
+                    mv -T "$old" "/dumps/.staging-old-${old##*/}"
+                    rm -rf "/dumps/.staging-old-${old##*/}"
+                    AVAIL_MB="$(free_mb)"
+                    echo "    free: ${AVAIL_MB} MiB"
+                  done
                   mkdir "$STAGE"
 
                   # Roles and their settings. No password is in it, which also is why no superuser is needed.
@@ -172,12 +199,10 @@ spec:
                   sync
 
                   # Only now, and only complete dumps count and go.
-                  for d in /dumps/[0-9]*; do
-                    if [ -f "$d/COMPLETE" ]; then printf '%s\n' "$d"; fi
-                  done | sort | head -n -"$KEEP" | while IFS= read -r old; do
+                  complete | head -n -"$KEEP" | while IFS= read -r old; do
                     echo "    removing $old"; rm -rf "$old"
                   done
-                  echo "    free after: $(df -Pm /dumps | awk 'NR==2{print $4}') MiB"
+                  echo "    free after: $(free_mb) MiB"
                   echo "DUMP_OK ${FINAL}"
               env:
                 - name: PGHOST
