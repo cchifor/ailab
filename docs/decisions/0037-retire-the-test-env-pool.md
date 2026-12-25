@@ -3,6 +3,8 @@
 **Status:** ACCEPTED (2026-10-10), owner-directed. The owner asked whether the pool was worth
 keeping; the analysis recommended removal and the owner said "go ahead". Execution plan, gates and
 review trail: `plans/2026-10-10-retire-test-env-pool-plan.md`.
+**Amended by:** [ADR 0050](0050-agent-sandbox-for-the-workbricks-cell.md) (2026-12-25): agent-sandbox is
+re-installed, core only, for the Workbricks cell. The rest of this decision stands.
 **Supersedes:**
 - the test-env-pool design: agentforge repo `plans/2026-09-01-test-env-pool-k8s-plan.md`, and the
   spike report in `kubernetes/infra/env-pool/SPIKE-REPORT.md` (removed; see git history);
