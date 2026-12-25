@@ -2,12 +2,15 @@
 """The live gate of the Workbricks cell's image admission (ADR 0051; docs/runbooks/workbricks-cell.md), read-only.
 
     live_gate.py --revision <the intended main commit, 40 hex> [--context admin@ai] [--repo <ailab checkout>]
+                 [--require-pass <case,case,...>]
 
 Reads, with kubectl: the workbricks-c1-images Flux Kustomization (the policies) and the workbricks-release one
 (it ships the Jobs), both ImageValidatingPolicies, and the three negative-test Jobs with the RESULT line of each
 one's log; with git: the sha256 of the files the Jobs mount (admission_cases.INPUT_FILES, from SOURCES) as they are
 at --revision. admission_cases.live_gate() decides: both Kustomizations Ready with lastAppliedRevision at
---revision, both policies ready, every Job Complete with an ok RESULT whose `inputs` equal those hashes. Prints each problem, or OK. Exit 0 when verified, 1 when not, 2 when a read failed.
+--revision, both policies ready, every Job Complete with an ok RESULT, reasons checked, whose `inputs` equal those hashes; with --require-pass
+(the REGISTRY_* step: unsigned-digest,statefulset-unsigned,daemonset-unsigned) each named case PASSED in every Job,
+not skipped, and both policies are in Deny mode. Prints each problem, or OK. Exit 0 when verified, 1 when not, 2 when a read failed.
 This is not run in the cluster (the Jobs' ConfigMap does not carry it). Stdlib only.
 """
 from __future__ import annotations
@@ -68,12 +71,14 @@ def main(argv: list[str] | None = None, runner=run) -> int:
     ap.add_argument("--revision", required=True, help="the intended main commit (full 40-hex id)")
     ap.add_argument("--context", default="admin@ai")
     ap.add_argument("--repo", default=os.path.abspath(os.path.join(HERE, "../../../..")))
+    ap.add_argument("--require-pass", default="", help="comma-separated case ids that must PASS in every Job")
     args = ap.parse_args(argv)
     problems = [f"revision {args.revision!r} is not a full commit id"]
     try:
         if re.fullmatch(r"[0-9a-f]{40}", args.revision):  # read the cluster and the repository only then
             kust, policies, jobs, expected = collect(runner, args.context, args.revision, args.repo)
-            problems = ac.live_gate(kust, policies, jobs, args.revision, expected)
+            problems = ac.live_gate(kust, policies, jobs, args.revision, expected,
+                                    [c for c in args.require_pass.split(",") if c])
     except (ReadError, ValueError) as err:
         print(f"ERROR {err}", file=sys.stderr)
         return 2

@@ -291,16 +291,20 @@ class CaseList(unittest.TestCase):
     def test_live_roles_are_never_served_and_signed_is_empty(self):
         live = json.loads((TREE / "live-images.json").read_text(encoding="utf-8"))
         digest = hashlib.sha256(b"workbricks-c1-images negative test: no such image").hexdigest()
-        # `unsigned`: by digest, in the sandbox repository. Either the no-such-image digest (declared unserved), or
-        # the operator's inert unsigned image (tag negative-test-unsigned), served, so off the `unserved` list.
-        self.assertRegex(live["unsigned"], r"^registry\.chifor\.me/workbricks/sandbox@sha256:[a-f0-9]{64}$")
+        # `unsigned`: any registry.chifor.me reference, by digest. Either the no-such-image digest (declared
+        # unserved), or a served unsigned image, then off the `unserved` list. Its cases' reasons stay their own.
+        self.assertRegex(live["unsigned"], r"^registry\.chifor\.me/[a-z0-9._/-]+@sha256:[a-f0-9]{64}$")
         served = live["unsigned"] != f"registry.chifor.me/workbricks/sandbox@sha256:{digest}"
         self.assertEqual("unsigned" not in live["unserved"], served)
         live["unserved"] = sorted(set(live["unserved"]) | {"unsigned"})
         self.assertEqual(live["unlisted"], f"registry.chifor.me/workbricks/unlisted@sha256:{digest}")
         self.assertEqual(live["foreign"], f"mirror.gcr.io/library/busybox@sha256:{digest}")
         self.assertEqual(live["tag"], "registry.chifor.me/workbricks/sandbox:latest")
-        self.assertEqual(live["missing"], f"registry.chifor.me/workbricks/sandbox@sha256:{digest}")
+        # `missing` has its own digest: it stays unserved (a true missing-image check) when `unsigned` gets served.
+        missing = hashlib.sha256(b"workbricks-c1-images negative test: missing digest").hexdigest()
+        self.assertEqual(live["missing"], f"registry.chifor.me/workbricks/sandbox@sha256:{missing}")
+        self.assertNotEqual(live["missing"], live["unsigned"])
+        self.assertIn("missing", live["unserved"])
         self.assertEqual((live["signed"], live["signed-standby"]), ("", ""))
         # The only roles a missing-image refusal may come from: exactly the ones the registry does not serve.
         self.assertEqual(sorted(live["unserved"]), ["missing", "tag", "unlisted", "unsigned"])
@@ -308,20 +312,20 @@ class CaseList(unittest.TestCase):
 
     def test_a_missing_image_case_and_isolated_reasons(self):
         by = {c["id"]: c for c in self.cases}
-        self.assertEqual({k: by["missing-digest"][k] for k in ("as", "op", "containers", "expect", "reasons")},
+        self.assertEqual({k: by["missing-digest"][k] for k in ("as", "op", "containers", "expect", "reason")},
                          {"as": "reconciler", "op": "create", "containers": ["missing"], "expect": "kyverno",
                           "reason": "missing-image"})
-        self.assertEqual([c["id"] for c in self.cases if "missing-image" in c.get("reasons", [])], ["missing-digest"])
+        self.assertEqual([c["id"] for c in self.cases if c.get("reason") == "missing-image"], ["missing-digest"])
         # A pre-annotated case's only defect is the annotation: a signed image, so the reason check isolates it.
         for c in self.cases:
             if c.get("annotate"):
-                self.assertEqual((c["containers"], c["annotate"], c["reasons"]), (["signed"], "signed", ["annotation"]),
+                self.assertEqual((c["containers"], c["annotate"], c["reason"]), (["signed"], "signed", "annotation"),
                                  c["id"])
-        self.assertEqual(by["unlisted-repository"]["reasons"], ["digest"])  # signed on kind: the digest rule alone
+        self.assertEqual(by["unlisted-repository"]["reason"], "digest")  # signed on kind: the digest rule alone
 
     def test_the_cases_the_registry_step_requires_to_pass(self):
-        # live_gate.py --require-pass: the unsigned subjects whose signature rule must be proven live, all on
-        # live-images.json's `unsigned` role (workbricks/sandbox, by digest), none on sandbox-router.
+        # live_gate.py --require-pass: the unsigned subjects whose signature rule must be proven live, all on the
+        # one `unsigned` role (live-images.json: workbricks/sandbox by digest today, never sandbox-router).
         by = {c["id"]: c for c in self.cases}
         self.assertEqual(self.runner.REGISTRY_PASS, ("unsigned-digest", "statefulset-unsigned", "daemonset-unsigned"))
         for cid in self.runner.REGISTRY_PASS:
@@ -613,7 +617,7 @@ class Runner(unittest.TestCase):
         cases = [{"id": "tag", "as": "reconciler", "op": "create", "kind": "Deployment", "containers": ["tag"],
                   "expect": "kyverno", "reason": "digest"},
                  {"id": "pod", "as": "reconciler", "op": "create", "kind": "Pod", "containers": ["signed"],
-                  "expect": "rbac"}]
+                  "expect": "rbac", "reason": "forbidden"}]
         rc, result, _ = self.run_cases(cases, {"wbimg-tag": DENY("digest"), "wbimg-pod": RBAC}, extra=["--check-reasons"])
         self.assertEqual((rc, result["summary"]), (0, {"pass": 2, "fail": 0, "skip": 0}))
         self.assertIs(result["reasons_checked"], True)
@@ -650,6 +654,24 @@ class Runner(unittest.TestCase):
                                        extra=["--check-reasons"])
         self.assertEqual((rc, result["ok"], result["cases"][0]["status"], result["cases"][0]["reason"]),
                          (0, True, "pass", "signature"))
+
+    def test_a_reference_in_any_repository_is_checked_against_its_cases_own_reason(self):
+        # The runner never infers a reason from a reference's repository: a future served unsigned image outside the
+        # units (workbricks/negative-test) is refused by the digest rule first, so a case expecting the signature
+        # rule fails on it, and one stating `digest` passes. Declared unserved, it is the same unprovable skip.
+        ref = "registry.chifor.me/workbricks/negative-test@sha256:" + "a" * 64
+        sig = {"id": "sig", "as": "reconciler", "op": "create", "kind": "Deployment", "containers": ["unsigned"],
+               "expect": "kyverno", "reason": "signature"}
+        dig = dict(sig, id="dig", reason="digest")
+        rc, result, _ = self.run_cases([sig, dig], {"wbimg-sig": DENY("digest"), "wbimg-dig": DENY("digest")},
+                                       images={"unsigned": ref}, extra=["--check-reasons"])
+        by = {c["id"]: c for c in result["cases"]}
+        self.assertEqual((rc, by["sig"]["status"], by["dig"]["status"]), (1, "fail", "pass"))
+        rc, result, _ = self.run_cases([sig, dig], {"wbimg-": missing_for(ref, code="NAME_UNKNOWN: repository name "
+                                                                          "not known to registry")},
+                                       images={"unsigned": ref, "unserved": ["unsigned"]}, extra=["--check-reasons"])
+        self.assertEqual((rc, [c["status"] for c in result["cases"]], result["reasons_unproven"]),
+                         (0, ["skip", "skip"], ["sig", "dig"]))
 
     def test_a_rule_this_runner_cannot_reach_is_unproven_never_passed(self):
         # Live, the registry serves no workbricks image: Kyverno fetches before its rules run, so an unserved subject
@@ -762,6 +784,14 @@ class Runner(unittest.TestCase):
                                        images={"tag": "r/u:t", "unserved": ["tag"]})
         self.assertEqual((rc, result["cases"][0]["status"], result["cases"][0]["outcome"]), (1, "fail", "policy-error"))
 
+    def test_the_whole_denial_message_is_kept(self):
+        # Kyverno's own log and the events do not keep it: RESULT is the only record of why a case was refused.
+        long_error = HOOK_ERROR + "GET https://r/v2/x/manifests/sha256:" + "0" * 64 + ": UNAUTHORIZED: " + "d" * 3000
+        rc, result, _ = self.run_cases([TAG], {"wbimg-tag": (400, {"message": long_error})}, extra=["--check-reasons"])
+        self.assertEqual((rc, result["cases"][0]["outcome"], result["cases"][0]["message"]), (1, "policy-error", long_error))
+        rc, result, _ = self.run_cases([TAG], {"wbimg-tag": DENY("digest")}, extra=["--check-reasons"])
+        self.assertEqual(result["cases"][0]["message"], DENY("digest")[1]["message"])
+
     def test_result_names_the_files_the_job_mounted(self):
         rc, result, _ = self.run_cases([TAG], {"wbimg-tag": DENY("digest")})
         d = Path(self.tmp.name)
@@ -786,7 +816,7 @@ class Runner(unittest.TestCase):
 
     def test_a_refused_impersonation_is_not_an_rbac_pass(self):
         pod = {"id": "pod", "as": "reconciler", "op": "create", "kind": "Pod", "containers": ["signed"],
-               "expect": "rbac"}
+               "expect": "rbac", "reason": "forbidden"}
         other_user = (403, {"reason": "Forbidden", "message": 'pods is forbidden: User "system:serviceaccount:'
                             'workbricks-release:workbricks-c1-images-test" cannot create resource "pods"'})
         for answer in (NO_IMPERSONATION, other_user):
@@ -797,7 +827,7 @@ class Runner(unittest.TestCase):
         cases = [TAG, {"id": "set", "as": "reconciler", "op": "set-image", "kind": "Deployment", "image": "unsigned",
                        "expect": "kyverno", "reason": "signature"},
                  {"id": "eph", "as": "reconciler", "op": "ephemeral", "kind": "Pod", "image": "unsigned",
-                  "expect": "rbac"}]
+                  "expect": "rbac", "reason": "forbidden"}]
         for lookup in ((403, {"reason": "Forbidden", "message": f'User "{RECONCILER}" cannot list resource "x"'}),
                        (0, {"message": "transport: timed out"})):
             rc, result, _ = self.run_cases(cases, {"wbimg-tag": DENY("digest")}, lookup=lookup)
