@@ -1,0 +1,37 @@
+# No PVC in the cell's instance namespace may be a clone or a snapshot restore (ADR 0050, condition 1).
+# Matching the PVC itself covers every way one appears there: the controller's PVCs from a Sandbox's
+# spec.volumeClaimTemplates, the PVCs Kubernetes creates for generic ephemeral volumes, and a PVC created
+# directly. agent-sandbox-placement refuses the same fields on the Sandbox, for earlier feedback.
+# Status writes (the persistentvolumeclaims/status subresource) are not matched.
+#
+# PRUNE IS DISABLED here and on the binding, as on the CRD and the placement policy: the rollback keeps it.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: agent-sandbox-no-volume-sources
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: workbricks-c1-sandbox
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [persistentvolumeclaims]
+  validations:
+    - expression: "!has(object.spec.dataSource) && !has(object.spec.dataSourceRef)"
+      message: "A PVC in workbricks-c1-sandbox may not set dataSource or dataSourceRef: no clone or snapshot restore (ADR 0050)."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: agent-sandbox-no-volume-sources
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled
+spec:
+  policyName: agent-sandbox-no-volume-sources
+  validationActions: [Deny]

@@ -1,11 +1,15 @@
 """agent-sandbox for the Workbricks cell (ADR 0050, amending ADR 0037): the conditions the install carries.
 
 1. The core release manifest only, byte-identical to upstream's v1.0.7 sandbox.yaml (sha256 pinned): the Sandbox CRD
-   and its controller, no extension kind, no --extensions, and the controller image through zot by digest.
+   and its controller, no extension kind, no --extensions, and the controller image through zot by digest. No PVC
+   data source (clone or snapshot restore) on a Sandbox or on any PVC in workbricks-c1-sandbox.
 2. and 3. A Sandbox only in workbricks-c1-sandbox, only on the gvisor RuntimeClass (whose nodeSelector keeps it on
-   the sandbox runtime nodes), never pinned to a node.
-4. The CRD is prune-disabled, so removing the unit (the rollback) keeps every Sandbox.
+   the sandbox runtime nodes), never pinned to a node. The controller reads cluster-wide but writes only in
+   workbricks-c1-sandbox (and its leader-election Lease and events in agent-sandbox-system).
+4. The CRD and the admission policies are prune-disabled, so removing the unit (the rollback) keeps every Sandbox
+   and every check on it.
 5. The leftover half-manifest of the old install is gone.
+Rollout: the Flux unit ships suspended until the controller image is in the zot mirror.
 """
 from __future__ import annotations
 
@@ -24,10 +28,39 @@ CONTROLLER = "registry.k8s.io/agent-sandbox/agent-sandbox-controller"
 MIRRORED = "registry.chifor.me/agent-sandbox/agent-sandbox-controller"
 DIGEST = "sha256:f254384c24605436ce35d7077427559e24bda8f5691cff5a54a4c2e030d81083"
 EXTENSION_KINDS = {"SandboxTemplate", "SandboxClaim", "SandboxWarmPool"}
+INSTANCES = "workbricks-c1-sandbox"
+CONTROLLER_SA = {"kind": "ServiceAccount", "name": "agent-sandbox-controller", "namespace": "agent-sandbox-system"}
+READ_VERBS = {"get", "list", "watch"}
+PRUNE_DISABLED = {"kustomize.toolkit.fluxcd.io/prune": "disabled"}
 
 
 def docs(path: Path) -> list[dict]:
     return [d for d in yaml.safe_load_all(path.read_text(encoding="utf-8")) if d]
+
+
+def kustomization() -> dict:
+    return yaml.safe_load((TREE / "kustomization.yaml").read_text(encoding="utf-8"))
+
+
+def rendered() -> list[dict]:
+    """The tree's objects after its `$patch: delete` patches (the manifests CI job renders the full build).
+
+    Each delete patch must remove exactly one object, as kustomize requires."""
+    k = kustomization()
+    objects = [o for resource in k["resources"] for o in docs(TREE / resource)]
+    for patch in k["patches"]:
+        body = yaml.safe_load(patch["patch"])
+        if body.get("$patch") != "delete":
+            continue
+        key = (body["kind"], body["metadata"].get("namespace"), body["metadata"]["name"])
+        kept = [o for o in objects if (o["kind"], o["metadata"].get("namespace"), o["metadata"]["name"]) != key]
+        assert len(kept) == len(objects) - 1, key
+        objects = kept
+    return objects
+
+
+def by_key(objects: list[dict]) -> dict:
+    return {(o["kind"], o["metadata"].get("namespace"), o["metadata"]["name"]): o for o in objects}
 
 
 class VendoredManifestTest(unittest.TestCase):
@@ -60,21 +93,117 @@ class VendoredManifestTest(unittest.TestCase):
 
 class KustomizationTest(unittest.TestCase):
     def setUp(self):
-        self.kustomization = yaml.safe_load((TREE / "kustomization.yaml").read_text(encoding="utf-8"))
+        self.kustomization = kustomization()
 
-    def test_resources_are_the_core_manifest_and_the_placement_policy(self):
-        self.assertEqual(self.kustomization["resources"], ["sandbox-v1.0.7.yaml", "placement-policy.yaml"])
+    def test_resources_are_the_core_manifest_the_controller_rbac_and_the_policies(self):
+        self.assertEqual(self.kustomization["resources"], ["sandbox-v1.0.7.yaml", "controller-rbac.yaml",
+                                                           "placement-policy.yaml", "no-volume-sources-policy.yaml"])
         self.assertEqual(sorted(p.name for p in TREE.iterdir()),
-                         ["kustomization.yaml", "placement-policy.yaml", "sandbox-v1.0.7.yaml"])
+                         ["controller-rbac.yaml", "kustomization.yaml", "no-volume-sources-policy.yaml",
+                          "placement-policy.yaml", "sandbox-v1.0.7.yaml"])
 
     def test_controller_image_comes_through_zot_by_digest(self):
         self.assertEqual(self.kustomization["images"], [{"name": CONTROLLER, "newName": MIRRORED, "digest": DIGEST}])
 
     def test_crds_are_prune_disabled(self):
-        (patch,) = self.kustomization["patches"]
+        (patch,) = [p for p in self.kustomization["patches"] if p.get("target")]
         self.assertEqual(patch["target"], {"kind": "CustomResourceDefinition"})
         body = yaml.safe_load(patch["patch"])
-        self.assertEqual(body["metadata"]["annotations"], {"kustomize.toolkit.fluxcd.io/prune": "disabled"})
+        self.assertEqual(body["metadata"]["annotations"], PRUNE_DISABLED)
+
+    def test_the_only_delete_patch_removes_upstreams_cluster_role_binding(self):
+        deletes = [yaml.safe_load(p["patch"]) for p in self.kustomization["patches"]
+                   if "$patch: delete" in p["patch"]]
+        self.assertEqual(deletes, [{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRoleBinding",
+                                    "metadata": {"name": "agent-sandbox-controller"}, "$patch": "delete"}])
+        self.assertEqual(len(self.kustomization["patches"]), 2)
+        upstream = by_key(docs(MANIFEST))
+        self.assertIn(("ClusterRoleBinding", None, "agent-sandbox-controller"), upstream)
+        self.assertNotIn(("ClusterRoleBinding", None, "agent-sandbox-controller"), by_key(rendered()))
+
+
+class ControllerRbacTest(unittest.TestCase):
+    """The controller reads cluster-wide and writes only in workbricks-c1-sandbox (ADR 0050, condition 2)."""
+
+    def setUp(self):
+        self.objects = by_key(rendered())
+
+    def role_of(self, binding: dict) -> dict:
+        ref = binding["roleRef"]
+        namespace = binding["metadata"].get("namespace") if ref["kind"] == "Role" else None
+        return self.objects[(ref["kind"], namespace, ref["name"])]
+
+    def bindings(self):
+        return [o for (kind, _, _), o in self.objects.items() if kind in ("RoleBinding", "ClusterRoleBinding")]
+
+    def test_read_cluster_role_is_exactly_get_list_watch(self):
+        role = self.objects[("ClusterRole", None, "agent-sandbox-controller-read")]
+        self.assertEqual(role["rules"], [
+            {"apiGroups": [""], "resources": ["pods", "services", "persistentvolumeclaims"],
+             "verbs": ["get", "list", "watch"]},
+            {"apiGroups": ["agents.x-k8s.io"], "resources": ["sandboxes"], "verbs": ["get", "list", "watch"]},
+        ])
+        binding = self.objects[("ClusterRoleBinding", None, "agent-sandbox-controller-read")]
+        self.assertEqual(binding["subjects"], [CONTROLLER_SA])
+
+    def test_no_cluster_role_binding_grants_a_write_verb(self):
+        cluster_bindings = [b for b in self.bindings() if b["kind"] == "ClusterRoleBinding"]
+        self.assertEqual([b["metadata"]["name"] for b in cluster_bindings], ["agent-sandbox-controller-read"])
+        for binding in cluster_bindings:
+            for rule in self.role_of(binding)["rules"]:
+                self.assertLessEqual(set(rule["verbs"]), READ_VERBS, (binding["metadata"]["name"], rule))
+
+    def test_upstreams_write_role_is_bound_only_in_the_instance_namespace(self):
+        writers = [b for b in self.bindings() if b["roleRef"]["name"] == "agent-sandbox-controller"]
+        self.assertEqual([(b["kind"], b["metadata"].get("namespace")) for b in writers], [("RoleBinding", INSTANCES)])
+        self.assertEqual(writers[0]["roleRef"], {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole",
+                                                 "name": "agent-sandbox-controller"})
+        self.assertEqual(writers[0]["subjects"], [CONTROLLER_SA])
+
+    def test_every_write_is_namespaced_to_the_instances_or_leader_election(self):
+        for binding in self.bindings():
+            self.assertEqual(binding["subjects"], [CONTROLLER_SA], binding["metadata"]["name"])
+            if any(set(r["verbs"]) - READ_VERBS for r in self.role_of(binding)["rules"]):
+                self.assertEqual(binding["kind"], "RoleBinding", binding["metadata"]["name"])
+                self.assertIn((binding["metadata"]["namespace"], binding["roleRef"]["name"]), {
+                    (INSTANCES, "agent-sandbox-controller"),
+                    ("agent-sandbox-system", "agent-sandbox-controller-leader-election")})
+
+    def test_leader_election_is_leases_and_events_in_the_controller_namespace(self):
+        role = self.objects[("Role", "agent-sandbox-system", "agent-sandbox-controller-leader-election")]
+        self.assertEqual(role["rules"], [
+            {"apiGroups": ["coordination.k8s.io"], "resources": ["leases"],
+             "verbs": ["create", "get", "list", "watch", "update", "patch"]},
+            {"apiGroups": ["", "events.k8s.io"], "resources": ["events"], "verbs": ["create", "patch"]},
+        ])
+        binding = self.objects[("RoleBinding", "agent-sandbox-system", "agent-sandbox-controller-leader-election")]
+        self.assertEqual(binding["roleRef"], {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role",
+                                              "name": "agent-sandbox-controller-leader-election"})
+
+
+class AdmissionPoliciesTest(unittest.TestCase):
+    """Each policy has one Deny binding by its own name, and both survive a rollback (prune disabled)."""
+
+    def setUp(self):
+        self.objects = rendered()
+
+    def test_each_policy_has_exactly_one_deny_binding_naming_it(self):
+        policies = [o for o in self.objects if o["kind"] == "ValidatingAdmissionPolicy"]
+        bindings = [o for o in self.objects if o["kind"] == "ValidatingAdmissionPolicyBinding"]
+        self.assertEqual(sorted(p["metadata"]["name"] for p in policies),
+                         ["agent-sandbox-no-volume-sources", "agent-sandbox-placement"])
+        for policy in policies:
+            name = policy["metadata"]["name"]
+            self.assertEqual(policy["spec"]["failurePolicy"], "Fail", name)
+            (binding,) = [b for b in bindings if b["spec"]["policyName"] == name]
+            self.assertEqual(binding["metadata"]["name"], name)
+            self.assertEqual(binding["spec"], {"policyName": name, "validationActions": ["Deny"]})
+        self.assertEqual(len(bindings), len(policies))
+
+    def test_policies_and_bindings_are_prune_disabled(self):
+        for obj in self.objects:
+            if obj["kind"] in ("ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"):
+                self.assertEqual(obj["metadata"].get("annotations"), PRUNE_DISABLED, obj["metadata"]["name"])
 
 
 class PlacementPolicyTest(unittest.TestCase):
@@ -84,19 +213,68 @@ class PlacementPolicyTest(unittest.TestCase):
     def test_policy_matches_sandbox_writes_and_denies(self):
         policy = self.objects["ValidatingAdmissionPolicy"]
         self.assertEqual(policy["spec"]["failurePolicy"], "Fail")
-        self.assertEqual(policy["spec"]["matchConstraints"]["resourceRules"], [
+        self.assertEqual(policy["spec"]["matchConstraints"], {"resourceRules": [
             {"apiGroups": ["agents.x-k8s.io"], "apiVersions": ["*"], "operations": ["CREATE", "UPDATE"],
-             "resources": ["sandboxes"]}])
+             "resources": ["sandboxes"]}]})
         binding = self.objects["ValidatingAdmissionPolicyBinding"]
+        self.assertEqual(binding["spec"]["policyName"], policy["metadata"]["name"])
         self.assertEqual(binding["spec"], {"policyName": "agent-sandbox-placement", "validationActions": ["Deny"]})
 
-    def test_policy_requires_the_namespace_gvisor_and_no_node_pin(self):
+    def test_policy_expressions_are_exactly_these(self):
         expressions = [v["expression"] for v in self.objects["ValidatingAdmissionPolicy"]["spec"]["validations"]]
-        self.assertEqual(len(expressions), 3)
-        self.assertEqual(expressions[0], "request.namespace == 'workbricks-c1-sandbox'")
-        self.assertIn("object.spec.podTemplate.spec.runtimeClassName == 'gvisor'", expressions[1])
-        self.assertNotIn("kata", " ".join(expressions))
-        self.assertIn("!has(object.spec.podTemplate.spec.nodeName)", expressions[2])
+        self.assertEqual(expressions, [
+            "request.namespace == 'workbricks-c1-sandbox'",
+            "has(object.spec.podTemplate) && has(object.spec.podTemplate.spec) && "
+            "has(object.spec.podTemplate.spec.runtimeClassName) && "
+            "object.spec.podTemplate.spec.runtimeClassName == 'gvisor'",
+            "!has(object.spec.podTemplate) || !has(object.spec.podTemplate.spec) || "
+            "!has(object.spec.podTemplate.spec.nodeName)",
+            "!has(object.spec.volumeClaimTemplates) || "
+            "object.spec.volumeClaimTemplates.all(t, !has(t.spec) || "
+            "(!has(t.spec.dataSource) && !has(t.spec.dataSourceRef)))",
+            "!has(object.spec.podTemplate) || !has(object.spec.podTemplate.spec) || "
+            "!has(object.spec.podTemplate.spec.volumes) || "
+            "object.spec.podTemplate.spec.volumes.all(v, !has(v.ephemeral) || "
+            "!has(v.ephemeral.volumeClaimTemplate) || !has(v.ephemeral.volumeClaimTemplate.spec) || "
+            "(!has(v.ephemeral.volumeClaimTemplate.spec.dataSource) && "
+            "!has(v.ephemeral.volumeClaimTemplate.spec.dataSourceRef)))",
+        ])
+
+    def test_the_volume_fields_it_reads_exist_in_the_vendored_crd(self):
+        (crd,) = [o for o in docs(MANIFEST) if o["kind"] == "CustomResourceDefinition"]
+        (version,) = [v for v in crd["spec"]["versions"] if v["name"] == "v1beta1"]
+        spec = version["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]
+        template = spec["volumeClaimTemplates"]["items"]["properties"]["spec"]["properties"]
+        ephemeral = (spec["podTemplate"]["properties"]["spec"]["properties"]["volumes"]["items"]["properties"]
+                     ["ephemeral"]["properties"]["volumeClaimTemplate"]["properties"]["spec"]["properties"])
+        for fields in (template, ephemeral):
+            self.assertLessEqual({"dataSource", "dataSourceRef"}, set(fields))
+
+
+class NoVolumeSourcesPolicyTest(unittest.TestCase):
+    """No PVC in workbricks-c1-sandbox is a clone or a snapshot restore (ADR 0050, condition 1)."""
+
+    def setUp(self):
+        self.objects = {o["kind"]: o for o in docs(TREE / "no-volume-sources-policy.yaml")}
+
+    def test_policy_matches_pvc_writes_in_the_instance_namespace(self):
+        policy = self.objects["ValidatingAdmissionPolicy"]
+        self.assertEqual(policy["metadata"]["name"], "agent-sandbox-no-volume-sources")
+        self.assertEqual(policy["spec"]["failurePolicy"], "Fail")
+        self.assertEqual(policy["spec"]["matchConstraints"], {
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": INSTANCES}},
+            "resourceRules": [{"apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE", "UPDATE"],
+                               "resources": ["persistentvolumeclaims"]}]})
+        binding = self.objects["ValidatingAdmissionPolicyBinding"]
+        self.assertEqual(binding["spec"]["policyName"], policy["metadata"]["name"])
+        self.assertEqual(binding["spec"], {"policyName": "agent-sandbox-no-volume-sources",
+                                           "validationActions": ["Deny"]})
+
+    def test_policy_expression_is_exactly_no_data_source(self):
+        validations = self.objects["ValidatingAdmissionPolicy"]["spec"]["validations"]
+        self.assertEqual([v["expression"] for v in validations],
+                         ["!has(object.spec.dataSource) && !has(object.spec.dataSourceRef)"])
+        self.assertIn("ADR 0050", validations[0]["message"])
 
     def test_gvisor_class_keeps_pods_on_the_sandbox_runtime_nodes(self):
         classes = {d["metadata"]["name"]: d for d in
@@ -108,14 +286,19 @@ class PlacementPolicyTest(unittest.TestCase):
 
 
 class UnitTest(unittest.TestCase):
-    def test_flux_unit_applies_the_tree(self):
+    def test_flux_unit_applies_the_tree_once_unsuspended(self):
         unit = yaml.safe_load(UNIT.read_text(encoding="utf-8"))
         self.assertEqual(unit["kind"], "Kustomization")
         self.assertEqual(unit["spec"]["path"], "./kubernetes/apps/infrastructure/agent-sandbox")
         self.assertEqual(unit["spec"]["sourceRef"], {"kind": "GitRepository", "name": "flux-system"})
         self.assertIs(unit["spec"]["prune"], True)
         self.assertIs(unit["spec"]["wait"], True)
-        self.assertNotIn("suspend", unit["spec"])
+        # Suspended until the operator has restarted zot and seen the pinned digest through the mirror (ADR 0050,
+        # Rollout); dropping it is a reviewed PR.
+        self.assertIs(unit["spec"]["suspend"], True)
+        text = UNIT.read_text(encoding="utf-8")
+        self.assertIn("just registry -e registry_zot_config_allow_restart=true", text)
+        self.assertIn(f"https://registry.chifor.me/v2/agent-sandbox/agent-sandbox-controller/manifests/{DIGEST}", text)
 
     def test_the_leftover_half_manifest_is_gone(self):
         self.assertFalse((TREE / "agent-sandbox-v1.0.0.yaml").exists())

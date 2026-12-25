@@ -7,12 +7,21 @@
 #     (no agent-pool label) and never relay-worker-1 (no agent-pool label, taint dedicated=relay-worker).
 #     Kata (microvm) is NOT enabled in the first release: the cell offers isolation level `standard` on
 #     gVisor only, so a kata Sandbox is refused here too. Enabling it is a reviewed change to this policy;
-#   * never with spec.podTemplate.spec.nodeName, which would skip the scheduler.
+#   * never with spec.podTemplate.spec.nodeName, which would skip the scheduler;
+#   * no PVC data source (ADR 0050, condition 1: no clone, no snapshot restore): neither a
+#     spec.volumeClaimTemplates[] entry nor a generic ephemeral volume in the pod template may set dataSource
+#     or dataSourceRef. This is early feedback on the Sandbox; agent-sandbox-no-volume-sources refuses the
+#     resulting PVC itself, whoever creates it.
 # Status writes (the sandboxes/status subresource) are not matched, so the controller is never blocked.
+#
+# PRUNE IS DISABLED here and on the binding, as on the CRD: deleting the Flux unit (the rollback) keeps the
+# CRD, so it must keep the policy too, or a Sandbox write during a rollback would go unchecked.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
   name: agent-sandbox-placement
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -31,11 +40,26 @@ spec:
       message: "A Sandbox must set spec.podTemplate.spec.runtimeClassName: gvisor (ADR 0050: standard isolation on gVisor only)."
     - expression: "!has(object.spec.podTemplate) || !has(object.spec.podTemplate.spec) || !has(object.spec.podTemplate.spec.nodeName)"
       message: "A Sandbox may not pin a node (spec.podTemplate.spec.nodeName); the RuntimeClass decides placement (ADR 0050)."
+    - expression: >-
+        !has(object.spec.volumeClaimTemplates) ||
+        object.spec.volumeClaimTemplates.all(t, !has(t.spec) ||
+        (!has(t.spec.dataSource) && !has(t.spec.dataSourceRef)))
+      message: "A Sandbox volumeClaimTemplate may not set dataSource or dataSourceRef: no clone or snapshot restore (ADR 0050)."
+    - expression: >-
+        !has(object.spec.podTemplate) || !has(object.spec.podTemplate.spec) ||
+        !has(object.spec.podTemplate.spec.volumes) ||
+        object.spec.podTemplate.spec.volumes.all(v, !has(v.ephemeral) ||
+        !has(v.ephemeral.volumeClaimTemplate) || !has(v.ephemeral.volumeClaimTemplate.spec) ||
+        (!has(v.ephemeral.volumeClaimTemplate.spec.dataSource) &&
+        !has(v.ephemeral.volumeClaimTemplate.spec.dataSourceRef)))
+      message: "A Sandbox ephemeral volume may not set dataSource or dataSourceRef: no clone or snapshot restore (ADR 0050)."
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
   name: agent-sandbox-placement
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled
 spec:
   policyName: agent-sandbox-placement
   validationActions: [Deny]

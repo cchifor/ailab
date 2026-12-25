@@ -32,6 +32,16 @@ where it can be, and `scripts/tests/test_agent_sandbox.py` pins every one.
        without `--extensions`.
      - So no warm pool, template snapshot or golden clone can exist. Nothing here uses a VolumeSnapshot or a
        qnap-iscsi clone either.
+   - The core Sandbox kind can still ask for a PVC data source: a `spec.volumeClaimTemplates[]` entry, or a
+     generic ephemeral volume in the pod template, may set `dataSource` or `dataSourceRef` (a PVC clone or a
+     VolumeSnapshot restore). Admission refuses that in two places:
+     - ValidatingAdmissionPolicy `agent-sandbox-no-volume-sources` (`failurePolicy: Fail`, Deny) refuses any
+       PVC in `workbricks-c1-sandbox` that sets either field, on CREATE and UPDATE. That covers the controller's
+       PVCs from volumeClaimTemplates, the PVCs Kubernetes creates for ephemeral volumes, and a PVC created
+       directly.
+     - `agent-sandbox-placement` refuses the same fields on the Sandbox itself, in
+       `spec.volumeClaimTemplates[].spec` and `spec.podTemplate.spec.volumes[].ephemeral.volumeClaimTemplate.spec`,
+       so the writer gets the refusal at once instead of a Sandbox whose PVC never appears.
    - Production pins the core manifest's sha. The Workbricks dev stack keeps the `sandbox-with-extensions.yaml`
      superset (its `pins.json`, decision 0013), so production is a strict subset of what Workbricks tests.
    - The with-extensions file (428,264 bytes) is also over the review bots' 400 KB cap. The core file is
@@ -44,6 +54,15 @@ where it can be, and `scripts/tests/test_agent_sandbox.py` pins every one.
    - ValidatingAdmissionPolicy `agent-sandbox-placement` (`failurePolicy: Fail`, Deny) refuses a Sandbox that is
      outside `workbricks-c1-sandbox`, that does not set `spec.podTemplate.spec.runtimeClassName: gvisor`, or that
      sets `spec.podTemplate.spec.nodeName`.
+
+   The controller itself cannot place a workload elsewhere either. Upstream binds its ClusterRole (pod, service
+   and PVC writes) cluster-wide. The overlay deletes that ClusterRoleBinding and `controller-rbac.yaml` grants
+   instead:
+   - cluster-wide reads only (`get`, `list`, `watch` on pods, services, PVCs and Sandboxes), which the
+     controller's cache needs;
+   - upstream's ClusterRole through a RoleBinding in `workbricks-c1-sandbox`, so every write (pods, services,
+     PVCs, Sandboxes and their status and finalizers, events) lands there only;
+   - leader election (its Lease and events) in `agent-sandbox-system` only.
 3. **Runtime.** gVisor is the runtime for untrusted App code.
    - For the first release, the cell offers isolation level `standard` on gVisor only.
    - microvm (Kata) is **not enabled**: the policy refuses a `kata` Sandbox. Decision 0013's microvm tier does
@@ -52,15 +71,34 @@ where it can be, and `scripts/tests/test_agent_sandbox.py` pins every one.
      readiness check as the remedies) are unresolved. Enabling Kata is a new decision, with those remedies in
      place, and a reviewed change to the policy.
 4. **Rollback.** The CRD is cluster-scoped and carries `kustomize.toolkit.fluxcd.io/prune: disabled`, as the
-   Envoy Gateway CRDs do (OR-7).
+   Envoy Gateway CRDs do (OR-7). So do both admission policies (`agent-sandbox-placement`,
+   `agent-sandbox-no-volume-sources`) and their bindings.
    - The rollback is to delete `clusters/ai/agent-sandbox.yaml`. Flux then removes the controller, its
-     namespace, its RBAC and the placement policy, but never the CRD.
+     namespace and its RBAC, but never the CRD and never the placement policies.
    - So no Sandbox object of the cell is garbage-collected. Its pods keep running, without a controller,
      until the cell removes them.
+   - And no unconstrained Sandbox write is possible during a rollback: while the CRD serves Sandboxes, the
+     policies still refuse every Sandbox (and every PVC data source) the conditions above forbid. A controller
+     reinstalled later therefore finds only objects that passed them.
    - Removing the CRD is an explicit `kubectl delete crd sandboxes.agents.x-k8s.io`, done only after the cell
      holds no Sandbox.
 5. **The leftover half-manifest** of the old install (`agent-sandbox-v1.0.0.yaml`, "PENDING DELETION") is
    deleted in the same change.
+
+## Rollout
+
+The controller image is pinned to the zot mirror only, and the `registry.k8s.io` sync entry that carries it
+takes effect only when zot restarts. Merging therefore cannot make the image pullable, so the Flux unit ships
+with `suspend: true`. The order is:
+
+1. Merge this change and the cell's Sandbox RBAC (#2677: Role `workbricks-c1-sandbox-runtime` in
+   `workbricks-c1-sandbox`). Nothing is applied: the unit is suspended.
+2. The operator applies the zot configuration and restarts the registry:
+   `just registry -e registry_zot_config_allow_restart=true`.
+3. The operator checks that the pinned digest answers 200 through the mirror:
+   `curl -sSI -H 'Accept: application/vnd.oci.image.index.v1+json' https://registry.chifor.me/v2/agent-sandbox/agent-sandbox-controller/manifests/sha256:f254384c24605436ce35d7077427559e24bda8f5691cff5a54a4c2e030d81083`.
+4. The operator drops `suspend: true` in a reviewed PR. Flux then applies the CRD, the controller, its RBAC
+   and the policies, and the runbook's checks (`docs/runbooks/workbricks-cell.md`) confirm them.
 
 ## Upgrades
 
@@ -75,8 +113,7 @@ where it can be, and `scripts/tests/test_agent_sandbox.py` pins every one.
 ## Consequences
 
 - One more cluster operator (one controller replica in `agent-sandbox-system`) and one CRD.
-- The cell's reconciler and `sandbox` ServiceAccount get their Sandbox RBAC in a separate change, in
-  `workbricks-c1-sandbox` only.
+- The cell's reconciler and `sandbox` ServiceAccount get their Sandbox RBAC in a separate change (#2677), in
+  `workbricks-c1-sandbox` only. It is a prerequisite of the cell's activation, with the unsuspend under Rollout.
 - zot needs `just registry` with `-e registry_zot_config_allow_restart=true` before the unit can pull the
-  controller. Until then the controller pod stays in ImagePullBackOff and the unit is not Ready. Nothing depends
-  on it.
+  controller, which is why the unit ships suspended (Rollout). Nothing depends on it until then.

@@ -19,7 +19,9 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
   - sandbox-v1.0.7.yaml
+  - controller-rbac.yaml
   - placement-policy.yaml
+  - no-volume-sources-policy.yaml
 images:
   # Through the zot pull-through mirror (registry_zot sync, registry.k8s.io entry), pinned by the v1.0.7
   # multi-arch index digest (read from registry.k8s.io 2026-12-25; the same digest Workbricks pins).
@@ -39,3 +41,12 @@ patches:
         name: ignored
         annotations:
           kustomize.toolkit.fluxcd.io/prune: disabled
+  # NO CLUSTER-WIDE WORKLOAD WRITES: upstream binds ClusterRole agent-sandbox-controller (pod, service and PVC
+  # create/update/patch/delete) cluster-wide. That binding is deleted here; controller-rbac.yaml grants the
+  # cluster-wide reads, the writes in workbricks-c1-sandbox only and leader election in agent-sandbox-system.
+  - patch: |
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRoleBinding
+      metadata:
+        name: agent-sandbox-controller
+      $patch: delete

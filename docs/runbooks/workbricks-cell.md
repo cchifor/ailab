@@ -9,7 +9,7 @@ DNS and GitOps change, is requested by the Workbricks team in their `operator-re
 | --- | --- | --- |
 | OR-1, OR-2 | Sandbox runtime labels + user namespaces on the kata/gVisor nodes | `kubernetes/infra/agent-nodes/talos.tf`, `docs/runbooks/agent-nodes.md` § Sandbox runtime nodes |
 | OR-1 | RuntimeClasses `kata`/`gvisor` select `ailab.io/runtime-*` | `kubernetes/apps/infrastructure/agentforge-runtimeclasses/` |
-| Base sandbox release | agent-sandbox v1.0.7, core only (the Sandbox CRD, prune-disabled, and its controller, through zot by digest); VAP `agent-sandbox-placement`: a Sandbox only in `workbricks-c1-sandbox`, only on `gvisor`, no `nodeName` (ADR 0050) | `clusters/ai/agent-sandbox.yaml`, `infrastructure/agent-sandbox/` |
+| Base sandbox release | agent-sandbox v1.0.7, core only (the Sandbox CRD and its controller, through zot by digest); the controller reads cluster-wide but writes only in `workbricks-c1-sandbox` (leader election in `agent-sandbox-system`); VAP `agent-sandbox-placement`: a Sandbox only in `workbricks-c1-sandbox`, only on `gvisor`, no `nodeName`, no PVC data source; VAP `agent-sandbox-no-volume-sources`: no PVC in `workbricks-c1-sandbox` sets `dataSource`/`dataSourceRef`; the CRD and both policies are prune-disabled (ADR 0050). **Ships suspended:** the operator runs `just registry -e registry_zot_config_allow_restart=true`, checks the pinned digest answers 200 through the mirror (ADR 0050, Rollout), then drops `suspend: true` in a reviewed PR. **Depends on #2677**, the cell's Sandbox RBAC (Role `workbricks-c1-sandbox-runtime` in `workbricks-c1-sandbox`): the cell is activated by that reviewed unsuspend after both merge | `clusters/ai/agent-sandbox.yaml`, `infrastructure/agent-sandbox/` |
 | OR-4 | `system:auth-delegator` for `workbricks-c1/gatekeeper` (TokenReview) | `infrastructure/workbricks-c1-operator/gatekeeper-auth-delegator.yaml` |
 | OR-5 | Namespaces `workbricks-c1`, `-data`, `-sandbox` (PSA `restricted`, prune disabled) + `compute` quotas | `infrastructure/workbricks-c1-operator/` |
 | OR-6 | PriorityClass `workbricks-low` (500, `Never`) + a `priority-guard` quota refusing any other class | same |
@@ -42,7 +42,9 @@ $K get resourcequota -A -l workbricks/cell=c1                 # compute + priori
 $K get priorityclass workbricks-low
 $K get crd | grep gateway.envoyproxy.io                       # 8 CRDs
 $K get crd sandboxes.agents.x-k8s.io                          # agent-sandbox core (ADR 0050)
-$K -n agent-sandbox-system get deploy agent-sandbox-controller  # 1/1
+$K -n agent-sandbox-system get deploy agent-sandbox-controller  # 1/1 (once unsuspended)
+$K get validatingadmissionpolicybinding agent-sandbox-placement agent-sandbox-no-volume-sources
+$K auth can-i create pods -n default --as=system:serviceaccount:agent-sandbox-system:agent-sandbox-controller  # no
 $K get gatewayclass workbricks-c1                             # Accepted once the cell's controller runs
 $K auth can-i create tokenreviews --as=system:serviceaccount:workbricks-c1:gatekeeper   # yes
 $K auth can-i update gatewayclasses/traefik --as=system:serviceaccount:workbricks-c1:envoy-gateway  # no

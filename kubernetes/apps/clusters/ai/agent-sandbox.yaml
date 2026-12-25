@@ -17,3 +17,11 @@ spec:
   path: ./kubernetes/apps/infrastructure/agent-sandbox
   prune: true
   wait: true
+  # SUSPENDED UNTIL THE CONTROLLER IMAGE IS IN THE MIRROR (ADR 0050, Rollout). The image is pinned to
+  # registry.chifor.me only, and the zot sync entry that carries it applies only on a registry restart, so
+  # merging this cannot pull it. The operator first runs
+  #   just registry -e registry_zot_config_allow_restart=true
+  # then checks the pinned digest through the mirror answers 200:
+  #   curl -sSI -H 'Accept: application/vnd.oci.image.index.v1+json' https://registry.chifor.me/v2/agent-sandbox/agent-sandbox-controller/manifests/sha256:f254384c24605436ce35d7077427559e24bda8f5691cff5a54a4c2e030d81083
+  # and only then drops `suspend: true` in a reviewed PR.
+  suspend: true
