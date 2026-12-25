@@ -168,7 +168,8 @@ def case_roles(case: dict) -> list[str]:
 def resolve(case: dict, images: dict) -> tuple[dict | None, str | None, bool]:
     """(role->ref for this case, skip reason, isolated). A missing helper role (a signed image a runner
     does not have yet) is replaced by the unsigned image in a case that expects a refusal: the refusal
-    is still checked, but no longer isolated to the case's subject, so its reason is not checked."""
+    is still checked, but no longer isolated to the case's subject. A refusal the stand-in alone draws
+    (stand_in_reasons) proves nothing about the subject, so run() reports it unproven, never passed."""
     refs, isolated = {}, True
     for role in case_roles(case):
         ref = images.get(role) or ""
@@ -179,6 +180,12 @@ def resolve(case: dict, images: dict) -> tuple[dict | None, str | None, bool]:
                 return None, f"no {role} image on this runner", isolated
         refs[role] = ref
     return refs, None, isolated
+
+
+def stand_in_reasons(images: dict, declared: set) -> set:
+    """The Kyverno reasons the unsigned image standing in for a signed helper draws by itself: its signature
+    rule, its own missing manifest when the runner declares it unserved, and a rule the runner cannot name."""
+    return {"signature", None} | ({"missing-image"} if images.get("unsigned") in declared else set())
 
 
 def obj_name(case_id: str) -> str:
@@ -448,6 +455,11 @@ def main(argv: list[str] | None = None) -> int:
                     elif ok and args.check_reasons and outcome == "kyverno" and declared and reason != "missing-image":
                         ok = False  # a rule ran, so Kyverno fetched it: the `unserved` declaration is stale
                         msg = f"a declared unserved reference was evaluated by a rule (stale `unserved`): {msg}"
+                    if ok and not isolated and outcome == "kyverno" and reason in stand_in_reasons(images, declared):
+                        ok, status = False, "skip"  # the stand-in alone draws it: the subject's check is not shown
+                        rec["why"] = (f"reason {case.get('reason')} unprovable on this runner: a signed helper fell "
+                                      f"back to the unsigned image, which alone is refused this way ({reason}); "
+                                      f"needs a signed helper image")
                     rec.update(status=status or ("pass" if ok else "fail"), outcome=outcome, reason=reason,
                                isolated=isolated, message=msg)  # whole: nothing else keeps it
         results.append(rec)

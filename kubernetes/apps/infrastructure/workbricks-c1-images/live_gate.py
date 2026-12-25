@@ -10,7 +10,8 @@ one's log; with git: the sha256 of the files the Jobs mount (admission_cases.INP
 at --revision. admission_cases.live_gate() decides: both Kustomizations Ready with lastAppliedRevision at
 --revision, both policies ready, every Job Complete with an ok RESULT, reasons checked, whose `inputs` equal those hashes; with --require-pass
 (the REGISTRY_* step: unsigned-digest,statefulset-unsigned,daemonset-unsigned) each named case PASSED in every Job,
-not skipped, and both policies are in Deny mode. Prints each problem, or OK. Exit 0 when verified, 1 when not, 2 when a read failed.
+not skipped, and both policies are in Deny mode; an empty or malformed list ('', ',') is a usage error. Prints
+each problem, or OK. Exit 0 when verified, 1 when not, 2 when a read failed or the arguments are invalid.
 This is not run in the cluster (the Jobs' ConfigMap does not carry it). Stdlib only.
 """
 from __future__ import annotations
@@ -66,19 +67,29 @@ def collect(runner, context: str, revision: str, repo: str):
     return kust, policies, jobs, expected
 
 
+def case_list(value: str) -> list[str]:
+    """--require-pass: one or more case ids, comma-separated. An empty or malformed list ('', ',', 'a,,b') is a
+    usage error, never "no required case": `--require-pass "$UNSET"` must not drop the checks and print OK."""
+    ids = value.split(",")
+    if not all(re.fullmatch(r"[a-z0-9][a-z0-9-]*", c) for c in ids):
+        raise argparse.ArgumentTypeError(f"{value!r} is not a comma-separated list of case ids")
+    return ids
+
+
 def main(argv: list[str] | None = None, runner=run) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--revision", required=True, help="the intended main commit (full 40-hex id)")
     ap.add_argument("--context", default="admin@ai")
     ap.add_argument("--repo", default=os.path.abspath(os.path.join(HERE, "../../../..")))
-    ap.add_argument("--require-pass", default="", help="comma-separated case ids that must PASS in every Job")
+    ap.add_argument("--require-pass", type=case_list, default=None,
+                    help="comma-separated case ids that must PASS in every Job (omitted: none; empty: a usage error)")
     args = ap.parse_args(argv)
     problems = [f"revision {args.revision!r} is not a full commit id"]
     try:
         if re.fullmatch(r"[0-9a-f]{40}", args.revision):  # read the cluster and the repository only then
             kust, policies, jobs, expected = collect(runner, args.context, args.revision, args.repo)
             problems = ac.live_gate(kust, policies, jobs, args.revision, expected,
-                                    [c for c in args.require_pass.split(",") if c])
+                                    args.require_pass or [])
     except (ReadError, ValueError) as err:
         print(f"ERROR {err}", file=sys.stderr)
         return 2

@@ -66,7 +66,10 @@ message (pinned to `policy/image-policy.yaml` by `scripts/tests/test_workbricks_
 fails CI, not the cell) or RBAC's exact forbidden text. Any other reason fails it. Kyverno fetches every
 `registry.chifor.me/workbricks` image before its rules run, so a case holding a reference that `live-images.json`
 declares `unserved` is refused "for a missing image": that proves the refusal, not the rule, and the case is `skip`
-("unprovable", listed in `RESULT` `reasons_unproven`), never `pass`. A declared-unserved reference refused by a rule
+("unprovable", listed in `RESULT` `reasons_unproven`), never `pass`. So is a refusal case whose signed helper image
+the runner lacks: the helper falls back to the unsigned image, whose container alone draws a signature refusal (or
+its own missing image), so `init-container` and `pod-init-unsigned` prove their init container only with a signed
+helper. A declared-unserved reference refused by a rule
 fails (the declaration is stale), and so does a served one refused for a missing image, any other Kyverno error
 (registry unreachable, auth, a CEL error) and a 404 from anything but the registry's manifest lookup of that
 reference. A
@@ -84,7 +87,8 @@ Recovery is to restore the registry or the signature, never to relax the policy.
 **The REGISTRY_* step needs more than the live gate.** The gate above stays green while a reason is unprovable live.
 Setting `REGISTRY_USERNAME`/`REGISTRY_PASSWORD` also requires the signature rule proven live: `unsigned-digest`,
 `statefulset-unsigned` and `daemonset-unsigned` must read `pass`, not `skip`, in all three Jobs, at the current
-policy and test-input revision, with both policies in Deny mode. It must print `OK` and exit 0:
+policy and test-input revision, with both policies in Deny mode. It must print `OK` and exit 0 (an empty or
+malformed `--require-pass`, such as an unset variable, is a usage error, exit 2):
 
 ```bash
 python3 kubernetes/apps/infrastructure/workbricks-c1-images/live_gate.py --context admin@ai --revision "$REV" --require-pass unsigned-digest,statefulset-unsigned,daemonset-unsigned
