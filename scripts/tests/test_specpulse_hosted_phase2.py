@@ -505,8 +505,8 @@ class Phase2(unittest.TestCase):
 
 
 class RunbookScripts(unittest.TestCase):
-    """The comparison, the switch, scheduler, Security and listing checks, the count of the web log and the resume, as
-    docs/runbooks/specpulse-hosted.md has them."""
+    """The comparison, the switch, stalled migration, scheduler, Security and listing checks, the count of the web log
+    and the resume, as docs/runbooks/specpulse-hosted.md has them."""
 
     def setUp(self):
         made = tempfile.TemporaryDirectory()
@@ -530,7 +530,7 @@ class RunbookScripts(unittest.TestCase):
         found = [m[2] for m in re.finditer(r"(?ms)^( *)K exec -i [^\n]*<<'PY'\n(.*?)^\1PY$", book) if marker in m[2]]
         self.assertEqual(len(found), 1, marker)
         code = textwrap.dedent(found[0])
-        for volume in ("/data/", "/control/"):
+        for volume in ("/data/", "/control/", "/run/secrets/"):
             code = code.replace(volume, f"{self.root}{volume}")
         env = {**os.environ, "PATH": f"{self.root}/bin:{os.environ['PATH']}"}
         done = subprocess.run([sys.executable, "-I", "-", *args], input=before + code, env=env, capture_output=True,
@@ -576,6 +576,27 @@ class RunbookScripts(unittest.TestCase):
                 self.assertEqual((code == 0, "SWITCH all working: 1 at" in out), (passes, passes), out)
         self.live.write_bytes(b"no database")
         self.assertIn("NOT all working: workspace 1 cannot be read", self.run_script("SWITCH all working:")[1])
+
+    def test_the_check_of_a_stalled_migration_says_which_workspaces_the_scheduler_opens(self):
+        """The conditions of the application's own pass (`Workspaces.poll`): a `ready` member, and no domain or an
+        admitted one."""
+        (self.root / "run/secrets").mkdir(parents=True)
+        (self.root / "run/secrets/policy").write_text('[domains]\n"admitted.example" = "*"\n')
+        cases = (("sp-a", None, "ready", "yes"), ("sp-b", "admitted.example", "ready", "yes"),
+                 ("sp-c", "former.example", "ready", "no"), ("sp-d", None, "linked", "no"))
+        with closing(sqlite3.connect(self.identity)) as db, db:
+            db.executescript("DELETE FROM members; CREATE TABLE customers(id, domain);")
+            for name, domain, stage, _ in cases:
+                db.execute("INSERT INTO customers VALUES(?, ?)", (name, domain))
+                db.execute("INSERT INTO members(subject, customer, stage) VALUES('private', ?, ?)", (name, stage))
+        for name, *_ in cases[1:]:
+            (self.root / f"data/workspaces/{name}").mkdir()
+            shutil.copy(self.live, self.root / f"data/workspaces/{name}/app.db")
+        self.migrated("0038_release_policy")
+        last = ("0038_release_policy", *["0037_work_state"] * 3)
+        self.assertEqual(self.run_script("opened by the scheduler:"), (0, "".join(
+            f"workspace {i} {last[i - 1]} opened by the scheduler: {answer}\n"
+            for i, (*_, answer) in enumerate(cases, 1))))
 
     def test_the_scheduler_questions_pass_only_when_every_workspace_answers(self):
         """Stubs stand for the application: that the real questions exist and read a real workspace, only a run in the
@@ -792,7 +813,10 @@ class RunbookScripts(unittest.TestCase):
         self.assertEqual(re.findall(r"\bconnect\w*\((.*)\)\) as db", security),
                          ['(ws / "app.db").as_uri() + "?mode=ro", uri=True'])
         self.assertEqual(re.findall(r"\bconnect\w*\(", questions), ["connect_read_only("])
-        for script in (security, questions):
+        (stalled,) = [s for s in scripts if "opened by the scheduler:" in s]
+        self.assertEqual(re.findall(r"\bconnect\w*\((.*)\)\) as db", stalled), [
+            '"file:/control/identity.db?mode=ro", uri=True', '(ws / "app.db").as_uri() + "?mode=ro", uri=True'])
+        for script in (security, questions, stalled):
             self.assertIsNone(re.search(r"(?i)\b(insert|update|delete|create|drop|alter|pragma|commit)\b", script))
 
     def test_the_resume_acts_on_the_one_workspace_with_the_mark(self):

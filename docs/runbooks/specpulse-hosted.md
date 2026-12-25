@@ -2353,14 +2353,18 @@ of the restore points and the scripts of "Updating the image" are used as they s
 4. Run the comparison with the word `whole` **alone**: the first line ends in `'<label>' whole <<'PY'`. With
    `workspaces` it would stop, because this label has an identity copy. Go on only on `RESULT no damage` and
    `WHOLE equal`. A `volatile:` line may be there.
-5. If anything differs, take **both** copies again under a fresh label. Delete the older pair **of this roll only**, by
-   its exact label, never one that the listing of step 1 showed:
+5. If anything differs, do not merge. The site writes on while the copies are taken, so a fresh pair can differ too.
+   Take **both** copies again under a fresh label (`-2` at its end), and **go back to step 4 with that label**. If this
+   second comparison differs as well, stop: nothing is merged. Tell the operator, with the output of both comparisons.
+   Once the newer pair has passed step 4, delete the older pair **of this roll only**, by its exact label, never one
+   that the listing of step 1 showed:
 
    ```sh
    K exec deploy/specpulse-hosted -c web -- sh -c 'rm -r -- "/data/.pre-roll-<older-label-of-this-roll>" "/control/.pre-roll-<older-label-of-this-roll>"'
    ```
 
-6. As there: note the output of step 4 and the label in the PR, and merge at once.
+6. Only after `RESULT no damage` and `WHOLE equal` for exactly the label that you now note in the PR: note it with that
+   output, and merge at once.
 
 **After the merge:**
 
@@ -2370,9 +2374,44 @@ of the restore points and the scripts of "Updating the image" are used as they s
   without a `ready` member may still read `0037_work_state`. For new rows and for any other difference, the rules of
   that entry hold. The comparison, with the label alone, tells new rows from damage. With `whole` it now answers
   `REFUSED`.
-- If a workspace with a `ready` member stays at 0037 for minutes with no run in progress, read the web log for
-  `Workspace tick failed`. The switch check counts a workspace at 0037 and one at 0038 alike: only the roll check shows
-  which one it is.
+- **If a workspace still reads 0037, ask whether the scheduler has to open it.** The roll check does not say so, and the
+  switch check and the questions of the scheduler below treat 0037 and 0038 alike. None of them shows a try that failed:
+  it is rolled back and leaves 0037. This check only reads, and prints no name and no domain:
+
+  ```sh
+  K exec -i deploy/specpulse-hosted -c web -- python -I - <<'PY'
+  from contextlib import closing
+  import pathlib, sqlite3, tomllib
+
+  policy = tomllib.loads(pathlib.Path("/run/secrets/policy").read_text(encoding="utf-8"))
+  with closing(sqlite3.connect("file:/control/identity.db?mode=ro", uri=True)) as db:
+      opens = {customer for customer, domain in db.execute(
+          "SELECT customer, domain FROM members JOIN customers ON customer = customers.id WHERE stage = 'ready'")
+          if domain is None or domain in policy.get("domains", {})}
+  for i, ws in enumerate(sorted(pathlib.Path("/data/workspaces").glob("sp-*")), 1):
+      with closing(sqlite3.connect((ws / "app.db").as_uri() + "?mode=ro", uri=True)) as db:
+          last = db.execute("SELECT max(name) FROM schema_migrations").fetchone()[0]
+      print("workspace", i, last, "opened by the scheduler:", "yes" if ws.name in opens else "no")
+  PY
+  ```
+
+  - **`no` at 0037 is normal.** The workspace has no `ready` member whose domain is admitted, so neither the scheduler
+    nor a member opens it. Once it has one, the next pass migrates it, or that member's first visit.
+  - **`yes` at 0037 is normal only while the first pass is under way.** The scheduler migrates each such workspace when
+    it first comes to it, whether its schedule is on or off. It waits for a run that it has started in another
+    workspace: the roll check then shows `runs` or `leases` in the `open work` of that other one. (In the workspace
+    at 0037 itself they are left from the stopped pod.) Run both checks again when that run has ended.
+  - **`yes` at 0037 five minutes after the start, with no such run, is a stalled migration.** So is one behind a run
+    that does not end. Read the web log. `Workspace tick failed <Type>` means that opening a workspace was tried and
+    failed. It is tried again, with a new line, in every pass, and the line does not say which workspace.
+    `Workspace polling deferred <Type>` means that the pass opened none. `Request failed <Type>` can be a member's
+    attempt to open one.
+  - **An empty log does not settle it.** It says only that no try has ended in an error since this container started. A
+    pass that has not come to the workspace, or that hangs, writes no line, and the migration is stalled all the same.
+  - In either case tell the operator and the owner of #208, with the output of both checks and those lines, or that
+    there are none. Do not run the migration by hand, and write nothing in the pod. **The way back stays open**: the
+    re-pin under "Going back to `2aecf021`" below. That build runs on a workspace at 0037 and on one at 0038, and needs
+    no restore.
 - Run the switch check again. Only `SWITCH all working` passes.
 - **Count the requests in flight.** It only reads:
 
