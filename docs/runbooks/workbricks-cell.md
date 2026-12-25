@@ -27,6 +27,28 @@ DNS and GitOps change, is requested by the Workbricks team in their `operator-re
 both stayed on the renamed `cchifor/workbricks-old`, so `GitRepository` `workbricks-c1` is `Ready=False`. Fix steps:
 [ailab#1415](https://git.chifor.me/cchifor/ailab/issues/1415). Do both before `workbricks-c1` is unsuspended.
 
+**The OR-12 fix** sets the two Actions secrets on the new `cchifor/workbricks`. It is an owner operation
+(repository admin), run with `scripts/gitea-owner-op.sh` and its preset `actions-secret-set.ops`, the value on
+stdin (`docs/runbooks/owner-credentials.md` § "Other owner operations"). Run it from the MAIN ailab checkout on the
+workstation: the age key is in its gitignored `_out/`, and kubectl needs the context `admin@ai`. The password comes
+from `ansible/secrets/registry.sops.yaml`, key `registry_scoped_push_passwords` / `workbricks-ci` (the zot push user
+of the table above), and goes straight from `sops` into the script. `REGISTRY_USERNAME` is not secret (it is
+`workbricks-ci`), but it is set the same way:
+
+```bash
+printf workbricks-ci | scripts/gitea-owner-op.sh scripts/owner-ops/actions-secret-set.ops \
+  --var REPO=workbricks --var SECRET=REGISTRY_USERNAME --execute
+SOPS_AGE_KEY_FILE=kubernetes/infra/_out/age.agekey \
+  sops -d --extract '["registry_scoped_push_passwords"]["workbricks-ci"]' ansible/secrets/registry.sops.yaml \
+  | scripts/gitea-owner-op.sh scripts/owner-ops/actions-secret-set.ops \
+      --var REPO=workbricks --var SECRET=REGISTRY_PASSWORD --execute
+```
+
+Run each without `--execute` first. The dry run prints `stdin-secret: 13 bytes read` for the user name and the
+password's length for the other; an empty pipe (a `sops` error, say) exits 2 before anything is called. Each call
+answers 201 when it creates the secret and 204 when it replaces it. Nothing can read a secret back: the next
+image-publishing run of `cchifor/workbricks` proves the login. The OR-11 deploy key is the other half of #1415.
+
 Paths under `infrastructure/` and `clusters/` are relative to `kubernetes/apps/`. The CRDs cannot be a
 HelmRelease: Helm's release Secret would exceed the 1 MiB object limit (about 2.5 MB of CRDs). Flux units:
 `workbricks-c1-operator`, `workbricks-c1-gateway`, `envoy-gateway-crds-upstream`, `workbricks-c1-git-auth` and

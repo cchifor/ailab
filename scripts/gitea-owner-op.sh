@@ -14,7 +14,7 @@
 #   # scopes: write:repository[,write:organization...]
 # which is REQUIRED before the first operation and sets the token's scopes: Gitea's scope names, the smallest set
 # (no `all`, no duplicate, no read:X next to write:X). An operation line is
-#   METHOD PATH BODY_FILE|- EXPECTED_CODES
+#   METHOD PATH BODY_FILE|-|stdin-secret EXPECTED_CODES
 # METHOD is GET, POST, PUT, PATCH or DELETE. PATH is an API path under the fixed origin, held to gitea-api.sh's
 # character set (so no host) and refused if it contains // or a "..". BODY_FILE is a JSON file relative to the ops
 # file's directory (not absolute, no ".."), or - for none. EXPECTED_CODES is a comma list of HTTP statuses (204,
@@ -22,6 +22,20 @@
 # Every ${NAME} in PATH and in a body file is replaced by --var NAME=VALUE (VALUE matches ^[A-Za-z0-9._-]+$). An
 # unreplaced placeholder, a --var that nothing uses, or a body that is not valid JSON after the substitution is
 # refused (exit 2) before anything else happens. Presets: scripts/owner-ops/*.ops.
+#
+# stdin-secret, in place of BODY_FILE (PUT, POST or PATCH; at most ONE such line per ops file): the body is
+# {"data": <the value>}, the shape of Gitea's Actions secret PUTs, and the value comes from the script's STDIN,
+# never from a file, an argument, --var or the environment:
+#   sops -d --extract '["key"]' file.sops.yaml | scripts/gitea-owner-op.sh OPS_FILE --var ... --execute
+# It is read ONCE, after the ops file is validated and before the mint, and held in a shell variable. One trailing
+# newline is stripped. An empty value, one over 64 KiB, and one with a NUL, a CR or bytes that are not UTF-8 are
+# refused (exit 2, nothing called). --execute refuses a terminal as stdin (typing would echo the value); a dry run
+# reads stdin like --execute does and prints "stdin-secret: N bytes read", except from a terminal, where it would
+# only wait for typing: it says so and reads nothing (any other stdin is read to its end, like a filter's; pipe a
+# placeholder, `printf x |`, to check an ops file without the value). The JSON body is built in memory and reaches
+# curl in a config on its STDIN (`-K -`, with the token header): never a file, an argument or the environment. That
+# call's response stays in memory too, and an error snippet has the value (raw or JSON-escaped) replaced before it
+# is cut to 300 bytes, as the token is.
 #
 # With --execute:
 #   - the token is named `owner-op-<ops file name>-<--var values, by NAME>-<utc>-<8 random hex>`. The random part
@@ -37,7 +51,8 @@
 #     token is deleted by name, and the run exits 5 so the delete is checked again;
 #   - the calls run in order and STOP at the first status outside EXPECTED_CODES: its status and the first 300
 #     bytes of its body are printed, the remaining calls are not made;
-#   - responses go to a private temp dir that is removed on exit (nothing is written to the current directory);
+#   - responses go to a private temp dir that is removed on exit (nothing is written to the current directory),
+#     except a stdin-secret call's, which stays in memory;
 #   - a trap on EXIT/INT/TERM/HUP deletes the token by name on the infra-pg primary, proves it dead (gone from
 #     the database, and its next use answers 401) and lists the owner's remaining tokens by name.
 # Exit: 0 every call answered as expected (dry run: the ops file is valid); 2 bad input, nothing called;
@@ -102,6 +117,36 @@ owner_call() {
   echo "$code"
 }
 
+# owner_secret_call METHOD PATH: owner_call for the stdin-secret line. The token header AND the body travel in a
+# curl config on stdin (-K -; SECRET_CFG holds its data-binary line, built in memory), so neither is an argument,
+# a file or an environment variable. The response stays in memory as well: no -o, the body on curl's stdout and the
+# status after the last newline. Run in THIS shell (not in $(...)): it sets RESP_CODE ("000" on a transport
+# failure) and RESP_BODY.
+owner_secret_call() {
+  local resp
+  RESP_CODE=000; RESP_BODY=""
+  { [ -n "$EXECUTE" ] && [ -n "$SECRET_CFG" ]; } || stop 4 "internal error: a stdin-secret call without --execute or a value"
+  if resp=$(printf 'header = "Authorization: token %s"\n%s\n' "$TOKEN" "$SECRET_CFG" |
+    curl -q --proto '=https' --max-redirs 0 --connect-timeout 10 --max-time 60 -sS -w '\n%{http_code}' \
+      -X "$1" -H 'Content-Type: application/json' -K - "$ORIGIN$2"); then
+    RESP_CODE=${resp##*$'\n'}
+    RESP_BODY=${resp%$'\n'*}
+  fi
+  resp=""
+  [[ "$RESP_CODE" =~ ^[0-9]{3}$ ]] || RESP_CODE=000
+}
+
+# show_body: a response body (stdin) as one line of at most 300 bytes, for an error message. With a stdin-secret
+# value loaded, every copy of it (raw, or JSON-escaped as Python or Go would write it) is replaced BEFORE the cut,
+# so no part of a copy can survive it; the value reaches the helper on a pipe.
+show_body() {
+  if [ -n "$SECRET" ]; then
+    { printf '%s\n%s' "$SECRET_LEN" "$SECRET"; cat; } | "$PY" "$WORK/secret.py" scrub
+  else
+    head -c 300 | tr '\r\n\t' '   '
+  fi
+}
+
 psql_gitea() { kube -n databases exec -i "$DB_POD" -c postgres -- psql -U postgres -d gitea -tA -v ON_ERROR_STOP=1 -f -; }
 
 # The pods are looked up by label, not by name, and only Running ones count (a failover moves the primary).
@@ -152,11 +197,14 @@ NAME=""   # the live owner token's name, set BEFORE the mint so the trap can alw
 TOKEN=""  # its value: never printed, never an argument
 MINT_UNCERTAIN="" # set when the mint timed out: its outcome is unknown, so the revocation is never "confirmed"
 DB_POD=""
+SECRET=""; SECRET_LEN=0; SECRET_CFG="" # the stdin-secret value, its length in bytes, its curl config line: never printed
+RESP_CODE=""; RESP_BODY=""
 on_exit() {
   local rc=$?
   # A second INT/TERM/HUP must not abort the revocation. Its kubectl calls are still bounded: timeout installs
   # its own TERM handler, so the ignore does not shield the child it kills (tested in Git Bash and on Linux).
   trap '' INT TERM HUP
+  SECRET=""; SECRET_CFG=""; RESP_BODY=""
   revoke || rc=5
   rm -rf "$WORK"
   exit "$rc"
@@ -186,6 +234,7 @@ CODES = re.compile(r"[1-5][0-9]{2}(,[1-5][0-9]{2})*")
 BODY_NAME = re.compile(r"[A-Za-z0-9._/-]+")
 SCOPES_LINE = re.compile(r"#\s*scopes:\s*(.*?)\s*")
 OPS_NAME = re.compile(r"[A-Za-z0-9._-]+")
+SECRET_BODY = "stdin-secret"  # the body {"data": <value read from stdin>}: never a file
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -275,6 +324,7 @@ def check_scopes(spec, where):
 
 scopes = None
 plan = []
+secrets = 0
 for n, line in enumerate(text.split("\n"), 1):
     line = line.strip()
     where = f"{base}:{n}"
@@ -291,7 +341,7 @@ for n, line in enumerate(text.split("\n"), 1):
         continue
     fields = line.split()
     if len(fields) != 4:
-        err(f"{where}: want METHOD PATH BODY_FILE|- EXPECTED_CODES, got {len(fields)} field(s)")
+        err(f"{where}: want METHOD PATH BODY_FILE|-|stdin-secret EXPECTED_CODES, got {len(fields)} field(s)")
         continue
     method, path, body, expect = fields
     i = len(plan) + 1
@@ -304,7 +354,16 @@ for n, line in enumerate(text.split("\n"), 1):
         err(f"{where}: expected codes {expect!r} must be a comma list of HTTP statuses, such as 204 or 200,201")
     desc = "no body"
     has_body = "-"
-    if body != "-":
+    if body == SECRET_BODY:
+        # The value is not here: the script reads it from stdin after this validation, before the mint.
+        secrets += 1
+        if secrets > 1:
+            err(f"{where}: a second {SECRET_BODY} line: an ops file reads ONE value from stdin")
+        if method not in ("PUT", "POST", "PATCH"):
+            err(f"{where}: {SECRET_BODY} sends a body: use it with PUT, POST or PATCH, not {method}")
+        has_body = "S"
+        desc = "body {data} from " + SECRET_BODY
+    elif body != "-":
         parts = body.split("/")
         if not BODY_NAME.fullmatch(body) or body.startswith("/") or ".." in parts:
             err(f"{where}: body file {body!r} must be a path relative to the ops file's directory, without ..")
@@ -351,6 +410,66 @@ for op in plan:
     print("OP\t" + "\t".join(str(x) for x in op))
 PY
 
+# The stdin-secret helper (code only: the value only ever reaches it on a pipe, never as an argument or a file).
+#   read   stdin = the script's stdin. Checks the value and prints "<length in bytes>\n<value>"; exit 2 if refused.
+#   config stdin = the value. Prints the curl config line that sends {"data": value} as the body.
+#   scrub  stdin = "<length>\n<value><response body>". Prints the body with every copy of the value replaced, then
+#          cut to 300 bytes on one line.
+cat > "$WORK/secret.py" <<'PY'
+import json, sys
+
+MAX = 64 * 1024
+PLACEHOLDER = b"<stdin secret>"
+mode = sys.argv[1]
+src = sys.stdin.buffer.read(MAX + 2) if mode == "read" else sys.stdin.buffer.read()
+
+
+def refuse(msg):
+    sys.stderr.write(f"  stdin-secret: {msg}\n")
+    sys.exit(2)
+
+
+if mode == "read":
+    raw = src[:-1] if src.endswith(b"\n") else src  # one trailing newline, as `echo` or a file would add
+    if not raw:
+        refuse("the value on stdin is empty")
+    if len(raw) > MAX:
+        refuse(f"the value on stdin is over {MAX} bytes (64 KiB)")
+    if b"\0" in raw:
+        refuse("the value holds a NUL byte")
+    if b"\r" in raw:
+        refuse("the value holds a CR (a Windows line end?): pipe the value exactly as it is stored")
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        refuse("the value is not UTF-8, so a JSON string cannot carry it")
+    sys.stdout.buffer.write(b"%d\n" % len(raw) + raw)
+elif mode == "config":
+    # json.dumps escapes every control and non-ASCII character, so the line is printable ASCII; curl's config
+    # syntax then needs only \ and " escaped inside the quotes.
+    body = json.dumps({"data": src.decode("utf-8")})
+    quoted = body.replace("\\", "\\\\").replace('"', '\\"')
+    sys.stdout.buffer.write(b'data-binary = "' + quoted.encode("ascii") + b'"\n')
+elif mode == "scrub":
+    n, _, rest = src.partition(b"\n")
+    value, body = rest[:int(n)], rest[int(n):]
+    text = value.decode("utf-8")
+    forms = {value}
+    for ascii_only in (True, False):
+        esc = json.dumps(text, ensure_ascii=ascii_only)[1:-1]
+        forms.add(esc.encode("utf-8"))
+        # Go's encoding/json (Gitea) also escapes <, >, & and U+2028/U+2029
+        for a, b in (("<", "\\u003c"), (">", "\\u003e"), ("&", "\\u0026"), ("\u2028", "\\u2028"),
+                     ("\u2029", "\\u2029")):
+            esc = esc.replace(a, b)
+        forms.add(esc.encode("utf-8"))
+    for form in sorted(forms, key=len, reverse=True):
+        body = body.replace(form, PLACEHOLDER)
+    sys.stdout.buffer.write(body[:300].translate(bytes.maketrans(b"\r\n\t", b"   ")))
+else:
+    sys.exit(f"secret.py: unknown mode {mode}")
+PY
+
 PLAN=$(py "$WORK/plan.py" "$WORK" "$OPS" ${VARS[@]+"${VARS[@]}"})
 rc=$?
 if [ "$rc" -ne 0 ]; then
@@ -371,6 +490,27 @@ while IFS=$'\t' read -r kind a b c d e f; do
 done <<< "$PLAN"
 N=${#M[@]}
 { [ -n "$PREFIX" ] && [ -n "$SCOPES" ] && [ "$N" -gt 0 ]; } || stop 2 "internal error: the validator printed no plan"
+NSECRET=0
+for b in "${B[@]}"; do [ "$b" != S ] || NSECRET=$((NSECRET + 1)); done
+[ "$NSECRET" -le 1 ] || stop 2 "internal error: more than one stdin-secret line passed the validator"
+
+# The stdin-secret value: read ONCE, here, after the validation and before the mint. A dry run reads it as well
+# (and checks it the same way), unless stdin is a terminal: there a read would only wait for typing.
+SECRET_NOTE=""
+if [ "$NSECRET" -eq 1 ]; then
+  if [ -t 0 ]; then
+    [ -z "$EXECUTE" ] || stop 2 "stdin-secret: stdin is a terminal; pipe the value in (sops -d --extract ... | $0 ...), since typing it would echo it; nothing called"
+    SECRET_NOTE="stdin-secret: not read: stdin is a terminal (--execute needs the value piped in)"
+  else
+    SECRET=$("$PY" "$WORK/secret.py" read && printf x) || stop 2 "stdin-secret: the value on stdin is refused; nothing called"
+    SECRET=${SECRET%x}
+    SECRET_LEN=${SECRET%%$'\n'*}
+    SECRET=${SECRET#*$'\n'}
+    { [[ "$SECRET_LEN" =~ ^[1-9][0-9]*$ ]] && [ -n "$SECRET" ]; } || stop 2 "internal error: the stdin-secret helper printed no value"
+    SECRET_CFG=$(printf '%s' "$SECRET" | "$PY" "$WORK/secret.py" config) || stop 2 "internal error: the stdin-secret body could not be built"
+    SECRET_NOTE="stdin-secret: $SECRET_LEN bytes read"
+  fi
+fi
 
 if [ -n "$EXECUTE" ]; then RUNKIND="EXECUTE"; else RUNKIND="DRY RUN"; fi
 log "$RUNKIND: $OPS${VARS[*]+ (${VARS[*]})}: $N call(s) to $ORIGIN with ONE owner token" \
@@ -378,6 +518,7 @@ log "$RUNKIND: $OPS${VARS[*]+ (${VARS[*]})}: $N call(s) to $ORIGIN with ONE owne
 for ((i = 0; i < N; i++)); do
   log "  $((i + 1)). ${M[$i]} ${P[$i]}  ${D[$i]}  expect ${X[$i]}"
 done
+[ -z "$SECRET_NOTE" ] || log "  $SECRET_NOTE"
 if [ -z "$EXECUTE" ]; then
   log "DRY RUN: nothing minted or called. Re-run with --execute to do it."
   exit 0
@@ -410,14 +551,24 @@ fi
 log "owner token $NAME minted (scopes $SCOPES)"
 
 for ((i = 0; i < N; i++)); do
-  body=""
-  [ "${B[$i]}" = - ] || body="$WORK/body.$((i + 1)).json"
   out="$WORK/resp.$((i + 1))"
-  code=$(owner_call "${M[$i]}" "${P[$i]}" "$body" "$out")
+  if [ "${B[$i]}" = S ]; then
+    owner_secret_call "${M[$i]}" "${P[$i]}"
+    code=$RESP_CODE
+    SECRET_CFG="" # used once
+  else
+    body=""
+    [ "${B[$i]}" = - ] || body="$WORK/body.$((i + 1)).json"
+    code=$(owner_call "${M[$i]}" "${P[$i]}" "$body" "$out")
+  fi
   case ",${X[$i]}," in
     *",$code,"*) log "$((i + 1))/$N ${M[$i]} ${P[$i]} -> HTTP $code" ;;
     *)
-      snippet=$(head -c 300 "$out" | tr '\r\n\t' '   ')
+      if [ "${B[$i]}" = S ]; then
+        snippet=$(printf '%s' "$RESP_BODY" | show_body)
+      else
+        snippet=$(show_body < "$out")
+      fi
       snippet=${snippet//"$TOKEN"/<owner token>}
       left=""
       [ $((i + 1)) -lt "$N" ] && left="; calls $((i + 2))..$N not made"

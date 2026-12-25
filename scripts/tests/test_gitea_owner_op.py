@@ -9,13 +9,20 @@ and kubectl append to one shared event log, so the tests can prove:
   - --execute mints exactly one token with the scopes the ops file declares, sends each call with the token only
     on curl's stdin, stops at the first unexpected status (exit 4), and deletes the token on every path;
   - an unconfirmed revocation exits 5 and prints the psql delete to run;
-  - the token never appears in an argv, stdout or stderr, and no file is left in the cwd or the temp dir.
+  - the token never appears in an argv, stdout or stderr, and no file is left in the cwd or the temp dir;
+  - a stdin-secret value reaches the request body exactly, on curl's stdin (a `-K -` config), and is never in an
+    argv, an environment, stdout, stderr or any file the script can write: every fake scans the script's temp dir,
+    its cwd, the ops dir and (on Linux) every process's cmdline and environ while it runs. A bad value, a second
+    stdin-secret line and a terminal under --execute are refused before any mint; an echo is scrubbed.
 
 SAFETY (2026-10-07 incident: a hand-made "guard" PATH was split at a drive colon and a live run merged a PR):
 every run first proves that bash resolves kubectl and curl to the fakes, and aborts with FakesNotFirst otherwise,
 before the script starts. The environment also breaks the real tools (no kubeconfig, a dead HTTPS proxy), in case
-anything still reached one. The script is NEVER run against the live forge.
+anything still reached one. The script is NEVER run against the live forge. (One test runs the REAL curl, without
+the script, against a local HTTP server on 127.0.0.1 only, to prove the stdin-secret config line round-trips.)
 """
+import http.server
+import threading
 import json
 import os
 import re
@@ -38,6 +45,13 @@ REVIEWER_CHECK = os.path.join(PRESETS, "reviewer-onboard-check.ops")
 WB_OUTDATED = os.path.join(PRESETS, "workbricks-main-allow-outdated.ops")
 SP_VERIFY_PG = os.path.join(PRESETS, "specpulse-main-require-verify-pg.ops")
 RELEASE_READ = os.path.join(PRESETS, "reviewer-release-read.ops")
+SECRET_SET = os.path.join(PRESETS, "actions-secret-set.ops")
+SECRET_ARGS = ("--var", "REPO=workbricks", "--var", "SECRET=REGISTRY_PASSWORD")
+SECRET_PATH = "/repos/cchifor/workbricks/actions/secrets/REGISTRY_PASSWORD"
+# A FAKE value, never a real one. It holds what could break an encoding: quotes, a backslash, JSON's and HTML's
+# specials, non-ASCII, a tab, an inner newline, shell syntax, printf directives and trailing spaces.
+FAKE_SECRET = 'fake-secret-value-for-tests "q" back\\slash <&> \u00fcn\u00ef\ttab\nline 2 $(id) `id` %s 100%  '
+LEAK = "fake-secret"  # in every encoding of FAKE_SECRET, and in what a cut before the scrub would leave behind
 # The bots-only `main` rule, as read from the live protected_branch rows of cchifor/workbricks-apps and cchifor/relay on
 # 2026-11-25 (identical but for relay's status context): reviewer-claude=47, reviewer-codex=48, chifor=3.
 REVIEWER_PROTECTION = {
@@ -78,12 +92,13 @@ TEMPLATE_SETTINGS = {
 }
 
 # Parses the curl options the script uses (-o FILE, -w FMT, -X METHOD, --data-binary @FILE, -H @- with the header
-# on stdin, the URL), then lets respond.py decide. The header travels to respond.py in the environment, never in
-# an argv, so the argv log stays a faithful record of what the script put on curl's command line.
+# on stdin, -K - with a config on stdin, the URL), then lets respond.py decide. The header travels to respond.py in
+# the environment (or, with -K -, inside the config on its stdin), never in an argv, so the argv log stays a
+# faithful record of what the script put on curl's command line.
 FAKE_CURL = textwrap.dedent("""\
     #!/usr/bin/env bash
     printf '%s\\n' "$*" >> "$FAKE_DIR/argv.curl"
-    out=""; wfmt=""; method=GET; data=""; url=""; hdr_stdin=0; maxtime=""
+    out=""; wfmt=""; method=GET; data=""; url=""; hdr_stdin=0; cfg_stdin=0; maxtime=""
     while [ $# -gt 0 ]; do
       case "$1" in
         --max-time) maxtime=$2; shift 2;;
@@ -92,15 +107,21 @@ FAKE_CURL = textwrap.dedent("""\
         -X) method=$2; shift 2;;
         --data-binary) data=$2; shift 2;;
         -H) [ "$2" = "@-" ] && hdr_stdin=1; shift 2;;
+        -K) [ "$2" = "-" ] && cfg_stdin=1; shift 2;;
         https://*|http://*) url=$1; shift;;
         *) shift;;
       esac
     done
-    hdrs=""
-    [ "$hdr_stdin" = 1 ] && hdrs=$(cat)
-    body=""
-    case "$data" in @*) body=$(cat "${data#@}");; esac
-    resp=$(printf '%s' "$body" | FAKE_METHOD="$method" FAKE_URL="$url" FAKE_HEADERS="$hdrs" "$FAKE_PY" "$FAKE_DIR/respond.py" | tr -d '\\r')
+    if [ "$cfg_stdin" = 1 ]; then
+      # the config goes to respond.py as it came: on stdin
+      resp=$(FAKE_CONFIG=1 FAKE_METHOD="$method" FAKE_URL="$url" "$FAKE_PY" "$FAKE_DIR/respond.py" | tr -d '\\r')
+    else
+      hdrs=""
+      [ "$hdr_stdin" = 1 ] && hdrs=$(cat)
+      body=""
+      case "$data" in @*) body=$(cat "${data#@}");; esac
+      resp=$(printf '%s' "$body" | FAKE_METHOD="$method" FAKE_URL="$url" FAKE_HEADERS="$hdrs" "$FAKE_PY" "$FAKE_DIR/respond.py" | tr -d '\\r')
+    fi
     code=${resp%%$'\\n'*}
     case "$resp" in *$'\\n'*) rbody=${resp#*$'\\n'};; *) rbody="";; esac
     case "$code" in EXIT*) echo "curl: (7) Failed to connect" >&2; printf '000'; exit "${code#EXIT}";; esac
@@ -111,7 +132,8 @@ FAKE_CURL = textwrap.dedent("""\
       echo "curl: (28) Operation timed out after ${maxtime}000 milliseconds" >&2; printf '000'; exit 28
     fi
     if [ -n "$out" ]; then printf '%s' "$rbody" > "$out"; else printf '%s' "$rbody"; fi
-    [ -n "$wfmt" ] && printf '%s' "${wfmt//'%{http_code}'/$code}"
+    # %b: curl's write-out turns \\n into a newline too
+    [ -n "$wfmt" ] && printf '%b' "${wfmt//'%{http_code}'/$code}"
     exit 0
     """)
 
@@ -140,39 +162,128 @@ STATE_HELPERS = textwrap.dedent("""\
     def event(s):
         with open(os.path.join(D, "events"), "a", encoding="utf-8") as f:
             f.write(s + "\\n")
+    def scan(tool):
+        # While this fake runs (the script is alive and holds the stdin-secret value): look for the needles in every
+        # file under the roots the script can write to, and in every process's argv and environment. The fake's own
+        # dir (scenario, events, state) is not a root: it holds the value on purpose.
+        needles = [n.encode("utf-8") for n in SC.get("needles", [])]
+        if not needles:
+            return
+        files, work, procs = 0, False, 0
+        for root in SC.get("scan_roots", []):
+            for dirpath, _, filenames in os.walk(root):
+                for fn in filenames:
+                    p = os.path.join(dirpath, fn)
+                    files += 1
+                    work = work or fn == "plan.py"
+                    try:
+                        with open(p, "rb") as f:
+                            data = f.read()
+                    except OSError:
+                        continue
+                    if any(n in data for n in needles):
+                        event(f"LEAK {tool} file {os.path.relpath(p, root)}")
+        if os.path.isdir("/proc"):
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                for what in ("cmdline", "environ"):
+                    try:
+                        with open(f"/proc/{pid}/{what}", "rb") as f:
+                            data = f.read()
+                    except OSError:
+                        continue
+                    procs += 1
+                    if any(n in data for n in needles):
+                        event(f"LEAK {tool} proc {pid} {what}")
+        event(f"SCAN {tool} files={files} work={'yes' if work else 'no'} procs={procs}")
     """)
 
 # A minimal Gitea: a minted, not revoked owner token is "owner"; anything else answers 401. Each owner call is
 # answered from the scenario's responses ("METHOD PATH" -> [code, body]); "ECHO_TOKEN" puts the caller's token in
 # the body (to prove the script never prints it), and a code "EXIT7" is a transport failure. The event records
 # the request body as a JSON string, so a multi-line body stays on one line.
+#
+# With FAKE_CONFIG (curl -K -), stdin is a curl config, parsed by curl's rules (tool_parsecfg.c: NAME, then = or :,
+# then the value, in double quotes with \\ \" \t \n \r \v escapes). Only ONE header and ONE data-binary line are
+# accepted; any other option is refused (BADCONFIG), so the config cannot quietly carry more. "ECHO_SECRET" echoes
+# the request's "data" raw and JSON-escaped three ways (ASCII only, UTF-8, and Go's <>& escapes), after SC's
+# "echo_prefix".
 RESPOND_PY = STATE_HELPERS + textwrap.dedent("""\
+    def parse_config(text):
+        opts = []
+        for line in text.split("\\n"):
+            s = line.lstrip(" \\t")
+            if not s or s.startswith("#"):
+                continue
+            m = re.match(r"([A-Za-z0-9-]+)[ \\t]*[=:]?[ \\t]*", s)
+            name, rest = m.group(1), s[m.end():]
+            if rest.startswith('"'):
+                out, i = [], 1
+                while i < len(rest) and rest[i] != '"':
+                    c = rest[i]
+                    if c == "\\\\" and i + 1 < len(rest):
+                        i += 1
+                        c = {"t": "\\t", "n": "\\n", "r": "\\r", "v": "\\v"}.get(rest[i], rest[i])
+                    out.append(c)
+                    i += 1
+                if i >= len(rest) or rest[i + 1:].strip():
+                    opts.append(("BAD-QUOTING", ""))
+                    continue
+                value = "".join(out)
+            else:
+                value = rest.split()[0] if rest.split() else ""
+            opts.append((name, value))
+        return opts
     method = os.environ["FAKE_METHOD"]; url = os.environ["FAKE_URL"]
-    m = re.search(r"Authorization: token (\\S+)", os.environ.get("FAKE_HEADERS", ""))
+    bad = ""
+    if os.environ.get("FAKE_CONFIG"):
+        opts = parse_config(sys.stdin.buffer.read().decode("utf-8"))
+        event("CONFIG " + ",".join(n for n, _ in opts))
+        names = [n for n, _ in opts]
+        if sorted(names) != ["data-binary", "header"]:
+            bad = "BADCONFIG " + ",".join(names)
+        headers = "\\n".join(v for n, v in opts if n == "header")
+        body = "".join(v for n, v in opts if n == "data-binary")
+    else:
+        headers = os.environ.get("FAKE_HEADERS", "")
+        body = sys.stdin.read()
+    m = re.search(r"Authorization: token (\\S+)", headers)
     tok = m.group(1) if m else ""
-    body = sys.stdin.read()
     if tok in ST["minted"].values():
         auth = "revoked" if tok in ST["revoked"] else "owner"
     else:
         auth = "none"
     path = url.split("/api/v1", 1)[1] if "/api/v1" in url else url
     event(f"CALL {auth} {method} {path}" + (" " + json.dumps(body) if body else ""))
+    scan("curl")
     def reply(code, obj=""):
         save()
-        print(code)
-        print(obj if isinstance(obj, str) else json.dumps(obj))
+        text = obj if isinstance(obj, str) else json.dumps(obj)
+        sys.stdout.buffer.write(f"{code}\\n{text}\\n".encode("utf-8"))
         sys.exit(0)
+    if bad:
+        event(bad)
+        reply(400, {"message": bad})
     if auth != "owner":
         reply(401, {"message": "invalid token"})
     code, obj = SC.get("responses", {}).get(f"{method} {path}", [404, {"message": "not here"}])
     if obj == "ECHO_TOKEN":
         obj = {"message": "rejected header: Authorization: token " + tok}
+    if obj == "ECHO_SECRET":
+        v = json.loads(body)["data"]
+        go = json.dumps(v, ensure_ascii=False)[1:-1]
+        for a, b in (("<", "\\\\u003c"), (">", "\\\\u003e"), ("&", "\\\\u0026")):
+            go = go.replace(a, b)
+        obj = (SC.get("echo_prefix", "") + "raw " + v + " | ascii " + json.dumps(v)[1:-1]
+               + " | utf8 " + json.dumps(v, ensure_ascii=False)[1:-1] + " | go " + go)
     reply(code, obj)
     """)
 
 KUBE_PY = STATE_HELPERS + textwrap.dedent("""\
     args = os.environ["FAKE_ARGS"]
     stdin = sys.stdin.read()
+    scan("kubectl")
     if " get pod" in " " + args:
         if SC.get("pods_missing"):
             sys.exit(0)
@@ -321,13 +432,23 @@ class GiteaOwnerOpTest(unittest.TestCase):
             if got == "<none>" or os.path.normcase(os.path.normpath(os.path.dirname(got))) != want:
                 raise FakesNotFirst(f"{t} resolves to {got}, not the fake in {self.bin}: refusing to run the script")
 
-    def run_script(self, ops, *args, execute=True, env_extra=None):
-        """Run the script on OPS; every run must leave the cwd and the temp dir empty."""
+    def run_script(self, ops, *args, execute=True, env_extra=None, stdin=None, timeout=300):
+        """Run the script on OPS; every run must leave the cwd and the temp dir empty. STDIN: None (/dev/null), the
+        bytes to pipe in, or an open file descriptor (a pty, for the terminal tests)."""
         e = self.env()
         e.update(env_extra or {})
         self.assert_fakes_first(e)
         argv = [ops.replace("\\", "/"), *args] + (["--execute"] if execute else [])
-        r = subprocess.run([BASH, SCRIPT, *argv], capture_output=True, text=True, env=e, cwd=self.cwd, timeout=300)
+        if stdin is None:
+            feed = {"stdin": subprocess.DEVNULL}
+        elif isinstance(stdin, int):
+            feed = {"stdin": stdin}
+        else:
+            feed = {"input": stdin}
+        r = subprocess.run([BASH, SCRIPT, *argv], capture_output=True, env=e, cwd=self.cwd, timeout=timeout, **feed)
+        for stream in ("stdout", "stderr"):  # what text=True gave: decoded, universal newlines
+            text = getattr(r, stream).decode("utf-8", "replace")
+            setattr(r, stream, text.replace("\r\n", "\n").replace("\r", "\n"))
         self.assertEqual(os.listdir(self.cwd), [], "the script left files in the current directory")
         self.assertEqual(os.listdir(self.tmpdir), [], "the script left its temp dir behind")
         return r
@@ -450,10 +571,14 @@ class GiteaOwnerOpTest(unittest.TestCase):
               "reviewer-release-read-collaborator.json {permission}  expect 204",
               "2. PUT /repos/cchifor/reviewer/collaborators/reviewer-codex  body "
               "reviewer-release-read-collaborator.json {permission}  expect 204"]),
+            # One secret, its value from stdin: 201 creates it, 204 replaces it (Gitea 28 CreateOrUpdateSecret).
+            (SECRET_SET, list(SECRET_ARGS), "owner-op-actions-secret-set-workbricks-REGISTRY_PASSWORD",
+             [f"1. PUT {SECRET_PATH}  body {{data}} from stdin-secret  expect 201,204"]),
         )
         for ops, args, name, lines in cases:
             with self.subTest(ops=os.path.basename(ops)):
-                r = self.run_script(ops, *args, execute=False)
+                # a value on stdin for the stdin-secret preset; the others never read it
+                r = self.run_script(ops, *args, execute=False, stdin=b"fake-secret-value-for-tests\n")
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertIn(f"{len(lines)} call(s)", r.stdout)
                 # The whole scope list, not a prefix of it: an added scope must fail the test.
@@ -475,9 +600,14 @@ class GiteaOwnerOpTest(unittest.TestCase):
                      "workbricks-main-allow-outdated.ops", "workbricks-main-allow-outdated.json",
                      "reviewer-release-read.ops", "reviewer-release-read-collaborator.json",
                      "specpulse-main-require-verify-pg.ops", "specpulse-main-require-verify-pg.json",
-                     "required-contexts-specpulse.txt"):
+                     "required-contexts-specpulse.txt", "actions-secret-set.ops"):
             with open(os.path.join(PRESETS, name), "rb") as f:
                 self.assertNotIn(b"\r", f.read(), name)
+        # One call, the value from stdin only: the path takes the repository and the secret's NAME, never its value.
+        with open(SECRET_SET, encoding="utf-8") as f:
+            lines = [l for l in f.read().splitlines() if l.startswith("# scopes:") or (l and not l.startswith("#"))]
+        self.assertEqual(lines, ["# scopes: write:repository",
+                                 "PUT /repos/cchifor/${REPO}/actions/secrets/${SECRET} stdin-secret 201,204"])
         # ONE field: a partial PATCH keeps every other setting of the rule.
         with open(os.path.join(PRESETS, "workbricks-main-allow-outdated.json"), encoding="utf-8") as f:
             body = json.load(f)
@@ -834,6 +964,222 @@ class GiteaOwnerOpTest(unittest.TestCase):
                 self.assertIn("the database still lists it (or could not be read)", r.stderr)
                 self.assertIn("delete from access_token where", r.stderr)
 
+    # -- stdin-secret: the value comes from stdin and goes only into the request body ---------------------------
+    def secret_scenario(self, responses=None, **kw):
+        """The emulator answers the secret PUT, and every fake scans for the value while it runs."""
+        self.scenario(responses=responses or {f"PUT {SECRET_PATH}": [201, ""]}, needles=[LEAK],
+                      scan_roots=[self.tmpdir, self.cwd, self.ops], **kw)
+
+    def assert_secret_nowhere(self, r, scanned=True):
+        """The value is in no argv the fakes saw, not in stdout or stderr, and (when the fakes ran) in no file
+        and no process's argv or environment at any of their calls."""
+        for log in ("argv.curl", "argv.kubectl"):
+            for line in self.read(log):
+                self.assertNotIn(LEAK, line, log)
+        self.assertNotIn(LEAK, r.stdout + r.stderr)
+        ev = self.events()
+        self.assertEqual([e for e in ev if e.startswith("LEAK ")], [])
+        if scanned:
+            scans = [e for e in ev if e.startswith("SCAN ")]
+            self.assertEqual({e.split()[1] for e in scans}, {"kubectl", "curl"}, ev)
+            self.assertTrue(all(" work=yes " in e for e in scans), "the scans saw the script's temp dir")
+            if os.path.isdir("/proc"):
+                self.assertFalse([e for e in scans if e.endswith(" procs=0")], "the scans read /proc")
+
+    def secret_input(self):
+        return (FAKE_SECRET + "\n").encode("utf-8")
+
+    def test_a_stdin_secret_reaches_the_body_exactly_and_nowhere_else(self):
+        for code in (201, 204):  # Gitea 28: 201 created, 204 replaced
+            with self.subTest(code=code):
+                self.tearDown()
+                self.setUp()
+                self.secret_scenario({f"PUT {SECRET_PATH}": [code, ""]})
+                r = self.run_script(SECRET_SET, *SECRET_ARGS, stdin=self.secret_input())
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assert_secret_nowhere(r)
+                calls = self.owner_calls()
+                self.assertEqual([(m, p) for m, p, _ in calls], [("PUT", SECRET_PATH)])
+                self.assertEqual(json.loads(calls[0][2]), {"data": FAKE_SECRET}, "exactly, one newline stripped")
+                self.assertIn(f"stdin-secret: {len(FAKE_SECRET.encode('utf-8'))} bytes read", r.stdout)
+                self.assertIn(f"1/1 PUT {SECRET_PATH} -> HTTP {code}", r.stdout)
+                name, scopes = self.mints()[0]
+                self.assertRegex(name, r"^owner-op-actions-secret-set-workbricks-REGISTRY_PASSWORD" + TOKEN_NAME_TAIL + "$")
+                self.assertEqual(scopes, "write:repository")
+                self.assertEqual(self.deletes(), [name])
+                self.assertIn("next use -> HTTP 401", r.stdout)
+                # The token header and the body came in ONE config on curl's stdin, and nothing else was in it.
+                ev = self.events()
+                self.assertIn("CONFIG header,data-binary", ev)
+                i = next(n for n, e in enumerate(ev) if e.startswith(f"CALL owner PUT {SECRET_PATH} "))
+                after = [e for e in ev[i + 1:] if not e.startswith("LEAK ")]
+                self.assertTrue(after and after[0].startswith("SCAN curl "), "a scan DURING the secret call")
+                argv = [a for a in self.read("argv.curl") if a.endswith(" " + ORIGIN + SECRET_PATH)]
+                self.assertEqual(len(argv), 1, self.read("argv.curl"))
+                a = " " + argv[0] + " "
+                self.assertTrue(argv[0].startswith("-q "), argv[0])
+                for want in ("--proto =https", "--max-redirs 0", "--connect-timeout 10", "--max-time 60", "-X PUT",
+                             "-H Content-Type: application/json", "-K -"):
+                    self.assertIn(f" {want} ", a)
+                for never in ("--data-binary", " -o ", "-H @-", "Authorization"):
+                    self.assertNotIn(never, a)
+                self.assert_no_token_in_argv_or_output(r)
+
+    def test_a_dry_run_reads_a_piped_value_checks_it_and_calls_nothing(self):
+        self.secret_scenario()
+        r = self.run_script(SECRET_SET, *SECRET_ARGS, execute=False, stdin=self.secret_input())
+        self.assert_nothing_called(r, code=0)
+        self.assertIn("DRY RUN", r.stdout)
+        self.assertIn(f"stdin-secret: {len(FAKE_SECRET.encode('utf-8'))} bytes read", r.stdout)
+        self.assert_secret_nowhere(r, scanned=False)
+        # it refuses what --execute refuses: here nothing on stdin at all
+        r = self.run_script(SECRET_SET, *SECRET_ARGS, execute=False)
+        self.assert_nothing_called(r)
+        self.assertIn("stdin-secret: the value on stdin is empty", r.stderr)
+
+    @unittest.skipIf(os.name == "nt", "needs a POSIX pty")
+    def test_a_terminal_is_not_read_by_a_dry_run_and_refused_by_execute(self):
+        import pty
+        master, slave = pty.openpty()
+        try:
+            # a read would wait for typing: the run would then hit the 60 s timeout instead of returning
+            r = self.run_script(SECRET_SET, *SECRET_ARGS, execute=False, stdin=slave, timeout=60)
+            self.assert_nothing_called(r, code=0)
+            self.assertIn("stdin-secret: not read: stdin is a terminal", r.stdout)
+            r = self.run_script(SECRET_SET, *SECRET_ARGS, stdin=slave, timeout=60)
+            self.assert_nothing_called(r)
+            self.assertIn("stdin-secret: stdin is a terminal; pipe the value in", r.stderr)
+        finally:
+            os.close(master)
+            os.close(slave)
+
+    def test_a_bad_stdin_secret_value_is_refused_before_any_mint(self):
+        cases = (
+            (b"", "the value on stdin is empty"),
+            (b"\n", "the value on stdin is empty"),
+            (b"a" * 65537, "over 65536 bytes"),
+            (b"a" * 65537 + b"\n", "over 65536 bytes"),
+            (b"a" * 200000, "over 65536 bytes"),
+            (b"fake-secret\x00x\n", "a NUL byte"),
+            (b"fake-secret\r\n", "a CR"),
+            (b"fake-secret\xff\n", "not UTF-8"),
+        )
+        for value, message in cases:
+            with self.subTest(message=message, size=len(value)):
+                self.tearDown()
+                self.setUp()
+                self.secret_scenario()
+                r = self.run_script(SECRET_SET, *SECRET_ARGS, stdin=value)
+                self.assert_nothing_called(r)
+                self.assertIn(message, r.stderr)
+                self.assertIn("refused; nothing called", r.stderr)
+                self.assertNotIn(LEAK, r.stdout + r.stderr)
+
+    def test_a_value_of_exactly_64_kib_is_accepted(self):
+        for value in (b"a" * 65536, b"a" * 65536 + b"\n"):
+            with self.subTest(size=len(value)):
+                r = self.run_script(SECRET_SET, *SECRET_ARGS, execute=False, stdin=value)
+                self.assert_nothing_called(r, code=0)
+                self.assertIn("stdin-secret: 65536 bytes read", r.stdout)
+
+    def test_a_second_stdin_secret_line_is_refused_before_any_mint(self):
+        ops = self.ops_file("""\
+            # scopes: write:repository
+            PUT /repos/cchifor/x/actions/secrets/A stdin-secret 201,204
+            PUT /repos/cchifor/x/actions/secrets/B stdin-secret 201,204
+            """)
+        r = self.run_script(ops, stdin=self.secret_input())
+        self.assert_nothing_called(r)
+        self.assertIn("a second stdin-secret line", r.stderr)
+        self.assertNotIn(LEAK, r.stdout + r.stderr)
+
+    def test_an_error_response_that_echoes_the_value_is_scrubbed(self):
+        # The emulator echoes the value raw and JSON-escaped three ways. With 280 bytes in front, the 300-byte cut
+        # falls inside the first copy: a cut made BEFORE the scrub would print the start of the value.
+        for prefix in ("", "X" * 280):
+            with self.subTest(prefix=len(prefix)):
+                self.tearDown()
+                self.setUp()
+                self.secret_scenario({f"PUT {SECRET_PATH}": [400, "ECHO_SECRET"]}, echo_prefix=prefix)
+                r = self.run_script(SECRET_SET, *SECRET_ARGS, stdin=self.secret_input())
+                self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+                self.assertIn(f"1/1 PUT {SECRET_PATH} -> HTTP 400, expected 201,204: {prefix}raw <stdin secret>",
+                              r.stderr)
+                if not prefix:
+                    self.assertIn("raw <stdin secret> | ascii <stdin secret> | utf8 <stdin secret> | go <stdin secret>",
+                                  r.stderr)
+                self.assertEqual(self.deletes(), [self.mints()[0][0]])
+                self.assert_secret_nowhere(r)
+                self.assert_no_token_in_argv_or_output(r)
+
+    def test_a_stalled_or_failed_secret_call_ends_and_the_token_is_deleted(self):
+        for answer in ("STALL", "EXIT7"):
+            with self.subTest(answer):
+                self.tearDown()
+                self.setUp()
+                self.secret_scenario({f"PUT {SECRET_PATH}": [answer, ""]})
+                r = self.run_script(SECRET_SET, *SECRET_ARGS, stdin=self.secret_input())
+                self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+                self.assertFalse([e for e in self.events() if e.startswith("UNBOUNDED ")], "a call without --max-time")
+                self.assertIn(f"1/1 PUT {SECRET_PATH} -> HTTP 000", r.stderr)
+                self.assertEqual(self.deletes(), [self.mints()[0][0]])
+                self.assertIn("next use -> HTTP 401", r.stdout)
+                self.assert_secret_nowhere(r)
+                self.assert_no_token_in_argv_or_output(r)
+
+    def test_the_config_line_round_trips_through_the_real_curl(self):
+        # The fakes parse curl's config syntax as this file reads it; this proves the REAL curl reads the line the
+        # same way. No script run, no forge: the helper from the script, the real curl, a server on 127.0.0.1.
+        real = shutil.which("curl")  # this process's PATH: the real curl (the fakes are only on the script's)
+        if not real:
+            self.skipTest("no curl")
+        with open(SCRIPT, encoding="utf-8") as f:
+            helper = re.search(r"^cat > \"\$WORK/secret\.py\" <<'PY'\n(.*?)^PY$", f.read(), re.M | re.S).group(1)
+        hp = os.path.join(self.tmp, "secret.py")
+        with open(hp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(helper)
+        got = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_PUT(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                got.append((self.headers.get("Authorization"), self.headers.get("Content-Type"), self.rfile.read(n)))
+                body = b"line 1\nends in digits 123" if len(got) % 2 else b""
+                self.send_response(400 if body else 201)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        env = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()}
+        token = "c0ffee".ljust(40, "e")  # a fake, for the local server only
+        try:
+            # FAKE_SECRET, and the worst cases at the 64 KiB cap: every byte becomes an escape, up to 7 bytes long
+            for value in (FAKE_SECRET, "\u00fc" * 32768, "\\" * 65536, '"' * 65536, "\x01" * 65536):
+                with self.subTest(value=value[:12], size=len(value.encode("utf-8"))):
+                    cfg = subprocess.run([sys.executable, hp, "config"], input=value.encode("utf-8"),
+                                         capture_output=True, check=True, timeout=60).stdout
+                    stdin = b'header = "Authorization: token ' + token.encode() + b'"\n' + cfg
+                    r = subprocess.run([real, "-q", "--noproxy", "*", "--max-time", "30", "-sS", "-w", "\\n%{http_code}",
+                                        "-X", "PUT", "-H", "Content-Type: application/json", "-K", "-",
+                                        f"http://127.0.0.1:{srv.server_port}/api/v1/x"],
+                                       input=stdin, capture_output=True, env=env, timeout=60)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    auth, ctype, body = got[-1]
+                    self.assertEqual(auth, "token " + token)
+                    self.assertEqual(ctype, "application/json")
+                    self.assertEqual(json.loads(body), {"data": value})
+                    # what the script parses: the body, then the status after the LAST newline
+                    want = b"line 1\nends in digits 123\n400" if len(got) % 2 else b"\n201"
+                    self.assertEqual(r.stdout, want)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
     # -- bad input: exit 2 before any kubectl or curl call --------------------------------------------------
     def test_bad_input_exits_2_before_any_call(self):
         ok_scopes = "# scopes: write:repository\n"
@@ -904,6 +1250,14 @@ class GiteaOwnerOpTest(unittest.TestCase):
             ("too few fields", ok_scopes + "GET /repos/cchifor/x 200\n", {}, [], "got 3 field(s)"),
             ("trailing comment", ok_scopes + "GET /repos/cchifor/x - 200 # why\n", {}, [], "got 6 field(s)"),
             ("no operations", ok_scopes, {}, [], "no operations"),
+            # stdin holds ONE value, so ONE stdin-secret line, and only on a call that sends a body
+            ("two stdin-secret lines", ok_scopes + "PUT /repos/cchifor/x/actions/secrets/A stdin-secret 201,204\n"
+             "PUT /repos/cchifor/x/actions/secrets/B stdin-secret 201,204\n", {}, [],
+             "t.ops:3: a second stdin-secret line: an ops file reads ONE value from stdin"),
+            ("stdin-secret on a GET", ok_scopes + "GET /repos/cchifor/x stdin-secret 200\n", {}, [],
+             "stdin-secret sends a body: use it with PUT, POST or PATCH, not GET"),
+            ("stdin-secret on a DELETE", ok_scopes + "DELETE /repos/cchifor/x stdin-secret 204\n", {}, [],
+             "stdin-secret sends a body: use it with PUT, POST or PATCH, not DELETE"),
         ]
         for label, text, bodies, args, message in cases:
             with self.subTest(label):
