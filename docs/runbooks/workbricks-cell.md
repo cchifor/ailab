@@ -195,9 +195,14 @@ It then logs in to OpenBao (role `workbricks-c1-image-signer`, the pod's project
 public keys are the pinned ones, and runs Workbricks' `publish_image.py sign`. It fetches that script and the modules
 it loads at the commit `signer.py` pins, runs it only if each file's sha256 matches and the script loads, and revokes
 its token at the end. One run signs at most one release, so one token covers it: 13 uses, 5 per unit plus 3 (measured;
-the role's `token_num_uses`). A digest counts as signed only when its attestation is of that run's build manifest. The
-script keeps its own time budget (420 s) inside the Job's `activeDeadlineSeconds` (540 s), so the revoke and the JSON
-line always happen. A refused run, whatever the error, is in the Job's JSON line, and the Job fails.
+the role's `token_num_uses`). A token that allows fewer uses than the run needs, or more than one run of both units
+needs (13), is refused before anything is signed. A digest counts as signed only when its attestation is of that
+run's build manifest. The script keeps its own time budget (420 s) inside the Job's `activeDeadlineSeconds` (540 s),
+so the revoke and the JSON line always happen. A refused run, whatever the error, is in the Job's JSON line, and the
+Job fails, until a newer run is signed or found signed: the refusal then carries `"supersededBy": <that run>` and no
+longer fails the Job. So a release refused for good (an unreviewed merge, say) fails the Job until the next release is
+signed, not on every schedule while it stays among the newest 20. A failed signing attempt, a short time budget or a
+check before the runs (protection, a listing) always fails the Job.
 
 | Credential | Where |
 | --- | --- |
@@ -207,8 +212,10 @@ line always happen. A refused run, whatever the error, is in the Job's JSON line
 
 **It stays suspended until all of these hold. Then a reviewed change sets `suspend: false`:**
 
-1. Workbricks P1 (the `publish_image.py` build-push/sign split) and `release.yml` are on main. `signer.py`'s `PIN`
-   moves to P1's merge commit, and to the files' new sha256 if review changed them. When the pinned code changes,
+1. Workbricks P1 (the `publish_image.py` build-push/sign split) and `release.yml` are on main. The unsuspend PR
+   re-pins `signer.py`'s `PIN` to P1's merge commit, with the files' sha256 at that commit. Until then `PIN` names
+   P1's local head `56be2cb1`, which is not on the forge, so a reviewer cannot check its six sha256; P1's `sign`
+   subcommand signs in cosign's legacy format (`LEGACY_FORMAT`), which admission needs. When the pinned code changes,
    measure the vault requests per unit again (`USES_PER_UNIT`).
 2. The cell's ImageValidatingPolicy (PR ii) is live and refused an unsigned image.
 3. `just registry` has applied the `ghcr.io` sync entry (`sigstore/cosign/cosign` only), so the init container's image
@@ -220,6 +227,13 @@ line always happen. A refused run, whatever the error, is in the Job's JSON line
    call that fetched the Sigstore TUF root, Rekor or Fulcio would hang to its timeout and nothing would be signed. The
    check runs PIN's `publish_image.py sign` and `signer.py`'s verifies with every other packet dropped, and fails on
    any DNS query or dropped packet. It passed on 2026-12-25 for PIN `56be2cb1` and cosign v3.1.3 (`3b1a2e27`).
+7. One end-to-end sign and one more signer pass, with egress limited to this NetworkPolicy's destinations
+   (`signer-network-policy.yaml`: DNS, OpenBao, the forge, the registry) and nothing else, at the `PIN` and images
+   being unsuspended: `signer.py` itself, not only cosign, lists the forge, reads the registry, logs in to the vault,
+   signs one reviewed release through `publish_image.py sign` and revokes its token (`"signed"`), and the next pass
+   finds that release signed (`"skipped"`, its verifies pass) and exits 0. Condition 6 covers cosign's part of this
+   (sign, attest and the verifies with every other packet dropped); this one adds the signer's own forge, registry
+   and vault calls and the policy's real destinations. The unsuspend PR records both JSON lines.
 
 ```bash
 $K -n workbricks-release get cronjob,jobs,externalsecret,secretstore

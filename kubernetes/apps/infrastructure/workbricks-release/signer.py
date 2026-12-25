@@ -22,10 +22,14 @@ workbricks-image-signer, and never builds or runs Workbricks code beyond the pin
      `publish_image.py sign <repo>@<digest> <manifest file> <SHA> run=<id> ref=refs/heads/main` per unsigned unit;
   7. revokes its token, whatever happened.
 
-At most one run is signed per invocation, so one token's use cap covers it (uses_needed). A run whose checks fail, for
+At most one run is signed per invocation, so one token's use cap covers it (uses_needed), and a token that allows more
+uses than one run of every unit needs is refused too (the role is wider than measured). A run whose checks fail, for
 any reason, is reported and the next one is checked; after a signing attempt, or when the time budget runs short
 (BUDGET_SECONDS), no further run is taken. The JSON report is always printed. Exit 0 when nothing needed signing or
-the run was signed; 1 when a run was refused or a step failed (the Job fails, so it is seen).
+the run was signed; 1 when a step failed or a run was refused that no newer run supersedes (the Job fails, so it is
+seen). A refused run is superseded once a newer run is signed or found signed: it stays in the report, with
+"supersededBy", but no longer fails the Job, so a run that is refused for good fails the Job only until the next
+release is signed, not on every schedule while it stays among the LOOKBACK newest (failed).
 """
 from __future__ import annotations
 
@@ -88,8 +92,10 @@ VAULT_ROLE = "workbricks-c1-image-signer"
 USES_PER_UNIT = 5
 USES_FIXED = 3
 # The Workbricks code that signs: fetched at this commit and run only when each file's sha256 matches. A change is a
-# reviewed ailab change (and a re-measure of USES_PER_UNIT). The commit is P1's head (workbricks
-# feat/publish-image-build-push-sign); the unsuspend sets it to P1's merge commit on main (signer-cronjob.yaml).
+# reviewed ailab change (and a re-measure of USES_PER_UNIT). The commit is P1's local head (workbricks
+# feat/publish-image-build-push-sign, stacked on workbricks #726). It is NOT on the forge yet, so no reviewer can check
+# the six sha256 against it: the unsuspend PR re-pins to P1's merge commit on main, with the files' sha256 there
+# (docs/runbooks/workbricks-cell.md, unsuspend condition 1).
 # The files are every module publish_image.py loads at that commit (measured with `python3 -X importtime` in the
 # signer's image): it imports guards/check_vulnerabilities.py, which imports advisory_snapshot.py, check_contracts.py
 # and owner_approval.py, and advisory_snapshot.py imports workspaces.py. Modules imported only inside functions the
@@ -574,8 +580,12 @@ def sign_plan(plan: dict, unsigned: list, vault: Vault, jwt: str, pinned: dict, 
     out = []
     try:
         auth = vault.login(jwt)
-        require(int(auth.get("num_uses") or 0) >= uses_needed(len(unsigned)),
+        uses = int(auth.get("num_uses") or 0)   # 0 is no cap at all: refused as short
+        require(uses >= uses_needed(len(unsigned)),
                 f"the vault token allows {auth.get('num_uses')} uses; this run needs {uses_needed(len(unsigned))}")
+        require(uses <= uses_needed(len(UNITS)),
+                f"the vault token allows {uses} uses, more than one run of every unit needs "
+                f"({uses_needed(len(UNITS))}): the role is wider than measured")
         for key, der in pinned.items():
             require(vault.latest_public_key(key) == der, f"the vault's {key} is not the key admission pins")
         with tempfile.TemporaryDirectory(dir=env["HOME"]) as tmp:
@@ -602,16 +612,28 @@ def why(err: BaseException) -> str:
     return str(err) if isinstance(err, Refused) else f"{type(err).__name__}: {err}"
 
 
+def failed(report: dict) -> bool:
+    """Whether the Job fails: a refusal that no newer signed run supersedes (sign_backlog marks the superseded ones)."""
+    return any("supersededBy" not in r for r in report["refused"])
+
+
 def sign_backlog(forge: Forge, report: dict, cosign: str, key_paths: list, sign_run, registry_check=manifest_digest,
                  is_signed=signed) -> None:
     """Steps 1 to 4 and the choice of the run to sign, into `report`; `sign_run(plan, unsigned)` (steps 5 to 7)
     signs the chosen run and returns its references. A run whose checks fail, with any error, is reported and the next
-    one is checked; after a signing attempt, or OutOfTime, nothing more is taken."""
+    one is checked; after a signing attempt, or OutOfTime, nothing more is taken. Once a run is signed, or found signed,
+    the refusals of the older runs before it get "supersededBy": that run (failed)."""
     branch = forge.api(f"/repos/{WORKBRICKS}/branches/main")
     check_protection(branch)
     head = (branch.get("commit") or {}).get("id") or ""
     require(SHA_RE.fullmatch(head) is not None, "main's head is not a 40-hex SHA")
     chain = first_parents(forge, head)
+    older = []   # this invocation's refusals of runs older than the one at hand
+
+    def supersede(newer: int) -> None:
+        for refusal in older:
+            refusal["supersededBy"] = newer
+        older.clear()
     for run in reversed(release_runs(forge)):   # oldest first, so a backlog drains in order
         attempted = False
         try:
@@ -622,6 +644,7 @@ def sign_backlog(forge: Forge, report: dict, cosign: str, key_paths: list, sign_
             unsigned = [i for i in plan["images"] if not is_signed(cosign, f"{i[0]}@{i[1]}", plan["commit"], i[2], key_paths)]
             if not unsigned:
                 report["skipped"].append(plan["run"])
+                supersede(plan["run"])
                 continue
             need = LOAD_TIMEOUT + SIGN_TIMEOUT * len(unsigned) + REVOKE_RESERVE
             if BUDGET.left() < need:
@@ -631,11 +654,14 @@ def sign_backlog(forge: Forge, report: dict, cosign: str, key_paths: list, sign_
             refs = sign_run(plan, unsigned)
             report["signed"].append({"run": plan["run"], "commit": plan["commit"], "pr": plan["pr"],
                                      "mergedBy": plan["mergedBy"], "approvals": plan["approvals"], "images": refs})
+            supersede(plan["run"])
             return   # one run per invocation: one token's use cap covers it
         except Exception as err:   # noqa: BLE001: one bad candidate is reported, not a traceback that hides the rest
-            report["refused"].append({"run": run.get("id") if isinstance(run, dict) else None, "why": why(err)})
+            refusal = {"run": run.get("id") if isinstance(run, dict) else None, "why": why(err)}
+            report["refused"].append(refusal)
             if attempted or isinstance(err, OutOfTime):
                 return
+            older.append(refusal)
 
 
 def main() -> int:
@@ -668,7 +694,7 @@ def main() -> int:
     except Exception as err:   # noqa: BLE001: the report is printed whatever happened
         report["refused"].append({"run": None, "why": why(err)})
     print(json.dumps(report, sort_keys=True))
-    return 1 if report["refused"] else 0
+    return 1 if failed(report) else 0
 
 
 if __name__ == "__main__":

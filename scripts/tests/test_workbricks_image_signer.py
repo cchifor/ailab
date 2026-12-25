@@ -603,6 +603,20 @@ class Signing(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertEqual(vault.calls[-1], ("POST", "auth/token/revoke-self"))
 
+    def test_a_use_cap_above_one_run_of_every_unit_is_refused(self):
+        """The role allows exactly uses_needed(len(UNITS)): a token allowing more is a widened role, refused before
+        anything is signed, whatever this run needs. The exact cap passes for a run of fewer units."""
+        vault = FakeVault(uses=signer.uses_needed(len(signer.UNITS)) + 1, keys=self.PINNED)
+        out, calls = self.go(vault)
+        self.assertIsInstance(out, signer.Refused)
+        self.assertIn("allows 14 uses, more than one run of every unit needs (13)", str(out))
+        self.assertEqual(calls, [])
+        self.assertEqual(vault.calls[-1], ("POST", "auth/token/revoke-self"))
+        vault = FakeVault(uses=13, keys=self.PINNED)
+        with unittest.mock.patch.object(self, "UNSIGNED", self.UNSIGNED[:1]):
+            out, calls = self.go(vault)
+        self.assertEqual((out, len(calls)), ([f"{self.UNSIGNED[0][0]}@{self.UNSIGNED[0][1]}"], 1))
+
     def test_a_vault_key_that_is_not_the_pinned_one_is_refused(self):
         keys = dict(self.PINNED, **{"workbricks-c1-image-standby": self.PINNED["workbricks-c1-image"]})
         vault = FakeVault(keys=keys)
@@ -888,6 +902,36 @@ class Backlog(unittest.TestCase):
         report, signed_runs = self.go(world(), is_signed=lambda *a: True)
         self.assertEqual((report["skipped"], signed_runs, report["refused"]), ([RUN], [], []))
 
+    def test_a_run_refused_for_good_fails_the_job_only_until_a_newer_run_is_signed(self):
+        """An older run that can never pass (its build ran at another commit) does not fail every scheduled Job while it
+        stays among the newest LOOKBACK: once a newer run is signed, or found signed, its refusal is kept in the report
+        with supersededBy and the Job passes. A refusal no newer signed run supersedes still fails the Job."""
+        w = self.two_runs()
+        w[f"/repos/cchifor/workbricks/actions/runs/{RUN - 5}/jobs"]["jobs"][0]["head_sha"] = OLD
+        report, signed_runs = self.go(w)                       # the schedule that signs the newer run
+        self.assertEqual(signed_runs, [RUN])
+        self.assertEqual([(r["run"], r.get("supersededBy")) for r in report["refused"]], [(RUN - 5, RUN)])
+        self.assertIn("ran at another commit", report["refused"][0]["why"])
+        self.assertFalse(signer.failed(report))
+        report, _ = self.go(w, is_signed=lambda *a: True)      # every later schedule: the newer run is signed
+        self.assertEqual((report["skipped"], [(r["run"], r.get("supersededBy")) for r in report["refused"]]),
+                         ([RUN], [(RUN - 5, RUN)]))
+        self.assertFalse(signer.failed(report))
+        w = self.two_runs()                                    # the NEWER run refused: nothing newer is signed
+        w[f"/repos/cchifor/workbricks/actions/runs/{RUN}/jobs"]["jobs"][0]["head_sha"] = OLD
+        report, _ = self.go(w, is_signed=lambda *a: True)
+        self.assertEqual((report["skipped"], [(r["run"], r.get("supersededBy")) for r in report["refused"]]),
+                         ([RUN - 5], [(RUN, None)]))
+        self.assertTrue(signer.failed(report))
+
+        def sign_run(plan, unsigned):                          # the newer run's signing fails: nothing supersedes
+            raise subprocess.TimeoutExpired(["publish_image.py"], 120)
+        w = self.two_runs()
+        w[f"/repos/cchifor/workbricks/actions/runs/{RUN - 5}/jobs"]["jobs"][0]["head_sha"] = OLD
+        report, _ = self.go(w, sign_run=sign_run)
+        self.assertEqual([(r["run"], r.get("supersededBy")) for r in report["refused"]], [(RUN - 5, None), (RUN, None)])
+        self.assertTrue(signer.failed(report))
+
     def test_it_stops_before_signing_when_the_budget_is_short(self):
         need = signer.LOAD_TIMEOUT + signer.SIGN_TIMEOUT * 2 + signer.REVOKE_RESERVE
         self.clock.t = signer.BUDGET_SECONDS - need + 1
@@ -915,6 +959,23 @@ class Main(unittest.TestCase):
         self.assertEqual(len(report["refused"]), 1)
         self.assertTrue(report["refused"][0]["why"].startswith("FileNotFoundError:"), report)
         self.assertNotIn("Traceback", p.stderr.decode())
+
+    def test_the_exit_code_follows_the_refusals_no_newer_run_supersedes(self):
+        """main's exit: 0 when every refusal is superseded by a newer signed run, 1 when one is not."""
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "token").write_text("t")
+            env = {"HOME": tmp, "SIGNER_KEYS": str(RELEASE / "keys"), "FORGE_URL": "http://forge.invalid",
+                   "FORGE_TOKEN_FILE": str(Path(tmp) / "token")}
+            for refused, want in (([{"run": RUN - 5, "why": "x", "supersededBy": RUN}], 0),
+                                  ([{"run": RUN - 5, "why": "x", "supersededBy": RUN}, {"run": RUN, "why": "y"}], 1)):
+                def fill(forge, report, *args, refused=refused, **kw):
+                    report["refused"] += copy.deepcopy(refused)
+                with self.subTest(want=want), unittest.mock.patch.dict(os.environ, env, clear=True), \
+                        unittest.mock.patch.object(signer, "Forge", lambda base, token: None), \
+                        unittest.mock.patch.object(signer, "sign_backlog", fill), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    code = signer.main()
+                self.assertEqual((code, json.loads(out.getvalue())["refused"]), (want, refused))
 
 
 if __name__ == "__main__":
