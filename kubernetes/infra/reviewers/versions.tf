@@ -9,7 +9,7 @@ terraform {
     # and reviewers, with their lockfiles.
     proxmox = {
       source  = "bpg/proxmox"
-      version = "~> 0.126"
+      version = "~> 0.127"
     }
   }
 }

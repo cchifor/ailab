@@ -1,0 +1,81 @@
+# The controller's RBAC, split by scope (ADR 0050, condition 2). Upstream binds its ClusterRole
+# agent-sandbox-controller (create/update/patch/delete on pods, services and PVCs, plus sandboxes, their
+# status and finalizers, events and leases) with a ClusterRoleBinding, so the controller could create a
+# workload in ANY namespace. kustomization.yaml deletes that ClusterRoleBinding (the vendored file stays
+# byte-identical) and this file grants instead:
+#   * cluster-wide READS only (get/list/watch): the controller-runtime cache lists and watches its kinds in
+#     every namespace, so the reads must stay cluster-wide;
+#   * every write upstream's ClusterRole carries, in workbricks-c1-sandbox only, through a RoleBinding. The
+#     placement policy keeps every Sandbox in that namespace, so the controller never needs to write elsewhere;
+#   * leader election (its Lease and the events it records) in agent-sandbox-system only.
+# scripts/tests/test_agent_sandbox.py pins that no ClusterRoleBinding in the rendered tree grants a write verb.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: agent-sandbox-controller-read
+rules:
+  - apiGroups: [""]
+    resources: [pods, services, persistentvolumeclaims]
+    verbs: [get, list, watch]
+  - apiGroups: [agents.x-k8s.io]
+    resources: [sandboxes]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: agent-sandbox-controller-read
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: agent-sandbox-controller-read
+subjects:
+  - kind: ServiceAccount
+    name: agent-sandbox-controller
+    namespace: agent-sandbox-system
+---
+# Upstream's ClusterRole, bound in the cell's instance namespace only: the controller's pod, service, PVC,
+# Sandbox, status, finalizer and event writes reach workbricks-c1-sandbox and no other namespace. The
+# namespace belongs to the workbricks-c1-operator unit (prune disabled); no dependsOn, the estate pattern:
+# on a fresh rebuild this unit's apply retries until the namespace exists.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agent-sandbox-controller
+  namespace: workbricks-c1-sandbox
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: agent-sandbox-controller
+subjects:
+  - kind: ServiceAccount
+    name: agent-sandbox-controller
+    namespace: agent-sandbox-system
+---
+# Leader election (--leader-elect=true): the Lease lives in the controller's own namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agent-sandbox-controller-leader-election
+  namespace: agent-sandbox-system
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [create, get, list, watch, update, patch]
+  - apiGroups: ["", events.k8s.io]
+    resources: [events]
+    verbs: [create, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agent-sandbox-controller-leader-election
+  namespace: agent-sandbox-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: agent-sandbox-controller-leader-election
+subjects:
+  - kind: ServiceAccount
+    name: agent-sandbox-controller
+    namespace: agent-sandbox-system

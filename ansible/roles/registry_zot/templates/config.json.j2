@@ -202,6 +202,12 @@
           "content": [{ "prefix": "playwright" }, { "prefix": "playwright/**" }]
         },
         {
+          "urls": ["https://registry.k8s.io"],
+          "onDemand": true,
+          "tlsVerify": true,
+          "content": [{ "prefix": "agent-sandbox/agent-sandbox-controller" }]
+        },
+        {
           "urls": ["https://mirror.gcr.io", "https://registry-1.docker.io"],
           "onDemand": true,
           "tlsVerify": true,

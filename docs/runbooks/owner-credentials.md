@@ -107,7 +107,8 @@ is minted, the token lives for seconds, and `GiteaOwnerTokenStanding` fires if a
   `dev-worker-bot` may also acknowledge (see the identities table); the owner automation does it when the
   owner-ack rules in platform `docs/runbooks/owner-ack.md` say the worker must hold.
 - **Other owner-only calls**: repository settings, collaborators (Renovate onboarding), topics, branch
-  protection. They run from an ops file through `scripts/gitea-owner-op.sh` (§ "Other owner operations" below).
+  protection, Actions secrets. They run from an ops file through `scripts/gitea-owner-op.sh` (§ "Other owner
+  operations" below).
 
 ### The procedure: `scripts/gitea-owner-merge.sh`
 
@@ -373,19 +374,50 @@ and the controller verifies AG1a itself). Changes made because of it:
 
 ### Other owner operations: `scripts/gitea-owner-op.sh`
 
-Owner-only calls that are not a merge (repository settings, collaborators, topics, branch-protection edits) run
-from an ops file, on the same pattern: validate first, then mint, use once, delete, and prove the 401.
+Owner-only calls that are not a merge (repository settings, collaborators, topics, branch-protection edits,
+Actions secrets) run from an ops file, on the same pattern: validate first, then mint, use once, delete, and prove
+the 401.
 
 ```bash
 scripts/gitea-owner-op.sh scripts/owner-ops/renovate-onboard.ops --var REPO=relay             # dry run
 scripts/gitea-owner-op.sh scripts/owner-ops/renovate-onboard.ops --var REPO=relay --execute
 ```
 
-An ops file holds one call per line, `METHOD PATH BODY_FILE|- EXPECTED_CODES` (a comma list), run in order, with
-`#` comments. A `# scopes: write:repository[,...]` line before the first call is required and sets the token's
-scopes: Gitea's scope names, the smallest set (`all`, a duplicate, and `read:X` next to `write:X` are refused).
-`${NAME}` in a path or a body file is filled from `--var NAME=VALUE`, and `VALUE` must match `^[A-Za-z0-9._-]+$`.
-Body files are JSON, relative to the ops file's directory.
+An ops file holds one call per line, `METHOD PATH BODY_FILE|-|stdin-secret EXPECTED_CODES` (a comma list), run in
+order, with `#` comments. A `# scopes: write:repository[,...]` line before the first call is required and sets the
+token's scopes: Gitea's scope names, the smallest set (`all`, a duplicate, and `read:X` next to `write:X` are
+refused). `${NAME}` in a path or a body file is filled from `--var NAME=VALUE`, and `VALUE` must match
+`^[A-Za-z0-9._-]+$`. Body files are JSON, relative to the ops file's directory.
+
+**A secret value comes from stdin (`stdin-secret`).** Setting an Actions secret
+(`PUT /repos/{owner}/{repo}/actions/secrets/{name}`, body `{"data": "<value>"}`) needs repository admin, so it is
+an owner operation. The other forms cannot carry a secret safely: a body file is JSON on disk, a `--var` value
+also goes into the token's name (which the run prints and the database keeps until the delete), and a `--var`
+value allows only `[A-Za-z0-9._-]`. So the line's body field is `stdin-secret`:
+
+- the body is `{"data": <value>}`, and the value is the script's stdin, read ONCE, after the ops file is validated
+  and before the mint. One trailing newline is stripped. These are refused (exit 2, nothing called): an empty
+  value; one over 64 KiB; one with a NUL, a CR or bytes that are not UTF-8; and one whose JSON body would need a curl
+  config line over 100000 bytes. curl before 8.2.0 reads no longer line, and 7.88.1 fails the whole call on one.
+  Plain characters fit up to 64 KiB; quotes, backslashes, control and non-ASCII characters take 4 to 7 bytes each.
+  Only `PUT`, `POST` and `PATCH` take it, and at most one such line per ops file;
+- the JSON body is built in memory and reaches curl in a config on its stdin (`-K -`), together with the token
+  header: never a file, an argument or the environment. The script never exports: it runs `set +a` and unsets every
+  name that holds the token or the value, since a plain assignment keeps an export attribute inherited from the
+  caller. That call's response stays in memory too, bounded to 1 MiB (more counts as HTTP 000);
+- an error snippet, for every call, has every copy of the token and then of the value (raw, or JSON-escaped)
+  replaced (`<owner token>`, `<stdin secret>`) before it is cut to 300 bytes. Replacing the token first means a
+  value that occurs inside the token cannot break the token's match;
+- `--execute` refuses a terminal as stdin (typing would echo the value): pipe it in. A dry run reads and checks a
+  piped value like `--execute` does and prints `stdin-secret: <N> bytes read`, so the dry run also proves the
+  pipeline delivers a value (an empty one exits 2). From a terminal the dry run reads nothing, since a read would
+  only wait for typing, and says so. Any other stdin is read to its end, like a filter's: to check an ops file
+  without the real value, pipe a placeholder (`printf x | scripts/gitea-owner-op.sh ...`);
+- `--var` still fills the path only: the repository and the secret's name.
+
+The tests prove the value reaches the request body exactly and is never in an argument, an environment, stdout,
+stderr or any file the script can write, by scanning the temp dir, the cwd and `/proc` from inside the fakes while
+they run.
 
 - **It is a dry run unless `--execute` is given.** The dry run validates everything and prints the plan: each
   call, its body file and top-level keys, the token's name and scopes. It never calls kubectl or curl.
@@ -398,7 +430,8 @@ Body files are JSON, relative to the ops file's directory.
   every kubectl call runs under coreutils `timeout` (60 s; it refuses to mint without a working one). A mint that
   times out has an unknown outcome: the token is deleted by name and the run exits 5, so check the delete. It
   stops at the first status the line does not expect, prints that status and the first 300 bytes of the body
-  (never the token), and makes no further call. Responses stay in a private temp directory that is removed on exit.
+  (never the token: it is replaced before the cut), and makes no further call. Responses stay in a private temp
+  directory that is removed on exit (a `stdin-secret` call's response stays in memory).
 - Revocation is the same trap as in `gitea-owner-merge.sh`: delete by name on the infra-pg primary (looked up
   again at revocation, in case of a failover), prove the 401, and list the tokens `chifor` still holds.
 
@@ -412,6 +445,7 @@ them. Never mint a token by hand for a call an ops file can make.
 
 | Preset in `scripts/owner-ops/` | What it does | Scopes |
 | --- | --- | --- |
+| `actions-secret-set.ops`, with `--var REPO=<repository> --var SECRET=<secret name>` and the value on stdin | **Creates or replaces ONE Actions secret** on `cchifor/<repository>`: one `PUT .../actions/secrets/<name>` with the `stdin-secret` body (above). Gitea 28 answers 201 when it creates the secret and 204 when it replaces the value; both count as success. Pipe the value in, for example `sops -d --extract '["key"]' file.sops.yaml \| scripts/gitea-owner-op.sh scripts/owner-ops/actions-secret-set.ops --var REPO=... --var SECRET=... --execute`. Nothing can read a secret back, so check it by the workflow run that uses it. First used for Workbricks OR-12 (`docs/runbooks/workbricks-cell.md`, ailab#1415). | `write:repository` |
 | `renovate-onboard.ops`, with `--var REPO=<repository>` | **Onboards a repository for Renovate**: `renovate-bot` becomes a `write` collaborator (204), and the repository gets the `renovate` topic (204). Both need repository admin. With the repository's own `renovate.json`, that is the whole onboarding: Renovate discovers repositories by the `renovate` topic (`kubernetes/apps/apps/renovate/config-configmap.yaml`), and a repository generated from `cchifor/repository-template` already carries it. | `write:repository` |
 | `reviewer-onboard.ops`, with `--var REPO=<repository>` | **Admits a repository to the review bots**: `reviewer-claude` and `reviewer-codex` become `write` collaborators (204 each), and `main` gets the bots-only rule of `cchifor/workbricks-apps` (201): no push or force push, 2 approvals whitelisted to the two reviewers, merge whitelist the two reviewers and `chifor`, stale approvals dismissed, rejected reviews and an outdated branch block the merge, admin override open for the owner, required context `CI / verify (pull_request)`. That context is fixed: a `--var` value allows only `[A-Za-z0-9._-]`, so it cannot carry `CI / verify (pull_request)`. The preset therefore fits only a repository whose CI is workflow `CI` with job `verify`, the repository template's layout; another layout needs its own body (relay's context is `Verify / verify (pull_request)`). The repository also needs that CI workflow, the `pr_reviewer_repos` entry and a reviewer-host converge (`docs/runbooks/specpulse-reviewer-onboarding.md`). | `write:repository` |
 | `reviewer-onboard-check.ops`, with `--var REPO=<repository>` | **The same admission for a repository on repository template v2**: the same two `write` grants (204 each) and the same bots-only `main` rule (201), with the required context `CI / check (pull_request)`, the gate job of the template's template-owned `.gitea/workflows/ci.yml`. Only that context differs from `reviewer-onboard.ops`'s body (`scripts/tests/test_gitea_owner_op.py` holds them to it). First used for `cchifor/home` (`docs/runbooks/home-reviewer-onboarding.md`). | `write:repository` |

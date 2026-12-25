@@ -1,0 +1,38 @@
+# kubernetes-sigs/agent-sandbox v1.0.7 (core: the Sandbox CRD and its controller) for the Workbricks cell c1
+# (ADR 0050, amending ADR 0037, which removed the previous install on 2026-10-10). Own path and unit, the
+# estate pattern. The CRD is prune-disabled (the path's kustomization.yaml): deleting this unit is the
+# rollback and removes the controller, its namespace and its RBAC, but no Sandbox. The admission policies
+# are their own unit, agent-sandbox-admission, which a rollback leaves in place.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: agent-sandbox
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 1m
+  timeout: 5m
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  path: ./kubernetes/apps/infrastructure/agent-sandbox
+  prune: true
+  wait: true
+  # The admission policies first (ADR 0050, Rollout). A ValidatingAdmissionPolicy can exist before the CRD it
+  # matches, so agent-sandbox-admission is applied and Ready before this unit creates the Sandbox CRD: no
+  # Sandbox can be written before the policies enforce. This deliberately departs from the estate's
+  # no-dependsOn habit, which is about retries converging; here the ORDER is the control. And the cell's
+  # namespaces first: the controller's write RoleBinding lives in workbricks-c1-sandbox, which
+  # workbricks-c1-operator owns (with its Pod Security `restricted` labels), so this unit never applies
+  # before that namespace exists.
+  dependsOn:
+    - name: agent-sandbox-admission
+    - name: workbricks-c1-operator
+  # SUSPENDED UNTIL THE CONTROLLER IMAGE IS IN THE MIRROR (ADR 0050, Rollout). The image is pinned to
+  # registry.chifor.me only, and the zot sync entry that carries it applies only on a registry restart, so
+  # merging this cannot pull it. The operator first runs
+  #   just registry -e registry_zot_config_allow_restart=true
+  # then checks the pinned digest through the mirror answers 200:
+  #   curl -sSI -H 'Accept: application/vnd.oci.image.index.v1+json' https://registry.chifor.me/v2/agent-sandbox/agent-sandbox-controller/manifests/sha256:f254384c24605436ce35d7077427559e24bda8f5691cff5a54a4c2e030d81083
+  # and only then drops `suspend: true` in a reviewed PR.
+  suspend: true

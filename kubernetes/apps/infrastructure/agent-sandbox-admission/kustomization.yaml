@@ -1,0 +1,14 @@
+# The admission policies for agent-sandbox Sandboxes in the Workbricks cell c1 (ADR 0050). Their own path
+# and Flux unit (clusters/ai/agent-sandbox-admission.yaml), applied BEFORE the agent-sandbox unit, which
+# dependsOn it: a ValidatingAdmissionPolicy can be created before the CRD it matches, so both policies and
+# their bindings already enforce when the Sandbox CRD appears, and no Sandbox can be written unchecked.
+#   * agent-sandbox-placement: a Sandbox only in workbricks-c1-sandbox, only on gvisor, no nodeName, no PVC
+#     data source in its volumeClaimTemplates or ephemeral volumes (conditions 1 to 3);
+#   * agent-sandbox-no-volume-sources: no PVC in workbricks-c1-sandbox sets dataSource or dataSourceRef
+#     (condition 1).
+# Both policies and bindings are prune-disabled (condition 4).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - placement-policy.yaml
+  - no-volume-sources-policy.yaml
