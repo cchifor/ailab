@@ -289,7 +289,8 @@ is the node's running version: `talosctl-1142.exe` for hop 1, a v1.14.9 client f
 - Re-hash each client against its release's `sha256sum.txt` on the host that runs it.
 
 **Pre-hop gates, before each hop:**
-- `kubectl --context admin@ai cordon relay-worker-1`.
+- `kubectl --context admin@ai cordon relay-worker-1` before hop 1. The node stays cordoned until hop 2's
+  gates have passed, so before hop 2 it still reads `SchedulingDisabled`.
 - No pod with `runtimeClassName: relay-gvisor` on the node, and no Relay e2e window open: the Lease
   `relay-e2e-window` in namespace `relay` ([relay-e2e-window.md](relay-e2e-window.md)) is absent or past
   its deadline.
@@ -301,21 +302,70 @@ is the node's running version: `talosctl-1142.exe` for hop 1, a v1.14.9 client f
   space in ai-node3's `local-lvm`, on the NVMe that cp3 still needs writable to start. cp3's etcd disk is
   on the QNAP since 2026-11-20, but its cloud-init drive stays on `local-lvm` (ADR 0043).
 
-**Per-hop gates, after each hop, in order:**
+**Per-hop gates, after each hop, in order.** The node stays cordoned through them, after hop 1 and after
+hop 2. Gates 1-6 need no Pod on the node; only the runsc smoke (gate 7) runs one. Nothing uncordons the
+node between the hops.
 1. `talosctl -n 192.168.0.52 version`: the server tag is the hop's target.
 2. `talosctl -n 192.168.0.52 get extensions`: one schematic, still `8e8827b5…` (a schematic ID does not
    carry the Talos version), with gvisor and qemu-guest-agent. gvisor reads **20261207.1 only after
    hop 2** (and qemu-guest-agent 11.1.4); after hop 1 it is still 20260831.0.
-3. The node is Ready, then an explicit `kubectl --context admin@ai uncordon relay-worker-1`.
-4. `cilium-dbg status` on the node's Cilium agent.
-5. A runsc smoke through Relay's own probe path: a Relay canary or probe Pod (`relay-canary-*`,
-   `relay-probe-*`) under `relay-gvisor` on relay-worker-1
-   ([relay-kubernetes-environment.md](relay-kubernetes-environment.md)).
-6. `/dev/kvm` is present with `kvm_amd` and `vhost_net` loaded (`talosctl read /proc/modules`), and
+3. `kubectl --context admin@ai get node relay-worker-1` reads `Ready,SchedulingDisabled`.
+4. `cilium-dbg status` on the node's Cilium agent (a DaemonSet Pod, which tolerates the cordon).
+5. `/dev/kvm` is present with `kvm_amd` and `vhost_net` loaded (`talosctl read /proc/modules`), and
    `user.max_user_namespaces` is 11255 (`talosctl read /proc/sys/user/max_user_namespaces`).
    `machine-config/relay-worker.yaml.tftpl` sets both.
-7. cp3 runs on the same host: watch its etcd WAL fsync (`etcdHighFsyncDurations`) while the node pulls
-   its first images after the hop.
+6. The gvisor CRI part is in effect: `talosctl -n 192.168.0.52 ls /etc/cri/conf.d` lists the extension's
+   `10-gvisor.part`, and the merged config (`talosctl -n 192.168.0.52 read /etc/cri/conf.d/cri.toml`)
+   still defines the `runsc` runtime, the `relay-gvisor` handler. After hop 2,
+   `talosctl -n 192.168.0.52 logs cri` shows no warning about an ignored configuration key (containerd
+   config v4, below).
+7. A runsc smoke, below.
+8. cp3 runs on the same host: watch its etcd WAL fsync (`etcdHighFsyncDurations`) while the node pulls
+   its first images after the hop (v1.15.0 syncs every unpacked layer, below).
+
+**The runsc smoke (gate 7):**
+- **Preferred, when a Relay session is available: Relay's own canary or probe path**, a `relay-canary-*` or
+  `relay-probe-*` Pod under `relay-gvisor` on relay-worker-1
+  ([relay-kubernetes-environment.md](relay-kubernetes-environment.md)). Those Pods carry only the
+  RuntimeClass's tolerations (admission pins their shape), so they cannot land on a cordoned node. Use it
+  after hop 2 only, as the one step after the uncordon, once gates 1-6 have passed. If it fails, cordon
+  again and roll back.
+- **Otherwise, and always after hop 1: a plain test Pod.** It also tolerates the cordon's
+  `node.kubernetes.io/unschedulable` taint, so the node stays cordoned while it runs:
+
+  ```yaml
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: runsc-smoke
+    namespace: default
+  spec:
+    runtimeClassName: relay-gvisor
+    restartPolicy: Never
+    nodeSelector:
+      kubernetes.io/hostname: relay-worker-1
+    tolerations:
+      - {key: dedicated, operator: Equal, value: relay-worker, effect: NoSchedule}
+      - {key: node.kubernetes.io/unschedulable, operator: Exists, effect: NoSchedule}
+    containers:
+      - name: smoke
+        image: registry.chifor.me/library/python:3.12-alpine
+        command: ["sh", "-c", "uname -a; dmesg | head -n 5"]
+  ```
+
+  - The image is already in registry.chifor.me (the trueswarm bootstrap Jobs pull it), and its busybox
+    has `uname` and `dmesg`.
+  - Pass: the Pod goes `Running` -> `Succeeded`
+    (`kubectl --context admin@ai -n default wait --for=jsonpath='{.status.phase}'=Succeeded pod/runsc-smoke --timeout=180s`).
+    Its log shows the gVisor dmesg banner, `Starting gVisor...`, and gVisor's own kernel release,
+    `4.4.0`, not the host's (6.18.70 after hop 1, 7.3.10 after hop 2).
+  - A Pod stuck in `ContainerCreating` with a sandbox error is a runsc failure: stop and roll back.
+  - Delete it afterwards: `kubectl --context admin@ai -n default delete pod runsc-smoke`. Hop 2's pre-hop
+    gates require that no `relay-gvisor` Pod is left on the node.
+
+**The uncordon comes after hop 2's gates have passed**, and only then:
+`kubectl --context admin@ai uncordon relay-worker-1`. With the Relay canary path it is the step just
+before gate 7, as above.
 
 **Stop, and roll back, on any of:**
 - Cilium not Ready on kernel 7.3 (v1.15.0 ships Linux 7.3.10; v1.14.9 keeps 6.18.70);
@@ -333,14 +383,37 @@ Talos API certificate while trustd runs an older Talos. The rendered config keep
 nothing sets it by default. Leave `SecurityProfileConfig` `selinuxCategories` unset too: with it, the CRI
 passes SELinux labels to every runtime, and gVisor pods fail to start (Talos 1.15 release notes).
 
+**Two more v1.15.0 changes to expect (release notes):**
+- containerd config `version = 4` (was 3): extension parts such as `10-gvisor.part` are read as version 4,
+  and a key that moved in v4 is ignored with only a warning in the `cri` log, hence gate 6.
+- containerd `syncfs`es every unpacked image layer before committing it, which flushes all of `EPHEMERAL`'s
+  dirty data: pulls after hop 2 are slower and add I/O on the NVMe cp3 shares, hence gate 8.
+
 **After hop 2 passes its gates**, one follow-up PR records the upgrade:
 - `relay_worker_talos_version = "v1.15.0"` (`agent-nodes/variables.tf`);
 - the docs pins: the `talos-schematics.yaml` comment, [relay-worker-capacity.md](relay-worker-capacity.md),
   `docs/relay-workers/runtime-pins.json`, `docs/relay-workers/ailab-binding.example.json`, and the
   `CLAUDE.md` talosctl line and inventory row.
 
+**Stage the v1.15.0 relay-workers image before that bump, or with it.** The bump also moves
+`local.relay_worker_image`, the file that a new relay worker or a re-create of vmid 4304 imports, to
+`talos-v1.15.0-relay-workers-8e8827b5b91420728f8415f3dc200fbf23b425ec07bf27cdc92a676367ee9edf.raw`.
+- Stage it in ai-node3's `local:import` (`/var/lib/vz/import/`) by the image-staging procedure in
+  [relay-worker-capacity.md](relay-worker-capacity.md), with the v1.15.0 source
+  `https://factory.talos.dev/image/8e8827b5b91420728f8415f3dc200fbf23b425ec07bf27cdc92a676367ee9edf/v1.15.0/nocloud-amd64.raw.xz`:
+  download to a unique temporary name on ai-node3, check the download's sha256 against the factory
+  artifact, decompress, then rename atomically onto the destination. Never overwrite an existing
+  destination without comparing digests. Record both sha256 values in the follow-up PR.
+- Not from this workstation, whose RAM is suspected of flipping bit 44: from a host with sound memory,
+  or by IaC applied from one. The download, the digest check and the decompression run on ai-node3 itself.
+- **A re-create waits for the staged file.** `ignore_changes` on `disk[0].import_from` hides the new name
+  from the plan, so no plan shows that the file is missing. Do not re-create vmid 4304 or add a relay
+  worker until the file is staged and its sha256 checked on ai-node3.
+
 The tofu apply of that PR waits for a host with sound memory: the plan, the rendered-vs-live diff for
-every node, then the apply ("Tofu after an upgrade" above).
+every node, then the apply ("Tofu after an upgrade" above). Its plan shows one in-place change, to
+`talos_machine_configuration_apply.relay_worker["relay-worker-1"]` (the installer image), plus one output
+change: `relay_worker_vms.staged_image` moves to the v1.15.0 file name. Anything more is a stop.
 
 **talos-agent-node-3 needs the same move before any ADR 0050 Sandbox.** The `gvisor` RuntimeClass places
 those Sandboxes on `ailab.io/runtime-gvisor` agent nodes, and talos-agent-node-3, the `kata_gvisor`
