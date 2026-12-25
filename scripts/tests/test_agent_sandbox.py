@@ -6,7 +6,8 @@
 2. and 3. A Sandbox only in workbricks-c1-sandbox, only on the gvisor RuntimeClass (whose nodeSelector keeps it on
    the sandbox runtime nodes), never pinned to a node; host-level pod fields are refused by the namespace's Pod
    Security `restricted`. The controller reads cluster-wide (every kind it lists or watches) but writes only in
-   workbricks-c1-sandbox (and its leader-election Lease and events in agent-sandbox-system).
+   workbricks-c1-sandbox (and its leader-election Lease and events in agent-sandbox-system). The controller runs on
+   the gvisor class's agent pool too, never on a control plane or relay-worker-1.
 4. The CRD and the admission policies are prune-disabled, so removing the unit (the rollback) keeps every Sandbox
    and every check on it.
 5. The leftover half-manifest of the old install is gone.
@@ -126,10 +127,35 @@ class KustomizationTest(unittest.TestCase):
                    if "$patch: delete" in p["patch"]]
         self.assertEqual(deletes, [{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRoleBinding",
                                     "metadata": {"name": "agent-sandbox-controller"}, "$patch": "delete"}])
-        self.assertEqual(len(self.kustomization["patches"]), 2)
+        self.assertEqual(len(self.kustomization["patches"]), 3)
         upstream = by_key(docs(MANIFEST))
         self.assertIn(("ClusterRoleBinding", None, "agent-sandbox-controller"), upstream)
         self.assertNotIn(("ClusterRoleBinding", None, "agent-sandbox-controller"), by_key(after_delete_patches()))
+
+
+class ControllerPlacementTest(unittest.TestCase):
+    """The controller runs on the agent pool, never on a control plane or relay-worker-1 (ADR 0050, condition 2)."""
+
+    def test_upstreams_deployment_leaves_placement_to_the_patch(self):
+        # So the patch below is the whole placement: a re-vendored release that adds affinity or tolerations fails here.
+        (deployment,) = [o for o in docs(MANIFEST) if o["kind"] == "Deployment"]
+        self.assertEqual({"nodeSelector", "affinity", "tolerations", "nodeName"} & set(deployment["spec"]["template"]["spec"]),
+                         set())
+
+    def test_controller_is_pinned_to_the_agent_pool_like_the_gvisor_class(self):
+        patches = [yaml.safe_load(p["patch"]) for p in kustomization()["patches"]]
+        (patch,) = [b for b in patches if b["kind"] == "Deployment"]
+        self.assertEqual(patch["metadata"], {"name": "agent-sandbox-controller", "namespace": "agent-sandbox-system"})
+        self.assertEqual(set(patch["spec"]), {"template"})
+        self.assertEqual(set(patch["spec"]["template"]), {"spec"})
+        spec = patch["spec"]["template"]["spec"]
+        self.assertEqual(spec, {"nodeSelector": {"ailab.io/agent-pool": "true"}, "tolerations": [
+            {"key": "dedicated", "operator": "Equal", "value": "agent", "effect": "NoSchedule"}]})
+        classes = {d["metadata"]["name"]: d for d in
+                   docs(ROOT / "kubernetes/apps/infrastructure/agentforge-runtimeclasses/runtimeclasses.yaml")}
+        gvisor = classes["gvisor"]["scheduling"]
+        self.assertEqual(gvisor["nodeSelector"]["ailab.io/agent-pool"], spec["nodeSelector"]["ailab.io/agent-pool"])
+        self.assertEqual(gvisor["tolerations"], spec["tolerations"])
 
 
 class ControllerRbacTest(unittest.TestCase):

@@ -52,3 +52,24 @@ patches:
       metadata:
         name: agent-sandbox-controller
       $patch: delete
+  # ON THE AGENT POOL ONLY (ADR 0050, condition 2): upstream's Deployment sets no nodeSelector, affinity or
+  # toleration, so the controller first ran on a control plane (talos-cp2, 2026-12-25). Pinned to the nodes
+  # the gvisor RuntimeClass's scheduling block selects, with the same pool label and the same single
+  # toleration: never a control plane, never relay-worker-1 (no agent-pool label, tainted
+  # dedicated=relay-worker). It does not need ailab.io/runtime-gvisor: the controller itself runs on runc.
+  - patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: agent-sandbox-controller
+        namespace: agent-sandbox-system
+      spec:
+        template:
+          spec:
+            nodeSelector:
+              ailab.io/agent-pool: "true"
+            tolerations:
+              - key: dedicated
+                operator: Equal
+                value: agent
+                effect: NoSchedule
