@@ -51,6 +51,216 @@ Keep backup retention and any separately saved copies intact.
 5. Open the PR. Flux rolls it as a Recreate. The `backup` init container copies the database, then the `migrate` init
    container applies the migrations, and only then does the server start.
 
+### Deploy the server's stop deadline, typed SQL helpers and the half-coverage rule of Security (application #207, #196 and #222)
+
+Roll this only after the release of the next section is live. The image
+(specpulse main `fb3d34f3`, digest prefix `04567414`) is that release plus these
+three changes, and the pin replaces that release's digest.
+
+- #207 gives the web server's stop a deadline. At SIGTERM the server stops
+  accepting and has 20 seconds to answer the requests in flight and end. A
+  process that still lives then is cut: it ends within 3 seconds more, with
+  exit 1 and one line on stderr. A cut request's transaction is whole or
+  absent, and a run lease the process held is recovered by the next start, as
+  after a crash. A clean stop prints no such line. The two lines:
+
+  ```text
+  specpulse: the server did not stop within 20 s and was cut with N request(s) in flight
+  specpulse: the process did not end within 20 s and was cut after the server had stopped with no request in flight
+  ```
+
+  The first means that the server was cut: N requests lost their answer, and N
+  can be 0. The second means that no answer was lost: the process's own ending
+  took the time.
+- #207 also counts the requests in flight. `GET /healthz/requests` answers
+  `{"in_flight":N,"streams":M}` to a client on the pod's own loopback
+  address and 404 to any other. `specpulse work drain` takes
+  `--http http://127.0.0.1:8000` and then also waits until the server has
+  answered 0 at two looks in a row.
+- #196 changes how the server's SQL writes casts and LIKE: as typed helpers
+  (`sp_int`, `sp_real`, `sp_text`, `sp_octets` and `sp_like`) that the store
+  writes out as the native SQLite expression before a statement runs. No
+  statement's result changes. In SQL that the store runs, a word that begins
+  with `sp_` and is followed by `(` is a helper call. No table, index or view
+  has such a name, so this asks nothing of the operator.
+- #222 changes when a feature set gets a Security score on the Quality page. A
+  set is scored only when the security scan covers at least half of its code
+  files. Below that it shows the dash of a set that was not scanned, and its
+  reason gives both numbers.
+
+No migration: the schema stays at `0038_release_policy`. There is no new
+setting, dependency, environment variable or Secret key. In the chart only a
+comment in `values.yaml` and one line of its README changed, so
+`manifests.yaml` is unchanged: only the `digest` line and its comment change.
+
+`terminationGracePeriodSeconds: 30` in `manifests.yaml` is what #207 needs: 20
+seconds of deadline, 3 for the cut, and up to 5 while a busy database holds
+the signal back. Do not lower it. `serve` needs no `--stop-grace`: 20 is the
+default.
+
+Use `no-automerge` to hold the merge. **Before the merge**, follow steps 1 to 6
+of the section about the migrations' own init container as they stand: the
+capacity checks, the idle checks, the ten minutes' notice, the restore point
+with its name and SHA-256 noted in the pull request, the read-only check, and
+the repeat of steps 1 and 2 immediately before the merge. The first line of
+the read-only check must be `0038_release_policy`. "Keep the restore point" of
+that section holds here too. The pod that this roll replaces runs the code
+before #207, so its stop is still the old one. The new stop is first seen at
+the roll after this one.
+
+**While the pod starts**, use the four commands of that section. The four init
+containers are the same, each with the pinned digest. The log of `migrate` is
+one line:
+
+```text
+database is up to date
+```
+
+Any `applied:` line is wrong in this roll: this release has no migration.
+
+**After startup** run the read-only check again. The first line is still
+`0038_release_policy`, and the three values of each table's line are the noted
+ones. Compare before the next run starts.
+
+Then two checks of #207. Both only read.
+
+```sh
+kubectl --context admin@ai -n specpulse exec deploy/specpulse -c specpulse -- python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/healthz/requests', timeout=5).read().decode())"
+curl -sS -o /dev/null -w '%{http_code}\n' https://specpulse.chifor.me/healthz/requests
+```
+
+- The first prints `{"in_flight":0,"streams":0}` on an idle site. A page
+  that loads at that moment counts as 1. `/healthz` and the count itself never
+  count.
+- The second prints `404`, signed in or not. A 200 with a count would mean that
+  something on the pod's own loopback forwards the path: stop and ask the
+  owner of #207.
+
+Do not run `work drain` as a check. It stops work first and would leave the
+site stopped.
+
+Ask the switch as in the section of #197: the first line must be `not stopped`,
+and `triggers: intact` must follow. Then verify readiness, the pinned image and
+the sign-in page, and open the dashboard, **Runs** and **Quality**.
+
+Then one look for #196, read-only as well. Take it after those pages were
+opened: a statement that misuses a helper fails only when it runs. The pod's
+log must hold no `StatementError`:
+
+```sh
+kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse | awk '/StatementError/{n++} END{print NR " lines read, " n+0 " with StatementError"}'
+```
+
+It prints how many lines it read and `0 with StatementError`. `0 lines read`
+means that the log was not read: see the error of `kubectl` and repeat. A line
+with the error names the helper and never the statement, for example
+`sp_x: not a typed helper of the store`. The page that ran the statement
+answered 500: tell the owner of #196.
+
+**What #222 does by itself after the roll.** Nobody has to start anything.
+
+- The Security figures that the previous release stored were scored by its
+  rule. While no analysis runs, the scheduler looks every 5 seconds for an
+  analysis of the last 31 days whose figures were scored by another rule and
+  queues the newest one. The next pass calculates it again from the scan
+  result stored with it.
+- This needs no connection to the code host and no token. It makes no request,
+  calls no model and starts no run. It pauses while an analysis runs or a
+  request waits.
+- On an idle site it is done within minutes of the start.
+- On the page, a set whose scan covers less than half of its code files
+  changes from a percentage to a dash. Its reason reads "Not scanned: the
+  security scan covers less than half of this feature set's code files", with
+  both numbers. The other sets keep their figures.
+- An analysis for which the previous release had read no report yet has
+  nothing to calculate again. The idle check asks for its report at the pace
+  that the next section describes, and the new rule scores it from the start.
+
+To see where it stands, read the rule that is recorded with each analysis's
+published figures. The check is read-only and prints states only:
+
+```sh
+kubectl --context admin@ai -n specpulse exec -i deploy/specpulse -c specpulse -- python - <<'PY'
+import sqlite3
+db = sqlite3.connect("file:/data/specpulse.db?mode=ro", uri=True)
+scan = ("coalesce(json_extract(c.provenance, '$.scan.state'), 'none'),"
+        " coalesce(json_extract(c.provenance, '$.scan.rule'), 'no rule')")
+source = (" FROM quality_jobs j JOIN runs r ON r.id = j.run_id"
+          " LEFT JOIN quality_collections c ON c.id = j.published")
+print("the last 31 days:")
+for row in db.execute("SELECT count(*), j.state, " + scan + source
+                      + " WHERE julianday(r.finished_at) >= julianday('now') - 31"
+                      " GROUP BY 2, 3, 4 ORDER BY 2, 3, 4"):
+    print("%d x %s | %s %s" % row)
+print("the newest eight:")
+for row in db.execute("SELECT j.run_id, j.state, " + scan + source + " ORDER BY j.run_id DESC LIMIT 8"):
+    print("%d %s | %s %s" % row)
+db.close()
+PY
+```
+
+The first part counts the analyses that finished in the last 31 days, which
+are the ones this release calculates again: how many have which state of
+their calculation, which scan result their figures used and which rule scored
+them. The second part lists the newest eight analyses one by one, in the same
+words after the analysis's number.
+
+- `done | read scan-2`: calculated by this release.
+- `done | read no rule`: figures of the previous release that wait their turn.
+  On an idle site this lasts minutes. The newest analysis comes first.
+- `queued` or `running`: its turn has come.
+- `failed`: the calculation failed. It is tried again by itself twice, 30 and
+  then 60 seconds later, and stays `failed` after a third failure. The figures
+  published before stay on the page. The log has a line that starts with
+  `Quality collection deferred for run`, with the kind of error.
+- `done | none no rule`: no scan result was used. Nothing to calculate again.
+- `unreadable` in the third place: a report was found and refused. No set was
+  scored from it, so there is nothing to calculate again either.
+
+It is done when the first part has no line `done | read no rule` and none
+with `queued` or `running`. The newest eight alone do not show that: the
+older analyses come after them. A `failed` line stays as it is.
+
+**At the next roll**, the first stop of the new code: Recreate deletes the pod,
+so follow its log while it stops.
+
+```sh
+kubectl --context admin@ai -n specpulse logs -f deploy/specpulse -c specpulse
+```
+
+No line of the two above is a clean stop. One of them is a cut. Note it in the
+pull request of that roll: it is not a failed roll, and the next start recovers
+the run.
+
+Note also how long the stop took. A clean stop ends well within the 20
+seconds. A pod that took the whole 30 seconds and printed neither line was
+killed by the kubelet before the server cut itself: tell the owner of #207.
+
+**For an application rollback when the pod runs**, repeat the idle and capacity
+checks and restore the `images` entry for
+`REGISTRY_PLACEHOLDER/specpulse/specpulse` as infrastructure #2658 left it: the
+`digest` line with its provenance comment, and without the comment block that
+this pin adds above the entry. Reverting this pin's change to
+`kustomization.yaml` does exactly that. The previous digest is
+`sha256:92f28a6c40db02f1b2e3a38f583ae42436af219d689529b56ac9d229ad56b0e4`.
+`manifests.yaml` stays: it did not change.
+
+- Both images are at 0038. The previous image's `migrate` prints
+  `database is up to date`, and nothing in the database belongs to #207 or
+  #196.
+- The previous image ignores the rule recorded with the figures. Figures that
+  this release calculated stay as they are. When a new observation has an
+  analysis calculated anew, the previous rule scores it: a set under half
+  shows a percentage again.
+- A stopped database needs no resume before this rollback: both images have
+  the `specpulse work` commands. The previous image's `work drain` has no
+  `--http` option.
+
+**Database recovery needs no order here.** Both images accept a backup taken
+on 0038, the restore point of this roll included.
+
+Keep the 35Gi PVC, the keyring and the saved policy.
+
 ### Deploy the release policy's copy and Security from scan reports (application #208 and #219)
 
 Roll this only after the migrations' own init container, the next section, is

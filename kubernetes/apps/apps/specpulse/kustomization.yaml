@@ -571,9 +571,24 @@ images:
   # Previous image (infrastructure #2656, publish run 209596, main e7f24f84cfa46e1066907ccd486dad01fbeebd25,
   # includes #205, #209, #210, #212, #215, schema 0037)
   # sha256:2aecf02152cd0b8567392f78becd6322fe6800faf6792d15b47bdce63d9cfa4b
+  #
+  # This release (main fb3d34f3, image digest prefix 04567414) adds application #207 (the web server's stop has a
+  # deadline of 20 seconds, then cuts itself within 3 more and says so on stderr; `GET /healthz/requests` counts the
+  # requests in flight for a client on the pod's own loopback address, and `work drain --http` waits for them),
+  # #196 (casts and LIKE in the server's SQL are typed helpers that the store writes out as the native SQLite
+  # expression; no statement's result changes) and #222 (a feature set gets a Security score only when the scan
+  # covers at least half of its code files; below that it shows the dash of a set that was not scanned).
+  # No migration: the schema stays at 0038_release_policy. No new setting, dependency, environment variable or
+  # Secret key. manifests.yaml is unchanged; keep its terminationGracePeriodSeconds of 30, which #207 needs.
+  # #222 at run time: after the start the scheduler calculates again, from the stored scan results and without a
+  # request, the Security figures of the last 31 days that the previous release scored, one analysis per idle
+  # pass. It calls no model and starts no run. Checks and rollback: docs/runbooks/specpulse.md.
+  # Previous image (infrastructure #2658, publish run 209714, main ee72b95f17650c297d624bbc43b817e8f1510504,
+  # includes #208, #219, schema 0038)
+  # sha256:92f28a6c40db02f1b2e3a38f583ae42436af219d689529b56ac9d229ad56b0e4
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:92f28a6c40db02f1b2e3a38f583ae42436af219d689529b56ac9d229ad56b0e4 # publish run 209714, main ee72b95f17650c297d624bbc43b817e8f1510504, includes #208, #219, schema 0038
+    digest: sha256:04567414bbf95e957aa40d85a38c27af85a13b11af7fbc0172f47ff954767c34 # publish run 210206, main fb3d34f3760f755911bce14f6ef63c1bb40475ce, includes #196, #207, #222, schema 0038
 patches:
   # The private edge overwrites both forwarded headers. Keep the rendered NetworkPolicy
   # selecting the edge namespace AND edge-proxy labels, so only those pods can reach port 8000.
