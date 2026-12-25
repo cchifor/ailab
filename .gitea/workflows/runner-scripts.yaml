@@ -95,3 +95,11 @@ jobs:
         run: |
           set -euo pipefail
           python3 ansible/roles/gitea_runner/tests/test-cache-verify.py
+
+      # Mocked docker and stat, and /dev/null as the device: no container starts and /dev/kvm is never read.
+      - name: KVM job-container helper behaviour (mocked)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # REQUIRE_SYMLINK: the case that needs a symbolic link must run here, not report "NOT RUN".
+          REQUIRE_SYMLINK=1 bash ansible/roles/gitea_runner/tests/test-kvm-run.sh

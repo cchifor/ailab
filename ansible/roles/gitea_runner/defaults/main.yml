@@ -32,6 +32,52 @@ gitea_runner_label_schema: host # HOST mode, NOT docker://: platform workflows h
 # workbricks' push and pull_request jobs never share a runner (those files say why).
 gitea_runner_extra_labels: []
 
+# ---- KVM label on ONE runner (DRAFT: relay VM-per-agent provider plan, stage S18c; off everywhere) ----
+# The agent VM image is built in a KVM guest (S18a), so one runner carries a label that says "this
+# runner's /dev/kvm is there and checked". Runbook: docs/runbooks/relay-agent-vm-kvm-runner.md.
+#
+# WHAT TURNING IT ON DOES, on that one host (set these in its host_vars, never here or in group_vars):
+#   - the play FAILS before config.yaml is written unless gitea_runner_kvm_device is a character device
+#     with mode 0660 and group gitea_runner_kvm_group, the runner user is NOT in that group, the labels
+#     are host-mode and capacity is 1 (no other job runs on the VM beside a build that uses KVM), and
+#     gitea_runner_kvm_isolation (below) is set and the host's labels are the ones that choice allows;
+#   - it installs gitea_runner_kvm_run_bin, which starts a job container with the device passed in and
+#     the device's group added (files/gitea-runner-kvm-run.sh).
+# It does NOT declare the label: the host's label variables do, as gitea_runner_kvm_isolation says.
+# The role refuses a host that has the label without the switch. Off, the role removes the helper.
+#
+# THE OWNER'S DECISION, gitea_runner_kvm_isolation. NO DEFAULT on purpose: plan S18c asks for "the
+# restriction that keeps pull-request code off that runner", a label alone does not give one, and which
+# of the two answers holds is the owner's to say before S18a merges. The role fails a KVM host that does
+# not state it. Set it in that host's host_vars, with the pull request that records the decision:
+#
+#   dedicated        The enforcing answer. The runner carries ONLY the KVM label: the host sets
+#                    gitea_runner_label to the KVM label and gitea_runner_extra_labels to [], so the pool
+#                    label is not declared and no pool job lands there. The role asserts both. What the
+#                    role cannot assert, and the runbook reads back by hand: it is a runner VM of its own,
+#                    registered with a REPOSITORY-scope token of a repository only the owner can push to
+#                    (the registration is one-time, so this is a new registration, not ci-runner-1's).
+#   shared-unsigned  The plan's fallback, stated as chosen. The KVM label is one more extra label on a pool
+#                    runner (gitea_runner_extra_labels lists it beside the others). Pull-request code from
+#                    every repository of the organisation still runs on that VM, as root through Docker,
+#                    so: S18d's signing is owner-run, every image built on this runner is UNSIGNED and for
+#                    S22 to S26 only, and S18a's "runs on the main branch only" is not met.
+# gitea_runner_kvm_isolation: ""
+#
+# WHAT IT DOES NOT DO: add the runner user to the kvm group, or switch the label to act_runner's docker
+# schema. Host-mode is what the reclaim, cleanup, reaper and trim all read as "a job is running" (the
+# daemon has child processes); a docker-schema job has none, so they would treat a running build as an
+# idle runner. And it is no boundary: the runner user is in the docker group, so a job on ANY label can
+# pass the device to a container by itself. The runbook's "The owner's decision" says what follows.
+gitea_runner_kvm_enabled: false
+# No default on purpose: the name is the operator's choice, and the image workflow reads it from the
+# repository variable RELAY_KVM_RUNNER_LABEL. Same shape as an extra label.
+gitea_runner_kvm_label: ""
+gitea_runner_kvm_device: /dev/kvm
+gitea_runner_kvm_group: kvm
+# Literal, under /usr/local/bin: the role removes this path where KVM is off, and asserts the shape first.
+gitea_runner_kvm_run_bin: /usr/local/bin/gitea-runner-kvm-run
+
 # ---- registration (ORG scope) ----
 # Org runner-registration token from git.chifor.me/org/<org>/settings/actions/runners ("Create Runner").
 # It is reusable to register many runners until reset → treat as a secret: provide via the var

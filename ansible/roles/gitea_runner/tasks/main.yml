@@ -148,6 +148,144 @@
       gitea_runner_extra_labels must be a list of distinct lowercase names (letters, digits, inner dashes),
       none equal to gitea_runner_label ({{ gitea_runner_label }}); got {{ gitea_runner_extra_labels }}.
 
+# ── 3b. KVM label on one runner (DRAFT: relay VM-per-agent provider plan, S18c) ──
+# All of this runs BEFORE config.yaml is written, so a runner never declares the KVM label unless its
+# device was read and found as expected in the same play. Every task here is a read or an assert, except
+# the helper's install and removal. See gitea_runner_kvm_* in the defaults and
+# docs/runbooks/relay-agent-vm-kvm-runner.md.
+- name: Assert the KVM helper path is a plain name under /usr/local/bin
+  ansible.builtin.assert:
+    that:
+      - gitea_runner_kvm_run_bin is string
+      - gitea_runner_kvm_run_bin is match('^/usr/local/bin/[a-z0-9][a-z0-9-]*$')
+    fail_msg: >-
+      gitea_runner_kvm_run_bin must be /usr/local/bin/<name>; the role removes this path where KVM is off.
+      Got {{ gitea_runner_kvm_run_bin }}.
+
+- name: Assert the KVM label and the KVM switch are set together
+  ansible.builtin.assert:
+    that:
+      - gitea_runner_kvm_label is string
+      - >-
+        (gitea_runner_kvm_enabled | bool)
+        or gitea_runner_kvm_label | length == 0
+        or (gitea_runner_kvm_label not in gitea_runner_extra_labels
+            and gitea_runner_kvm_label != gitea_runner_label)
+    fail_msg: >-
+      {{ inventory_hostname }} declares the KVM label {{ gitea_runner_kvm_label }} (in
+      gitea_runner_extra_labels or as gitea_runner_label) without gitea_runner_kvm_enabled: the label
+      would be live with the device unchecked. Set both in this host's host_vars, or neither.
+
+- name: Assert the KVM runner settings
+  ansible.builtin.assert:
+    that:
+      - gitea_runner_kvm_label is match('^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$')
+      - gitea_runner_kvm_isolation is defined
+      - gitea_runner_kvm_isolation in ['dedicated', 'shared-unsigned']
+      - gitea_runner_label_schema == 'host'
+      - (gitea_runner_capacity | int) == 1
+    fail_msg: >-
+      gitea_runner_kvm_enabled needs: gitea_runner_kvm_label set (got '{{ gitea_runner_kvm_label }}'),
+      gitea_runner_kvm_isolation set to 'dedicated' or 'shared-unsigned' in this host's host_vars (got
+      '{{ gitea_runner_kvm_isolation | default('nothing: it has no default, the owner decides') }}'),
+      host-mode labels (gitea_runner_label_schema={{ gitea_runner_label_schema }}) and
+      gitea_runner_capacity 1 (got {{ gitea_runner_capacity }}).
+  when: gitea_runner_kvm_enabled | bool
+
+# The enforcing answer: no pool job can land on a runner that does not declare the pool label. That the
+# runner is also registered at repository scope is read back by hand (the runbook); a token's scope is
+# not something this play can see.
+- name: Assert a dedicated KVM runner declares the KVM label and no other
+  ansible.builtin.assert:
+    that:
+      - gitea_runner_label == gitea_runner_kvm_label
+      - gitea_runner_extra_labels | length == 0
+    fail_msg: >-
+      gitea_runner_kvm_isolation is 'dedicated' on {{ inventory_hostname }}, so the runner must declare
+      only the KVM label: set gitea_runner_label to {{ gitea_runner_kvm_label }} and
+      gitea_runner_extra_labels to [] in this host's host_vars. Got gitea_runner_label
+      {{ gitea_runner_label }} and extra labels {{ gitea_runner_extra_labels }}.
+  when:
+    - gitea_runner_kvm_enabled | bool
+    - gitea_runner_kvm_isolation | default('') == 'dedicated'
+
+# The plan's fallback: the label beside the pool's. Nothing is enforced; the runbook says what follows.
+- name: Assert a shared KVM runner lists the KVM label beside the pool label
+  ansible.builtin.assert:
+    that:
+      - gitea_runner_kvm_label in gitea_runner_extra_labels
+      - gitea_runner_kvm_label != gitea_runner_label
+    fail_msg: >-
+      gitea_runner_kvm_isolation is 'shared-unsigned' on {{ inventory_hostname }}: list
+      {{ gitea_runner_kvm_label }} in this host's gitea_runner_extra_labels
+      ({{ gitea_runner_extra_labels }}) and keep gitea_runner_label ({{ gitea_runner_label }}) the pool's.
+  when:
+    - gitea_runner_kvm_enabled | bool
+    - gitea_runner_kvm_isolation | default('') == 'shared-unsigned'
+
+- name: Read the KVM device
+  ansible.builtin.stat:
+    path: "{{ gitea_runner_kvm_device }}"
+    get_checksum: false
+    get_mime: false
+    get_attributes: false
+  register: _gitea_runner_kvm_dev
+  when: gitea_runner_kvm_enabled | bool
+
+# 0660 and the kvm group are what Ubuntu's udev rule sets and what the operator read on ci-runner-1
+# (2026-12-25). A wider mode would let any host-mode job open the device directly; a missing device means
+# the VM is not `cpu: host` on a host with nested virtualisation. Either way the label must not go live.
+- name: Assert the KVM device is a character device, mode 0660, in the expected group
+  ansible.builtin.assert:
+    that:
+      - _gitea_runner_kvm_dev.stat.exists
+      - _gitea_runner_kvm_dev.stat.ischr
+      - _gitea_runner_kvm_dev.stat.mode == '0660'
+      - _gitea_runner_kvm_dev.stat.gr_name == gitea_runner_kvm_group
+    fail_msg: >-
+      {{ gitea_runner_kvm_device }} on {{ inventory_hostname }} is not a character device with mode 0660
+      and group {{ gitea_runner_kvm_group }}: exists={{ _gitea_runner_kvm_dev.stat.exists }},
+      ischr={{ _gitea_runner_kvm_dev.stat.ischr | default('n/a') }},
+      mode={{ _gitea_runner_kvm_dev.stat.mode | default('n/a') }},
+      group={{ _gitea_runner_kvm_dev.stat.gr_name | default('n/a') }}. The KVM label was not declared.
+  when: gitea_runner_kvm_enabled | bool
+
+# A read, so it also runs under --check: the assert below needs it.
+- name: Read the runner user's groups
+  ansible.builtin.command:
+    argv: [id, -nG, "{{ gitea_runner_user }}"]
+  register: _gitea_runner_kvm_user_groups
+  changed_when: false
+  check_mode: false
+  when: gitea_runner_kvm_enabled | bool
+
+# Group membership would hand the device to every host-mode step of every job on this runner, whatever
+# its label. The device reaches a job only through a container that was given it.
+- name: Assert the runner user is not in the KVM device's group
+  ansible.builtin.assert:
+    that:
+      - gitea_runner_kvm_group not in _gitea_runner_kvm_user_groups.stdout.split()
+    fail_msg: >-
+      {{ gitea_runner_user }} is in group {{ gitea_runner_kvm_group }} on {{ inventory_hostname }}
+      ({{ _gitea_runner_kvm_user_groups.stdout }}). Remove it (gpasswd -d) and restart the runner while
+      idle before the KVM label is declared; this role never adds it.
+  when: gitea_runner_kvm_enabled | bool
+
+- name: Install the KVM job-container helper
+  ansible.builtin.copy:
+    src: gitea-runner-kvm-run.sh
+    dest: "{{ gitea_runner_kvm_run_bin }}"
+    owner: root
+    group: root
+    mode: "0755"
+  when: gitea_runner_kvm_enabled | bool
+
+- name: Remove the KVM job-container helper where KVM is off
+  ansible.builtin.file:
+    path: "{{ gitea_runner_kvm_run_bin }}"
+    state: absent
+  when: not (gitea_runner_kvm_enabled | bool)
+
 - name: Lay down act_runner config.yaml (labels, capacity, host-mode, cache)
   ansible.builtin.template:
     src: config.yaml.j2

@@ -1,0 +1,99 @@
+# DRAFT (relay VM-per-agent provider plan, stage S18c). This workflow has never run.
+#
+# The instrument for S18c's success measure, run BY HAND after the operator has applied the KVM runner
+# change (docs/runbooks/relay-agent-vm-kvm-runner.md, "Read-back"). It is not a gate and guards no merge:
+# it starts only from the Actions page (workflow_dispatch), so it has two jobs and one reporting step,
+# which the gate workflows of this repository may not have.
+#
+#   kvm-label    on the KVM label: the helper the role installed opens /dev/kvm read-write in a job
+#                container, as an unprivileged user, and prints `kvm-ok`.
+#   other-label  on the pool label: the job's own user cannot open /dev/kvm. Then it REPORTS, without
+#                failing, whether a container the job starts by itself can. Expected today: yes, because
+#                the runner user is in the docker group. The line is there so the run that is linked in
+#                the pull request shows the residual instead of hiding it.
+#
+# Variables (repository or organisation, set by the operator; neither is a secret):
+#   RELAY_KVM_RUNNER_LABEL       the label given to the one KVM runner. Unset, the first job names a label
+#                                no runner carries and waits: it can never land on another runner.
+#   RELAY_AGENT_VM_UBUNTU_IMAGE  ubuntu:24.04 by digest (the image workflow's variable); without it the tag.
+name: relay-kvm-runner-probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: relay-kvm-runner-probe
+  cancel-in-progress: false
+
+jobs:
+  kvm-label:
+    name: kvm-label
+    runs-on: ${{ vars.RELAY_KVM_RUNNER_LABEL || 'relay-kvm-runner-label-unset' }}
+    timeout-minutes: 10
+    steps:
+      - name: Which runner, which ref
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "runner=$(hostname) user=$(id -un) groups=$(id -nG)"
+          echo "event=${GITHUB_EVENT_NAME:-} ref=${GITHUB_REF:-} sha=${GITHUB_SHA:-}"
+
+      - name: The helper is installed and the device is as the role left it
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v gitea-runner-kvm-run
+          stat -c '%n %F mode=%a group=%G' /dev/kvm
+          test -c /dev/kvm
+          test "$(stat -c '%a %G' /dev/kvm)" = "660 kvm"
+
+      - name: A job container opens /dev/kvm read-write (prints kvm-ok)
+        shell: bash
+        env:
+          UBUNTU_IMAGE: ${{ vars.RELAY_AGENT_VM_UBUNTU_IMAGE || 'ubuntu:24.04' }}
+        run: |
+          set -euo pipefail
+          out="$(gitea-runner-kvm-run --probe "$UBUNTU_IMAGE")"
+          echo "$out"
+          test "$out" = "kvm-ok"
+
+  other-label:
+    name: other-label
+    runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
+    timeout-minutes: 10
+    steps:
+      - name: Which runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "runner=$(hostname) user=$(id -un) groups=$(id -nG)"
+          if [ -e /dev/kvm ]; then stat -c '%n %F mode=%a group=%G' /dev/kvm; else echo "/dev/kvm: absent"; fi
+
+      - name: The job's own user cannot open /dev/kvm
+        shell: bash
+        run: |
+          set -euo pipefail
+          if (: <>/dev/kvm) 2>/dev/null; then
+            echo "FAIL: $(id -un) opened /dev/kvm read-write on $(hostname)"
+            exit 1
+          fi
+          echo "direct-open=refused"
+
+      # A report, not a check: the exit status of this step is always 0 and the line it prints is the
+      # finding. `docker-reach=yes` is the expected result while the runner user is in the docker group.
+      - name: REPORT ONLY - can a container this job starts by itself open /dev/kvm
+        shell: bash
+        env:
+          UBUNTU_IMAGE: ${{ vars.RELAY_AGENT_VM_UBUNTU_IMAGE || 'ubuntu:24.04' }}
+        run: |
+          set -uo pipefail
+          if [ ! -c /dev/kvm ]; then
+            echo "docker-reach=no-device"
+          elif docker run --rm --network none --device /dev/kvm "$UBUNTU_IMAGE" sh -c ': <>/dev/kvm' >/dev/null 2>&1; then
+            echo "docker-reach=yes"
+          else
+            echo "docker-reach=no"
+          fi
