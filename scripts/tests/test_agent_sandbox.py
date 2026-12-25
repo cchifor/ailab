@@ -18,10 +18,14 @@ in the zot mirror.
 from __future__ import annotations
 
 import hashlib
+import sys
 import unittest
 from pathlib import Path
 
 import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_gvisor_holds import FIXED_GVISOR_BUILDS, GVISOR_LABEL  # noqa: E402  (the one list of allowed gVisor pins)
 
 ROOT = Path(__file__).resolve().parents[2]
 TREE = ROOT / "kubernetes/apps/infrastructure/agent-sandbox"
@@ -323,9 +327,11 @@ class PlacementPolicyTest(unittest.TestCase):
         classes = {d["metadata"]["name"]: d for d in
                    docs(ROOT / "kubernetes/apps/infrastructure/agentforge-runtimeclasses/runtimeclasses.yaml")}
         scheduling = classes["gvisor"]["scheduling"]
-        # extensions.talos.dev/gvisor: the gVisor hold (ailab#2700, test_gvisor_holds.py), a fixed gVisor build only.
-        self.assertEqual(scheduling["nodeSelector"], {"ailab.io/agent-pool": "true", "ailab.io/runtime-gvisor": "true",
-                                                      "extensions.talos.dev/gvisor": "20261207.1"})
+        # extensions.talos.dev/gvisor: the gVisor hold (ailab#2700), a build on test_gvisor_holds.FIXED_GVISOR_BUILDS
+        # only; the other two keys are unchanged.
+        selector = dict(scheduling["nodeSelector"])
+        self.assertIn(selector.pop(GVISOR_LABEL, None), FIXED_GVISOR_BUILDS)
+        self.assertEqual(selector, {"ailab.io/agent-pool": "true", "ailab.io/runtime-gvisor": "true"})
         self.assertEqual(scheduling["tolerations"], [
             {"key": "dedicated", "operator": "Equal", "value": "agent", "effect": "NoSchedule"}])
 

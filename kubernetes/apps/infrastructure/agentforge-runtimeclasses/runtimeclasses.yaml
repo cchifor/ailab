@@ -51,7 +51,10 @@ scheduling:
   # from the installed extension; no node matches until talos-agent-node-3 runs the fixed gVisor
   # (20261207.1, shipped with Talos v1.15.0); every later gVisor change bumps this in a reviewed PR.
   # On 2026-12-25 22:05Z talos-agent-node-3 carried 20260831.0, so a new gvisor pod stays Pending until
-  # that node is upgraded, and the hold then lifts itself. ailab.io/runtime-gvisor stays
+  # that node is upgraded, and the hold then lifts itself: the moment talos-agent-node-3 reports the
+  # pinned build, every Pending gvisor Pod (the Workbricks Sandboxes queued during the hold among them)
+  # schedules at once. So that node's upgrade keeps it cordoned until its own gates pass (these Pods
+  # carry only the toleration below, not the cordon's). ailab.io/runtime-gvisor stays
   # the capability selector; this is a version gate on top of it (talos.tf says why the version label
   # is not the capability selector: its value changes on every upgrade, which is the point here).
   nodeSelector:

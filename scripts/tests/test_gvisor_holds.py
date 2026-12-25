@@ -6,10 +6,14 @@
    in the reviewed PR that bumps the pin (docs/runbooks/talos-upgrade.md).
 2. relay-gvisor-unpatched-hold, a ValidatingAdmissionPolicy with a Deny binding, refuses every new Pod with
    runtimeClassName relay-gvisor. That class is tofu's (kubernetes/infra/agent-nodes/relay-workers.tf) and
-   carries no pin. The hold must exist while relay-worker-1's Talos version in kubernetes/infra/agent-nodes
-   (relay_worker_talos_version's default, or talos_version's where that variable does not exist) is below
-   v1.15.0. Its matchCondition keeps the has() guard and kube-system and flux-system are never matched, so
-   with failurePolicy Fail a fault in it cannot refuse Pod creation cluster-wide.
+   carries no pin. The hold must exist while relay_worker_talos_version's default in
+   kubernetes/infra/agent-nodes is below v1.15.0, and whenever that variable is undeclared: there is no
+   fallback to talos_version, the pool-wide version, whose bump says nothing about relay-worker-1. That
+   default is necessary but not sufficient: it is declared intent, not node state. The lift PR must also
+   cite the live extensions.talos.dev/gvisor label on relay-worker-1 (20261207.1) and gates 1-6 confirmed
+   from a second place (docs/runbooks/talos-upgrade.md); gate 7, the runsc smoke, runs after the lift.
+   Its matchCondition keeps the has() guard and kube-system and flux-system are never matched, so with
+   failurePolicy Fail a fault in it cannot refuse Pod creation cluster-wide.
 3. Both are in the agentforge-runtimeclasses Flux unit, which nothing dependsOn, so a failed apply there
    cannot hold up another unit; the hold is not prune-disabled, so the reviewed PR that deletes it lifts it.
 """
@@ -32,8 +36,9 @@ CLUSTER_AI = APPS / "clusters/ai"
 AGENT_NODES = ROOT / "kubernetes/infra/agent-nodes"
 
 GVISOR_LABEL = "extensions.talos.dev/gvisor"
-# The first fixed build (ailab#2700) and every build allowed since. Add a build here in the reviewed PR that
-# moves the pin to it; never add one older than FIRST_FIXED_BUILD.
+# The first fixed build (ailab#2700) and every build allowed since: the single source of the allowed pins
+# (test_agent_sandbox.py imports it). Add a build here in the reviewed PR that moves the pin to it; never add
+# one older than FIRST_FIXED_BUILD.
 FIRST_FIXED_BUILD = (20261207, 1)
 FIXED_GVISOR_BUILDS = frozenset({"20261207.1"})
 UNFIXED_BUILD = "20260831.0"  # on talos-agent-node-3 and relay-worker-1 at 2026-12-25 22:05Z
@@ -116,24 +121,30 @@ def pin_problems(classes: list[tuple[Path, dict]]) -> list[str]:
     return problems
 
 
-def relay_worker_talos_version(module: Path = AGENT_NODES) -> tuple[str, str]:
-    """(variable, default) for relay-worker-1's Talos version: relay_worker_talos_version, else talos_version."""
+RELAY_VERSION_VAR = "relay_worker_talos_version"
+
+
+def relay_worker_talos_version(module: Path = AGENT_NODES) -> str | None:
+    """relay_worker_talos_version's default in module, or None where it is undeclared. No fallback to
+    talos_version: that is the pool-wide version (the CPs' and agent-node-1..3's), and bumping it for
+    talos-agent-node-3 says nothing about relay-worker-1."""
     text = "\n".join(p.read_text(encoding="utf-8") for p in sorted(module.glob("*.tf")))
-    for name in ("relay_worker_talos_version", "talos_version"):
-        blocks = re.findall(rf'(?ms)^variable\s+"{name}"\s*\{{(.*?)^\}}', text)
-        if not blocks:
-            continue
-        if len(blocks) != 1:
-            raise AssertionError(f"variable {name} is declared {len(blocks)} times in {module}")
-        default = re.search(r'(?m)^\s*default\s*=\s*"([^"]+)"', blocks[0])
-        if not default:
-            raise AssertionError(f"variable {name} in {module} has no string default")
-        return name, default.group(1)
-    raise AssertionError(f"neither relay_worker_talos_version nor talos_version is declared in {module}")
+    blocks = re.findall(rf'(?ms)^variable\s+"{RELAY_VERSION_VAR}"\s*\{{(.*?)^\}}', text)
+    if not blocks:
+        return None
+    if len(blocks) != 1:
+        raise AssertionError(f"variable {RELAY_VERSION_VAR} is declared {len(blocks)} times in {module}")
+    default = re.search(r'(?m)^\s*default\s*=\s*"([^"]+)"', blocks[0])
+    if not default:
+        raise AssertionError(f"variable {RELAY_VERSION_VAR} in {module} has no string default")
+    return default.group(1)
 
 
-def hold_required() -> bool:
-    return talos_version(relay_worker_talos_version()[1]) < LIFT_TALOS
+def hold_required(module: Path = AGENT_NODES) -> bool:
+    """True while the hold must exist: the variable is undeclared, or its default is below v1.15.0. False only
+    says a lift PR is not refused here; it must still cite relay-worker-1's live extensions.talos.dev/gvisor."""
+    version = relay_worker_talos_version(module)
+    return version is None or talos_version(version) < LIFT_TALOS
 
 
 def hold_problems(policy: dict) -> list[str]:
@@ -193,7 +204,8 @@ class RuntimeClassPinTest(unittest.TestCase):
                runsc("c", {GVISOR_LABEL: "20990101.0"}),
                (Path("fixture.yaml"), {"kind": "RuntimeClass", "metadata": {"name": "d"}, "handler": "runsc"})]
         self.assertEqual(len(pin_problems(bad)), 4)
-        self.assertEqual(pin_problems([runsc("e", {GVISOR_LABEL: "20261207.1"})]), [])
+        for build in sorted(FIXED_GVISOR_BUILDS):
+            self.assertEqual(pin_problems([runsc("e", {GVISOR_LABEL: build})]), [])
 
     def test_the_scan_reads_lists_json_and_names(self):
         with tempfile.TemporaryDirectory() as d:
@@ -214,8 +226,11 @@ class RuntimeClassPinTest(unittest.TestCase):
     def test_the_gvisor_class_keeps_its_selector_and_adds_the_pin(self):
         (gvisor,) = [obj for _, obj in self.classes if obj["metadata"]["name"] == "gvisor"]
         self.assertEqual(gvisor["handler"], "runsc")
-        self.assertEqual(gvisor["scheduling"]["nodeSelector"], {
-            "ailab.io/agent-pool": "true", "ailab.io/runtime-gvisor": "true", GVISOR_LABEL: "20261207.1"})
+        # The pin is a build on FIXED_GVISOR_BUILDS (the one place a reviewed bump touches); the other two keys
+        # are unchanged.
+        selector = dict(gvisor["scheduling"]["nodeSelector"])
+        self.assertIn(selector.pop(GVISOR_LABEL, None), FIXED_GVISOR_BUILDS)
+        self.assertEqual(selector, {"ailab.io/agent-pool": "true", "ailab.io/runtime-gvisor": "true"})
         self.assertEqual(gvisor["scheduling"]["tolerations"], [
             {"key": "dedicated", "operator": "Equal", "value": "agent", "effect": "NoSchedule"}])
 
@@ -227,21 +242,40 @@ class RuntimeClassPinTest(unittest.TestCase):
 
 class RelayHoldRequiredTest(unittest.TestCase):
     def test_the_talos_version_is_read_from_the_agent_nodes_module(self):
-        name, version = relay_worker_talos_version()
-        self.assertIn(name, ("relay_worker_talos_version", "talos_version"))
+        # Not vacuous: ailab#2698 declared the variable, so the real module's default is found and parses.
+        version = relay_worker_talos_version()
+        self.assertIsNotNone(version, f"{RELAY_VERSION_VAR} is not found in {AGENT_NODES}")
         talos_version(version)  # parses
 
-    def test_relay_worker_talos_version_wins_over_talos_version(self):
+    def test_only_relay_worker_talos_version_can_lift_the_hold(self):
         with tempfile.TemporaryDirectory() as d:
             module = Path(d)
+            # talos_version alone, even at v1.15.0, is no lift: the hold is required while the variable is undeclared.
             (module / "variables.tf").write_text('variable "talos_version" {\n  type    = string\n'
-                                                 '  default = "v1.14.2"\n}\n', encoding="utf-8")
-            self.assertEqual(relay_worker_talos_version(module), ("talos_version", "v1.14.2"))
+                                                 '  default = "v1.15.0"\n}\n', encoding="utf-8")
+            self.assertIsNone(relay_worker_talos_version(module))
+            self.assertTrue(hold_required(module))
+            (module / "relay-workers.tf").write_text('variable "relay_worker_talos_version" {\n'
+                                                     '  type    = string\n  default = "v1.14.9"\n}\n',
+                                                     encoding="utf-8")
+            self.assertEqual(relay_worker_talos_version(module), "v1.14.9")
+            self.assertTrue(hold_required(module))
             (module / "relay-workers.tf").write_text('variable "relay_worker_talos_version" {\n'
                                                      '  type    = string\n  default = "v1.15.0"\n}\n',
                                                      encoding="utf-8")
-            self.assertEqual(relay_worker_talos_version(module), ("relay_worker_talos_version", "v1.15.0"))
-            # The shape ailab#2698 proposes: a heredoc description and a nested validation block.
+            self.assertEqual(relay_worker_talos_version(module), "v1.15.0")
+            self.assertFalse(hold_required(module))
+            # Declared twice, or without a string default: refused, not read.
+            (module / "dup.tf").write_text('variable "relay_worker_talos_version" {\n  default = "v1.15.0"\n}\n',
+                                           encoding="utf-8")
+            with self.assertRaises(AssertionError):
+                relay_worker_talos_version(module)
+            (module / "dup.tf").unlink()
+            (module / "relay-workers.tf").write_text('variable "relay_worker_talos_version" {\n  type = string\n}\n',
+                                                     encoding="utf-8")
+            with self.assertRaises(AssertionError):
+                relay_worker_talos_version(module)
+            # The shape ailab#2698 merged: a heredoc description and a nested validation block.
             (module / "relay-workers.tf").write_text(
                 'variable "relay_worker_talos_version" {\n  description = <<-EOT\n'
                 '    The RUNNING Talos of the relay-worker pool only. Until then it is v1.14.2.\n  EOT\n'
@@ -250,16 +284,20 @@ class RelayHoldRequiredTest(unittest.TestCase):
                 '    error_message = "relay_worker_talos_version must be a Talos release tag, vX.Y.Z."\n  }\n}\n'
                 'variable "kubernetes_version" {\n  type    = string\n  default = "v1.35.9"\n}\n',
                 encoding="utf-8")
-            self.assertEqual(relay_worker_talos_version(module), ("relay_worker_talos_version", "v1.14.9"))
+            self.assertEqual(relay_worker_talos_version(module), "v1.14.9")
+            self.assertTrue(hold_required(module))
             (module / "empty").mkdir()
-            with self.assertRaises(AssertionError):
-                relay_worker_talos_version(module / "empty")
+            self.assertIsNone(relay_worker_talos_version(module / "empty"))
+            self.assertTrue(hold_required(module / "empty"))
 
     def test_the_hold_exists_until_relay_worker_1_runs_v1_15(self):
-        name, version = relay_worker_talos_version()
+        version = relay_worker_talos_version()
+        state = "is undeclared" if version is None else f"defaults to {version}"
         if not hold_required():
-            self.skipTest(f"{name} defaults to {version}: a reviewed PR may lift the hold")
-        self.assertTrue(HOLD.is_file(), f"{name} defaults to {version}, so {HOLD.name} must exist (ailab#2700)")
+            # Necessary, not sufficient: the lift PR must also cite the live label (module docstring).
+            self.skipTest(f"{RELAY_VERSION_VAR} {state}: a reviewed PR citing relay-worker-1's live "
+                          f"{GVISOR_LABEL} label may lift the hold")
+        self.assertTrue(HOLD.is_file(), f"{RELAY_VERSION_VAR} {state}, so {HOLD.name} must exist (ailab#2700)")
         self.assertIn(HOLD.name, kustomization()["resources"])
 
 
@@ -313,6 +351,9 @@ class RelayHoldPolicyTest(unittest.TestCase):
         self.assertEqual(validation["expression"], "false")  # the string, not a YAML boolean
         self.assertIn("ailab#2700", validation["message"])
         self.assertIn(HOLD_MESSAGE, validation["message"])
+        # The lift does not wait for gate 7 (the runsc smoke), which the hold itself refuses: it runs after.
+        self.assertNotIn("after the v1.15.0 gates pass", validation["message"])
+        self.assertIn("the runsc smoke runs after the lift", validation["message"])
 
     def test_the_binding_denies(self):
         self.assertEqual(self.binding["spec"], {"policyName": HOLD_NAME, "validationActions": ["Deny"]})

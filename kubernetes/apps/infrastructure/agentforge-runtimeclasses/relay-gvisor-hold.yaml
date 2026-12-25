@@ -9,10 +9,19 @@
 #     `object.spec.runtimeClassName` is an evaluation error on every Pod that sets no runtimeClassName,
 #     and Fail would turn that error into a refusal of all Pod creation cluster-wide. With the guard a
 #     Pod without the field is simply not matched (the same guard as agent-sandbox-placement's).
-#   * kube-system and flux-system are never matched, so a fault here cannot stop the cluster's own
-#     Pods or Flux, which is what would apply the fix.
+#   * kube-system and flux-system are never matched: blast-radius protection that ailab#2700 requires, so
+#     a faulty policy cannot stop Cilium, the cluster's own Pods or Flux, which is what would apply the
+#     fix. It is an accepted path, not a hole: only holders of Pod create (or workload create) in those
+#     namespaces can use it, and they are already privileged. Read on 2026-12-25 23:20Z, direct Pod
+#     create there: cert-manager, the cnpg operator, local-path-provisioner, trident-operator, kro,
+#     velero, the Flux controllers, dsh-k8s-admin (plus system:masters and kube-controller-manager's own
+#     controllers); workload create adds kube-prometheus-stack-operator, trivy-operator and
+#     cilium-operator (a kube-system Role, for ztunnel). It is NEVER the gate 7 path.
 # Not prune-disabled, on purpose: the lift is a reviewed PR that deletes this file (and its kustomization
-# entry) after relay-worker-1's v1.15.0 gates pass, and Flux prunes it. Running Pods are not affected.
+# entry) once relay-worker-1 reports Talos v1.15.0 AND the live node label
+# extensions.talos.dev/gvisor=20261207.1, and its gates 1-6 have passed and were confirmed from a second
+# place (dsh); Flux prunes it. Gate 7, the runsc smoke, runs after the lift
+# (docs/runbooks/talos-upgrade.md). Running Pods are not affected.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -37,7 +46,8 @@ spec:
     - expression: "false"
       message: >-
         The relay-gvisor RuntimeClass is on hold (ailab#2700): relay-worker-1 runs gVisor 20260831.0 until
-        its Talos v1.15.0 upgrade. A reviewed PR lifts this hold after the v1.15.0 gates pass.
+        its Talos v1.15.0 upgrade. A reviewed PR lifts this hold once the node reports Talos v1.15.0 and
+        extensions.talos.dev/gvisor=20261207.1 and its gates 1-6 have passed; the runsc smoke runs after the lift.
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
