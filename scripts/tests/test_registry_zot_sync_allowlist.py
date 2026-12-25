@@ -105,6 +105,26 @@ class RegistryZotSyncAllowlistTest(unittest.TestCase):
     def test_sigstore_is_not_a_local_namespace(self):
         self.assertNotIn("sigstore", LOCAL_NAMESPACES)
 
+    def test_the_ghcr_entry_restarts_zot_and_the_runbook_says_so(self):
+        """A sync entry is not reload-safe: the helper classes adding the ghcr.io one as a restart (a registry outage),
+        and the signer's unsuspend condition names the run that accepts it."""
+        import copy, importlib.util, pathlib
+        root = pathlib.Path(__file__).resolve().parents[2]
+        spec = importlib.util.spec_from_file_location(
+            "zot_config_apply_sync", root / "ansible/roles/registry_zot/files/zot-config-apply.py")
+        zca = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(zca)
+        before = copy.deepcopy(self.parsed)
+        regs = before["extensions"]["sync"]["registries"]
+        regs[:] = [r for r in regs if r["urls"] != ["https://ghcr.io"]]
+        mode, paths, _ = zca.classify(before, self.parsed)
+        self.assertEqual(mode, "restart")
+        self.assertTrue(paths and all(p.startswith("extensions.sync") for p in paths), paths)
+        runbook = (root / "docs/runbooks/workbricks-cell.md").read_text()
+        self.assertIn("3. `just registry -e registry_zot_config_allow_restart=true` has applied the `ghcr.io` sync entry",
+                      runbook)
+        self.assertIn("**This run restarts zot.**", runbook)
+
 
 if __name__ == "__main__":
     unittest.main()

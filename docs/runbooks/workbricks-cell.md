@@ -251,8 +251,16 @@ not `workbricks-release`: the ExternalSecrets are not Ready until C6 exists, and
    subcommand signs in cosign's legacy format (`LEGACY_FORMAT`), which admission needs. When the pinned code changes,
    measure the vault requests per unit again (`USES_PER_UNIT`).
 2. The cell's ImageValidatingPolicy (PR ii) is live and refused an unsigned image.
-3. `just registry` has applied the `ghcr.io` sync entry (`sigstore/cosign/cosign` only), so the init container's image
-   comes through the mirror.
+3. `just registry -e registry_zot_config_allow_restart=true` has applied the `ghcr.io` sync entry
+   (`sigstore/cosign/cosign` only), so the init container's image comes through the mirror. **This run restarts zot.**
+   A sync entry is not on the config helper's reload-safe list (`zot-config-apply.py` `RELOADABLE`), so the role
+   classes the change as restart-only, as for ADR 0050's `registry.k8s.io` entry. The flag is that precedent's: with
+   it, a reload the same run cannot prove (an htpasswd change, a detached watch) also ends in this one restart instead
+   of failing the play. Give the operator's 10-minute notice first: pulls and pushes fail for about 43 s while zot
+   rebuilds its metaDB. #2685's change (`accessControl` only, a reload) can go in the same run: the combined
+   change is then one restart, which applies both. Then check the pinned digest answers 200 through the mirror:
+   `curl -sSI -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json'
+   https://registry.chifor.me/v2/sigstore/cosign/cosign/manifests/sha256:3b1a2e2742351ab440255626f079a337e6c263249644800a52f5eaa389a5b730`.
 4. C6 exists, and both ExternalSecrets are `Ready` (unit `workbricks-release-credentials`).
 5. The provision Job has run with `token_num_uses=13`.
 6. `WORKBRICKS_GIT=<clone> bash scripts/tests/test-workbricks-signer-offline.sh` passes for the `PIN` and the cosign

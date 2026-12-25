@@ -132,6 +132,8 @@ registry_zot_manage_ufw: true
 # the controller as registry.chifor.me/agent-sandbox/agent-sandbox-controller@sha256:..., never upstream).
 # ghcr.io carries ONE repository, sigstore/cosign/cosign (ADR 0051: the Workbricks image signer's init container
 # copies cosign out of registry.chifor.me/sigstore/cosign/cosign@sha256:...; workbricks-release/signer-cronjob.yaml).
+# A sync entry is not reload-safe (files/zot-config-apply.py RELOADABLE), so applying either entry RESTARTS zot:
+# run it as ADR 0050 did, `just registry -e registry_zot_config_allow_restart=true`, in a quiet window.
 # See docs/decisions/0014-registry-pull-through-cache.md.
 #
 # docker.io is an ALLOWLIST, NEVER "**" (ailab#420; recurred 2026-09-26). A "**" catch-all also
