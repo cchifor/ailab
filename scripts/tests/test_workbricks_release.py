@@ -114,7 +114,7 @@ class TrustRootsTest(unittest.TestCase):
 
     def test_r4_lists_exactly_the_kustomizations_that_apply_as_flux_from_another_repository(self):
         found: dict[str, set[str]] = {}
-        own_account = set()
+        own_account, trusted = set(), set()
         objects, _ = manifests()
         for _, d in objects:
             if d.get("kind") != "Kustomization" or not str(d.get("apiVersion", "")).startswith("kustomize.toolkit.fluxcd.io/"):
@@ -126,6 +126,7 @@ class TrustRootsTest(unittest.TestCase):
                 continue
             source = spec["sourceRef"]
             key = f"{source['kind']}/{source.get('namespace', namespace)}/{source['name']}"
+            trusted.add(key)
             if key == "GitRepository/flux-system/flux-system":  # ailab itself, through its GitHub mirror
                 continue
             found.setdefault(key, set()).add(name)
@@ -136,6 +137,17 @@ class TrustRootsTest(unittest.TestCase):
         (own,) = re.findall(r"On `clusters/ai` only ([^.]*?) apply as a ServiceAccount\s+of\s+their\s+own", r4())
         self.assertEqual(own_account, named(own))
         self.assertEqual(own_account, {"envoy-gateway-crds-upstream", "workbricks-c1"})
+        # Each trusted source resolves to the repository R4 means: pointing one elsewhere needs a review here.
+        urls = {f"{d['kind']}/{(d.get('metadata') or {}).get('namespace')}/{d['metadata']['name']}": d["spec"].get("url")
+                for _, d in objects if str(d.get("apiVersion", "")).startswith("source.toolkit.fluxcd.io/")}
+        gitea = "ssh://git@gitea-ssh.gitea.svc.cluster.local:2222/cchifor"
+        self.assertEqual({key: urls.get(key) for key in trusted}, {
+            "GitRepository/flux-system/flux-system": "https://github.com/cchifor/ailab.git",
+            "GitRepository/flux-system/trueswarm-admin": f"{gitea}/trueswarm-admin.git",
+            "GitRepository/flux-system/cloudlab": f"{gitea}/cloudlab.git",
+            "GitRepository/flux-system/muse-stream": f"{gitea}/muse-stream.git",
+            "GitRepository/flux-system/platform": "ssh://git@github.com/cchifor/platform",
+        })
 
     def test_r4_names_every_role_that_can_change_a_flux_object_and_every_binding_to_one(self):
         objects, _ = manifests()
@@ -162,13 +174,26 @@ class TrustRootsTest(unittest.TestCase):
         self.assertEqual(labels["rbac.authorization.k8s.io/aggregate-to-admin"], "true")
         self.assertEqual(labels["rbac.authorization.k8s.io/aggregate-to-edit"], "true")
         granting = {name for _, _, name in roles} | {"cluster-admin", "admin", "edit"}
-        bindings = {identity(d): d["roleRef"]["name"] for _, d in objects
+        # Each binding with its whole subject list, so a subject added to an existing binding fails too.
+        bindings = {identity(d): (d["roleRef"]["name"], {(s["kind"], s.get("namespace"), s["name"])
+                                                         for s in d.get("subjects") or []})
+                    for _, d in objects
                     if d.get("kind") in ("RoleBinding", "ClusterRoleBinding") and d["roleRef"]["name"] in granting}
-        self.assertEqual(bindings, {
-            ("ClusterRoleBinding", None, "cluster-reconciler-flux-system"): "cluster-admin",  # Flux's own controllers
-            ("ClusterRoleBinding", None, "crd-controller-flux-system"): "crd-controller-flux-system",  # the same
-            ("ClusterRoleBinding", None, "dsh-k8s-admin"): "cluster-admin",
-            ("ClusterRoleBinding", None, "headlamp-flux-safeops"): "headlamp-flux-safeops",
+
+        def accounts(namespace: str, *names: str) -> set[tuple[str, str, str]]:
+            return {("ServiceAccount", namespace, name) for name in names}
+
+        self.assertEqual(bindings, {  # Flux's own controllers, then dsh and Headlamp
+            ("ClusterRoleBinding", None, "cluster-reconciler-flux-system"):
+                ("cluster-admin", accounts("flux-system", "kustomize-controller", "helm-controller")),
+            ("ClusterRoleBinding", None, "crd-controller-flux-system"):
+                ("crd-controller-flux-system", accounts("flux-system", "kustomize-controller", "helm-controller",
+                                                        "source-controller", "notification-controller",
+                                                        "image-reflector-controller", "image-automation-controller",
+                                                        "source-watcher")),
+            ("ClusterRoleBinding", None, "dsh-k8s-admin"): ("cluster-admin", accounts("dsh", "dsh-k8s-admin")),
+            ("ClusterRoleBinding", None, "headlamp-flux-safeops"):
+                ("headlamp-flux-safeops", accounts("headlamp", "headlamp")),
         })
         self.assertTrue({"headlamp-flux-safeops", "flux-edit-flux-system", "dsh-k8s-admin"} <= named(r4()))
 
