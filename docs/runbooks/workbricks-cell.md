@@ -122,7 +122,9 @@ estate/registry workbricks_ci_password=-`) and to the Actions secret. The copy f
 Job's next run (Flux re-creates the Job a day after it finished). To follow at once, delete the finished
 Job (`$K -n openbao delete job openbao-workbricks-c1-provision`) and reconcile the `openbao` Kustomization;
 the log then says `registry copy ... rewritten`. A run whose source field is missing or empty fails and
-leaves the copy as it was.
+leaves the copy as it was. Every write of the copy is check-and-set on the version the run read: a copy
+whose current version was deleted (`bao kv delete`) or destroyed gets a new version, and a run that
+cannot read the copy's metadata fails rather than overwrite a document it did not read.
 
 ## Rules that protect the platform
 

@@ -26,8 +26,10 @@
 #  10. the registry copy (ADR 0051, C5): af/estate/registry workbricks_ci_password reaches
 #      af/workbricks/release/registry password when absent; an equal copy is not rewritten (KV version
 #      unchanged, other fields kept); a rotated source is followed; a copy set by hand is put back; a
-#      missing source field fails the Job and leaves the copy alone; neither seeded value ever
-#      appears in the Job's output, and the global ci password never reaches the copy.
+#      copy whose current version was soft-deleted or destroyed gets a new version (check-and-set); a
+#      failed metadata lookup fails the Job without touching the copy; a missing source field fails
+#      the Job and leaves the copy alone; neither seeded value ever appears in the Job's output, and
+#      the global ci password never reaches the copy.
 # Requires docker. Exit non-zero on the first broken expectation.
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -179,6 +181,40 @@ bao kv metadata delete -mount=af workbricks/release/registry >/dev/null
 run || { cat /tmp/run.$N >&2; fail "run with the copy deleted"; }
 expect $N "password: absent; written"
 [ "$(copy)" = "$WBCI_ROTATED" ] || fail "copy: not re-created after a delete"
+# A soft delete (`bao kv delete`) keeps the metadata: the run writes a new version, check-and-set on the
+# deleted one, instead of patching a version that has no data.
+v="$(copyv)"
+bao kv delete -mount=af workbricks/release/registry >/dev/null
+run || { cat /tmp/run.$N >&2; fail "run with the copy's current version soft-deleted"; }
+expect $N "password: current version $v deleted or destroyed; written as a new version (kv put -cas=$v)"
+[ "$(copy)" = "$WBCI_ROTATED" ] || fail "copy: not re-created after a soft delete"
+[ "$(copyv)" = $((v + 1)) ] || fail "copy: version $(copyv) after a soft delete of version $v"
+v="$(copyv)"
+bao kv destroy -mount=af -versions="$v" workbricks/release/registry >/dev/null
+run || { cat /tmp/run.$N >&2; fail "run with the copy's current version destroyed"; }
+expect $N "password: current version $v deleted or destroyed; written as a new version (kv put -cas=$v)"
+[ "$(copy)" = "$WBCI_ROTATED" ] || fail "copy: not re-created after a destroy"
+[ "$(copyv)" = $((v + 1)) ] || fail "copy: version $(copyv) after destroying version $v"
+# A metadata lookup that fails (here: denied to the Job's token) never selects a blind overwrite: the
+# create is check-and-set 0, which the vault refuses over the existing document, and the Job fails
+# with the document (and its other field) as it was.
+bao kv patch -mount=af workbricks/release/registry username=workbricks-ci >/dev/null
+printf '%s' hand-set | bao kv patch -mount=af workbricks/release/registry password=- >/dev/null
+bao policy write t-no-copy-metadata - >/dev/null <<'HCL'
+path "*" { capabilities = ["create", "read", "update", "patch", "delete", "list", "sudo"] }
+path "af/metadata/workbricks/release/registry" { capabilities = ["deny"] }
+HCL
+NOMETA="$(bao token create -policy=t-no-copy-metadata -field=token)"
+v="$(copyv)"
+N=$((N + 1))
+if BAO_TOKEN="$NOMETA" sh /w/provision.sh >/tmp/run.$N 2>&1; then cat /tmp/run.$N >&2; fail "a failed metadata lookup must fail the Job"; fi
+expect $N "registry copy af/workbricks/release/registry (absent, version 0): the check-and-set write was refused"
+if grep -q "provisioning complete" /tmp/run.$N; then fail "a run whose metadata lookup failed completed"; fi
+[ "$(copyv)" = "$v" ] && [ "$(copy)" = hand-set ] && [ "$(copy username)" = workbricks-ci ] ||
+  fail "copy: changed by a run whose metadata lookup failed"
+run || { cat /tmp/run.$N >&2; fail "run after the failed metadata lookup"; }
+expect $N "password: differed from its source; rewritten (kv patch -cas=$v)"
+[ "$(copy)" = "$WBCI_ROTATED" ] && [ "$(copy username)" = workbricks-ci ] || fail "copy: the patch lost a field"
 before="$(copyv)"
 printf '%s' "$CI_SEED" | bao kv put -mount=af estate/registry ci_password=- >/dev/null
 if run; then fail "a missing source field must fail the Job"; fi
@@ -202,7 +238,7 @@ no_value_printed() {
 no_value_printed
 # Put the source back for the scenarios below.
 printf '%s' "$WBCI_ROTATED" | bao kv patch -mount=af estate/registry workbricks_ci_password=- >/dev/null
-echo "10: registry copy -> written when absent, equal not rewritten (version kept, other fields kept), rotation followed, hand-set put back, missing/empty source fails, no value in any output"
+echo "10: registry copy -> written when absent, equal not rewritten (version kept, other fields kept), rotation followed, hand-set put back, soft-deleted/destroyed re-versioned, failed metadata lookup fails closed, missing/empty source fails, no value in any output"
 
 # 3. drift on a ROLE (a role write keeps omitted fields) is cleared: the login-widening fields and
 # the token fields alike.

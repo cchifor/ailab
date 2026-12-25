@@ -36,8 +36,12 @@ the way:
      operator: a hand-made Job could run any image as the signer, and admission cannot pin it to the
      CronJob's template); its CronJobs only from Flux; tokens for its ServiceAccounts only from a
      kubelet for a Pod, or from External Secrets for `release-secrets` with C7's audience; its
-     SecretStores, ExternalSecrets and PushSecrets only from Flux, and no ClusterSecretStore names
-     one of its ServiceAccounts; no exec, attach, port-forward or ephemeral container.
+     SecretStores, ExternalSecrets and PushSecrets only from Flux; every ClusterSecretStore and
+     ClusterGenerator in the cluster only from Flux (none exists today; either can ask External Secrets
+     for a token of a ServiceAccount here on more provider paths than a policy can list), and none
+     names one of its ServiceAccounts on the three paths that hand the token to an endpoint the store
+     names (vault kubernetes and jwt logins, the kubernetes provider); no exec, attach, port-forward or
+     ephemeral container.
    - It ports the checks of `docs/runbooks/relay-image-signing.md`: the run is a successful `push` run of
      `release.yml` on `refs/heads/main` (job `build`); the SHA is on main's first-parent chain; it is the
      merge of a PR whose head is its second parent and which the bots (or the owner, on owner-approval
@@ -61,7 +65,7 @@ the way:
 |---|---|---|
 | C1 | transit keys `workbricks-c1-image` and `workbricks-c1-image-standby`, ecdsa-p256, not exportable, `deletion_allowed=false`. NOT `workbricks-c1-release`: the cell's `app-control` signs release manifests with that one | `security/openbao/workbricks-c1-provision-job.yaml`, which also logs both public keys |
 | C2 | k8s-auth role and policy `workbricks-c1-image-signer` (above) | same Job |
-| C5 | the signer's registry login: the existing zot user `workbricks-ci` (`workbricks/**`, no delete). Its password is copied to KV `af/workbricks/release/registry` field `password`, which C7 reads. Never `af/estate/registry`: a KV policy grants a whole secret, and that one also holds the global `ci` password | the provision Job makes the copy from `af/estate/registry` `workbricks_ci_password`, only when absent or different, and a rotation's next run follows it (the copy is derived, never set by hand; `docs/runbooks/workbricks-cell.md` lists the four homes); `ansible/roles/registry_zot` takes delete on `workbricks/**` away from the global `ci` user |
+| C5 | the signer's registry login: the existing zot user `workbricks-ci` (`workbricks/**`, no delete). Its password is copied to KV `af/workbricks/release/registry` field `password`, which C7 reads. Never `af/estate/registry`: a KV policy grants a whole secret, and that one also holds the global `ci` password | the provision Job makes the copy from `af/estate/registry` `workbricks_ci_password`, only when absent or different, and a rotation's next run follows it (the copy is derived, never set by hand; `docs/runbooks/workbricks-cell.md` lists the four homes); `ansible/roles/registry_zot` leaves the global `ci` user read only on `workbricks/**` (no create, update or delete) |
 | C6 | a read-only forge user for the signer (runs, logs, PRs, reviews, branch protection of `cchifor/workbricks`) | KV `af/workbricks/release/*` |
 | C7 | k8s-auth role and policy `workbricks-release-secrets`: read `af/workbricks/release/*`, for the namespace's SecretStore (SA `release-secrets`, audience `openbao-workbricks-release-secrets`) | provision Job |
 
@@ -108,7 +112,9 @@ hand-copied logs. A Flux `dependsOn` is not a gate: the cell unit takes none.
   capacity for the Rust build), or a private owner-only release repository with a repo-scoped dedicated
   runner. Gitea 29 OIDC adds value only on top of that. Until then the operator can rebuild from the SHA
   and compare digests where the build is reproducible.
-- **R2, merged main is trusted.** A malicious change that review merges gets signed.
+- **R2, merged main is trusted.** A malicious change that review merges gets signed. The same holds
+  for ailab's main: a reviewed ClusterSecretStore or ClusterGenerator naming `release-secrets` on a
+  provider path the store guard does not list would reach C7's credentials (not the signing key).
 - **R3, replay or downgrade.** An older signed digest still verifies: admission checks neither the
   annotations nor an attestation. Lineage (ADR 0040 in Workbricks) and review decide which signed
   release deploys. Revoking every signature means a reviewed policy change to the standby key, plus a
@@ -118,12 +124,13 @@ hand-copied logs. A Flux `dependsOn` is not a gate: the cell unit takes none.
   controllers and Kyverno's own ServiceAccounts; the platform's Kyverno HelmRelease (a namespace
   exclusion or the webhook set to `Ignore`); ailab's Flux source (the GitHub mirror) and the signer image.
 - **R5, availability.** If Kyverno or the registry is down, cell pods fail closed.
-- **R6, signature overwrite.** CI can overwrite a `.sig` with garbage: denial of service only
-  (admission refuses the image); `workbricks-ci` has no delete.
+- **R6, signature overwrite.** Workbricks' CI (`workbricks-ci`) can overwrite a `.sig` with garbage:
+  denial of service only (admission refuses the image). It has no delete, and the global `ci` user only
+  reads `workbricks/**` (PR iv).
 
 ## Delivery
 
 Four ailab PRs, in order: (i) this record, the keys and roles (C1, C2, C7) and the guarded namespace;
-(ii) the `ImageValidatingPolicy` and the negative-test Job; (iii) the signer Job; (iv) zot (no delete for
-the global `ci` user on `workbricks/**`) and the forge user (C6). The Workbricks side (`publish_image.py sign`, `release.yml`, `release-publish.yml`,
+(ii) the `ImageValidatingPolicy` and the negative-test Job; (iii) the signer Job; (iv) zot (the global
+`ci` user read-only on `workbricks/**`) and the forge user (C6). The Workbricks side (`publish_image.py sign`, `release.yml`, `release-publish.yml`,
 `deploy/keys/`) is the Workbricks repository's.

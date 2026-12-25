@@ -465,10 +465,15 @@ data:
     # Source af/estate/registry `workbricks_ci_password` (its home with the SOPS file and the Actions
     # secret; docs/runbooks/workbricks-cell.md lists all four); copy af/workbricks/release/registry
     # `password`, read by C7. Written only when absent or different, so an unchanged run leaves the
-    # copy's KV version alone and a run after a rotation follows the source. `kv patch` keeps any
-    # other field of an existing document. A missing or empty source field fails the Job (after
-    # sections 1-6 converged). The value travels through stdin only (printf is a shell builtin:
-    # never in an argv), and neither it nor its digest is printed.
+    # copy's KV version alone and a run after a rotation follows the source. A missing or empty source
+    # field fails the Job (after sections 1-6 converged). The value travels through stdin only (printf
+    # is a shell builtin: never in an argv), and neither it nor its digest is printed.
+    # Every write is check-and-set on the version this run read, so nothing it did not read is replaced:
+    #   * no metadata read (no document, or a lookup error): create with cas=0, which the vault refuses
+    #     if a document exists, so a failed lookup fails the Job instead of overwriting the document;
+    #   * the current version soft-deleted (`bao kv delete`) or destroyed: `kv put` a new version with
+    #     cas=<current>, holding the password only (the deleted version's fields stay deleted);
+    #   * a live current version: `kv patch` with cas=<current>, which keeps every other field.
     REG_SRC=estate/registry
     REG_SRC_FIELD=workbricks_ci_password
     REG_COPY=workbricks/release/registry
@@ -482,22 +487,43 @@ data:
     }
     digest() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
     want_digest="$(digest "$reg_src")"
-    # Absent (no document or no field) and unreadable both read as "no copy": the write below then
-    # creates it, or fails loudly if the vault is the problem.
-    if reg_copy="$(bao kv get -mount=af -field=password "$REG_COPY" 2>/dev/null)"; then
-      copy_state=present
-    else
-      copy_state=absent
-      reg_copy=
-    fi
-    if [ "$copy_state" = present ] && [ "$(digest "$reg_copy")" = "$want_digest" ]; then
+    reg_copy=
+    if reg_cv="$(bao read -field=current_version "af/metadata/${REG_COPY}" 2>/dev/null)"; then :; else reg_cv=0; fi
+    case "$reg_cv" in
+      0) copy_state=absent ;;
+      *[!0-9]*|'')
+        echo "registry copy af/${REG_COPY}: current_version is not a number; aborting" >&2
+        exit 1 ;;
+      *)
+        # `kv get` of a deleted or destroyed version succeeds with `"data": null` (the 4-space slot is
+        # the document's own data; a field of a live document sits deeper). Any other failure aborts.
+        reg_json="$(bao kv get -mount=af -version="$reg_cv" -format=json "$REG_COPY" 2>/dev/null)" || {
+          echo "registry copy af/${REG_COPY} version ${reg_cv} cannot be read; aborting" >&2
+          exit 1
+        }
+        if printf '%s\n' "$reg_json" | grep -qx '    "data": null,'; then
+          copy_state=deleted
+        else
+          copy_state=present
+          # No `password` field reads as a differing copy; the patch below adds it.
+          reg_copy="$(bao kv get -mount=af -version="$reg_cv" -field=password "$REG_COPY" 2>/dev/null)" || reg_copy=
+        fi
+        unset reg_json ;;
+    esac
+    if [ "$copy_state" = present ] && [ -n "$reg_copy" ] && [ "$(digest "$reg_copy")" = "$want_digest" ]; then
       echo "registry copy af/${REG_COPY} password: equal to af/${REG_SRC} ${REG_SRC_FIELD}; unchanged"
     else
-      if bao kv metadata get -mount=af "$REG_COPY" >/dev/null 2>&1; then
-        printf '%s' "$reg_src" | bao kv patch -mount=af "$REG_COPY" password=- >/dev/null
+      if [ "$copy_state" = present ]; then
+        reg_write="kv patch -cas=${reg_cv}"
+        printf '%s' "$reg_src" | bao kv patch -mount=af -cas="$reg_cv" "$REG_COPY" password=- >/dev/null 2>&1 || reg_write=failed
       else
-        printf '%s' "$reg_src" | bao kv put -mount=af "$REG_COPY" password=- >/dev/null
+        reg_write="kv put -cas=${reg_cv}"
+        printf '%s' "$reg_src" | bao kv put -mount=af -cas="$reg_cv" "$REG_COPY" password=- >/dev/null 2>&1 || reg_write=failed
       fi
+      [ "$reg_write" != failed ] || {
+        echo "registry copy af/${REG_COPY} (${copy_state}, version ${reg_cv}): the check-and-set write was refused or failed (a document this run did not read, or the vault); nothing replaced; aborting" >&2
+        exit 1
+      }
       reg_back="$(bao kv get -mount=af -field=password "$REG_COPY" 2>/dev/null)" || {
         echo "registry copy af/${REG_COPY} cannot be read back after the write; aborting" >&2
         exit 1
@@ -506,13 +532,13 @@ data:
         echo "registry copy af/${REG_COPY} read back differs from its source; aborting" >&2
         exit 1
       }
-      if [ "$copy_state" = present ]; then
-        echo "registry copy af/${REG_COPY} password: differed from its source; rewritten"
-      else
-        echo "registry copy af/${REG_COPY} password: absent; written"
-      fi
+      case "$copy_state" in
+        present) echo "registry copy af/${REG_COPY} password: differed from its source; rewritten (${reg_write})" ;;
+        deleted) echo "registry copy af/${REG_COPY} password: current version ${reg_cv} deleted or destroyed; written as a new version (${reg_write})" ;;
+        *) echo "registry copy af/${REG_COPY} password: absent; written (${reg_write})" ;;
+      esac
     fi
-    unset reg_src reg_copy reg_back want_digest
+    unset reg_src reg_copy reg_back reg_cv reg_write want_digest
     echo "workbricks-c1 provisioning complete"
 ---
 apiVersion: batch/v1

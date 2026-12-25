@@ -170,8 +170,12 @@ spec:
   policyName: workbricks-release-no-sa-token-secrets
   validationActions: ["Deny"]
 ---
-# ClusterSecretStores are cluster-scoped: a namespaceSelector never skips them, so this one policy sees
-# both the namespaced stores here and every ClusterSecretStore.
+# ClusterSecretStores and ClusterGenerators are cluster-scoped: a namespaceSelector never skips them, so
+# this one policy sees both the namespaced objects here and every ClusterSecretStore and ClusterGenerator
+# in the cluster. Both cluster kinds come only from Flux (none exists today): either can ask External
+# Secrets for a token of a ServiceAccount in another namespace and send it to an endpoint it names, on
+# more provider and generator paths than a policy can list (ESO v2.7.0 has dozens), so the rule is by
+# author, not by path. The three listed paths are still refused even from Flux.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -189,9 +193,21 @@ spec:
         apiVersions: ["*"]
         operations: ["CREATE", "UPDATE"]
         resources: ["secretstores", "externalsecrets", "pushsecrets", "clustersecretstores"]
+      - apiGroups: ["generators.external-secrets.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["clustergenerators"]
   variables:
     - name: user
       expression: "request.userInfo.username"
+    - name: clusterKind
+      expression: "request.kind.kind in ['ClusterSecretStore', 'ClusterGenerator']"
+    - name: fromFlux
+      expression: >-
+        variables.user == 'system:serviceaccount:flux-system:kustomize-controller' ||
+        (request.operation == 'UPDATE' && variables.user in [
+          'system:serviceaccount:external-secrets:external-secrets',
+          'system:serviceaccount:kube-system:generic-garbage-collector'])
     # The namespaces of the ServiceAccounts a ClusterSecretStore asks a token for, on the three paths
     # that hand the token to an endpoint the store itself names: the vault provider's kubernetes and
     # jwt logins, and the kubernetes provider. (A ref without a namespace resolves in the namespace of
@@ -216,13 +232,10 @@ spec:
          has(object.spec.provider.kubernetes.auth.serviceAccount.namespace) ?
          [object.spec.provider.kubernetes.auth.serviceAccount.namespace] : [])
   validations:
-    - expression: >-
-        request.kind.kind == 'ClusterSecretStore' ||
-        variables.user == 'system:serviceaccount:flux-system:kustomize-controller' ||
-        (request.operation == 'UPDATE' && variables.user in [
-          'system:serviceaccount:external-secrets:external-secrets',
-          'system:serviceaccount:kube-system:generic-garbage-collector'])
+    - expression: "variables.clusterKind || variables.fromFlux"
       message: "SecretStores, ExternalSecrets and PushSecrets in workbricks-release come only from Flux."
+    - expression: "!variables.clusterKind || variables.fromFlux"
+      message: "ClusterSecretStores and ClusterGenerators come only from Flux: either can ask a token for a workbricks-release ServiceAccount on a path this policy does not list."
     - expression: >-
         request.kind.kind != 'ClusterSecretStore' || !variables.saNamespaces.exists(n, n == 'workbricks-release')
       message: "No ClusterSecretStore may name a workbricks-release ServiceAccount."
