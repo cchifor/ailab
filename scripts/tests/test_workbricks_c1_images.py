@@ -717,13 +717,40 @@ class Runner(unittest.TestCase):
         by = {c["id"]: c for c in result["cases"]}
         self.assertEqual(by["adm"]["status"], "skip")
         self.assertEqual(by["ok"]["status"], "skip")
-        # The signed helper became the unsigned image: no longer isolated, but its reason is still checked (the
-        # policy's rule order reports the case's own rule first), so another rule's refusal fails it.
-        self.assertEqual((by["init"]["status"], by["init"]["isolated"]), ("pass", False))
-        self.assertEqual(rc, 0)
+        # The signed helper became the unsigned image: no longer isolated. Its ordinary container alone draws the
+        # same signature refusal, so the init container's check is not shown: unproven (a skip), never a pass.
+        self.assertEqual((by["init"]["status"], by["init"]["isolated"], by["init"]["reason"]), ("skip", False, "signature"))
+        self.assertIn("signature unprovable", by["init"]["why"])
+        self.assertIn("signed helper", by["init"]["why"])
+        self.assertEqual((rc, result["ok"], result["reasons_unproven"]), (0, True, ["init"]))
+        # Without --check-reasons too: the stand-in's own refusal proves nothing about the subject.
+        rc, result, _ = self.run_cases(cases, {"wbimg-tag": DENY("digest"), "wbimg-init": DENY("signature")},
+                                       images=images)
+        self.assertEqual((rc, result["cases"][3]["status"], result["reasons_unproven"]), (0, "skip", ["init"]))
+        # Nor does a rule the runner cannot name.
+        unknown = (400, {"message": f"{HOOK}Policy workbricks-c1-images failed: another message"})
+        rc, result, _ = self.run_cases(cases, {"wbimg-tag": DENY("digest"), "wbimg-init": unknown}, images=images)
+        self.assertEqual((rc, result["cases"][3]["status"], result["cases"][3]["outcome"]), (0, "skip", "kyverno"))
+        # Nor the stand-in's own missing manifest, when the runner declares it unserved.
+        unserved = dict(images, unserved=["unsigned"])
+        rc, result, _ = self.run_cases(cases, {"wbimg-tag": DENY("digest"), "wbimg-init": missing_for(images["unsigned"])},
+                                       images=unserved)
+        self.assertEqual((rc, result["cases"][3]["status"], result["cases"][3]["reason"]), (0, "skip", "missing-image"))
+        # Another rule's refusal still fails it.
         rc, result, _ = self.run_cases(cases, {"wbimg-tag": DENY("digest"), "wbimg-init": DENY("digest")},
                                        images=images, extra=["--check-reasons"])
         self.assertEqual((rc, {c["id"]: c for c in result["cases"]}["init"]["status"]), (1, "fail"))
+        # A reason the stand-in cannot draw (a foreign init container's digest rule) is still the subject's: a pass.
+        foreign = {"id": "init", "as": "reconciler", "op": "create", "kind": "CronJob", "containers": ["signed"],
+                   "initContainers": ["foreign"], "expect": "kyverno", "reason": "digest"}
+        rc, result, _ = self.run_cases([cases[0], foreign], {"wbimg-tag": DENY("digest"), "wbimg-init": DENY("digest")},
+                                       images=dict(images, foreign="f/b@sha256:" + "0" * 64), extra=["--check-reasons"])
+        self.assertEqual((rc, result["cases"][1]["status"], result["cases"][1]["isolated"]), (0, "pass", False))
+        # With a signed helper the case is isolated and passes on its own reason.
+        rc, result, _ = self.run_cases(cases, {"wbimg-tag": DENY("digest"), "wbimg-init": DENY("signature"),
+                                               "wbimg-ok": (201, {})},
+                                       images=dict(images, signed="r/s@sha256:" + "1" * 64), extra=["--check-reasons"])
+        self.assertEqual((rc, result["cases"][3]["status"], result["cases"][3]["isolated"]), (0, "pass", True))
 
     def test_set_image_without_a_target_is_skipped_not_passed(self):
         cases = [{"id": "tag", "as": "reconciler", "op": "create", "kind": "Deployment", "containers": ["tag"],
@@ -1132,6 +1159,19 @@ class LiveGate(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(gate.main(["--revision", REV, "--repo", "/repo"], runner=runner), 1)
             self.assertEqual(gate.main(["--revision", "main", "--repo", "/repo"], runner=runner), 1)
+
+    def test_an_empty_or_malformed_require_pass_is_a_usage_error(self):
+        # `--require-pass "$UNSET"` must not turn into no required case (and no Deny-mode check) and print OK.
+        gate, calls = load_live_gate(), []
+        for bad in ("", ",", ",,", "unsigned-digest,", ",unsigned-digest", "unsigned-digest,,daemonset-unsigned",
+                    " unsigned-digest", "unsigned-digest daemonset-unsigned"):
+            err = io.StringIO()
+            with self.subTest(bad=bad), contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as cm:
+                    gate.main(["--revision", REV, "--repo", "/repo", "--require-pass", bad], runner=calls.append)
+                self.assertEqual(cm.exception.code, 2)
+                self.assertIn("--require-pass", err.getvalue())
+        self.assertEqual(calls, [])  # refused before reading the cluster or the repository
 
     def test_the_revisions_files_are_the_ones_the_generator_mounts(self):
         # The policy lives in policy/, apart from the other three: each file is read from the generator's own path.
