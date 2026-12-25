@@ -149,8 +149,12 @@ building a new escrow, not recovering the old one. The new set is staged and ver
    with the `RECIPIENT` of the nightly OpenBao snapshot (`security/openbao/raft-snapshot.yaml`; the script test
    fails while the two differ). Snapshots taken before the merge stay encrypted to the old identity: keep it.
    Merge it the same day. Until it merges, every nightly snapshot (00:30Z) is encrypted to the old identity, which after
-   a lost passphrase nobody can open. The first snapshot run after the merge proves the new recipient by its own envelope
-   check: its log has no `FAIL the envelope's recipients are not exactly the pinned one`, and the job succeeds.
+   a lost passphrase nobody can open. Do not wait for 00:30Z: once Flux has applied the merge (the CronJob's script
+   shows the new `RECIPIENT`), run one snapshot at once with
+   `kubectl --context admin@ai -n openbao create job --from=cronjob/openbao-snapshot openbao-snapshot-rekey-<date>`.
+   That run proves the new recipient by its own envelope check: its log has no
+   `FAIL the envelope's recipients are not exactly the pinned one`, and the job succeeds. If it fails, the recipient
+   is wrong; fix it before the next 00:30Z run.
    Until it merges, every `mk-bundle.py` run needs `ESCROW_REKEY=1`, and `try-pass.py` FAILS on the new identity
    unless run with `ESCROW_REPO_IDENTITY_SHA256=` empty (its NO MATCH is then UNCONFIRMED).
 10. Delete the superseded folders only after the owner has test-opened the new escrow, and with the owner's OK.
@@ -159,8 +163,9 @@ History:
 - 2026-12-19 10:49Z: created.
 - 2026-12-19 13:47Z: re-keyed after the first passphrase was lost.
 - 2026-12-22 07:26Z: re-keyed after the second passphrase was lost (bundle tier0-20261222T072647Z; the 12-19 and 12-21 sets moved to `superseded-20261219T134742Z/` and `superseded-20261219T134742Z-unverified/`).
-  Its step 9 PR (#2603) stayed open until 2026-12-25. The nightly snapshots from 2026-12-23 until that merge are
-  encrypted to the 12-19 identity, whose passphrase is lost, so the escrow cannot open them. The 12-22 bundle holds a
+  Its step 9 PR (#2603) was not merged the same day. Every nightly snapshot from 2026-12-23 up to the first snapshot
+  run that passes its envelope check on the new recipient is encrypted to the 12-19 identity, whose passphrase is
+  lost, so the escrow cannot open them. The 12-22 bundle holds a
   raft snapshot of its own. The owner has not yet test-opened the 12-22 escrow (step 10).
 
 ## Recover
