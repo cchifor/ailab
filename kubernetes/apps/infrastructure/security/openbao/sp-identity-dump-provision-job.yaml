@@ -1,0 +1,198 @@
+# The OpenBao side of the encrypted nightly dumps of hosted SpecPulse's identity database (specpulse-hosted/identity/
+# pg-dump-cronjob.yaml and pg-open-cronjob.yaml). sops wraps each dump's data key with a transit key that never leaves
+# OpenBao, so nothing secret is made, stored or logged here:
+#   * transit key `sp-identity-dump`   aes256-gcm96, not exportable, no plaintext backup, deletion not allowed. Created
+#                                      if absent, then read back; never changed.
+#   * policy + Kubernetes auth role `sp-identity-dump-encrypt`   `update` on transit/encrypt/sp-identity-dump, for the
+#                                      ServiceAccount sp-identity-pg-dump: the nightly dump. It cannot open a dump.
+#   * policy + Kubernetes auth role `sp-identity-dump-decrypt`   `update` on transit/decrypt/sp-identity-dump, for the
+#                                      ServiceAccount sp-identity-pg-open: the drill and the restore.
+#   Both roles: namespace specpulse-hosted only, a 30-minute batch token without the `default` policy.
+#
+# `update` and not `create`: with `create`, an encrypt call for a missing key would make one.
+#
+# As relay-image-signing-provision-job.yaml, which has the reasons: the breakglass token; the transit/ mount is
+# workbricks-c1-provision-job.yaml's, and this Job refuses to run without it; every deciding field of a role is written,
+# the empty ones too, because a role write keeps what it omits. Removing this file undoes nothing.
+#
+# A WIPE REPLACES THE KEY: docs/runbooks/openbao-recovery.md, the TRANSIT row of this key.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openbao-sp-identity-dump-provision-script
+  namespace: openbao
+  labels:
+    app.kubernetes.io/name: openbao-sp-identity-dump-provision
+    app.kubernetes.io/component: bootstrap
+    app.kubernetes.io/part-of: specpulse-hosted
+data:
+  provision.sh: |
+    #!/bin/sh
+    # Nothing here is credential material: policies and public key metadata only.
+    set -eu
+    bao token lookup >/dev/null
+    key=sp-identity-dump
+
+    # The mount: there, and of the right type, before anything is written.
+    mount="$(bao read -format=json sys/mounts/transit)" || {
+      echo "transit/ is absent (workbricks-c1-provision-job.yaml enables it); nothing written" >&2
+      exit 1
+    }
+    echo "$mount" | grep -q '"type": "transit"' || {
+      echo "REFUSING: transit/ is not a transit engine; nothing written" >&2
+      exit 1
+    }
+
+    # Drift guard, for both policies before the first write. On a change, accept the outgoing form here as well: see
+    # THE MAINTENANCE RULE in relay-budget-provision-job.yaml.
+    normalise() {
+      sed -e 's/^[[:space:]]*#.*$//' | tr -d '[:space:]'
+    }
+    desired() {
+      echo "path\"transit/$1/$key\"{capabilities=[\"update\"]}"
+    }
+    policies="$(bao policy list -format=json)"
+    for op in encrypt decrypt; do
+      if echo "$policies" | grep -q "\"$key-$op\""; then
+        previous="$(bao policy read "$key-$op")"
+        [ "$(printf '%s\n' "$previous" | normalise)" = "$(desired "$op")" ] || {
+          echo "REFUSING: policy $key-$op differs from the reviewed form; nothing written. It is now:" >&2
+          printf '%s\n' "$previous" >&2
+          exit 1
+        }
+      fi
+    done
+
+    # The key. Creating one that exists changes nothing.
+    bao write -f "transit/keys/$key" type=aes256-gcm96 exportable=false allow_plaintext_backup=false >/dev/null
+    kj="$(bao read -format=json "transit/keys/$key")"
+    for want in '"type": "aes256-gcm96"' '"exportable": false' '"allow_plaintext_backup": false' \
+      '"deletion_allowed": false' '"derived": false'; do
+      echo "$kj" | grep -qF "$want" || {
+        echo "REFUSING: transit key $key exists without $want: an operator must decide" >&2
+        exit 1
+      }
+    done
+    echo "transit key $key present: not exportable, no plaintext backup, deletion not allowed"
+
+    bao policy write sp-identity-dump-encrypt - <<'EOF'
+    path "transit/encrypt/sp-identity-dump" { capabilities = ["update"] }
+    EOF
+    bao policy write sp-identity-dump-decrypt - <<'EOF'
+    path "transit/decrypt/sp-identity-dump" { capabilities = ["update"] }
+    EOF
+
+    for op in encrypt decrypt; do
+      name="$key-$op"
+      case "$op" in encrypt) sa=sp-identity-pg-dump ;; decrypt) sa=sp-identity-pg-open ;; esac
+      written="$(bao policy read "$name")"
+      [ "$(printf '%s\n' "$written" | normalise)" = "$(desired "$op")" ] || {
+        echo "policy $name failed verification" >&2
+        exit 1
+      }
+      role="auth/kubernetes/role/$name"
+      bao write "$role" \
+        bound_service_account_names="$sa" \
+        bound_service_account_namespaces=specpulse-hosted \
+        bound_service_account_namespace_selector="" \
+        audience="" \
+        token_bound_cidrs="" \
+        token_policies="$name" \
+        token_ttl=30m \
+        token_max_ttl=30m \
+        token_explicit_max_ttl=0 \
+        token_period=0 \
+        token_num_uses=0 \
+        token_type=batch \
+        token_no_default_policy=true \
+        alias_name_source=serviceaccount_uid
+      # One whitespace-free document. An empty audience is left out of it, so that one is checked for its absence.
+      rj="$(bao read -format=json "$role" | tr -d '[:space:]')"
+      for want in "\"token_policies\":[\"$name\"]" "\"bound_service_account_names\":[\"$sa\"]" \
+        '"bound_service_account_namespaces":["specpulse-hosted"]' '"bound_service_account_namespace_selector":""' \
+        '"token_bound_cidrs":[]' '"token_ttl":1800' '"token_max_ttl":1800' '"token_period":0' \
+        '"token_type":"batch"' '"token_no_default_policy":true'; do
+        echo "$rj" | grep -qF "$want" || {
+          echo "$role does not read back $want" >&2
+          exit 1
+        }
+      done
+      if echo "$rj" | grep -q '"audience":"[^"]'; then
+        echo "$role still carries an audience" >&2
+        exit 1
+      fi
+      echo "policy and role $name verified: $sa of specpulse-hosted, $op only"
+    done
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: openbao-sp-identity-dump-provision
+  namespace: openbao
+  annotations:
+    # WEDGE GUARD -- same rationale as the other provision Jobs (2026-07-28 immutable-Job outage).
+    kustomize.toolkit.fluxcd.io/force: "enabled"
+  labels:
+    app.kubernetes.io/name: openbao-sp-identity-dump-provision
+    app.kubernetes.io/component: bootstrap
+    app.kubernetes.io/part-of: specpulse-hosted
+spec:
+  backoffLimit: 6
+  # Reaped after a day, which is also how this re-runs: Flux re-applies the reaped Job, so a policy
+  # change in git converges within a day without anyone running `bao` by hand.
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: openbao-sp-identity-dump-provision
+        app.kubernetes.io/component: bootstrap
+        app.kubernetes.io/part-of: specpulse-hosted
+    spec:
+      restartPolicy: OnFailure
+      enableServiceLinks: false
+      automountServiceAccountToken: false # talks only to the OpenBao API, never to kube-apiserver
+      securityContext:
+        # uid 100 / gid 1000 is the `openbao` user baked into the image, NUMERIC because a NAMED
+        # image user cannot satisfy runAsNonRoot.
+        runAsNonRoot: true
+        runAsUser: 100
+        runAsGroup: 1000
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: provision
+          # Official OpenBao image (bao CLI + busybox sh), the same pin as the sibling provision
+          # Jobs: the server's MINOR (renovate.json holds the CLI to 2.6.x).
+          image: quay.io/openbao/openbao:2.6.6
+          command: ["/bin/sh", "/scripts/provision.sh"]
+          env:
+            # The headless per-pod name, not the `openbao` Service: a pod that is up but sealed
+            # fails with a real error rather than a DNS miss.
+            - { name: BAO_ADDR, value: "https://openbao-0.openbao-internal.openbao.svc.cluster.local:8200" }
+            - { name: BAO_CACERT, value: "/tls/ca.crt" }
+            - name: BAO_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: openbao-breakglass-token
+                  key: root_token # the live Secret carries no `token` key
+                  optional: false
+          volumeMounts:
+            - { name: tls, mountPath: /tls, readOnly: true }
+            - { name: script, mountPath: /scripts, readOnly: true }
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { cpu: 250m, memory: 128Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+            readOnlyRootFilesystem: true
+            seccompProfile: { type: RuntimeDefault }
+      volumes:
+        - name: tls
+          secret:
+            secretName: openbao-tls
+            items:
+              - { key: ca.crt, path: ca.crt }
+        - name: script
+          configMap:
+            name: openbao-sp-identity-dump-provision-script
+            defaultMode: 0555
