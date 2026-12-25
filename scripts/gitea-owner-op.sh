@@ -27,15 +27,15 @@
 # {"data": <the value>}, the shape of Gitea's Actions secret PUTs, and the value comes from the script's STDIN,
 # never from a file, an argument, --var or the environment:
 #   sops -d --extract '["key"]' file.sops.yaml | scripts/gitea-owner-op.sh OPS_FILE --var ... --execute
-# It is read ONCE, after the ops file is validated and before the mint, and held in a shell variable. One trailing
-# newline is stripped. An empty value, one over 64 KiB, and one with a NUL, a CR or bytes that are not UTF-8 are
-# refused (exit 2, nothing called). --execute refuses a terminal as stdin (typing would echo the value); a dry run
+# It is read ONCE, after the ops file is validated and before the mint, and held in a shell variable that is never
+# exported (see `set +a` below). One trailing newline is stripped. An empty value, one over 64 KiB, one with a NUL,
+# a CR or bytes that are not UTF-8, and one whose JSON body would need a curl config line over 100000 bytes (curl
+# before 8.2.0 reads no longer line; plain characters fit up to 64 KiB) are refused (exit 2, nothing called). --execute refuses a terminal as stdin (typing would echo the value); a dry run
 # reads stdin like --execute does and prints "stdin-secret: N bytes read", except from a terminal, where it would
 # only wait for typing: it says so and reads nothing (any other stdin is read to its end, like a filter's; pipe a
 # placeholder, `printf x |`, to check an ops file without the value). The JSON body is built in memory and reaches
 # curl in a config on its STDIN (`-K -`, with the token header): never a file, an argument or the environment. That
-# call's response stays in memory too, and an error snippet has the value (raw or JSON-escaped) replaced before it
-# is cut to 300 bytes, as the token is.
+# call's response stays in memory too, bounded to 1 MiB (more counts as HTTP 000).
 #
 # With --execute:
 #   - the token is named `owner-op-<ops file name>-<--var values, by NAME>-<utc>-<8 random hex>`. The random part
@@ -50,7 +50,8 @@
 #     that times out has an UNKNOWN outcome (the command may still finish in the pod after kubectl is killed): the
 #     token is deleted by name, and the run exits 5 so the delete is checked again;
 #   - the calls run in order and STOP at the first status outside EXPECTED_CODES: its status and the first 300
-#     bytes of its body are printed, the remaining calls are not made;
+#     bytes of its body are printed, the remaining calls are not made. Every copy of the token, then of a
+#     stdin-secret value (raw, or JSON-escaped), is replaced in the body BEFORE that cut;
 #   - responses go to a private temp dir that is removed on exit (nothing is written to the current directory),
 #     except a stdin-secret call's, which stays in memory;
 #   - a trap on EXIT/INT/TERM/HUP deletes the token by name on the infra-pg primary, proves it dead (gone from
@@ -63,6 +64,12 @@
 #   scripts/gitea-owner-op.sh scripts/owner-ops/repository-template-settings.ops --execute
 set -uo pipefail
 set +x # never trace: a traced assignment would print the token
+# Never export: a plain assignment keeps an export attribute the caller's environment gave the name (`TOKEN`,
+# `SECRET` ...), and allexport (an inherited SHELLOPTS) exports every assignment. Either would hand the owner token
+# or the stdin-secret value to every child process. So: no allexport, and every name that holds one is unset
+# (which drops the attribute) before its first assignment.
+set +a
+unset TOKEN SECRET SECRET_LEN SECRET_CFG RESP_CODE RESP_BODY resp
 
 ORIGIN="https://git.chifor.me/api/v1"
 OWNER="chifor"
@@ -119,32 +126,30 @@ owner_call() {
 
 # owner_secret_call METHOD PATH: owner_call for the stdin-secret line. The token header AND the body travel in a
 # curl config on stdin (-K -; SECRET_CFG holds its data-binary line, built in memory), so neither is an argument,
-# a file or an environment variable. The response stays in memory as well: no -o, the body on curl's stdout and the
-# status after the last newline. Run in THIS shell (not in $(...)): it sets RESP_CODE ("000" on a transport
-# failure) and RESP_BODY.
+# a file or an environment variable (printf is a bash builtin: no process, no argv). The response stays in memory as
+# well: no -o; the helper's `cap` reads curl's stdout (the body, then the status after the last newline) up to
+# 1 MiB, refuses more, and prints the status first. Run in THIS shell (not in $(...)): it sets RESP_CODE ("000" on
+# a transport failure or an oversized response) and RESP_BODY.
 owner_secret_call() {
   local resp
   RESP_CODE=000; RESP_BODY=""
   { [ -n "$EXECUTE" ] && [ -n "$SECRET_CFG" ]; } || stop 4 "internal error: a stdin-secret call without --execute or a value"
   if resp=$(printf 'header = "Authorization: token %s"\n%s\n' "$TOKEN" "$SECRET_CFG" |
     curl -q --proto '=https' --max-redirs 0 --connect-timeout 10 --max-time 60 -sS -w '\n%{http_code}' \
-      -X "$1" -H 'Content-Type: application/json' -K - "$ORIGIN$2"); then
-    RESP_CODE=${resp##*$'\n'}
-    RESP_BODY=${resp%$'\n'*}
+      -X "$1" -H 'Content-Type: application/json' -K - "$ORIGIN$2" | "$PY" "$WORK/secret.py" cap); then
+    RESP_CODE=${resp:0:3}
+    RESP_BODY=${resp:4}
   fi
   resp=""
   [[ "$RESP_CODE" =~ ^[0-9]{3}$ ]] || RESP_CODE=000
 }
 
-# show_body: a response body (stdin) as one line of at most 300 bytes, for an error message. With a stdin-secret
-# value loaded, every copy of it (raw, or JSON-escaped as Python or Go would write it) is replaced BEFORE the cut,
-# so no part of a copy can survive it; the value reaches the helper on a pipe.
+# show_body: a response body (stdin) as one line of at most 300 bytes, for an error message. Every copy of the owner
+# token, then of the stdin-secret value (raw, or JSON-escaped as Python or Go would write it), is replaced BEFORE
+# the cut, so no part of a copy survives it, and the token first, so a value that occurs inside the token cannot
+# break the token's match. Both reach the helper on a pipe, each with its length in bytes.
 show_body() {
-  if [ -n "$SECRET" ]; then
-    { printf '%s\n%s' "$SECRET_LEN" "$SECRET"; cat; } | "$PY" "$WORK/secret.py" scrub
-  else
-    head -c 300 | tr '\r\n\t' '   '
-  fi
+  { printf '%s\n%s%s\n%s' "${#TOKEN}" "$TOKEN" "$SECRET_LEN" "$SECRET"; cat; } | "$PY" "$WORK/secret.py" scrub
 }
 
 psql_gitea() { kube -n databases exec -i "$DB_POD" -c postgres -- psql -U postgres -d gitea -tA -v ON_ERROR_STOP=1 -f -; }
@@ -410,18 +415,27 @@ for op in plan:
     print("OP\t" + "\t".join(str(x) for x in op))
 PY
 
-# The stdin-secret helper (code only: the value only ever reaches it on a pipe, never as an argument or a file).
+# The stdin-secret helper (code only: the value and the token only ever reach it on a pipe, never as an argument
+# or a file).
 #   read   stdin = the script's stdin. Checks the value and prints "<length in bytes>\n<value>"; exit 2 if refused.
-#   config stdin = the value. Prints the curl config line that sends {"data": value} as the body.
-#   scrub  stdin = "<length>\n<value><response body>". Prints the body with every copy of the value replaced, then
-#          cut to 300 bytes on one line.
+#   config stdin = the value. Prints the curl config line that sends {"data": value} as the body; exit 2 if that
+#          line is longer than every curl reads.
+#   cap    stdin = curl's stdout (the body, "\n", the status). Prints "<status>\n<body>"; exit 3 when the body is
+#          over 1 MiB or no status ends it (the call then counts as HTTP 000).
+#   scrub  stdin = "<token length>\n<token><value length>\n<value><response body>". Prints the body with every copy
+#          of the token, then of the value, replaced, then cut to 300 bytes on one line.
 cat > "$WORK/secret.py" <<'PY'
-import json, sys
+import json, re, sys
 
 MAX = 64 * 1024
+# curl before 8.2.0 reads a config line of at most 100 KiB (tool_parsecfg.c MAX_CONFIG_LINE_LENGTH; 10 MiB since
+# 8.2.0). A longer one fails the -K read (7.88.1: exit 26, nothing sent; older releases may only warn and send no
+# body). Stay under it on every curl: refuse before the mint.
+CFG_LINE_MAX = 100000
+RESP_MAX = 1024 * 1024
 PLACEHOLDER = b"<stdin secret>"
 mode = sys.argv[1]
-src = sys.stdin.buffer.read(MAX + 2) if mode == "read" else sys.stdin.buffer.read()
+inp = sys.stdin.buffer
 
 
 def refuse(msg):
@@ -430,6 +444,7 @@ def refuse(msg):
 
 
 if mode == "read":
+    src = inp.read(MAX + 2)
     raw = src[:-1] if src.endswith(b"\n") else src  # one trailing newline, as `echo` or a file would add
     if not raw:
         refuse("the value on stdin is empty")
@@ -445,27 +460,58 @@ if mode == "read":
         refuse("the value is not UTF-8, so a JSON string cannot carry it")
     sys.stdout.buffer.write(b"%d\n" % len(raw) + raw)
 elif mode == "config":
-    # json.dumps escapes every control and non-ASCII character, so the line is printable ASCII; curl's config
-    # syntax then needs only \ and " escaped inside the quotes.
-    body = json.dumps({"data": src.decode("utf-8")})
+    # json.dumps escapes every control and non-ASCII character, so the line is printable ASCII (nothing a Windows
+    # text-mode stdin could change, such as a CR or a ^Z); curl's config syntax then needs only \ and " escaped.
+    body = json.dumps({"data": inp.read().decode("utf-8")})
     quoted = body.replace("\\", "\\\\").replace('"', '\\"')
-    sys.stdout.buffer.write(b'data-binary = "' + quoted.encode("ascii") + b'"\n')
+    line = b'data-binary = "' + quoted.encode("ascii") + b'"\n'
+    if len(line) > CFG_LINE_MAX:
+        refuse(f"its JSON body needs a curl config line of {len(line)} bytes, over the {CFG_LINE_MAX} bytes every "
+               "curl reads (64 KiB of plain characters fit; quotes, backslashes, control and non-ASCII characters "
+               "take 4 to 7 bytes each)")
+    sys.stdout.buffer.write(line)
+elif mode == "cap":
+    data = inp.read(RESP_MAX + 5)
+    body, sep, code = data.rpartition(b"\n")
+    if len(data) > RESP_MAX + 4:
+        sys.stderr.write(f"  the response is over {RESP_MAX} bytes: refused, the call counts as HTTP 000\n")
+        sys.exit(3)
+    if not sep or not re.fullmatch(rb"[0-9]{3}", code):
+        sys.exit(3)
+    sys.stdout.buffer.write(code + b"\n" + body)
 elif mode == "scrub":
-    n, _, rest = src.partition(b"\n")
-    value, body = rest[:int(n)], rest[int(n):]
-    text = value.decode("utf-8")
-    forms = {value}
-    for ascii_only in (True, False):
-        esc = json.dumps(text, ensure_ascii=ascii_only)[1:-1]
-        forms.add(esc.encode("utf-8"))
-        # Go's encoding/json (Gitea) also escapes <, >, & and U+2028/U+2029
-        for a, b in (("<", "\\u003c"), (">", "\\u003e"), ("&", "\\u0026"), ("\u2028", "\\u2028"),
-                     ("\u2029", "\\u2029")):
-            esc = esc.replace(a, b)
-        forms.add(esc.encode("utf-8"))
-    for form in sorted(forms, key=len, reverse=True):
-        body = body.replace(form, PLACEHOLDER)
-    sys.stdout.buffer.write(body[:300].translate(bytes.maketrans(b"\r\n\t", b"   ")))
+    token = inp.read(int(inp.readline()))
+    value = inp.read(int(inp.readline()))
+    body = inp.read(RESP_MAX)
+    needles = [(token, b"<owner token>")] if token else []  # the token FIRST
+    if value:
+        text = value.decode("utf-8")
+        forms = {value}
+        for ascii_only in (True, False):
+            esc = json.dumps(text, ensure_ascii=ascii_only)[1:-1]
+            forms.add(esc.encode("utf-8"))
+            # Go's encoding/json (Gitea) also escapes <, >, & and U+2028/U+2029
+            for a, b in (("<", "\\u003c"), (">", "\\u003e"), ("&", "\\u0026"), ("\u2028", "\\u2028"),
+                         ("\u2029", "\\u2029")):
+                esc = esc.replace(a, b)
+            forms.add(esc.encode("utf-8"))
+        needles += [(f, PLACEHOLDER) for f in sorted(forms, key=len, reverse=True)]
+    # Replace in order over the text that is left: a placeholder is never searched again, so a later, shorter
+    # needle cannot match inside it or across it.
+    segments = [body]
+    for needle, mark in needles:
+        out = []
+        for s in segments:
+            if isinstance(s, tuple):
+                out.append(s)
+                continue
+            for k, piece in enumerate(s.split(needle)):
+                if k:
+                    out.append((mark,))
+                out.append(piece)
+        segments = out
+    shown = b"".join(s[0] if isinstance(s, tuple) else s for s in segments)
+    sys.stdout.buffer.write(shown[:300].translate(bytes.maketrans(b"\r\n\t", b"   ")))
 else:
     sys.exit(f"secret.py: unknown mode {mode}")
 PY
@@ -507,7 +553,8 @@ if [ "$NSECRET" -eq 1 ]; then
     SECRET_LEN=${SECRET%%$'\n'*}
     SECRET=${SECRET#*$'\n'}
     { [[ "$SECRET_LEN" =~ ^[1-9][0-9]*$ ]] && [ -n "$SECRET" ]; } || stop 2 "internal error: the stdin-secret helper printed no value"
-    SECRET_CFG=$(printf '%s' "$SECRET" | "$PY" "$WORK/secret.py" config) || stop 2 "internal error: the stdin-secret body could not be built"
+    # printf is a bash builtin: the value goes into the pipe without a process or an argv of its own
+    SECRET_CFG=$(printf '%s' "$SECRET" | "$PY" "$WORK/secret.py" config) || stop 2 "stdin-secret: the value on stdin is refused; nothing called"
     SECRET_NOTE="stdin-secret: $SECRET_LEN bytes read"
   fi
 fi
@@ -569,7 +616,7 @@ for ((i = 0; i < N; i++)); do
       else
         snippet=$(show_body < "$out")
       fi
-      snippet=${snippet//"$TOKEN"/<owner token>}
+      snippet=${snippet//"$TOKEN"/<owner token>} # a second guard: show_body replaced it before the cut
       left=""
       [ $((i + 1)) -lt "$N" ] && left="; calls $((i + 2))..$N not made"
       stop 4 "$((i + 1))/$N ${M[$i]} ${P[$i]} -> HTTP $code, expected ${X[$i]}: $snippet$left" ;;

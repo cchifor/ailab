@@ -12,8 +12,10 @@ and kubectl append to one shared event log, so the tests can prove:
   - the token never appears in an argv, stdout or stderr, and no file is left in the cwd or the temp dir;
   - a stdin-secret value reaches the request body exactly, on curl's stdin (a `-K -` config), and is never in an
     argv, an environment, stdout, stderr or any file the script can write: every fake scans the script's temp dir,
-    its cwd, the ops dir and (on Linux) every process's cmdline and environ while it runs. A bad value, a second
-    stdin-secret line and a terminal under --execute are refused before any mint; an echo is scrubbed.
+    its cwd, the ops dir and (on Linux) every process's cmdline and environ while it runs, also when the caller's
+    environment exports the script's variable names or allexport. A bad value, a second stdin-secret line and a
+    terminal under --execute are refused before any mint; an echo is scrubbed, and the token is replaced first and
+    before the 300-byte cut (on every call); the in-memory response is bounded.
 
 SAFETY (2026-10-07 incident: a hand-made "guard" PATH was split at a drive colon and a live run merged a PR):
 every run first proves that bash resolves kubectl and curl to the fakes, and aborts with FakesNotFirst otherwise,
@@ -185,7 +187,8 @@ STATE_HELPERS = textwrap.dedent("""\
                         event(f"LEAK {tool} file {os.path.relpath(p, root)}")
         if os.path.isdir("/proc"):
             for pid in os.listdir("/proc"):
-                if not pid.isdigit():
+                # not this fake itself: respond.py gets the token header in its environment by design (FAKE_HEADERS)
+                if not pid.isdigit() or pid == str(os.getpid()):
                     continue
                 for what in ("cmdline", "environ"):
                     try:
@@ -269,7 +272,9 @@ RESPOND_PY = STATE_HELPERS + textwrap.dedent("""\
         reply(401, {"message": "invalid token"})
     code, obj = SC.get("responses", {}).get(f"{method} {path}", [404, {"message": "not here"}])
     if obj == "ECHO_TOKEN":
-        obj = {"message": "rejected header: Authorization: token " + tok}
+        obj = SC.get("echo_prefix", "") + json.dumps({"message": "rejected header: Authorization: token " + tok})
+    if obj == "BIG":  # an error body far over the script's 1 MiB bound for a response held in memory
+        obj = "B" * (2 * 1024 * 1024)
     if obj == "ECHO_SECRET":
         v = json.loads(body)["data"]
         go = json.dumps(v, ensure_ascii=False)[1:-1]
@@ -965,9 +970,9 @@ class GiteaOwnerOpTest(unittest.TestCase):
                 self.assertIn("delete from access_token where", r.stderr)
 
     # -- stdin-secret: the value comes from stdin and goes only into the request body ---------------------------
-    def secret_scenario(self, responses=None, **kw):
-        """The emulator answers the secret PUT, and every fake scans for the value while it runs."""
-        self.scenario(responses=responses or {f"PUT {SECRET_PATH}": [201, ""]}, needles=[LEAK],
+    def secret_scenario(self, responses=None, needles=(LEAK,), **kw):
+        """The emulator answers the secret PUT, and every fake scans for the value (NEEDLES) while it runs."""
+        self.scenario(responses=responses or {f"PUT {SECRET_PATH}": [201, ""]}, needles=list(needles),
                       scan_roots=[self.tmpdir, self.cwd, self.ops], **kw)
 
     def assert_secret_nowhere(self, r, scanned=True):
@@ -1063,6 +1068,8 @@ class GiteaOwnerOpTest(unittest.TestCase):
             (b"fake-secret\x00x\n", "a NUL byte"),
             (b"fake-secret\r\n", "a CR"),
             (b"fake-secret\xff\n", "not UTF-8"),
+            # 20000 bytes, but each one a 7-byte escape: over the config line every curl reads
+            (b"\x01" * 20000, "over the 100000 bytes"),
         )
         for value, message in cases:
             with self.subTest(message=message, size=len(value)):
@@ -1112,6 +1119,58 @@ class GiteaOwnerOpTest(unittest.TestCase):
                 self.assert_secret_nowhere(r)
                 self.assert_no_token_in_argv_or_output(r)
 
+    def test_an_inherited_export_attribute_never_carries_the_secret_or_the_token(self):
+        # A plain assignment keeps an export attribute the caller's environment gave a name, and allexport (from an
+        # inherited SHELLOPTS) exports every assignment: either would hand the value to every child process.
+        token = "c0ffee01".ljust(40, "e")  # the first token the fake kubectl mints
+        names = ("TOKEN", "SECRET", "SECRET_LEN", "SECRET_CFG", "RESP_BODY", "RESP_CODE", "resp")
+        for label, extra, needles in (("exported names", {n: "" for n in names}, (LEAK, token)),
+                                      ("allexport", {"SHELLOPTS": "allexport"}, (LEAK,))):
+            with self.subTest(label):
+                self.tearDown()
+                self.setUp()
+                self.secret_scenario(needles=needles)
+                r = self.run_script(SECRET_SET, *SECRET_ARGS, stdin=self.secret_input(), env_extra=extra)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assert_secret_nowhere(r)
+                self.assert_no_token_in_argv_or_output(r)
+
+    def test_the_token_is_scrubbed_before_the_value_and_before_the_cut(self):
+        # (1) A value inside the token (here "ee") must not break the token's match; (2) a token across byte 300
+        # must not leave its first characters behind. On the plain path too (renovate-onboard, no stdin-secret).
+        token_start = "c0ff"  # the fake tokens are c0ffee01eee...: no other output holds this
+        echo = {"PUT /repos/cchifor/relay/collaborators/renovate-bot": [400, "ECHO_TOKEN"]}
+        cases = (
+            ("value inside the token", SECRET_SET, SECRET_ARGS, {f"PUT {SECRET_PATH}": [400, "ECHO_TOKEN"]}, "",
+             b"ee\n"),
+            ("value inside the token, across the cut", SECRET_SET, SECRET_ARGS,
+             {f"PUT {SECRET_PATH}": [400, "ECHO_TOKEN"]}, "X" * 230, b"ee\n"),
+            ("plain call, token across the cut", RENOVATE, ("--var", "REPO=relay"), echo, "X" * 230, None),
+        )
+        for label, ops, args, responses, prefix, stdin in cases:
+            with self.subTest(label):
+                self.tearDown()
+                self.setUp()
+                self.scenario(responses=responses, echo_prefix=prefix)
+                r = self.run_script(ops, *args, stdin=stdin)
+                self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+                self.assertNotIn(token_start, r.stdout + r.stderr)
+                self.assertIn("<owner tok", r.stderr)
+                self.assertEqual(self.deletes(), [self.mints()[0][0]])
+                self.assert_no_token_in_argv_or_output(r)
+
+    def test_an_oversized_response_to_the_secret_call_is_refused_and_the_token_deleted(self):
+        # held in memory, so bounded: a 2 MiB error body must not grow the shell, and counts as a failed call
+        self.secret_scenario({f"PUT {SECRET_PATH}": [400, "BIG"]})
+        r = self.run_script(SECRET_SET, *SECRET_ARGS, stdin=self.secret_input())
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn("the response is over 1048576 bytes", r.stderr)
+        self.assertIn(f"1/1 PUT {SECRET_PATH} -> HTTP 000", r.stderr)
+        self.assertNotIn("B" * 400, r.stdout + r.stderr)
+        self.assertEqual(self.deletes(), [self.mints()[0][0]])
+        self.assertIn("next use -> HTTP 401", r.stdout)
+        self.assert_secret_nowhere(r)
+
     def test_a_stalled_or_failed_secret_call_ends_and_the_token_is_deleted(self):
         for answer in ("STALL", "EXIT7"):
             with self.subTest(answer):
@@ -1158,8 +1217,9 @@ class GiteaOwnerOpTest(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()}
         token = "c0ffee".ljust(40, "e")  # a fake, for the local server only
         try:
-            # FAKE_SECRET, and the worst cases at the 64 KiB cap: every byte becomes an escape, up to 7 bytes long
-            for value in (FAKE_SECRET, "\u00fc" * 32768, "\\" * 65536, '"' * 65536, "\x01" * 65536):
+            # FAKE_SECRET; 64 KiB of plain characters; and escape-heavy values just under the 100000-byte config line
+            # (each character becomes an escape of 4 to 7 bytes), the longest line curl before 8.2.0 still reads
+            for value in (FAKE_SECRET, "a" * 65536, "\u00fc" * 14000, "\\" * 24000, '"' * 24000, "\x01" * 14000):
                 with self.subTest(value=value[:12], size=len(value.encode("utf-8"))):
                     cfg = subprocess.run([sys.executable, hp, "config"], input=value.encode("utf-8"),
                                          capture_output=True, check=True, timeout=60).stdout

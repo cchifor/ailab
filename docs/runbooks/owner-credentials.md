@@ -396,13 +396,18 @@ also goes into the token's name (which the run prints and the database keeps unt
 value allows only `[A-Za-z0-9._-]`. So the line's body field is `stdin-secret`:
 
 - the body is `{"data": <value>}`, and the value is the script's stdin, read ONCE, after the ops file is validated
-  and before the mint. One trailing newline is stripped. An empty value, one over 64 KiB, and one with a NUL, a CR
-  or bytes that are not UTF-8 are refused (exit 2, nothing called). Only `PUT`, `POST` and `PATCH` take it, and at
-  most one such line per ops file;
+  and before the mint. One trailing newline is stripped. These are refused (exit 2, nothing called): an empty
+  value; one over 64 KiB; one with a NUL, a CR or bytes that are not UTF-8; and one whose JSON body would need a curl
+  config line over 100000 bytes. curl before 8.2.0 reads no longer line, and 7.88.1 fails the whole call on one.
+  Plain characters fit up to 64 KiB; quotes, backslashes, control and non-ASCII characters take 4 to 7 bytes each.
+  Only `PUT`, `POST` and `PATCH` take it, and at most one such line per ops file;
 - the JSON body is built in memory and reaches curl in a config on its stdin (`-K -`), together with the token
-  header: never a file, an argument or the environment. That call's response stays in memory too, and an error
-  snippet has every copy of the value (raw, or JSON-escaped) replaced by `<stdin secret>` before it is cut to 300
-  bytes;
+  header: never a file, an argument or the environment. The script never exports: it runs `set +a` and unsets every
+  name that holds the token or the value, since a plain assignment keeps an export attribute inherited from the
+  caller. That call's response stays in memory too, bounded to 1 MiB (more counts as HTTP 000);
+- an error snippet, for every call, has every copy of the token and then of the value (raw, or JSON-escaped)
+  replaced (`<owner token>`, `<stdin secret>`) before it is cut to 300 bytes. Replacing the token first means a
+  value that occurs inside the token cannot break the token's match;
 - `--execute` refuses a terminal as stdin (typing would echo the value): pipe it in. A dry run reads and checks a
   piped value like `--execute` does and prints `stdin-secret: <N> bytes read`, so the dry run also proves the
   pipeline delivers a value (an empty one exits 2). From a terminal the dry run reads nothing, since a read would
@@ -425,8 +430,8 @@ they run.
   every kubectl call runs under coreutils `timeout` (60 s; it refuses to mint without a working one). A mint that
   times out has an unknown outcome: the token is deleted by name and the run exits 5, so check the delete. It
   stops at the first status the line does not expect, prints that status and the first 300 bytes of the body
-  (never the token), and makes no further call. Responses stay in a private temp directory that is removed on exit
-  (a `stdin-secret` call's response stays in memory).
+  (never the token: it is replaced before the cut), and makes no further call. Responses stay in a private temp
+  directory that is removed on exit (a `stdin-secret` call's response stays in memory).
 - Revocation is the same trap as in `gitea-owner-merge.sh`: delete by name on the infra-pg primary (looked up
   again at revocation, in case of a failover), prove the 401, and list the tokens `chifor` still holds.
 
