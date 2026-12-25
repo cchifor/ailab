@@ -323,7 +323,9 @@ class PlacementPolicyTest(unittest.TestCase):
         classes = {d["metadata"]["name"]: d for d in
                    docs(ROOT / "kubernetes/apps/infrastructure/agentforge-runtimeclasses/runtimeclasses.yaml")}
         scheduling = classes["gvisor"]["scheduling"]
-        self.assertEqual(scheduling["nodeSelector"], {"ailab.io/agent-pool": "true", "ailab.io/runtime-gvisor": "true"})
+        # extensions.talos.dev/gvisor: the gVisor hold (ailab#2700, test_gvisor_holds.py), a fixed gVisor build only.
+        self.assertEqual(scheduling["nodeSelector"], {"ailab.io/agent-pool": "true", "ailab.io/runtime-gvisor": "true",
+                                                      "extensions.talos.dev/gvisor": "20261207.1"})
         self.assertEqual(scheduling["tolerations"], [
             {"key": "dedicated", "operator": "Equal", "value": "agent", "effect": "NoSchedule"}])
 

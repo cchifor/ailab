@@ -47,9 +47,17 @@ handler: runsc
 scheduling:
   # ailab.io/runtime-gvisor: only the pool nodes with the gvisor extension AND user namespaces
   # enabled (runsc's gofer needs them), both from the same talos.tf patch as the kata label.
+  # extensions.talos.dev/gvisor: the gVisor hold (decision record ailab#2700). Talos writes the label
+  # from the installed extension; no node matches until talos-agent-node-3 runs the fixed gVisor
+  # (20261207.1, shipped with Talos v1.15.0); every later gVisor change bumps this in a reviewed PR.
+  # On 2026-12-25 22:05Z talos-agent-node-3 carried 20260831.0, so a new gvisor pod stays Pending until
+  # that node is upgraded, and the hold then lifts itself. ailab.io/runtime-gvisor stays
+  # the capability selector; this is a version gate on top of it (talos.tf says why the version label
+  # is not the capability selector: its value changes on every upgrade, which is the point here).
   nodeSelector:
     ailab.io/agent-pool: "true"
     ailab.io/runtime-gvisor: "true"
+    extensions.talos.dev/gvisor: "20261207.1"
   tolerations:
     - key: dedicated
       operator: Equal

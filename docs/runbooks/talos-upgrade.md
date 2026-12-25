@@ -24,6 +24,7 @@ Where the cluster can go next, and what blocks it: issue #1197 ("Kubernetes 1.36
   (`docs/runbooks/relay-worker-capacity.md`). A kubelet-only restart (step 6) leaves running VMs alone.
   The wrapper upgrades it with its own LIVE schematic (`talosctl get extensions`), which
   `talos-schematics.yaml` records as `relay_workers` (`8e8827b5…`, gvisor + qemu-guest-agent).
+- **An upgrade that moves gVisor bumps the RuntimeClass pin in the same change** (`extensions.talos.dev/gvisor` in the `gvisor` class, `kubernetes/apps/infrastructure/agentforge-runtimeclasses/`; ailab#2700), and the relay hold (`relay-gvisor-unpatched-hold`) is lifted only by a reviewed PR after relay-worker-1's v1.15.0 gates pass.
 - **Adjacent minors only**, for Talos and for Kubernetes (`talosctl upgrade-k8s`, one minor per run,
   exactly one `-n <cp>`). Check the support matrix first: Talos 1.14 supports Kubernetes 1.33+.
 - **One control plane at a time.** Between CPs: etcd 3/3 (`talosctl etcd status`) and every CNPG

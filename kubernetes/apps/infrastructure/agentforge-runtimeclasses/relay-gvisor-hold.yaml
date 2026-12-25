@@ -1,0 +1,48 @@
+# The relay-gvisor hold (decision record ailab#2700, https://git.chifor.me/cchifor/ailab/issues/2700).
+# relay-worker-1 runs gVisor 20260831.0 until its Talos v1.15.0 upgrade (gVisor 20261207.1). The
+# relay-gvisor RuntimeClass is tofu's (kubernetes/infra/agent-nodes/relay-workers.tf), not Flux's, so it
+# is not pinned to a gVisor build like the gvisor class next door; this policy refuses every new Pod
+# that names it instead.
+#   * CREATE only: a Pod's spec.runtimeClassName is immutable, so no UPDATE can give a Pod the class.
+#     The pods resource only, not its subresources (binding, eviction, status, ephemeralcontainers).
+#   * failurePolicy Fail, and the matchCondition's has() guard is MANDATORY: without it
+#     `object.spec.runtimeClassName` is an evaluation error on every Pod that sets no runtimeClassName,
+#     and Fail would turn that error into a refusal of all Pod creation cluster-wide. With the guard a
+#     Pod without the field is simply not matched (the same guard as agent-sandbox-placement's).
+#   * kube-system and flux-system are never matched, so a fault here cannot stop the cluster's own
+#     Pods or Flux, which is what would apply the fix.
+# Not prune-disabled, on purpose: the lift is a reviewed PR that deletes this file (and its kustomization
+# entry) after relay-worker-1's v1.15.0 gates pass, and Flux prunes it. Running Pods are not affected.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: relay-gvisor-unpatched-hold
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: [kube-system, flux-system]
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE]
+        resources: [pods]
+  matchConditions:
+    - name: runtime-class-is-relay-gvisor
+      expression: "has(object.spec.runtimeClassName) && object.spec.runtimeClassName == 'relay-gvisor'"
+  validations:
+    - expression: "false"
+      message: >-
+        The relay-gvisor RuntimeClass is on hold (ailab#2700): relay-worker-1 runs gVisor 20260831.0 until
+        its Talos v1.15.0 upgrade. A reviewed PR lifts this hold after the v1.15.0 gates pass.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: relay-gvisor-unpatched-hold
+spec:
+  policyName: relay-gvisor-unpatched-hold
+  validationActions: [Deny]
