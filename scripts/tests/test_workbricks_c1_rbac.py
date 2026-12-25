@@ -39,6 +39,15 @@ CHART_CLUSTER_ROLE = [
 SANDBOX_RUNTIME_ONLY = {("agents.x-k8s.io", "sandboxes"), ("cilium.io", "ciliumnetworkpolicies"),
                         ("", "pods/log"), ("", "pods/proxy")}
 WRITE_VERBS = {"create", "update", "patch", "delete", "deletecollection", "*"}
+# ALL the cell's CiliumNetworkPolicies, operator-owned (cilium-policies.yaml); the cell's deployment carries none.
+KUBE_API_EGRESS = {"toEntities": ["kube-apiserver"],
+                   "toPorts": [{"ports": [{"port": "6443", "protocol": "TCP"}, {"port": "443", "protocol": "TCP"}]}]}
+CILIUM_POLICIES = {
+    ("workbricks-c1-sandbox", "cell-default-deny"): {"endpointSelector": {}, "ingress": [{}], "egress": [{}]},
+    ("workbricks-c1", "sandbox-kube-apiserver"): {
+        "endpointSelector": {"matchLabels": {"app.kubernetes.io/name": "sandbox"}}, "egress": [KUBE_API_EGRESS]},
+    ("workbricks-c1-data", "kube-apiserver"): {"endpointSelector": {}, "egress": [KUBE_API_EGRESS]},
+}
 
 
 def objects() -> dict:
@@ -50,6 +59,26 @@ def objects() -> dict:
                 assert key not in found, key
                 found[key] = doc
     return found
+
+
+def unit_objects() -> list[dict]:
+    """Every object of the kustomization's resources (its generators add only the openbao-ca ConfigMaps)."""
+    kustomization = yaml.safe_load((TREE / "kustomization.yaml").read_text(encoding="utf-8"))
+    return [d for resource in kustomization["resources"]
+            for d in yaml.safe_load_all((TREE / resource).read_text(encoding="utf-8")) if d]
+
+
+def bound_rules(found: dict, subject: dict, namespace: str | None) -> list[dict]:
+    """Every rule `subject` holds in `namespace` (None: cluster-wide) through the bindings in `found`."""
+    rules = []
+    for (kind, ns, _), binding in found.items():
+        if kind not in ("RoleBinding", "ClusterRoleBinding") or not binds(binding, subject):
+            continue
+        if kind == "RoleBinding" and ns != namespace:
+            continue
+        ref = binding["roleRef"]
+        rules += found[(ref["kind"], ns if ref["kind"] == "Role" else None, ref["name"])]["rules"]
+    return rules
 
 
 def holds(rules: list[dict], group: str, resource: str, verb: str, name: str | None = None) -> bool:
@@ -105,16 +134,7 @@ class ReconcilerTest(unittest.TestCase):
 
     def rules_bound_to(self, subject: dict, namespace: str | None) -> list[dict]:
         """Every rule `subject` holds in `namespace` (None: cluster-wide) through this tree's bindings."""
-        rules = []
-        for (kind, ns, _), binding in self.objects.items():
-            if kind not in ("RoleBinding", "ClusterRoleBinding") or not binds(binding, subject):
-                continue
-            if kind == "RoleBinding" and ns != namespace:
-                continue
-            ref = binding["roleRef"]
-            role = self.objects[(ref["kind"], ns if ref["kind"] == "Role" else None, ref["name"])]
-            rules += role["rules"]
-        return rules
+        return bound_rules(self.objects, subject, namespace)
 
     def test_reconciler_holds_the_chart_instance_role_in_the_instance_namespace(self):
         """The superset escalation prevention demands: the deployer ClusterRole (bound there) plus the runtime Role
@@ -224,6 +244,45 @@ class ReconcilerTest(unittest.TestCase):
                     self.assertNotIn("*", rule["resources"], name)
                     self.assertFalse([r for r in rule["resources"] if r.startswith("*/")], name)
                     self.assertNotIn("*", rule["apiGroups"], name)
+
+
+class CellCiliumPoliciesTest(unittest.TestCase):
+    """The operator ships ALL the cell's CiliumNetworkPolicies, and the cell cannot change them."""
+
+    def setUp(self):
+        self.objects = unit_objects()
+        self.policies = {(d["metadata"]["namespace"], d["metadata"]["name"]): d
+                         for d in self.objects if d["kind"] == "CiliumNetworkPolicy"}
+
+    def test_the_operator_unit_ships_exactly_these_three_specs(self):
+        self.assertEqual({key: policy["spec"] for key, policy in self.policies.items()}, CILIUM_POLICIES)
+        self.assertEqual([d for d in self.objects if d["kind"] == "CiliumClusterwideNetworkPolicy"], [])
+        for key, policy in self.policies.items():
+            self.assertEqual(policy["apiVersion"], "cilium.io/v2", key)
+            self.assertEqual(policy["metadata"]["labels"],
+                             {"workbricks/cell": "c1", "workbricks/operator-owned": "true"}, key)
+            # Pruned like the other operator objects (only the namespaces opt out).
+            self.assertNotIn("kustomize.toolkit.fluxcd.io/prune", policy["metadata"].get("annotations") or {}, key)
+
+    def test_the_default_deny_passes_the_sandbox_backends_check(self):
+        # packages/sandbox-cluster-backend/src/network.rs default_deny_present: it exists and selects every endpoint.
+        deny = self.policies[(INSTANCES, "cell-default-deny")]
+        self.assertEqual(deny["spec"]["endpointSelector"], {})
+
+    def test_the_operator_unit_applies_this_tree(self):
+        unit = yaml.safe_load((ROOT / "kubernetes/apps/clusters/ai/workbricks-c1-operator.yaml").read_text(
+            encoding="utf-8"))
+        self.assertEqual(unit["spec"]["path"], "./" + str(TREE.relative_to(ROOT)))
+        self.assertIs(unit["spec"]["prune"], True)
+
+    def test_the_reconciler_can_neither_write_nor_delete_any_of_them(self):
+        found = objects()
+        for namespace, name in CILIUM_POLICIES:
+            rules = bound_rules(found, RECONCILER, namespace)
+            for verb in ("create", "update", "patch", "delete", "deletecollection"):
+                self.assertFalse(holds(rules, "cilium.io", "ciliumnetworkpolicies", verb, name),
+                                 (namespace, name, verb))
+        self.assertEqual(bound_rules(found, RECONCILER, None), [])
 
 
 class SandboxClusterReaderTest(unittest.TestCase):

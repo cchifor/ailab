@@ -13,7 +13,7 @@
 #        per-instance policies are networking.k8s.io NetworkPolicies (the deployer ClusterRole). The
 #        reconciler holds NO write verb on any cilium.io kind, so the cell can neither delete nor override
 #        the default deny, nor add a Cilium-only allow (toEntities, toFQDNs, toCIDR) for sandbox pods. The
-#        policy itself is operator-owned and is not created by this file;
+#        policy, like every CiliumNetworkPolicy of the cell, is operator-owned: cilium-policies.yaml;
 #      - pods/log get and pods/proxy create: the instance pods' logs and HTTP probes.
 #    The Role and its binding are operator-owned (cell-admission-guards.yaml): the unit, which may
 #    write Roles in its namespaces, cannot change or delete them.
