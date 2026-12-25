@@ -27,7 +27,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import test_specpulse_hosted_identity as base  # noqa: E402  (a module import: its TestCases are not re-run here)
 
 ROOT = base.REPO / "kubernetes/apps/specpulse-hosted"
-LAYERS = ("identity", "install", "app", "dump-drill")
+LAYERS = ("identity", "install", "app")
 # The standalone's build: SpecPulse main 993cb0d5, digest prefix b437c5ec (cchifor/specpulse#208, #219, #207, #196, #222
 # and #199 to #202; workspace migrations to 0038, the only new one, and identity migrations to 0002, as before).
 # The install Job keeps its original digest, 1a3ff73e (the build of specpulse commit 00da414).
@@ -421,8 +421,7 @@ class Phase2(unittest.TestCase):
     def test_secret_ownership_and_prune_protection(self):
         names = {layer: [d["metadata"]["name"] for d in objs if d["kind"] == "Secret"]
                  for layer, objs in self.by_layer.items()}
-        self.assertEqual(names, {"identity": [INSTALL], "install": [KEYS], "app": [GOOGLE, MCP],
-                                 "dump-drill": []})
+        self.assertEqual(names, {"identity": [INSTALL], "install": [KEYS], "app": [GOOGLE, MCP]})
         for name in (INSTALL, KEYS, GOOGLE, MCP):
             self.assertEqual(self.find("Secret", name)["metadata"]["annotations"][base.PRUNE], "disabled", name)
 

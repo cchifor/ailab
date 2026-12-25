@@ -126,8 +126,6 @@ EXPECTED_LOCAL_PATHS = frozenset(
         # 2026-12-14 - hosted SpecPulse, phase 2: the install Job (after identity) and the app (after install).
         "./kubernetes/apps/specpulse-hosted/install",
         "./kubernetes/apps/specpulse-hosted/app",
-        # Opens the nightly dumps of its identity database; nothing waits for it.
-        "./kubernetes/apps/specpulse-hosted/dump-drill",
     }
 )
 

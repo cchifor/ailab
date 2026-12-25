@@ -1,9 +1,0 @@
-apiVersion: kustomize.config.k8s.io/v1beta1
-kind: Kustomization
-# Opens the nightly dumps of the identity database (../identity/pg-dump-cronjob.yaml): the restore drill, and the load
-# of a real restore. Reconciled by the Flux Kustomization `specpulse-hosted-dump-drill`. A layer of its own, and nothing
-# waits for it: without OpenBao the ExternalSecret is not Ready, and that must never hold back the site.
-resources:
-  - r1-eso.yaml # the identity that opens the dumps, from OpenBao
-  - networkpolicies.yaml
-  - open-cronjob.yaml # the weekly drill, and by hand the load of a real restore

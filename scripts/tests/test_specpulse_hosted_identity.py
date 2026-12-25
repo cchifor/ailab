@@ -13,9 +13,8 @@ import yaml
 REPO = pathlib.Path(__file__).resolve().parents[2]
 IDENTITY = REPO / "kubernetes/apps/specpulse-hosted/identity"
 FLUX = REPO / "kubernetes/apps/clusters/ai/specpulse-hosted.yaml"
-DRILL = REPO / "kubernetes/apps/specpulse-hosted/dump-drill"
+OPENBAO = REPO / "kubernetes/apps/infrastructure/security/openbao"
 RUNBOOK = REPO / "docs/runbooks/specpulse-hosted.md"
-AGE_RECIPIENT = r"\Aage1[a-z0-9]{58}\Z"
 VELERO = REPO / "kubernetes/apps/backup/velero/helmrelease.yaml"
 PRUNE = "kustomize.toolkit.fluxcd.io/prune"
 
@@ -214,17 +213,21 @@ class IdentityLayer(unittest.TestCase):
         self.assertEqual(deny["podSelector"], {})
         self.assertEqual(sorted(deny["policyTypes"]), ["Egress", "Ingress"])
 
-    def test_the_database_admits_the_dump_on_5432_only_and_the_dump_reaches_nothing_else(self):
-        spec = self.find("CronJob", "sp-identity-pg-dump")["spec"]["jobTemplate"]["spec"]["template"]
-        name = {"app.kubernetes.io/name": "sp-identity-pg-dump"}
-        self.assertEqual(spec["metadata"]["labels"], name)
-        grant = self.find("NetworkPolicy", "sp-identity-pg-from-dump")["spec"]
-        self.assertEqual(grant["podSelector"]["matchLabels"], {"cnpg.io/cluster": "sp-identity-pg"})
-        self.assertEqual(grant["ingress"], [{"from": [{"podSelector": {"matchLabels": name}}],
-                                             "ports": [{"protocol": "TCP", "port": 5432}]}])
-        self.assertEqual(ingress_grants_to([d for _, d in self.objs], name), [])
-        egress = self.find("NetworkPolicy", "sp-identity-pg-dump")["spec"]["egress"]
-        self.assertEqual([p["port"] for r in egress for p in r["ports"]], [53, 53, 5432])
+    def test_the_database_admits_the_dump_and_the_drill_on_5432_only_and_they_reach_openbao(self):
+        for job, grant in (("sp-identity-pg-dump", "sp-identity-pg-from-dump"),
+                           ("sp-identity-pg-open", "sp-identity-pg-from-open")):
+            spec = self.find("CronJob", job)["spec"]["jobTemplate"]["spec"]["template"]
+            name = {"app.kubernetes.io/name": job}
+            self.assertEqual(spec["metadata"]["labels"], name)
+            grant = self.find("NetworkPolicy", grant)["spec"]
+            self.assertEqual(grant["podSelector"]["matchLabels"], {"cnpg.io/cluster": "sp-identity-pg"})
+            self.assertEqual(grant["ingress"], [{"from": [{"podSelector": {"matchLabels": name}}],
+                                                 "ports": [{"protocol": "TCP", "port": 5432}]}])
+            self.assertEqual(ingress_grants_to([d for _, d in self.objs], name), [])
+            egress = self.find("NetworkPolicy", job)["spec"]["egress"]
+            self.assertEqual([p["port"] for r in egress for p in r["ports"]], [53, 53, 5432, 8200])
+            self.assertEqual(egress[2]["to"][0]["namespaceSelector"]["matchLabels"],
+                             {"kubernetes.io/metadata.name": "openbao"})
 
     def test_velero_takes_the_dumps_volume_of_this_namespace_and_nothing_else(self):
         """The daily and the weekly leave the namespace out; the one schedule that names it selects the dumps' holder by
@@ -271,54 +274,65 @@ class IdentityLayer(unittest.TestCase):
 
 
 class IdentityDumpEncryption(unittest.TestCase):
-    """The nightly dump reaches its volume as ciphertext only, for the two recipients in Git, and only the drill layer
-    holds what opens it."""
+    """The nightly dump reaches its volume as ciphertext only, for OpenBao's transit key and the owner's escrow key. One
+    ServiceAccount may only encrypt, the other only decrypt."""
 
     def setUp(self):
-        docs = [d for _, d in objects()[1]]
-        self.recipients = next(d for d in docs if d["metadata"]["name"] == "sp-identity-pg-dump-recipients")["data"]
-        self.dump = next(d for d in docs if d["kind"] == "CronJob")["spec"]["jobTemplate"]["spec"]["template"]["spec"]
-        self.drill = [d for res in load(DRILL / "kustomization.yaml")[0]["resources"] for d in load(DRILL / res)]
-        self.open = next(d for d in self.drill if d["kind"] == "CronJob")["spec"]
-        self.secret = next(d for d in self.drill if d["kind"] == "ExternalSecret")["spec"]
+        self.docs = [d for _, d in objects()[1]]
+        jobs = {d["metadata"]["name"]: d["spec"] for d in self.docs if d["kind"] == "CronJob"}
+        self.open = jobs["sp-identity-pg-open"]
+        self.dump, self.drill = (jobs[n]["jobTemplate"]["spec"]["template"]["spec"]
+                                 for n in ("sp-identity-pg-dump", "sp-identity-pg-open"))
 
-    # --- not known yet. These two FAIL until it is in Git, and so hold back the merge. ---
-    def test_the_recipient_r1_is_set(self):
-        self.assertRegex(self.recipients["r1"], AGE_RECIPIENT,
-                         "the recipient R1 is not set: put the last line of the log of the Job "
-                         "openbao/openbao-sp-identity-dump-provision into "
-                         "kubernetes/apps/specpulse-hosted/identity/pg-dump-recipients.yaml, key r1")
-        self.assertNotEqual(self.recipients["r1"], self.recipients["r2"])
-
-    def test_the_age_image_is_set(self):
-        image = self.dump["initContainers"][0]["image"]
-        self.assertNotIn("0" * 64, image, "the age image is not set: put its digest into pg-dump-cronjob.yaml and "
-                                          "dump-drill/open-cronjob.yaml")
-
-    # --- what holds with or without them ---
-    def test_r2_is_the_owner_escrow(self):
+    def test_the_two_keys_of_a_dump(self):
+        env = {e["name"]: e.get("value") for e in self.dump["containers"][0]["env"]}
+        self.assertEqual(env["TRANSIT_KEY"],
+                         "https://openbao.openbao.svc.cluster.local:8200/v1/transit/keys/sp-identity-dump")
         want = (REPO / "scripts/escrow/recipient.txt").read_text(encoding="utf-8").strip()
-        self.assertRegex(want, AGE_RECIPIENT)
-        self.assertEqual(self.recipients["r2"], want)
+        self.assertRegex(want, r"\Aage1[a-z0-9]{58}\Z")
+        self.assertEqual(env["ESCROW"], want)
 
-    def test_every_byte_of_a_dump_goes_through_age_before_the_volume(self):
+    def test_each_job_logs_in_with_its_own_role(self):
+        # openbao/sp-identity-dump-provision-job.yaml makes the roles, one that encrypts only and one that decrypts
+        # only. Its test pins the same names.
+        accounts = {d["metadata"]["name"]: d for d in self.docs if d["kind"] == "ServiceAccount"}
+        for pod, account, role in ((self.dump, "sp-identity-pg-dump", "sp-identity-dump-encrypt"),
+                                   (self.drill, "sp-identity-pg-open", "sp-identity-dump-decrypt")):
+            self.assertEqual(pod["serviceAccountName"], account)
+            self.assertIs(accounts[account]["automountServiceAccountToken"], False)
+            self.assertIs(pod["automountServiceAccountToken"], False)
+            login = next(c for c in pod["initContainers"] if c["name"] == "login")
+            self.assertIn(f" role={role} ", login["args"][0])
+            holders = [c["name"] for c in pod["initContainers"] + pod["containers"]
+                       if "sa-token" in [m["name"] for m in c["volumeMounts"]]]
+            self.assertEqual(holders, ["login"])
+            token = next(v for v in pod["volumes"] if v["name"] == "openbao-token")
+            self.assertEqual(token["emptyDir"]["medium"], "Memory")
+
+    def test_the_images_are_the_repository_s_pins(self):
+        sops = next(c for c in self.dump["initContainers"] if c["name"] == "sops")["image"]
+        self.assertRegex(sops, r"@sha256:[0-9a-f]{64}\Z")
+        self.assertIn(sops, (OPENBAO / "raft-snapshot.yaml").read_text(encoding="utf-8"))
+        self.assertEqual([c["image"] for c in self.dump["initContainers"] + self.dump["containers"]],
+                         [c["image"] for c in self.drill["initContainers"] + self.drill["containers"]])
+
+    def test_the_ca_is_openbao_s(self):
+        ca = next(d for d in self.docs if d["metadata"]["name"] == "openbao-ca")["data"]["ca.crt"]
+        want = REPO / "ansible/roles/openbao_agent/files/ailab-root-ca.crt"
+        self.assertEqual(ca.split(), want.read_text(encoding="utf-8").split())
+
+    def test_every_byte_of_a_dump_is_encrypted_before_the_volume(self):
         script = self.dump["containers"][0]["args"][0]
         code = [ln.strip() for ln in script.splitlines() if not ln.strip().startswith("#")]
         for tool in ("pg_dump ", "pg_dumpall "):
             lines = [ln for ln in code if ln.startswith(tool)]
             self.assertEqual(len(lines), 1, tool)
-            self.assertRegex(lines[0], r'\| seal "\$STAGE/[^"]+\.age"$')
+            self.assertRegex(lines[0], r'\| seal "\$STAGE/[^"]+\.sops"$')
             self.assertNotRegex(lines[0], r" -f |--file")
-        self.assertIn('/tools/age -r "$R1" -r "$R2" > "$1"', code)
+        self.assertIn('/tools/sops encrypt --hc-vault-transit "$TRANSIT_KEY" --age "$ESCROW" --input-type binary \\',
+                      code)
         written = [ln for ln in code if ("> \"$STAGE" in ln or "> \"$FINAL" in ln)]
         self.assertEqual(written, ['date -u +%Y-%m-%dT%H:%M:%SZ > "$STAGE/COMPLETE"'])
-
-    def test_the_dump_job_cannot_open_what_it_wrote(self):
-        self.assertNotIn("secret", [k for v in self.dump["volumes"] for k in v])
-        refs = {e["valueFrom"]["secretKeyRef"]["name"] for e in self.dump["containers"][0]["env"] if "valueFrom" in e}
-        self.assertEqual(refs, {"sp-identity-pg-app"})
-        names = {d["metadata"]["name"] for _, d in objects()[1]}
-        self.assertNotIn("sp-identity-dump-r1", names)
 
     def test_the_drill_is_weekly_and_out_of_the_way_soon(self):
         self.assertEqual(self.open["schedule"], "30 23 * * 0")
@@ -329,29 +343,12 @@ class IdentityDumpEncryption(unittest.TestCase):
         self.assertIn("Monday 01:15 UTC", RUNBOOK.read_text(encoding="utf-8"))
 
     def test_the_drill_keeps_plaintext_in_memory(self):
-        spec = self.open["jobTemplate"]["spec"]["template"]["spec"]
-        volumes = {v["name"]: v for v in spec["volumes"]}
-        self.assertEqual(volumes["scratch"]["emptyDir"]["medium"], "Memory")
-        self.assertEqual(volumes["r1"]["secret"]["secretName"], self.secret["target"]["name"])
-        box = spec["containers"][0]
+        scratch = next(v for v in self.drill["volumes"] if v["name"] == "scratch")
+        self.assertEqual(scratch["emptyDir"]["medium"], "Memory")
+        box = self.drill["containers"][0]
         self.assertIs(box["securityContext"]["readOnlyRootFilesystem"], True)
-        writable = [m["name"] for m in box["volumeMounts"] if not m.get("readOnly")]
-        self.assertEqual(writable, ["scratch"])
-        self.assertEqual([e["name"] for e in box["env"]][:2], ["MODE", "DUMP"])
-        self.assertEqual(box["env"][0]["value"], "drill")
-        self.assertEqual(spec["initContainers"][0]["image"], self.dump["initContainers"][0]["image"])
-        self.assertEqual(box["image"], self.dump["containers"][0]["image"])
-
-    def test_r1_comes_from_openbao_and_never_travels_with_the_dumps(self):
-        # The other side, openbao/sp-identity-dump-provision-job.yaml, has a test that pins the same names.
-        store = next(d for d in self.drill if d["kind"] == "SecretStore")["spec"]["provider"]["vault"]
-        auth = store["auth"]["kubernetes"]
-        self.assertEqual((store["path"], auth["role"], auth["serviceAccountRef"]["name"]),
-                         ("af", "af-app-sp-identity-dump", "sp-identity-dump-eso"))
-        self.assertEqual([d["remoteRef"] for d in self.secret["data"]],
-                         [{"key": "specpulse-hosted/identity-dump", "property": "identity"}])
-        labels = self.secret["target"]["template"]["metadata"]["labels"]
-        self.assertEqual(labels["velero.io/exclude-from-backup"], "true")
+        self.assertEqual([m["name"] for m in box["volumeMounts"] if not m.get("readOnly")], ["scratch"])
+        self.assertEqual(box["env"][0], {"name": "MODE", "value": "drill"})
 
 
 if __name__ == "__main__":

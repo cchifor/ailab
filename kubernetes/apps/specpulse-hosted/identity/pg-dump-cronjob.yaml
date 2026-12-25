@@ -4,9 +4,13 @@
 # The claim, the holder and most of the script are apps/specpulse/pg-dump-cronjob.yaml's, which has the reasons: change
 # both. Different here: the encryption, the hours, the volume's size, and the sign that a database holds data.
 #
-# ENCRYPTED BEFORE THE VOLUME. A dump holds realm signing keys and client secrets. pg_dump goes through a pipe into age,
-# so neither the volume nor anything copied from it ever holds plaintext, and no temporary file does either. The
-# recipients are in pg-dump-recipients.yaml. The Job has no identity: it cannot open what it wrote (../dump-drill can).
+# ENCRYPTED BEFORE THE VOLUME. A dump holds realm signing keys and client secrets. pg_dump goes through a pipe into
+# sops, which works in memory, so neither the volume nor anything copied from it ever holds plaintext, and no temporary
+# file does either. sops gives every file a key of its own and wraps that key twice. Either one opens it:
+#   - OpenBao's transit key `sp-identity-dump`, which never leaves OpenBao. This Job's role may only encrypt with
+#     it, so it cannot open what it wrote. pg-open-cronjob.yaml's role may only decrypt.
+#   - the owner's escrow key (docs/runbooks/owner-escrow.md), for when OpenBao is lost.
+# So a dump needs OpenBao up and unsealed; without it the run fails and the older dumps stay.
 #
 # How the dumps leave the cluster: the daily and weekly Velero backups leave this namespace out, and keep doing so. A
 # schedule of its own (velero-specpulse-identity, backup/velero/helmrelease.yaml) takes the holder's pod, this claim and
@@ -89,6 +93,13 @@ spec:
           persistentVolumeClaim:
             claimName: sp-identity-pg-dumps
 ---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sp-identity-pg-dump # OpenBao's role sp-identity-dump-encrypt admits it
+  namespace: specpulse-hosted
+automountServiceAccountToken: false
+---
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -116,7 +127,8 @@ spec:
             backup.velero.io/backup-volumes-excludes: dumps # Velero reads the volume through the holder
         spec:
           restartPolicy: Never
-          automountServiceAccountToken: false
+          serviceAccountName: sp-identity-pg-dump
+          automountServiceAccountToken: false # one projected token, in the login container
           enableServiceLinks: false
           affinity:
             podAffinity:
@@ -133,20 +145,44 @@ spec:
             fsGroupChangePolicy: OnRootMismatch
             seccompProfile: { type: RuntimeDefault }
           initContainers:
-            # The server's image has pg_dump and no age. This one brings the static binary, so that the dump itself
-            # still runs in the server's own build. PLACEHOLDER digest: the image does not exist yet.
-            - name: age
-              image: registry.chifor.me/ailab/age@sha256:0000000000000000000000000000000000000000000000000000000000000000
-              command: ["cp", "/usr/local/bin/age", "/tools/age"]
+            # The server's image has pg_dump and no sops. This is the sops pin of raft-snapshot.yaml (3.10.2), a
+            # static binary, so that the dump itself still runs in the server's own build.
+            - name: sops
+              image: ghcr.io/getsops/sops@sha256:c004663671f8443f08bcff4ee2f292468c7ce0faff3098aa3955028cc0d66672
+              command: ["cp", "/usr/local/bin/sops", "/tools/sops"]
               resources:
                 requests: { cpu: 10m, memory: 16Mi }
-                limits: { memory: 32Mi }
+                limits: { memory: 64Mi }
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true
                 capabilities: { drop: ["ALL"] }
               volumeMounts:
                 - { name: tools, mountPath: /tools }
+            - name: login # the only container with the ServiceAccount's token; it leaves OpenBao's, for 30 minutes
+              image: quay.io/openbao/openbao:2.6.6 # the provision Jobs' pin
+              command: ["/bin/sh", "-ec"]
+              args:
+                - |
+                  umask 077
+                  bao write -field=token auth/kubernetes/login role=sp-identity-dump-encrypt \
+                    jwt=@/var/run/secrets/openbao/token > /openbao-token/token
+                  [ -s /openbao-token/token ]
+              env:
+                - { name: BAO_ADDR, value: "https://openbao.openbao.svc.cluster.local:8200" }
+                - { name: BAO_CACERT, value: /openbao-ca/ca.crt }
+                - { name: HOME, value: /openbao-token }
+              resources:
+                requests: { cpu: 10m, memory: 32Mi }
+                limits: { memory: 128Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: { drop: ["ALL"] }
+              volumeMounts:
+                - { name: openbao-token, mountPath: /openbao-token }
+                - { name: openbao-ca, mountPath: /openbao-ca, readOnly: true }
+                - { name: sa-token, mountPath: /var/run/secrets/openbao, readOnly: true }
           containers:
             - name: dump
               image: ghcr.io/cloudnative-pg/postgresql:17.11 # the server's own build: change it with cnpg.yaml
@@ -173,13 +209,15 @@ spec:
                     done | sort
                   }
                   free_mb() { df -Pm /dumps | awk 'NR==2{print $4}'; }
-                  # Standard input, encrypted, to the file $1. Without the identity only the outside can be checked:
-                  # age's first line, and one entry for each of the two recipients.
+                  # Standard input, encrypted, to the file $1. This Job cannot open it again. So only the outside is
+                  # checked: encrypted data, and exactly two wrapped keys, OpenBao's and the owner's.
                   seal() {
-                    /tools/age -r "$R1" -r "$R2" > "$1"
-                    if [ "$(head -c 21 "$1")" != age-encryption.org/v1 ] ||
-                      [ "$(head -n 5 "$1" | grep -ac '^-> X25519 ')" != 2 ]; then
-                      echo "FATAL: $1 is not an age file for two recipients"; return 1
+                    /tools/sops encrypt --hc-vault-transit "$TRANSIT_KEY" --age "$ESCROW" --input-type binary \
+                      --output-type json --filename-override dump > "$1"
+                    if ! grep -q '^."data": "ENC\[AES256_GCM,data:' "$1" || [ "$(grep -c '"enc": ' "$1")" != 2 ] ||
+                      [ "$(grep -cF "\"key_name\": \"${TRANSIT_KEY##*/}\"" "$1")" != 1 ] ||
+                      [ "$(grep -cF "\"recipient\": \"$ESCROW\"" "$1")" != 1 ]; then
+                      echo "FATAL: $1 is not a sops file for OpenBao and the owner"; return 1
                     fi
                   }
                   # What the drill compares: how many realms and clients the live database has. Nothing without tables.
@@ -191,14 +229,9 @@ spec:
                   }
                   sql() { psql -XAtq -v ON_ERROR_STOP=1 "$@" < /dev/null; }
 
-                  R1="$(cat /recipients/r1)"
-                  R2="$(cat /recipients/r2)"
-                  for r in "$R1" "$R2"; do
-                    if ! [[ "$r" =~ ^age1[a-z0-9]{58}$ ]]; then
-                      echo "FATAL: a recipient is not set (ConfigMap sp-identity-pg-dump-recipients), nothing started"
-                      exit 1
-                    fi
-                  done
+                  cd / # sops looks for a .sops.yaml upwards from here, and there is none
+                  VAULT_TOKEN="$(cat /openbao-token/token)" # sops knows OpenBao by Vault's names
+                  export VAULT_TOKEN VAULT_CACERT=/openbao-ca/ca.crt
 
                   # Every database that this role owns, asked from the server: a restore makes one with a new name, and
                   # it must be in the next dump without an edit here.
@@ -252,7 +285,7 @@ spec:
                   mkdir "$STAGE"
 
                   # Roles and their settings. No password is in it, which also is why no superuser is needed.
-                  pg_dumpall --globals-only --no-role-passwords | seal "$STAGE/globals.sql.age"
+                  pg_dumpall --globals-only --no-role-passwords | seal "$STAGE/globals.sql.sops"
 
                   while IFS= read -r db; do
                     # Nothing can read the dump once it is on the volume. So pg_restore reads all of it on the way,
@@ -262,18 +295,18 @@ spec:
                     mkfifo "$WORK/check"
                     pg_restore -f /dev/null < "$WORK/check" &
                     check=$!
-                    pg_dump -Fc -d "$db" < /dev/null | tee "$WORK/check" | seal "$STAGE/$db.dump.age"
+                    pg_dump -Fc -d "$db" < /dev/null | tee "$WORK/check" | seal "$STAGE/$db.dump.sops"
                     wait "$check"
                     rm "$WORK/check"
                     if [ "$db" = identity ]; then
                       AFTER="$(tally)"
-                      printf '%s\n' "$BEFORE" "$AFTER" | seal "$STAGE/counts.age"
+                      printf '%s\n' "$BEFORE" "$AFTER" | seal "$STAGE/counts.sops"
                     fi
-                    echo "    $db: $(stat -c %s "$STAGE/$db.dump.age") bytes, encrypted"
+                    echo "    $db: $(stat -c %s "$STAGE/$db.dump.sops") bytes, encrypted"
                   done <<< "$NAMES"
 
                   # Publish: checksums, the marker, then one rename.
-                  ( cd "$STAGE" && sha256sum ./*.age > SHA256SUMS )
+                  ( cd "$STAGE" && sha256sum ./*.sops > SHA256SUMS )
                   date -u +%Y-%m-%dT%H:%M:%SZ > "$STAGE/COMPLETE"
                   sync
                   mv -T "$STAGE" "$FINAL"
@@ -289,6 +322,11 @@ spec:
                   echo "    free after: $(free_mb) MiB"
                   echo "DUMP_OK ${FINAL}"
               env:
+                # Both are written into every dump: a later change here counts for new dumps only.
+                - name: TRANSIT_KEY
+                  value: https://openbao.openbao.svc.cluster.local:8200/v1/transit/keys/sp-identity-dump
+                # scripts/escrow/recipient.txt; a test compares them.
+                - { name: ESCROW, value: age1mmjk3f06njenmc0cthvn5ulv8ck845lhrurl2cxmdjvfvfpraess6e2g8q }
                 - name: PGHOST
                   value: sp-identity-pg-rw.specpulse-hosted.svc.cluster.local
                 - name: PGDATABASE # pg_dumpall and the list of databases connect here
@@ -312,13 +350,22 @@ spec:
                 - name: dumps
                   mountPath: /dumps
                 - { name: tools, mountPath: /tools, readOnly: true }
-                - { name: recipients, mountPath: /recipients, readOnly: true }
+                - { name: openbao-token, mountPath: /openbao-token, readOnly: true }
+                - { name: openbao-ca, mountPath: /openbao-ca, readOnly: true }
           volumes:
             - name: tools
               emptyDir: {}
-            - name: recipients
+            - name: openbao-token
+              emptyDir: { medium: Memory, sizeLimit: 1Mi }
+            - name: openbao-ca
               configMap:
-                name: sp-identity-pg-dump-recipients
+                name: openbao-ca
+            - name: sa-token
+              projected:
+                sources:
+                  - serviceAccountToken:
+                      path: token
+                      expirationSeconds: 600
             - name: dumps
               persistentVolumeClaim:
                 claimName: sp-identity-pg-dumps

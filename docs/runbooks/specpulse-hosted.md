@@ -3516,20 +3516,22 @@ namespace is in Velero.
 It is the way back from a broken or lost identity database, with the application's volumes intact. **Not covered:**
 
 - **Up to a day.** Sign-ups, new workspaces and changes in Keycloak since the last dump are gone.
-- **A dump whose two keys are lost.** Nobody can open it.
+- **A dump whose two keys are lost** (OpenBao and the owner's escrow). Nobody can open it.
 - **Sessions.** The restore ends every sign-in on purpose (step 6 below).
 - **The application's data.** `control` and `customers` are not in it. If those are lost too, only the matched set of
   "Offline backup and restore drill" restores the site.
 
-**Encrypted.** A dump holds the realms' signing keys and client secrets, so the Job encrypts it with `age` before it
-reaches the volume. The volume, Velero's copy and the off-site copy hold ciphertext only. Two keys can open it
-(`identity/pg-dump-recipients.yaml`):
+**Encrypted.** A dump holds the realms' signing keys and client secrets, so the Job pipes it through `sops` before it
+reaches the volume. No plaintext is ever in a file, not even in memory. The volume, Velero's copy and the off-site copy
+hold ciphertext only. Either of two keys opens a dump:
 
-- **R1**, made for these dumps by the Job `openbao-sp-identity-dump-provision`, once, in the cluster. Its identity is in
-  OpenBao, at `af/specpulse-hosted/identity-dump`, field `identity`. It needs no passphrase. Every command below uses
-  it, through a Job in the cluster. If OpenBao was lost and made a new key: `docs/runbooks/openbao-recovery.md`.
-- **R2**, the owner escrow, for the day when OpenBao and every copy of R1 are lost. It opens the same files and needs
-  the owner's passphrase (`docs/runbooks/owner-escrow.md`). No command below uses it.
+- **OpenBao's transit key `sp-identity-dump`**, the normal way. The key never leaves OpenBao: the Jobs log in with their
+  ServiceAccounts and ask OpenBao to use it. The dump's role may only encrypt, the drill's and restore's role may only
+  decrypt. No passphrase. `openbao/sp-identity-dump-provision-job.yaml` makes the key and the roles.
+- **The owner's escrow key**, for the day when OpenBao is lost. It needs the owner's passphrase
+  (`docs/runbooks/owner-escrow.md`): "With OpenBao lost", below.
+
+So a dump also needs OpenBao up and unsealed at 22:30 UTC. If it is not, the run fails and the older dumps stay.
 
 Never copy a decrypted dump to a workstation, a pull request or a log.
 
@@ -3564,10 +3566,9 @@ the night's dump.
 ### The restore drill
 
 The CronJob `sp-identity-pg-open` runs it **every Sunday at 23:30 UTC**, an hour after the dump, in the cluster and
-never on a workstation. It reads the identity R1 from OpenBao (`af/specpulse-hosted/identity-dump`, field `identity`)
-through the ExternalSecret `sp-identity-dump-r1`. **It needs no passphrase.** It decrypts the newest dump, restores it
-into a new scratch database, compares the numbers of realms and of clients with the live database, and drops the scratch
-database. The scratch database is in a server inside the Job's own pod, in memory: the live server is only read.
+never on a workstation. It decrypts the newest dump with OpenBao's key, restores
+it into a new scratch database, compares the numbers of realms and of clients with the live database, and drops the
+scratch database. The scratch database is in a server inside the Job's own pod, in memory: the live server is only read.
 
 The last line of its log says how it ended:
 
@@ -3580,11 +3581,10 @@ The last line of its log says how it ended:
 no fixed window: it is started by hand. So start none between Sunday 22:25 and Monday 01:15 UTC, and let none run into
 that time. The drill has 30 minutes, starts 15 minutes late at most, and its pod is removed an hour after it ended.
 
-By hand, after a change of the recipient, of the server's version or of Keycloak's, and to clear the alert:
+By hand, after a change of the keys, of the server's version or of Keycloak's, and to clear the alert:
 
 ```sh
 K() { kubectl --context admin@ai -n specpulse-hosted "$@"; }
-K get externalsecret sp-identity-dump-r1 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}{"\n"}'
 job=sp-identity-pg-open-$(date -u +%Y%m%d%H%M%S)
 K create job --from=cronjob/sp-identity-pg-open "$job"
 K wait --for=condition=complete --timeout=30m "job/$job"
@@ -3592,17 +3592,19 @@ K logs "job/$job"
 K delete job "$job"
 ```
 
-The first command prints `True`. It passed only if `wait` answers `condition met` **and** the last line is
+It passed only if `wait` answers `condition met` **and** the last line is
 `DRILL_OK <time>`. The last command makes room for an offline backup at once.
 
 ### Restore an identity dump
 
 The dump goes into a **new** database, which then takes the name `identity`. The old one stays beside it under another
 name, so there is a way back. Nothing in Git changes the name of the database: Keycloak, the offline backup and the
-queries of this runbook all say `identity`. That also makes `identity.dump.age` the right file in every dump.
+queries of this runbook all say `identity`. That also makes `identity.dump.sops` the right file in every dump.
 
-The dump is opened in the cluster, by a Job that reads the identity R1 from OpenBao. **No passphrase is needed.** Before
-anything is stopped, the ExternalSecret must be Ready: the first command of "The restore drill" prints `True`.
+The dump is opened in the cluster, by a Job that may decrypt with OpenBao's key. **No passphrase is needed**, but
+OpenBao must be up and unsealed. Before anything is stopped, this prints `true`:
+`kubectl --context admin@ai -n openbao get pod openbao-0 -o jsonpath='{.status.containerStatuses[0].ready}{"\n"}'`.
+If OpenBao is lost, step 5 has another way.
 
 **What users see:** the maintenance page on both hosts from step 3 to step 8. Afterwards everybody signs in again.
 
@@ -3616,7 +3618,7 @@ anything is stopped, the ExternalSecret must be Ready: the first command of "The
           pg_size_pretty(pg_database_size(datname)) FROM pg_database WHERE NOT datistemplate ORDER BY 1;
    SQL
    K exec deploy/sp-identity-pg-dumps-holder -- sh -c \
-     'cd /dumps && for d in [0-9]*; do if [ -f "$d/COMPLETE" ]; then echo "$d:" $(cd "$d" && echo *.dump.age); fi; done'
+     'cd /dumps && for d in [0-9]*; do if [ -f "$d/COMPLETE" ]; then echo "$d:" $(cd "$d" && echo *.sops); fi; done'
    ```
 
    The line of `identity` is `identity|UTF8|C|C|identity|<size>`. With other values change step 5's `CREATE DATABASE` to
@@ -3649,7 +3651,7 @@ anything is stopped, the ExternalSecret must be Ready: the first command of "The
 
    ```sh
    K exec deploy/sp-identity-pg-dumps-holder -- sh -c \
-     'cd "/dumps/$1" && cat COMPLETE && sha256sum -c SHA256SUMS && ls -l identity.dump.age' sh "$DUMP"
+     'cd "/dumps/$1" && cat COMPLETE && sha256sum -c SHA256SUMS && ls -l identity.dump.sops' sh "$DUMP"
    ```
 
 5. Make the new database, and load it with the drill's Job in its other mode. The load is one transaction: it ends with
@@ -3668,6 +3670,24 @@ anything is stopped, the ExternalSecret must be Ready: the first command of "The
    ```
 
    Delete this Job when the restore is over (`K delete job "$job"`): the offline backup refuses to run beside it.
+
+   **With OpenBao lost**, or with a new transit key after a wipe, the owner's escrow key opens the dump instead of the
+   Job. With the owner present, on a Linux workstation with `escrow-identity.age`. The opened identity stays in memory
+   (`/dev/shm`), and the decrypted dump is only ever in the pipe:
+
+   ```sh
+   T=$(mktemp -d -p /dev/shm)
+   age -d -o "$T/escrow-identity.txt" escrow-identity.age # the owner types the passphrase
+   K exec deploy/sp-identity-pg-dumps-holder -- cat "/dumps/$DUMP/identity.dump.sops" > "$T/identity.dump.sops"
+   set -o pipefail
+   SOPS_AGE_KEY_FILE="$T/escrow-identity.txt" sops decrypt --input-type json --output-type binary \
+     "$T/identity.dump.sops" |
+     K exec -i "$P" -c postgres -- pg_restore -U postgres --no-owner --role=identity --no-privileges \
+       --single-transaction --exit-on-error -d identity_restored && echo LOADED
+   rm -r "$T"
+   ```
+
+   It prints `LOADED`, or nothing was loaded.
    If the first command says that `identity_restored` exists, an earlier attempt left it. No program uses that name:
    `DROP DATABASE identity_restored;` and start this step again.
 
