@@ -607,7 +607,7 @@ images:
   # Predictability has a score for every iteration that has delivery figures and something earlier to compare
   # with. The forecast is the daily rate over the two iterations just before, one is enough, and a partial
   # iteration or one with a gap or without full credit is left out. A partial or warned iteration keeps its
-  # score, drawn hollow, and stays out of the mean. The iteration that holds a selection's baseline observation
+  # score, drawn hollow, and stays out of the mean. The iteration that holds a selection's starting observation
   # is partial in every selection. Agents get no forecast or score for a partial or warned iteration), #224
   # (one SQL file for PostgreSQL and its tests; the file is not in the image, the site keeps SQLite) and #230
   # (`specpulse work drain --http` keeps a web server's last answer when the command's time ends, and says so).

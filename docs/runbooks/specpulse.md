@@ -140,6 +140,12 @@ days, whether it is in the mean, and how many people have a delivery figure, a
 forecast and a score there. On the image that runs now a line has
 `forecast 0` unless it and the two lines before it all say `in the mean`.
 
+The lines follow the analyses and not the clock: the same database gives the
+same lines on any day, and they change only when an analysis ends. Run the
+count once more in the repeat of steps 1 and 2 immediately before the merge,
+when the idle checks have shown that no analysis runs, and note that output.
+It is the one to compare with.
+
 **While the pod starts**, use the four commands of the section about the
 migrations' own init container. The four init containers are the same, each
 with the pinned digest. The log of `migrate` is one line:
@@ -161,33 +167,49 @@ before the next analysis ends:
 
 - The first line is the same. In every other line the first day, the days,
   the word about the mean and the number after `delivery` are the same: this
-  release changes no iteration and no delivery. One change of the word is no
-  fault: the line of the iteration that holds the first observation can go
-  from `in the mean` to `outside the mean`, because #229 marks that iteration
-  partial. On this site that iteration was partial already when the author
-  read it on 25 December, so no line is expected to change.
-- At least one line that says `outside the mean` has a number above 0 after
-  `forecast` and a number above 0 after `score`. On the previous image no such
-  line can have either. This is the proof that the new rule runs and that a
-  score comes of it: a forecast alone is not enough.
+  release changes no iteration and no delivery.
+  - If an analysis ended between the note and this run all the same, the last
+    line can have other days and counts and a line can follow it. Compare the
+    lines above them only.
+  - One change of the word is no fault: the line of the iteration that holds
+    the starting observation can go from `in the mean` to `outside the mean`,
+    because #229 marks that iteration partial. On this site it is the first
+    iteration, 3 to 8 November 2026. It was partial already and no observation
+    ends in it, so its line says `not observed` before and after and no line
+    is expected to change. The author read this on 25 December 2026 as the
+    viewer, on **Iterations** with **All time**.
+- At least one line that had `forecast 0 | score 0` in the noted output has a
+  number above 0 after `forecast` and a number above 0 after `score`. The data
+  is the same, so only the new rule can give both. This is the proof that the
+  new rule runs and that a score comes of it: a forecast alone is not enough.
+  Such a line is one that says `outside the mean`, or one that says
+  `in the mean` and has a line that does not within the two before it. The
+  second measured iteration is one too: it has only one iteration before it.
 - No line has a smaller number after `forecast` or `score` than before, and
   the number after `mean` is not smaller.
 - The first line that has a number above 0 after `delivery` still has
   `forecast 0`: nothing earlier exists to forecast it from.
 
 When the second point does not hold, the roll is not proven. Do not call it
-done: tell the owner of #229 with the two outputs, which hold counts only. Two
-readings say that the data could not prove it, and the owner then reads the
-page:
+done: tell the owner of #229 with the two outputs, which hold counts only.
+Three readings say that the data could not prove it, and the owner then reads
+the page:
 
-- no line says `outside the mean`, or the two lines before each such line both
-  say `not observed`: nothing can be forecast there;
-- such a line has a number above 0 after `forecast` and `score 0`: two zeroes
-  give no score, so this is right only when nobody was credited with a
-  delivery in that iteration and in the two before it. **Iterations** shows
-  each iteration's deliveries. With deliveries there, `score 0` is a fault.
+- no line but the first measured iteration had `forecast 0` in the noted
+  output: nothing was missing, so nothing can appear;
+- a line keeps `forecast 0` and neither of the two lines before it says
+  `in the mean`. A forecast leaves out an iteration that was not observed, a
+  partial one and one with a gap or without full credit. The count cannot
+  tell these from an iteration that only carries a note about the method,
+  which a forecast uses. So `forecast 0` can be right there;
+- a line has a number above 0 after `forecast` and `score 0`: two zeroes give
+  no score, so this is right only when nobody was credited with a delivery in
+  that iteration and in the two before it. **Iterations** shows each
+  iteration's deliveries. With deliveries there, `score 0` is a fault.
 
-Any other difference from the four points goes to the owner of #229 too.
+A line that has a number above 0 after `delivery` and keeps `forecast 0`
+although one of the two lines before it says `in the mean` is a fault. Any
+other difference from the four points goes to the owner of #229 too.
 
 Signed in as a user who may see **Contributors**, open **Contributors >
 Trends**, choose **Predictability** and **All time**. The chart has a point for
