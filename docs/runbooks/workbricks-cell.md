@@ -23,7 +23,7 @@ DNS and GitOps change, is requested by the Workbricks team in their `operator-re
 | OR-11 | VAPs `workbricks-c1-{gateway-attachment,service-exposure,no-sa-token-secrets,scrape-scope,secret-store-scope,operator-owned}`: the paths other controllers would carry outside the cell | `infrastructure/workbricks-c1-operator/cell-admission-guards.yaml` |
 | OR-12 | zot push user `workbricks-ci` (`workbricks/**`, no delete); Actions secrets on `cchifor/workbricks` | `ansible/roles/registry_zot/defaults/main.yml`, `docs/runbooks/registry-cache.md` |
 | ADR 0051 | Image signing, vault side: transit keys `workbricks-c1-image` and `-standby` (the Job logs both public keys), k8s-auth roles `workbricks-c1-image-signer` (SA `workbricks-image-signer`, audience `openbao-workbricks-image-signer`) and `workbricks-release-secrets` (KV `af/workbricks/release/*`) | `infrastructure/security/openbao/workbricks-c1-provision-job.yaml` |
-| ADR 0051 | Namespace `workbricks-release` for the image signer Job: PSA `restricted`, default deny, no `workbricks/cell` label; VAPs `workbricks-release-{workloads,tokens,no-sa-token-secrets,secret-stores}` decide who may run pods, mint tokens or define secret stores there | `infrastructure/workbricks-release/`, `clusters/ai/workbricks-release.yaml` |
+| ADR 0051 | Namespace `workbricks-release` for the image signer Job: PSA `restricted`, default deny, no `workbricks/cell` label; VAPs `workbricks-release-{workloads,tokens,no-sa-token-secrets,secret-stores}` decide who may run pods, mint tokens or define secret stores there. **Cluster-wide:** `workbricks-release-secret-stores` also lets only Flux create a ClusterSecretStore or ClusterGenerator anywhere in the cluster (none existed when it merged); a future one from helm-controller, an operator or an impersonating Kustomization is refused until the policy says otherwise | `infrastructure/workbricks-release/`, `clusters/ai/workbricks-release.yaml` |
 | OR-13 | Cilium socket LB pinned off | `kubernetes/infra/bootstrap/cilium-values.yaml` |
 
 **Broken since 2026-10-24 (OR-11 deploy key, OR-12 Actions secrets):** `cchifor/workbricks` was recreated, and
@@ -36,7 +36,11 @@ stdin (`docs/runbooks/owner-credentials.md` § "Other owner operations"). Run it
 workstation: the age key is in its gitignored `_out/`, and kubectl needs the context `admin@ai`. The password comes
 from `ansible/secrets/registry.sops.yaml`, key `registry_scoped_push_passwords` / `workbricks-ci` (the zot push user
 of the table above), and goes straight from `sops` into the script. `REGISTRY_USERNAME` is not secret (it is
-`workbricks-ci`), but it is set the same way:
+`workbricks-ci`), but it is set the same way.
+
+**Do not set these until the release signer (#2683) and the Kyverno image policy are live and verified. CI's push
+credential is acceptable only because admission refuses any image the in-cluster signer didn't sign (owner,
+2026-12-25).**
 
 ```bash
 printf workbricks-ci | scripts/gitea-owner-op.sh scripts/owner-ops/actions-secret-set.ops \
