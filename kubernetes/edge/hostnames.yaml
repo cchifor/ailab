@@ -93,11 +93,13 @@ admin_sources:
   # The lab statics block .0-.56 (docs/network-plan.md) is infrastructure and automation: dev-workers,
   # CI runners, reviewers and cloudlab runners run agent- and PR-written code, so none of it reaches
   # admin surfaces. People's devices take DHCP addresses (.57 and up since 2026-12-21) or sit on the Trusted/Mgmt VLANs.
-  # .52 (relay-worker-1) is already out of the LAN tier (trusted_sources.exclude). .53 is a held lease, not a lab static.
+  # .52 (relay-worker-1) is already out of the LAN tier (trusted_sources.exclude), so every address in .0-.56 is out of
+  # admin but the include below. A free lab static is excluded too, before anything is allocated on it.
   exclude:
     - 192.168.0.0/27   # .0-.31
     - 192.168.0.32/28  # .32-.47
     - 192.168.0.48/30  # .48-.51
+    - 192.168.0.53/32  # .53, a free lab static (verified free 2026-12-25), excluded before it is allocated
     - 192.168.0.54/31  # .54-.55, reserved for cloud2 CI runners (cloud-ci-16/17), excluded before they exist
     - 192.168.0.56/32  # .56, reserved for cloud2 CI runner cloud-ci-18
   include:
