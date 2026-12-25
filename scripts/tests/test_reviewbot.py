@@ -7485,9 +7485,10 @@ class CredentialStartGuardTest(unittest.TestCase):
 class ReviewerRoutingTest(unittest.TestCase):
     def test_both_hosts_share_the_forge_policy_and_report_their_primary_tier(self):
         policies = []
-        # reviewer-2 is on the OpenAI API pool since 2026-12-24 (owner request; llm-router.md "Reviewer routes").
-        for host, persona, tiers, route in (("reviewer-1", "claude", ["fable", "opus"], "pool-claude"),
-                                            ("reviewer-2", "codex", ["astra", "luna"], "pool-codex-api")):
+        # Each host names its logical route, a router pointer, never a pool (llm-router.md "Moving a reviewer
+        # between pools").
+        for host, persona, tiers, route in (("reviewer-1", "claude", ["fable", "opus"], "reviewer-claude"),
+                                            ("reviewer-2", "codex", ["astra", "luna"], "reviewer-codex")):
             with tempfile.TemporaryDirectory() as tmp:
                 cfg = reviewer_config(host)
                 self.assertEqual(persona, cfg["persona"])

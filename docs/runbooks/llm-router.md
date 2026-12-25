@@ -1415,6 +1415,74 @@ Nothing else changes: no schema change, no new setting. The `codex` concurrency 
 
 ## Reviewer routes (2026-10-13)
 
+### Moving a reviewer between pools (2026-12-25)
+
+Each reviewer names a **logical route** in `X-Router-Route`, and the router decides which pool that means.
+Moving a reviewer to a subscription pool, an API pool or any other pool is a router change only: no reviewer
+config change, no converge, no restart.
+
+| Reviewer | Logical route (pointer) | Points to (2026-12-25) | Keys limited to |
+|---|---|---|---|
+| reviewer-codex (reviewer-2) | `reviewer-codex` | `pool-codex-api` | `key_aaf98a32f70f` (packaged), `key_4fdbe2b833fe` (legacy): `pool-codex-api`, `reviewer-codex` |
+| reviewer-claude (reviewer-1) | `reviewer-claude` | `pool-claude` | `key_c19cc30b15eb` (packaged), `key_f856495c9b0c` (legacy): `pool-claude`, `reviewer-claude` |
+
+The pointers were created at config revision 3054 (from 3053; one `PUT /admin/v1/config` that added only the
+two policies), and the four keys were then given their pointer next to the pool route they already had, with
+each default route unchanged. Verified with the administrator token through each pointer: `gpt-6.3-astra` and
+`gpt-6-luna` served by `openai` on `pool-codex-api`, `fable` and `opus` by `claude-4` on `pool-claude`.
+
+The reviewer sends the pointer in the header and a real model in the body. That is model mode: the pointer is
+followed first, then the model is matched against the pool. (A pointer called by name in `model` is route
+mode, which an any-model pool answers with `MODEL_REQUIRED`; the reviewers never do that.)
+
+**To move a reviewer** (`reviewer-codex` to `<pool>` as the example):
+
+1. **Check that the target serves both models, per model.** `GET /admin/v1/pools` shows eligibility for the
+   pool's default model only, so preview each model the reviewer sends:
+   `POST /admin/v1/preview` with `X-Router-Route: <pool>` and `{"model":"gpt-6.3-astra","messages":[...]}`,
+   then the same with `gpt-6-luna` (`fable` and `opus` for claude). Each must list at least one eligible
+   member. Also check that no member has the model in `disabledModels` with a `disabledModelFallback`: that
+   member would serve the fallback model without saying so.
+   - `reviewer-claude` can only point to a Claude subscription pool: `fable` and `opus` are Claude Code
+     aliases, and the Anthropic API accounts list full IDs.
+2. **Repoint:** the Assistant's `point_route` (`reviewer-codex` to `<pool>`), or a full `PUT /admin/v1/config`
+   with `If-Match` that changes only the pointer's `target`. Read the revision back. The key grants do not
+   change: a key needs the pointer, not the pool behind it. The router checks a key's `routes` against the
+   name the request selects, before it follows the pointer (llm-router `selectRoute`; its test
+   `tests/model-routes-http.test.ts` serves a key limited to a pointer through a route the key does not
+   list, and refuses the same key when it names that route). The dev-worker keys have always run this way:
+   each lists its `dw-N` pointer and not `pool-codex`. No reviewer key has yet been served through its
+   pointer by a pool it does not list (on 2026-12-25 each still lists its pool), so the first repoint is
+   also the first live check of this for a reviewer: watch step 3.
+3. **Verify:** the next review's trajectory (`GET /admin/v1/trajectories?principal=key:<id>`) shows route
+   `reviewer-codex`, status `complete` and an account of the new pool. The response header `x-router-route`
+   names the pool that served. A 403 `ROUTE_NOT_ALLOWED` here means the grant check did not behave as
+   step 2 says: repoint back at once, then clear the park (below).
+4. **Rollback:** repoint to the previous pool (the write's undo revision).
+
+**Spend:** pointing at an API pool starts metered spend with the next review. A subscription pool is included
+but has quota windows.
+
+**Until reviewer 0.3.6:** reviewer 0.3.5 parks a model for 6 h when the route does not serve it (400
+`MODEL_NOT_SUPPORTED`) and parks both tiers for 6 h on a route refusal (403 `ROUTE_NOT_ALLOWED`, 404
+`ROUTE_NOT_FOUND`). It keeps either park after the router is fixed. Step 1 is what prevents the first. If
+one happened, clear it on the host with the admin API (`seat_unpark`, seat `router`) after repointing.
+
+**Rollback of the logical routes themselves** (the seat names a pool again). A key can only name a route
+it lists, and the keys list the pools of 2026-12-25 (the table above), not whatever the pointer targets
+later. So:
+
+1. Read the pointer's current target (`GET /admin/v1/config`, the policy's `target`): that is the pool
+   serving the persona now.
+2. Check that both of the persona's keys list that pool (`GET /admin/v1/keys`). If not, add it to each
+   key first (`PATCH /admin/v1/keys/:id` with the whole `routes` list; read each back). Without the grant
+   the seat gets 403 `ROUTE_NOT_ALLOWED` and both tiers park for 6 h.
+3. Set the seat's `route` to that pool in `ansible/host_vars/reviewer-1.yml` / `reviewer-2.yml` and
+   converge both hosts (dev-workers.md, "Upgrading the packaged reviewer", steps 2 to 7).
+
+Using an older pool name instead moves the persona back to that pool, with its quota and its billing. The
+pointers can stay, unused.
+
 ### Codex reviewer on the OpenAI API pool (2026-12-24)
 
 **2026-12-24 (owner request):** reviewer-2's seat `r` moves from `pool-codex` to `pool-codex-api`. Every Codex

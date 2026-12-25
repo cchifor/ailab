@@ -2836,8 +2836,8 @@ cchifor/llm-router) instead of a CLI login: an entry in `pr_reviewer_llm_seats` 
 
 | persona | seat | key | route | state |
 |---|---|---|---|---|
-| codex (reviewer-2) | `r` | `key_4fdbe2b833fe` | `X-Router-Route: pool-codex-api` (the OpenAI API pool since 2026-12-24; `pool-codex` before) with `gpt-6.3-astra` then `gpt-6-luna` in `model` | Only seat since 2026-10-26. See the [pool cutover](llm-router.md#reviewer-routes-2026-10-13) before converging. |
-| claude (reviewer-1) | `r` | `key_f856495c9b0c` (expires 2027-01-05) | the smart pool `pool-claude` in `X-Router-Route` (seat `route`), the tier's model in `model` (seat `models`): `fable`, then `opus`; never `sonnet` | **serving** since 2026-10-26 (`claude-reviewer` 2026-10-13..26); the ONLY seat since 2026-10-26 |
+| codex (reviewer-2) | `r` | packaged `key_aaf98a32f70f`, legacy `key_4fdbe2b833fe` | `X-Router-Route: reviewer-codex` since 2026-12-25, a router pointer (to `pool-codex-api`, the OpenAI API pool, since 2026-12-24) with `gpt-6.3-astra` then `gpt-6-luna` in `model` | Only seat since 2026-10-26. To change the pool, see [moving a reviewer between pools](llm-router.md#moving-a-reviewer-between-pools-2026-12-25). |
+| claude (reviewer-1) | `r` | packaged `key_c19cc30b15eb`, legacy `key_f856495c9b0c` (expires 2027-01-05) | `X-Router-Route: reviewer-claude` since 2026-12-25 (seat `route`), a router pointer to the smart pool `pool-claude`; the tier's model in `model` (seat `models`): `fable`, then `opus`; never `sonnet` | **serving** since 2026-10-26 (`claude-reviewer` 2026-10-13..26); the ONLY seat since 2026-10-26 |
 
 **Router only since 2026-10-26 (owner request).** Each persona has seat `r` and nothing else, so a
 router outage pauses reviews - losslessly: the queue is kept and `ReviewbotStalled` fires after
@@ -2970,10 +2970,15 @@ What one route for every tier meant (still true of any seat with a single `model
   - The response header `x-router-route` says `claude-reviewer` (claude-5) or `pool-claude`
     (fallback).
 
-**Deploying reviewer-2's route change.** Grant the existing key access to `pool-codex` before
-convergence and keep its old default until the first verified pool review. The
-[reviewer routes runbook](llm-router.md#reviewer-routes-2026-10-13) gives the two key updates
-and rollback order.
+**Changing a reviewer's pool.** Since 2026-12-25 each seat names a logical route (`reviewer-claude`,
+`reviewer-codex`), a router pointer. Moving a persona to another pool is one repoint on the router, with no
+change on the reviewer host and no restart: follow
+[moving a reviewer between pools](llm-router.md#moving-a-reviewer-between-pools-2026-12-25).
+
+**Changing the seat's `route` itself** (rare: a rename, or a rollback to a pool name). Grant the new route
+on the persona's keys first and keep the old one: a route a key does not list is 403 `ROUTE_NOT_ALLOWED`,
+which parks both tiers for 6 h. Then converge both hosts by the packaged upgrade procedure (pause and
+drain), verify one served review, and only then drop the old route from the keys.
 
 ### When a persona is parked on a subscription rate limit
 

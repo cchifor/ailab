@@ -6,12 +6,19 @@ pr_reviewer_persona: claude
 pr_reviewer_llm_cmd:
   - "/usr/local/lib/reviewbot/claude-seat.sh"
 # ---- ROUTER ONLY since 2026-10-26 (owner request; dev-workers.md § "Router seats") ----
-# The persona reviews through llm-router alone: seat `r`, API key key_f856495c9b0c on
-# router.chifor.me (it may use every route; expires 2027-01-05 - renew it before then, or the
-# persona stops). The seat asks the Claude smart pool for the TIER'S model: `route: pool-claude`
-# goes out as the X-Router-Route header and `models` puts fable / opus in the body - the router's
-# model mode, in which the pool's `*` targets serve the model a request names and the pool picks
-# the account with the most headroom. Reviews run on Fable or Opus only, never `sonnet` or lower
+# The persona reviews through llm-router alone: seat `r`. Its keys on router.chifor.me: the packaged
+# reviewer's key_c19cc30b15eb (expires 2027-06-17) and the legacy reviewbot's key_f856495c9b0c (expires
+# 2027-01-05; the rollback path). Both are limited to the routes `pool-claude` and `reviewer-claude`.
+# Renew a key before it expires, or the persona stops.
+# LOGICAL ROUTE since 2026-12-25: `route: reviewer-claude` goes out as the X-Router-Route header. It is a
+# router pointer to the pool that serves this persona (pool-claude on 2026-12-25; the router is the source
+# of truth, see the table in llm-router.md). To move the persona to another
+# pool, repoint the pointer on the router: no change here, no restart (llm-router.md, "Moving a reviewer
+# between pools"). `models` puts fable / opus in the body - the router's model mode, in which the pool's
+# `*` targets serve the model a request names and the pool picks the account with the most headroom.
+# Rollback to a pool name: use the pointer's CURRENT target and grant it on both keys first (llm-router.md,
+# "Rollback of the logical routes themselves"). The keys list pool-claude, the target on 2026-12-25.
+# Reviews run on Fable or Opus only, never `sonnet` or lower
 # (owner, 2026-10-26). A 429 on one tier parks that tier and the same review asks opus next; with
 # both parked the job waits, lossless (queue intact, ReviewbotStalled after 1 h).
 # RETIRED 2026-10-26: subscription seats a-c (clauderun..clauderun3, ADR 0025: one Claude Max
@@ -35,7 +42,7 @@ pr_reviewer_llm_cmd:
 # (x-router-ignored-params) - harmless.
 pr_reviewer_llm_seats:
   - { name: r, sudo_user: "", router_url: "https://router.chifor.me",
-      key_file: "{{ pr_reviewer_router_key_file }}", route: pool-claude,
+      key_file: "{{ pr_reviewer_router_key_file }}", route: reviewer-claude,
       models: { fable: fable, opus: opus }, max_tokens: { fable: 40000 } }
 pr_reviewer_retired_seat_users: [clauderun, clauderun2, clauderun3]
 # ---- model ladder ----
