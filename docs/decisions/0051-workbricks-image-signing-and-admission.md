@@ -41,6 +41,9 @@ the way:
      paths) approved at that exact head; main's protection is no weaker than a pinned form; exactly one
      `IMAGE` line per unit, served by the registry at that unit's repository; each manifest's revision
      equals the SHA. It never builds or runs Workbricks code beyond the pinned signing command.
+   - It pushes the legacy `.sig` and `.att` tags as `workbricks-ci`, the zot user the release CI pushes
+     with. The right to push a `.sig` grants nothing: a signature verifies only if the transit key made
+     it, and Kyverno checks that. So there is no separate signer user in zot.
 3. **Admission verifies.** A Kyverno `ImageValidatingPolicy` (Kyverno v1.19.1, chart 3.9.1, the
    platform's HelmRelease) on namespaces labelled `workbricks/cell=c1` (all three cell namespaces):
    an image passes only if it is `registry.chifor.me/workbricks/<unit>@sha256:<hex>` with a signature
@@ -55,7 +58,7 @@ the way:
 |---|---|---|
 | C1 | transit keys `workbricks-c1-image` and `workbricks-c1-image-standby`, ecdsa-p256, not exportable, `deletion_allowed=false`. NOT `workbricks-c1-release`: the cell's `app-control` signs release manifests with that one | `security/openbao/workbricks-c1-provision-job.yaml`, which also logs both public keys |
 | C2 | k8s-auth role and policy `workbricks-c1-image-signer` (above) | same Job |
-| C5 | zot user `workbricks-signer`: writes signatures in the unit repositories only | `ansible/roles/registry_zot` |
+| C5 | the signer's registry login: the existing zot user `workbricks-ci` (`workbricks/**`, no delete). Its password is copied to KV `af/workbricks/release/registry`, which C7 reads. Never `af/estate/registry`: a KV policy grants a whole secret, and that one also holds the global `ci` password | the operator writes the copy; `ansible/roles/registry_zot` takes delete on `workbricks/**` away from the global `ci` user |
 | C6 | a read-only forge user for the signer (runs, logs, PRs, reviews, branch protection of `cchifor/workbricks`) | KV `af/workbricks/release/*` |
 | C7 | k8s-auth role and policy `workbricks-release-secrets`: read `af/workbricks/release/*`, for the namespace's SecretStore (SA `release-secrets`, audience `openbao-workbricks-release-secrets`) | provision Job |
 
@@ -112,10 +115,12 @@ hand-copied logs. A Flux `dependsOn` is not a gate: the cell unit takes none.
   controllers and Kyverno's own ServiceAccounts; the platform's Kyverno HelmRelease (a namespace
   exclusion or the webhook set to `Ignore`); ailab's Flux source (the GitHub mirror) and the signer image.
 - **R5, availability.** If Kyverno or the registry is down, cell pods fail closed.
+- **R6, signature overwrite.** CI can overwrite a `.sig` with garbage: denial of service only
+  (admission refuses the image); `workbricks-ci` has no delete.
 
 ## Delivery
 
 Four ailab PRs, in order: (i) this record, the keys and roles (C1, C2, C7) and the guarded namespace;
-(ii) the `ImageValidatingPolicy` and the negative-test Job; (iii) the signer Job; (iv) zot (C5) and the
-forge user (C6). The Workbricks side (`publish_image.py sign`, `release.yml`, `release-publish.yml`,
+(ii) the `ImageValidatingPolicy` and the negative-test Job; (iii) the signer Job; (iv) zot (no delete for
+the global `ci` user on `workbricks/**`) and the forge user (C6). The Workbricks side (`publish_image.py sign`, `release.yml`, `release-publish.yml`,
 `deploy/keys/`) is the Workbricks repository's.
