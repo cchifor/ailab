@@ -563,7 +563,9 @@ spec:
       annotations:
         # THE SCRIPT'S HASH, so a script-only change re-runs the Job at once instead of after the reap: it
         # changes the pod template, which a Job never takes in place, so the force annotation above makes
-        # Flux delete and re-create the Job. Recipe, pinned by scripts/tests/test_workbricks_release.py:
+        # Flux delete and re-create the Job. provision.sh is the ConfigMap's only key, and the script's other
+        # inputs are the env below and the CA in /tls, which a re-run need not follow. Recipe, pinned by
+        # scripts/tests/test_workbricks_release.py:
         #   yq -r 'select(.kind == "ConfigMap") | .data."provision.sh"' workbricks-c1-provision-job.yaml | sha256sum | cut -c1-12
         checksum/provision-script: "373fb579d927"
       labels:

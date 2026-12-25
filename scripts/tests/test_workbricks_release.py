@@ -1,11 +1,14 @@
 """workbricks-release, the image signer's guarded namespace (ADR 0051): what its admission guards trust and refuse.
 
 1. R4 names every trust root the guards rely on: the kustomize-controller identity they admit is every Flux
-   Kustomization on clusters/ai without a spec.serviceAccountName, so each one sourced from another repository is
-   named, and so is every in-repo RBAC grant that can change a Flux object.
-2. A Job or CronJob Flux writes must carry the workbricks-release Kustomization's label. An accident stop only: any
-   Flux source can set the label.
-3. Every pod CONNECT subresource (exec, attach, port-forward, proxy) is matched and refused.
+   Kustomization without a spec.serviceAccountName, so R4 lists exactly the ones sourced from another repository,
+   and exactly the in-repo RBAC that can change a Flux object (roles with Flux write verbs, their bindings, and
+   bindings to cluster-admin, admin or edit, which Flux aggregates its write verbs into). Every manifest under
+   kubernetes/apps is read; one that does not parse fails the test unless it is a known non-manifest.
+2. A Job or CronJob Flux writes must carry the workbricks-release Kustomization's labels (name and namespace). An
+   accident stop only: any Flux source can set the labels.
+3. Every CONNECT subresource that reaches a pod (exec, attach, port-forward, pod and service proxy) is matched and
+   refused.
 4. The Workbricks provision Job's pod template carries its script's hash, so a script-only change re-creates the Job
    (its kustomize.toolkit.fluxcd.io/force annotation makes Flux delete and re-create it).
 """
@@ -14,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import re
 import unittest
+from functools import cache
 from pathlib import Path
 
 import yaml
@@ -22,16 +26,56 @@ ROOT = Path(__file__).resolve().parents[2]
 APPS = ROOT / "kubernetes/apps"
 GUARDS = APPS / "infrastructure/workbricks-release/admission-guards.yaml"
 UNIT = APPS / "clusters/ai/workbricks-release.yaml"
-CLUSTER = APPS / "clusters/ai"
 ADR = ROOT / "docs/decisions/0051-workbricks-image-signing-and-admission.md"
 PROVISION = APPS / "infrastructure/security/openbao/workbricks-c1-provision-job.yaml"
 FLUX = "system:serviceaccount:flux-system:kustomize-controller"
 FLUX_LABEL = "kustomize.toolkit.fluxcd.io/name"
+FLUX_NS_LABEL = "kustomize.toolkit.fluxcd.io/namespace"
 WRITE_VERBS = {"create", "update", "patch", "delete", "deletecollection", "*"}
+# Files under kubernetes/apps that are not Kubernetes manifests, so they do not parse as one: a Helm chart's
+# templates, and dsh's Cordis agent definitions (configMapGenerator inputs with custom YAML tags). Exact: a new
+# unparsable file fails the test, and so does one of these once it parses.
+NOT_MANIFESTS = {
+    "apps/dsh/agent-teams/team-conductor.agent.cordis.yml",
+    "apps/dsh/agent-teams/team-dsh-conductor.agent.cordis.yml",
+    "apps/dsh/agent-teams/team-review.agent.cordis.yml",
+    "apps/dsh/agent-teams/team-solo.agent.cordis.yml",
+    "apps/dsh/cordis.patch.yml",
+    "infrastructure/helmtest/hack/smoke-chart/templates/deployment.yaml",
+    "infrastructure/helmtest/hack/smoke-chart/templates/service.yaml",
+    "infrastructure/helmtest/hack/smoke-chart/templates/tests/test-connection.yaml",
+}
 
 
 def docs(path: Path) -> list[dict]:
     return [d for d in yaml.safe_load_all(path.read_text(encoding="utf-8")) if d]
+
+
+@cache
+def manifests() -> tuple[tuple[tuple[str, dict], ...], frozenset[str]]:
+    """Every object in every manifest under kubernetes/apps (List items included), and the files that do not parse."""
+    objects, unparsable = [], set()
+    for path in sorted([*APPS.rglob("*.yaml"), *APPS.rglob("*.yml")]):
+        rel = path.relative_to(APPS).as_posix()
+        try:
+            found = docs(path)
+        except yaml.YAMLError:
+            unparsable.add(rel)
+            continue
+        if not all(isinstance(d, dict) for d in found):
+            unparsable.add(rel)
+            continue
+        for d in found:
+            if str(d.get("kind", "")).endswith("List") and isinstance(d.get("items"), list):
+                objects.extend((rel, item) for item in d["items"])
+            else:
+                objects.append((rel, d))
+    return tuple(objects), frozenset(unparsable)
+
+
+def identity(d: dict) -> tuple[str, str | None, str]:
+    metadata = d.get("metadata") or {}
+    return d["kind"], metadata.get("namespace"), metadata["name"]
 
 
 def policy(name: str) -> dict:
@@ -48,8 +92,17 @@ def named(text: str) -> set[str]:
     return set(re.findall(r"`([^`]+)`", text))
 
 
+def r4_sources() -> dict[str, set[str]]:
+    """R4's bullets "- from `source` ...: `unit`, ..., and `unit`;" as {source: units}."""
+    return {source: named(units) for source, units in re.findall(r"- from `([^`]+)`[^:\n]*:(.*?);", r4(), re.S)}
+
+
 class TrustRootsTest(unittest.TestCase):
     """ADR 0051, R4: every identity and object the guards end up trusting is named."""
+
+    def test_every_manifest_parses_except_the_known_non_manifests(self):
+        _, unparsable = manifests()
+        self.assertEqual(set(unparsable), NOT_MANIFESTS)
 
     def test_the_guards_trust_the_kustomize_controller_and_r4_names_it(self):
         # If the trusted identity changes, R4's list below has to be redone for the new one.
@@ -59,42 +112,65 @@ class TrustRootsTest(unittest.TestCase):
         self.assertIn(f"variables.user == '{FLUX}'", stores["fromFlux"])
         self.assertIn(FLUX, named(r4()))
 
-    def test_r4_names_every_kustomization_that_applies_as_flux_from_another_repository(self):
-        sources, unnamed = set(), []
-        for path in sorted(CLUSTER.glob("*.yaml")):
-            for d in docs(path):
-                if d["kind"] != "Kustomization" or not d["apiVersion"].startswith("kustomize.toolkit.fluxcd.io/"):
-                    continue
-                spec = d["spec"]
-                if spec.get("serviceAccountName") or spec["sourceRef"]["name"] == "flux-system":
-                    continue
-                sources.add(spec["sourceRef"]["name"])
-                if d["metadata"]["name"] not in named(r4()):
-                    unnamed.append(f"{path.name}: {d['metadata']['name']}")
-        self.assertEqual(unnamed, [])
-        self.assertEqual(sources - named(r4()), set())
-        # The scan found the units the operator listed (2026-12-25), so it is not vacuous.
-        self.assertTrue({"trueswarm-admin", "cloudlab", "muse-stream", "platform"} <= sources)
+    def test_r4_lists_exactly_the_kustomizations_that_apply_as_flux_from_another_repository(self):
+        found: dict[str, set[str]] = {}
+        own_account = set()
+        objects, _ = manifests()
+        for _, d in objects:
+            if d.get("kind") != "Kustomization" or not str(d.get("apiVersion", "")).startswith("kustomize.toolkit.fluxcd.io/"):
+                continue
+            kind, namespace, name = identity(d)
+            spec = d["spec"]
+            if spec.get("serviceAccountName"):
+                own_account.add(name)
+                continue
+            source = spec["sourceRef"]
+            key = f"{source['kind']}/{source.get('namespace', namespace)}/{source['name']}"
+            if key == "GitRepository/flux-system/flux-system":  # ailab itself, through its GitHub mirror
+                continue
+            found.setdefault(key, set()).add(name)
+        listed = r4_sources()
+        # R4's list was parsed, so the comparison below is not vacuous.
+        self.assertTrue({"trueswarm-admin", "cloudlab", "muse-stream", "platform"} <= set(listed))
+        self.assertEqual(found, {f"GitRepository/flux-system/{source}": units for source, units in listed.items()})
+        (own,) = re.findall(r"On `clusters/ai` only ([^.]*?) apply as a ServiceAccount\s+of\s+their\s+own", r4())
+        self.assertEqual(own_account, named(own))
+        self.assertEqual(own_account, {"envoy-gateway-crds-upstream", "workbricks-c1"})
 
-    def test_r4_names_every_role_that_can_change_a_flux_object(self):
-        grants = []
-        for path in sorted(APPS.rglob("*.yaml")):
-            if path.name == "gotk-components.yaml":  # Flux's own controllers
+    def test_r4_names_every_role_that_can_change_a_flux_object_and_every_binding_to_one(self):
+        objects, _ = manifests()
+        roles = {}
+        for path, d in objects:
+            if d.get("kind") not in ("Role", "ClusterRole"):
                 continue
-            try:
-                objects = docs(path)
-            except yaml.YAMLError:
-                continue
-            for d in objects:
-                if not isinstance(d, dict) or d.get("kind") not in ("Role", "ClusterRole"):
-                    continue
-                for rule in d.get("rules") or []:
-                    groups = rule.get("apiGroups") or []
-                    if (any(g == "*" or g.endswith("toolkit.fluxcd.io") for g in groups)
-                            and WRITE_VERBS & set(rule.get("verbs") or [])):
-                        grants.append(path.relative_to(APPS).as_posix())
-        self.assertEqual(sorted(set(grants)), ["apps/headlamp/rbac-flux.yaml"])
-        self.assertIn("apps/headlamp/rbac-flux.yaml", named(r4()))
+            # An aggregated role's rules are filled in by the cluster, so its file says nothing about them.
+            self.assertNotIn("aggregationRule", d, f"{path}: {identity(d)}")
+            for rule in d.get("rules") or []:
+                groups = rule.get("apiGroups") or []
+                if (any(g == "*" or g.endswith("toolkit.fluxcd.io") for g in groups)
+                        and WRITE_VERBS & set(rule.get("verbs") or [])):
+                    roles[identity(d)] = path
+        self.assertEqual(roles, {
+            ("ClusterRole", None, "crd-controller-flux-system"): "clusters/ai/flux-system/gotk-components.yaml",
+            ("ClusterRole", None, "flux-edit-flux-system"): "clusters/ai/flux-system/gotk-components.yaml",
+            ("ClusterRole", None, "headlamp-flux-safeops"): "apps/headlamp/rbac-flux.yaml",
+        })
+        # flux-edit-flux-system aggregates into the built-in admin and edit, so a binding to either is a grant too.
+        flux_edit = next(d for _, d in objects if d.get("kind") == "ClusterRole"
+                         and identity(d) == ("ClusterRole", None, "flux-edit-flux-system"))
+        labels = flux_edit["metadata"]["labels"]
+        self.assertEqual(labels["rbac.authorization.k8s.io/aggregate-to-admin"], "true")
+        self.assertEqual(labels["rbac.authorization.k8s.io/aggregate-to-edit"], "true")
+        granting = {name for _, _, name in roles} | {"cluster-admin", "admin", "edit"}
+        bindings = {identity(d): d["roleRef"]["name"] for _, d in objects
+                    if d.get("kind") in ("RoleBinding", "ClusterRoleBinding") and d["roleRef"]["name"] in granting}
+        self.assertEqual(bindings, {
+            ("ClusterRoleBinding", None, "cluster-reconciler-flux-system"): "cluster-admin",  # Flux's own controllers
+            ("ClusterRoleBinding", None, "crd-controller-flux-system"): "crd-controller-flux-system",  # the same
+            ("ClusterRoleBinding", None, "dsh-k8s-admin"): "cluster-admin",
+            ("ClusterRoleBinding", None, "headlamp-flux-safeops"): "headlamp-flux-safeops",
+        })
+        self.assertTrue({"headlamp-flux-safeops", "flux-edit-flux-system", "dsh-k8s-admin"} <= named(r4()))
 
 
 class FluxLabelTest(unittest.TestCase):
@@ -104,13 +180,17 @@ class FluxLabelTest(unittest.TestCase):
         self.policy = policy("workbricks-release-workloads")
         self.variables = {v["name"]: v["expression"] for v in self.policy["spec"]["variables"]}
 
-    def test_the_label_is_the_one_flux_sets_for_the_workbricks_release_unit(self):
+    def test_the_labels_are_the_ones_flux_sets_for_the_workbricks_release_unit(self):
+        # Flux labels what a Kustomization applies with its name and its namespace: both, so a Kustomization named
+        # workbricks-release in another namespace (another tree's) does not pass either.
         (unit,) = docs(UNIT)
-        self.assertEqual(unit["metadata"]["name"], "workbricks-release")
+        self.assertEqual((unit["metadata"]["name"], unit["metadata"]["namespace"]), ("workbricks-release", "flux-system"))
         self.assertEqual(
             self.variables["fromThisUnit"],
             f"has(object.metadata.labels) && '{FLUX_LABEL}' in object.metadata.labels && "
-            f"object.metadata.labels['{FLUX_LABEL}'] == 'workbricks-release'")
+            f"object.metadata.labels['{FLUX_LABEL}'] == 'workbricks-release' && "
+            f"'{FLUX_NS_LABEL}' in object.metadata.labels && "
+            f"object.metadata.labels['{FLUX_NS_LABEL}'] == 'flux-system'")
 
     def test_flux_writes_of_jobs_and_cronjobs_need_the_label(self):
         expressions = [v["expression"] for v in self.policy["spec"]["validations"]]
@@ -122,15 +202,17 @@ class FluxLabelTest(unittest.TestCase):
 
 
 class ConnectTest(unittest.TestCase):
-    """No exec, attach, port-forward or proxy into a pod of workbricks-release: the signer's pod holds a token."""
+    """No exec, attach, port-forward or pod or service proxy in workbricks-release: the signer's pod holds a token."""
 
     def setUp(self):
         self.policy = policy("workbricks-release-workloads")
 
-    def test_every_pod_connect_subresource_is_matched(self):
+    def test_every_connect_subresource_that_reaches_a_pod_is_matched(self):
+        # services/proxy reaches the ports of the pods a Service here selects, as pods/proxy does.
         connect = [r for r in self.policy["spec"]["matchConstraints"]["resourceRules"] if r["operations"] == ["CONNECT"]]
         self.assertEqual(connect, [{"apiGroups": [""], "apiVersions": ["*"], "operations": ["CONNECT"],
-                                    "resources": ["pods/exec", "pods/attach", "pods/portforward", "pods/proxy"]}])
+                                    "resources": ["pods/exec", "pods/attach", "pods/portforward", "pods/proxy",
+                                                  "services/proxy"]}])
 
     def test_every_matched_connect_subresource_is_refused(self):
         connect = [r for r in self.policy["spec"]["matchConstraints"]["resourceRules"] if r["operations"] == ["CONNECT"]]
@@ -156,6 +238,11 @@ class ProvisionScriptHashTest(unittest.TestCase):
         script = self.configmap["data"]["provision.sh"]
         want = hashlib.sha256((script + "\n").encode("utf-8")).hexdigest()[:12]
         self.assertEqual(self.job["spec"]["template"]["metadata"]["annotations"]["checksum/provision-script"], want)
+
+    def test_the_script_is_the_configmaps_only_key(self):
+        # The hash covers provision.sh only, which is enough while nothing else the Job mounts from the ConfigMap.
+        self.assertEqual(set(self.configmap["data"]), {"provision.sh"})
+        self.assertNotIn("binaryData", self.configmap)
 
     def test_flux_re_creates_the_job_when_its_template_changes(self):
         # A Job's pod template is immutable: without force, Flux fails to apply the new hash instead of re-running.
