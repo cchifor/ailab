@@ -153,7 +153,11 @@ spec:
       #        the v0.28.0 image (v0.29.0's fence demands exactly 1..142), without starting the hub;
       #     5. merge a reviewed PR that reverts the three CP image pins, both hub annotations (chifor.me/release,
       #        chifor.me/source-commit) and the observer hub.receipts entry together, with the hub still at 0;
-      #     6. remove the annotation (reconcile-): Flux applies the v0.28.0 pins and replicas 1.
+      #     6. lift the hold only once Flux has the revert: flux-system/apps (source: the GitHub mirror) reports the
+      #        revert's merge commit, or a later main commit, as its applied revision (kubectl --context admin@ai
+      #        -n flux-system get kustomization apps -o jsonpath='{.status.lastAppliedRevision}'). Then remove the
+      #        annotation (reconcile-): Flux applies the v0.28.0 pins and replicas 1 together. Lifted earlier, Flux
+      #        would apply the v0.29.0 pins it still holds, and that Pod's migrate would re-apply 126..142.
       #   Its cost is the fence's (H11's, see FORWARD-ONLY below): writes after the backup are lost, including any
       #   project, collection or fleet record. Never revert an image alone.
       # Pre-roll backup SET for v0.29.0: REQUIRED, because the release driver passed no "no backup". A coordinated
