@@ -34,10 +34,12 @@ lease cloud-ci-11's static `.50`; the edge work moved it to `.52` and took `.51`
 (`just edge-gateway-plan`).
 
 > ⚠️ **Not every address in the pool is free.** Devices that are NOT ailab's lab statics hold addresses
-> inside `192.168.0.52`–`192.168.1.254` with **no UniFi reservation** (measured 2026-10-27): the QNAP
+> inside the DHCP pool (`192.168.0.57`–`192.168.1.254` since 2026-12-21; it started at `.52` when this
+> was measured) with **no UniFi reservation** (measured 2026-10-27): the QNAP
 > `ai-storage` (`.1.225`), the UniFi Cloud Key (`.1.152`, reserved since 2026-12-07, see below),
 > Nextcloud (`.0.160`) and the `home-lab` k3s nodes (`.0.131`–`.134`, `.0.187`). Only 15 smart-home
-> devices had reservations then (the NVR's and the Cloud Key's below came later). A lease can collide
+> devices had reservations then. The Cloud Key's below came later, and so did the NVR's (`192.168.0.96`
+> from 2026-12-06 until the NVR moved to the Cameras VLAN on 2026-12-25, see below). A lease can collide
 > with any of the unreserved ones; the fix is a UniFi fixed-IP reservation per device (open item, owner
 > decision). Never allocate a lab static from the pool on the strength of this table alone.
 
@@ -96,7 +98,7 @@ lease cloud-ci-11's static `.50`; the edge work moved it to `.52` and took `.51`
 | `.50` | 🔒 **cloudlab** CI runner VM `cloud-ci-11` (cloud2, third; 2026-10-04, disk on `local-nvme`) | 6111 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
 | `.51` | **Edge ingress VIP** — reserved 2026-10-27 for MetalLB pool `edge`, the `edge-proxy` front door for `*.chifor.me` (ADR 0040; deployed in its P2, and the gateway's WAN 443 forward points here from P3) | — | `kubernetes/apps/infrastructure/metallb-config/`, `kubernetes/edge/hostnames.yaml` |
 | `.52` | Talos relay-worker node `relay-worker-1` (ai-node3; the dedicated Relay worker pool, #1676). Provisioned 2026-11-08 after the DHCP pool start moved to `.53`. Its pod and VM egress is SNATed to this address, so it is in `kubernetes/edge/hostnames.yaml` `trusted_sources.exclude` like every Talos node | 4304 | `kubernetes/infra/agent-nodes/relay-workers.tf` (opt-in, gitignored `relay-workers.tfvars`) |
-| `.53` | **free** — verified 2026-12-25 (about 21:27Z) on the UniFi controller's client list and by a ping and ARP check: no reservation, no client listed, no DNS record, no ping answer. It left the DHCP pool on 2026-12-21 while a home device (`mxchip`) still held a lease on it; that device has since moved into the pool. The edge still counts `.53` as an admin source (it is not in `kubernetes/edge/hostnames.yaml` `admin_sources.exclude`), so the change that allocates it must take it out of that tier: into `admin_sources.exclude`, or into `trusted_sources.exclude` for a Kubernetes node (the rule below the table). | — | — |
+| `.53` | **free** — verified 2026-12-25 (about 21:27Z) on the UniFi controller's client list and by a ping and ARP check: no reservation, no client listed, no DNS record, no ping answer. It left the DHCP pool on 2026-12-21 while a home device (`mxchip`) still held a lease on it; that device has since moved into the pool. Like the rest of the lab statics block, `.53` is in `kubernetes/edge/hostnames.yaml` `admin_sources.exclude` (added by #2701 while it is free, as `.54`–`.56` were when they were reserved), so the edge never treats it as an admin source. A Kubernetes node allocated here also goes into `trusted_sources.exclude` (the rule below the table). | — | — |
 | `.54 / .55 / .56` | **reserved 2026-12-21** for three more 🔒 **cloudlab** CI runner VMs on cloud2 (`cloud-ci-16/17/18` in the CI capacity report, `/workspace/archive/ci-runner-capacity-2026-12-21/report.md` on dev-worker-2). Not provisioned yet. Use them only for those runners, and move each to its VM's row when it is created. CI runners run PR code, so all three are already in `kubernetes/edge/hostnames.yaml` `admin_sources.exclude` (added with this reservation, before the VMs exist), and the edge never treats them as admin sources. | — | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` (when provisioned) |
 | `.57`–`.1.254` | router DHCP pool (see the warning above: it also holds unreserved non-lab devices) | — | UniFi controller (`kubernetes/edge/gateway.yaml` from P3) |
 

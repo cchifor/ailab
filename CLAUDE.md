@@ -55,7 +55,7 @@ gotchas; the source of truth is `docs/decisions/` (ADRs) and `docs/runbooks/`.
 
 **`docs/network-plan.md` is the IPAM registry — read it before allocating ANY address.** The LAN is
 shared with the `cloudlab` GPU cluster (`.20`–`.22`, `.26`–`.28`), which is invisible to ailab tooling.
-Free static space: **`.53` only** (verified free 2026-12-25; statics end at `.56`; the router DHCP pool starts at `.57`, applied 2026-12-21; `.54`–`.56` are reserved for three more cloud2 CI runners; `.45`/`.46` are reserved, not free, until 2027-01-07). A Kubernetes node's address also goes into `kubernetes/edge/hostnames.yaml` `trusted_sources.exclude` (its pods egress as the node). The `Home` network is really a /23 (`192.168.0.0/23`). After `.53`, the next address needs a release or another pool shrink — see `docs/network-plan.md`.
+Free static space: **`.53` only** (verified free 2026-12-25; statics end at `.56`; the router DHCP pool starts at `.57`, applied 2026-12-21; `.54`–`.56` are reserved for three more cloud2 CI runners; `.45`/`.46` are reserved, not free, until 2027-01-07). A Kubernetes node's address also goes into `kubernetes/edge/hostnames.yaml` `trusted_sources.exclude` (its pods egress as the node). A free lab static is in `admin_sources.exclude` too, so it is never an edge admin source (see the `.53` row in `docs/network-plan.md`). The `Home` network is really a /23 (`192.168.0.0/23`). After `.53`, the next address needs a release or another pool shrink — see `docs/network-plan.md`.
 
 | Role | IPs | vmid |
 |---|---|---|
