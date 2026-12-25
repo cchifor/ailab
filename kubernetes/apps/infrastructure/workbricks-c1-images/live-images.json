@@ -1,0 +1,11 @@
+{
+  "about": "Image roles for the in-cluster negative-test Jobs. None of these references is served by registry.chifor.me (the digest is sha256 of 'workbricks-c1-images negative test: no such image'), so each must be refused; `unserved` lists them, the only roles a refusal for a missing image may come from (the registry answered 404 NAME_UNKNOWN for each, 2026-12-25). 'missing' is the subject of the missing-digest case. 'signed' and 'signed-standby' stay empty until the first signed release digest exists: until then the admit cases are skipped and a refusal is not isolated to the case's subject (the kind run proves that). The deploy PR may set them to the released digests.",
+  "unsigned": "registry.chifor.me/workbricks/sandbox@sha256:eb50502f6ff4ad826b6343d95ee7c0252ff6b0f9b7d92055fd9e6c617efaa4cb",
+  "tag": "registry.chifor.me/workbricks/sandbox:latest",
+  "foreign": "mirror.gcr.io/library/busybox@sha256:eb50502f6ff4ad826b6343d95ee7c0252ff6b0f9b7d92055fd9e6c617efaa4cb",
+  "unlisted": "registry.chifor.me/workbricks/unlisted@sha256:eb50502f6ff4ad826b6343d95ee7c0252ff6b0f9b7d92055fd9e6c617efaa4cb",
+  "missing": "registry.chifor.me/workbricks/sandbox@sha256:eb50502f6ff4ad826b6343d95ee7c0252ff6b0f9b7d92055fd9e6c617efaa4cb",
+  "signed": "",
+  "signed-standby": "",
+  "unserved": ["unsigned", "tag", "unlisted", "missing"]
+}

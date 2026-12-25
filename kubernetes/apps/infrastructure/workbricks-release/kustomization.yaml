@@ -3,10 +3,14 @@ kind: Kustomization
 # The Workbricks image signer's namespace (ADR 0051; clusters/ai/workbricks-release.yaml). It signs
 # the cell's container images with OpenBao transit key workbricks-c1-image, through the k8s-auth role
 # workbricks-c1-image-signer (security/openbao/workbricks-c1-provision-job.yaml), and only for
-# reviewed main merges. This first step holds the guarded, empty namespace; the signer CronJob, its
-# egress and its ExternalSecrets land with the signer itself.
+# reviewed main merges. This step holds the guarded namespace and the cell image policy's negative-test
+# Jobs; the signer CronJob, its egress and its ExternalSecrets land with the signer itself.
 resources:
   - namespace.yaml # PSA restricted; NOT labelled workbricks/cell (the cell's admission policy is for cell images)
   - serviceaccounts.yaml # workbricks-image-signer (C2) and release-secrets (C7), no automounted token
   - network-policy.yaml # default deny, both directions
   - admission-guards.yaml # who may create workloads and mint tokens here
+  # The cell image policy's negative-test Jobs, their ConfigMap, ServiceAccount, impersonation grant and API
+  # egress (ADR 0051): shipped by THIS unit, because the guards above admit a Flux-written Job here only with
+  # this unit's labels. The policies they test are the workbricks-c1-images unit's (clusters/ai/workbricks-release.yaml).
+  - ../workbricks-c1-images
