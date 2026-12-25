@@ -167,18 +167,27 @@ before the next analysis ends:
   partial. On this site that iteration was partial already when the author
   read it on 25 December, so no line is expected to change.
 - At least one line that says `outside the mean` has a number above 0 after
-  `forecast`. On the previous image no such line can have one. This is the
-  proof that the new rule runs.
+  `forecast` and a number above 0 after `score`. On the previous image no such
+  line can have either. This is the proof that the new rule runs and that a
+  score comes of it: a forecast alone is not enough.
 - No line has a smaller number after `forecast` or `score` than before, and
   the number after `mean` is not smaller.
 - The first line that has a number above 0 after `delivery` still has
   `forecast 0`: nothing earlier exists to forecast it from.
 
-When the second point does not hold although a line says `outside the mean`,
-look at the two lines before that line. If both say `not observed`, or the
-selection has no line that is outside the mean, the check proves nothing:
-tell the owner of #229, who reads the page. Any other difference from the four
-points goes to the owner of #229 with the two outputs, which hold counts only.
+When the second point does not hold, the roll is not proven. Do not call it
+done: tell the owner of #229 with the two outputs, which hold counts only. Two
+readings say that the data could not prove it, and the owner then reads the
+page:
+
+- no line says `outside the mean`, or the two lines before each such line both
+  say `not observed`: nothing can be forecast there;
+- such a line has a number above 0 after `forecast` and `score 0`: two zeroes
+  give no score, so this is right only when nobody was credited with a
+  delivery in that iteration and in the two before it. **Iterations** shows
+  each iteration's deliveries. With deliveries there, `score 0` is a fault.
+
+Any other difference from the four points goes to the owner of #229 too.
 
 Signed in as a user who may see **Contributors**, open **Contributors >
 Trends**, choose **Predictability** and **All time**. The chart has a point for
