@@ -11,6 +11,7 @@
 #   just autostart     # start onboot LXCs whose NFS bind source was late at boot (tags: autostart)
 #   just nfs-disk-gate # pve-guests waits (bounded) for the NFS storage of an onboot VM's disk (tags: nfs_disk_gate)
 #   just storage-link-watch # Thunderbolt storage-link TX wedge detector, alert only, ai-node1/2 (tags: storage_link_watch)
+#   just relay-agent-vm-deadline-stop # host-side stop of Relay agent VMs past their marker deadline, OFF by default (tags: relay_agent_vm_deadline_stop)
 #   just mounts        # NFS test mount (tags: mounts)  -- after QNAP export exists
 #   just validate      # link/throughput checks (tags: validate)
 
@@ -60,6 +61,28 @@
     # /mnt/pve bind mount (2026-10-30) and the Talos CP VMs on qnap-nfs (2026-11-27). `just autostart`.
     - role: pve_nfs_guest_autostart
       tags: [autostart]
+
+    # DRAFT (relay VM-per-agent provider plan, S35): the independent deadline stop for Relay agent VMs. A timer
+    # that stops a VM of the agent pools once the deadline in its marker plus a grace has passed, with no
+    # token and no network. OFF by default (owner decision O16); on per host in host_vars. Not gated here:
+    # switched off, the role removes what it installed. docs/runbooks/relay-agent-vm-deadline-stop.md.
+    - role: relay_agent_vm_deadline_stop
+      tags: [relay_agent_vm_deadline_stop]
+
+    # DRAFT (relay VM-per-agent provider plan, S20c): dnsmasq for the agent VNets. Masks the default
+    # dnsmasq.service BEFORE installing the package, writes the SDN zone's drop-in, keeps the package under
+    # security upgrades, and checks that 53 and 67 are bound on agent VNets only. State "off" by default (the
+    # role then does nothing); "present" per host in host_vars. docs/runbooks/relay-agent-vnet-dns.md.
+    - role: relay_agent_vnet_dns
+      tags: [relay_agent_vnet_dns]
+
+    # DRAFT (relay VM-per-agent provider plan, S20e): the host outer filter of the agent VNets. One nftables
+    # table, `inet relay_agent_outer`, that pve-firewall does not own, rendered in the repository from the
+    # SDN VNet list. State "off" by default (the role then does nothing); "staged", then "present" per host in
+    # host_vars. Loading or changing the table is refused unless the local dead-man timer is armed on the
+    # host. docs/runbooks/relay-agent-outer-filter.md.
+    - role: relay_agent_outer_filter
+      tags: [relay_agent_outer_filter]
 
     - role: validate_links
       tags: [validate]

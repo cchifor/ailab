@@ -1,0 +1,28 @@
+# Managed by ansible (role: relay_agent_vnet_dns). Read by dnsmasq@{{ relay_agent_vnet_dns_zone }}.service, the
+# instance the Proxmox SDN DHCP plugin runs for the agent VNets. The plugin owns 00-default.conf, 10-*.conf and
+# ethers in this directory; this file is the estate's part. docs/runbooks/relay-agent-vnet-dns.md (ailab).
+#
+# A guest is root in its own VM and uses this resolver, so the resolver must not be a way round the egress rules.
+
+# Drop an upstream answer that holds a private address (DNS rebinding), except for the estate zone, whose edge
+# names answer 192.168.0.51 on the LAN.
+stop-dns-rebind
+{% for domain in relay_agent_vnet_dns_rebind_ok_domains %}
+rebind-domain-ok=/{{ domain }}/
+{% endfor %}
+
+# Answer reverse lookups for private ranges here (NXDOMAIN) instead of forwarding them, and never forward a
+# name with no dot. Neither tells the LAN resolver what a guest asked about the estate's addresses.
+bogus-priv
+domain-needed
+
+# At most this many queries in flight to the upstream resolver.
+dns-forward-max={{ relay_agent_vnet_dns_forward_max | int }}
+
+# Every DHCP exchange in the journal: the MAC, the address offered and acknowledged, the interface. The VMID is
+# joined from the MAC (the runbook, "Reading a lease").
+log-dhcp
+
+# No router advertisements: this file sets no ra-* option and no IPv6 dhcp-range. dnsmasq has no option that
+# switches off an `enable-ra` set by another file, and it advertises a router only for a prefix that has an
+# IPv6 dhcp-range. relay-agent-vnet-dns-check fails if one appears in this directory.

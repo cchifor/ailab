@@ -68,6 +68,43 @@ nfs-disk-gate *args:
 storage-link-watch *args:
     cd {{ansible_dir}} && ansible-playbook site.yml --tags storage_link_watch {{args}}
 
+# Ansible: DRAFT, the host-side deadline stop for Relay agent VMs (relay VM provider plan S35; OFF unless
+# relay_agent_vm_deadline_stop_enabled is set in host_vars). ONE host, `--check --diff` first:
+# `just relay-agent-vm-deadline-stop --limit ai-node3 --check --diff` (docs/runbooks/relay-agent-vm-deadline-stop.md).
+relay-agent-vm-deadline-stop *args:
+    cd {{ansible_dir}} && ansible-playbook site.yml --tags relay_agent_vm_deadline_stop {{args}}
+
+# Ansible: DRAFT, dnsmasq on the Proxmox hosts for the agent VNets (relay VM provider plan S20c; does nothing
+# unless relay_agent_vnet_dns_state is set in host_vars). ONE host, `--check --diff` first:
+# `just relay-agent-vnet-dns --limit ai-node3 --check --diff` (docs/runbooks/relay-agent-vnet-dns.md).
+relay-agent-vnet-dns *args:
+    cd {{ansible_dir}} && ansible-playbook site.yml --tags relay_agent_vnet_dns {{args}}
+
+# Ansible: DRAFT, the host outer filter of the agent VNets (relay VM provider plan S20e; does nothing unless
+# relay_agent_outer_filter_state is set in host_vars). ONE host, `--check --diff` first, and never a load
+# without the dead-man timer armed on that host:
+# `just relay-agent-outer-filter --limit ai-node3 --check --diff` (docs/runbooks/relay-agent-outer-filter.md).
+relay-agent-outer-filter *args:
+    cd {{ansible_dir}} && ansible-playbook site.yml --tags relay_agent_outer_filter {{args}}
+
+# DRAFT, READ-ONLY: the offline checks of the SDN module for the agent VNets (relay VM provider plan S20b).
+# Reads files; no credential, no API, no `tofu init`, no plan. `tofu validate` against the locked provider is
+# CI's (.gitea/workflows/relay-agent-sdn.yaml) and the operator's (docs/runbooks/relay-agent-sdn.md).
+relay-agent-sdn-check:
+    python scripts/edge/agent_pins.py check
+    python scripts/relay_agent_sdn.py check
+    python -m unittest scripts.tests.test_relay_agent_sdn
+    bash scripts/tests/test-relay-agent-sdn-deadman.sh
+    tofu -chdir=kubernetes/infra/relay-agent-sdn fmt -check -diff
+
+# DRAFT, READ-ONLY: the offline checks of the firewall-as-code module (relay VM provider plan S21b). Reads
+# files; no credential, no API, no `tofu init`, no plan (docs/runbooks/relay-agent-vm-firewall.md).
+relay-agent-firewall-check:
+    python scripts/edge/agent_pins.py check
+    python scripts/relay_agent_firewall.py check
+    python -m unittest scripts.tests.test_relay_agent_firewall
+    tofu -chdir=kubernetes/infra/relay-agent-firewall fmt -check -diff
+
 # Ansible: start onboot LXCs whose NFS bind-mount source was late at boot (power-cut race with the QNAP)
 autostart:
     cd {{ansible_dir}} && ansible-playbook site.yml --tags autostart
@@ -188,6 +225,7 @@ test-gitea-runner:
     bash {{ansible_dir}}/roles/gitea_runner/tests/test-cleanup.sh
     bash {{ansible_dir}}/roles/gitea_runner/tests/test-reclaim.sh
     bash {{ansible_dir}}/roles/gitea_runner/tests/test-fstrim-chunked.sh
+    bash {{ansible_dir}}/roles/gitea_runner/tests/test-kvm-run.sh
     python3 {{ansible_dir}}/roles/gitea_runner/tests/test-reap.py
     python3 {{ansible_dir}}/roles/gitea_runner/tests/test-cache-verify.py
 
@@ -321,7 +359,7 @@ edge-smoke *args:
 
 # The renderer's and the reconciler's unit tests, and the docker runtime fixture (the pinned Caddy).
 edge-test:
-    python -m unittest scripts.tests.test_edge_render scripts.tests.test_edge_gateway scripts.tests.test_estate_provision_matrix scripts.tests.test_edge_audit_callers
+    python -m unittest scripts.tests.test_edge_render scripts.tests.test_edge_gateway scripts.tests.test_estate_provision_matrix scripts.tests.test_edge_audit_callers scripts.tests.test_agent_pins
     python scripts/tests/edge_runtime.py
 
 # The home gateway (UniFi) half: kubernetes/edge/gateway.yaml + the lan_dns hosts. `plan` prints the

@@ -1,0 +1,54 @@
+---
+# DRAFT (relay VM-per-agent provider plan, stage S20c). Nothing here has run on a host.
+#
+# dnsmasq on the Proxmox hosts, for the agent VNets. The Proxmox SDN DHCP plugin (S20b) starts one dnsmasq
+# instance per zone, `dnsmasq@<zone>.service`, and that instance also answers DNS on the VNet gateway address.
+# The package is not on the hosts (measured 2026-12-25). This role installs it so that nothing listens before
+# the SDN zone exists, keeps it under security upgrades, and writes the zone's drop-in.
+# docs/runbooks/relay-agent-vnet-dns.md.
+#
+#   off      (default) the role does nothing at all. Installing is an operator act (plan section D, OA1).
+#   present  mask the default dnsmasq.service, install the package, write the drop-in, check the listeners.
+#   absent   the rollback: remove what `present` wrote. Refused while an SDN zone still uses dnsmasq.
+relay_agent_vnet_dns_state: "off"
+
+# The SDN zone id of THIS host. The Proxmox plugin reads /etc/dnsmasq.d/<zone>/*.conf, so the drop-in is
+# written there. NO DEFAULT on purpose: the plan does not fix the name, S20b does.
+#
+# PER HOST, in ansible/host_vars/<node>.yml, never in a file the three hosts share. S20b creates one Simple
+# zone per host and refuses a shared one, so each host's instance is dnsmasq@<that host's zone> and reads only
+# /etc/dnsmasq.d/<that host's zone>/. A shared value would put the drop-in where two hosts' instances never
+# look, and they would run without stop-dns-rebind, bogus-priv and the forward cap. The value is that host's
+# `zone` in kubernetes/infra/relay-agent-sdn/vnets.yaml (`tofu output agent_vnets` prints the same once S20b
+# has applied). scripts/tests/test_relay_agent_vnet_dns.py fails if a host's value differs from that file or
+# if a shared vars file sets it, and the role's check fails on a host whose listeners are not this zone's
+# instance.
+# relay_agent_vnet_dns_zone: ""
+
+# The agent VNet interface names on THIS host (one per host in the adopted design), as S20b names them. Empty
+# until S20b has applied: with an empty list the role's last task requires that NOTHING listens on ports 53 and
+# 67. With names, it requires a dnsmasq listener on each VNet and none anywhere else. Set per host in host_vars.
+relay_agent_vnet_dns_vnets: []
+
+# rebind-domain-ok: the one zone whose names may resolve to a private address. relay, git and router.chifor.me
+# answer 192.168.0.51 on the LAN, which stop-dns-rebind would otherwise strip. The estate zone only (plan A5,
+# "DNS"): the same value as `zone` in kubernetes/edge/hostnames.yaml (the test compares them).
+relay_agent_vnet_dns_rebind_ok_domains:
+  - chifor.me
+
+# dns-forward-max: the cap on concurrent queries forwarded upstream, so a guest cannot use the host as an
+# unbounded amplifier towards the LAN resolver. 150 is dnsmasq's own default, written out so that it is pinned.
+relay_agent_vnet_dns_forward_max: 150
+
+# How the package stays under security upgrades.
+#   dnsmasq-only  the role installs unattended-upgrades and limits it to dnsmasq and dnsmasq-base, strictly, with
+#                 no automatic reboot. For a host that has no unattended-upgrades today. The role REFUSES this
+#                 mode on a host where unattended-upgrades is already installed and the role's own file is
+#                 absent, because the whitelist would narrow a policy somebody else set.
+#   host-policy   the host already runs unattended-upgrades with its own policy. The role writes nothing and only
+#                 asserts that the package is installed.
+# The hosts' state was not measured for this draft; the runbook's preconditions read it.
+relay_agent_vnet_dns_unattended_mode: dnsmasq-only
+
+# Where the read-only listener check is installed.
+relay_agent_vnet_dns_check_path: /usr/local/sbin/relay-agent-vnet-dns-check

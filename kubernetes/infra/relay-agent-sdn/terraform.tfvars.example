@@ -1,0 +1,13 @@
+# Copy to terraform.tfvars (gitignored) on the machine the owner named in OA1, and fill in. This file holds
+# the credential and nothing else: the network comes from vnets.yaml, which is committed and reviewed, and
+# `apply_nodes` is stated on the command line of every plan (docs/runbooks/relay-agent-sdn.md).
+#
+#   cp terraform.tfvars.example terraform.tfvars
+#   tofu -chdir=kubernetes/infra/relay-agent-sdn init
+#   tofu -chdir=kubernetes/infra/relay-agent-sdn plan -var 'apply_nodes=["ai-node3"]' -out=tfplan
+#
+# The token is the operator identity of OA2 (the runbook, "The credential").
+
+pve_endpoint  = "https://<a Proxmox host>:8006/"
+pve_api_token = "<user>@<realm>!<token id>=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+pve_insecure  = true

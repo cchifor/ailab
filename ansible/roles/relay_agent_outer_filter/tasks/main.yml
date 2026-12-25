@@ -1,0 +1,428 @@
+---
+# DRAFT (relay VM-per-agent provider plan, stage S20e). The host outer filter of the Relay agent VNets
+# (defaults/main.yml has the why; docs/runbooks/relay-agent-outer-filter.md has the operator steps).
+# Not gated in site.yml: the default state, "off", runs the settings check and nothing else.
+#
+# Two orders in the `staged or present` block are the point of the stage:
+#   * the table is loaded or changed only while the local dead-man timer is armed on the host;
+#   * the unit is enabled at boot only by a later converge that found the table loaded, equal to the file,
+#     and the timer cancelled.
+- name: Check the outer filter settings
+  ansible.builtin.assert:
+    that:
+      - relay_agent_outer_filter_state in ['off', 'staged', 'present', 'absent']
+      - relay_agent_outer_filter_vnets is iterable
+      - relay_agent_outer_filter_vnets is not string
+      - relay_agent_outer_filter_vnets | reject('match', '^[a-z][a-z0-9]{0,7}$') | list | length == 0
+      - relay_agent_outer_filter_tool_path is match('^/[A-Za-z0-9/._-]+$')
+    fail_msg: >-
+      relay_agent_outer_filter_state={{ relay_agent_outer_filter_state | to_json }},
+      relay_agent_outer_filter_vnets={{ relay_agent_outer_filter_vnets | to_json }},
+      relay_agent_outer_filter_tool_path={{ relay_agent_outer_filter_tool_path | to_json }}:
+      need a state of off, staged, present or absent, a list of SDN VNet ids (a lower-case letter, then up to
+      seven lower-case letters or digits) and an absolute path
+    quiet: true
+  tags: [relay_agent_outer_filter]
+
+- name: Staged or present -- install the rendered table, and load it only under the dead-man timer
+  when: relay_agent_outer_filter_state in ['staged', 'present']
+  tags: [relay_agent_outer_filter]
+  block:
+    # The table is rendered in the repository, reviewed there, and copied as it is. While the SDN list still
+    # holds a null there is nothing to copy, and the role stops here.
+    - name: Require the rendered files in the repository
+      ansible.builtin.assert:
+        that:
+          - (role_path ~ '/files/generated/relay-agent-outer.nft') is file
+          - (role_path ~ '/files/generated/relay-agent-outer.sha256') is file
+          - (role_path ~ '/files/generated/90-relay-agent-vnet-ipv6.conf') is file
+        fail_msg: >-
+          {{ role_path }}/files/generated/ is not rendered. Set the three /24s in
+          kubernetes/infra/relay-agent-sdn/vnets.yaml (S20b), then run
+          `python scripts/relay_agent_outer_filter.py render` and commit the result.
+        quiet: true
+
+    - name: Read the hash of the rendered table on the controller
+      ansible.builtin.stat:
+        path: "{{ role_path }}/files/generated/relay-agent-outer.nft"
+        checksum_algorithm: sha256
+        get_checksum: true
+      delegate_to: localhost
+      become: false
+      register: relay_agent_outer_filter_rendered
+
+    # A checkout that rewrote line endings, or a hand edit, fails here and not on the host.
+    - name: Require the rendered table to have its committed hash
+      ansible.builtin.assert:
+        that:
+          - >-
+            relay_agent_outer_filter_rendered.stat.checksum ==
+            (lookup('ansible.builtin.file', role_path ~ '/files/generated/relay-agent-outer.sha256').split() | first)
+        fail_msg: >-
+          files/generated/relay-agent-outer.nft does not have the hash in relay-agent-outer.sha256. Render again
+          (`python scripts/relay_agent_outer_filter.py render`) and check the line endings of the checkout.
+        quiet: true
+
+    # Not installed by this role: on a hypervisor a new package is the operator's decision (the runbook,
+    # precondition 4). The Debian nftables package also ships nftables.service, read next.
+    - name: Read whether nft and unshare are on the host
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - /usr/sbin/nft
+        - /usr/bin/unshare
+      register: relay_agent_outer_filter_binaries
+
+    - name: Require nft and unshare
+      ansible.builtin.assert:
+        that:
+          - relay_agent_outer_filter_binaries.results | selectattr('stat.exists') | list | length == 2
+        fail_msg: >-
+          /usr/sbin/nft or /usr/bin/unshare is missing on {{ inventory_hostname }}. This role installs no package;
+          read the runbook, precondition 4.
+        quiet: true
+
+    # Exit status 1 with "disabled" or "not-found" is the answer wanted here.
+    - name: Read whether nftables.service is enabled
+      ansible.builtin.command:  # noqa: command-instead-of-module
+        argv: [systemctl, is-enabled, nftables.service]
+      register: relay_agent_outer_filter_flusher
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    # /etc/nftables.conf starts with `flush ruleset`: a start or a reload of that unit would remove this table
+    # and every iptables rule on the host, the SNAT rules included.
+    - name: Refuse a host whose nftables.service would flush the table
+      ansible.builtin.assert:
+        that:
+          - not (relay_agent_outer_filter_flusher.stdout | trim).startswith('enabled')
+        fail_msg: >-
+          nftables.service is enabled on {{ inventory_hostname }}. It flushes the whole ruleset when it starts.
+          Find out who enabled it before installing the outer filter (the runbook, precondition 4).
+        quiet: true
+
+    - name: Install the check and dead-man tool
+      ansible.builtin.copy:
+        src: relay-agent-outer-filter.py
+        dest: "{{ relay_agent_outer_filter_tool_path }}"
+        owner: root
+        group: root
+        mode: "0755"
+
+    # Exit status 0 = the table is in the kernel. Anything else = it is not.
+    - name: Read whether the table is loaded
+      ansible.builtin.command:
+        argv: [/usr/sbin/nft, list, table, inet, relay_agent_outer]
+      register: relay_agent_outer_filter_live
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Read the installed table file
+      ansible.builtin.stat:
+        path: /etc/relay-agent-outer/relay-agent-outer.nft
+        checksum_algorithm: sha256
+        get_checksum: true
+      register: relay_agent_outer_filter_installed
+
+    - name: Record whether this converge has to load the table
+      ansible.builtin.set_fact:
+        relay_agent_outer_filter_loaded: "{{ relay_agent_outer_filter_live.rc == 0 }}"
+        relay_agent_outer_filter_file_differs: >-
+          {{ (not relay_agent_outer_filter_installed.stat.exists)
+             or (relay_agent_outer_filter_installed.stat.checksum | default(''))
+                != relay_agent_outer_filter_rendered.stat.checksum }}
+
+    - name: Record whether this converge loads
+      ansible.builtin.set_fact:
+        relay_agent_outer_filter_needs_load: >-
+          {{ relay_agent_outer_filter_state == 'present'
+             and ((not (relay_agent_outer_filter_loaded | bool)) or (relay_agent_outer_filter_file_differs | bool)) }}
+
+    # `staged` is for a host with no table yet. Replacing the file under a loaded table would leave the kernel
+    # and the file apart until somebody reloads, which is the state the D14 guard stops VMs for.
+    - name: Refuse to stage a different file under a loaded table
+      ansible.builtin.assert:
+        that:
+          - not ((relay_agent_outer_filter_loaded | bool) and (relay_agent_outer_filter_file_differs | bool))
+        fail_msg: >-
+          The table is loaded on {{ inventory_hostname }} and the rendered file differs from the installed one.
+          Change a loaded table with state `present`, under the dead-man timer (the runbook, "Changing the
+          rules later").
+        quiet: true
+      when: relay_agent_outer_filter_state == 'staged'
+
+    # Exit status 0 = armed, 3 = not armed. The tool is missing on a host that was never staged.
+    - name: Read the dead-man timer
+      ansible.builtin.command:
+        argv: ["{{ relay_agent_outer_filter_tool_path }}", deadman, status]
+      register: relay_agent_outer_filter_deadman
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: relay_agent_outer_filter_state == 'present'
+
+    - name: Refuse to load or change the table unless the dead-man timer is armed
+      ansible.builtin.assert:
+        that:
+          - relay_agent_outer_filter_deadman.rc | default(-1) == 0
+        fail_msg: >-
+          This converge would load or change the table on {{ inventory_hostname }}, and the dead-man timer is
+          not armed there. On the host: `{{ relay_agent_outer_filter_tool_path }} deadman arm`, then converge
+          again within its ten minutes (the runbook, "Apply", step 3). A host that was never staged has no tool
+          yet: converge with state `staged` first.
+        quiet: true
+      when:
+        - relay_agent_outer_filter_needs_load | bool
+        - not ansible_check_mode
+
+    # The second converge: the operator has done the health checks and cancelled the timer. An armed timer
+    # here means the checks are not finished, and enabling the unit at boot would be early.
+    - name: Refuse to enable the unit at boot while the dead-man timer is armed
+      ansible.builtin.assert:
+        that:
+          - relay_agent_outer_filter_deadman.rc | default(-1) == 3
+        fail_msg: >-
+          The table is loaded and equal to the file on {{ inventory_hostname }}, and the dead-man timer is still
+          armed (or its state cannot be read). Finish the health checks, run
+          `{{ relay_agent_outer_filter_tool_path }} deadman cancel` on the host, then converge again.
+        quiet: true
+      when:
+        - relay_agent_outer_filter_state == 'present'
+        - not (relay_agent_outer_filter_needs_load | bool)
+        - not ansible_check_mode
+
+    - name: Ensure the outer filter directory exists
+      ansible.builtin.file:
+        path: /etc/relay-agent-outer
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Install the rendered table
+      ansible.builtin.copy:
+        src: generated/relay-agent-outer.nft
+        dest: /etc/relay-agent-outer/relay-agent-outer.nft
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Install the hash of the rendered table
+      ansible.builtin.copy:
+        src: generated/relay-agent-outer.sha256
+        dest: /etc/relay-agent-outer/relay-agent-outer.sha256
+        owner: root
+        group: root
+        mode: "0644"
+
+    # udev applies sysctl.d to an interface when it appears, so this covers a bridge that an SDN apply or a
+    # boot creates later. It changes nothing on a bridge that already exists: the task below does that.
+    - name: Install disable_ipv6 for the agent VNet bridges
+      ansible.builtin.copy:
+        src: generated/90-relay-agent-vnet-ipv6.conf
+        dest: /etc/sysctl.d/90-relay-agent-vnet-ipv6.conf
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Install the unit that loads the table at boot
+      ansible.builtin.copy:
+        src: relay-agent-outer-filter.service
+        dest: /etc/systemd/system/relay-agent-outer-filter.service
+        owner: root
+        group: root
+        mode: "0644"
+      register: relay_agent_outer_filter_unit
+
+    - name: Reload systemd so the unit is known
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: relay_agent_outer_filter_unit is changed
+
+    # In a network namespace of its own, thrown away afterwards: the host's own rules are not touched. This is
+    # the proof that the file is a valid nftables file on this host's kernel and nft version.
+    - name: Prove that the installed file loads, in a scratch network namespace
+      ansible.builtin.command:
+        argv: ["{{ relay_agent_outer_filter_tool_path }}", check-file]
+      changed_when: false
+      when: not ansible_check_mode
+
+    # A converge that loads leaves the unit disabled, so that a power cycle inside the window boots without
+    # the table that has not passed its checks yet.
+    - name: Keep the unit disabled at boot while the table is being loaded
+      ansible.builtin.systemd:
+        name: relay-agent-outer-filter.service
+        enabled: false
+      when:
+        - relay_agent_outer_filter_needs_load | bool
+        - not ansible_check_mode
+
+    # `restarted` runs ExecStart again: `nft -f` replaces the table in one transaction.
+    - name: Load the table (the dead-man timer is armed)
+      ansible.builtin.systemd:
+        name: relay-agent-outer-filter.service
+        state: restarted
+      when:
+        - relay_agent_outer_filter_needs_load | bool
+        - not ansible_check_mode
+
+    - name: Read disable_ipv6 on this host's agent VNet bridges
+      ansible.builtin.command:
+        argv: [sysctl, -n, "net.ipv6.conf.{{ item }}.disable_ipv6"]
+      loop: "{{ relay_agent_outer_filter_vnets }}"
+      register: relay_agent_outer_filter_ipv6
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: relay_agent_outer_filter_state == 'present'
+
+    - name: Set disable_ipv6 on this host's agent VNet bridges
+      ansible.builtin.command:
+        argv: [sysctl, -w, "net.ipv6.conf.{{ item.item }}.disable_ipv6=1"]
+      loop: "{{ relay_agent_outer_filter_ipv6.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item | default('') }}"
+      changed_when: true
+      when:
+        - relay_agent_outer_filter_state == 'present'
+        - item.rc | default(1) == 0
+        - item.stdout | default('') | trim != '1'
+
+    - name: Enable the unit at boot (the table is loaded, equal to the file, and the timer is cancelled)
+      ansible.builtin.systemd:
+        name: relay-agent-outer-filter.service
+        enabled: true
+      when:
+        - relay_agent_outer_filter_state == 'present'
+        - not (relay_agent_outer_filter_needs_load | bool)
+        - not ansible_check_mode
+
+    # The stage's read-back, at every converge: the file has its hash, the kernel's table reads as the file
+    # does, the unit is active, nftables.service is not enabled, disable_ipv6 is 1 on the VNet bridge.
+    - name: Check the loaded table against the file
+      ansible.builtin.command:
+        argv: >-
+          {{ [relay_agent_outer_filter_tool_path, 'check']
+             + (relay_agent_outer_filter_vnets | map('regex_replace', '^', '--vnet=') | list)
+             + ([] if (relay_agent_outer_filter_needs_load | bool) else ['--require-enabled']) }}
+      changed_when: false
+      when:
+        - relay_agent_outer_filter_state == 'present'
+        - not ansible_check_mode
+
+    - name: Say what is left to do after a load
+      ansible.builtin.debug:
+        msg: >-
+          The table is loaded on {{ inventory_hostname }} and the unit is NOT enabled at boot yet. Do the health
+          checks of the runbook ("Apply", step 5), then on the host
+          `{{ relay_agent_outer_filter_tool_path }} deadman cancel`, then converge again to enable the unit.
+      when:
+        - relay_agent_outer_filter_needs_load | bool
+        - not ansible_check_mode
+
+- name: Absent -- the rollback, refused while anything is attached to an agent VNet
+  when: relay_agent_outer_filter_state == 'absent'
+  tags: [relay_agent_outer_filter]
+  block:
+    - name: Look for the installed tool
+      ansible.builtin.stat:
+        path: "{{ relay_agent_outer_filter_tool_path }}"
+      register: relay_agent_outer_filter_tool
+
+    # Exit status 0 = nothing attached, 1 = something is. With the table gone a VNet is unfiltered.
+    - name: Read what is attached to the agent VNet bridges
+      ansible.builtin.command:
+        argv: ["{{ relay_agent_outer_filter_tool_path }}", attached]
+      register: relay_agent_outer_filter_attached
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: relay_agent_outer_filter_tool.stat.exists
+
+    - name: Read the ports of this host's agent VNet bridges
+      ansible.builtin.find:
+        paths: "{{ relay_agent_outer_filter_vnets | map('regex_replace', '^(.*)$', '/sys/class/net/\\1/brif') | list }}"
+        file_type: any
+      register: relay_agent_outer_filter_ports
+      when: relay_agent_outer_filter_vnets | length > 0
+
+    - name: Read the dead-man timer
+      ansible.builtin.command:
+        argv: ["{{ relay_agent_outer_filter_tool_path }}", deadman, status]
+      register: relay_agent_outer_filter_deadman
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: relay_agent_outer_filter_tool.stat.exists
+
+    - name: Refuse the removal while an agent VM is attached or the dead-man timer is armed
+      ansible.builtin.assert:
+        that:
+          - relay_agent_outer_filter_attached.rc | default(0) == 0
+          - relay_agent_outer_filter_ports.matched | default(0) == 0
+          - relay_agent_outer_filter_deadman.rc | default(3) == 3
+        fail_msg: >-
+          Refusing to remove the outer filter on {{ inventory_hostname }}: attached
+          {{ relay_agent_outer_filter_attached.stdout_lines | default([]) | to_json }}, ports
+          {{ relay_agent_outer_filter_ports.files | default([]) | map(attribute='path') | list | to_json }},
+          dead-man status exit {{ relay_agent_outer_filter_deadman.rc | default('n/a') }}. Stop every agent VM
+          on this host first and cancel the timer.
+        quiet: true
+
+    - name: Look for the installed unit
+      ansible.builtin.stat:
+        path: /etc/systemd/system/relay-agent-outer-filter.service
+      register: relay_agent_outer_filter_unit_file
+
+    - name: Disable and stop the unit
+      ansible.builtin.systemd:
+        name: relay-agent-outer-filter.service
+        enabled: false
+        state: stopped
+      when: relay_agent_outer_filter_unit_file.stat.exists
+
+    - name: Read whether the table is loaded
+      ansible.builtin.command:
+        argv: [nft, list, table, inet, relay_agent_outer]
+      register: relay_agent_outer_filter_live
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    # The unit has no ExecStop, so this is what takes the table out of the kernel.
+    - name: Delete the table
+      ansible.builtin.command:
+        argv: [nft, delete, table, inet, relay_agent_outer]
+      changed_when: true
+      when: relay_agent_outer_filter_live.rc == 0
+
+    # disable_ipv6 stays 1 on a bridge that exists: nothing here turns IPv6 back on for an agent VNet.
+    - name: Remove the unit, the files, the tool and the timer's state
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/systemd/system/relay-agent-outer-filter.service
+        - /etc/relay-agent-outer/relay-agent-outer.nft
+        - /etc/relay-agent-outer/relay-agent-outer.sha256
+        - /etc/relay-agent-outer
+        - /etc/sysctl.d/90-relay-agent-vnet-ipv6.conf
+        - "{{ relay_agent_outer_filter_tool_path }}"
+        - /var/lib/relay-agent-outer-filter
+      register: relay_agent_outer_filter_removed
+
+    - name: Reload systemd after removing the unit
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: relay_agent_outer_filter_removed is changed
+
+    - name: Read back that the table is gone
+      ansible.builtin.command:
+        argv: [nft, list, table, inet, relay_agent_outer]
+      register: relay_agent_outer_filter_gone
+      changed_when: false
+      failed_when: relay_agent_outer_filter_gone.rc == 0
+      check_mode: false
+      when: not ansible_check_mode

@@ -1,0 +1,31 @@
+---
+# DRAFT (relay VM-per-agent provider plan, stage S20e). Nothing here has run on a host.
+#
+# The host outer filter of the Relay agent VNets: one nftables table, `inet relay_agent_outer`, with its own
+# base chains, that pve-firewall does not own (plan A5 "Outer layer"). It is the second filter layer: with
+# pve-firewall stopped, or one of its enable switches off, it still keeps an agent VM off the host, the LAN
+# and the storage links. The table is NOT a template of this role. scripts/relay_agent_outer_filter.py renders
+# it from the same list the SDN module (S20b) creates the VNets from, and the role copies
+# files/generated/relay-agent-outer.nft, the same file to the three hosts.
+# docs/runbooks/relay-agent-outer-filter.md.
+#
+#   off      (default) the role does nothing at all. Installing is an operator act (plan section D, OA1).
+#   staged   copy the table file, the sysctl file, the unit and the tool, and prove on the host that the file
+#            loads, in a scratch network namespace. Nothing is loaded, started or enabled.
+#   present  load the table, set disable_ipv6 on this host's VNet bridge, and check. Loading or changing the
+#            table is REFUSED unless the local dead-man timer is armed on the host
+#            (`relay-agent-outer-filter deadman arm`). A converge that loads leaves the unit DISABLED at boot;
+#            the next converge, after the timer was cancelled, enables it. So a host that is power-cycled in
+#            the middle of the window boots without the new table, not with it.
+#   absent   the rollback: remove the table and everything `staged` and `present` wrote. Refused while
+#            anything is attached to an agent VNet bridge.
+relay_agent_outer_filter_state: "off"
+
+# The agent VNet bridge on THIS host, as S20b names it. The final check requires it to exist with
+# disable_ipv6 = 1. The same value the S20c role takes, so it is read from there unless set here. Empty until
+# S20b has applied on the host: the table still loads (its rules match interfaces by name), and the check then
+# requires nothing of a bridge.
+relay_agent_outer_filter_vnets: "{{ relay_agent_vnet_dns_vnets | default([]) }}"
+
+# Where the check and the dead-man timer are installed (files/relay-agent-outer-filter.py).
+relay_agent_outer_filter_tool_path: /usr/local/sbin/relay-agent-outer-filter

@@ -1,0 +1,55 @@
+# DRAFT (relay VM-per-agent provider plan, stage S20c). This workflow has never run.
+#
+# Role lint for ansible/roles/relay_agent_vnet_dns (dnsmasq on the Proxmox hosts for the agent VNets). The
+# plan's CI measure for S20c is this job passing. The role's offline tests
+# (scripts/tests/test_relay_agent_vnet_dns.py) run in script-tests.yaml, on every PR.
+#
+# FAIL CLOSED, following runner-scripts.yaml and relay-agent-vm-image.yaml: ONE job, no `needs:`, no matrix, no
+# aggregator, no `continue-on-error`, no `if:`, no `|| true`, and a timeout. A tool that cannot be installed
+# fails the step; nothing is skipped. No credential, no host: lint and a syntax check only. It needs PyPI.
+#
+# WHAT THE OPERATOR MUST CONFIRM BEFORE MERGING (docs/runbooks/relay-agent-vnet-dns.md, "CI"): the pins marked
+# PIN below are the ones relay-agent-vm-image.yaml uses, and ansible-lint did not run when the role was drafted.
+name: relay-agent-vnet-dns
+
+on:
+  pull_request:
+    paths:
+      - "ansible/roles/relay_agent_vnet_dns/**"
+      - ".gitea/workflows/relay-agent-vnet-dns.yaml"
+  push:
+    branches: [main]
+    paths:
+      - "ansible/roles/relay_agent_vnet_dns/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: relay-agent-vnet-dns-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  relay-agent-vnet-dns:
+    name: relay-agent-vnet-dns
+    runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      # PIN: the same three versions as relay-agent-vm-image.yaml. The role uses ansible.builtin modules only,
+      # so no collection is installed.
+      - name: Role lint (yamllint, ansible-lint, syntax check)
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'rm -rf .venv-relay-agent-vnet-dns' EXIT
+          python3 -m venv .venv-relay-agent-vnet-dns
+          .venv-relay-agent-vnet-dns/bin/pip install --quiet ansible-core==2.20.0 ansible-lint==26.9.0 yamllint==1.38.0
+          export PATH="$PWD/.venv-relay-agent-vnet-dns/bin:$PATH"
+          yamllint -d "{extends: default, rules: {line-length: disable, comments: {min-spaces-from-content: 1}, comments-indentation: disable, truthy: {check-keys: false}, braces: {max-spaces-inside: 1}}}" \
+            ansible/roles/relay_agent_vnet_dns
+          cd ansible
+          ANSIBLE_ROLES_PATH="$PWD/roles" ansible-playbook -i relay-agent-vnet-dns-lint, \
+            roles/relay_agent_vnet_dns/tests/lint-play.yml --syntax-check
+          ANSIBLE_ROLES_PATH="$PWD/roles" ansible-lint --offline roles/relay_agent_vnet_dns

@@ -1,0 +1,79 @@
+# DRAFT (relay VM-per-agent provider plan, stage S20e). This workflow has never run.
+#
+# Role lint for ansible/roles/relay_agent_outer_filter (the host outer filter of the Relay agent VNets), and
+# the consistency check of the rendered table against its inputs. The plan's CI measure for S20e (a missing rule
+# fails; an accept with no destination fails, the one DHCP rule excepted) is in
+# scripts/tests/test_relay_agent_outer_filter.py, which runs in script-tests.yaml on every PR.
+#
+# FAIL CLOSED, following runner-scripts.yaml and relay-agent-vnet-dns.yaml: ONE job, no `needs:`, no matrix, no
+# aggregator, no `continue-on-error`, no `if:`, no `|| true`, and a timeout. A tool that cannot be installed
+# fails the step; nothing is skipped. No credential, no host: lint, a syntax check and a file comparison only.
+# It needs PyPI.
+#
+# NOT HERE: `nft` never parses the rendered table in CI. That needs nft and a network namespace inside the job
+# container, which the runners are not known to allow. The role proves the file on the host, in a scratch
+# namespace, before it loads anything (docs/runbooks/relay-agent-outer-filter.md, "Apply", step 1; "Open", 5).
+#
+# WHAT THE OPERATOR MUST CONFIRM BEFORE MERGING (the runbook, "CI"): the pins marked PIN below are the ones
+# relay-agent-vnet-dns.yaml uses, and ansible-lint did not run when the role was drafted.
+name: relay-agent-outer-filter
+
+on:
+  pull_request:
+    paths:
+      - "ansible/roles/relay_agent_outer_filter/**"
+      - "scripts/relay_agent_outer_filter.py"
+      - "scripts/relay_agent_sdn.py"
+      - "scripts/edge/agent_pins.py"
+      - "kubernetes/infra/relay-agent-sdn/vnets.yaml"
+      - "kubernetes/edge/agent-pins.yaml"
+      - ".gitea/workflows/relay-agent-outer-filter.yaml"
+  push:
+    branches: [main]
+    paths:
+      - "ansible/roles/relay_agent_outer_filter/**"
+      - "scripts/relay_agent_outer_filter.py"
+      - "scripts/relay_agent_sdn.py"
+      - "scripts/edge/agent_pins.py"
+      - "kubernetes/infra/relay-agent-sdn/vnets.yaml"
+      - "kubernetes/edge/agent-pins.yaml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: relay-agent-outer-filter-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  relay-agent-outer-filter:
+    name: relay-agent-outer-filter
+    runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      # Inputs incomplete: files/generated/ must not exist. Inputs complete: it must equal a fresh render.
+      # Runs on the runner's python3 and system PyYAML, as script-tests.yaml does.
+      - name: The rendered table agrees with its inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/relay_agent_outer_filter.py check
+
+      # PIN: the same three versions as relay-agent-vnet-dns.yaml. The role uses ansible.builtin modules only,
+      # so no collection is installed.
+      - name: Role lint (yamllint, ansible-lint, syntax check)
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'rm -rf .venv-relay-agent-outer-filter' EXIT
+          python3 -m venv .venv-relay-agent-outer-filter
+          .venv-relay-agent-outer-filter/bin/pip install --quiet ansible-core==2.20.0 ansible-lint==26.9.0 yamllint==1.38.0
+          export PATH="$PWD/.venv-relay-agent-outer-filter/bin:$PATH"
+          yamllint -d "{extends: default, rules: {line-length: disable, comments: {min-spaces-from-content: 1}, comments-indentation: disable, truthy: {check-keys: false}, braces: {max-spaces-inside: 1}}}" \
+            ansible/roles/relay_agent_outer_filter
+          cd ansible
+          ANSIBLE_ROLES_PATH="$PWD/roles" ansible-playbook -i relay-agent-outer-filter-lint, \
+            roles/relay_agent_outer_filter/tests/lint-play.yml --syntax-check
+          ANSIBLE_ROLES_PATH="$PWD/roles" ansible-lint --offline roles/relay_agent_outer_filter

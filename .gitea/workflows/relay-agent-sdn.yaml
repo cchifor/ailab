@@ -1,0 +1,117 @@
+# DRAFT (relay VM-per-agent provider plan, stage S20b). This workflow has never run.
+#
+# The SDN module for the Relay agent VNets (kubernetes/infra/relay-agent-sdn). The plan's CI measure for S20b
+# is `tofu validate` passing here: validate checks every resource and attribute name in main.tf against the
+# schema of the provider the lock file pins, which is the proof that the SNAT, DHCP and port-isolation names
+# are real. The names were taken from the provider's documentation and no binary was available when the module
+# was drafted, so expect to fix findings on the first run.
+#
+# Also here: the behaviour test of the dead-man script the apply runs under. The module's and the VNet list's
+# Python tests (scripts/tests/test_relay_agent_sdn.py) run in script-tests.yaml, on every PR.
+#
+# AND THE SIBLING MODULE, kubernetes/infra/relay-agent-firewall (S21b), in the same job: the same operator
+# identity applies both, both pin the same provider version, and that module's names were also read from
+# documentation only. Its steps: `scripts/relay_agent_firewall.py check` on the committed files, then fmt, init
+# and validate. It lives in this file, and not in a workflow of its own, so that one job proves both.
+#
+# FAIL CLOSED, following runner-scripts.yaml and relay-agent-vnet-dns.yaml: ONE job, no `needs:`, no matrix, no
+# aggregator, no `continue-on-error`, no `if:`, no `|| true`, and a timeout. A tool that cannot be installed
+# fails the step; nothing is skipped.
+#
+# NO CREDENTIAL AND NO PROXMOX. `tofu init -backend=false` downloads the provider from the OpenTofu registry
+# and configures no state; `tofu validate` calls no API. This job never runs `tofu plan`: a plan needs the
+# operator identity of OA2, which is never given to CI (plan S20b).
+#
+# WHAT THE OPERATOR MUST CONFIRM BEFORE MERGING (docs/runbooks/relay-agent-sdn.md, "CI"):
+#   * PIN: the setup action and the OpenTofu version below. 1.12.2 is the version on the workstation
+#     (~/.tofubin); no other workflow in this repository installs OpenTofu, so the action has no precedent here;
+#   * the runner reaches registry.opentofu.org and github.com (the provider's release assets);
+#   * THIS JOB FAILS UNTIL BOTH LOCK FILES ARE COMMITTED. The inits below run with `-lockfile=readonly`, so
+#     that CI validates against the provider version the operator applies with and not the newest one the
+#     constraint admits. Neither kubernetes/infra/relay-agent-sdn/.terraform.lock.hcl nor
+#     kubernetes/infra/relay-agent-firewall/.terraform.lock.hcl is in the draft: the operator runs `tofu init`
+#     once in each module on the applying machine and commits both in the stage's pull request, and states
+#     there which provider version the lock resolved (docs/runbooks/relay-agent-sdn.md, "Before the pull
+#     request merges").
+name: relay-agent-sdn
+
+on:
+  pull_request:
+    paths:
+      - "kubernetes/infra/relay-agent-sdn/**"
+      - "scripts/relay-agent-sdn-deadman.sh"
+      - "scripts/tests/test-relay-agent-sdn-deadman.sh"
+      - "kubernetes/infra/relay-agent-firewall/**"
+      - "scripts/relay_agent_firewall.py"
+      - "scripts/edge/agent_pins.py"
+      - "kubernetes/edge/agent-pins.yaml"
+      - ".gitea/workflows/relay-agent-sdn.yaml"
+  push:
+    branches: [main]
+    paths:
+      - "kubernetes/infra/relay-agent-sdn/**"
+      - "scripts/relay-agent-sdn-deadman.sh"
+      - "scripts/tests/test-relay-agent-sdn-deadman.sh"
+      - "kubernetes/infra/relay-agent-firewall/**"
+      - "scripts/relay_agent_firewall.py"
+      - "scripts/edge/agent_pins.py"
+      - "kubernetes/edge/agent-pins.yaml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: relay-agent-sdn-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  relay-agent-sdn:
+    name: relay-agent-sdn
+    runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      # PIN (see the header).
+      - uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: "1.12.2"
+          tofu_wrapper: false
+
+      - name: tofu fmt and validate (no backend, no credential)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd kubernetes/infra/relay-agent-sdn
+          trap 'rm -rf .terraform' EXIT
+          tofu version
+          tofu fmt -check -diff
+          tofu init -backend=false -input=false -lockfile=readonly
+          tofu providers
+          tofu validate
+
+      # S21b. The committed stage, inputs and generated files agree (on the runner's python3 and system
+      # PyYAML, as script-tests.yaml does), then the module's names against the locked provider.
+      - name: Firewall module - the committed files are consistent
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/relay_agent_firewall.py check
+
+      - name: Firewall module - tofu fmt and validate (no backend, no credential)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd kubernetes/infra/relay-agent-firewall
+          trap 'rm -rf .terraform' EXIT
+          tofu fmt -check -diff
+          tofu init -backend=false -input=false -lockfile=readonly
+          tofu providers
+          tofu validate
+
+      - name: Dead-man script (syntax and behaviour, with stand-ins for systemd and ifupdown2)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/relay-agent-sdn-deadman.sh
+          bash scripts/tests/test-relay-agent-sdn-deadman.sh

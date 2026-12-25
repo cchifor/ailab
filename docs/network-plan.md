@@ -170,6 +170,34 @@ qm agent <vmid> network-get-interfaces # what the guest is using right now
 grep -rn ip= ../cloudlab/kubernetes/infra/*/variables.tf ../cloudlab/inventory/hosts.yml
 ```
 
+## Relay agent VNets (Proxmox SDN): not allocated yet
+
+**DRAFT, nothing applied.** One Proxmox SDN Simple zone, one VNet and one `/24` per Proxmox host, for
+the Relay agent VMs (relay #1051, plan stage S20b; `docs/runbooks/relay-agent-sdn.md`). Each `/24`
+exists only on its host: the host is the gateway, serves DHCP and DNS on the gateway address
+(dnsmasq) and rewrites agent traffic to its own LAN address on the way out (SNAT). These networks
+never appear on the LAN, take no LAN address and need no change on the UXG or a switch.
+
+The machine-readable copy is `kubernetes/infra/relay-agent-sdn/vnets.yaml`. Keep this table in step
+with it; `scripts/tests/test_relay_agent_sdn.py` fails if a row here disagrees with that file.
+
+| Network | Purpose | Zone / VNet (bridge on the host) | Gateway | DHCP range | State |
+|---|---|---|---|---|---|
+| not chosen | Relay agent VNet on `ai-node1` | not chosen | not chosen | not chosen | not allocated |
+| not chosen | Relay agent VNet on `ai-node2` | not chosen | not chosen | not chosen | not allocated |
+| not chosen | Relay agent VNet on `ai-node3` | not chosen | not chosen | not chosen | not allocated |
+
+The operator picks the three `/24`s after the read-only host inventory (plan stage S21a). Each must be
+inside RFC 1918 and overlap none of: `192.168.0.0/23`; any UniFi VLAN above; `10.244.0.0/16` and
+`10.96.0.0/12` (below); `10.55.0.0/23` (the storage links); `10.251.0.0/16` (the Docker pool inside
+an agent VM); the corosync and Thunderbolt link networks S21a records; and each other. The list is
+enforced from one place, `DENIED_NETWORKS` and `S21A_LINK_NETWORKS` in `scripts/edge/agent_pins.py`:
+`python scripts/relay_agent_sdn.py check --complete`.
+
+Once chosen, a gateway address here is also that host's `vnet-gateway` row in
+`kubernetes/edge/agent-pins.yaml`, and agents on a host reach the edge as that host's LAN address
+(`.2`, `.3` or `.4`).
+
 ## Kubernetes cluster networks (Talos + Cilium)
 
 These are **internal to the cluster** and never appear on the LAN. Both are set at Talos cluster

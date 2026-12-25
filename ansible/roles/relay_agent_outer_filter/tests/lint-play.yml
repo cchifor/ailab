@@ -1,0 +1,9 @@
+---
+# For the role lint and the syntax check only (.gitea/workflows/relay-agent-outer-filter.yaml). Never run against
+# a host: the role is applied through ansible/site.yml (`just relay-agent-outer-filter`).
+- name: Lint target for the relay_agent_outer_filter role
+  hosts: all
+  become: true
+  gather_facts: false
+  roles:
+    - role: relay_agent_outer_filter

@@ -1,0 +1,66 @@
+# Inputs of the Relay agent VM firewall module that no file in this repository can supply.
+# Stage S21b of the VM-per-agent provider plan (relay repository, docs/plans/2026-12-25-vm-provider/plan.md).
+# Runbook: docs/runbooks/relay-agent-vm-firewall.md. Compiler: scripts/relay_agent_firewall.py.
+#
+# Every value is null: "not read yet". The operator fills them from the S21a inventory
+# (results/s21a-inventory.md), in a pull request, and runs `python scripts/relay_agent_firewall.py render` in
+# the same pull request. No value here is a secret. No address is invented in this file: a null stays null
+# until it has been read on a host.
+#
+# While any value is null the compiler generates nothing, `tofu plan` has no variables to run with, and the
+# CI test fails if generated/ exists. The schema is closed: an unknown key is refused.
+version: 1
+
+# ---- from the S21a read-only inventory ------------------------------------------------------------------------
+
+# Where the reading is recorded: the path and the commit, for example "results/s21a-inventory.md at <sha>".
+source: null
+
+# When it was read, UTC, as a QUOTED string (an unquoted timestamp is not a string in YAML).
+read_at: null
+
+# `dpkg-query -W pve-firewall` on the hosts (one value: the three hosts must agree, or stop).
+pve_firewall_version: null
+
+# The firewall backend in use on the hosts: iptables or nftables. This stage is written for iptables and sets
+# `nftables: 0` in each host.fw; the compiler refuses `nftables`. If the hosts differ, stop.
+firewall_backend: null
+
+# `sysctl -n net.bridge.bridge-nf-call-iptables` per host: {ai-node1: 0|1, ai-node2: 0|1, ai-node3: 0|1}.
+# Recorded because it decides whether bridged guest traffic crosses the host's netfilter chains once the
+# datacenter firewall is on (S21c). Nothing in this stage depends on its value.
+bridge_nf_call_iptables: null
+
+# Per host: {ai-node1: {count: N, max: N}, ...} from net.netfilter.nf_conntrack_count and nf_conntrack_max.
+# S21c requires the count below half the maximum; the compiler warns here if it is not.
+conntrack: null
+
+# Every NIC that has firewall=1 today, on any guest, on any host: [] if none, else a list of
+#   - {node: ai-nodeN, vmid: N, nic: netN, explained: "why it is set and what the enable will do to it"}
+# The datacenter enable of S21c starts filtering these NICs. This stage changes nothing for them.
+nics_with_firewall: null
+
+# The corosync link networks, as networks with a prefix: ["a.b.c.d/nn", ...]. From `pvecm status` and
+# /etc/pve/corosync.conf (ring addresses), widened to the network each address is in. They join the
+# `management` and `cluster-links` IP sets.
+corosync_link_networks: null
+
+# The networks live migration uses between hosts: the `migration` network of /etc/pve/datacenter.cfg, or the
+# cluster network if none is set. NOT in the plan's S21a list as its own item: add this read to the inventory
+# (`pvesh get /cluster/options --output-format json`). May repeat a corosync network.
+migration_networks: null
+
+# The NFS and iSCSI endpoints the hosts use, each as one address:
+#   - {address: "a.b.c.d", what: "what it is and which storage id uses it"}
+# From `pvesm status`, /etc/pve/storage.cfg, `findmnt -t nfs,nfs4` and `iscsiadm -m session`. Every address a
+# host mounts from or logs in to must be here: the control-plane disks are on the NAS (ADR 0043), and a missed
+# address is what would stop etcd when a host policy later becomes DROP (S21d).
+storage_peers: null
+
+# ---- not from S21a ---------------------------------------------------------------------------------------------
+
+# The Kubernetes node addresses that may run the Relay VM agent (S34 decides which). They are admitted to 8006
+# and to nothing else. [] is accepted now and must be filled before any host input policy becomes DROP (S21d).
+# 192.168.0.52 (relay-worker-1) is refused. Every other Kubernetes node address is a `nomatch` entry of
+# `management`, although it sits inside the /23.
+vm_agent_node_addresses: null

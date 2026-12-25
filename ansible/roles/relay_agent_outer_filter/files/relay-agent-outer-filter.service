@@ -1,0 +1,32 @@
+# Managed by ansible (role: relay_agent_outer_filter). docs/runbooks/relay-agent-outer-filter.md (ailab).
+#
+# Loads the host outer filter of the Relay agent VNets (relay VM-per-agent provider plan, A5 "Outer layer",
+# stage S20e): one nftables table, `inet relay_agent_outer`, that pve-firewall does not own.
+#
+# Ordered before the network comes up and before pve-guests starts any guest. The rules match interfaces by
+# name, so the table loads before the VNet bridges exist. The ordering is not a requirement on purpose: if
+# this unit fails, pve-guests still starts the control planes. Agent VMs do not start by themselves
+# (`onboot: 0`), and the host guard (D14) stops them while the table is missing or different.
+#
+# No ExecStop on purpose: stopping the unit leaves the table in the kernel. Removing it is an explicit act
+# (`nft delete table inet relay_agent_outer`; the runbook, "Rollback").
+[Unit]
+Description=Relay agent VNet outer filter (nftables table inet relay_agent_outer)
+Documentation=https://git.chifor.me/cchifor/ailab/src/branch/main/docs/runbooks/relay-agent-outer-filter.md
+DefaultDependencies=no
+After=local-fs.target systemd-modules-load.service
+Wants=network-pre.target
+Before=network-pre.target pve-guests.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# The file replaces the table in one transaction; a file with an error changes nothing.
+ExecStart=/usr/sbin/nft -f /etc/relay-agent-outer/relay-agent-outer.nft
+ExecReload=/usr/sbin/nft -f /etc/relay-agent-outer/relay-agent-outer.nft
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=sysinit.target

@@ -1,0 +1,9 @@
+---
+# For the role lint and the syntax check only (.gitea/workflows/relay-agent-vnet-dns.yaml). Never run against a
+# host: the role is applied through ansible/site.yml (`just relay-agent-vnet-dns`).
+- name: Lint target for the relay_agent_vnet_dns role
+  hosts: all
+  become: true
+  gather_facts: false
+  roles:
+    - role: relay_agent_vnet_dns
