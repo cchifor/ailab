@@ -7,9 +7,13 @@
 #    only if it already holds every rule in it (no `escalate`, reconciler-rbac.yaml). This Role holds
 #    the chart Role's rules the deployer ClusterRole does not, and nothing in the other two namespaces:
 #      - agents.x-k8s.io sandboxes: exactly the chart's verbs (the cell declares no Sandbox itself);
-#      - cilium.io ciliumnetworkpolicies: the cell applies and prunes `cell-default-deny`, the policy
-#        the cluster backend reads. A CiliumNetworkPolicy is namespaced and selects only this
-#        namespace's endpoints; CiliumClusterwideNetworkPolicy is not granted;
+#      - cilium.io ciliumnetworkpolicies: `get` on `cell-default-deny` ONLY, exactly the chart's rule. That
+#        policy is the operator's default deny for the instance namespace; the cluster backend only reads it
+#        to check the start prerequisite (workbricks packages/sandbox-cluster-backend, "no writes"). The
+#        per-instance policies are networking.k8s.io NetworkPolicies (the deployer ClusterRole). The
+#        reconciler holds NO write verb on any cilium.io kind, so the cell can neither delete nor override
+#        the default deny, nor add a Cilium-only allow (toEntities, toFQDNs, toCIDR) for sandbox pods. The
+#        policy itself is operator-owned and is not created by this file;
 #      - pods/log get and pods/proxy create: the instance pods' logs and HTTP probes.
 #    The Role and its binding are operator-owned (cell-admission-guards.yaml): the unit, which may
 #    write Roles in its namespaces, cannot change or delete them.
@@ -34,7 +38,8 @@ rules:
     verbs: [get, list, create, patch, delete]
   - apiGroups: [cilium.io]
     resources: [ciliumnetworkpolicies]
-    verbs: [get, list, watch, create, update, patch, delete]
+    resourceNames: [cell-default-deny] # operator-owned default deny: read it, never write it
+    verbs: [get]
   - apiGroups: [""]
     resources: [pods/log]
     verbs: [get]

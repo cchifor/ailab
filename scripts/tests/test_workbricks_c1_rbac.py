@@ -20,7 +20,8 @@ RECONCILER = {"kind": "ServiceAccount", "name": "workbricks-c1-reconciler", "nam
 SANDBOX_SA = {"kind": "ServiceAccount", "name": "sandbox", "namespace": "workbricks-c1"}
 
 # The Role cchifor/workbricks deploy/charts/sandbox/templates/rbac.yaml renders in its instanceNamespace
-# (workbricks 7a3b62da4ecd3014d70ce4c00a9c757833abf20f). The reconciler creates it, so it must hold each rule.
+# (workbricks 7a3b62da4ecd3014d70ce4c00a9c757833abf20f; unchanged at main 67f75b492). The reconciler creates it,
+# so RBAC escalation prevention requires it to hold each rule (it has no `escalate`).
 CHART_INSTANCE_ROLE = [
     {"apiGroups": ["agents.x-k8s.io"], "resources": ["sandboxes"], "verbs": ["get", "list", "create", "patch", "delete"]},
     {"apiGroups": ["networking.k8s.io"], "resources": ["networkpolicies"], "verbs": ["get", "list", "create", "delete"]},
@@ -37,6 +38,7 @@ CHART_CLUSTER_ROLE = [
 ]
 SANDBOX_RUNTIME_ONLY = {("agents.x-k8s.io", "sandboxes"), ("cilium.io", "ciliumnetworkpolicies"),
                         ("", "pods/log"), ("", "pods/proxy")}
+WRITE_VERBS = {"create", "update", "patch", "delete", "deletecollection", "*"}
 
 
 def objects() -> dict:
@@ -65,9 +67,28 @@ def mentions(rules: list[dict], group: str, resource: str) -> bool:
     `holds()` without a name skips name-restricted rules (it asks for a grant on every name), so a negative check
     built on it misses a grant such as `get` on one named object; this one does not.
     """
+    names = {resource, "*"}
+    if "/" in resource:  # RBAC's subresource wildcard: "*/proxy" grants pods/proxy
+        names.add("*/" + resource.split("/", 1)[1])
     return any((group in rule.get("apiGroups", []) or "*" in rule.get("apiGroups", []))
-               and (resource in rule.get("resources", []) or "*" in rule.get("resources", []))
+               and names & set(rule.get("resources", []))
                for rule in rules)
+
+
+def binds(binding: dict, subject: dict) -> bool:
+    """Whether `binding` reaches the ServiceAccount `subject`: through its ServiceAccount entry (whatever extra keys
+    it carries), the equivalent User, or a Group that every such ServiceAccount is in."""
+    namespace, name = subject["namespace"], subject["name"]
+    groups = {"system:serviceaccounts", f"system:serviceaccounts:{namespace}", "system:authenticated"}
+    for entry in binding.get("subjects") or []:
+        kind = entry.get("kind")
+        if kind == "ServiceAccount" and (entry.get("name"), entry.get("namespace")) == (name, namespace):
+            return True
+        if kind == "User" and entry.get("name") == f"system:serviceaccount:{namespace}:{name}":
+            return True
+        if kind == "Group" and entry.get("name") in groups:
+            return True
+    return False
 
 
 def grants(rule: dict):
@@ -86,7 +107,7 @@ class ReconcilerTest(unittest.TestCase):
         """Every rule `subject` holds in `namespace` (None: cluster-wide) through this tree's bindings."""
         rules = []
         for (kind, ns, _), binding in self.objects.items():
-            if kind not in ("RoleBinding", "ClusterRoleBinding") or subject not in binding["subjects"]:
+            if kind not in ("RoleBinding", "ClusterRoleBinding") or not binds(binding, subject):
                 continue
             if kind == "RoleBinding" and ns != namespace:
                 continue
@@ -96,10 +117,30 @@ class ReconcilerTest(unittest.TestCase):
         return rules
 
     def test_reconciler_holds_the_chart_instance_role_in_the_instance_namespace(self):
+        """The superset escalation prevention demands: the deployer ClusterRole (bound there) plus the runtime Role
+        hold every (group, resource, verb, name) the chart's instance Role grants, so the Role can be created."""
         rules = self.rules_bound_to(RECONCILER, INSTANCES)
         for rule in CHART_INSTANCE_ROLE:
             for group, resource, verb, name in grants(rule):
                 self.assertTrue(holds(rules, group, resource, verb, name), (group, resource, verb, name))
+
+    def test_the_runtime_role_supplies_exactly_what_the_deployer_lacks(self):
+        deployer = self.objects[("ClusterRole", None, "workbricks-c1-deployer")]["rules"]
+        runtime = self.objects[("Role", INSTANCES, "workbricks-c1-sandbox-runtime")]["rules"]
+        missing = [g for rule in CHART_INSTANCE_ROLE for g in grants(rule) if not holds(deployer, *g)]
+        self.assertEqual(sorted(missing, key=str), sorted([
+            ("agents.x-k8s.io", "sandboxes", verb, None) for verb in ("get", "list", "create", "patch", "delete")
+        ] + [("cilium.io", "ciliumnetworkpolicies", "get", "cell-default-deny"),
+             ("", "pods/log", "get", None), ("", "pods/proxy", "create", None)], key=str))
+        for grant in missing:
+            self.assertTrue(holds(runtime, *grant), grant)
+
+    def test_reconciler_holds_no_cilium_write_in_any_cell_namespace(self):
+        # cell-default-deny is the operator's: the cell may read it, never delete, override or add to it.
+        for namespace in CELL:
+            for rule in self.rules_bound_to(RECONCILER, namespace):
+                if {"cilium.io", "*"} & set(rule["apiGroups"]):
+                    self.assertFalse(WRITE_VERBS & set(rule["verbs"]), (namespace, rule))
 
     def runtime_kinds_outside_the_instance_namespace(self) -> list[tuple]:
         """Each (where, group, resource) of SANDBOX_RUNTIME_ONLY the reconciler is granted anything on, in any verb
@@ -132,12 +173,36 @@ class ReconcilerTest(unittest.TestCase):
         self.assertEqual(self.runtime_kinds_outside_the_instance_namespace(),
                          [(ns, "cilium.io", "ciliumnetworkpolicies")])
 
+    def test_a_grant_through_a_group_or_an_extra_keyed_subject_is_caught(self):
+        rule = {"apiGroups": [""], "resources": ["pods/log"], "verbs": ["get"]}
+        ns = "workbricks-c1-data"
+        self.objects[("Role", ns, "via")] = {"kind": "Role", "metadata": {"name": "via", "namespace": ns},
+                                             "rules": [rule]}
+        for subject in ({"kind": "Group", "name": "system:serviceaccounts:flux-system"},
+                        {"kind": "Group", "name": "system:serviceaccounts"},
+                        {"kind": "Group", "name": "system:authenticated"},
+                        {"kind": "User", "name": "system:serviceaccount:flux-system:workbricks-c1-reconciler"},
+                        dict(RECONCILER, apiGroup="")):
+            self.objects[("RoleBinding", ns, "via")] = {
+                "kind": "RoleBinding", "metadata": {"name": "via", "namespace": ns}, "subjects": [subject],
+                "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "via"}}
+            self.assertEqual(self.runtime_kinds_outside_the_instance_namespace(), [(ns, "", "pods/log")], subject)
+        for other in ({"kind": "Group", "name": "system:serviceaccounts:workbricks-c1"},
+                      dict(RECONCILER, name="someone-else")):
+            self.assertFalse(binds({"subjects": [other]}, RECONCILER), other)
+
+    def test_a_subresource_wildcard_is_caught(self):
+        rule = {"apiGroups": [""], "resources": ["*/proxy"], "verbs": ["create"]}
+        self.assertTrue(mentions([rule], "", "pods/proxy"))
+        self.assertFalse(mentions([rule], "", "pods/log"))
+        self.assertFalse(mentions([rule], "", "pods"))
+
     def test_sandbox_runtime_role_is_exactly_its_rules(self):
         role = self.objects[("Role", INSTANCES, "workbricks-c1-sandbox-runtime")]
         self.assertEqual(role["rules"], [
             {"apiGroups": ["agents.x-k8s.io"], "resources": ["sandboxes"], "verbs": ["get", "list", "create", "patch", "delete"]},
-            {"apiGroups": ["cilium.io"], "resources": ["ciliumnetworkpolicies"],
-             "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"]},
+            {"apiGroups": ["cilium.io"], "resources": ["ciliumnetworkpolicies"], "resourceNames": ["cell-default-deny"],
+             "verbs": ["get"]},
             {"apiGroups": [""], "resources": ["pods/log"], "verbs": ["get"]},
             {"apiGroups": [""], "resources": ["pods/proxy"], "verbs": ["create"]},
         ])
@@ -151,12 +216,13 @@ class ReconcilerTest(unittest.TestCase):
     def test_reconciler_has_no_cluster_wide_grant_and_no_escalation_verbs(self):
         for (kind, _, name), binding in self.objects.items():
             if kind == "ClusterRoleBinding":
-                self.assertNotIn(RECONCILER, binding["subjects"], name)
+                self.assertFalse(binds(binding, RECONCILER), name)
         for (kind, _, name), role in self.objects.items():
             if kind in ("Role", "ClusterRole"):
                 for rule in role["rules"]:
                     self.assertFalse({"escalate", "bind", "impersonate", "*"} & set(rule["verbs"]), name)
                     self.assertNotIn("*", rule["resources"], name)
+                    self.assertFalse([r for r in rule["resources"] if r.startswith("*/")], name)
                     self.assertNotIn("*", rule["apiGroups"], name)
 
 
