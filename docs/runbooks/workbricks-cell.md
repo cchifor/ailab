@@ -66,6 +66,18 @@ error) fails the Job, and so does a 404 from anything but the registry's manifes
 change to `policy/image-policy.yaml` (keys, allowlist, rules) re-runs the three Jobs once Flux applies it; `live_gate.py`
 is what shows that it has.
 
+**workbricks-release not Ready: check the dependencies and the three Jobs' RESULT first.** `workbricks-release` depends
+on `workbricks-c1-images` (so on `platform-kyverno`) and on `workbricks-c1-operator`, and while one of them is broken Flux
+stops reconciling `workbricks-release`, its admission guards included; a failed Job (a case admitted that must be
+refused) leaves it not Ready too.
+
+```bash
+K="kubectl --context admin@ai"
+$K -n flux-system get kustomization workbricks-release workbricks-c1-images platform-kyverno workbricks-c1-operator
+$K -n workbricks-release get jobs -l app.kubernetes.io/name=workbricks-c1-images-test
+for j in c1 data sandbox; do $K -n workbricks-release logs job/workbricks-c1-images-test-$j | grep '^RESULT '; done
+```
+
 Failure mode, by design: the policy fails closed on every UPDATE of a cell Pod too. A label or annotation patch, a
 finalizer or ownerReference change by a controller or the garbage collector re-verifies the Pod's
 `registry.chifor.me/workbricks` images, so while the registry is unreachable, or after a signature is pruned or a key
