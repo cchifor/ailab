@@ -51,6 +51,170 @@ Keep backup retention and any separately saved copies intact.
 5. Open the PR. Flux rolls it as a Recreate. The `backup` init container copies the database, then the `migrate` init
    container applies the migrations, and only then does the server start.
 
+### Deploy Predictability for every measured iteration (application #229, with #224 and #230)
+
+Roll this only after the release of the next section is live. The image
+(specpulse main `a83fc57d`, digest prefix `dcf9f832`) is that release plus
+these changes, and the pin replaces that release's digest.
+
+- #229 changes **Contributors > Trends**. Predictability had a score only for
+  an iteration that was complete and without a warning, and whose two
+  iterations before were so too. One warning removed three scores, and the
+  running iteration never had one. Now every iteration that has delivery
+  figures and something earlier to compare with has a score:
+  - the forecast is the person's daily rate over the two iterations just
+    before, and one of them is enough. A partial iteration, or one with a gap
+    or without full credit, is left out;
+  - a partial iteration or one with a warning keeps its own score. Its point
+    is drawn hollow and it stays out of the mean, which still averages only
+    complete iterations without a warning;
+  - the first measured iteration has no score: nothing earlier exists.
+  The iteration that holds a selection's starting observation is marked
+  "Partial" in every selection, on **Iterations** too. An agent that reads the
+  figures (Metrics MCP) gets no forecast and no score for a partial or warned
+  iteration, and the definitions of the two are version 2.
+- #224 adds one SQL file for PostgreSQL and its tests to the repository
+  (`migrations/pg/0038_baseline/10_sp_functions.sql`). The file is not in the
+  image: the package takes only the numbered files of `migrations/` itself,
+  and so does `migrate`. Nothing applies or reads it, and the site keeps
+  SQLite.
+- #230 changes one line that `specpulse work drain --http` prints. When the
+  command's time ends while a web server is asked, that server's line keeps
+  the last answer it gave and ends with
+  `(its last answer; a later look got none in the time left)`. The line
+  `no answer in the time left` alone now stands for a server that never
+  answered. What ends a drain and its exit codes are unchanged, and no step of
+  a roll runs the command.
+
+Nothing is stored and nothing is calculated ahead: the figures are computed
+when the page is read, from the iterations the site already has. The release
+starts no analysis, calls no model and sends no request.
+
+No migration: the schema stays at `0038_release_policy`. There is no new
+setting, dependency, environment variable or Secret key, and the chart did not
+change, so `manifests.yaml` is unchanged: only the `digest` line and its
+comment change.
+
+Use `no-automerge` to hold the merge. **Before the merge**, follow steps 1 to 6
+of the section about the migrations' own init container as they stand: the
+capacity checks, the idle checks, the ten minutes' notice, the restore point
+with its name and SHA-256 noted in the pull request, the read-only check, and
+the repeat of steps 1 and 2 immediately before the merge. The first line of
+the read-only check must be `0038_release_policy`. "Keep the restore point" of
+that section holds here too.
+
+**Before the merge, note what the page counts now.** The check is read-only
+and prints counts, never a name or a figure:
+
+```sh
+kubectl --context admin@ai -n specpulse exec -i deploy/specpulse -c specpulse -- python - <<'PY'
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from specpulse.config import load_settings
+from specpulse.store import connect_read_only
+from specpulse.web import period, reporting
+
+db = connect_read_only("/data/specpulse.db")
+settings = load_settings(db)
+today = datetime.now(ZoneInfo(settings.operational.timezone)).date()
+query = {"preset": "all"}
+choice = period.choose_period(db, settings, query, today)
+data = reporting.report(db, settings, choice, query, lambda text: text, names_visible=True, trends=True)
+print(data.cadence, "|", len(data.periods), "iterations |", len(data.people), "people")
+for i, block in enumerate(data.periods):
+    points = [person.points[i] for person in data.people]
+    kind = "not observed" if not block.observed else "in the mean" if block.comparable else "outside the mean"
+    print(block.start, "|", block.days, "days |", kind,
+          "| delivery", sum(p.delivery is not None for p in points),
+          "| forecast", sum(p.forecast is not None for p in points),
+          "| score", sum(p.agreement is not None for p in points))
+print("mean |", sum(person.total.agreement is not None for person in data.people))
+db.close()
+PY
+```
+
+It prints the cadence, one line for each iteration of **All time** and the
+number of people who have a mean. An iteration's line gives its first day, its
+days, whether it is in the mean, and how many people have a delivery figure, a
+forecast and a score there. On the image that runs now a line has
+`forecast 0` unless it and the two lines before it all say `in the mean`.
+
+**While the pod starts**, use the four commands of the section about the
+migrations' own init container. The four init containers are the same, each
+with the pinned digest. The log of `migrate` is one line:
+
+```text
+database is up to date
+```
+
+Any `applied:` line is wrong in this roll: this release has no migration.
+
+**After startup** run the read-only check of that section again. The first
+line is still `0038_release_policy`, and the three values of each table's line
+are the noted ones. Ask the switch as in the section of #197: the first line
+must be `not stopped`, and `triggers: intact` must follow. Then verify
+readiness, the pinned image and the sign-in page.
+
+Then run the check of this section again and compare it with the noted lines,
+before the next analysis ends:
+
+- The first line is the same. In every other line the first day, the days,
+  the word about the mean and the number after `delivery` are the same: this
+  release changes no iteration and no delivery. One change of the word is no
+  fault: the line of the iteration that holds the first observation can go
+  from `in the mean` to `outside the mean`, because #229 marks that iteration
+  partial. On this site that iteration was partial already when the author
+  read it on 25 December, so no line is expected to change.
+- At least one line that says `outside the mean` has a number above 0 after
+  `forecast`. On the previous image no such line can have one. This is the
+  proof that the new rule runs.
+- No line has a smaller number after `forecast` or `score` than before, and
+  the number after `mean` is not smaller.
+- The first line that has a number above 0 after `delivery` still has
+  `forecast 0`: nothing earlier exists to forecast it from.
+
+When the second point does not hold although a line says `outside the mean`,
+look at the two lines before that line. If both say `not observed`, or the
+selection has no line that is outside the mean, the check proves nothing:
+tell the owner of #229, who reads the page. Any other difference from the four
+points goes to the owner of #229 with the two outputs, which hold counts only.
+
+Signed in as a user who may see **Contributors**, open **Contributors >
+Trends**, choose **Predictability** and **All time**. The chart has a point for
+every iteration from the second measured one on. A point of a partial
+iteration or of one with a warning is a ring, and the row under the chart
+names the warning beside "Partial". The viewer account of the live checks
+cannot open this page: **Contributors** is hidden from viewers on this site.
+Open **Iterations** with it instead, which must load without a 500.
+
+Count what the pod's log holds, with the two commands of the next section.
+The first prints `StatementError 0 status 500 0`, the second `0`.
+
+**For an application rollback when the pod runs**, repeat the idle and capacity
+checks and restore the `images` entry for
+`REGISTRY_PLACEHOLDER/specpulse/specpulse` as infrastructure #2666 left it: the
+`digest` line with its provenance comment, and without the comment block that
+this pin adds above the entry. Reverting this pin's change to
+`kustomization.yaml` does exactly that. The previous digest is
+`sha256:b437c5eceaacda2c870e4fb78b5edea057e810d38c38ec002a5aa27a6620a04a`.
+`manifests.yaml` stays: it did not change.
+
+- Both images are at 0038. The previous image's `migrate` prints
+  `database is up to date`.
+- Nothing stored has a new form: this release writes nothing that the
+  previous one did not write. After the rollback the page shows the scores of
+  the earlier rule again.
+- A stopped database needs no resume before this rollback: both images have
+  the `specpulse work` commands, `work drain --http` included. The previous
+  image's drain prints `no answer in the time left` where this one keeps a
+  server's last answer.
+
+**Database recovery needs no order here.** Both images accept a backup taken
+on 0038, the restore point of this roll included.
+
+Keep the 35Gi PVC, the keyring and the saved policy.
+
 ### Deploy typed JSON readers, JSON edited in Python and checkpoints without triggers (application #199 to #202, with #192, #203 and #223)
 
 Roll this only after the release of the next section is live. The image

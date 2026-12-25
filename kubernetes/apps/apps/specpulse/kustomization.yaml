@@ -602,9 +602,25 @@ images:
   # Previous image (infrastructure #2663, publish run 210206, main fb3d34f3760f755911bce14f6ef63c1bb40475ce,
   # includes #196, #207, #222, schema 0038)
   # sha256:04567414bbf95e957aa40d85a38c27af85a13b11af7fbc0172f47ff954767c34
+  #
+  # This release (main a83fc57d, image digest prefix dcf9f832) adds application #229 (Contributors > Trends:
+  # Predictability has a score for every iteration that has delivery figures and something earlier to compare
+  # with. The forecast is the daily rate over the two iterations just before, one is enough, and a partial
+  # iteration or one with a gap or without full credit is left out. A partial or warned iteration keeps its
+  # score, drawn hollow, and stays out of the mean. The iteration that holds a selection's baseline observation
+  # is partial in every selection. Agents get no forecast or score for a partial or warned iteration), #224
+  # (one SQL file for PostgreSQL and its tests; the file is not in the image, the site keeps SQLite) and #230
+  # (`specpulse work drain --http` keeps a web server's last answer when the command's time ends, and says so).
+  # The figures are computed when the page is read: nothing is stored, no analysis starts, no model is called.
+  # No migration: the schema stays at 0038_release_policy. No new setting, dependency, environment variable or
+  # Secret key. manifests.yaml is unchanged. Nothing stored has a new form, so the previous image reads
+  # everything this one writes. Checks and rollback: docs/runbooks/specpulse.md.
+  # Previous image (infrastructure #2666, publish run 210798, main 993cb0d51f796d959115a949234378bdf308e666,
+  # includes #192, #199 to #203, #223, schema 0038)
+  # sha256:b437c5eceaacda2c870e4fb78b5edea057e810d38c38ec002a5aa27a6620a04a
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:b437c5eceaacda2c870e4fb78b5edea057e810d38c38ec002a5aa27a6620a04a # publish run 210798, main 993cb0d51f796d959115a949234378bdf308e666, includes #192, #199 to #203, #223, schema 0038
+    digest: sha256:dcf9f832799622719c10ba74f1f14e881a7fd15e53fdca89080192a5887d0e7c # publish run 211253, main a83fc57da59c9ed266e668275ee8f1fbdc64bb6a, includes #224, #229, #230, schema 0038
 patches:
   # The private edge overwrites both forwarded headers. Keep the rendered NetworkPolicy
   # selecting the edge namespace AND edge-proxy labels, so only those pods can reach port 8000.
