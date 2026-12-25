@@ -73,6 +73,7 @@ $K get priorityclass workbricks-low
 $K get crd | grep gateway.envoyproxy.io                       # 8 CRDs
 $K get crd sandboxes.agents.x-k8s.io                          # agent-sandbox core (ADR 0050)
 $K -n agent-sandbox-system get deploy agent-sandbox-controller  # 1/1 (once unsuspended)
+$K -n agent-sandbox-system get pods -l app=agent-sandbox-controller -o wide  # an agent-pool node, never talos-cp* or relay-worker-1
 $K get validatingadmissionpolicybinding agent-sandbox-placement agent-sandbox-no-volume-sources
 $K auth can-i create pods -n default --as=system:serviceaccount:agent-sandbox-system:agent-sandbox-controller  # no
 $K get gatewayclass workbricks-c1                             # Accepted once the cell's controller runs
@@ -100,6 +101,11 @@ $K auth can-i get runtimeclasses.node.k8s.io/relay-gvisor --as=$S      # no
 $K -n openbao logs job/openbao-workbricks-c1-provision | sed -n '/^--- public keys of workbricks-c1-image/,/^--- end public keys/p'
 $K -n workbricks-release create token workbricks-image-signer          # refused by workbricks-release-tokens
 $K -n openbao logs job/openbao-workbricks-c1-provision | grep 'registry copy'   # written / unchanged, never a value
+# The provision Job re-runs by itself when its script changes: checksum/provision-script on its pod template
+# follows the script, and Flux re-creates the Job. This prints the value git holds once Flux has applied it:
+$K -n openbao get job openbao-workbricks-c1-provision -o jsonpath='{.spec.template.metadata.annotations.checksum/provision-script}{"\n"}'
+# FALLBACK, if a change has still not re-run it (or to re-run it now): delete the finished Job, then reconcile.
+#   $K -n openbao delete job openbao-workbricks-c1-provision && flux reconcile kustomization openbao --with-source
 ```
 
 ## Before the cell is operational (ADR 0050)

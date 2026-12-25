@@ -6,12 +6,16 @@
 #
 #   workloads  pods only from the job-controller, for a Job it controls; Jobs only from Flux
 #              (kustomize-controller) or the cronjob-controller for a CronJob it controls; CronJobs
-#              only from Flux. UPDATEs also from those controllers and the garbage collector. No manual
+#              only from Flux. UPDATEs also from those controllers and the garbage collector. A Job or
+#              CronJob Flux writes must carry the labels kustomize.toolkit.fluxcd.io/name: workbricks-release
+#              and kustomize.toolkit.fluxcd.io/namespace: flux-system, which Flux sets on what the
+#              workbricks-release Kustomization applies: they stop a misdirected apply from another
+#              Kustomization, NOT an attacker, who sets any label. No manual
 #              run, not even by the operator: a hand-made Job could carry any image or command as the
 #              signer's ServiceAccount, and nothing here could pin it to the reviewed CronJob's template
 #              (an ownerReference is client-set). The CronJob's schedule runs the signer.
-#              No exec, attach, port-forward or ephemeral container for anyone: the signer's pod holds
-#              a signing token. No Deployments, StatefulSets, DaemonSets, ReplicaSets or
+#              No exec, attach, port-forward, pod or service proxy or ephemeral container for anyone: the
+#              signer's pod holds a signing token. No Deployments, StatefulSets, DaemonSets, ReplicaSets or
 #              ReplicationControllers at all: the signer is a Job, never a service.
 #   tokens     a TokenRequest for any ServiceAccount here only from a kubelet, bound to a Pod (the
 #              projected token of a pod the rules above admitted; NodeRestriction ties it to that
@@ -25,9 +29,11 @@
 #   no-sa-token-secrets  no legacy kubernetes.io/service-account-token Secret, which would mint a
 #              non-expiring token for any account here.
 #
-# What this does not cover, by design (ADR 0051, R4): cluster-admin can delete these policies, and
-# the controllers named here are part of the control plane. Measured on a kind cluster before merge
-# (see the PR).
+# What this does not cover, by design (ADR 0051, R4, which names each one): cluster-admin can delete
+# these policies; the controllers named here are part of the control plane; and the kustomize-controller
+# identity trusted below is every Flux Kustomization without a spec.serviceAccountName, so each of their
+# sources, and whoever can patch one of them, can ship a Job here. Measured on a kind cluster before
+# merge (see the PR).
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -48,7 +54,7 @@ spec:
       - apiGroups: [""]
         apiVersions: ["*"]
         operations: ["CONNECT"]
-        resources: ["pods/exec", "pods/attach", "pods/portforward"]
+        resources: ["pods/exec", "pods/attach", "pods/portforward", "pods/proxy", "services/proxy"]
       - apiGroups: ["batch"]
         apiVersions: ["*"]
         operations: ["CREATE", "UPDATE"]
@@ -73,9 +79,16 @@ spec:
           'system:serviceaccount:kube-system:generic-garbage-collector']
     - name: owners
       expression: "request.operation == 'CONNECT' || !has(object.metadata.ownerReferences) ? [] : object.metadata.ownerReferences"
+    # The labels Flux's kustomize-controller sets on every object a Kustomization applies: its name and namespace.
+    - name: fromThisUnit
+      expression: >-
+        has(object.metadata.labels) && 'kustomize.toolkit.fluxcd.io/name' in object.metadata.labels &&
+        object.metadata.labels['kustomize.toolkit.fluxcd.io/name'] == 'workbricks-release' &&
+        'kustomize.toolkit.fluxcd.io/namespace' in object.metadata.labels &&
+        object.metadata.labels['kustomize.toolkit.fluxcd.io/namespace'] == 'flux-system'
   validations:
-    - expression: "!(variables.sub in ['exec', 'attach', 'portforward', 'ephemeralcontainers'])"
-      message: "No exec, attach, port-forward or ephemeral container in workbricks-release: the signer's pod holds a signing token."
+    - expression: "!(variables.sub in ['exec', 'attach', 'portforward', 'proxy', 'ephemeralcontainers'])"
+      message: "No exec, attach, port-forward, pod or service proxy or ephemeral container in workbricks-release: the signer's pod holds a signing token."
     - expression: >-
         !(request.kind.kind in ['Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet', 'ReplicationController'])
       message: "workbricks-release runs Jobs only."
@@ -91,6 +104,9 @@ spec:
       message: "Jobs in workbricks-release come only from Flux or the cronjob-controller for a CronJob it controls."
     - expression: "request.kind.kind != 'CronJob' || variables.flux || variables.controllerUpdate"
       message: "CronJobs in workbricks-release come only from Flux."
+    # An accident stop, not a control: any Flux source can set these labels (ADR 0051, R4).
+    - expression: "!(request.kind.kind in ['Job', 'CronJob']) || !variables.flux || variables.fromThisUnit"
+      message: "Flux writes Jobs and CronJobs in workbricks-release only from the flux-system/workbricks-release Kustomization (labels kustomize.toolkit.fluxcd.io/name and namespace)."
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
