@@ -14,10 +14,19 @@ server:
   # HTTP/1.1 head run 4096 bytes past that cap, and the edge adds headers of its own (forward_auth's
   # X-Forwarded-Method and -Uri, and the header_up lines) to the copy it sends here. 69632 is the
   # first multiple of 4 KiB at or above 64000 + 4096 + 512, the 512 being room for those added
-  # headers. A head too big for Authelia is then refused by the edge first, the same for every host,
-  # so a cookie flood can no longer lock the browser out of sso.chifor.me and the forward-auth hosts
-  # while the other hosts still work. scripts/tests/test_authelia_server_buffers.py holds `read` at
-  # or above that sum, and `write` equal to `read`.
+  # headers. On a path through the edge proxy, a head too big for Authelia is then refused by the
+  # edge first, the same for every host the edge serves, so a cookie flood can no longer lock the
+  # browser out of sso.chifor.me and the forward-auth hosts there while the other hosts still work.
+  # scripts/tests/test_authelia_server_buffers.py holds `read` at or above that sum, and `write`
+  # equal to `read`.
+  #
+  # That covers edge-routed traffic only: sso.chifor.me from the LAN (its LAN record points at the
+  # edge's VIP) and every forward-auth check, which only the edge makes. sso.chifor.me's WAN path is
+  # tunnel mode (kubernetes/edge/dns-records.json), and cloudflared sends it straight to
+  # authelia:9091 (kubernetes/apps/apps/edge/cloudflared.yaml), not through the edge. There
+  # Cloudflare's own request-header limit, 128 KB in total, applies instead, and a head between
+  # this buffer and that limit still gets a 431 from Authelia on sso.chifor.me alone. #2705 tracks
+  # that path.
   #
   # `write` matches `read`, as upstream's server docs advise. Bare integers, in bytes: 4.39.28 has no
   # upper bound and treats a value <= 0 as the 4096 default. Cost: up to 68 KiB per buffer per open
