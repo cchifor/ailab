@@ -3549,6 +3549,8 @@ marked *(to verify in the rehearsal)*. They rest on how the CNPG operator, Veler
 
 Alerts:
 
+- `SpecpulseIdentityPgDumpMissing`: the dump's CronJob has not existed for 30 minutes. The other alerts need it, so they
+  are silent then. Look at `flux --context admin@ai get kustomizations specpulse-hosted-identity-dump`.
 - `SpecpulseIdentityPgDumpStale`: no dump has succeeded for 26 hours.
 - `SpecpulseIdentityPgDumpFailed`: the newest scheduled dump failed. A failed dump by hand raises only `KubeJobFailed`.
 - `SpecpulseIdentityPgDrillStale`: no restore drill has passed for 8 days.
@@ -3827,6 +3829,10 @@ before anything is deleted, and stay there until the restored database has its n
      -p '{"spec":{"suspend":true}}' --field-manager=specpulse-runbook
    ```
 
+   The layer `specpulse-hosted-identity-dump` needs no pause. It holds none of what step 4 deletes, and it leaves the
+   CronJob suspended: Git does not name that field, and Flux does not take back what this field manager wrote. Step 5
+   checks it again.
+
 4. Delete the `Cluster` and what is left of its claims. **Never `sp-identity-pg-dumps`.** The label is on the instances'
    claims only:
 
@@ -3879,15 +3885,23 @@ before anything is deleted, and stay there until the restored database has its n
 write into a claim or a pod that exists, so the empty ones go first, with the dump suspended (step 1 above) and the
 layer `specpulse-hosted-identity-dump` paused (the command and the conditions of step 3 above, with this name).
 
-**First choose the backup, before anything is deleted.** Choose it by its copy of the volume, not by the phase of the
-backup: a backup that found no holder also says `Completed`, and has no dumps in it.
+**First choose the backup, before anything is deleted.** Two things must both be `Completed`: the backup itself, of the
+schedule `velero-specpulse-identity`, and its copy of the volume. A backup that found no holder also says `Completed`,
+and has no dumps in it. A copy can also be `Completed` in a backup that is `Failed` or `PartiallyFailed`: Velero does
+not refuse to restore from that one, and what the backup lacks is then missing.
 
 ```sh
-kubectl --context admin@ai -n velero get podvolumebackups.velero.io -o custom-columns='BACKUP:.metadata.labels.velero\.io/backup-name,NAMESPACE:.spec.pod.namespace,VOLUME:.spec.volume,PHASE:.status.phase,DONE:.status.completionTimestamp,BYTES:.status.progress.bytesDone' |
-  awk '$2 == "specpulse-hosted" && $3 == "dumps" && $4 == "Completed"' | sort -k5
+V() { kubectl --context admin@ai -n velero "$@"; }
+{
+  V get backups.velero.io -l velero.io/schedule-name=velero-specpulse-identity --no-headers \
+    -o custom-columns='BACKUP:.metadata.name,PHASE:.status.phase'
+  V get podvolumebackups.velero.io --no-headers \
+    -o custom-columns='BACKUP:.metadata.labels.velero\.io/backup-name,NAMESPACE:.spec.pod.namespace,VOLUME:.spec.volume,PHASE:.status.phase,DONE:.status.completionTimestamp,BYTES:.status.progress.bytesDone'
+} | awk 'NF == 2 && $2 == "Completed" { good[$1] = 1 }
+  NF == 6 && ($1 in good) && $2 == "specpulse-hosted" && $3 == "dumps" && $4 == "Completed"' | sort -k5
 ```
 
-Each line is a backup that holds the volume, the newest last. `BACKUP` is the first word of the last line, unless its
+Each line is a backup that passes both checks, the newest last. `BACKUP` is the first word of the last line, unless its
 bytes are far fewer than those of the lines before: the volume was then already damaged or empty, so take an older one.
 **If it prints nothing, stop: delete nothing.** Then:
 

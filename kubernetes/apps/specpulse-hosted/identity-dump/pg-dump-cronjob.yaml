@@ -161,7 +161,7 @@ spec:
                 - { name: tools, mountPath: /tools }
             - name: bao # a static binary of 200 MB: the dump logs in with it, once it holds the lock
               image: quay.io/openbao/openbao:2.6.6 # the provision Jobs' pin
-              command: ["cp", "/usr/bin/bao", "/tools/bao"]
+              command: ["/bin/sh", "-ec", 'cp "$(command -v bao)" /tools/bao'] # wherever the image has it
               resources:
                 requests: { cpu: 10m, memory: 16Mi }
                 limits: { memory: 64Mi }

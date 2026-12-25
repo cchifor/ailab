@@ -332,14 +332,55 @@ class IdentityLayer(unittest.TestCase):
                          {"PGUSER": "sp-identity-pg-app", "PGPASSWORD": "sp-identity-pg-app"})
         self.assertIn("MODE=load", text.split(found[0])[1][:120])
 
-    def test_the_runbook_chooses_velero_s_backup_by_its_copy_before_it_deletes(self):
+    def test_the_role_s_password_may_come_after_the_cluster_and_the_site_does_not_wait_for_it(self):
+        """The CNPG operator makes the role once its Secret is there, and only the label tells it that it is. In the
+        identity layer the Secret would make the site wait for external-secrets, and so for OpenBao."""
+        secret = next(d for _, d in self.dump_objs if d["kind"] == "ExternalSecret")
+        self.assertIn("cnpg.io/reload", secret["spec"]["target"]["template"]["metadata"]["labels"])
+        self.assertEqual({d["kind"] for _, d in self.objs} & {"ExternalSecret", "Password"}, set())
+        self.assertEqual([d["name"] for d in load(FLUX)[0]["spec"]["dependsOn"]], ["infrastructure"])
+
+    def test_flux_leaves_the_runbook_s_suspend_of_the_dump_alone(self):
+        """Its layer goes on during "If the whole cluster is lost". A `suspend` in Git would switch the dump on again."""
+        self.assertNotIn("suspend", self.find("CronJob", "sp-identity-pg-dump")["spec"])
+        text = RUNBOOK.read_text(encoding="utf-8")
+        patches = [ln for ln in text.splitlines() if "K patch cronjob sp-identity-pg-dump " in ln]
+        self.assertEqual(len(patches), 2)
+        for line in patches:
+            self.assertIn("--field-manager=specpulse-runbook", line)
+
+    def test_the_runbook_deletes_only_with_a_completed_backup_that_holds_a_completed_copy(self):
         text = RUNBOOK.read_text(encoding="utf-8")
         part = text[text.index("### Bring the dumps back from Velero"):text.index("## Keycloak administration")]
-        order = [part.index(s) for s in ("get podvolumebackups.velero.io", '$2 == "specpulse-hosted"', "BACKUP='<",
+        order = [part.index(s) for s in ("get backups.velero.io -l velero.io/schedule-name=velero-specpulse-identity",
+                                         "get podvolumebackups.velero.io", "If it prints nothing, stop", "BACKUP='<",
                                          "K delete deploy sp-identity-pg-dumps-holder", "K delete pvc")]
         self.assertEqual(order, sorted(order))
-        self.assertIn('$3 == "dumps" && $4 == "Completed"', part)
-        self.assertNotIn("get backups.velero.io", part)
+        # The runbook's own commands, with a kubectl that answers from two tables.
+        script = part.split("```sh\n")[1].split("```")[0]
+        stub = textwrap.dedent('''\
+            kubectl() {
+              case "$*" in
+                *" get backups.velero.io "*) printf '%s\\n' "$BACKUPS" ;;
+                *" get podvolumebackups.velero.io "*) printf '%s\\n' "$COPIES" ;;
+              esac
+            }
+            ''')
+        copy_of = "{} specpulse-hosted dumps {} 2026-12-2{}T23:00:00Z 9".format
+
+        def chosen(backups, *copies):
+            run = subprocess.run(["bash", "-c", stub + script], capture_output=True, text=True, check=True,
+                                 env={**os.environ, "BACKUPS": backups, "COPIES": "\n".join(copies)})
+            return [ln.split()[0] for ln in run.stdout.splitlines()]
+
+        states = "new Completed\nold Completed\nfailed Failed\npart PartiallyFailed\nempty Completed\ncut Completed"
+        self.assertEqual(chosen(states, copy_of("new", "Completed", 4), copy_of("old", "Completed", 1),
+                                copy_of("failed", "Completed", 5), copy_of("part", "Completed", 6),
+                                copy_of("cut", "Failed", 7), copy_of("gone-or-other-schedule", "Completed", 8),
+                                "empty specpulse-hosted scratch Completed 2026-12-29T23:00:00Z 9",
+                                "empty relay dumps Completed 2026-12-29T23:00:00Z 9"), ["old", "new"])
+        self.assertEqual(chosen("failed Failed", copy_of("failed", "Completed", 5)), [])
+        self.assertEqual(chosen("", copy_of("new", "Completed", 4)), [])
 
     def test_podmonitor_selects_the_cluster_and_has_its_own_name(self):
         pm = self.find("PodMonitor", "sp-identity-pg-metrics")
@@ -405,6 +446,21 @@ class IdentityDumpEncryption(unittest.TestCase):
         self.assertIn(sops, (OPENBAO / "raft-snapshot.yaml").read_text(encoding="utf-8"))
         self.assertEqual([c["image"] for c in self.dump["initContainers"] + self.dump["containers"]],
                          [c["image"] for c in self.drill["initContainers"] + self.drill["containers"]])
+
+    def test_the_bao_program_is_copied_from_where_the_image_has_it(self):
+        # In openbao/openbao:2.6.6 (sha256:91f37e00...) that is /usr/bin/bao, and /bin/bao does not exist.
+        command = next(c for c in self.dump["initContainers"] if c["name"] == "bao")["command"]
+        self.assertEqual(command[:2], ["/bin/sh", "-ec"])
+        self.assertIn(" /tools/bao", command[2])
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            (tmp / "odd").mkdir()
+            (tmp / "odd/bao").write_text("#!/bin/sh\n", encoding="utf-8")
+            (tmp / "odd/bao").chmod(0o755)
+            script = command[2].replace("/tools/", f"{tmp}/")
+            for path, found in ((os.environ["PATH"], False), (f"{tmp}/odd:{os.environ['PATH']}", True)):
+                run = subprocess.run(["/bin/sh", "-ec", script], env={"PATH": path}, capture_output=True)
+                self.assertEqual((run.returncode == 0, (tmp / "bao").exists()), (found, found))
 
     def test_the_ca_is_openbao_s(self):
         ca = next(d for d in self.docs if d["metadata"]["name"] == "openbao-ca")["data"]["ca.crt"]

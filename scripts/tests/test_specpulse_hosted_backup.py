@@ -528,6 +528,17 @@ class LibTests(unittest.TestCase):
         self.assertEqual(lib.check_quiesced(good_snap(), BASE, None, REVS), [])
         self.assertEqual(lib.check_quiesced(with_copy_pod(good_snap()), BASE, RUN, REVS), [])
 
+    def test_every_layer_but_the_dump_s_must_be_at_the_stop_commit(self):
+        path = REPO / "kubernetes/apps/clusters/ai/specpulse-hosted.yaml"
+        layers = {d["metadata"]["name"] for d in yaml.safe_load_all(path.read_text(encoding="utf-8")) if d}
+        self.assertEqual(layers - set(lib.FLUX_KUSTOMIZATIONS), {"specpulse-hosted-identity-dump"})
+        self.assertEqual(set(lib.FLUX_KUSTOMIZATIONS) - layers, set())
+        snap = good_snap()
+        snap["flux"]["specpulse-hosted-identity-dump"] = "main@sha1:" + "f" * 40  # stuck at another commit
+        self.assertEqual(lib.check_quiesced(snap, BASE, None, REVS), [])
+        snap["flux"]["specpulse-hosted-app"] = "main@sha1:" + "f" * 40
+        self.assertEqual(lib.check_quiesced(snap, BASE, None, REVS), ["revision-drift:specpulse-hosted-app"])
+
     def test_completed_installer_of_a_later_revision_is_allowed_only_by_name_and_uid(self):
         snap = good_snap()
         snap["pods"][2]["job"] = "install-r2"

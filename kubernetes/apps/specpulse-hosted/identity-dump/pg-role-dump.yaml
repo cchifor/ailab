@@ -33,7 +33,9 @@ spec:
       type: kubernetes.io/basic-auth
       metadata:
         labels:
-          cnpg.io/reload: "true" # without it the CNPG operator does not take over a changed password
+          # Without it the CNPG operator does not notice this Secret, new or changed. It makes the role only once the
+          # Secret is there, and the Cluster comes first (../identity/cnpg.yaml).
+          cnpg.io/reload: "true"
       data:
         username: identity_dump # must be the role's name
         password: "{{ .password }}"
