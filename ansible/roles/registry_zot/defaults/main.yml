@@ -130,6 +130,8 @@ registry_zot_manage_ufw: true
 # prefixes and are listed FIRST; docker.io is listed LAST with the explicit allowlist below.
 # registry.k8s.io carries ONE repository, agent-sandbox/agent-sandbox-controller (ADR 0050: the cluster pulls
 # the controller as registry.chifor.me/agent-sandbox/agent-sandbox-controller@sha256:..., never upstream).
+# ghcr.io carries the in-cluster OpenTofu applier (ADR 0052): flux-iac/{tofu-controller,tf-runner} and its chart
+# flux-iac/charts/tofu-controller, each by exact name and pulled by digest from here, never upstream.
 # See docs/decisions/0014-registry-pull-through-cache.md.
 #
 # docker.io is an ALLOWLIST, NEVER "**" (ailab#420; recurred 2026-09-26). A "**" catch-all also

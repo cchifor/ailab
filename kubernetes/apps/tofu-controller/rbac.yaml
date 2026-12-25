@@ -1,0 +1,101 @@
+# The whole authority of the applier: two Roles in this namespace. NO ClusterRole and NO ClusterRoleBinding.
+#
+# The chart's own RBAC (`rbac.create: false` in helmrelease.yaml) would give the controller create, update and
+# delete on Secrets, ConfigMaps and Pods in EVERY namespace, which amounts to cluster-admin. The rules below are
+# the API calls of the v0.17.0 sources (controllers/, mtls/, runner/), read, not measured: a missing verb shows
+# as a `forbidden` line in the controller's log and nothing is applied. Re-read them on every upgrade.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: tofu-controller
+  namespace: tofu-controller
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+rules:
+  - apiGroups: [infra.contrib.fluxcd.io]
+    resources: [terraforms]
+    verbs: [get, list, watch, update, patch] # update/patch: the finalizer
+  - apiGroups: [infra.contrib.fluxcd.io]
+    resources: [terraforms/status]
+    verbs: [get, update, patch]
+  - apiGroups: [infra.contrib.fluxcd.io]
+    resources: [terraforms/finalizers]
+    verbs: [update, patch]
+  - apiGroups: [source.toolkit.fluxcd.io]
+    # All three informers start whatever the Terraform objects use.
+    resources: [gitrepositories, ocirepositories, buckets]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    # create/delete: the runner's mTLS Secret. Reading: the environment and variables handed to the runner.
+    resources: [secrets]
+    verbs: [get, list, watch, create, delete]
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [pods] # the runner pods
+    verbs: [get, list, watch, create, delete]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases] # leader election
+    verbs: [get, list, watch, create, update, patch]
+  - apiGroups: ["", events.k8s.io]
+    resources: [events]
+    verbs: [create, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: tofu-controller
+  namespace: tofu-controller
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: tofu-controller
+subjects:
+  - kind: ServiceAccount
+    name: tofu-controller # created by the chart
+    namespace: tofu-controller
+---
+# The identity module code runs under. It reaches the state, plan and output objects of this namespace and no
+# other API object: no pods, no Terraform objects (it cannot approve its own plan), nothing outside.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: tf-runner
+  namespace: tofu-controller
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: tf-runner
+  namespace: tofu-controller
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+rules:
+  # The chart's tf-runner-role, unchanged, as a Role: state and plan Secrets, readable plan ConfigMaps, lock Leases.
+  - apiGroups: [""]
+    resources: [secrets, configmaps]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, list, watch, create, update, patch, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: tf-runner
+  namespace: tofu-controller
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: tf-runner
+subjects:
+  - kind: ServiceAccount
+    name: tf-runner
+    namespace: tofu-controller

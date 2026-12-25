@@ -1,0 +1,29 @@
+# The no-op proof of the in-cluster applier (ADR 0052, docs/runbooks/tofu-controller.md): one Terraform object
+# over a module with no provider and no resource, its pinned source, its state-encryption passphrase, and the
+# OpenBao policy and role that deliver it. No agent-pool code before this has passed.
+#
+# wait: false, because a plan that waits for its approval commit is not Ready, and that is the normal state here,
+# not a fault. The unit stays Ready while the OpenBao role does not exist yet: the Job creates it, External
+# Secrets retries, and no runner pod starts without the encryption Secret.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: tofu-controller-proof
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 2m
+  timeout: 5m
+  dependsOn:
+    - name: tofu-controller # the Terraform CRD and the namespace
+    - name: external-secrets
+    - name: cert-manager-config
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  path: ./kubernetes/apps/tofu-controller-proof
+  prune: true
+  wait: false
+  # SHIPPED SUSPENDED: nothing is written to OpenBao and nothing is planned on merge. The change that unsuspends
+  # it also sets the source pin (source.yaml), which can only name a commit that is already on main.
+  suspend: true

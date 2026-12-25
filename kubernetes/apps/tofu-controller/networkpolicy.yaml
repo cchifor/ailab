@@ -1,0 +1,101 @@
+# Default deny for the namespace, then exactly what the two pods open (read in the v0.17.0 sources).
+#   controller -> kube-apiserver, source-controller:9090 (the artifact), runner:30000 (gRPC, mTLS), CoreDNS
+#   runner     -> kube-apiserver (state, plan, lock), CoreDNS;   runner <- controller:30000
+# No internet, no Proxmox, no OpenBao, no registry (the kubelet pulls), no notification-controller, no metrics
+# ingress. The kubelet's probes come from the node, which Cilium always admits. The proof module has no
+# provider, so its runner needs nothing more; a workspace that does brings its own rules in its own namespace.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: tofu-controller
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: tofu-controller
+  namespace: tofu-controller
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: tofu-controller, app.kubernetes.io/instance: tofu-controller }
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: flux-system } }
+          podSelector: { matchLabels: { app: source-controller } }
+      ports: [{ port: 9090, protocol: TCP }]
+    - to:
+        - podSelector: { matchLabels: { app.kubernetes.io/name: tf-runner } }
+      ports: [{ port: 30000, protocol: TCP }]
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+          podSelector: { matchLabels: { k8s-app: kube-dns } }
+      ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: tf-runner
+  namespace: tofu-controller
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: tf-runner }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: { app.kubernetes.io/name: tofu-controller, app.kubernetes.io/instance: tofu-controller }
+      ports: [{ port: 30000, protocol: TCP }]
+  egress:
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+          podSelector: { matchLabels: { k8s-app: kube-dns } }
+      ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+---
+# The API server has a Cilium entity identity, which no ipBlock rule matches
+# (apps/ci-rerun-watchdog/api-egress-cilium.yaml, proven there).
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: kube-apiserver-egress
+  namespace: tofu-controller
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+spec:
+  endpointSelector:
+    matchExpressions:
+      - { key: app.kubernetes.io/name, operator: In, values: [tofu-controller, tf-runner] }
+  egress:
+    - toEntities: [kube-apiserver]
+      toPorts:
+        - ports:
+            - { port: "443", protocol: TCP }
+            - { port: "6443", protocol: TCP }
+---
+# In flux-system: Flux's own policies admit other namespaces to its metrics and webhooks only, so without this
+# the controller cannot download a source artifact. One pod of one namespace, one port.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-tofu-controller-artifacts
+  namespace: flux-system
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+spec:
+  podSelector: { matchLabels: { app: source-controller } }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: tofu-controller } }
+          podSelector:
+            matchLabels: { app.kubernetes.io/name: tofu-controller, app.kubernetes.io/instance: tofu-controller }
+      ports: [{ port: 9090, protocol: TCP }]

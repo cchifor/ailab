@@ -1,0 +1,91 @@
+# OpenBao -> ESO delivery of the client-side state encryption: af/tofu-controller/state-encryption, field
+# `passphrase`, generated in the vault by openbao-provision-job.yaml. The estate's usual four objects.
+# The rendered Secret is excluded from backups; the state Secrets are not, and are ciphertext.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: tofu-controller-state-eso
+  namespace: tofu-controller
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+automountServiceAccountToken: false # ESO mints its own token
+---
+# Only its ca.crt is used: the CA that signed OpenBao's server certificate.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: tofu-controller-openbao-ca
+  namespace: tofu-controller
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+spec:
+  secretName: tofu-controller-openbao-tls
+  duration: 8760h
+  renewBefore: 720h
+  commonName: openbao-ca-ref
+  dnsNames: ["openbao-ca-ref.tofu-controller.svc"]
+  privateKey: { algorithm: ECDSA, size: 256 }
+  issuerRef: { name: ailab-ca, kind: ClusterIssuer, group: cert-manager.io }
+---
+apiVersion: external-secrets.io/v1
+kind: SecretStore
+metadata:
+  name: tofu-controller-state
+  namespace: tofu-controller
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+spec:
+  provider:
+    vault:
+      server: https://openbao.openbao.svc:8200
+      path: af
+      version: v2
+      auth:
+        kubernetes:
+          mountPath: kubernetes
+          role: af-app-tofu-controller-state
+          serviceAccountRef: { name: tofu-controller-state-eso }
+      caProvider: { type: Secret, name: tofu-controller-openbao-tls, key: ca.crt }
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: tofu-controller-state-encryption
+  namespace: tofu-controller
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+spec:
+  refreshInterval: 1h
+  secretStoreRef: { name: tofu-controller-state, kind: SecretStore }
+  target:
+    name: tofu-controller-state-encryption
+    creationPolicy: Owner
+    template:
+      engineVersion: v2
+      mergePolicy: Replace
+      metadata:
+        labels:
+          app.kubernetes.io/part-of: tofu-controller
+          velero.io/exclude-from-backup: "true"
+      data:
+        # The whole value of the TF_ENCRYPTION variable. `enforced`: a runner cannot write an unencrypted state or
+        # plan. The passphrase is 64 lowercase hex characters, or the render fails, so it needs no HCL escaping.
+        TF_ENCRYPTION: |
+          {{- if not (regexMatch "^[0-9a-f]{64}$" .passphrase) }}{{ fail "passphrase is not 64 lowercase hex" }}{{ end -}}
+          key_provider "pbkdf2" "openbao" {
+            passphrase = "{{ .passphrase }}"
+          }
+          method "aes_gcm" "openbao" {
+            keys = key_provider.pbkdf2.openbao
+          }
+          state {
+            method   = method.aes_gcm.openbao
+            enforced = true
+          }
+          plan {
+            method   = method.aes_gcm.openbao
+            enforced = true
+          }
+  data:
+    - secretKey: passphrase
+      remoteRef: { key: tofu-controller/state-encryption, property: passphrase }

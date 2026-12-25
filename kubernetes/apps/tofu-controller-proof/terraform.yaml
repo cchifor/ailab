@@ -1,0 +1,41 @@
+# The no-op proof. Planned automatically, applied only when `approvePlan` names the pending plan.
+apiVersion: infra.contrib.fluxcd.io/v1alpha2
+kind: Terraform
+metadata:
+  name: noop-proof
+  namespace: tofu-controller
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+spec:
+  # THE APPROVAL. "" = plan and wait. To approve, set exactly the pending id, plan-main-<first 10 of the pin>, by a
+  # reviewed commit, and set it back to "" once applied: the id is the same for every plan of one pin, so an
+  # approval left in place would also approve a later plan. Never `auto` and never a shortened id: the controller
+  # accepts any prefix (scripts/tests/test_tofu_controller.py refuses both).
+  approvePlan: ""
+  interval: 1h # a new plan, and so a drift check, every hour
+  retryInterval: 5m
+  sourceRef:
+    kind: GitRepository
+    name: noop-proof
+  path: ./kubernetes/infra/tofu-controller-proof
+  # The plan a reviewer reads, in ConfigMap tfplan-default-noop-proof.
+  storeReadablePlan: human
+  # Deleting this object forgets the module; it never runs a destroy.
+  destroyResourcesOnDeletion: false
+  # State: Secret tfstate-default-noop-proof in this namespace, encrypted by TF_ENCRYPTION below.
+  backendConfig:
+    inClusterConfig: true
+    secretSuffix: noop-proof
+  serviceAccountName: tf-runner
+  runnerPodTemplate:
+    spec:
+      env:
+        - name: TF_ENCRYPTION
+          valueFrom:
+            secretKeyRef:
+              name: tofu-controller-state-encryption
+              key: TF_ENCRYPTION
+              optional: false # no passphrase, no runner: never a plain state
+      resources:
+        requests: { cpu: 50m, memory: 128Mi }
+        limits: { cpu: "1", memory: 512Mi }

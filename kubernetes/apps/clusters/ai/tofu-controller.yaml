@@ -1,0 +1,27 @@
+# tofu-controller: the in-cluster, PULL-based OpenTofu applier (ADR 0052, docs/runbooks/tofu-controller.md).
+#
+# Installs the controller, its CRD, two namespaced Roles and its network policies. It holds no provider
+# credential and no Terraform object: the only workspace of this change is the no-op proof, its own unit
+# (tofu-controller-proof.yaml). The Talos control planes (kubernetes/infra, the root module) never get one.
+#
+# wait: true, because a workspace unit `dependsOn` this one and needs the CRD the chart installs.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: tofu-controller
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 2m
+  timeout: 10m
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  path: ./kubernetes/apps/tofu-controller
+  prune: true
+  wait: true
+  # SHIPPED SUSPENDED, the ADR 0050 pattern: merging this creates nothing in the cluster. The chart and both
+  # images are pinned to registry.chifor.me only, and the zot sync entry that carries them applies only on a
+  # registry restart. Unsuspend by a reviewed change, after the operator restarted zot and checked that all three
+  # digests answer 200 through the mirror (runbook, steps 1 and 2).
+  suspend: true

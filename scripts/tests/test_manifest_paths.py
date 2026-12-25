@@ -94,6 +94,10 @@ EXPECTED_LOCAL_PATHS = frozenset(
         # restricted, default deny, the VAPs that decide who may run pods or mint tokens there).
         # Added deliberately.
         "./kubernetes/apps/infrastructure/workbricks-release",
+        # 2026-12-25 - ADR 0052: the in-cluster pull applier (tofu-controller) and, as a unit of its own, its
+        # no-op proof. Both ship suspended. Added deliberately.
+        "./kubernetes/apps/tofu-controller",
+        "./kubernetes/apps/tofu-controller-proof",
         # 2026-11-14 — the independent Relay worker budget ledger (activation overlay over
         # kubernetes/optional/relay-budget-authority) and its ESO credential delivery
         # (docs/runbooks/relay-worker-budget-authority.md). Added deliberately.

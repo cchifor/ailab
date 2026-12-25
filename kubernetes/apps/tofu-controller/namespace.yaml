@@ -1,0 +1,15 @@
+# The applier's one namespace: the controller watches it and nothing else, and its runner pods, plans and
+# states live here (ADR 0052: one controller instance per credential namespace).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tofu-controller
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+    # Both pods meet `restricted` as upstream builds them (chart securityContext; controllers/runner_pod.go):
+    # non-root 65532, no capability, no privilege escalation, read-only root, RuntimeDefault seccomp.
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+  annotations:
+    # The namespace holds OpenTofu state Secrets. Removing the unit from git must never delete them with it.
+    kustomize.toolkit.fluxcd.io/prune: disabled

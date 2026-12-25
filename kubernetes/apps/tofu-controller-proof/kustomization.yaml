@@ -1,0 +1,8 @@
+# The no-op proof of the in-cluster applier (ADR 0052). Reconciled by clusters/ai/tofu-controller-proof.yaml.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - openbao-provision-job.yaml # ns openbao: policy + role af-app-tofu-controller-state, the passphrase (once)
+  - state-encryption.yaml
+  - source.yaml
+  - terraform.yaml
