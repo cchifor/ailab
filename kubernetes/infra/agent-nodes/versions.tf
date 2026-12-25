@@ -9,7 +9,7 @@ terraform {
     # and reviewers, with their lockfiles.
     proxmox = {
       source  = "bpg/proxmox"
-      version = "~> 0.126"
+      version = "~> 0.127"
     }
     # Worker JOIN reuses the EXISTING cluster PKI: the talos provider here only renders the worker
     # machine-config + applies it. The machine_secrets themselves come from infra/ remote state
