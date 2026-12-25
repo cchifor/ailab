@@ -59,6 +59,17 @@ def holds(rules: list[dict], group: str, resource: str, verb: str, name: str | N
     return False
 
 
+def mentions(rules: list[dict], group: str, resource: str) -> bool:
+    """Whether any rule names (group, resource) at all, whatever its verbs and resourceNames.
+
+    `holds()` without a name skips name-restricted rules (it asks for a grant on every name), so a negative check
+    built on it misses a grant such as `get` on one named object; this one does not.
+    """
+    return any((group in rule.get("apiGroups", []) or "*" in rule.get("apiGroups", []))
+               and (resource in rule.get("resources", []) or "*" in rule.get("resources", []))
+               for rule in rules)
+
+
 def grants(rule: dict):
     for group in rule["apiGroups"]:
         for resource in rule["resources"]:
@@ -90,16 +101,36 @@ class ReconcilerTest(unittest.TestCase):
             for group, resource, verb, name in grants(rule):
                 self.assertTrue(holds(rules, group, resource, verb, name), (group, resource, verb, name))
 
-    def test_sandbox_runtime_kinds_reach_only_the_instance_namespace(self):
+    def runtime_kinds_outside_the_instance_namespace(self) -> list[tuple]:
+        """Each (where, group, resource) of SANDBOX_RUNTIME_ONLY the reconciler is granted anything on, in any verb
+        or for any resource name, outside the instance namespace."""
+        found = []
         for namespace in CELL[:2]:
             rules = self.rules_bound_to(RECONCILER, namespace)
-            for group, resource in SANDBOX_RUNTIME_ONLY:
-                self.assertFalse(any(holds(rules, group, resource, verb) for verb in
-                                     ("get", "list", "watch", "create", "update", "patch", "delete")),
-                                 (namespace, group, resource))
+            found += [(namespace, g, r) for g, r in sorted(SANDBOX_RUNTIME_ONLY) if mentions(rules, g, r)]
         deployer = self.objects[("ClusterRole", None, "workbricks-c1-deployer")]["rules"]
-        for group, resource in SANDBOX_RUNTIME_ONLY:
-            self.assertFalse(any(group in r["apiGroups"] and resource in r["resources"] for r in deployer), resource)
+        found += [("workbricks-c1-deployer", g, r) for g, r in sorted(SANDBOX_RUNTIME_ONLY) if mentions(deployer, g, r)]
+        return found
+
+    def test_sandbox_runtime_kinds_reach_only_the_instance_namespace(self):
+        self.assertEqual(self.runtime_kinds_outside_the_instance_namespace(), [])
+
+    def test_a_name_restricted_grant_outside_the_instance_namespace_is_caught(self):
+        rule = {"apiGroups": ["cilium.io"], "resources": ["ciliumnetworkpolicies"],
+                "resourceNames": ["cell-default-deny"], "verbs": ["get"]}
+        self.assertTrue(mentions([rule], "cilium.io", "ciliumnetworkpolicies"))
+        self.assertFalse(mentions([rule], "cilium.io", "ciliumclusterwidenetworkpolicies"))
+        # The blind spot this replaces: without a name, holds() treats the name-restricted rule as absent.
+        self.assertFalse(any(holds([rule], "cilium.io", "ciliumnetworkpolicies", verb)
+                             for verb in ("get", "list", "watch", "create", "update", "patch", "delete")))
+        name, ns = "name-restricted-grant", "workbricks-c1-data"
+        self.objects[("Role", ns, name)] = {"kind": "Role", "metadata": {"name": name, "namespace": ns},
+                                            "rules": [rule]}
+        self.objects[("RoleBinding", ns, name)] = {
+            "kind": "RoleBinding", "metadata": {"name": name, "namespace": ns}, "subjects": [RECONCILER],
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": name}}
+        self.assertEqual(self.runtime_kinds_outside_the_instance_namespace(),
+                         [(ns, "cilium.io", "ciliumnetworkpolicies")])
 
     def test_sandbox_runtime_role_is_exactly_its_rules(self):
         role = self.objects[("Role", INSTANCES, "workbricks-c1-sandbox-runtime")]
