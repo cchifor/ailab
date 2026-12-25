@@ -339,7 +339,7 @@ spec:
                 - name: TRANSIT_KEY
                   value: https://openbao.openbao.svc.cluster.local:8200/v1/transit/keys/sp-identity-dump
                 # scripts/escrow/recipient.txt; a test compares them.
-                - { name: ESCROW, value: age1mmjk3f06njenmc0cthvn5ulv8ck845lhrurl2cxmdjvfvfpraess6e2g8q }
+                - { name: ESCROW, value: age19376n7gyfnrl0tfwzjwxu5mfjqr89ls53fjq5r34ewltlcrwmy5q9dnjdw }
                 - name: PGHOST
                   value: sp-identity-pg-rw.specpulse-hosted.svc.cluster.local
                 - name: PGDATABASE # pg_dumpall and the list of databases connect here
