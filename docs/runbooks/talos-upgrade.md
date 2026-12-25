@@ -208,13 +208,29 @@ needs a separate owner decision. It restores control-plane metadata only.
 ## Tofu after an upgrade (never apply blindly)
 
 - `talos_version` / `kubernetes_version` = what runs. Bump `talos_version` in **both** modules (infra,
-  agent-nodes) in the same change as a Talos upgrade, and `kubernetes_version` right after each
-  `upgrade-k8s` hop. `machine.install.image` (the reinstall/reset image) is derived from `talos_version` plus
-  each node's schematic (`image.tf` for the CPs, `talos-schematics.yaml` for kata/gvisor), so a lagging
-  variable would make a reset install an older Talos. A node whose extensions change needs its schematic
+  agent-nodes) in the same change as a Talos upgrade (the relay-worker pool has its own version, next
+  bullet), and `kubernetes_version` right after each `upgrade-k8s` hop. `machine.install.image` (the
+  reinstall/reset image) is derived from `talos_version` plus each node's schematic (`image.tf` for the
+  CPs, `talos-schematics.yaml` for kata/gvisor), so a lagging variable would make a reset install an
+  older Talos. A node whose extensions change needs its schematic
   updated in `talos-schematics.yaml` (or `agent-nodes/talos.tf` `install_schematics`) in the same change. `talos_config_contract` stays `v1.11.2` (the
   value in state; it feeds `talos_machine_secrets` and the rendered config). Moving it is its own
   reviewed migration.
+- **One exception: the relay-worker pool has its own version**, `relay_worker_talos_version`
+  (`agent-nodes/variables.tf`). `relay-workers.tf` builds that pool's `machine.install.image` and its staged
+  image name from it, and every other agent-nodes resource keeps `talos_version`.
+  - It may run ahead of `talos_version`. It was added to do so: gVisor's fix for the escape chain Xint
+    published on 2026-12-08 ships only with Talos v1.15.0 (gVisor 20261207.1), and no v1.14.x gvisor
+    extension carries it. So relay-worker-1 moves to v1.15.0 alone (`scripts/talos-upgrade-node.sh`,
+    v1.14.2 -> v1.14.9 -> v1.15.0, section "relay-worker-1: v1.14.2 to v1.15.0 (gVisor fix)" below),
+    while the CPs and agent-node-1..3 stay on v1.14.2.
+  - Like `talos_version`, it records what runs: v1.14.2 today, so an agent-nodes plan with it is a no-op.
+    **Bump it only after that node's upgrade has passed its gates**, in the same PR that records the
+    upgrade, never ahead of the upgrade. Then apply it with the same plan and rendered-config gates as
+    below. Every agent-nodes apply carries it, whatever the apply was run for. Talos applies
+    `.machine.install` without a reboot (it is read only at install and upgrade).
+  - **They re-converge in the cluster-wide 1.15 move.** There `talos_version` reaches the relay pool's
+    version, and from then on the two are bumped together, by the rule above.
 - VM disks ignore `disk[0].import_from` (create-only), so a version bump is not a disk diff.
 - Before any apply: the plan must show 0 destroy / 0 replace, and the rendered machine config must be
   diffed against live (`talosctl get machineconfig`, the `v1alpha1` document) for **every** node.
@@ -253,3 +269,155 @@ needs a separate owner decision. It restores control-plane metadata only.
   [cnpg-barman-plugin.md](cnpg-barman-plugin.md).
 - QNAP CSI: the `qnap-csi` GitRepository tag plus `reconcileStrategy: Revision` (the chart version
   string does not change between tags).
+
+## relay-worker-1: v1.14.2 to v1.15.0 (gVisor fix)
+
+Planned, not yet run. relay-worker-1 (192.168.0.52, vmid 4304, on ai-node3) runs Talos v1.14.2 with gVisor
+20260831.0. The fix for the escape chain Xint published on 2026-12-08 is gVisor 20261207.1, which the Talos
+factory ships only with v1.15.0; its v1.14.9 catalog still has 20260831.0. So the node moves alone, through
+`scripts/talos-upgrade-node.sh`, in two hops: v1.14.2 -> v1.14.9 -> v1.15.0. The CPs and agent-node-1..3 stay
+on v1.14.2.
+- Each hop is a Talos API call that the owner approves, run on a host the owner picks.
+- `kubernetes_version` v1.35.9 is in Talos 1.15's support matrix (Kubernetes 1.33-1.38).
+
+**Clients.** The wrapper globs `talosctl-*.exe` in `TALOS_OUT` and runs the client whose `version --client`
+is the node's running version: `talosctl-1142.exe` for hop 1, a v1.14.9 client for hop 2.
+- Name the new clients `talosctl-1149.exe` and `talosctl-1150.exe`. The v1.15.0 one reads the node after
+  hop 2, and a rollback from v1.15.0 runs with it.
+- On a Linux host they are the `talosctl-linux-amd64` builds under the same `.exe` names: the glob matches
+  only that suffix.
+- Re-hash each client against its release's `sha256sum.txt` on the host that runs it.
+
+**Pre-hop gates, before each hop:**
+- `kubectl --context admin@ai cordon relay-worker-1` before hop 1. The node stays cordoned until hop 2's
+  gates have passed, so before hop 2 it still reads `SchedulingDisabled`.
+- No pod with `runtimeClassName: relay-gvisor` on the node, and no Relay e2e window open: the Lease
+  `relay-e2e-window` in namespace `relay` ([relay-e2e-window.md](relay-e2e-window.md)) is absent or past
+  its deadline.
+- The Relay operator is told over the bus 10 minutes ahead.
+- Keep clear of `node-fstrim-relay-worker-1`, which starts at 03:42Z and ends by 03:54Z.
+- **Hop 1 goes to v1.14.9.** The wrapper also accepts v1.14.2 -> v1.15.0 in one step (it allows the next
+  minor). Do not do that.
+- Before hop 1 only: a Proxmox snapshot of vmid 4304 is optional, and the owner's choice. It takes thin
+  space in ai-node3's `local-lvm`, on the NVMe that cp3 still needs writable to start. cp3's etcd disk is
+  on the QNAP since 2026-11-20, but its cloud-init drive stays on `local-lvm` (ADR 0043).
+
+**Per-hop gates, after each hop, in order.** The node stays cordoned through them, after hop 1 and after
+hop 2. Gates 1-6 need no Pod on the node; only the runsc smoke (gate 7) runs one. Nothing uncordons the
+node between the hops.
+1. `talosctl -n 192.168.0.52 version`: the server tag is the hop's target.
+2. `talosctl -n 192.168.0.52 get extensions`: one schematic, still `8e8827b5…` (a schematic ID does not
+   carry the Talos version), with gvisor and qemu-guest-agent. gvisor reads **20261207.1 only after
+   hop 2** (and qemu-guest-agent 11.1.4); after hop 1 it is still 20260831.0.
+3. `kubectl --context admin@ai get node relay-worker-1` reads `Ready,SchedulingDisabled`.
+4. `cilium-dbg status` on the node's Cilium agent (a DaemonSet Pod, which tolerates the cordon).
+5. `/dev/kvm` is present with `kvm_amd` and `vhost_net` loaded (`talosctl read /proc/modules`), and
+   `user.max_user_namespaces` is 11255 (`talosctl read /proc/sys/user/max_user_namespaces`).
+   `machine-config/relay-worker.yaml.tftpl` sets both.
+6. The gvisor CRI part is in effect: `talosctl -n 192.168.0.52 ls /etc/cri/conf.d` lists the extension's
+   `10-gvisor.part`, and the merged config (`talosctl -n 192.168.0.52 read /etc/cri/conf.d/cri.toml`)
+   still defines the `runsc` runtime, the `relay-gvisor` handler. After hop 2,
+   `talosctl -n 192.168.0.52 logs cri` shows no warning about an ignored configuration key (containerd
+   config v4, below).
+7. A runsc smoke, below.
+8. cp3 runs on the same host: watch its etcd WAL fsync (`etcdHighFsyncDurations`) while the node pulls
+   its first images after the hop (v1.15.0 syncs every unpacked layer, below).
+
+**The runsc smoke (gate 7):**
+- **Preferred, when a Relay session is available: Relay's own canary or probe path**, a `relay-canary-*` or
+  `relay-probe-*` Pod under `relay-gvisor` on relay-worker-1
+  ([relay-kubernetes-environment.md](relay-kubernetes-environment.md)). Those Pods carry only the
+  RuntimeClass's tolerations (admission pins their shape), so they cannot land on a cordoned node. Use it
+  after hop 2 only, as the one step after the uncordon, once gates 1-6 have passed. If it fails, cordon
+  again and roll back.
+- **Otherwise, and always after hop 1: a plain test Pod.** It also tolerates the cordon's
+  `node.kubernetes.io/unschedulable` taint, so the node stays cordoned while it runs:
+
+  ```yaml
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: runsc-smoke
+    namespace: default
+  spec:
+    runtimeClassName: relay-gvisor
+    restartPolicy: Never
+    nodeSelector:
+      kubernetes.io/hostname: relay-worker-1
+    tolerations:
+      - {key: dedicated, operator: Equal, value: relay-worker, effect: NoSchedule}
+      - {key: node.kubernetes.io/unschedulable, operator: Exists, effect: NoSchedule}
+    containers:
+      - name: smoke
+        image: registry.chifor.me/library/python:3.12-alpine
+        command: ["sh", "-c", "uname -a; dmesg | head -n 5"]
+  ```
+
+  - The image is already in registry.chifor.me (the trueswarm bootstrap Jobs pull it), and its busybox
+    has `uname` and `dmesg`.
+  - Pass: the Pod goes `Running` -> `Succeeded`
+    (`kubectl --context admin@ai -n default wait --for=jsonpath='{.status.phase}'=Succeeded pod/runsc-smoke --timeout=180s`).
+    Its log shows the gVisor dmesg banner, `Starting gVisor...`, and gVisor's own kernel release,
+    `4.4.0`, not the host's (6.18.70 after hop 1, 7.3.10 after hop 2).
+  - A Pod stuck in `ContainerCreating` with a sandbox error is a runsc failure: stop and roll back.
+  - Delete it afterwards: `kubectl --context admin@ai -n default delete pod runsc-smoke`. Hop 2's pre-hop
+    gates require that no `relay-gvisor` Pod is left on the node.
+
+**The uncordon comes after hop 2's gates have passed**, and only then:
+`kubectl --context admin@ai uncordon relay-worker-1`. With the Relay canary path it is the step just
+before gate 7, as above.
+
+**Stop, and roll back, on any of:**
+- Cilium not Ready on kernel 7.3 (v1.15.0 ships Linux 7.3.10; v1.14.9 keeps 6.18.70);
+- runsc or KVM failing;
+- etcd fsync alerts.
+
+**Rollback is a raw `talosctl -n 192.168.0.52 rollback`**, with the client of the version the node runs,
+because the wrapper refuses downgrades. Talos reboots into the other A/B slot, the version before the
+last upgrade. **After hop 2 that is v1.14.9**, still the unpatched gVisor 20260831.0, NOT v1.14.2. The
+reboot stops the node's KubeVirt VMs again (the rules at the top).
+
+**Never set `machine.features.trustdCheckExtKeyUsage` until every CP runs 1.15.** With it, a worker accepts
+only trustd certificates that carry the trustd-specific extended key usage, and it fails to refresh its
+Talos API certificate while trustd runs an older Talos. The rendered config keeps contract v1.11.2, so
+nothing sets it by default. Leave `SecurityProfileConfig` `selinuxCategories` unset too: with it, the CRI
+passes SELinux labels to every runtime, and gVisor pods fail to start (Talos 1.15 release notes).
+
+**Two more v1.15.0 changes to expect (release notes):**
+- containerd config `version = 4` (was 3): extension parts such as `10-gvisor.part` are read as version 4,
+  and a key that moved in v4 is ignored with only a warning in the `cri` log, hence gate 6.
+- containerd `syncfs`es every unpacked image layer before committing it, which flushes all of `EPHEMERAL`'s
+  dirty data: pulls after hop 2 are slower and add I/O on the NVMe cp3 shares, hence gate 8.
+
+**After hop 2 passes its gates**, one follow-up PR records the upgrade:
+- `relay_worker_talos_version = "v1.15.0"` (`agent-nodes/variables.tf`);
+- the docs pins: the `talos-schematics.yaml` comment, [relay-worker-capacity.md](relay-worker-capacity.md),
+  `docs/relay-workers/runtime-pins.json`, `docs/relay-workers/ailab-binding.example.json`, and the
+  `CLAUDE.md` talosctl line and inventory row.
+
+**Stage the v1.15.0 relay-workers image before that bump, or with it.** The bump also moves
+`local.relay_worker_image`, the file that a new relay worker or a re-create of vmid 4304 imports, to
+`talos-v1.15.0-relay-workers-8e8827b5b91420728f8415f3dc200fbf23b425ec07bf27cdc92a676367ee9edf.raw`.
+- Stage it in ai-node3's `local:import` (`/var/lib/vz/import/`) by the image-staging procedure in
+  [relay-worker-capacity.md](relay-worker-capacity.md), with the v1.15.0 source
+  `https://factory.talos.dev/image/8e8827b5b91420728f8415f3dc200fbf23b425ec07bf27cdc92a676367ee9edf/v1.15.0/nocloud-amd64.raw.xz`:
+  download to a unique temporary name on ai-node3, check the download's sha256 against the factory
+  artifact, decompress, then rename atomically onto the destination. Never overwrite an existing
+  destination without comparing digests. Record both sha256 values in the follow-up PR.
+- Not from this workstation, whose RAM is suspected of flipping bit 44: from a host with sound memory,
+  or by IaC applied from one. The download, the digest check and the decompression run on ai-node3 itself.
+- **A re-create waits for the staged file.** `ignore_changes` on `disk[0].import_from` hides the new name
+  from the plan, so no plan shows that the file is missing. Do not re-create vmid 4304 or add a relay
+  worker until the file is staged and its sha256 checked on ai-node3.
+
+The tofu apply of that PR waits for a host with sound memory: the plan, the rendered-vs-live diff for
+every node, then the apply ("Tofu after an upgrade" above). Its plan shows one in-place change, to
+`talos_machine_configuration_apply.relay_worker["relay-worker-1"]` (the installer image), plus one output
+change: `relay_worker_vms.staged_image` moves to the v1.15.0 file name. Anything more is a stop.
+
+**talos-agent-node-3 needs the same move before any ADR 0050 Sandbox.** The `gvisor` RuntimeClass places
+those Sandboxes on `ailab.io/runtime-gvisor` agent nodes, and talos-agent-node-3, the `kata_gvisor`
+schematic's only node, runs the same unpatched gvisor 20260831.0. Its move is a plan of its own:
+- its kata-containers changes major already at v1.14.9 (factory catalog: 3.32.0 at v1.14.2, 4.3.1 at
+  v1.14.9, 4.4.0 at v1.15.0);
+- `talos_version`, which builds its installer image, is shared with agent-node-1/2.

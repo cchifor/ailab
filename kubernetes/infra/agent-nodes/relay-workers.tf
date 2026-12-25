@@ -25,7 +25,8 @@ variable "relay_worker_nodes" {
 
 locals {
   relay_worker_schematic = local.schematics.relay_workers
-  relay_worker_image     = "talos-${var.talos_version}-relay-workers-${local.relay_worker_schematic}.raw"
+  # The pool's own Talos version (variables.tf), which may run ahead of var.talos_version.
+  relay_worker_image = "talos-${var.relay_worker_talos_version}-relay-workers-${local.relay_worker_schematic}.raw"
   relay_worker_patches = {
     for k, v in var.relay_worker_nodes : k => templatefile("${path.module}/machine-config/relay-worker.yaml.tftpl", {
       hostname           = k
@@ -35,7 +36,7 @@ locals {
       nameservers        = jsonencode(var.nameservers)
       host_ip            = v.host_ip
       storage_service_ip = var.storage_service_ip
-      install_image      = "factory.talos.dev/nocloud-installer/${local.relay_worker_schematic}:${var.talos_version}"
+      install_image      = "factory.talos.dev/nocloud-installer/${local.relay_worker_schematic}:${var.relay_worker_talos_version}"
     })
   }
 }
