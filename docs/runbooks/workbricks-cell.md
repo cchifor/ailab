@@ -185,16 +185,21 @@ GP=$($K -n gitea get pod -l app.kubernetes.io/name=gitea,app.kubernetes.io/insta
 # 1. The user. --random-password PRINTS the password: discard stdout, read only the exit status. The
 #    account never logs in by password. Check the flags against the running version first:
 $K -n gitea exec "$GP" -c gitea -- gitea admin user create --help | grep -E -- '--(restricted|random-password|must-change-password)'
-$K -n gitea exec "$GP" -c gitea -- gitea admin user create --username "$U" --email "$U@noreply.git.chifor.me" \
-  --random-password --must-change-password=false --restricted >/dev/null && echo created || echo "CREATE FAILED"
-# 2. Read on cchifor/workbricks, nothing else (dry run first, then --execute).
-scripts/gitea-owner-op.sh scripts/owner-ops/workbricks-release-reader.ops
-scripts/gitea-owner-op.sh scripts/owner-ops/workbricks-release-reader.ops --execute
+#    A failed create STOPS here: steps 2 and 3 run only after this one created the user (CREATED=1). An existing
+#    account of that name is never reused blindly: see "Reusing an existing reader account" below.
+CREATED=0
+if $K -n gitea exec "$GP" -c gitea -- gitea admin user create --username "$U" --email "$U@noreply.git.chifor.me" \
+  --random-password --must-change-password=false --restricted >/dev/null; then CREATED=1; echo created
+else echo "CREATE FAILED: stop; do not run steps 2 and 3"; fi
+# 2. Read on cchifor/workbricks, nothing else (dry run first, then --execute). Only after step 1 created the user.
+[ "$CREATED" = 1 ] && scripts/gitea-owner-op.sh scripts/owner-ops/workbricks-release-reader.ops
+[ "$CREATED" = 1 ] && scripts/gitea-owner-op.sh scripts/owner-ops/workbricks-release-reader.ops --execute
 # 3. Its token, straight into OpenBao (an admin `bao` login): never printed, never in a file, and checked
 #    BEFORE anything is written, so a failed generation leaves the stored token as it was.
 W="put -cas=0"   # the first run: creates the document and refuses to replace one
 # W=patch        # a rotation: replaces the token field only
 set +x; NEW8=
+[ "$W" = patch ] || [ "$CREATED" = 1 ] || { echo "FIRST RUN WITHOUT STEP 1: stop"; false; } &&
 T=$(set -o pipefail; $K -n gitea exec "$GP" -c gitea -- gitea admin user generate-access-token --username "$U" \
   --token-name "wbrr-$(date -u +%Y%m%d%H%M%S)" --scopes read:repository --raw 2>/dev/null | tr -d '\r\n'); rc=$?
 if [ "$rc" -eq 0 ] && printf %s "$T" | grep -Eqx '[0-9a-f]{40}'; then
@@ -224,3 +229,11 @@ bao kv get -mount=af -version=$((V - 1)) -field=token workbricks/release/forge |
 Check: `GET /api/v1/repos/cchifor/workbricks` with that token answers 200, `GET /api/v1/repos/cchifor/ailab`
 answers 404, and a `PATCH` of the repository answers 403. To retire it, delete the collaborator, the user
 (`gitea admin user delete --username workbricks-release-reader`) and the KV document.
+
+**Reusing an existing reader account** (step 1 said CREATE FAILED because the name exists). Never reuse it until
+all of these hold, checked as an admin: the owner created it (the instance's audit or the owner's own record); it
+is restricted, not an admin, and its login is prohibited for password use (`gitea admin user list` and the admin
+UI); it has no repository access but `read` on `cchifor/workbricks` and no team (`GET /users/{u}/repos`, the org's
+teams); and it holds no token the owner can't account for (step 4's token list; revoke the rest). Only then set
+`CREATED=1` by hand in that shell and run steps 2 and 3. If any check fails, delete the account and start at
+step 1.
