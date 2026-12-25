@@ -135,18 +135,31 @@ spec:
       # Earlier schema history: 080-088 by v0.11.1, 089 by v0.11.4, 090-091 by v0.12.0, 092 by v0.12.1.
       # See relay-researcher-hub-upgrade.md H11/H12/H15/H16 for schema-matching recovery releases.
       # Rollback from v0.29.0: NOT a hub-only revert. v0.29.0's migrate init applies 126..142 (schema 142), and the
-      #   session-release-floor init refuses v0.28.0 (schema 125) on it, so a bare re-pin never starts. The return
-      #   to v0.28.0 (run 205327, ailab #2627/036b7e4c,
-      #   sha256:33aa90b9baab6d727269e61152da1c5f933f0366302dcc04ff34a40c3e21ecf6,
-      #   source e0bdcf64c2e16288f5e0163cff6e23243aab9a97) is: restore this roll's EARLIEST pre-migrate generation
-      #   (schema 125: the first backup-database generation of the v0.29.0 rollout, or the pre-roll backup SET
-      #   below), then recovery:fence with a FRESH generation (relay-restore-fencing carries it), then a reviewed PR
-      #   reverts the three CP image pins, both hub annotations (chifor.me/release, chifor.me/source-commit) and the
-      #   observer hub.receipts entry together. Its cost is the fence's (H11's, see FORWARD-ONLY below): writes after
-      #   the backup are lost, including any project, collection or fleet record. Never revert an image alone.
+      #   session-release-floor init refuses v0.28.0 on it (candidate 125 < installed 142,
+      #   server/session-release-floor.ts), so a bare re-pin never starts. The target is v0.28.0 (run 205327,
+      #   ailab #2627/036b7e4c, sha256:33aa90b9baab6d727269e61152da1c5f933f0366302dcc04ff34a40c3e21ecf6,
+      #   source e0bdcf64c2e16288f5e0163cff6e23243aab9a97).
+      #   After the roll, name this roll's EARLIEST backup-database generation (schema 125, written before migrate)
+      #   here and keep a .keep- copy of it: the 7-generation rotation prunes it, and every failed hub start adds a
+      #   generation. If it is gone, restore from the pre-roll backup SET below (or its Velero copy) instead.
+      #   Restore in ONE window with the hub held down. Any hub Pod start (a crash, a drain, a Flux resync) runs
+      #   backup-database and then v0.29.0's migrate, which would re-apply 126..142 to the restored database:
+      #     1. kubectl --context admin@ai -n relay annotate deployment relay
+      #        kustomize.toolkit.fluxcd.io/reconcile=disabled, then scale it to 0 and wait until no hub Pod runs;
+      #     2. COPY the .keep- directory back to its backup directory name (never rename) and check its tree sha, or
+      #        take the pre-roll set;
+      #     3. restore the database from it (schema 125);
+      #     4. recovery:fence with a FRESH recovery generation (relay-restore-fencing carries it), run offline with
+      #        the v0.28.0 image (v0.29.0's fence demands exactly 1..142), without starting the hub;
+      #     5. merge a reviewed PR that reverts the three CP image pins, both hub annotations (chifor.me/release,
+      #        chifor.me/source-commit) and the observer hub.receipts entry together, with the hub still at 0;
+      #     6. remove the annotation (reconcile-): Flux applies the v0.28.0 pins and replicas 1.
+      #   Its cost is the fence's (H11's, see FORWARD-ONLY below): writes after the backup are lost, including any
+      #   project, collection or fleet record. Never revert an image alone.
       # Pre-roll backup SET for v0.29.0: REQUIRED, because the release driver passed no "no backup". A coordinated
-      #   set with its Velero copy, VERIFIED, taken before this pin merges; its ID is recorded on the pin PR. Every
-      #   hub Pod start also runs the backup-database init (backup.yaml), and migrate runs only on its marker.
+      #   set with its Velero copy, VERIFIED, taken before this pin merges; its ID, completedAt and Velero backup
+      #   name are recorded on ailab #2664. Every hub Pod start also runs the backup-database init (backup.yaml), and
+      #   migrate runs only on its marker.
       # The older v0.28.0 rollback below applies only when going further back.
       # Rollback from v0.28.0: a HUB-ONLY revert. Settle pending final uploads, seals and transitions, then revert
       #   the three CP image pins, both hub annotations (chifor.me/release, chifor.me/source-commit) and the
@@ -773,7 +786,7 @@ spec:
       # worker images remain v0.26.0's (run 200142); nothing to sign or accept in part 1.
       # Rebuilt v0.29.0 worker images were signed after publication (2026-12-25 04:10Z, relay #1055 comment 206274;
       # ailab #2124 comment 206273) and independently verified 4/4 by dev-worker-4 (anonymous cosign, active key,
-      # not standby; digests from its own fetch of the asset, equal to the receipt's; results on the pin PR). They
+      # not standby; digests from its own fetch of the asset, equal to the receipt's; results on ailab #2664). They
       # are not pinned; v0.26.0's stay (fleets are dormant).
       # Renderer 6 and instructions revision 4 stay; minClusterTool 0.23.0 is the operator's choice.
       # Durable starts remains ON; retain the exact activation block and release-floor wiring.
@@ -785,8 +798,10 @@ spec:
       # components/relay-cluster-release (M1-prod, Pi only). Worker images (worker-runtime, infrastructure-agent,
       # egress-proxy, worker-runtime-pi) SIGNED 2026-12-20 20:34Z at v0.26.0 (relay #1000#issuecomment-191346); all four independently verified with the active key (cosign v2.6.5), not with standby: registry.chifor.me/relay/worker-runtime@sha256:26617ce7dba8112fb62909ef56b47052b6f3b3223f831edeee8ae8d240642b26, registry.chifor.me/relay/infrastructure-agent@sha256:9f181eae446139aae439e9503456bd2f79b1fe16962d46f5639533f5dcb232ba, registry.chifor.me/relay/egress-proxy@sha256:e888e0cf026d3e94e294bbe0ad99fea94a99b7bd08dba9b5631191a0dd8f1985, registry.chifor.me/relay/worker-runtime-pi@sha256:91dfea4f0b721e0a6c1f9ac59a9d3f3492e78281993459726a844037aeca7e34; Acceptance part 1 PASS on worker-runtime-pi sha256:91dfea4f0b721e0a6c1f9ac59a9d3f3492e78281993459726a844037aeca7e34, runsc on relay-worker-1, run 200142, 10 checks true and protected_identity observational under runsc, report.jsonl sha256 7d666fafa299c397cd969dcd67de56978031a2fa4ee82cab085650d21a4a2d63 (operator, 2026-12-20 20:40Z, receipt relay #1000 comment 191555);
       # The control plane is not signed.
-      # Init 1, session-release-floor: refuses an image below the installed schema (below 122 once >= 118), so no
-      # image-only rollback. Init 2, migrate: the pinned image's migrations and bootstrap, gated on the backup marker.
+      # Init 1, session-release-floor: refuses any image whose own schema is below the installed one, and anything
+      # below 122 once the installed schema is 118 or later (server/session-release-floor.ts), so no image-only
+      # rollback: v0.28.0 (125) is refused on 142. Init 2, migrate: the pinned image's migrations and bootstrap,
+      # gated on the backup marker.
       - image: registry.chifor.me/relay/control-plane@sha256:05933204801f867802e6725665a8328416632f09692ef47aa94c5ee94b141425
         workingDir: /app
         envFrom:
@@ -915,7 +930,7 @@ spec:
       # worker images remain v0.26.0's (run 200142); nothing to sign or accept in part 1.
       # Rebuilt v0.29.0 worker images were signed after publication (2026-12-25 04:10Z, relay #1055 comment 206274;
       # ailab #2124 comment 206273) and independently verified 4/4 by dev-worker-4 (anonymous cosign, active key,
-      # not standby; digests from its own fetch of the asset, equal to the receipt's; results on the pin PR). They
+      # not standby; digests from its own fetch of the asset, equal to the receipt's; results on ailab #2664). They
       # are not pinned; v0.26.0's stay (fleets are dormant).
       # Renderer 6 and instructions revision 4 stay; minClusterTool 0.23.0 is the operator's choice.
       # Durable starts remains ON; retain the exact activation block and release-floor wiring.
