@@ -18,6 +18,7 @@ DNS and GitOps change, is requested by the Workbricks team in their `operator-re
 | OR-10 | ConfigMap `openbao-ca` (the public ailab root CA) in `workbricks-c1` and `-data`, for the cell's SecretStores | `infrastructure/workbricks-c1-operator/` |
 | OR-11 | The cell's own Flux unit `workbricks-c1` (cchifor/workbricks, `deploy/cells/c1`, `main`), **suspended** until that path exists; read-only deploy key (Gitea key id 73, the same key as id 72 before the 2026-10-24 recreate) | `clusters/ai/workbricks-c1.yaml`, `clusters/ai/workbricks-c1-git-auth.yaml`, `workbricks-c1-bootstrap/` |
 | OR-11 | Its identity `flux-system/workbricks-c1-reconciler`: ClusterRole `workbricks-c1-deployer` bound by RoleBindings in the 3 namespaces only (no `escalate`/`bind`) | `infrastructure/workbricks-c1-operator/reconciler-rbac.yaml` |
+| Base sandbox release | The reconciler's sandbox-runtime kinds, in `workbricks-c1-sandbox` only: Role `workbricks-c1-sandbox-runtime` (`agents.x-k8s.io` sandboxes, `cilium.io` ciliumnetworkpolicies, `pods/log` get, `pods/proxy` create), so the sandbox chart's instance Role is created without `escalate`; and ClusterRole `workbricks-c1-sandbox-cluster-reader` for `workbricks-c1/sandbox` (runtimeclasses `kata`/`gvisor` get, nodes get/list), replacing the chart's ClusterRole. Pinned by `scripts/tests/test_workbricks_c1_rbac.py` | `infrastructure/workbricks-c1-operator/sandbox-runtime-rbac.yaml` |
 | OR-8/11 | VAP `workbricks-c1-certificate-issuer`: Certificates/CertificateRequests in the cell only from ClusterIssuer `letsencrypt-workbricks-c1` (not created yet, so none at all today) | `infrastructure/workbricks-c1-operator/certificate-issuer-guard.yaml` |
 | OR-11 | VAPs `workbricks-c1-{gateway-attachment,service-exposure,no-sa-token-secrets,scrape-scope,secret-store-scope,operator-owned}`: the paths other controllers would carry outside the cell | `infrastructure/workbricks-c1-operator/cell-admission-guards.yaml` |
 | OR-12 | zot push user `workbricks-ci` (`workbricks/**`, no delete); Actions secrets on `cchifor/workbricks` | `ansible/roles/registry_zot/defaults/main.yml`, `docs/runbooks/registry-cache.md` |
@@ -49,6 +50,13 @@ $K auth can-i create deployments -n workbricks-c1 --as=$R             # yes
 $K auth can-i create deployments -n default --as=$R                   # no
 $K auth can-i update resourcequotas -n workbricks-c1 --as=$R          # no
 $K auth can-i escalate roles -n workbricks-c1 --as=$R                 # no
+$K auth can-i create sandboxes.agents.x-k8s.io -n workbricks-c1-sandbox --as=$R  # yes
+$K auth can-i create sandboxes.agents.x-k8s.io -n workbricks-c1 --as=$R          # no
+$K auth can-i create pods --subresource=proxy -n workbricks-c1-sandbox --as=$R   # yes
+S=system:serviceaccount:workbricks-c1:sandbox
+$K auth can-i list nodes --as=$S                                       # yes
+$K auth can-i get runtimeclasses.node.k8s.io/gvisor --as=$S            # yes
+$K auth can-i get runtimeclasses.node.k8s.io/relay-gvisor --as=$S      # no
 ```
 
 ## Rules that protect the platform
