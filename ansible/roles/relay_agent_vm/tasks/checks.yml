@@ -1,0 +1,125 @@
+---
+# The two checks the plan's success measures name, installed IN the image so that the build job (S18a) runs
+# them again on the built image and the parity probe (S52, S53) finds `tools-parity` on PATH:
+#   * relay-agent-vm-image-check: none of the excluded packages, units, commands, keys or credentials is there,
+#     and what the guest contract needs is (files/relay-agent-vm-image-check.py);
+#   * tools-parity --check: every manifest tool the image takes is present at the manifest's version.
+- name: The image's check directory
+  ansible.builtin.file:
+    path: /usr/local/lib/relay-agent-vm
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: The tool manifest and its checker, as built from
+  ansible.builtin.copy:
+    src: "{{ item.src }}"
+    dest: "/usr/local/lib/relay-agent-vm/{{ item.name }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - {src: "{{ relay_agent_vm_tool_manifest_path }}", name: tool-manifest.json}
+    - {src: "{{ relay_agent_vm_tools_parity_source }}", name: tools-parity.py}
+  loop_control:
+    label: "{{ item.name }}"
+
+# `tools-parity --check` on PATH, as the relay repository's fleet-parity probe calls it. It carries the image's
+# own skip list: the manifest tools vars/main.yml excludes.
+- name: The tools-parity command
+  ansible.builtin.template:
+    src: tools-parity.j2
+    dest: /usr/local/bin/tools-parity
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: The image check and its settings
+  ansible.builtin.copy:
+    src: relay-agent-vm-image-check.py
+    dest: /usr/local/sbin/relay-agent-vm-image-check
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: The image check's settings (the lists of vars/main.yml)
+  ansible.builtin.copy:
+    dest: /usr/local/lib/relay-agent-vm/image-check.json
+    owner: root
+    group: root
+    mode: "0644"
+    content: "{{ relay_agent_vm_image_check_settings | to_nice_json }}\n"
+  vars:
+    relay_agent_vm_image_check_settings:
+      excluded_packages: "{{ relay_agent_vm_excluded_packages }}"
+      excluded_units: "{{ relay_agent_vm_excluded_units }}"
+      excluded_commands: "{{ relay_agent_vm_excluded_commands }}"
+      excluded_home_paths: "{{ relay_agent_vm_excluded_home_paths }}"
+      excluded_system_paths: "{{ relay_agent_vm_excluded_system_paths }}"
+      required_packages: "{{ relay_agent_vm_tools['qemu-guest-agent'].packages }}"
+      user: "{{ relay_agent_vm_user }}"
+      group: "{{ relay_agent_vm_group }}"
+      uid: "{{ relay_agent_vm_uid | int }}"
+      gid: "{{ relay_agent_vm_gid | int }}"
+      workspace_mount: "{{ relay_agent_vm_workspace_mount }}"
+      docker_address_pools: "{{ relay_agent_vm_docker_address_pools }}"
+      unit_files: "{{ relay_agent_vm_guest_unit_files }}"
+      release_root: "{{ relay_agent_vm_release_root }}"
+      release_files: "{{ relay_agent_vm_release_files | map(attribute='dest') | list }}"
+      release_required: "{{ relay_agent_vm_release_required }}"
+
+# Before the checks: the build is over, so the guard that kept package installs from starting services goes.
+# The image check fails on an image that still has it (no service would start from a later package install).
+- name: Remove the build's service-start guard
+  ansible.builtin.file:
+    path: /usr/sbin/policy-rc.d
+    state: absent
+  changed_when: false
+
+- name: Run the image check
+  ansible.builtin.command:
+    argv: [/usr/local/sbin/relay-agent-vm-image-check]
+  register: relay_agent_vm_image_check
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode
+
+- name: The image check's report
+  ansible.builtin.debug:
+    msg: "{{ relay_agent_vm_image_check.stdout_lines }}"
+  when: not ansible_check_mode
+
+- name: Stop on a failed image check
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vm_image_check.rc == 0
+      - relay_agent_vm_image_check.stdout is search('(?m), 0 failed$')
+    fail_msg: "relay-agent-vm-image-check failed; its report is above."
+    quiet: true
+  when: not ansible_check_mode
+
+# As the relay user: the manifest's probes look in that user's ~/.npm-global. The checker prints the version it
+# extracts and nothing else of a command's output.
+- name: Run the manifest check (tools-parity --check) as the relay user
+  ansible.builtin.command:
+    argv: [runuser, -u, "{{ relay_agent_vm_user }}", --, env, "HOME={{ relay_agent_vm_home }}", /usr/local/bin/tools-parity, --check]
+    chdir: /
+  register: relay_agent_vm_manifest_check
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode
+
+- name: The manifest check's report
+  ansible.builtin.debug:
+    msg: "{{ relay_agent_vm_manifest_check.stdout_lines }}"
+  when: not ansible_check_mode
+
+- name: Stop unless the manifest check reports 0 failed
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vm_manifest_check.rc == 0
+      - relay_agent_vm_manifest_check.stdout is search('(?m), 0 failed$')
+    fail_msg: "tools-parity --check failed; its report is above."
+    quiet: true
+  when: not ansible_check_mode

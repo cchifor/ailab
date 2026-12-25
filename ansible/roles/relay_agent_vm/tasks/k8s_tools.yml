@@ -1,0 +1,45 @@
+---
+# kubectl, Helm and k9s, as on a dev-worker (its tasks/k8s_tools.yml; the manifest's k8s_tools.yml tools and its
+# `kubernetes` apt repository). Clients only: the image holds no kubeconfig, and the image check fails on one.
+- name: The Kubernetes apt repository (the manifest's, at kubectl's minor)
+  ansible.builtin.import_tasks: apt_repo.yml
+  vars:
+    relay_agent_vm_repo: kubernetes
+    relay_agent_vm_repo_version: "{{ relay_agent_vm_tools.kubectl.version }}"
+
+# Pinned to the minor, as on a dev-worker (`kubectl=1.34.*`).
+- name: Install kubectl
+  ansible.builtin.apt:
+    name: "{{ relay_agent_vm_tools.kubectl.packages[0] }}={{ relay_agent_vm_tools.kubectl.version }}.*"
+    state: present
+    update_cache: true
+
+- name: Install Helm
+  ansible.builtin.unarchive:
+    src: "{{ relay_agent_vm_tools.helm.url | replace('{version}', relay_agent_vm_tools.helm.version) }}"
+    dest: /usr/local/bin
+    remote_src: true
+    extra_opts: ["--strip-components=1", "--wildcards", "*/helm"]
+    creates: "/usr/local/bin/.helm-{{ relay_agent_vm_tools.helm.version }}"
+
+- name: Mark the installed Helm version
+  ansible.builtin.copy:
+    content: "{{ relay_agent_vm_tools.helm.version }}\n"
+    dest: "/usr/local/bin/.helm-{{ relay_agent_vm_tools.helm.version }}"
+    mode: "0644"
+    force: false
+
+- name: Install k9s
+  ansible.builtin.unarchive:
+    src: "{{ relay_agent_vm_tools.k9s.url | replace('{version}', relay_agent_vm_tools.k9s.version) }}"
+    dest: /usr/local/bin
+    remote_src: true
+    extra_opts: ["k9s"]
+    creates: "/usr/local/bin/.k9s-{{ relay_agent_vm_tools.k9s.version }}"
+
+- name: Mark the installed k9s version
+  ansible.builtin.copy:
+    content: "{{ relay_agent_vm_tools.k9s.version }}\n"
+    dest: "/usr/local/bin/.k9s-{{ relay_agent_vm_tools.k9s.version }}"
+    mode: "0644"
+    force: false

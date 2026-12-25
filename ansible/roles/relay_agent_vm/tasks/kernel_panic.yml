@@ -1,0 +1,26 @@
+---
+# Auto-reboot on a kernel panic, the dev_worker role's setting and reason (its tasks/kernel_panic.yml: a
+# panicked guest that Proxmox still reports `running`). On an agent VM the template's reboot action turns the
+# reboot into a host-visible stop (plan S18b, owner decision O3), so a panicked agent VM ends its generation
+# instead of sitting dead until its deadline.
+# A file, not the sysctl module: the setting is for the guest's boots, and ansible.builtin has no sysctl module.
+- name: kernel.panic and kernel.panic_on_oops for the guest
+  ansible.builtin.copy:
+    dest: /etc/sysctl.d/99-kernel-panic.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by ansible (role: relay_agent_vm).
+      kernel.panic={{ relay_agent_vm_kernel_panic_timeout | int }}
+      kernel.panic_on_oops={{ relay_agent_vm_kernel_panic_on_oops | int }}
+  register: relay_agent_vm_kernel_panic_file
+
+# Only proves the file parses on this kernel; the guest reads it at boot either way.
+- name: Apply the kernel-panic settings on the build machine
+  ansible.builtin.command:
+    argv: [sysctl, -p, /etc/sysctl.d/99-kernel-panic.conf]
+  changed_when: true
+  when:
+    - relay_agent_vm_kernel_checks | bool
+    - relay_agent_vm_kernel_panic_file is changed

@@ -1,0 +1,300 @@
+---
+# Role-internal constants, not settings. DRAFT (relay VM-per-agent provider plan, stages S17a and S17b).
+
+# The manifest this role reads (../dev_worker/files/tool-manifest.json, ailab #2660). tasks/manifest.yml refuses
+# another schema.
+relay_agent_vm_manifest_schema: ailab.dev-worker.tool-manifest/v1
+
+# ---- what the image takes from the manifest ----
+# Tool names of the manifest, by the task file of this role that installs them. A name here that the manifest
+# does not have stops the role. `npm` and `cargo` come with nodejs and rust (install: bundled); they are listed
+# so that the manifest check probes them.
+relay_agent_vm_tool_groups:
+  # tasks/packages.yml
+  base:
+    - build-essential
+    - curl
+    - wget
+    - git
+    - jq
+    - ripgrep
+    - fzf
+    - bat
+    - tmux
+    - htop
+    - ncdu
+    - unzip
+    - ca-certificates
+    - gnupg
+    - lsb-release
+    - acl
+    - qemu-guest-agent
+    - poppler-utils
+    - pandoc
+    - yq
+  # tasks/docker.yml
+  docker:
+    - docker
+    - containerd
+    - docker-buildx
+    - docker-compose
+  # tasks/node.yml
+  node:
+    - nodejs
+    - npm
+  # tasks/harness.yml and tasks/sandbox.yml
+  harness:
+    - claude-code
+    - codex
+    - pi
+    - qwen-node
+    - bubblewrap
+  # tasks/toolchains.yml
+  toolchains:
+    - python3
+    - python3-venv
+    - python3-pip
+    - pipx
+    - golang
+    - rust
+    - cargo
+  # tasks/k8s_tools.yml
+  k8s:
+    - kubectl
+    - helm
+    - k9s
+
+# Manifest tools the image does NOT take, each with the reason. Every manifest tool must be in the groups above
+# or here: a tool added to the manifest stops this role (and scripts/tests/test_relay_agent_vm_image.py) until
+# someone decides. The manifest check skips these names.
+relay_agent_vm_tools_excluded:
+  ufw: Nothing listens in the guest and guest code is root; the boundary is outside the VM (plan A5).
+  postgresql-client: "`platform psql` is dev-worker estate access; an agent VM has none."
+  oxker: The dev-worker dashboard's Docker TUI.
+  gh: The dev-worker dashboard's GitHub tooling; agent VMs reach the forge through the gateway (plan S47, S48).
+  gh-dash: The dev-worker dashboard's GitHub tooling.
+  ttyd: Excluded by the guest contract (plan A4) -- no terminal server.
+  caddy: Excluded by the guest contract (plan A4).
+  python3-jwt: Only the web terminal's gate uses it.
+  python3-cryptography: Only the web terminal's gate uses it.
+  tpm: tmux session persistence; every boot of an agent VM is a first boot.
+  tmux-resurrect: tmux session persistence; every boot of an agent VM is a first boot.
+  tmux-continuum: tmux session persistence; every boot of an agent VM is a first boot.
+  bao: Not in the plan's A4 list. How a guest reaches OpenBao is owner decision O11 and stage S44b.
+  herdr: The dev-worker-4 pilot.
+  restic: dev-worker backups; the workspace volume is the provider's.
+  cloudflared: Excluded by the guest contract (plan A4) -- no tunnel.
+  cloud-guest-utils: Not installed by this role (the cloud image may carry it); the root disk is not grown in the guest.
+
+# ---- the lists the tasks read (the manifest's values, never a second copy) ----
+relay_agent_vm_tool_names: "{{ relay_agent_vm_tool_groups | dict2items | map(attribute='value') | flatten }}"
+relay_agent_vm_tools_skipped: "{{ relay_agent_vm_tools | list | difference(relay_agent_vm_tool_names) }}"
+relay_agent_vm_base_packages: >-
+  {{ relay_agent_vm_tool_groups.base | map('extract', relay_agent_vm_tools) | selectattr('install', 'eq', 'apt')
+     | map(attribute='packages') | flatten }}
+relay_agent_vm_docker_packages: >-
+  {{ relay_agent_vm_tool_groups.docker | map('extract', relay_agent_vm_tools) | selectattr('install', 'eq', 'apt')
+     | map(attribute='packages') | flatten }}
+relay_agent_vm_toolchain_packages: >-
+  {{ relay_agent_vm_tool_groups.toolchains | map('extract', relay_agent_vm_tools) | selectattr('install', 'eq', 'apt')
+     | map(attribute='packages') | flatten }}
+
+# ---- operating-system packages that are not manifest tools ----
+# python3-debian: ansible's deb822_repository needs it on the target. apparmor: apparmor_parser, which checks and
+# loads the bwrap profile (the cloud image has it; a bare container does not).
+relay_agent_vm_os_packages:
+  - python3-debian
+  - apparmor
+
+# The keyring file of each manifest apt repository this role adds. All three keys are ASCII-armoured.
+relay_agent_vm_apt_keyrings:
+  docker: /etc/apt/keyrings/docker.asc
+  nodesource: /etc/apt/keyrings/nodesource.asc
+  kubernetes: /etc/apt/keyrings/kubernetes.asc
+
+# ---- Playwright's operating-system libraries (Ubuntu 24.04, amd64) ----
+# What `npx playwright install-deps chromium firefox webkit` installs on Ubuntu 24.04, so that the browsers an
+# agent fetches at run time start without root. NOT in the tool manifest: the dev_worker role does not install
+# them (the manifest's `not_installed.playwright`). UNVERIFIED: this list was written from memory of Playwright's
+# nativeDeps table for ubuntu24.04-x64, not read from a release, and the table changes between Playwright
+# versions. An unknown package name fails the converge check; tests/converge/converge.sh compares the list with
+# `playwright install-deps --dry-run` when PLAYWRIGHT_VERSION is set. docs/runbooks/relay-agent-vm-image.md.
+relay_agent_vm_playwright_packages:
+  # tools and fonts
+  - xvfb
+  - fonts-noto-color-emoji
+  - fonts-unifont
+  - libfontconfig1
+  - libfreetype6
+  - xfonts-cyrillic
+  - xfonts-scalable
+  - fonts-liberation
+  - fonts-ipafont-gothic
+  - fonts-wqy-zenhei
+  - fonts-tlwg-loma-otf
+  - fonts-freefont-ttf
+  # chromium
+  - libasound2t64
+  - libatk-bridge2.0-0t64
+  - libatk1.0-0t64
+  - libatspi2.0-0t64
+  - libcairo2
+  - libcups2t64
+  - libdbus-1-3
+  - libdrm2
+  - libgbm1
+  - libglib2.0-0t64
+  - libnspr4
+  - libnss3
+  - libpango-1.0-0
+  - libx11-6
+  - libxcb1
+  - libxcomposite1
+  - libxdamage1
+  - libxext6
+  - libxfixes3
+  - libxkbcommon0
+  - libxrandr2
+  # firefox
+  - libcairo-gobject2
+  - libgdk-pixbuf-2.0-0
+  - libgtk-3-0t64
+  - libharfbuzz0b
+  - libpangocairo-1.0-0
+  - libx11-xcb1
+  - libxcb-shm0
+  - libxcursor1
+  - libxi6
+  - libxrender1
+  # webkit
+  - gstreamer1.0-libav
+  - gstreamer1.0-plugins-bad
+  - gstreamer1.0-plugins-base
+  - gstreamer1.0-plugins-good
+  - libicu74
+  - libatomic1
+  - libenchant-2-2
+  - libepoxy0
+  - libevent-2.1-7t64
+  - libflite1
+  - libgles2
+  - libgstreamer-gl1.0-0
+  - libgstreamer-plugins-bad1.0-0
+  - libgstreamer-plugins-base1.0-0
+  - libgstreamer1.0-0
+  - libgtk-4-1
+  - libharfbuzz-icu0
+  - libhyphen0
+  - libjpeg-turbo8
+  - liblcms2-2
+  - libmanette-0.2-0
+  - libopus0
+  - libpng16-16t64
+  - libsecret-1-0
+  - libvpx9
+  - libwayland-client0
+  - libwayland-egl1
+  - libwayland-server0
+  - libwebp7
+  - libwebpdemux2
+  - libwoff1
+  - libxml2
+  - libxslt1.1
+  - libx264-164
+  - libavif16
+
+# ---- the guest units (relay repository, deploy/vm-guest/, stage S13) ----
+# name = the file in relay_agent_vm_guest_units_source_dir; dest = where that directory's README says the image
+# installs it; wanted_by = the target whose .wants/ link enables it. The README: "The image enables
+# relay-identity-reset.service, workspace.mount and relay-bootstrap.path. The other four have no install section."
+relay_agent_vm_guest_unit_files:
+  - name: relay-guest.tmpfiles.conf
+    dest: /usr/lib/tmpfiles.d/relay-guest.conf
+  - name: relay-identity-reset.service
+    dest: /usr/lib/systemd/system/relay-identity-reset.service
+    wanted_by: sysinit.target
+  - name: workspace.mount
+    dest: /usr/lib/systemd/system/workspace.mount
+    wanted_by: multi-user.target
+  - name: relay-bootstrap.path
+    dest: /usr/lib/systemd/system/relay-bootstrap.path
+    wanted_by: multi-user.target
+  - name: relay-bootstrap.service
+    dest: /usr/lib/systemd/system/relay-bootstrap.service
+  - name: relay-connector.service
+    dest: /usr/lib/systemd/system/relay-connector.service
+  - name: relay-holder.service
+    dest: /usr/lib/systemd/system/relay-holder.service
+  - name: relay-turn-driver.service
+    dest: /usr/lib/systemd/system/relay-turn-driver.service
+
+# The units the harness runs below. They are started by systemd, which reads no profile.d file, so the image
+# gives them the tool PATH with a drop-in (templates/relay-toolchain-env.conf.j2).
+relay_agent_vm_harness_units:
+  - relay-holder.service
+  - relay-turn-driver.service
+
+# Where release content goes. relay_agent_vm_release_files may write below this directory and nowhere else.
+relay_agent_vm_release_root: /opt/relay
+# What the units start or read below it (the README's "What the image must provide"). The image check fails on a
+# missing one only with --require-release-content, which the build job (S18a) passes for a finished image.
+relay_agent_vm_release_required:
+  - bin/relay-connector
+  - bin/relay-holder
+  - runtime/fleet-devvm.mjs
+  - etc/profiles.json
+  - etc/holder-approval.json
+  - etc/holder.env
+
+# ---- the exclusions of the guest contract (plan A4): no sshd, ttyd, Caddy, cloudflared, user key, credential ----
+# Purged by tasks/exclusions.yml (the Ubuntu cloud image ships openssh-server) and asserted absent by
+# files/relay-agent-vm-image-check.py, which reads all four lists from the JSON the role writes next to it.
+relay_agent_vm_excluded_packages:
+  - openssh-server
+  - openssh-sftp-server
+  - ttyd
+  - caddy
+  - cloudflared
+relay_agent_vm_excluded_units:
+  - ssh.service
+  - ssh.socket
+  - sshd.service
+  - ttyd.service
+  - caddy.service
+  - cloudflared.service
+  - cloudflared-update.service
+  - cloudflared-update.timer
+relay_agent_vm_excluded_commands:
+  - sshd
+  - ttyd
+  - caddy
+  - cloudflared
+# Paths below a home directory (/root and each /home/<user>) that would be a user key or a credential. A name
+# ending in `*` is a prefix match in that directory. The check reports the path, never the content.
+relay_agent_vm_excluded_home_paths:
+  - .ssh/authorized_keys
+  - .ssh/authorized_keys2
+  - .ssh/id_*
+  - .claude/.credentials.json
+  - .codex/auth.json
+  - .git-credentials
+  - .netrc
+  - .docker/config.json
+  - .config/gh/hosts.yml
+  - .config/relay
+  - .kube/config
+# System paths that would be a key: the SSH host keys (a clone of the template would share them).
+relay_agent_vm_excluded_system_paths:
+  - /etc/ssh/ssh_host_*
+  - /root/.docker/config.json
+
+# Ranges no Docker address pool may overlap. A Docker network on a range the guest must reach makes that range
+# unreachable from every container. The list is the one plan section D gives for O1: the home LAN (a /23,
+# docs/network-plan.md), the pod and service CIDRs (docs/network-plan.md) and 10.55.0.0/23 (the plan's two
+# storage ranges; not in docs/network-plan.md at the time of writing). relay_agent_vm_segment_cidr
+# (defaults/main.yml, O1) is added when the operator has set it.
+relay_agent_vm_docker_pool_forbidden_cidrs:
+  - 192.168.0.0/23
+  - 10.244.0.0/16
+  - 10.96.0.0/12
+  - 10.55.0.0/23

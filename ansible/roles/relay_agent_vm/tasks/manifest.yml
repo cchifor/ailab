@@ -1,0 +1,62 @@
+---
+# The tool manifest is the dev_worker role's file (ailab #2660). It is read here by path, once, into a fact:
+# the dev_worker role's own manifest variables resolve only inside that role, and
+# scripts/tests/test_dev_worker_tool_manifest.py fails on a reader of them anywhere else.
+- name: Look for the tool manifest on the controller
+  ansible.builtin.stat:
+    path: "{{ relay_agent_vm_tool_manifest_path }}"
+  delegate_to: localhost
+  become: false
+  register: relay_agent_vm_manifest_stat
+
+- name: "Stop without the tool manifest (ailab #2660)"
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vm_manifest_stat.stat.exists
+    fail_msg: >-
+      {{ relay_agent_vm_tool_manifest_path }} is not there. The agent VM image is installed from the dev_worker
+      tool manifest, which ailab #2660 adds: merge it (or build from a tree that has it) first.
+    quiet: true
+
+- name: Read the tool manifest
+  ansible.builtin.set_fact:
+    relay_agent_vm_manifest: "{{ lookup('ansible.builtin.file', relay_agent_vm_tool_manifest_path) | from_json }}"
+
+- name: Check the manifest's schema
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vm_manifest.schema | default('') == relay_agent_vm_manifest_schema
+      - relay_agent_vm_manifest.tools is mapping
+      - relay_agent_vm_manifest.apt_repos is mapping
+    fail_msg: >-
+      {{ relay_agent_vm_tool_manifest_path }} has schema '{{ relay_agent_vm_manifest.schema | default('none') }}';
+      this role reads '{{ relay_agent_vm_manifest_schema }}'.
+    quiet: true
+
+- name: Record the manifest's tools
+  ansible.builtin.set_fact:
+    relay_agent_vm_tools: "{{ relay_agent_vm_manifest.tools }}"
+
+# Both directions, so the image and the manifest cannot drift apart silently: a name this role installs must
+# exist, and a tool added to the manifest must be taken (vars/main.yml, relay_agent_vm_tool_groups) or refused
+# with a reason (relay_agent_vm_tools_excluded).
+- name: Check that every manifest tool is either installed or excluded here
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vm_tool_names | difference(relay_agent_vm_tools | list) | length == 0
+      - (relay_agent_vm_tools_excluded | list) | difference(relay_agent_vm_tools | list) | length == 0
+      - relay_agent_vm_tool_names | intersect(relay_agent_vm_tools_excluded | list) | length == 0
+      - >-
+        relay_agent_vm_tools | list
+        | difference(relay_agent_vm_tool_names + (relay_agent_vm_tools_excluded | list)) | length == 0
+      - relay_agent_vm_tool_names | length == relay_agent_vm_tool_names | unique | length
+    fail_msg: >-
+      The image's tool lists (vars/main.yml) and the manifest disagree.
+      Not in the manifest: {{ (relay_agent_vm_tool_names + (relay_agent_vm_tools_excluded | list))
+      | difference(relay_agent_vm_tools | list) | join(', ') | default('none', true) }}.
+      In the manifest but neither installed nor excluded: {{ relay_agent_vm_tools | list
+      | difference(relay_agent_vm_tool_names + (relay_agent_vm_tools_excluded | list)) | join(', ')
+      | default('none', true) }}.
+      Both installed and excluded: {{ relay_agent_vm_tool_names
+      | intersect(relay_agent_vm_tools_excluded | list) | join(', ') | default('none', true) }}.
+    quiet: true

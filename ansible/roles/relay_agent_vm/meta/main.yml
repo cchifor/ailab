@@ -1,0 +1,10 @@
+---
+galaxy_info:
+  role_name: relay_agent_vm
+  description: The Relay agent VM image (Ubuntu 24.04), a subset of dev_worker plus the Relay guest units
+  min_ansible_version: "2.15"
+  platforms:
+    - name: Ubuntu
+      versions:
+        - noble
+dependencies: []

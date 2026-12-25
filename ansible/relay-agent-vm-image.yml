@@ -1,0 +1,19 @@
+---
+# DRAFT (relay VM-per-agent provider plan, stages S17a and S17b). The Relay agent VM image
+# (roles/relay_agent_vm; docs/runbooks/relay-agent-vm-image.md).
+#
+# Explicit, like relay-agent-skill.yml: never imported by site.yml or a fleet converge. The only host it may
+# touch is a throwaway image BUILD machine, which the image build job (plan S18a) puts in the group
+# relay_agent_vm_image of its own inventory. That group is not in inventory/hosts.yml and must never be:
+# the role purges the SSH server, and it refuses a host that is in any other group.
+#
+# The build job hands over, with -e or a vars file, what this repository does not hold:
+#   relay_agent_vm_guest_units_source_dir   a controller-local copy of the relay repository's deploy/vm-guest/
+#   relay_agent_vm_guest_units_sha256       the reviewed sha256 of each of those files
+#   relay_agent_vm_release_files            the release content for /opt/relay, each with its reviewed sha256
+- name: Build the Relay agent VM image
+  hosts: relay_agent_vm_image
+  become: true
+  gather_facts: true
+  roles:
+    - role: relay_agent_vm

@@ -1,0 +1,54 @@
+---
+# The exclusions of the guest contract (plan A4): "sshd, ttyd, Caddy, cloudflared, any user key, any
+# credential". The role installs none of them, but the Ubuntu cloud image ships an SSH server, and a package
+# above could have pulled one in. Packages are purged here; keys and credentials are never deleted by the role:
+# tasks/checks.yml FAILS the build on one, because a key in a build machine means the build was done wrong.
+- name: Purge the packages an agent VM must not have
+  ansible.builtin.apt:
+    name: "{{ relay_agent_vm_excluded_packages }}"
+    state: absent
+    purge: true
+
+# The purge leaves /etc/ssh's host keys when they were generated at first boot rather than by the package.
+# Host keys are not a user's: every clone would share them, and nothing in the guest serves SSH.
+- name: Find SSH host keys left behind
+  ansible.builtin.find:
+    paths: /etc/ssh
+    patterns: "ssh_host_*"
+    file_type: file
+  register: relay_agent_vm_ssh_host_keys
+
+- name: Remove SSH host keys left behind
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ relay_agent_vm_ssh_host_keys.files }}"
+  loop_control:
+    label: "{{ item.path }}"
+
+# If the template is given a cloud-init drive (plan A4 keeps the cloud-init hostname as a fallback for the
+# non-secret pin), cloud-init must not create a login: no default user, so no imported key and no password, and
+# no SSH host keys. UNVERIFIED against the cloud image's cloud-init version.
+- name: Ensure the cloud-init drop-in directory
+  ansible.builtin.file:
+    path: /etc/cloud/cloud.cfg.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: cloud-init creates no user, no key and no password login
+  ansible.builtin.copy:
+    dest: /etc/cloud/cloud.cfg.d/99-relay-agent-vm.cfg
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by ansible (role: relay_agent_vm). An agent VM has no login: the console is Relay's, over the
+      # holder's outbound connection (plan A4).
+      users: []
+      disable_root: true
+      ssh_pwauth: false
+      ssh_deletekeys: true
+      ssh_genkeytypes: []
+      allow_public_ssh_keys: false

@@ -1,0 +1,5 @@
+---
+# The container has neither its own kernel settings nor the host's AppArmor: the bwrap profile is parsed, not
+# loaded, bubblewrap is not exercised and the sysctl file is written, not applied. Everything else is the
+# role's defaults. The guest units' directory and hashes are added by converge.sh (-e @/tmp/guest-units.yml).
+relay_agent_vm_kernel_checks: false

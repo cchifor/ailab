@@ -1,0 +1,98 @@
+---
+# DRAFT (relay VM-per-agent provider plan, stages S17a and S17b). Nothing here has run on a host or in CI.
+#
+# The Relay agent VM image: what an Ubuntu 24.04 machine needs before it is sealed into the template every agent
+# VM is cloned from (relay repository, docs/plans/2026-12-25-vm-provider/plan.md, section A4 "Guest contract").
+# A subset of the dev_worker role, installed from the same tool manifest, plus the relay repository's guest units.
+# The role is applied to a BUILD machine by the image build job (plan S18a), never to a host of the inventory:
+# ansible/relay-agent-vm-image.yml, docs/runbooks/relay-agent-vm-image.md.
+#
+# It installs: the base packages, Docker CE with buildx and Compose (data-root on the workspace volume, the
+# address pool pinned), tmux, Node, Claude Code, Codex, Pi, the language toolchains and Kubernetes clients of the
+# manifest, the bwrap-userns AppArmor profile, Playwright's OS libraries, qemu-guest-agent, the kernel-panic
+# reboot setting and the guest units.
+# It installs NO sshd, ttyd, Caddy or cloudflared, no user key and no credential, and it fails if it finds one.
+# It does not seal the image (machine-id, logs, apt lists): that is the build job's last step (S18a).
+
+# ---- the dev_worker role's files this role reads (one copy of each, in that role) ----
+# The tool manifest of ailab #2660: every version, package name, URL and checksum below comes from it.
+relay_agent_vm_tool_manifest_path: "{{ role_path }}/../dev_worker/files/tool-manifest.json"
+# The checker that compares a machine with the manifest; installed in the image as `tools-parity`.
+relay_agent_vm_tools_parity_source: "{{ role_path }}/../../../scripts/tools-parity.py"
+# The AppArmor profile that lets /usr/bin/bwrap create user namespaces (Codex's sandbox), and Pi's launcher.
+relay_agent_vm_bwrap_profile_source: "{{ role_path }}/../dev_worker/files/apparmor-bwrap-userns"
+relay_agent_vm_pi_wrapper_source: "{{ role_path }}/../dev_worker/files/qwen-pi-bin"
+
+# ---- the user the guest units run as ----
+# The relay repository's units name the user and group `relay` and assume the image created them
+# (deploy/vm-guest/README.md, "What the image must provide"). The uid and gid are fixed, not system-allocated:
+# files on a workspace volume outlive the instance, so every image version must give this user the same
+# numbers. 2000 is a PROPOSED value, not a decision; once a workspace volume exists it cannot change.
+relay_agent_vm_user: relay
+relay_agent_vm_group: relay
+relay_agent_vm_uid: 2000
+relay_agent_vm_gid: 2000
+relay_agent_vm_home: /home/relay
+# Per-user npm prefix, as on a dev-worker, so that tools-parity.py finds claude and codex where the manifest says.
+relay_agent_vm_npm_dir: .npm-global
+# Docker and Compose are a parity requirement and need the daemon's socket. Membership of `docker` is root in
+# the guest, which the guest contract already assumes ("guest code is root").
+relay_agent_vm_user_in_docker_group: true
+
+# ---- the workspace volume ----
+# The mount point of the relay repository's workspace.mount. The role never formats or mounts anything.
+relay_agent_vm_workspace_mount: /workspace
+
+# ---- Docker ----
+# dockerd's default-address-pools, pinned as plan A4 says and as the dev_worker role documents for the fleet
+# guest (docs/runbooks/dev-workers.md, "Docker address pools"). 10.251.0.0/16 is guest-internal, behind NAT.
+# tasks/docker.yml refuses an empty list and a pool that overlaps relay_agent_vm_docker_pool_forbidden_cidrs
+# (vars/main.yml) or relay_agent_vm_segment_cidr.
+relay_agent_vm_docker_address_pools:
+  - {base: 10.251.0.0/16, size: 24}
+# The agent segment's subnet: operator decides (O1). Not allocated here; docs/network-plan.md gets its row in
+# the same change that creates the segment (plan S20b). Empty = not decided yet. Once set, a Docker pool that
+# overlaps it is refused, because a guest could then not reach its own gateway from a container.
+relay_agent_vm_segment_cidr: ""
+# BuildKit's garbage collector, the dev_worker role's values (its defaults/main.yml explains them).
+relay_agent_vm_buildkit_gc_max_used: "20GB"
+relay_agent_vm_buildkit_gc_min_free: "20GB"
+relay_agent_vm_buildkit_gc_reserved: "2GB"
+# `features.containerd-snapshotter` in daemon.json. false keeps images and layers below data-root, on the
+# workspace volume. Without the key a NEW installation of a recent Docker Engine may use the containerd image
+# store, whose content is under /var/lib/containerd on the root disk -- not where the plan puts it. The
+# dev-workers' daemon.json has no such key (they are upgraded installations). UNVERIFIED on the Docker version
+# the build installs; null = do not write the key. docs/runbooks/relay-agent-vm-image.md, "What is not proved".
+relay_agent_vm_docker_containerd_snapshotter: false
+
+# ---- kernel panic ----
+# Seconds before a panicked kernel reboots itself (the dev_worker role's value and reason). On an agent VM the
+# template's reboot action turns a guest reboot into a host-visible stop (plan S18b, owner decision O3).
+relay_agent_vm_kernel_panic_timeout: 10
+relay_agent_vm_kernel_panic_on_oops: 0
+
+# ---- Pi ----
+# The same layout as on a dev-worker, so the manifest's probes find it: <root>/releases/<pi>-node<node>, and
+# <root>/current pointing at it.
+relay_agent_vm_pi_root: /opt/qwen-pi
+
+# ---- the guest units (relay repository, deploy/vm-guest/) ----
+# Controller-local directory holding the relay repository's deploy/vm-guest/ files of the release the image is
+# built for. Never committed here: the relay repository owns them. Empty stops the role.
+relay_agent_vm_guest_units_source_dir: ""
+# The reviewed sha256 of each file, keyed by file name (vars/main.yml, relay_agent_vm_guest_unit_files, lists
+# the eight names). Set at release review, like relay_agent_skill_release: the role copies a file only when
+# its bytes on the controller have this hash. Empty stops the role.
+relay_agent_vm_guest_units_sha256: {}
+# Release content the units need below /opt/relay and that this role does not build: the connector and holder
+# binaries, the turn driver, profiles.json, holder-approval.json and holder.env (deploy/vm-guest/README.md).
+# Each entry: {src: <controller-local file>, dest: </opt/relay/...>, sha256: <reviewed>, mode: "0755" or "0644"}.
+# [] = none: the image then has the units but nothing for them to start, and the image check says so.
+# The build job (S18a) fills this from the Relay release it builds for. None of these files is a secret.
+relay_agent_vm_release_files: []
+
+# ---- steps that need the machine's own kernel ----
+# true on a build VM. false in the containerised converge check, which has neither the host's AppArmor nor its
+# own sysctl: the bwrap profile is then parsed but not loaded, bubblewrap is not exercised and the sysctl file
+# is written but not applied. Never false for a real image build.
+relay_agent_vm_kernel_checks: true

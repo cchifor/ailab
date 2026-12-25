@@ -1,0 +1,29 @@
+# Managed by ansible (role: relay_agent_vm_deadline_stop). Stops a Relay agent VM that is past the deadline in
+# its marker plus {{ relay_agent_vm_deadline_stop_grace_s | int }} s; run by relay-agent-vm-deadline-stop.timer.
+# It holds no token and opens no connection: `pvesh` and `qm` as root on this host only.
+# docs/runbooks/relay-agent-vm-deadline-stop.md (ailab repository).
+[Unit]
+Description=Stop Relay agent VMs past their marker deadline (independent of the cluster and the provider token)
+# /etc/pve is pve-cluster's. Ordering only: no Requires, so a restart of pve-cluster does not stop a run.
+After=pve-cluster.service
+
+[Service]
+Type=oneshot
+Environment=RELAY_VM_DEADLINE_STOP_POOLS={{ relay_agent_vm_deadline_stop_pools | join(',') }}
+Environment=RELAY_VM_DEADLINE_STOP_GRACE_S={{ relay_agent_vm_deadline_stop_grace_s | int }}
+Environment=RELAY_VM_DEADLINE_STOP_STOP_TIMEOUT_S={{ relay_agent_vm_deadline_stop_stop_timeout_s | int }}
+Environment=RELAY_VM_DEADLINE_STOP_OVERRULE_SHUTDOWN={{ 1 if relay_agent_vm_deadline_stop_overrule_shutdown else 0 }}
+Environment=RELAY_VM_DEADLINE_STOP_DRY_RUN={{ 1 if relay_agent_vm_deadline_stop_dry_run else 0 }}
+Environment=RELAY_VM_DEADLINE_STOP_TEXTFILE_DIR={{ relay_agent_vm_deadline_stop_textfile_dir }}
+ExecStart=/usr/local/sbin/relay-agent-vm-deadline-stop
+# Bounds a hung run. One VM costs three reads and one stop at most; the timer does not start a second run
+# while one is active.
+TimeoutStartSec=15min
+{% if relay_agent_vm_deadline_stop_ip_deny %}
+# No IP at all, loopback included: the kernel drops every packet of this unit. Unix sockets (QMP, pmxcfs) are
+# not IP and are not affected.
+IPAddressDeny=any
+{% endif %}
+# No ProtectSystem, PrivateTmp or NoNewPrivileges on purpose: `qm stop` writes its task log, takes its lock
+# and talks to the QEMU monitor socket under /var/log/pve, /var/lock and /run, and a sandbox that broke one
+# of them would turn the last lifetime layer off without a sound.

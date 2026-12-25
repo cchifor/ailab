@@ -1,0 +1,132 @@
+---
+# Docker Engine, buildx and Compose, as on a dev-worker (the manifest's docker.yml apt tools and its `docker`
+# apt repository), with two differences an image needs:
+#   * dockerd is never started here. Its data-root is on the workspace volume, which a build machine does not
+#     have, and docker.service gets a drop-in that makes it wait for that mount in the guest;
+#   * no dashboard TUI, memory cap, weekly restart or prune timer: those are dev-worker operations, and an
+#     agent VM lives for one generation.
+- name: Check relay_agent_vm_docker_address_pools (dockerd's shape, pinned, never a range the guest must reach)
+  ansible.builtin.assert:
+    that:
+      - item is mapping
+      - item.base is defined and item.size is defined
+      - item.base is string
+      - item.base is match('^([0-9]{1,3}[.]){3}[0-9]{1,3}/[0-9]{1,2}$')
+      - (item.base.split('/')[0].split('.') | map('int') | max) <= 255
+      - (item.base.split('/')[1] | int) <= 32
+      - (item.size | string) is match('^[0-9]{1,2}$')
+      - (item.size | int) >= (item.base.split('/')[1] | int)
+      - (item.size | int) <= 30
+      - (relay_agent_vm_docker_pool_overlaps | int) == 0
+    fail_msg: >-
+      relay_agent_vm_docker_address_pools entry {{ item }}: each entry is {base: <IPv4 CIDR>, size: <the prefix
+      length of each network, from the base's own to 30>}, and no base may overlap
+      {{ relay_agent_vm_docker_pool_forbidden | join(', ') }}.
+    quiet: true
+  vars:
+    relay_agent_vm_docker_pool_forbidden: >-
+      {{ relay_agent_vm_docker_pool_forbidden_cidrs
+         + ([relay_agent_vm_segment_cidr] if relay_agent_vm_segment_cidr | string | length > 0 else []) }}
+    # How many of the forbidden ranges this entry's base overlaps (0 = none). The dev_worker role's arithmetic
+    # (its tasks/docker.yml): integers on the addresses, a namespace, never a macro's output.
+    relay_agent_vm_docker_pool_overlaps: >-
+      {%- set ns = namespace(hits=0) -%}
+      {%- set po = item.base.split('/')[0].split('.') | map('int') | list -%}
+      {%- set pn = 2 ** (32 - (item.base.split('/')[1] | int)) -%}
+      {%- set pip = po[0] * 16777216 + po[1] * 65536 + po[2] * 256 + po[3] -%}
+      {%- set ps = pip - (pip % pn) -%}
+      {%- for f in relay_agent_vm_docker_pool_forbidden -%}
+      {%- set fo = f.split('/')[0].split('.') | map('int') | list -%}
+      {%- set fn = 2 ** (32 - (f.split('/')[1] | int)) -%}
+      {%- set fip = fo[0] * 16777216 + fo[1] * 65536 + fo[2] * 256 + fo[3] -%}
+      {%- set fs = fip - (fip % fn) -%}
+      {%- if ps <= fs + fn - 1 and ps + pn - 1 >= fs -%}
+      {%- set ns.hits = ns.hits + 1 -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ ns.hits }}
+  loop: "{{ relay_agent_vm_docker_address_pools }}"
+
+# Plan A4 pins the pool. An image without one would fall back to dockerd's built-in pools, whose last one is
+# 192.168.0.0/16: the LAN is inside it.
+- name: Refuse an image without a pinned Docker address pool
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vm_docker_address_pools is iterable
+      - relay_agent_vm_docker_address_pools is not string
+      - relay_agent_vm_docker_address_pools is not mapping
+      - relay_agent_vm_docker_address_pools | length >= 1
+      - relay_agent_vm_segment_cidr | string | length == 0
+        or relay_agent_vm_segment_cidr is match('^([0-9]{1,3}[.]){3}[0-9]{1,3}/[0-9]{1,2}$')
+      - relay_agent_vm_docker_containerd_snapshotter is none or relay_agent_vm_docker_containerd_snapshotter is boolean
+    fail_msg: >-
+      relay_agent_vm_docker_address_pools must be a non-empty list, relay_agent_vm_segment_cidr an IPv4 CIDR or
+      empty, and relay_agent_vm_docker_containerd_snapshotter true, false or null.
+    quiet: true
+
+- name: The Docker apt repository (the manifest's)
+  ansible.builtin.import_tasks: apt_repo.yml
+  vars:
+    relay_agent_vm_repo: docker
+    relay_agent_vm_repo_version: ""
+
+- name: Install Docker engine, CLI, buildx and Compose
+  ansible.builtin.apt:
+    name: "{{ relay_agent_vm_docker_packages }}"
+    state: present
+    update_cache: true
+
+- name: Add the relay user to the docker group
+  ansible.builtin.user:
+    name: "{{ relay_agent_vm_user }}"
+    groups: docker
+    append: true
+  when: relay_agent_vm_user_in_docker_group | bool
+
+- name: Ensure /etc/docker
+  ansible.builtin.file:
+    path: /etc/docker
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+# validate: a daemon.json dockerd rejects is never installed. The first start with this file is in a guest,
+# where nobody watches.
+- name: Lay down /etc/docker/daemon.json (data-root on the workspace, the address pool, BuildKit GC)
+  ansible.builtin.template:
+    src: daemon.json.j2
+    dest: /etc/docker/daemon.json
+    owner: root
+    group: root
+    mode: "0644"
+    validate: /usr/bin/dockerd --validate --config-file %s
+
+- name: Ensure the docker.service drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/docker.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+# "A Docker unit that requires the /workspace mount, because its data root is on the workspace"
+# (relay repository, deploy/vm-guest/README.md, "What the image must provide"). Without it dockerd would start
+# before the volume is mounted and create its data-root on the root disk, under the mount point.
+- name: Make docker.service wait for the workspace mount
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/docker.service.d/10-relay-workspace.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by ansible (role: relay_agent_vm). dockerd's data-root is on the workspace volume.
+      [Unit]
+      RequiresMountsFor={{ relay_agent_vm_workspace_mount }}
+
+# Enabled, never started (see the head of this file). `systemctl enable` only writes links, so it also works
+# where systemd is not running: a chroot, or the containerised converge check.
+- name: Enable docker for the guest's boot (not started on the build machine)
+  ansible.builtin.command: # noqa: command-instead-of-module
+    argv: [systemctl, enable, docker.service, containerd.service]
+    creates: /etc/systemd/system/multi-user.target.wants/docker.service

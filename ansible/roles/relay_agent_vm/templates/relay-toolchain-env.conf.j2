@@ -1,0 +1,7 @@
+# Managed by ansible (role: relay_agent_vm). The harness runs below this unit, and the service manager reads no
+# profile.d file: without this the harness would not find claude, codex, pi, cargo or rustc. No secret here.
+[Service]
+Environment=HOME={{ relay_agent_vm_home }}
+Environment=RUSTUP_HOME=/opt/rust/rustup
+Environment=CARGO_HOME=/opt/rust/cargo
+Environment=PATH={{ relay_agent_vm_home }}/{{ relay_agent_vm_npm_dir }}/bin:/opt/rust/cargo/bin:{{ relay_agent_vm_pi_root }}/current/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin

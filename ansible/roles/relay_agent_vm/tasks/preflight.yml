@@ -1,0 +1,74 @@
+---
+- name: Assert this is an amd64 Ubuntu 24.04 machine
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['architecture'] == "x86_64"
+      - ansible_facts['distribution'] == "Ubuntu"
+      - ansible_facts['distribution_release'] == "noble"
+    fail_msg: "relay_agent_vm targets amd64 Ubuntu 24.04 (noble) only: the manifest's platform."
+
+# This role makes an IMAGE: it purges the SSH server and never starts Docker. A host of the inventory must not
+# get it, whatever play names the role: every estate host is in a group of inventory/hosts.yml, and the build
+# machine is in none but the build job's own.
+- name: Refuse a host of the estate inventory
+  ansible.builtin.assert:
+    that:
+      - group_names | difference(['ungrouped', 'relay_agent_vm_image']) | length == 0
+    fail_msg: >-
+      '{{ inventory_hostname }}' is in the inventory group(s) {{ group_names | join(', ') }}. relay_agent_vm is
+      applied to a throwaway image build machine only (docs/runbooks/relay-agent-vm-image.md).
+
+- name: Check the user, path and kernel-panic settings
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vm_user is match('^[a-z_][a-z0-9_-]{0,30}$')
+      - relay_agent_vm_group is match('^[a-z_][a-z0-9_-]{0,30}$')
+      - relay_agent_vm_uid | int >= 1000
+      - relay_agent_vm_gid | int >= 1000
+      - relay_agent_vm_home is match('^/[A-Za-z0-9/._-]+$')
+      - relay_agent_vm_npm_dir is match('^[A-Za-z0-9._-]+$')
+      - relay_agent_vm_workspace_mount is match('^/[A-Za-z0-9/._-]+$')
+      - relay_agent_vm_pi_root is match('^/[A-Za-z0-9/._-]+$')
+      - relay_agent_vm_kernel_panic_timeout | int >= 0
+      - relay_agent_vm_kernel_panic_on_oops | int in [0, 1]
+    fail_msg: >-
+      relay_agent_vm_user, _group, _uid, _gid, _home, _npm_dir, _workspace_mount, _pi_root or the kernel-panic
+      settings are malformed (defaults/main.yml says what each is).
+    quiet: true
+
+# The guest units are the relay repository's and come pinned (defaults/main.yml). Checked before anything is
+# installed, so a build without them stops in its first seconds.
+- name: Check that the guest units' source directory and their reviewed hashes are given
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vm_guest_units_source_dir | string | length > 0
+      - relay_agent_vm_guest_units_sha256 is mapping
+      - >-
+        relay_agent_vm_guest_unit_files | map(attribute='name')
+        | difference(relay_agent_vm_guest_units_sha256 | list) | length == 0
+      - >-
+        relay_agent_vm_guest_units_sha256 | dict2items | map(attribute='value') | map('string')
+        | reject('match', '^[0-9a-f]{64}$') | list | length == 0
+    fail_msg: >-
+      relay_agent_vm_guest_units_source_dir must name a controller-local copy of the relay repository's
+      deploy/vm-guest/, and relay_agent_vm_guest_units_sha256 must give a reviewed sha256 (64 lower-case hex
+      digits) for each of: {{ relay_agent_vm_guest_unit_files | map(attribute='name') | join(', ') }}.
+    quiet: true
+
+- name: Check relay_agent_vm_release_files
+  ansible.builtin.assert:
+    that:
+      - item is mapping
+      - item.src is defined and item.src is string and item.src | length > 0
+      - item.dest is defined and item.dest is string
+      - item.dest is match('^' ~ (relay_agent_vm_release_root | regex_escape) ~ '/(bin|runtime|etc)/[A-Za-z0-9._-]+$')
+      - (item.sha256 | default('') | string) is match('^[0-9a-f]{64}$')
+      - (item.mode | default('') | string) in ['0755', '0644']
+    fail_msg: >-
+      relay_agent_vm_release_files entry {{ item }}: each entry is {src: <controller-local file>, dest: a file
+      directly below {{ relay_agent_vm_release_root }}/bin, /runtime or /etc, sha256: <64 hex digits>,
+      mode: "0755" or "0644"}.
+    quiet: true
+  loop: "{{ relay_agent_vm_release_files }}"
+  loop_control:
+    label: "{{ item.dest | default(item) }}"

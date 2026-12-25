@@ -1,0 +1,18 @@
+---
+# Debian's own switch for image builds: while /usr/sbin/policy-rc.d exits 101, a package's maintainer script
+# does not start (or restart) the service it installs. Without it `apt install docker-ce` starts dockerd with
+# its built-in configuration, which creates /var/lib/docker on the root disk and the default bridge before
+# daemon.json exists. tasks/checks.yml removes the file; the image check fails on an image that still has it.
+# changed_when false, here and at the removal: the guard exists only while the role runs, so it is no change to
+# the image, and a second run of the role must report none.
+- name: Deny service starts from package installs while the image is built
+  ansible.builtin.copy:
+    dest: /usr/sbin/policy-rc.d
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      # Managed by ansible (role: relay_agent_vm), for the duration of the image build only.
+      exit 101
+  changed_when: false

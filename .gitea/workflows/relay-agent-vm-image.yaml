@@ -1,0 +1,96 @@
+# DRAFT (relay VM-per-agent provider plan, stages S17a and S17b). This workflow has never run.
+#
+# The Relay agent VM image role (ansible/roles/relay_agent_vm): role lint, and the role applied to a plain
+# Ubuntu 24.04 container. The plan's success measures for S17a and S17b are this job passing:
+#   * the converge check asserts that none of the excluded packages or units is installed (S17a);
+#   * the manifest check reports "0 failed" in that run (S17b).
+# The role's offline tests (scripts/tests/test_relay_agent_vm_image.py) run in script-tests.yaml, on every PR.
+#
+# FAIL CLOSED, following runner-scripts.yaml and dev-worker-scripts.yaml: ONE job, no `needs:`, no matrix, no
+# aggregator, no `continue-on-error`, no `if:`, no `|| true`, and a timeout. A tool that cannot be installed
+# fails the step; nothing is skipped.
+#
+# WHAT THE OPERATOR MUST CONFIRM BEFORE MERGING (docs/runbooks/relay-agent-vm-image.md, "CI"):
+#   * the converge step installs the whole image in a container on the runner, so it needs the network: Ubuntu's
+#     archive, PyPI, download.docker.com, deb.nodesource.com, pkgs.k8s.io, the npm registry, nodejs.org,
+#     github.com release downloads, get.helm.sh and sh.rustup.rs. The dev_worker role's own container check
+#     (tests/test-fstrim-converge-docker.sh) is MANUAL for that reason; this one is in CI because the plan makes
+#     it the stage's success measure. It uses no credential and the container is NOT privileged;
+#   * the two pins marked PIN below.
+name: relay-agent-vm-image
+
+on:
+  pull_request:
+    paths:
+      - "ansible/roles/relay_agent_vm/**"
+      - "ansible/relay-agent-vm-image.yml"
+      # what the role reads from the dev_worker role and from scripts/
+      - "ansible/roles/dev_worker/files/tool-manifest.json"
+      - "ansible/roles/dev_worker/files/apparmor-bwrap-userns"
+      - "ansible/roles/dev_worker/files/qwen-pi-bin"
+      - "scripts/tools-parity.py"
+      - ".gitea/workflows/relay-agent-vm-image.yaml"
+  push:
+    branches: [main]
+    paths:
+      - "ansible/roles/relay_agent_vm/**"
+      - "ansible/relay-agent-vm-image.yml"
+      - "ansible/roles/dev_worker/files/tool-manifest.json"
+      - "ansible/roles/dev_worker/files/apparmor-bwrap-userns"
+      - "ansible/roles/dev_worker/files/qwen-pi-bin"
+      - "scripts/tools-parity.py"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: relay-agent-vm-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  relay-agent-vm-image:
+    name: relay-agent-vm-image
+    runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
+    # The converge installs Docker, Node, two npm CLIs, Pi, Go, Rust, the Kubernetes clients and Playwright's
+    # libraries, twice over (the second run must change nothing).
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      # ansible-core is the version relay-router-workers.yaml pins. PIN: ansible-lint and yamllint have no
+      # version in this repository yet; 26.9.0 and 1.38.0 are what the role was drafted against (yamllint ran;
+      # ansible-lint did not, see the runbook). The role uses ansible.builtin modules only, so no collection.
+      - name: Role lint (yamllint, ansible-lint, syntax check)
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'rm -rf .venv-relay-agent-vm-image' EXIT
+          python3 -m venv .venv-relay-agent-vm-image
+          .venv-relay-agent-vm-image/bin/pip install --quiet ansible-core==2.20.0 ansible-lint==26.9.0 yamllint==1.38.0
+          export PATH="$PWD/.venv-relay-agent-vm-image/bin:$PATH"
+          yamllint -d "{extends: default, rules: {line-length: disable, comments: {min-spaces-from-content: 1}, comments-indentation: disable, truthy: {check-keys: false}, braces: {max-spaces-inside: 1}}}" \
+            ansible/roles/relay_agent_vm ansible/relay-agent-vm-image.yml
+          cd ansible
+          ANSIBLE_ROLES_PATH="$PWD/roles" ansible-playbook -i relay-agent-vm-image-lint, relay-agent-vm-image.yml --syntax-check
+          ANSIBLE_ROLES_PATH="$PWD/roles" ansible-lint --offline roles/relay_agent_vm relay-agent-vm-image.yml
+
+      # Asserted, not installed: the runner images carry Docker, and installing it here would turn "the tool
+      # this gate needs is gone" into a slow, network-dependent pass.
+      - name: assert docker is present
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v docker
+          docker version --format '{{.Server.Version}}'
+
+      # PIN: RELAY_AGENT_VM_UBUNTU_IMAGE is a repository variable holding ubuntu:24.04 by digest, so the run is
+      # repeatable; without it the tag is used. The guest units are stand-ins here (the relay repository is not
+      # checked out): the install and pin tasks run, the real unit files are read by the relay repository's
+      # own tests and by the image build job.
+      - name: Converge in an Ubuntu 24.04 container (exclusions, image check, manifest check, idempotence)
+        shell: bash
+        env:
+          UBUNTU_IMAGE: ${{ vars.RELAY_AGENT_VM_UBUNTU_IMAGE || 'ubuntu:24.04' }}
+        run: |
+          set -euo pipefail
+          bash ansible/roles/relay_agent_vm/tests/test-converge-docker.sh

@@ -1,0 +1,14 @@
+---
+# The system Node, from NodeSource at the manifest's major (the manifest's `nodejs` and its `nodesource` apt
+# repository). /usr/bin/node is also what relay-turn-driver.service runs.
+- name: The NodeSource apt repository (the manifest's)
+  ansible.builtin.import_tasks: apt_repo.yml
+  vars:
+    relay_agent_vm_repo: nodesource
+    relay_agent_vm_repo_version: "{{ relay_agent_vm_tools.nodejs.version }}"
+
+- name: Install Node.js
+  ansible.builtin.apt:
+    name: "{{ relay_agent_vm_tools.nodejs.packages }}"
+    state: present
+    update_cache: true

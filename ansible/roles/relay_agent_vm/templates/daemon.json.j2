@@ -1,0 +1,27 @@
+{
+  "data-root": {{ (relay_agent_vm_workspace_mount ~ '/docker') | to_json }},
+  "log-driver": "json-file",
+  "log-opts": {
+    "max-size": "10m",
+    "max-file": "3"
+  },
+  "live-restore": true,
+  "default-address-pools": [
+{% for pool in relay_agent_vm_docker_address_pools %}
+    {"base": {{ pool.base | string | to_json }}, "size": {{ pool.size | int }}}{{ '' if loop.last else ',' }}
+{% endfor %}
+  ],
+{% if relay_agent_vm_docker_containerd_snapshotter is not none %}
+  "features": {
+    "containerd-snapshotter": {{ relay_agent_vm_docker_containerd_snapshotter | bool | to_json }}
+  },
+{% endif %}
+  "builder": {
+    "gc": {
+      "enabled": true,
+      "defaultReservedSpace": {{ relay_agent_vm_buildkit_gc_reserved | string | to_json }},
+      "defaultMaxUsedSpace": {{ relay_agent_vm_buildkit_gc_max_used | string | to_json }},
+      "defaultMinFreeSpace": {{ relay_agent_vm_buildkit_gc_min_free | string | to_json }}
+    }
+  }
+}

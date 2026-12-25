@@ -1,0 +1,47 @@
+---
+# DRAFT (relay VM-per-agent provider plan, stage S35). Nothing here has run on a host.
+#
+# The independent deadline stop for Relay agent VMs: a timer on the Proxmox host that stops a VM of the agent
+# pools once the deadline in its marker, plus a grace, has passed (files/relay-agent-vm-deadline-stop.py has the
+# how). It is the third of the plan's three lifetime layers. The first is the Relay VM agent's own stop, which
+# needs the agent to run and a valid Proxmox token; this one needs neither, and no network.
+# docs/runbooks/relay-agent-vm-deadline-stop.md.
+#
+# OFF by default: installing it is owner decision O16 and an operator act. Turn it on per host in host_vars
+# (ai-node3, the one node agent VMs run on: tofu/relay-agent-vm-scope.tf, relay_agent_vm_node). Off = the timer,
+# the unit, the script and the metrics file are removed.
+relay_agent_vm_deadline_stop_enabled: false
+
+# The pools it reads. The same names as relay_agent_vm_pool_id and relay_agent_vm_test_pool_id in
+# tofu/relay-agent-vm-scope.tf (scripts/tests/test_relay_agent_vm_deadline_stop.py compares them). The template
+# is in neither pool, so it is never read.
+relay_agent_vm_deadline_stop_pools:
+  - relay-agent-vms
+  - relay-agent-vms-test
+
+# Seconds after the marker's deadline before the host stops the VM. The agent stops at the deadline itself; the
+# grace keeps the host out of the agent's way and covers a small clock difference between the two. A proposed
+# value: the operator sets it with the owner (the runbook, "Decisions").
+relay_agent_vm_deadline_stop_grace_s: 300
+
+# How often the timer runs. A VM is stopped at most this long after deadline + grace.
+relay_agent_vm_deadline_stop_interval_s: 60
+
+# `qm stop --timeout`: how long one stop may take before the run counts it as failed and moves on.
+relay_agent_vm_deadline_stop_stop_timeout_s: 60
+
+# Pass `--overrule-shutdown 1` to `qm stop`, so a `qm shutdown` that still holds the VM is ended instead of
+# queued behind. Unproved on the estate's PVE version (the runbook, step 0); if `qm` refuses the option the script
+# tries the plain form once.
+relay_agent_vm_deadline_stop_overrule_shutdown: true
+
+# true = report what it would stop and stop nothing. For the first converge (the runbook, step 2).
+relay_agent_vm_deadline_stop_dry_run: false
+
+# true = the unit runs with IPAddressDeny=any, so the kernel refuses it every IP packet. It is the proof that the
+# stop needs no network, and the setting the S35 drill runs with. Off by default because it is unproved that
+# `pvesh` and `qm` work under it on the estate (the runbook, step 3).
+relay_agent_vm_deadline_stop_ip_deny: false
+
+# node_exporter's textfile directory (the Debian package reads it by default; see pve_base).
+relay_agent_vm_deadline_stop_textfile_dir: /var/lib/prometheus/node-exporter

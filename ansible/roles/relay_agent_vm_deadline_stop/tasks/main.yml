@@ -1,0 +1,137 @@
+---
+# DRAFT (relay VM-per-agent provider plan, stage S35). The independent deadline stop for Relay agent VMs
+# (defaults/main.yml has the why; docs/runbooks/relay-agent-vm-deadline-stop.md has the operator steps).
+# Not gated in site.yml: switched off, it removes what an earlier converge installed, the metrics file included.
+- name: Check the deadline-stop settings
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vm_deadline_stop_pools is iterable
+      - relay_agent_vm_deadline_stop_pools is not string
+      - relay_agent_vm_deadline_stop_pools | length >= 1
+      - relay_agent_vm_deadline_stop_pools | reject('match', '^[A-Za-z0-9][A-Za-z0-9._-]*$') | list | length == 0
+      - relay_agent_vm_deadline_stop_grace_s | int >= 0
+      - relay_agent_vm_deadline_stop_grace_s | int <= 86400
+      - relay_agent_vm_deadline_stop_interval_s | int >= 10
+      - relay_agent_vm_deadline_stop_stop_timeout_s | int >= 1
+      - relay_agent_vm_deadline_stop_stop_timeout_s | int <= 600
+      - relay_agent_vm_deadline_stop_textfile_dir is match('^/[A-Za-z0-9/._-]+$')
+    fail_msg: >-
+      relay_agent_vm_deadline_stop_pools={{ relay_agent_vm_deadline_stop_pools | to_json }},
+      relay_agent_vm_deadline_stop_grace_s={{ relay_agent_vm_deadline_stop_grace_s | to_json }},
+      relay_agent_vm_deadline_stop_interval_s={{ relay_agent_vm_deadline_stop_interval_s | to_json }},
+      relay_agent_vm_deadline_stop_stop_timeout_s={{ relay_agent_vm_deadline_stop_stop_timeout_s | to_json }},
+      relay_agent_vm_deadline_stop_textfile_dir={{ relay_agent_vm_deadline_stop_textfile_dir | to_json }}:
+      need at least one plain pool id, a grace of 0 to 86400 s, an interval of 10 s or more, a stop timeout of
+      1 to 600 s and an absolute directory
+    quiet: true
+  when: relay_agent_vm_deadline_stop_enabled | bool
+  tags: [relay_agent_vm_deadline_stop]
+
+- name: Enabled -- the deadline-stop script, its unit and timer
+  when: relay_agent_vm_deadline_stop_enabled | bool
+  tags: [relay_agent_vm_deadline_stop]
+  block:
+    # The script's shebang. Ansible itself runs on the host's python3, so this only states the path.
+    - name: Check that /usr/bin/python3 is there
+      ansible.builtin.stat:
+        path: /usr/bin/python3
+      register: relay_agent_vm_deadline_stop_python
+      failed_when: not relay_agent_vm_deadline_stop_python.stat.exists
+
+    - name: Install the deadline-stop script
+      ansible.builtin.copy:
+        src: relay-agent-vm-deadline-stop.py
+        dest: /usr/local/sbin/relay-agent-vm-deadline-stop
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Ensure node_exporter's textfile directory exists
+      ansible.builtin.file:
+        path: "{{ relay_agent_vm_deadline_stop_textfile_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    # Written by the role, not the script: a host whose timer never ran still says the stop should be there.
+    - name: Mark the deadline stop as enabled for the alerts
+      ansible.builtin.copy:
+        dest: "{{ relay_agent_vm_deadline_stop_textfile_dir }}/relay_agent_vm_deadline_stop_enabled.prom"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # HELP relay_agent_vm_deadline_stop_enabled 1 while the relay_agent_vm_deadline_stop role is on for this host.
+          # TYPE relay_agent_vm_deadline_stop_enabled gauge
+          relay_agent_vm_deadline_stop_enabled 1
+
+    - name: Install the deadline-stop unit and timer
+      ansible.builtin.template:
+        src: "{{ item }}.j2"
+        dest: "/etc/systemd/system/{{ item }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop:
+        - relay-agent-vm-deadline-stop.service
+        - relay-agent-vm-deadline-stop.timer
+      register: relay_agent_vm_deadline_stop_units
+
+    # A unit file that --check did not write cannot be enabled in check mode either. A changed service takes
+    # effect at its next run (daemon_reload). A changed timer is restarted, or `started` would leave the old
+    # schedule running.
+    - name: Enable and start the deadline-stop timer (restarted when its unit changed)
+      ansible.builtin.systemd:
+        name: relay-agent-vm-deadline-stop.timer
+        enabled: true
+        state: "{{ 'restarted' if (relay_agent_vm_deadline_stop_timer_changed | bool) else 'started' }}"
+        daemon_reload: true
+      vars:
+        relay_agent_vm_deadline_stop_timer_changed: >-
+          {{ relay_agent_vm_deadline_stop_units.results
+             | selectattr('item', 'equalto', 'relay-agent-vm-deadline-stop.timer')
+             | selectattr('changed') | list | length > 0 }}
+      when: not (ansible_check_mode and relay_agent_vm_deadline_stop_units is changed)
+
+- name: Disabled -- remove the deadline-stop script, units and metrics
+  when: not (relay_agent_vm_deadline_stop_enabled | bool)
+  tags: [relay_agent_vm_deadline_stop]
+  block:
+    - name: Look for an installed deadline-stop timer
+      ansible.builtin.stat:
+        path: /etc/systemd/system/relay-agent-vm-deadline-stop.timer
+      register: relay_agent_vm_deadline_stop_timer_unit
+
+    - name: Stop the timer and a running check
+      ansible.builtin.systemd:
+        name: "{{ item.name }}"
+        state: stopped
+        enabled: "{{ item.enabled | default(omit) }}"
+      loop:
+        - { name: relay-agent-vm-deadline-stop.timer, enabled: false }
+        - { name: relay-agent-vm-deadline-stop.service }
+      loop_control:
+        label: "{{ item.name }}"
+      register: relay_agent_vm_deadline_stop_halt
+      failed_when:
+        - relay_agent_vm_deadline_stop_halt is failed
+        - "'Could not find the requested service' not in (relay_agent_vm_deadline_stop_halt.msg | default(''))"
+      when: relay_agent_vm_deadline_stop_timer_unit.stat.exists
+
+    - name: Remove the metrics files, the script and the units
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ relay_agent_vm_deadline_stop_textfile_dir }}/relay_agent_vm_deadline_stop.prom"
+        - "{{ relay_agent_vm_deadline_stop_textfile_dir }}/relay_agent_vm_deadline_stop_enabled.prom"
+        - /usr/local/sbin/relay-agent-vm-deadline-stop
+        - /etc/systemd/system/relay-agent-vm-deadline-stop.timer
+        - /etc/systemd/system/relay-agent-vm-deadline-stop.service
+      register: relay_agent_vm_deadline_stop_removed
+
+    - name: Reload systemd after removing the units
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: relay_agent_vm_deadline_stop_removed is changed

@@ -1,0 +1,125 @@
+---
+# The relay repository's guest units (deploy/vm-guest/, plan stage S13) and what its README says the image must
+# provide for them: the directories below /opt/relay, the release content, a Docker unit that waits for the
+# workspace (tasks/docker.yml) and the units enabled. The user and group are tasks/user.yml's.
+#
+# Nothing is started and systemd is not reloaded: this is an image, the units run in the guest. In particular
+# relay-identity-reset.service must never start on the build machine (it asserts a first boot).
+# The files come from a controller-local directory and are copied only when their bytes have the reviewed
+# sha256 (defaults/main.yml): the relay repository owns them, this repository pins them.
+- name: Hash each guest unit on the controller
+  ansible.builtin.stat:
+    path: "{{ relay_agent_vm_guest_units_source_dir }}/{{ item.name }}"
+    checksum_algorithm: sha256
+    get_checksum: true
+  delegate_to: localhost
+  become: false
+  register: relay_agent_vm_guest_unit_stats
+  loop: "{{ relay_agent_vm_guest_unit_files }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Refuse a guest unit that is missing or is not the reviewed file
+  ansible.builtin.assert:
+    that:
+      - item.stat.exists
+      - item.stat.isreg
+      - item.stat.checksum == relay_agent_vm_guest_units_sha256[item.item.name]
+    fail_msg: >-
+      {{ relay_agent_vm_guest_units_source_dir }}/{{ item.item.name }} is missing, is not a regular file, or its
+      sha256 is not the one in relay_agent_vm_guest_units_sha256. (A checkout with CRLF line endings has other
+      bytes than the release: use the release's files.)
+    quiet: true
+  loop: "{{ relay_agent_vm_guest_unit_stats.results }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+
+- name: Install the guest units and the tmpfiles rule
+  ansible.builtin.copy:
+    src: "{{ relay_agent_vm_guest_units_source_dir }}/{{ item.name }}"
+    dest: "{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: "{{ relay_agent_vm_guest_unit_files }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+# ---- release content below /opt/relay ----
+- name: The release directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - "{{ relay_agent_vm_release_root }}"
+    - "{{ relay_agent_vm_release_root }}/bin"
+    - "{{ relay_agent_vm_release_root }}/runtime"
+    - "{{ relay_agent_vm_release_root }}/etc"
+
+- name: Hash each release file on the controller
+  ansible.builtin.stat:
+    path: "{{ item.src }}"
+    checksum_algorithm: sha256
+    get_checksum: true
+  delegate_to: localhost
+  become: false
+  register: relay_agent_vm_release_file_stats
+  loop: "{{ relay_agent_vm_release_files }}"
+  loop_control:
+    label: "{{ item.dest }}"
+
+- name: Refuse a release file that is missing or is not the reviewed file
+  ansible.builtin.assert:
+    that:
+      - item.stat.exists
+      - item.stat.isreg
+      - item.stat.checksum == item.item.sha256
+    fail_msg: "{{ item.item.src }} is missing, is not a regular file, or its sha256 is not the reviewed one."
+    quiet: true
+  loop: "{{ relay_agent_vm_release_file_stats.results }}"
+  loop_control:
+    label: "{{ item.item.dest }}"
+
+- name: Install the release files
+  ansible.builtin.copy:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop: "{{ relay_agent_vm_release_files }}"
+  loop_control:
+    label: "{{ item.dest }}"
+
+# ---- the tool PATH of the units the harness runs below ----
+- name: Drop-in directories of the harness units
+  ansible.builtin.file:
+    path: "/etc/systemd/system/{{ item }}.d"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop: "{{ relay_agent_vm_harness_units }}"
+
+- name: Tool PATH for the harness units
+  ansible.builtin.template:
+    src: relay-toolchain-env.conf.j2
+    dest: "/etc/systemd/system/{{ item }}.d/10-relay-agent-vm-toolchain.conf"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: "{{ relay_agent_vm_harness_units }}"
+
+# ---- enable, never start ----
+# `systemctl enable` only writes the .wants/ link, so it works where systemd is not running (a chroot, the
+# containerised check). The link's path is the unit's own [Install] section; `creates` keeps a second run quiet.
+- name: Enable the three units the guest contract names
+  ansible.builtin.command: # noqa: command-instead-of-module
+    argv: [systemctl, enable, "{{ item.name }}"]
+    creates: "/etc/systemd/system/{{ item.wanted_by }}.wants/{{ item.name }}"
+  loop: "{{ relay_agent_vm_guest_unit_files | selectattr('wanted_by', 'defined') | list }}"
+  loop_control:
+    label: "{{ item.name }}"

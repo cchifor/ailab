@@ -1,0 +1,84 @@
+---
+# DRAFT (relay VM-per-agent provider plan, stages S17a and S17b). relay_agent_vm -- make an Ubuntu 24.04 BUILD
+# machine into the Relay agent VM image (defaults/main.yml has the what and the why; the operator steps are in
+# docs/runbooks/relay-agent-vm-image.md). Applied by ansible/relay-agent-vm-image.yml from the image build job
+# (plan S18a), never by site.yml or a fleet converge. Each concern is its own task file (import_tasks, so tags
+# propagate and the order is fixed). ORDER MATTERS; the comments name the dependencies.
+#
+# S17a is preflight to sandbox (base, Docker, the AppArmor profile, guest agent, kernel panic) plus exclusions;
+# S17b is node to playwright and the manifest check.
+
+- name: Check the target and the settings
+  ansible.builtin.import_tasks: preflight.yml
+  tags: [always]
+
+# Sets relay_agent_vm_tools, which every install below reads. Fails with the reason when the manifest is not
+# there (ailab #2660) or lists a tool this role has not decided about.
+- name: Read the dev_worker tool manifest
+  ansible.builtin.import_tasks: manifest.yml
+  tags: [always]
+
+# FIRST change on the machine: no package installed below may start its service during the build (dockerd
+# would start with its built-in configuration before daemon.json exists). Removed again by checks.yml.
+- name: Keep package installs from starting services during the build
+  ansible.builtin.import_tasks: build_guard.yml
+  tags: [relay_agent_vm_packages, relay_agent_vm_docker]
+
+- name: Base packages, yq, qemu-guest-agent
+  ansible.builtin.import_tasks: packages.yml
+  tags: [relay_agent_vm_packages]
+
+# Before docker.yml (the docker group) and harness.yml (the per-user npm prefix).
+- name: The relay user
+  ansible.builtin.import_tasks: user.yml
+  tags: [relay_agent_vm_user]
+
+- name: Docker engine, buildx and Compose (data-root on the workspace, the address pool)
+  ansible.builtin.import_tasks: docker.yml
+  tags: [relay_agent_vm_docker]
+
+- name: Reboot on kernel panic
+  ansible.builtin.import_tasks: kernel_panic.yml
+  tags: [relay_agent_vm_kernel_panic]
+
+# Needs user.yml: bubblewrap is exercised as the relay user.
+- name: Codex sandbox prerequisites (bubblewrap and the bwrap-userns AppArmor profile)
+  ansible.builtin.import_tasks: sandbox.yml
+  tags: [relay_agent_vm_sandbox]
+
+- name: Node.js
+  ansible.builtin.import_tasks: node.yml
+  tags: [relay_agent_vm_node]
+
+# Needs node.yml (npm) and user.yml.
+- name: Claude Code, Codex and Pi
+  ansible.builtin.import_tasks: harness.yml
+  tags: [relay_agent_vm_harness]
+
+- name: Language toolchains (Python, Go, Rust)
+  ansible.builtin.import_tasks: toolchains.yml
+  tags: [relay_agent_vm_toolchains]
+
+- name: Kubernetes clients (kubectl, Helm, k9s)
+  ansible.builtin.import_tasks: k8s_tools.yml
+  tags: [relay_agent_vm_k8s_tools]
+
+- name: Playwright's operating-system libraries
+  ansible.builtin.import_tasks: playwright.yml
+  tags: [relay_agent_vm_playwright]
+
+# Needs user.yml (the units' user), docker.yml (the docker.service drop-in) and harness.yml (the tool PATH).
+- name: The relay guest units and the release content below /opt/relay
+  ansible.builtin.import_tasks: guest_units.yml
+  tags: [relay_agent_vm_guest_units]
+
+# After every install: a package pulled in above as a dependency is purged here too. If the build reaches this
+# machine over SSH, this ends the session's server; see the runbook ("How the build job applies it").
+- name: The exclusions of the guest contract (no sshd, ttyd, Caddy, cloudflared)
+  ansible.builtin.import_tasks: exclusions.yml
+  tags: [relay_agent_vm_exclusions]
+
+# LAST: the image check and the manifest check read what everything above left on the machine.
+- name: The image check and the manifest check
+  ansible.builtin.import_tasks: checks.yml
+  tags: [relay_agent_vm_checks]

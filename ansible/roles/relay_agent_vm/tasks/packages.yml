@@ -1,0 +1,48 @@
+---
+# The base packages are the manifest's (its apt tools named in vars/main.yml, relay_agent_vm_tool_groups.base).
+- name: Install what the role itself needs on the target
+  ansible.builtin.apt:
+    name: "{{ relay_agent_vm_os_packages }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Install the base packages
+  ansible.builtin.apt:
+    name: "{{ relay_agent_vm_base_packages }}"
+    state: present
+
+# The guest agent is how the VM agent delivers the bootstrap (file write) and how the host sees the guest
+# (plan A4). The package enables its unit, which starts when the virtio channel appears; nothing to start here.
+# tasks/checks.yml asserts the package and its unit file.
+
+- name: Ensure the apt keyrings directory
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+# The manifest's `binary` tools of the base group (yq): versioned file plus a stable link, as on a dev-worker.
+- name: Download the base group's pinned binaries
+  ansible.builtin.get_url:
+    url: "{{ relay_agent_vm_tools[item].url | replace('{version}', relay_agent_vm_tools[item].version) }}"
+    dest: "/usr/local/bin/{{ item }}-{{ relay_agent_vm_tools[item].version }}"
+    owner: root
+    group: root
+    mode: "0755"
+  loop: "{{ relay_agent_vm_tool_groups.base | select('in', relay_agent_vm_binary_tools) | list }}"
+  vars:
+    relay_agent_vm_binary_tools: >-
+      {{ relay_agent_vm_tools | dict2items | selectattr('value.install', 'eq', 'binary') | map(attribute='key') | list }}
+
+- name: Link each pinned binary under its plain name
+  ansible.builtin.file:
+    src: "/usr/local/bin/{{ item }}-{{ relay_agent_vm_tools[item].version }}"
+    dest: "/usr/local/bin/{{ item }}"
+    state: link
+  loop: "{{ relay_agent_vm_tool_groups.base | select('in', relay_agent_vm_binary_tools) | list }}"
+  vars:
+    relay_agent_vm_binary_tools: >-
+      {{ relay_agent_vm_tools | dict2items | selectattr('value.install', 'eq', 'binary') | map(attribute='key') | list }}

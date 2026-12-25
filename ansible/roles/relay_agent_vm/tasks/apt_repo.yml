@@ -1,0 +1,23 @@
+---
+# One manifest apt repository: its key and its deb822 source. Imported (static, so a tag on the importing file
+# reaches these tasks) with
+#   relay_agent_vm_repo:         the repository's name in the manifest's apt_repos
+#   relay_agent_vm_repo_version: what {version} in its URLs stands for ('' when they have none)
+- name: "Add the apt signing key of {{ relay_agent_vm_repo }}"
+  ansible.builtin.get_url:
+    url: "{{ relay_agent_vm_manifest.apt_repos[relay_agent_vm_repo].key_url | replace('{version}', relay_agent_vm_repo_version) }}"
+    dest: "{{ relay_agent_vm_apt_keyrings[relay_agent_vm_repo] }}"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: "Add the apt repository {{ relay_agent_vm_repo }}"
+  ansible.builtin.deb822_repository:
+    name: "{{ relay_agent_vm_repo }}"
+    types: [deb]
+    uris: "{{ relay_agent_vm_manifest.apt_repos[relay_agent_vm_repo].uri | replace('{version}', relay_agent_vm_repo_version) }}"
+    suites: "{{ relay_agent_vm_manifest.apt_repos[relay_agent_vm_repo].suites }}"
+    components: "{{ relay_agent_vm_manifest.apt_repos[relay_agent_vm_repo].components or omit }}"
+    architectures: [amd64]
+    signed_by: "{{ relay_agent_vm_apt_keyrings[relay_agent_vm_repo] }}"
+    enabled: true

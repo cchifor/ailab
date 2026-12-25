@@ -1,0 +1,36 @@
+---
+# Python and Go from apt, Rust shared under /opt/rust through rustup, as on a dev-worker (its
+# tasks/toolchains.yml; the manifest's toolchains.yml tools). The PATH is set by harness.yml's profile.d file
+# and by the harness units' drop-in.
+- name: Install the Python and Go toolchains
+  ansible.builtin.apt:
+    name: "{{ relay_agent_vm_toolchain_packages }}"
+    state: present
+
+- name: Ensure /opt/rust
+  ansible.builtin.file:
+    path: /opt/rust
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+# The manifest's `rust`: rustup's installer from its URL, the toolchain it names. Like the dev_worker role this
+# runs a script fetched over TLS with no checksum, and `stable` is whatever is stable on the build day: the one
+# part of the image that is not pinned (docs/runbooks/relay-agent-vm-image.md, "What is not proved").
+- name: Install the Rust toolchain to /opt/rust (shared)
+  ansible.builtin.shell: |
+    set -o pipefail
+    curl -sSf {{ relay_agent_vm_tools.rust.url | quote }} | sh -s -- -y --no-modify-path --default-toolchain {{ relay_agent_vm_tools.rust.version | quote }}
+  environment:
+    RUSTUP_HOME: /opt/rust/rustup
+    CARGO_HOME: /opt/rust/cargo
+  args:
+    executable: /bin/bash
+    creates: /opt/rust/cargo/bin/cargo
+  register: relay_agent_vm_rust_install
+
+- name: Make /opt/rust readable and traversable for every user
+  ansible.builtin.command: chmod -R go+rX /opt/rust
+  when: relay_agent_vm_rust_install is changed
+  changed_when: true
