@@ -16,9 +16,15 @@
 #      through the narrow impersonation Role; and
 #   2. admission_cases.py from the host through `kubectl proxy`, with --admin (the Pod-level cases:
 #      ephemeral containers, set image on a Pod, pre-annotated Pods) and --check-reasons.
-# Every case must pass in every cell namespace; an unlabelled namespace must admit an unsigned image
-# (the refusals come from the policy's scope, not a broken cluster). Results: $WBIMG_ARTIFACTS
-# (default: a temp dir, printed), one JSON per run and summary.json.
+# Every case must pass in every cell namespace: admission_cases.kind_gate() requires every case of the
+# list in every run, isolated to its subject, no skip in the host runs and only the admin-only skips in
+# the Jobs (not just zero failures). An unlabelled namespace must admit an unsigned image (the refusals
+# come from the policy's scope, not a broken cluster). workbricks-release's guards must refuse a
+# hand-made Pod, Job and TokenRequest for the test Jobs' ServiceAccount (it can impersonate the
+# reconciler). Last, with the registry stopped: a new image's refusal must NOT read as a missing image,
+# and a label patch on a running signed Pod is refused (the policy fails closed on UPDATE).
+# Results: $WBIMG_ARTIFACTS (default: a temp dir, printed), one JSON per run, registry-down.json and
+# summary.json.
 #
 # Tools: KIND, KUBECTL, HELM, COSIGN may point at binaries; otherwise the pinned releases are
 # downloaded into $WBIMG_TOOLS_DIR (default: a temp dir) and checked against their SHA-256. Requires
@@ -123,9 +129,13 @@ sign() { cos sign --key "hashivault://$1" --allow-http-registry --tlog-upload=fa
 sign throwaway-active "$SIGNED"
 sign throwaway-standby "$STANDBY"
 sign throwaway-active "$UNLISTED"
+# missing: a digest zot never received, in a repository it serves (the registry answers MANIFEST_UNKNOWN);
+# the only role whose refusal may be "missing image" here.
+MISSING="$ZOT:5000/workbricks/sandbox@sha256:$(printf '%s' 'workbricks-c1-images negative test: no such image' | sha256sum | cut -d' ' -f1)"
 cat >"$WORK/images.json" <<EOF
 {"signed": "$SIGNED", "signed-standby": "$STANDBY", "unsigned": "$UNSIGNED", "tag": "$ZOT:5000/workbricks/sandbox:signed-active",
- "foreign": "mirror.gcr.io/library/busybox@${UNSIGNED##*@}", "unlisted": "$UNLISTED"}
+ "foreign": "mirror.gcr.io/library/busybox@${UNSIGNED##*@}", "unlisted": "$UNLISTED", "missing": "$MISSING",
+ "unserved": ["missing"]}
 EOF
 cp "$WORK/images.json" "$ART/kind-images.json"
 
@@ -202,7 +212,7 @@ PYX
 # Their creation is itself a positive check (a real create, not a dry run).
 NSS="workbricks-c1 workbricks-c1-data workbricks-c1-sandbox"
 for ns in $NSS; do
-  "$PY" - "$ns" "$SIGNED" <<'PYX' | k apply -f - >/dev/null || fail "signed targets refused in $1"
+  "$PY" - "$ns" "$SIGNED" <<'PYX' | k apply -f - >/dev/null || fail "signed targets refused in $ns"
 import json, sys
 ns, img = sys.argv[1], sys.argv[2]
 c = {"name": "c0", "image": img, "resources": {"requests": {"cpu": "10m", "memory": "16Mi"}, "limits": {"cpu": "50m", "memory": "32Mi"}},
@@ -229,6 +239,33 @@ kflux apply -f "$WORK/unit-jobs.json" >/dev/null || fail "workbricks-release ref
 if k -n workbricks-release create job wbimg-manual --image=busybox --dry-run=server -o name >/dev/null 2>&1; then
   fail "workbricks-release admitted a Job from someone other than Flux"
 fi
+# The test Jobs' ServiceAccount can impersonate the reconciler, so nobody but the guarded path may run as it
+# or mint its token. Each refusal must come from the named guard (its message), not from anything else.
+"$PY" - "$UNSIGNED" "$WORK" <<'PYX'
+import json, sys
+c = {"name": "c0", "image": sys.argv[1], "securityContext": {"allowPrivilegeEscalation": False, "runAsNonRoot": True,
+     "runAsUser": 65532, "capabilities": {"drop": ["ALL"]}, "seccompProfile": {"type": "RuntimeDefault"}}}
+ps = {"serviceAccountName": "workbricks-c1-images-test", "restartPolicy": "Never", "containers": [c],
+      "securityContext": {"runAsNonRoot": True, "seccompProfile": {"type": "RuntimeDefault"}}}
+meta = {"name": "wbimg-as-test-sa", "namespace": "workbricks-release",
+        "labels": {"app.kubernetes.io/name": "workbricks-c1-images-test"}}
+json.dump({"apiVersion": "v1", "kind": "Pod", "metadata": meta, "spec": ps}, open(f"{sys.argv[2]}/as-test-sa-Pod.json", "w"))
+json.dump({"apiVersion": "batch/v1", "kind": "Job", "metadata": meta, "spec": {"backoffLimit": 0, "template": {
+    "metadata": {"labels": meta["labels"]}, "spec": ps}}}, open(f"{sys.argv[2]}/as-test-sa-Job.json", "w"))
+PYX
+for kindname in Pod Job; do
+  if out="$(k create --dry-run=server -o name -f "$WORK/as-test-sa-$kindname.json" 2>&1)"; then
+    fail "workbricks-release admitted a hand-made $kindname as workbricks-c1-images-test"
+  fi
+  want="Jobs in workbricks-release come only from Flux"
+  [ "$kindname" = Pod ] && want="Pods in workbricks-release come only from the job-controller"
+  [[ "$out" == *"$want"* ]] || fail "hand-made $kindname as workbricks-c1-images-test refused, but not by the guard: $out"
+done
+if out="$(k -n workbricks-release create token workbricks-c1-images-test 2>&1)"; then
+  fail "workbricks-release minted a token for workbricks-c1-images-test outside a pod"
+fi
+[[ "$out" == *"Tokens for workbricks-release ServiceAccounts come only from a kubelet"* ]] ||
+  fail "a TokenRequest for workbricks-c1-images-test was refused, but not by the guard: $out"
 rc=0
 for j in workbricks-c1-images-test-c1 workbricks-c1-images-test-data workbricks-c1-images-test-sandbox; do
   i=0
@@ -253,13 +290,46 @@ for ns in $NSS; do
     --out "$ART/host-$ns.json" >"$ART/host-$ns.log" || { cat "$ART/host-$ns.log" >&2; rc=1; }
   "$PY" -c 'import json,sys; d=json.load(open(sys.argv[1])); print("host", d["namespace"], d["summary"])' "$ART/host-$ns.json"
 done
-"$PY" - "$ART" <<'PYX'
+[ $rc -eq 0 ] || fail "a host case failed (results in $ART)"
+
+# ---- the registry stopped: no missing-image pass, and the policy fails closed on UPDATE ---------------
+docker stop "$ZOT" >/dev/null
+"$PY" - "$DIR" "http://127.0.0.1:$PPORT" "$ZOT" "$ART/registry-down.json" <<'PYX' || fail "registry-down checks (see $ART/registry-down.json)"
+import hashlib, json, sys
+sys.path.insert(0, sys.argv[1])
+import admission_cases as ac
+api, zot, out = ac.Api(sys.argv[2]), sys.argv[3], sys.argv[4]
+pol = json.load(open(f"{sys.argv[1]}/cases.json"))["policies"]
+# A digest Kyverno has never seen (no cache can answer for it), in a repository the registry served.
+ref = f"{zot}:5000/workbricks/sandbox@sha256:" + hashlib.sha256(b"wbimg registry down").hexdigest()
+case = {"id": "registry-down", "kind": "Deployment", "containers": ["x"]}
+code, body = api.call("POST", "/apis/apps/v1/namespaces/workbricks-c1/deployments?dryRun=All",
+                      ac.manifest(case, {"x": ref}, "workbricks-c1"))
+create = ac.classify(code, body, pol)
+code, body = api.call("PATCH", "/api/v1/namespaces/workbricks-c1/pods/wbimg-target?dryRun=All",
+                      {"metadata": {"labels": {"wbimg/probe": "registry-down"}}}, None, "application/merge-patch+json")
+label = ac.classify(code, body, pol)
+rec = {"create_new_digest": {"outcome": create[0], "reason": create[1], "message": create[2][:600]},
+       "label_patch_signed_pod": {"code": code, "outcome": label[0], "message": label[2][:600]}}
+json.dump(rec, open(out, "w"), indent=2)
+print("registry down:", json.dumps({k: v["outcome"] for k, v in rec.items()}))
+assert create[0] in ("policy-error", "other") and create[1] != "missing-image", rec
+assert label[0] != "admit", rec
+PYX
+
+"$PY" - "$ART" "$DIR" <<'PYX'
 import glob, json, sys
 art = sys.argv[1]
-runs = {p.rsplit("/", 1)[1]: json.load(open(p)) for p in sorted(glob.glob(f"{art}/job-*.json") + glob.glob(f"{art}/host-*.json"))}
-json.dump({"ok": all(r["ok"] for r in runs.values()) and len(runs) == 6,
-           "runs": {k: r["summary"] for k, r in runs.items()}}, open(f"{art}/summary.json", "w"), indent=2)
+sys.path.insert(0, sys.argv[2])
+import admission_cases as ac
+runs = {p.rsplit("/", 1)[1][:-5]: json.load(open(p)) for p in sorted(glob.glob(f"{art}/job-*.json") + glob.glob(f"{art}/host-*.json"))}
+expected = [f"job-workbricks-c1-images-test-{j}" for j in ("c1", "data", "sandbox")] + \
+           [f"host-{ns}" for ns in ("workbricks-c1", "workbricks-c1-data", "workbricks-c1-sandbox")]
+problems = ac.kind_gate(runs, ac.load_cases(f"{sys.argv[2]}/cases.json"), expected)
+json.dump({"ok": not problems, "problems": problems, "runs": {k: r.get("summary") for k, r in runs.items()},
+           "registry_down": json.load(open(f"{art}/registry-down.json"))}, open(f"{art}/summary.json", "w"), indent=2)
+for p in problems:
+    print("GATE:", p, file=sys.stderr)
 PYX
-[ $rc -eq 0 ] || fail "a host case failed (results in $ART)"
-grep -q '"ok": true' "$ART/summary.json" || fail "summary not ok"
+grep -q '"ok": true' "$ART/summary.json" || fail "summary not ok (problems in $ART/summary.json)"
 echo "OK: every case passed in every cell namespace (results in $ART)"

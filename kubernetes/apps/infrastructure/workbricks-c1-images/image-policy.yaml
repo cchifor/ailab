@@ -36,6 +36,14 @@
 # Rotating to the standby key, or replacing either key, is a reviewed change to this file
 # (ADR 0051). The keys' fingerprints (sha256 of each PEM without its trailing newline) are pinned by
 # scripts/tests/test_workbricks_c1_images.py and equal docs/keys/workbricks-c1-image{,-standby}.pub.
+# FAIL CLOSED on UPDATE too, by design: every UPDATE of a cell Pod (a label or annotation patch, a
+# finalizer or ownerReference change by a controller or the garbage collector) re-fetches and
+# re-verifies its registry.chifor.me/workbricks images. While the registry is unreachable, or after a
+# signature is pruned or a key leaves the attestors, those writes to already-running pods are refused
+# (each may wait up to the 15 s timeout); the pods keep running, and pods/status is not matched. The
+# kind run measures it (a label patch on a signed pod with the registry stopped is refused). Recovery:
+# restore the registry or the signature; see docs/runbooks/workbricks-cell.md.
+#
 # The negative admission tests (negative-tests.yaml, cases.json) run against this policy in each cell
 # namespace, as the reconciler; scripts/tests/test-workbricks-c1-images-kind.sh runs the same cases on
 # a kind cluster with throwaway keys.

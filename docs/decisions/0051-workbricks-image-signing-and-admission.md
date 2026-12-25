@@ -101,7 +101,9 @@ The negative admission tests run as one Job per cell namespace (`workbricks-c1`,
 as the reconciler identity: an unsigned digest, a tag, a foreign registry, an init container, an
 ephemeral container, a pre-annotated pod, a set image to an unsigned digest; then one positive case. The Jobs
 run in `workbricks-release`, not in the cell, and their ServiceAccount may only impersonate the reconciler,
-so every case is decided by the reconciler's RBAC and admission (it holds no pod writes, so the policy also
+so every case is decided by the reconciler's RBAC and admission (that grant is the reconciler's write power in
+the cell: only the runner's dry run keeps the tests from storing anything, and `workbricks-release`'s guards
+decide who may run as that ServiceAccount) (it holds no pod writes, so the policy also
 covers the pod templates of the workload kinds it writes). The same case list runs on a kind cluster in CI
 with throwaway keys; those results are CI artifacts, not hand-copied logs. A Flux `dependsOn` is not a
 gate: the cell unit takes none.

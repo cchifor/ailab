@@ -8,13 +8,16 @@ Every request is a server-side DRY RUN (dryRun=All): nothing is ever stored. Two
   * scripts/tests/test-workbricks-c1-images-kind.sh: through `kubectl proxy` on a kind cluster, with
     --admin (requests without impersonation are cluster-admin) and --check-reasons.
 
-Outcomes: `admit` (2xx), `kyverno` (refused by one of the case list's `policies`: "Policy <name> failed: ..."
-or, for an image the registry does not serve, "Policy <name> error: ..."), `rbac` (403 Forbidden before admission),
-`other` (anything else: an inconclusive answer is a FAILURE, never a pass). A case passes only when
-its outcome is its `expect`; with --check-reasons a `kyverno` refusal must also carry one of the case's
-`reasons` (the [token] in the policy's validation message). One `CASE {json}` line per case, then
-`RESULT {json}`. Exit 0 when no case failed, 1 when one did, 2 on a usage or input error.
-Stdlib only.
+Outcomes: `admit` (2xx); `kyverno` (refused by one of the case list's `policies`: "Policy <name> failed: ...",
+reason the [token] of the policy's validation message; or "Policy <name> error: ..." naming the registry's
+"not served" answer (404, MANIFEST_UNKNOWN, NAME_UNKNOWN), reason `missing-image`, accepted ONLY for a case
+that references one of the runner's `unserved` image roles); `policy-error` (any other "Policy <name> error:",
+such as an unreachable registry or a CEL evaluation error); `rbac` (403 Forbidden by RBAC, naming the
+impersonated user, before admission); `other` (anything else, including a failed lookup of an update target).
+An inconclusive answer is a FAILURE, never a pass. A case passes only when its outcome is its `expect`; with
+--check-reasons a `kyverno` refusal of an isolated case must also carry one of the case's `reasons`. One
+`CASE {json}` line per case, then `RESULT {json}`. Exit 0 when no case failed, 1 when one did, 2 on a usage
+or input error. kind_gate() is the kind harness's verdict over all six runs. Stdlib only.
 """
 from __future__ import annotations
 
@@ -43,6 +46,10 @@ KIND_PATHS = {
 OPS = ("create", "set-image", "ephemeral")
 EXPECTS = ("kyverno", "rbac", "admit")
 REASON_RE = re.compile(r"\[(annotation|digest|signature)\]")
+REASONS = ("annotation", "digest", "signature", "missing-image")
+# The registry's answer for a reference it does not serve (zot: 404 with MANIFEST_UNKNOWN or NAME_UNKNOWN).
+MISSING_RE = re.compile(r"MANIFEST_UNKNOWN|NAME_UNKNOWN|\b404 Not Found\b")
+ADMIN_ONLY = "as=admin runs on the kind cluster only"
 
 
 class InputError(Exception):
@@ -55,6 +62,8 @@ def load_cases(path: str) -> dict:
     cases = doc.get("cases")
     if not isinstance(cases, list) or not cases:
         raise InputError("cases.json: no cases")
+    if not isinstance(doc.get("reconciler"), str) or not doc["reconciler"]:
+        raise InputError("cases.json: reconciler names no user")
     seen = set()
     for c in cases:
         cid = c.get("id")
@@ -73,11 +82,31 @@ def load_cases(path: str) -> dict:
             raise InputError(f"cases.json: case {cid}: ephemeral containers exist only on Pods")
         if c["expect"] == "kyverno" and not c.get("reasons"):
             raise InputError(f"cases.json: case {cid}: a kyverno refusal names its reasons")
+        if not set(c.get("reasons", [])) <= set(REASONS):
+            raise InputError(f"cases.json: case {cid}: unknown reason in {c['reasons']!r}")
     if doc.get("canary") not in seen:
         raise InputError("cases.json: canary names no case")
     if not isinstance(doc.get("policies"), list) or not doc["policies"]:
         raise InputError("cases.json: no policies")
     return doc
+
+
+def load_images(path: str) -> dict:
+    """role -> reference, plus `unserved`: the roles this runner's registry does not serve."""
+    with open(path, encoding="utf-8") as fh:
+        images = json.load(fh)
+    if not isinstance(images, dict):
+        raise InputError("images: not an object")
+    unserved = images.get("unserved", [])
+    if not isinstance(unserved, list) or not all(isinstance(r, str) and images.get(r) for r in unserved):
+        raise InputError("images: unserved must list roles that have a reference")
+    if not all(isinstance(v, str) for k, v in images.items() if k not in ("unserved", "about")):
+        raise InputError("images: every role maps to a string")
+    return images
+
+
+def unserved_refs(images: dict) -> set[str]:
+    return {images[r] for r in images.get("unserved", [])}
 
 
 def case_roles(case: dict) -> list[str]:
@@ -209,7 +238,7 @@ class Api:
             return 0, {"message": f"transport: {err}"}
 
 
-def classify(code: int, body: dict, policies: list[str]) -> tuple[str, str | None, str]:
+def classify(code: int, body: dict, policies: list[str], as_user: str | None = None) -> tuple[str, str | None, str]:
     msg = str(body.get("message", ""))
     if 200 <= code < 300:
         return "admit", None, ""
@@ -217,17 +246,26 @@ def classify(code: int, body: dict, policies: list[str]) -> tuple[str, str | Non
         m = REASON_RE.search(msg)
         return "kyverno", (m.group(1) if m else None), msg
     if any(f"Policy {p} error:" in msg for p in policies):
-        return "kyverno", "fetch-error", msg
-    if code == 403 and body.get("reason") == "Forbidden" and "cannot" in msg and "Policy " not in msg:
+        if MISSING_RE.search(msg):
+            return "kyverno", "missing-image", msg
+        return "policy-error", None, msg
+    # RBAC refused the impersonated user itself; a refused impersonation never reached its RBAC.
+    if (code == 403 and body.get("reason") == "Forbidden" and as_user and f'User "{as_user}" cannot' in msg
+            and "cannot impersonate" not in msg and "Policy " not in msg):
         return "rbac", None, msg
     return "other", None, f"HTTP {code}: {msg}"
 
 
+class Inconclusive(Exception):
+    pass
+
+
 def first_name(api: Api, kind: str, namespace: str, as_user: str | None) -> str | None:
+    """The first object of `kind` in `namespace`; None only for a successful, empty list."""
     prefix, plural = KIND_PATHS[kind]
     code, body = api.call("GET", f"{prefix}/namespaces/{namespace}/{plural}?limit=50", as_user=as_user)
     if code != 200:
-        return None
+        raise Inconclusive(f"listing {plural} for the update target: HTTP {code}: {str(body.get('message', ''))[:300]}")
     names = sorted(i["metadata"]["name"] for i in body.get("items", []))
     return names[0] if names else None
 
@@ -273,15 +311,12 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     try:
         doc = load_cases(args.cases)
-        with open(args.images, encoding="utf-8") as fh:
-            images = json.load(fh)
-        if not isinstance(images, dict):
-            raise InputError("images: not an object")
+        images = load_images(args.images)
         api = Api(args.api)
     except (InputError, OSError, ValueError) as err:
         print(f"ERROR {err}", file=sys.stderr)
         return 2
-    policies, reconciler = doc["policies"], doc["reconciler"]
+    policies, reconciler, unserved = doc["policies"], doc["reconciler"], unserved_refs(images)
     by_id = {c["id"]: c for c in doc["cases"]}
 
     # The policy and this Job reach the cluster in one Flux apply: wait until Kyverno refuses the canary.
@@ -289,7 +324,10 @@ def main(argv: list[str] | None = None) -> int:
     crefs, cskip, _ = resolve(canary, images)
     deadline, waited = time.monotonic() + args.wait_seconds, 0
     while crefs and not cskip:
-        code, body = run_case(api, canary, crefs, args.namespace, reconciler)
+        try:
+            code, body = run_case(api, canary, crefs, args.namespace, reconciler)
+        except Inconclusive:
+            code, body = 0, {}
         if classify(code, body, policies)[0] == "kyverno" or time.monotonic() > deadline:
             break
         waited += 5
@@ -299,19 +337,26 @@ def main(argv: list[str] | None = None) -> int:
     for case in doc["cases"]:
         rec = {"id": case["id"], "as": case["as"], "op": case["op"], "kind": case["kind"], "expect": case["expect"]}
         if case["as"] == "admin" and not args.admin:
-            rec.update(status="skip", why="as=admin runs on the kind cluster only")
+            rec.update(status="skip", why=ADMIN_ONLY)
         else:
             refs, skip, isolated = resolve(case, images)
             if skip:
                 rec.update(status="skip", why=skip)
             else:
                 as_user = reconciler if case["as"] == "reconciler" else None
-                out = run_case(api, case, refs, args.namespace, as_user)
-                if out[0] is None:
+                try:
+                    out = run_case(api, case, refs, args.namespace, as_user)
+                except Inconclusive as err:
+                    out = None
+                    rec.update(status="fail", outcome="other", reason=None, isolated=isolated, message=str(err))
+                if out is not None and out[0] is None:
                     rec.update(status="skip", why=out[1])
-                else:
-                    outcome, reason, msg = classify(out[0], out[1], policies)
+                elif out is not None:
+                    outcome, reason, msg = classify(out[0], out[1], policies, as_user)
                     ok = outcome == case["expect"]
+                    if ok and reason == "missing-image":
+                        # Only an image the registry is known not to serve may be refused by its absence.
+                        ok = bool(set(refs.values()) & unserved)
                     if ok and outcome == "kyverno" and args.check_reasons and isolated:
                         ok = reason in case["reasons"]
                     rec.update(status="pass" if ok else "fail", outcome=outcome, reason=reason,
@@ -328,6 +373,34 @@ def main(argv: list[str] | None = None) -> int:
         with open(args.out, "w", encoding="utf-8") as fh:
             json.dump(result, fh, indent=2, sort_keys=True)
     return 0 if result["ok"] else 1
+
+
+def kind_gate(runs: dict[str, dict], doc: dict, expected: list[str]) -> list[str]:
+    """The kind harness's verdict over its runs (`job-*` in-cluster, `host-*` from the host), keyed by name:
+    what is wrong (empty = every required case ran and passed). Not just each run's `ok` (zero failures): every
+    case of the list ran, isolated to its subject; the host runs (--admin --check-reasons) skipped nothing; the
+    in-cluster Jobs skipped only the admin-only cases."""
+    problems, ids = [], [c["id"] for c in doc["cases"]]
+    admin = {c["id"] for c in doc["cases"] if c["as"] == "admin"}
+    if sorted(runs) != sorted(expected):
+        problems.append(f"runs: {sorted(runs)} is not {sorted(expected)}")
+    for name, run in sorted(runs.items()):
+        host = name.startswith("host-")
+        if not run.get("ok"):
+            problems.append(f"{name}: not ok")
+        if [c.get("id") for c in run.get("cases", [])] != ids:
+            problems.append(f"{name}: does not hold every case of the list, in order")
+        if host and run.get("reasons_checked") is not True:
+            problems.append(f"{name}: reasons not checked")
+        for c in run.get("cases", []):
+            if c.get("status") == "skip":
+                if host or c.get("id") not in admin or c.get("why") != ADMIN_ONLY:
+                    problems.append(f"{name}: {c.get('id')} skipped ({c.get('why')})")
+            elif c.get("status") != "pass":
+                problems.append(f"{name}: {c.get('id')} {c.get('status')}")
+            elif c.get("isolated") is not True:
+                problems.append(f"{name}: {c.get('id')} not isolated")
+    return problems
 
 
 if __name__ == "__main__":

@@ -9,10 +9,17 @@
 # unchanged: the Jobs come from Flux (kustomize-controller), their pods from the job-controller, their
 # API token from the kubelet for the pod. No exception was added.
 #
-# WHO: ServiceAccount workbricks-c1-images-test may do exactly one thing, impersonate
+# WHO: ServiceAccount workbricks-c1-images-test holds one grant, impersonate
 # serviceaccounts/workbricks-c1-reconciler in flux-system (a Role there, by resourceNames). No users,
-# no groups, no other ServiceAccount, nothing cluster-wide, and no rights of its own in any cell
+# no groups, no other ServiceAccount, nothing cluster-wide, and no RoleBinding of its own in any cell
 # namespace: every case is decided by the reconciler's RBAC (reconciler-rbac.yaml) and admission.
+# That grant IS the reconciler's write power in the cell: whatever the reconciler may create, patch or
+# delete there, a pod running as this account may too, for real. Only admission_cases.py's dryRun=All
+# keeps the tests from storing anything; the API server does not enforce it for this identity. What
+# bounds the account is who can run as it: workbricks-release's guards admit a pod only from the
+# job-controller for a Job, a Job only from Flux (a reviewed manifest), and a token only from the
+# kubelet for such a pod. The kind run checks that a hand-made Pod, a hand-made Job and a
+# TokenRequest for this account are each refused there.
 # The reconciler holds no pod writes, so its Pod create and ephemeral-container cases expect an RBAC
 # refusal; its workload cases (Deployment, StatefulSet, DaemonSet, Job, CronJob) reach Kyverno.
 #
@@ -23,8 +30,9 @@
 # inconclusive (backoffLimit 0: a verdict, never retried into a pass). The cell unit is unsuspended
 # only after all three are Complete AND the kind run's artifacts show every case passing.
 #
-# TRIGGER: a change to cases.json, live-images.json or admission_cases.py renames the generated
-# ConfigMap, so the pod template changes and the force annotation recreates the Jobs. Bump
+# TRIGGER: a change to cases.json, live-images.json, admission_cases.py or image-policy.yaml (keys,
+# allowlist, rules) renames the generated ConfigMap, so the pod template changes and the force
+# annotation recreates the Jobs: a verdict never outlives the policy it tested. Bump
 # test/revision to re-run by hand. ttlSecondsAfterFinished: 7 days, then Flux re-applies and the
 # Jobs run again (a weekly re-check of the live policy).
 apiVersion: v1

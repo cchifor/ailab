@@ -191,7 +191,27 @@ class CaseList(unittest.TestCase):
     def test_kyverno_reasons_name_a_policy_message(self):
         for c in self.cases:
             if c["expect"] == "kyverno":
-                self.assertTrue(set(c["reasons"]) <= {"annotation", "digest", "signature"}, c["id"])
+                self.assertTrue(set(c["reasons"]) <= {"annotation", "digest", "signature", "missing-image"}, c["id"])
+
+    def test_the_runner_refuses_a_case_list_without_a_reconciler(self):
+        for bad in ({}, {"reconciler": ""}, {"reconciler": None}):
+            doc = {k: v for k, v in self.doc.items() if k != "reconciler"} | bad
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+                json.dump(doc, fh)
+            self.addCleanup(Path(fh.name).unlink)
+            with self.assertRaises(self.runner.InputError, msg=repr(bad)):
+                self.runner.load_cases(fh.name)
+
+    def test_a_policy_change_reruns_the_jobs(self):
+        # A completed Job is re-run only when its pod template changes: every file of the unit that decides a
+        # verdict, the policy included, feeds the content-hashed ConfigMap the Jobs mount.
+        kz = yaml.safe_load((TREE / "kustomization.yaml").read_text(encoding="utf-8"))
+        (gen,) = kz["configMapGenerator"]
+        self.assertNotIn("generatorOptions", kz)  # disableNameSuffixHash would void the trigger
+        self.assertIn("image-policy.yaml", kz["resources"])
+        self.assertTrue(set(kz["resources"]) - {"negative-tests.yaml"} <= set(gen["files"]))
+        for j in [d for d in docs(TREE / "negative-tests.yaml") if d["kind"] == "Job"]:
+            self.assertEqual(j["spec"]["template"]["spec"]["volumes"][0]["configMap"]["name"], gen["name"])
 
     def test_live_roles_are_never_served_and_signed_is_empty(self):
         live = json.loads((TREE / "live-images.json").read_text(encoding="utf-8"))
@@ -200,12 +220,29 @@ class CaseList(unittest.TestCase):
         self.assertEqual(live["unlisted"], f"registry.chifor.me/workbricks/unlisted@sha256:{digest}")
         self.assertEqual(live["foreign"], f"mirror.gcr.io/library/busybox@sha256:{digest}")
         self.assertEqual(live["tag"], "registry.chifor.me/workbricks/sandbox:latest")
+        self.assertEqual(live["missing"], f"registry.chifor.me/workbricks/sandbox@sha256:{digest}")
         self.assertEqual((live["signed"], live["signed-standby"]), ("", ""))
+        # The only roles a missing-image refusal may come from: exactly the ones the registry does not serve.
+        self.assertEqual(sorted(live["unserved"]), ["missing", "tag", "unlisted", "unsigned"])
+        self.runner.load_images(str(TREE / "live-images.json"))
+
+    def test_a_missing_image_case_and_isolated_reasons(self):
+        by = {c["id"]: c for c in self.cases}
+        self.assertEqual({k: by["missing-digest"][k] for k in ("as", "op", "containers", "expect", "reasons")},
+                         {"as": "reconciler", "op": "create", "containers": ["missing"], "expect": "kyverno",
+                          "reasons": ["missing-image"]})
+        self.assertEqual([c["id"] for c in self.cases if "missing-image" in c.get("reasons", [])], ["missing-digest"])
+        # A pre-annotated case's only defect is the annotation: a signed image, so the reason check isolates it.
+        for c in self.cases:
+            if c.get("annotate"):
+                self.assertEqual((c["containers"], c["annotate"], c["reasons"]), (["signed"], "signed", ["annotation"]),
+                                 c["id"])
+        self.assertEqual(by["unlisted-repository"]["reasons"], ["digest"])  # signed on kind: the digest rule alone
 
     def test_one_file_read_by_both_runners(self):
         kz = yaml.safe_load((TREE / "kustomization.yaml").read_text(encoding="utf-8"))
         (gen,) = kz["configMapGenerator"]
-        self.assertEqual(gen["files"], ["admission_cases.py", "cases.json", "live-images.json"])
+        self.assertEqual(gen["files"], ["admission_cases.py", "cases.json", "image-policy.yaml", "live-images.json"])
         jobs = [d for d in docs(TREE / "negative-tests.yaml") if d["kind"] == "Job"]
         for j in jobs:
             cmd = j["spec"]["template"]["spec"]["containers"][0]["command"]
@@ -215,6 +252,11 @@ class CaseList(unittest.TestCase):
         self.assertIn('DIR="$REPO_ROOT/kubernetes/apps/infrastructure/workbricks-c1-images"', kind)
         self.assertIn('"$PY" "$DIR/admission_cases.py" --cases "$DIR/cases.json"', kind)
         self.assertIn('k kustomize "$DIR"', kind)  # the in-kind Jobs mount the same generated ConfigMap
+        self.assertIn('fail "signed targets refused in $ns"', kind)  # not the script's own (unset) $1
+        self.assertIn("ac.kind_gate(runs, ac.load_cases(", kind)
+        for want in ('as-test-sa-$kindname.json', 'create token workbricks-c1-images-test', 'docker stop "$ZOT"',
+                     '"unserved": ["missing"]'):
+            self.assertIn(want, kind)
         copies = [p for p in ROOT.rglob("*.json") if ".git" not in p.parts and p.name == "cases.json"
                   and "workbricks-c1-images" in p.read_text(encoding="utf-8", errors="replace")]
         self.assertEqual(copies, [TREE / "cases.json"])
@@ -300,11 +342,13 @@ class TestJobs(unittest.TestCase):
 class FakeApi:
     """Answers by case: every request is recorded; `answers` maps an object-name fragment to (code, body)."""
 
-    def __init__(self, answers, items=None):
-        self.answers, self.items, self.calls = answers, items or {}, []
+    def __init__(self, answers, items=None, lookup=None):
+        self.answers, self.items, self.calls, self.lookup = answers, items or {}, [], lookup
 
     def call(self, method, path, body=None, as_user=None, content_type="application/json"):
         self.calls.append((method, path, as_user))
+        if method == "GET" and self.lookup:
+            return self.lookup
         if method == "GET":
             return 200, {"items": [{"metadata": {"name": n}} for n in self.items.get(path.split("/")[-1].split("?")[0], [])]}
         assert "dryRun=All" in path, path
@@ -318,7 +362,21 @@ class FakeApi:
 POLICIES = ["workbricks-c1-images", "workbricks-c1-images-ephemeral"]
 DENY = lambda token: (400, {"message": f"admission webhook denied: Policy workbricks-c1-images failed: "
                                        f"workbricks-c1-images[{token}]: no"})
-RBAC = (403, {"reason": "Forbidden", "message": "pods is forbidden: User \"x\" cannot create resource \"pods\""})
+RECONCILER = "system:serviceaccount:flux-system:r"
+RBAC = (403, {"reason": "Forbidden", "message": f"pods is forbidden: User \"{RECONCILER}\" cannot create resource \"pods\""})
+NO_IMPERSONATION = (403, {"reason": "Forbidden", "message": 'serviceaccounts "r" is forbidden: User '
+                          '"system:serviceaccount:workbricks-release:workbricks-c1-images-test" cannot impersonate '
+                          'resource "serviceaccounts" in API group "" in the namespace "flux-system"'})
+# The shapes Kyverno 1.19.1 answered on the kind run (2026-12-25): a digest zot never received, then zot stopped.
+MISSING = (400, {"message": 'admission webhook "ivpol.validate.kyverno.svc-fail-finegrained-workbricks-c1-images" '
+                            "denied the request: Policy workbricks-c1-images error: failed to evaluate policy: GET "
+                            "http://zot:5000/v2/workbricks/sandbox/manifests/sha256:0: MANIFEST_UNKNOWN: manifest unknown"})
+UNREACHABLE = (400, {"message": 'admission webhook "ivpol.validate.kyverno.svc-fail-finegrained-workbricks-c1-images" '
+                                "denied the request: Policy workbricks-c1-images error: failed to evaluate policy: Get "
+                                '"https://zot:5000/v2/": dial tcp 172.20.0.2:5000: i/o timeout; Get "http://zot:5000/v2/": '
+                                "dial tcp: lookup zot on 10.96.0.10:53: server misbehaving"})
+TAG = {"id": "tag", "as": "reconciler", "op": "create", "kind": "Deployment", "containers": ["tag"],
+       "expect": "kyverno", "reasons": ["digest"]}
 
 
 class Runner(unittest.TestCase):
@@ -327,13 +385,13 @@ class Runner(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
 
-    def run_cases(self, cases, answers, images=None, extra=(), items=None):
+    def run_cases(self, cases, answers, images=None, extra=(), items=None, lookup=None):
         d = Path(self.tmp.name)
         (d / "cases.json").write_text(json.dumps({"policies": POLICIES, "canary": cases[0]["id"],
                                                   "reconciler": "system:serviceaccount:flux-system:r", "cases": cases}))
         (d / "images.json").write_text(json.dumps(images or {"unsigned": "r/u@sha256:" + "0" * 64, "tag": "r/u:t",
                                                              "signed": "r/s@sha256:" + "1" * 64}))
-        fake = FakeApi(answers, items)
+        fake = FakeApi(answers, items, lookup)
         self.mod.Api = lambda base: fake
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -347,9 +405,20 @@ class Runner(unittest.TestCase):
         self.assertEqual(c(*DENY("digest"), POLICIES)[:2], ("kyverno", "digest"))
         self.assertEqual(c(400, {"message": "Policy workbricks-c1-images-ephemeral failed: [signature]"}, POLICIES)[:2],
                          ("kyverno", "signature"))
-        self.assertEqual(c(400, {"message": "Policy workbricks-c1-images error: GET x 404"}, POLICIES)[:2],
-                         ("kyverno", "fetch-error"))
-        self.assertEqual(c(*RBAC, POLICIES)[0], "rbac")
+        self.assertEqual(c(*MISSING, POLICIES)[:2], ("kyverno", "missing-image"))
+        self.assertEqual(c(400, {"message": "Policy workbricks-c1-images error: x NAME_UNKNOWN: repository name not "
+                                            "known to registry"}, POLICIES)[:2], ("kyverno", "missing-image"))
+        # Any other policy error (an unreachable registry, a CEL evaluation error) is never a refusal that passes.
+        self.assertEqual(c(*UNREACHABLE, POLICIES)[:2], ("policy-error", None))
+        self.assertEqual(c(400, {"message": "Policy workbricks-c1-images error: failed to evaluate: no such key: "
+                                            "images"}, POLICIES)[:2], ("policy-error", None))
+        self.assertEqual(c(*RBAC, POLICIES, RECONCILER)[0], "rbac")
+        # A 403 is RBAC's answer only when it names the impersonated user; a refused impersonation is not.
+        self.assertEqual(c(*RBAC, POLICIES)[0], "other")
+        self.assertEqual(c(*RBAC, POLICIES, "system:serviceaccount:flux-system:someone-else")[0], "other")
+        self.assertEqual(c(*NO_IMPERSONATION, POLICIES, RECONCILER)[0], "other")
+        self.assertEqual(c(403, {"reason": "Forbidden", "message": f'User "{RECONCILER}" cannot impersonate resource '
+                                 '"users"'}, POLICIES, RECONCILER)[0], "other")
         self.assertEqual(c(201, {}, POLICIES)[0], "admit")
         self.assertEqual(c(400, {"message": "Policy another failed: x"}, POLICIES)[0], "other")
         self.assertEqual(c(0, {"message": "transport: timed out"}, POLICIES)[0], "other")
@@ -409,6 +478,130 @@ class Runner(unittest.TestCase):
         self.assertEqual((rc, result["cases"][1]["status"]), (0, "pass"))
         self.assertIn(("PATCH", "/apis/apps/v1/namespaces/ns/deployments/web?dryRun=All&fieldManager=wbimg-test",
                        "system:serviceaccount:flux-system:r"), fake.calls)
+
+    def test_a_missing_image_passes_only_for_an_unserved_role(self):
+        foreign = {"id": "foreign", "as": "reconciler", "op": "create", "kind": "Deployment", "containers": ["foreign"],
+                   "expect": "kyverno", "reasons": ["digest"]}
+        unsigned = {"id": "unsigned", "as": "reconciler", "op": "create", "kind": "Deployment",
+                    "containers": ["unsigned"], "expect": "kyverno", "reasons": ["signature"]}
+        images = {"unsigned": "r/u@sha256:" + "0" * 64, "tag": "r/u:t", "foreign": "f/b@sha256:" + "0" * 64,
+                  "unserved": ["unsigned", "tag"]}
+        rc, result, _ = self.run_cases([TAG, foreign, unsigned], {"wbimg-tag": MISSING, "wbimg-foreign": MISSING,
+                                                                  "wbimg-unsigned": MISSING}, images=images)
+        by = {c["id"]: c for c in result["cases"]}
+        self.assertEqual((by["tag"]["status"], by["unsigned"]["status"]), ("pass", "pass"))
+        self.assertEqual((by["foreign"]["status"], by["foreign"]["reason"]), ("fail", "missing-image"))
+        self.assertEqual(rc, 1)
+        # A helper role replaced by an unserved image is still an unserved reference.
+        init = {"id": "init", "as": "reconciler", "op": "create", "kind": "Deployment", "containers": ["signed"],
+                "initContainers": ["foreign"], "expect": "kyverno", "reasons": ["digest"]}
+        rc, result, _ = self.run_cases([TAG, init], {"wbimg-tag": MISSING, "wbimg-init": MISSING},
+                                       images=dict(images, signed=""))
+        self.assertEqual((rc, result["cases"][1]["status"], result["cases"][1]["isolated"]), (0, "pass", False))
+
+    def test_a_policy_error_fails_every_case(self):
+        rc, result, _ = self.run_cases([TAG], {"wbimg-tag": UNREACHABLE},
+                                       images={"tag": "r/u:t", "unserved": ["tag"]})
+        self.assertEqual((rc, result["cases"][0]["status"], result["cases"][0]["outcome"]), (1, "fail", "policy-error"))
+
+    def test_a_refused_impersonation_is_not_an_rbac_pass(self):
+        pod = {"id": "pod", "as": "reconciler", "op": "create", "kind": "Pod", "containers": ["signed"],
+               "expect": "rbac"}
+        other_user = (403, {"reason": "Forbidden", "message": 'pods is forbidden: User "system:serviceaccount:'
+                            'workbricks-release:workbricks-c1-images-test" cannot create resource "pods"'})
+        for answer in (NO_IMPERSONATION, other_user):
+            rc, result, _ = self.run_cases([TAG, pod], {"wbimg-tag": DENY("digest"), "wbimg-pod": answer})
+            self.assertEqual((rc, result["cases"][1]["status"], result["cases"][1]["outcome"]), (1, "fail", "other"))
+
+    def test_a_failed_target_lookup_fails_instead_of_skipping(self):
+        cases = [TAG, {"id": "set", "as": "reconciler", "op": "set-image", "kind": "Deployment", "image": "unsigned",
+                       "expect": "kyverno", "reasons": ["signature"]},
+                 {"id": "eph", "as": "reconciler", "op": "ephemeral", "kind": "Pod", "image": "unsigned",
+                  "expect": "rbac"}]
+        for lookup in ((403, {"reason": "Forbidden", "message": f'User "{RECONCILER}" cannot list resource "x"'}),
+                       (0, {"message": "transport: timed out"})):
+            rc, result, _ = self.run_cases(cases, {"wbimg-tag": DENY("digest")}, lookup=lookup)
+            by = {c["id"]: c for c in result["cases"]}
+            for cid in ("set", "eph"):
+                self.assertEqual((by[cid]["status"], by[cid]["outcome"]), ("fail", "other"), (cid, lookup))
+                self.assertIn("listing", by[cid]["message"])
+            self.assertEqual(rc, 1)
+
+    def test_images_file_is_validated(self):
+        d = Path(self.tmp.name)
+        for bad in ({"unserved": ["nope"]}, {"unsigned": "r/u@x", "unserved": "unsigned"}, {"unsigned": 3}, []):
+            (d / "bad.json").write_text(json.dumps(bad))
+            with self.assertRaises(self.mod.InputError, msg=repr(bad)):
+                self.mod.load_images(str(d / "bad.json"))
+
+
+def run(cid, status="pass", isolated=True, why=None):
+    c = {"id": cid, "status": status}
+    if status == "skip":
+        c["why"] = why
+    else:
+        c["isolated"] = isolated
+    return c
+
+
+class KindGate(unittest.TestCase):
+    """The kind harness's verdict: every required case ran and passed, not just zero failures."""
+
+    def setUp(self):
+        self.mod = load_runner()
+        self.doc = self.mod.load_cases(str(TREE / "cases.json"))
+        self.admin = {c["id"] for c in self.doc["cases"] if c["as"] == "admin"}
+        self.expected = [f"job-workbricks-c1-images-test-{j}" for j in ("c1", "data", "sandbox")] + \
+                        [f"host-{ns}" for ns in CELL]
+
+    def good(self):
+        runs = {}
+        for name in self.expected:
+            host = name.startswith("host-")
+            cases = [run(c["id"]) if host or c["id"] not in self.admin else run(c["id"], "skip", why=self.mod.ADMIN_ONLY)
+                     for c in self.doc["cases"]]
+            runs[name] = {"ok": True, "reasons_checked": host, "cases": cases}
+        return runs
+
+    def test_complete_runs_pass(self):
+        self.assertEqual(self.mod.kind_gate(self.good(), self.doc, self.expected), [])
+
+    def test_a_skip_in_a_host_run_fails(self):
+        runs = self.good()
+        runs["host-workbricks-c1"]["cases"][0] = run(self.doc["cases"][0]["id"], "skip", why="no signed image")
+        self.assertTrue(self.mod.kind_gate(runs, self.doc, self.expected))
+        # Not even an admin case with the in-cluster reason: the host runs are the ones that run them.
+        runs = self.good()
+        i = [c["id"] for c in self.doc["cases"]].index(sorted(self.admin)[0])
+        runs["host-workbricks-c1"]["cases"][i] = run(sorted(self.admin)[0], "skip", why=self.mod.ADMIN_ONLY)
+        self.assertTrue(self.mod.kind_gate(runs, self.doc, self.expected))
+
+    def test_a_job_may_skip_only_the_admin_cases(self):
+        runs = self.good()
+        rec = next(c for c in self.doc["cases"] if c["op"] == "set-image" and c["as"] == "reconciler")
+        i = [c["id"] for c in self.doc["cases"]].index(rec["id"])
+        runs["job-workbricks-c1-images-test-data"]["cases"][i] = run(rec["id"], "skip", why="no Deployment")
+        self.assertTrue(self.mod.kind_gate(runs, self.doc, self.expected))
+        runs = self.good()
+        i = [c["id"] for c in self.doc["cases"]].index(sorted(self.admin)[0])
+        runs["job-workbricks-c1-images-test-c1"]["cases"][i]["why"] = "something else"
+        self.assertTrue(self.mod.kind_gate(runs, self.doc, self.expected))
+
+    def test_a_non_isolated_case_fails(self):
+        runs = self.good()
+        runs["host-workbricks-c1-data"]["cases"][4]["isolated"] = False
+        self.assertTrue(self.mod.kind_gate(runs, self.doc, self.expected))
+
+    def test_a_missing_run_or_case_or_unchecked_reasons_fails(self):
+        runs = self.good()
+        del runs["host-workbricks-c1-sandbox"]
+        self.assertTrue(self.mod.kind_gate(runs, self.doc, self.expected))
+        runs = self.good()
+        runs["job-workbricks-c1-images-test-sandbox"]["cases"].pop()
+        self.assertTrue(self.mod.kind_gate(runs, self.doc, self.expected))
+        runs = self.good()
+        runs["host-workbricks-c1"]["reasons_checked"] = False
+        self.assertTrue(self.mod.kind_gate(runs, self.doc, self.expected))
 
 
 if __name__ == "__main__":
