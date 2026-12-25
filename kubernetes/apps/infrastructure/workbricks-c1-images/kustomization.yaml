@@ -11,8 +11,9 @@ resources:
 configMapGenerator:
   # Content-hashed name: a change to the runner, the case list, the live image roles OR THE POLICY
   # renames the ConfigMap, the Jobs' pod template changes with it, and the force annotation re-runs
-  # them (a completed Job whose template is unchanged is never re-run). image-policy.yaml is here only
-  # for its hash; the runner does not read it. cases.json is THE case list:
+  # them (a completed Job whose template is unchanged is never re-run). image-policy.yaml is here for
+  # its hash: the runner only reports the sha256 of each file (RESULT `inputs`), which live_gate.py compares with
+  # the intended revision's (docs/runbooks/workbricks-cell.md). cases.json is THE case list:
   # scripts/tests/test-workbricks-c1-images-kind.sh reads this same file (no copy anywhere). The
   # generator does not inherit a namespace, so it names one.
   - name: workbricks-c1-images-cases

@@ -368,9 +368,18 @@ NO_IMPERSONATION = (403, {"reason": "Forbidden", "message": 'serviceaccounts "r"
                           '"system:serviceaccount:workbricks-release:workbricks-c1-images-test" cannot impersonate '
                           'resource "serviceaccounts" in API group "" in the namespace "flux-system"'})
 # The shapes Kyverno 1.19.1 answered on the kind run (2026-12-25): a digest zot never received, then zot stopped.
-MISSING = (400, {"message": 'admission webhook "ivpol.validate.kyverno.svc-fail-finegrained-workbricks-c1-images" '
-                            "denied the request: Policy workbricks-c1-images error: failed to evaluate policy: GET "
-                            "http://zot:5000/v2/workbricks/sandbox/manifests/sha256:0: MANIFEST_UNKNOWN: manifest unknown"})
+HOOK_ERROR = ('admission webhook "ivpol.validate.kyverno.svc-fail-finegrained-workbricks-c1-images" denied the request: '
+              "Policy workbricks-c1-images error: failed to evaluate policy: ")
+MISSING_REF = "zot:5000/workbricks/sandbox@sha256:" + "0" * 64
+MISSING = (400, {"message": HOOK_ERROR + "GET http://zot:5000/v2/workbricks/sandbox/manifests/sha256:" + "0" * 64 +
+                 ": MANIFEST_UNKNOWN: manifest unknown; map[description:This error is returned when the manifest"})
+
+
+def missing_for(ref, scheme="https", code="MANIFEST_UNKNOWN: manifest unknown"):
+    """Kyverno's answer when the registry does not serve `ref` (the kind run's shape, for any reference)."""
+    host, path = load_runner().manifest_url(ref)
+    return 400, {"message": f"{HOOK_ERROR}GET {scheme}://{host}{path}: {code}"}
+
 UNREACHABLE = (400, {"message": 'admission webhook "ivpol.validate.kyverno.svc-fail-finegrained-workbricks-c1-images" '
                                 "denied the request: Policy workbricks-c1-images error: failed to evaluate policy: Get "
                                 '"https://zot:5000/v2/": dial tcp 172.20.0.2:5000: i/o timeout; Get "http://zot:5000/v2/": '
@@ -405,9 +414,12 @@ class Runner(unittest.TestCase):
         self.assertEqual(c(*DENY("digest"), POLICIES)[:2], ("kyverno", "digest"))
         self.assertEqual(c(400, {"message": "Policy workbricks-c1-images-ephemeral failed: [signature]"}, POLICIES)[:2],
                          ("kyverno", "signature"))
-        self.assertEqual(c(*MISSING, POLICIES)[:2], ("kyverno", "missing-image"))
-        self.assertEqual(c(400, {"message": "Policy workbricks-c1-images error: x NAME_UNKNOWN: repository name not "
-                                            "known to registry"}, POLICIES)[:2], ("kyverno", "missing-image"))
+        self.assertEqual(c(*MISSING, POLICIES, None, {MISSING_REF})[:2], ("kyverno", "missing-image"))
+        self.assertEqual(c(*missing_for("reg.example/wb/x:t", "http", "NAME_UNKNOWN: repository name not known to "
+                                        "registry"), POLICIES, None, {"reg.example/wb/x:t"})[:2],
+                         ("kyverno", "missing-image"))
+        # Without the request's unserved references, a missing manifest is a policy error like any other.
+        self.assertEqual(c(*MISSING, POLICIES)[:2], ("policy-error", None))
         # Any other policy error (an unreachable registry, a CEL evaluation error) is never a refusal that passes.
         self.assertEqual(c(*UNREACHABLE, POLICIES)[:2], ("policy-error", None))
         self.assertEqual(c(400, {"message": "Policy workbricks-c1-images error: failed to evaluate: no such key: "
@@ -486,18 +498,56 @@ class Runner(unittest.TestCase):
                     "containers": ["unsigned"], "expect": "kyverno", "reasons": ["signature"]}
         images = {"unsigned": "r/u@sha256:" + "0" * 64, "tag": "r/u:t", "foreign": "f/b@sha256:" + "0" * 64,
                   "unserved": ["unsigned", "tag"]}
-        rc, result, _ = self.run_cases([TAG, foreign, unsigned], {"wbimg-tag": MISSING, "wbimg-foreign": MISSING,
-                                                                  "wbimg-unsigned": MISSING}, images=images)
+        rc, result, _ = self.run_cases([TAG, foreign, unsigned], {
+            "wbimg-tag": missing_for("r/u:t"), "wbimg-foreign": missing_for("f/b@sha256:" + "0" * 64),
+            "wbimg-unsigned": missing_for("r/u@sha256:" + "0" * 64)}, images=images)
         by = {c["id"]: c for c in result["cases"]}
         self.assertEqual((by["tag"]["status"], by["unsigned"]["status"]), ("pass", "pass"))
-        self.assertEqual((by["foreign"]["status"], by["foreign"]["reason"]), ("fail", "missing-image"))
+        self.assertEqual((by["foreign"]["status"], by["foreign"]["outcome"]), ("fail", "policy-error"))
         self.assertEqual(rc, 1)
         # A helper role replaced by an unserved image is still an unserved reference.
         init = {"id": "init", "as": "reconciler", "op": "create", "kind": "Deployment", "containers": ["signed"],
                 "initContainers": ["foreign"], "expect": "kyverno", "reasons": ["digest"]}
-        rc, result, _ = self.run_cases([TAG, init], {"wbimg-tag": MISSING, "wbimg-init": MISSING},
-                                       images=dict(images, signed=""))
+        rc, result, _ = self.run_cases([TAG, init], {"wbimg-tag": missing_for("r/u:t"),
+                                                     "wbimg-init": missing_for("f/b@sha256:" + "0" * 64)},
+                                       images=dict(images, signed="", unserved=["tag", "foreign"]))
         self.assertEqual((rc, result["cases"][1]["status"], result["cases"][1]["isolated"]), (0, "pass", False))
+
+    def test_a_missing_image_is_only_the_manifest_lookup_of_that_reference(self):
+        c, ref = self.mod.classify, "registry.chifor.me/workbricks/sandbox@sha256:" + "e" * 64
+        manifest = "https://registry.chifor.me/v2/workbricks/sandbox/manifests/sha256:" + "e" * 64
+        for msg in (f"GET {manifest}: MANIFEST_UNKNOWN: manifest unknown",
+                    f"GET {manifest}: NAME_UNKNOWN: repository name not known to registry"):
+            self.assertEqual(c(400, {"message": HOOK_ERROR + msg}, POLICIES, None, {ref})[:2], ("kyverno", "missing-image"))
+        for msg in (
+                # a generic endpoint or a proxy in front of the registry answering 404
+                "GET https://registry.chifor.me/v2/: unexpected status code 404 Not Found: 404 page not found",
+                "GET https://registry.chifor.me/v2/: 404 Not Found <html><center>nginx</center></html>",
+                f"GET {manifest}: unexpected status code 404 Not Found",
+                # the right code, but not that reference's manifest lookup
+                "GET https://registry.chifor.me/v2/workbricks/sandbox/manifests/sha256:" + "f" * 64 +
+                ": MANIFEST_UNKNOWN: manifest unknown",
+                "GET https://registry.chifor.me/v2/workbricks/sandbox/tags/list: NAME_UNKNOWN: repository name not known",
+                "GET https://mirror.example/v2/workbricks/sandbox/manifests/sha256:" + "e" * 64 + ": MANIFEST_UNKNOWN: x",
+                "MANIFEST_UNKNOWN NAME_UNKNOWN 404 Not Found"):
+            self.assertEqual(c(400, {"message": HOOK_ERROR + msg}, POLICIES, None, {ref})[:2], ("policy-error", None), msg)
+        # Through the runner: a 404 from anything but the manifest lookup fails a case whose role is unserved.
+        rc, result, _ = self.run_cases([TAG], {"wbimg-tag": (400, {"message": HOOK_ERROR + "GET https://r/v2/: "
+                                                                   "unexpected status code 404 Not Found"})},
+                                       images={"tag": "r/u:t", "unserved": ["tag"]})
+        self.assertEqual((rc, result["cases"][0]["status"], result["cases"][0]["outcome"]), (1, "fail", "policy-error"))
+
+    def test_result_names_the_files_the_job_mounted(self):
+        rc, result, _ = self.run_cases([TAG], {"wbimg-tag": DENY("digest")})
+        d = Path(self.tmp.name)
+        self.assertEqual(result["inputs"], {"admission_cases.py": None, "image-policy.yaml": None,
+                                            "live-images.json": None,
+                                            "cases.json": hashlib.sha256((d / "cases.json").read_bytes()).hexdigest()})
+        # As the Jobs run it: every unit file sits next to cases.json (the ConfigMap's mount).
+        self.assertEqual(self.mod.input_hashes(str(TREE)),
+                         {f: hashlib.sha256((TREE / f).read_bytes()).hexdigest() for f in self.mod.INPUT_FILES})
+        kz = yaml.safe_load((TREE / "kustomization.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(list(self.mod.INPUT_FILES), kz["configMapGenerator"][0]["files"])
 
     def test_a_policy_error_fails_every_case(self):
         rc, result, _ = self.run_cases([TAG], {"wbimg-tag": UNREACHABLE},
@@ -602,6 +652,165 @@ class KindGate(unittest.TestCase):
         runs = self.good()
         runs["host-workbricks-c1"]["reasons_checked"] = False
         self.assertTrue(self.mod.kind_gate(runs, self.doc, self.expected))
+
+
+
+def status(code, message, reason="BadRequest"):
+    return code, {"kind": "Status", "apiVersion": "v1", "status": "Failure", "code": code, "reason": reason,
+                  "message": message}
+
+
+# The label patch's answer on the kind run with zot stopped (2026-12-25, round 2): the webhook's 15 s timeout.
+TIMEOUT_MSG = ('Internal error occurred: failed calling webhook "ivpol.validate.kyverno.svc-fail-finegrained-'
+               'workbricks-c1-images": failed to call webhook: Post "https://kyverno-svc.kyverno.svc:443/ivpol/'
+               'validate/workbricks-c1-images?timeout=15s": context deadline exceeded')
+
+
+class FailClosed(unittest.TestCase):
+    """The kind run's registry-down probes pass only on the API server's answer from the pods policy itself."""
+
+    def setUp(self):
+        self.f = load_runner().fail_closed
+
+    def test_the_policy_error_naming_the_registry_or_its_webhook_timeout(self):
+        self.assertEqual(self.f(*status(400, UNREACHABLE[1]["message"]), "workbricks-c1-images", "zot"), "policy-error")
+        self.assertEqual(self.f(*status(500, TIMEOUT_MSG, "InternalError"), "workbricks-c1-images", "zot"),
+                         "webhook-timeout")
+
+    def test_inconclusive_or_unrelated_answers_fail(self):
+        f, pol = self.f, "workbricks-c1-images"
+        unreachable = UNREACHABLE[1]["message"]
+        for code, body in (
+                (0, {"message": "transport: <urlopen error [Errno 111] Connection refused>"}),  # proxy gone
+                (502, {"message": "Error trying to reach service: dial tcp 127.0.0.1:6443: connect: refused"}),
+                (400, {"message": unreachable}),  # not a Status: no API server said it
+                (400, {"kind": "Status", "code": 500, "message": unreachable}),  # a body no API server sent
+                status(404, 'pods "wbimg-target" not found', "NotFound"),  # a missing update target
+                status(403, 'pods "wbimg-target" is forbidden: User "x" cannot patch resource "pods"', "Forbidden"),
+                # another admission guard, another policy, the ephemeral policy's own webhook
+                status(400, 'admission webhook "validate.kyverno.svc-fail" denied the request: Policy cell-guard '
+                       "error: zot down"),
+                status(422, 'pods "wbimg-target" is forbidden: ValidatingAdmissionPolicy \'workbricks-cell\' denied '
+                       "request: zot"),
+                status(400, unreachable.replace("svc-fail-finegrained-workbricks-c1-images",
+                                                "svc-fail-finegrained-workbricks-c1-images-ephemeral")),
+                status(400, unreachable.replace("Policy workbricks-c1-images error",
+                                                "Policy workbricks-c1-images-ephemeral error")),
+                status(400, HOOK_ERROR + "failed to evaluate: no such key: images"),  # a CEL error, no registry
+                status(400, MISSING[1]["message"]),  # the registry answered: it is not down
+                status(500, TIMEOUT_MSG.replace("-workbricks-c1-images\":", "-cell-guard\":"), "InternalError"),
+                status(500, TIMEOUT_MSG.replace("context deadline exceeded", "connection refused"), "InternalError"),
+                (200, {"kind": "Pod", "metadata": {"name": "wbimg-target"}}),
+                (201, {})):
+            self.assertIsNone(f(code, body, pol, "zot"), (code, body))
+
+    def test_the_kind_run_requires_it_for_both_probes(self):
+        kind = KIND_TEST.read_text(encoding="utf-8")
+        down = kind[kind.index('docker stop "$ZOT"'):kind.index("ac.kind_gate(")]
+        self.assertIn('api.call("GET", "/api/v1/namespaces/workbricks-c1/pods/wbimg-target")', down)
+        self.assertIn('assert code == 200 and body.get("metadata", {}).get("name") == "wbimg-target"', down)
+        self.assertIn("create, label = ac.fail_closed(ccode, cbody, pol, zot), ac.fail_closed(lcode, lbody, pol, zot)",
+                      down)
+        self.assertIn('assert create in ("policy-error", "webhook-timeout") and label in ("policy-error", '
+                      '"webhook-timeout"), rec', down)
+        self.assertNotIn("classify(", down)
+
+
+REV = "a" * 40
+
+
+def load_live_gate():
+    spec = importlib.util.spec_from_file_location("live_gate", TREE / "live_gate.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class LiveGate(unittest.TestCase):
+    """The operator's gate: Flux applied the intended revision, and the Jobs tested that revision's files."""
+
+    def setUp(self):
+        self.mod = load_runner()
+        self.files = {f: hashlib.sha256(f.encode()).hexdigest() for f in self.mod.INPUT_FILES}
+
+    def good(self):
+        kust = {"metadata": {"generation": 3}, "status": {
+            "observedGeneration": 3, "lastAppliedRevision": f"main@sha1:{REV}",
+            "conditions": [{"type": "Ready", "status": "True"}]}}
+        pols = {p: {"status": {"conditionStatus": {"ready": True}}}
+                for p in ("workbricks-c1-images", "workbricks-c1-images-ephemeral")}
+        jobs = {j: ({"status": {"conditions": [{"type": "Complete", "status": "True"}]}},
+                    {"ok": True, "summary": {"pass": 20, "fail": 0, "skip": 3}, "inputs": dict(self.files)})
+                for j in self.mod.LIVE_JOBS}
+        return kust, pols, jobs
+
+    def test_verified_at_the_revision(self):
+        self.assertEqual(self.mod.live_gate(*self.good(), REV, dict(self.files)), [])
+
+    def test_stale_or_failed_reconciliation_fails(self):
+        for change in (lambda k, p, j: k["status"].update(lastAppliedRevision="main@sha1:" + "b" * 40),
+                       lambda k, p, j: k["status"].update(lastAppliedRevision=REV),
+                       lambda k, p, j: k["status"].pop("lastAppliedRevision"),
+                       lambda k, p, j: k["status"]["conditions"][0].update(status="False"),
+                       lambda k, p, j: k["status"].update(observedGeneration=2),
+                       lambda k, p, j: p["workbricks-c1-images-ephemeral"]["status"]["conditionStatus"].update(
+                           ready=False),
+                       lambda k, p, j: p.pop("workbricks-c1-images")):
+            kust, pols, jobs = self.good()
+            change(kust, pols, jobs)
+            self.assertTrue(self.mod.live_gate(kust, pols, jobs, REV, dict(self.files)))
+
+    def test_jobs_must_have_tested_the_revisions_files(self):
+        name = self.mod.LIVE_JOBS[1]
+        for change in (lambda j: j[name][1]["inputs"].update({"image-policy.yaml": "c" * 64}),  # an older policy
+                       lambda j: j[name][1].pop("inputs"),
+                       lambda j: j[name][1].update(ok=False),
+                       lambda j: j[name][1]["summary"].update(fail=1),
+                       lambda j: j.update({name: (j[name][0], None)}),
+                       lambda j: j[name][0]["status"]["conditions"][0].update(type="Failed"),
+                       lambda j: j.pop(name)):
+            kust, pols, jobs = self.good()
+            change(jobs)
+            self.assertTrue(self.mod.live_gate(kust, pols, jobs, REV, dict(self.files)))
+        self.assertTrue(self.mod.live_gate(*self.good(), "a" * 12, dict(self.files)))
+        self.assertTrue(self.mod.live_gate(*self.good(), REV, dict(self.files, **{"cases.json": None})))
+
+    def test_the_cli_reads_flux_the_jobs_and_the_revisions_files(self):
+        gate, (kust, pols, jobs) = load_live_gate(), self.good()
+        blobs = {f: f.encode() for f in self.mod.INPUT_FILES}
+        calls = []
+
+        def runner(argv):
+            calls.append(argv)
+            if argv[0] == "git":
+                self.assertEqual(argv[:4], ["git", "-C", "/repo", "show"])
+                rev, path = argv[4].split(":", 1)
+                self.assertEqual((rev, path.rsplit("/", 1)[0]), (REV, gate.UNIT_PATH))
+                return blobs[path.rsplit("/", 1)[1]]
+            self.assertEqual(argv[:3], ["kubectl", "--context", "admin@ai"])
+            if "kustomizations.kustomize.toolkit.fluxcd.io" in argv:
+                return json.dumps(kust).encode()
+            if "imagevalidatingpolicies.policies.kyverno.io" in argv:
+                return json.dumps(pols[argv[-3]]).encode()
+            if "logs" in argv:
+                return ("CASE {}\nRESULT " + json.dumps(jobs[argv[-1].split("/")[1]][1]) + "\n").encode()
+            return json.dumps(jobs[argv[-3]][0]).encode()
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(gate.main(["--revision", REV, "--repo", "/repo"], runner=runner), 0, out.getvalue())
+        self.assertIn(f"OK: workbricks-c1-images verified live at {REV}", out.getvalue())
+        self.assertEqual(sum(1 for c in calls if c[0] == "git"), len(self.mod.INPUT_FILES))
+        blobs["image-policy.yaml"] = b"the policy at the intended revision differs"
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(gate.main(["--revision", REV, "--repo", "/repo"], runner=runner), 1)
+            self.assertEqual(gate.main(["--revision", "main", "--repo", "/repo"], runner=runner), 1)
+
+    def test_the_runbook_gate_runs_it_at_the_intended_revision(self):
+        book = (ROOT / "docs/runbooks/workbricks-cell.md").read_text(encoding="utf-8")
+        self.assertIn('git fetch https://git.chifor.me/cchifor/ailab main && REV="$(git rev-parse FETCH_HEAD)"', book)
+        self.assertIn("python3 kubernetes/apps/infrastructure/workbricks-c1-images/live_gate.py --context admin@ai "
+                      '--revision "$REV"', book)
 
 
 if __name__ == "__main__":

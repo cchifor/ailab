@@ -45,23 +45,26 @@ of the table above), and goes straight from `sops` into the script. `REGISTRY_US
 credential is acceptable only because admission refuses any image the in-cluster signer didn't sign (owner,
 2026-12-25).**
 
-"Live and verified" means all four (read-only):
+"Live and verified" means, at the intended main revision `REV` (read-only; it must print `OK` and exit 0):
 
 ```bash
-K="kubectl --context admin@ai"
-$K get imagevalidatingpolicy workbricks-c1-images workbricks-c1-images-ephemeral \
-  -o jsonpath='{range .items[*]}{.metadata.name} {.status.conditionStatus.ready}{"\n"}{end}'   # both true
-$K -n workbricks-release get jobs -l app.kubernetes.io/name=workbricks-c1-images-test           # 3 x Complete
-for j in c1 data sandbox; do $K -n workbricks-release logs job/workbricks-c1-images-test-$j | grep '^RESULT '; done  # "ok": true
+git fetch https://git.chifor.me/cchifor/ailab main && REV="$(git rev-parse FETCH_HEAD)"
+python3 kubernetes/apps/infrastructure/workbricks-c1-images/live_gate.py --context admin@ai --revision "$REV"
 ```
 
-and the latest `workbricks-c1-images` CI run on main carries the artifact `workbricks-c1-images-kind` whose
+`live_gate.py` requires the `workbricks-c1-images` Flux Kustomization Ready for its current generation with
+`lastAppliedRevision` at `REV` (a delayed or failed reconciliation leaves it at an older revision, and the gate
+fails), both ImageValidatingPolicies ready, and the three Jobs Complete with a `RESULT` line that is `"ok": true`
+and whose `inputs` (the sha256 of `admission_cases.py`, `cases.json`, `image-policy.yaml` and `live-images.json` as
+the Job mounted them) equal those files at `REV`. So the Jobs tested the policy that revision holds, not an older
+one. Check this AND that the latest `workbricks-c1-images` CI run on main carries the artifact `workbricks-c1-images-kind` whose
 `summary.json` is `"ok": true` (there, an unsigned image that the registry serves is refused, and a signed one is
 admitted). Until a signed release exists, the live Jobs skip their admit cases: the registry serves no workbricks
 image, so live proves the refusals and the kind run proves the rest. A live refusal "for a missing image" counts only
 for the image roles `live-images.json` lists as `unserved`; any other Kyverno error (registry unreachable, a CEL
-error) fails the Job. A change to `image-policy.yaml` (keys, allowlist, rules) re-runs the three Jobs, so a
-Complete Job always tested the policy in Git.
+error) fails the Job, and so does a 404 from anything but the registry's manifest lookup of that reference. A
+change to `image-policy.yaml` (keys, allowlist, rules) re-runs the three Jobs once Flux applies it; `live_gate.py`
+is what shows that it has.
 
 Failure mode, by design: the policy fails closed on every UPDATE of a cell Pod too. A label or annotation patch, a
 finalizer or ownerReference change by a controller or the garbage collector re-verifies the Pod's

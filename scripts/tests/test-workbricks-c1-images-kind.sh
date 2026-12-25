@@ -21,8 +21,9 @@
 # the Jobs (not just zero failures). An unlabelled namespace must admit an unsigned image (the refusals
 # come from the policy's scope, not a broken cluster). workbricks-release's guards must refuse a
 # hand-made Pod, Job and TokenRequest for the test Jobs' ServiceAccount (it can impersonate the
-# reconciler). Last, with the registry stopped: a new image's refusal must NOT read as a missing image,
-# and a label patch on a running signed Pod is refused (the policy fails closed on UPDATE).
+# reconciler). Last, with the registry stopped: a new image's refusal and a label patch on a running signed
+# Pod (the policy fails closed on UPDATE) must each be refused by the pods policy itself, its "error" naming
+# the stopped registry (never a missing image) or its webhook timing out (admission_cases.fail_closed()).
 # Results: $WBIMG_ARTIFACTS (default: a temp dir, printed), one JSON per run, registry-down.json and
 # summary.json.
 #
@@ -293,28 +294,32 @@ done
 [ $rc -eq 0 ] || fail "a host case failed (results in $ART)"
 
 # ---- the registry stopped: no missing-image pass, and the policy fails closed on UPDATE ---------------
+# Each probe passes only on an API-server answer that admission_cases.fail_closed() attributes to the pods policy:
+# its webhook's "Policy workbricks-c1-images error:" naming the stopped registry, or the API server's timeout on
+# that fail-closed webhook. A transport failure, a missing update target or another refusal fails the run.
 docker stop "$ZOT" >/dev/null
 "$PY" - "$DIR" "http://127.0.0.1:$PPORT" "$ZOT" "$ART/registry-down.json" <<'PYX' || fail "registry-down checks (see $ART/registry-down.json)"
 import hashlib, json, sys
 sys.path.insert(0, sys.argv[1])
 import admission_cases as ac
 api, zot, out = ac.Api(sys.argv[2]), sys.argv[3], sys.argv[4]
-pol = json.load(open(f"{sys.argv[1]}/cases.json"))["policies"]
+pol = "workbricks-c1-images"
+# The update target exists (a real read, through the same proxy), so a refusal of its patch is not a 404.
+code, body = api.call("GET", "/api/v1/namespaces/workbricks-c1/pods/wbimg-target")
+assert code == 200 and body.get("metadata", {}).get("name") == "wbimg-target", ("update target", code, body)
 # A digest Kyverno has never seen (no cache can answer for it), in a repository the registry served.
 ref = f"{zot}:5000/workbricks/sandbox@sha256:" + hashlib.sha256(b"wbimg registry down").hexdigest()
 case = {"id": "registry-down", "kind": "Deployment", "containers": ["x"]}
-code, body = api.call("POST", "/apis/apps/v1/namespaces/workbricks-c1/deployments?dryRun=All",
-                      ac.manifest(case, {"x": ref}, "workbricks-c1"))
-create = ac.classify(code, body, pol)
-code, body = api.call("PATCH", "/api/v1/namespaces/workbricks-c1/pods/wbimg-target?dryRun=All",
-                      {"metadata": {"labels": {"wbimg/probe": "registry-down"}}}, None, "application/merge-patch+json")
-label = ac.classify(code, body, pol)
-rec = {"create_new_digest": {"outcome": create[0], "reason": create[1], "message": create[2][:600]},
-       "label_patch_signed_pod": {"code": code, "outcome": label[0], "message": label[2][:600]}}
+ccode, cbody = api.call("POST", "/apis/apps/v1/namespaces/workbricks-c1/deployments?dryRun=All",
+                        ac.manifest(case, {"x": ref}, "workbricks-c1"))
+lcode, lbody = api.call("PATCH", "/api/v1/namespaces/workbricks-c1/pods/wbimg-target?dryRun=All",
+                        {"metadata": {"labels": {"wbimg/probe": "registry-down"}}}, None, "application/merge-patch+json")
+create, label = ac.fail_closed(ccode, cbody, pol, zot), ac.fail_closed(lcode, lbody, pol, zot)
+rec = {"create_new_digest": {"code": ccode, "verdict": create, "message": str(cbody.get("message", ""))[:600]},
+       "label_patch_signed_pod": {"code": lcode, "verdict": label, "message": str(lbody.get("message", ""))[:600]}}
 json.dump(rec, open(out, "w"), indent=2)
-print("registry down:", json.dumps({k: v["outcome"] for k, v in rec.items()}))
-assert create[0] in ("policy-error", "other") and create[1] != "missing-image", rec
-assert label[0] != "admit", rec
+print("registry down:", json.dumps({k: v["verdict"] for k, v in rec.items()}))
+assert create in ("policy-error", "webhook-timeout") and label in ("policy-error", "webhook-timeout"), rec
 PYX
 
 "$PY" - "$ART" "$DIR" <<'PYX'

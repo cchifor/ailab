@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""The live gate of the Workbricks cell's image admission (ADR 0051; docs/runbooks/workbricks-cell.md), read-only.
+
+    live_gate.py --revision <the intended main commit, 40 hex> [--context admin@ai] [--repo <ailab checkout>]
+
+Reads, with kubectl: the workbricks-c1-images Flux Kustomization, both ImageValidatingPolicies, and the three
+negative-test Jobs with the RESULT line of each one's log; with git: the sha256 of the unit files the Jobs mount
+(admission_cases.INPUT_FILES) as they are at --revision. admission_cases.live_gate() decides: the Kustomization
+Ready with lastAppliedRevision at --revision, both policies ready, every Job Complete with an ok RESULT whose
+`inputs` equal those hashes. Prints each problem, or OK. Exit 0 when verified, 1 when not, 2 when a read failed.
+This is not run in the cluster (the Jobs' ConfigMap does not carry it). Stdlib only.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import admission_cases as ac  # noqa: E402
+
+UNIT_PATH = "kubernetes/apps/infrastructure/workbricks-c1-images"
+POLICIES = ("workbricks-c1-images", "workbricks-c1-images-ephemeral")
+
+
+class ReadError(Exception):
+    pass
+
+
+def run(argv: list[str]) -> bytes:
+    try:
+        return subprocess.run(argv, check=True, capture_output=True, timeout=120).stdout
+    except (OSError, subprocess.SubprocessError) as err:
+        detail = getattr(err, "stderr", b"") or b""
+        raise ReadError(f"{' '.join(argv[:6])}: {err} {detail.decode('utf-8', 'replace')[:300]}") from err
+
+
+def collect(runner, context: str, revision: str, repo: str):
+    """(kustomization, policies, jobs, expected) for admission_cases.live_gate(); `runner(argv) -> stdout bytes`."""
+    k = ["kubectl", "--context", context]
+    kust = json.loads(runner(k + ["-n", "flux-system", "get", "kustomizations.kustomize.toolkit.fluxcd.io",
+                                  "workbricks-c1-images", "-o", "json"]))
+    policies = {p: json.loads(runner(k + ["get", "imagevalidatingpolicies.policies.kyverno.io", p, "-o", "json"]))
+                for p in POLICIES}
+    jobs = {}
+    for name in ac.LIVE_JOBS:
+        job = json.loads(runner(k + ["-n", "workbricks-release", "get", "job", name, "-o", "json"]))
+        lines = [ln for ln in runner(k + ["-n", "workbricks-release", "logs", f"job/{name}"]).decode(
+            "utf-8", "replace").splitlines() if ln.startswith("RESULT ")]
+        jobs[name] = (job, json.loads(lines[-1][len("RESULT "):]) if lines else None)
+    expected = {f: hashlib.sha256(runner(["git", "-C", repo, "show", f"{revision}:{UNIT_PATH}/{f}"])).hexdigest()
+                for f in ac.INPUT_FILES}
+    return kust, policies, jobs, expected
+
+
+def main(argv: list[str] | None = None, runner=run) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--revision", required=True, help="the intended main commit (full 40-hex id)")
+    ap.add_argument("--context", default="admin@ai")
+    ap.add_argument("--repo", default=os.path.abspath(os.path.join(HERE, "../../../..")))
+    args = ap.parse_args(argv)
+    problems = [f"revision {args.revision!r} is not a full commit id"]
+    try:
+        if re.fullmatch(r"[0-9a-f]{40}", args.revision):  # read the cluster and the repository only then
+            kust, policies, jobs, expected = collect(runner, args.context, args.revision, args.repo)
+            problems = ac.live_gate(kust, policies, jobs, args.revision, expected)
+    except (ReadError, ValueError) as err:
+        print(f"ERROR {err}", file=sys.stderr)
+        return 2
+    for p in problems:
+        print(f"GATE: {p}")
+    if not problems:
+        print(f"OK: workbricks-c1-images verified live at {args.revision}")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

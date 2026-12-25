@@ -28,7 +28,8 @@
 #   platform kubectl -n workbricks-release logs job/workbricks-c1-images-test-c1 | grep '^RESULT '
 # Complete = no case failed; Failed = a case was admitted that must be refused, or an answer was
 # inconclusive (backoffLimit 0: a verdict, never retried into a pass). The cell unit is unsuspended
-# only after all three are Complete AND the kind run's artifacts show every case passing.
+# only after live_gate.py passes at the intended main revision (all three Complete, their RESULT
+# `inputs` equal to that revision's files) AND the kind run's artifacts show every case passing.
 #
 # TRIGGER: a change to cases.json, live-images.json, admission_cases.py or image-policy.yaml (keys,
 # allowlist, rules) renames the generated ConfigMap, so the pod template changes and the force

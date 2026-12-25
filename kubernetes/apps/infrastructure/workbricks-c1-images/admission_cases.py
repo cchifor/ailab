@@ -10,14 +10,16 @@ Every request is a server-side DRY RUN (dryRun=All): nothing is ever stored. Two
 
 Outcomes: `admit` (2xx); `kyverno` (refused by one of the case list's `policies`: "Policy <name> failed: ...",
 reason the [token] of the policy's validation message; or "Policy <name> error: ..." naming the registry's
-"not served" answer (404, MANIFEST_UNKNOWN, NAME_UNKNOWN), reason `missing-image`, accepted ONLY for a case
-that references one of the runner's `unserved` image roles); `policy-error` (any other "Policy <name> error:",
-such as an unreachable registry or a CEL evaluation error); `rbac` (403 Forbidden by RBAC, naming the
+MANIFEST lookup of one of THIS case's references that the runner lists as `unserved`, answered MANIFEST_UNKNOWN
+or NAME_UNKNOWN, reason `missing-image`); `policy-error` (any other "Policy <name> error:", such as an
+unreachable registry, a 404 from anything but that manifest lookup, or a CEL evaluation error); `rbac` (403 Forbidden by RBAC, naming the
 impersonated user, before admission); `other` (anything else, including a failed lookup of an update target).
 An inconclusive answer is a FAILURE, never a pass. A case passes only when its outcome is its `expect`; with
 --check-reasons a `kyverno` refusal of an isolated case must also carry one of the case's `reasons`. One
-`CASE {json}` line per case, then `RESULT {json}`. Exit 0 when no case failed, 1 when one did, 2 on a usage
-or input error. kind_gate() is the kind harness's verdict over all six runs. Stdlib only.
+`CASE {json}` line per case, then `RESULT {json}`; RESULT's `inputs` holds the sha256 of each unit file
+(INPUT_FILES) found next to --cases, which is what the Job mounted. Exit 0 when no case failed, 1 when one did,
+2 on a usage or input error. kind_gate() is the kind harness's verdict over all six runs, fail_closed() its
+registry-down verdict, live_gate() the operator's live gate (live_gate.py). Stdlib only.
 """
 from __future__ import annotations
 
@@ -47,8 +49,12 @@ OPS = ("create", "set-image", "ephemeral")
 EXPECTS = ("kyverno", "rbac", "admit")
 REASON_RE = re.compile(r"\[(annotation|digest|signature)\]")
 REASONS = ("annotation", "digest", "signature", "missing-image")
-# The registry's answer for a reference it does not serve (zot: 404 with MANIFEST_UNKNOWN or NAME_UNKNOWN).
-MISSING_RE = re.compile(r"MANIFEST_UNKNOWN|NAME_UNKNOWN|\b404 Not Found\b")
+# The registry's answer for a reference it does not serve: zot's 404 body carries MANIFEST_UNKNOWN (a digest or
+# tag it never received) or NAME_UNKNOWN (a repository it does not hold), as go-containerregistry reports it.
+MISSING_CODES = r"(?:MANIFEST_UNKNOWN|NAME_UNKNOWN)"
+# The unit files the Jobs mount (kustomization.yaml's configMapGenerator); RESULT carries their sha256.
+INPUT_FILES = ("admission_cases.py", "cases.json", "image-policy.yaml", "live-images.json")
+LIVE_JOBS = tuple(f"workbricks-c1-images-test-{j}" for j in ("c1", "data", "sandbox"))
 ADMIN_ONLY = "as=admin runs on the kind cluster only"
 
 
@@ -107,6 +113,30 @@ def load_images(path: str) -> dict:
 
 def unserved_refs(images: dict) -> set[str]:
     return {images[r] for r in images.get("unserved", [])}
+
+
+def manifest_url(ref: str) -> tuple[str, str]:
+    """(registry host, "/v2/<repository>/manifests/<digest or tag>"): the URL go-containerregistry fetches for
+    `ref` (Docker Hub's names normalised as it does)."""
+    name, _, digest = ref.partition("@")
+    slash = name.rfind("/")
+    if name.rfind(":") > slash:
+        name, tag = name[:name.rfind(":")], name[name.rfind(":") + 1:]
+    else:
+        tag = "latest"
+    host, _, repo = name.partition("/")
+    if not repo or ("." not in host and ":" not in host and host != "localhost"):
+        host, repo = "index.docker.io", name if "/" in name else f"library/{name}"
+    return host, f"/v2/{repo}/manifests/{digest or tag}"
+
+
+def missing_manifest(msg: str, refs) -> bool:
+    """True only when `msg` reports the registry's manifest lookup of one of `refs` answered as not served."""
+    for ref in refs:
+        host, path = manifest_url(ref)
+        if re.search(rf"\b(?:GET|HEAD) https?://{re.escape(host)}{re.escape(path)}: {MISSING_CODES}\b", msg):
+            return True
+    return False
 
 
 def case_roles(case: dict) -> list[str]:
@@ -238,7 +268,9 @@ class Api:
             return 0, {"message": f"transport: {err}"}
 
 
-def classify(code: int, body: dict, policies: list[str], as_user: str | None = None) -> tuple[str, str | None, str]:
+def classify(code: int, body: dict, policies: list[str], as_user: str | None = None,
+             unserved=()) -> tuple[str, str | None, str]:
+    """`unserved`: the references of this request the runner's registry does not serve (missing_manifest)."""
     msg = str(body.get("message", ""))
     if 200 <= code < 300:
         return "admit", None, ""
@@ -246,7 +278,7 @@ def classify(code: int, body: dict, policies: list[str], as_user: str | None = N
         m = REASON_RE.search(msg)
         return "kyverno", (m.group(1) if m else None), msg
     if any(f"Policy {p} error:" in msg for p in policies):
-        if MISSING_RE.search(msg):
+        if missing_manifest(msg, unserved):
             return "kyverno", "missing-image", msg
         return "policy-error", None, msg
     # RBAC refused the impersonated user itself; a refused impersonation never reached its RBAC.
@@ -295,6 +327,18 @@ def run_case(api: Api, case: dict, refs: dict, namespace: str, as_user: str | No
     patch = {"spec": {"ephemeralContainers": [eph]}}
     return api.call("PATCH", f"{base}/{target}/ephemeralcontainers?dryRun=All&fieldManager=wbimg-test", patch,
                     as_user, "application/strategic-merge-patch+json")
+
+
+def input_hashes(directory: str) -> dict:
+    """sha256 of each INPUT_FILES file in `directory` (None when absent)."""
+    out = {}
+    for name in INPUT_FILES:
+        try:
+            with open(os.path.join(directory, name), "rb") as fh:
+                out[name] = hashlib.sha256(fh.read()).hexdigest()
+        except FileNotFoundError:
+            out[name] = None
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -352,7 +396,8 @@ def main(argv: list[str] | None = None) -> int:
                 if out is not None and out[0] is None:
                     rec.update(status="skip", why=out[1])
                 elif out is not None:
-                    outcome, reason, msg = classify(out[0], out[1], policies, as_user)
+                    outcome, reason, msg = classify(out[0], out[1], policies, as_user,
+                                                    set(refs.values()) & unserved)
                     ok = outcome == case["expect"]
                     if ok and reason == "missing-image":
                         # Only an image the registry is known not to serve may be refused by its absence.
@@ -367,7 +412,7 @@ def main(argv: list[str] | None = None) -> int:
     summary = {s: sum(1 for r in results if r["status"] == s) for s in ("pass", "fail", "skip")}
     result = {"runner": args.runner, "namespace": args.namespace, "policies": policies, "canary_wait_s": waited,
               "reasons_checked": args.check_reasons, "summary": summary, "ok": summary["fail"] == 0,
-              "cases": results}
+              "inputs": input_hashes(os.path.dirname(os.path.abspath(args.cases))), "cases": results}
     print("RESULT " + json.dumps(result, sort_keys=True), flush=True)
     if args.out:
         with open(args.out, "w", encoding="utf-8") as fh:
@@ -402,6 +447,69 @@ def kind_gate(runs: dict[str, dict], doc: dict, expected: list[str]) -> list[str
                 problems.append(f"{name}: {c.get('id')} not isolated")
     return problems
 
+
+
+def fail_closed(code: int, body: dict, policy: str, registry: str) -> str | None:
+    """The kind harness's verdict on one write probed while the registry is stopped: `policy-error` when the API
+    server refused it because `policy`'s own webhook denied it with "Policy <policy> error:" naming `registry`
+    (and no registry answer), `webhook-timeout` when the API server gave up on that webhook (failurePolicy Fail),
+    else None. Never an answer the API server did not give (a transport failure, a proxy's page), a missing
+    object, another webhook's or policy's refusal, or an admit."""
+    msg = str(body.get("message", ""))
+    if not 400 <= code < 600 or body.get("kind") != "Status" or body.get("code") != code:
+        return None
+    hook, pol = rf'"[^"]*-{re.escape(policy)}"', re.escape(policy)
+    if re.search(rf"\badmission webhook {hook} denied the request: Policy {pol} error: ", msg):
+        if registry in msg and not re.search(MISSING_CODES, msg):
+            return "policy-error"
+        return None
+    if (code == 500 and re.search(rf"\bfailed calling webhook {hook}: failed to call webhook: ", msg)
+            and re.search(r"context deadline exceeded|Client\.Timeout exceeded", msg)):
+        return "webhook-timeout"
+    return None
+
+
+def condition(obj: dict, kind: str) -> bool:
+    return any(c.get("type") == kind and c.get("status") == "True" for c in obj.get("status", {}).get("conditions", []))
+
+
+def live_gate(kustomization: dict, policies: dict, jobs: dict, revision: str, expected: dict) -> list[str]:
+    """The operator's live gate (docs/runbooks/workbricks-cell.md) over what live_gate.py read: what is wrong (empty
+    = verified at `revision`, the intended main commit). The workbricks-c1-images Flux Kustomization is Ready for
+    its current generation with lastAppliedRevision at `revision`; both policies (name -> object) are ready; each of
+    LIVE_JOBS (name -> (Job, its RESULT or None)) is Complete with an ok RESULT whose `inputs` equal `expected`
+    (file -> sha256 at `revision`), so the Jobs tested the files that revision holds."""
+    problems = []
+    if not re.fullmatch(r"[0-9a-f]{40}", revision or ""):
+        return [f"revision {revision!r} is not a full commit id"]
+    if sorted(expected) != sorted(INPUT_FILES) or not all(expected.values()):
+        problems.append(f"expected hashes: {sorted(k for k, v in expected.items() if v)} is not {sorted(INPUT_FILES)}")
+    st = kustomization.get("status", {})
+    if not condition(kustomization, "Ready"):
+        problems.append("kustomization workbricks-c1-images: not Ready")
+    if st.get("observedGeneration") != kustomization.get("metadata", {}).get("generation"):
+        problems.append("kustomization workbricks-c1-images: status is not for its current generation")
+    applied = st.get("lastAppliedRevision") or ""
+    if not re.fullmatch(rf"[^@]+@sha1:{revision}", applied):
+        problems.append(f"kustomization workbricks-c1-images: lastAppliedRevision {applied!r} is not {revision}")
+    for name in ("workbricks-c1-images", "workbricks-c1-images-ephemeral"):
+        ready = (policies.get(name) or {}).get("status", {}).get("conditionStatus", {}).get("ready")
+        if ready is not True:
+            problems.append(f"policy {name}: not ready ({ready!r})")
+    if sorted(jobs) != sorted(LIVE_JOBS):
+        problems.append(f"jobs: {sorted(jobs)} is not {sorted(LIVE_JOBS)}")
+    for name, (job, result) in sorted(jobs.items()):
+        if not condition(job or {}, "Complete"):
+            problems.append(f"{name}: not Complete")
+        if not result:
+            problems.append(f"{name}: no RESULT")
+            continue
+        if result.get("ok") is not True or (result.get("summary") or {}).get("fail") != 0:
+            problems.append(f"{name}: RESULT not ok")
+        for f in INPUT_FILES:
+            if (result.get("inputs") or {}).get(f) != expected.get(f):
+                problems.append(f"{name}: tested {f} sha256 {(result.get('inputs') or {}).get(f)}, not the one at {revision}")
+    return problems
 
 if __name__ == "__main__":
     sys.exit(main())
