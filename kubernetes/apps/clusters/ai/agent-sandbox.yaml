@@ -28,11 +28,11 @@ spec:
   dependsOn:
     - name: agent-sandbox-admission
     - name: workbricks-c1-operator
-  # SUSPENDED UNTIL THE CONTROLLER IMAGE IS IN THE MIRROR (ADR 0050, Rollout). The image is pinned to
-  # registry.chifor.me only, and the zot sync entry that carries it applies only on a registry restart, so
-  # merging this cannot pull it. The operator first runs
+  # UNSUSPENDED ONCE THE CONTROLLER IMAGE WAS IN THE MIRROR (ADR 0050, Rollout, steps 3 to 5). The image is
+  # pinned to registry.chifor.me only, and the zot sync entry that carries it applies only on a registry
+  # restart. The operator ran, on 2026-12-25 (zot restarted at 16:51:36Z, play failed=0),
   #   just registry -e registry_zot_config_allow_restart=true
-  # then checks the pinned digest through the mirror answers 200:
+  # then checked that the pinned digest answers 200 through the mirror:
   #   curl -sSI -H 'Accept: application/vnd.oci.image.index.v1+json' https://registry.chifor.me/v2/agent-sandbox/agent-sandbox-controller/manifests/sha256:f254384c24605436ce35d7077427559e24bda8f5691cff5a54a4c2e030d81083
-  # and only then drops `suspend: true` in a reviewed PR.
-  suspend: true
+  # Re-suspend (`suspend: true`) before any change that makes the digest unreachable through the mirror.
+  suspend: false
