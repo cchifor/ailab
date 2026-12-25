@@ -1893,7 +1893,7 @@ these changes. The roll check, the comparison and the scripts of "Updating the i
           print("  not migrated yet, ready member:", member)
           waiting += 1
           continue
-      if last != "0037_work_state":
+      if last not in ("0037_work_state", "0038_release_policy"):
           wrong.append(f"workspace {i} newest migration {last}")
           continue
       try:
@@ -1923,17 +1923,17 @@ these changes. The roll check, the comparison and the scripts of "Updating the i
   if wrong:
       print("SWITCH NOT all working:", "; ".join(wrong))
       raise SystemExit(1)
-  print(f"SWITCH all working: {working} at 0037, {waiting} not migrated yet")
+  print(f"SWITCH all working: {working} at 0037 or 0038, {waiting} not migrated yet")
   PY
   ```
 
-  **The verdict is the last line and the script's own exit status.** `SWITCH all working: <n> at 0037, <m> not migrated
-  yet`, exit 0, is the only pass. `SWITCH NOT all working`, exit 1, names each other workspace and what was seen. No
-  `SWITCH` line at all means that the check was not made: that is not a pass either.
-  - A workspace at 0037 passes only if `work status` ran, its first line is `not stopped`, and `triggers: intact`
-    follows. `not drained` and the indented `exit 1`, the status of `work status` itself, are the ordinary state of a
-    workspace that works: its 0 means stopped and idle. A run in progress shows as a `lease:` with its owner and a
-    `running:` line.
+  **The verdict is the last line and the script's own exit status.** `SWITCH all working: <n> at 0037 or 0038, <m> not
+  migrated yet`, exit 0, is the only pass. `SWITCH NOT all working`, exit 1, names each other workspace and what was
+  seen. No `SWITCH` line at all means that the check was not made: that is not a pass either.
+  - A workspace at 0037 or 0038 passes only if `work status` ran, its first line is `not stopped`, and
+    `triggers: intact` follows. `not drained` and the indented `exit 1`, the status of `work status` itself, are the
+    ordinary state of a workspace that works: its 0 means stopped and idle. A run in progress shows as a `lease:` with
+    its owner and a `running:` line.
   - A workspace still at 0036 prints `not migrated yet` and is counted apart. It has no switch, so it cannot be stopped.
     With `ready member: no`, leave it: it migrates when a member opens it.
 - **When these checks count.** The scheduler opens the workspaces one after the other, and a run that is due in one
@@ -2225,6 +2225,516 @@ scripts of "Updating the image" are used as they stand there.
 - Then do the checks after the merge, on `84756564`, without the one for #215.
 - **The restore point** is for damaged data only, by the rules of the entry for `534a11a7`. Either image runs on a copy
   at 0037. A copy keeps the switch as it was when it was taken: after a restore, ask the switch.
+- `scripts/specpulse-clone/` still names `80bb608e`, as the entries above say.
+
+2026-12-25 (use the real date): moves from `2aecf021` (specpulse `e7f24f84`, publish run 209596) to `b437c5ec`
+(specpulse `993cb0d5`, publish run 210798). In between are #208, #219, #207, #196, #222, #199, #200, #201 and #202,
+which change the application, and #213, #214, #221, #192, #203 and #223, which change documents, tests and CI. It is the
+standalone's build since ailab #2666, which reached it in three rolls (`docs/runbooks/specpulse.md`, the sections about
+#208, #207 and #199). This site takes them in one. Use `no-automerge` to hold the pull request. The operator merges it,
+after ten minutes' notice to the users.
+
+The merge restarts the site (Recreate): visitors see 503 until the new pod is Ready. On 2026-12-18 that was 33 seconds
+("2026-12-18 release verification"). A node that does not have the image yet must pull it first, with the old pod
+already stopped, so it can take some minutes. Expect the stop alone to take about 30 seconds. In a local run `provision`
+did not react to the stop signal under either build, and the new pod starts only when Kubernetes has ended it after its
+30 seconds.
+
+- **One migration, `0038_release_policy`, on each workspace's `app.db`.** It creates the table `release_policy_file`
+  with one row, `unknown`. It rebuilds no table and rewrites no row, so the size of the file does not matter: it took
+  25 ms on a synthetic workspace of 1.3 GB, and the file grew by 4 KiB. **There is no identity migration**: the identity
+  database stays at `0002_member_ids`.
+- **When a workspace gets it:** as 0036 and 0037 before it. About five seconds after its start, the scheduler of `web`
+  opens every workspace with a `ready` member of an admitted domain, one after the other. A run that is due in one of
+  them runs first and delays the next, unless a member opens that one. A workspace without such a member stays at 0037
+  until a member first opens it. That is no fault.
+- **What a member sees meanwhile:** nothing but a request that waits that moment. The entry for `534a11a7` explains the
+  lock ("What users see meanwhile"). An interrupted migration leaves the old state, and the next open tries again.
+- There is no new setting, dependency, environment variable or Secret. `compose.hosted.yaml` gains one line,
+  `stop_grace_period: 30s` for `web`. This Deployment sets no `terminationGracePeriodSeconds`, and the default of
+  Kubernetes is the same 30 seconds.
+
+**What each change means for this site:**
+
+- **#208, the copy of the release policy file: only the empty table reaches this site.** The threads that fill it belong
+  to `specpulse serve` and `specpulse worker`, which this site does not run. The row stays `unknown` in every workspace,
+  and that is right here: the pages and the scheduler read the file beside the workspace's `app.db`
+  (`app.db.release.json`), as before, if there is one.
+- **#219 with #222, the Security column of Quality.** A feature set gets a percentage from the security scan reports
+  that the analysed repository's own CI publishes, if the scan covers at least half of the set's code files. Only an
+  artifact with `security-scan` in its name counts (also with `_`, a space or nothing in place of the hyphen). A set
+  that has a complete policy result keeps that figure. Any other set shows a dash that says why. A workspace whose
+  Quality page is off gets nothing.
+  - **Nothing is calculated again at the start.** The pass that recalculates stored Security figures looks for figures
+    that an older scoring rule made from a scan. `2aecf021` made none.
+  - **Three things read a report:**
+    - An analysis, at its end, for itself only: if it could read the CI inventory, and the report is published by then.
+    - A Validation refresh (**Refresh CI results** on the Validation page, or a validation that reads CI again), for the
+      newest analysis only.
+    - The idle check, as follows.
+  - A report belongs to the analysed commit. Where the workflow that publishes it skipped that commit, because only
+    paths that it ignores changed, the report of the nearest earlier commit that it built is read.
+  - **The idle check runs only in a workspace whose schedule is on**, on a scheduler pass that has nothing else to do.
+    On means that the stored schedule is valid and not empty. The repository connection must be ready, work not stopped
+    and the Quality page on. Each pass visits one analysis, among the newest one of each commit, for 32 commits at most.
+    **It visits only an analysis that**
+    - finished between one hour and 31 days ago, and is one of today's code, not one made as of a past date;
+    - stored its Quality inputs at its end, with a CI inventory, and has no Quality report of its own from CI;
+    - has its Quality figures calculated: the job is `done`.
+  - **Any other analysis is not visited**, and most of these reasons are final. If it found no report at its own end,
+    it then shows `report none` for good and gets no next visit, with the schedule on or off. Only a Validation refresh
+    brings its report, and only while it is the newest analysis of the workspace. For an older one nothing does. The
+    next analysis looks for the report of its own commit.
+  - `2aecf021` has already set the next visit of each analysis that it visited, at most six hours ahead, so an idle
+    workspace is through within about six hours.
+  - **A report found is stored, and queues one calculation of that analysis's Quality figures.** It runs on a pass that
+    has nothing else to do, **also where the schedule is off**, one per pass. The Quality page must be on and work not
+    stopped. It makes no request to GitHub, and the repository connection need not be ready.
+  - **In a workspace whose schedule is off, the column stays at its dashes** ("Not scanned: no security scan report was
+    found for this revision"). A new analysis fills its own, if its report is published before it ends. For a report
+    that comes later, a Validation refresh is needed. The kartra.com workspace's schedule was paused on 2026-12-18. The
+    Security check below prints what it is now.
+  - **What it asks of GitHub:** reads of CI runs and artifacts, with the workspace's stored token, over the HTTPS access
+    the CI results already use. The limits hold for one try, and tries repeat: one end of an analysis, one refresh or
+    one visit. In one try it downloads at most two artifacts of at most 32 MiB, and refuses a larger one unread. It
+    lists the artifacts of at most four CI runs of a commit, follows at most two workflows to an earlier commit, and
+    starts no request for the report after 20 seconds. After 32 refused artifacts an analysis is not tried again.
+  - **What it stores:** the path of each scanned file with its counts by severity, the path of each dependency list with
+    its number of packages and its counts, up to three file types, and the commit, CI run, artifact and creation time of
+    the report. Of a refused artifact it stores the number and a fixed reason. It never stores the text or the rule of a
+    finding, code, the name of a package or the number of an advisory. It calls no model and starts no analysis.
+- **#207, the deadline of a stop. `web` uses it**, with the fixed 20 seconds. At the stop signal it takes no new
+  requests, its scheduler starts nothing more, and it has 20 seconds to answer the requests in flight and end. Then it
+  is cut: it ends within 3 seconds more, with exit 1 and one line on stderr. With up to 5 seconds in which a busy
+  database holds the signal back that makes 28, inside the 30 above. Do not set a `terminationGracePeriodSeconds` under
+  30 here.
+  - `provision` has no such deadline. It works on as it did, until Kubernetes ends it.
+  - **The pod that this roll stops still runs `2aecf021`**, without the deadline. The first stop with it is that of the
+    next roll, or of the way back.
+  - `web` also counts its requests in flight, all workspaces together, at `/healthz/requests`. It answers a client in
+    its own container, and 404 to any other.
+- **#196, #199 and #200 write casts, LIKE, reads of stored JSON and optional bounds as typed helpers**, which the store
+  turns into SQLite's own expressions before a statement runs. `web`, its analyses and `provision` all use that store.
+  No result is meant to change. A statement that misuses a helper fails only when it runs, so the pages below are opened
+  before the log is read.
+- **#201 edits stored JSON in Python** where SQLite did it, with the same bytes. **#202 writes a validation's
+  checkpoints where the answer is written**, in the same transaction, and no longer by a temporary trigger. Both run
+  here: #202 in a validation, #201 in every analysis and validation. #201 also runs:
+  - when the Validation page shows a test result (about 40 ms for a detail of 0.7 MB, measured for the standalone), and
+    when an administrator archives a validation draft there;
+  - in the idle release check, which runs only in a workspace whose schedule is on and that has a release policy file;
+  - when an administrator saves the Quality settings with **Recalculate existing iterations** on and the weighting
+    differs from the one that an analysis was calculated with.
+- **#192, #203 and #223 do not reach the site.** They are tests and CI. #203 also adds a module that only reads,
+  `store/audit.py`, and nothing in the application calls it. The PostgreSQL driver of #192 is a test dependency.
+
+**Before the merge.** The six steps of the entry for `534a11a7` apply ("moves from `80bb608e`", above), with the label
+`20261225-b437c5ec` (use the real date) and these changes. The roll check, the comparison, the switch check, the listing
+of the restore points and the scripts of "Updating the image" are used as they stand there.
+
+1. The standalone ran `b437c5ec` from 07:14Z 2026-12-25, and its roll is verified (the owner's signed-in check at
+   12:20Z, the operator's count at 12:22Z). It may run a later build by the time of this roll: that changes nothing
+   here. **List the restore points** that lie on the volumes, with
+   the command of the entry for `2aecf021` ("The restore points that lie on the volumes"), and note the output in the
+   PR. Take their number and size from this output, not from an earlier entry: five, about 12 GB, were reported on
+   `/data` before the roll of `2aecf021`, and that roll's own copy may lie there too. **The owner has decided that the
+   older ones stay: delete none.** The PR lists them with their sizes, as a record and not as a question. Only a failed
+   copy of this same roll may go (step 5).
+2. Run the roll check. Every workspace must be at `0037_work_state` and the identity database at `0002_member_ids`. A
+   workspace still at `0036_row_ids` must be opened by a member first, because the copy of step 3 refuses it. **Note
+   its two `volume` lines in the PR**: each volume's free space and the size of its databases. **Stop here if the free
+   space of a volume is under twice the size of its databases**, and tell the operator. Run the switch check as well,
+   and go on only on `SWITCH all working`. Run the Security check below once, for its first lines, and note in the PR
+   **how many workspaces have a schedule on**: the number only, no position and no name.
+3. Have the operator give the ten minutes' notice, and **let the ten minutes pass**. Then take **both** restore points
+   of "Updating the image" while `2aecf021` still runs, under one label: the workspace databases, ending at
+   `0037_work_state`, and the identity database, ending at `0002_member_ids`. This release migrates only the first. The
+   identity copy is needed all the same: `web` and `provision` both write that database in the window, and a restore of
+   the workspaces alone could leave the two out of step. After the copies, note in the PR the size of each (the listing
+   of step 1 again) and each volume's free space (the `volume` lines of the roll check again).
+4. Run the comparison with the word `whole` **alone**: the first line ends in `'<label>' whole <<'PY'`. With
+   `workspaces` it would stop, because this label has an identity copy. Go on only on `RESULT no damage` and
+   `WHOLE equal`. A `volatile:` line may be there.
+5. If anything differs, do not merge. The site writes on while the copies are taken, so a fresh pair can differ too.
+   Take **both** copies again under a fresh label (`-2` at its end), and **go back to step 4 with that label**. If this
+   second comparison differs as well, stop: nothing is merged. Tell the operator, with the output of both comparisons.
+   Once the newer pair has passed step 4, delete the older pair **of this roll only**, by its exact label, never one
+   that the listing of step 1 showed:
+
+   ```sh
+   K exec deploy/specpulse-hosted -c web -- sh -c 'rm -r -- "/data/.pre-roll-<older-label-of-this-roll>" "/control/.pre-roll-<older-label-of-this-roll>"'
+   ```
+
+6. Only after `RESULT no damage` and `WHOLE equal` for exactly the label that you now note in the PR: note it with that
+   output, and merge at once.
+
+**After the merge:**
+
+- The pod check of the entry for `534a11a7`, on `b437c5ec`: 2/2 Ready with 0 restarts for at least 2 minutes.
+- Run the roll check again. Each `workspace` line now reads `0038_release_policy`. Nothing else changes: `identity`
+  stays at `0002_member_ids`, and every first column, count, last number and digest is the noted one. A workspace
+  without a `ready` member may still read `0037_work_state`. For new rows and for any other difference, the rules of
+  that entry hold. The comparison, with the label alone, tells new rows from damage. With `whole` it now answers
+  `REFUSED`.
+- **If a workspace still reads 0037, ask whether the scheduler has to open it.** The roll check does not say so, and the
+  switch check and the questions of the scheduler below treat 0037 and 0038 alike. None of them shows a try that failed:
+  it is rolled back and leaves 0037. This check only reads, and prints no name and no domain:
+
+  ```sh
+  K exec -i deploy/specpulse-hosted -c web -- python -I - <<'PY'
+  from contextlib import closing
+  import pathlib, sqlite3, tomllib
+
+  policy = tomllib.loads(pathlib.Path("/run/secrets/policy").read_text(encoding="utf-8"))
+  with closing(sqlite3.connect("file:/control/identity.db?mode=ro", uri=True)) as db:
+      opens = {customer for customer, domain in db.execute(
+          "SELECT customer, domain FROM members JOIN customers ON customer = customers.id WHERE stage = 'ready'")
+          if domain is None or domain in policy.get("domains", {})}
+  for i, ws in enumerate(sorted(pathlib.Path("/data/workspaces").glob("sp-*")), 1):
+      with closing(sqlite3.connect((ws / "app.db").as_uri() + "?mode=ro", uri=True)) as db:
+          last = db.execute("SELECT max(name) FROM schema_migrations").fetchone()[0]
+      print("workspace", i, last, "opened by the scheduler:", "yes" if ws.name in opens else "no")
+  PY
+  ```
+
+  - **`no` at 0037 is normal.** The workspace has no `ready` member whose domain is admitted, so neither the scheduler
+    nor a member opens it. Once it has one, the next pass migrates it, or that member's first visit.
+  - **`yes` at 0037 is normal only while the first pass is under way.** The scheduler migrates each such workspace when
+    it first comes to it, whether its schedule is on or off. It waits for a run that it has started in another
+    workspace: the roll check then shows `runs` or `leases` in the `open work` of that other one. (In the workspace
+    at 0037 itself they are left from the stopped pod.) Run both checks again when that run has ended.
+  - **`yes` at 0037 five minutes after the start, with no such run, is a stalled migration.** So is one behind a run
+    that does not end. These three alone decide it: the answer `yes`, the migration still at 0037, and the time. **The
+    web log decides nothing here, with lines or without.**
+  - The log can only add the kind of error. A workspace is opened and migrated before its tick, and a failure there is
+    printed, not logged: `Workspace tick failed <Type>`, once in every pass, without the workspace's name.
+    `Workspace polling deferred <Type>` means that the pass opened none, and `Request failed <Type>` can be a member's
+    attempt to open one. A pass that hangs, or that has not come to the workspace, prints nothing, and so does an error
+    inside a tick (below, under the count of the log): never read an empty log as a migration that is not stalled.
+  - Tell the operator and the owner of #208, with the output of both checks and those lines, or that there are none.
+    Do not run the migration by hand, and write nothing in the pod. **The way back stays open**: the
+    re-pin under "Going back to `2aecf021`" below. That build runs on a workspace at 0037 and on one at 0038, and needs
+    no restore.
+- Run the switch check again. Only `SWITCH all working` passes.
+- **Count the requests in flight.** It only reads:
+
+  ```sh
+  K exec -i deploy/specpulse-hosted -c web -- python -I - <<'PY'
+  import urllib.request
+
+  print(urllib.request.urlopen("http://127.0.0.1:8000/healthz/requests", timeout=5).read().decode())
+  PY
+  curl -s -o /dev/null -w '%{http_code}\n' https://specpulse.ai/healthz/requests
+  ```
+
+  The first prints `{"in_flight":0,"streams":0}` on an idle site, and a page that loads at that moment counts as 1. The
+  second must print `404`. **It checks the rule of the edge, not the application**: the edge answers every `/healthz`
+  path of this site itself, before the application (`kubernetes/edge/hostnames.yaml`, the route `^/healthz(/.*)?$` of
+  this site). `web` has a refusal of its own behind that rule, which this line does not test. A `200` means that both
+  failed and that the count is open to the outside: tell the owner of the edge rule and the owner of #207. Do not run
+  `specpulse work drain` as a check: it stops the work of a workspace and leaves it stopped.
+- **The pages.** `/login` answers 200 from the LAN, and `POST /mcp` with no credential, through the edge, still answers
+  401. Then a member signs in and opens the pages that the changes touch: the dashboard, **Runs** with the newest run's
+  detail, **Validation** with its test inventory, and **Quality** with its history. An administrator also opens
+  **Settings**, **Plugins**, **Configure** at Metrics MCP. Each must load without an error page.
+- **Only then read the log**, because a statement fails only when it runs:
+
+  ```sh
+  logs=$(K logs deploy/specpulse-hosted -c web) && printf '%s\n' "$logs" | awk '
+    /Request failed/ {r++} /StatementError/ {s++} /Traceback/ {t++} /Workspace tick (failed|skipped)/ {w++}
+    /Workspace polling deferred/ {p++} /Root mark unavailable/ {m++} /^ERROR:/ {e++}
+    /Quality collection deferred for run/ {d++} /Quality pending for run/ {q++}
+    END {
+      print "Request failed", r+0, "StatementError", s+0, "Traceback", t+0, "Workspace tick", w+0,
+        "Workspace polling", p+0, "Root mark", m+0, "ERROR", e+0
+      print "to read, no part of the pass: Quality collection deferred", d+0, "Quality pending", q+0
+    }'
+  ```
+
+  The first line must be
+  `Request failed 0 StatementError 0 Traceback 0 Workspace tick 0 Workspace polling 0 Root mark 0 ERROR 0`.
+  When the log cannot be read, it prints kubectl's error and no counts: that is no result.
+  - **This log does not show an error inside a workspace's tick.** The scheduler's own logging is off in `web`, and a
+    tick that fails returns a word instead of a line. All counts can be 0 while no run starts in a workspace. The next
+    check asks for that. What `web` prints itself is in this log whatever the logging: `Workspace tick failed` (a
+    workspace could not be opened or migrated, which comes before its tick, or an error left the tick), `Workspace
+    tick skipped` and `Workspace polling deferred`. An analysis, a validation and the work of an idle pass run in a
+    process of their own. **Logging is on there, and its lines are in this log.**
+  - `Workspace polling` counts `Workspace polling deferred`: the scheduler could not read the identity database and
+    served no workspace in that pass. `Root mark` counts `Root mark unavailable`, as in the entry for `534a11a7`.
+  - **This log never shows a status 500 as such**: the hosted `web` writes no access log. A request that ends in an
+    error that no page handles itself answers 500 and writes `Request failed <Type> <route>` instead, and that line is
+    counted here. The route is a template and names no workspace.
+  - **An error that the application handles itself has no line here**, a `StatementError` included. These places of this
+    release handle one and write no line on any site, whether logging is on or off:
+    - The reading of the CI results for Quality during an analysis. The analysis succeeds, and the Quality page shows
+      no evidence from CI, as for a commit that has none.
+    - The search for a security scan report. A request to GitHub or a git command that fails, or the end of the 20
+      seconds, gives no result, and nothing is stored. The Security check below then says `report none`. Where the copy
+      of the repository cannot be opened, only the CI runs of the commit itself are searched. A report that cannot be
+      read is no silence: it is stored as `unreadable`, with a reason.
+    - Any other fault of that search, at the end of an analysis, in the idle check and on a Validation refresh. What was
+      read before it is kept, and the Security column stays as it was. The idle check then comes back after ten minutes,
+      not after six hours: the Security check below shows that as the `next visit`. An error of the database is
+      different: in the idle check it writes an `ERROR:` line.
+    - The Quality part of a Validation refresh. Any error in its reading drops all of it, without a word. If the storing
+      fails, it is undone, and the validation ends with the warning `quality_refresh` in its own log.
+    - The collecting of an analysis's Quality inputs at its end, for instance when the database fails. A fault of the
+      search for a scan report does not come this far. The analysis succeeds, and its Quality figures are calculated all
+      the same, but without stored inputs, so the idle check never visits it. The line
+      `Quality collection unavailable (<Type>)` goes only to that run's own log, which the run's detail under **Runs**
+      lists. The Security check below shows `idle check no: no inputs stored`.
+    - The release check. No check runs, and a release report on the Validation page says `Fresh deployment evidence is
+      unavailable or incomplete.` Without a release policy file there is no check, and that is no fault.
+  - `ERROR:` lines come from the work of an analysis or of an idle pass, which runs in a process of its own. The
+    decision to start it is made in `web`, which writes no such line. Read the line: it names the kind of error, or the
+    table and key of a wrong seat, never a value.
+  - **The second line may be above 0 on a healthy site.** Both lines name the run and the kind of error.
+    `Quality collection deferred for run` is written each time the calculation of an analysis's Quality figures fails,
+    or takes too long without getting further, also when a later try succeeds. A try that runs out of time after it
+    stored new facts is queued again without a line and without a counted try. `Quality pending for run` is written
+    when that happens at the end of an analysis: the analysis stands, and a later pass calculates the figures, also
+    where the schedule is off.
+    A try in an idle pass that fails writes an `ERROR:` line as well, unless it took too long, and then the first line
+    is no pass. The Security check below shows how the calculation ended.
+  - `provision`'s log has no `Provisioning deferred` line, as in the entry for `534a11a7`.
+- **Ask the questions of the scheduler**, because the log does not show when one fails. In a pass that has nothing else
+  to do, `web` asks a workspace's database whether a Quality calculation waits and, where the schedule is on, whether
+  the idle check has an analysis to visit. This check asks both of every workspace, also where the schedule or the
+  Quality page is off and `web` does not go on to ask. It does not say whether a pass has nothing else to do. It only
+  reads:
+
+  ```sh
+  K exec -i deploy/specpulse-hosted -c web -- python -I - <<'PY'
+  from contextlib import closing
+  from datetime import UTC, datetime
+  import pathlib
+
+  from specpulse.quality import jobs, late
+  from specpulse.store import DbError, StatementError, connect_read_only
+
+  answered, failed = 0, []
+  for i, ws in enumerate(sorted(pathlib.Path("/data/workspaces").glob("sp-*")), 1):
+      try:
+          with closing(connect_read_only(ws / "app.db")) as db:
+              now = datetime.now(UTC)
+              jobs.due(db, now)
+              jobs._next(db, now)
+              late._stale(db, now)
+              late._target(db, now)
+      except Exception as error:
+          known = isinstance(error, (DbError, StatementError))
+          text = " ".join(str(error).split(" with text ")[0].split())[:160] if known else ""
+          print("workspace", i, "failed:", type(error).__name__, text)
+          failed.append(f"workspace {i}")
+          continue
+      print("workspace", i, "answered")
+      answered += 1
+  if not answered and not failed:
+      failed.append("no workspace found")
+  if failed:
+      print("QUESTIONS NOT all answered:", ", ".join(failed))
+      raise SystemExit(1)
+  print("QUESTIONS all answered:", answered)
+  PY
+  ```
+
+  **The verdict is the last line and the script's own exit status.** `QUESTIONS all answered: <n>`, exit 0, is the only
+  pass, and `<n>` must be the number of workspaces in the roll check. `QUESTIONS NOT all answered`, exit 1, names each
+  other workspace by its position, or says that there is none. No `QUESTIONS` line means that the check was not made.
+  - A workspace that fails does not hide the next. Its line has the type of the error and, for an error of the database
+    or of a refused statement, at most 160 characters of its text. That text names a table or a construct of the
+    statement, no stored value. `database is locked` is no fault of the build: run the check again.
+  - **Run it on `b437c5ec` only.** It uses names inside the application that belong to this build. On another image a
+    traceback or a failed line says nothing about the site.
+  - It reads a workspace at 0037 and one at 0038 alike.
+  - It opens each database read-only, applies no migration and changes neither `app.db` nor the content of `app.db-wal`.
+    SQLite notes the reader in its lock file `app.db-shm`. Where no connection was open, it leaves an empty `app.db-wal`
+    and an `app.db-shm`, which the next connection of `web` uses, and removes when it closes as the last one.
+  - **It does not cover the rest of a pass**: the step that picks a due run, which writes, and the release check. For
+    that step the evidence is a scheduled run that starts on time, in a workspace whose schedule is on: **Runs** shows
+    its start. Where no schedule is on, an analysis that is requested by hand and starts shows the same step, without
+    the reading of the schedule. **Requesting it is the owner's step**, in the owner's own workspace, as part of the
+    validation after the roll: it writes to a workspace. Nobody else requests one.
+- **The Security check.** It only reads, and it runs before and after the roll. For each workspace, by its position, it
+  prints the schedule, who sees the Quality page and the state of the policy copy, and then its newest eight analyses
+  that have Quality inputs or a Quality calculation. `idle check` says whether the idle check visits that analysis and
+  asks GitHub for it, or why not. It prints states, counts and times, nothing of a report. It informs and has no
+  verdict:
+
+  ```sh
+  K exec -i deploy/specpulse-hosted -c web -- python -I - <<'PY'
+  from contextlib import closing
+  import json, pathlib, sqlite3
+
+  read = unread = 0
+  for i, ws in enumerate(sorted(pathlib.Path("/data/workspaces").glob("sp-*")), 1):
+      try:
+          with closing(sqlite3.connect((ws / "app.db").as_uri() + "?mode=ro", uri=True)) as db:
+              last = db.execute("SELECT max(name) FROM schema_migrations").fetchone()[0]
+              cron = db.execute("SELECT cron FROM scheduler_state WHERE id = 1").fetchone()
+              page = db.execute("SELECT mode FROM page_access WHERE page = 'quality'").fetchone()
+              now = db.execute("SELECT json FROM settings WHERE class = 'sources'").fetchone()
+              now = json.loads(now[0]) if now else {}
+              copy = ("none",)
+              if last >= "0038":
+                  copy = db.execute("SELECT state FROM release_policy_file WHERE id = 1").fetchone()
+              print("workspace", i, "schedule", "on" if cron and cron[0] else "off", "Quality page",
+                    page[0] if page else "off", "policy copy", copy[0])
+              seen = set()
+              for run, finished, past, days, manifest, first, newest, figures, job, tries, rebuilt, visit in db.execute(
+                      "SELECT r.id, r.finished_at, r.as_of, julianday('now') - julianday(r.finished_at),"
+                      " r.manifest_json, q.provenance,"
+                      " (SELECT inputs FROM quality_receipts WHERE run_id = r.id ORDER BY id DESC LIMIT 1),"
+                      " (SELECT provenance FROM quality_collections WHERE id = j.published), j.state, j.attempts,"
+                      " j.reconstructed, (SELECT next_at FROM quality_poll WHERE run_id = r.id)"
+                      " FROM runs r LEFT JOIN quality_runs q ON q.run_id = r.id"
+                      " LEFT JOIN quality_jobs j ON j.run_id = r.id"
+                      " WHERE q.run_id IS NOT NULL OR j.run_id IS NOT NULL ORDER BY r.id DESC LIMIT 8"):
+                  scan = (json.loads(newest or first or "{}").get("observations") or {}).get("scans") or {}
+                  rule = (json.loads(figures or "{}").get("scan") or {}).get("rule", "none")
+                  manifest, inputs = json.loads(manifest), json.loads(first or "{}")
+                  then = (manifest.get("settings") or {}).get("sources") or {}
+                  head = manifest.get("impl_head")
+                  why = ("as of a past date" if past else
+                         "no inputs stored" if first is None or rebuilt else
+                         "has a report of its own from CI" if inputs.get("profile") is not None else
+                         "no CI inventory" if not isinstance(inputs.get("ci"), dict) else
+                         "over 31 days old" if days is None or days > 31 else
+                         "newer analysis of the same code" if head in seen else
+                         "job not done" if job != "done" else
+                         "ended under an hour ago" if days < 1 / 24 else "")
+                  if not why:
+                      seen.add(head)
+                      why = ("repository settings changed" if any(
+                                 key in now and now[key] != then.get(key)
+                                 for key in ("impl_repo_url", "spec_repo_url", "impl_branch")) else
+                             "Quality page off" if not page or page[0] not in ("admins", "viewers") else
+                             "schedule off" if not cron or not cron[0] else "")
+                  print(" ", run, (finished or "")[:16], "| report", scan.get("state", "none"), scan.get("files", ""),
+                        scan.get("reason", ""), "| figures by", rule, "| job", job or "none", tries or 0,
+                        "| next visit", (visit or "none")[:16], "| idle check", f"no: {why}" if why else "yes")
+      except Exception as error:
+          print("workspace", i, "cannot be read:", type(error).__name__)
+          unread += 1
+          continue
+      read += 1
+  print("workspaces read:", read, "could not be read:", unread, "" if read or unread else "NO WORKSPACE FOUND")
+  raise SystemExit(1 if unread or not read else 0)
+  PY
+  ```
+
+  - **Read the last line first.** The two numbers together must be the number of workspaces in the roll check, and the
+    second must be 0. A workspace that `cannot be read` does not hide the next, and what stands above its line is not
+    all of it. With one of these, or with `NO WORKSPACE FOUND`, the script exits 1. No last line means that the check
+    was not made. Exit 0 says only that every workspace was read.
+  - **`schedule on` is the schedule that the scheduler recorded last.** It stays when the repository connection is no
+    longer ready, and it is also `on` for a stored schedule that is not valid. In both cases the idle check does not
+    run. `schedule off` stands also for a workspace that is not connected yet: nothing is recorded there.
+  - `policy copy` is `none` before the migration and `unknown` after it, and stays so.
+  - `report read` with a number of files, and `figures by scan-2`: done. The page shows a percentage for each set that
+    the scan covers at least by half.
+  - `job` is the calculation of that analysis's Quality figures: its state, then how many tries in a row failed.
+  - `report read` with `figures by none`: the report is stored, and the figures do not use it yet. The `job` says why:
+    - `none`, `queued` or `running`: it waits or runs. A pass that has nothing else to do takes it, with the schedule on
+      or off: minutes on an idle site, if the Quality page is `admins` or `viewers`. An interrupted `running` is taken
+      again too.
+    - `failed` with 1 or 2: it is tried again by itself, 30 seconds after the first failure and 60 after the second. Run
+      the check again after some minutes.
+    - `failed` with 3: **it stays so.** No idle pass tries it again, and waiting does not help. Find the run's
+      `Quality collection deferred for run <run>` lines in the web log, and give the kind of error in them to the owner
+      of #219. That log begins with the pod: a calculation that failed before the last restart has no lines there.
+      For that one an administrator retries first, as follows, and the new tries write the lines. When the cause is
+      known, or to get the lines, an administrator opens the Quality plugin under **Settings**, **Plugins**,
+      chooses **Retry failed collections** and **saves**: the button alone does nothing. That queues every failed
+      calculation of the workspace for three more tries. The save is refused while work is stopped. New inputs for that
+      analysis queue it again as well. The page keeps the figures it had, and says nothing of the failure beside them.
+    - `done`: the figures were calculated without the stored report. **This build alone does not do that. It follows a
+      time back on `2aecf021`**, which calculates a queued job and ignores the report. No idle pass repairs it. A
+      Validation refresh does for the newest analysis, if it stores something new. Tell the owner of #219.
+  - `report unreadable`: a report was found and refused, with the reason. The page says so. `figures by scan-2` stands
+    here too, and means no percentage. The idle check goes on to try other artifacts of the commit, and one that it can
+    read replaces this state.
+  - `report none`: no report is stored. By itself it is no fault of the roll. Read the end of the line first.
+  - **`idle check no`: the idle check does not look for this analysis's report, for the reason given.**
+    - `job not done` and `ended under an hour ago` pass by themselves. With `failed` and 3 tries the first one stays.
+    - `schedule off` and `Quality page off` last as long as the setting.
+    - All others are final: `as of a past date`, `no inputs stored`, `has a report of its own from CI`,
+      `no CI inventory`, `over 31 days old`, `newer analysis of the same code` and `repository settings changed`.
+      Where the schedule is on, the last one is visited every ten minutes all the same, without a request to GitHub, so
+      its `next visit` stays near.
+    - **A Validation refresh reads the report** of the workspace's newest analysis, whatever the reason, except with a
+      report of its own from CI, with changed repository settings or with the Quality page off.
+  - **`idle check yes` with `report none`: the `next visit` says how the last visit ended.** Compare it over several
+    runs of this check, some minutes apart:
+    - `none`: not visited yet. A pass visits one analysis, so this lasts minutes on an idle site. If it stays, the last
+      point of this list applies.
+    - Up to six hours ahead: the last visit finished, on this build or on `2aecf021`. An analysis that `2aecf021`
+      visited gets its first search for a report only then. **It does not prove that the commit has no report**: a
+      request that fails while the report is searched counts as finished too. The next visit tries again.
+    - Never more than ten minutes ahead: each visit is interrupted. The causes are requests that wait each time, GitHub
+      out of reach or refusing the token, a commit with more than 24 completed workflows, a CI run with more than 500
+      artifacts, or a fault in the search, which leaves no line. Tell the owner of #219.
+    - In the past, and it stays the same: no visit takes place. Other work holds the workspace, work is stopped (the
+      switch check), the repository connection is not ready, or the stored schedule is not valid. It is no fault of
+      #219.
+- **After the first analysis on the new build has ended**, count the log again and run the Security check again. The
+  writes of #201 and #202 run mainly with an analysis or a validation. The analysis must have ended as analyses of that
+  workspace end. **Where the Quality page is `admins` or `viewers`, the new analysis must be the first line of its
+  workspace in the Security check.** If it is missing, run the check again after some minutes: its Quality calculation
+  has not begun. If it says `idle check no: no inputs stored`, its Quality inputs could not be collected: the run's own
+  log has `Quality collection unavailable` with the kind of error. Tell the owner of #219. `ended under an hour ago`,
+  `job not done` and `schedule off` are right here.
+
+**At the next stop of this build** (the next roll, or the way back) start `K logs -f deploy/specpulse-hosted -c web`
+before the merge, in a terminal of its own, and keep it until it ends. No line is a clean stop. Either of these is a
+cut: note it in that PR. It is no failed roll, and the next start recovers the run that was cut:
+
+```text
+specpulse: the server did not stop within 20 s and was cut with N request(s) in flight
+specpulse: the process did not end within 20 s and was cut after the server had stopped with no request in flight
+```
+
+**Going back to `2aecf021`:**
+
+- **A re-pin is enough, also when the new pod does not stay up. It needs no restore point.** Put the old digest back in
+  the three places, and in `IMAGE` in `scripts/tests/test_specpulse_hosted_phase2.py`. Keep the runbook's switch check
+  as it is now: it reads both states. Make the idle check of the roll check first if the pod runs: this is a restart
+  too. If the pod does not stay up, Flux may still be waiting for the failed roll, for up to 20 minutes (the
+  Kustomization's `timeout`).
+- **What `2aecf021` does with a workspace at 0038:** it applies the migrations of its own that the database does not
+  have, and ignores a name it does not know. There is no check that refuses a newer database. It never reads
+  `release_policy_file`. It was run on a synthetic workspace at 0038: it started, applied nothing, left the row as it
+  was and opened the workspace. Leave 0038 in place: `b437c5ec` finds it done when it is pinned again.
+- **No row written since the roll is lost.** What #201 and #202 write is the text the older build would have written,
+  and it reads both.
+- **No workspace needs a resume first**, as in the entry for `2aecf021`: both builds have the `specpulse work` commands.
+- **The Security column.** `2aecf021` never fails on a stored scan report and never uses it. Figures that `b437c5ec`
+  published stay until that analysis is calculated again from changed inputs, and Security is then empty as before. A
+  change of the weighting keeps them. The Quality page and its API show them as before (every request answered 200,
+  nothing logged); the page of `2aecf021` leaves out the number of scanned files, and the help of its column
+  describes a policy result. One figure can come back: where the newest analysis of an iteration has a scan that
+  covers less than half of a set's files, `b437c5ec` shows no Security for the set, and `2aecf021` shows the mean of
+  the iteration's older figures again, also in the score. The stored figures do not change, and under `b437c5ec` the
+  column is empty again. Two things do not come back by themselves under `b437c5ec`:
+  - **A report that is stored but not yet calculated** (`report read`, `figures by none`, `job queued`). `2aecf021`
+    calculates it without the report, and the Security check then says `figures by none` with `job done`, as above.
+  - **A report of an analysis that got a Validation refresh under `2aecf021`.** That refresh stores new inputs, mostly
+    without the report. `b437c5ec` then looks for it at GitHub again, by the rules of the idle check and as long as CI
+    keeps the artifact.
+- One command refuses under `2aecf021` on a workspace at 0038: `specpulse history clear` exits 2 and changes nothing,
+  with `error: table release_policy_file is not classified for the history clear`. It works again under `b437c5ec`.
+- Then do the checks after the merge, on `2aecf021`, without the count of requests, the questions of the scheduler and
+  the Security check. The roll check still reads `0038_release_policy`.
+- **The restore points are for damaged data only**, by the rules of the entry for `534a11a7`: after `RESULT damage`,
+  with the app at 0, and only the database that is damaged. A restore loses everything since the copy: in a workspace
+  its runs, settings and accounts; in the identity database every sign-up, and everyone signs in again. `2aecf021`
+  leaves a restored workspace at 0037, and `b437c5ec` applies 0038 to it again. After a workspace restore, ask the
+  switch, and give the workspace a fresh Metrics MCP `overrides` entry before MCP traffic is allowed ("Secrets" at the
+  top).
+- The hosted site has no staged restore, so no image compares migration histories here. The standalone's chart does, and
+  there `2aecf021` refuses a history that names `0038_release_policy`. Never upload a hosted copy there with the old
+  image pinned.
 - `scripts/specpulse-clone/` still names `80bb608e`, as the entries above say.
 
 ## The kartra.com workspace: analyses with the standalone's keys
