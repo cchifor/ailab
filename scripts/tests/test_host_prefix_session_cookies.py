@@ -19,6 +19,10 @@ An override of any of these wins over the values checked here, so every way the 
     and runs `gitea config edit-ini --apply-env`, which writes each GITEA__<SECTION>__<KEY>[__FILE] variable
     into app.ini. Both lists are read. gitea.additionalConfigSources (more app.ini input) and
     gitea.extraEnvSourceFile (a file that container sources first) cannot be read here, so they fail when set.
+    gitea.config itself reaches app.ini the same way: the container's config_environment.sh exports each of its
+    keys as GITEA__<SECTION>__<KEY> with section and key upper-cased, as it does the preset GITEA__ variables.
+    So it is read with section and key in any case (`SESSION:` is [session], `domain:` is DOMAIN), and a key
+    given twice in different cases fails, because which value lands in app.ini then depends on export order.
   - Grafana chart 12.4.5 (in kube-prometheus-stack 86.2.3): env, envValueFrom and envRenderSecret are read, and
     so are the keys of the grafana-oauth SOPS Secret behind envFromSecret. The image's run.sh turns
     GF_<NAME>__FILE into GF_<NAME>, so that suffix is stripped first. envFromSecrets and envFromConfigMaps
@@ -90,22 +94,39 @@ def gitea_env_problems(label, envs):
     return out
 
 
+def gitea_ini(cfg):
+    """gitea.config as the chart exports it: {(SECTION, KEY): [values]}, section and key upper-cased."""
+    out = {}
+    for section, keys in (cfg or {}).items():
+        if isinstance(keys, dict):
+            for key, value in keys.items():
+                out.setdefault((str(section).upper(), str(key).upper()), []).append(value)
+    return out
+
+
 def gitea_problems(values):
     out = []
-    cfg = values["gitea"]["config"]
-    session = cfg.get("session", {})
-    security = cfg.get("security", {})
-    out += name_problems("[session] COOKIE_NAME", session.get("COOKIE_NAME"))
-    out += name_problems("[security] COOKIE_REMEMBER_NAME", security.get("COOKIE_REMEMBER_NAME"))
-    name = session.get("COOKIE_NAME")
-    if isinstance(name, str) and name == security.get("COOKIE_REMEMBER_NAME"):
+    ini = gitea_ini(values["gitea"]["config"])
+    for section, key in sorted(GITEA_WATCHED):
+        if len(ini.get((section, key), [])) > 1:
+            out.append(f"[{section.lower()}] {key} is set {len(ini[(section, key)])} times in gitea.config, in "
+                       "different cases: the chart exports each as the same GITEA__ variable, so one overwrites "
+                       "the other")
+
+    def get(section, key):
+        return ini.get((section, key), [None])[-1]
+
+    name = get("SESSION", "COOKIE_NAME")
+    out += name_problems("[session] COOKIE_NAME", name)
+    out += name_problems("[security] COOKIE_REMEMBER_NAME", get("SECURITY", "COOKIE_REMEMBER_NAME"))
+    if isinstance(name, str) and name == get("SECURITY", "COOKIE_REMEMBER_NAME"):
         out.append(f"[session] COOKIE_NAME and [security] COOKIE_REMEMBER_NAME are both {name!r}: "
                    "same host and path, so each cookie overwrites the other")
-    if session.get("COOKIE_SECURE") is not True:
-        out.append(f"[session] COOKIE_SECURE = {session.get('COOKIE_SECURE')!r}, not true")
-    if "DOMAIN" in session:
-        out.append(f"[session] DOMAIN = {session['DOMAIN']!r}: a __Host- cookie must carry no Domain")
-    out += root_path_problems("[server] ROOT_URL", cfg.get("server", {}).get("ROOT_URL"))
+    if get("SESSION", "COOKIE_SECURE") is not True:
+        out.append(f"[session] COOKIE_SECURE = {get('SESSION', 'COOKIE_SECURE')!r}, not true")
+    if ("SESSION", "DOMAIN") in ini:
+        out.append(f"[session] DOMAIN = {get('SESSION', 'DOMAIN')!r}: a __Host- cookie must carry no Domain")
+    out += root_path_problems("[server] ROOT_URL", get("SERVER", "ROOT_URL"))
     # The two env lists chart 12.7.0 gives the init-app-ini container, which applies them to app.ini.
     out += gitea_env_problems("deployment.env", (values.get("deployment") or {}).get("env"))
     out += gitea_env_problems("gitea.additionalConfigFromEnvs", values["gitea"].get("additionalConfigFromEnvs"))
@@ -214,6 +235,9 @@ class Fixtures(unittest.TestCase):
         def server(v):
             return v["gitea"]["config"].setdefault("server", {})
 
+        def config(v):
+            return v["gitea"]["config"]
+
         cases = {
             "the default session name": lambda v: session(v).update(COOKIE_NAME="i_like_gitea"),
             "no session name": lambda v: session(v).pop("COOKIE_NAME", None),
@@ -226,6 +250,14 @@ class Fixtures(unittest.TestCase):
             "a session DOMAIN": lambda v: session(v).update(DOMAIN="chifor.me"),
             "a ROOT_URL subpath": lambda v: server(v).update(ROOT_URL="https://git.chifor.me/git/"),
             "an http ROOT_URL": lambda v: server(v).update(ROOT_URL="http://git.chifor.me/"),
+            # The chart upper-cases gitea.config's section and key names when it exports them.
+            "a lower-case key": lambda v: session(v).update(domain="chifor.me"),
+            "an upper-case section": lambda v: config(v).update(SESSION={"DOMAIN": "chifor.me"}),
+            "a lower-case key beside the real one": lambda v: session(v).update(cookie_name="i_like_gitea"),
+            "an upper-case section beside the real one": lambda v: config(v).update(
+                SECURITY={"COOKIE_REMEMBER_NAME": "gitea_incredible"}),
+            "a mixed-case section and key": lambda v: config(v).update(
+                Server={"root_url": "https://git.chifor.me/git/"}),
             "an env override": env(chart_envs, "GITEA__session__DOMAIN"),
             "an env file override": env(chart_envs, "GITEA__SERVER__ROOT_URL__FILE"),
             "a deployment.env override": env(deployment_envs, "GITEA__session__DOMAIN"),
