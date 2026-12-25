@@ -120,7 +120,10 @@
     Booleans and lists are built with a `namespace`, never from a macro's OUTPUT or a list's .append(): under
     Ansible's templating (core 2.21) a macro that renders nothing does not compare equal to '', which once
     turned the ci grant into no-delete on EVERY scoped entry (caught by --check, 2026-12-01, never applied).
-    scripts/tests/test-registry-zot-ansible-render.sh renders this file under the real Ansible to catch that class. #}
+    scripts/tests/test-registry-zot-ansible-render.sh renders this file under the real Ansible to catch that class.
+    The same longest-match rule hides a SHORTER scoped pattern: an exact entry `workbricks/sandbox` would drop the
+    `workbricks/**` user's push there. So each entry also repeats every OTHER scoped user whose `<prefix>/**`
+    pattern covers it. #}
 {%- set scoped = namespace(patterns=[]) %}
 {%- for p in registry_zot_scoped_push_users %}
 {%- set scoped.patterns = scoped.patterns + ([p.repositories] if p.repositories is string else (p.repositories | list)) %}
@@ -138,14 +141,20 @@
 {%- set flag = namespace(no_delete=false) %}
 {%- for nd in registry_zot_ci_no_delete_repositories %}
 {%- if r == nd or (nd.endswith('/**') and r.startswith(nd[:-2])) %}{% set flag.no_delete = true %}{% endif %}
-{%- endfor %},
+{%- endfor %}
+{%- set cover = namespace(users=[p.user], grants=[]) %}
+{%- for q in registry_zot_scoped_push_users %}{% for qp in ([q.repositories] if q.repositories is string else q.repositories) %}
+{%- if q.user not in cover.users and qp != r and qp.endswith('/**') and r.startswith(qp[:-2]) %}
+{%- set cover.users = cover.users + [q.user] %}{% set cover.grants = cover.grants + [q] %}
+{%- endif %}
+{%- endfor %}{% endfor %},
         {{ r | to_json }}: {
           "anonymousPolicy": ["read"],
-          "policies": [{{ base_policies(flag.no_delete) }},
+          "policies": [{{ base_policies(flag.no_delete) }}{% for g in [p] + cover.grants %},
             {
-              "users": [{{ p.user | to_json }}],
+              "users": [{{ g.user | to_json }}],
               "actions": {{ (["read"] if registry_zot_read_only | bool else ["read", "create", "update"]) | to_json }}
-            }
+            }{% endfor %}
           ]
         }{% endfor %}{% endfor %}
       }{% if registry_zot_admin_group %},
