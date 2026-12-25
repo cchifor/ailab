@@ -326,6 +326,72 @@ pr_reviewer_exclude_globs:
   # refuses a mismatching file, and relay CI checks the pin and that the file holds only PSL lines
   # (scripts/public-suffix-list.ts --check). A refresh shows up in review as a one-line pin change.
   - packages/contracts/public-suffix-list.dat
+  # specpulse #168 (storage on PostgreSQL), UNTIL 2027-01-15, when this block is removed: the 54 test modules that the
+  # change ADDS and two generated JSON files, by exact path. The change is 3.1 MB, 1.4 MB of it these new test
+  # modules, so no split fits the 400 KB cap; with them left out it is six pull requests in which every production
+  # line, every edit to an existing file (tests included), every test support module (tests/*.py without the test_
+  # prefix, tests/pg_backend/), every list (tests/*.txt) and every workflow is still read. Each listed module is
+  # collected in CI: 40 by `verify` and `order`, 14 by `verify-pg` alone (not a required check, so each pull request
+  # names its job and waits for it). The JSON files are written by scripts/pg_catalogue.py and scripts/pg_manifest.py
+  # (both read), whose --check runs in tests/test_pg_import.py and tests/test_move_manifest.py. Exact paths, never a
+  # pattern: a pattern would hide a later file. Two costs until the date: this list is global, so a file of the same
+  # path at another repository's root is hidden too, and so is an EDIT to a listed file.
+  - tests/test_database_target.py
+  - tests/test_db_audit.py
+  - tests/test_dbfactory.py
+  - tests/test_dispatch.py
+  - tests/test_fts_versions.py
+  - tests/test_fulltext.py
+  - tests/test_lease_writes.py
+  - tests/test_log_secrets.py
+  - tests/test_login_incarnation.py
+  - tests/test_migrate_command.py
+  - tests/test_migrate_options.py
+  - tests/test_move_manifest.py
+  - tests/test_pg_access.py
+  - tests/test_pg_barriers.py
+  - tests/test_pg_contract.py
+  - tests/test_pg_files.py
+  - tests/test_pg_fulltext.py
+  - tests/test_pg_gate.py
+  - tests/test_pg_generation.py
+  - tests/test_pg_import.py
+  - tests/test_pg_lease.py
+  - tests/test_pg_list.py
+  - tests/test_pg_migrations.py
+  - tests/test_pg_outages.py
+  - tests/test_pg_pool.py
+  - tests/test_pg_ratchet.py
+  - tests/test_pg_runner_sql.py
+  - tests/test_pg_standbys.py
+  - tests/test_pg_start.py
+  - tests/test_pg_state.py
+  - tests/test_refusals.py
+  - tests/test_run_lease.py
+  - tests/test_run_refusal.py
+  - tests/test_sql_dates.py
+  - tests/test_sql_ports.py
+  - tests/test_sql_row_names.py
+  - tests/test_sql_sites.py
+  - tests/test_stack_secrets.py
+  - tests/test_statement_coverage.py
+  - tests/test_statement_sites.py
+  - tests/test_stop_triggers.py
+  - tests/test_store_attempt.py
+  - tests/test_store_digest.py
+  - tests/test_store_gatestats.py
+  - tests/test_store_pg.py
+  - tests/test_store_pg_interrupts.py
+  - tests/test_store_pg_migrate.py
+  - tests/test_store_pg_migrate_access.py
+  - tests/test_store_rows.py
+  - tests/test_store_schema.py
+  - tests/test_store_targets.py
+  - tests/test_store_transactions.py
+  - tests/test_unsent_calls.py
+  - tests/test_work_backends.py
+  - src/specpulse/store/pg_catalogue.json
+  - src/specpulse/store/move/customer.json
 pr_reviewer_doc_globs: []
 pr_reviewer_max_comments: 15
 pr_reviewer_max_attempts: 5
