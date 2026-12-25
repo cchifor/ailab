@@ -664,9 +664,11 @@ tests:
               summary: "The latest dump of specpulse-pg failed"
               description: >-
                 A specpulse-pg-dump Job failed after the CronJob's last success (or before its first). The older dumps are
-                untouched. Read the Job's log: its last lines name the step, and `FATAL: under 4 GiB free` means that the
-                dumps' volume is full. Run one by hand as docs/runbooks/specpulse.md, "PostgreSQL instance", says; this alert
-                clears with the next scheduled success.
+                untouched. Read the Job's log: its last lines name the step. `FATAL: under 4 GiB free` means that the
+                dumps' volume is full. `FATAL: no database here holds the application's data` means that the server is an
+                empty one: leave the dumps alone and follow "If the whole server is lost" in the runbook. Otherwise
+                run one by hand as docs/runbooks/specpulse.md, "PostgreSQL instance", says; this alert clears with the
+                next scheduled success.
       - eval_time: 30m
         alertname: SpecpulsePgDumpFailed
         exp_alerts: []
@@ -702,4 +704,22 @@ tests:
     alert_rule_test:
       - eval_time: 20m
         alertname: SpecpulsePgDumpFailed
+        exp_alerts: []
+
+  # The longest gap between two good nights: a success right at 23:00Z, then a run that starts 30 minutes late and takes its
+  # whole 2 hours, so 26.5h. Silent throughout.
+  - interval: 5m
+    name: specpulse-pg-dump - the latest that a good night can end is not reported
+    input_series:
+      - series: 'kube_cronjob_status_last_successful_time{namespace="specpulse", cronjob="specpulse-pg-dump"}'
+        values: "0+0x317 95400+0x60"
+    alert_rule_test:
+      - eval_time: 26h25m
+        alertname: SpecpulsePgDumpStale
+        exp_alerts: []
+      - eval_time: 26h30m
+        alertname: SpecpulsePgDumpStale
+        exp_alerts: []
+      - eval_time: 27h
+        alertname: SpecpulsePgDumpStale
         exp_alerts: []

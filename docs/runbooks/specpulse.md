@@ -1299,8 +1299,11 @@ admits no connection to it. The cutover is a later change.
 With a nightly dump, a loss of the instance loses up to a day of data. That is the same class as today's daily backup of
 the SQLite file.
 
-**Cutover plan, decide before the switch: the recovery point.** Nightly dumps stand for now. The two ways to lose less
-are hourly dumps and WAL archiving.
+**To do before the cutover:**
+
+- Decide the recovery point. Nightly dumps stand for now. The two ways to lose less are hourly dumps and WAL archiving.
+- Rehearse "If the whole server is lost" (below) once, on the empty instance, and correct the steps marked there.
+  Nothing uses the instance yet, so leave out what concerns the application, and drop the restored database at the end.
 
 | What | Where |
 |---|---|
@@ -1491,10 +1494,6 @@ gone. So find the database that the application uses, and restore the file with 
 9. Set the database in the application's locator in Git to the new name, and start the application.
 10. Finish with the next section. Two databases are for days, not for weeks.
 
-If the whole server is lost, the manifests make an empty one with the same roles. Restore into it in the same way, with
-the dumps from `specpulse-pg-dumps` or, if that volume is lost too, from Velero. The active database is then the one that
-the locator in Git names, whether the new server has it or not.
-
 ### Drop the old database after a restore
 
 Until this is done both databases are dumped every night, and both take room on both volumes. Drop the old one when all
@@ -1521,6 +1520,108 @@ SQL
 
 It prints `DROP DATABASE`. Anything else dropped nothing: the two names are equal, the dump does not hold the active
 database, or something is still connected to the old one. Find out what, and never add `FORCE`.
+
+### The dump refuses a server without the application's data
+
+A new server has an empty database `specpulse`. Dumped every night, it would push out every dump from before within a
+week, and each run would be a success. So the first dump that holds a database that the application was opened on
+(`sp.state.was_open`) leaves the file `/dumps/.application-data`. From then on, a run that finds no such database ends
+with this line, publishes nothing and removes nothing, and `SpecpulsePgDumpFailed` fires:
+
+```text
+FATAL: no database here holds the application's data, and earlier dumps do: nothing published, nothing removed
+```
+
+The answer is the next section. **Never remove the file to make the job green:** the dumps it protects are then the only
+copy of the data, and the job would replace them with empty ones. It goes for one reason only: the owner has decided that
+the data in all dumps is given up, for example because the site starts empty again. The dumps' volume is writable for the
+dump's own pod only, so the command borrows that:
+
+```sh
+k() { kubectl --context admin@ai -n specpulse "$@"; }
+k create job --from=cronjob/specpulse-pg-dump specpulse-pg-dump-unmark --dry-run=client -o yaml |
+  kubectl patch --local -f - --type=json -o yaml -p \
+    '[{"op":"replace","path":"/spec/template/spec/containers/0/args","value":["rm -v /dumps/.application-data"]}]' |
+  k create -f -
+```
+
+### If the whole server is lost
+
+This is the case when the volume of the one instance is gone or cannot be read. **Nothing repairs it by itself.** The
+CNPG operator makes a database (`bootstrap.initdb`) only for a new `Cluster` object. The old object is still there, Flux
+never deletes it, and there is no second instance to copy from. So the object is deleted by hand and Flux makes it again.
+Every deletion here is the cluster operator's own act, with the owner's word.
+
+Steps marked *(to verify in the rehearsal)* rest on how the CNPG operator is known to behave, and were not tried here.
+
+1. **Suspend the dump, before anything else**, and leave the dumps alone. Another field manager than kubectl's own,
+   because Flux takes back what `kubectl` wrote:
+
+   ```sh
+   k() { kubectl --context admin@ai -n specpulse "$@"; }
+   k patch cronjob specpulse-pg-dump --type=merge -p '{"spec":{"suspend":true}}' --field-manager=specpulse-runbook
+   k get cronjob specpulse-pg-dump -o jsonpath='{.spec.suspend}{"\n"}'
+   k exec deploy/specpulse-pg-dumps-holder -- sh -c 'cd /dumps && ls -d [0-9]*/COMPLETE'
+   ```
+
+   The second command prints `true`. A run that is under way is not stopped: wait until its Job has ended. Look again
+   after step 4. The third lists the complete dumps: write the newest down. `SpecpulsePgDumpStale` fires after 26 hours;
+   that is right while the dump is suspended. If the dumps' volume is lost too, bring it back from Velero first.
+
+2. Pause Flux for the layer `apps`, so that it does not make the new object while the old one is still going. This pauses
+   every application of that layer, so do not leave it so:
+
+   ```sh
+   kubectl --context admin@ai -n flux-system patch kustomization apps --type=merge -p '{"spec":{"suspend":true}}' \
+     --field-manager=specpulse-runbook
+   ```
+
+3. Delete the `Cluster` and what is left of its volume's claim. **Never `specpulse-pg-dumps`.**
+
+   ```sh
+   k delete clusters.postgresql.cnpg.io specpulse-pg
+   k delete pvc specpulse-pg-1 --ignore-not-found
+   k get clusters.postgresql.cnpg.io,pvc,secret -o name | grep specpulse-pg
+   ```
+
+   Repeat the last command until it prints these two and nothing else *(to verify in the rehearsal)*:
+   `persistentvolumeclaim/specpulse-pg-dumps` and `secret/specpulse-pg-role-app`.
+
+   - `specpulse-pg-app`, the owner's password, belongs to the `Cluster` object, so Kubernetes deletes it with the object
+     and the operator makes a new one with a **new** password *(to verify in the rehearsal)*. The dump reads it at the
+     start of each run and needs nothing. Whatever else holds a copy, such as the application's migration, needs the new
+     one. Wait until the old Secret is gone: made too early, the new `Cluster` could take over the old Secret just before
+     it is deleted.
+   - `specpulse-pg-role-app`, the application's password, belongs to its ExternalSecret. It stays, and the new server
+     gets the same password from it.
+   - The storage class keeps the old volume (`Retain`). Do not delete it before the owner agrees: it may be all there is
+     of the day since the last dump.
+
+4. Let Flux go on, and wait for the new server:
+
+   ```sh
+   kubectl --context admin@ai -n flux-system patch kustomization apps --type=merge -p '{"spec":{"suspend":false}}' \
+     --field-manager=specpulse-runbook
+   k wait --for=condition=Ready clusters.postgresql.cnpg.io/specpulse-pg --timeout=20m
+   k get cronjob specpulse-pg-dump -o jsonpath='{.spec.suspend}{"\n"}'
+   ```
+
+   Flux makes the object within 10 minutes. `NotFound` from the second command means not yet: repeat it. Then run the
+   health check above. The new server has the roles and an **empty** `specpulse`, and its instance is `specpulse-pg-1`
+   again *(to verify in the rehearsal)*. The last command must still print `true`.
+
+5. Restore from the newest complete dump, as "Restore a dump into a new database" says. The active database is the one
+   that the locator in Git names. The new server does not have it, or has only the empty `specpulse`: that is right here,
+   the dump has its file. `NEW` is again a number that no dump has.
+6. When the application runs on the restored database and its pages show the data, run a dump by hand (above; it works
+   while the CronJob is suspended). It must end with `DUMP_OK` and hold the new name. Then drop the empty `specpulse`
+   as "Drop the old database after a restore" says.
+7. Only now resume the dump. The second command prints `false`:
+
+   ```sh
+   k patch cronjob specpulse-pg-dump --type=merge -p '{"spec":{"suspend":false}}' --field-manager=specpulse-runbook
+   k get cronjob specpulse-pg-dump -o jsonpath='{.spec.suspend}{"\n"}'
+   ```
 
 ## Preflight counts before the PostgreSQL design is fixed
 

@@ -280,8 +280,8 @@ spec:
         # The pair of OpenBaoSnapshotStale and OpenBaoSnapshotFailed above, for the only way back from a loss of that
         # one-instance database. One difference: "never succeeded" is counted from the CronJob's creation, as
         # TalosNodeFstrimNotSucceeding does, and not by absent(), which would fire 30 minutes after the merge of a new
-        # instance. The first 23:00Z is at most 24h after the creation and the run ends within 2.5h (its deadline), which
-        # is the 26h plus the 30m below. A CronJob that does not exist raises nothing.
+        # instance. The first 23:00Z is at most 24h after the creation. A run starts at most 30 minutes late and ends
+        # within 2h, so 26.5h after the creation it is over: the 26h plus the 30m below. A CronJob that does not exist raises nothing.
         - alert: SpecpulsePgDumpStale
           expr: |
             (time() - kube_cronjob_status_last_successful_time{namespace="specpulse", cronjob="specpulse-pg-dump"}) > 93600
@@ -316,9 +316,11 @@ spec:
             summary: "The latest dump of specpulse-pg failed"
             description: >-
               A specpulse-pg-dump Job failed after the CronJob's last success (or before its first). The older dumps are
-              untouched. Read the Job's log: its last lines name the step, and `FATAL: under 4 GiB free` means that the
-              dumps' volume is full. Run one by hand as docs/runbooks/specpulse.md, "PostgreSQL instance", says; this alert
-              clears with the next scheduled success.
+              untouched. Read the Job's log: its last lines name the step. `FATAL: under 4 GiB free` means that the
+              dumps' volume is full. `FATAL: no database here holds the application's data` means that the server is an
+              empty one: leave the dumps alone and follow "If the whole server is lost" in the runbook. Otherwise run
+              one by hand as docs/runbooks/specpulse.md, "PostgreSQL instance", says; this alert clears with the next
+              scheduled success.
         # ── versitygw round-trip probe (W4) ────────────────────────────────────────────────────────
         # These two alerts exist because on 2026-09-08 versitygw was unusable for ~4.5h and NOTHING
         # said so. The first alert of the whole incident was GiteaForgeDown, 1.5h in — a downstream

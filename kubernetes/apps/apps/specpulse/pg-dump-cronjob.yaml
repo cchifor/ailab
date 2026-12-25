@@ -95,13 +95,15 @@ spec:
   # must find the night's dump on the volume.
   schedule: "0 23 * * *"
   concurrencyPolicy: Forbid
-  startingDeadlineSeconds: 3600
+  # Over before Velero comes at 02:00, or it copies the volume without this night's dump: a start is at most 30 minutes
+  # late (23:30), and a run, its retry included, ends after 2 hours: 01:30 at the latest.
+  startingDeadlineSeconds: 1800
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3
   jobTemplate:
     spec:
       backoffLimit: 1
-      activeDeadlineSeconds: 9000 # 2.5 h: over by 01:30. The sweep below (8 h) must stay longer than this.
+      activeDeadlineSeconds: 7200 # see above. The sweep below (8 h) must stay longer than this.
       template:
         metadata:
           labels:
@@ -137,6 +139,7 @@ spec:
                   set -euo pipefail
                   umask 077
                   KEEP=7
+                  SEEN=/dumps/.application-data
                   STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
                   STAGE="/dumps/.staging-${STAMP}"
                   FINAL="/dumps/${STAMP}"
@@ -150,6 +153,35 @@ spec:
                     done | sort
                   }
                   free_mb() { df -Pm /dumps | awk 'NR==2{print $4}'; }
+                  sql() { psql -XAtq -v ON_ERROR_STOP=1 "$@" < /dev/null; }
+
+                  # Every database that this role owns, asked from the server: a restore makes one with a new name, and
+                  # it must be in the next dump without an edit here.
+                  NAMES="$(sql -c "select datname from pg_database
+                    where datallowconn and not datistemplate and pg_get_userbyid(datdba) = current_user
+                    order by 1")"
+                  if [ -z "$NAMES" ]; then echo "FATAL: no database to dump"; exit 1; fi
+
+                  # A server that replaced a lost one has an EMPTY database. Dumped every night, it would push out every
+                  # dump that holds data, each time as a success. So once a dump held the application's data, a run that
+                  # finds none stops here, before anything is removed or published.
+                  # The sign is sp.state.was_open: the application sets it when a database is opened for its writes, it
+                  # stays for the life of the data, and a restored dump brings it along. That sp.state exists is not
+                  # enough: the application's `migrate` makes it, with its row, in an empty database too.
+                  WITH_DATA=""
+                  while IFS= read -r db; do
+                    case "$db" in *[!A-Za-z0-9_-]*) echo "FATAL: unsafe database name"; exit 1 ;; esac
+                    # An assignment, not a test: a query that fails must end the run.
+                    is="$(sql -d "$db" -c "select to_regclass('sp.state') is not null")"
+                    if [ "$is" = t ]; then
+                      is="$(sql -d "$db" -c "select exists (select from sp.state where was_open)")"
+                    fi
+                    if [ "$is" = t ]; then WITH_DATA="$db"; fi
+                  done <<< "$NAMES"
+                  if [ -e "$SEEN" ] && [ -z "$WITH_DATA" ]; then
+                    echo "FATAL: no database here holds the application's data, and earlier dumps do: nothing published, nothing removed"
+                    exit 1
+                  fi
 
                   # Before the space check: what a killed run left could fail that check for ever.
                   find /dumps -maxdepth 1 -name '.staging-*' -type d -mmin +480 -exec rm -rf {} +
@@ -175,20 +207,12 @@ spec:
                   # Roles and their settings. No password is in it, which also is why no superuser is needed.
                   pg_dumpall --globals-only --no-role-passwords > "$STAGE/globals.sql"
 
-                  # Every database that this role owns, asked from the server: a restore makes one with a new name, and
-                  # it must be in the next dump without an edit here.
-                  psql -XAtq -v ON_ERROR_STOP=1 -c "select datname from pg_database
-                    where datallowconn and not datistemplate and pg_get_userbyid(datdba) = current_user
-                    order by 1" > "$STAGE/.names"
-                  if [ ! -s "$STAGE/.names" ]; then echo "FATAL: no database to dump"; exit 1; fi
                   while IFS= read -r db; do
-                    case "$db" in *[!A-Za-z0-9_-]*) echo "FATAL: unsafe database name"; exit 1 ;; esac
                     pg_dump -Fc -d "$db" -f "$STAGE/$db.dump" < /dev/null
                     # Reads the table of contents only. The proof of a dump is a restore (the runbook).
                     pg_restore --list "$STAGE/$db.dump" > "$STAGE/$db.toc"
                     echo "    $db: $(stat -c %s "$STAGE/$db.dump") bytes, $(wc -l < "$STAGE/$db.toc") entries"
-                  done < "$STAGE/.names"
-                  rm "$STAGE/.names"
+                  done <<< "$NAMES"
 
                   # Publish: checksums, the marker, then one rename.
                   ( cd "$STAGE" && sha256sum ./*.dump ./globals.sql > SHA256SUMS )
@@ -196,6 +220,8 @@ spec:
                   sync
                   mv -T "$STAGE" "$FINAL"
                   STAGE=""
+                  # Before the prune. The runbook says when this file may go.
+                  if [ -n "$WITH_DATA" ] && [ ! -e "$SEEN" ]; then echo "$FINAL $WITH_DATA" > "$SEEN"; fi
                   sync
 
                   # Only now, and only complete dumps count and go.
