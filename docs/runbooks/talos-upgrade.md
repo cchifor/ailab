@@ -315,8 +315,8 @@ is the node's running version: `talosctl-1142.exe` for hop 1, a v1.14.9 client f
   on the QNAP since 2026-11-20, but its cloud-init drive stays on `local-lvm` (ADR 0043).
 
 **Per-hop gates, after each hop, in order.** The node stays cordoned through them, after hop 1 and after
-hop 2. Gates 1-6 need no Pod on the node; only the runsc smoke (gate 7) runs one. Nothing uncordons the
-node between the hops.
+hop 2, until gate 7, after the lift (below). Gates 1-6 need no Pod on the node; only the runsc smoke
+(gate 7) runs one. Nothing uncordons the node between the hops.
 - **Gate 7 runs once, after hop 2 and after the lift PR.** Nothing runs on gVisor 20260831.0, so after
   hop 1 the gates are 1-6 and 8 (and the hold refuses every `relay-gvisor` Pod then anyway).
 - After hop 2, gates 1-6 are also confirmed from a second place, dsh: its in-cluster kubectl
@@ -392,13 +392,35 @@ kube-system/flux-system exemption is blast-radius protection for Cilium and Flux
     (`kubectl --context admin@ai -n default wait --for=jsonpath='{.status.phase}'=Succeeded pod/runsc-smoke --timeout=180s`).
     Its log shows the gVisor dmesg banner, `Starting gVisor...`, and gVisor's own kernel release,
     `4.4.0`, not the host's 7.3.10.
-  - A Pod stuck in `ContainerCreating` with a sandbox error is a runsc failure: stop and roll back.
+  - A Pod stuck in `ContainerCreating` with a sandbox error is a runsc failure: stop, and follow the gate 7
+    failure path below.
   - Delete it afterwards: `kubectl --context admin@ai -n default delete pod runsc-smoke`.
 
-**A gate 7 failure: cordon again, then `talosctl -n 192.168.0.52 rollback`** (below), to v1.14.9 and its
-gVisor 20260831.0. The node keeps the cordon until the hold is back: a PR that re-adds it (a revert of the
-lift PR) and sets `relay_worker_talos_version` to v1.14.9, what then runs. The `gvisor` pin needs no
-change: it names only the fixed build.
+**A gate 7 failure: the hold comes back BEFORE the rollback.** The cordon alone protects nothing here:
+- the hold is CREATE-only, so a `relay-gvisor` Pod admitted while it was lifted stays admitted;
+- a Pod bound to the node restarts after the rollback's reboot, on whatever gVisor the node then runs;
+- a Pod that tolerates `node.kubernetes.io/unschedulable` (the plain smoke Pod above does) still lands on a
+  cordoned node.
+
+So, in this order:
+1. **Cordon relay-worker-1 again at once, and STAY on v1.15.0.** It runs the fixed gVisor 20261207.1, so it
+   is safe cordoned: there is no reason to roll back early.
+2. **Restore the hold first.** Merge the revert of the lift PR through the bots. That revert PR also sets
+   `relay_worker_talos_version` to v1.14.9, what the node runs after step 4: the drop lands in the revert
+   itself, not in a later PR (a plain revert would give v1.14.2, which the node no longer runs), and no
+   tofu apply runs between that merge and the rollback. Once Flux applies it, confirm that the policy and
+   its binding exist
+   (`kubectl --context admin@ai get validatingadmissionpolicy,validatingadmissionpolicybinding relay-gvisor-unpatched-hold`
+   lists both), and that a server-side dry-run create of the `runsc-smoke` Pod above, in `default`, is
+   DENIED with the ailab#2700 message (`kubectl --context admin@ai create --dry-run=server -f runsc-smoke.yaml`).
+3. **Then delete every Pod with `runtimeClassName: relay-gvisor`, in ALL namespaces, Pending included.**
+   With the hold back, their controllers can no longer recreate them. List them with
+   `kubectl --context admin@ai get pods -A -o jsonpath='{range .items[?(@.spec.runtimeClassName=="relay-gvisor")]}{.metadata.namespace}{" "}{.metadata.name}{" "}{.status.phase}{"\n"}{end}'`,
+   delete each, and re-read until the list is empty.
+4. **Only then roll back:** `talosctl -n 192.168.0.52 rollback` (below), to v1.14.9 and its unpatched gVisor
+   20260831.0, now held. Before any later uncordon, run step 3's read again: no `relay-gvisor` Pod exists.
+
+The `gvisor` pin needs no change: it names only the fixed build.
 
 **The uncordon comes after the lift**, and only then: `kubectl --context admin@ai uncordon relay-worker-1`.
 With the plain Pod it follows gate 7's pass; with Relay's re-qualification it is the step just before it.
@@ -407,6 +429,10 @@ With the plain Pod it follows gate 7's pass; with Relay's re-qualification it is
 - Cilium not Ready on kernel 7.3 (v1.15.0 ships Linux 7.3.10; v1.14.9 keeps 6.18.70);
 - runsc or KVM failing;
 - etcd fsync alerts.
+
+Before the lift the hold is still in place, so the rollback can follow at once. After the lift, any rollback
+from v1.15.0 takes the gate 7 failure path above: the hold back, every `relay-gvisor` Pod gone, then the
+rollback.
 
 **Rollback is a raw `talosctl -n 192.168.0.52 rollback`**, with the client of the version the node runs,
 because the wrapper refuses downgrades. Talos reboots into the other A/B slot, the version before the
@@ -426,28 +452,33 @@ passes SELinux labels to every runtime, and gVisor pods fail to start (Talos 1.1
   dirty data: pulls after hop 2 are slower and add I/O on the NVMe cp3 shares, hence gate 8.
 
 **The upgrade is recorded in two PRs.** The lift PR (above, after gates 1-6) carries
-`relay_worker_talos_version = "v1.15.0"` (`agent-nodes/variables.tf`). After gate 7 passes, one follow-up
-PR records the rest:
-- the docs pins: the `talos-schematics.yaml` comment, [relay-worker-capacity.md](relay-worker-capacity.md),
-  `docs/relay-workers/runtime-pins.json`, `docs/relay-workers/ailab-binding.example.json`, and the
-  `CLAUDE.md` talosctl line and inventory row.
+`relay_worker_talos_version = "v1.15.0"` (`agent-nodes/variables.tf`). The image's sha256 values and the
+tofu plan and apply below belong to the lift PR too: they are recorded on it after its merge, once the
+image is staged from a sound host. After gate 7 passes, one follow-up PR moves the docs pins, and nothing
+else: the `talos-schematics.yaml` comment, [relay-worker-capacity.md](relay-worker-capacity.md),
+`docs/relay-workers/runtime-pins.json`, `docs/relay-workers/ailab-binding.example.json`, and the
+`CLAUDE.md` talosctl line and inventory row.
 
-**Stage the v1.15.0 relay-workers image before that bump, or with it.** The bump also moves
-`local.relay_worker_image`, the file that a new relay worker or a re-create of vmid 4304 imports, to
+**Staging the v1.15.0 relay-workers image is NOT a lift precondition.** The lift PR bumps the variable in
+code only. The bump also moves `local.relay_worker_image`, the file that a new relay worker or a re-create
+of vmid 4304 imports, to
 `talos-v1.15.0-relay-workers-8e8827b5b91420728f8415f3dc200fbf23b425ec07bf27cdc92a676367ee9edf.raw`.
+Staging that file and the tofu apply happen later, from a host with sound memory (tofu applies are barred
+from this workstation). **Do not reset or reinstall relay-worker-1 until that apply has run.**
 - Stage it in ai-node3's `local:import` (`/var/lib/vz/import/`) by the image-staging procedure in
   [relay-worker-capacity.md](relay-worker-capacity.md), with the v1.15.0 source
   `https://factory.talos.dev/image/8e8827b5b91420728f8415f3dc200fbf23b425ec07bf27cdc92a676367ee9edf/v1.15.0/nocloud-amd64.raw.xz`:
   download to a unique temporary name on ai-node3, check the download's sha256 against the factory
   artifact, decompress, then rename atomically onto the destination. Never overwrite an existing
-  destination without comparing digests. Record both sha256 values in the follow-up PR.
+  destination without comparing digests. Record both sha256 values on the lift PR (a comment: staging
+  follows its merge).
 - Not from this workstation, whose RAM is suspected of flipping bit 44: from a host with sound memory,
   or by IaC applied from one. The download, the digest check and the decompression run on ai-node3 itself.
 - **A re-create waits for the staged file.** `ignore_changes` on `disk[0].import_from` hides the new name
   from the plan, so no plan shows that the file is missing. Do not re-create vmid 4304 or add a relay
   worker until the file is staged and its sha256 checked on ai-node3.
 
-The tofu apply of that PR waits for a host with sound memory: the plan, the rendered-vs-live diff for
+The tofu apply of the lift PR waits for a host with sound memory: the plan, the rendered-vs-live diff for
 every node, then the apply ("Tofu after an upgrade" above). Its plan shows one in-place change, to
 `talos_machine_configuration_apply.relay_worker["relay-worker-1"]` (the installer image), plus one output
 change: `relay_worker_vms.staged_image` moves to the v1.15.0 file name. Anything more is a stop.

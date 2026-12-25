@@ -22,6 +22,10 @@
 # extensions.talos.dev/gvisor=20261207.1, and its gates 1-6 have passed and were confirmed from a second
 # place (dsh); Flux prunes it. Gate 7, the runsc smoke, runs after the lift
 # (docs/runbooks/talos-upgrade.md). Running Pods are not affected.
+# A gate 7 failure restores this file FIRST (a revert of the lift PR, through the bots), while the node
+# stays cordoned on v1.15.0; then every relay-gvisor Pod is deleted, in all namespaces, Pending included
+# (CREATE only: Pods admitted during the lift stay admitted); only then is the node rolled back to
+# v1.14.9.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
