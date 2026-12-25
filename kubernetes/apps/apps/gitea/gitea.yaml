@@ -159,8 +159,20 @@ spec:
           NAME: gitea
           USER: gitea
           SSL_MODE: disable # in-cluster; PASSWD injected via GITEA__database__PASSWD (see envs above)
+        # __Host- cookie names, so no other chifor.me host can plant or shadow them: browser script on an App host
+        # (<app>.c1.sandbox.chifor.me) can set Domain=chifor.me cookies, and Gitea reads the first cookie of the
+        # name it is sent (workbricks#723). A browser keeps a __Host- cookie only when it is Secure, Path=/ and
+        # has no Domain, and refuses to store one with a Domain. In 28.4.0 every Gitea cookie takes its path,
+        # domain and Secure flag from this section (modules/web/middleware/cookie.go SetSiteCookie, and the
+        # session middleware's options in routers/common/middleware.go). The path is ROOT_URL's path, and "/"
+        # when it has none, so ROOT_URL must keep no subpath and [session] DOMAIN must stay unset;
+        # scripts/tests/test_host_prefix_session_cookies.py holds both. COOKIE_SECURE is explicit even though
+        # an https ROOT_URL already defaults it to true. The remember-me cookie is [security]
+        # COOKIE_REMEMBER_NAME below. Renaming either signs every browser out once.
         session:
           PROVIDER: memory
+          COOKIE_NAME: __Host-i_like_gitea
+          COOKIE_SECURE: true
         cache:
           ADAPTER: memory
         queue:
@@ -195,6 +207,10 @@ spec:
         security:
           EGRESS_MODE: lax
           ALLOWED_HOST_LIST: "192.168.0.0/24, 10.96.0.0/12"
+          # The remember-me (long-term sign-in) cookie, prefixed for the reason given at [session] above: the
+          # sign-in page signs a signed-out browser in from it, so a planted one would sign that browser in as
+          # the planter's account.
+          COOKIE_REMEMBER_NAME: __Host-gitea_incredible
         # Periodic `git gc` on every repository. OFF by default in Gitea, and the cost of leaving it
         # off is paid on every clone: CI fetches this forge constantly (5 runners, many jobs each), and
         # each fetch runs git-upload-pack, which must search every pack and loose object in the repo.
