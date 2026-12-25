@@ -25,8 +25,9 @@
 # may write make OTHER controllers act (gateway attachment, Service exposure, legacy SA-token
 # Secrets, monitor namespace selectors, ClusterSecretStore reads); cell-admission-guards.yaml closes
 # those paths, and certificate-issuer-guard.yaml the certificate one.
-# Additions are requested in the cell's operator-requests.md and reviewed here (stage 5 will ask for
-# the sandbox runtime's agents.x-k8s.io kinds).
+# Additions are requested in the cell's operator-requests.md and reviewed here. The sandbox runtime's
+# kinds (agents.x-k8s.io sandboxes, the cilium.io cell-default-deny read, pods/log, pods/proxy) are NOT
+# in this ClusterRole: they are a Role in workbricks-c1-sandbox only (sandbox-runtime-rbac.yaml).
 apiVersion: v1
 kind: ServiceAccount
 metadata:

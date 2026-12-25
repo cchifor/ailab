@@ -9,7 +9,7 @@ DNS and GitOps change, is requested by the Workbricks team in their `operator-re
 | --- | --- | --- |
 | OR-1, OR-2 | Sandbox runtime labels + user namespaces on the kata/gVisor nodes | `kubernetes/infra/agent-nodes/talos.tf`, `docs/runbooks/agent-nodes.md` § Sandbox runtime nodes |
 | OR-1 | RuntimeClasses `kata`/`gvisor` select `ailab.io/runtime-*` | `kubernetes/apps/infrastructure/agentforge-runtimeclasses/` |
-| Base sandbox release | agent-sandbox v1.0.7, core only (the Sandbox CRD and its controller, through zot by digest); the controller reads cluster-wide but writes only in `workbricks-c1-sandbox` (leader election in `agent-sandbox-system`); VAP `agent-sandbox-placement`: a Sandbox only in `workbricks-c1-sandbox`, only on `gvisor`, no `nodeName`, no PVC data source; VAP `agent-sandbox-no-volume-sources`: no PVC in `workbricks-c1-sandbox` sets `dataSource`/`dataSourceRef`; the CRD and both policies are prune-disabled (ADR 0050). **The policies are their own unit, `agent-sandbox-admission`**, applied first; `agent-sandbox` `dependsOn` it (and `workbricks-c1-operator`, which owns the namespace), so they enforce before the Sandbox CRD exists. Host-level pod fields (`hostPath`, `hostNetwork`, `hostPID`/`hostIPC`, privileged) are refused by the namespace's Pod Security `restricted` (OR-5) when the controller creates the Pod. **`agent-sandbox` ships suspended:** the operator runs `just registry -e registry_zot_config_allow_restart=true`, checks the pinned digest answers 200 through the mirror (ADR 0050, Rollout), then drops `suspend: true` in a reviewed PR. **Depends on #2677**, the cell's Sandbox RBAC (Role `workbricks-c1-sandbox-runtime` in `workbricks-c1-sandbox`): the cell is activated by that reviewed unsuspend after both merge, and is operational only once "Before the cell is operational" below passes | `clusters/ai/agent-sandbox-admission.yaml`, `clusters/ai/agent-sandbox.yaml`, `infrastructure/agent-sandbox-admission/`, `infrastructure/agent-sandbox/` |
+| Base sandbox release | agent-sandbox v1.0.7, core only (the Sandbox CRD and its controller, through zot by digest); the controller reads cluster-wide but writes only in `workbricks-c1-sandbox` (leader election in `agent-sandbox-system`); VAP `agent-sandbox-placement`: a Sandbox only in `workbricks-c1-sandbox`, only on `gvisor`, no `nodeName`, no PVC data source; VAP `agent-sandbox-no-volume-sources`: no PVC in `workbricks-c1-sandbox` sets `dataSource`/`dataSourceRef`; the CRD and both policies are prune-disabled (ADR 0050). **The policies are their own unit, `agent-sandbox-admission`**, applied first; `agent-sandbox` `dependsOn` it (and `workbricks-c1-operator`, which owns the namespace), so they enforce before the Sandbox CRD exists. Host-level pod fields (`hostPath`, `hostNetwork`, `hostPID`/`hostIPC`, privileged) are refused by the namespace's Pod Security `restricted` (OR-5) when the controller creates the Pod. **`agent-sandbox` shipped suspended** and was unsuspended in #2686 once the operator had run `just registry -e registry_zot_config_allow_restart=true`, and checked the pinned digest answers 200 through the mirror (ADR 0050, Rollout). **Depends on #2677**, the cell's Sandbox RBAC (Role `workbricks-c1-sandbox-runtime` in `workbricks-c1-sandbox`): the cell is activated by that reviewed unsuspend after both merge, and is operational only once "Before the cell is operational" below passes | `clusters/ai/agent-sandbox-admission.yaml`, `clusters/ai/agent-sandbox.yaml`, `infrastructure/agent-sandbox-admission/`, `infrastructure/agent-sandbox/` |
 | OR-4 | `system:auth-delegator` for `workbricks-c1/gatekeeper` (TokenReview) | `infrastructure/workbricks-c1-operator/gatekeeper-auth-delegator.yaml` |
 | OR-5 | Namespaces `workbricks-c1`, `-data`, `-sandbox` (PSA `restricted`, prune disabled) + `compute` quotas | `infrastructure/workbricks-c1-operator/` |
 | OR-6 | PriorityClass `workbricks-low` (500, `Never`) + a `priority-guard` quota refusing any other class | same |
@@ -19,12 +19,14 @@ DNS and GitOps change, is requested by the Workbricks team in their `operator-re
 | OR-10 | ConfigMap `openbao-ca` (the public ailab root CA) in `workbricks-c1` and `-data`, for the cell's SecretStores | `infrastructure/workbricks-c1-operator/` |
 | OR-11 | The cell's own Flux unit `workbricks-c1` (cchifor/workbricks, `deploy/cells/c1`, `main`), **suspended** until that path exists; read-only deploy key (Gitea key id 73, the same key as id 72 before the 2026-10-24 recreate) | `clusters/ai/workbricks-c1.yaml`, `clusters/ai/workbricks-c1-git-auth.yaml`, `workbricks-c1-bootstrap/` |
 | OR-11 | Its identity `flux-system/workbricks-c1-reconciler`: ClusterRole `workbricks-c1-deployer` bound by RoleBindings in the 3 namespaces only (no `escalate`/`bind`) | `infrastructure/workbricks-c1-operator/reconciler-rbac.yaml` |
+| Base sandbox release | The reconciler's sandbox-runtime kinds, in `workbricks-c1-sandbox` only: Role `workbricks-c1-sandbox-runtime` (`agents.x-k8s.io` sandboxes, `cilium.io` ciliumnetworkpolicies `get` on `cell-default-deny` only, `pods/log` get, `pods/proxy` create; no write verb on any `cilium.io` kind, so the operator-owned default deny cannot be deleted or overridden by the cell); **all the cell's CiliumNetworkPolicies are operator-owned**: `cell-default-deny` (workbricks-c1-sandbox, selects every endpoint, empty ingress and egress rules), `sandbox-kube-apiserver` (workbricks-c1, the sandbox service's egress to the kube-apiserver entity on 6443/443) and `kube-apiserver` (workbricks-c1-data, the same for every pod there); the cell's deployment carries none, so the sandbox chart's instance Role is created without `escalate`; and ClusterRole `workbricks-c1-sandbox-cluster-reader` for `workbricks-c1/sandbox` (runtimeclasses `kata`/`gvisor` get, nodes get/list), replacing the chart's ClusterRole. Pinned by `scripts/tests/test_workbricks_c1_rbac.py` | `infrastructure/workbricks-c1-operator/sandbox-runtime-rbac.yaml`, `infrastructure/workbricks-c1-operator/cilium-policies.yaml` |
 | OR-8/11 | VAP `workbricks-c1-certificate-issuer`: Certificates/CertificateRequests in the cell only from ClusterIssuer `letsencrypt-workbricks-c1` (not created yet, so none at all today) | `infrastructure/workbricks-c1-operator/certificate-issuer-guard.yaml` |
 | OR-11 | VAPs `workbricks-c1-{gateway-attachment,service-exposure,no-sa-token-secrets,scrape-scope,secret-store-scope,operator-owned}`: the paths other controllers would carry outside the cell | `infrastructure/workbricks-c1-operator/cell-admission-guards.yaml` |
 | OR-12 | zot push user `workbricks-ci` (`workbricks/**`, no delete); Actions secrets on `cchifor/workbricks` | `ansible/roles/registry_zot/defaults/main.yml`, `docs/runbooks/registry-cache.md` |
 | ADR 0051 | Image signing, vault side: transit keys `workbricks-c1-image` and `-standby` (the Job logs both public keys), k8s-auth roles `workbricks-c1-image-signer` (SA `workbricks-image-signer`, audience `openbao-workbricks-image-signer`) and `workbricks-release-secrets` (KV `af/workbricks/release/*`) | `infrastructure/security/openbao/workbricks-c1-provision-job.yaml` |
 | ADR 0051 | Namespace `workbricks-release` for the image signer Job: PSA `restricted`, default deny, no `workbricks/cell` label; VAPs `workbricks-release-{workloads,tokens,no-sa-token-secrets,secret-stores}` decide who may run pods, mint tokens or define secret stores there. **Cluster-wide:** `workbricks-release-secret-stores` also lets only Flux create a ClusterSecretStore or ClusterGenerator anywhere in the cluster (none existed when it merged); a future one from helm-controller, an operator or an impersonating Kustomization is refused until the policy says otherwise | `infrastructure/workbricks-release/`, `clusters/ai/workbricks-release.yaml` |
 | OR-13 | Cilium socket LB pinned off | `kubernetes/infra/bootstrap/cilium-values.yaml` |
+| interim | `*.c1.sandbox.chifor.me` reaches `sandbox-router` (`workbricks-c1`, 8080) through the edge proxy: the LAN admin tier only, no public record, cookies dropped both ways, until a cell Gateway replaces it. The cell's default-deny must admit `edge/edge-proxy` (`app.kubernetes.io/name: edge-proxy`) to the router's 8080 | `kubernetes/edge/hostnames.yaml` `sandbox-c1-apps`, `docs/runbooks/edge-ingress.md` § Workbricks Apps |
 
 **Broken since 2026-10-24 (OR-11 deploy key, OR-12 Actions secrets):** `cchifor/workbricks` was recreated, and
 both stayed on the renamed `cchifor/workbricks-old`, so `GitRepository` `workbricks-c1` is `Ready=False`. Fix steps:
@@ -82,6 +84,18 @@ $K auth can-i create deployments -n workbricks-c1 --as=$R             # yes
 $K auth can-i create deployments -n default --as=$R                   # no
 $K auth can-i update resourcequotas -n workbricks-c1 --as=$R          # no
 $K auth can-i escalate roles -n workbricks-c1 --as=$R                 # no
+$K auth can-i create sandboxes.agents.x-k8s.io -n workbricks-c1-sandbox --as=$R  # yes
+$K auth can-i create sandboxes.agents.x-k8s.io -n workbricks-c1 --as=$R          # no
+$K auth can-i create pods --subresource=proxy -n workbricks-c1-sandbox --as=$R   # yes
+$K auth can-i get ciliumnetworkpolicies.cilium.io/cell-default-deny -n workbricks-c1-sandbox --as=$R     # yes
+$K auth can-i delete ciliumnetworkpolicies.cilium.io/cell-default-deny -n workbricks-c1-sandbox --as=$R  # no
+$K auth can-i create ciliumnetworkpolicies.cilium.io -n workbricks-c1-sandbox --as=$R                   # no
+for ns in workbricks-c1 workbricks-c1-data workbricks-c1-sandbox; do for v in create patch delete; do $K auth can-i $v ciliumnetworkpolicies.cilium.io -n $ns --as=$R; done; done  # no x9
+$K get ciliumnetworkpolicies -A -l workbricks/cell=c1    # cell-default-deny, sandbox-kube-apiserver, kube-apiserver
+S=system:serviceaccount:workbricks-c1:sandbox
+$K auth can-i list nodes --as=$S                                       # yes
+$K auth can-i get runtimeclasses.node.k8s.io/gvisor --as=$S            # yes
+$K auth can-i get runtimeclasses.node.k8s.io/relay-gvisor --as=$S      # no
 # ADR 0051: the image keys' public keys (PEM, public), from the provision Job's last run
 $K -n openbao logs job/openbao-workbricks-c1-provision | sed -n '/^--- public keys of workbricks-c1-image/,/^--- end public keys/p'
 $K -n workbricks-release create token workbricks-image-signer          # refused by workbricks-release-tokens
@@ -94,7 +108,12 @@ The Sandbox runtime counts as operational only when all three steps pass, in thi
 `$K` is the one from Verify. Each probe is a server-side dry run, so nothing is created.
 
 1. **Before `agent-sandbox` is unsuspended:** the admission unit is Ready, both bindings exist, and a
-   snapshot-restore PVC in the instance namespace is refused. This probe needs no CRD.
+   snapshot-restore PVC in the instance namespace is refused. This probe needs no CRD. Passed on 2026-12-25
+   at 16:55:54Z (main 3e9ce9c4): the snapshot-restore and the clone PVC were both denied by
+   `agent-sandbox-no-volume-sources`. The control, a plain PVC, is refused by the namespace's quota
+   (`persistentvolumeclaims: 0`, `requests.storage: 0`), and that is by design: a Workbricks instance is
+   ephemeral, with a read-only root filesystem and a bounded `ephemeral-storage` limit, and asks for no volume.
+   A change that gives Sandboxes volumes needs a reviewed quota change first.
 2. **After the unsuspend** (the CRD now exists, and the policies were enforcing before it appeared): one
    valid Sandbox is admitted, and each forbidden one is refused.
 3. **The cell's identities reach Sandboxes in `workbricks-c1-sandbox` only.** Every line must print `ok`.
@@ -193,7 +212,8 @@ cannot read the copy's metadata fails rather than overwrite a document it did no
 - **Certificates.** `workbricks-c1-certificate-issuer` refuses any Certificate or CertificateRequest
   in a namespace labelled `workbricks/cell=c1` unless it names ClusterIssuer
   `letsencrypt-workbricks-c1` (any creator, cert-manager's shims included). That issuer does not
-  exist yet; public TLS for the cell is planned at Cloudflare's edge, like strive.place.
+  exist yet; public TLS for the cell is planned at Cloudflare's edge, like strive.place. The interim LAN route's
+  certificate, `*.c1.sandbox.chifor.me`, is the edge proxy's (`edge/sandbox-c1`), outside the cell.
 - **Retiring the cell** is explicit: delete its Flux unit, remove its deploy key from
   cchifor/workbricks, export its data, then
   `kubectl delete ns workbricks-c1 workbricks-c1-data workbricks-c1-sandbox`. Removing

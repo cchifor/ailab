@@ -53,7 +53,7 @@ spec:
           # or digest as its own PR, and a person merges it in a quiet window, because the merge restarts Keycloak
           # (one replica, Recreate). The same rule keeps it out of every other postgres group, so its tag and digest
           # need not match the relay postgres clients'.
-          image: docker.io/library/postgres:17.12-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+          image: docker.io/library/postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
           command:
             - sh
             - -c
