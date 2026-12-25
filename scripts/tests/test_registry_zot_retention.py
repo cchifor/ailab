@@ -304,9 +304,13 @@ class RegistryZotScopedPushAccessTest(unittest.TestCase):
                 entry = self.repos[pattern]
                 self.assertEqual(entry["anonymousPolicy"], base["anonymousPolicy"])
                 for grant in base["policies"]:
-                    if grant.get("users") == [ci] and _under_ci_no_delete(self.defaults, pattern):
-                        # The ci grant minus delete (RegistryZotCiNoDeleteTest); every other base grant verbatim.
-                        grant = {**grant, "actions": [a for a in grant["actions"] if a != "delete"]}
+                    if grant.get("users") == [ci]:
+                        # The ci grant minus delete, or read only (RegistryZotCiNoDeleteTest); every other base
+                        # grant verbatim.
+                        mode = _ci_mode(self.defaults, pattern)
+                        keep = {"read"} if mode == "read" else {"read", "create", "update"} if mode == "no_delete" else None
+                        if keep:
+                            grant = {**grant, "actions": [a for a in grant["actions"] if a in keep]}
                     self.assertIn(grant, entry["policies"], f"{pattern} drops {grant}")
 
     def test_scoped_user_can_push_only_its_prefix_and_never_delete(self):
@@ -419,36 +423,56 @@ def _covered(patterns: list, pattern: str) -> bool:
         p != pattern and p.endswith("/**") and pattern.startswith(p[:-2]) for p in patterns)
 
 
-def _under_ci_no_delete(defaults: dict, pattern: str) -> bool:
-    for nd in defaults["registry_zot_ci_no_delete_repositories"]:
-        if pattern == nd or (nd.endswith("/**") and pattern.startswith(nd[:-2])):
-            return True
-    return False
+def _ci_mode(defaults: dict, pattern: str) -> str:
+    """The shared ci user's grant on an accessControl pattern: 'read', 'no_delete' or 'full' (read wins)."""
+    def under(key):
+        return any(pattern == r or (r.endswith("/**") and pattern.startswith(r[:-2])) for r in defaults[key])
+    if under("registry_zot_ci_read_only_repositories"):
+        return "read"
+    return "no_delete" if under("registry_zot_ci_no_delete_repositories") else "full"
 
 
 class RegistryZotCiNoDeleteTest(unittest.TestCase):
     """registry_zot_ci_no_delete_repositories: the shared ci user keeps read/create/update but cannot
     delete under relay/** (docs/runbooks/relay-image-signing.md), so stolen ci credentials cannot delete a
-    signature or a signed image. Elsewhere ci keeps delete; humans in the admin group keep it everywhere."""
+    signature or a signed image. registry_zot_ci_read_only_repositories: under workbricks/** (ADR 0051) ci may
+    only read, so it can neither delete nor overwrite a signed image or its signature; workbricks-ci pushes.
+    Elsewhere ci keeps delete; humans in the admin group keep it everywhere."""
 
     def setUp(self):
         self.defaults = _load_defaults()
         self.access = json.loads(_render_config())["http"]["accessControl"]
 
-    def test_the_rule_covers_relay(self):
-        self.assertEqual(self.defaults["registry_zot_ci_no_delete_repositories"], ["relay/**", "workbricks/**"])
+    def test_the_no_delete_rule_covers_relay(self):
+        self.assertEqual(self.defaults["registry_zot_ci_no_delete_repositories"], ["relay/**"])
 
-    def test_ci_cannot_delete_anywhere_under_workbricks(self):
-        # ADR 0051: the cell's signed images and their signatures, like Relay's.
+    def test_the_read_only_rule_covers_workbricks(self):
+        self.assertEqual(self.defaults["registry_zot_ci_read_only_repositories"], ["workbricks/**"])
+
+    def test_ci_is_read_only_anywhere_under_workbricks(self):
+        # ADR 0051: ci can neither delete nor overwrite (update) a signed cell image or its `.sig` tag;
+        # workbricks-ci, Workbricks' own publisher, keeps its push and never had delete.
         for repo in ("workbricks/sandbox", "workbricks/sandbox-router", "workbricks/other", "workbricks/a/b"):
-            self.assertEqual(_effective_actions(self.access, repo, "ci"), {"read", "create", "update"}, repo)
-            self.assertNotIn("delete", _effective_actions(self.access, repo, "workbricks-ci"), repo)
+            self.assertEqual(_effective_actions(self.access, repo, "ci"), {"read"}, repo)
+            self.assertEqual(_effective_actions(self.access, repo, "workbricks-ci"), {"read", "create", "update"}, repo)
+
+    def test_only_workbricks_ci_and_admins_can_write_under_workbricks(self):
+        # A signature tag lives in its image's repository: whoever may create or update there may replace it.
+        admin_group = self.defaults["registry_zot_admin_group"]
+        for repo in ("workbricks/sandbox", "workbricks/sandbox-router"):
+            entry = self.access["repositories"][max((p for p in self.access["repositories"] if _glob(p).match(repo)), key=len)]
+            writers = {u for g in entry["policies"] if {"create", "update"} & set(g["actions"]) for u in g.get("users", [])}
+            self.assertEqual(writers, {"workbricks-ci"}, repo)
+            self.assertEqual(_effective_actions(self.access, repo, groups=[admin_group]),
+                             {"read", "create", "update", "delete"}, repo)
+            self.assertEqual(_effective_actions(self.access, repo, "pull"), {"read"}, repo)
+            self.assertEqual(_effective_actions(self.access, repo), {"read"}, repo)
 
     def test_ci_cannot_delete_anywhere_under_relay(self):
         for repo in ("relay/relay", "relay/router", *_SIGNED_RELAY_REPOS, "relay/a/b"):
             self.assertEqual(_effective_actions(self.access, repo, "ci"), {"read", "create", "update"}, repo)
 
-    def test_ci_keeps_delete_outside_relay(self):
+    def test_ci_keeps_delete_outside_signed_prefixes(self):
         for repo in ("strive/ci/x", "specpulse/specpulse", "trueswarm/app", "relayx/app", "agentforge/cp", "workbricksx/app"):
             self.assertIn("delete", _effective_actions(self.access, repo, "ci"), repo)
 
@@ -476,6 +500,39 @@ class RegistryZotCiNoDeleteTest(unittest.TestCase):
         self.assertEqual(text.count('"relay/**": {'), 1)
         self.assertEqual(_effective_actions(access, "relay/relay", "ci"), {"read", "create", "update"})
         self.assertEqual(_effective_actions(access, "relay/relay", "r-ci"), {"read", "create", "update"})
+
+    def test_a_scoped_pattern_under_the_read_only_rule_keeps_ci_read_only(self):
+        extra = {"user": "x-ci", "repositories": "workbricks/x/**"}
+        users = self.defaults["registry_zot_scoped_push_users"] + [extra]
+        access = json.loads(_render_config({"registry_zot_scoped_push_users": users}))["http"]["accessControl"]
+        self.assertEqual(_effective_actions(access, "workbricks/x/y", "ci"), {"read"})
+        self.assertEqual(_effective_actions(access, "workbricks/x/y", "x-ci"), {"read", "create", "update"})
+        self.assertEqual(_effective_actions(access, "workbricks/x/y", "workbricks-ci"), {"read", "create", "update"})
+
+    def test_read_only_wins_over_no_delete_and_renders_once(self):
+        text = _render_config({"registry_zot_ci_no_delete_repositories": ["relay/**", "x/**"],
+                               "registry_zot_ci_read_only_repositories": ["x/**", "relay/ro/**"]})
+        access = json.loads(text)["http"]["accessControl"]
+        self.assertEqual(text.count('"x/**": {'), 1)
+        self.assertEqual(_effective_actions(access, "x/a", "ci"), {"read"})
+        self.assertEqual(_effective_actions(access, "relay/ro/a", "ci"), {"read"})
+        self.assertEqual(_effective_actions(access, "relay/a", "ci"), {"read", "create", "update"})
+        self.assertIn("delete", _effective_actions(access, "y/a", "ci"))
+
+    def test_a_ci_rule_entry_under_a_scoped_prefix_keeps_that_users_grant(self):
+        # A ci rule pattern no scoped user names renders its own entry; under a scoped `<prefix>/**` it must
+        # repeat that user's grant, or the longest-match rule would drop the user's push there.
+        access = json.loads(_render_config({
+            "registry_zot_ci_read_only_repositories": ["workbricks/**", "trueswarm/app-ro"],
+            "registry_zot_ci_no_delete_repositories": ["relay/**", "specpulse/app-nd/**"],
+        }))["http"]["accessControl"]
+        rw = {"read", "create", "update"}
+        self.assertEqual(_effective_actions(access, "trueswarm/app-ro", "ci"), {"read"})
+        self.assertEqual(_effective_actions(access, "trueswarm/app-ro", "trueswarm-ci"), rw)
+        self.assertEqual(_effective_actions(access, "specpulse/app-nd/x", "ci"), rw)
+        self.assertEqual(_effective_actions(access, "specpulse/app-nd/x", "specpulse-ci"), rw)
+        self.assertEqual(_effective_actions(access, "specpulse/app-nd/x", "trueswarm-ci"), set())
+        self.assertIn("delete", _effective_actions(access, "trueswarm/app", "ci"))
 
     def test_read_only_mode_still_wins(self):
         access = json.loads(_render_config({"registry_zot_read_only": True}))["http"]["accessControl"]

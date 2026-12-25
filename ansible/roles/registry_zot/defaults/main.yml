@@ -102,8 +102,13 @@ registry_zot_scoped_push_users:
 # Each entry is `<prefix>/**` or an exact repository; a scoped pattern under one inherits the rule.
 registry_zot_ci_no_delete_repositories:
   - "relay/**"
-  # Workbricks cell images are signed too (ADR 0051): stolen ci credentials must not delete a signed
-  # image or its signature. Workbricks' own publisher (workbricks-ci) never had delete.
+
+# Patterns where the shared `ci` user may only READ (wins over the no-delete list). Workbricks cell images
+# are signed (ADR 0051) and only Workbricks' own publisher, `workbricks-ci`, pushes there; nothing pushes
+# workbricks/** as `ci`. Without create/update, stolen ci credentials cannot delete OR overwrite a signed
+# image or its `sha256-<digest>.sig` tag (an overwrite would make admission refuse the digest). Same entry
+# rules as the no-delete list; a scoped pattern under one keeps its own push grant.
+registry_zot_ci_read_only_repositories:
   - "workbricks/**"
 
 # Web-UI SSO via Authelia (zot-native OIDC). Docker push (ci/htpasswd) + anonymous pull are

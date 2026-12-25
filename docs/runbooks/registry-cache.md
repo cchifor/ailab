@@ -306,6 +306,8 @@ prefix (`read`/`create`/`update`, no `delete`), listed in `registry_zot_scoped_p
 
 **`ci` cannot delete under `relay/**`** (`registry_zot_ci_no_delete_repositories`, 2026-12-01). The shared `ci` user keeps `read`/`create`/`update` there, so Relay CI publishes as before (its publishers never delete), but stolen `ci` credentials cannot delete a release image or its signature. They can still overwrite a tag, which makes verification fail closed; they cannot forge a signature. Scoped entries below a listed prefix carry the same reduced `ci` grant, so a longer pattern cannot hand delete back. The admin group keeps delete. Retention keeps every `relay/**` tag (the `**` catch-all policy), signatures included.
 
+**`ci` may only read under `workbricks/**`** (`registry_zot_ci_read_only_repositories`, ADR 0051). Workbricks cell images are signed, and only Workbricks' own publisher, `workbricks-ci`, pushes there; nothing pushes `workbricks/**` as `ci`. Without `create`/`update`, stolen `ci` credentials can neither delete nor overwrite a signed image or its `sha256-<digest>.sig` tag, so they cannot make admission refuse a digest. The read-only rule wins over the no-delete one; scoped entries below it keep their own push grant, and the admin group keeps every action.
+
 A logged-in scoped user has **no** rights outside its prefix, not even read: zot's `anonymousPolicy`
 applies only to unauthenticated requests. Use the credential for the push only (platform#2823 writes
 it into a throwaway `DOCKER_CONFIG`); pulls stay anonymous or use `pull`.

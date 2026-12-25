@@ -106,8 +106,8 @@ The image signer reads `cchifor/workbricks` (release runs, their logs, the merge
 its own Gitea user, `workbricks-release-reader`: restricted, `read` on that one repository, a token with
 `read:repository` only, kept in OpenBao `af/workbricks/release/forge` field `token` (read only through C7).
 Gitea answers the branch-protection API to repository admins only, so this user cannot read the `main`
-rule; the signer PR settles where that check comes from. Steps, run once by the owner (and the token step
-again to rotate):
+rule; the signer PR settles where that check comes from. Steps, run once by the owner (steps 3 and 4 again to
+rotate):
 
 ```bash
 K="kubectl --context admin@ai"; U=workbricks-release-reader
@@ -121,11 +121,35 @@ $K -n gitea exec "$GP" -c gitea -- gitea admin user create --username "$U" --ema
 # 2. Read on cchifor/workbricks, nothing else (dry run first, then --execute).
 scripts/gitea-owner-op.sh scripts/owner-ops/workbricks-release-reader.ops
 scripts/gitea-owner-op.sh scripts/owner-ops/workbricks-release-reader.ops --execute
-# 3. Its token, straight into OpenBao (an admin `bao` login): never printed, never in a file.
-$K -n gitea exec "$GP" -c gitea -- gitea admin user generate-access-token --username "$U" \
-  --token-name "wbrr-$(date -u +%Y%m%d%H%M%S)" --scopes read:repository --raw 2>/dev/null | tr -d '\r\n' |
-  bao kv put -mount=af workbricks/release/forge token=- >/dev/null
-bao kv get -mount=af -field=token workbricks/release/forge | wc -c      # 40: a token, not an empty write
+# 3. Its token, straight into OpenBao (an admin `bao` login): never printed, never in a file, and checked
+#    BEFORE anything is written, so a failed generation leaves the stored token as it was.
+W="put -cas=0"   # the first run: creates the document and refuses to replace one
+# W=patch        # a rotation: replaces the token field only
+set +x; NEW8=
+T=$(set -o pipefail; $K -n gitea exec "$GP" -c gitea -- gitea admin user generate-access-token --username "$U" \
+  --token-name "wbrr-$(date -u +%Y%m%d%H%M%S)" --scopes read:repository --raw 2>/dev/null | tr -d '\r\n'); rc=$?
+if [ "$rc" -eq 0 ] && printf %s "$T" | grep -Eqx '[0-9a-f]{40}'; then
+  if printf %s "$T" | bao kv $W -mount=af workbricks/release/forge token=- >/dev/null; then NEW8=${T: -8}; echo stored
+  else echo "STORE FAILED: the stored token is unchanged; revoke the new wbrr-* token (step 4's list)"; fi
+else
+  echo "GENERATE FAILED (rc=$rc): OpenBao untouched"
+fi
+unset T
+bao kv get -mount=af -field=token workbricks/release/forge | grep -Eqx '[0-9a-f]{40}' && echo "a token is stored"
+# 4. A rotation only, once the new token passes the Check below: revoke every OTHER token of the user, so a
+#    rotated (perhaps leaked) token stops working. Gitea lists and deletes a user's tokens only under BASIC
+#    auth by that user or an admin, plus the X-Gitea-OTP header with 2FA (a code lasts about 30 s: run the
+#    block at once). Every credential goes to curl on stdin (-H @-), never in its argv. Without NEW8 (step 3
+#    stored nothing in this shell) the revoke line does nothing.
+API=https://git.chifor.me/api/v1; read -rp 'admin login: ' AU; read -rsp 'admin password: ' AP; echo; read -rp 'OTP (empty without 2FA): ' OTP
+hdr() { printf 'Authorization: Basic %s\n' "$(printf '%s:%s' "$AU" "$AP" | base64 -w0)"; [ -z "$OTP" ] || printf 'X-Gitea-OTP: %s\n' "$OTP"; }
+[ "${#NEW8}" -eq 8 ] && hdr | curl -sf -H @- "$API/users/$U/tokens" | jq -r --arg n "$NEW8" '.[] | select(.token_last_eight != $n) | .id' |
+  while read -r id; do hdr | curl -s -o /dev/null -w "revoke $id: %{http_code}\n" -X DELETE -H @- "$API/users/$U/tokens/$id"; done  # 204 each
+hdr | curl -sf -H @- "$API/users/$U/tokens" | jq -r --arg n "$NEW8" '[length, .[0].token_last_eight == $n] | @tsv'  # 1 true
+unset AP OTP
+V=$(bao kv metadata get -mount=af -format=json workbricks/release/forge | jq .data.current_version)
+bao kv get -mount=af -version=$((V - 1)) -field=token workbricks/release/forge | sed '1s/^/Authorization: token /' |
+  curl -s -o /dev/null -w 'previous token: %{http_code}\n' -H @- "$API/repos/cchifor/workbricks"   # 401
 ```
 
 Check: `GET /api/v1/repos/cchifor/workbricks` with that token answers 200, `GET /api/v1/repos/cchifor/ailab`

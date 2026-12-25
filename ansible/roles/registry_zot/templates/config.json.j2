@@ -98,12 +98,13 @@
     "accessControl": {
       "repositories": {
 {#- zot authorizes a repo by its LONGEST matching pattern only (policies are NOT merged), so every
-    scoped entry below must repeat the base grants; the macro keeps them in one place. `ci_no_delete`
-    drops `delete` from the shared ci user's grant only (registry_zot_ci_no_delete_repositories). #}
-{%- macro base_policies(ci_no_delete=false) %}
+    scoped entry below must repeat the base grants; the macro keeps them in one place. `ci_mode` sets the
+    shared ci user's grant only: 'full', 'no_delete' (registry_zot_ci_no_delete_repositories: no delete) or
+    'read' (registry_zot_ci_read_only_repositories: read only, which wins over no_delete). #}
+{%- macro base_policies(ci_mode='full') %}
             {
               "users": ["{{ registry_zot_ci_user }}"],
-              "actions": {{ (["read"] if registry_zot_read_only | bool else (["read", "create", "update"] if ci_no_delete else ["read", "create", "update", "delete"])) | to_json }}
+              "actions": {{ (["read"] if (registry_zot_read_only | bool or ci_mode == 'read') else (["read", "create", "update"] if ci_mode == 'no_delete' else ["read", "create", "update", "delete"])) | to_json }}
             },
             {
               "users": ["{{ registry_zot_pull_user }}"],
@@ -115,48 +116,56 @@
             }{% endif %}
 {%- endmacro %}
 {#- A scoped user's `repositories` is one pattern or a list of them; each pattern gets its own entry. A
-    pattern equal to, or below, a registry_zot_ci_no_delete_repositories `<prefix>/**` entry carries the
-    ci grant without delete, so a longer scoped pattern cannot hand delete back to ci.
+    pattern equal to, or below, a registry_zot_ci_no_delete_repositories (registry_zot_ci_read_only_repositories)
+    `<prefix>/**` entry carries the ci grant without delete (read only), so a longer pattern cannot hand ci's
+    rights back. A ci rule pattern that no scoped user names gets an entry of its own, after the catch-all.
     Booleans and lists are built with a `namespace`, never from a macro's OUTPUT or a list's .append(): under
     Ansible's templating (core 2.21) a macro that renders nothing does not compare equal to '', which once
     turned the ci grant into no-delete on EVERY scoped entry (caught by --check, 2026-12-01, never applied).
     scripts/tests/test-registry-zot-ansible-render.sh renders this file under the real Ansible to catch that class.
-    The same longest-match rule hides a SHORTER scoped pattern: an exact entry `workbricks/sandbox` would drop the
-    `workbricks/**` user's push there. So each entry also repeats every OTHER scoped user whose `<prefix>/**`
-    pattern covers it. #}
+    The same longest-match rule hides a SHORTER scoped pattern: an exact entry `workbricks/sandbox` (a scoped
+    user's or a ci rule's) would drop the `workbricks/**` user's push there. So each entry also repeats every
+    OTHER scoped user whose `<prefix>/**` pattern covers it. #}
 {%- set scoped = namespace(patterns=[]) %}
 {%- for p in registry_zot_scoped_push_users %}
 {%- set scoped.patterns = scoped.patterns + ([p.repositories] if p.repositories is string else (p.repositories | list)) %}
 {%- endfor %}
+{%- set entries = namespace(list=[], seen=[]) %}
+{%- for r in registry_zot_ci_read_only_repositories + registry_zot_ci_no_delete_repositories %}
+{%- if r not in scoped.patterns and r not in entries.seen %}
+{%- set entries.seen = entries.seen + [r] %}{% set entries.list = entries.list + [{"r": r, "own": []}] %}
+{%- endif %}
+{%- endfor %}
+{%- for p in registry_zot_scoped_push_users %}{% for r in ([p.repositories] if p.repositories is string else p.repositories) %}
+{%- set entries.list = entries.list + [{"r": r, "own": [p]}] %}
+{%- endfor %}{% endfor %}
         "**": {
           "anonymousPolicy": ["read"],
           "policies": [{{ base_policies() }}
           ]
-        }{% for nd in registry_zot_ci_no_delete_repositories if nd not in scoped.patterns %},
-        {{ nd | to_json }}: {
-          "anonymousPolicy": ["read"],
-          "policies": [{{ base_policies(true) }}
-          ]
-        }{% endfor %}{% for p in registry_zot_scoped_push_users %}{% for r in ([p.repositories] if p.repositories is string else p.repositories) %}
-{%- set flag = namespace(no_delete=false) %}
+        }{% for e in entries.list %}
+{%- set mode = namespace(no_delete=false, read=false) %}
 {%- for nd in registry_zot_ci_no_delete_repositories %}
-{%- if r == nd or (nd.endswith('/**') and r.startswith(nd[:-2])) %}{% set flag.no_delete = true %}{% endif %}
+{%- if e.r == nd or (nd.endswith('/**') and e.r.startswith(nd[:-2])) %}{% set mode.no_delete = true %}{% endif %}
 {%- endfor %}
-{%- set cover = namespace(users=[p.user], grants=[]) %}
+{%- for ro in registry_zot_ci_read_only_repositories %}
+{%- if e.r == ro or (ro.endswith('/**') and e.r.startswith(ro[:-2])) %}{% set mode.read = true %}{% endif %}
+{%- endfor %}
+{%- set cover = namespace(users=(e.own | map(attribute='user') | list), grants=[]) %}
 {%- for q in registry_zot_scoped_push_users %}{% for qp in ([q.repositories] if q.repositories is string else q.repositories) %}
-{%- if q.user not in cover.users and qp != r and qp.endswith('/**') and r.startswith(qp[:-2]) %}
+{%- if q.user not in cover.users and qp != e.r and qp.endswith('/**') and e.r.startswith(qp[:-2]) %}
 {%- set cover.users = cover.users + [q.user] %}{% set cover.grants = cover.grants + [q] %}
 {%- endif %}
 {%- endfor %}{% endfor %},
-        {{ r | to_json }}: {
+        {{ e.r | to_json }}: {
           "anonymousPolicy": ["read"],
-          "policies": [{{ base_policies(flag.no_delete) }}{% for g in [p] + cover.grants %},
+          "policies": [{{ base_policies('read' if mode.read else ('no_delete' if mode.no_delete else 'full')) }}{% for g in e.own + cover.grants %},
             {
               "users": [{{ g.user | to_json }}],
               "actions": {{ (["read"] if registry_zot_read_only | bool else ["read", "create", "update"]) | to_json }}
             }{% endfor %}
           ]
-        }{% endfor %}{% endfor %}
+        }{% endfor %}
       }{% if registry_zot_admin_group %},
       "adminPolicy": {
         "groups": ["{{ registry_zot_admin_group }}"],
