@@ -1,0 +1,121 @@
+# ADR 0051: Workbricks cell images: an in-cluster signer signs, Kyverno admits
+
+**Status:** ACCEPTED (2026-12-25), operator-directed (cross-check on Relay, 14:54Z). Scope: the Workbricks cell `c1`
+(`docs/runbooks/workbricks-cell.md`) and the new namespace `workbricks-release`. Nothing else on the cluster changes.
+
+**Related:** `docs/runbooks/relay-image-signing.md` (the checks the signer ports), the platform repo's Kyverno HelmRelease.
+
+## Context
+
+Only a reviewed merge to Workbricks `main` should produce an image the cell can run. Three facts stand in
+the way:
+
+1. **Any branch's CI can read every repository and org Actions secret.** A signing credential handed
+   to CI is a signing credential for every branch.
+2. **The forge cannot vouch for a job's branch.** Gitea Actions OIDC (`id-token: write`) ships in Gitea
+   29.0.0; git.chifor.me runs 28.4.0 (`/api/actions/oidc/.well-known/openid-configuration` answers 404).
+   OpenBao here has `kubernetes` and `approle` auth, no `jwt`.
+3. **The runners are shared, persistent, host-mode org runners.** A branch job is root on its host and
+   can persist there. Asking for a dedicated label does not help: any workflow can ask for any label.
+
+## Decision
+
+1. **CI builds and pushes, unsigned.** Workbricks' `release.yml` job `build`, on `push` to `main` only,
+   builds each unit with `--no-cache`, pushes it as `workbricks-ci` (OR-12), and prints
+   `IMAGE <repo> sha256:<hex>` and `MANIFEST <repo> <json>` per unit. It holds no vault address, token or
+   AppRole. A branch can push images too; they are unsigned, so admission refuses them.
+2. **An in-cluster signer signs only digests from a reviewed main merge.**
+   - It is a Job (from a CronJob, applied by ailab's Flux), never a service, in namespace
+     `workbricks-release`, as ServiceAccount `workbricks-image-signer`, image pinned by digest.
+   - It logs in to OpenBao with Kubernetes auth, role `workbricks-c1-image-signer`: a projected token
+     for audience `openbao-workbricks-image-signer`, a 10-minute non-renewable vault token, no `default`
+     policy, a use cap. The policy grants `update` on `transit/sign/workbricks-c1-image/sha2-256`,
+     `read` on both image keys (public keys) and `revoke-self`. Nothing else.
+   - The namespace is guarded by ValidatingAdmissionPolicies: its pods come only from the job-controller
+     for a Job; its Jobs only from Flux, the cronjob-controller or the named operator; its CronJobs
+     only from Flux; tokens for its ServiceAccounts only from a kubelet for a Pod, or from External
+     Secrets for `release-secrets`; no exec, attach, port-forward or ephemeral container.
+   - It ports the checks of `docs/runbooks/relay-image-signing.md`: the run is a successful `push` run of
+     `release.yml` on `refs/heads/main` (job `build`); the SHA is on main's first-parent chain; it is the
+     merge of a PR whose head is its second parent and which the bots (or the owner, on owner-approval
+     paths) approved at that exact head; main's protection is no weaker than a pinned form; exactly one
+     `IMAGE` line per unit, served by the registry at that unit's repository; each manifest's revision
+     equals the SHA. It never builds or runs Workbricks code beyond the pinned signing command.
+3. **Admission verifies.** A Kyverno `ImageValidatingPolicy` (Kyverno v1.19.1, chart 3.9.1, the
+   platform's HelmRelease) on namespaces labelled `workbricks/cell=c1` (all three cell namespaces):
+   an image passes only if it is `registry.chifor.me/workbricks/<unit>@sha256:<hex>` with a signature
+   from the active or standby key, or a digest on the policy's allowlist. Containers, initContainers and
+   ephemeralContainers; `failurePolicy: Fail`; no digest mutation; tlog and SCT ignored (offline).
+4. **The deploy stays git-only.** Workbricks' `release-publish.yml` verifies against the pinned public
+   keys, writes the release record and opens the deploy PR; Flux applies `deploy/cells/c1` (OR-11).
+
+### Keys and credentials
+
+| # | What | Where |
+|---|---|---|
+| C1 | transit keys `workbricks-c1-image` and `workbricks-c1-image-standby`, ecdsa-p256, not exportable, `deletion_allowed=false`. NOT `workbricks-c1-release`: the cell's `app-control` signs release manifests with that one | `security/openbao/workbricks-c1-provision-job.yaml`, which also logs both public keys |
+| C2 | k8s-auth role and policy `workbricks-c1-image-signer` (above) | same Job |
+| C5 | zot user `workbricks-signer`: writes signatures in the unit repositories only | `ansible/roles/registry_zot` |
+| C6 | a read-only forge user for the signer (runs, logs, PRs, reviews, branch protection of `cchifor/workbricks`) | KV `af/workbricks/release/*` |
+| C7 | k8s-auth role and policy `workbricks-release-secrets`: read `af/workbricks/release/*`, for the namespace's SecretStore (SA `release-secrets`, audience `openbao-workbricks-release-secrets`) | provision Job |
+
+There is no AppRole and no Actions secret that can sign. Nothing signs with the standby key: answering a
+compromise of the active key with it is a reviewed change to the policy, plus a re-sign.
+
+### The signature format: legacy `.sig`, not the cosign bundle (spike, 2026-12-25)
+
+On a kind cluster with Kyverno v1.19.1 (the installed version, checked live and in the chart's
+`appVersion`), OpenBao transit `ecdsa-p256` keys, cosign 3.1.3 and zot v2.1.24 (the version
+`registry_zot` pins):
+
+- cosign's legacy format (`--new-bundle-format=false --tlog-upload=false --use-signing-config=false`,
+  a `sha256-<digest>.sig` tag) **verifies**, with the active key and with the standby key.
+- cosign 3's default bundle format **does not**: Kyverno reports "no signatures found" for the DSSE
+  bundle zot serves as an OCI referrer, and for the tag-schema fallback on a registry without the
+  referrers API. `cosign verify` accepts both, so the gap is Kyverno's.
+- Unsigned digests, tags, foreign registries, unlisted repositories, an unsigned initContainer or
+  ephemeral container, a pod pre-annotated `kyverno.io/verify-images`, and `set image` to an unsigned
+  digest were all refused.
+
+So the signer signs in the legacy format with cosign pinned at 3.1.3 (Relay signs the same way).
+Kyverno fetches every image that `matchImageReferences` selects before CEL runs, so the policy selects
+only `registry.chifor.me/workbricks/*` for verification and checks every image against the digest
+pattern or the allowlist in a separate CEL rule.
+
+**Follow-up:** move to the bundle format when Kyverno verifies it. Re-run the spike on every Kyverno
+minor upgrade, and before cosign drops `--new-bundle-format=false` (deprecated in 3.1.3).
+
+### The gate before the cell unit is unsuspended
+
+The negative admission tests run as a Job in each cell namespace (`workbricks-c1`, `-sandbox`, `-data`)
+as the reconciler identity: an unsigned digest, a tag, a foreign registry, an init container, an
+ephemeral container, a pre-annotated pod; then one positive case. Their results are CI artifacts, not
+hand-copied logs. A Flux `dependsOn` is not a gate: the cell unit takes none.
+
+## Residual risks
+
+- **R1, the shared runner pool (the main residual).** A signature means "a runner in the shared pool
+  reported this digest for a reviewed main merge". A branch job that persisted on a runner, or that
+  holds the runner's credential, could forge that report; the provenance checks and `--no-cache` do
+  not stop it. Accepted for the LAN-only first release. Closed by an isolated build as a dated
+  follow-up: an in-cluster build in `workbricks-release` (needs a less restricted Pod Security level and
+  capacity for the Rust build), or a private owner-only release repository with a repo-scoped dedicated
+  runner. Gitea 29 OIDC adds value only on top of that. Until then the operator can rebuild from the SHA
+  and compare digests where the build is reproducible.
+- **R2, merged main is trusted.** A malicious change that review merges gets signed.
+- **R3, replay or downgrade.** An older signed digest still verifies: admission checks neither the
+  annotations nor an attestation. Lineage (ADR 0040 in Workbricks) and review decide which signed
+  release deploys. Revoking every signature means a reviewed policy change to the standby key, plus a
+  re-sign.
+- **R4, trust roots.** OpenBao admin, the breakglass token and raft snapshots; Gitea admins (they can
+  alter main, its protection, or the runs the signer reads); cluster-admin, the controller-manager's
+  controllers and Kyverno's own ServiceAccounts; the platform's Kyverno HelmRelease (a namespace
+  exclusion or the webhook set to `Ignore`); ailab's Flux source (the GitHub mirror) and the signer image.
+- **R5, availability.** If Kyverno or the registry is down, cell pods fail closed.
+
+## Delivery
+
+Four ailab PRs, in order: (i) this record, the keys and roles (C1, C2, C7) and the guarded namespace;
+(ii) the `ImageValidatingPolicy` and the negative-test Job; (iii) the signer Job; (iv) zot (C5) and the
+forge user (C6). The Workbricks side (`publish_image.py sign`, `release.yml`, `release-publish.yml`,
+`deploy/keys/`) is the Workbricks repository's.

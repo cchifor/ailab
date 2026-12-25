@@ -1,0 +1,164 @@
+# ADR 0051: admission guards for workbricks-release. OpenBao lets the image signer's k8s-auth role sign
+# for ServiceAccount workbricks-image-signer in this namespace, so the way to sign without review is to
+# run a pod as that account, or to mint a token for it. RBAC alone does not stop either: Flux's
+# controllers, several operators and the controller-manager may create pods or tokens in every
+# namespace. These policies decide WHO may, whatever RBAC grants:
+#
+#   workloads  pods only from the job-controller, for a Job it controls; Jobs only from Flux
+#              (kustomize-controller), the cronjob-controller for a CronJob it controls, or the named
+#              operator (`admin`, system:masters: a manual run, `kubectl create job --from=cronjob/...`);
+#              CronJobs only from Flux. UPDATEs also from those controllers and the garbage collector.
+#              No exec, attach, port-forward or ephemeral container for anyone: the signer's pod holds
+#              a signing token. No Deployments, StatefulSets, DaemonSets, ReplicaSets or
+#              ReplicationControllers at all: the signer is a Job, never a service.
+#   tokens     a TokenRequest for any ServiceAccount here only from a kubelet, bound to a Pod (the
+#              projected token of a pod the rules above admitted; NodeRestriction ties it to that
+#              node's pods), or from External Secrets for `release-secrets` alone. Nobody else,
+#              Flux and the operator included, can mint the signer's token.
+#   no-sa-token-secrets  no legacy kubernetes.io/service-account-token Secret, which would mint a
+#              non-expiring token for any account here.
+#
+# What this does not cover, by design (ADR 0051, R4): cluster-admin can delete these policies, and
+# the controllers named here are part of the control plane. Measured on a kind cluster before merge
+# (see the PR).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: workbricks-release-workloads
+  labels:
+    workbricks/release: "true"
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: workbricks-release
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods", "pods/ephemeralcontainers", "replicationcontrollers"]
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: ["CONNECT"]
+        resources: ["pods/exec", "pods/attach", "pods/portforward"]
+      - apiGroups: ["batch"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["jobs", "cronjobs"]
+      - apiGroups: ["apps"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["deployments", "statefulsets", "daemonsets", "replicasets"]
+  variables:
+    - name: user
+      expression: "request.userInfo.username"
+    # subResource is ABSENT (not empty) on a request for the object itself.
+    - name: sub
+      expression: "has(request.subResource) ? request.subResource : ''"
+    - name: flux
+      expression: "variables.user == 'system:serviceaccount:flux-system:kustomize-controller'"
+    - name: operator
+      expression: "variables.user == 'admin' && 'system:masters' in request.userInfo.groups"
+    - name: controllerUpdate
+      expression: >-
+        request.operation == 'UPDATE' && variables.user in [
+          'system:serviceaccount:kube-system:job-controller',
+          'system:serviceaccount:kube-system:cronjob-controller',
+          'system:serviceaccount:kube-system:generic-garbage-collector']
+    - name: owners
+      expression: "request.operation == 'CONNECT' || !has(object.metadata.ownerReferences) ? [] : object.metadata.ownerReferences"
+  validations:
+    - expression: "!(variables.sub in ['exec', 'attach', 'portforward', 'ephemeralcontainers'])"
+      message: "No exec, attach, port-forward or ephemeral container in workbricks-release: the signer's pod holds a signing token."
+    - expression: >-
+        !(request.kind.kind in ['Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet', 'ReplicationController'])
+      message: "workbricks-release runs Jobs only."
+    - expression: >-
+        request.kind.kind != 'Pod' || variables.sub != '' || variables.controllerUpdate ||
+        (request.operation == 'CREATE' && variables.user == 'system:serviceaccount:kube-system:job-controller' &&
+         variables.owners.exists(r, r.apiVersion == 'batch/v1' && r.kind == 'Job' && has(r.controller) && r.controller))
+      message: "Pods in workbricks-release come only from the job-controller, for a Job it controls."
+    - expression: >-
+        request.kind.kind != 'Job' || variables.flux || variables.operator || variables.controllerUpdate ||
+        (request.operation == 'CREATE' && variables.user == 'system:serviceaccount:kube-system:cronjob-controller' &&
+         variables.owners.exists(r, r.apiVersion == 'batch/v1' && r.kind == 'CronJob' && has(r.controller) && r.controller))
+      message: "Jobs in workbricks-release come only from Flux, the operator, or the cronjob-controller for a CronJob it controls."
+    - expression: "request.kind.kind != 'CronJob' || variables.flux || variables.controllerUpdate"
+      message: "CronJobs in workbricks-release come only from Flux."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: workbricks-release-workloads
+  labels:
+    workbricks/release: "true"
+spec:
+  policyName: workbricks-release-workloads
+  validationActions: ["Deny"]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: workbricks-release-tokens
+  labels:
+    workbricks/release: "true"
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: workbricks-release
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: ["CREATE"]
+        resources: ["serviceaccounts/token"]
+  validations:
+    - expression: >-
+        (request.userInfo.username.startsWith('system:node:') && 'system:nodes' in request.userInfo.groups &&
+         has(object.spec.boundObjectRef) && object.spec.boundObjectRef.kind == 'Pod') ||
+        (request.userInfo.username == 'system:serviceaccount:external-secrets:external-secrets' &&
+         request.name == 'release-secrets')
+      message: "Tokens for workbricks-release ServiceAccounts come only from a kubelet for a Pod, or from External Secrets for release-secrets."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: workbricks-release-tokens
+  labels:
+    workbricks/release: "true"
+spec:
+  policyName: workbricks-release-tokens
+  validationActions: ["Deny"]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: workbricks-release-no-sa-token-secrets
+  labels:
+    workbricks/release: "true"
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: workbricks-release
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["secrets"]
+  validations:
+    - expression: "!has(object.type) || object.type != 'kubernetes.io/service-account-token'"
+      message: "No ServiceAccount token Secrets in workbricks-release; pods use projected tokens."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: workbricks-release-no-sa-token-secrets
+  labels:
+    workbricks/release: "true"
+spec:
+  policyName: workbricks-release-no-sa-token-secrets
+  validationActions: ["Deny"]

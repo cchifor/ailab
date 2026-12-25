@@ -21,6 +21,8 @@ DNS and GitOps change, is requested by the Workbricks team in their `operator-re
 | OR-8/11 | VAP `workbricks-c1-certificate-issuer`: Certificates/CertificateRequests in the cell only from ClusterIssuer `letsencrypt-workbricks-c1` (not created yet, so none at all today) | `infrastructure/workbricks-c1-operator/certificate-issuer-guard.yaml` |
 | OR-11 | VAPs `workbricks-c1-{gateway-attachment,service-exposure,no-sa-token-secrets,scrape-scope,secret-store-scope,operator-owned}`: the paths other controllers would carry outside the cell | `infrastructure/workbricks-c1-operator/cell-admission-guards.yaml` |
 | OR-12 | zot push user `workbricks-ci` (`workbricks/**`, no delete); Actions secrets on `cchifor/workbricks` | `ansible/roles/registry_zot/defaults/main.yml`, `docs/runbooks/registry-cache.md` |
+| ADR 0051 | Image signing, vault side: transit keys `workbricks-c1-image` and `-standby` (the Job logs both public keys), k8s-auth roles `workbricks-c1-image-signer` (SA `workbricks-image-signer`, audience `openbao-workbricks-image-signer`) and `workbricks-release-secrets` (KV `af/workbricks/release/*`) | `infrastructure/security/openbao/workbricks-c1-provision-job.yaml` |
+| ADR 0051 | Namespace `workbricks-release` for the image signer Job: PSA `restricted`, default deny, no `workbricks/cell` label; VAPs `workbricks-release-{workloads,tokens,no-sa-token-secrets}` decide who may run pods or mint tokens there | `infrastructure/workbricks-release/`, `clusters/ai/workbricks-release.yaml` |
 | OR-13 | Cilium socket LB pinned off | `kubernetes/infra/bootstrap/cilium-values.yaml` |
 
 **Broken since 2026-10-24 (OR-11 deploy key, OR-12 Actions secrets):** `cchifor/workbricks` was recreated, and
@@ -49,6 +51,9 @@ $K auth can-i create deployments -n workbricks-c1 --as=$R             # yes
 $K auth can-i create deployments -n default --as=$R                   # no
 $K auth can-i update resourcequotas -n workbricks-c1 --as=$R          # no
 $K auth can-i escalate roles -n workbricks-c1 --as=$R                 # no
+# ADR 0051: the image keys' public keys (PEM, public), from the provision Job's last run
+$K -n openbao logs job/openbao-workbricks-c1-provision | sed -n '/^--- public keys of workbricks-c1-image/,/^--- end public keys/p'
+$K -n workbricks-release create token workbricks-image-signer          # refused by workbricks-release-tokens
 ```
 
 ## Rules that protect the platform

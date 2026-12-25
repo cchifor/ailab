@@ -3,14 +3,19 @@
 # (kubernetes/apps/infrastructure/security/openbao/workbricks-c1-provision-job.yaml) under the Job's
 # OWN image, against REAL `bao server -dev` instances started inside the container (kv-v2 at `af`,
 # kubernetes auth enabled) -- no fake CLI:
-#   1. first run: transit/ enabled; three ecdsa-p256 keys, not exportable, no plaintext backup,
-#      deletion not allowed; four policies equal to their pinned forms; four roles bound to the
-#      right ServiceAccounts and namespaces (the sandbox namespace in none); nothing retired.
+#   1. first run: transit/ enabled; five ecdsa-p256 keys, not exportable, no plaintext backup,
+#      deletion not allowed; six policies equal to their pinned forms; six roles bound to the
+#      right ServiceAccounts and namespaces (the sandbox namespace in none); the two
+#      workbricks-release roles (ADR 0051) audience-bound with their own token limits; nothing retired.
 #   2. second run: everything re-asserted, the keys unchanged (still version 1).
 #   3. role drift added by hand (namespace selector, audience, CIDRs, token TTLs/period/uses/type)
 #      is cleared by the next run.
 #   4. least privilege: each policy signs with its own keys only, reads public keys only, cannot
-#      export, back up or rotate; the secrets policy reads af/workbricks/c1/* and nothing else.
+#      export, back up or rotate; the secrets policy reads af/workbricks/c1/* and nothing else. The
+#      image signer signs with workbricks-c1-image/sha2-256 only (not the standby, not a cell key,
+#      no verify), revokes itself, reads no KV; no cell policy signs an image; release-secrets
+#      reads af/workbricks/release/* only, and the cell's secrets policy cannot.
+#  3b. drift on the image-signer role (audience dropped, TTLs, uses, default policy) is reverted.
 #   5. a policy changed by hand: REFUSED before anything is rewritten.
 #   6. (fresh vault) a non-transit engine mounted at transit/: REFUSED, nothing written.
 #   7. (fresh vault) a key pre-created exportable: REFUSED, no policy or role written.
@@ -55,7 +60,7 @@ run() { N=$((N + 1)); sh /w/provision.sh >/tmp/run.$N 2>&1; }
 expect() { grep -q "$2" /tmp/run.$1 || { cat /tmp/run.$1 >&2; fail "run $1: expected '$2'"; }; }
 field() { bao read -field="$2" "auth/kubernetes/role/$1"; }
 keyj() { bao read -format=json "transit/keys/$1"; }
-KEYS="workbricks-c1-jwks-root workbricks-c1-release workbricks-c1-audit"
+KEYS="workbricks-c1-jwks-root workbricks-c1-release workbricks-c1-audit workbricks-c1-image workbricks-c1-image-standby"
 
 fresh_vault
 # 1. first run
@@ -73,13 +78,15 @@ done
 # The policies equal the *_DESIRED forms the script pins (evaluated from the script itself, so a
 # DESIRED that later references its BASELINE still resolves).
 norm() { sed -e 's/^[[:space:]]*#.*$//' | tr -d '[:space:]'; }
-eval "$(grep -E '^(GK|APPCTL|AUDIT|SECRETS)_(BASELINE|DESIRED)=|^RETIRED_SIGN(_FORM)?=' /w/provision.sh)"
-[ -n "$GK_DESIRED" ] && [ -n "$APPCTL_DESIRED" ] && [ -n "$AUDIT_DESIRED" ] && [ -n "$SECRETS_DESIRED" ] && [ -n "$RETIRED_SIGN_FORM" ] ||
-  fail "cannot find the pinned policy forms in the script"
+eval "$(grep -E '^(GK|APPCTL|AUDIT|SECRETS|IMAGE|RELSEC)_(BASELINE|DESIRED)=|^RETIRED_SIGN(_FORM)?=' /w/provision.sh)"
+[ -n "$GK_DESIRED" ] && [ -n "$APPCTL_DESIRED" ] && [ -n "$AUDIT_DESIRED" ] && [ -n "$SECRETS_DESIRED" ] && [ -n "$RETIRED_SIGN_FORM" ] &&
+  [ -n "$IMAGE_DESIRED" ] && [ -n "$RELSEC_DESIRED" ] || fail "cannot find the pinned policy forms in the script"
 [ "$(bao policy read workbricks-c1-gatekeeper | norm)" = "$GK_DESIRED" ] || fail "policy workbricks-c1-gatekeeper differs from GK_DESIRED"
 [ "$(bao policy read workbricks-c1-app-control | norm)" = "$APPCTL_DESIRED" ] || fail "policy workbricks-c1-app-control differs from APPCTL_DESIRED"
 [ "$(bao policy read workbricks-c1-audit | norm)" = "$AUDIT_DESIRED" ] || fail "policy workbricks-c1-audit differs from AUDIT_DESIRED"
 [ "$(bao policy read workbricks-c1-secrets | norm)" = "$SECRETS_DESIRED" ] || fail "policy workbricks-c1-secrets differs from SECRETS_DESIRED"
+[ "$(bao policy read workbricks-c1-image-signer | norm)" = "$IMAGE_DESIRED" ] || fail "policy workbricks-c1-image-signer differs from IMAGE_DESIRED"
+[ "$(bao policy read workbricks-release-secrets | norm)" = "$RELSEC_DESIRED" ] || fail "policy workbricks-release-secrets differs from RELSEC_DESIRED"
 role_is() { # role SA namespaces policy
   [ "$(field "$1" bound_service_account_names)" = "[$2]" ] || fail "role $1: SA"
   [ "$(field "$1" bound_service_account_namespaces)" = "[$3]" ] || fail "role $1: namespaces"
@@ -89,14 +96,44 @@ role_is workbricks-c1-gatekeeper gatekeeper workbricks-c1 workbricks-c1-gatekeep
 role_is workbricks-c1-app-control app-control workbricks-c1 workbricks-c1-app-control
 role_is workbricks-c1-audit audit workbricks-c1 workbricks-c1-audit
 role_is workbricks-c1-secrets secret-delivery "workbricks-c1 workbricks-c1-data" workbricks-c1-secrets
-for r in workbricks-c1-gatekeeper workbricks-c1-app-control workbricks-c1-audit workbricks-c1-secrets; do
+role_is workbricks-c1-image-signer workbricks-image-signer workbricks-release workbricks-c1-image-signer
+role_is workbricks-release-secrets release-secrets workbricks-release workbricks-release-secrets
+for r in workbricks-c1-gatekeeper workbricks-c1-app-control workbricks-c1-audit workbricks-c1-secrets \
+  workbricks-c1-image-signer workbricks-release-secrets; do
   if field "$r" bound_service_account_namespaces | grep -q sandbox; then fail "role $r reaches the sandbox namespace"; fi
+done
+# The workbricks-release roles' own shape (the cell roles keep theirs, checked in 3).
+signer_shape() {
+  [ "$(field workbricks-c1-image-signer audience)" = openbao-workbricks-image-signer ] || fail "image-signer: audience"
+  for want in token_ttl=600 token_max_ttl=0 token_explicit_max_ttl=600 token_period=0 token_num_uses=40 \
+    token_type=default token_no_default_policy=true; do
+    [ "$(field workbricks-c1-image-signer "${want%%=*}")" = "${want#*=}" ] || fail "image-signer: ${want%%=*}"
+  done
+  [ -z "$(field workbricks-c1-image-signer bound_service_account_namespace_selector)" ] || fail "image-signer: selector"
+  [ "$(field workbricks-c1-image-signer token_bound_cidrs)" = "[]" ] || fail "image-signer: CIDRs"
+}
+signer_shape
+[ "$(field workbricks-release-secrets audience)" = openbao-workbricks-release-secrets ] || fail "release-secrets: audience"
+[ "$(field workbricks-release-secrets token_ttl)" = 3600 ] || fail "release-secrets: token_ttl"
+[ "$(field workbricks-release-secrets token_no_default_policy)" = false ] || fail "release-secrets: default policy"
+for r in workbricks-c1-gatekeeper workbricks-c1-app-control workbricks-c1-audit workbricks-c1-secrets; do
+  [ -z "$(field "$r" audience 2>/dev/null)" ] || fail "cell role $r gained an audience"
 done
 if bao policy list | grep -qx workbricks-c1-signing; then fail "a fresh run wrote the retired policy"; fi
 if bao list auth/kubernetes/role | grep -qx workbricks-c1-signing; then fail "a fresh run wrote the retired role"; fi
 expect $N "retired role workbricks-c1-signing absent; nothing to delete"
 expect $N "retired policy workbricks-c1-signing absent; nothing to delete"
-echo "1: first run -> transit/, 3 keys (p256, not exportable), 4 pinned policies, 4 roles, nothing retired"
+# The image keys' public keys are logged as PEM between fixed markers, equal to the vault's.
+pk_logged() { sed -n "/^--- public keys of $2 (PEM, public) ---\$/,/^--- end public keys of $2 ---\$/p" /tmp/run.$1 | grep -v '^--- ' | tr -d '\n'; }
+pk_vault() { keyj "$1" | sed -n 's/^ *"public_key": "\(.*\)",\{0,1\}$/\1/p' | sed 's/\\n//g' | tr -d '\n'; }
+for k in workbricks-c1-image workbricks-c1-image-standby; do
+  got="$(pk_logged $N $k)"; want="$(pk_vault $k)"
+  case "$got" in -----BEGIN\ PUBLIC\ KEY-----*-----END\ PUBLIC\ KEY-----) ;; *) cat /tmp/run.$N >&2; fail "no PEM logged for $k" ;; esac
+  [ "$got" = "$want" ] || fail "the logged public key of $k differs from the vault's"
+done
+[ "$(pk_logged $N workbricks-c1-image)" != "$(pk_logged $N workbricks-c1-image-standby)" ] || fail "active and standby logged the same key"
+if grep -q 'public keys of workbricks-c1-release' /tmp/run.$N; then fail "a non-image key's public key was logged"; fi
+echo "1: first run -> transit/, 5 keys (p256, not exportable), 6 pinned policies, 6 roles (2 audience-bound), nothing retired"
 
 # 2. second run keeps the keys
 run || { cat /tmp/run.$N >&2; fail "second run"; }
@@ -121,6 +158,15 @@ for want in token_ttl=3600 token_max_ttl=0 token_explicit_max_ttl=0 token_period
 done
 echo "3: role drift (namespace selector, audience, CIDRs, token TTLs/period/uses/type/default policy) -> cleared"
 
+# 3b. drift on the image-signer role: its audience dropped (any token could log in), longer TTLs,
+# unlimited uses, the default policy back -> all reverted by the next run.
+bao write auth/kubernetes/role/workbricks-c1-image-signer audience="" token_ttl=24h token_explicit_max_ttl=0 \
+  token_num_uses=0 token_no_default_policy=false bound_service_account_namespace_selector='{"matchLabels":{"any":"ns"}}' >/dev/null
+[ -z "$(field workbricks-c1-image-signer audience 2>/dev/null)" ] || fail "test setup: audience not dropped"
+run || { cat /tmp/run.$N >&2; fail "run after image-signer drift"; }
+signer_shape
+echo "3b: image-signer drift (audience, TTLs, uses, default policy, selector) -> reverted"
+
 # 4. least privilege. allow/deny run a command as a given token; deny fails the test if it works.
 IN=aGVsbG8= # "hello"
 allow() { msg=$1; t=$2; shift 2; env BAO_TOKEN="$t" "$@" >/dev/null 2>&1 || fail "$msg"; }
@@ -129,6 +175,8 @@ GK="$(bao token create -policy=workbricks-c1-gatekeeper -field=token)"
 AC="$(bao token create -policy=workbricks-c1-app-control -field=token)"
 AU="$(bao token create -policy=workbricks-c1-audit -field=token)"
 SC="$(bao token create -policy=workbricks-c1-secrets -field=token)"
+IS="$(bao token create -policy=workbricks-c1-image-signer -no-default-policy -field=token)"
+RS="$(bao token create -policy=workbricks-release-secrets -field=token)"
 allow "gatekeeper cannot sign with jwks-root (jws)" "$GK" bao write transit/sign/workbricks-c1-jwks-root input=$IN marshaling_algorithm=jws
 allow "gatekeeper cannot sign with jwks-root/sha2-256" "$GK" bao write transit/sign/workbricks-c1-jwks-root/sha2-256 input=$IN
 allow "gatekeeper cannot read jwks-root's public keys" "$GK" bao read transit/keys/workbricks-c1-jwks-root
@@ -146,7 +194,25 @@ allow "audit cannot read audit's public keys" "$AU" bao read transit/keys/workbr
 deny "audit signs with release" "$AU" bao write transit/sign/workbricks-c1-release input=$IN
 deny "audit signs with jwks-root" "$AU" bao write transit/sign/workbricks-c1-jwks-root input=$IN
 deny "audit reads release's keys" "$AU" bao read transit/keys/workbricks-c1-release
-for t in "$GK" "$AC" "$AU" "$SC"; do
+allow "image-signer cannot sign with image/sha2-256" "$IS" bao write transit/sign/workbricks-c1-image/sha2-256 input=$IN
+allow "image-signer cannot read image's public keys" "$IS" bao read transit/keys/workbricks-c1-image
+allow "image-signer cannot read the standby's public keys" "$IS" bao read transit/keys/workbricks-c1-image-standby
+deny "image-signer signs with the standby key" "$IS" bao write transit/sign/workbricks-c1-image-standby/sha2-256 input=$IN
+deny "image-signer signs with the standby key (base path)" "$IS" bao write transit/sign/workbricks-c1-image-standby input=$IN
+deny "image-signer signs on image's base path" "$IS" bao write transit/sign/workbricks-c1-image input=$IN
+deny "image-signer signs with sha2-512" "$IS" bao write transit/sign/workbricks-c1-image/sha2-512 input=$IN
+deny "image-signer verifies" "$IS" bao write transit/verify/workbricks-c1-image/sha2-256 input=$IN signature=vault:v1:AAAA
+for k in workbricks-c1-jwks-root workbricks-c1-release workbricks-c1-audit; do
+  deny "image-signer signs with $k" "$IS" bao write "transit/sign/$k/sha2-256" input=$IN
+  deny "image-signer reads $k's keys" "$IS" bao read "transit/keys/$k"
+done
+for t in "$GK" "$AC" "$AU" "$SC" "$RS"; do
+  for k in workbricks-c1-image workbricks-c1-image-standby; do
+    deny "a non-signer policy signs with $k" "$t" bao write "transit/sign/$k/sha2-256" input=$IN
+    deny "a non-signer policy reads $k" "$t" bao read "transit/keys/$k"
+  done
+done
+for t in "$GK" "$AC" "$AU" "$SC" "$IS" "$RS"; do
   for k in $KEYS; do
     deny "a cell policy exports $k" "$t" bao read "transit/export/signing-key/$k"
     deny "a cell policy backs up $k" "$t" bao read "transit/backup/$k"
@@ -165,7 +231,18 @@ deny "secrets writes af/workbricks/c1/*" "$SC" bao kv put -mount=af workbricks/c
 deny "gatekeeper reads the cell's KV" "$GK" bao kv get -mount=af workbricks/c1/probe
 deny "secrets signs" "$SC" bao write transit/sign/workbricks-c1-jwks-root input=$IN
 for t in "$AC" "$AU"; do deny "a signing policy reads the cell's KV" "$t" bao kv get -mount=af workbricks/c1/probe; done
-echo "4: least privilege -> own key only per role, public keys only, no export/backup/rotate/config, KV read on c1 only"
+printf '%s' v | bao kv put -mount=af workbricks/release/probe value=- >/dev/null
+allow "release-secrets cannot read af/workbricks/release/*" "$RS" bao kv get -mount=af workbricks/release/probe
+deny "release-secrets reads the cell's KV" "$RS" bao kv get -mount=af workbricks/c1/probe
+deny "release-secrets reads af/estate" "$RS" bao kv get -mount=af estate/probe
+deny "release-secrets writes af/workbricks/release/*" "$RS" bao kv put -mount=af workbricks/release/probe value=x
+deny "release-secrets signs" "$RS" bao write transit/sign/workbricks-c1-image/sha2-256 input=$IN
+deny "the cell's secrets policy reads af/workbricks/release/*" "$SC" bao kv get -mount=af workbricks/release/probe
+for t in "$IS" "$GK" "$AC" "$AU"; do deny "a signing policy reads the release KV" "$t" bao kv get -mount=af workbricks/release/probe; done
+deny "image-signer reads the cell's KV" "$IS" bao kv get -mount=af workbricks/c1/probe
+allow "image-signer cannot revoke itself" "$IS" bao token revoke -self
+deny "a revoked image-signer token still signs" "$IS" bao write transit/sign/workbricks-c1-image/sha2-256 input=$IN
+echo "4: least privilege -> own key only per role (image signer: active image key, sha2-256, no verify), public keys only, no export/backup/rotate/config, KV per prefix, revoke-self"
 
 # 5. drifted policy -> refused before anything is rewritten
 bao policy write workbricks-c1-secrets - >/dev/null <<'P'
@@ -260,4 +337,4 @@ HOSTWORK="$WORK"
 if command -v cygpath >/dev/null 2>&1; then HOSTWORK="$(cygpath -m "$WORK")"; export MSYS_NO_PATHCONV=1; fi
 chmod 755 "$WORK"; chmod 644 "$WORK/provision.sh" "$WORK/driver.sh"
 docker run --rm -u 100:1000 -v "$HOSTWORK:/w:ro" -e HOME=/tmp --entrypoint sh "$IMAGE" /w/driver.sh
-echo "test-workbricks-c1-provision: OK (create, keep, role drift, least privilege, policy drift, foreign mount, exportable key, signing retirement, drifted retirement)"
+echo "test-workbricks-c1-provision: OK (create, keep, role drift, image-signer drift, least privilege, policy drift, foreign mount, exportable key, signing retirement, drifted retirement)"

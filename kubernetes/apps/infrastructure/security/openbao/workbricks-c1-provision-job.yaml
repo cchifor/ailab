@@ -1,22 +1,36 @@
 # Provisions the OpenBao side of the Workbricks cell c1 (Workbricks OR-10). The cell's secrets live
-# in the vault and reach its pods through External Secrets; the vault's transit engine signs three
+# in the vault and reach its pods through External Secrets; the vault's transit engine signs four
 # things for it, and the keys never leave the vault. This Job owns every vault object that makes
 # that work, declaratively, the way strive-pg-harness-provision-job.yaml owns its role:
 #   * the `transit/` secrets engine          enabled if absent (the estate's first transit mount);
 #                                            REFUSES if something else is mounted there.
-#   * three transit keys, ecdsa-p256         workbricks-c1-jwks-root  (gatekeeper's key attestations)
+#   * five transit keys, ecdsa-p256          workbricks-c1-jwks-root  (gatekeeper's key attestations)
 #                                            workbricks-c1-release    (release manifests)
 #                                            workbricks-c1-audit      (audit checkpoints)
+#                                            workbricks-c1-image      (the cell's container images, ADR 0051)
+#                                            workbricks-c1-image-standby (never used; see ADR 0051)
 #     each exportable=false, allow_plaintext_backup=false, deletion_allowed=false. Creating an
 #     existing key is a no-op in OpenBao (measured on 2.6.4: a second create with another type
 #     exits 0 and changes nothing), so the Job always creates, then READS BACK and refuses unless
 #     the key has exactly those settings.
-#   * four policies + four k8s-auth roles, OWNED WHOLE (each role carries the same-named policy):
+#   * six policies + six k8s-auth roles, OWNED WHOLE (each role carries the same-named policy):
 #       workbricks-c1-gatekeeper   SA gatekeeper@workbricks-c1        sign/verify + read pubkeys, jwks-root
 #       workbricks-c1-app-control  SA app-control@workbricks-c1       sign/verify + read pubkeys, release
 #       workbricks-c1-audit        SA audit@workbricks-c1             sign/verify + read pubkeys, audit
 #       workbricks-c1-secrets      SA secret-delivery@workbricks-c1   read af/data/workbricks/c1/*
 #                                  and secret-delivery@workbricks-c1-data
+#       workbricks-c1-image-signer SA workbricks-image-signer@workbricks-release (ADR 0051, C2): sign with
+#                                  workbricks-c1-image (sha2-256 only), read both image public keys,
+#                                  revoke-self. NOT the standby key, no verify. Audience-bound
+#                                  (IMAGE_SIGNER_AUDIENCE), 10-minute non-renewable token, no `default`
+#                                  policy, a use cap. workbricks-release is guarded by the VAPs in
+#                                  infrastructure/workbricks-release/admission-guards.yaml: only Flux
+#                                  creates its workloads, and only the kubelet mints this SA's tokens.
+#       workbricks-release-secrets SA release-secrets@workbricks-release (ADR 0051, C7): read
+#                                  af/data/workbricks/release/* (the signer's registry and forge
+#                                  credentials, C5/C6), audience-bound. No other policy here reads it.
+#     No cell role names an image key: the cell's app-control, which signs release manifests, cannot
+#     sign an image (ADR 0051, T7).
 #   * RETIRED 2026-10-22: policy + role workbricks-c1-signing (SA signing@workbricks-c1, release AND
 #     audit). Workbricks: `signing` is a library, not a service, and each caller signs with its own
 #     key, so the one role became app-control (release) and audit (audit). Section 6 deletes the old
@@ -26,6 +40,7 @@
 #     credential-free by design (Workbricks decision 9).
 #   * KV: nothing is created. af/workbricks/c1/ is the prefix the secrets role may read; documents
 #     under it are written by operators (e.g. the identity-provider client secrets, OR-9).
+#     af/workbricks/release/ is the release-secrets role's prefix, also operator-written.
 #
 # Signing goes through the vault on purpose: `read` on transit/keys/<key> returns PUBLIC keys only,
 # and no policy here grants export, backup, rotate, config or delete. Rotation is an operator act
@@ -36,7 +51,7 @@
 # absent Secret turns this Job red rather than skipping silently.
 #
 # THE OWNERSHIP CONTRACT:
-#   * GIT OWNS THE FOUR POLICIES AND THE FOUR ROLES WHOLE. `bao policy write` replaces the
+#   * GIT OWNS THE SIX POLICIES AND THE SIX ROLES WHOLE. `bao policy write` replaces the
 #     policy; each role write spells out every field, empty and default ones included (a role
 #     write is an update that keeps omitted fields), and reads each one back. A change made by hand
 #     is reverted on the next run; an emergency change must suspend this Job (or the `openbao`
@@ -65,11 +80,17 @@ data:
     set -eu
 
     TRANSIT=transit
-    KEYS="workbricks-c1-jwks-root workbricks-c1-release workbricks-c1-audit"
+    KEYS="workbricks-c1-jwks-root workbricks-c1-release workbricks-c1-audit workbricks-c1-image workbricks-c1-image-standby"
     GK_POLICY=workbricks-c1-gatekeeper
     APPCTL_POLICY=workbricks-c1-app-control
     AUDIT_POLICY=workbricks-c1-audit
     SECRETS_POLICY=workbricks-c1-secrets
+    IMAGE_POLICY=workbricks-c1-image-signer
+    RELSEC_POLICY=workbricks-release-secrets
+    # The audiences the two workbricks-release roles demand. A token minted for any other audience
+    # (the API server's default, or one ESO asks for on another SecretStore's behalf) cannot log in.
+    IMAGE_SIGNER_AUDIENCE=openbao-workbricks-image-signer
+    RELSEC_AUDIENCE=openbao-workbricks-release-secrets
     # Retired policy + role (see the header). RETIRED_SIGN_FORM is the normalised document the
     # previous version of this Job wrote (its SIGN_DESIRED): the only form section 6 may delete.
     RETIRED_SIGN=workbricks-c1-signing
@@ -80,9 +101,9 @@ data:
       exit 1
     }
 
-    # ---- 1. Drift guards on all four policies and the retired one, BEFORE anything is written --
+    # ---- 1. Drift guards on all six policies and the retired one, BEFORE anything is written --
     # Whole-document comparison after stripping full-line comments, then every whitespace
-    # character (chatgpt-provision-job.yaml has the reasoning). None of the four has a
+    # character (chatgpt-provision-job.yaml has the reasoning). None of the six has a
     # pre-ownership form: nothing created them before this Job, so the only document each may find
     # is its own output.
     #
@@ -103,6 +124,12 @@ data:
     AUDIT_DESIRED="$AUDIT_BASELINE"
     SECRETS_BASELINE='path"af/data/workbricks/c1/*"{capabilities=["read"]}'
     SECRETS_DESIRED="$SECRETS_BASELINE"
+    # The two workbricks-release policies (ADR 0051) are new: no previous Job version wrote them, so
+    # each BASELINE is its DESIRED, as for the four above when they were new.
+    IMAGE_BASELINE='path"transit/sign/workbricks-c1-image/sha2-256"{capabilities=["update"]}path"transit/keys/workbricks-c1-image"{capabilities=["read"]}path"transit/keys/workbricks-c1-image-standby"{capabilities=["read"]}path"auth/token/revoke-self"{capabilities=["update"]}'
+    IMAGE_DESIRED="$IMAGE_BASELINE"
+    RELSEC_BASELINE='path"af/data/workbricks/release/*"{capabilities=["read"]}'
+    RELSEC_DESIRED="$RELSEC_BASELINE"
 
     # An unreadable policy must NOT look like an absent one: absence is established from the
     # policy LIST, and once a policy is known to exist the read must succeed or the Job stops.
@@ -136,6 +163,8 @@ data:
     guard_policy "$APPCTL_POLICY" "$APPCTL_BASELINE" "$APPCTL_DESIRED"
     guard_policy "$AUDIT_POLICY" "$AUDIT_BASELINE" "$AUDIT_DESIRED"
     guard_policy "$SECRETS_POLICY" "$SECRETS_BASELINE" "$SECRETS_DESIRED"
+    guard_policy "$IMAGE_POLICY" "$IMAGE_BASELINE" "$IMAGE_DESIRED"
+    guard_policy "$RELSEC_POLICY" "$RELSEC_BASELINE" "$RELSEC_DESIRED"
     # The retired policy: absent is fine (fresh vault, or already retired); present, it must still be
     # its last reviewed form, or the Job refuses here, before ANY write, and section 6 never deletes
     # a document somebody changed by hand.
@@ -202,6 +231,20 @@ data:
         exit 1
       fi
     done
+    # The image keys' PUBLIC keys, every version, as PEM between fixed markers: admission (the Kyverno
+    # policy), the signer and workbricks' deploy/keys/ pin them, and this log is where they are read
+    # from once the keys exist (ADR 0051). Public by construction: `read` on transit/keys/<key>
+    # returns no private material, and these keys are not exportable.
+    for key in workbricks-c1-image workbricks-c1-image-standby; do
+      kj="$(bao read -format=json "${TRANSIT}/keys/${key}")" || {
+        echo "transit key $key could not be read back for its public key; aborting" >&2
+        exit 1
+      }
+      echo "--- public keys of $key (PEM, public) ---"
+      echo "$kj" | sed -n 's/^ *"public_key": "\(-----BEGIN PUBLIC KEY-----.*\)",\{0,1\}$/\1/p' |
+        while IFS= read -r pem; do printf '%b' "$pem"; done
+      echo "--- end public keys of $key ---"
+    done
 
     # ---- 4. The policies --------------------------------------------------------------------------
     # sign and verify on the key's base path and on its sha2-256 form only (ES256); `read` on
@@ -233,8 +276,23 @@ data:
     bao policy write "$SECRETS_POLICY" - <<'EOF'
     path "af/data/workbricks/c1/*" { capabilities = ["read"] }
     EOF
+    # The image signer (ADR 0051, C2): `update` on the ONE path cosign's hashivault signer writes,
+    # sha2-256 on the ACTIVE key only. Nothing signs with the standby key: answering a compromise with
+    # it is a reviewed change to this policy (ADR 0051, R3). `read` on both keys returns their PUBLIC
+    # keys, which the signer compares with the keys admission pins before it signs anything. No
+    # verify: the signer verifies offline with the pinned keys. revoke-self ends the token early.
+    bao policy write "$IMAGE_POLICY" - <<'EOF'
+    path "transit/sign/workbricks-c1-image/sha2-256" { capabilities = ["update"] }
+    path "transit/keys/workbricks-c1-image" { capabilities = ["read"] }
+    path "transit/keys/workbricks-c1-image-standby" { capabilities = ["read"] }
+    path "auth/token/revoke-self" { capabilities = ["update"] }
+    EOF
+    # The workbricks-release SecretStore (ADR 0051, C7): the signer's registry and forge credentials.
+    bao policy write "$RELSEC_POLICY" - <<'EOF'
+    path "af/data/workbricks/release/*" { capabilities = ["read"] }
+    EOF
     for pair in "$GK_POLICY:$GK_DESIRED" "$APPCTL_POLICY:$APPCTL_DESIRED" "$AUDIT_POLICY:$AUDIT_DESIRED" \
-      "$SECRETS_POLICY:$SECRETS_DESIRED"; do
+      "$SECRETS_POLICY:$SECRETS_DESIRED" "$IMAGE_POLICY:$IMAGE_DESIRED" "$RELSEC_POLICY:$RELSEC_DESIRED"; do
       policy="${pair%%:*}"; desired="${pair#*:}"
       raw="$(bao policy read "$policy")" || {
         echo "policy $policy could not be read back; aborting" >&2
@@ -245,7 +303,7 @@ data:
         exit 1
       }
     done
-    echo "policies $GK_POLICY, $APPCTL_POLICY, $AUDIT_POLICY, $SECRETS_POLICY written and verified"
+    echo "policies $GK_POLICY, $APPCTL_POLICY, $AUDIT_POLICY, $SECRETS_POLICY, $IMAGE_POLICY, $RELSEC_POLICY written and verified"
 
     # ---- 5. The auth roles, WRITTEN and OWNED WHOLE -----------------------------------------------
     # The shape af-app-strive-pg-harness has live: the ServiceAccount's uid as the entity alias, a
@@ -258,25 +316,30 @@ data:
     role_field_has() {
       bao read -field="$2" "auth/kubernetes/role/$1" | tr -d '[]' | tr ' ' '\n' | grep -qx "$3"
     }
+    # write_role ROLE SA NAMESPACES POLICY [AUDIENCE TTL EXPLICIT_MAX_TTL NUM_USES NO_DEFAULT_POLICY]
+    # The optional five (TTLs in seconds) default to the cell roles' shape: no audience, 1h, no
+    # explicit maximum, unlimited uses, the `default` policy attached. The workbricks-release roles
+    # pass their own (section 5's last two calls).
     write_role() {
       role=$1; sa=$2; namespaces=$3; policy=$4
+      aud=${5:-}; ttl=${6:-3600}; xmax=${7:-0}; uses=${8:-0}; nodef=${9:-false}
       bao write "auth/kubernetes/role/$role" \
         bound_service_account_names="$sa" \
         bound_service_account_namespaces="$namespaces" \
         bound_service_account_namespace_selector="" \
-        audience="" \
+        audience="$aud" \
         token_bound_cidrs="" \
         token_policies="$policy" \
-        token_ttl=1h \
+        token_ttl="$ttl" \
         token_max_ttl=0 \
-        token_explicit_max_ttl=0 \
+        token_explicit_max_ttl="$xmax" \
         token_period=0 \
-        token_num_uses=0 \
+        token_num_uses="$uses" \
         token_type=default \
-        token_no_default_policy=false \
+        token_no_default_policy="$nodef" \
         alias_name_source=serviceaccount_uid
-      for want in token_ttl=3600 token_max_ttl=0 token_explicit_max_ttl=0 token_period=0 \
-        token_num_uses=0 token_type=default token_no_default_policy=false \
+      for want in token_ttl="$ttl" token_max_ttl=0 token_explicit_max_ttl="$xmax" token_period=0 \
+        token_num_uses="$uses" token_type=default token_no_default_policy="$nodef" \
         alias_name_source=serviceaccount_uid; do
         got="$(bao read -field="${want%%=*}" "auth/kubernetes/role/$role")" || {
           echo "cannot read back role $role field ${want%%=*}; aborting" >&2
@@ -312,9 +375,16 @@ data:
         echo "cannot read back role $role; aborting" >&2
         exit 1
       }
-      if echo "$rj" | grep -q '"audience": "[^"]'; then
-        echo "role $role still carries an audience after writing; aborting" >&2
-        exit 1
+      if [ -z "$aud" ]; then
+        if echo "$rj" | grep -q '"audience": "[^"]'; then
+          echo "role $role still carries an audience after writing; aborting" >&2
+          exit 1
+        fi
+      else
+        echo "$rj" | grep -q "\"audience\": \"${aud}\"" || {
+          echo "role $role does not demand audience $aud after writing; aborting" >&2
+          exit 1
+        }
       fi
       echo "$rj" | grep -q '"token_bound_cidrs": \[\]' || {
         echo "role $role still carries token_bound_cidrs after writing; aborting" >&2
@@ -334,12 +404,18 @@ data:
     write_role workbricks-c1-app-control app-control workbricks-c1 "$APPCTL_POLICY"
     write_role workbricks-c1-audit audit workbricks-c1 "$AUDIT_POLICY"
     write_role workbricks-c1-secrets secret-delivery workbricks-c1,workbricks-c1-data "$SECRETS_POLICY"
+    # ADR 0051. The image signer: its audience only, a 10-minute token that cannot be renewed past 10
+    # minutes, no `default` policy, at most 40 uses (a release signs two units; cosign's hashivault
+    # signer reads the key and signs, a few calls per image; the signer revokes its token when done).
+    write_role workbricks-c1-image-signer workbricks-image-signer workbricks-release "$IMAGE_POLICY" \
+      "$IMAGE_SIGNER_AUDIENCE" 600 600 40 true
+    write_role workbricks-release-secrets release-secrets workbricks-release "$RELSEC_POLICY" "$RELSEC_AUDIENCE"
 
     # ---- 6. Retire workbricks-c1-signing: the role first, then the policy -------------------------
     # After the replacements exist. The ROLE goes whatever it holds: deleting a login path only
     # narrows access. The POLICY goes only when section 1 found it in its last reviewed form. Both
     # absences are established from LISTS and checked again after the delete; absent = nothing to do.
-    # (Section 5 just wrote four roles, so the role list cannot legitimately come back empty.)
+    # (Section 5 just wrote six roles, so the role list cannot legitimately come back empty.)
     ROLE_LIST="$(bao list -format=json auth/kubernetes/role)" || {
       echo "cannot list k8s-auth roles; aborting" >&2
       exit 1
