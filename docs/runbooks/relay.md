@@ -1212,10 +1212,11 @@ sending nothing, when the host:
   unreadable list, or a full page (200 profiles, 500 bindings, 1000 consumers, 100 holder sessions) refuses
   too.
 
-**`--owner-decision KEY`.** `KEY` must be an entry of `OWNER_DECISIONS` in `relay-admin-call.py` (today
-`2026-12-20-fleet-cleanup`: the owner's decision that the researcher agents and every blocked, offline host
-of an ended worker are obsolete, verify-7a-20261216 included). It lifts the researcher refusal (never the
-dev-worker one). A host with activity in the last 7 days may then go only when the hub reports it
+**`--owner-decision KEY`.** `KEY` must be an entry of `OWNER_DECISIONS` in `relay-admin-call.py`: today
+`2026-12-20-fleet-cleanup` (the owner's decision that the researcher agents and every blocked, offline host
+of an ended worker are obsolete, verify-7a-20261216 included) and `2026-12-20-owner-remove-all-but-dev-workers`
+(`anyActivity`, below). Either lifts the researcher refusal (never the
+dev-worker one). Under `2026-12-20-fleet-cleanup`, a host with activity in the last 7 days may then go only when the hub reports it
 `revoked: true` and `access_state: blocked` (it cannot reconnect), offline with every agent `offline`, and:
 
 - for a Relay environment's host: `GET /api/workers/<metadata.workerId>` (Relay's worker view, removed
@@ -1239,13 +1240,15 @@ offline goes too. What remains: the dev-worker protection (by id and by name), t
 agents, the access-state check (`approved`, `blocked` or `expired`; a `pending` request refuses), the
 dependency checks, the re-read and the other-hosts diff. The reconnect race below then reaches recently active
 approved hosts: list only hosts whose machines are known gone, and check the batch list for any that is
-`approved`.
+`approved` against a fresh `list-hosts` (each batch record also keeps the host's `access_state`, `revoked`
+and `online` as read before its deletion; the record is written after the deletion, so it is audit evidence, not a substitute for that check).
 
 The worker view is read after the dependency lists, and the host and its agents (every host field the guards
 use, the whole metadata, each agent's id, status, worker and update time) must be identical in the first and
 the last read, so the evidence is about the host that is deleted. Whether the host is recent is judged once,
 at the first read; a host that turns recent by the last read (a clock change) refuses. Every other guard is
 unchanged.
+
 The agents and hosts are then read again (hosts last) and every row guard runs once more. If any other host
 appeared or disappeared during the checks, it refuses too.
 
@@ -1270,7 +1273,7 @@ nothing confines it beyond the offline reads and the unchanged host row and agen
 **Batch mode.** For a reviewed list, `batch-delete-hosts` runs one `call delete-host` per item, in order:
 
 ```bash
-# LIST: {"ownerDecision": "2026-12-20-fleet-cleanup" | null,
+# LIST: {"ownerDecision": "<an OWNER_DECISIONS key>" | null,
 #        "items": [{"id": "<uuid>", "name": "<exact>", "revision": N, "lastSeen": "<as printed>" | null}, ...]}
 python scripts/relay-operator.py batch-delete-hosts --list LIST --list-sha256 <sha256 of LIST as reviewed> \
   --out <a NEW file>
@@ -1288,6 +1291,7 @@ a call cleaned up) ends the run there. A call that raises is recorded too. Outsi
 until the current record is synced, then the batch stops (exit 130). The list is checked whole first (sha256,
 shape, repeated keys, a known decision, real calendar times). Run `relay-operator.py status` (0 memberships,
 0 sessions) afterwards.
+
 **A second race: new dependencies.** Relay's admin deletion does not run the owner-path dependency checks
 (`requireOwnerMayDelete`). A launch profile, Router binding or holder session created for the host after the
 tool read that list does not change the host's revision, and the deletion would revoke or interrupt it. Run

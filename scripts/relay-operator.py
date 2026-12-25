@@ -489,7 +489,8 @@ def _batch(decision: str | None, items: list[dict], out_path: str, held: dict) -
                   and rep.get("deleted") is True and rep.get("otherHostsUnchanged") is True)
             stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             line = {"n": n, "id": it["id"], "name": it["name"], "at": stamp, "rc": rc, "ok": ok,
-                    "ownerDecision": decision, "before": {k: before.get(k) for k in pinned},
+                    "ownerDecision": decision,
+                    "before": {k: before.get(k) for k in (*pinned, "access_state", "revoked", "online")},
                     "exception": None if failure is None else type(failure).__name__, "deleteOk": rep.get("deleteOk"),
                     **{k: rep.get(k) for k in ("status", "body", "error", "deleted", "otherHostsUnchanged",
                                                "otherHosts", "readBackError", "recentHost")}}
