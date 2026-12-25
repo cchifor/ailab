@@ -428,8 +428,9 @@ renewed. The fixture does not run the commit sequence itself.
 Registry host `sandbox-c1-apps` sends every `<label>.c1.sandbox.chifor.me` straight to the cell's
 `sandbox-router.workbricks-c1:8080`, until a cell Gateway replaces it (`docs/runbooks/workbricks-cell.md`). Private:
 the admin tier on the direct listener, 404 on the tunnel listener, no Cloudflare record. `auth: native`, the router
-decides; `strip_cookies` drops `Cookie` and `Set-Cookie`. The edge proxy has no egress policy, so it reaches the
-router once the cell's own default-deny admits `edge/edge-proxy` on 8080 (the cell's change, not this repo's).
+decides; `strip_cookies` drops `Cookie`, `Set-Cookie` and `Clear-Site-Data`. The edge proxy has no egress policy, so
+it reaches the router once the cell's own default-deny admits `edge/edge-proxy` on 8080 (the cell's change, not this
+repo's).
 
 After the merge:
 1. `kubectl --context admin@ai -n edge get certificate sandbox-c1` is READY, and the reloader log says it staged and

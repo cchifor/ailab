@@ -1,0 +1,219 @@
+# Opens a nightly dump of the identity database through OpenBao. Both uses are in
+# docs/runbooks/specpulse-hosted.md, "Nightly dump of the identity database":
+#   MODE=drill  (as it stands here, every Sunday) restores the newest dump into a scratch database, compares the numbers
+#               of realms and of clients with the live database, and drops the scratch database.
+#   MODE=load   (by hand) loads a dump into the new database `identity_restored` of the live server, for a real restore.
+#
+# Sunday 23:30Z, an hour after the dump. It ends by 00:15Z at the latest, and its pod is gone an hour later: the offline
+# backup (`just sp-backup`) refuses to run beside it. SpecpulseIdentityPgDrillStale fires when none has passed for 8
+# days.
+#
+# The drill's scratch database is in a server of its own, inside this pod and in memory. So the drill needs no right to
+# make a database on the live server, leaves nothing there when it is killed, and no disk ever holds plaintext.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sp-identity-pg-open # OpenBao's role sp-identity-dump-decrypt admits it
+  namespace: specpulse-hosted
+automountServiceAccountToken: false
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: sp-identity-pg-open
+  namespace: specpulse-hosted
+spec:
+  schedule: "30 23 * * 0"
+  startingDeadlineSeconds: 900
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 1800
+      ttlSecondsAfterFinished: 3600 # its log stays in Loki for 7 days
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: sp-identity-pg-open # networkpolicies.yaml admits this label to 5432
+        spec:
+          restartPolicy: Never
+          serviceAccountName: sp-identity-pg-open
+          automountServiceAccountToken: false # one projected token, in the login container
+          enableServiceLinks: false
+          affinity:
+            podAffinity: # the dumps' volume is ReadWriteOnce: on the holder's node
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - labelSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: sp-identity-pg-dumps-holder
+                  topologyKey: kubernetes.io/hostname
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 26 # postgres in the CNPG image
+            runAsGroup: 26
+            fsGroup: 26
+            fsGroupChangePolicy: OnRootMismatch
+            seccompProfile: { type: RuntimeDefault }
+          initContainers:
+            # Both as in pg-dump-cronjob.yaml: change both. The role here may only decrypt.
+            - name: sops
+              image: ghcr.io/getsops/sops@sha256:c004663671f8443f08bcff4ee2f292468c7ce0faff3098aa3955028cc0d66672
+              command: ["cp", "/usr/local/bin/sops", "/tools/sops"]
+              resources:
+                requests: { cpu: 10m, memory: 16Mi }
+                limits: { memory: 64Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: { drop: ["ALL"] }
+              volumeMounts:
+                - { name: tools, mountPath: /tools }
+            - name: login # the only container with the ServiceAccount's token; it leaves OpenBao's, for 30 minutes
+              image: quay.io/openbao/openbao:2.6.6 # the provision Jobs' pin
+              command: ["/bin/sh", "-ec"]
+              args:
+                - |
+                  umask 077
+                  bao write -field=token auth/kubernetes/login role=sp-identity-dump-decrypt \
+                    jwt=@/var/run/secrets/openbao/token > /openbao-token/token
+                  [ -s /openbao-token/token ]
+              env:
+                - { name: BAO_ADDR, value: "https://openbao.openbao.svc.cluster.local:8200" }
+                - { name: BAO_CACERT, value: /openbao-ca/ca.crt }
+                - { name: HOME, value: /openbao-token }
+              resources:
+                requests: { cpu: 10m, memory: 32Mi }
+                limits: { memory: 128Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: { drop: ["ALL"] }
+              volumeMounts:
+                - { name: openbao-token, mountPath: /openbao-token }
+                - { name: openbao-ca, mountPath: /openbao-ca, readOnly: true }
+                - { name: sa-token, mountPath: /var/run/secrets/openbao, readOnly: true }
+          containers:
+            - name: open
+              image: ghcr.io/cloudnative-pg/postgresql:17.11 # the server's own build: as cnpg.yaml
+              command: ["/bin/bash", "-c"]
+              args:
+                - |
+                  set -euo pipefail
+                  shopt -s inherit_errexit # in $( ) too
+                  umask 077
+                  PATH="$PATH:/usr/lib/postgresql/17/bin"
+                  if [ -z "$DUMP" ]; then
+                    DUMP="$(for d in /dumps/[0-9]*; do
+                      if [ -f "$d/COMPLETE" ]; then printf '%s\n' "${d##*/}"; fi; done | sort | tail -n 1)"
+                  fi
+                  # Without a dump the drill fails: a success here would tell the alert that a restore was proven.
+                  case "$DUMP" in ''|*[!0-9TZ]*) echo "FATAL: no complete dump, or a bad name"; exit 1 ;; esac
+                  echo "=== $MODE ${DUMP} ==="
+                  [ -f "/dumps/$DUMP/COMPLETE" ] || { echo "FATAL: this dump is not complete"; exit 1; }
+                  ( cd "/dumps/$DUMP" && sha256sum -c SHA256SUMS )
+                  VAULT_TOKEN="$(cat /openbao-token/token)" # sops knows OpenBao by Vault's names
+                  export VAULT_TOKEN VAULT_CACERT=/openbao-ca/ca.crt
+
+                  # A pipe, never a file.
+                  opened() {
+                    /tools/sops decrypt --input-type json --output-type binary "/dumps/$DUMP/$1"
+                  }
+                  # First the whole file, to nowhere: a damaged file or a refused key ends here, before any server.
+                  opened identity.dump.sops > /dev/null
+
+                  # One transaction, so an error anywhere leaves an empty database. PostgreSQL's messages can quote a
+                  # row (a signing key), and this log is collected: they stay in memory, only harmless ones are shown.
+                  load() {
+                    if ! opened identity.dump.sops | pg_restore --no-owner --no-privileges --single-transaction \
+                      --exit-on-error -d "$1" 2> /scratch/errors; then
+                      grep -E 'already exists$|does not exist$|permission denied|must be owner' /scratch/errors || true
+                      echo "FATAL: the restore failed, nothing was loaded"
+                      exit 1
+                    fi
+                  }
+                  count() {
+                    psql -XAtq -v ON_ERROR_STOP=1 -d "$1" -c \
+                      "select (select count(*) from public.realm) || ' realms, '
+                        || (select count(*) from public.client) || ' clients'"
+                  }
+
+                  if [ "$MODE" = load ]; then
+                    load identity_restored
+                    GOT="$(count identity_restored)" # on a line of its own: inside echo, a failed query would be lost
+                    echo "LOAD_OK ${DUMP}: $GOT"
+                    exit 0
+                  fi
+                  [ "$MODE" = drill ] || { echo "FATAL: MODE is drill or load"; exit 1; }
+
+                  # Before the restore, so that a refused login ends it early.
+                  LIVE="$(PGOPTIONS='-c default_transaction_read_only=on' count identity)"
+                  # From here on: the server in this pod, by its socket. No client can reach the live one by mistake.
+                  export PGHOST=/scratch PGUSER=postgres PGDATABASE=postgres
+                  unset PGPASSWORD
+                  initdb -D /scratch/pg -U postgres --auth=trust --encoding=UTF8 --locale=C > /dev/null
+                  trap 'pg_ctl -D /scratch/pg -m immediate stop > /dev/null 2>&1 || true' EXIT
+                  cat >> /scratch/pg/postgresql.conf <<'CONF'
+                  listen_addresses = ''
+                  unix_socket_directories = '/scratch'
+                  fsync = off
+                  shared_buffers = 64MB
+                  max_wal_size = 128MB
+                  max_parallel_maintenance_workers = 0
+                  CONF
+                  pg_ctl -D /scratch/pg -w -l /scratch/log start > /dev/null
+                  psql -XAtq -v ON_ERROR_STOP=1 -c "create database scratch template template0"
+                  load scratch
+                  GOT="$(count scratch)"
+                  psql -XAtq -v ON_ERROR_STOP=1 -c "drop database scratch"
+                  echo "    the dump: $GOT"
+                  echo "    live now: $LIVE"
+                  if [ "$GOT" != "$LIVE" ]; then
+                    # People go on signing up. So the dump also holds what was live just before and just after it.
+                    THEN="$(opened counts.sops)"
+                    if ! printf '%s\n' "$THEN" | grep -xF "$GOT" > /dev/null; then
+                      echo "FATAL: the dump holds neither what is live now nor what was live when it was made"
+                      exit 1
+                    fi
+                    echo "    live has changed since the dump, which holds what was live when it was made"
+                  fi
+                  echo "DRILL_OK ${DUMP}"
+              env: # the runbook sets MODE and DUMP for a real restore
+                - { name: MODE, value: drill }
+                - { name: DUMP, value: "" } # empty: the newest complete one
+                - { name: PGHOST, value: sp-identity-pg-rw.specpulse-hosted.svc.cluster.local }
+                - name: PGUSER
+                  valueFrom: { secretKeyRef: { name: sp-identity-pg-app, key: username } }
+                - name: PGPASSWORD
+                  valueFrom: { secretKeyRef: { name: sp-identity-pg-app, key: password } }
+              resources:
+                requests: { cpu: 200m, memory: 512Mi }
+                limits: { memory: 1Gi } # the scratch volume counts in it
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: { drop: ["ALL"] }
+              volumeMounts:
+                - { name: dumps, mountPath: /dumps, readOnly: true }
+                - { name: tools, mountPath: /tools, readOnly: true }
+                - { name: openbao-token, mountPath: /openbao-token, readOnly: true }
+                - { name: openbao-ca, mountPath: /openbao-ca, readOnly: true }
+                - { name: scratch, mountPath: /scratch }
+          volumes:
+            - name: dumps
+              persistentVolumeClaim:
+                claimName: sp-identity-pg-dumps
+            - name: tools
+              emptyDir: {}
+            - name: scratch
+              emptyDir: { medium: Memory, sizeLimit: 512Mi } # the database is about 22 MB. Plaintext: never on a disk
+            - name: openbao-token
+              emptyDir: { medium: Memory, sizeLimit: 1Mi }
+            - name: openbao-ca
+              configMap:
+                name: openbao-ca
+            - name: sa-token
+              projected:
+                sources:
+                  - serviceAccountToken:
+                      path: token
+                      expirationSeconds: 600

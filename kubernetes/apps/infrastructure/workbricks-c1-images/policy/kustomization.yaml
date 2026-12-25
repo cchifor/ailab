@@ -1,0 +1,11 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# The Workbricks cell's image admission (ADR 0051, decision 3): the two ImageValidatingPolicies and nothing
+# else. Reconciled by the dedicated clusters/ai/workbricks-c1-images.yaml Flux Kustomization, after
+# platform-kyverno (the policies.kyverno.io CRDs). Their negative-test Jobs are NOT here: they run in
+# workbricks-release, whose guards admit a Flux-written Job only from the workbricks-release Kustomization,
+# so that unit ships them (../kustomization.yaml, listed in infrastructure/workbricks-release/kustomization.yaml).
+# This file sits one level down so the tests' configMapGenerator, one level up, can read image-policy.yaml
+# under kustomize's default load restrictor (a generator reads files only in or below its own directory).
+resources:
+  - image-policy.yaml # the two ImageValidatingPolicies (pods + autogen, ephemeral containers): signed unit digests or the (empty) allowlist

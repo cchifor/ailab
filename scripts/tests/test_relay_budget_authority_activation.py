@@ -148,7 +148,9 @@ class LedgerOverlay(unittest.TestCase):
 
     def test_both_velero_schedules_exclude_the_ledger(self):
         hr = one(K8S / "apps/backup/velero/helmrelease.yaml", "HelmRelease")
-        schedules = hr["spec"]["values"]["schedules"]
+        schedules = dict(hr["spec"]["values"]["schedules"])
+        # The third schedule names its one namespace, so nothing else can be in it.
+        self.assertEqual(schedules.pop("specpulse-identity")["template"]["includedNamespaces"], ["specpulse-hosted"])
         self.assertEqual(set(schedules), {"daily", "weekly"})
         for name, schedule in schedules.items():
             self.assertIn("relay-budget-authority", schedule["template"]["excludedNamespaces"], name)

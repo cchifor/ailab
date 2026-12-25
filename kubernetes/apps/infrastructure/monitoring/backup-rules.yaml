@@ -47,10 +47,12 @@ spec:
         # 36h against a 02:00 daily schedule. `absent()` is load-bearing: if Velero has NEVER
         # produced a successful backup the timestamp series does not exist at all, and a bare
         # staleness comparison would silently evaluate to nothing instead of firing.
+        # The selector drops ad-hoc backups (empty label) and velero-specpulse-identity: that one copies a single small
+        # volume every night, and under the max() its success would hide a daily that fails. It has its own rule below.
         - alert: VeleroBackupStale
           expr: |
-            (time() - max(velero_backup_last_successful_timestamp{schedule!=""})) > 129600
-            or absent(velero_backup_last_successful_timestamp{schedule!=""})
+            (time() - max(velero_backup_last_successful_timestamp{schedule!~"|velero-specpulse-identity"})) > 129600
+            or absent(velero_backup_last_successful_timestamp{schedule!~"|velero-specpulse-identity"})
           for: 30m
           labels:
             severity: critical
@@ -321,6 +323,97 @@ spec:
               empty one: leave the dumps alone and follow "If the whole server is lost" in the runbook. Otherwise run
               one by hand as docs/runbooks/specpulse.md, "PostgreSQL instance", says; this alert clears with the next
               scheduled success.
+        # ── sp-identity-pg's nightly dump (specpulse-hosted/identity/pg-dump-cronjob.yaml, 22:30Z) ─────────
+        # As the pair above, with the same deadlines. Rules of their own: each text names its runbook and its case.
+        - alert: SpecpulseIdentityPgDumpStale
+          expr: |
+            (time() - kube_cronjob_status_last_successful_time{namespace="specpulse-hosted", cronjob="sp-identity-pg-dump"}) > 93600
+            or
+            (
+              (time() - kube_cronjob_created{namespace="specpulse-hosted", cronjob="sp-identity-pg-dump"}) > 93600
+              unless on (namespace, cronjob)
+              kube_cronjob_status_last_successful_time{namespace="specpulse-hosted", cronjob="sp-identity-pg-dump"}
+            )
+          for: 30m
+          labels: { severity: warning }
+          annotations:
+            summary: "No successful dump of sp-identity-pg in >26h"
+            description: >-
+              The nightly sp-identity-pg-dump CronJob (22:30Z) has not succeeded for over 26 hours, or never has since
+              it was made. It is the only recent backup of specpulse.ai's Keycloak database, whose standby is no
+              backup, so a loss now loses more than a day of sign-ups. Check `kubectl -n specpulse-hosted get
+              cronjob,jobs` and the newest Job's log; see docs/runbooks/specpulse-hosted.md, "Nightly dump of the
+              identity database".
+        # Scheduled runs only (digits after the name): a run by hand is watched by whoever started it.
+        - alert: SpecpulseIdentityPgDumpFailed
+          expr: |
+            max(
+              kube_job_status_start_time{namespace="specpulse-hosted", job_name=~"sp-identity-pg-dump-[0-9]+"}
+              and on (namespace, job_name)
+              (kube_job_failed{namespace="specpulse-hosted", job_name=~"sp-identity-pg-dump-[0-9]+", condition="true"} > 0)
+            )
+            >
+            (max(kube_cronjob_status_last_successful_time{namespace="specpulse-hosted", cronjob="sp-identity-pg-dump"}) or vector(0))
+          for: 5m
+          labels: { severity: warning }
+          annotations:
+            summary: "The latest dump of sp-identity-pg failed"
+            description: >-
+              A sp-identity-pg-dump Job failed after the CronJob's last success (or before its first). The older dumps
+              are untouched. Read the Job's log: its last lines name the step. `FATAL: under 4 GiB free` means that the
+              dumps' volume is full. `FATAL: no database here holds a customer's realm` means that the server is an
+              empty one: leave the dumps alone. docs/runbooks/specpulse-hosted.md, "Nightly dump of the identity
+              database", has that case and how to run a dump by hand; this alert clears with the next scheduled
+              success.
+        # 8 days: the weekly drill (Sunday 23:30Z) and a day. Never succeeded counts from the CronJob's creation. A run
+        # that finds no dump fails, so only a proven restore clears this.
+        - alert: SpecpulseIdentityPgDrillStale
+          expr: |
+            (time() - kube_cronjob_status_last_successful_time{namespace="specpulse-hosted", cronjob="sp-identity-pg-open"}) > 691200
+            or
+            (
+              (time() - kube_cronjob_created{namespace="specpulse-hosted", cronjob="sp-identity-pg-open"}) > 691200
+              unless on (namespace, cronjob)
+              kube_cronjob_status_last_successful_time{namespace="specpulse-hosted", cronjob="sp-identity-pg-open"}
+            )
+          for: 30m
+          labels: { severity: warning }
+          annotations:
+            summary: "No successful restore drill of sp-identity-pg in >8d"
+            description: >-
+              The weekly sp-identity-pg-open CronJob (Sunday 23:30Z) decrypts the newest dump of specpulse.ai's
+              Keycloak database, restores it and compares it with the live one. It has not succeeded for over 8 days,
+              or never has since it was made, so the dumps are not proven. Its Job is gone an hour after it ended: read
+              the log in Loki (namespace specpulse-hosted, containers login and open). A failed login means that
+              OpenBao is sealed or its role is missing. docs/runbooks/specpulse-hosted.md, "The restore drill", has how
+              to run it by hand; a pass clears this.
+        # The dumps' way out of the cluster. VeleroBackupStale leaves this schedule out, so it needs its own staleness.
+        # Of the TRANSFER, not of the schedule: a backup that finds no holder pod, or no volume in it, also completes.
+        # There is one series for each PodVolumeBackup object, from kube-state-metrics (kube-prometheus-stack.yaml). An
+        # object lasts as long as its backup, 7 days; after that the second part takes over.
+        # "Never succeeded" counts from the creation of the dump's CronJob, which arrives with the schedule: absent()
+        # alone would fire until the first 01:30Z. An attempt that fails raises VeleroBackupFailing or
+        # VeleroBackupPartiallyFailing.
+        - alert: VeleroSpecpulseIdentityBackupStale
+          expr: |
+            (time() - max(velero_podvolumebackup_completion_timestamp{backup=~"velero-specpulse-identity-.+", pod_namespace="specpulse-hosted", volume="dumps", phase="Completed"})) > 129600
+            or
+            (
+              absent(velero_podvolumebackup_completion_timestamp{backup=~"velero-specpulse-identity-.+", pod_namespace="specpulse-hosted", volume="dumps", phase="Completed"})
+              and on ()
+              (time() - kube_cronjob_created{namespace="specpulse-hosted", cronjob="sp-identity-pg-dump"}) > 129600
+            )
+          for: 30m
+          labels: { severity: warning }
+          annotations:
+            summary: "No Velero copy of the identity database's dumps in >36h"
+            description: >-
+              No backup of the Velero schedule velero-specpulse-identity (01:30Z) has copied the volume of the dumps for
+              over 36 hours, or none ever has, even if the backup itself says Completed. The dumps of specpulse.ai's
+              Keycloak database are then only on their own volume, on the same QNAP as the database. Check that
+              deploy/sp-identity-pg-dumps-holder in specpulse-hosted is Ready, and `kubectl -n velero get
+              podvolumebackups.velero.io -l velero.io/backup-name=<the newest velero-specpulse-identity backup>`: it
+              must list the volume dumps as Completed.
         # ── versitygw round-trip probe (W4) ────────────────────────────────────────────────────────
         # These two alerts exist because on 2026-09-08 versitygw was unusable for ~4.5h and NOTHING
         # said so. The first alert of the whole incident was GiteaForgeDown, 1.5h in — a downstream
