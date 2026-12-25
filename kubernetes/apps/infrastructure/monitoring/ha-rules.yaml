@@ -104,6 +104,22 @@ spec:
               standby, so its database is down. Check `kubectl get cluster,pod -n specpulse`; see
               docs/runbooks/specpulse.md, "PostgreSQL instance".
 
+        # sp-data-pg (hosted SpecPulse's data, ns specpulse-hosted): ONE instance by design, the same check.
+        - alert: SpecpulseDataPostgresPodCountLow
+          expr: |
+            (
+              sum(kube_pod_status_ready{condition="true", namespace="specpulse-hosted", pod=~"sp-data-pg-[0-9]+"})
+              or on() vector(0)
+            ) < 1
+          for: 10m
+          labels: { severity: warning }
+          annotations:
+            summary: "sp-data-pg has no ready POD"
+            description: >-
+              The one sp-data-pg instance in namespace specpulse-hosted has not been Ready for >10m, or is gone. It has
+              no standby, so its database is down. Check `kubectl get cluster,pod -n specpulse-hosted`; see
+              docs/runbooks/specpulse-hosted.md, "PostgreSQL server for the workspace data".
+
         # ------------------------------------------------------------------ replication, for real
         # These metrics were ALREADY SCRAPED and ALREADY LIVE throughout the 7-day outage --
         # cnpg_pg_replication_lag{pod="infra-pg-3"} read 614312 seconds. Of 213 alerting rules, not one
@@ -162,7 +178,7 @@ spec:
             (
               kube_pod_status_ready{condition="true", namespace="databases", pod=~"infra-pg-[0-9]+"} == 1
               or
-              kube_pod_status_ready{condition="true", namespace="specpulse-hosted", pod=~"sp-identity-pg-[0-9]+"} == 1
+              kube_pod_status_ready{condition="true", namespace="specpulse-hosted", pod=~"(sp-identity-pg|sp-data-pg)-[0-9]+"} == 1
               or
               kube_pod_status_ready{condition="true", namespace="specpulse", pod=~"specpulse-pg-[0-9]+"} == 1
             )
@@ -184,7 +200,7 @@ spec:
           # exporter — failing open, which is the failure mode this group exists to remove. Per-target
           # `up == 0`, NOT a single absent(): one target failing while another still exports would slip
           # past absent() entirely.
-          expr: up{job=~"databases/infra-pg-metrics|specpulse-hosted/sp-identity-pg-metrics|specpulse/specpulse-pg-metrics"} == 0
+          expr: up{job=~"databases/infra-pg-metrics|specpulse-hosted/sp-identity-pg-metrics|specpulse-hosted/sp-data-pg-metrics|specpulse/specpulse-pg-metrics"} == 0
           for: 10m
           labels: { severity: warning }
           annotations:

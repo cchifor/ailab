@@ -47,8 +47,8 @@ spec:
         # 36h against a 02:00 daily schedule. `absent()` is load-bearing: if Velero has NEVER
         # produced a successful backup the timestamp series does not exist at all, and a bare
         # staleness comparison would silently evaluate to nothing instead of firing.
-        # The selector drops ad-hoc backups (empty label) and velero-specpulse-identity: that one copies a single small
-        # volume every night, and under the max() its success would hide a daily that fails. It has its own rule below.
+        # The selector drops ad-hoc backups (empty label) and velero-specpulse-identity: that one copies two volumes
+        # of dumps every night, and under the max() its success would hide a daily that fails. It has its own rule below.
         - alert: VeleroBackupStale
           expr: |
             (time() - max(velero_backup_last_successful_timestamp{schedule!~"|velero-specpulse-identity"})) > 129600
@@ -380,6 +380,68 @@ spec:
               empty one: leave the dumps alone. docs/runbooks/specpulse-hosted.md, "Nightly dump of the identity
               database", has that case and how to run a dump by hand; this alert clears with the next scheduled
               success.
+        # ── sp-data-pg's nightly dump (specpulse-hosted/data/pg-dump-cronjob.yaml, 20:00Z) ─────────────────
+        # As the pairs above, with the same deadlines.
+        - alert: SpecpulseDataPgDumpStale
+          expr: |
+            (time() - kube_cronjob_status_last_successful_time{namespace="specpulse-hosted", cronjob="sp-data-pg-dump"}) > 93600
+            or
+            (
+              (time() - kube_cronjob_created{namespace="specpulse-hosted", cronjob="sp-data-pg-dump"}) > 93600
+              unless on (namespace, cronjob)
+              kube_cronjob_status_last_successful_time{namespace="specpulse-hosted", cronjob="sp-data-pg-dump"}
+            )
+          for: 30m
+          labels: { severity: warning }
+          annotations:
+            summary: "No successful dump of sp-data-pg in >26h"
+            description: >-
+              The nightly sp-data-pg-dump CronJob (20:00Z) has not succeeded for over 26 hours, or never has since it
+              was made. The database has one instance and no other backup, so once the hosted site uses it, a loss now
+              loses more than a day. Check `kubectl -n specpulse-hosted get cronjob,jobs` and the newest Job's log; see
+              docs/runbooks/specpulse-hosted.md, "PostgreSQL server for the workspace data".
+        # Scheduled runs only (digits after the name): a run by hand is watched by whoever started it.
+        - alert: SpecpulseDataPgDumpFailed
+          expr: |
+            max(
+              kube_job_status_start_time{namespace="specpulse-hosted", job_name=~"sp-data-pg-dump-[0-9]+"}
+              and on (namespace, job_name)
+              (kube_job_failed{namespace="specpulse-hosted", job_name=~"sp-data-pg-dump-[0-9]+", condition="true"} > 0)
+            )
+            >
+            (max(kube_cronjob_status_last_successful_time{namespace="specpulse-hosted", cronjob="sp-data-pg-dump"}) or vector(0))
+          for: 5m
+          labels: { severity: warning }
+          annotations:
+            summary: "The latest dump of sp-data-pg failed"
+            description: >-
+              A sp-data-pg-dump Job failed after the CronJob's last success (or before its first). The older dumps are
+              untouched. Read the Job's log: its last lines name the step. `FATAL: under 4 GiB free` means that the
+              dumps' volume is full. `FATAL: no database here holds the application's data` means that the server is an
+              empty one: leave the dumps alone. docs/runbooks/specpulse-hosted.md, "PostgreSQL server for the workspace
+              data", has more; this alert clears with the next scheduled success.
+        # The dumps' way out of the cluster. As VeleroSpecpulseIdentityBackupStale below, which has the reasons. The two
+        # volumes share a schedule and a namespace, so only the volume's name tells them apart.
+        - alert: VeleroSpecpulseDataBackupStale
+          expr: |
+            (time() - max(velero_podvolumebackup_completion_timestamp{backup=~"velero-specpulse-identity-.+", pod_namespace="specpulse-hosted", volume="data-dumps", phase="Completed"})) > 129600
+            or
+            (
+              absent(velero_podvolumebackup_completion_timestamp{backup=~"velero-specpulse-identity-.+", pod_namespace="specpulse-hosted", volume="data-dumps", phase="Completed"})
+              and on ()
+              (time() - kube_cronjob_created{namespace="specpulse-hosted", cronjob="sp-data-pg-dump"}) > 129600
+            )
+          for: 30m
+          labels: { severity: warning }
+          annotations:
+            summary: "No Velero copy of sp-data-pg's dumps in >36h"
+            description: >-
+              No backup of the Velero schedule velero-specpulse-identity (01:30Z) has copied the volume data-dumps for
+              over 36 hours, or none ever has, even if the backup itself says Completed. The dumps of the hosted site's
+              data are then only on their own volume, on the same QNAP as the database. Check that
+              deploy/sp-data-pg-dumps-holder in specpulse-hosted is Ready, and `kubectl -n velero get
+              podvolumebackups.velero.io -l velero.io/backup-name=<the newest velero-specpulse-identity backup>`: it
+              must list the volume data-dumps as Completed.
         # 8 days: the weekly drill (Sunday 23:30Z) and a day. Never succeeded counts from the CronJob's creation. A run
         # that finds no dump fails, so only a proven restore clears this.
         - alert: SpecpulseIdentityPgDrillStale

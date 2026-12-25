@@ -27,7 +27,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import test_specpulse_hosted_identity as base  # noqa: E402  (a module import: its TestCases are not re-run here)
 
 ROOT = base.REPO / "kubernetes/apps/specpulse-hosted"
-LAYERS = ("identity", "identity-dump", "install", "app")
+LAYERS = ("identity", "identity-dump", "data", "install", "app")
 # The standalone's build: SpecPulse main 993cb0d5, digest prefix b437c5ec (cchifor/specpulse#208, #219, #207, #196, #222
 # and #199 to #202; workspace migrations to 0038, the only new one, and identity migrations to 0002, as before).
 # The install Job keeps its original digest, 1a3ff73e (the build of specpulse commit 00da414).
@@ -78,6 +78,7 @@ EXPECTED_EGRESS = {
 EXPECTED_PATHS = {
     "specpulse-hosted-identity": "./kubernetes/apps/specpulse-hosted/identity",
     "specpulse-hosted-identity-dump": "./kubernetes/apps/specpulse-hosted/identity-dump",
+    "specpulse-hosted-data": "./kubernetes/apps/specpulse-hosted/data",
     "specpulse-hosted-install": "./kubernetes/apps/specpulse-hosted/install",
     "specpulse-hosted-app": "./kubernetes/apps/specpulse-hosted/app",
 }
@@ -230,8 +231,8 @@ def flux_problems(ks, objs_by_layer):
             continue
         if spec["path"] != path:
             problems.append(f"{name}: path {spec['path']}")
-        # The dump's layer holds no SOPS file.
-        if spec.get("wait") is not True or (name != "specpulse-hosted-identity-dump"
+        # The layers of the dump and of the data server hold no SOPS file.
+        if spec.get("wait") is not True or (name not in ("specpulse-hosted-identity-dump", "specpulse-hosted-data")
                                             and spec["decryption"]["provider"] != "sops"):
             problems.append(f"{name}: wait/decryption")
         kind = EXPECTED_KIND.get(name)
@@ -424,7 +425,8 @@ class Phase2(unittest.TestCase):
     def test_secret_ownership_and_prune_protection(self):
         names = {layer: [d["metadata"]["name"] for d in objs if d["kind"] == "Secret"]
                  for layer, objs in self.by_layer.items()}
-        self.assertEqual(names, {"identity": [INSTALL], "identity-dump": [], "install": [KEYS], "app": [GOOGLE, MCP]})
+        self.assertEqual(names, {"identity": [INSTALL], "identity-dump": [], "data": [], "install": [KEYS],
+                                 "app": [GOOGLE, MCP]})
         for name in (INSTALL, KEYS, GOOGLE, MCP):
             self.assertEqual(self.find("Secret", name)["metadata"]["annotations"][base.PRUNE], "disabled", name)
 

@@ -528,13 +528,14 @@ class LibTests(unittest.TestCase):
         self.assertEqual(lib.check_quiesced(good_snap(), BASE, None, REVS), [])
         self.assertEqual(lib.check_quiesced(with_copy_pod(good_snap()), BASE, RUN, REVS), [])
 
-    def test_every_layer_but_the_dump_s_must_be_at_the_stop_commit(self):
+    def test_every_layer_but_the_dump_s_and_the_data_server_s_must_be_at_the_stop_commit(self):
         path = REPO / "kubernetes/apps/clusters/ai/specpulse-hosted.yaml"
         layers = {d["metadata"]["name"] for d in yaml.safe_load_all(path.read_text(encoding="utf-8")) if d}
-        self.assertEqual(layers - set(lib.FLUX_KUSTOMIZATIONS), {"specpulse-hosted-identity-dump"})
+        beside = {"specpulse-hosted-identity-dump", "specpulse-hosted-data"}
+        self.assertEqual(layers - set(lib.FLUX_KUSTOMIZATIONS), beside)
         self.assertEqual(set(lib.FLUX_KUSTOMIZATIONS) - layers, set())
         snap = good_snap()
-        snap["flux"]["specpulse-hosted-identity-dump"] = "main@sha1:" + "f" * 40  # stuck at another commit
+        snap["flux"].update({name: "main@sha1:" + "f" * 40 for name in beside})  # stuck at another commit
         self.assertEqual(lib.check_quiesced(snap, BASE, None, REVS), [])
         snap["flux"]["specpulse-hosted-app"] = "main@sha1:" + "f" * 40
         self.assertEqual(lib.check_quiesced(snap, BASE, None, REVS), ["revision-drift:specpulse-hosted-app"])
@@ -583,6 +584,34 @@ class LibTests(unittest.TestCase):
                       ("Job", "sp-identity-pg-open-20261225223000", "j")):  # the drill opens dumps, and can write
             self.assertEqual(self.with_dump_pod(owner, "Succeeded"), ["unexpected-pod"], owner)
         self.assertEqual(self.with_dump_pod(self.HOLDER, claims=()), ["unexpected-pod"])
+
+    # The PostgreSQL server for the workspace's data (specpulse-hosted/data): nothing uses it, so it may stand beside.
+    def with_data_pod(self, owner, phase="Running", claims=("sp-data-pg-dumps",), name="x"):
+        snap = good_snap()
+        snap["pods"].append({"uid": "u-data", "name": name, "phase": phase, "labels": {}, "job": None,
+                             "claims": list(claims), "owner_refs": [owner]})
+        return lib.check_quiesced(snap, BASE, None, REVS)
+
+    def test_the_data_server_its_holder_and_its_ended_dumps_are_allowed(self):
+        self.assertEqual(self.with_data_pod(("Cluster", "sp-data-pg", "c"), claims=("sp-data-pg-1",),
+                                            name="sp-data-pg-1"), [])
+        self.assertEqual(self.with_data_pod(("ReplicaSet", "sp-data-pg-dumps-holder-7c9f", "rs")), [])
+        for job in ("sp-data-pg-dump-29420100", "sp-data-pg-dump-hand-20261225223000"):
+            for phase, codes in (("Succeeded", []), ("Failed", []), ("Pending", ["unexpected-pod"]),
+                                 ("Running", ["unexpected-pod"])):
+                self.assertEqual(self.with_data_pod(("Job", job, "j"), phase), codes, (job, phase))
+
+    def test_a_pod_that_only_looks_like_the_data_server_s_is_refused(self):
+        server = {"claims": ("sp-data-pg-1",), "name": "sp-data-pg-1"}
+        for owner, change in ((("ReplicaSet", "sp-data-pg", "rs"), server), (("Cluster", "other", "c"), server),
+                              (("Cluster", "sp-data-pg", "c"), dict(server, name="x")),
+                              (("Cluster", "sp-data-pg", "c"), dict(server, claims=("sp-data-pg-1", "other"))),
+                              (("Cluster", "sp-data-pg", "c"), {}),
+                              (("ReplicaSet", "sp-data-pg-dumps-holder-7c9f", "rs"), {"claims": ("other",)}),
+                              (("Job", "sp-data-pg-other-1", "j"), {"phase": "Succeeded"})):
+            self.assertEqual(self.with_data_pod(owner, **change), ["unexpected-pod"], (owner, change))
+        self.assertEqual(self.with_data_pod(("Cluster", "sp-data-pg", "c"), claims=("customers",), name="sp-data-pg-1"),
+                         ["unexpected-pod", "writer-names-claim"])
 
     def test_each_precondition_fails_with_its_code(self):
         def mutate(fn, run=None, base=None):

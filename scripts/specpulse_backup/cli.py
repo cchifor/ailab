@@ -583,7 +583,8 @@ def cmd_backup(args):
                 cevents, chealthy = cw.stop()
                 cw = None
                 allowed = {run["copy_pod_uid"], *base["installer_pod_uids"],
-                           *(p["uid"] for p in snap["pods"] if lib.is_idle_dump_pod(p))}  # as the preflight saw them
+                           *(p["uid"] for p in snap["pods"]
+                             if lib.is_idle_dump_pod(p) or lib.is_data_server_pod(p))}  # as the preflight saw them
                 codes += lib.evaluate_watch([watch.pod_event(e) for e in events], allowed, primary, base["pg_uids"], True, reached, healthy)
                 codes += lib.evaluate_cluster_watch([watch.cluster_event(e) for e in cevents], base["cluster_uid"], primary, True, chealthy, creached)
                 codes += lib.check_quiesced(k.collect(base["installer_job"]), base, run, revs)

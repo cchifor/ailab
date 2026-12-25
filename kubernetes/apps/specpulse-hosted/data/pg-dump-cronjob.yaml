@@ -1,0 +1,263 @@
+# Nightly logical backup of sp-data-pg, the only way back from a lost volume: there is no standby.
+#
+# A copy of apps/specpulse/pg-dump-cronjob.yaml, which has the reasons; the script is the same but for the server's name,
+# and a test compares them: change both. Different here: the hour, and the way off the cluster.
+#
+# READABLE on its volume and in Velero's bucket, as the private site's (decided 2026-12-25), NOT encrypted as the
+# identity dump is. The secrets that the application stores in a workspace are encrypted under the workspace's key.
+# Decided for ONE workspace: the script takes every database of the owner, so a test stops a second one in Git.
+#
+# How the dumps leave the cluster: the daily and weekly Velero backups leave this namespace out. The schedule
+# velero-specpulse-identity (01:30, backup/velero/helmrelease.yaml) takes the holder's pod, this claim and its volume by
+# the label app.kubernetes.io/name below. rclone-offsite (04:00) mirrors Velero's bucket. The claim must never carry the
+# label ailab.io/velero-skip.
+#
+# The offline backup (scripts/specpulse_backup/lib.py) knows the server's pod, the holder and the ended dumps by name.
+#
+# Alerts: SpecpulseDataPgDumpStale, SpecpulseDataPgDumpFailed and VeleroSpecpulseDataBackupStale
+# (monitoring/backup-rules.yaml).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sp-data-pg-dumps
+  namespace: specpulse-hosted
+  labels:
+    app.kubernetes.io/name: sp-data-pg-dumps-holder # as the pod: Velero's schedule selects by it
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled # a Git change must never delete the backups
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: qnap-iscsi
+  resources:
+    requests:
+      # What keeps 20Gi (about 20 GB for files) from filling, at 2 GB per database, which infra-pg's dumps suggest as the
+      # most (2.2 to 2.5 GB of 12 GB). CHECK against the first real dump. One-way, never lower.
+      #   one database: 7 kept + 1 being written = 16 GB.
+      #   two, after a restore, until the old one is dropped: 4 GB a night, and 7 do not fit. The script then removes
+      #     the oldest before it starts, until 4 GiB are free. That settles at 4 dumps, and the peak is about 18 GB.
+      # It holds while one dump of all databases is under those 4 GiB: the runbook has that checked in every restore.
+      storage: 20Gi
+---
+# Keeps the dumps mounted for Velero, read-only, and is where a person reads them from. It has no credential.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sp-data-pg-dumps-holder
+  namespace: specpulse-hosted
+  labels:
+    app.kubernetes.io/name: sp-data-pg-dumps-holder
+spec:
+  replicas: 1
+  progressDeadlineSeconds: 900
+  strategy:
+    type: Recreate # a surge pod could wait for ever for a ReadWriteOnce volume
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sp-data-pg-dumps-holder
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sp-data-pg-dumps-holder
+      annotations:
+        backup.velero.io/backup-volumes: data-dumps # not `dumps`: the identity dump's alert reads that name
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 5
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 26 # the dump's user: its files are readable by that user and group only
+        runAsGroup: 26
+        fsGroup: 26
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: holder
+          image: mirror.gcr.io/library/busybox:1.38.0
+          command: ["sh", "-c", "trap 'exit 0' TERM; while :; do sleep 3600 & wait $!; done"]
+          resources:
+            requests: { cpu: 5m, memory: 16Mi }
+            limits: { memory: 32Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - name: data-dumps
+              mountPath: /dumps
+              readOnly: true
+      volumes:
+        - name: data-dumps
+          persistentVolumeClaim:
+            claimName: sp-data-pg-dumps
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: sp-data-pg-dump
+  namespace: specpulse-hosted
+spec:
+  # 20:00 UTC: over before the identity dump (22:30) starts in this namespace. A start is at most 30 minutes late (20:30),
+  # and a run, its retry included, ends after 2 hours: 22:30 at the latest. Velero comes at 01:30.
+  schedule: "0 20 * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 1800
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 7200 # see above. The sweep below (8 h) must stay longer than this.
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: sp-data-pg-dump # pg-networkpolicies.yaml admits this label to 5432
+          annotations:
+            backup.velero.io/backup-volumes-excludes: data-dumps # Velero reads the volume through the holder
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          affinity:
+            podAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - labelSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: sp-data-pg-dumps-holder
+                  topologyKey: kubernetes.io/hostname
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 26 # postgres in the CNPG image
+            runAsGroup: 26
+            fsGroup: 26
+            fsGroupChangePolicy: OnRootMismatch
+            seccompProfile: { type: RuntimeDefault }
+          containers:
+            - name: dump
+              image: ghcr.io/cloudnative-pg/postgresql:17.11 # the server's own build: change it with pg-cluster.yaml
+              command: ["/bin/bash", "-c"]
+              args:
+                - |
+                  # Any failure ends the run before the rename and the prune, so a broken run never replaces or
+                  # deletes a good dump. Every pipe counts (pipefail).
+                  set -euo pipefail
+                  umask 077
+                  KEEP=7
+                  SEEN=/dumps/.application-data
+                  STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+                  STAGE="/dumps/.staging-${STAMP}"
+                  FINAL="/dumps/${STAMP}"
+                  trap '[ -z "$STAGE" ] || rm -rf "$STAGE"' EXIT
+                  trap 'exit 1' INT TERM
+                  echo "=== sp-data-pg dump ${STAMP} ==="
+
+                  complete() { # the complete dumps, oldest first
+                    for d in /dumps/[0-9]*; do
+                      if [ -f "$d/COMPLETE" ]; then printf '%s\n' "$d"; fi
+                    done | sort
+                  }
+                  free_mb() { df -Pm /dumps | awk 'NR==2{print $4}'; }
+                  sql() { psql -XAtq -v ON_ERROR_STOP=1 "$@" < /dev/null; }
+
+                  # Every database that this role owns, asked from the server: a restore makes one with a new name, and
+                  # it must be in the next dump without an edit here.
+                  NAMES="$(sql -c "select datname from pg_database
+                    where datallowconn and not datistemplate and pg_get_userbyid(datdba) = current_user
+                    order by 1")"
+                  if [ -z "$NAMES" ]; then echo "FATAL: no database to dump"; exit 1; fi
+
+                  # A server that replaced a lost one has an EMPTY database. Dumped every night, it would push out every
+                  # dump that holds data, each time as a success. So once a dump held the application's data, a run that
+                  # finds none stops here, before anything is removed or published.
+                  # The sign is sp.state.was_open: the application sets it when a database is opened for its writes, it
+                  # stays for the life of the data, and a restored dump brings it along. That sp.state exists is not
+                  # enough: the application's `migrate` makes it, with its row, in an empty database too.
+                  WITH_DATA=""
+                  while IFS= read -r db; do
+                    case "$db" in *[!A-Za-z0-9_-]*) echo "FATAL: unsafe database name"; exit 1 ;; esac
+                    # An assignment, not a test: a query that fails must end the run.
+                    is="$(sql -d "$db" -c "select to_regclass('sp.state') is not null")"
+                    if [ "$is" = t ]; then
+                      is="$(sql -d "$db" -c "select exists (select from sp.state where was_open)")"
+                    fi
+                    if [ "$is" = t ]; then WITH_DATA="$db"; fi
+                  done <<< "$NAMES"
+                  if [ -e "$SEEN" ] && [ -z "$WITH_DATA" ]; then
+                    echo "FATAL: no database here holds the application's data, and earlier dumps do: nothing published, nothing removed"
+                    exit 1
+                  fi
+
+                  # Before the space check: what a killed run left could fail that check for ever.
+                  find /dumps -maxdepth 1 -name '.staging-*' -type d -mmin +480 -exec rm -rf {} +
+                  AVAIL_MB="$(free_mb)"
+                  echo "    free: ${AVAIL_MB} MiB"
+                  # The prune below runs only after a dump was published, so without this a full volume would stop every
+                  # later dump. The oldest go first, and never below TWO: this run may still fail, and then one dump
+                  # would be all there is. If that one is damaged, or already has the fault to go back from, nothing is
+                  # left. The rename makes the sweep above finish a removal that was killed.
+                  while [ "$AVAIL_MB" -lt 4096 ]; do
+                    if [ "$(complete | wc -l)" -le 2 ]; then
+                      echo "FATAL: under 4 GiB free with two or fewer complete dumps, nothing started"; exit 1
+                    fi
+                    old="$(complete | sed -n 1p)"
+                    echo "    low on space, removing $old"
+                    mv -T "$old" "/dumps/.staging-old-${old##*/}"
+                    rm -rf "/dumps/.staging-old-${old##*/}"
+                    AVAIL_MB="$(free_mb)"
+                    echo "    free: ${AVAIL_MB} MiB"
+                  done
+                  mkdir "$STAGE"
+
+                  # Roles and their settings. No password is in it, which also is why no superuser is needed.
+                  pg_dumpall --globals-only --no-role-passwords > "$STAGE/globals.sql"
+
+                  while IFS= read -r db; do
+                    pg_dump -Fc -d "$db" -f "$STAGE/$db.dump" < /dev/null
+                    # Reads the table of contents only. The proof of a dump is a restore (the runbook).
+                    pg_restore --list "$STAGE/$db.dump" > "$STAGE/$db.toc"
+                    echo "    $db: $(stat -c %s "$STAGE/$db.dump") bytes, $(wc -l < "$STAGE/$db.toc") entries"
+                  done <<< "$NAMES"
+
+                  # Publish: checksums, the marker, then one rename.
+                  ( cd "$STAGE" && sha256sum ./*.dump ./globals.sql > SHA256SUMS )
+                  date -u +%Y-%m-%dT%H:%M:%SZ > "$STAGE/COMPLETE"
+                  sync
+                  mv -T "$STAGE" "$FINAL"
+                  STAGE=""
+                  # Before the prune. The runbook says when this file may go.
+                  if [ -n "$WITH_DATA" ] && [ ! -e "$SEEN" ]; then echo "$FINAL $WITH_DATA" > "$SEEN"; fi
+                  sync
+
+                  # Only now, and only complete dumps count and go.
+                  complete | head -n -"$KEEP" | while IFS= read -r old; do
+                    echo "    removing $old"; rm -rf "$old"
+                  done
+                  echo "    free after: $(free_mb) MiB"
+                  echo "DUMP_OK ${FINAL}"
+              env:
+                - name: PGHOST
+                  value: sp-data-pg-rw.specpulse-hosted.svc.cluster.local
+                - name: PGDATABASE # pg_dumpall and the list of databases connect here
+                  value: postgres
+                # A dump writes nothing: what this session sends cannot either.
+                - name: PGOPTIONS
+                  value: -c default_transaction_read_only=on
+                # The owner, whose Secret the operator generates: it reads every table without a grant, and the script finds
+                # the databases by it. A read-only role, as the identity dump's, would need another password and script.
+                - name: PGUSER
+                  valueFrom: { secretKeyRef: { name: sp-data-pg-app, key: username } }
+                - name: PGPASSWORD
+                  valueFrom: { secretKeyRef: { name: sp-data-pg-app, key: password } }
+              resources:
+                requests: { cpu: 200m, memory: 256Mi }
+                limits: { memory: 1Gi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities: { drop: ["ALL"] }
+              volumeMounts:
+                - name: data-dumps
+                  mountPath: /dumps
+          volumes:
+            - name: data-dumps
+              persistentVolumeClaim:
+                claimName: sp-data-pg-dumps

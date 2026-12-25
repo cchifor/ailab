@@ -1,0 +1,93 @@
+# sp-data-pg: the PostgreSQL server for the hosted site's workspace data, ONE CloudNativePG instance (application issue
+# #168). NOTHING USES IT YET: the site stays on SQLite, and its NetworkPolicy (../app/networkpolicies.yaml) admits no
+# egress to it. The move and the switch are later changes.
+#
+# A copy of apps/specpulse/pg-cluster.yaml, which has the reasons in full: change both. Different here: the names, the
+# database, which is named by its role, and the node. Not a database on sp-identity-pg: that one holds every sign-in, on 10Gi.
+#
+# One instance: no standby and no failover. The way back from a lost volume is the nightly dump (pg-dump-cronjob.yaml).
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: sp-data-pg
+  namespace: specpulse-hosted
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled # the stored data must survive any Git change
+spec:
+  instances: 1
+  imageName: ghcr.io/cloudnative-pg/postgresql:17.11 # pg-dump-cronjob.yaml uses the same one: change both together
+  # `supervised` waits for a person to switch over to a standby, and there is none.
+  primaryUpdateStrategy: unsupervised
+  # The operator's budget for a primary allows no eviction. Without a standby it would only block every drain.
+  enablePDB: false
+  # `replicationSlots` stays at the operator's default ON PURPOSE: the application, opened with "0 standbys", refuses a
+  # server with a permanent physical slot, and that guard notices a second instance. So never raise `instances` alone.
+  inheritedMetadata:
+    labels:
+      # A Velero backup made by hand skips the server's volume (backup/velero/volume-policy.yaml): a file copy of a
+      # running data directory is no consistent backup. The claim of the dumps must never carry this label.
+      ailab.io/velero-skip: always
+  storage:
+    # Data and WAL share this volume (walStorage cannot be added later). The SQLite file was 3.93 GB on 2026-12-25; 8 GB
+    # is assumed on PostgreSQL, and a restore puts a second database beside the first: 2 x 8 + about 3 GB of WAL = 19 GB.
+    # CHECK BEFORE THE MOVE against the rehearsal's database. Expansion is online and one-way; never lower this number.
+    size: 40Gi
+    storageClass: qnap-iscsi
+  resources:
+    requests: { cpu: 250m, memory: 2Gi }
+    limits: { memory: 2Gi } # req=lim on memory; it also bounds the page cache
+  affinity:
+    # On talos-cp1: talos-cp2 already has the private site, its server, this site and a sign-in instance. This namespace's
+    # pods fit on the three control planes only. A firm pin, by hostname as node-fstrim's: while cp1 is down or drained
+    # the server waits for it. For a long outage change the name here; the volume can follow to another node.
+    nodeSelector:
+      kubernetes.io/hostname: talos-cp1
+  postgresql:
+    parameters:
+      shared_buffers: 512MB # a quarter of the memory; the default is 128MB
+      max_wal_size: 2GB # fewer checkpoints during the load at the move. A soft target, not a bound
+      wal_compression: zstd
+      max_connections: "100" # the operator's default, written out because the role's limit below depends on it
+  bootstrap:
+    initdb:
+      # By role, not by name: the repository is public. A later workspace gets a database of its own on this server.
+      database: workspace_a
+      # Owns the schema and runs the migrations. No `secret:`, so the operator generates the password into the Secret
+      # `sp-data-pg-app`. That name is the operator's: it holds the OWNER, not the application's role below.
+      owner: specpulse_owner
+      # The application compares text by its bytes, as SQLite does, and refuses any other database. Fixed at creation.
+      encoding: UTF8
+      localeCollate: C
+      localeCType: C
+      dataChecksums: true # chosen at creation; no standby has a second copy
+  managed:
+    roles:
+      # What the web process will sign in as. It gets no right here: the application's `migrate --app-role` gives them,
+      # and refuses a database where a role has a membership or an attribute beyond its list. So no `inRoles`.
+      - name: specpulse_app
+        ensure: present
+        login: true
+        superuser: false
+        createdb: false
+        createrole: false
+        replication: false
+        bypassrls: false
+        connectionLimit: 80 # a leak ends here and not at max_connections. For all databases of this server together
+        passwordSecret:
+          name: sp-data-pg-role-app # made by pg-role-app.yaml
+---
+# monitoring.enablePodMonitor stays off: the generated one lacks the `release` label that Prometheus selects.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  # NOT named `sp-data-pg`: with enablePodMonitor off, the operator deletes a PodMonitor of the cluster's own name.
+  name: sp-data-pg-metrics
+  namespace: specpulse-hosted
+  labels:
+    release: kube-prometheus-stack
+spec:
+  selector:
+    matchLabels:
+      cnpg.io/cluster: sp-data-pg
+  podMetricsEndpoints:
+    - port: metrics # the instance's exporter, 9187

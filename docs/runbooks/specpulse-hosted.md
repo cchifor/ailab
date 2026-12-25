@@ -10,8 +10,10 @@ Flux Kustomizations, each `dependsOn` the previous with `wait: true`: `specpulse
 CNPG, Keycloak) -> `specpulse-hosted-install` (the generated keys, Job `install-rN`; Flux waits for the Job to
 complete) -> `specpulse-hosted-app` (Google Secret, PVCs, Service, Deployment `specpulse-hosted` with `web` and
 `provision`). The only ingress is the edge proxy (phase 3, below): it reaches the app pod on 8000, and Keycloak's 8080
-is admitted to the edge proxy, the install Job and the app pod. Beside that chain, `specpulse-hosted-identity-dump` (the
-nightly dump, its volume and the restore drill) comes after the identity layer, and nothing waits for it.
+is admitted to the edge proxy, the install Job and the app pod. Beside that chain, two layers come after the identity
+layer, and nothing waits for either: `specpulse-hosted-identity-dump` (the nightly dump, its volume and the restore
+drill) and `specpulse-hosted-data` (a PostgreSQL server that nothing uses yet, and its dump: "PostgreSQL server for the
+workspace data").
 The retirement commit (below) is merged by hand AFTER the Job has succeeded AND the pre-retirement checks pass.
 
 Secrets (never printed, never regenerated; names only): `specpulse-hosted-install` (`install`, identity layer),
@@ -3317,7 +3319,8 @@ Never put the key in OpenBao, CI, a transcript or argv.
    primary, claims and pod set; again at the end, with a watch kept from a snapshot resourceVersion): both Deployments at 0;
    applied revisions as derived; exactly the two claims bound to the recorded volumes; no pod but the CNPG instances
    (by ownership and label), the holder of the nightly dumps and dumps that have ended ("Nightly dump of the identity
-   database"), the baseline's completed installer pod and its own copy pod (admitted by UID, naming exactly
+   database"), the same pods and the instance of `sp-data-pg` ("PostgreSQL server for the workspace data"), the
+   baseline's completed installer pod and its own copy pod (admitted by UID, naming exactly
    the two claims); no `identity` session; the primary settled and never changed; exactly the two volume attachments, both
    on the copy pod's node. Inside the pod it checks the EFFECTIVE read-only flag of both mounts and the mount-root owner
    and mode before reading and again before publishing. It refuses a provisioned customer whose workspace database is
@@ -3511,8 +3514,8 @@ risk, as the owner accepted. The record is phase 4, step 4 ("Gates for the flip 
 `identity-dump/pg-dump-cronjob.yaml`: the CronJob `sp-identity-pg-dump` dumps every database of `sp-identity-pg` at
 22:30 UTC to the volume `sp-identity-pg-dumps` (10Gi) and keeps the newest 7 complete ones. The Deployment
 `sp-identity-pg-dumps-holder` keeps the volume mounted, read-only. Velero's schedule `velero-specpulse-identity` copies
-that volume at 01:30 and keeps it for 7 days, and `rclone-offsite` takes it off site at 04:00. Nothing else of this
-namespace is in Velero.
+that volume at 01:30 and keeps it for 7 days, and `rclone-offsite` takes it off site at 04:00. Of this namespace, only
+the dumps of `sp-data-pg` are in Velero besides ("PostgreSQL server for the workspace data").
 
 It is the way back from a broken or lost identity database, with the application's volumes intact. **Not covered:**
 
@@ -3918,6 +3921,9 @@ metadata:
 spec:
   backupName: $BACKUP
   includedNamespaces: [specpulse-hosted]
+  labelSelector: # the backup also holds the data server's dumps: leave those alone
+    matchLabels:
+      app.kubernetes.io/name: sp-identity-pg-dumps-holder
 YAML
 kubectl --context admin@ai -n velero get restores.velero.io
 ```
@@ -3927,6 +3933,106 @@ When the restore is `Completed`, look into the volume through the restored pod
 layer `specpulse-hosted-identity-dump` as in step 5, and Flux makes the Deployment again on
 the same claim. If the QNAP itself is lost, Velero's bucket is lost with it, and the copy is on Google Drive
 (`docs/decisions/`, ADR 0010).
+
+## PostgreSQL server for the workspace data
+
+`sp-data-pg` (`kubernetes/apps/specpulse-hosted/data/`, Flux Kustomization `specpulse-hosted-data`) is the server that
+the one customer workspace moves to (application issue #168). **Nothing uses it before the move.** The site stays on
+SQLite in the volume `customers`. The server admits the hosted pod on 5432, but that pod's own policy admits no egress to
+it; the switch adds that rule. Nothing waits for this layer: if it is not Ready, the site is not affected.
+
+**Not to be confused with `specpulse-pg`** in namespace `specpulse`: that is the private site's server, on talos-cp2, with
+its own dumps and its own runbook. `sp-data-pg` is a copy of it for this site and shares nothing with it.
+`docs/runbooks/specpulse.md`, "PostgreSQL instance", has the reasons for the settings.
+
+| What | Where |
+|---|---|
+| Server | `Cluster` `sp-data-pg`: **one** instance, no standby, 40Gi on `qnap-iscsi`, 2Gi memory. Never raise `instances` alone. Pinned to **talos-cp1**: while that node is down or drained, the server waits for it. |
+| Database | `workspace_a`, UTF8, collation and character type C. Which workspace that is, is not in Git. |
+| Owner's role | `specpulse_owner`, for migrations and the dump. Its password is in the operator's Secret `sp-data-pg-app`, which in spite of its name is **not** the application's. |
+| Application's role | `specpulse_app`, 80 connections at most. Its password is in `sp-data-pg-role-app`, made once by external-secrets. No right on any table until the application's migration gives it. |
+| Server CA | The operator's Secret `sp-data-pg-ca`. It also holds the CA's **private key**: a client mounts the one item `ca.crt`, never the whole Secret. A test refuses anything else. |
+| Dumps | CronJob `sp-data-pg-dump`, 20:00 UTC, the newest 7 complete ones on the volume `sp-data-pg-dumps` (20Gi), **readable**, not encrypted. `velero-specpulse-identity` copies the volume at 01:30 and keeps it 7 days; `rclone-offsite` takes it off site at 04:00. |
+
+### Check that the data server is healthy
+
+This only reads:
+
+```sh
+K() { kubectl --context admin@ai -n specpulse-hosted "$@"; }
+kubectl --context admin@ai -n flux-system get kustomization specpulse-hosted-data
+K get cluster sp-data-pg
+K get cluster sp-data-pg -o jsonpath='{.status.managedRolesStatus}{"\n"}'
+K get cronjob sp-data-pg-dump
+K get deploy sp-data-pg-dumps-holder
+K exec deploy/sp-data-pg-dumps-holder -- sh -c 'cd /dumps && df -h . && ls -d [0-9]*/COMPLETE'
+```
+
+The cluster shows 1 instance, 1 ready, `Cluster in healthy state`, and `specpulse_app` is under `reconciled`. If it is
+not, look at `K describe externalsecret sp-data-pg-role-app`. Before the first night there is no dump.
+
+Alerts:
+
+- `SpecpulseDataPostgresPodCountLow`: the instance has not been Ready for 10 minutes. There is no standby.
+- `SpecpulseDataPgDumpStale`: no good dump for 26 hours. `SpecpulseDataPgDumpFailed`: the newest scheduled one failed.
+- `VeleroSpecpulseDataBackupStale`: Velero has not copied the volume `data-dumps` for 36 hours.
+- With the other servers: `CNPGVolumeNearlyFull`, `PostgresMetricsMissing`, `PostgresMetricsTargetDown`.
+
+`FATAL: no database here holds the application's data`: earlier dumps hold data and the server is an empty one. Nothing
+was published or removed. Leave the dumps and the file `/dumps/.application-data` alone and restore.
+
+**One workspace only, while the dump is readable.** The dump takes every database of `specpulse_owner`. A test stops a
+second workspace in Git until a person has decided: encrypt the dump, or accept the second one readable. A database made
+by hand is not seen by that test, so make none.
+
+### The offline backup beside the data server
+
+The offline backup admits the server's instance, the holder and ended dumps. **Its set holds nothing of this server.**
+That is complete while nothing uses the server. Once the workspace has moved, its `app.db` is gone from `customers`, and
+the capture refuses with `workspace-missing-at-capture`, but only after the site was stopped. So the last set comes before
+the **move**, from a checkout that knows this server, and none after it. The move's Jobs, which are not written yet, must
+refuse to start if there is no set, or if the newest is older than 24 hours before the start of the window. A dump that is
+running makes a capture refuse too: start none between 19:55 UTC and the end of that dump.
+
+### Restore a dump of the data server
+
+Always into a **new** database, never `--clean` and never into the one that the dump came from: the application would
+take the old state for the current one. `docs/runbooks/specpulse.md`, "Restore a dump into a new database", has the
+reasons, and how to find the active database and choose the dump.
+
+**In production: by pull requests, never by typed commands.** The Job is ready in
+`kubernetes/apps/specpulse-hosted/data/pg-restore-job.yaml`, and no layer applies it. It was tried on a throwaway server,
+not on the cluster.
+
+1. Stop the application by a commit ("Maintenance scale-down").
+2. In one pull request: list `pg-restore-job.yaml` in the `kustomization.yaml` beside it, and set `DUMP` to the time of a
+   complete dump. A test refuses one without the other. If the application already runs on `workspace_a_r1`, `FROM` is
+   that name, and `_r1` becomes `_r2` in the other places of the file.
+3. After the merge the operator makes the new database, and the Job checks the dump's checksums and loads it in one
+   transaction. This only reads:
+
+   ```sh
+   K get database.postgresql.cnpg.io,job
+   K logs job/sp-data-pg-restore-r1
+   ```
+
+   The last line is `LOAD_OK <time>/<from>.dump into <new>`. After any other end nothing was loaded: correct the cause in
+   Git, and the changed Job runs again. A database that is loaded already refuses a second load.
+4. The load brings no rights, and the application refuses the new database until its own two steps have run as the owner
+   (`migrate` with the application's role, and the write gate's reset). **They are not written for this site yet. They
+   come with the switch, as reviewed Jobs too.**
+5. Check that the dumps' volume has room for two databases a night (step 8 in `docs/runbooks/specpulse.md`, whose
+   commands only read).
+6. By a commit, set the new name in the application's `SP_PG_TARGETS`, and start the application.
+7. In a last pull request, take the file out of `kustomization.yaml` and empty `DUMP`. The Job and the `Database` object
+   go, the database stays.
+
+**To look into a dump, or to prove it: local work.** Copy it from the holder to an owner-only directory, load it into a
+throwaway PostgreSQL 17 container without a network, and delete both afterwards. It holds the customer's data in readable
+form: never put it into a pull request, a log or an archive.
+
+If the volume of the dumps is lost, "Bring the dumps back from Velero" above has the way, with this server's names in
+place of the identity server's, the label in the `Restore` included.
 
 ## Keycloak administration
 

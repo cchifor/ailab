@@ -146,6 +146,9 @@ EXPECTED_LOCAL_PATHS = frozenset(
         # 2026-12-25 - the nightly dump of its identity database, out of the identity layer so that nothing waits for
         # it. Added deliberately.
         "./kubernetes/apps/specpulse-hosted/identity-dump",
+        # 2026-12-25 - the PostgreSQL server for its workspace data, with its nightly dump: a layer of its own, which
+        # nothing waits for. Added deliberately.
+        "./kubernetes/apps/specpulse-hosted/data",
     }
 )
 

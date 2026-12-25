@@ -57,6 +57,31 @@ spec:
   prune: true
   wait: true
 ---
+# The PostgreSQL server for the workspace's data and its nightly dump (application issue #168). NOTHING may depend on
+# it: the site does not use it yet, and a server that cannot start must not hold back the site.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: specpulse-hosted-data
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 2m
+  timeout: 20m # above the holder's progressDeadlineSeconds (900s); two qnap-iscsi volumes and the initdb
+  dependsOn:
+    - name: specpulse-hosted-identity # the namespace with its default deny; it comes after the CNPG operator
+    - name: external-secrets # makes the role's password
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  path: ./kubernetes/apps/specpulse-hosted/data
+  prune: true # the Cluster, the dumps' claim and the ExternalSecret carry the prune-disabled annotation
+  wait: true
+  healthCheckExprs: # as the identity layer's
+    - apiVersion: postgresql.cnpg.io/v1
+      kind: Cluster
+      current: status.conditions.exists(e, e.type == 'Ready' && e.status == 'True')
+---
 # Phase 2a: the generated keys, the install Job's grants and the Job. `wait: true` waits for the Job to complete, so
 # `specpulse-hosted-app` never starts before Keycloak holds sp-provision. A re-run is a new Job name (install-rN).
 apiVersion: kustomize.toolkit.fluxcd.io/v1

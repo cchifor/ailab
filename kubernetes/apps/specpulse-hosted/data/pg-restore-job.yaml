@@ -1,0 +1,115 @@
+# Loads one nightly dump into a NEW database on sp-data-pg. NOT APPLIED: kustomization.yaml does not list this file. A
+# restore is a pull request that lists it, sets DUMP, and gives the new names where they are used already. The steps are
+# in docs/runbooks/specpulse-hosted.md, "Restore a dump of the data server".
+#
+# Its model is MODE=load of ../identity-dump/pg-open-cronjob.yaml. Different here: the dump is readable, so there is no key,
+# and the operator makes the new database from an object in Git, so nobody types a CREATE DATABASE.
+apiVersion: postgresql.cnpg.io/v1
+kind: Database
+metadata:
+  name: sp-data-pg-workspace-a-r1
+  namespace: specpulse-hosted
+spec:
+  cluster:
+    name: sp-data-pg
+  # Never the database that the dump came from: the application would take the old state for the current one. A later
+  # restore counts on: _r2. Never use a number again, because old dumps have a file with that name.
+  name: workspace_a_r1
+  owner: specpulse_owner
+  template: template0
+  encoding: UTF8 # these four as the server's own (pg-cluster.yaml): the application refuses any other
+  localeProvider: libc
+  localeCollate: C
+  localeCType: C
+  databaseReclaimPolicy: retain # the database stays when this object goes
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: sp-data-pg-restore-r1 # with the database's number
+  namespace: specpulse-hosted
+  annotations:
+    # An edited template runs the Job again. That is harmless: a loaded database refuses a second load, see below.
+    kustomize.toolkit.fluxcd.io/force: "enabled"
+spec:
+  # No ttlSecondsAfterFinished: Flux would make a removed Job again. The pull request that ends the restore removes it.
+  backoffLimit: 0
+  activeDeadlineSeconds: 7200
+  template:
+    metadata:
+      labels:
+        # The dump's label, because pg-networkpolicies.yaml gives it exactly what this pod needs: DNS and the server.
+        app.kubernetes.io/name: sp-data-pg-dump
+      annotations:
+        backup.velero.io/backup-volumes-excludes: data-dumps # Velero reads the volume through the holder
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      affinity:
+        podAffinity: # the volume is ReadWriteOnce: on the holder's node
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: sp-data-pg-dumps-holder
+              topologyKey: kubernetes.io/hostname
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 26 # postgres in the CNPG image, as the dump
+        runAsGroup: 26
+        fsGroup: 26
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: restore
+          image: ghcr.io/cloudnative-pg/postgresql:17.11 # the server's own build: change it with pg-cluster.yaml
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              case "$DUMP" in ''|*[!0-9TZ]*) echo "FATAL: DUMP must name one dump, as 20260131T200000Z"; exit 1 ;; esac
+              echo "=== ${DUMP}/${FROM}.dump into ${PGDATABASE} ==="
+              cd "/dumps/$DUMP"
+              [ -f COMPLETE ] || { echo "FATAL: this dump is not complete"; exit 1; }
+              sha256sum -c SHA256SUMS
+              [ -f "$FROM.dump" ] || { echo "FATAL: this dump has no file ${FROM}.dump"; exit 1; }
+              # The operator makes the database from the object above, at about the same time as this Job starts.
+              tries=0
+              until psql -XAtqc "select 1" > /dev/null; do
+                tries=$((tries + 1))
+                if [ "$tries" -ge 30 ]; then echo "FATAL: no database ${PGDATABASE} after 5 minutes"; exit 1; fi
+                sleep 10
+              done
+              # One transaction and no --clean: an error anywhere loads nothing, and a database that holds these tables
+              # already is an error. PostgreSQL's messages can quote a row, and this log is collected: only harmless
+              # ones are shown.
+              if ! ERRORS="$(pg_restore --no-owner --no-privileges --single-transaction --exit-on-error \
+                -d "$PGDATABASE" "$FROM.dump" 2>&1)"; then
+                printf '%s\n' "$ERRORS" |
+                  grep -E 'already exists$|does not exist$|permission denied|must be owner' || true
+                echo "FATAL: the restore failed, nothing was loaded"
+                exit 1
+              fi
+              echo "LOAD_OK ${DUMP}/${FROM}.dump into ${PGDATABASE}"
+          env:
+            - { name: DUMP, value: "" } # the time of a complete dump, set by the restore's pull request
+            - { name: FROM, value: workspace_a } # the database that the application used, so the file with that name
+            - { name: PGDATABASE, value: workspace_a_r1 } # the new one, as in the object above
+            - { name: PGHOST, value: sp-data-pg-rw.specpulse-hosted.svc.cluster.local }
+            - name: PGUSER # the owner, so everything it loads is the owner's
+              valueFrom: { secretKeyRef: { name: sp-data-pg-app, key: username } }
+            - name: PGPASSWORD
+              valueFrom: { secretKeyRef: { name: sp-data-pg-app, key: password } }
+          resources:
+            requests: { cpu: 200m, memory: 256Mi }
+            limits: { memory: 1Gi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: data-dumps, mountPath: /dumps, readOnly: true }
+      volumes:
+        - name: data-dumps
+          persistentVolumeClaim:
+            claimName: sp-data-pg-dumps

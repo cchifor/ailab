@@ -724,6 +724,157 @@ tests:
         alertname: SpecpulsePgDumpStale
         exp_alerts: []
 
+  # ------------------------------------------------- sp-data-pg's nightly dump (sp-data-pg-dump, 20:00Z)
+  # interval 5m, not 10m: samples older than 5 minutes are stale, and a gap would start the alert's `for` again.
+  # A new instance, the worst case: the CronJob is made at t=0, just after 20:00Z, so its first run is 24h later. Nothing
+  # fires before that run, nor while it may still work (26h30m). With no success by then it fires.
+  - interval: 5m
+    name: sp-data-pg-dump - a new CronJob is silent until its first night has passed, then reported if none succeeded
+    input_series:
+      - series: 'kube_cronjob_created{namespace="specpulse-hosted", cronjob="sp-data-pg-dump"}'
+        values: "0+0x400"
+    alert_rule_test:
+      - eval_time: 31m
+        alertname: SpecpulseDataPgDumpStale
+        exp_alerts: []
+      - eval_time: 26h
+        alertname: SpecpulseDataPgDumpStale
+        exp_alerts: []
+      - eval_time: 26h20m
+        alertname: SpecpulseDataPgDumpStale
+        exp_alerts: []
+      - eval_time: 27h
+        alertname: SpecpulseDataPgDumpStale
+        exp_alerts: &specpulse_data_dump_stale
+          - exp_labels:
+              severity: warning
+              namespace: specpulse-hosted
+              cronjob: sp-data-pg-dump
+            exp_annotations:
+              summary: "No successful dump of sp-data-pg in >26h"
+              description: >-
+                The nightly sp-data-pg-dump CronJob (20:00Z) has not succeeded for over 26 hours, or never has since it
+                was made. The database has one instance and no other backup, so once the hosted site uses it, a loss now
+                loses more than a day. Check `kubectl -n specpulse-hosted get cronjob,jobs` and the newest Job's log; see
+                docs/runbooks/specpulse-hosted.md, "PostgreSQL server for the workspace data".
+      - eval_time: 27h
+        alertname: SpecpulseDataPgDumpFailed
+        exp_alerts: []
+
+  # Created at t=0, first success at 24h: silent at the age that fired above, and still at 49h30m (25.5h old).
+  - interval: 5m
+    name: sp-data-pg-dump - the first success ends the count from the creation
+    input_series:
+      - series: 'kube_cronjob_created{namespace="specpulse-hosted", cronjob="sp-data-pg-dump"}'
+        values: "0+0x640"
+      - series: 'kube_cronjob_status_last_successful_time{namespace="specpulse-hosted", cronjob="sp-data-pg-dump"}'
+        values: "_x288 86400+0x352"
+    alert_rule_test:
+      - eval_time: 27h
+        alertname: SpecpulseDataPgDumpStale
+        exp_alerts: []
+      - eval_time: 49h30m
+        alertname: SpecpulseDataPgDumpStale
+        exp_alerts: []
+      # One missed night.
+      - eval_time: 51h
+        alertname: SpecpulseDataPgDumpStale
+        exp_alerts: *specpulse_data_dump_stale
+
+  - interval: 1m
+    name: sp-data-pg-dump - before the instance exists neither alert fires
+    input_series:
+      - series: 'kube_cronjob_created{namespace="openbao", cronjob="openbao-snapshot"}'
+        values: "0+0x60"
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: SpecpulseDataPgDumpStale
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: SpecpulseDataPgDumpFailed
+        exp_alerts: []
+
+  - interval: 1m
+    name: sp-data-pg-dump - a failed run newer than the last success is reported, and the next success clears it
+    input_series:
+      - series: 'kube_cronjob_status_last_successful_time{namespace="specpulse-hosted", cronjob="sp-data-pg-dump"}'
+        values: "1000+0x20 3000+0x20"
+      - series: 'kube_job_status_start_time{namespace="specpulse-hosted", job_name="sp-data-pg-dump-29420100"}'
+        values: "2000+0x41"
+      - series: 'kube_job_failed{namespace="specpulse-hosted", job_name="sp-data-pg-dump-29420100", condition="true"}'
+        values: "1+0x41"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: SpecpulseDataPgDumpFailed
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: SpecpulseDataPgDumpFailed
+        exp_alerts: &specpulse_data_dump_failed
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "The latest dump of sp-data-pg failed"
+              description: >-
+                A sp-data-pg-dump Job failed after the CronJob's last success (or before its first). The older dumps are
+                untouched. Read the Job's log: its last lines name the step. `FATAL: under 4 GiB free` means that the
+                dumps' volume is full. `FATAL: no database here holds the application's data` means that the server is an
+                empty one: leave the dumps alone. docs/runbooks/specpulse-hosted.md, "PostgreSQL server for the workspace
+                data", has more; this alert clears with the next scheduled success.
+      - eval_time: 30m
+        alertname: SpecpulseDataPgDumpFailed
+        exp_alerts: []
+
+  - interval: 1m
+    name: sp-data-pg-dump - a first run that fails is reported although nothing ever succeeded
+    input_series:
+      - series: 'kube_job_status_start_time{namespace="specpulse-hosted", job_name="sp-data-pg-dump-29420100"}'
+        values: "2000+0x30"
+      - series: 'kube_job_failed{namespace="specpulse-hosted", job_name="sp-data-pg-dump-29420100", condition="true"}'
+        values: "1+0x30"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: SpecpulseDataPgDumpFailed
+        exp_alerts: *specpulse_data_dump_failed
+
+  # A first attempt that failed while the Job retries (backoffLimit: 1), and a failed run by hand.
+  - interval: 1m
+    name: sp-data-pg-dump - a retried attempt and a failed run by hand are not reported
+    input_series:
+      - series: 'kube_cronjob_status_last_successful_time{namespace="specpulse-hosted", cronjob="sp-data-pg-dump"}'
+        values: "1000+0x30"
+      - series: 'kube_job_status_start_time{namespace="specpulse-hosted", job_name="sp-data-pg-dump-29420100"}'
+        values: "2000+0x30"
+      - series: 'kube_job_status_failed{namespace="specpulse-hosted", job_name="sp-data-pg-dump-29420100"}'
+        values: "1+0x30"
+      - series: 'kube_job_failed{namespace="specpulse-hosted", job_name="sp-data-pg-dump-29420100", condition="true"}'
+        values: "0+0x30"
+      - series: 'kube_job_status_start_time{namespace="specpulse-hosted", job_name="sp-data-pg-dump-hand-20261225120000"}'
+        values: "2500+0x30"
+      - series: 'kube_job_failed{namespace="specpulse-hosted", job_name="sp-data-pg-dump-hand-20261225120000", condition="true"}'
+        values: "1+0x30"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: SpecpulseDataPgDumpFailed
+        exp_alerts: []
+
+  # The longest gap between two good nights: a success right at 20:00Z, then a run that starts 30 minutes late and takes its
+  # whole 2 hours, so 26.5h. Silent throughout.
+  - interval: 5m
+    name: sp-data-pg-dump - the latest that a good night can end is not reported
+    input_series:
+      - series: 'kube_cronjob_status_last_successful_time{namespace="specpulse-hosted", cronjob="sp-data-pg-dump"}'
+        values: "0+0x317 95400+0x60"
+    alert_rule_test:
+      - eval_time: 26h25m
+        alertname: SpecpulseDataPgDumpStale
+        exp_alerts: []
+      - eval_time: 26h30m
+        alertname: SpecpulseDataPgDumpStale
+        exp_alerts: []
+      - eval_time: 27h
+        alertname: SpecpulseDataPgDumpStale
+        exp_alerts: []
+
   # ------------------------------------------------- sp-identity-pg's weekly restore drill (sp-identity-pg-open)
   # 8 days are 192h. The worst new CronJob, made just after a Sunday's 23:30Z, has its first run after 7 days (168h).
   - interval: 5m
@@ -1079,3 +1230,73 @@ tests:
               volume: dumps
               phase: Completed
             exp_annotations: *identity_velero_stale_text
+
+  # The same schedule takes the volume of sp-data-pg's dumps, under its own name.
+  - interval: 5m
+    name: sp-data-pg's dumps in velero - a good copy of the identity dumps does not hide a missing one
+    input_series:
+      - series: 'velero_podvolumebackup_completion_timestamp{backup="velero-specpulse-identity-1", pod_namespace="specpulse-hosted", volume="data-dumps", phase="Completed"}'
+        values: "0+0x460"
+      - series: 'velero_podvolumebackup_completion_timestamp{backup="velero-specpulse-identity-2", pod_namespace="specpulse-hosted", volume="data-dumps", phase="Failed"}'
+        values: "0+300x460"
+      - series: 'velero_podvolumebackup_completion_timestamp{backup="velero-specpulse-identity-3", pod_namespace="specpulse-hosted", volume="dumps", phase="Completed"}'
+        values: "0+300x460"
+    alert_rule_test:
+      - eval_time: 36h
+        alertname: VeleroSpecpulseDataBackupStale
+        exp_alerts: []
+      - eval_time: 37h
+        alertname: VeleroSpecpulseDataBackupStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations: &data_velero_stale_text
+              summary: "No Velero copy of sp-data-pg's dumps in >36h"
+              description: >-
+                No backup of the Velero schedule velero-specpulse-identity (01:30Z) has copied the volume data-dumps for
+                over 36 hours, or none ever has, even if the backup itself says Completed. The dumps of the hosted
+                site's data are then only on their own volume, on the same QNAP as the database. Check that
+                deploy/sp-data-pg-dumps-holder in specpulse-hosted is Ready, and `kubectl -n velero get
+                podvolumebackups.velero.io -l velero.io/backup-name=<the newest velero-specpulse-identity backup>`: it
+                must list the volume data-dumps as Completed.
+      - eval_time: 37h
+        alertname: VeleroSpecpulseIdentityBackupStale
+        exp_alerts: []
+
+  - interval: 5m
+    name: sp-data-pg's dumps in velero - the next night's copy keeps it quiet, and does not hide the identity dumps'
+    input_series:
+      - series: 'velero_podvolumebackup_completion_timestamp{backup="velero-specpulse-identity-1", pod_namespace="specpulse-hosted", volume="data-dumps", phase="Completed"}'
+        values: "0+0x460"
+      - series: 'velero_podvolumebackup_completion_timestamp{backup="velero-specpulse-identity-2", pod_namespace="specpulse-hosted", volume="data-dumps", phase="Completed"}'
+        values: "_x287 86400+0x172"
+      - series: 'velero_podvolumebackup_completion_timestamp{backup="velero-specpulse-identity-1", pod_namespace="specpulse-hosted", volume="dumps", phase="Completed"}'
+        values: "0+0x460"
+    alert_rule_test:
+      - eval_time: 37h
+        alertname: VeleroSpecpulseDataBackupStale
+        exp_alerts: []
+      - eval_time: 37h
+        alertname: VeleroSpecpulseIdentityBackupStale
+        exp_alerts: *identity_velero_stale
+
+  - interval: 5m
+    name: sp-data-pg's dumps in velero - a new volume is silent at first, then reported if it was never copied
+    input_series:
+      - series: 'kube_cronjob_created{namespace="specpulse-hosted", cronjob="sp-data-pg-dump"}'
+        values: "0+0x460"
+      - series: 'velero_podvolumebackup_completion_timestamp{backup="velero-specpulse-identity-3", pod_namespace="specpulse-hosted", volume="dumps", phase="Completed"}'
+        values: "0+300x460"
+    alert_rule_test:
+      - eval_time: 24h
+        alertname: VeleroSpecpulseDataBackupStale
+        exp_alerts: []
+      - eval_time: 37h
+        alertname: VeleroSpecpulseDataBackupStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              pod_namespace: specpulse-hosted
+              volume: data-dumps
+              phase: Completed
+            exp_annotations: *data_velero_stale_text
