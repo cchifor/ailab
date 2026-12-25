@@ -7,6 +7,13 @@
 #   scripts/gitea-owner-op.sh scripts/owner-ops/specpulse-main-require-verify-pg.ops --execute
 # Run it only after required-contexts-specpulse.txt lists the new context on ailab `main`: gitea-owner-merge.sh
 # refuses a live rule that requires a context the file lacks.
+# The context string is copied from a real status (`CI / verify-pg (pull_request)` on specpulse #230's head
+# 2a0710c3). The verify-pg job of specpulse's .gitea/workflows/ci.yml runs on every pull_request (opened,
+# synchronize, reopened) with no paths filter and no job-level `if:` or `needs:`, on the `self-hosted-hv` label
+# the already-required browser job uses, so it posts on every pull request and adds no runner of its own.
+# BEFORE --execute: GET /repos/cchifor/specpulse/branches/main (readable without admin) must show
+# status_check_contexts exactly ["CI / verify (pull_request)", "CI / browser (pull_request)"]. If it shows
+# anything else, stop and update the body first: this PATCH replaces the list whole and would drop the rest.
 # The PATCH body names two fields: Gitea's EditBranchProtection applies only the fields present, and a list it is
 # given replaces the old one whole, so the body repeats the two contexts already required. Every other setting of the
 # rule (two approvals by the two reviewers, the merge whitelist, push off) is EXPECTED to stay. Read the rule before

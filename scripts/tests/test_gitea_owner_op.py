@@ -488,10 +488,11 @@ class GiteaOwnerOpTest(unittest.TestCase):
             body = json.load(f)
         self.assertEqual(body, {"enable_status_check": True, "status_check_contexts": [
             "CI / verify (pull_request)", "CI / browser (pull_request)", "CI / verify-pg (pull_request)"]})
-        # The owner merge gate knows every context the PATCH makes required.
+        self.assertIs(body["enable_status_check"], True)  # the JSON boolean, not 1
+        # The owner merge gate knows every context the PATCH makes required (it may know more).
         with open(os.path.join(PRESETS, "required-contexts-specpulse.txt"), encoding="utf-8") as f:
-            listed = [l.strip() for l in f if l.strip() and not l.lstrip().startswith("#")]
-        self.assertEqual(sorted(listed), sorted(body["status_check_contexts"]))
+            listed = {line.strip() for line in f if line.strip() and not line.lstrip().startswith("#")}
+        self.assertLessEqual(set(body["status_check_contexts"]), listed)
         with open(os.path.join(PRESETS, "reviewer-release-read-collaborator.json"), encoding="utf-8") as f:
             self.assertEqual(json.load(f), {"permission": "read"})
         with open(os.path.join(PRESETS, "repository-template-settings.json"), encoding="utf-8") as f:
