@@ -22,6 +22,7 @@ import threading
 import types
 import http.server
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import yaml
@@ -97,7 +98,8 @@ class FakeForge(signer.Forge):
         self.routes, self.calls = routes, []
         super().__init__("http://forge.invalid", "t", opener=types.SimpleNamespace(open=None))
 
-    def get(self, path):
+    def fetch(self, path):
+        """The route's body; with the X-Total-Count header when the routes give one (`<path>#total`)."""
         self.calls.append(path)
         key = path.split("?")[0]
         if key not in self.routes:
@@ -108,9 +110,11 @@ class FakeForge(signer.Forge):
             value = self.routes[f"{key}?page={page}"]
         elif page > 1 and isinstance(value, list):
             value = []
-        elif page > 1 and isinstance(value, dict) and "jobs" in value:
-            value = dict(value, jobs=[])
-        return value if isinstance(value, bytes) else (value if isinstance(value, str) else json.dumps(value)).encode()
+        elif page > 1 and isinstance(value, dict) and ({"jobs", "workflow_runs"} & value.keys()):
+            value = {k: ([] if k in ("jobs", "workflow_runs") else v) for k, v in value.items()}
+        headers = {"X-Total-Count": str(self.routes[f"{key}#total"])} if f"{key}#total" in self.routes else {}
+        body = value if isinstance(value, bytes) else (value if isinstance(value, str) else json.dumps(value)).encode()
+        return body, headers
 
 
 def registry_ok(repo, digest):
@@ -180,6 +184,11 @@ class Plan(unittest.TestCase):
             candidates(FakeForge(w))
         self.assertIn("listed 2 of its 3 jobs", str(cm.exception))
         w = world()
+        w[jobs_path]["total_count"], w[f"{jobs_path}#total"] = 2, 3
+        with self.assertRaises(signer.Refused) as cm:
+            candidates(FakeForge(w))
+        self.assertIn("gives two totals, 3 and 2", str(cm.exception))
+        w = world()
         for page in range(2, signer.JOB_PAGES + 2):
             w[f"{jobs_path}?page={page}"] = {"jobs": [{"id": 1000 + page, "name": f"lint-{page}"}]}
         with self.assertRaises(signer.Refused) as cm:
@@ -189,6 +198,57 @@ class Plan(unittest.TestCase):
         self.assertEqual([j["id"] for _, j in candidates(forge)], [JOB])
         self.assertEqual([c for c in forge.calls if c.startswith(jobs_path)],
                          [f"{jobs_path}?limit=50&page=1", f"{jobs_path}?limit=50&page=2"])
+
+    def test_every_page_of_a_prs_reviews_is_read(self):
+        """A page shorter than PAGE_LIMIT is not the end (the forge may serve fewer per page): a bot's newer
+        REQUEST_CHANGES on page 2 is found, read to an empty page or to the X-Total-Count. A listing short of its
+        total, one that repeats a review, or one that never ends is refused."""
+        path = f"/repos/cchifor/workbricks/pulls/{PR}/reviews"
+        newer = review(48, state="REQUEST_CHANGES", rid=12, at="2026-12-25T10:00:00Z")
+        for total in (None, 3):
+            w = world()
+            w[f"{path}?page=2"] = [newer]
+            if total is not None:
+                w[f"{path}#total"] = total
+            self.refused(w, "reviewer-codex's last verdict is REQUEST_CHANGES")
+        w = world()
+        w[f"{path}#total"] = 3
+        self.refused(w, f"PR #{PR} listed 2 of its 3 reviews")
+        w = world()
+        w[f"{path}?page=2"] = [review(47, rid=10)]
+        self.refused(w, f"PR #{PR}'s reviews listing repeats id 10")
+        w = world()
+        for page in range(2, signer.REVIEW_PAGES + 2):
+            w[f"{path}?page={page}"] = [review(99, rid=100 + page)]
+        self.refused(w, f"PR #{PR} lists more than {signer.REVIEW_PAGES} pages of reviews")
+        forge = FakeForge(dict(world(), **{f"{path}#total": 2}))   # the total reached: no further page is asked for
+        runs = candidates(forge)
+        signer.check_run(forge, runs[0][0], runs[0][1], signer.first_parents(forge, SHA), registry_ok)
+        self.assertEqual([c for c in forge.calls if c.startswith(path)], [f"{path}?limit=50&page=1"])
+
+    def test_a_short_page_of_runs_or_commits_is_not_the_end(self):
+        """main's runs: the release run on page 2, after a short page 1, is a candidate; the window ends at RUN_PAGES
+        with what was read (an older run is no candidate), never refused. The commits walk goes on past a short page."""
+        runs_path = "/repos/cchifor/workbricks/actions/runs"
+        w = world()
+        ci, release = w[runs_path]["workflow_runs"]
+        w[runs_path] = {"workflow_runs": [ci]}
+        w[f"{runs_path}?page=2"] = {"workflow_runs": [release]}
+        self.assertEqual([r["id"] for r, _ in candidates(FakeForge(w))], [RUN])
+        w[runs_path] = {"workflow_runs": [ci, release]}
+        w[f"{runs_path}?page=2"] = {"workflow_runs": [dict(release)]}   # a new run pushed the release run onto page 2
+        self.assertEqual([r["id"] for r in signer.release_runs(FakeForge(w))], [RUN])
+        w = world()
+        for page in range(1, signer.RUN_PAGES + 2):
+            w[runs_path if page == 1 else f"{runs_path}?page={page}"] = {"workflow_runs": [dict(ci, id=page)]}
+        forge = FakeForge(w)
+        self.assertEqual(signer.release_runs(forge), [])
+        self.assertEqual(len([c for c in forge.calls if c.startswith(runs_path)]), signer.RUN_PAGES)
+        commits_path = "/repos/cchifor/workbricks/commits"
+        w = world()
+        w[f"{commits_path}?page=2"] = w[commits_path][2:]
+        w[commits_path] = w[commits_path][:2]
+        self.assertEqual(list(signer.first_parents(FakeForge(w), SHA)), [SHA, BASE, OLD])
 
     def test_the_build_job_at_another_commit_is_refused(self):
         w = world()
@@ -347,6 +407,23 @@ class Signed(unittest.TestCase):
         for kw in ({"verify_rc": 1}, {"commit": HEAD}, {"kind": "https://sigstore.dev/cosign/sign/v1"}, {"attest_rc": 1}):
             with self.subTest(kw=kw):
                 self.assertFalse(self.is_signed(**kw))
+
+    def test_cosign_runs_offline_with_only_its_own_environment(self):
+        """Each verify names a key and skips the transparency log, and runs with PATH, HOME and the empty TUF_ROOT
+        alone: a SIGSTORE_* or TUF_* override in the pod's environment never reaches cosign (the egress check,
+        scripts/tests/test-workbricks-signer-offline.sh, measured these flags make no outbound request)."""
+        calls, fake = [], self.run_fake()
+
+        def run(argv, **kw):
+            calls.append((argv, kw.get("env")))
+            return fake(argv, **kw)
+        overrides = {"TUF_MIRROR": "https://tuf.invalid", "SIGSTORE_REKOR_PUBLIC_KEY": "/x", "HOME": "/work"}
+        with unittest.mock.patch.dict(os.environ, overrides):
+            self.assertTrue(signer.signed("/tools/cosign", self.REF, SHA, manifest().encode(), ["k1"], run=run))
+        self.assertEqual([argv[1] for argv, _ in calls], ["verify", "verify-attestation"])
+        for argv, env in calls:
+            self.assertEqual(argv[2:5], ["--key", "k1", "--insecure-ignore-tlog"])
+            self.assertEqual(env, {"PATH": "/usr/bin:/bin", "HOME": "/work", "TUF_ROOT": "/work/tuf-empty"})
 
     def test_an_interrupted_signing_is_attested_again(self):
         """The digest was signed for SHA but signing stopped before the attestation; an attestation of the same digest
@@ -671,7 +748,36 @@ class _Redirecting(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class _Listing(http.server.BaseHTTPRequestHandler):
+    """A forge that answers the repository read and one page of a listing with its X-Total-Count."""
+
+    def do_GET(self):
+        body = json.dumps({"permissions": READER} if self.path == "/api/v1/repos/cchifor/workbricks"
+                          else [review(47, rid=10)]).encode()
+        self.send_response(200)
+        if "/reviews" in self.path:
+            self.send_header("X-Total-Count", "3")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
 class Clients(unittest.TestCase):
+    def test_the_forge_reads_a_listings_total_from_its_header(self):
+        server = http.server.HTTPServer(("127.0.0.1", 0), _Listing)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            forge = signer.Forge(f"http://127.0.0.1:{server.server_port}", "t")
+            value, total = forge.page("/repos/cchifor/workbricks/pulls/1/reviews?limit=50&page=1")
+            self.assertEqual(([r["id"] for r in value], total), ([10], 3))
+            self.assertEqual(forge.page("/repos/cchifor/workbricks")[1], None)
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_the_vault_never_follows_a_redirect_with_its_token(self):
         server = http.server.HTTPServer(("127.0.0.1", 0), _Redirecting)
         threading.Thread(target=server.serve_forever, daemon=True).start()

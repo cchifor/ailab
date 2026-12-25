@@ -6,8 +6,9 @@ workbricks-image-signer, and never builds or runs Workbricks code beyond the pin
 
   1. reads the forge as the reader (C6), refuses unless that credential can read cchifor/workbricks but neither push
      to it nor administer it, and refuses unless main's protection is no weaker than PROTECTION;
-  2. lists the newest LOOKBACK push runs of Workbricks' release.yml on main whose job `build` succeeded (every page of
-     a run's jobs), and takes their IMAGE/MANIFEST lines (exactly one pair per unit, in UNITS order);
+  2. lists the newest LOOKBACK push runs of Workbricks' release.yml on main whose job `build` succeeded, and takes
+     their IMAGE/MANIFEST lines (exactly one pair per unit, in UNITS order). Every listing is read to its end (listing):
+     a page shorter than asked for is not the end;
   3. skips a run whose every digest already carries a signature for that commit and an attestation of that run's
      build manifest, both verifying under a pinned key (keys/, the keys admission pins);
   4. checks the oldest unsigned run as Relay's plan does (docs/runbooks/relay-image-signing.md): its SHA is on main's
@@ -58,8 +59,13 @@ PROTECTION = {"required_approvals": 2, "status_check_contexts": ("CI / verify (p
 LOOKBACK = 20          # release.yml push runs considered per invocation, newest first
 FIRST_PARENT_HOPS = 100  # how far down main's first-parent chain a candidate may sit
 COMMIT_PAGES = 30       # commits-listing pages read to walk that chain
-JOB_PAGE = 50           # jobs per page of a run's jobs listing
+# Items asked for per page of a forge listing. The forge serves at most its MAX_RESPONSE_ITEMS per page whatever the
+# limit (50 on this forge, read 2026-12-25 through GET /settings/api), and fewer when that is set lower, so a page
+# shorter than this is not a listing's end (listing).
+PAGE_LIMIT = 50
 JOB_PAGES = 5           # pages of a run's jobs read at most: a longer listing is refused, never read in part
+REVIEW_PAGES = 10       # pages of a PR's reviews read at most: likewise
+RUN_PAGES = 10          # pages of main's push runs read at most: the window LOOKBACK's runs are taken from
 # Time (seconds). The Job's activeDeadlineSeconds (540, signer-cronjob.yaml) kills the pod without running any
 # `finally`, so this script keeps its own budget well inside it: pod start-up, the revoke and the report fit in the
 # rest. Every network call and subprocess gets min(its cap, what is left of the budget less REVOKE_RESERVE); a run is
@@ -109,6 +115,14 @@ MANIFEST_TYPES = ("application/vnd.oci.image.manifest.v1+json", "application/vnd
                   "application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json")
 SYSTEM_CA = "/etc/ssl/certs/ca-certificates.crt"
 LEGACY_SIGNATURE_TYPE = "cosign container image signature"
+# cosign never goes past the registry and the vault (signer-network-policy.yaml): every call is offline by its flags
+# (verify: --key, --insecure-ignore-tlog; publish_image.py's sign and attest: --tlog-upload=false,
+# --use-signing-config=false, --new-bundle-format=false), and its TUF_ROOT is this empty directory under HOME, so no
+# cached root is read. cosign 3.1.3 has no --offline flag, and --insecure-ignore-sct concerns a certificate, which a
+# key's signature lacks. Measured under an egress block, cosign then sends no DNS query and no packet past the registry
+# and the vault; without --insecure-ignore-tlog its verify waits on the TUF repository until killed
+# (scripts/tests/test-workbricks-signer-offline.sh, an unsuspend check).
+TUF_DIR = "tuf-empty"
 
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
@@ -173,23 +187,78 @@ class Forge:
                 and perms.get("admin") is False,
                 f"the forge credential is not a read-only reader of {WORKBRICKS} (its permissions: {perms})")
 
-    def get(self, path: str) -> bytes:
+    def fetch(self, path: str) -> tuple:
+        """GET `path`: its body and its response headers."""
         req = urllib.request.Request(self._api + path, headers={"Authorization": "token " + self._token,
                                                                 "User-Agent": "workbricks-image-signer/1.0"})
         try:
             with self._open(req, timeout=BUDGET.timeout(HTTP_TIMEOUT)) as r:
                 require(r.status == 200, f"GET {path.split('?')[0]} answered {r.status}")
-                return r.read()
+                return r.read(), r.headers
         except urllib.error.HTTPError as e:
             raise Refused(f"GET {path.split('?')[0]} answered {e.code}") from None
         except (urllib.error.URLError, OSError) as e:
             raise Refused(f"GET {path.split('?')[0]} failed: {getattr(e, 'reason', e)}") from None
 
+    def get(self, path: str) -> bytes:
+        return self.fetch(path)[0]
+
     def api(self, path: str):
-        try:
-            return json.loads(self.get(path).decode("utf-8"))
-        except ValueError:   # UnicodeDecodeError too
-            raise Refused(f"GET {path.split('?')[0]} answered no JSON") from None
+        return _json(path, self.get(path))
+
+    def page(self, path: str) -> tuple:
+        """One page of a listing: its JSON and the X-Total-Count the forge sent with it (None when it sent none)."""
+        body, headers = self.fetch(path)
+        raw = headers.get("X-Total-Count")
+        require(raw is None or re.fullmatch(r"[0-9]{1,9}", raw.strip()) is not None,
+                f"GET {path.split('?')[0]} answered the X-Total-Count {raw!r}")
+        return _json(path, body), (None if raw is None else int(raw))
+
+
+def _json(path: str, body: bytes):
+    try:
+        return json.loads(body.decode("utf-8"))
+    except ValueError:   # UnicodeDecodeError too
+        raise Refused(f"GET {path.split('?')[0]} answered no JSON") from None
+
+
+def listing(forge: Forge, path: str, owner: str, noun: str, max_pages: int, key: str = "", enough=None) -> list:
+    """Every item of the forge's listing `path` (JSON objects with an integer id; under `key` when a page is an
+    object), read PAGE_LIMIT at a time. A page shorter than that is not the end: the forge serves fewer per page when its
+    MAX_RESPONSE_ITEMS is lower. The listing ends at an empty page, or once the items read reach its total: the
+    X-Total-Count header (Gitea sends it with each listing read here), else the page's total_count. Refused when it runs
+    past max_pages pages, repeats an id, ends short of its total, or its two totals disagree.
+    With `enough`, the listing is a window (main's runs): it ends once enough(items) holds, or at max_pages with what was
+    read, and a repeated id (a new run shifted the pages) is dropped; reading part of it leaves a run out, never in."""
+    items, ids, total = [], set(), None
+    for page in range(1, max_pages + 2):
+        if page > max_pages:
+            require(enough is not None, f"{owner} lists more than {max_pages} pages of {noun}")
+            return items
+        value, header = forge.page(f"{path}{'&' if '?' in path else '?'}limit={PAGE_LIMIT}&page={page}")
+        batch = (value.get(key) if isinstance(value, dict) else None) if key else value
+        batch = [] if batch is None else batch   # Gitea answers "jobs": null for none
+        require(isinstance(batch, list) and all(isinstance(i, dict) and type(i.get("id")) is int for i in batch),
+                f"{owner}'s {noun} listing is malformed")
+        body = value.get("total_count") if key and isinstance(value, dict) else None
+        body = body if type(body) is int else None
+        require(header is None or body is None or header == body,
+                f"{owner}'s {noun} listing gives two totals, {header} and {body}")
+        total = header if header is not None else body if body is not None else total
+        if not batch:
+            break
+        for item in batch:
+            if item["id"] in ids:
+                require(enough is not None, f"{owner}'s {noun} listing repeats id {item['id']}")
+                continue
+            ids.add(item["id"])
+            items.append(item)
+        if enough is not None and enough(items):
+            return items
+        if total is not None and len(items) >= total:
+            break
+    require(total is None or len(items) == total, f"{owner} listed {len(items)} of its {total} {noun}")
+    return items
 
 
 def check_protection(branch: dict) -> None:
@@ -239,36 +308,21 @@ def check_manifest(manifest: bytes, sha: str, repo: str) -> None:
 # ---- candidates and the plan ------------------------------------------------------------------------------------------
 
 def release_runs(forge: Forge) -> list:
-    """The newest LOOKBACK push runs of release.yml on main, newest first."""
-    runs, page = [], 1
-    while len(runs) < LOOKBACK and page <= 10:
-        batch = forge.api(f"/repos/{WORKBRICKS}/actions/runs?event=push&branch=main&limit=50&page={page}")
-        items = batch.get("workflow_runs") or []
-        runs += [r for r in items if r.get("path") == WORKFLOW_PATH and r.get("event") == "push"]
-        if len(items) < 50:
-            break
-        page += 1
-    return runs[:LOOKBACK]
+    """The newest LOOKBACK push runs of release.yml on main, newest first, from the newest RUN_PAGES pages of main's
+    push runs (a window: an older run is no candidate)."""
+    def ours(items: list) -> list:
+        return [r for r in items if r.get("path") == WORKFLOW_PATH and r.get("event") == "push"]
+    runs = listing(forge, f"/repos/{WORKBRICKS}/actions/runs?event=push&branch=main", "main", "runs", RUN_PAGES,
+                   key="workflow_runs", enough=lambda items: len(ours(items)) >= LOOKBACK)
+    return ours(runs)[:LOOKBACK]
 
 
 def build_job(forge: Forge, run: dict):
     """The run's single job `build` once it succeeded; None while it has not (the run is left out, not refused).
-    Every page of the run's jobs is read, until an empty one: Refused when two jobs are named `build`, when the listing
-    runs past JOB_PAGES, or when it holds fewer jobs than its total_count."""
-    run_id, jobs, total = int(run["id"]), [], None
-    for page in range(1, JOB_PAGES + 2):
-        require(page <= JOB_PAGES, f"run {run_id} lists more than {JOB_PAGES * JOB_PAGE} jobs")
-        batch = forge.api(f"/repos/{WORKBRICKS}/actions/runs/{run_id}/jobs?limit={JOB_PAGE}&page={page}")
-        require(isinstance(batch, dict) and isinstance(batch.get("jobs") or [], list),
-                f"run {run_id}'s jobs listing is malformed")
-        items = batch.get("jobs") or []
-        if isinstance(batch.get("total_count"), int):
-            total = batch["total_count"]
-        if not items:
-            break
-        jobs += items
-    require(total is None or total == len(jobs), f"run {run_id} listed {len(jobs)} of its {total} jobs")
-    builds = [j for j in jobs if isinstance(j, dict) and j.get("name") == BUILD_JOB]
+    Every job of the run is read (listing, at most JOB_PAGES pages): Refused when two jobs are named `build`."""
+    run_id = int(run["id"])
+    jobs = listing(forge, f"/repos/{WORKBRICKS}/actions/runs/{run_id}/jobs", f"run {run_id}", "jobs", JOB_PAGES, key="jobs")
+    builds = [j for j in jobs if j.get("name") == BUILD_JOB]
     require(len(builds) <= 1, f"run {run_id} has {len(builds)} jobs named {BUILD_JOB}")
     if builds and builds[0].get("status") == "completed" and builds[0].get("conclusion") == "success":
         return builds[0]
@@ -277,13 +331,14 @@ def build_job(forge: Forge, run: dict):
 
 def first_parents(forge: Forge, head: str) -> dict:
     """{sha: commit} for main's first-parent chain from `head`, at most FIRST_PARENT_HOPS deep, from the commits
-    listing (each entry carries its parents)."""
+    listing at `head` (each entry carries its parents), read only as far as the walk needs: a short page is not the end
+    (listing), an empty one is. A chain cut short, by an empty page or COMMIT_PAGES, refuses every run below the cut."""
     known, chain, page, sha = {}, {}, 1, head
     while sha and len(chain) < FIRST_PARENT_HOPS:
         while sha not in known:
             if page > COMMIT_PAGES:
                 return chain
-            batch = forge.api(f"/repos/{WORKBRICKS}/commits?sha={head}&limit=50&page={page}"
+            batch = forge.api(f"/repos/{WORKBRICKS}/commits?sha={head}&limit={PAGE_LIMIT}&page={page}"
                               "&stat=false&verification=false&files=false")
             if not batch:
                 return chain
@@ -332,13 +387,7 @@ def check_run(forge: Forge, run: dict, job: dict, chain: dict, registry_check) -
     require(head == parents[1], f"PR #{number}'s head is not the merge commit's second parent")
     merged_by = (pr.get("merged_by") or {}).get("id")
     require(merged_by in MERGERS, f"PR #{number} was not merged by a review bot or the owner")
-    reviews, page = [], 1
-    while True:
-        batch = forge.api(f"/repos/{WORKBRICKS}/pulls/{number}/reviews?limit=50&page={page}")
-        reviews += batch
-        if len(batch) < 50:
-            break
-        page += 1
+    reviews = listing(forge, f"/repos/{WORKBRICKS}/pulls/{number}/reviews", f"PR #{number}", "reviews", REVIEW_PAGES)
     approvals = bot_approved_head(reviews, head)
     log = forge.get(f"/repos/{WORKBRICKS}/actions/jobs/{int(job['id'])}/logs").decode("utf-8", "replace")
     images = release_lines(log)
@@ -391,6 +440,13 @@ def attested(stdout: bytes, digest: str, manifest: bytes) -> bool:
     return False
 
 
+def cosign_env() -> dict:
+    """A verify's whole environment: PATH, HOME and the empty TUF_ROOT (TUF_DIR). Nothing is inherited, so no
+    SIGSTORE_* or TUF_* override reaches cosign."""
+    home = os.environ.get("HOME", "/work")
+    return {"PATH": "/usr/bin:/bin", "HOME": home, "TUF_ROOT": f"{home}/{TUF_DIR}"}
+
+
 def signed(cosign, reference: str, sha: str, manifest: bytes, key_paths: list, run=subprocess.run) -> bool:
     """Whether `reference` carries a legacy signature for commit `sha` and an attestation of `manifest` (the build
     manifest of `sha`, checked by check_run) that verify under one of the pinned keys (anonymous reads; no vault). A
@@ -399,7 +455,7 @@ def signed(cosign, reference: str, sha: str, manifest: bytes, key_paths: list, r
     digest = reference.partition("@")[2]
     for key in key_paths:
         common = ["--key", str(key), "--insecure-ignore-tlog"]
-        p = run([cosign, "verify", *common, "--output", "json", reference], capture_output=True,
+        p = run([cosign, "verify", *common, "--output", "json", reference], env=cosign_env(), capture_output=True,
                 timeout=BUDGET.timeout(VERIFY_TIMEOUT))
         try:
             entries = json.loads(p.stdout.decode("utf-8") or "[]") if p.returncode == 0 else []
@@ -410,8 +466,8 @@ def signed(cosign, reference: str, sha: str, manifest: bytes, key_paths: list, r
                  and (e.get("optional") or {}).get("commit") == sha for e in entries)
         if not ok:
             continue
-        a = run([cosign, "verify-attestation", *common, "--type", PREDICATE_TYPE, reference], capture_output=True,
-                timeout=BUDGET.timeout(VERIFY_TIMEOUT))
+        a = run([cosign, "verify-attestation", *common, "--type", PREDICATE_TYPE, reference], env=cosign_env(),
+                capture_output=True, timeout=BUDGET.timeout(VERIFY_TIMEOUT))
         if a.returncode == 0 and attested(a.stdout, digest, manifest):
             return True
     return False
@@ -599,6 +655,7 @@ def main() -> int:
             publish_image = fetch_pinned(forge, home / "workbricks")
             password = Path(e["REGISTRY_PASSWORD_FILE"]).read_text(encoding="utf-8").strip()
             env = {"PATH": f"{Path(cosign).parent}:/usr/local/bin:/usr/bin:/bin", "HOME": str(home), "TMPDIR": str(home),
+                   "TUF_ROOT": str(home / TUF_DIR),
                    "VAULT_ADDR": e["VAULT_ADDR"], "VAULT_CACERT": e["VAULT_CACERT"],
                    "SSL_CERT_FILE": str(ca_bundle(home / "ca-bundle.pem", Path(e.get("SYSTEM_CA_FILE", SYSTEM_CA)),
                                                   Path(e["VAULT_CACERT"]))),

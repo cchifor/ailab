@@ -1,10 +1,11 @@
 # The Workbricks image signer (ADR 0051, PR iii): every 10 minutes a Job signs the images of the oldest reviewed
 # main merge whose release.yml build is not signed yet. signer.py holds the checks; this file the identity and reach.
 #
-# SUSPENDED until both hold, then a reviewed change sets `suspend: false`:
+# SUSPENDED until all of these hold, then a reviewed change sets `suspend: false`:
 #   1. Workbricks' publish_image.py has the build-push/sign split (P1) and release.yml on main: signer.py's PIN then
 #      moves to P1's merge commit on main (its file hashes too, if review changed the files);
-#   2. the cell's ImageValidatingPolicy (PR ii) is live and refused an unsigned image.
+#   2. the cell's ImageValidatingPolicy (PR ii) is live and refused an unsigned image;
+#   3. the runbook's other conditions hold (docs/runbooks/workbricks-cell.md), the offline cosign check among them.
 #
 # Admission (admission-guards.yaml) admits exactly this shape: the CronJob from Flux, its Jobs from the
 # cronjob-controller (owner: this CronJob), their pods from the job-controller, and the pod's projected token from

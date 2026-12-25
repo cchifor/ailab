@@ -209,6 +209,11 @@ line always happen. A refused run, whatever the error, is in the Job's JSON line
    comes through the mirror.
 4. C6 exists, and both ExternalSecrets are `Ready`.
 5. The provision Job has run with `token_num_uses=13`.
+6. `WORKBRICKS_GIT=<clone> bash scripts/tests/test-workbricks-signer-offline.sh` passes for the `PIN` and the cosign
+   digest being unsuspended. The policy lets the pod reach DNS, OpenBao, the forge and the registry only, so a cosign
+   call that fetched the Sigstore TUF root, Rekor or Fulcio would hang to its timeout and nothing would be signed. The
+   check runs PIN's `publish_image.py sign` and `signer.py`'s verifies with every other packet dropped, and fails on
+   any DNS query or dropped packet. It passed on 2026-12-25 for PIN `56be2cb1` and cosign v3.1.3 (`3b1a2e27`).
 
 ```bash
 $K -n workbricks-release get cronjob,jobs,externalsecret,secretstore
