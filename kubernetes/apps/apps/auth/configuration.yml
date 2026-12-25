@@ -1,6 +1,29 @@
 theme: 'light'
 server:
   address: 'tcp://0.0.0.0:9091'
+  # The read buffer is also Authelia's request-HEADER limit: fasthttp refuses a request whose request
+  # line and headers do not fit in it, and Authelia answers 431 (Request Header Fields Too Large). At
+  # the 4096 default about 3-4 KB of cookies is enough. Every `chifor.me` host shares one cookie jar,
+  # and script on an App under `*.c1.sandbox.chifor.me` can set `Domain=chifor.me` cookies (the
+  # accepted risk in docs/runbooks/edge-ingress.md, workbricks#723). Those cookies ride every request
+  # to sso.chifor.me and every forward-auth call the edge makes for alertmanager, dsh, hubble, k8s, pi
+  # and prometheus, so a few KB of them locked the browser out of all of those.
+  #
+  # 65536 puts the threshold at the edge proxy's own cap (`max_header_size 64KB`, which Caddy reads as
+  # 64000 bytes; scripts/edge/render.py). Past that the edge refuses the request for every host, so a
+  # bigger buffer here would only change which of the two answers 431. Not exact: Go lets a request
+  # head run 4096 bytes past the cap on HTTP/1.1, and forward_auth adds its X-Forwarded-* headers to
+  # the copy it sends here. Measured in docker (4.39.28 behind the edge's caddy 2.11.9, 2026-12-25):
+  # the edge passes heads up to 68096 bytes, and Authelia now evaluates a forward-auth request up to
+  # 65311 (3871 before). Between the two, the 431 comes from Authelia instead of the edge.
+  # scripts/tests/test_authelia_server_buffers.py holds `read` at or above the edge's cap.
+  #
+  # `write` matches `read`, as upstream's server docs advise. Bare integers, in bytes: 4.39.28 has no
+  # upper bound and treats a value <= 0 as the 4096 default. Cost: up to 64 KiB per buffer per open
+  # connection, small against the 192Mi limit (the pods used 30-50Mi on 2026-12-25).
+  buffers:
+    read: 65536
+    write: 65536
 log:
   level: 'info'
   format: 'text'
