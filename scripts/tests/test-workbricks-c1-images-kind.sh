@@ -1,7 +1,7 @@
 #!/bin/bash
 # The Workbricks cell's image admission (ADR 0051) on a throwaway kind cluster, with the REAL pieces:
 #   * Kyverno chart 3.9.1 (v1.19.1, the platform's version; admission controller only);
-#   * the REAL policy file (kubernetes/apps/infrastructure/workbricks-c1-images/image-policy.yaml) with
+#   * the REAL policy file (kubernetes/apps/infrastructure/workbricks-c1-images/policy/image-policy.yaml) with
 #     exactly three substitutions, each asserted: the two public keys become throwaway OpenBao transit
 #     keys, the registry host becomes a throwaway zot v2.1.24 (the version registry_zot pins) on the kind
 #     network, and allowInsecureRegistry is set for that plain-HTTP zot;
@@ -11,9 +11,10 @@
 #   * the cell's namespaces, quotas, priority class, admission guards and the reconciler's RBAC, and
 #     workbricks-release with its guards, from their real files.
 # Then the ONE case list (cases.json) runs twice:
-#   1. the REAL negative-test Jobs (negative-tests.yaml, rendered by kustomize, created as Flux's
-#      kustomize-controller so workbricks-release's guards decide), in-cluster, as the reconciler
-#      through the narrow impersonation Role; and
+#   1. the REAL negative-test Jobs (negative-tests.yaml, as the workbricks-release unit renders them,
+#      created as Flux's kustomize-controller with the labels Flux sets for that unit, so
+#      workbricks-release's guards decide), in-cluster, as the reconciler through the narrow
+#      impersonation Role; and
 #   2. admission_cases.py from the host through `kubectl proxy`, with --admin (the Pod-level cases:
 #      ephemeral containers, set image on a Pod, pre-annotated Pods) and --check-reasons.
 # Every case must pass in every cell namespace: admission_cases.kind_gate() requires every case of the
@@ -21,7 +22,8 @@
 # the Jobs (not just zero failures). An unlabelled namespace must admit an unsigned image (the refusals
 # come from the policy's scope, not a broken cluster). workbricks-release's guards must refuse a
 # hand-made Pod, Job and TokenRequest for the test Jobs' ServiceAccount (it can impersonate the
-# reconciler). Last, with the registry stopped: a new image's refusal and a label patch on a running signed
+# reconciler), and the same Jobs from Flux labelled as another unit's. Each Kyverno webhook must select
+# only the cell's namespaces. Last, with the registry stopped: a new image's refusal and a label patch on a running signed
 # Pod (the policy fails closed on UPDATE) must each be refused by the pods policy itself, its "error" naming
 # the stopped registry (never a missing image) or its webhook timing out (admission_cases.fail_closed()).
 # Results: $WBIMG_ARTIFACTS (default: a temp dir, printed), one JSON per run, registry-down.json and
@@ -34,6 +36,7 @@
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 DIR="$REPO_ROOT/kubernetes/apps/infrastructure/workbricks-c1-images"
+POL="$DIR/policy"
 OP="$REPO_ROOT/kubernetes/apps/infrastructure/workbricks-c1-operator"
 REL="$REPO_ROOT/kubernetes/apps/infrastructure/workbricks-release"
 PY=/usr/bin/python3; [ -x "$PY" ] || PY=python3
@@ -86,7 +89,16 @@ k() { "$KUBECTL" --kubeconfig "$KCFG" "$@"; }
 kflux() { k --as=system:serviceaccount:flux-system:kustomize-controller "$@"; }
 
 # ---- registry, OpenBao, throwaway keys -------------------------------------------------------------
-docker network create "$NET" >/dev/null
+# A pinned 10.251.x.0/24, this repo's range for throwaway docker networks (specpulse-readback-auth.sh,
+# relay-archive-restore-drill.sh), never docker's default pool: on a runner whose pool is used up, docker
+# takes 192.168.x.0/20, which overlaps the LAN and breaks its routing. The third octet is random in
+# 160-223 so concurrent runs rarely meet; a taken one is retried with another.
+SUBNET=""
+for _ in 1 2 3 4 5 6 7 8; do
+  s="10.251.$((160 + RANDOM % 64)).0/24"
+  if out="$(docker network create --subnet "$s" "$NET" 2>&1)"; then SUBNET="$s"; break; fi
+done
+[ -n "$SUBNET" ] || fail "no 10.251.x.0/24 network for $NET: $out"
 printf '{"distSpecVersion":"1.1.1","storage":{"rootDirectory":"/tmp/zot"},"http":{"address":"0.0.0.0","port":"5000"},"log":{"level":"warn"}}\n' >"$WORK/zot.json"
 chmod 644 "$WORK/zot.json"
 docker run -d --name "$ZOT" --network "$NET" -p 127.0.0.1::5000 -v "$WORK/zot.json:/etc/zot/config.json:ro" "$ZOT_IMAGE" >/dev/null
@@ -153,16 +165,32 @@ k create clusterrolebinding wbimg-flux --clusterrole=cluster-admin --serviceacco
 for f in namespaces.yaml priority-class.yaml resource-quotas.yaml reconciler-rbac.yaml cell-admission-guards.yaml; do
   k apply -f "$OP/$f" >/dev/null
 done
-k kustomize "$REL" | k apply -f - >/dev/null
 
-# The real policy, three asserted substitutions; and the test unit minus the Cilium policy (kindnet
-# enforces none) with the kind image roles in place of the live ones.
-k kustomize "$DIR" >"$WORK/unit.yaml"
-"$PY" - "$WORK" "$ZOT" <<'PYX'
+# The two units as Flux renders them. workbricks-c1-images ($POL) holds the two policies only. The
+# workbricks-release unit ($REL) holds its own objects (namespace, guards: applied now) and ships the
+# negative tests ($DIR: applied after the policies, minus the Cilium policy, which kindnet does not enforce,
+# with the kind image roles in place of the live ones). Flux labels what a Kustomization applies with its
+# name and namespace, and the guards admit a Flux-written Job only with workbricks-release's: the Jobs get
+# the labels of the Flux unit whose path renders them (clusters/ai/workbricks-release.yaml).
+k kustomize "$POL" >"$WORK/policy-unit.yaml"
+k kustomize "$REL" >"$WORK/release.yaml"
+k kustomize "$DIR" >"$WORK/tests.yaml"
+"$PY" - "$WORK" "$ZOT" "$REPO_ROOT" <<'PYX'
 import json, sys, yaml
-work, zot = sys.argv[1], sys.argv[2]
-docs = [d for d in yaml.safe_load_all(open(f"{work}/unit.yaml")) if d]
-pol = [d for d in docs if d["kind"] == "ImageValidatingPolicy"]
+work, zot, root = sys.argv[1], sys.argv[2], sys.argv[3]
+load = lambda f: [d for d in yaml.safe_load_all(open(f)) if d]
+ident = lambda d: (d["kind"], d["metadata"].get("namespace"), d["metadata"]["name"])
+release, tests = load(f"{work}/release.yaml"), {ident(d) for d in load(f"{work}/tests.yaml")}
+(flux,) = load(f"{root}/kubernetes/apps/clusters/ai/workbricks-release.yaml")
+assert flux["spec"]["path"] == "./kubernetes/apps/infrastructure/workbricks-release", flux["spec"]["path"]
+labels = {"kustomize.toolkit.fluxcd.io/name": flux["metadata"]["name"],
+          "kustomize.toolkit.fluxcd.io/namespace": flux["metadata"]["namespace"]}
+assert tests <= {ident(d) for d in release}, "the workbricks-release unit does not ship the negative tests"
+docs = [d for d in release if ident(d) in tests]
+json.dump({"apiVersion": "v1", "kind": "List", "items": [d for d in release if ident(d) not in tests]},
+          open(f"{work}/release-own.json", "w"))
+pol = load(f"{work}/policy-unit.yaml")
+assert [p["kind"] for p in pol] == ["ImageValidatingPolicy"] * 2, "the policies' unit holds the two policies only"
 assert [p["metadata"]["name"] for p in pol] == ["workbricks-c1-images", "workbricks-c1-images-ephemeral"], "two policies"
 unit_re = r"^registry\\.chifor\\.me/workbricks/"  # as the CEL source holds it: two backslashes
 for p in pol:
@@ -185,9 +213,17 @@ assert len(cm) == 1 and "live-images.json" in cm[0]["data"]
 cm[0]["data"]["live-images.json"] = open(f"{work}/images.json").read()
 jobs = [d for d in rest if d["kind"] == "Job"]
 assert len(jobs) == 3, "one Job per cell namespace"
+for j in jobs:
+    j["metadata"].setdefault("labels", {}).update(labels)
 json.dump({"apiVersion": "v1", "kind": "List", "items": [d for d in rest if d["kind"] != "Job"]}, open(f"{work}/unit-rest.json", "w"))
 json.dump({"apiVersion": "v1", "kind": "List", "items": jobs}, open(f"{work}/unit-jobs.json", "w"))
+# The same Job as Flux would write it from the policies' unit: the guards must refuse it.
+other = json.loads(json.dumps(jobs[0]))
+other["metadata"]["name"] = "wbimg-other-unit"
+other["metadata"]["labels"]["kustomize.toolkit.fluxcd.io/name"] = "workbricks-c1-images"
+json.dump(other, open(f"{work}/job-other-unit.json", "w"))
 PYX
+k apply -f "$WORK/release-own.json" >/dev/null
 k apply -f "$WORK/policy.json" >/dev/null
 for p in workbricks-c1-images workbricks-c1-images-ephemeral; do
   i=0; until [ "$(k get imagevalidatingpolicy "$p" -o jsonpath='{.status.conditionStatus.ready}' 2>/dev/null)" = true ]; do
@@ -207,6 +243,11 @@ assert need <= res, sorted(res)
 eph = [h for h in hooks if h["name"].endswith("-workbricks-c1-images-ephemeral")]
 assert {r for h in eph for rule in h.get("rules", []) for r in rule["resources"]} == {"pods/ephemeralcontainers"}
 assert all(h["failurePolicy"] == "Fail" for h in mine + eph)
+# Scope: each fine-grained webhook (pods with autogen, ephemeral containers) selects the cell's namespaces only
+# (Kyverno adds its own exclusions, which only narrow it). With failurePolicy Fail and a 15 s timeout, that is
+# what keeps a Kyverno outage from stalling pod writes in every other namespace.
+for h in mine + eph:
+    assert (h.get("namespaceSelector") or {}).get("matchLabels") == {"workbricks/cell": "c1"}, (h["name"], h.get("namespaceSelector"))
 PYX
 
 # Targets for the update cases: a signed Deployment (no replicas) and a signed Pod per cell namespace.
@@ -237,6 +278,11 @@ k -n wbimg-plain run plain --image="$UNSIGNED" --restart=Never --dry-run=server 
 # ---- run 1: the real Jobs, in-cluster, as the reconciler ---------------------------------------------
 k apply -f "$WORK/unit-rest.json" >/dev/null
 kflux apply -f "$WORK/unit-jobs.json" >/dev/null || fail "workbricks-release refused the test Jobs from Flux"
+if out="$(kflux create --dry-run=server -o name -f "$WORK/job-other-unit.json" 2>&1)"; then
+  fail "workbricks-release admitted a Flux-written Job labelled as another unit's"
+fi
+[[ "$out" == *"only from the flux-system/workbricks-release Kustomization"* ]] ||
+  fail "a Flux-written Job labelled as another unit's was refused, but not by the guard: $out"
 if k -n workbricks-release create job wbimg-manual --image=busybox --dry-run=server -o name >/dev/null 2>&1; then
   fail "workbricks-release admitted a Job from someone other than Flux"
 fi

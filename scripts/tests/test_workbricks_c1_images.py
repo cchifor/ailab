@@ -17,12 +17,17 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 TREE = ROOT / "kubernetes/apps/infrastructure/workbricks-c1-images"
 UNIT = ROOT / "kubernetes/apps/clusters/ai/workbricks-c1-images.yaml"
+POLICY = TREE / "policy/image-policy.yaml"
+CLUSTER = ROOT / "kubernetes/apps/clusters/ai"
+RELEASE_UNIT = CLUSTER / "workbricks-release.yaml"
+RELEASE_GUARDS = ROOT / "kubernetes/apps/infrastructure/workbricks-release/admission-guards.yaml"
 KIND_TEST = ROOT / "scripts/tests/test-workbricks-c1-images-kind.sh"
 RECONCILER_RBAC = ROOT / "kubernetes/apps/infrastructure/workbricks-c1-operator/reconciler-rbac.yaml"
 PROBE_JOB = ROOT / "kubernetes/apps/infrastructure/s2s-phase4-probe/job.yaml"
@@ -58,6 +63,29 @@ def norm(expr: str) -> str:
     return re.sub(r"\s+", " ", expr).replace("( ", "(").strip()
 
 
+def flux_units() -> dict[str, dict]:
+    """Every Flux Kustomization under clusters/ai, by name."""
+    out = {}
+    for path in sorted(CLUSTER.rglob("*.yaml")):
+        for d in docs(path):
+            if d.get("kind") == "Kustomization" and str(d.get("apiVersion", "")).startswith("kustomize.toolkit.fluxcd.io/"):
+                out[d["metadata"]["name"]] = d
+    return out
+
+
+def rendered_files(directory: Path) -> set[Path]:
+    """The local resource files a kustomization directory renders, through every directory it lists."""
+    kz = yaml.safe_load((directory / "kustomization.yaml").read_text(encoding="utf-8"))
+    out = set()
+    for r in [*(kz.get("resources") or []), *(kz.get("components") or [])]:
+        target = (directory / r).resolve()
+        if target.is_dir() and (target / "kustomization.yaml").is_file():
+            out |= rendered_files(target)
+        elif target.is_file():
+            out.add(target)
+    return out
+
+
 def load_runner():
     spec = importlib.util.spec_from_file_location("admission_cases", TREE / "admission_cases.py")
     mod = importlib.util.module_from_spec(spec)
@@ -67,7 +95,7 @@ def load_runner():
 
 class Policy(unittest.TestCase):
     def setUp(self):
-        self.pol, self.eph = docs(TREE / "image-policy.yaml")
+        self.pol, self.eph = docs(POLICY)
         self.spec = self.pol["spec"]
 
     def test_two_policies_identical_but_for_name_resource_and_autogen(self):
@@ -149,7 +177,7 @@ class CaseList(unittest.TestCase):
 
     def test_the_runner_accepts_it(self):
         self.assertEqual(self.runner.load_cases(str(TREE / "cases.json"))["policies"],
-                         [d["metadata"]["name"] for d in docs(TREE / "image-policy.yaml")])
+                         [d["metadata"]["name"] for d in docs(POLICY)])
         self.assertEqual(self.doc["reconciler"], "system:serviceaccount:flux-system:workbricks-c1-reconciler")
 
     def test_the_required_cases_run_as_the_reconciler(self):
@@ -182,7 +210,7 @@ class CaseList(unittest.TestCase):
                 self.assertEqual((c["as"], c["kind"]), ("reconciler", "Pod"), c["id"])
 
     def test_every_workload_case_kind_is_in_autogen(self):
-        pol = docs(TREE / "image-policy.yaml")[0]
+        pol = docs(POLICY)[0]
         controllers = pol["spec"]["autogen"]["podControllers"]["controllers"]
         for c in self.cases:
             if c["kind"] != "Pod":
@@ -208,8 +236,11 @@ class CaseList(unittest.TestCase):
         kz = yaml.safe_load((TREE / "kustomization.yaml").read_text(encoding="utf-8"))
         (gen,) = kz["configMapGenerator"]
         self.assertNotIn("generatorOptions", kz)  # disableNameSuffixHash would void the trigger
-        self.assertIn("image-policy.yaml", kz["resources"])
-        self.assertTrue(set(kz["resources"]) - {"negative-tests.yaml"} <= set(gen["files"]))
+        self.assertEqual(kz["resources"], ["negative-tests.yaml"])
+        # The policies' unit lives in policy/ and every file of it feeds the generator, from its own path.
+        policy_kz = yaml.safe_load((POLICY.parent / "kustomization.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(policy_kz["resources"], ["image-policy.yaml"])
+        self.assertTrue({f"policy/{r}" for r in policy_kz["resources"]} <= set(gen["files"]))
         for j in [d for d in docs(TREE / "negative-tests.yaml") if d["kind"] == "Job"]:
             self.assertEqual(j["spec"]["template"]["spec"]["volumes"][0]["configMap"]["name"], gen["name"])
 
@@ -242,7 +273,7 @@ class CaseList(unittest.TestCase):
     def test_one_file_read_by_both_runners(self):
         kz = yaml.safe_load((TREE / "kustomization.yaml").read_text(encoding="utf-8"))
         (gen,) = kz["configMapGenerator"]
-        self.assertEqual(gen["files"], ["admission_cases.py", "cases.json", "image-policy.yaml", "live-images.json"])
+        self.assertEqual(gen["files"], ["admission_cases.py", "cases.json", "policy/image-policy.yaml", "live-images.json"])
         jobs = [d for d in docs(TREE / "negative-tests.yaml") if d["kind"] == "Job"]
         for j in jobs:
             cmd = j["spec"]["template"]["spec"]["containers"][0]["command"]
@@ -278,7 +309,7 @@ class TestJobs(unittest.TestCase):
                                               "name": role["metadata"]["name"]})
         self.assertEqual(binding["subjects"], [TEST_SA])
         # Nothing else in the unit grants anything.
-        self.assertFalse([d for d in docs(TREE / "image-policy.yaml") if "rbac" in d["apiVersion"]])
+        self.assertFalse([d for d in docs(POLICY) if "rbac" in d["apiVersion"]])
 
     def test_the_service_account_is_outside_the_cell(self):
         (sa,) = [d for d in self.docs if d["kind"] == "ServiceAccount"]
@@ -331,12 +362,52 @@ class TestJobs(unittest.TestCase):
 
     def test_flux_unit(self):
         (ks,) = docs(UNIT)
-        self.assertEqual(ks["spec"]["path"], "./kubernetes/apps/infrastructure/workbricks-c1-images")
-        self.assertEqual([d["name"] for d in ks["spec"]["dependsOn"]],
-                         ["platform-kyverno", "workbricks-c1-operator", "workbricks-release"])
+        self.assertEqual(ks["spec"]["path"], "./kubernetes/apps/infrastructure/workbricks-c1-images/policy")
+        self.assertEqual([d["name"] for d in ks["spec"]["dependsOn"]], ["platform-kyverno"])
         self.assertIs(ks["spec"]["wait"], True)
         self.assertIs(ks["spec"]["prune"], True)
         self.assertNotIn("serviceAccountName", ks["spec"])
+
+
+class ReleaseUnit(unittest.TestCase):
+    """The Jobs ship from the Flux unit whose labels workbricks-release's guards admit, after the policies (#2687)."""
+
+    def setUp(self):
+        self.units = flux_units()
+
+    def test_the_unit_that_renders_the_jobs_is_the_one_the_guards_admit(self):
+        jobs = (TREE / "negative-tests.yaml").resolve()
+        shipping = sorted(name for name, ks in self.units.items()
+                          if (ks["spec"]["sourceRef"].get("kind"), ks["spec"]["sourceRef"].get("name"))
+                          == ("GitRepository", "flux-system")
+                          and (ROOT / ks["spec"]["path"] / "kustomization.yaml").is_file()
+                          and jobs in rendered_files((ROOT / ks["spec"]["path"]).resolve()))
+        guard = next(d for d in docs(RELEASE_GUARDS) if d["kind"] == "ValidatingAdmissionPolicy"
+                     and d["metadata"]["name"] == "workbricks-release-workloads")
+        unit = {v["name"]: v["expression"] for v in guard["spec"]["variables"]}["fromThisUnit"]
+        name = re.search(r"\['kustomize\.toolkit\.fluxcd\.io/name'\] == '([^']+)'", unit).group(1)
+        namespace = re.search(r"\['kustomize\.toolkit\.fluxcd\.io/namespace'\] == '([^']+)'", unit).group(1)
+        self.assertEqual(shipping, [name])
+        self.assertEqual(self.units[name]["metadata"]["namespace"], namespace)
+        # The policies' unit renders the two policies and nothing else.
+        policies = (ROOT / self.units["workbricks-c1-images"]["spec"]["path"]).resolve()
+        self.assertEqual(rendered_files(policies), {POLICY.resolve()})
+
+    def test_the_jobs_run_after_the_policies_and_the_cell_without_a_cycle(self):
+        release = self.units["workbricks-release"]
+        self.assertEqual([d["name"] for d in release["spec"]["dependsOn"]],
+                         ["workbricks-c1-images", "workbricks-c1-operator"])
+        graph = {n: [d["name"] for d in ks["spec"].get("dependsOn") or []] for n, ks in self.units.items()}
+
+        def reaches(start, goal, seen=()):
+            return any(d == goal or (d not in seen and reaches(d, goal, (*seen, d))) for d in graph.get(start, []))
+
+        self.assertEqual([n for n in graph if reaches(n, n)], [])
+        # wait: a failed Job leaves the unit not Ready; the timeout covers the Jobs' deadline.
+        self.assertIs(release["spec"]["wait"], True)
+        job = next(d for d in docs(TREE / "negative-tests.yaml") if d["kind"] == "Job")
+        timeout = re.fullmatch(r"(\d+)m", release["spec"]["timeout"])
+        self.assertGreaterEqual(int(timeout.group(1)) * 60, job["spec"]["activeDeadlineSeconds"])
 
 
 class FakeApi:
@@ -408,6 +479,16 @@ class Runner(unittest.TestCase):
                                 "ns", "--api", "http://x", "--wait-seconds", "0", *extra])
         result = json.loads(out.getvalue().splitlines()[-1].removeprefix("RESULT "))
         return rc, result, fake
+
+    def test_the_canary_counts_its_unserved_references(self):
+        # Live, the canary's tag is a reference the registry does not serve: Kyverno's missing-manifest answer is the
+        # policy at work, so the cases start at once instead of after --wait-seconds.
+        with mock.patch.object(self.mod.time, "sleep", lambda s: None):
+            rc, result, fake = self.run_cases([TAG], {"wbimg-tag": missing_for("r/u:t")},
+                                              images={"tag": "r/u:t", "unserved": ["tag"]}, extra=("--wait-seconds", "1"))
+        self.assertEqual(result["canary_wait_s"], 0)
+        self.assertEqual(sum(1 for m, p, a in fake.calls if m == "POST"), 2)  # the canary once, then the case
+        self.assertEqual((rc, result["cases"][0]["reason"]), (0, "missing-image"))
 
     def test_classify(self):
         c = self.mod.classify
@@ -543,11 +624,16 @@ class Runner(unittest.TestCase):
         self.assertEqual(result["inputs"], {"admission_cases.py": None, "image-policy.yaml": None,
                                             "live-images.json": None,
                                             "cases.json": hashlib.sha256((d / "cases.json").read_bytes()).hexdigest()})
-        # As the Jobs run it: every unit file sits next to cases.json (the ConfigMap's mount).
-        self.assertEqual(self.mod.input_hashes(str(TREE)),
-                         {f: hashlib.sha256((TREE / f).read_bytes()).hexdigest() for f in self.mod.INPUT_FILES})
+        # As the Jobs run it: every generator file sits next to cases.json under its own name (the ConfigMap's mount).
         kz = yaml.safe_load((TREE / "kustomization.yaml").read_text(encoding="utf-8"))
-        self.assertEqual(list(self.mod.INPUT_FILES), kz["configMapGenerator"][0]["files"])
+        files = kz["configMapGenerator"][0]["files"]
+        self.assertEqual(list(self.mod.INPUT_FILES), [Path(f).name for f in files])
+        mount = d / "mount"
+        mount.mkdir()
+        for f in files:
+            (mount / Path(f).name).write_bytes((TREE / f).read_bytes())
+        self.assertEqual(self.mod.input_hashes(str(mount)),
+                         {Path(f).name: hashlib.sha256((TREE / f).read_bytes()).hexdigest() for f in files})
 
     def test_a_policy_error_fails_every_case(self):
         rc, result, _ = self.run_cases([TAG], {"wbimg-tag": UNREACHABLE},
@@ -716,6 +802,34 @@ class FailClosed(unittest.TestCase):
         self.assertNotIn("classify(", down)
 
 
+class KindHarness(unittest.TestCase):
+    """What the kind script pins beyond the cases: its network, the webhooks' scope, Flux's labels on the Jobs."""
+
+    def setUp(self):
+        self.kind = KIND_TEST.read_text(encoding="utf-8")
+
+    def test_the_network_is_a_pinned_10_251_subnet(self):
+        # Never docker's default pool: a used-up runner gets 192.168.x.0/20, which overlaps the LAN.
+        self.assertIn('  s="10.251.$((160 + RANDOM % 64)).0/24"\n', self.kind)
+        self.assertEqual(re.findall(r"docker network create[^)]*", self.kind),
+                         ['docker network create --subnet "$s" "$NET" 2>&1'])
+
+    def test_every_fine_grained_webhook_selects_the_cell_only(self):
+        self.assertIn('for h in mine + eph:\n    assert (h.get("namespaceSelector") or {}).get("matchLabels") == '
+                      '{"workbricks/cell": "c1"}, ', self.kind)
+
+    def test_the_jobs_carry_the_labels_flux_sets_for_the_unit_that_renders_them(self):
+        for want in ('(flux,) = load(f"{root}/kubernetes/apps/clusters/ai/workbricks-release.yaml")',
+                     'assert tests <= {ident(d) for d in release}, "the workbricks-release unit does not ship the '
+                     'negative tests"',
+                     'k kustomize "$POL" >"$WORK/policy-unit.yaml"',
+                     'k kustomize "$REL" >"$WORK/release.yaml"',
+                     'j["metadata"].setdefault("labels", {}).update(labels)',
+                     'kflux create --dry-run=server -o name -f "$WORK/job-other-unit.json"',
+                     '*"only from the flux-system/workbricks-release Kustomization"*'):
+            self.assertIn(want, self.kind)
+
+
 REV = "a" * 40
 
 
@@ -734,9 +848,10 @@ class LiveGate(unittest.TestCase):
         self.files = {f: hashlib.sha256(f.encode()).hexdigest() for f in self.mod.INPUT_FILES}
 
     def good(self):
-        kust = {"metadata": {"generation": 3}, "status": {
+        # Both Flux units: the policies' (workbricks-c1-images) and the one that ships the Jobs (workbricks-release).
+        kust = {u: {"metadata": {"generation": 3}, "status": {
             "observedGeneration": 3, "lastAppliedRevision": f"main@sha1:{REV}",
-            "conditions": [{"type": "Ready", "status": "True"}]}}
+            "conditions": [{"type": "Ready", "status": "True"}]}} for u in ("workbricks-c1-images", "workbricks-release")}
         pols = {p: {"status": {"conditionStatus": {"ready": True}}}
                 for p in ("workbricks-c1-images", "workbricks-c1-images-ephemeral")}
         jobs = {j: ({"status": {"conditions": [{"type": "Complete", "status": "True"}]}},
@@ -748,16 +863,22 @@ class LiveGate(unittest.TestCase):
         self.assertEqual(self.mod.live_gate(*self.good(), REV, dict(self.files)), [])
 
     def test_stale_or_failed_reconciliation_fails(self):
-        for change in (lambda k, p, j: k["status"].update(lastAppliedRevision="main@sha1:" + "b" * 40),
-                       lambda k, p, j: k["status"].update(lastAppliedRevision=REV),
-                       lambda k, p, j: k["status"].pop("lastAppliedRevision"),
-                       lambda k, p, j: k["status"]["conditions"][0].update(status="False"),
-                       lambda k, p, j: k["status"].update(observedGeneration=2),
-                       lambda k, p, j: p["workbricks-c1-images-ephemeral"]["status"]["conditionStatus"].update(
-                           ready=False),
-                       lambda k, p, j: p.pop("workbricks-c1-images")):
+        for unit in ("workbricks-c1-images", "workbricks-release"):  # each unit, the Jobs' as much as the policies'
+            for change in (lambda k: k["status"].update(lastAppliedRevision="main@sha1:" + "b" * 40),
+                           lambda k: k["status"].update(lastAppliedRevision=REV),
+                           lambda k: k["status"].pop("lastAppliedRevision"),
+                           lambda k: k["status"]["conditions"][0].update(status="False"),
+                           lambda k: k["status"].update(observedGeneration=2)):
+                kust, pols, jobs = self.good()
+                change(kust[unit])
+                self.assertTrue(self.mod.live_gate(kust, pols, jobs, REV, dict(self.files)), unit)
             kust, pols, jobs = self.good()
-            change(kust, pols, jobs)
+            kust.pop(unit)
+            self.assertTrue(self.mod.live_gate(kust, pols, jobs, REV, dict(self.files)), unit)
+        for change in (lambda p: p["workbricks-c1-images-ephemeral"]["status"]["conditionStatus"].update(ready=False),
+                       lambda p: p.pop("workbricks-c1-images")):
+            kust, pols, jobs = self.good()
+            change(pols)
             self.assertTrue(self.mod.live_gate(kust, pols, jobs, REV, dict(self.files)))
 
     def test_jobs_must_have_tested_the_revisions_files(self):
@@ -785,11 +906,12 @@ class LiveGate(unittest.TestCase):
             if argv[0] == "git":
                 self.assertEqual(argv[:4], ["git", "-C", "/repo", "show"])
                 rev, path = argv[4].split(":", 1)
-                self.assertEqual((rev, path.rsplit("/", 1)[0]), (REV, gate.UNIT_PATH))
+                self.assertEqual(rev, REV)
+                self.assertIn(path, gate.SOURCES.values())
                 return blobs[path.rsplit("/", 1)[1]]
             self.assertEqual(argv[:3], ["kubectl", "--context", "admin@ai"])
             if "kustomizations.kustomize.toolkit.fluxcd.io" in argv:
-                return json.dumps(kust).encode()
+                return json.dumps(kust[argv[-3]]).encode()
             if "imagevalidatingpolicies.policies.kyverno.io" in argv:
                 return json.dumps(pols[argv[-3]]).encode()
             if "logs" in argv:
@@ -801,10 +923,20 @@ class LiveGate(unittest.TestCase):
             self.assertEqual(gate.main(["--revision", REV, "--repo", "/repo"], runner=runner), 0, out.getvalue())
         self.assertIn(f"OK: workbricks-c1-images verified live at {REV}", out.getvalue())
         self.assertEqual(sum(1 for c in calls if c[0] == "git"), len(self.mod.INPUT_FILES))
+        self.assertEqual(sorted(c[-3] for c in calls if "kustomizations.kustomize.toolkit.fluxcd.io" in c),
+                         ["workbricks-c1-images", "workbricks-release"])
         blobs["image-policy.yaml"] = b"the policy at the intended revision differs"
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(gate.main(["--revision", REV, "--repo", "/repo"], runner=runner), 1)
             self.assertEqual(gate.main(["--revision", "main", "--repo", "/repo"], runner=runner), 1)
+
+    def test_the_revisions_files_are_the_ones_the_generator_mounts(self):
+        # The policy lives in policy/, apart from the other three: each file is read from the generator's own path.
+        gate = load_live_gate()
+        self.assertEqual(gate.UNIT_PATH, TREE.relative_to(ROOT).as_posix())
+        kz = yaml.safe_load((TREE / "kustomization.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(gate.SOURCES, {Path(f).name: f"{gate.UNIT_PATH}/{f}" for f in kz["configMapGenerator"][0]["files"]})
+        self.assertEqual(list(gate.SOURCES), list(self.mod.INPUT_FILES))
 
     def test_the_runbook_gate_runs_it_at_the_intended_revision(self):
         book = (ROOT / "docs/runbooks/workbricks-cell.md").read_text(encoding="utf-8")

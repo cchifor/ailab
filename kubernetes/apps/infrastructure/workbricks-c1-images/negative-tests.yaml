@@ -5,9 +5,12 @@
 #
 # WHERE: the Jobs run in workbricks-release, never in a cell namespace (their own pods are not cell
 # images, and a test pod in the cell would be refused by the policy it tests). workbricks-release's
-# admission guards (infrastructure/workbricks-release/admission-guards.yaml) already admit them
-# unchanged: the Jobs come from Flux (kustomize-controller), their pods from the job-controller, their
-# API token from the kubelet for the pod. No exception was added.
+# admission guards (infrastructure/workbricks-release/admission-guards.yaml) admit them unchanged: the
+# Jobs come from Flux (kustomize-controller) as the workbricks-release Kustomization, which lists this
+# directory and so labels them kustomize.toolkit.fluxcd.io/name: workbricks-release (the guards refuse
+# a Flux-written Job with any other unit's labels); their pods come from the job-controller, their API
+# token from the kubelet for the pod. No exception was added. The policies they test are the
+# workbricks-c1-images unit's (policy/), which workbricks-release depends on.
 #
 # WHO: ServiceAccount workbricks-c1-images-test holds one grant, impersonate
 # serviceaccounts/workbricks-c1-reconciler in flux-system (a Role there, by resourceNames). No users,
@@ -31,7 +34,7 @@
 # only after live_gate.py passes at the intended main revision (all three Complete, their RESULT
 # `inputs` equal to that revision's files) AND the kind run's artifacts show every case passing.
 #
-# TRIGGER: a change to cases.json, live-images.json, admission_cases.py or image-policy.yaml (keys,
+# TRIGGER: a change to cases.json, live-images.json, admission_cases.py or policy/image-policy.yaml (keys,
 # allowlist, rules) renames the generated ConfigMap, so the pod template changes and the force
 # annotation recreates the Jobs: a verdict never outlives the policy it tested. Bump
 # test/revision to re-run by hand. ttlSecondsAfterFinished: 7 days, then Flux re-applies and the

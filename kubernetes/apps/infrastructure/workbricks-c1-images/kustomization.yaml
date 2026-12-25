@@ -1,19 +1,21 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
-# The Workbricks cell's image admission (ADR 0051, decision 3) and its negative tests. Reconciled by
-# the dedicated clusters/ai/workbricks-c1-images.yaml Flux Kustomization, after platform-kyverno
-# (the policies.kyverno.io CRDs), workbricks-c1-operator (the cell namespaces and the reconciler)
-# and workbricks-release (the namespace the test Jobs run in).
+# The negative tests of the Workbricks cell's image policy (ADR 0051, decision 3). NOT a Flux path of its
+# own: the workbricks-release Kustomization applies this directory (it is listed in
+# infrastructure/workbricks-release/kustomization.yaml), because the Jobs run in workbricks-release and its
+# guards admit a Flux-written Job only with that unit's labels (kustomize.toolkit.fluxcd.io/name:
+# workbricks-release). clusters/ai/workbricks-release.yaml depends on workbricks-c1-images (the policies,
+# ./policy) and workbricks-c1-operator (the cell namespaces and the reconciler the tests impersonate).
 resources:
-  - image-policy.yaml # the two ImageValidatingPolicies (pods + autogen, ephemeral containers): signed unit digests or the (empty) allowlist
   - negative-tests.yaml # one dry-run test Job per cell namespace, as the reconciler; its SA, the impersonation Role, API egress
 
 configMapGenerator:
   # Content-hashed name: a change to the runner, the case list, the live image roles OR THE POLICY
-  # renames the ConfigMap, the Jobs' pod template changes with it, and the force annotation re-runs
-  # them (a completed Job whose template is unchanged is never re-run). image-policy.yaml is here for
-  # its hash: the runner only reports the sha256 of each file (RESULT `inputs`), which live_gate.py compares with
-  # the intended revision's (docs/runbooks/workbricks-cell.md). cases.json is THE case list:
+  # (policy/image-policy.yaml, the workbricks-c1-images unit's only file) renames the ConfigMap, the
+  # Jobs' pod template changes with it, and the force annotation re-runs them (a completed Job whose
+  # template is unchanged is never re-run). image-policy.yaml is here for its hash: the runner only
+  # reports the sha256 of each file (RESULT `inputs`), which live_gate.py compares with the intended
+  # revision's (docs/runbooks/workbricks-cell.md). cases.json is THE case list:
   # scripts/tests/test-workbricks-c1-images-kind.sh reads this same file (no copy anywhere). The
   # generator does not inherit a namespace, so it names one.
   - name: workbricks-c1-images-cases
@@ -21,5 +23,5 @@ configMapGenerator:
     files:
       - admission_cases.py
       - cases.json
-      - image-policy.yaml
+      - policy/image-policy.yaml
       - live-images.json

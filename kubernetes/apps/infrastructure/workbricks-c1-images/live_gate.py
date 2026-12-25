@@ -3,11 +3,11 @@
 
     live_gate.py --revision <the intended main commit, 40 hex> [--context admin@ai] [--repo <ailab checkout>]
 
-Reads, with kubectl: the workbricks-c1-images Flux Kustomization, both ImageValidatingPolicies, and the three
-negative-test Jobs with the RESULT line of each one's log; with git: the sha256 of the unit files the Jobs mount
-(admission_cases.INPUT_FILES) as they are at --revision. admission_cases.live_gate() decides: the Kustomization
-Ready with lastAppliedRevision at --revision, both policies ready, every Job Complete with an ok RESULT whose
-`inputs` equal those hashes. Prints each problem, or OK. Exit 0 when verified, 1 when not, 2 when a read failed.
+Reads, with kubectl: the workbricks-c1-images Flux Kustomization (the policies) and the workbricks-release one
+(it ships the Jobs), both ImageValidatingPolicies, and the three negative-test Jobs with the RESULT line of each
+one's log; with git: the sha256 of the files the Jobs mount (admission_cases.INPUT_FILES, from SOURCES) as they are
+at --revision. admission_cases.live_gate() decides: both Kustomizations Ready with lastAppliedRevision at
+--revision, both policies ready, every Job Complete with an ok RESULT whose `inputs` equal those hashes. Prints each problem, or OK. Exit 0 when verified, 1 when not, 2 when a read failed.
 This is not run in the cluster (the Jobs' ConfigMap does not carry it). Stdlib only.
 """
 from __future__ import annotations
@@ -25,6 +25,10 @@ sys.path.insert(0, HERE)
 import admission_cases as ac  # noqa: E402
 
 UNIT_PATH = "kubernetes/apps/infrastructure/workbricks-c1-images"
+# Each file the Jobs mount (its ConfigMap key) -> its path in the repository: kustomization.yaml's generator.
+SOURCES = {"admission_cases.py": f"{UNIT_PATH}/admission_cases.py", "cases.json": f"{UNIT_PATH}/cases.json",
+           "image-policy.yaml": f"{UNIT_PATH}/policy/image-policy.yaml",
+           "live-images.json": f"{UNIT_PATH}/live-images.json"}
 POLICIES = ("workbricks-c1-images", "workbricks-c1-images-ephemeral")
 
 
@@ -41,10 +45,11 @@ def run(argv: list[str]) -> bytes:
 
 
 def collect(runner, context: str, revision: str, repo: str):
-    """(kustomization, policies, jobs, expected) for admission_cases.live_gate(); `runner(argv) -> stdout bytes`."""
+    """(kustomizations, policies, jobs, expected) for admission_cases.live_gate(); `runner(argv) -> stdout bytes`."""
     k = ["kubectl", "--context", context]
-    kust = json.loads(runner(k + ["-n", "flux-system", "get", "kustomizations.kustomize.toolkit.fluxcd.io",
-                                  "workbricks-c1-images", "-o", "json"]))
+    kust = {u: json.loads(runner(k + ["-n", "flux-system", "get", "kustomizations.kustomize.toolkit.fluxcd.io", u,
+                                      "-o", "json"]))
+            for u in ac.LIVE_UNITS}
     policies = {p: json.loads(runner(k + ["get", "imagevalidatingpolicies.policies.kyverno.io", p, "-o", "json"]))
                 for p in POLICIES}
     jobs = {}
@@ -53,7 +58,7 @@ def collect(runner, context: str, revision: str, repo: str):
         lines = [ln for ln in runner(k + ["-n", "workbricks-release", "logs", f"job/{name}"]).decode(
             "utf-8", "replace").splitlines() if ln.startswith("RESULT ")]
         jobs[name] = (job, json.loads(lines[-1][len("RESULT "):]) if lines else None)
-    expected = {f: hashlib.sha256(runner(["git", "-C", repo, "show", f"{revision}:{UNIT_PATH}/{f}"])).hexdigest()
+    expected = {f: hashlib.sha256(runner(["git", "-C", repo, "show", f"{revision}:{SOURCES[f]}"])).hexdigest()
                 for f in ac.INPUT_FILES}
     return kust, policies, jobs, expected
 

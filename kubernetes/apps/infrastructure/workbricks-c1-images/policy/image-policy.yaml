@@ -44,9 +44,9 @@
 # kind run measures it (a label patch on a signed pod with the registry stopped is refused). Recovery:
 # restore the registry or the signature; see docs/runbooks/workbricks-cell.md.
 #
-# The negative admission tests (negative-tests.yaml, cases.json) run against this policy in each cell
-# namespace, as the reconciler; scripts/tests/test-workbricks-c1-images-kind.sh runs the same cases on
-# a kind cluster with throwaway keys.
+# The negative admission tests (../negative-tests.yaml, ../cases.json; the workbricks-release unit ships
+# them, after this one) run against this policy in each cell namespace, as the reconciler;
+# scripts/tests/test-workbricks-c1-images-kind.sh runs the same cases on a kind cluster with throwaway keys.
 apiVersion: policies.kyverno.io/v1
 kind: ImageValidatingPolicy
 metadata:

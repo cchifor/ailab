@@ -52,9 +52,13 @@ REASONS = ("annotation", "digest", "signature", "missing-image")
 # The registry's answer for a reference it does not serve: zot's 404 body carries MANIFEST_UNKNOWN (a digest or
 # tag it never received) or NAME_UNKNOWN (a repository it does not hold), as go-containerregistry reports it.
 MISSING_CODES = r"(?:MANIFEST_UNKNOWN|NAME_UNKNOWN)"
-# The unit files the Jobs mount (kustomization.yaml's configMapGenerator); RESULT carries their sha256.
+# The unit files the Jobs mount (kustomization.yaml's configMapGenerator, keyed by file name); RESULT carries
+# their sha256.
 INPUT_FILES = ("admission_cases.py", "cases.json", "image-policy.yaml", "live-images.json")
 LIVE_JOBS = tuple(f"workbricks-c1-images-test-{j}" for j in ("c1", "data", "sandbox"))
+# The Flux Kustomizations the live gate needs at the intended revision: the policies' unit, and the unit that
+# ships the Jobs (workbricks-release's guards admit a Flux-written Job there only from that unit).
+LIVE_UNITS = ("workbricks-c1-images", "workbricks-release")
 ADMIN_ONLY = "as=admin runs on the kind cluster only"
 
 
@@ -363,7 +367,8 @@ def main(argv: list[str] | None = None) -> int:
     policies, reconciler, unserved = doc["policies"], doc["reconciler"], unserved_refs(images)
     by_id = {c["id"]: c for c in doc["cases"]}
 
-    # The policy and this Job reach the cluster in one Flux apply: wait until Kyverno refuses the canary.
+    # Wait until Kyverno refuses the canary (Flux applies the policies first, but Kyverno may still be compiling
+    # them). The canary's own unserved references count, as in its case: a missing manifest is the policy at work.
     canary = by_id[doc["canary"]]
     crefs, cskip, _ = resolve(canary, images)
     deadline, waited = time.monotonic() + args.wait_seconds, 0
@@ -372,7 +377,8 @@ def main(argv: list[str] | None = None) -> int:
             code, body = run_case(api, canary, crefs, args.namespace, reconciler)
         except Inconclusive:
             code, body = 0, {}
-        if classify(code, body, policies)[0] == "kyverno" or time.monotonic() > deadline:
+        if (classify(code, body, policies, reconciler, set(crefs.values()) & unserved)[0] == "kyverno"
+                or time.monotonic() > deadline):
             break
         waited += 5
         time.sleep(5)
@@ -473,25 +479,30 @@ def condition(obj: dict, kind: str) -> bool:
     return any(c.get("type") == kind and c.get("status") == "True" for c in obj.get("status", {}).get("conditions", []))
 
 
-def live_gate(kustomization: dict, policies: dict, jobs: dict, revision: str, expected: dict) -> list[str]:
+def live_gate(kustomizations: dict, policies: dict, jobs: dict, revision: str, expected: dict) -> list[str]:
     """The operator's live gate (docs/runbooks/workbricks-cell.md) over what live_gate.py read: what is wrong (empty
-    = verified at `revision`, the intended main commit). The workbricks-c1-images Flux Kustomization is Ready for
-    its current generation with lastAppliedRevision at `revision`; both policies (name -> object) are ready; each of
-    LIVE_JOBS (name -> (Job, its RESULT or None)) is Complete with an ok RESULT whose `inputs` equal `expected`
-    (file -> sha256 at `revision`), so the Jobs tested the files that revision holds."""
+    = verified at `revision`, the intended main commit). Each of LIVE_UNITS (name -> Flux Kustomization: the
+    policies' unit and the Jobs' unit) is Ready for its current generation with lastAppliedRevision at `revision`;
+    both policies (name -> object) are ready; each of LIVE_JOBS (name -> (Job, its RESULT or None)) is Complete with
+    an ok RESULT whose `inputs` equal `expected` (file -> sha256 at `revision`), so the Jobs tested the files that
+    revision holds."""
     problems = []
     if not re.fullmatch(r"[0-9a-f]{40}", revision or ""):
         return [f"revision {revision!r} is not a full commit id"]
     if sorted(expected) != sorted(INPUT_FILES) or not all(expected.values()):
         problems.append(f"expected hashes: {sorted(k for k, v in expected.items() if v)} is not {sorted(INPUT_FILES)}")
-    st = kustomization.get("status", {})
-    if not condition(kustomization, "Ready"):
-        problems.append("kustomization workbricks-c1-images: not Ready")
-    if st.get("observedGeneration") != kustomization.get("metadata", {}).get("generation"):
-        problems.append("kustomization workbricks-c1-images: status is not for its current generation")
-    applied = st.get("lastAppliedRevision") or ""
-    if not re.fullmatch(rf"[^@]+@sha1:{revision}", applied):
-        problems.append(f"kustomization workbricks-c1-images: lastAppliedRevision {applied!r} is not {revision}")
+    if sorted(kustomizations) != sorted(LIVE_UNITS):
+        problems.append(f"kustomizations: {sorted(kustomizations)} is not {sorted(LIVE_UNITS)}")
+    for unit, kustomization in sorted(kustomizations.items()):
+        kustomization = kustomization or {}
+        st = kustomization.get("status", {})
+        if not condition(kustomization, "Ready"):
+            problems.append(f"kustomization {unit}: not Ready")
+        if st.get("observedGeneration") != kustomization.get("metadata", {}).get("generation"):
+            problems.append(f"kustomization {unit}: status is not for its current generation")
+        applied = st.get("lastAppliedRevision") or ""
+        if not re.fullmatch(rf"[^@]+@sha1:{revision}", applied):
+            problems.append(f"kustomization {unit}: lastAppliedRevision {applied!r} is not {revision}")
     for name in ("workbricks-c1-images", "workbricks-c1-images-ephemeral"):
         ready = (policies.get(name) or {}).get("status", {}).get("conditionStatus", {}).get("ready")
         if ready is not True:
