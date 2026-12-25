@@ -2332,7 +2332,9 @@ did not react to the stop signal under either build, and the new pod starts only
 `20261225-b437c5ec` (use the real date) and these changes. The roll check, the comparison, the switch check, the listing
 of the restore points and the scripts of "Updating the image" are used as they stand there.
 
-1. The standalone runs `b437c5ec` and its roll is verified. **List the restore points** that lie on the volumes, with
+1. The standalone ran `b437c5ec` from 07:14Z 2026-12-25, and its roll is verified (the owner's signed-in check at
+   12:20Z, the operator's count at 12:22Z). It may run a later build by the time of this roll: that changes nothing
+   here. **List the restore points** that lie on the volumes, with
    the command of the entry for `2aecf021` ("The restore points that lie on the volumes"), and note the output in the
    PR. Take their number and size from this output, not from an earlier entry: five, about 12 GB, were reported on
    `/data` before the roll of `2aecf021`, and that roll's own copy may lie there too. **The owner has decided that the
