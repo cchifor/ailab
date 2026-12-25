@@ -2402,14 +2402,15 @@ of the restore points and the scripts of "Updating the image" are used as they s
     workspace: the roll check then shows `runs` or `leases` in the `open work` of that other one. (In the workspace
     at 0037 itself they are left from the stopped pod.) Run both checks again when that run has ended.
   - **`yes` at 0037 five minutes after the start, with no such run, is a stalled migration.** So is one behind a run
-    that does not end. Read the web log. `Workspace tick failed <Type>` means that opening a workspace was tried and
-    failed. It is tried again, with a new line, in every pass, and the line does not say which workspace.
-    `Workspace polling deferred <Type>` means that the pass opened none. `Request failed <Type>` can be a member's
-    attempt to open one.
-  - **An empty log does not settle it.** It says only that no try has ended in an error since this container started. A
-    pass that has not come to the workspace, or that hangs, writes no line, and the migration is stalled all the same.
-  - In either case tell the operator and the owner of #208, with the output of both checks and those lines, or that
-    there are none. Do not run the migration by hand, and write nothing in the pod. **The way back stays open**: the
+    that does not end. These three alone decide it: the answer `yes`, the migration still at 0037, and the time. **The
+    web log decides nothing here, with lines or without.**
+  - The log can only add the kind of error. A workspace is opened and migrated before its tick, and a failure there is
+    printed, not logged: `Workspace tick failed <Type>`, once in every pass, without the workspace's name.
+    `Workspace polling deferred <Type>` means that the pass opened none, and `Request failed <Type>` can be a member's
+    attempt to open one. A pass that hangs, or that has not come to the workspace, prints nothing, and so does an error
+    inside a tick (below, under the count of the log): never read an empty log as a migration that is not stalled.
+  - Tell the operator and the owner of #208, with the output of both checks and those lines, or that there are none.
+    Do not run the migration by hand, and write nothing in the pod. **The way back stays open**: the
     re-pin under "Going back to `2aecf021`" below. That build runs on a workspace at 0037 and on one at 0038, and needs
     no restore.
 - Run the switch check again. Only `SWITCH all working` passes.
@@ -2451,10 +2452,12 @@ of the restore points and the scripts of "Updating the image" are used as they s
   The first line must be
   `Request failed 0 StatementError 0 Traceback 0 Workspace tick 0 Workspace polling 0 Root mark 0 ERROR 0`.
   When the log cannot be read, it prints kubectl's error and no counts: that is no result.
-  - **This log does not show an error of the scheduler inside `web`.** Logging is off there, and a pass that fails
-    returns a word instead of a line. All counts can be 0 while no run starts in a workspace. The next check asks for
-    that. An analysis, a validation and the work of an idle pass run in a process of their own. **Logging is on there,
-    and its lines are in this log.**
+  - **This log does not show an error inside a workspace's tick.** The scheduler's own logging is off in `web`, and a
+    tick that fails returns a word instead of a line. All counts can be 0 while no run starts in a workspace. The next
+    check asks for that. What `web` prints itself is in this log whatever the logging: `Workspace tick failed` (a
+    workspace could not be opened or migrated, which comes before its tick, or an error left the tick), `Workspace
+    tick skipped` and `Workspace polling deferred`. An analysis, a validation and the work of an idle pass run in a
+    process of their own. **Logging is on there, and its lines are in this log.**
   - `Workspace polling` counts `Workspace polling deferred`: the scheduler could not read the identity database and
     served no workspace in that pass. `Root mark` counts `Root mark unavailable`, as in the entry for `534a11a7`.
   - **This log never shows a status 500 as such**: the hosted `web` writes no access log. A request that ends in an
