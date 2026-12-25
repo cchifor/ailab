@@ -99,3 +99,35 @@ $K auth can-i escalate roles -n workbricks-c1 --as=$R                 # no
   `workbricks-c1-operator` from git leaves the namespaces (prune disabled) and removing
   `envoy-gateway-crds-upstream` leaves the CRDs (`kustomize.toolkit.fluxcd.io/prune: disabled`). That unit
   runs as `envoy-gateway-crds-applier`, which may only write CustomResourceDefinitions.
+
+## ADR 0051: the signer's forge user (C6), an owner operation
+
+The image signer reads `cchifor/workbricks` (release runs, their logs, the merged PR and its reviews) as
+its own Gitea user, `workbricks-release-reader`: restricted, `read` on that one repository, a token with
+`read:repository` only, kept in OpenBao `af/workbricks/release/forge` field `token` (read only through C7).
+Gitea answers the branch-protection API to repository admins only, so this user cannot read the `main`
+rule; the signer PR settles where that check comes from. Steps, run once by the owner (and the token step
+again to rotate):
+
+```bash
+K="kubectl --context admin@ai"; U=workbricks-release-reader
+GP=$($K -n gitea get pod -l app.kubernetes.io/name=gitea,app.kubernetes.io/instance=gitea \
+  --field-selector=status.phase=Running -o name | head -1); GP=${GP#pod/}
+# 1. The user. --random-password PRINTS the password: discard stdout, read only the exit status. The
+#    account never logs in by password. Check the flags against the running version first:
+$K -n gitea exec "$GP" -c gitea -- gitea admin user create --help | grep -E -- '--(restricted|random-password|must-change-password)'
+$K -n gitea exec "$GP" -c gitea -- gitea admin user create --username "$U" --email "$U@noreply.git.chifor.me" \
+  --random-password --must-change-password=false --restricted >/dev/null && echo created || echo "CREATE FAILED"
+# 2. Read on cchifor/workbricks, nothing else (dry run first, then --execute).
+scripts/gitea-owner-op.sh scripts/owner-ops/workbricks-release-reader.ops
+scripts/gitea-owner-op.sh scripts/owner-ops/workbricks-release-reader.ops --execute
+# 3. Its token, straight into OpenBao (an admin `bao` login): never printed, never in a file.
+$K -n gitea exec "$GP" -c gitea -- gitea admin user generate-access-token --username "$U" \
+  --token-name "wbrr-$(date -u +%Y%m%d%H%M%S)" --scopes read:repository --raw 2>/dev/null | tr -d '\r\n' |
+  bao kv put -mount=af workbricks/release/forge token=- >/dev/null
+bao kv get -mount=af -field=token workbricks/release/forge | wc -c      # 40: a token, not an empty write
+```
+
+Check: `GET /api/v1/repos/cchifor/workbricks` with that token answers 200, `GET /api/v1/repos/cchifor/ailab`
+answers 404, and a `PATCH` of the repository answers 403. To retire it, delete the collaborator, the user
+(`gitea admin user delete --username workbricks-release-reader`) and the KV document.

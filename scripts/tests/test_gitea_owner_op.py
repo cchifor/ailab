@@ -38,6 +38,7 @@ REVIEWER_CHECK = os.path.join(PRESETS, "reviewer-onboard-check.ops")
 WB_OUTDATED = os.path.join(PRESETS, "workbricks-main-allow-outdated.ops")
 SP_VERIFY_PG = os.path.join(PRESETS, "specpulse-main-require-verify-pg.ops")
 RELEASE_READ = os.path.join(PRESETS, "reviewer-release-read.ops")
+WB_RELEASE_READER = os.path.join(PRESETS, "workbricks-release-reader.ops")
 # The bots-only `main` rule, as read from the live protected_branch rows of cchifor/workbricks-apps and cchifor/relay on
 # 2026-11-25 (identical but for relay's status context): reviewer-claude=47, reviewer-codex=48, chifor=3.
 REVIEWER_PROTECTION = {
@@ -450,6 +451,10 @@ class GiteaOwnerOpTest(unittest.TestCase):
               "reviewer-release-read-collaborator.json {permission}  expect 204",
               "2. PUT /repos/cchifor/reviewer/collaborators/reviewer-codex  body "
               "reviewer-release-read-collaborator.json {permission}  expect 204"]),
+            # ADR 0051, C6: read on cchifor/workbricks for the image signer's forge user, one call, no --var.
+            (WB_RELEASE_READER, [], "owner-op-workbricks-release-reader",
+             ["1. PUT /repos/cchifor/workbricks/collaborators/workbricks-release-reader  body "
+              "workbricks-release-reader-collaborator.json {permission}  expect 204"]),
         )
         for ops, args, name, lines in cases:
             with self.subTest(ops=os.path.basename(ops)):
@@ -474,6 +479,7 @@ class GiteaOwnerOpTest(unittest.TestCase):
                      "reviewer-onboard-protection-check.json", "required-contexts-home.txt",
                      "workbricks-main-allow-outdated.ops", "workbricks-main-allow-outdated.json",
                      "reviewer-release-read.ops", "reviewer-release-read-collaborator.json",
+                     "workbricks-release-reader.ops", "workbricks-release-reader-collaborator.json",
                      "specpulse-main-require-verify-pg.ops", "specpulse-main-require-verify-pg.json",
                      "required-contexts-specpulse.txt"):
             with open(os.path.join(PRESETS, name), "rb") as f:
@@ -494,6 +500,8 @@ class GiteaOwnerOpTest(unittest.TestCase):
             listed = {line.strip() for line in f if line.strip() and not line.lstrip().startswith("#")}
         self.assertLessEqual(set(body["status_check_contexts"]), listed)
         with open(os.path.join(PRESETS, "reviewer-release-read-collaborator.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"permission": "read"})
+        with open(os.path.join(PRESETS, "workbricks-release-reader-collaborator.json"), encoding="utf-8") as f:
             self.assertEqual(json.load(f), {"permission": "read"})
         with open(os.path.join(PRESETS, "repository-template-settings.json"), encoding="utf-8") as f:
             self.assertEqual(json.load(f), TEMPLATE_SETTINGS)
