@@ -1,0 +1,21 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# The Workbricks cell's image admission (ADR 0051, decision 3) and its negative tests. Reconciled by
+# the dedicated clusters/ai/workbricks-c1-images.yaml Flux Kustomization, after platform-kyverno
+# (the policies.kyverno.io CRDs), workbricks-c1-operator (the cell namespaces and the reconciler)
+# and workbricks-release (the namespace the test Jobs run in).
+resources:
+  - image-policy.yaml # the two ImageValidatingPolicies (pods + autogen, ephemeral containers): signed unit digests or the (empty) allowlist
+  - negative-tests.yaml # one dry-run test Job per cell namespace, as the reconciler; its SA, the impersonation Role, API egress
+
+configMapGenerator:
+  # Content-hashed name: a change to the runner, the case list or the live image roles renames the
+  # ConfigMap, the Jobs' pod template changes with it, and the force annotation re-runs them.
+  # cases.json is THE case list: scripts/tests/test-workbricks-c1-images-kind.sh reads this same
+  # file (no copy anywhere). The generator does not inherit a namespace, so it names one.
+  - name: workbricks-c1-images-cases
+    namespace: workbricks-release
+    files:
+      - admission_cases.py
+      - cases.json
+      - live-images.json

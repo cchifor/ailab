@@ -1,0 +1,203 @@
+# ADR 0051, decision 3: the Workbricks cell runs only signed images. A Kyverno ImageValidatingPolicy
+# (Kyverno v1.19.1, chart 3.9.1, the platform's HelmRelease) on every namespace labelled
+# workbricks/cell=c1 (workbricks-c1, workbricks-c1-data, workbricks-c1-sandbox). DEFAULT DENY: every
+# image of a Pod (containers, initContainers, ephemeralContainers), and of the pod template of every
+# workload kind the cell's reconciler may write, must be
+#   (a) registry.chifor.me/workbricks/<unit>@sha256:<hex>, <unit> one of the cell's units, with a
+#       cosign signature (legacy .sig tag) that verifies under the active OR the standby public key of
+#       OpenBao transit keys workbricks-c1-image / workbricks-c1-image-standby; or
+#   (b) a digest reference on `allowlist` below, which starts EMPTY. The deploy PR adds the CNPG,
+#       pooler and RustFS digests, pulled through registry.chifor.me (zot).
+# So a tag, a foreign registry, another repository under workbricks/, an unsigned digest, a signature
+# by any other key, and a pod pre-annotated kyverno.io/verify-images are all refused.
+#
+# Why two checks (the spike, ADR 0051 "The signature format"): Kyverno fetches every reference that
+# matchImageReferences selects BEFORE the CEL runs, so the glob selects only registry.chifor.me/workbricks/*
+# for the signature check, and a separate rule checks EVERY image in the spec against the unit
+# pattern or the allowlist. An image the glob selects that the registry does not serve is a fetch
+# error, which failurePolicy Fail turns into a refusal.
+#
+# Signatures: offline. The signer signs in cosign's legacy format (`--new-bundle-format=false
+# --tlog-upload=false`); no Rekor, Fulcio, TUF or CT log is consulted (insecureIgnoreTlog/SCT). The
+# bundle format is NOT verified by Kyverno 1.19.1: re-run the spike on every Kyverno minor upgrade.
+# No digest mutation (Flux would see drift) and no verification annotation: the CEL rules decide.
+#
+# autogen: the same rules on the pod templates of Deployments, StatefulSets, DaemonSets, Jobs and
+# CronJobs, so a refused image fails the reconciler's apply (Flux reports it) instead of a ReplicaSet
+# that never gets a pod. Pods stay the backstop for everything that creates them (the job, replicaset
+# and statefulset controllers, CNPG, the agent-sandbox controller).
+#
+# TWO policies, identical but for their name, their resource and autogen: Kyverno 1.19.1 generates the
+# pod-controller rules only for a policy that matches `pods` alone (measured on kind: with
+# pods/ephemeralcontainers in the same rule, the webhook covered pods only), and an ephemeral
+# container arrives through the pods/ephemeralcontainers subresource, which a `pods` rule never sees.
+# scripts/tests/test_workbricks_c1_images.py fails if the two ever differ in anything else.
+#
+# Rotating to the standby key, or replacing either key, is a reviewed change to this file
+# (ADR 0051). The keys' fingerprints (sha256 of each PEM without its trailing newline) are pinned by
+# scripts/tests/test_workbricks_c1_images.py and equal docs/keys/workbricks-c1-image{,-standby}.pub.
+# The negative admission tests (negative-tests.yaml, cases.json) run against this policy in each cell
+# namespace, as the reconciler; scripts/tests/test-workbricks-c1-images-kind.sh runs the same cases on
+# a kind cluster with throwaway keys.
+apiVersion: policies.kyverno.io/v1
+kind: ImageValidatingPolicy
+metadata:
+  name: workbricks-c1-images
+  labels:
+    workbricks/images: c1
+spec:
+  validationActions: [Deny]
+  failurePolicy: Fail
+  webhookConfiguration:
+    timeoutSeconds: 15
+  evaluation:
+    background:
+      enabled: false
+  autogen:
+    podControllers:
+      controllers: [deployments, statefulsets, daemonsets, jobs, cronjobs]
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        workbricks/cell: c1
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+  matchImageReferences:
+    - glob: "registry.chifor.me/workbricks/*"
+  validationConfigurations:
+    required: false
+    mutateDigest: false
+    verifyDigest: false
+  attestors:
+    - name: active
+      cosign:
+        key:
+          data: |
+            -----BEGIN PUBLIC KEY-----
+            MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcddU9663cO0GoP9+3foAoHImc7Ay
+            vj/USHhZfyg+p12eIeMu47WV85XZKX1jV1AcxRuRYJHnzyxJ4WK/XNeKgQ==
+            -----END PUBLIC KEY-----
+        ctlog:
+          insecureIgnoreTlog: true
+          insecureIgnoreSCT: true
+    - name: standby
+      cosign:
+        key:
+          data: |
+            -----BEGIN PUBLIC KEY-----
+            MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE0kGOivaCmjGOHijoiq+lImJ3ZKMM
+            72nuRa7BY0hUAUMb4A65n/wdJFxLSXLEJtyZthhWwrDuqZEuo51INMxqLg==
+            -----END PUBLIC KEY-----
+        ctlog:
+          insecureIgnoreTlog: true
+          insecureIgnoreSCT: true
+  variables:
+    # Digest references admitted without a signature: full `<repository>@sha256:<hex>` strings, one
+    # per image, added by the reviewed deploy PR. EMPTY until then.
+    - name: allowlist
+      expression: "[]"
+    - name: specImages
+      expression: >-
+        object.spec.containers.map(c, c.image) +
+        (has(object.spec.initContainers) ? object.spec.initContainers.map(c, c.image) : []) +
+        (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers.map(c, c.image) : [])
+    - name: matched
+      expression: >-
+        images.containers + (has(images.initContainers) ? images.initContainers : []) +
+        (has(images.ephemeralContainers) ? images.ephemeralContainers : [])
+  validations:
+    - expression: >-
+        !has(object.metadata.annotations) || !('kyverno.io/verify-images' in object.metadata.annotations)
+      message: "workbricks-c1-images[annotation]: a pod may not carry kyverno.io/verify-images"
+    - expression: >-
+        variables.specImages.all(i,
+          i.matches('^registry\\.chifor\\.me/workbricks/(sandbox|sandbox-router)@sha256:[a-f0-9]{64}$') ||
+          i in variables.allowlist)
+      message: "workbricks-c1-images[digest]: every image must be registry.chifor.me/workbricks/<unit>@sha256:<hex> or an allowlisted digest"
+    - expression: >-
+        variables.matched.all(i,
+          verifyImageSignatures(i, [attestors.active]) > 0 || verifyImageSignatures(i, [attestors.standby]) > 0)
+      message: "workbricks-c1-images[signature]: every registry.chifor.me/workbricks image must carry a signature from the active or standby key"
+---
+# Ephemeral containers (kubectl debug): the same checks on the pods/ephemeralcontainers subresource.
+apiVersion: policies.kyverno.io/v1
+kind: ImageValidatingPolicy
+metadata:
+  name: workbricks-c1-images-ephemeral
+  labels:
+    workbricks/images: c1
+spec:
+  validationActions: [Deny]
+  failurePolicy: Fail
+  webhookConfiguration:
+    timeoutSeconds: 15
+  evaluation:
+    background:
+      enabled: false
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        workbricks/cell: c1
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods/ephemeralcontainers]
+  matchImageReferences:
+    - glob: "registry.chifor.me/workbricks/*"
+  validationConfigurations:
+    required: false
+    mutateDigest: false
+    verifyDigest: false
+  attestors:
+    - name: active
+      cosign:
+        key:
+          data: |
+            -----BEGIN PUBLIC KEY-----
+            MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcddU9663cO0GoP9+3foAoHImc7Ay
+            vj/USHhZfyg+p12eIeMu47WV85XZKX1jV1AcxRuRYJHnzyxJ4WK/XNeKgQ==
+            -----END PUBLIC KEY-----
+        ctlog:
+          insecureIgnoreTlog: true
+          insecureIgnoreSCT: true
+    - name: standby
+      cosign:
+        key:
+          data: |
+            -----BEGIN PUBLIC KEY-----
+            MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE0kGOivaCmjGOHijoiq+lImJ3ZKMM
+            72nuRa7BY0hUAUMb4A65n/wdJFxLSXLEJtyZthhWwrDuqZEuo51INMxqLg==
+            -----END PUBLIC KEY-----
+        ctlog:
+          insecureIgnoreTlog: true
+          insecureIgnoreSCT: true
+  variables:
+    # The same allowlist as workbricks-c1-images above, entry for entry.
+    - name: allowlist
+      expression: "[]"
+    - name: specImages
+      expression: >-
+        object.spec.containers.map(c, c.image) +
+        (has(object.spec.initContainers) ? object.spec.initContainers.map(c, c.image) : []) +
+        (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers.map(c, c.image) : [])
+    - name: matched
+      expression: >-
+        images.containers + (has(images.initContainers) ? images.initContainers : []) +
+        (has(images.ephemeralContainers) ? images.ephemeralContainers : [])
+  validations:
+    - expression: >-
+        !has(object.metadata.annotations) || !('kyverno.io/verify-images' in object.metadata.annotations)
+      message: "workbricks-c1-images[annotation]: a pod may not carry kyverno.io/verify-images"
+    - expression: >-
+        variables.specImages.all(i,
+          i.matches('^registry\\.chifor\\.me/workbricks/(sandbox|sandbox-router)@sha256:[a-f0-9]{64}$') ||
+          i in variables.allowlist)
+      message: "workbricks-c1-images[digest]: every image must be registry.chifor.me/workbricks/<unit>@sha256:<hex> or an allowlisted digest"
+    - expression: >-
+        variables.matched.all(i,
+          verifyImageSignatures(i, [attestors.active]) > 0 || verifyImageSignatures(i, [attestors.standby]) > 0)
+      message: "workbricks-c1-images[signature]: every registry.chifor.me/workbricks image must carry a signature from the active or standby key"

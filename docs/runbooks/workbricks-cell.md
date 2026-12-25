@@ -25,6 +25,7 @@ DNS and GitOps change, is requested by the Workbricks team in their `operator-re
 | OR-12 | zot push user `workbricks-ci` (`workbricks/**`, no delete); Actions secrets on `cchifor/workbricks` | `ansible/roles/registry_zot/defaults/main.yml`, `docs/runbooks/registry-cache.md` |
 | ADR 0051 | Image signing, vault side: transit keys `workbricks-c1-image` and `-standby` (the Job logs both public keys), k8s-auth roles `workbricks-c1-image-signer` (SA `workbricks-image-signer`, audience `openbao-workbricks-image-signer`) and `workbricks-release-secrets` (KV `af/workbricks/release/*`) | `infrastructure/security/openbao/workbricks-c1-provision-job.yaml` |
 | ADR 0051 | Namespace `workbricks-release` for the image signer Job: PSA `restricted`, default deny, no `workbricks/cell` label; VAPs `workbricks-release-{workloads,tokens,no-sa-token-secrets,secret-stores}` decide who may run pods, mint tokens or define secret stores there. **Cluster-wide:** `workbricks-release-secret-stores` also lets only Flux create a ClusterSecretStore or ClusterGenerator anywhere in the cluster (none existed when it merged); a future one from helm-controller, an operator or an impersonating Kustomization is refused until the policy says otherwise | `infrastructure/workbricks-release/`, `clusters/ai/workbricks-release.yaml` |
+| ADR 0051 | Image admission: Kyverno `ImageValidatingPolicy` `workbricks-c1-images` (and `-ephemeral`, the same checks on the `pods/ephemeralcontainers` subresource) on every `workbricks/cell=c1` namespace: every container, init and ephemeral image (Pods, and the pod templates of Deployments, StatefulSets, DaemonSets, Jobs and CronJobs) is `registry.chifor.me/workbricks/{sandbox,sandbox-router}@sha256:` signed by the active or standby key (legacy `.sig`, offline), or a digest on the policy's allowlist (empty until the deploy PR). Its negative tests: one dry-run Job per cell namespace in `workbricks-release`, as the reconciler (SA `workbricks-c1-images-test` may only impersonate it), over the case list `cases.json` that CI's kind run (`.gitea/workflows/workbricks-c1-images.yaml`) also runs. Public keys: `docs/keys/workbricks-c1-image{,-standby}.pub` | `infrastructure/workbricks-c1-images/`, `clusters/ai/workbricks-c1-images.yaml` |
 | OR-13 | Cilium socket LB pinned off | `kubernetes/infra/bootstrap/cilium-values.yaml` |
 | interim | `*.c1.sandbox.chifor.me` reaches `sandbox-router` (`workbricks-c1`, 8080) through the edge proxy: the LAN admin tier only, no public record, cookies dropped both ways, until a cell Gateway replaces it. The cell's default-deny must admit `edge/edge-proxy` (`app.kubernetes.io/name: edge-proxy`) to the router's 8080 | `kubernetes/edge/hostnames.yaml` `sandbox-c1-apps`, `docs/runbooks/edge-ingress.md` § Workbricks Apps |
 
@@ -43,6 +44,21 @@ of the table above), and goes straight from `sops` into the script. `REGISTRY_US
 **Do not set these until the release signer (#2683) and the Kyverno image policy are live and verified. CI's push
 credential is acceptable only because admission refuses any image the in-cluster signer didn't sign (owner,
 2026-12-25).**
+
+"Live and verified" means all four (read-only):
+
+```bash
+K="kubectl --context admin@ai"
+$K get imagevalidatingpolicy workbricks-c1-images workbricks-c1-images-ephemeral \
+  -o jsonpath='{range .items[*]}{.metadata.name} {.status.conditionStatus.ready}{"\n"}{end}'   # both true
+$K -n workbricks-release get jobs -l app.kubernetes.io/name=workbricks-c1-images-test           # 3 x Complete
+for j in c1 data sandbox; do $K -n workbricks-release logs job/workbricks-c1-images-test-$j | grep '^RESULT '; done  # "ok": true
+```
+
+and the latest `workbricks-c1-images` CI run on main carries the artifact `workbricks-c1-images-kind` whose
+`summary.json` is `"ok": true` (there, an unsigned image that the registry serves is refused, and a signed one is
+admitted). Until a signed release exists, the live Jobs skip their admit cases: the registry serves no workbricks
+image, so live proves the refusals and the kind run proves the rest.
 
 ```bash
 printf workbricks-ci | scripts/gitea-owner-op.sh scripts/owner-ops/actions-secret-set.ops \

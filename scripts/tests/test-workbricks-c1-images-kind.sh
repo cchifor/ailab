@@ -1,0 +1,265 @@
+#!/bin/bash
+# The Workbricks cell's image admission (ADR 0051) on a throwaway kind cluster, with the REAL pieces:
+#   * Kyverno chart 3.9.1 (v1.19.1, the platform's version; admission controller only);
+#   * the REAL policy file (kubernetes/apps/infrastructure/workbricks-c1-images/image-policy.yaml) with
+#     exactly three substitutions, each asserted: the two public keys become throwaway OpenBao transit
+#     keys, the registry host becomes a throwaway zot v2.1.24 (the version registry_zot pins) on the kind
+#     network, and allowInsecureRegistry is set for that plain-HTTP zot;
+#   * images signed with cosign 3.1.3 in the legacy .sig format through hashivault:// (the signer's
+#     path), one with the active key and one with the standby key; one unsigned digest; one unlisted
+#     repository;
+#   * the cell's namespaces, quotas, priority class, admission guards and the reconciler's RBAC, and
+#     workbricks-release with its guards, from their real files.
+# Then the ONE case list (cases.json) runs twice:
+#   1. the REAL negative-test Jobs (negative-tests.yaml, rendered by kustomize, created as Flux's
+#      kustomize-controller so workbricks-release's guards decide), in-cluster, as the reconciler
+#      through the narrow impersonation Role; and
+#   2. admission_cases.py from the host through `kubectl proxy`, with --admin (the Pod-level cases:
+#      ephemeral containers, set image on a Pod, pre-annotated Pods) and --check-reasons.
+# Every case must pass in every cell namespace; an unlabelled namespace must admit an unsigned image
+# (the refusals come from the policy's scope, not a broken cluster). Results: $WBIMG_ARTIFACTS
+# (default: a temp dir, printed), one JSON per run and summary.json.
+#
+# Tools: KIND, KUBECTL, HELM, COSIGN may point at binaries; otherwise the pinned releases are
+# downloaded into $WBIMG_TOOLS_DIR (default: a temp dir) and checked against their SHA-256. Requires
+# docker and network access to the release hosts and registries. Cleans up its cluster, containers and
+# network on exit. Exit non-zero on the first broken expectation.
+set -euo pipefail
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+DIR="$REPO_ROOT/kubernetes/apps/infrastructure/workbricks-c1-images"
+OP="$REPO_ROOT/kubernetes/apps/infrastructure/workbricks-c1-operator"
+REL="$REPO_ROOT/kubernetes/apps/infrastructure/workbricks-release"
+PY=/usr/bin/python3; [ -x "$PY" ] || PY=python3
+
+KIND_URL=https://github.com/kubernetes-sigs/kind/releases/download/v0.24.0/kind-linux-amd64
+KIND_SHA=b89aada5a39d620da3fcd16435b7f28d858927dd53f92cbac77686b0588b600d
+KUBECTL_URL=https://dl.k8s.io/release/v1.31.4/bin/linux/amd64/kubectl
+KUBECTL_SHA=298e19e9c6c17199011404278f0ff8168a7eca4217edad9097af577023a5620f
+HELM_URL=https://get.helm.sh/helm-v3.16.3-linux-amd64.tar.gz
+HELM_SHA=f5355c79190951eed23c5432a3b920e071f4c00a64f75e077de0dd4cb7b294ea
+COSIGN_URL=https://github.com/sigstore/cosign/releases/download/v3.1.3/cosign-linux-amd64
+COSIGN_SHA=4629c757b7618056f8ddd7e2625ae9fdd94c0372a65049520bc7d9df9efc7f71
+CHART_URL=https://kyverno.github.io/kyverno/kyverno-3.9.1.tgz
+CHART_SHA=7b7fe51a431b5b133b0ce7eb9dcb222b6a37fb967c163223cf480054ad14d752
+NODE_IMAGE=kindest/node:v1.31.0@sha256:53df588e04085fd41ae12de0c3fe4c72f7013bba32a20e7325357a1ac94ba865
+ZOT_IMAGE=ghcr.io/project-zot/zot-linux-amd64:v2.1.24@sha256:9988964dc3f76fed99ad9097d096724d2ebce996643de27fc3915c83491b5a91
+BAO_IMAGE=quay.io/openbao/openbao:2.6.6@sha256:91f37e006ca5a1ea274b146c5406e2abfb67e5338267ce56c0874285879d9e2d
+
+ID="wbimg-${GITHUB_RUN_ID:-$$}-$RANDOM"; CL="$ID"; NET="$ID-net"; ZOT="$ID-zot"; BAO="$ID-bao"
+WORK="$(mktemp -d)"; ART="${WBIMG_ARTIFACTS:-$WORK/artifacts}"; mkdir -p "$ART"
+TOOLS="${WBIMG_TOOLS_DIR:-$WORK/bin}"; mkdir -p "$TOOLS"
+PROXY_PID=""; TAGS=()
+fail() { echo "FAIL: $*" >&2; exit 1; }
+cleanup() {
+  [ -n "$PROXY_PID" ] && kill "$PROXY_PID" 2>/dev/null || true
+  [ -n "${KIND:-}" ] && [ -x "$KIND" ] && "$KIND" delete cluster --name "$CL" >/dev/null 2>&1 || true
+  docker rm -fv "$ZOT" "$BAO" >/dev/null 2>&1 || true
+  docker network rm "$NET" >/dev/null 2>&1 || true
+  [ ${#TAGS[@]} -eq 0 ] || docker image rm "${TAGS[@]}" >/dev/null 2>&1 || true
+  case "$ART" in "$WORK"/*) echo "artifacts in $ART are removed with the work dir (set WBIMG_ARTIFACTS to keep them)" >&2 ;; esac
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+fetch() { # name url sha -> path; an existing file must match the pin too
+  local f="$TOOLS/$1"
+  [ -f "$f" ] || curl -fsSL --retry 3 -o "$f" "$2"
+  echo "$3  $f" | sha256sum -c --quiet - >/dev/null 2>&1 || fail "$1: sha256 is not the pinned $3"
+  echo "$f"
+}
+KIND="${KIND:-$(fetch kind "$KIND_URL" "$KIND_SHA")}"; chmod +x "$KIND"
+KUBECTL="${KUBECTL:-$(fetch kubectl "$KUBECTL_URL" "$KUBECTL_SHA")}"; chmod +x "$KUBECTL"
+COSIGN="${COSIGN:-$(fetch cosign "$COSIGN_URL" "$COSIGN_SHA")}"; chmod +x "$COSIGN"
+if [ -z "${HELM:-}" ]; then
+  tgz="$(fetch helm.tgz "$HELM_URL" "$HELM_SHA")"; tar -xzf "$tgz" -C "$TOOLS" linux-amd64/helm; HELM="$TOOLS/linux-amd64/helm"
+fi
+CHART="$(fetch kyverno-3.9.1.tgz "$CHART_URL" "$CHART_SHA")"
+KCFG="$WORK/kubeconfig"
+k() { "$KUBECTL" --kubeconfig "$KCFG" "$@"; }
+kflux() { k --as=system:serviceaccount:flux-system:kustomize-controller "$@"; }
+
+# ---- registry, OpenBao, throwaway keys -------------------------------------------------------------
+docker network create "$NET" >/dev/null
+printf '{"distSpecVersion":"1.1.1","storage":{"rootDirectory":"/tmp/zot"},"http":{"address":"0.0.0.0","port":"5000"},"log":{"level":"warn"}}\n' >"$WORK/zot.json"
+chmod 644 "$WORK/zot.json"
+docker run -d --name "$ZOT" --network "$NET" -p 127.0.0.1::5000 -v "$WORK/zot.json:/etc/zot/config.json:ro" "$ZOT_IMAGE" >/dev/null
+docker run -d --name "$BAO" --network "$NET" --cap-add IPC_LOCK -e HOME=/tmp --entrypoint bao "$BAO_IMAGE" \
+  server -dev -dev-root-token-id=root -dev-listen-address=0.0.0.0:8200 >/dev/null
+bx() { docker exec -e BAO_ADDR=http://127.0.0.1:8200 -e BAO_TOKEN=root "$BAO" bao "$@"; }
+i=0; until bx status >/dev/null 2>&1; do i=$((i + 1)); [ $i -lt 100 ] || fail "bao did not start"; sleep 0.2; done
+bx secrets enable transit >/dev/null
+for key in throwaway-active throwaway-standby; do
+  bx write -f "transit/keys/$key" type=ecdsa-p256 exportable=false allow_plaintext_backup=false >/dev/null
+done
+ZPORT="$(docker port "$ZOT" 5000/tcp | head -1 | sed 's/.*://')"
+TAGS=("127.0.0.1:$ZPORT/workbricks/sandbox:signed-active" "127.0.0.1:$ZPORT/workbricks/sandbox-router:signed-standby"
+  "127.0.0.1:$ZPORT/workbricks/sandbox:unsigned" "127.0.0.1:$ZPORT/workbricks/unlisted:signed-unlisted")
+i=0; until curl -fsS "http://127.0.0.1:$ZPORT/v2/" >/dev/null 2>&1; do i=$((i + 1)); [ $i -lt 100 ] || fail "zot did not start"; sleep 0.2; done
+mkdir -p "$WORK/bao" "$WORK/build"; chmod 777 "$WORK/bao"
+cos() { # cosign inside the network, so the reference it signs is the one admission sees
+  docker run --rm --network "$NET" -u "$(id -u):$(id -g)" -e HOME=/w -e VAULT_ADDR="http://$BAO:8200" -e VAULT_TOKEN=root \
+    -e COSIGN_YES=true -v "$COSIGN:/cosign:ro" -v "$WORK/bao:/w" -w /w --entrypoint /cosign "$BAO_IMAGE" "$@"
+}
+cos public-key --key hashivault://throwaway-active >"$WORK/active.pem"
+cos public-key --key hashivault://throwaway-standby >"$WORK/standby.pem"
+grep -q "BEGIN PUBLIC KEY" "$WORK/active.pem" && grep -q "BEGIN PUBLIC KEY" "$WORK/standby.pem" || fail "no public keys"
+
+push() { # repo label -> in-network digest reference
+  printf 'FROM scratch\nLABEL wbimg=%s\nCOPY f /f\n' "$2" >"$WORK/build/Dockerfile"; echo "$2" >"$WORK/build/f"
+  docker build -q -t "127.0.0.1:$ZPORT/$1:$2" "$WORK/build" >/dev/null
+  docker push -q "127.0.0.1:$ZPORT/$1:$2" >/dev/null
+  local dg
+  dg="$(curl -fsSI -H 'Accept: application/vnd.oci.image.manifest.v1+json' -H 'Accept: application/vnd.docker.distribution.manifest.v2+json' \
+    "http://127.0.0.1:$ZPORT/v2/$1/manifests/$2" | tr -d '\r' | awk -F': ' 'tolower($1)=="docker-content-digest"{print $2}')"
+  [ -n "$dg" ] || fail "no digest for $1:$2"
+  echo "$ZOT:5000/$1@$dg"
+}
+SIGNED="$(push workbricks/sandbox signed-active)"
+STANDBY="$(push workbricks/sandbox-router signed-standby)"
+UNSIGNED="$(push workbricks/sandbox unsigned)"
+UNLISTED="$(push workbricks/unlisted signed-unlisted)"
+sign() { cos sign --key "hashivault://$1" --allow-http-registry --tlog-upload=false --use-signing-config=false \
+  --new-bundle-format=false -a test=wbimg "$2" >"$WORK/sign.log" 2>&1 || { cat "$WORK/sign.log" >&2; fail "sign $2"; }; }
+sign throwaway-active "$SIGNED"
+sign throwaway-standby "$STANDBY"
+sign throwaway-active "$UNLISTED"
+cat >"$WORK/images.json" <<EOF
+{"signed": "$SIGNED", "signed-standby": "$STANDBY", "unsigned": "$UNSIGNED", "tag": "$ZOT:5000/workbricks/sandbox:signed-active",
+ "foreign": "mirror.gcr.io/library/busybox@${UNSIGNED##*@}", "unlisted": "$UNLISTED"}
+EOF
+cp "$WORK/images.json" "$ART/kind-images.json"
+
+# ---- the cluster ------------------------------------------------------------------------------------
+KIND_EXPERIMENTAL_DOCKER_NETWORK="$NET" "$KIND" create cluster --name "$CL" --image "$NODE_IMAGE" --kubeconfig "$KCFG" --wait 180s >/dev/null
+"$HELM" install kyverno "$CHART" --kubeconfig "$KCFG" -n kyverno --create-namespace \
+  --set backgroundController.enabled=false --set cleanupController.enabled=false \
+  --set reportsController.enabled=false --set admissionController.replicas=1 --wait --timeout 10m >/dev/null
+
+# Flux's identity, as on the cluster (workbricks-release's guards admit Jobs only from it).
+k create namespace flux-system >/dev/null
+k -n flux-system create serviceaccount kustomize-controller >/dev/null
+k create clusterrolebinding wbimg-flux --clusterrole=cluster-admin --serviceaccount=flux-system:kustomize-controller >/dev/null
+for f in namespaces.yaml priority-class.yaml resource-quotas.yaml reconciler-rbac.yaml cell-admission-guards.yaml; do
+  k apply -f "$OP/$f" >/dev/null
+done
+k kustomize "$REL" | k apply -f - >/dev/null
+
+# The real policy, three asserted substitutions; and the test unit minus the Cilium policy (kindnet
+# enforces none) with the kind image roles in place of the live ones.
+k kustomize "$DIR" >"$WORK/unit.yaml"
+"$PY" - "$WORK" "$ZOT" <<'PYX'
+import json, sys, yaml
+work, zot = sys.argv[1], sys.argv[2]
+docs = [d for d in yaml.safe_load_all(open(f"{work}/unit.yaml")) if d]
+pol = [d for d in docs if d["kind"] == "ImageValidatingPolicy"]
+assert [p["metadata"]["name"] for p in pol] == ["workbricks-c1-images", "workbricks-c1-images-ephemeral"], "two policies"
+unit_re = r"^registry\\.chifor\\.me/workbricks/"  # as the CEL source holds it: two backslashes
+for p in pol:
+    spec = p["spec"]
+    names = [a["name"] for a in spec["attestors"]]
+    assert names == ["active", "standby"], names
+    for a, f in zip(spec["attestors"], ("active.pem", "standby.pem")):
+        a["cosign"]["key"]["data"] = open(f"{work}/{f}").read()
+    assert spec["matchImageReferences"] == [{"glob": "registry.chifor.me/workbricks/*"}], spec["matchImageReferences"]
+    spec["matchImageReferences"] = [{"glob": f"{zot}:5000/workbricks/*"}]
+    hits = [v for v in spec["validations"] if unit_re in v["expression"]]
+    assert len(hits) == 1, "one unit-pattern rule"
+    hits[0]["expression"] = hits[0]["expression"].replace(unit_re, f"^{zot}:5000/workbricks/")
+    assert "credentials" not in spec, "the real policy sets no credentials"
+    spec["credentials"] = {"allowInsecureRegistry": True}
+json.dump({"apiVersion": "v1", "kind": "List", "items": pol}, open(f"{work}/policy.json", "w"))
+rest = [d for d in docs if d["kind"] not in ("ImageValidatingPolicy", "CiliumNetworkPolicy")]
+cm = [d for d in rest if d["kind"] == "ConfigMap"]
+assert len(cm) == 1 and "live-images.json" in cm[0]["data"]
+cm[0]["data"]["live-images.json"] = open(f"{work}/images.json").read()
+jobs = [d for d in rest if d["kind"] == "Job"]
+assert len(jobs) == 3, "one Job per cell namespace"
+json.dump({"apiVersion": "v1", "kind": "List", "items": [d for d in rest if d["kind"] != "Job"]}, open(f"{work}/unit-rest.json", "w"))
+json.dump({"apiVersion": "v1", "kind": "List", "items": jobs}, open(f"{work}/unit-jobs.json", "w"))
+PYX
+k apply -f "$WORK/policy.json" >/dev/null
+for p in workbricks-c1-images workbricks-c1-images-ephemeral; do
+  i=0; until [ "$(k get imagevalidatingpolicy "$p" -o jsonpath='{.status.conditionStatus.ready}' 2>/dev/null)" = true ]; do
+    i=$((i + 1)); [ $i -lt 90 ] || { k get imagevalidatingpolicy "$p" -o yaml >&2; fail "policy $p not ready"; }; sleep 2
+  done
+done
+k get imagevalidatingpolicy -o json >"$ART/policy-status.json"
+k get validatingwebhookconfigurations -o json >"$ART/webhooks.json"
+# autogen took: the pods policy's webhook also covers the workload kinds the reconciler writes.
+"$PY" - "$ART/webhooks.json" <<'PYX' || fail "the policy's webhook does not cover the workload kinds"
+import json, sys
+hooks = [h for w in json.load(open(sys.argv[1]))["items"] for h in w.get("webhooks", [])]
+mine = [h for h in hooks if h["name"].endswith("-workbricks-c1-images")]
+res = {r for h in mine for rule in h.get("rules", []) for r in rule["resources"]}
+need = {"pods", "deployments", "statefulsets", "daemonsets", "jobs", "cronjobs"}
+assert need <= res, sorted(res)
+eph = [h for h in hooks if h["name"].endswith("-workbricks-c1-images-ephemeral")]
+assert {r for h in eph for rule in h.get("rules", []) for r in rule["resources"]} == {"pods/ephemeralcontainers"}
+assert all(h["failurePolicy"] == "Fail" for h in mine + eph)
+PYX
+
+# Targets for the update cases: a signed Deployment (no replicas) and a signed Pod per cell namespace.
+# Their creation is itself a positive check (a real create, not a dry run).
+NSS="workbricks-c1 workbricks-c1-data workbricks-c1-sandbox"
+for ns in $NSS; do
+  "$PY" - "$ns" "$SIGNED" <<'PYX' | k apply -f - >/dev/null || fail "signed targets refused in $1"
+import json, sys
+ns, img = sys.argv[1], sys.argv[2]
+c = {"name": "c0", "image": img, "resources": {"requests": {"cpu": "10m", "memory": "16Mi"}, "limits": {"cpu": "50m", "memory": "32Mi"}},
+     "securityContext": {"allowPrivilegeEscalation": False, "runAsNonRoot": True, "runAsUser": 65532,
+                         "capabilities": {"drop": ["ALL"]}, "seccompProfile": {"type": "RuntimeDefault"}}}
+ps = {"automountServiceAccountToken": False, "priorityClassName": "workbricks-low", "containers": [c],
+      "securityContext": {"runAsNonRoot": True, "seccompProfile": {"type": "RuntimeDefault"}}}
+lab = {"app.kubernetes.io/name": "wbimg-target"}
+print(json.dumps({"apiVersion": "v1", "kind": "List", "items": [
+  {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "wbimg-target", "namespace": ns},
+   "spec": {"replicas": 0, "selector": {"matchLabels": lab}, "template": {"metadata": {"labels": lab}, "spec": ps}}},
+  {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "wbimg-target", "namespace": ns, "labels": lab},
+   "spec": dict(ps, restartPolicy="Never")}]}))
+PYX
+done
+
+# Control: the same unsigned image in an unlabelled namespace is admitted.
+k create namespace wbimg-plain >/dev/null
+k -n wbimg-plain run plain --image="$UNSIGNED" --restart=Never --dry-run=server -o name >/dev/null || fail "unlabelled namespace refused an unsigned image"
+
+# ---- run 1: the real Jobs, in-cluster, as the reconciler ---------------------------------------------
+k apply -f "$WORK/unit-rest.json" >/dev/null
+kflux apply -f "$WORK/unit-jobs.json" >/dev/null || fail "workbricks-release refused the test Jobs from Flux"
+if k -n workbricks-release create job wbimg-manual --image=busybox --dry-run=server -o name >/dev/null 2>&1; then
+  fail "workbricks-release admitted a Job from someone other than Flux"
+fi
+rc=0
+for j in workbricks-c1-images-test-c1 workbricks-c1-images-test-data workbricks-c1-images-test-sandbox; do
+  i=0
+  until s="$(k -n workbricks-release get job "$j" -o jsonpath='{.status.succeeded}/{.status.failed}')" && [ "$s" != / ]; do
+    i=$((i + 1)); [ $i -lt 150 ] || { k -n workbricks-release describe job "$j" >&2; fail "$j did not finish"; }; sleep 4
+  done
+  k -n workbricks-release logs "job/$j" >"$ART/job-$j.log" 2>&1 || true
+  grep '^RESULT ' "$ART/job-$j.log" | sed 's/^RESULT //' >"$ART/job-$j.json" || true
+  ok="$("$PY" -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["ok"], d["summary"])' "$ART/job-$j.json" 2>/dev/null || echo "no-result")"
+  echo "job $j: succeeded/failed=$s result=$ok"
+  [ "$s" = 1/ ] && [[ "$ok" == True* ]] || rc=1
+done
+[ $rc -eq 0 ] || fail "a negative-test Job failed (logs in $ART)"
+
+# ---- run 2: the host runner, every case including as=admin, reasons checked ---------------------------
+PPORT=$((20000 + RANDOM % 20000))
+k proxy --port="$PPORT" >"$WORK/proxy.log" 2>&1 & PROXY_PID=$!
+i=0; until curl -fsS "http://127.0.0.1:$PPORT/version" >/dev/null 2>&1; do i=$((i + 1)); [ $i -lt 50 ] || fail "kubectl proxy"; sleep 0.2; done
+for ns in $NSS; do
+  "$PY" "$DIR/admission_cases.py" --cases "$DIR/cases.json" --images "$WORK/images.json" --namespace "$ns" \
+    --api "http://127.0.0.1:$PPORT" --admin --check-reasons --wait-seconds 60 --runner kind-host \
+    --out "$ART/host-$ns.json" >"$ART/host-$ns.log" || { cat "$ART/host-$ns.log" >&2; rc=1; }
+  "$PY" -c 'import json,sys; d=json.load(open(sys.argv[1])); print("host", d["namespace"], d["summary"])' "$ART/host-$ns.json"
+done
+"$PY" - "$ART" <<'PYX'
+import glob, json, sys
+art = sys.argv[1]
+runs = {p.rsplit("/", 1)[1]: json.load(open(p)) for p in sorted(glob.glob(f"{art}/job-*.json") + glob.glob(f"{art}/host-*.json"))}
+json.dump({"ok": all(r["ok"] for r in runs.values()) and len(runs) == 6,
+           "runs": {k: r["summary"] for k, r in runs.items()}}, open(f"{art}/summary.json", "w"), indent=2)
+PYX
+[ $rc -eq 0 ] || fail "a host case failed (results in $ART)"
+grep -q '"ok": true' "$ART/summary.json" || fail "summary not ok"
+echo "OK: every case passed in every cell namespace (results in $ART)"

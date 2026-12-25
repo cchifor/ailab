@@ -94,6 +94,9 @@ EXPECTED_LOCAL_PATHS = frozenset(
         # restricted, default deny, the VAPs that decide who may run pods or mint tokens there).
         # Added deliberately.
         "./kubernetes/apps/infrastructure/workbricks-release",
+        # 2026-12-25 - ADR 0051: the cell's ImageValidatingPolicy (signed unit digests or an allowlist)
+        # and its negative-test Jobs, after platform-kyverno. Added deliberately.
+        "./kubernetes/apps/infrastructure/workbricks-c1-images",
         # 2026-11-14 — the independent Relay worker budget ledger (activation overlay over
         # kubernetes/optional/relay-budget-authority) and its ESO credential delivery
         # (docs/runbooks/relay-worker-budget-authority.md). Added deliberately.

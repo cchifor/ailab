@@ -1,0 +1,28 @@
+# The Workbricks cell's image admission (ADR 0051): the ImageValidatingPolicy on every namespace
+# labelled workbricks/cell=c1, and one negative-test Job per cell namespace that runs the shared case
+# list (infrastructure/workbricks-c1-images/cases.json) against it as the cell's reconciler.
+# After platform-kyverno: the policies.kyverno.io CRDs arrive with it (as for cluster-hygiene).
+# After workbricks-c1-operator and workbricks-release: the cell namespaces, the reconciler the tests
+# impersonate, and the namespace the test Jobs run in. wait: a FAILED test Job (a case admitted that
+# must be refused) leaves this unit not Ready; nothing depends on it, so it gates nothing by itself.
+# The gate is the operator's: the cell unit (workbricks-c1.yaml) is unsuspended only after these Jobs
+# are Complete in all three namespaces and the kind run's artifacts show every case passing.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: workbricks-c1-images
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 1m
+  timeout: 10m
+  dependsOn:
+    - name: platform-kyverno
+    - name: workbricks-c1-operator
+    - name: workbricks-release
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  path: ./kubernetes/apps/infrastructure/workbricks-c1-images
+  prune: true
+  wait: true
