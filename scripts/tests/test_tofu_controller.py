@@ -1,6 +1,7 @@
 """The in-cluster pull applier (ADR 0052): every condition the ADR states about the manifests, the no-op proof
 module (the working tree's and the one at the pin), and the OpenBao provision script run against a STAND-IN `bao`. No
-cluster, no vault, no network. It needs the full git history once the source pin is set.
+cluster, no vault, no network. It needs the full git history: for the module at the pin, and to know that the
+passphrase Job's generation, once closed, was not opened again.
 
 THE STAND-IN MUST BE THE FIRST `bao` ON PATH. The test aborts before it runs anything if it is not: a real `bao`
 with a real BAO_ADDR in the environment must never be reached from here. What the stand-in proves is the
@@ -28,6 +29,7 @@ MODULE = ROOT / "kubernetes/infra/tofu-controller-proof"
 NS = "tofu-controller"  # the controller
 WORK = "tofu-controller-proof"  # the workspace: Terraform object, runner, state, plan, passphrase
 MODULE_PATH = "kubernetes/infra/tofu-controller-proof"
+JOB_PATH = "kubernetes/apps/tofu-controller-proof/openbao-provision-job.yaml"
 ROOT_CA = ROOT / "ansible/roles/openbao_agent/files/ailab-root-ca.crt"
 MIRROR = "registry.chifor.me/"
 VERSION = "v0.17.0"
@@ -67,9 +69,23 @@ def approval_ok(approve, pin):
     return pin != UNSET and approve == "plan-main-" + pin[:10]
 
 
-def generation_ok(approve, may_generate):
-    """An approval makes the first state that counts, so from then on no Job may write another passphrase."""
-    return may_generate == "no" or (may_generate == "yes" and approve == "")
+def generation_problems(repo, approve, flag):
+    """Why the passphrase Job may not run with this MAY_GENERATE. An approval makes the first state that counts, so it
+    closes generation, and FOR GOOD: `yes` is refused when any commit behind HEAD has said `no`, so taking the approval
+    back by reverting its commit does not reopen it. A clone that cannot prove that fails."""
+    if flag == "no":
+        return []
+    if flag != "yes":
+        return ["MAY_GENERATE is %r, neither yes nor no" % flag]
+    if approve:
+        return ["an approval is open and generation is not closed"]
+    shallow = git(repo, "rev-parse", "--is-shallow-repository")
+    closed = git(repo, "log", "--full-history", "--format=%H", "-G", "^ *MAY_GENERATE=no$", "HEAD", "--", JOB_PATH)
+    if shallow.stdout.strip() != b"false" or closed.returncode:
+        return ["the full history is needed to know that generation was never closed"]
+    if closed.stdout.strip():
+        return ["generation was closed before, and stays closed: %s" % closed.stdout.decode().split()]
+    return []
 
 
 def module_problems(files):
@@ -156,24 +172,80 @@ class FluxUnits(unittest.TestCase):
         self.assertEqual(pin_problems(ROOT, self.pin, self.approve, working_module()), [])
 
 
-class PinnedModule(unittest.TestCase):
-    """The rule of test_the_module_that_runs_is_a_tested_one, in a repository of its own: main moves on after the pin."""
-
-    good = 'terraform {\n  required_version = ">= 1.7.0"\n}\n\noutput "proof" {\n  value = "noop"\n}\n'
+class Repository(unittest.TestCase):
+    """A throwaway repository, for the rules that read history."""
 
     def setUp(self):
         self.repo = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.repo, ignore_errors=True)
-        self.module = self.repo / MODULE_PATH
-        self.module.mkdir(parents=True)
         self.run_git("init", "-q")
-        self.pin = self.commit(self.good)
 
     def run_git(self, *args):
         done = git(self.repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
                    "-c", "core.autocrlf=false", *args)
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout.decode().strip()
+
+
+class ClosedGeneration(Repository):
+    """The rule of test_generation_closes_with_the_first_approval, over the life of the unit."""
+
+    def commit(self, flag):
+        job = self.repo / JOB_PATH
+        job.parent.mkdir(parents=True, exist_ok=True)
+        job.write_bytes(("data:\n  provision.sh: |\n    # `yes`, then MAY_GENERATE=no for good\n"
+                         "    MAY_GENERATE=%s\n" % flag).encode())
+        self.run_git("add", "-A")
+        self.run_git("commit", "-q", "--allow-empty", "-m", flag)
+
+    def test_closing_is_one_way(self):
+        approval = "plan-main-0123456789"
+        self.commit("yes")
+        self.assertEqual(generation_problems(self.repo, "", "yes"), [])
+        self.assertIn("not closed", generation_problems(self.repo, approval, "yes")[0])
+        self.commit("no")  # the approval
+        self.assertEqual(generation_problems(self.repo, approval, "no"), [])
+        self.assertEqual(generation_problems(self.repo, "", "no"), [])  # cleared as the runbook says
+        self.assertIn("stays closed", generation_problems(self.repo, "", "yes")[0])  # an edit not committed yet
+        self.run_git("revert", "--no-edit", "HEAD")  # cleared by reverting the whole approval commit
+        self.assertIn("MAY_GENERATE=yes", (self.repo / JOB_PATH).read_text(encoding="utf-8"))
+        self.assertIn("stays closed", generation_problems(self.repo, "", "yes")[0])
+
+    def test_a_close_that_came_by_a_merge_counts(self):
+        self.commit("yes")
+        trunk = self.run_git("rev-parse", "--abbrev-ref", "HEAD")
+        self.run_git("checkout", "-q", "-b", "approval")
+        self.commit("no")
+        self.run_git("checkout", "-q", trunk)
+        self.run_git("merge", "-q", "--no-ff", "-m", "merge", "approval")
+        self.run_git("revert", "--no-edit", "-m", "1", "HEAD")
+        self.assertIn("stays closed", generation_problems(self.repo, "", "yes")[0])
+
+    def test_a_clone_without_the_history_proves_nothing(self):
+        self.commit("yes")
+        self.commit("no")
+        self.commit("yes")
+        shallow = self.repo / "shallow"
+        self.run_git("clone", "-q", "--depth=1", self.repo.as_uri(), str(shallow))
+        self.assertIn("full history", generation_problems(shallow, "", "yes")[0])
+        self.assertEqual(generation_problems(shallow, "", "no"), [])
+
+    def test_only_yes_and_no(self):
+        self.commit("yes")
+        for flag in ("", "true", '"yes"', "YES"):
+            self.assertIn("neither", generation_problems(self.repo, "", flag)[0])
+
+
+class PinnedModule(Repository):
+    """The rule of test_the_module_that_runs_is_a_tested_one, in a repository of its own: main moves on after the pin."""
+
+    good = 'terraform {\n  required_version = ">= 1.7.0"\n}\n\noutput "proof" {\n  value = "noop"\n}\n'
+
+    def setUp(self):
+        super().setUp()
+        self.module = self.repo / MODULE_PATH
+        self.module.mkdir(parents=True)
+        self.pin = self.commit(self.good)
 
     def commit(self, main_tf, **others):
         for name, text in {"main.tf": main_tf, **{k.replace("_", "."): v for k, v in others.items()}}.items():
@@ -501,14 +573,8 @@ class StateEncryption(unittest.TestCase):
     def test_generation_closes_with_the_first_approval(self):
         flag, = re.findall(r"^MAY_GENERATE=(.*)$", self.script, re.M)
         approve = one(self.objects, "Terraform")["spec"]["approvePlan"]
-        self.assertTrue(generation_ok(approve, flag), "approvePlan %r with MAY_GENERATE=%s" % (approve, flag))
-
-    def test_the_generation_rule_itself(self):
-        self.assertTrue(generation_ok("", "yes"))
-        self.assertTrue(generation_ok("", "no"))
-        self.assertTrue(generation_ok("plan-main-0123456789", "no"))
-        for approve, flag in (("plan-main-0123456789", "yes"), ("", ""), ("", "true"), ("", '"yes"')):
-            self.assertFalse(generation_ok(approve, flag), (approve, flag))
+        self.assertEqual(ROOT / JOB_PATH, PROOF / "openbao-provision-job.yaml")
+        self.assertEqual(generation_problems(ROOT, approve, flag), [])
 
     def test_the_ca_is_the_public_root_and_no_key_comes_with_it(self):
         ca = one(self.objects, "ConfigMap", "openbao-ca")

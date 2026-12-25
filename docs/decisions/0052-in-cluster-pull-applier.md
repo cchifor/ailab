@@ -90,9 +90,10 @@ Job, not another operator: the modules, the encrypted states and the approval co
      etcd, so whoever can read both reads the state: the controller, the runner, a cluster administrator. An etcd
      snapshot holds both too; there it is the API server's encryption at rest that protects them (secretbox,
      `docs/runbooks/openbao-recovery.md`), not this.
-   - **The Job generates only until the first apply.** The commit that approves it sets `MAY_GENERATE=no`, and the test
-     refuses an approval without it. After that a missing document means a wiped vault, and a new passphrase would
-     overwrite the last copy of the old one, which is the rendered Secret.
+   - **The Job generates only until the first apply.** The commit that approves it sets `MAY_GENERATE=no`. The test
+     refuses an approval without it, and refuses `yes` for good once the history has a `no`. After that a missing
+     document means a wiped vault, and a new passphrase would overwrite the last copy of the old one, which is the
+     rendered Secret.
 5. **Images and chart by digest, through zot.** The sync allowlist gains three `ghcr.io` repositories, each by exact
    name. The cluster fetches nothing of the applier from the internet.
 6. **Default-deny network.** The controller reaches the API server, the source-controller, its runners and DNS. The
@@ -162,6 +163,6 @@ v0.17.0 removed the `v1alpha1` API, so breaking changes in a minor version do ha
 - Applying the zot entry restarts the registry, which is an outage (`docs/runbooks/registry-cache.md`).
 - The state passphrase is a new GENERATED-ONCE document. Losing it loses the states it encrypted
   (`docs/runbooks/openbao-recovery.md`). For the proof that is one constant output.
-- The script tests now check out the full history, because the pinned commit is read from it.
+- The script tests now check out the full history: the module at the pin and a closed `MAY_GENERATE` are read from it.
 - Upstream signs its images with cosign. The signatures were **not** verified: the digests were read from the registry
   over TLS, and nothing else vouches for them.

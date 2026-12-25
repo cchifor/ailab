@@ -27,9 +27,10 @@ data:
     name=af-app-tofu-controller-state
     role="auth/kubernetes/role/$name"
     doc=tofu-controller/state-encryption
-    # `yes` only until the first apply: the change that approves it sets `no`, for good (the test enforces the pair).
-    # From then on a state exists under this passphrase. If the document is missing then, the vault was wiped, and a new
-    # passphrase would replace the last copy of the old one in the cluster at the next ExternalSecret refresh.
+    # `yes` only until the first apply: the change that approves it sets `no`, for good. The tests refuse an approval
+    # without it and, from the git history, any later `yes`. A state exists under this passphrase from then on. If the
+    # document is missing then, the vault was wiped, and a new passphrase would replace the last copy of the old one in
+    # the cluster at the next ExternalSecret refresh.
     MAY_GENERATE=yes
     bao token lookup >/dev/null
 

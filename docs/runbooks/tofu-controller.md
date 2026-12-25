@@ -103,13 +103,14 @@ EOF
 
 - `approvePlan` in `tofu-controller-proof/terraform.yaml`: exactly that id;
 - `MAY_GENERATE=no` in `tofu-controller-proof/openbao-provision-job.yaml`. It stays `no` from here on: a state that
-  counts now exists under this passphrase.
+  counts now exists under this passphrase. The tests refuse any later `yes`.
 
 **6. Check the apply.** Run the first and the third command of step 4 again. `pending` is `null`, `applied` is the id,
 `revision` names the pin and `outputs` is `["proof"]`. The state has `serial` 2, still encrypted and not readable.
 
-**7. Close the approval (a reviewed pull request).** Set `approvePlan` back to `""`. The id stays the same while the pin
-does, so an approval left in place would approve the next plan too. The object then reports `Ready=True` with
+**7. Close the approval (a reviewed pull request).** Set `approvePlan` back to `""`, and only that: do not revert the
+commit of step 5, which would open the passphrase's generation again (the tests refuse it). The id stays the same while
+the pin does, so an approval left in place would approve the next plan too. The object then reports `Ready=True` with
 reason `TerraformPlannedNoChanges`: that is the no-op plan. The later hourly checks report `NoDrift`.
 
 ## When it does not work
