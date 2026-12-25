@@ -1,6 +1,6 @@
 # Standard: edge ingress (`*.chifor.me`, `specpulse.ai`)
 
-**Status:** adopted 2026-10-27 (ADR 0040; amendments 2026-12-08 and 2026-12-14). Plan and review trail:
+**Status:** adopted 2026-10-27 (ADR 0040; amendments 2026-12-08, 2026-12-14 and 2026-12-25). Plan and review trail:
 `plans/2026-10-27-edge-ingress-plan.md`. Operations: `docs/runbooks/edge-ingress.md`.
 
 This standard defines how the estate's web hostnames reach their backends, from the internet and
@@ -48,7 +48,7 @@ CNAME target of direct hosts in every zone. Every entry MUST declare:
 | `auth` | `native`, `authelia`, `none` | who authenticates people; `none` only for public content or a fixed `respond` backend |
 | `access_gated` | bool | relies on Cloudflare Access while in tunnel mode |
 | `zone`, `name` | optional | the host's zone (default `zone`, `chifor.me`) and its record name (default: the id; `@` is the apex; a leftmost `*` label is a wildcard, matching one label) |
-| `publish` | bool, optional (default true) | false: no Cloudflare record and no tunnel route, a staging state (§4) |
+| `publish` | bool, optional (default true) | false: no Cloudflare record and no tunnel route; a staging state on a public host, lasting on a private one (§4) |
 | `backend` | URL (+ TLS and Host options) or a fixed response | where requests go; `strip_cookies` drops `Cookie` upstream and `Set-Cookie` downstream |
 | `routes` | ordered path rules | exceptions: path guards, splits, restricted paths |
 | `lan_dns` | bool | the gateway serves a local record for it |
@@ -78,8 +78,8 @@ Validation MUST reject:
 - a wildcard name on a host that is not private and `publish: false`, or in the default zone, and a wildcard that
   covers another host's name (refused, never ordered);
 - a host whose name lies inside a more specific registry zone than its own;
-- a host in `sandbox.chifor.me` without `strip_cookies: true` (no cookie reaches a server on the Workbricks apps
-  domain, Workbricks decision 0012).
+- a host at or under `sandbox.chifor.me`, whatever its zone, without `strip_cookies: true` (no cookie reaches a server
+  on the Workbricks apps domain, Workbricks decision 0012), or that is not private with `publish: false` (§10).
 
 A parity test MUST hold every backend equal to the routing it replaced (the frozen 2026-10-27
 cloudflared ingress), except for differences listed in the test with a reason.
@@ -300,3 +300,11 @@ The runbook records each run.
 - **Offline guarantee**: it covers only LAN clients on the gateway resolver using bearer-token APIs.
 - **Concurrent edits**: UniFi has no conditional update, so a concurrent controller edit between
   read and write can be lost. Network-config changes run in a declared window.
+- **Workbricks Apps under `chifor.me`** (interim; the owner's decision of 2026-12-25, "sandbox.chifor.me, private only",
+  recorded as Workbricks decision 0073, https://git.chifor.me/cchifor/workbricks/pulls/723): App pages at `*.c1.sandbox.chifor.me` are same-site
+  with `sso`, `id`, `relay`, the router and every other App. Their script can read non-HttpOnly `chifor.me` cookies
+  and set `Domain=chifor.me` ones; stripping cookies protects only the Workbricks servers. The owner accepts this for
+  first-party App code only (the runtime's cookie APIs off) on the LAN only. The route MUST never be published: the
+  registry refuses any name at or under `sandbox.chifor.me` that is not private with `publish: false`. The exception
+  ends before any WAN exposure, which needs the owner's yes and a dedicated registrable domain with its public-suffix
+  entry shipped (0073 supersedes, in part and until then, 0012's "registrable domain used for nothing else").

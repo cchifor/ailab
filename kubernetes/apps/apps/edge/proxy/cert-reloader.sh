@@ -45,9 +45,7 @@
 # With cert-manager's own expiry metric these say what Caddy SERVES: the issued certificate is fresh
 # (EdgeCertExpiringSoon), the files are what Caddy loaded (EdgeCertNotLoaded), and this loop is alive
 # (EdgeCertReloaderStale). Rules: infrastructure/monitoring/edge-proxy-rules.yaml.
-# -f: no pathname expansion. A site may name a wildcard (*.c1.sandbox.chifor.me), which the word splitting below must
-# keep as that literal name, never a file list.
-set -uf
+set -u
 umask 077 # the snapshots and staged copies hold private keys: this uid only (Caddy runs as the same uid)
 CONFIG="${CADDY_CONFIG:-/etc/caddy/Caddyfile}"
 SITES_SRC="${SITES_SRC:-/etc/caddy}"
@@ -122,6 +120,9 @@ names_ok() {
 	fi
 	vet="$WORK/vet"
 	rm -rf "$vet" && mkdir -p "$vet" || return 1
+	# no pathname expansion while $names is split below: a site may name a wildcard (*.c1.sandbox.chifor.me), which
+	# must stay that literal name, never a file list; restored before returning
+	set -f
 	sed -n '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/p' "$1" >"$vet/trust.pem"
 	{
 		printf '{\n\tadmin off\n\tauto_https off\n\tpersist_config off\n\tstorage file_system %s/data\n}\n' "$vet"
@@ -156,6 +157,7 @@ names_ok() {
 	kill "$pid" 2>/dev/null
 	wait "$pid" 2>/dev/null
 	rm -rf "$vet"
+	set +f
 	[ -z "$uncovered" ]
 }
 

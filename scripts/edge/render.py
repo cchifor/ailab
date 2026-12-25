@@ -72,10 +72,14 @@ WILDCARD_NAME_RE = re.compile(r"^\*(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$")
 # The label that stands in for a wildcard's `*` wherever a client must send one concrete name: the LAN smoke and the
 # cert-probe (probe_name()). The backend behind a wildcard answers it as any other unknown label.
 PROBE_LABEL = "edge-smoke"
-# Zones whose every host strips cookies both ways (backend strip_cookies): the Workbricks apps domain, where no cookie
-# may reach a server (Workbricks decision 0012; sandbox-router strips them too, the edge repeats the rule). Keyed by
-# zone, and every name under a registry zone belongs to its most specific zone, so no host can step around it.
-COOKIELESS_ZONES = {"sandbox.chifor.me"}
+# Domains where every host, at the domain or any name under it, strips cookies both ways (backend strip_cookies) and
+# stays private and unpublished: the Workbricks apps domain, where no cookie may reach a server (Workbricks decision
+# 0012; sandbox-router strips them too, the edge repeats the rule). Matched on the resolved name, not the zone, so a
+# zone nested deeper (c2.sandbox.chifor.me) cannot step around it. Never published, private only: these Apps share
+# chifor.me's registrable domain with the admin services, where browser script on an App page could read and set
+# chifor.me cookies. The owner accepted that for the LAN only (Workbricks decision 0073, the standard's accepted
+# risks); this refusal is its guard until a dedicated registrable domain with its public-suffix entry exists.
+COOKIELESS_DOMAINS = {"sandbox.chifor.me"}
 # A smoke path: an origin-form target with no spaces or quotes.
 SMOKE_PATH_RE = re.compile(r"^/[A-Za-z0-9._~!$&'()*+,;=:@%/?-]*$")
 # Names whose edge is the tunnel and nothing else (plans/2026-12-14-specpulse-hosted-signin.md, D7): their only
@@ -295,10 +299,13 @@ def validate(reg: dict) -> list[str]:
             if inner:
                 errors.append(f"{where}: {host_fqdn} is inside zone {max(inner, key=len)}, a more specific registry "
                               "zone: give the host that zone")
-            if host_zone in COOKIELESS_ZONES and not (isinstance(h["backend"], dict)
-                                                       and h["backend"].get("strip_cookies") is True):
-                errors.append(f"{where}: zone {host_zone} needs backend strip_cookies: true (no cookie reaches a "
-                              "server on the Workbricks apps domain, decision 0012)")
+            for domain in sorted(d for d in COOKIELESS_DOMAINS if host_fqdn == d or host_fqdn.endswith("." + d)):
+                if not (isinstance(h["backend"], dict) and h["backend"].get("strip_cookies") is True):
+                    errors.append(f"{where}: {host_fqdn} is under {domain}, so it needs backend strip_cookies: true "
+                                  "(no cookie reaches a server on the Workbricks apps domain, decision 0012)")
+                if h["exposure"] != "private" or h.get("publish") is not False:
+                    errors.append(f"{where}: {host_fqdn} is under {domain}, so it must be private with publish: false "
+                                  "(the Apps share chifor.me's registrable domain until they have one of their own)")
             if wildcard:
                 wildcards[host_fqdn] = name
                 # A wildcard serves every label in its place, so only the narrowest shape is allowed: the admin tier
@@ -704,7 +711,8 @@ def _proxy(url, backend, profile, indent):
         target = profile["echo"]
     lines = [f"{pad}reverse_proxy {target} {{", f"{pad}\timport edge_upstream"]
     if backend.get("strip_cookies"):
-        # no cookie reaches the upstream, and none it sets reaches the browser (COOKIELESS_ZONES)
+        # no cookie reaches the upstream, and none it sets reaches the browser (COOKIELESS_DOMAINS); the host's own
+        # `header -Set-Cookie` (_host_body) also covers a 101, which header_down does not
         lines.append(f"{pad}\theader_up -Cookie")
         lines.append(f"{pad}\theader_down -Set-Cookie")
     if backend.get("forwarded_port"):
@@ -872,6 +880,11 @@ def _host_body(reg, name, listener, profile):
     #    these hosts' static assets.
     if b.get("no_store"):
         add('\t\t\t\theader >Cache-Control "no-store"')
+    # 0b. strip_cookies: no Set-Cookie leaves for the client on any answer of the host. A deletion is deferred until the
+    #     response head is written, so it also covers a 101 Switching Protocols, which reverse_proxy hands to its upgrade
+    #     path before its own header_down runs (measured: scripts/tests/edge_runtime.py apps-upgrade)
+    if b.get("strip_cookies"):
+        add("\t\t\t\theader -Set-Cookie")
     # 1. who may reach the host at all on this listener: admin surfaces (private hosts, Access-gated
     #    hosts still in the tunnel) the admin tier; other tunnel-mode hosts the LAN tier
     if listener == "direct" and (mode == "private" or (mode == "tunnel" and h["access_gated"])):

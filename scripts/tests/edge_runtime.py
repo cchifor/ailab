@@ -855,6 +855,7 @@ def sentinel_cases(reg):
 
 APPS = "app1.c1.sandbox.chifor.me"  # one label under the Workbricks cell c1's wildcard (registry sandbox-c1-apps)
 APPS_COOKIES = [["Cookie", f"wb_x={SIGNIN_SENTINELS[1]}"], ["X-Test-Reply", "oauth"]]
+APPS_UPGRADE = [["Cookie", f"wb_x={SIGNIN_SENTINELS[1]}"], ["X-Test-Reply", "upgrade"]]
 
 
 def cookies_stripped(res, backend, host):
@@ -867,6 +868,20 @@ def cookies_stripped(res, backend, host):
         errs.append(f"Set-Cookie reached the client: {res['headers']['set-cookie']}")
     if not any(REPLY_SENTINELS[0] in v for v in res["headers"].get("location", [])):
         errs.append(f"Location changed: {res['headers'].get('location')}")
+    return errs
+
+
+def upgraded(res, set_cookie, cookie_seen):
+    """A 101 from the echo: whether its Set-Cookie reached the client, and whether the request's Cookie reached it."""
+    if res.get("error"):
+        return [f"transport error {res['error']}"]
+    if res["status"] != 101:
+        return [f"status {res['status']} != 101 (body {res['body'][:120]!r})"]
+    errs = []
+    if bool(res["headers"].get("set-cookie")) != set_cookie:
+        errs.append(f"Set-Cookie on the 101: {res['headers'].get('set-cookie')} (want {'one' if set_cookie else 'none'})")
+    if res["headers"].get("x-test-cookie") != [cookie_seen]:
+        errs.append(f"the backend saw Cookie {res['headers'].get('x-test-cookie')} (want {cookie_seen})")
     return errs
 
 
@@ -884,6 +899,12 @@ def suite_sandbox(reg):
         ("trusted", direct("apps-probe", render.probe_name(reg, "sandbox-c1-apps")),
          lambda r: expect(r, 200, router) + served(r, "sandbox-c1")),
         ("trusted", direct("apps-cookies", APPS, headers=APPS_COOKIES), lambda r: cookies_stripped(r, router, APPS)),
+        # an Upgrade (a WebSocket handshake): the 101 carries no Set-Cookie either, and the Cookie never reaches the
+        # router; the same exchange with router.chifor.me (no strip_cookies) keeps both, so the case can fail
+        ("trusted", dict(direct("apps-upgrade", APPS, headers=APPS_UPGRADE), upgrade=True),
+         lambda r: upgraded(r, set_cookie=False, cookie_seen="absent")),
+        ("trusted", dict(direct("apps-upgrade-control", "router.chifor.me", headers=APPS_UPGRADE), upgrade=True),
+         lambda r: upgraded(r, set_cookie=True, cookie_seen="present")),
         ("automation", direct("apps-automation", APPS), lambda r: not_backend(r, 403)),
         ("excluded", direct("apps-gw", APPS), lambda r: not_backend(r, 403)),
         ("untrusted", direct("apps-wan", APPS, headers=SPOOF), lambda r: not_backend(r, 403)),

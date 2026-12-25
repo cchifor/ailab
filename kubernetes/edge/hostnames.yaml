@@ -18,8 +18,10 @@
 #                 its most specific zone. A leftmost `*` label makes a wildcard (one label in that place): only on a
 #                 private, `publish: false` host outside the default zone, and never covering another host's name
 #   publish       optional, default true. false: no Cloudflare record and no tunnel route (the tunnel listener
-#                 answers 404 for it), so only the direct listener's source tiers reach it. A staging state:
-#                 refused unless the host is pinned `edge: tunnel` (ADR 0040, amendment 2026-12-14)
+#                 answers 404 for it), so only the direct listener's source tiers reach it. On a public host a
+#                 staging state: refused unless the host is pinned `edge: tunnel` (ADR 0040, amendment 2026-12-14).
+#                 On a private host a lasting one: not even an A record to the vip, LAN DNS only (required for a
+#                 wildcard and under sandbox.chifor.me; amendment 2026-12-25)
 #   cluster_access  true admits the cluster tier (cluster_sources: the pod CIDR) on the direct listener,
 #                 besides the LAN; default false. Only for auth: native, non-access_gated, non-admin hosts
 #                 (no private host, no restricted_paths); the tunnel listener is unaffected (standard 5.3)
@@ -31,8 +33,9 @@
 #   backend       url, or respond for a fixed answer; tls_insecure_skip_verify, tls_ca,
 #                 tls_server_name, host_header; forwarded_port (adds X-Forwarded-Port: 443); no_store
 #                 (every response leaves with exactly `Cache-Control: no-store`; an upstream's own is replaced);
-#                 strip_cookies (Cookie never reaches the upstream, Set-Cookie never the client; required in
-#                 zone sandbox.chifor.me, render.py COOKIELESS_ZONES)
+#                 strip_cookies (Cookie never reaches the upstream, Set-Cookie never the client; required for every
+#                 name under sandbox.chifor.me, which must also stay private and unpublished: render.py
+#                 COOKIELESS_DOMAINS)
 #   uri_guard     refuse dot segments, ';' and encoded dots/slashes/backslashes/percents in the raw path
 #   routes        ordered path rules; the first match wins: {match: {path_regexp: ...}, to: default|"404"|<url>}
 #                 ("404" answers at the edge; path_regexp sees the decoded path with repeated slashes merged)
@@ -463,6 +466,10 @@ hosts:
   # the admin tier on the LAN only, no Cloudflare record, no tunnel route. auth native: the router itself decides;
   # Authelia's session cookie must never reach an App host, and strip_cookies drops every cookie both ways (Workbricks
   # decision 0012). The cell's own default-deny must admit edge/edge-proxy to the router's port 8080.
+  # Accepted risk while it lives under chifor.me (the owner, Workbricks decision 0073; docs/standards/edge-ingress.md
+  # section 10): App pages share the admin services' registrable domain, so browser script on them could read
+  # non-HttpOnly chifor.me cookies and set Domain=chifor.me ones. Never published, LAN admin tier only (render.py refuses
+  # anything else under sandbox.chifor.me) until a dedicated registrable domain with its public-suffix entry exists.
   sandbox-c1-apps:
     zone: sandbox.chifor.me
     name: "*.c1"

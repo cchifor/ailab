@@ -508,16 +508,16 @@ class Wildcards(unittest.TestCase):
         self.assertEqual(render.validate(reg), [])
 
     def test_strip_cookies(self):
-        # required in zone sandbox.chifor.me, on the wildcard and on any explicit host there
+        # required for every name under sandbox.chifor.me: the wildcard, and any explicit host there
         reg = raw()
         reg["hosts"][SANDBOX]["backend"].pop("strip_cookies")
-        self.assert_rejected(reg, "zone sandbox.chifor.me needs backend strip_cookies: true")
+        self.assert_rejected(reg, "*.c1.sandbox.chifor.me is under sandbox.chifor.me, so it needs backend strip_cookies: true")
         reg = raw()
         reg["hosts"][SANDBOX]["backend"]["strip_cookies"] = False
-        self.assert_rejected(reg, "zone sandbox.chifor.me needs backend strip_cookies: true")
+        self.assert_rejected(reg, "is under sandbox.chifor.me, so it needs backend strip_cookies: true")
         reg = apps(raw(), name="c1")
         reg["hosts"]["ex-apps"]["backend"] = {"url": "http://x.svc:80"}
-        self.assert_rejected(reg, "hosts.ex-apps: zone sandbox.chifor.me needs backend strip_cookies: true")
+        self.assert_rejected(reg, "hosts.ex-apps: c1.sandbox.chifor.me is under sandbox.chifor.me, so it needs backend")
         # typed, and only with an upstream
         reg = raw()
         reg["hosts"][SANDBOX]["backend"]["strip_cookies"] = "yes"
@@ -529,7 +529,31 @@ class Wildcards(unittest.TestCase):
         reg = raw()
         reg["hosts"]["router"]["backend"]["strip_cookies"] = True
         self.assertEqual(render.validate(reg), [])
-        self.assertEqual(render.COOKIELESS_ZONES, {"sandbox.chifor.me"})
+        self.assertEqual(render.COOKIELESS_DOMAINS, {"sandbox.chifor.me"})
+
+    def test_a_deeper_zone_cannot_step_around_the_cookie_rule(self):
+        # the rule follows the resolved name, not the zone: a zone nested under sandbox.chifor.me (c2.sandbox.chifor.me,
+        # another cell) is held to it too, and so is a host at the domain itself
+        for zone, name in (("c2.sandbox.chifor.me", "app"), ("c2.sandbox.chifor.me", "*"), ("sandbox.chifor.me", "@")):
+            reg = raw()
+            reg["zones"]["c2.sandbox.chifor.me"] = {"cert_dir": "/certs-sandbox-c2", "certificate": "sandbox-c2"}
+            apps(reg, name=name, zone=zone)
+            self.assertEqual(render.validate(reg), [], (zone, name))  # with strip_cookies, private, unpublished
+            reg["hosts"]["ex-apps"]["backend"] = {"url": "http://x.svc:80"}
+            self.assert_rejected(reg, "is under sandbox.chifor.me, so it needs backend strip_cookies: true")
+
+    def test_names_under_the_apps_domain_stay_private_and_unpublished(self):
+        # the Apps share chifor.me's registrable domain with the admin services (the standard's accepted risks), so
+        # nothing under sandbox.chifor.me is served beyond the LAN admin tier, wildcard or not
+        for change in ({"publish": True}, {"exposure": "public", "edge": "tunnel"}):
+            reg = apps(raw(), name="c1")
+            reg["hosts"]["ex-apps"].update(change)
+            self.assert_rejected(reg, "c1.sandbox.chifor.me is under sandbox.chifor.me, so it must be private with "
+                                      "publish: false")
+        reg = apps(raw(), name="c1")
+        reg["hosts"]["ex-apps"].pop("publish")
+        self.assert_rejected(reg, "so it must be private with publish: false")
+        self.assertEqual(render.validate(apps(raw(), name="c1")), [])
 
     def test_rendered_site(self):
         reg = committed()
@@ -542,11 +566,12 @@ class Wildcards(unittest.TestCase):
         self.assertNotIn("/certs-sandbox-c1", text + site)
         base = [ln for ln in text.splitlines() if ln.startswith(render.BASE_NAMES_MARK)][0]
         self.assertNotIn("sandbox", base)
-        # the admin tier only, then the router, with both cookie removals inside its reverse_proxy block
+        # the host's deferred Set-Cookie removal first (it covers a 101, which header_down does not), the admin tier
+        # only, then the router, with both cookie removals inside its reverse_proxy block
         block = site[site.index("handle @h_sandbox_c1_apps {"):]
         block = block[:block.index("\n\t\t}\n")]
-        self.assertEqual(block.split("\n")[1:6], [
-            "\t\t\troute {", "\t\t\t\trespond @not_admin 403",
+        self.assertEqual(block.split("\n")[1:7], [
+            "\t\t\troute {", "\t\t\t\theader -Set-Cookie", "\t\t\t\trespond @not_admin 403",
             "\t\t\t\treverse_proxy http://sandbox-router.workbricks-c1.svc.cluster.local:8080 {",
             "\t\t\t\t\timport edge_upstream", "\t\t\t\t\theader_up -Cookie"])
         self.assertIn("\t\t\t\t\theader_down -Set-Cookie\n", block)
@@ -561,6 +586,7 @@ class Wildcards(unittest.TestCase):
         full = render.render_all(reg)
         self.assertEqual(full.count("header_up -Cookie"), 1)
         self.assertEqual(full.count("header_down -Set-Cookie"), 1)
+        self.assertEqual(full.count("header -Set-Cookie"), 1)
 
     def test_strip_cookies_on_every_proxy_of_the_host(self):
         reg = committed()
@@ -569,6 +595,7 @@ class Wildcards(unittest.TestCase):
         self.assertEqual(body.count("reverse_proxy"), 2)
         self.assertEqual(body.count("header_up -Cookie"), 2)
         self.assertEqual(body.count("header_down -Set-Cookie"), 2)
+        self.assertEqual(body.count("header -Set-Cookie"), 1)  # once for the host, before its routes
         self.assertNotIn("Cookie", "\n".join(render._host_body(committed(), "trueswarm", "direct", None)))
 
     def test_no_record_and_no_lan_hosts_entry(self):
@@ -579,6 +606,20 @@ class Wildcards(unittest.TestCase):
                 self.assertNotIn(SANDBOX, render.dns_records(reg))
         doc = json.loads(render.render_lan_hosts(committed()))
         self.assertFalse([h for h in doc["hosts"] + doc["cluster_hosts"] + doc["cluster_access_hosts"] if "sandbox" in h])
+
+    def test_the_reloader_keeps_a_wildcard_site_name_literal(self):
+        # names_ok splits a site's names with pathname expansion off, so *.c1.sandbox.chifor.me never becomes a file
+        # list; scoped to that function (set -f, then set +f before it returns), the rest of the script unchanged
+        sh = (ROOT / "kubernetes/apps/apps/edge/proxy/cert-reloader.sh").read_text(encoding="utf-8")
+        body = sh[sh.index("names_ok() {"):]
+        body = body[:body.index("\n}\n")]
+        loops = [i for i in range(len(body)) if body.startswith("for n in $names", i)]
+        self.assertEqual(len(loops), 2)
+        self.assertLess(body.index("\tset -f\n"), loops[0])
+        self.assertGreater(body.index("\tset +f\n"), loops[-1])
+        self.assertNotIn("return", body[body.index("\tset -f\n"):body.index("\tset +f\n")])
+        self.assertEqual(sh.count("set -f"), 1)
+        self.assertIn("\nset -u\n", sh)
 
     def test_smoke_probes_the_concrete_name(self):
         src = (ROOT / "scripts/edge/smoke.py").read_text(encoding="utf-8")

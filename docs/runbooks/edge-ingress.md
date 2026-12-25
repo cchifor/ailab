@@ -440,9 +440,11 @@ After the merge:
    `just edge-gateway-apply --only dns --plan-hash <hash>`, commit `gateway-state.yaml`, and check
    `dig +short app1.c1.sandbox.chifor.me @192.168.0.1`. No `tofu apply`: the host has no record.
 
-Known gap: the direct listener refuses request headers over 64 KB before any cookie is dropped, so a browser holding
-more apps-domain cookies than that gets 431 here, where the router itself accepts 1 MiB (Workbricks decision 0012's
-cookie-bomb bound).
+Accepted risk (standard §10; the owner, Workbricks decision 0073): the Apps share `chifor.me`'s registrable domain with
+the admin services, so script on an App page could read non-HttpOnly `chifor.me` cookies and set `Domain=chifor.me`
+ones. Hence never published and LAN admin tier only, which the registry enforces for every name under
+`sandbox.chifor.me`, until a dedicated registrable domain with its public-suffix entry exists. Known gap: the direct listener refuses request headers over 64 KB before any cookie is
+dropped, so a browser holding more cookies than that gets 431 here, where the router itself accepts 1 MiB.
 
 ## In-cluster callers of the cluster_access hosts (router, relay, the hosted SpecPulse names)
 
