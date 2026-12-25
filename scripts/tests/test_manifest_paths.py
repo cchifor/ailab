@@ -94,6 +94,10 @@ EXPECTED_LOCAL_PATHS = frozenset(
         # restricted, default deny, the VAPs that decide who may run pods or mint tokens there).
         # Added deliberately.
         "./kubernetes/apps/infrastructure/workbricks-release",
+        # 2026-12-26 - ADR 0051: the image signer's credentials (OpenBao CA, SecretStore, two ExternalSecrets),
+        # a unit of their own with wait: false so a not-Ready ExternalSecret never gates workbricks-release.
+        # Added deliberately.
+        "./kubernetes/apps/infrastructure/workbricks-release/credentials",
         # 2026-12-25 - ADR 0051: the cell's two ImageValidatingPolicies (signed unit digests or an
         # allowlist), after platform-kyverno. Their negative-test Jobs (the directory above it) ship
         # from the workbricks-release path, whose guards admit only that unit's Jobs. Added deliberately.

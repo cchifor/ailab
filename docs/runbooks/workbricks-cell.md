@@ -234,6 +234,9 @@ longer fails the Job. So a release refused for good (an unreviewed merge, say) f
 signed, not on every schedule while it stays among the newest 20. A failed signing attempt, a short time budget or a
 check before the runs (protection, a listing) always fails the Job.
 
+The three rows below are Flux unit `workbricks-release-credentials` (`workbricks-release/credentials/`, `wait: false`),
+not `workbricks-release`: the ExternalSecrets are not Ready until C6 exists, and that unit waits for health.
+
 | Credential | Where |
 | --- | --- |
 | C5, registry login `workbricks-ci` | ExternalSecret `workbricks-release-registry`, from `af/workbricks/release/registry` `password` (the derived copy above) |
@@ -250,7 +253,7 @@ check before the runs (protection, a listing) always fails the Job.
 2. The cell's ImageValidatingPolicy (PR ii) is live and refused an unsigned image.
 3. `just registry` has applied the `ghcr.io` sync entry (`sigstore/cosign/cosign` only), so the init container's image
    comes through the mirror.
-4. C6 exists, and both ExternalSecrets are `Ready`.
+4. C6 exists, and both ExternalSecrets are `Ready` (unit `workbricks-release-credentials`).
 5. The provision Job has run with `token_num_uses=13`.
 6. `WORKBRICKS_GIT=<clone> bash scripts/tests/test-workbricks-signer-offline.sh` passes for the `PIN` and the cosign
    digest being unsuspended. The policy lets the pod reach DNS, OpenBao, the forge and the registry only, so a cosign

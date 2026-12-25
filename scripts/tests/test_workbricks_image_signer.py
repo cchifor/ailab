@@ -671,9 +671,25 @@ class Sizing(unittest.TestCase):
 
 def rendered():
     docs = {}
-    for name in ("signer-cronjob.yaml", "signer-network-policy.yaml", "secrets.yaml", "kustomization.yaml"):
+    for name in ("signer-cronjob.yaml", "signer-network-policy.yaml", "credentials/secrets.yaml", "kustomization.yaml",
+                 "credentials/kustomization.yaml"):
         docs[name] = [d for d in yaml.safe_load_all((RELEASE / name).read_text()) if d]
     return docs
+
+
+def unit_files(directory: Path) -> set[Path]:
+    """The local files a kustomization directory renders: its resources, through every directory it lists."""
+    kz = yaml.safe_load((directory / "kustomization.yaml").read_text())
+    out = set()
+    for r in kz.get("resources") or []:
+        target = (directory / r).resolve()
+        out |= unit_files(target) if target.is_dir() else {target}
+    return out
+
+
+def flux_unit(name: str) -> dict:
+    (ks,) = [d for d in yaml.safe_load_all((ROOT / "kubernetes/apps/clusters/ai" / f"{name}.yaml").read_text()) if d]
+    return ks
 
 
 class Manifests(unittest.TestCase):
@@ -723,7 +739,7 @@ class Manifests(unittest.TestCase):
         self.assertNotIn("ingress", np["spec"])
 
     def test_the_store_asks_only_for_c7s_audience(self):
-        store = [d for d in self.docs["secrets.yaml"] if d["kind"] == "SecretStore"][0]
+        store = [d for d in self.docs["credentials/secrets.yaml"] if d["kind"] == "SecretStore"][0]
         ref = store["spec"]["provider"]["vault"]["auth"]["kubernetes"]
         self.assertEqual((ref["role"], ref["serviceAccountRef"]),
                          ("workbricks-release-secrets", {"name": "release-secrets", "audiences": ["openbao-workbricks-release-secrets"]}))
@@ -736,6 +752,27 @@ class Manifests(unittest.TestCase):
         gen = self.docs["kustomization.yaml"][0]["configMapGenerator"][0]
         self.assertEqual(gen["namespace"], "workbricks-release")
         self.assertEqual(sorted(Path(f).name for f in gen["files"]), sorted(["signer.py", *signer.KEY_FILES.values()]))
+
+    def test_the_credentials_are_a_unit_of_their_own_that_never_waits(self):
+        """An ExternalSecret stays not Ready until C6 exists: under workbricks-release's wait it would fail every
+        reconcile, so the credentials are their own unit, wait: false, as strive-pg-harness and relay-budget-credentials."""
+        creds, release = flux_unit("workbricks-release-credentials"), flux_unit("workbricks-release")
+        self.assertEqual(creds["spec"]["path"], "./kubernetes/apps/infrastructure/workbricks-release/credentials")
+        self.assertIs(creds["spec"]["wait"], False)
+        self.assertEqual([d["name"] for d in creds["spec"]["dependsOn"]], ["external-secrets", "cert-manager-config"])
+        self.assertIs(release["spec"]["wait"], True)
+        self.assertNotIn("workbricks-release-credentials", [d["name"] for d in release["spec"]["dependsOn"]])
+        kinds = sorted((d["kind"], d["metadata"]["name"]) for d in self.docs["credentials/secrets.yaml"])
+        self.assertEqual(kinds, [("Certificate", "workbricks-release-openbao-ca"),
+                                 ("ExternalSecret", "workbricks-release-forge"),
+                                 ("ExternalSecret", "workbricks-release-registry"),
+                                 ("SecretStore", "workbricks-release-store")])
+        self.assertEqual({d["metadata"]["namespace"] for d in self.docs["credentials/secrets.yaml"]}, {"workbricks-release"})
+        self.assertEqual(unit_files(RELEASE / "credentials"), {(RELEASE / "credentials" / "secrets.yaml").resolve()})
+        # Nothing the release unit renders waits on ESO or cert-manager: no object of theirs, in any file it lists.
+        groups = {d["apiVersion"].split("/")[0] for f in unit_files(RELEASE) if f.suffix == ".yaml"
+                  for d in yaml.safe_load_all(f.read_text()) if d}
+        self.assertFalse({g for g in groups if g.endswith(("external-secrets.io", "cert-manager.io"))}, groups)
 
     def test_every_copy_of_a_pinned_key_is_identical(self):
         for name in signer.KEY_FILES.values():
