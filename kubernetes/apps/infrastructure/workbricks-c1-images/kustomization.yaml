@@ -1,0 +1,27 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# The negative tests of the Workbricks cell's image policy (ADR 0051, decision 3). NOT a Flux path of its
+# own: the workbricks-release Kustomization applies this directory (it is listed in
+# infrastructure/workbricks-release/kustomization.yaml), because the Jobs run in workbricks-release and its
+# guards admit a Flux-written Job only with that unit's labels (kustomize.toolkit.fluxcd.io/name:
+# workbricks-release). clusters/ai/workbricks-release.yaml depends on workbricks-c1-images (the policies,
+# ./policy) and workbricks-c1-operator (the cell namespaces and the reconciler the tests impersonate).
+resources:
+  - negative-tests.yaml # one dry-run test Job per cell namespace, as the reconciler; its SA, the impersonation Role, API egress
+
+configMapGenerator:
+  # Content-hashed name: a change to the runner, the case list, the live image roles OR THE POLICY
+  # (policy/image-policy.yaml, the workbricks-c1-images unit's only file) renames the ConfigMap, the
+  # Jobs' pod template changes with it, and the force annotation re-runs them (a completed Job whose
+  # template is unchanged is never re-run). image-policy.yaml is here for its hash: the runner only
+  # reports the sha256 of each file (RESULT `inputs`), which live_gate.py compares with the intended
+  # revision's (docs/runbooks/workbricks-cell.md). cases.json is THE case list:
+  # scripts/tests/test-workbricks-c1-images-kind.sh reads this same file (no copy anywhere). The
+  # generator does not inherit a namespace, so it names one.
+  - name: workbricks-c1-images-cases
+    namespace: workbricks-release
+    files:
+      - admission_cases.py
+      - cases.json
+      - policy/image-policy.yaml
+      - live-images.json

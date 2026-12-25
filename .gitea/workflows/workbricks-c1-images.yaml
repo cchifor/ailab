@@ -1,0 +1,68 @@
+# The Workbricks cell's image admission (ADR 0051) on a throwaway kind cluster: Kyverno chart 3.9.1
+# (v1.19.1), the real policy file with throwaway OpenBao transit keys, zot v2.1.24, cosign 3.1.3 legacy
+# signatures, and the ONE case list (kubernetes/apps/infrastructure/workbricks-c1-images/cases.json) run
+# by the real negative-test Jobs in-cluster and from the host. scripts/tests/test-workbricks-c1-images-kind.sh
+# holds every pin and every expectation; this file only runs it and keeps its results.
+#
+# The results (per-namespace JSON, the Jobs' logs, the policy's status, summary.json) are the CI
+# artifact ADR 0051's gate names: the cell unit is unsuspended only after this run's artifacts show
+# every case passing and the live Jobs are Complete. The static checks of the same tree
+# (scripts/tests/test_workbricks_c1_images.py) run in script-tests.yaml on every PR.
+#
+# Path-filtered: a kind cluster with Kyverno takes ~5 minutes and ~3 GB of images on the shared pool,
+# so it runs when the policy, its tests, the cell's or workbricks-release's admission pieces, or this
+# file change, and on main after such a merge. Same trust note as manifests.yaml: pull_request runs
+# the PR's own script on a self-hosted runner, acceptable on this closed forge.
+name: workbricks-c1-images
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - kubernetes/apps/infrastructure/workbricks-c1-images/**
+      - kubernetes/apps/infrastructure/workbricks-c1-operator/**
+      - kubernetes/apps/infrastructure/workbricks-release/**
+      - scripts/tests/test-workbricks-c1-images-kind.sh
+      - .gitea/workflows/workbricks-c1-images.yaml
+  pull_request:
+    paths:
+      - kubernetes/apps/infrastructure/workbricks-c1-images/**
+      - kubernetes/apps/infrastructure/workbricks-c1-operator/**
+      - kubernetes/apps/infrastructure/workbricks-release/**
+      - scripts/tests/test-workbricks-c1-images-kind.sh
+      - .gitea/workflows/workbricks-c1-images.yaml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: workbricks-c1-images-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kind:
+    name: image admission cases on kind
+    runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      # The gate: non-zero on any case that does not pass, in any cell namespace, in either runner.
+      - name: kind + Kyverno 3.9.1 + the real policy, every case
+        shell: bash
+        run: |
+          set -euo pipefail
+          WBIMG_ARTIFACTS="$PWD/wbimg-artifacts" bash scripts/tests/test-workbricks-c1-images-kind.sh
+
+      # Not the gate: keeps the results, also of a failed run. The stock upload-artifact@v4 stores
+      # nothing on this forge (GHESNotSupportedError); the SHA-pinned Gitea fork does (as the
+      # platform repository's workflows use it). IPv4 first: the runner LAN has no IPv6.
+      - name: keep the results
+        if: always()
+        uses: ChristopherHX/gitea-upload-artifact@8818363695ca2d5782c64f6453273341374767b7
+        env:
+          NODE_OPTIONS: --dns-result-order=ipv4first --no-network-family-autoselection
+        with:
+          name: workbricks-c1-images-kind
+          path: wbimg-artifacts/
+          retention-days: 90

@@ -566,12 +566,13 @@ class Wildcards(unittest.TestCase):
         self.assertNotIn("/certs-sandbox-c1", text + site)
         base = [ln for ln in text.splitlines() if ln.startswith(render.BASE_NAMES_MARK)][0]
         self.assertNotIn("sandbox", base)
-        # the host's deferred Set-Cookie removal first (it covers a 101, which header_down does not), the admin tier
-        # only, then the router, with both cookie removals inside its reverse_proxy block
+        # the host's deferred Set-Cookie and Clear-Site-Data removals first (they cover a 101, which header_down does
+        # not), the admin tier only, then the router, with both cookie removals inside its reverse_proxy block
         block = site[site.index("handle @h_sandbox_c1_apps {"):]
         block = block[:block.index("\n\t\t}\n")]
-        self.assertEqual(block.split("\n")[1:7], [
-            "\t\t\troute {", "\t\t\t\theader -Set-Cookie", "\t\t\t\trespond @not_admin 403",
+        self.assertEqual(block.split("\n")[1:8], [
+            "\t\t\troute {", "\t\t\t\theader -Set-Cookie", "\t\t\t\theader -Clear-Site-Data",
+            "\t\t\t\trespond @not_admin 403",
             "\t\t\t\treverse_proxy http://sandbox-router.workbricks-c1.svc.cluster.local:8080 {",
             "\t\t\t\t\timport edge_upstream", "\t\t\t\t\theader_up -Cookie"])
         self.assertIn("\t\t\t\t\theader_down -Set-Cookie\n", block)
@@ -587,6 +588,7 @@ class Wildcards(unittest.TestCase):
         self.assertEqual(full.count("header_up -Cookie"), 1)
         self.assertEqual(full.count("header_down -Set-Cookie"), 1)
         self.assertEqual(full.count("header -Set-Cookie"), 1)
+        self.assertEqual(full.count("Clear-Site-Data"), 1)
 
     def test_strip_cookies_on_every_proxy_of_the_host(self):
         reg = committed()
@@ -596,7 +598,11 @@ class Wildcards(unittest.TestCase):
         self.assertEqual(body.count("header_up -Cookie"), 2)
         self.assertEqual(body.count("header_down -Set-Cookie"), 2)
         self.assertEqual(body.count("header -Set-Cookie"), 1)  # once for the host, before its routes
-        self.assertNotIn("Cookie", "\n".join(render._host_body(committed(), "trueswarm", "direct", None)))
+        # once for the host too: a deferred deletion covers every answer of its routes, whichever upstream sent it
+        self.assertEqual(body.count("header -Clear-Site-Data"), 1)
+        plain = "\n".join(render._host_body(committed(), "trueswarm", "direct", None))
+        self.assertNotIn("Cookie", plain)
+        self.assertNotIn("Clear-Site-Data", plain)
 
     def test_no_record_and_no_lan_hosts_entry(self):
         reg = committed()
