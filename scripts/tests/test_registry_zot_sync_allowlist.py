@@ -94,11 +94,16 @@ class RegistryZotSyncAllowlistTest(unittest.TestCase):
         self.assertEqual(regs["https://mcr.microsoft.com"], ["playwright", "playwright/**"])
         # ADR 0050: exactly the agent-sandbox controller, the one registry.k8s.io image the cluster pulls.
         self.assertEqual(regs["https://registry.k8s.io"], ["agent-sandbox/agent-sandbox-controller"])
+        # ADR 0051: exactly cosign, the one ghcr.io image the cluster pulls (the Workbricks image signer).
+        self.assertEqual(regs["https://ghcr.io"], ["sigstore/cosign/cosign"])
         self.assertEqual(set(regs), {"https://quay.io", "https://mcr.microsoft.com", "https://registry.k8s.io",
-                                     "https://mirror.gcr.io"})
+                                     "https://ghcr.io", "https://mirror.gcr.io"})
 
     def test_agent_sandbox_is_not_a_local_namespace(self):
         self.assertNotIn("agent-sandbox", LOCAL_NAMESPACES)
+
+    def test_sigstore_is_not_a_local_namespace(self):
+        self.assertNotIn("sigstore", LOCAL_NAMESPACES)
 
 
 if __name__ == "__main__":

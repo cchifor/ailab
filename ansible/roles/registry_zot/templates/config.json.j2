@@ -190,6 +190,12 @@
           "content": [{ "prefix": "agent-sandbox/agent-sandbox-controller" }]
         },
         {
+          "urls": ["https://ghcr.io"],
+          "onDemand": true,
+          "tlsVerify": true,
+          "content": [{ "prefix": "sigstore/cosign/cosign" }]
+        },
+        {
           "urls": ["https://mirror.gcr.io", "https://registry-1.docker.io"],
           "onDemand": true,
           "tlsVerify": true,
