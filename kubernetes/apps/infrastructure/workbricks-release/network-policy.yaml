@@ -1,0 +1,10 @@
+# Default deny, ingress and egress, for every pod in workbricks-release. The signer's egress (DNS,
+# OpenBao, the forge, the registry) is allowed by its own policy, which lands with the signer.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: workbricks-release
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]

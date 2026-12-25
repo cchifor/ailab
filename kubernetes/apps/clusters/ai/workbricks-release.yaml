@@ -1,0 +1,20 @@
+# The Workbricks image signer's namespace (ADR 0051): signs the cell's container images with OpenBao
+# transit key workbricks-c1-image, for reviewed main merges only, as a Job. Its own unit, apart from
+# workbricks-c1-operator: the cell's reconciler has no RoleBinding in it, and it carries none of the
+# cell's labels. The vault side (key, k8s-auth roles workbricks-c1-image-signer and
+# workbricks-release-secrets) is security/openbao/workbricks-c1-provision-job.yaml.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: workbricks-release
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 1m
+  timeout: 5m
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  path: ./kubernetes/apps/infrastructure/workbricks-release
+  prune: true
+  wait: true
