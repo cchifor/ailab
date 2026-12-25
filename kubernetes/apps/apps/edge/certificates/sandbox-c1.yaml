@@ -1,0 +1,26 @@
+# The certificate the edge proxy serves for the Workbricks cell c1's Apps (registry zone sandbox.chifor.me, mounted at
+# /certs-sandbox-c1): *.c1.sandbox.chifor.me, one label under cell c1's APPS_DOMAIN, routed to the cell's
+# sandbox-router (kubernetes/edge/hostnames.yaml sandbox-c1-apps; LAN admin tier only). Let's Encrypt through the
+# Cloudflare DNS-01 solver (cert-manager-config/clusterissuers.yaml), as edge-wildcard: the challenge's TXT record
+# lands in the chifor.me zone, and the name itself has no public record. One wildcard per cell. The cert-reloader
+# sidecar stages it and reloads Caddy after a renewal (../proxy/cert-reloader.sh, CERT_PAIRS).
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: sandbox-c1
+  namespace: edge
+  labels:
+    app.kubernetes.io/name: edge-proxy
+    app.kubernetes.io/part-of: edge
+spec:
+  secretName: sandbox-c1-tls
+  dnsNames:
+    - "*.c1.sandbox.chifor.me"
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  issuerRef:
+    name: letsencrypt-cloudflare
+    kind: ClusterIssuer
+    group: cert-manager.io

@@ -61,8 +61,13 @@ Steps 1-3 work from P2; step 4 needs the gateway reconciler (P3) and the registr
      - a `zones` entry;
      - a Certificate in `kubernetes/apps/apps/edge/certificates`;
      - its Secret mounted `optional: true` in `daemonset.yaml` (`CERT_PAIRS`, `PROBE_SNIS`; see "Certificates");
-     - a zone id in `kubernetes/infra/cloudflare/dns.tf`;
+     - a zone id in `kubernetes/infra/cloudflare/dns.tf`, once it holds a published host (a zone of unpublished
+       hosts needs none: no record);
      - DNS edit for the issuer token on that zone.
+     A zone may nest in another (`sandbox.chifor.me` in `chifor.me`); every name then belongs to the inner zone.
+   - **A wildcard.** `name: "*.<labels>"` serves every single label in place of the `*`. Only on a private,
+     `publish: false` host outside the default zone, and never covering another host's name. The smoke and the
+     cert-probe send `edge-smoke.<rest>`; the gateway gets one wildcard CNAME; `lan-hosts.json` leaves it out.
    - **Staged, `publish: false`.** The host gets no record and no tunnel route: Caddy's tunnel listener refuses
      it. CI refuses a `cloudflared.yaml` rule that routes its name past the proxy. Such a rule may only answer a
      fixed status, or go to the proxy's tunnel listener (`edge-proxy-tunnel:8080`), which refuses the name.
@@ -300,9 +305,10 @@ kubectl --context admin@ai -n edge exec <edge-proxy-pod> -c caddy -- rm /config/
 One Certificate per registry zone renews through cert-manager:
 - `edge/edge-wildcard` (`*.chifor.me`, `kubernetes/apps/apps/edge/proxy`) is the base pair: the catch-all, which the
   Caddyfile reads from its mount (required).
-- `edge/specpulse-ai` (`specpulse.ai`, `auth.specpulse.ai`) is in the Flux layer `edge-certificates`
-  (`kubernetes/apps/apps/edge/certificates`). Nothing depends on that layer. Its Secret is mounted `optional: true`,
-  and only in `cert-reloader`.
+- `edge/specpulse-ai` (`specpulse.ai`, `auth.specpulse.ai`) and `edge/sandbox-c1` (`*.c1.sandbox.chifor.me`) are in
+  the Flux layer `edge-certificates` (`kubernetes/apps/apps/edge/certificates`). Nothing depends on that layer. Their
+  Secrets are mounted `optional: true`, and only in `cert-reloader`. A wildcard site is validated against the
+  wildcard itself: a certificate for one name under it is refused.
 
 Caddy picks the pair by SNI. The `cert-reloader` sidecar (`CERT_PAIRS`) judges each pair on its own:
 - The base pair is reloaded within 5 minutes of a valid new one. Valid means it loads, pairs, and covers every
@@ -416,6 +422,27 @@ renewed. The fixture does not run the commit sequence itself.
   - 443 -> 192.168.0.51:443 (`ailab-edge-https`, from P3).
 - **Removed 2026-10-27**: the dead 443 -> .250 (`k8s`) and 22 -> .68 (`git`) forwards. The DHCP pool
   then started at .50 (cloud-ci-11's static address) and now starts at .52.
+
+## Workbricks Apps: `*.c1.sandbox.chifor.me` (interim)
+
+Registry host `sandbox-c1-apps` sends every `<label>.c1.sandbox.chifor.me` straight to the cell's
+`sandbox-router.workbricks-c1:8080`, until a cell Gateway replaces it (`docs/runbooks/workbricks-cell.md`). Private:
+the admin tier on the direct listener, 404 on the tunnel listener, no Cloudflare record. `auth: native`, the router
+decides; `strip_cookies` drops `Cookie` and `Set-Cookie`. The edge proxy has no egress policy, so it reaches the
+router once the cell's own default-deny admits `edge/edge-proxy` on 8080 (the cell's change, not this repo's).
+
+After the merge:
+1. `kubectl --context admin@ai -n edge get certificate sandbox-c1` is READY, and the reloader log says it staged and
+   activated `sandbox-c1` (see "Certificates"). `EdgeCertProbeFailing` for `edge-smoke.c1.sandbox.chifor.me` clears.
+2. `just edge-smoke --host sandbox-c1-apps` from an admin-tier LAN device: 502 until the cell runs the router, then
+   404 (a label it does not route). Narrow `smoke` to 404 once the cell serves.
+3. `just edge-gateway-plan --only dns` shows one create, `*.c1.sandbox.chifor.me` CNAME `edge-vip.lan`; then
+   `just edge-gateway-apply --only dns --plan-hash <hash>`, commit `gateway-state.yaml`, and check
+   `dig +short app1.c1.sandbox.chifor.me @192.168.0.1`. No `tofu apply`: the host has no record.
+
+Known gap: the direct listener refuses request headers over 64 KB before any cookie is dropped, so a browser holding
+more apps-domain cookies than that gets 431 here, where the router itself accepts 1 MiB (Workbricks decision 0012's
+cookie-bomb bound).
 
 ## In-cluster callers of the cluster_access hosts (router, relay, the hosted SpecPulse names)
 

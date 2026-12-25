@@ -332,7 +332,8 @@ def desired_dns(reg, g) -> dict:
     """{key: (record_type, value)}: per host with lan_dns, a CNAME to the VIP's local name, and that name's
     one A record. A name served locally as an A record only still has its AAAA forwarded upstream, so a
     dual-stack client got Cloudflare's IPv6 (seen 2026-10-27); a CNAME to an A-only name under the
-    resolver's own .lan domain answers AAAA with no data. Keys lowercase, as every comparison is."""
+    resolver's own .lan domain answers AAAA with no data. Keys lowercase, as every comparison is. A wildcard host's
+    key is its wildcard name (*.c1.sandbox.chifor.me): one CNAME for every label in that place."""
     vip_name = g["local_dns"]["vip_name"]
     hosts = {render.fqdn(reg, n).lower(): ("CNAME", vip_name)
              for n, h in sorted(reg["hosts"].items()) if h["lan_dns"]}

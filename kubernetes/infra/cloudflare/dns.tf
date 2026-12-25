@@ -14,7 +14,8 @@
 #
 # ZONES: a record lives in its host's zone (`zone` in the record, else the registry's default zone
 # chifor.me) and is named by its `fqdn` (else <id>.chifor.me), so the records of hosts that declare
-# neither keep their names and addresses. local.edge_zone_ids maps each zone to its Cloudflare zone id.
+# neither keep their names and addresses. local.edge_zone_ids maps each zone that holds a record to its Cloudflare
+# zone id; a registry zone of unpublished hosts only (sandbox.chifor.me, which is not a Cloudflare zone) needs none.
 # PUBLISH: a registry host with `publish: false` (a staging state: the edge serves it to its source
 # tiers on the direct listener only) has NO record; guard 3 refuses one, on the output and per record.
 #
