@@ -1568,8 +1568,12 @@ Steps marked *(to verify in the rehearsal)* rest on how the CNPG operator is kno
    after step 4. The third lists the complete dumps: write the newest down. `SpecpulsePgDumpStale` fires after 26 hours;
    that is right while the dump is suspended. If the dumps' volume is lost too, bring it back from Velero first.
 
-2. Pause Flux for the layer `apps`, so that it does not make the new object while the old one is still going. This pauses
-   every application of that layer, so do not leave it so:
+2. Pause Flux for the layer `apps`, so that it does not make the new object while the old one is still going.
+   **This pauses reconciliation only: every running application keeps serving.** It is no outage.
+   - Tell the operator before the suspend, and hold every merge that touches `kubernetes/apps/apps/**` until the resume
+     of step 4: a merge made meanwhile is applied only then.
+   - Keep the window to the minimum: steps 3 and 4 follow at once, and the resume comes before the restore.
+   - If a smaller Flux unit than `apps` holds only `specpulse-pg`, suspend that one instead. Today there is none.
 
    ```sh
    kubectl --context admin@ai -n flux-system patch kustomization apps --type=merge -p '{"spec":{"suspend":true}}' \
@@ -1597,16 +1601,19 @@ Steps marked *(to verify in the rehearsal)* rest on how the CNPG operator is kno
    - The storage class keeps the old volume (`Retain`). Do not delete it before the owner agrees: it may be all there is
      of the day since the last dump.
 
-4. Let Flux go on, and wait for the new server:
+4. Let Flux go on **as soon as the `Cluster` and its claim are gone, before the restore**, and wait for the new server:
 
    ```sh
    kubectl --context admin@ai -n flux-system patch kustomization apps --type=merge -p '{"spec":{"suspend":false}}' \
      --field-manager=specpulse-runbook
+   flux --context admin@ai get kustomizations apps
    k wait --for=condition=Ready clusters.postgresql.cnpg.io/specpulse-pg --timeout=20m
    k get cronjob specpulse-pg-dump -o jsonpath='{.spec.suspend}{"\n"}'
    ```
 
-   Flux makes the object within 10 minutes. `NotFound` from the second command means not yet: repeat it. Then run the
+   The second command must come to `Ready True` on the current revision of `main`, not suspended: repeat it until it
+   does, and tell the operator that merges may go on.
+   Flux makes the object within 10 minutes. `NotFound` from the third command means not yet: repeat it. Then run the
    health check above. The new server has the roles and an **empty** `specpulse`, and its instance is `specpulse-pg-1`
    again *(to verify in the rehearsal)*. The last command must still print `true`.
 
