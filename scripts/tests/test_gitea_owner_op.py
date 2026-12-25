@@ -124,6 +124,7 @@ FAKE_CURL = textwrap.dedent("""\
       case "$data" in @*) body=$(cat "${data#@}");; esac
       resp=$(printf '%s' "$body" | FAKE_METHOD="$method" FAKE_URL="$url" FAKE_HEADERS="$hdrs" "$FAKE_PY" "$FAKE_DIR/respond.py" | tr -d '\\r')
     fi
+    resp=${resp%x}  # respond.py's sentinel: the body keeps its trailing newlines, as from a real server
     code=${resp%%$'\\n'*}
     case "$resp" in *$'\\n'*) rbody=${resp#*$'\\n'};; *) rbody="";; esac
     case "$code" in EXIT*) echo "curl: (7) Failed to connect" >&2; printf '000'; exit "${code#EXIT}";; esac
@@ -263,7 +264,8 @@ RESPOND_PY = STATE_HELPERS + textwrap.dedent("""\
     def reply(code, obj=""):
         save()
         text = obj if isinstance(obj, str) else json.dumps(obj)
-        sys.stdout.buffer.write(f"{code}\\n{text}\\n".encode("utf-8"))
+        # "x": a sentinel the fake curl strips, so the shell's $(...) cannot drop the body's trailing newlines
+        sys.stdout.buffer.write(f"{code}\\n{text}x".encode("utf-8"))
         sys.exit(0)
     if bad:
         event(bad)
@@ -275,6 +277,8 @@ RESPOND_PY = STATE_HELPERS + textwrap.dedent("""\
         obj = SC.get("echo_prefix", "") + json.dumps({"message": "rejected header: Authorization: token " + tok})
     if obj == "BIG":  # an error body far over the script's 1 MiB bound for a response held in memory
         obj = "B" * (2 * 1024 * 1024)
+    if obj == "ECHO_SECRET_AT_END":  # the value raw, as the body's LAST bytes (its own trailing newlines kept)
+        obj = "bad value: " + json.loads(body)["data"]
     if obj == "ECHO_SECRET":
         v = json.loads(body)["data"]
         go = json.dumps(v, ensure_ascii=False)[1:-1]
@@ -1118,6 +1122,18 @@ class GiteaOwnerOpTest(unittest.TestCase):
                 self.assertEqual(self.deletes(), [self.mints()[0][0]])
                 self.assert_secret_nowhere(r)
                 self.assert_no_token_in_argv_or_output(r)
+
+    def test_a_value_ending_in_a_newline_is_scrubbed_at_the_end_of_a_response(self):
+        # stdin "...\n\n" is the value "...\n" (one newline stripped). Echoed raw as the body's last bytes, it only
+        # matches if the shell kept the body's trailing newline: $(...) alone would strip it and print the rest.
+        self.secret_scenario({f"PUT {SECRET_PATH}": [400, "ECHO_SECRET_AT_END"]})
+        r = self.run_script(SECRET_SET, *SECRET_ARGS, stdin=b"fake-secret-value-for-tests\n\n")
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn("stdin-secret: 28 bytes read", r.stdout)
+        self.assertEqual(json.loads(self.owner_calls()[0][2]), {"data": "fake-secret-value-for-tests\n"})
+        self.assertIn(f"1/1 PUT {SECRET_PATH} -> HTTP 400, expected 201,204: bad value: <stdin secret>", r.stderr)
+        self.assert_secret_nowhere(r)
+        self.assert_no_token_in_argv_or_output(r)
 
     def test_an_inherited_export_attribute_never_carries_the_secret_or_the_token(self):
         # A plain assignment keeps an export attribute the caller's environment gave a name, and allexport (from an

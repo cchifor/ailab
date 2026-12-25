@@ -139,6 +139,7 @@ owner_secret_call() {
       -X "$1" -H 'Content-Type: application/json' -K - "$ORIGIN$2" | "$PY" "$WORK/secret.py" cap); then
     RESP_CODE=${resp:0:3}
     RESP_BODY=${resp:4}
+    RESP_BODY=${RESP_BODY%x} # the helper's sentinel: the body, trailing newlines included, exactly
   fi
   resp=""
   [[ "$RESP_CODE" =~ ^[0-9]{3}$ ]] || RESP_CODE=000
@@ -420,8 +421,8 @@ PY
 #   read   stdin = the script's stdin. Checks the value and prints "<length in bytes>\n<value>"; exit 2 if refused.
 #   config stdin = the value. Prints the curl config line that sends {"data": value} as the body; exit 2 if that
 #          line is longer than every curl reads.
-#   cap    stdin = curl's stdout (the body, "\n", the status). Prints "<status>\n<body>"; exit 3 when the body is
-#          over 1 MiB or no status ends it (the call then counts as HTTP 000).
+#   cap    stdin = curl's stdout (the body, "\n", the status). Prints "<status>\n<body>x" (x: a sentinel); exit 3
+#          when the body is over 1 MiB or no status ends it (the call then counts as HTTP 000).
 #   scrub  stdin = "<token length>\n<token><value length>\n<value><response body>". Prints the body with every copy
 #          of the token, then of the value, replaced, then cut to 300 bytes on one line.
 cat > "$WORK/secret.py" <<'PY'
@@ -478,7 +479,9 @@ elif mode == "cap":
         sys.exit(3)
     if not sep or not re.fullmatch(rb"[0-9]{3}", code):
         sys.exit(3)
-    sys.stdout.buffer.write(code + b"\n" + body)
+    # "x": a sentinel the shell strips, so $(...) keeps the body's trailing newlines (a value that ends in one,
+    # echoed as the body's last bytes, must still match its scrub needle)
+    sys.stdout.buffer.write(code + b"\n" + body + b"x")
 elif mode == "scrub":
     token = inp.read(int(inp.readline()))
     value = inp.read(int(inp.readline()))
