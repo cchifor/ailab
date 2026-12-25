@@ -23,6 +23,7 @@ DNS and GitOps change, is requested by the Workbricks team in their `operator-re
 | OR-11 | VAPs `workbricks-c1-{gateway-attachment,service-exposure,no-sa-token-secrets,scrape-scope,secret-store-scope,operator-owned}`: the paths other controllers would carry outside the cell | `infrastructure/workbricks-c1-operator/cell-admission-guards.yaml` |
 | OR-12 | zot push user `workbricks-ci` (`workbricks/**`, no delete); Actions secrets on `cchifor/workbricks` | `ansible/roles/registry_zot/defaults/main.yml`, `docs/runbooks/registry-cache.md` |
 | OR-13 | Cilium socket LB pinned off | `kubernetes/infra/bootstrap/cilium-values.yaml` |
+| interim | `*.c1.sandbox.chifor.me` reaches `sandbox-router` (`workbricks-c1`, 8080) through the edge proxy: the LAN admin tier only, no public record, cookies dropped both ways, until a cell Gateway replaces it. The cell's default-deny must admit `edge/edge-proxy` (`app.kubernetes.io/name: edge-proxy`) to the router's 8080 | `kubernetes/edge/hostnames.yaml` `sandbox-c1-apps`, `docs/runbooks/edge-ingress.md` § Workbricks Apps |
 
 **Broken since 2026-10-24 (OR-11 deploy key, OR-12 Actions secrets):** `cchifor/workbricks` was recreated, and
 both stayed on the renamed `cchifor/workbricks-old`, so `GitRepository` `workbricks-c1` is `Ready=False`. Fix steps:
@@ -161,7 +162,8 @@ done
 - **Certificates.** `workbricks-c1-certificate-issuer` refuses any Certificate or CertificateRequest
   in a namespace labelled `workbricks/cell=c1` unless it names ClusterIssuer
   `letsencrypt-workbricks-c1` (any creator, cert-manager's shims included). That issuer does not
-  exist yet; public TLS for the cell is planned at Cloudflare's edge, like strive.place.
+  exist yet; public TLS for the cell is planned at Cloudflare's edge, like strive.place. The interim LAN route's
+  certificate, `*.c1.sandbox.chifor.me`, is the edge proxy's (`edge/sandbox-c1`), outside the cell.
 - **Retiring the cell** is explicit: delete its Flux unit, remove its deploy key from
   cchifor/workbricks, export its data, then
   `kubectl delete ns workbricks-c1 workbricks-c1-data workbricks-c1-sandbox`. Removing

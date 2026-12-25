@@ -13,7 +13,7 @@
 #     every default-zone host): a valid pair for another domain is refused, and Caddy keeps the pair it has. (A pod
 #     that STARTS on such a pair serves it from the start, as before: Caddy reads the mount itself; cert-probe's
 #     per-name check is what catches that.)
-#   - every OTHER pair (specpulse-ai). Caddy never reads its mount, which is optional (the Secret may not exist
+#   - every OTHER pair (specpulse-ai, sandbox-c1). Caddy never reads its mount, which is optional (the Secret may not exist
 #     yet). Its site is a file of its own, $SITES_SRC/site-<certificate>.caddy, that reads
 #     $STAGED_DIR/<certificate>.pem; the Caddyfile imports $STAGED_DIR/sites/*.caddy. This loop validates such a
 #     pair ON ITS OWN: it loads and pairs, and it covers EVERY name the zone's site serves (a valid pair for the
@@ -98,7 +98,8 @@ base_names() {
 
 # site_names <certificate>: the names the zone's site serves, from its address line, which render.py writes as
 # `https://<name>:8443, https://<name>:8443 {` (scripts/tests/test_edge_render.py holds it to that); nothing when
-# the site file is missing
+# the site file is missing. A wildcard site's name is the wildcard itself (*.c1.sandbox.chifor.me), so names_ok asks
+# for exactly that name: only a certificate carrying that wildcard covers it, not one for a single label under it.
 site_names() {
 	[ -f "$SITES_SRC/site-$1.caddy" ] || return 0
 	sed -n '/^https:\/\/.* {$/{s/ {$//;s/,/ /g;p;q;}' "$SITES_SRC/site-$1.caddy" | tr ' ' '\n' |
@@ -119,6 +120,9 @@ names_ok() {
 	fi
 	vet="$WORK/vet"
 	rm -rf "$vet" && mkdir -p "$vet" || return 1
+	# no pathname expansion while $names is split below: a site may name a wildcard (*.c1.sandbox.chifor.me), which
+	# must stay that literal name, never a file list; restored before returning
+	set -f
 	sed -n '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/p' "$1" >"$vet/trust.pem"
 	{
 		printf '{\n\tadmin off\n\tauto_https off\n\tpersist_config off\n\tstorage file_system %s/data\n}\n' "$vet"
@@ -153,6 +157,7 @@ names_ok() {
 	kill "$pid" 2>/dev/null
 	wait "$pid" 2>/dev/null
 	rm -rf "$vet"
+	set +f
 	[ -z "$uncovered" ]
 }
 

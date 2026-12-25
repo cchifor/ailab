@@ -58,13 +58,28 @@ HOST_KEYS = {"exposure", "edge", "auth", "authelia_group", "access_gated", "lan_
              "cluster_dns", "zone", "name", "publish", "unavailable_page"}
 REQUIRED_HOST_KEYS = {"exposure", "auth", "access_gated", "lan_dns", "backend", "smoke"}
 BACKEND_KEYS = {"url", "respond", "tls_insecure_skip_verify", "tls_ca", "tls_server_name", "host_header",
-                "forwarded_port", "no_store"}
+                "forwarded_port", "no_store", "strip_cookies"}
 SMOKE_KEYS = {"status", "status_any", "location_contains", "path"}
 ZONE_KEYS = {"cert_dir", "certificate"}
 # A host id: the stable key of a host (Caddy matcher names, dns-records.json keys, OpenTofu resource addresses).
 NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")
 # A zone, or a host's record name inside its zone ("@" is the zone apex): dot-separated DNS labels.
 DNS_NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$")
+# A wildcard record name: `*` as the leftmost label, then DNS labels or nothing (`*.c1` in sandbox.chifor.me is
+# *.c1.sandbox.chifor.me). It matches exactly one label in that place, as Caddy's host matcher, a certificate's SAN and
+# a resolver's wildcard record do. Only for a private, unpublished host outside the default zone (validate()).
+WILDCARD_NAME_RE = re.compile(r"^\*(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$")
+# The label that stands in for a wildcard's `*` wherever a client must send one concrete name: the LAN smoke and the
+# cert-probe (probe_name()). The backend behind a wildcard answers it as any other unknown label.
+PROBE_LABEL = "edge-smoke"
+# Domains where every host, at the domain or any name under it, strips cookies both ways (backend strip_cookies) and
+# stays private and unpublished: the Workbricks apps domain, where no cookie may reach a server (Workbricks decision
+# 0012; sandbox-router strips them too, the edge repeats the rule). Matched on the resolved name, not the zone, so a
+# zone nested deeper (c2.sandbox.chifor.me) cannot step around it. Never published, private only: these Apps share
+# chifor.me's registrable domain with the admin services, where browser script on an App page could read and set
+# chifor.me cookies. The owner accepted that for the LAN only (Workbricks decision 0073, the standard's accepted
+# risks); this refusal is its guard until a dedicated registrable domain with its public-suffix entry exists.
+COOKIELESS_DOMAINS = {"sandbox.chifor.me"}
 # A smoke path: an origin-form target with no spaces or quotes.
 SMOKE_PATH_RE = re.compile(r"^/[A-Za-z0-9._~!$&'()*+,;=:@%/?-]*$")
 # Names whose edge is the tunnel and nothing else (plans/2026-12-14-specpulse-hosted-signin.md, D7): their only
@@ -169,8 +184,8 @@ def validate(reg: dict) -> list[str]:
         if not isinstance(zone, str) or not DNS_NAME_RE.match(zone) or "." not in zone:
             errors.append(f"{where}: not a DNS zone name")
             continue
-        if any(zone.endswith("." + other) for other in zones if isinstance(other, str)):
-            errors.append(f"{where}: nested inside another zone (a record name would be ambiguous)")
+        # A zone may nest inside another (sandbox.chifor.me in chifor.me): every name then belongs to its most
+        # specific zone, which the host checks below enforce, so a name has one zone, one site and one certificate.
         if not isinstance(z, dict) or set(z) != ZONE_KEYS:
             errors.append(f"{where}: exactly {{cert_dir, certificate}}")
             continue
@@ -243,6 +258,7 @@ def validate(reg: dict) -> list[str]:
     if not isinstance(hosts, dict) or not hosts:
         return errors + ["hosts: empty or not a mapping"]
     seen_fqdns: dict[str, str] = {}
+    wildcards: dict[str, str] = {}  # a wildcard host's name -> its id
     for name, h in hosts.items():
         where = f"hosts.{name}"
         if not isinstance(name, str) or not NAME_RE.match(name):
@@ -265,16 +281,45 @@ def validate(reg: dict) -> list[str]:
             errors.append(f"{where}.edge: private hosts are never in the tunnel; drop edge")
         host_fqdn = None
         zone_ok = "zone" not in h or (isinstance(h["zone"], str) and h["zone"] in zones)
-        name_ok = "name" not in h or h["name"] == "@" or (isinstance(h["name"], str) and DNS_NAME_RE.match(h["name"]))
+        wildcard = isinstance(h.get("name"), str) and bool(WILDCARD_NAME_RE.match(h["name"]))
+        name_ok = "name" not in h or h["name"] == "@" or wildcard or (isinstance(h["name"], str)
+                                                                    and DNS_NAME_RE.match(h["name"]))
         if not zone_ok:
             errors.append(f"{where}.zone: {h['zone']!r} is not in zones")
         if not name_ok:
-            errors.append(f"{where}.name: @ (the zone apex) or dot-separated DNS labels")
+            errors.append(f"{where}.name: @ (the zone apex) or dot-separated DNS labels (a leftmost * for a wildcard)")
         if zone_ok and name_ok:
-            host_fqdn = fqdn(reg, name)
+            host_fqdn, host_zone = fqdn(reg, name), zone_of(reg, name)
             if host_fqdn in seen_fqdns:
                 errors.append(f"{where}: {host_fqdn} is also hosts.{seen_fqdns[host_fqdn]} (one host per name)")
             seen_fqdns.setdefault(host_fqdn, name)
+            # every name belongs to its most specific registry zone: one site, one certificate
+            inner = [z for z in zones if isinstance(z, str) and z != host_zone and z.endswith("." + host_zone)
+                     and (host_fqdn == z or host_fqdn.endswith("." + z))]
+            if inner:
+                errors.append(f"{where}: {host_fqdn} is inside zone {max(inner, key=len)}, a more specific registry "
+                              "zone: give the host that zone")
+            for domain in sorted(d for d in COOKIELESS_DOMAINS if host_fqdn == d or host_fqdn.endswith("." + d)):
+                if not (isinstance(h["backend"], dict) and h["backend"].get("strip_cookies") is True):
+                    errors.append(f"{where}: {host_fqdn} is under {domain}, so it needs backend strip_cookies: true "
+                                  "(no cookie reaches a server on the Workbricks apps domain, decision 0012)")
+                if h["exposure"] != "private" or h.get("publish") is not False:
+                    errors.append(f"{where}: {host_fqdn} is under {domain}, so it must be private with publish: false "
+                                  "(the Apps share chifor.me's registrable domain until they have one of their own)")
+            if wildcard:
+                wildcards[host_fqdn] = name
+                # A wildcard serves every label in its place, so only the narrowest shape is allowed: the admin tier
+                # on the direct listener (never the tunnel), no public record (a published wildcard would resolve
+                # every name under it on the internet), outside the default zone (its site is the catch-all, and its
+                # base pair, *.chifor.me, cannot cover a wildcard below it, so the reloader would refuse every
+                # renewal), and never shadowing another host (checked after this loop).
+                if h["exposure"] != "private":
+                    errors.append(f"{where}: a wildcard name is only for a private host")
+                if h.get("publish") is not False:
+                    errors.append(f"{where}: a wildcard host needs publish: false (no Cloudflare record)")
+                if host_zone == reg["zone"]:
+                    errors.append(f"{where}: a wildcard host may not be in the default zone {reg['zone']} (its site is "
+                                  "the catch-all, and its base pair cannot cover a wildcard below it)")
             if host_fqdn == reg["direct_target"]:
                 errors.append(f"{where}: {host_fqdn} is the direct_target, whose A record the gateway's DDNS owns")
             if host_fqdn in TUNNEL_ONLY and (h["exposure"] != "public" or h.get("edge") != "tunnel"):
@@ -352,6 +397,10 @@ def validate(reg: dict) -> list[str]:
                 errors.append(f"{where}.backend.forwarded_port: needs an upstream url")
             if "no_store" in b and not isinstance(b["no_store"], bool):
                 errors.append(f"{where}.backend.no_store: must be a bool, not {b['no_store']!r}")
+            if "strip_cookies" in b and not isinstance(b["strip_cookies"], bool):
+                errors.append(f"{where}.backend.strip_cookies: must be a bool, not {b['strip_cookies']!r}")
+            if b.get("strip_cookies") and "respond" in b:
+                errors.append(f"{where}.backend.strip_cookies: needs an upstream url")
             for k in ("tls_ca", "tls_server_name", "host_header"):
                 if k in b and not (isinstance(b[k], str) and SAFE_TOKEN.match(b[k])):
                     errors.append(f"{where}.backend.{k}: {b[k]!r} is not a plain token")
@@ -404,7 +453,21 @@ def validate(reg: dict) -> list[str]:
                 paths.append(s.get("path", "/"))
         if len(set(paths)) != len(paths):
             errors.append(f"{where}.smoke: one outcome per path")
+    # A wildcard never shadows another host: refused, not ordered, so no name depends on which handler comes first or
+    # on which site's certificate Caddy picks by SNI.
+    for other, oid in sorted(seen_fqdns.items()):
+        for wname, wid in sorted(wildcards.items()):
+            if covered(wname, other):
+                errors.append(f"hosts.{oid}: {other} is covered by the wildcard hosts.{wid} ({wname}): a wildcard "
+                              "may not shadow another host")
     return errors
+
+
+def covered(wildcard: str, name: str) -> bool:
+    """Does `wildcard` (`*.<suffix>`) match `name`? Exactly one concrete label in place of the `*`, as Caddy, a
+    certificate and a resolver match it; a wildcard name (itself included) is never covered."""
+    head, _, suffix = name.partition(".")
+    return bool(suffix) and head not in ("", "*") and "." + suffix == wildcard[1:]
 
 
 def _ok_cidr(c) -> bool:
@@ -480,6 +543,18 @@ def fqdn(reg: dict, name: str) -> str:
     return zone if label == "@" else f"{label}.{zone}"
 
 
+def is_wildcard(reg: dict, name: str) -> bool:
+    """A host whose name is a wildcard (`*` or `*.<labels>`): it serves every single label in that place."""
+    return fqdn(reg, name).startswith("*.")
+
+
+def probe_name(reg: dict, name: str) -> str:
+    """The one concrete name a client sends for the host: its name, or for a wildcard that name with PROBE_LABEL in
+    place of the `*` (the smoke and the cert-probe cannot send a wildcard)."""
+    host = fqdn(reg, name)
+    return PROBE_LABEL + host[1:] if host.startswith("*.") else host
+
+
 def published(reg: dict, name: str) -> bool:
     """publish (default true): false keeps a host out of Cloudflare DNS and off the tunnel listener."""
     return reg["hosts"][name].get("publish", True)
@@ -497,13 +572,15 @@ def connector_route_problems(reg: dict, ingress: list) -> list[str]:
     unpublished name with a fixed status, or send it to the proxy's tunnel listener (TUNNEL_LISTENER), which
     refuses it; anything else is a problem. A rule covers a name as cloudflared matches it: by its exact hostname
     (case and a trailing dot ignored), by a `*.` wildcard over it (any depth), or as a catch-all, which cloudflared
-    makes of a rule with no hostname, an empty one or `*`."""
+    makes of a rule with no hostname, an empty one or `*`. An unpublished wildcard host is also covered by a rule for
+    any one name it serves."""
     def covers(pattern, name):
         pattern = "" if pattern is None else str(pattern).strip().lower().rstrip(".")
         name = name.lower().rstrip(".")
         if pattern in ("", "*"):
             return True
-        return name == pattern or (pattern.startswith("*.") and name.endswith(pattern[1:]))
+        return (name == pattern or (pattern.startswith("*.") and name.endswith(pattern[1:]))
+                or (name.startswith("*.") and covered(name, pattern)))
 
     unpublished = sorted(fqdn(reg, n) for n in reg["hosts"] if not published(reg, n))
     problems = []
@@ -584,7 +661,7 @@ def render_dns(reg: dict, registry_text: str) -> str:
 
 
 def render_lan_hosts(reg: dict) -> str:
-    """The names a LAN client resolves to the VIP: every host with lan_dns, the same set the gateway resolver
+    """The names a LAN client resolves to the VIP: every host with lan_dns but a wildcard, the set the gateway resolver
     serves (scripts/edge/gateway.py). For LAN machines that do NOT use the gateway resolver (the CI runners
     keep public resolvers, ansible/roles/gitea_runner/files/20-ci-resilient-dns.conf), so their calls reach
     the edge directly instead of through Cloudflare, whose origin timeout cuts long non-streaming calls
@@ -597,7 +674,9 @@ def render_lan_hosts(reg: dict) -> str:
     doc = {
         "_generated": "by scripts/edge/render.py from kubernetes/edge/hostnames.yaml; do not edit, run `just edge-render`",
         "vip": reg["vip"],
-        "hosts": names(lambda h: h["lan_dns"]),
+        # not the wildcard hosts: the runner role writes these into /etc/hosts, which has no wildcards (the gateway
+        # resolver serves their wildcard record itself)
+        "hosts": sorted(fqdn(reg, n) for n, h in reg["hosts"].items() if h["lan_dns"] and not is_wildcard(reg, n)),
         "cluster_hosts": names(lambda h: h.get("cluster_dns")),
         "cluster_access_hosts": names(lambda h: h.get("cluster_access")),
     }
@@ -631,6 +710,11 @@ def _proxy(url, backend, profile, indent):
     if profile:
         target = profile["echo"]
     lines = [f"{pad}reverse_proxy {target} {{", f"{pad}\timport edge_upstream"]
+    if backend.get("strip_cookies"):
+        # no cookie reaches the upstream, and none it sets reaches the browser (COOKIELESS_DOMAINS); the host's own
+        # `header -Set-Cookie` (_host_body) also covers a 101, which header_down does not
+        lines.append(f"{pad}\theader_up -Cookie")
+        lines.append(f"{pad}\theader_down -Set-Cookie")
     if backend.get("forwarded_port"):
         # the public port, which both listeners stand for (the VIP's 443, Cloudflare's 443); the client's own
         # X-Forwarded-* were removed before routing, so this is the only value the backend sees
@@ -796,6 +880,11 @@ def _host_body(reg, name, listener, profile):
     #    these hosts' static assets.
     if b.get("no_store"):
         add('\t\t\t\theader >Cache-Control "no-store"')
+    # 0b. strip_cookies: no Set-Cookie leaves for the client on any answer of the host. A deletion is deferred until the
+    #     response head is written, so it also covers a 101 Switching Protocols, which reverse_proxy hands to its upgrade
+    #     path before its own header_down runs (measured: scripts/tests/edge_runtime.py apps-upgrade)
+    if b.get("strip_cookies"):
+        add("\t\t\t\theader -Set-Cookie")
     # 1. who may reach the host at all on this listener: admin surfaces (private hosts, Access-gated
     #    hosts still in the tunnel) the admin tier; other tunnel-mode hosts the LAN tier
     if listener == "direct" and (mode == "private" or (mode == "tunnel" and h["access_gated"])):
@@ -828,7 +917,8 @@ def _host_body(reg, name, listener, profile):
                 add("\t\t\t\t\trespond 404")  # answered here, never proxied
             else:
                 url = b["url"] if r["to"] == "default" else r["to"]
-                be = b if r["to"] == "default" else {"url": url}
+                # strip_cookies is the host's rule: it holds on every upstream the host's routes name
+                be = b if r["to"] == "default" else {"url": url, "strip_cookies": bool(b.get("strip_cookies"))}
                 out.extend(_window(h, name, 5))
                 out.extend(_proxy(url, be, profile, 5))
             add("\t\t\t\t}")

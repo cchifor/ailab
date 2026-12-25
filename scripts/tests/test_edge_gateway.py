@@ -187,6 +187,31 @@ class Planning(Base):
         self.assertEqual([(o["action"], o["key"]) for o in plan["ops"]],
                          [("create", "edge-vip.lan"), ("create", "router.chifor.me")])
 
+    def test_a_wildcard_host_gets_one_wildcard_cname(self):
+        # *.c1.sandbox.chifor.me (registry sandbox-c1-apps): one local CNAME keyed by the wildcard name, to the VIP's
+        # local name, after that name's A record; owned, idempotent, and removed like any other
+        self.lan_dns("sandbox-c1-apps")
+        self.assertEqual(gateway.desired_dns(self.reg, self.g),
+                         {"edge-vip.lan": ("A", "192.168.0.51"), "*.c1.sandbox.chifor.me": ("CNAME", "edge-vip.lan")})
+        plan = self.plan()
+        self.assertEqual(plan["errors"], [])
+        self.assertEqual([(o["action"], o["key"]) for o in plan["ops"]],
+                         [("create", "edge-vip.lan"), ("create", "*.c1.sandbox.chifor.me")])
+        self.apply(plan)
+        rec = {r["key"]: r for r in self.api.inv["static_dns"]}["*.c1.sandbox.chifor.me"]
+        self.assertEqual((rec["record_type"], rec["value"], rec["ttl"], rec["enabled"]), ("CNAME", "edge-vip.lan", 60, True))
+        self.assertIn("*.c1.sandbox.chifor.me", self.state["static_dns"])
+        self.assertEqual(self.plan()["ops"], [])
+        # an unowned record on the same wildcard key is a collision, as for any name
+        self.lan_dns("sandbox-c1-apps", on=False)
+        self.apply(self.plan())
+        self.assertEqual(self.state["static_dns"], {})
+        self.api.inv["static_dns"].append({"_id": "dns-w", "key": "*.c1.sandbox.chifor.me", "value": "10.0.0.1",
+                                           "record_type": "A", "enabled": True, "ttl": 0})
+        self.lan_dns("sandbox-c1-apps")
+        self.assertIn("DNS record *.c1.sandbox.chifor.me exists and is not ours: inspect it, then --adopt "
+                      "*.c1.sandbox.chifor.me", self.plan()["errors"])
+
     def test_unowned_record_in_the_way_aborts_then_adopt(self):
         self.api.inv["static_dns"].append({"_id": "dns-x", "key": "router.chifor.me", "value": "10.0.0.1",
                                            "record_type": "A", "enabled": True, "ttl": 0})
