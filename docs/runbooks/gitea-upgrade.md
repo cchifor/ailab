@@ -14,7 +14,8 @@ written for 1.26.1 → 1.27.3 (chart 12.6.0 → 12.7.0, 2026-11-08); the plan an
   The Job that makes the key of the merges runs the same image, by tag and digest:
   `kubernetes/apps/apps/gitea/merge-key/merge-key.yaml`. The change that upgrades Gitea moves both. The digest is the one of the
   index, the first `Digest:` line of `docker buildx imagetools inspect docker.gitea.com/gitea:<version>-rootless`.
-  `scripts/tests/test_gitea_merge_key.py` fails when the two tags differ. It cannot see a digest that stayed behind.
+  `scripts/tests/test_gitea_merge_key.py` fails when the two tags differ, and `scripts/tests/test-gitea-merge-signing.sh` when the
+  digest is not the one that the registry gives for the tag: a wrong one, or one that stayed behind.
 - **The key of the merges comes first.** Helm changes nothing of the forge while Secret `gitea-merge-key` has no fingerprint
   (HelmRelease `gitea` says `ValuesError`). So look before you freeze anything, and start no upgrade without it:
   `kubectl -n gitea get secret gitea-merge-key -o jsonpath='{.data.fingerprint}' | wc -c` is 56 with a key and 0 without one.
