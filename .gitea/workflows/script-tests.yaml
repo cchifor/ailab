@@ -65,13 +65,15 @@ jobs:
           fi
           "$PY" --version
 
-          # Side by side: one after the other, in one process, the modules took 31 to 45 minutes in December 2026, and
-          # three of them, `slow`, take five each and only wait. A runner has 8 processors and one job at a time.
-          # `alone` make files in this checkout, which others list and walk through: they run before them.
-          # A module that fails, is killed or has no test is red, and the others still run (test_script_tests_workflow.py).
-          alone="test_relay_candidate_journal test_relay_researcher_agent_pin"
-          slow="test_pi_owner_phase_a test_pi_owner_phase_b test_pi_owner_finalization"
-          logs=$(mktemp -d) rest="" red=0 modules=0 ended=0 tests=0
+          # Side by side: one after the other, in one process, the modules took 31 to 45 minutes in December 2026. A runner
+          # has 8 processors and one job at a time. A module that fails, is killed or has no test is red, and the others
+          # still run (test_script_tests_workflow.py).
+          # `alone` run before the others, with nothing beside them: the first two make files in this checkout, which others
+          # list and walk through, and the third gives real writes to the disk 1.5 seconds (owner-finalization.test.cjs).
+          # `slow` begin first of the others: ten and five minutes, nearly all of it waiting for real lease timers.
+          alone="test_relay_candidate_journal test_relay_researcher_agent_pin test_pi_owner_finalization"
+          slow="test_pi_owner_phase_a test_pi_owner_phase_b"
+          logs=$(mktemp -d) rest="" red=0 modules=0 tests=0
           for file in $(ls -S scripts/tests/test_*.py); do  # the biggest first, so that none of them is the last to begin
             module=$(basename "$file" .py) modules=$((modules + 1))
             case " $alone $slow " in *" $module "*) ;; *) rest="$rest $module" ;; esac
@@ -88,12 +90,12 @@ jobs:
             [ -e "$log" ] || continue
             printf '\n=== %s\n' "${log##*/}"
             cat "$log"
-            case "$log" in "$logs"/test_*) ;; *) ended=$((ended + 1)) ;; esac
             tests=$((tests + $(awk '/^Ran [0-9]+ tests? in /{n = $2} END {print n + 0}' "$log")))
           done
-          printf '\n%s tests in %s of %s modules\n' "$tests" "$ended" "$modules"
-          [ "$ended" = "$modules" ] || red=1
-          (cd "$logs" && ls | sed -n 's/^FAILED\./FAILED: /p')
+          printf '\n%s tests in %s modules\n' "$tests" "$modules"
+          for module in $alone $slow $rest; do  # also one that never began, or whose shell was killed
+            [ -e "$logs/ok.$module" ] || { echo "NOT OK: $module"; red=1; }
+          done
           rm -r "$logs"
           exit "$red"
 

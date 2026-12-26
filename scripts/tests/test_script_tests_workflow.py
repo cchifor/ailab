@@ -66,7 +66,8 @@ class Names(unittest.TestCase):
         """Others list the checkout and walk through it: a file that goes away meanwhile fails them now and then."""
         makes = re.compile(r"(?:TemporaryDirectory|NamedTemporaryFile|mkdtemp|mkstemp)\([^)]*\bdir=(?:str\()?(?:ROOT|REPO|HERE)\b")
         found = {path.stem for path in (ROOT / "scripts/tests").glob("test_*.py") if makes.search(path.read_text(encoding="utf-8"))}
-        self.assertEqual(found, set(named("alone")))
+        self.assertLessEqual(found, set(named("alone")))
+        self.assertTrue(found, "the pattern finds none any more")
 
 
 @unittest.skipIf(os.name == "nt" or not all(map(shutil.which, ("bash", "xargs", "awk"))), "needs bash, xargs and awk")
@@ -101,7 +102,7 @@ class Step(unittest.TestCase):
         modules = sorted(path.stem for path in (self.checkout / "scripts/tests").glob("test_*.py"))
         self.assertEqual(sorted(re.findall(r"(?m)^ok (\S+) \d+s$", out)), modules, "one line for each, with its time")
         tests = len(named("alone")) + 2 * len(named("slow")) + 2 * 8
-        self.assertEqual(out.splitlines()[-1], f"{tests} tests in {len(modules)} of {len(modules)} modules")
+        self.assertEqual(out.splitlines()[-1], f"{tests} tests in {len(modules)} modules")
 
     def test_a_module_without_a_good_end_makes_the_step_red_and_the_others_still_run(self):
         self.module("test_zz_good", GOOD)
@@ -115,7 +116,15 @@ class Step(unittest.TestCase):
                 log = out.partition("\n=== FAILED.test_red\n")[2]
                 self.assertIn(said, log)
                 self.assertNotIn("\n=== ", log, "the log of what failed is the last one")
-                self.assertEqual(out.splitlines()[-1], "FAILED: test_red")
+                self.assertEqual(out.splitlines()[-1], "NOT OK: test_red")
+
+    def test_a_module_whose_shell_is_killed_too_is_named_with_every_one_that_never_began(self):
+        """As when the machine runs out of memory: xargs then begins no other module."""
+        module = named("alone")[0]
+        self.module(module, CASE + "    def test_one(self):\n        os.kill(os.getppid(), signal.SIGKILL)\n")
+        code, out = self.run_step()
+        self.assertEqual(code, 1, out)
+        self.assertEqual(re.findall(r"(?m)^NOT OK: (\S+)$", out), named("alone"))
 
     def test_nothing_runs_beside_a_module_that_makes_files_in_the_checkout(self):
         for number in range(2):
