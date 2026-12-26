@@ -304,7 +304,8 @@ db verify --unwritten --to postgresql://db.invalid:5432/specpulse?user=specpulse
 WANTED
 if [ -n "$REALM" ]; then
   sed -i "/--for-import/a checks mark
-    /^db /s/\$/ --tenant $REALM:1/" "$WORK/wanted"
+    /^db /s/\$/ --tenant $REALM:1/
+    /^db open /s/\$/ --moved-from DATA\/specpulse.db/" "$WORK/wanted"
 fi
 grep -v '^checks digest$' "$ST/argv" | sed "s|$(D)/specpulse.db|COPY|; s|$ST/data/$FILE|DATA/specpulse.db|; s|$ST/data|DATA|; s|$ST/run|RUN|; s|--now [^ ]*|--now NOW|" > "$ST/found"
 diff "$WORK/wanted" "$ST/found" || no "the commands or their order are others"

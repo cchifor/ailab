@@ -822,7 +822,8 @@ class Around(unittest.TestCase):
         self.assertEqual(noted - set(found), set(), "recorded, and no difference any more")
 
     def test_the_comparison_waits_for_no_session_of_the_site_and_flux_orders_it(self):
-        """The one difference of the two scripts that is not the mark. The private site's `compare` first waits for a
+        """The one difference of the two scripts that is neither the mark nor `--moved-from`, which a workspace's
+        database is not opened without. The private site's `compare` first waits for a
         session of the site's server. The hosted service holds none between its looks, so this copy has no such wait,
         and Flux stands in its place: the Jobs' layer comes after the site's, which waits for its pod."""
         if not PRIVATE.exists():
@@ -837,9 +838,9 @@ class Around(unittest.TestCase):
         self.assertEqual(gone[1:], ["  STEP=site\n", '  whole "$SITE_WAIT" SITE_WAIT\n', wait])
         self.assertTrue(gone[0].startswith("  # "))  # with the comment that explained it,
         self.assertTrue(all(line.startswith("+  # ") for line in place.splitlines() if line.startswith("+")))  # for another
-        for other in places.values():  # and every other difference is the mark
+        for other in places.values():  # and every other difference is the mark, or the old file that `db open` is told
             if other != place:
-                self.assertRegex(other, "TENANT|tenant|UNMARKED", other)
+                self.assertRegex(other, "TENANT|tenant|UNMARKED|--moved-from", other)
         [unit] = [doc for doc in load(FLUX) if doc["metadata"]["name"] == "specpulse-hosted-move"]
         self.assertIn({"name": "specpulse-hosted-app"}, unit["spec"]["dependsOn"])
         [site] = [doc for doc in load(FLUX.with_name("specpulse-hosted.yaml")) if doc["metadata"]["name"] == "specpulse-hosted-app"]

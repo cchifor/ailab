@@ -123,6 +123,27 @@ and the way out:
   out is RESUME after its gate line, or the page on again by a new commit.
 - **Step 2 of a way back before `BACK_OK`:** "What to merge when", below its table.
 
+### The conditions of the release's gate
+
+The gate of the release that brought PostgreSQL (application pull request #243) left three conditions for a move. The
+operator checks each before its step:
+
+1. **Every step that runs the product's `migrate --for-import`, `db export`, `db verify` or `db open` against the
+   cluster sets `PGSSLMODE=verify-full`.** There is one such step, the Job `specpulse-hosted-move-r1`: its
+   `move-job.yaml` sets `PGSSLMODE` to `verify-full` and `PGSSLROOTCERT` to the CA's certificate, and the script's look
+   at the target (`checks.py`, the check `tls`) refuses a session whose `sslmode` is not `verify-full`. The release that
+   is pinned here refuses it in the product too: these commands end with exit 2, before they connect, for a server on
+   another host unless `PGSSLMODE` is `verify-full`. Nobody runs them by hand.
+2. **The product itself makes the mark of a moved workspace.** The move opens the database with `db open --tenant ..
+   --moved-from <the workspace's app.db>`: before it connects, the product makes the directory `before-postgresql`
+   beside the file, by which the site tells a moved workspace from a new one, and with `--tenant` it opens no loaded
+   database without the option. The directory is there earlier too (the copy off the volume and the Jobs' lock are
+   kept in it), which changes nothing while `app.db` is in its place. An image without this option fails the move at
+   its step `open` (`MOVE_FAILED step=open`), with the old file untouched: BACK BEFORE SWITCH.
+3. **One operator runs the cutover, and nobody changes a grant on the target from the merge of MOVE until
+   `MOVE_OK`**: no `GRANT` or `REVOKE`, no change of a role or of the server's `Database` and role objects, by hand or
+   by a pull request. The product's `db open` reads the rights once and does not hold them to its commit.
+
 ## The rehearsal: one copy restored, once
 
 **Required before the day is set, on the final stack.** That a copy was uploaded does not prove that its format restores.
@@ -628,8 +649,9 @@ keeps it off the node of the site's pod (`back-job.yaml`, `podAntiAffinity` by `
 keeps it off every other node. It waits unscheduled; set back to 0 replicas in time it runs, and after the Job's
 deadline of 30 minutes there is no pod and no last line, and the way back is the same Job with the next number. A back
 pod that has the volume already goes on. No init container holds this site's pod back, as one does at the private
-site: the site starts, and refuses the workspace, because the application makes no file beside `before-postgresql/`;
-it opens it after `BACK_OK`. Before RESUME nothing is lost (`LOSS 0`). After it the
+site: the site starts, and once the old file was set aside it refuses the workspace, because the application makes no
+file beside `before-postgresql/`; it opens it after `BACK_OK`. While the old file is still in its place (a move that
+failed before its last step) the site opens that file, in which work is stopped until the Job has lifted the stop. Before RESUME nothing is lost (`LOSS 0`). After it the
 Job refuses with `BACK_FAILED step=loss exit=3` until a pull request names the number as `ACCEPT_LOSS`: the owner
 decides. **Step 3** empties the maintenance page again: a new commit, never a revert. The site is not back for its
 customers before it. **The target database stays as the move left it**: neither way back empties or removes it.

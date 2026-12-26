@@ -455,7 +455,9 @@ do_open() {
     say "the database is open already"
     return
   fi
-  must specpulse db open --to "$T" --standbys 0 --others-removed "${OWNER[@]}"
+  # The product makes the directory by which the web knows a moved workspace, beside the old file and before it
+  # admits anybody; with a workspace's mark it opens no loaded database without being told the file.
+  must specpulse db open --to "$T" --standbys 0 --others-removed "${OWNER[@]}" --moved-from "$LIVE"
 }
 
 # The digest of what a command prints, and never the output: it holds the site's data. What it says on stderr could too,
