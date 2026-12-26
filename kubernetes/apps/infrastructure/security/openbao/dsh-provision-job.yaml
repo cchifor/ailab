@@ -9,7 +9,8 @@
 # the per-worker policies.
 #
 # AUTH: the openbao-breakglass-token Secret, for the same reason devworker-provision-job.yaml needs
-# it -- the scoped provisioner token cannot write policies. `optional: false` so an absent Secret
+# it -- the scoped provisioner token cannot write policies or auth roles. This Job never logs in through
+# role af-app-dsh, so it can create that role. `optional: false` so an absent Secret
 # turns this Job red rather than skipping silently.
 #
 # THE OWNERSHIP CONTRACT, stated because it cuts both ways:
@@ -22,10 +23,10 @@
 #     touches it again. Every field after that belongs to the operator, which is the entire point of
 #     the feature: adding a credential in OpenBao must reach dsh with no per-machine step, so a git
 #     seed here would defeat it.
-#   * IT DOES NOT OWN THE AUTH ROLE. auth/kubernetes/role/af-app-dsh is ASSERTED, never written.
-#     Rewriting it risks silently narrowing settings this file does not know about -- the live role
-#     carries alias_name_source, token_ttl and a token_policies list, and a role bound to the right
-#     ServiceAccount but carrying the wrong policies authenticates fine and then reads nothing.
+#   * THE AUTH ROLE IS CREATED WHEN ABSENT, AND OTHERWISE ONLY COMPARED. A ceremony made
+#     auth/kubernetes/role/af-app-dsh by hand, so a wipe lost it. A role that exists is never
+#     written: if it differs from the form in this file the Job refuses, before it writes anything. A
+#     role DELETED by hand in an incident comes back on the next run, so suspend this Job first.
 #   * REMOVING THIS FILE FROM GIT DOES NOT UNDO ITS WRITES. Rollback has to address the OpenBao
 #     objects explicitly.
 #
@@ -53,6 +54,9 @@ data:
 
     POLICY=af-app-dsh
     ROLE=auth/kubernetes/role/af-app-dsh
+    # Who may log in: the ServiceAccount of SecretStore dsh-store (kubernetes/apps/apps/dsh/openbao-eso.yaml).
+    ESO_SA=dsh-eso
+    ESO_NS=dsh
     KV_PATH=dsh/credentials
     # A non-secret marker whose only job is to make the path exist and to prove the pipeline
     # end-to-end. The NAME must satisfy the credential seam's reference grammar
@@ -80,7 +84,7 @@ data:
     # neither hole -- any difference at all, in paths or capabilities or both, stops the Job.
     #
     # BASELINE is the policy exactly as the 2026-09-07 breakglass ceremony left it, captured from
-    # the live vault. DESIRED is what section 2 writes. Before the first run the live policy is
+    # the live vault. DESIRED is what section 3 writes. Before the first run the live policy is
     # BASELINE; after it, DESIRED; anything else is drift this file has not reviewed.
     BASELINE='path"af/data/estate/litellm"{capabilities=["read"]}path"af/metadata/estate/litellm"{capabilities=["read","list"]}'
     DESIRED='path"af/data/estate/litellm"{capabilities=["read"]}path"af/metadata/estate/litellm"{capabilities=["read","list"]}path"af/data/dsh/credentials"{capabilities=["read"]}'
@@ -113,7 +117,82 @@ data:
       echo "policy $POLICY absent (fresh vault?); creating it"
     fi
 
-    # ---- 2. The policy ------------------------------------------------------------------------
+    # The same rule for the auth role: one that exists must have the form section 2 creates.
+    # role_differs prints the names of the fields that do not (nothing = all match). It looks in the
+    # role's JSON, whitespace stripped, because an EMPTY audience is absent from the output and
+    # `bao read -field=audience` then fails (measured against openbao 2.6.6). Lists are compared whole:
+    # a role with a second policy, ServiceAccount or namespace differs.
+    role_differs() {
+      doc="$(printf '%s' "$1" | tr -d '[:space:]')"
+      for want in "\"bound_service_account_names\":[\"$ESO_SA\"]" \
+        "\"bound_service_account_namespaces\":[\"$ESO_NS\"]" \
+        '"bound_service_account_namespace_selector":""' \
+        '"token_bound_cidrs":[]' \
+        "\"token_policies\":[\"$POLICY\"]" \
+        '"token_ttl":3600,' \
+        '"alias_name_source":"serviceaccount_uid"'; do
+        case "$doc" in
+          *"$want"*) ;;
+          *) echo "${want%%:*}" ;;
+        esac
+      done
+      case "$doc" in
+        *'"audience":""'*) ;;
+        *'"audience":'*) echo '"audience"' ;;
+      esac
+    }
+
+    # Only the CLI's own "No value found" means absent. Every other failure stops the Job.
+    if role_json="$(bao read -format=json "$ROLE" 2>&1)"; then
+      role_absent=0
+      diff="$(role_differs "$role_json")"
+      [ -z "$diff" ] || {
+        echo "$role_json" >&2
+        echo "REFUSING: $ROLE differs from the reviewed form in:" $diff >&2
+        echo "Something changed it outside git. Reconcile dsh-provision-job.yaml with the role printed" >&2
+        echo "above before letting this Job run again. Nothing was written." >&2
+        exit 1
+      }
+      echo "$ROLE has the reviewed form; left as it is"
+    else
+      case "$role_json" in
+        *"No value found at $ROLE"*) role_absent=1 ;;
+        *)
+          echo "cannot read $ROLE; aborting rather than writing blind: $role_json" >&2
+          exit 1
+          ;;
+      esac
+      echo "$ROLE absent (fresh vault?); section 2 creates it"
+    fi
+
+    # ---- 2. The auth role, created ONLY WHEN ABSENT -------------------------------------------
+    # The live role's form, read back 2026-09-19 (ADR 0026 work) and until now a hand step of
+    # docs/runbooks/openbao-recovery.md. A role's NAME does not attach the same-named policy:
+    # token_policies does. The empty fields are spelled out because each
+    # decides who may log in. A live role never gets here: section 1 compared it, and it stays as it is.
+    if [ "$role_absent" = 1 ]; then
+      bao write "$ROLE" \
+        bound_service_account_names="$ESO_SA" \
+        bound_service_account_namespaces="$ESO_NS" \
+        bound_service_account_namespace_selector="" \
+        audience="" \
+        token_bound_cidrs="" \
+        token_policies="$POLICY" \
+        token_ttl=1h \
+        alias_name_source=serviceaccount_uid
+      role_json="$(bao read -format=json "$ROLE")" || {
+        echo "cannot read back $ROLE after writing; aborting" >&2
+        exit 1
+      }
+      diff="$(role_differs "$role_json")"
+      [ -z "$diff" ] || {
+        echo "$ROLE is not as written, in:" $diff >&2
+        exit 1
+      }
+      echo "$ROLE created: $ESO_SA@$ESO_NS carries $POLICY"
+    fi
+
+    # ---- 3. The policy ------------------------------------------------------------------------
     # af/data/dsh/credentials carries `read` ONLY. No metadata grant: ESO's `dataFrom.extract`
     # reads the KV-v2 DATA endpoint and does not enumerate paths or fetch metadata (that is the
     # `find` / metadataPolicy:Fetch branch, which this ExternalSecret does not use). The
@@ -135,22 +214,6 @@ data:
       exit 1
     }
     echo "policy $POLICY written and verified"
-
-    # ---- 3. The auth role is ASSERTED, not written --------------------------------------------
-    # A role's NAME does not attach the same-named policy: token_policies does. Assert both the
-    # role's existence and that it actually carries this policy, then leave it alone.
-    #
-    # EXACT LIST-ELEMENT MATCH, not a substring. `grep -q "$POLICY"` would accept a role carrying
-    # only `af-app-dsh-ro`, which authenticates fine and then cannot read anything this Job grants.
-    # `grep -w` does NOT fix it either -- `-` is not a word constituent, so af-app-dsh-ro still
-    # matches; verified. The field prints a bracketed, space-separated list on ONE line with no
-    # trailing newline (`[af-app-dsh]`), so it is unwrapped into lines before an anchored match.
-    bao read -field=token_policies "$ROLE" 2>/dev/null | tr -d '[]' | tr ' ' '\n' | grep -qx "$POLICY" || {
-      echo "$ROLE missing or does not carry policy $POLICY; this Job does not create roles." >&2
-      echo "See kubernetes/apps/apps/dsh/openbao-eso.yaml for the role's expected shape." >&2
-      exit 1
-    }
-    echo "$ROLE present and carries $POLICY"
 
     # ---- 4. Create the KV path, ONCE ----------------------------------------------------------
     # -cas=0 writes only when no version history exists. Once the path exists every later run

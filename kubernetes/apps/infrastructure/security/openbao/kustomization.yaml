@@ -37,9 +37,10 @@ resources:
   - estate-seeds.sops.yaml # SOPS seed values for af/estate/* (proxmox/qnap/cloudflare/... — seed-wins)
   - estate-provision-job.yaml # seeds the af/estate/* operator-credential escrow (breakglass-auth)
   # A FIFTH precedence, and a narrow one: this Job owns policy af-app-dsh OUTRIGHT (bao policy write
-  # replaces), but only CREATES af/dsh/credentials and never writes it again -- the contents are
+  # replaces), but only CREATES its k8s-auth role (it refuses a role that differs) and
+  # af/dsh/credentials, and never writes either again -- the document's contents are
   # operator-owned, because a git seed there would defeat the feature it provisions (ailab #645).
-  - dsh-provision-job.yaml # policy af-app-dsh + af/dsh/credentials bootstrap (breakglass-auth)
+  - dsh-provision-job.yaml # policy + role af-app-dsh, af/dsh/credentials bootstrap (breakglass-auth)
   # A SIXTH, of the same narrow kind (ADR 0026): owns policies af-app-litellm + dsh-codex-publisher
   # and the k8s-auth role af-app-litellm OUTRIGHT, but only CREATES af/litellm/chatgpt (empty
   # CHATGPT_* fields + canary) -- the reviewer host's publisher owns the contents from then on.
