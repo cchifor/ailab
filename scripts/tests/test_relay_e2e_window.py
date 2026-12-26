@@ -1066,7 +1066,7 @@ class DownloadCall(unittest.TestCase):
     def run_until(self, mode, until_in_s):
         """download_archive against a hub in `mode`, with --until until_in_s away; returns rc, out and the seconds
         between --until and the return."""
-        self.c.DOWNLOAD_MIN_START_S = 1
+        self.c.DOWNLOAD_MIN_START_S = 0.1
         hub = ArchiveHub(self.tar, self.gz, mode)
         self.addCleanup(hub.close)
         socks, real = [], self.c._sock_timeout
