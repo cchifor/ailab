@@ -293,13 +293,16 @@ These reads look the same before the change; that is what they are for. **So the
 | --- | --- |
 | `just edge-smoke` from the workstation ends `all passed` | Nothing changed for the admin tier |
 | A CI run that **started after "Live" held** is green | Nothing changed for the LAN tier: the runners fetch from `git` through the edge |
-| The query below, once before the merge and once 15 minutes after "Live": besides the three hosts, no source and no name is new | The edge refuses no device, runner or pod that it served before |
+| The query below, before the merge over `[24h]`, and 15 minutes after "Live" over `[15m]`: besides the three hosts, no source and no name is new | The edge refuses no device, runner or pod that it served before |
 | The firing alerts in Alertmanager, compared with before, at "Live" and again at the end of the window: no new alert | The proxy is healthy, and nothing on a host depended on the edge for the quorum, etcd or the storage |
 
 ```logql
 sum by (request_remote_ip, request_host) (
   count_over_time({namespace="edge", container="caddy"} | json | msg="handled request" | status="403" | size="0" [15m]))
 ```
+
+Refusals are rare: on 2026-12-26 it had no row over 15 minutes and over an hour, and one over 24 hours. So the read before the merge takes 24
+hours; with an empty one nothing can be compared. A 403 with a body is the service's own.
 
 ### Confirmation, from the edge's access log
 
