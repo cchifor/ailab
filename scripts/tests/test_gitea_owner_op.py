@@ -23,12 +23,14 @@ before the script starts. The environment also breaks the real tools (no kubecon
 anything still reached one. The script is NEVER run against the live forge. (One test runs the REAL curl, without
 the script, against a local HTTP server on 127.0.0.1 only, to prove the stdin-secret config line round-trips.)
 """
+import hashlib
 import http.server
 import threading
 import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -47,6 +49,11 @@ REVIEWER_CHECK = os.path.join(PRESETS, "reviewer-onboard-check.ops")
 WB_OUTDATED = os.path.join(PRESETS, "workbricks-main-allow-outdated.ops")
 SP_VERIFY_PG = os.path.join(PRESETS, "specpulse-main-require-verify-pg.ops")
 RELEASE_READ = os.path.join(PRESETS, "reviewer-release-read.ops")
+OLD_REMOVE = os.path.join(PRESETS, "ailab-old-accounts-remove.ops")
+OLD_RESTORE = os.path.join(PRESETS, "ailab-old-accounts-restore.ops")
+OLD_READOUT = os.path.join(PRESETS, "ailab-old-accounts-readout.sql")
+OLD_NINE = ("conductor-bot", "af-reviewer", "agentforge-bootstrap-bot", "agentforge-reviewer-bot", "impl-bot", "ops-bot",
+            "planner-bot", "reviewer-bot", "tester-bot")
 WB_RELEASE_READER = os.path.join(PRESETS, "workbricks-release-reader.ops")
 SECRET_SET = os.path.join(PRESETS, "actions-secret-set.ops")
 SECRET_ARGS = ("--var", "REPO=workbricks", "--var", "SECRET=REGISTRY_PASSWORD")
@@ -605,9 +612,133 @@ class GiteaOwnerOpTest(unittest.TestCase):
         self.assertEqual(self.read("argv.kubectl"), [])
         self.assertEqual(self.read("argv.curl"), [])
 
+    def planned(self, r):
+        """The calls a dry run printed, without their numbers."""
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assert_nothing_called(r, code=0)
+        return [m.group(1) for l in r.stdout.splitlines() for m in [re.match(r"\[[^]]*\]\s+\d+\. (.*)$", l)] if m]
+
+    def test_old_accounts_removal_plans_a_delete_and_a_proof_for_each_of_the_nine(self):
+        # Gitea answers a DELETE with 204 for a name that is no collaborator too, so each one is followed by a GET that must
+        # answer 404. The names stand in the file, not in --var: a wrong or repeated one would pass without a sign.
+        r = self.run_script(OLD_REMOVE, execute=False)
+        path = "/repos/cchifor/ailab/collaborators/"
+        self.assertEqual(self.planned(r), [l for n in OLD_NINE for l in (f"DELETE {path}{n}  no body  expect 204",
+                                                                        f"GET {path}{n}  no body  expect 404")])
+        self.assertIn("18 call(s)", r.stdout)
+        self.assertIn("owner-op-ailab-old-accounts-remove-<utc>-<random>, scopes write:repository\n", r.stdout)
+
+    def test_old_accounts_removal_is_the_file_that_ran(self):
+        # The file is the record of the run on 2026-12-26 at 12:05Z, so it must stay the bytes that ran, comments included.
+        with open(OLD_REMOVE, "rb") as f:
+            self.assertEqual(hashlib.sha256(f.read()).hexdigest(),
+                             "68c423516d65409bf46a6914fc1784938284d30e749e7f5169b10cf9cc9d8952")
+
+    def test_old_accounts_restore_takes_one_of_the_nine_and_no_other_name(self):
+        for n in OLD_NINE:
+            with self.subTest(n):
+                r = self.run_script(OLD_RESTORE, "--var", f"ACCOUNT={n}", execute=False)
+                self.assertEqual(self.planned(r), [f"PUT /repos/cchifor/ailab/collaborators/{n}  body "
+                                                   "ailab-old-accounts-restore.json {permission}  expect 204"])
+        with open(os.path.join(PRESETS, "ailab-old-accounts-restore.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"permission": "write"})
+        # Real accounts of the forge, a near miss and another case: with --execute, and still no token and no PUT.
+        for n in ("renovate-bot", "agentforge-ci-bot", "reviewer-claude", "ops-bot2", "Ops-Bot"):
+            with self.subTest(n):
+                r = self.run_script(OLD_RESTORE, "--var", f"ACCOUNT={n}")
+                self.assert_nothing_called(r)
+                self.assertIn(f"--var ACCOUNT: '{n}' is not one of the values ailab-old-accounts-restore.ops allows", r.stderr)
+
+    def test_old_accounts_readout_says_what_is_left_and_when_it_found_no_repository(self):
+        with open(OLD_READOUT, encoding="utf-8") as f:
+            sql = f.read()
+        code = "\n".join(l for l in sql.splitlines() if not l.startswith("--"))
+        self.assertNotRegex(code.lower(), r"\b(insert|update|delete|alter|drop|create|grant|truncate)\b")
+        # The shipped query itself, on the columns of Gitea's tables it reads. SQLite knows neither PostgreSQL's date
+        # functions nor (before 3.44) concat; the rest of the query means the same in both.
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.create_function("concat", -1, lambda *a: "".join("" if x is None else str(x) for x in a))
+        db.create_function("to_timestamp", 1, lambda s: s)
+        db.create_function("to_char", 2, lambda s, _: None if s is None else time.strftime("%Y-%m-%d", time.gmtime(s)))
+        db.executescript("""
+            create table "user" (id, lower_name, is_admin default 0, is_active default 1, prohibit_login default 0);
+            create table repository (id, owner_id, lower_name);
+            create table collaboration (repo_id, user_id, mode);
+            create table access (repo_id, user_id, mode);
+            create table team (id, org_id, lower_name, includes_all_repositories);
+            create table team_user (org_id, team_id, uid);
+            create table team_repo (team_id, repo_id);
+            create table team_unit (team_id, type, access_mode);
+            create table access_token (uid, created_unix, updated_unix);
+            create table commit_status (creator_id, repo_id, created_unix);
+            create table issue (id, repo_id, is_pull, is_closed);
+            create table review (issue_id, reviewer_id, type, official, dismissed);
+            insert into "user" (id, lower_name) values (1, 'cchifor'), (2, 'somebody'), (3, 'renovate-bot');
+            insert into repository values (50, 1, 'ailab'), (51, 1, 'other');
+            insert into collaboration values (50, 3, 2);
+            insert into issue values (900, 50, 1, 0), (901, 50, 1, 1), (902, 51, 1, 0);
+            -- Teams: one covers the repository by name, the owners, one covers every repository, one covers another.
+            insert into team values (70, 1, 'crew', 0), (71, 1, 'owners', 1), (72, 1, 'all', 1), (73, 1, 'elsewhere', 0);
+            insert into team_repo values (70, 50), (73, 51);
+            insert into team_unit values (70, 1, 2), (70, 3, 2), (72, 1, 1), (72, 3, 2), (73, 1, 2), (73, 3, 2);""")
+        ids = {n: 10 + i for i, n in enumerate(OLD_NINE)}
+        for n, uid in ids.items():
+            if n == "tester-bot":  # an account that is gone altogether
+                continue
+            db.execute('insert into "user" (id, lower_name) values (?, ?)', (uid, n))
+            for table in ("collaboration", "access"):
+                db.execute(f"insert into {table} values (50, ?, 2)", (uid,))
+        teams = {"planner-bot": (70, 2, 2), "reviewer-bot": (71, 4, 4), "conductor-bot": (72, 1, 2), "af-reviewer": (73, 0, 0)}
+        for n, (team, _, _) in teams.items():
+            db.execute("insert into team_user values (1, ?, ?)", (team, ids[n]))
+        day = 1791547200  # 2026-10-09 12:00Z; a token that was never used has the same time twice
+        db.executemany("insert into access_token values (?, ?, ?)",
+                       [(ids["ops-bot"], day, day), (ids["impl-bot"], day - 864000, day), (ids["impl-bot"], day, day)])
+        db.executemany("insert into commit_status values (?, ?, ?)", [(ids["impl-bot"], 50, day), (ids["ops-bot"], 51, day)])
+        last = {"ops-bot": "tokens 1, token_last_used never, status_last never",
+                "impl-bot": "tokens 2, token_last_used 2026-10-09, status_last 2026-10-09"}
+        # An approval counts while it is official and not dismissed, on an open pull request of this repository.
+        db.executemany("insert into review values (?, ?, ?, ?, ?)",
+                       [(900, ids["ops-bot"], 1, 1, 0), (900, ids["ops-bot"], 1, 0, 0), (900, ids["ops-bot"], 1, 1, 1),
+                        (900, ids["ops-bot"], 3, 1, 0), (901, ids["ops-bot"], 1, 1, 0), (902, ids["ops-bot"], 1, 1, 0)])
+
+        def readout():
+            rows = [tuple(row) for s in code.split(";") if s.strip() for row in db.execute(s)]
+            return ([row[1:] for row in rows if row[0] == "collaborator"],
+                    {row[1]: row[2] for row in rows if row[0] == "account"})
+
+        collaborators, accounts = readout()
+        self.assertEqual(set(accounts), set(OLD_NINE), "the read-out proves the same nine")
+        self.assertEqual(dict(collaborators), {n: "mode 2" for n in OLD_NINE[:-1]} | {"renovate-bot": "mode 2"})
+        for n in OLD_NINE[:-1]:
+            _, code_mode, pulls_mode = teams.get(n, (None, 0, 0))
+            self.assertIn(f"entry 2, team_code {code_mode}, team_pulls {pulls_mode}, access 2, "
+                          f"approvals_open {int(n == 'ops-bot')}, ", accounts[n], n)
+            self.assertTrue(accounts[n].endswith(
+                last.get(n, "tokens 0, token_last_used never, status_last never")), (n, accounts[n]))
+        self.assertEqual(accounts["tester-bot"], "NO SUCH ACCOUNT")
+        # Afterwards. What a team gives stays, and shows. Gitea's own table is read as well: a row left there is access,
+        # whatever the entry says.
+        db.execute("delete from collaboration where user_id >= 10")
+        db.execute("delete from access where user_id <> ?", (ids["impl-bot"],))
+        collaborators, accounts = readout()
+        self.assertEqual(collaborators, [("renovate-bot", "mode 2")])
+        for n in OLD_NINE[:-1]:
+            _, code_mode, pulls_mode = teams.get(n, (None, 0, 0))
+            self.assertIn(f"entry 0, team_code {code_mode}, team_pulls {pulls_mode}, access {2 * (n == 'impl-bot')}, ",
+                          accounts[n], n)
+        # Another name, or another database: no zero that reads like a proof.
+        db.execute("update repository set lower_name = 'ailab-renamed' where id = 50")
+        collaborators, accounts = readout()
+        self.assertEqual(collaborators, [])
+        self.assertEqual(accounts, {n: "REPOSITORY NOT FOUND: this proves nothing" for n in OLD_NINE})
+
     def test_shipped_preset_files_are_lf_and_hold_the_recorded_settings(self):
         for name in ("renovate-onboard.ops", "renovate-onboard-collaborator.json",
                      "repository-template-settings.ops", "repository-template-settings.json",
+                     "ailab-old-accounts-remove.ops", "ailab-old-accounts-readout.sql",
+                     "ailab-old-accounts-restore.ops", "ailab-old-accounts-restore.json",
                      "reviewer-onboard.ops", "reviewer-onboard-collaborator.json",
                      "reviewer-onboard-protection.json", "reviewer-onboard-check.ops",
                      "reviewer-onboard-protection-check.json", "required-contexts-home.txt",
@@ -1334,6 +1465,21 @@ class GiteaOwnerOpTest(unittest.TestCase):
             ("too few fields", ok_scopes + "GET /repos/cchifor/x 200\n", {}, [], "got 3 field(s)"),
             ("trailing comment", ok_scopes + "GET /repos/cchifor/x - 200 # why\n", {}, [], "got 6 field(s)"),
             ("no operations", ok_scopes, {}, [], "no operations"),
+            # an allow line: the only values a --var may have
+            ("value not allowed", ok_scopes + "# allow: X=a,b\nGET /repos/cchifor/${X} - 200\n", {}, ["--var", "X=c"],
+             "--var X: 'c' is not one of the values t.ops allows (a, b)"),
+            ("allowed value missing", ok_scopes + "# allow: X=a,b\nGET /repos/cchifor/${X} - 200\n", {}, [],
+             "${X} has no --var X=VALUE"),
+            ("allow line for another name", ok_scopes + "# allow: Y=a,b\nGET /repos/cchifor/${X} - 200\n", {},
+             ["--var", "X=c"], "the allow line for Y restricts nothing: no operation uses ${Y}"),
+            ("allow line after an operation", ok_scopes + "GET /repos/cchifor/${X} - 200\n# allow: X=a\n", {},
+             ["--var", "X=a"], "the allow line must come before the first operation"),
+            ("two allow lines for one name", ok_scopes + "# allow: X=a\n# allow: X=c\nGET /repos/cchifor/${X} - 200\n", {},
+             ["--var", "X=a"], "a second allow line for X"),
+            ("empty allow line", ok_scopes + "# allow:\nGET /repos/cchifor/${X} - 200\n", {}, ["--var", "X=a"],
+             "want '# allow: NAME=VALUE[,VALUE...]'"),
+            ("allow line without values", ok_scopes + "# allow: X=\nGET /repos/cchifor/${X} - 200\n", {}, ["--var", "X=a"],
+             "want '# allow: NAME=VALUE[,VALUE...]'"),
             # stdin holds ONE value, so ONE stdin-secret line, and only on a call that sends a body
             ("two stdin-secret lines", ok_scopes + "PUT /repos/cchifor/x/actions/secrets/A stdin-secret 201,204\n"
              "PUT /repos/cchifor/x/actions/secrets/B stdin-secret 201,204\n", {}, [],
