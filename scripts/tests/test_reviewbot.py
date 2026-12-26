@@ -8945,6 +8945,11 @@ class OwnerApprovalPathsTest(unittest.TestCase):
                            ("ansible/roles/pr_reviewer/files/reviewbot.py", True),
                            ("kubernetes/apps/apps/relay/relay.yaml", True),
                            ("scripts/fleet-converge-daily.sh", True),
+                           ("kubernetes/apps/tofu-controller/helmrelease.yaml", True),
+                           ("kubernetes/apps/tofu-controller-proof/terraform.yaml", True),
+                           ("kubernetes/apps/clusters/ai/tofu-controller-proof.yaml", True),
+                           ("kubernetes/infra/tofu-controller-proof/main.tf", True),
+                           ("docs/runbooks/tofu-controller.md", False),
                            ("ansible/roles/pr_reviewer_extra/tasks/main.yml", False),
                            ("kubernetes/apps/apps/relay/backup.yaml", False)):
             with self.subTest(path=path):
@@ -9070,6 +9075,49 @@ class OwnerApprovalPathsTest(unittest.TestCase):
         config = json.loads(template.render(defaults))
         self.assertEqual(defaults["pr_reviewer_owner_approval_paths_by_repo"],
                          config["owner_approval_paths_by_repo"])
+
+    # The in-cluster applier's paths (#2693). They may be merged before the applier itself, so they are held here and
+    # not in the list above, which demands that each entry exists.
+    APPLIER_PATHS = ("kubernetes/apps/tofu-controller/", "kubernetes/apps/tofu-controller-proof/",
+                     "kubernetes/apps/clusters/ai/tofu-controller.yaml",
+                     "kubernetes/apps/clusters/ai/tofu-controller-proof.yaml",
+                     "kubernetes/infra/tofu-controller-proof/", "scripts/tests/test_tofu_controller.py")
+
+    def test_the_in_cluster_applier_is_owner_only(self):
+        defaults = AllowlistDefaultsTest._strict_yaml(
+            (ROOT / "ansible" / "roles" / "pr_reviewer" / "defaults" / "main.yml").read_text(encoding="utf-8"))
+        ailab = defaults["pr_reviewer_owner_approval_paths_by_repo"]["cchifor/ailab"]
+        for path in self.APPLIER_PATHS:
+            self.assertIn(path, ailab)
+            self.assertNotIn("*", path)   # the matcher knows no patterns: such an entry would gate nothing
+        self.assertEqual([], self._ungated_applier_files(ROOT, ailab))
+        if (ROOT / "kubernetes/apps/tofu-controller").is_dir():   # the applier is here: now an entry must name something
+            for path in self.APPLIER_PATHS:
+                self.assertTrue((ROOT / path).is_dir() if path.endswith("/") else (ROOT / path).is_file(), path)
+
+    def test_a_new_applier_file_outside_the_list_is_found(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            for path in ("kubernetes/apps/tofu-controller/rbac.yaml", "kubernetes/apps/clusters/ai/tofu-controller-x.yaml",
+                         "kubernetes/infra/tofu-controller-x/main.tf", "scripts/tests/test_tofu_controller_x.py"):
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text("", encoding="utf-8")
+            self.assertEqual(["kubernetes/apps/clusters/ai/tofu-controller-x.yaml",
+                              "kubernetes/infra/tofu-controller-x/main.tf", "scripts/tests/test_tofu_controller_x.py"],
+                             self._ungated_applier_files(root, self.APPLIER_PATHS))
+
+    @staticmethod
+    def _ungated_applier_files(root, entries):
+        """Files of the applier, by name, that no entry covers. Only below kubernetes/ and scripts/: its runbook and
+        ADR decide nothing."""
+        found = []
+        for top in ("kubernetes", "scripts"):
+            for file in sorted((root / top).rglob("*")):
+                path = file.relative_to(root).as_posix()
+                if (file.is_file() and re.search("tofu[-_]controller", path) and "__pycache__" not in path
+                        and not any(path == e or (e.endswith("/") and path.startswith(e)) for e in entries)):
+                    found.append(path)
+        return found
 
     def test_no_override_of_the_owner_gate_outside_the_gated_files(self):
         # Role defaults have Ansible's lowest precedence: a value for ANY pr_reviewer_* variable in a playbook,
