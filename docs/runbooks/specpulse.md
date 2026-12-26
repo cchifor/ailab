@@ -174,8 +174,11 @@ What differs on SQLite shows only when a write to the database fails:
   once the lease has had no heartbeat for 120 seconds, and marks that run
   `failed:abandoned`;
 - a lease that cannot be given back is logged and does not fail the run;
-- a heartbeat that failed is tried again after 5 seconds, where it was 30, and
-  opens its connection again.
+- a heartbeat that could not write is tried again after 5 seconds, where it
+  was 30. A database that is only busy is tried again on the same connection,
+  and nothing is logged. Any other database error is logged once
+  (`run lease: the heartbeat failed (<type>); it is tried again`) and tried
+  again on a new connection, where the heartbeat used to end silently.
 
 After the start, `/healthz` answers 200 with `{"status":"ok"}`, one Metrics MCP
 call answers, and **Runs** does not say "The scheduler of this server has
@@ -188,9 +191,13 @@ logs=$(kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpuls
 
 It prints `trouble 0 heartbeat back 0` and how many lines it read. When the log
 cannot be read it prints kubectl's error and no counts: that is no result, so
-ask again. One `the heartbeat failed` that `the heartbeat works again` follows
-is a database that was busy for a moment. Tell the owner of #232 and #233
-about any other line of trouble.
+ask again. One `the heartbeat failed (<type>)` that `the heartbeat works again`
+follows is an error other than a busy database, from which the heartbeat
+recovered on a new connection. The run goes on and nothing is to be done at
+once, but tell the owner of #232 and #233 the type in the brackets. Any other
+line of trouble goes to them at once. A single `scheduler: ChildRunFailed`
+means that one analysis ended with an error, as **Runs** then shows. Look at
+that run: it is trouble of this release only when it repeats.
 
 Start no analysis for this check: it would cost money. Run the same command
 once more after the next scheduled analysis has ended (Sundays, 04:00 UTC).
