@@ -1,8 +1,10 @@
-# The move itself, with the site at 0 replicas. MOVE_OK id=.. or MOVE_FAILED step=.. exit=..: the runbook has the way on.
+# The way back, with the site at 0 replicas: the old file goes back to its place, and the stop is lifted in it. Only then a
+# second pull request starts the site. It prints LOSS and the number of transactions that wrote to PostgreSQL since it
+# was opened, and refuses if there are any, unless ACCEPT_LOSS holds that very number. BACK_OK.
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: specpulse-move-r1
+  name: specpulse-back-r1
   namespace: specpulse
   annotations:
     # The repository's guard for every Job that Flux applies: an edited template replaces the Job, and so runs it again.
@@ -12,7 +14,7 @@ metadata:
     app.kubernetes.io/part-of: specpulse
 spec:
   backoffLimit: 0 # one try; a repeat is a new Job in a reviewed pull request
-  activeDeadlineSeconds: 6600
+  activeDeadlineSeconds: 1800
   template:
     metadata:
       labels:
@@ -45,7 +47,7 @@ spec:
         - name: move
           image: REGISTRY_PLACEHOLDER/specpulse/specpulse # components/specpulse-image pins it, as the site's
           command: ["bash", "/opt/specpulse-move/move.sh"]
-          args: ["move"]
+          args: ["back"]
           env:
             - { name: HOME, value: /tmp } # the image's /data/home is not here, or not this Job's to write
             - { name: MOVE_ID, value: m1 }
@@ -73,16 +75,14 @@ spec:
             seccompProfile:
               type: RuntimeDefault
           resources:
-            requests: { cpu: "1", memory: 1Gi }
-            limits: { memory: 2Gi }
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { memory: 1Gi }
           volumeMounts:
             - { name: script, mountPath: /opt/specpulse-move, readOnly: true }
             - { name: tmp, mountPath: /tmp }
             - { name: data, mountPath: /data }
             - { name: owner, mountPath: /run/specpulse-move/owner, readOnly: true }
-            - { name: application, mountPath: /run/specpulse-move/application, readOnly: true }
             - { name: ca, mountPath: /run/specpulse-move/ca, readOnly: true }
-            - { name: key, mountPath: /run/specpulse-move/key, readOnly: true }
       volumes:
         - name: script
           configMap:
@@ -90,19 +90,13 @@ spec:
             defaultMode: 292 # 0444
         - name: tmp
           emptyDir:
-            sizeLimit: 4Gi
+            sizeLimit: 1Gi
         - name: data
           persistentVolumeClaim:
             claimName: specpulse-data
         - name: owner
           secret:
             secretName: specpulse-pg-app
-            defaultMode: 288 # 0440: the pod's fsGroup reads it
-            items:
-              - { key: password, path: password }
-        - name: application
-          secret:
-            secretName: specpulse-pg-role-app
             defaultMode: 288 # 0440: the pod's fsGroup reads it
             items:
               - { key: password, path: password }
@@ -113,9 +107,3 @@ spec:
             defaultMode: 288 # 0440: the pod's fsGroup reads it
             items:
               - { key: ca.crt, path: ca.crt }
-        - name: key
-          secret:
-            secretName: specpulse-secrets
-            defaultMode: 288 # 0440: the pod's fsGroup reads it
-            items:
-              - { key: secret-key, path: secret-key }
