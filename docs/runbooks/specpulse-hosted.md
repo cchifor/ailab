@@ -4027,8 +4027,10 @@ not on the cluster.
 
    Flux waits for the Job, as for everything in the layer, but for 20 minutes only, and the Job may run for 2 hours. A
    load that takes longer makes `specpulse-hosted-data` not Ready, with a failed health check, while the Job still
-   works. That is no failure of the restore: nothing waits for that layer, Flux leaves the running Job as it is, and the
-   layer is Ready again when the Job has ended. Judge the restore by the Job and its log, not by the layer.
+   works. That is no failure of the restore: nothing waits for that layer, and Flux leaves the running Job as it is.
+   The layer is Ready again only when the Job has **succeeded**. A Job that ends in any other way, the limit of 2 hours
+   included, is not tried again (`backoffLimit: 0`), and the layer stays failed until the pull request that corrects
+   the restore, or the one that ends it. Judge the restore by the Job and its log, not by the layer.
 4. The load brings no rights, and the application refuses the new database until its own two steps have run as the owner
    (`migrate` with the application's role, and the write gate's reset). **They are not written for this site yet. They
    come with the switch, as reviewed Jobs too.**

@@ -416,8 +416,9 @@ spec:
               The server sp-data-pg has a pod, and there has been no CronJob sp-data-pg-dump in specpulse-hosted for 30
               minutes. So its database is not dumped, the alerts on the age of its dumps stay silent, and Velero copies
               the same old dumps every night. Check `kubectl --context admin@ai -n flux-system get kustomization
-              specpulse-hosted-data` (or `flux get kustomizations specpulse-hosted-data`): that layer makes the server
-              and the CronJob. See docs/runbooks/specpulse-hosted.md, "PostgreSQL server for the workspace data".
+              specpulse-hosted-data` (or `flux --context admin@ai get kustomizations specpulse-hosted-data`): that
+              layer makes the server and the CronJob. See docs/runbooks/specpulse-hosted.md, "PostgreSQL server for the
+              workspace data".
         # Scheduled runs only (digits after the name): a run by hand is watched by whoever started it.
         - alert: SpecpulseDataPgDumpFailed
           expr: |
