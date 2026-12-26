@@ -693,6 +693,15 @@ def flux_unit(name: str) -> dict:
     return ks
 
 
+class OfflineScript(unittest.TestCase):
+    def test_the_network_is_a_pinned_10_251_subnet_by_default(self):
+        """Never docker's default pool (a used-up host gets 192.168.x.0/20, which overlaps the LAN): 10.251.151.0/24
+        unless WB_OFFLINE_SUBNET names another, and the script's one network is created on it."""
+        text = (ROOT / "scripts/tests/test-workbricks-signer-offline.sh").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"^SUBNET=.*$", text, re.M), ["SUBNET=${WB_OFFLINE_SUBNET:-10.251.151.0/24}"])
+        self.assertEqual(re.findall(r"docker network create[^|]*", text), ['docker network create --subnet "$SUBNET" $NET >/dev/null '])
+
+
 class Manifests(unittest.TestCase):
     docs = rendered()
     cron = docs["signer-cronjob.yaml"][0]

@@ -27,8 +27,9 @@ BAO=quay.io/openbao/openbao:2.6.6
 LAB=wb-offline-lab NET=wb-offline-net
 # A pinned subnet in 10.251.x.0/24, this repo's range for throwaway docker networks, never docker's default pool: on
 # a host whose pool is used up, docker takes 192.168.x.0/20, which overlaps the LAN (and so the registry at
-# 192.168.0.36). 151 is used by no other script here.
-SUBNET=10.251.151.0/24
+# 192.168.0.36). 151 is used by no other script here; WB_OFFLINE_SUBNET picks another /24 on a host where something
+# else already holds it.
+SUBNET=${WB_OFFLINE_SUBNET:-10.251.151.0/24}
 down() { docker rm -fv wb-offline-fw wb-offline-bao wb-offline-zot $LAB >/dev/null 2>&1; docker network rm $NET >/dev/null 2>&1; }
 down; D=$(mktemp -d); mkdir -p "$D/bin" "$D/wb"
 trap 'down; rm -rf "$D"' EXIT
