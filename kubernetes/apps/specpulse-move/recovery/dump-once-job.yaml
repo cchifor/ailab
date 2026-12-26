@@ -1,0 +1,79 @@
+# The first recovery point on PostgreSQL: the nightly dump, once, at RESUME. The pod is the nightly dump's
+# (pg-dump-cronjob.yaml), and a test keeps the two equal; it reads only. Its last line names the dump and the digest of
+# the site's database in it, and goes on the issue: DUMP_ONCE_OK dump=.. sha256=.. bytes=..
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: specpulse-pg-dump-once-r1
+  namespace: specpulse
+  annotations:
+    # The repository's guard for every Job that Flux applies: an edited template replaces the Job, and so runs it again.
+    kustomize.toolkit.fluxcd.io/force: "enabled"
+spec:
+  # No ttlSecondsAfterFinished: Flux would make a removed Job again, and it would run again.
+  backoffLimit: 0 # one try; a repeat is a new number in a reviewed pull request
+  activeDeadlineSeconds: 7200 # as one run of the nightly dump
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: specpulse-pg-dump # pg-networkpolicies.yaml admits this label to 5432
+      annotations:
+        backup.velero.io/backup-volumes-excludes: dumps # Velero reads the volume through the holder
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      affinity:
+        podAffinity: # the volume is ReadWriteOnce: on the holder's node
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: specpulse-pg-dumps-holder
+              topologyKey: kubernetes.io/hostname
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 26 # postgres in the CNPG image, as the dump
+        runAsGroup: 26
+        fsGroup: 26
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: recovery
+          image: ghcr.io/cloudnative-pg/postgresql:17.11 # the server's own build: change it with pg-cluster.yaml
+          command: ["/bin/bash", "/opt/specpulse-pg-recovery/pg-recovery.sh"]
+          args: ["dump"]
+          env:
+            - name: PGHOST
+              value: specpulse-pg-rw.specpulse.svc.cluster.local
+            - name: PGDATABASE # pg_dumpall and the list of databases connect here
+              value: postgres
+            # Every session reads only, by this setting; the script lifts it for the two that fill the scratch database.
+            - name: PGOPTIONS
+              value: -c default_transaction_read_only=on
+            - name: PGUSER # the owner, as the nightly dump
+              valueFrom: { secretKeyRef: { name: specpulse-pg-app, key: username } }
+            - name: PGPASSWORD
+              valueFrom: { secretKeyRef: { name: specpulse-pg-app, key: password } }
+            - { name: FROM, value: specpulse } # the database that the site uses
+          resources:
+            requests: { cpu: 200m, memory: 256Mi }
+            limits: { memory: 1Gi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: dumps, mountPath: /dumps }
+            - { name: script, mountPath: /opt/specpulse-pg-recovery, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: dumps
+          persistentVolumeClaim:
+            claimName: specpulse-pg-dumps
+        - name: script
+          configMap:
+            name: specpulse-pg-recovery-script
+            defaultMode: 292 # 0444
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
