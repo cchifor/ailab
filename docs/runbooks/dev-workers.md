@@ -2457,6 +2457,25 @@ Nobody types a token: `gitea-owner-op.sh` makes one for the one run and deletes 
 
 5. Put the new file into the escrow in place of the old copy.
 
+**To stop a run**, press Ctrl-C once. The tool answers at once: with `stopped`, or after `EXECUTE` with `the run is
+stopping`. If no answer comes, the signal did not arrive: send it from another window with
+`docker kill --signal INT relay-owner-op`, the name the container was started with (`docker run --name relay-owner-op
+--stop-timeout 420 ...`). The call that is under way ends first, which can take a minute, then the owner token is deleted,
+and the tool says how things stand:
+
+| Last lines | What it means |
+| --- | --- |
+| `stopped (SIGINT), nothing was sent` | The run had not begun. |
+| `NOT LIVE`, `No PUT was sent` | The old file is live. Nothing has changed. |
+| `LIVE`, `came too late` | The write had begun, and the new file is live. `undo` takes it back. |
+| `NOT LIVE` with a lost answer, or `NOT KNOWN` | Run `reviewer-policy-edit.py verify` in a minute. |
+| Exit 5 | The owner token may still exist, and in a container nobody deletes it any more: the script ends together with the tool. Delete it by the name in the output, as `owner-credentials.md` says for exit 5. List the `chifor` tokens again: the name must be gone. Then `verify`. |
+
+- Closing the window or losing the connection may not stop it: a run in a container goes on to its end, and writes.
+- Without that `--stop-timeout`, `docker stop` kills after 10 seconds, which can be too early for the token.
+- After a hard kill or a crash the token can be left. The operator looks for one of `chifor` whose name begins with
+  `owner-op-reviewer-policy-put-`, deletes it as after exit 5, and then runs `verify`.
+
 If a reviewer refuses the new file, it stops all its work. **To undo**, run `reviewer-policy-edit.py undo`, then the same
 with `--execute`: it puts back the exact bytes from before, also when other files of that `main` have changed since. Undo this
 first, and give dsh its access back only after it.

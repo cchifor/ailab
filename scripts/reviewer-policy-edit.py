@@ -15,9 +15,11 @@ It reads with git in the forge's pod (kubectl, no token). It writes with gitea-o
 owner-ops/reviewer-policy-put.ops: one owner token for the one run, and a PUT that names the blob it replaces, so the
 forge refuses it when policy.json has changed since. After it, the live file is read again, whatever the answer was, and that
 file decides. After a lost answer or an interrupted run, run the same command again.
+To stop it: one Ctrl-C, SIGTERM or SIGHUP. The call that is under way ends first, then the owner token is deleted, and the last
+lines say what is live. A closed window may stop nothing, and a hard kill leaves the token.
 Other files of main do not hold up `undo` and `verify`, nor does a commit of one between the read and the PUT stop a `write`:
 those that differ from BEFORE_COMMIT are named in a note, and nothing here touches them.
-Exit: 0 done, or nothing to do (`verify`: `after` is live); 2 refused, nothing sent; 3 (`verify`) `before` is live;
+Exit: 0 done, or nothing to do (`verify`: `after` is live); 2 refused or stopped, nothing sent; 3 (`verify`) `before` is live;
 4 sent or stopped, and the wanted file is not live or could not be read; 5 the owner token may still exist: do what
 gitea-owner-op.sh printed.
 """
@@ -25,6 +27,7 @@ import argparse
 import base64
 import copy
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -49,6 +52,8 @@ OWNER_PATHS = [  # the six of ADR 0052, condition 6, and the role that installs 
 ]
 MESSAGE = "dsh leaves; the applier's paths and the reviewers' role need the owner in cchifor/ailab"
 REPOSITORY = "/data/git/gitea-repositories/chifor/reviewer-coord.git"  # in the forge's pod
+STOPS = [getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, name)]
+STOP_BOUND = 400  # seconds: the longest call and the deletion, with every call at the time limit it has in gitea-owner-op.sh
 
 
 class Refused(Exception):
@@ -196,8 +201,9 @@ def name_of(live, files):
 
 
 class Run:
-    """One run of gitea-owner-op.sh: whether it was started to send something, what it printed, and its exit code."""
-    began, printed, code = False, "", None
+    """One run of gitea-owner-op.sh: whether it was started to send something, what it printed, its exit code, and the signal
+    that stopped it."""
+    began, printed, code, stopped = False, "", None, None
 
     def why_not(self):
         """Why the wanted file is not live. The STOP line names the call whose answer was not the expected one."""
@@ -207,8 +213,11 @@ class Run:
                     "still a collaborator there: run owner-ops/dsh-collaborator-remove.ops, then this command again.")
         if call and call[3].startswith("4"):
             return f"The forge refused the PUT (HTTP {call[3]}). The STOP line above has its reason."
-        if not call and " minted (scopes " not in self.printed:
-            return "No PUT was sent: gitea-owner-op.sh stopped before its first call. The lines above say why."
+        # The script prints a line after each call that was answered as expected, and the PUT comes after the last proof.
+        proofs = re.findall(r"^\[\S+\] (\d+)/(\d+) GET \S+ -> HTTP \d+", self.printed, re.M)
+        if not any(int(done) + 1 == int(calls) for done, calls in proofs):
+            return "No PUT was sent: " + (f"{self.stopped} stopped the run before it." if self.stopped else
+                                          "gitea-owner-op.sh stopped before it. The lines above say why.")
         return ("The answer to the PUT was lost or the run was cut off, and the forge may still be at work: run `verify` in a "
                 "minute, then this command again.")
 
@@ -217,36 +226,82 @@ def operate(name, body, execute, *variables, run=None):
     """Run the reviewed operation owner-ops/NAME.ops with BODY as its request NAME.json, in a private directory; return the
     exit code of gitea-owner-op.sh. Its lines go on to our output as they come, and RUN keeps them."""
     run = run or Run()
-    with tempfile.TemporaryDirectory(prefix="reviewer-policy-") as out:
+    # `temp` is the script's own TMPDIR: a signal that comes before its traps would leave the directory it has made. After
+    # too_long() it may still be at work there, so what cannot be removed is no error. In `out` it is one.
+    with tempfile.TemporaryDirectory(prefix="reviewer-policy-") as out, \
+            tempfile.TemporaryDirectory(prefix="reviewer-policy-script-", ignore_cleanup_errors=True) as temp:
         ops = shutil.copy(os.path.join(HERE, "owner-ops", f"{name}.ops"), out)
         with open(os.path.join(out, f"{name}.json"), "w", encoding="utf-8", newline="\n") as f:
             json.dump(body, f)
-        # An interrupt goes to gitea-owner-op.sh, which then deletes its token. This process must wait for that: Python
-        # would kill the script. A handler, not SIG_IGN: the script would inherit that and could not catch the signal.
-        stops = [getattr(signal, n) for n in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, n)]
-        former = [signal.signal(s, lambda *_: None) for s in stops]
+        script, waiting, turn = None, [], itertools.count()
+
+        def pass_on():
+            if script and waiting and os.name == "posix":  # elsewhere a console gives Ctrl-C to the script itself
+                signal.alarm(STOP_BOUND)
+                waiting.clear()
+                script.send_signal(signal.SIGTERM)  # for SIGINT too, which bash can drop: it expects that its child ends of it
+
+        def stop(number, _):
+            if next(turn) == 0:
+                run.stopped = signal.Signals(number).name
+                waiting.append(number)
+                pass_on()
+            warn(f"{signal.Signals(number).name}: the run is stopping. The call that is under way ends first, then the owner token "
+                 "is deleted.")
+
+        def too_long(*_):
+            token = re.search(r"owner token (\S+) minted", run.printed)
+            run.code = 5
+            raise Refused(f"gitea-owner-op.sh has not ended {STOP_BOUND} seconds after {run.stopped}. The owner token may still "
+                          f"exist: its name is {token[1] if token else f'owner-op-{name}-...'}. Delete it (owner-credentials.md).")
+
+        # A signal is for this process alone: the script runs in a session of its own and gets one SIGTERM from here for the
+        # first, and nothing for another, which could cut the deletion of its token short. Its children get none: a mint that is
+        # cut off may still make its token in the pod. Handlers, never SIG_IGN: the script would inherit that and could not catch it.
+        # A dry run has no token, and just ends.
+        former = {s: signal.signal(s, stop) for s in (STOPS if execute else [])}
+        if former and os.name == "posix":
+            former[signal.SIGALRM] = signal.signal(signal.SIGALRM, too_long)
         try:
-            with subprocess.Popen([program("bash"), os.path.join(HERE, "gitea-owner-op.sh").replace("\\", "/"),
-                                   ops.replace("\\", "/"), *(f"--var={v}" for v in variables),
-                                   *(["--execute"] if execute else [])],
-                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as script:
-                run.began = execute
-                for line in script.stdout:
-                    run.printed += line.decode(errors="replace")
-                    try:
-                        sys.stdout.buffer.write(line)
-                        sys.stdout.buffer.flush()
-                    except OSError:  # nobody reads our output any more: the script must still delete its token, so go on
-                        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-            run.code = script.returncode
-            return run.code
+            script = subprocess.Popen([program("bash"), os.path.join(HERE, "gitea-owner-op.sh").replace("\\", "/"),
+                                       ops.replace("\\", "/"), *(f"--var={v}" for v in variables),
+                                       *(["--execute"] if execute else [])],
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      start_new_session=True, env={**os.environ, "TMPDIR": temp.replace("\\", "/")})
+            run.began = execute
+            pass_on()  # a signal that came before the script was there
+            for line in script.stdout:
+                run.printed += line.decode(errors="replace")
+                try:
+                    sys.stdout.buffer.write(line)
+                    sys.stdout.buffer.flush()
+                except OSError:  # nobody reads our output any more: the script must still delete its token, so go on
+                    os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+            run.code = script.wait()
         finally:
-            for s, handler in zip(stops, former):
+            if os.name == "posix":
+                signal.alarm(0)
+            for s, handler in former.items():
                 signal.signal(s, handler)
+        return run.code
 
 
 def say(text):
     print(text, flush=True)  # flush: gitea-owner-op.sh writes to the same output
+
+
+def warn(text):
+    """For a signal handler: past Python's buffers, which the signal may have caught at work."""
+    try:
+        os.write(2, f"{text}\n".encode())
+    except OSError:
+        pass
+
+
+def interrupt(number, _):
+    for s in STOPS:  # one is enough, and another would cut the last words short
+        signal.signal(s, lambda *_: None)
+    raise KeyboardInterrupt(signal.Signals(number).name)
 
 
 def verify():
@@ -278,20 +333,23 @@ def change(wanted, execute, run):
             f"another policy.json is live, neither the one before nor the one after this change: {identity(live)}")
         say(f"NOT LIVE: {there}. {run.why_not()}{note}")
         return 5 if code == 5 else 4
+    late = f"\n{run.stopped} came too late: the PUT had begun." if run.stopped else ""
     say(f"LIVE: `{wanted}`. Both reviewers must report the digest {reader_digest(files[wanted])}\n"
-        f"main is now commit {main}, and policy.json there is blob {blob_id(live)}{note}")
+        f"main is now commit {main}, and policy.json there is blob {blob_id(live)}{note}{late}")
     return 5 if code == 5 else 0
 
 
 def main():
-    ap = argparse.ArgumentParser(description="One decided change of the review bots' policy.json.")
-    sub = ap.add_subparsers(dest="command", required=True)
-    for name in ("write", "undo"):
-        sub.add_parser(name).add_argument("--execute", action="store_true")
-    sub.add_parser("verify")
-    args = ap.parse_args()
     run = Run()
     try:
+        for s in STOPS:  # before anything else: process 1 of a container is not stopped by a signal without a handler
+            signal.signal(s, interrupt)
+        ap = argparse.ArgumentParser(description="One decided change of the review bots' policy.json.")
+        sub = ap.add_subparsers(dest="command", required=True)
+        for name in ("write", "undo"):
+            sub.add_parser(name).add_argument("--execute", action="store_true")
+        sub.add_parser("verify")
+        args = ap.parse_args()
         if args.command == "verify":
             return verify()
         return change({"write": "after", "undo": "before"}[args.command], args.execute, run)
@@ -300,6 +358,9 @@ def main():
             print(f"NOT KNOWN whether the new file is live: {str(e) or type(e).__name__}\nRun `verify` before anything else.",
                   file=sys.stderr)
             return 5 if run.code == 5 else 4
+        if isinstance(e, KeyboardInterrupt):
+            print(f"stopped ({e}), nothing was sent", file=sys.stderr)
+            return 2
         if not isinstance(e, (Refused, OSError, ValueError)):
             raise
         print(f"refused, nothing was sent: {e}", file=sys.stderr)

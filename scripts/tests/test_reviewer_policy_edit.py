@@ -28,7 +28,7 @@ SIX = ["kubernetes/apps/tofu-controller/", "kubernetes/apps/tofu-controller-proo
 SEVEN = [*SIX, "ansible/roles/pr_reviewer/"]
 
 # The stand-in for both programs. State is files in FAKE: policy.git, token (the live owner token), dsh (the repositories
-# that still have dsh), mode (what goes wrong), calls (one line per call that matters).
+# that still have dsh), mode (what goes wrong), calls (one line per call that matters), slow (seconds that a delete takes).
 FAKE = r'''#!/usr/bin/env python3
 import base64, json, os, re, signal, subprocess, sys, time
 D, args, me = os.environ["FAKE"], sys.argv[1:], os.path.basename(sys.argv[0])
@@ -42,6 +42,10 @@ def put(name, text):
 def note(line):
     with open(at("calls"), "a") as f:
         f.write(line + "\n")
+def hold(place):  # in mode `hold PLACE` that call takes a second, in which a test sends its signals: `held` says that it began
+    if mode == f"hold {place}" and not read("held"):
+        put("held", place)
+        time.sleep(1)
 def git(*a, data=None):
     return subprocess.run(["git", "-C", at("policy.git"), *a], input=data, stdout=subprocess.PIPE, check=True).stdout
 def commit(raw, message, name="policy.json"):
@@ -54,6 +58,7 @@ if me == "kubectl":
     assert args[:2] == ["--context", "admin@ai"], args
     line = " ".join(args)
     if " get pod " in line:
+        hold("primary" if "infra-pg" in line else "first read")
         print("pod/infra-pg-1" if "infra-pg" in line else "pod/gitea-1")
     elif " git -C " in line:
         i = args.index("git")
@@ -69,11 +74,18 @@ if me == "kubectl":
         note("MINT")
         if mode == "no mint":
             sys.exit("error: the pod does not answer")
-        put("token", "c0ffee".ljust(40, "0"))
+        if mode == "hold mint":  # the pod makes the token also when kubectl has been stopped by then
+            put("held", "mint")
+            subprocess.Popen(["sh", "-c", f"sleep 1; printf %s {'c0ffee'.ljust(40, '0')} >{at('token')}"], start_new_session=True,
+                             stdout=subprocess.DEVNULL)
+            time.sleep(1.5)
+        else:
+            put("token", "c0ffee".ljust(40, "0"))
         print(read("token"))
     elif "psql" in line:
         sql = sys.stdin.read()
         if sql.startswith("delete") and mode != "token stays":
+            time.sleep(float(read("slow") or 0))
             put("token", "")
         elif sql.startswith("select") and read("token"):
             print(re.search(r"'(owner-op-[^']+)'", read("sql")).group(1))
@@ -96,11 +108,15 @@ else:
         answer(401)
     note(f"{opt['-X']} {path}")
     if path.endswith("/collaborators/dsh"):
+        if "dsh-team-conductor" in path:
+            hold("proof")
         answer(204 if path.split("/")[3] in read("dsh").split() else 404)
     assert (opt["-X"], path) == ("PUT", "/repos/chifor/reviewer-coord/contents/policy.json"), args
     body = json.load(open(opt["--data-binary"][1:]))
     assert set(body) == {"branch", "sha", "content", "message"} and body["branch"] == "main", body
-    if mode == "lost before":
+    hold("put")
+    hold("lost put")
+    if mode in ("lost before", "hold lost put"):
         lost()
     if mode == "changed in between":
         commit(b"{}\n", "somebody else")
@@ -109,8 +125,6 @@ else:
     if mode == "another file, then lost":
         commit(b"x", "somebody else", "other.txt")
         lost()
-    if mode == "slow":
-        time.sleep(20)
     live = git("rev-parse", "refs/heads/main:policy.json").decode().strip()
     if live != body["sha"]:
         answer(422, json.dumps({"message": f"sha does not match [given: {body['sha']}, expected: {live}]"}))
@@ -191,7 +205,7 @@ class ReviewerPolicyEditTest(unittest.TestCase):
 
     def start_from(self, raw):
         """A forge whose live file is RAW, after an older one, and a tool that starts from RAW."""
-        for name in ("token", "dsh", "mode", "calls", "sql"):
+        for name in ("token", "dsh", "mode", "calls", "sql", "held", "slow"):
             self.set(name, "")
         if self.git("for-each-ref"):
             self.git("update-ref", "-d", "refs/heads/main")
@@ -214,9 +228,12 @@ class ReviewerPolicyEditTest(unittest.TestCase):
         with open(os.path.join(self.fake, name), "w", encoding="utf-8") as f:
             f.write(text)
 
+    def get(self, name):
+        with open(os.path.join(self.fake, name), encoding="utf-8") as f:
+            return f.read()
+
     def calls(self):
-        with open(os.path.join(self.fake, "calls"), encoding="utf-8") as f:
-            return f.read().split("\n")[:-1]
+        return self.get("calls").split("\n")[:-1]
 
     def live(self):
         return self.git("cat-file", "blob", "refs/heads/main:policy.json")
@@ -382,7 +399,7 @@ class ReviewerPolicyEditTest(unittest.TestCase):
         last = out.split("NOT LIVE: ")[1]
         for part in parts:
             self.assertIn(part, last)
-        for words in ("dsh-collaborator-remove.ops", "refused the PUT", "before its first call", "was lost"):
+        for words in ("dsh-collaborator-remove.ops", "refused the PUT", "gitea-owner-op.sh stopped", "stopped the run", "was lost"):
             self.assertEqual(words in last, any(words in part for part in parts), f"{words}: {last}")
 
     def test_nothing_is_written_while_dsh_is_a_collaborator(self):
@@ -397,7 +414,7 @@ class ReviewerPolicyEditTest(unittest.TestCase):
     def test_a_run_that_stops_before_its_first_call_says_so(self):
         self.set("mode", "no mint")
         out = self.run_tool("write", "--execute", code=4)
-        self.assert_not_live(out, "the former file", "No PUT was sent", "before its first call")
+        self.assert_not_live(out, "the former file", "No PUT was sent", "gitea-owner-op.sh stopped before it")
         self.assertEqual((self.calls(), self.live()), (["MINT"], self.before))
 
     # -- from the start of gitea-owner-op.sh on, no error may end in "nothing was sent" ------------------------
@@ -428,7 +445,7 @@ class ReviewerPolicyEditTest(unittest.TestCase):
     def test_ctrl_c_during_the_read_back_is_not_known(self):
         self.set("mode", "ctrl-c at the read-back")
         out = self.run_tool("write", "--execute", code=4)
-        self.assertIn("NOT KNOWN whether the new file is live: KeyboardInterrupt", out)
+        self.assertIn("NOT KNOWN whether the new file is live: SIGINT", out)
         self.assertIn("`verify`", out)
         self.assertNotIn("Traceback", out)
         self.assertEqual(json.loads(self.live()), AFTER)
@@ -443,8 +460,7 @@ class ReviewerPolicyEditTest(unittest.TestCase):
             self.assertIsNone(p.poll())
         p.stdout.close()
         self.assertEqual((p.stderr.read(), p.wait(timeout=60)), ("", 0))
-        with open(os.path.join(self.fake, "token"), encoding="utf-8") as f:
-            self.assertEqual(f.read(), "", "no owner token is left")
+        self.assertEqual(self.get("token"), "", "no owner token is left")
         self.assertEqual((json.loads(self.live()), os.listdir(self.tmpdir)), (AFTER, []))
 
     def test_an_owner_token_that_may_be_alive_is_never_a_success(self):
@@ -454,23 +470,186 @@ class ReviewerPolicyEditTest(unittest.TestCase):
         self.assertIn("REVOCATION NOT CONFIRMED", out)
         self.assertEqual(json.loads(self.live()), AFTER)
 
-    def test_ctrl_c_during_the_write_still_deletes_the_owner_token(self):
-        self.set("mode", "slow")
-        p = subprocess.Popen([sys.executable, self.tool, "write", "--execute"], stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, text=True, env=self.env, stdin=subprocess.DEVNULL, start_new_session=True)
+    # -- a stop: Ctrl-C in a terminal goes to the whole group, `docker stop` and Ctrl-C at `docker run` only to the tool ----
+    IN_A_TERMINAL, DOCKER_STOP = ([signal.SIGINT], os.killpg), ([signal.SIGTERM], os.kill)
+
+    def stop_at(self, place, way, code=4, args=("write", "--execute"), token=False, **more):
+        """Run the tool, and stop it while the call at PLACE is under way. The output of the whole run."""
+        signals, send = way
+        self.set("mode", f"hold {place}")
+        p = subprocess.Popen([sys.executable, self.tool, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                             env=self.env, stdin=subprocess.DEVNULL, start_new_session=True, **more)
         self.addCleanup(p.stdout.close)
         for _ in range(600):
-            if any(c.startswith("PUT") for c in self.calls()):
+            if self.get("held"):
                 break
-            time.sleep(0.1)
-        os.killpg(p.pid, signal.SIGINT)
+            time.sleep(0.05)
+        for s in signals:
+            send(p.pid, s)
+            time.sleep(0.05)
         out, _ = p.communicate(timeout=60)
-        self.assertEqual(p.returncode, 4, out)
-        self.assertIn("deleted", out)
-        with open(os.path.join(self.fake, "token"), encoding="utf-8") as f:
-            self.assertEqual(f.read(), "", "no owner token is left")
-        self.assert_not_live(out, "the former file", "was lost or the run was cut off")
-        self.assertEqual((self.live(), os.listdir(self.tmpdir)), (self.before, []))
+        self.assertEqual(p.returncode, code, out)
+        self.assertNotIn("Traceback", out)
+        self.assertEqual((bool(self.get("token")), os.listdir(self.tmpdir)), (token, []), "no owner token and no file is left")
+        return out
+
+    def test_a_stop_before_the_put_sends_none_and_deletes_the_owner_token(self):
+        proofs = [f"GET /repos/cchifor/{repo}/collaborators/dsh" for repo in FIVE]
+        two = [self.IN_A_TERMINAL, self.DOCKER_STOP]
+        impatient = [signal.SIGHUP, signal.SIGINT, signal.SIGINT, signal.SIGTERM]
+        for place, calls, ways in (("primary", [], two), ("mint", ["MINT"], two),
+                                   ("proof", ["MINT", *proofs[:3]], [*two, ([signal.SIGINT], os.kill), (impatient, os.killpg)])):
+            for way in ways:
+                with self.subTest(place=place, signals=way[0], send=way[1].__name__):
+                    self.start_from(self.before)
+                    out = self.stop_at(place, way)
+                    self.assertIn(f"{way[0][0].name}: the run is stopping", out)
+                    self.assert_not_live(out, "the former file", "No PUT was sent", f"{way[0][0].name} stopped the run before it")
+                    self.assertEqual((self.calls(), self.live()), (calls, self.before))
+                    if calls:  # the mint has ended, so the token is known, and its next use is refused
+                        self.assertIn("deleted: next use -> HTTP 401", out)
+
+    def test_a_stop_during_the_put_says_what_is_live(self):
+        for way in (self.IN_A_TERMINAL, self.DOCKER_STOP):
+            with self.subTest(way[1].__name__):
+                self.start_from(self.before)
+                out = self.stop_at("put", way, code=0)
+                self.assertIn("LIVE: `after`", out)
+                self.assertIn(f"{way[0][0].name} came too late: the PUT had begun", out)
+                self.assertEqual(json.loads(self.live()), AFTER)
+                self.assert_sent(1)
+        self.start_from(self.before)
+        self.assert_not_live(self.stop_at("lost put", self.DOCKER_STOP), "the former file", "was lost or the run was cut off", "`verify`")
+        self.assert_sent(1)
+
+    def test_a_stop_before_the_script_starts_sends_nothing(self):
+        # Process 1 of a container is not stopped by a signal that it has no handler for: so each of the three has one.
+        for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            for args in (["write", "--execute"], ["verify"]):
+                with self.subTest(s.name, args=args):
+                    self.start_from(self.before)
+                    self.assertEqual(self.stop_at("first read", ([s], os.kill), 2, args), f"stopped ({s.name}), nothing was sent\n")
+                    self.assertEqual((self.calls(), self.live()), ([], self.before))
+
+        def twice(pid, s):  # both are there before the tool can act on the first
+            os.kill(pid, s)
+            os.kill(pid, signal.SIGTERM)
+        self.start_from(self.before)
+        self.assertEqual(self.stop_at("first read", ([signal.SIGINT], twice), 2), "stopped (SIGINT), nothing was sent\n")
+
+    def test_a_stop_while_the_tool_reads_its_arguments(self):
+        driver = os.path.join(self.tmp, "driver.py")
+        with open(driver, "w", encoding="utf-8") as f:
+            f.write("import argparse, os, runpy, signal, sys\n"
+                    "class Parser(argparse.ArgumentParser):\n"
+                    "    def __init__(self, *args, **more):\n"
+                    "        os.kill(os.getpid(), signal.SIGHUP)\n"
+                    "        super().__init__(*args, **more)\n"
+                    "argparse.ArgumentParser = Parser\n"
+                    "sys.argv = sys.argv[1:]\n"
+                    "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+        out = self.run_tool(self.tool, "write", "--execute", tool=driver, code=2)
+        self.assertEqual(out, "stopped (SIGHUP), nothing was sent\n")
+
+    def test_a_stop_while_the_script_starts_sends_nothing(self):
+        # Until the script has its traps, bash drops a SIGINT that reaches it alone while it waits for a program.
+        python = os.path.join(self.bin, "python3")
+        with open(python, "w", encoding="utf-8") as f:
+            f.write('#!/bin/sh\n'
+                    'if [ "$1" = -c ] && [ "$(cat "$FAKE/mode")" = "hold script start" ] && [ ! -s "$FAKE/held" ]; then\n'
+                    '  echo x >"$FAKE/held"\n  sleep 1\nfi\n'
+                    f'exec {sys.executable} "$@"\n')
+        os.chmod(python, 0o755)
+        for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            for send in (os.kill, os.killpg):
+                with self.subTest(s.name, send=send.__name__):
+                    self.start_from(self.before)
+                    out = self.stop_at("script start", ([s], send))
+                    self.assert_not_live(out, "the former file", "No PUT was sent", f"{s.name} stopped the run before it")
+                    self.assertEqual((self.calls(), self.live()), ([], self.before))
+
+    def test_a_stop_before_the_script_has_its_traps_leaves_no_directory(self):
+        # The script makes its directory first, and its traps, which remove it, a moment later.
+        mktemp = os.path.join(self.bin, "mktemp")
+        with open(mktemp, "w", encoding="utf-8") as f:
+            f.write(f'#!/bin/sh\n{shutil.which("mktemp")} "$@"\necho x >"$FAKE/held"\nsleep 1\n')
+        os.chmod(mktemp, 0o755)
+        out = self.stop_at("nothing", self.DOCKER_STOP)
+        self.assert_not_live(out, "the former file", "No PUT was sent", "SIGTERM stopped the run before it")
+        self.assertEqual((self.calls(), self.live()), ([], self.before))
+
+    def test_a_signal_just_before_the_script_is_there_reaches_it(self):
+        driver = os.path.join(self.tmp, "driver.py")
+        with open(driver, "w", encoding="utf-8") as f:
+            f.write("import os, runpy, signal, subprocess, sys\n"
+                    "class Popen(subprocess.Popen):\n"
+                    "    def __init__(self, args, **more):\n"
+                    "        if args[0].endswith('/bash'):\n"
+                    "            os.kill(os.getpid(), signal.SIGTERM)\n"
+                    "        super().__init__(args, **more)\n"
+                    "subprocess.Popen = Popen\n"
+                    "sys.argv = sys.argv[1:]\n"
+                    "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+        out = self.run_tool(self.tool, "write", "--execute", tool=driver, code=4)
+        self.assert_not_live(out, "the former file", "No PUT was sent", "SIGTERM stopped the run before it")
+        self.assertEqual((self.calls(), self.live()), ([], self.before))
+
+    def test_a_stop_of_a_dry_run_ends_it(self):
+        self.script('echo x >"$FAKE/held"\nsleep 1\n')
+        for s in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(s.name):
+                self.set("held", "")
+                out = self.stop_at("nothing", ([s], os.kill), 2, ["write"])
+                self.assertEqual(out.splitlines()[-1], f"stopped ({s.name}), nothing was sent")
+                self.assertNotIn("the run is stopping", out)
+
+    def script(self, text):
+        """TEXT in place of gitea-owner-op.sh, beside the tool."""
+        with open(os.path.join(os.path.dirname(self.tool), "gitea-owner-op.sh"), "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def test_the_script_gets_one_sigterm_whatever_comes_and_how_often(self):
+        # A signal that is ignored when bash starts cannot be caught in it, so the tool has to start it with none ignored.
+        self.script("for s in INT TERM HUP; do trap \"echo got $s\" $s; done\n"
+                    'echo x >"$FAKE/held"\nfor i in 1 2 3 4 5 6 7 8 9 10; do sleep 0.1; done\n')
+        def ignore():
+            for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                signal.signal(s, signal.SIG_IGN)
+
+        for start in ({}, {"preexec_fn": ignore}):
+            for send in (os.killpg, os.kill):
+                with self.subTest(send.__name__, ignored=bool(start)):
+                    self.set("held", "")
+                    out = self.stop_at("nothing", ([signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGINT], send), **start)
+                    self.assertEqual(re.findall("got .*", out), ["got TERM"])
+
+    def test_the_wait_for_the_script_has_an_end(self):
+        with open(self.tool, encoding="utf-8") as f:
+            code = f.read()
+        self.assertRegex(code, r"(?m)^STOP_BOUND = \d+ ")
+        self.write_tool(re.sub(r"(?m)^STOP_BOUND = \d+ ", "STOP_BOUND = 1 ", code))
+        for minted, token in (("", "owner-op-reviewer-policy-put-..."), ("[1Z] owner token owner-op-x-1 minted (scopes y)", "owner-op-x-1")):
+            with self.subTest(token):
+                self.set("held", "")
+                self.script(f"trap '' TERM\necho '{minted}'\necho x >\"$FAKE/held\"\nfor i in 1 2 3 4 5 6; do sleep 1; done\n")
+                out = self.stop_at("nothing", self.DOCKER_STOP, code=5)
+                self.assertIn("NOT KNOWN whether the new file is live: gitea-owner-op.sh has not ended 1 seconds after SIGTERM", out)
+                self.assertIn(f"its name is {token}. Delete it", out)
+
+    def test_after_the_wait_the_script_still_deletes_its_token(self):
+        # Outside a container. The tool has gone by then, and the script's directory with it, and it must not have said "deleted".
+        # In a container the script ends together with the tool, and the token stays: the runbook says so.
+        with open(self.tool, encoding="utf-8") as f:
+            self.write_tool(re.sub(r"(?m)^STOP_BOUND = \d+ ", "STOP_BOUND = 1 ", f.read()))
+        self.set("slow", "3")
+        out = self.stop_at("proof", self.DOCKER_STOP, code=5, token=True)
+        self.assertRegex(out, r"The owner token may still exist: its name is owner-op-reviewer-policy-put-\d{14}-[0-9a-f]{8}\. Delete it")
+        self.assertNotIn("deleted:", out)
+        for _ in range(200):
+            if not self.get("token"):
+                break
+            time.sleep(0.05)
+        self.assertEqual((self.get("token"), self.live()), ("", self.before))
 
     # -- undo and verify -------------------------------------------------------------------------------------
     def test_undo_restores_the_exact_bytes_and_a_second_one_changes_nothing(self):
