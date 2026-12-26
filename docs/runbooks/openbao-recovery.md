@@ -157,6 +157,11 @@ naming this one. Two readers with one name need an entry each, as
 - **`openbao-strive-pg-harness-provision`** (same directory, `strive-pg-harness-provision-job.yaml`) — owns policy and
   k8s-auth role `af-app-strive-pg-harness`, and creates the five `af/strive/pg-*` login documents once, each with a
   generated password.
+- **`openbao-tofu-controller-provision`** (`kubernetes/apps/tofu-controller-proof/openbao-provision-job.yaml`, ADR 0052) —
+  owns policy and k8s-auth role `af-app-tofu-controller-state`, and creates `af/tofu-controller/state-encryption` once
+  with a generated passphrase. Breakglass token, `optional: false`. Its Flux unit is **suspended**, so it does not run
+  yet. After the first approved apply it never generates again: a wipe then loses the passphrase, and the last copy is
+  the rendered Secret in `tofu-controller-proof`.
 - **`openbao-workbricks-c1-provision`** (same directory, `workbricks-c1-provision-job.yaml`) — enables the `transit/`
   mount, and owns five transit keys and six policies with their k8s-auth roles for the Workbricks cell and its release
   namespace.
