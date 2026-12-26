@@ -24,10 +24,10 @@ rollout phase. While specpulse.ai and auth.specpulse.ai are `publish: false`, a 
 them published (phase 4 ahead of its flip). Each registry zone's certificate pair is mounted where the DaemonSet
 mounts it, and the certificate reloader runs beside Caddy as in the pod (it stages and activates the other zones'
 sites), so SNI selection is real. The Workbricks Apps wildcard *.c1.sandbox.chifor.me gets its own suite (one label,
-the admin tier only, both cookie removals and the Clear-Site-Data one, never the tunnel), and its pair the same
-reloader cases, probed by one concrete name under it (render.probe_name). The reloader's own cases (renewals, broken
-and missing pairs, a cold start without another zone's Secret, a Caddy restart on the staged copies) and log redaction
-are tested last, after the failure cases that make Caddy write error logs.
+the admin tier only, both cookie removals and the Clear-Site-Data one, a policy on every answer, heads up to 1 MiB,
+never the tunnel), and its pair the same reloader cases, probed by one concrete name under it (render.probe_name). The
+reloader's own cases (renewals, broken and missing pairs, a cold start without another zone's Secret, a Caddy restart
+on the staged copies) and log redaction are tested last, after the failure cases that make Caddy write error logs.
 
 NOT covered here, by construction: Kubernetes NetworkPolicy (docker networks do not apply it).
 scripts/edge/netpol-check.sh exercises the tunnel listener's policy in the cluster.
@@ -859,6 +859,47 @@ APPS_UPGRADE = [["Cookie", f"wb_x={SIGNIN_SENTINELS[1]}"], ["X-Test-Reply", "upg
 APPS_SITE_DATA = [["X-Test-Reply", "clear-site-data"]]
 # what the echo's `X-Test-Reply: clear-site-data` (a 200) and `upgrade` (the 101) answers carry (edge_runtime/servers.py)
 CLEAR_SITE_DATA = '"cookies", "storage"'
+# Workbricks rule 12: every answer on an App host, of any status and from any component, carries a policy under which
+# worker-src resolves to 'none', or App script could register a root-scoped service worker from a policy-less document
+# of its own origin through a sibling frame. The edge's own answers carry APP_POLICY, and so does an upstream answer
+# without a policy; an upstream's own (the echo's `X-Test-Reply: csp`, OWN_POLICY) arrives as sent.
+APP_POLICY = "default-src 'none'"
+OWN_POLICY = "default-src 'none'; script-src 'self'; worker-src 'none'"
+APPS_OWN_POLICY = [["X-Test-Reply", "csp"]]
+# Workbricks decision 0012, the cookie bomb: the listener in front of the Apps reads request heads up to 1 MiB, so one
+# App's ~700 KiB of domain cookies cannot make the others fail with 431. Go refuses a head past the limit plus 4 KiB
+# before any handler runs. BOMB is past 1 MB plus that slack (so a limit of 1MB, not 1MiB, refuses it) and, with the
+# rest of the head, short of 1 MiB; OVER_BOUND is past 1 MiB plus the slack.
+BOMB, OVER_BOUND = 1_040_000, 1_060_000
+
+
+def cookie_bomb(size):
+    """A Cookie value of `size` bytes: 4 KB cookies joined as a browser joins them."""
+    return "; ".join(f"wb{i}=" + "x" * 4090 for i in range(size // 4090 + 1))[:size]
+
+
+def policy(res, want=(APP_POLICY,)):
+    """The answer's Content-Security-Policy fields are exactly `want`: the edge's default on an App host's answer that
+    has none, an upstream's own as sent (never replaced, never doubled), none on another host."""
+    if res.get("error"):
+        return [f"transport error {res['error']}"]
+    got = res["headers"].get("content-security-policy", [])
+    return [] if got == list(want) else [f"Content-Security-Policy {got} (want {list(want) or 'none'})"]
+
+
+def own_error(res, status):
+    """The edge's own answer to a failed request on an App host (its handle_errors): the error's status, with the
+    status as its body, the policy and no Server. Not the echo's: its answers carry X-Test-Seq and a JSON object (the
+    body "502" is JSON too, so not_backend cannot tell)."""
+    if res.get("error"):
+        return [f"transport error {res['error']}"]
+    errs = ([] if res["status"] == status else [f"status {res['status']} != {status}"]) + policy(res)
+    if res["body"] != str(status):
+        errs.append(f"body {res['body'][:60]!r} != {str(status)!r}")
+    for h in ("server", "x-test-seq"):
+        if res["headers"].get(h):
+            errs.append(f"{h} {res['headers'][h]} reached the client")
+    return errs
 
 
 def cookies_stripped(res, backend, host):
@@ -906,14 +947,29 @@ def upgraded(res, kept, cookie_seen):
 def suite_sandbox(reg):
     """*.c1.sandbox.chifor.me: any one label goes to the cell's sandbox-router, on its own pair by SNI, for the admin
     tier only on the direct listener, with no cookie either way; nothing else under the zone is served, and the tunnel
-    listener does not know it."""
+    listener does not know it. Every answer there carries a policy (APP_POLICY or the router's own), the edge's 403s,
+    404s and redirects included (its 502 with the router down: the "fail" stage, apps-502), and a head of up to 1 MiB
+    is read."""
     router = reg["hosts"]["sandbox-c1-apps"]["backend"]["url"]
+    other = reg["hosts"]["router"]["backend"]["url"]
     T = CLIENT_IP["trusted"]
     deep = "a.b.c1.sandbox.chifor.me"
     return [
         ("trusted", direct("apps-lan", APPS, headers=SPOOF + CF_SPOOF),
          lambda r: expect(r, 200, router, T, absent=["Cf-Ray", "Forwarded", "Remote-User"],
-                          present={"Host": APPS, "X-Forwarded-Host": APPS}) + served(r, "sandbox-c1")),
+                          present={"Host": APPS, "X-Forwarded-Host": APPS}) + served(r, "sandbox-c1") + policy(r)),
+        # the router's own policy arrives as sent; its answer without one gets the default, a 5xx of its own included;
+        # router.chifor.me, not an App host, gets none, so the default cannot be the whole edge's
+        ("trusted", direct("apps-own-policy", APPS, headers=APPS_OWN_POLICY),
+         lambda r: expect(r, 200, router) + policy(r, [OWN_POLICY])),
+        ("trusted", direct("apps-upstream-502", APPS, headers=[["X-Test-Reply", "502"]]),
+         lambda r: expect(r, 502, router) + policy(r)),
+        ("trusted", direct("apps-policy-control", "router.chifor.me"), lambda r: expect(r, 200, other) + policy(r, [])),
+        # the cookie bomb (decision 0012): ~1 MB of cookies reach the edge, none the router; past 1 MiB, Go's own 431
+        ("trusted", direct("apps-cookie-bomb", APPS, headers=[["Cookie", cookie_bomb(BOMB)]]),
+         lambda r: expect(r, 200, router, absent=["Cookie"]) + policy(r)),
+        ("trusted", direct("apps-head-bound", APPS, headers=[["Cookie", cookie_bomb(OVER_BOUND)]]),
+         lambda r: expect(r, 431)),
         ("trusted", direct("apps-probe", render.probe_name(reg, "sandbox-c1-apps")),
          lambda r: expect(r, 200, router) + served(r, "sandbox-c1")),
         ("trusted", direct("apps-cookies", APPS, headers=APPS_COOKIES), lambda r: cookies_stripped(r, router, APPS)),
@@ -928,16 +984,22 @@ def suite_sandbox(reg):
          lambda r: upgraded(r, kept=False, cookie_seen="absent")),
         ("trusted", dict(direct("apps-upgrade-control", "router.chifor.me", headers=APPS_UPGRADE), upgrade=True),
          lambda r: upgraded(r, kept=True, cookie_seen="present")),
-        ("automation", direct("apps-automation", APPS), lambda r: not_backend(r, 403)),
-        ("excluded", direct("apps-gw", APPS), lambda r: not_backend(r, 403)),
-        ("untrusted", direct("apps-wan", APPS, headers=SPOOF), lambda r: not_backend(r, 403)),
-        ("cluster", direct("apps-cluster", APPS), lambda r: not_backend(r, 403)),
+        ("automation", direct("apps-automation", APPS), lambda r: not_backend(r, 403) + policy(r)),
+        ("excluded", direct("apps-gw", APPS), lambda r: not_backend(r, 403) + policy(r)),
+        ("untrusted", direct("apps-wan", APPS, headers=SPOOF), lambda r: not_backend(r, 403) + policy(r)),
+        ("cluster", direct("apps-cluster", APPS), lambda r: not_backend(r, 403) + policy(r)),
         ("tunnel", tunnel("apps-tun", APPS, headers=APPS_COOKIES), lambda r: not_backend(r, 404)),
-        # one label only: two labels down, and the wildcard's own base, are unknown names on the catch-all's pair
-        ("trusted", direct("apps-deep", deep), lambda r: not_backend(r, 404) + served(r, "edge-wildcard")),
-        ("trusted", direct("apps-base", "c1.sandbox.chifor.me"), lambda r: not_backend(r, 404)),
+        # one label only: two labels down, and the wildcard's own base, are unknown names on the catch-all's pair; its
+        # 404, which also answers the Apps' names until their pair is active, carries the policy
+        ("trusted", direct("apps-deep", deep), lambda r: not_backend(r, 404) + served(r, "edge-wildcard") + policy(r)),
+        ("trusted", direct("apps-base", "c1.sandbox.chifor.me"), lambda r: not_backend(r, 404) + policy(r)),
+        # the redirect listener's answers on an App host carry it too, its 308 and its 403; another host's 308 does not
         ("trusted", {"id": "apps-redir", "port": 8081, "host": APPS, "target": "/x"},
-         lambda r: expect(r, 308, location=f"https://{APPS}/x")),
+         lambda r: expect(r, 308, location=f"https://{APPS}/x") + policy(r)),
+        ("untrusted", {"id": "apps-redir-wan", "port": 8081, "host": APPS, "target": "/x"},
+         lambda r: not_backend(r, 403) + policy(r)),
+        ("trusted", {"id": "apps-redir-control", "port": 8081, "host": "router.chifor.me", "target": "/x"},
+         lambda r: expect(r, 308, location="https://router.chifor.me/x") + policy(r, [])),
     ]
 
 
@@ -1697,7 +1759,9 @@ def main() -> int:
         docker("stop", f"{P}-echo")
         retry = direct("restart", SP, "/login", headers=BROWSER)
         failures += run_suite(fx, "fail", failure_cases() + [
-            ("trusted", retry, lambda r: unavailable(r, SP, True, refresh=True))])
+            ("trusted", retry, lambda r: unavailable(r, SP, True, refresh=True)),
+            # the router down: the edge's own 502 on an App host carries the policy (rule 12)
+            ("trusted", direct("apps-502", APPS), lambda r: own_error(r, 502))])
         docker("start", f"{P}-echo")
         time.sleep(1)
         failures += run_suite(fx, "logs", sentinel_cases(reg) + [
@@ -1712,6 +1776,8 @@ def main() -> int:
         failures += check("forward auth and unrelated proxy failures remain visible as 502",
                           handled_logged(text, "dsh.chifor.me", 502, target="auth:9091")
                           and handled_logged(text, "router.chifor.me", 502, target="echo:8080"))
+        failures += check("an App host's upstream failure is logged with its cause and target, as answered",
+                          handled_logged(text, APPS, 502, target="echo:8080"))
         failures += check("both hosts logged their handled callbacks",
                           all(handled_logged(text, host) for host in (SP, SPA)))
         failures += check_probe(fx)

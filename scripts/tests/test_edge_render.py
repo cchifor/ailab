@@ -406,6 +406,8 @@ SP_GUARDED = ["/./healthz", "/x/../healthz", "/healthz;x", "/healthz%2f", "/%2e/
 
 
 SANDBOX = "sandbox-c1-apps"
+# Workbricks rule 12: on an App host, worker-src resolves to 'none' on every answer, the edge's own included
+APP_POLICY = '"default-src \'none\'"'
 
 
 def apps(reg, hid="ex-apps", name="app1.c1", **fields):
@@ -567,12 +569,13 @@ class Wildcards(unittest.TestCase):
         base = [ln for ln in text.splitlines() if ln.startswith(render.BASE_NAMES_MARK)][0]
         self.assertNotIn("sandbox", base)
         # the host's deferred Set-Cookie and Clear-Site-Data removals first (they cover a 101, which header_down does
-        # not), the admin tier only, then the router, with both cookie removals inside its reverse_proxy block
+        # not) and its default policy, the admin tier only, then the router, with both cookie removals inside its
+        # reverse_proxy block
         block = site[site.index("handle @h_sandbox_c1_apps {"):]
         block = block[:block.index("\n\t\t}\n")]
-        self.assertEqual(block.split("\n")[1:8], [
+        self.assertEqual(block.split("\n")[1:9], [
             "\t\t\troute {", "\t\t\t\theader -Set-Cookie", "\t\t\t\theader -Clear-Site-Data",
-            "\t\t\t\trespond @not_admin 403",
+            f"\t\t\t\theader ?Content-Security-Policy {APP_POLICY}", "\t\t\t\trespond @not_admin 403",
             "\t\t\t\treverse_proxy http://sandbox-router.workbricks-c1.svc.cluster.local:8080 {",
             "\t\t\t\t\timport edge_upstream", "\t\t\t\t\theader_up -Cookie"])
         self.assertIn("\t\t\t\t\theader_down -Set-Cookie\n", block)
@@ -626,6 +629,73 @@ class Wildcards(unittest.TestCase):
         self.assertNotIn("return", body[body.index("\tset -f\n"):body.index("\tset +f\n")])
         self.assertEqual(sh.count("set -f"), 1)
         self.assertIn("\nset -u\n", sh)
+
+    def test_every_answer_of_an_app_host_carries_a_policy(self):
+        # Workbricks rule 12: a policy-less document of an App's origin lets App script register a root-scoped service
+        # worker through a sibling frame, so every answer there carries one, whoever wrote it
+        reg = committed()
+        text, site = render.render(reg), render.render_sites(reg)["site-sandbox-c1.caddy"]
+        # in the host's route, ahead of the edge's 403 and the router: deferred and set only when the answer has none,
+        # so the router's own policy is kept
+        lines = site[site.index("handle @h_sandbox_c1_apps {"):].split("\n")
+        self.assertLess(lines.index(f"\t\t\t\theader ?Content-Security-Policy {APP_POLICY}"),
+                        lines.index("\t\t\t\trespond @not_admin 403"))
+        # a failed request (the router down) skips the route's header ops: the site's error route answers it with the
+        # error's status, the policy and no Server, after logging the failure as the base site does
+        errors = site[site.index("\thandle_errors {\n"):]
+        errors = errors[:errors.index("\n\t}\n")]
+        self.assertTrue(errors.endswith("\n".join([
+            "\t\t\tlog_append upstream_target {http.reverse_proxy.upstream.hostport}", "\t\t\theader -Server",
+            f"\t\t\theader Content-Security-Policy {APP_POLICY}", '\t\t\trespond "{err.status_code}"', "\t\t}"])),
+            errors)
+        self.assertIn("\t\t\tmap {err.message} {edge_failure} {\n", errors)
+        # the site's own fallback, and the catch-all's, which answers the zone's names until their pair is active
+        fallback = (f"\t\thandle {{\n\t\t\theader Content-Security-Policy {APP_POLICY}\n\t\t\trespond 404\n"
+                    "\t\t}\n\t}\n}\n")
+        self.assertIn(fallback, site)
+        catch_all = text[text.index("\nhttps://:8443 {\n"):]
+        self.assertIn(fallback, catch_all[:catch_all.index("\n}\n") + 3])
+        # the redirect listener: its first handler, ahead of its 404, 403 and 308, on the App hosts only
+        redirect = text[text.index("http://:8081 {"):]
+        redirect = redirect[:redirect.index("\n}\n")]
+        self.assertIn("\n\t@app_hosts host *.c1.sandbox.chifor.me\n", redirect)
+        self.assertIn(f"\n\troute {{\n\t\theader @app_hosts Content-Security-Policy {APP_POLICY}\n"
+                      "\t\trespond @unknown_host 404\n", redirect)
+        # no other host gets the default or an error route for every status
+        full = render.render_all(reg)
+        self.assertEqual(full.count("header ?Content-Security-Policy"), 1)
+        self.assertEqual(full.count("\thandle_errors {\n"), 1)
+        self.assertEqual(full.count("@app_hosts"), 2)
+
+    def test_the_direct_listener_reads_heads_up_to_1_mib(self):
+        # Workbricks decision 0012, the cookie bomb: one App's domain cookies (~700 KiB) cannot make the others fail
+        # with 431. Go reads the limit per listener, before any Host: every :8443 site shares it; the tunnel, which
+        # never serves an App host, keeps 64KB; the redirect listener has Go's default, 1 MiB
+        text = render.render(committed())
+        servers = dict(re.findall(r"\n\tservers (:\d+) \{\n(.*?)\n\t\}", text, re.S))
+        self.assertIn("\t\tmax_header_size 1MiB", servers[":8443"].split("\n"))
+        self.assertIn("\t\tmax_header_size 64KB", servers[":8080"].split("\n"))
+        self.assertNotIn("max_header_size", servers[":8081"])
+
+    def test_app_hosts_have_sites_of_their_own(self):
+        # the edge's answers on an App host follow from its site (the error route for every status), so an App host
+        # needs a zone at or under the apps domain: never in a site beside other hosts, the catch-all included
+        reg = raw()
+        h = reg["hosts"].pop(SANDBOX)
+        del reg["zones"]["sandbox.chifor.me"]
+        h.pop("zone")
+        h["name"] = "app1.c1.sandbox"
+        reg["hosts"]["ex-apps"] = h
+        self.assert_rejected(reg, "hosts.ex-apps: app1.c1.sandbox.chifor.me is under sandbox.chifor.me, so its zone "
+                                  "must be too")
+        # nor an outage page: its error route is the site's, for every status
+        self.assert_rejected(apps(raw(), name="c1", unavailable_page="specpulse"),
+                             "hosts.ex-apps: c1.sandbox.chifor.me is under sandbox.chifor.me, so it has no "
+                             "unavailable_page")
+        self.assertEqual(render.validate(apps(raw(), name="c1")), [])
+        # and the renderer refuses a site that mixes them, whatever validated it
+        with self.assertRaisesRegex(render.RegistryError, "mixes App hosts"):
+            render._direct_site(committed(), "https://:8443", ("a", "b"), ["router", SANDBOX], [], [], None)
 
     def test_smoke_probes_the_concrete_name(self):
         src = (ROOT / "scripts/edge/smoke.py").read_text(encoding="utf-8")
