@@ -5,16 +5,18 @@ The policy is private (`main` of chifor/reviewer-coord). This file holds only th
   - dsh leaves the merge authors (two repositories) and the unattended authors;
   - the paths in OWNER_PATHS need the owner's approval in cchifor/ailab; one that has it already stays as it is.
 It knows two files: `before`, the one the operator read (BEFORE_BLOB), and `after`, the same with the change. It gets the
-first from the forge's git repository, which keeps it, and makes the second itself. While any other file is live, or main
-differs from BEFORE_COMMIT in anything else, it refuses to do anything.
-  write    before -> after, in one commit, only while main is still BEFORE_COMMIT
+first from the forge's git repository, which keeps it, and makes the second itself. While any other policy.json is live, it
+refuses to do anything.
+  write    before -> after, in one commit; it starts only while main is still BEFORE_COMMIT
   undo     after -> before, byte for byte
   verify   say which of the two is live
 `write` and `undo` print every line they add (+) or remove (-). They are a DRY RUN without --execute.
 It reads with git in the forge's pod (kubectl, no token). It writes with gitea-owner-op.sh and
 owner-ops/reviewer-policy-put.ops: one owner token for the one run, and a PUT that names the blob it replaces, so the
-forge refuses it when the file has changed since. After it, the live file is read again, whatever the answer was. After a
-lost answer or an interrupted run, run the same command again.
+forge refuses it when policy.json has changed since. After it, the live file is read again, whatever the answer was, and that
+file decides. After a lost answer or an interrupted run, run the same command again.
+Other files of main do not hold up `undo` and `verify`, nor does a commit of one between the read and the PUT stop a `write`:
+those that differ from BEFORE_COMMIT are named in a note, and nothing here touches them.
 Exit: 0 done, or nothing to do (`verify`: `after` is live); 2 refused, nothing sent; 3 (`verify`) `before` is live;
 4 sent or stopped, and the wanted file is not live or could not be read; 5 the owner token may still exist: do what
 gitea-owner-op.sh printed.
@@ -173,7 +175,7 @@ def known_files(git, live=b""):
 
 
 def read_forge():
-    """(the commit main is at, the live file, the two files this tool knows)"""
+    """(the commit main is at, the live file, the two files this tool knows, a note on the other files of main)"""
     git = forge_git()
     main = commit_of(git, "refs/heads/main")
     live = git("cat-file", "blob", f"{main}:policy.json")
@@ -181,8 +183,8 @@ def read_forge():
     then, now = entries(git, commit_of(git, BEFORE_COMMIT)), entries(git, main)
     need(then.get("policy.json") == f"100644 blob {BEFORE_BLOB}", f"{BEFORE_COMMIT} does not hold {BEFORE_BLOB}")
     other = sorted(name for name in then.keys() | now.keys() if then.get(name) != now.get(name) and name != "policy.json")
-    need(not other, f"main ({main}) differs from {BEFORE_COMMIT} in more than policy.json: {', '.join(other)}")
-    return main, live, files
+    note = f"\nnote: other files of main differ from {BEFORE_COMMIT}, and stay as they are: {', '.join(other)}" if other else ""
+    return main, live, files, note
 
 
 def name_of(live, files):
@@ -218,21 +220,21 @@ def say(text):
 
 
 def verify():
-    main, live, files = read_forge()
+    main, live, files, note = read_forge()
     name = name_of(live, files)
-    say(f"`{name}` is live, main is commit {main}: {identity(live)}\nBoth reviewers must report the digest {reader_digest(live)}")
+    say(f"`{name}` is live, main is commit {main}: {identity(live)}\nBoth reviewers must report the digest {reader_digest(live)}{note}")
     return 0 if name == "after" else 3
 
 
 def change(wanted, execute):
-    main, live, files = read_forge()
+    main, live, files, note = read_forge()
     if name_of(live, files) == wanted:
-        say(f"`{wanted}` is live already, nothing to do: main is commit {main}, {identity(live)}")
+        say(f"`{wanted}` is live already, nothing to do: main is commit {main}, {identity(live)}{note}")
         return 0
     # A second write after an undo is a new decision, with a new start in this file.
-    need(wanted == "before" or main == BEFORE_COMMIT, f"main is commit {main}, and no longer {BEFORE_COMMIT}")
+    need(wanted == "before" or main == BEFORE_COMMIT, f"main is commit {main}, and no longer {BEFORE_COMMIT}{note}")
     say(f"live: main is commit {main}, {identity(live)}\nnew:  {identity(files[wanted])}\n"
-        + "\n".join(difference(live, files[wanted])))
+        + "\n".join(difference(live, files[wanted])) + note)
     message = f"policy: {MESSAGE}" if wanted == "after" else f"policy: undo ({MESSAGE})"
     code = operate("reviewer-policy-put", {"branch": "main", "sha": blob_id(live), "message": message,
                                            "content": base64.b64encode(files[wanted]).decode()}, execute)
@@ -241,7 +243,7 @@ def change(wanted, execute):
         say("Nothing was sent. Again with --execute to do it.")
         return 0
     try:
-        main, live, _ = read_forge()
+        main, live, _, note = read_forge()
         name = name_of(live, files)
     except (Refused, OSError, ValueError) as e:  # from here on, "nothing was sent" would be wrong
         say(f"NOT KNOWN whether the new file is live: {e}\nRun `verify` before anything else.")
@@ -251,7 +253,7 @@ def change(wanted, execute):
             "minute, then this command again.")
         return 5 if code == 5 else 4
     say(f"LIVE: `{wanted}`. Both reviewers must report the digest {reader_digest(files[wanted])}\n"
-        f"main is now commit {main}, and policy.json there is blob {blob_id(live)}")
+        f"main is now commit {main}, and policy.json there is blob {blob_id(live)}{note}")
     return 5 if code == 5 else 0
 
 

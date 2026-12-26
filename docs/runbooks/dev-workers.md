@@ -2427,9 +2427,10 @@ tool. The present one takes dsh out of its three places, and adds the six paths 
 epoch stops until it is restarted.
 
 The tool knows two files, the one before and the one after the change, and does nothing while another one is live. It
-finds both itself, through git in the forge's pod, so nobody copies the policy or builds a request. It writes only while
-`main` there is still the commit that the operator read. Nobody types a token: `gitea-owner-op.sh` makes one for the one
-run and deletes it.
+finds both itself, through git in the forge's pod, so nobody copies the policy or builds a request. It starts a write only
+while `main` there is still the commit that the operator read, and the forge refuses the write when `policy.json` has changed
+since. A commit of another file in between does not stop it: the new policy is live then, and the tool names that file.
+Nobody types a token: `gitea-owner-op.sh` makes one for the one run and deletes it.
 
 1. dsh's access to the five repositories ends first: `dsh-collaborator-readout.sql`, `dsh-collaborator-remove.ops` and
    the read-out again (`owner-credentials.md`). Until then the write is refused.
@@ -2453,7 +2454,8 @@ run and deletes it.
 5. Put the new file into the escrow in place of the old copy.
 
 If a reviewer refuses the new file, it stops all its work. **To undo**, run `reviewer-policy-edit.py undo`, then the same
-with `--execute`: it puts back the exact bytes from before. Undo this first, and give dsh its access back only after it.
+with `--execute`: it puts back the exact bytes from before, also when other files of that `main` have changed since. Undo this
+first, and give dsh its access back only after it.
 For the next change, a reviewed pull request puts the new start and the new change into the tool.
 
 #### Optional removal as a separate step after validation

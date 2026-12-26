@@ -262,11 +262,12 @@ class ReviewerPolicyEditTest(unittest.TestCase):
             self.assertIn("nothing to do", self.run_tool(*args))
             self.assertEqual((self.calls(), self.commits()), ([], self.count + 1))
 
-    def test_another_commit_of_main_is_refused_with_the_same_file(self):
+    def test_a_write_starts_from_the_commit_that_was_read_and_from_no_other(self):
         self.commit(b"x", "other.txt")
-        for args in (["write", "--execute"], ["undo", "--execute"], ["verify"]):
-            out = self.run_tool(*args, code=2)
-            self.assertIn("differs from", out)
+        for args, code, why in ((["write", "--execute"], 2, "no longer"), (["undo", "--execute"], 0, "nothing to do"),
+                                (["verify"], 3, "`before` is live")):
+            out = self.run_tool(*args, code=code)
+            self.assertIn(why, out)
             self.assertIn("other.txt", out)
             self.assertEqual((self.calls(), self.live()), ([], self.before))
         # The same files in a newer commit: main has moved on, so it is not what the operator read.
@@ -276,9 +277,13 @@ class ReviewerPolicyEditTest(unittest.TestCase):
         self.assertIn("no longer", self.run_tool("write", "--execute", code=2))
         self.assertEqual((self.calls(), self.live()), ([], self.before))
 
-    def test_another_commit_during_the_write_is_no_success(self):
-        self.set("mode", "another file in between")
-        self.assertIn("other.txt", self.run_tool("write", "--execute", code=4))
+    def test_a_commit_of_another_file_during_the_write_is_named_and_the_new_policy_is_live(self):
+        self.set("mode", "another file in between")  # the forge asks only whether policy.json is the same
+        out = self.run_tool("write", "--execute")
+        self.assertIn("LIVE: `after`", out)
+        self.assertIn("other.txt", out)
+        self.assertEqual((json.loads(self.live()), self.git("cat-file", "blob", "refs/heads/main:other.txt")), (AFTER, b"x"))
+        self.assertEqual(self.commits(), self.count + 2, "that one and ours")
 
     def test_another_file_is_refused_by_every_command(self):
         self.commit(self.before + b" ")
@@ -391,6 +396,23 @@ class ReviewerPolicyEditTest(unittest.TestCase):
         # main is not the commit of the decision any more: the change goes in again only with a new start in the tool.
         self.assertIn("no longer", self.run_tool("write", "--execute", code=2))
         self.assertEqual((self.calls(), self.live()), ([], self.before))
+
+    def test_another_file_of_main_does_not_hold_up_the_way_back(self):
+        self.run_tool("write", "--execute")
+        self.assertNotIn("note:", self.run_tool("verify"))
+        self.commit(b"x", "other.txt")
+        self.commit(b"new notes\n", "README.md")
+        for args, why in ((["verify"], "`after` is live"), (["write", "--execute"], "nothing to do"), (["undo"], "DRY RUN")):
+            out = self.run_tool(*args)
+            self.assertIn(why, out)
+            self.assertIn("README.md, other.txt", out)
+            self.assertEqual((self.calls(), json.loads(self.live())), ([], AFTER))
+        out = self.run_tool("undo", "--execute")
+        self.assertIn("LIVE: `before`", out)
+        self.assertIn("README.md, other.txt", out.split("LIVE:")[1])
+        self.assertEqual((self.live(), self.commits()), (self.before, self.count + 4))
+        for name, raw in (("other.txt", b"x"), ("README.md", b"new notes\n")):
+            self.assertEqual(self.git("cat-file", "blob", f"refs/heads/main:{name}"), raw, "the undo touches policy.json alone")
 
     def test_an_undo_with_a_lost_answer(self):
         self.run_tool("write", "--execute")
