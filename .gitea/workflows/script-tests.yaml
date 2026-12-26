@@ -71,15 +71,18 @@ jobs:
           # `alone` run before the others, with nothing beside them: the first two make files in this checkout, which others
           # list and walk through, and the third gives real writes to the disk 1.5 seconds (owner-finalization.test.cjs).
           # `slow` begin first of the others: ten and five minutes, nearly all of it waiting for real lease timers.
+          # A module without an end is red after 1500 seconds, and its log ends with the test that waited; the time limits
+          # inside phase A add up to 1140. --foreground leaves it where the end of a cancelled step reaches it.
           alone="test_relay_candidate_journal test_relay_researcher_agent_pin test_pi_owner_finalization"
           slow="test_pi_owner_phase_a test_pi_owner_phase_b"
           logs=$(mktemp -d) rest="" red=0 modules=0 tests=0
-          for file in $(ls -S scripts/tests/test_*.py); do  # the biggest first, so that none of them is the last to begin
+          files=$(ls -S scripts/tests/test_*.py)  # the biggest first, so that none of them is the last to begin
+          for file in $files; do
             module=$(basename "$file" .py) modules=$((modules + 1))
             case " $alone $slow " in *" $module "*) ;; *) rest="$rest $module" ;; esac
           done
           one='end=FAILED
-            "$0" -m unittest discover -s scripts/tests -p "$2.py" -v >"$1/$2" 2>&1 &&
+            timeout --foreground -k 30 1500 "$0" -m unittest discover -s scripts/tests -p "$2.py" -v >"$1/$2" 2>&1 &&
               grep -qE "^(Ran [1-9]|OK \(skipped=)" "$1/$2" && end=ok
             mv "$1/$2" "$1/$end.$2"
             echo "$end $2 ${SECONDS}s"

@@ -8,6 +8,7 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -35,6 +36,16 @@ MEETS = CASE + """    def test_one(self):
             self.assertLess(time.monotonic(), end, "no other module runs beside this one")
             time.sleep(0.01)
         self.assertEqual(len(pathlib.Path("order").read_text().splitlines()), LINES, "a module of `alone` had not ended")
+"""
+KILLS_ITS_SHELL = CASE + """    def test_one(self):
+        above = pathlib.Path("/proc/%d/stat" % os.getppid()).read_text()  # of `timeout`, which the shell started
+        os.kill(int(above.rpartition(")")[2].split()[1]), signal.SIGKILL)
+"""
+WAITS = CASE + """    def test_one(self):
+        end = time.monotonic() + 60
+        while not pathlib.Path("the_queued_one_ran").exists():
+            self.assertLess(time.monotonic(), end, "nothing took the place of the module that failed")
+            time.sleep(0.01)
 """
 RED = {  # what a module does -> what its log must say of it
     "fails": (CASE + "    def test_one(self):\n        self.fail('a made-up reason')\n", "a made-up reason"),
@@ -70,7 +81,7 @@ class Names(unittest.TestCase):
         self.assertTrue(found, "the pattern finds none any more")
 
 
-@unittest.skipIf(os.name == "nt" or not all(map(shutil.which, ("bash", "xargs", "awk"))), "needs bash, xargs and awk")
+@unittest.skipIf(os.name == "nt" or not all(map(shutil.which, ("bash", "xargs", "awk", "timeout"))), "needs bash, xargs, awk and timeout")
 class Step(unittest.TestCase):
     def setUp(self):
         self.checkout = pathlib.Path(tempfile.mkdtemp(prefix="script-tests-step-"))
@@ -86,12 +97,16 @@ class Step(unittest.TestCase):
     def module(self, name, text):
         (self.checkout / f"scripts/tests/{name}.py").write_text(text, encoding="utf-8")
 
-    def run_step(self):
+    def run_step(self, step=STEP):
         env = {**os.environ, "PATH": f"{self.checkout / 'bin'}{os.pathsep}{os.environ['PATH']}", "TMPDIR": str(self.checkout / "tmp")}
-        done = subprocess.run(["bash", "-c", STEP], cwd=self.checkout, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              text=True, timeout=120)
-        self.assertEqual(list((self.checkout / "tmp").iterdir()), [], "nothing is left behind")
-        return done.returncode, done.stdout
+        with subprocess.Popen(["bash", "-c", step], cwd=self.checkout, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True, start_new_session=True) as done:
+            try:
+                out, _ = done.communicate(timeout=120)
+            except subprocess.TimeoutExpired:
+                os.killpg(done.pid, signal.SIGKILL)  # with every module that still runs
+                raise
+        return done.returncode, out
 
     def test_every_module_runs_once_and_is_counted(self):
         for number in range(8):
@@ -99,12 +114,13 @@ class Step(unittest.TestCase):
         self.module("test_skipped", SKIPPED)
         code, out = self.run_step()
         self.assertEqual(code, 0, out)
+        self.assertEqual(list((self.checkout / "tmp").iterdir()), [], "nothing is left behind")
         modules = sorted(path.stem for path in (self.checkout / "scripts/tests").glob("test_*.py"))
         self.assertEqual(sorted(re.findall(r"(?m)^ok (\S+) \d+s$", out)), modules, "one line for each, with its time")
         tests = len(named("alone")) + 2 * len(named("slow")) + 2 * 8
         self.assertEqual(out.splitlines()[-1], f"{tests} tests in {len(modules)} modules")
 
-    def test_a_module_without_a_good_end_makes_the_step_red_and_the_others_still_run(self):
+    def test_a_module_without_a_good_end_makes_the_step_red(self):
         self.module("test_zz_good", GOOD)
         for name, (text, said) in RED.items():
             with self.subTest(name):
@@ -118,10 +134,37 @@ class Step(unittest.TestCase):
                 self.assertNotIn("\n=== ", log, "the log of what failed is the last one")
                 self.assertEqual(out.splitlines()[-1], "NOT OK: test_red")
 
+    def test_a_module_that_waits_its_turn_still_runs_after_another_one_failed(self):
+        """Every place but one is taken until the last module has run: it can only have the place of the one that failed."""
+        places = int(re.findall(r"xargs -n 1 -P (\d+) ", STEP)[-1])
+        for module in (*named("slow"), *(f"test_waits_{number}" for number in range(places - len(named("slow")) - 1))):
+            self.module(module, WAITS + "#" * 900)
+        self.module("test_red", RED["fails"][0] + "#" * 600)
+        self.module("test_queued", CASE + "    def test_one(self):\n        pathlib.Path('the_queued_one_ran').touch()\n")
+        code, out = self.run_step()
+        self.assertEqual((code, re.findall(r"(?m)^NOT OK: (\S+)$", out)), (1, ["test_red"]), out)
+        self.assertLess(out.index("\nFAILED test_red "), out.index("\nok test_queued "))
+
+    def test_a_module_without_an_end_makes_the_step_red_and_its_log_names_the_test(self):
+        limit = "timeout --foreground -k 30 1500 "
+        self.assertEqual(STEP.count(limit), 1)
+        self.module("test_red", CASE + "    def test_one(self):\n        time.sleep(100)\n")
+        code, out = self.run_step(STEP.replace(limit, "timeout --foreground -k 1 10 "))
+        self.assertEqual((code, re.findall(r"(?m)^NOT OK: (\S+)$", out)), (1, ["test_red"]), out)
+        self.assertIn("test_one", out.partition("\n=== FAILED.test_red\n")[2])
+
+    def test_a_list_of_modules_that_is_not_whole_makes_the_step_red(self):
+        self.module("test_zz_good", GOOD)
+        ls = self.checkout / "bin/ls"
+        ls.write_text(f'#!/bin/sh\n{shutil.which("ls")} "$@" | grep -v test_zz_good\nexit 2\n', encoding="utf-8")
+        ls.chmod(0o755)
+        code, out = self.run_step()
+        self.assertEqual(code, 2, out)
+
     def test_a_module_whose_shell_is_killed_too_is_named_with_every_one_that_never_began(self):
         """As when the machine runs out of memory: xargs then begins no other module."""
         module = named("alone")[0]
-        self.module(module, CASE + "    def test_one(self):\n        os.kill(os.getppid(), signal.SIGKILL)\n")
+        self.module(module, KILLS_ITS_SHELL)
         code, out = self.run_step()
         self.assertEqual(code, 1, out)
         self.assertEqual(re.findall(r"(?m)^NOT OK: (\S+)$", out), named("alone"))
