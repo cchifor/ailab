@@ -115,7 +115,8 @@ privileged consumers below do **not** ride that image. They are every workload i
 `openbao-breakglass-token`: the provision Jobs and one CronJob. The three bootstrap workloads do not use it, and a new
 token needs nothing from them: their manifests do not name it, and their Roles (`unseal-rbac.yaml`) let them read only
 other Secrets, each by name. `scripts/tests/test_sp_identity_dump_key.py` compares this list with the manifests, so add
-or remove an entry together with its manifest. Two readers with one name need an entry each, as
+or remove an entry together with its manifest. It cannot see a Role that may read all Secrets of the namespace without
+naming this one. Two readers with one name need an entry each, as
 **`name` (CronJob, openbao)**:
 
 - **`openbao-devworker-provision`** (ns `openbao`, `kubernetes/apps/infrastructure/security/openbao/
@@ -197,6 +198,20 @@ nothing was rehearsed. What a procedure has to respect:
    Without either, each runs by itself within about 25 hours (`ttlSecondsAfterFinished` and Flux's hourly pass).
    All must complete. One with a bad token stops at its first call (`openbao unreachable/sealed or the breakglass token
    was rejected`, or a refused `bao token lookup`) and changes nothing.
+
+   **The order matters only in an empty vault**, after a re-bootstrap. No Job waits for another. Each one stops at what is
+   missing and is retried for some minutes (`backoffLimit: 6`), so Flux may make them all at once. What needs what:
+   1. `openbao-provision` before all but the image signing Job: it makes the `af` mount and the `kubernetes` auth method.
+   2. `openbao-estate-provision` before `openbao-workbricks-c1-provision`, whose last part copies a password from
+      `af/estate/registry`.
+   3. `openbao-workbricks-c1-provision` before `openbao-relay-image-signing-provision` and
+      `openbao-sp-identity-dump-provision`: it makes the `transit/` mount, before that last part.
+   4. `openbao-dsh-provision` needs the k8s-auth role `af-app-dsh`, and **no manifest here makes it**. In an empty vault
+      this Job fails until the operator writes the role; the comment in `kubernetes/apps/apps/dsh/openbao-eso.yaml` has
+      its shape.
+
+   A Job that used up its retries stays `Failed` for a day (`ttlSecondsAfterFinished`). Its log names what was missing.
+   Once that is there, delete the Job and ask Flux for a pass again, as above.
 2. Start the drill by hand. It must end with `RESULT: MATCH`. It needs no newer nightly snapshot: it takes its own from
    the live vault, after its pod has read the Secret, and uses no stored one.
 3. Renew the owner's escrow bundle, which holds a copy (`docs/runbooks/owner-escrow.md`). A **stored** raft snapshot
