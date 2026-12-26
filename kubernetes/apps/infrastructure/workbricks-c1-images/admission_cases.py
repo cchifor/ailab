@@ -51,7 +51,6 @@ HELPER_ROLES = ("signed", "signed-standby")
 KIND_PATHS = {
     "Pod": ("/api/v1", "pods"),
     "Deployment": ("/apis/apps/v1", "deployments"),
-    "ReplicaSet": ("/apis/apps/v1", "replicasets"),
     "StatefulSet": ("/apis/apps/v1", "statefulsets"),
     "DaemonSet": ("/apis/apps/v1", "daemonsets"),
     "Job": ("/apis/batch/v1", "jobs"),
@@ -296,9 +295,9 @@ def manifest(case: dict, refs: dict, namespace: str) -> dict:
         if "annotations" in tpl["metadata"]:
             meta["annotations"] = tpl["metadata"]["annotations"]
         return {"apiVersion": api, "kind": kind, "metadata": meta, "spec": tpl["spec"]}
-    if kind in ("Deployment", "DaemonSet", "ReplicaSet"):
+    if kind in ("Deployment", "DaemonSet"):
         spec = {"selector": selector, "template": pod_template(case, refs, "Always")}
-        if kind != "DaemonSet":
+        if kind == "Deployment":
             spec["replicas"] = 1
     elif kind == "StatefulSet":
         spec = {"selector": selector, "serviceName": name, "replicas": 1, "template": pod_template(case, refs, "Always")}
