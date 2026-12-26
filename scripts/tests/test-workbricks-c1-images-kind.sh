@@ -4,7 +4,8 @@
 #   * the REAL policy file (kubernetes/apps/infrastructure/workbricks-c1-images/policy/image-policy.yaml) with
 #     exactly three substitutions, each asserted: the two public keys become throwaway OpenBao transit
 #     keys, the registry host becomes a throwaway zot v2.1.24 (the version registry_zot pins) on the kind
-#     network, and allowInsecureRegistry is set for that plain-HTTP zot;
+#     network, and allowInsecureRegistry is set for that plain-HTTP zot; and the policies' unit's ReplicaSet
+#     guard (policy/replicaset-guard.yaml, a ValidatingAdmissionPolicy) unchanged;
 #   * images signed with cosign 3.1.3 in the legacy .sig format through hashivault:// (the signer's
 #     path), one with the active key and one with the standby key; one unsigned digest; one unlisted
 #     repository;
@@ -27,8 +28,13 @@
 # only the cell's namespaces. Last, with the registry stopped: a new image's refusal and a label patch on a running signed
 # Pod (the policy fails closed on UPDATE) must each be refused by the pods policy itself, its "error" naming
 # the stopped registry (never a missing image) or its webhook timing out (admission_cases.fail_closed()).
-# Results: $WBIMG_ARTIFACTS (default: a temp dir, printed), one JSON per run, registry-down.json and
-# summary.json.
+# Before that, the ReplicaSet guard, with real writes in workbricks-c1-data and signed images only (it needs no image
+# exception): a standalone ReplicaSet carrying an init container named bootstrap-controller (also one scaled to 0) and
+# an admin's label patch on a Deployment's ReplicaSet that carries it are refused by the guard (its whole message); the
+# real deployment-controller's CREATE of that ReplicaSet and its scale-down are admitted; an ordinary ReplicaSet
+# without that init container is admitted and patched as admin (replicaset-guard.json).
+# Results: $WBIMG_ARTIFACTS (default: a temp dir, printed), one JSON per run, registry-down.json,
+# replicaset-guard.json and summary.json.
 #
 # Tools: KIND, KUBECTL, HELM, COSIGN may point at binaries; otherwise the pinned releases are
 # downloaded into $WBIMG_TOOLS_DIR (default: a temp dir) and checked against their SHA-256. Requires
@@ -167,7 +173,7 @@ for f in namespaces.yaml priority-class.yaml resource-quotas.yaml reconciler-rba
   k apply -f "$OP/$f" >/dev/null
 done
 
-# The two units as Flux renders them. workbricks-c1-images ($POL) holds the two policies only. The
+# The two units as Flux renders them. workbricks-c1-images ($POL) holds the two policies and the ReplicaSet guard. The
 # workbricks-release unit ($REL) holds its own objects (namespace, guards: applied now) and ships the
 # negative tests ($DIR: applied after the policies, minus the Cilium policy, which kindnet does not enforce,
 # with the kind image roles in place of the live ones). Flux labels what a Kustomization applies with its
@@ -194,8 +200,15 @@ own = [d for d in release if ident(d) not in tests]
 for d in own:
     d["metadata"].setdefault("labels", {}).update(labels)
 json.dump({"apiVersion": "v1", "kind": "List", "items": own}, open(f"{work}/release-own.json", "w"))
-pol = load(f"{work}/policy-unit.yaml")
-assert [p["kind"] for p in pol] == ["ImageValidatingPolicy"] * 2, "the policies' unit holds the two policies only"
+unit = load(f"{work}/policy-unit.yaml")
+pol = [d for d in unit if d["kind"] == "ImageValidatingPolicy"]
+guard = [d for d in unit if d["kind"] != "ImageValidatingPolicy"]
+assert len(pol) == 2, "the policies' unit holds the two policies"
+# And the ReplicaSet guard, applied as it is (no substitution): Kyverno never sees a ReplicaSet.
+assert [(d["kind"], d["metadata"]["name"]) for d in guard] == [
+    ("ValidatingAdmissionPolicy", "workbricks-c1-data-replicasets"),
+    ("ValidatingAdmissionPolicyBinding", "workbricks-c1-data-replicasets")], "the policies' unit holds the guard, nothing else"
+json.dump({"apiVersion": "v1", "kind": "List", "items": guard}, open(f"{work}/replicaset-guard.json", "w"))
 assert [p["metadata"]["name"] for p in pol] == ["workbricks-c1-images", "workbricks-c1-images-ephemeral"], "two policies"
 unit_re = r"^registry\\.chifor\\.me/workbricks/"  # as the CEL source holds it: two backslashes
 for p in pol:
@@ -230,6 +243,7 @@ json.dump(other, open(f"{work}/job-other-unit.json", "w"))
 PYX
 kflux apply -f "$WORK/release-own.json" >/dev/null || fail "workbricks-release refused its own objects from Flux"
 k apply -f "$WORK/policy.json" >/dev/null
+k apply -f "$WORK/replicaset-guard.json" >/dev/null
 for p in workbricks-c1-images workbricks-c1-images-ephemeral; do
   i=0; until [ "$(k get imagevalidatingpolicy "$p" -o jsonpath='{.status.conditionStatus.ready}' 2>/dev/null)" = true ]; do
     i=$((i + 1)); [ $i -lt 90 ] || { k get imagevalidatingpolicy "$p" -o yaml >&2; fail "policy $p not ready"; }; sleep 2
@@ -362,6 +376,107 @@ for ns in $NSS; do
 done
 [ $rc -eq 0 ] || fail "a host case failed (results in $ART)"
 
+# ---- the ReplicaSet guard (policy/replicaset-guard.yaml), with real writes in workbricks-c1-data ---------------
+# Staged before any bootstrap-controller image exception, so every image here is signed and the image policy admits it:
+# a refusal can come only from the guard, and an admission is not an exception's. A Deployment written as admin whose
+# template carries an init container named bootstrap-controller: the real deployment-controller's CREATE of its
+# ReplicaSet and its scale-down (an UPDATE) are admitted, an admin's label patch on that ReplicaSet is refused. A
+# standalone ReplicaSet carrying the init container, with replicas and scaled to 0, is refused as admin. An ordinary
+# ReplicaSet without it (an unsigned image, no replicas) is admitted and patched as admin: the guard looks at no other.
+"$PY" - "$DIR" "http://127.0.0.1:$PPORT" "$SIGNED" "$UNSIGNED" "$ART/replicaset-guard.json" <<'PYX' || fail "the ReplicaSet guard (see $ART/replicaset-guard.json)"
+import json, sys, time
+import yaml
+sys.path.insert(0, sys.argv[1])
+import admission_cases as ac
+api, signed, unsigned, out = ac.Api(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
+NS = "workbricks-c1-data"
+rec, results = {"checks": {}}, []
+(vap,) = [d for d in yaml.safe_load_all(open(f"{sys.argv[1]}/policy/replicaset-guard.yaml")) if d and d["kind"] == "ValidatingAdmissionPolicy"]
+(guard_msg,) = [v["message"] for v in vap["spec"]["validations"]]
+refusal = f"ValidatingAdmissionPolicy '{vap['metadata']['name']}' with binding '{vap['metadata']['name']}' denied request: {guard_msg}"
+rs_path, merge = f"/apis/apps/v1/namespaces/{NS}/replicasets", "application/merge-patch+json"
+lab = lambda v: {"app.kubernetes.io/name": "wbimg-guard", "wbimg/guard": v}
+
+def spec(image, bootstrap):
+    s = {"automountServiceAccountToken": False, "priorityClassName": "workbricks-low", "containers": [ac.container("c0", image)],
+         "securityContext": {"runAsNonRoot": True, "seccompProfile": {"type": "RuntimeDefault"}}}
+    if bootstrap:
+        s["initContainers"] = [ac.container("bootstrap-controller", image)]
+    return s
+
+def obj(kind, v, replicas, image, bootstrap):
+    return {"apiVersion": "apps/v1", "kind": kind, "metadata": {"name": f"wbimg-guard-{v}", "namespace": NS, "labels": lab(v)},
+            "spec": {"replicas": replicas, "selector": {"matchLabels": lab(v)},
+                     "template": {"metadata": {"labels": lab(v)}, "spec": spec(image, bootstrap)}}}
+
+def get(path):
+    code, body = api.call("GET", path)
+    assert code == 200, (path, code, body.get("message"))
+    return body
+
+def rs_write(name, method, path, body, user, ctype, want):
+    """A REAL write of a ReplicaSet: admitted (2xx), or refused by the guard with its whole message."""
+    code, resp = api.call(method, f"{path}?fieldManager=wbimg-test", body, user, ctype)
+    msg = str(resp.get("message", ""))
+    outcome = "admit" if 200 <= code < 300 else ("guard" if code >= 400 and refusal in msg else "other")
+    rec["checks"][name] = {"as": user or "admin", "code": code, "outcome": outcome, "want": want,
+                           "pass": outcome == want, "message": msg[:600]}
+    return outcome == want
+
+def wait(name, probe, seconds=180):
+    deadline, ok = time.monotonic() + seconds, False
+    while time.monotonic() < deadline and not ok:
+        ok = probe()
+        ok or time.sleep(2)
+    rec["checks"][name] = {"outcome": "done" if ok else "timed out", "pass": ok}
+    return ok
+
+owner = lambda r: [(o["apiVersion"], o["kind"], o["name"]) for o in r["metadata"].get("ownerReferences", []) if o.get("controller")]
+mine = lambda: get(f"{rs_path}?labelSelector=wbimg%2Fguard%3Ddeploy")["items"]
+# The real deployment-controller: its CREATE of a ReplicaSet carrying the init container, for the admin's Deployment.
+dpath = f"/apis/apps/v1/namespaces/{NS}/deployments"
+code, body = api.call("POST", f"{dpath}?fieldManager=wbimg-test", obj("Deployment", "deploy", 1, signed, True))
+rec["checks"]["Deployment carrying bootstrap-controller as admin"] = {"code": code, "pass": code == 201,
+                                                                      "message": str(body.get("message", ""))[:600]}
+assert code == 201, (code, body.get("message"))
+results.append(wait("the deployment-controller's ReplicaSet", lambda: [owner(r) for r in mine()] == [
+    [("apps/v1", "Deployment", "wbimg-guard-deploy")]] and mine()[0]["spec"].get("replicas") == 1))
+(drs,) = mine()
+assert [c["name"] for c in drs["spec"]["template"]["spec"]["initContainers"]] == ["bootstrap-controller"], drs["spec"]["template"]
+label = {"metadata": {"labels": {"wbimg/probe": "x"}}}
+results.append(rs_write("label patch on the Deployment's ReplicaSet as admin", "PATCH", f"{rs_path}/{drs['metadata']['name']}",
+                        label, None, merge, "guard"))
+# Its scale-down: the deployment-controller UPDATEs the ReplicaSet (a full update, not /scale).
+code, body = api.call("PATCH", f"{dpath}/wbimg-guard-deploy?fieldManager=wbimg-test", {"spec": {"replicas": 0}}, None, merge)
+assert code == 200, (code, body.get("message"))
+
+def scaled_down():
+    d, old = get(f"{dpath}/wbimg-guard-deploy"), get(f"{rs_path}/{drs['metadata']['name']}")
+    return (d.get("status", {}).get("observedGeneration") == d["metadata"]["generation"]
+            and old["spec"].get("replicas") == 0)
+
+results.append(wait("the deployment-controller's scale-down of its ReplicaSet", scaled_down))
+# A standalone ReplicaSet carrying the init container, as admin: refused with replicas and scaled to 0 alike.
+carrying = lambda n: obj("ReplicaSet", f"standalone-{n}", n, signed, True)
+results += [
+    rs_write("standalone ReplicaSet carrying bootstrap-controller as admin", "POST", rs_path, carrying(1),
+             None, "application/json", "guard"),
+    rs_write("standalone ReplicaSet carrying bootstrap-controller, scaled to 0, as admin", "POST", rs_path,
+             carrying(0), None, "application/json", "guard"),
+]
+# An ordinary ReplicaSet (no bootstrap-controller): the guard does not look at it.
+ordinary = obj("ReplicaSet", "ordinary", 0, unsigned, False)
+results += [
+    rs_write("ordinary ReplicaSet as admin", "POST", rs_path, ordinary, None, "application/json", "admit"),
+    rs_write("label patch on the ordinary ReplicaSet as admin", "PATCH", f"{rs_path}/wbimg-guard-ordinary", label,
+             None, merge, "admit"),
+]
+rec["ok"] = all(results)
+json.dump(rec, open(out, "w"), indent=2)
+print("replicaset guard:", json.dumps({k: v.get("outcome", v.get("code")) for k, v in rec["checks"].items()}))
+assert rec["ok"], [k for k, v in rec["checks"].items() if v.get("pass") is False]
+PYX
+
 # ---- the registry stopped: no missing-image pass, and the policy fails closed on UPDATE ---------------
 # Each probe passes only on an API-server answer that admission_cases.fail_closed() attributes to the pods policy:
 # its webhook's "Policy workbricks-c1-images error:" naming the stopped registry, or the API server's timeout on
@@ -400,8 +515,13 @@ runs = {p.rsplit("/", 1)[1][:-5]: json.load(open(p)) for p in sorted(glob.glob(f
 expected = [f"job-workbricks-c1-images-test-{j}" for j in ("c1", "data", "sandbox")] + \
            [f"host-{ns}" for ns in ("workbricks-c1", "workbricks-c1-data", "workbricks-c1-sandbox")]
 problems = ac.kind_gate(runs, ac.load_cases(f"{sys.argv[2]}/cases.json"), expected)
+guard = json.load(open(f"{art}/replicaset-guard.json"))
+if guard.get("ok") is not True:
+    problems.append("replicaset-guard: not ok")
 json.dump({"ok": not problems, "problems": problems, "runs": {k: r.get("summary") for k, r in runs.items()},
-           "registry_down": json.load(open(f"{art}/registry-down.json"))}, open(f"{art}/summary.json", "w"), indent=2)
+           "registry_down": json.load(open(f"{art}/registry-down.json")),
+           "replicaset_guard": {k: v.get("outcome") for k, v in guard.get("checks", {}).items()}},
+          open(f"{art}/summary.json", "w"), indent=2)
 for p in problems:
     print("GATE:", p, file=sys.stderr)
 PYX

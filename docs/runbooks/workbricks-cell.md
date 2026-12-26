@@ -76,6 +76,34 @@ reference. A
 change to `policy/image-policy.yaml` (keys, allowlist, rules) re-runs the three Jobs once Flux applies it; `live_gate.py`
 is what shows that it has.
 
+**The ReplicaSet guard is verified enforcing before the bootstrap-controller exception (#2732) merges.** The
+ValidatingAdmissionPolicy `workbricks-c1-data-replicasets` (`policy/replicaset-guard.yaml`, in the
+`workbricks-c1-images` unit; ADR 0051, decision 3) admits a ReplicaSet in `workbricks-c1-data` whose template carries an
+init container named `bootstrap-controller` only from the deployment-controller (UPDATEs also from the
+replicaset-controller and the garbage collector); Kyverno never sees a ReplicaSet (its `resourceFilters` drop them).
+It ships alone, ahead of the exception that relies on it. Once Flux has applied it, and before the exception's PR
+merges, the operator confirms all three (read-only, a server dry run):
+
+```bash
+K="kubectl --context admin@ai"
+$K get validatingadmissionpolicybinding workbricks-c1-data-replicasets -o jsonpath='{.spec.policyName} {.spec.validationActions}{"\n"}'   # workbricks-c1-data-replicasets ["Deny"]
+$K get validatingadmissionpolicy workbricks-c1-data-replicasets -o jsonpath='{.metadata.generation} {.status.observedGeneration} {.status.typeChecking}{"\n"}'   # equal generations, no expressionWarnings
+$K -n workbricks-c1-data create --dry-run=server -o name -f - <<'EOF'   # must be refused with the guard's message
+{"apiVersion": "apps/v1", "kind": "ReplicaSet", "metadata": {"name": "guard-probe"}, "spec": {"replicas": 0,
+ "selector": {"matchLabels": {"guard-probe": "x"}}, "template": {"metadata": {"labels": {"guard-probe": "x"}},
+ "spec": {"initContainers": [{"name": "bootstrap-controller", "image": "busybox"}], "containers": [{"name": "c", "image": "busybox"}]}}}}
+EOF
+$K -n workbricks-c1-data get replicasets -o json |
+  jq -r '.items[] | select(any(.spec.template.spec.initContainers[]?; .name == "bootstrap-controller")) | .metadata.name'   # must print nothing
+```
+
+The dry run must fail with "A ReplicaSet in workbricks-c1-data that carries the init container bootstrap-controller
+comes only from the deployment-controller", and the last command must print nothing: no ReplicaSet there carries the
+init container, also none scaled to 0 (one stored before the guard never met it). A ReplicaSet it prints is deleted
+by hand, reviewed, before the exception merges. A dev worker cannot read `workbricks-c1-data`, so the operator runs
+these. Later, a write refused with that message is the guard working: that ReplicaSet was not made by the
+deployment-controller.
+
 **The allowlist's third-party images come through the mirror, by digest.** The cell's data runs RustFS
 (`registry.chifor.me/rustfs/rustfs`, under the docker.io sync allowlist's `rustfs/**`) and CloudNativePG: the database
 (`cloudnative-pg/postgresql`) and the pooler (`cloudnative-pg/pgbouncer`). The two CloudNativePG names are in zot's

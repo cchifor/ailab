@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[2]
 TREE = ROOT / "kubernetes/apps/infrastructure/workbricks-c1-images"
 UNIT = ROOT / "kubernetes/apps/clusters/ai/workbricks-c1-images.yaml"
 POLICY = TREE / "policy/image-policy.yaml"
+GUARD = TREE / "policy/replicaset-guard.yaml"
 CLUSTER = ROOT / "kubernetes/apps/clusters/ai"
 RELEASE_UNIT = CLUSTER / "workbricks-release.yaml"
 RELEASE_GUARDS = ROOT / "kubernetes/apps/infrastructure/workbricks-release/admission-guards.yaml"
@@ -177,6 +178,69 @@ class Policy(unittest.TestCase):
         self.assertNotEqual(attestors[0]["cosign"]["key"]["data"], attestors[1]["cosign"]["key"]["data"])
 
 
+class ReplicaSetGuard(unittest.TestCase):
+    """ADR 0051, decision 3 (the ReplicaSet guard, staged first): a ReplicaSet in workbricks-c1-data whose pod template
+    carries an init container named bootstrap-controller only from the deployment-controller (UPDATEs also from the
+    replicaset-controller and the garbage collector). Kyverno never sees a ReplicaSet (its resourceFilters drop them), so
+    a native ValidatingAdmissionPolicy carries it. It lands before the bootstrap-controller exception it exists for; the
+    kind run proves it with the real deployment-controller."""
+
+    DEPLOYMENT_CONTROLLER = "system:serviceaccount:kube-system:deployment-controller"
+    UPDATERS = ["system:serviceaccount:kube-system:replicaset-controller",
+                "system:serviceaccount:kube-system:generic-garbage-collector"]
+
+    def setUp(self):
+        self.vap, self.binding = docs(GUARD)
+
+    def test_scope_is_the_data_namespace_and_replicasets_only(self):
+        self.assertEqual((self.vap["apiVersion"], self.vap["kind"], self.vap["metadata"]["name"]),
+                         ("admissionregistration.k8s.io/v1", "ValidatingAdmissionPolicy", "workbricks-c1-data-replicasets"))
+        spec = self.vap["spec"]
+        self.assertEqual(spec["failurePolicy"], "Fail")
+        self.assertEqual(spec["matchConstraints"], {
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "workbricks-c1-data"}},
+            "resourceRules": [{"apiGroups": ["apps"], "apiVersions": ["*"], "operations": ["CREATE", "UPDATE"],
+                               "resources": ["replicasets"]}]})
+        self.assertNotIn("matchConditions", spec)
+        self.assertNotIn("paramKind", spec)
+        # One of the cell's namespaces (the image policies cover all three by label).
+        self.assertIn("workbricks-c1-data", CELL)
+
+    def test_exact_expressions(self):
+        spec = self.vap["spec"]
+        self.assertEqual({v["name"]: norm(v["expression"]) for v in spec["variables"]}, {
+            "user": "request.userInfo.username",
+            "carriesBootstrap": "has(object.spec.template) && has(object.spec.template.spec) && "
+                                "has(object.spec.template.spec.initContainers) && "
+                                "object.spec.template.spec.initContainers.exists(c, c.name == 'bootstrap-controller')"})
+        (rule,) = spec["validations"]
+        self.assertEqual(norm(rule["expression"]).replace("[ ", "["),
+                         "!variables.carriesBootstrap || "
+                         f"variables.user == '{self.DEPLOYMENT_CONTROLLER}' || "
+                         "(request.operation == 'UPDATE' && variables.user in ["
+                         + ", ".join(f"'{u}'" for u in self.UPDATERS) + "])")
+        self.assertEqual(rule["message"], "A ReplicaSet in workbricks-c1-data that carries the init container "
+                         "bootstrap-controller comes only from the deployment-controller (UPDATEs also from the "
+                         "replicaset-controller and the garbage collector): ADR 0051, decision 3.")
+        self.assertNotIn("reason", rule)
+        # Only kube-controller-manager's own controllers: no human, no operator, no Flux.
+        self.assertEqual(set(re.findall(r"'(system:[^']+)'", rule["expression"])),
+                         {self.DEPLOYMENT_CONTROLLER, *self.UPDATERS})
+
+    def test_the_binding_denies_with_the_policys_own_scope(self):
+        self.assertEqual((self.binding["kind"], self.binding["metadata"]["name"]),
+                         ("ValidatingAdmissionPolicyBinding", "workbricks-c1-data-replicasets"))
+        self.assertEqual(self.binding["spec"], {"policyName": "workbricks-c1-data-replicasets", "validationActions": ["Deny"]})
+        self.assertEqual(self.vap["metadata"]["labels"], self.binding["metadata"]["labels"])
+        self.assertEqual(self.vap["metadata"]["labels"], docs(POLICY)[0]["metadata"]["labels"])
+
+    def test_the_image_policy_holds_no_exception_yet(self):
+        # Staged first: this change adds the guard alone; the image policies still check every init container.
+        text = POLICY.read_text(encoding="utf-8")
+        self.assertNotIn("bootstrap-controller", text)
+        self.assertNotIn("bootstrap-controller", (TREE / "cases.json").read_text(encoding="utf-8"))
+
+
 class CaseList(unittest.TestCase):
     def setUp(self):
         self.doc = json.loads((TREE / "cases.json").read_text(encoding="utf-8"))
@@ -282,9 +346,11 @@ class CaseList(unittest.TestCase):
         self.assertNotIn("generatorOptions", kz)  # disableNameSuffixHash would void the trigger
         self.assertEqual(kz["resources"], ["negative-tests.yaml"])
         # The policies' unit lives in policy/ and every file of it feeds the generator, from its own path.
+        # The ReplicaSet guard decides no Job verdict (the reconciler writes no ReplicaSets), so it does not feed it.
         policy_kz = yaml.safe_load((POLICY.parent / "kustomization.yaml").read_text(encoding="utf-8"))
-        self.assertEqual(policy_kz["resources"], ["image-policy.yaml"])
-        self.assertTrue({f"policy/{r}" for r in policy_kz["resources"]} <= set(gen["files"]))
+        self.assertEqual(policy_kz["resources"], ["image-policy.yaml", "replicaset-guard.yaml"])
+        self.assertIn("policy/image-policy.yaml", gen["files"])
+        self.assertNotIn("policy/replicaset-guard.yaml", gen["files"])
         for j in [d for d in docs(TREE / "negative-tests.yaml") if d["kind"] == "Job"]:
             self.assertEqual(j["spec"]["template"]["spec"]["volumes"][0]["configMap"]["name"], gen["name"])
 
@@ -458,9 +524,9 @@ class ReleaseUnit(unittest.TestCase):
         namespace = re.search(r"\['kustomize\.toolkit\.fluxcd\.io/namespace'\] == '([^']+)'", unit).group(1)
         self.assertEqual(shipping, [name])
         self.assertEqual(self.units[name]["metadata"]["namespace"], namespace)
-        # The policies' unit renders the two policies and nothing else.
+        # The policies' unit renders the two policies and the ReplicaSet guard, nothing else.
         policies = (ROOT / self.units["workbricks-c1-images"]["spec"]["path"]).resolve()
-        self.assertEqual(rendered_files(policies), {POLICY.resolve()})
+        self.assertEqual(rendered_files(policies), {POLICY.resolve(), GUARD.resolve()})
 
     def test_the_jobs_run_after_the_policies_and_the_cell_without_a_cycle(self):
         release = self.units["workbricks-release"]
@@ -1019,6 +1085,35 @@ class KindHarness(unittest.TestCase):
     def test_every_fine_grained_webhook_selects_the_cell_only(self):
         self.assertIn('for h in mine + eph:\n    assert (h.get("namespaceSelector") or {}).get("matchLabels") == '
                       '{"workbricks/cell": "c1"}, ', self.kind)
+
+    def test_the_replicaset_guard_runs_through_the_real_controllers(self):
+        # Staged first (ADR 0051, decision 3): the guard, applied from the policies' unit as it is, refuses a standalone
+        # ReplicaSet carrying bootstrap-controller (its whole message, real writes, also scaled to 0) and an admin's
+        # patch of the deployment-controller's one, admits the real deployment-controller's CREATE and scale-down, and
+        # leaves an ordinary ReplicaSet alone. Nothing in it needs an image exception: every image there is signed.
+        for want in ('k apply -f "$WORK/replicaset-guard.json" >/dev/null',
+                     '("ValidatingAdmissionPolicy", "workbricks-c1-data-replicasets"),',
+                     '("ValidatingAdmissionPolicyBinding", "workbricks-c1-data-replicasets")], "the policies\' unit holds the '
+                     'guard, nothing else"',
+                     '(vap,) = [d for d in yaml.safe_load_all(open(f"{sys.argv[1]}/policy/replicaset-guard.yaml"))',
+                     'refusal = f"ValidatingAdmissionPolicy \'{vap[\'metadata\'][\'name\']}\' with binding '
+                     '\'{vap[\'metadata\'][\'name\']}\' denied request: {guard_msg}"',
+                     'outcome = "admit" if 200 <= code < 300 else ("guard" if code >= 400 and refusal in msg else "other")',
+                     'rs_write("standalone ReplicaSet carrying bootstrap-controller as admin", "POST", rs_path, carrying(1),',
+                     'rs_write("standalone ReplicaSet carrying bootstrap-controller, scaled to 0, as admin", "POST", rs_path,',
+                     'rs_write("label patch on the Deployment\'s ReplicaSet as admin", "PATCH",',
+                     'rs_write("ordinary ReplicaSet as admin", "POST", rs_path, ordinary, None, "application/json", "admit")',
+                     'rs_write("label patch on the ordinary ReplicaSet as admin", "PATCH",',
+                     'and old["spec"].get("replicas") == 0',
+                     'guard = json.load(open(f"{art}/replicaset-guard.json"))'):
+            self.assertIn(want, self.kind)
+        # Applied with the policies, long before its cases; no write in them is a dry run.
+        self.assertLess(self.kind.index('k apply -f "$WORK/replicaset-guard.json"'), self.kind.index('# ---- run 1:'))
+        section = self.kind[self.kind.index("def rs_write("):self.kind.index("# ---- the registry stopped")]
+        self.assertIn('api.call(method, f"{path}?fieldManager=wbimg-test", body, user, ctype)', section)
+        self.assertNotIn("dryRun", section)
+        # Before the registry is stopped (the deployment-controller's pods are admitted on signed images).
+        self.assertLess(self.kind.index('"$ART/replicaset-guard.json" <<\'PYX\''), self.kind.index('docker stop "$ZOT"'))
 
     def test_the_jobs_carry_the_labels_flux_sets_for_the_unit_that_renders_them(self):
         for want in ('(flux,) = load(f"{root}/kubernetes/apps/clusters/ai/workbricks-release.yaml")',

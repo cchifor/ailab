@@ -60,6 +60,40 @@ the way:
    an image passes only if it is `registry.chifor.me/workbricks/<unit>@sha256:<hex>` with a signature
    from the active or standby key, or a digest on the policy's allowlist. Containers, initContainers and
    ephemeralContainers; `failurePolicy: Fail`; no digest mutation; tlog and SCT ignored (offline).
+
+   **The ReplicaSet guard, staged first (review of #2732).** CloudNativePG puts its own image, by tag, as the
+   initContainer `bootstrap-controller` in every pod it makes in `workbricks-c1-data`, the Pooler's Deployment
+   included, and that image is neither signed nor a digest. The exception that will admit it (#2732) trusts a pod the
+   replicaset-controller creates for a ReplicaSet it controls. That is sound only if a ReplicaSet there that carries
+   `bootstrap-controller` is the deployment-controller's, made for a Deployment that passed the image policy;
+   otherwise anyone allowed to create a ReplicaSet there would get exempt pods from the real controller. Kyverno
+   cannot carry that check: its `resourceFilters` (chart 3.9.1's default `config`, which the platform's HelmRelease
+   does not override; the live ConfigMap `kyverno/kyverno` holds `[ReplicaSet,*,*]` and `[ReplicaSet/?*,*,*]`,
+   confirmed by the operator) drop every ReplicaSet request before any policy runs, though the webhook covers
+   `replicasets`. Measured on kind: with autogen on `replicasets`, a ReplicaSet carrying the init container was
+   admitted in all three cell namespaces. Removing the filter is cluster-wide, a load on every ReplicaSet in the
+   estate, and lives in the platform repository, so it was ruled out. So a native `ValidatingAdmissionPolicy`, which
+   the API server evaluates itself, carries it: `workbricks-c1-data-replicasets` (`policy/replicaset-guard.yaml`, in
+   the policies' unit), scoped by `namespaceSelector` to `workbricks-c1-data`, on `apps/v1` `replicasets` CREATE and
+   UPDATE, `failurePolicy: Fail`, binding `validationActions: [Deny]`. It refuses a ReplicaSet whose pod template has
+   an initContainer named `bootstrap-controller` unless the requester is
+   `system:serviceaccount:kube-system:deployment-controller`, or, on UPDATE, the replicaset-controller or the garbage
+   collector: kube-controller-manager's own usernames (it runs each controller under its ServiceAccount,
+   `--use-service-account-credentials`, as Talos and kind run it). It checks no image and looks at no other
+   ReplicaSet, so a ReplicaSet's scale-down never waits on the registry, the allowlist or a key.
+
+   It ships, and is verified enforcing, BEFORE the exception, in its own change: the operator's ruling on the review
+   of #2732 (a guard and an exception in one Flux apply would enable the exception before anything could show the
+   guard live, and the replicaset-controller does not wait for the cell's unit, suspended or not). On its own it is
+   only a restriction: the image policy still checks every image of every pod. The exception's change merges only
+   after the operator has confirmed the guard enforcing and that `workbricks-c1-data` holds no ReplicaSet carrying
+   `bootstrap-controller` (also none scaled to 0), and its gate admits none that predates the guard's binding
+   (`docs/runbooks/workbricks-cell.md`). The kind run proves the guard with real writes and the real
+   deployment-controller, signed images only (`replicaset-guard.json`): a standalone ReplicaSet carrying the init
+   container, with replicas and scaled to 0, and an admin's label patch on a Deployment's ReplicaSet that carries it
+   are refused with the guard's message; the deployment-controller's CREATE of that ReplicaSet and its scale-down
+   are admitted; an ordinary ReplicaSet is admitted and patched. Like every guard here, cluster-admin can delete it
+   (R4).
 4. **The deploy stays git-only.** Workbricks' `release-publish.yml` verifies against the pinned public
    keys, writes the release record and opens the deploy PR; Flux applies `deploy/cells/c1` (OR-11).
 
