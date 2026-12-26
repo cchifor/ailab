@@ -11,6 +11,7 @@ resources:
   - preflight-job.yaml
   - source-job.yaml
   - backup.yaml
+  - move-job.yaml
 components:
   - ../../components/specpulse-image
 configMapGenerator:
