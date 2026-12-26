@@ -292,10 +292,12 @@ for health. C5 is held: its ExternalSecret joins that unit in the unsuspend PR.
 **It stays suspended until all of these hold. Then a reviewed change sets `suspend: false`:**
 
 1. Workbricks P1 (the `publish_image.py` build-push/sign split) and `release.yml` are on main. The unsuspend PR
-   re-pins `signer.py`'s `PIN` to P1's merge commit, with the files' sha256 at that commit. Until then `PIN` names
-   P1's local head `56be2cb1`, which is not on the forge, so a reviewer cannot check its six sha256; P1's `sign`
-   subcommand signs in cosign's legacy format (`LEGACY_FORMAT`), which admission needs. When the pinned code changes,
-   measure the vault requests per unit again (`USES_PER_UNIT`).
+   re-pins `signer.py`'s `PIN` to P1's merge commit, with the files' sha256 at that commit. Until #746 merges, the
+   unsuspend PR's `PIN` names #746's head on the forge (`6fe6e8fe`), where a reviewer can check the six sha256 (only
+   `publish_image.py`'s moved from P1's earlier local head `56be2cb1`); P1's `sign` subcommand signs in cosign's
+   legacy format (`LEGACY_FORMAT`), which admission needs, and requires `PUBLISH_REGISTRY` (the CronJob and
+   `signer.py` both name `registry.chifor.me/workbricks`). When the pinned code changes, measure the vault requests
+   per unit again (`USES_PER_UNIT`).
 2. The cell's ImageValidatingPolicy (PR ii) is live and refused an unsigned image.
 3. A `just registry` run has applied the `ghcr.io` sync entry (`sigstore/cosign/cosign` only), so the init
    container's image comes through the mirror. **Since #2688 merged (2026-12-26), the NEXT `just registry` run

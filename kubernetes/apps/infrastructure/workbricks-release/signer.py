@@ -95,18 +95,18 @@ VAULT_ROLE = "workbricks-c1-image-signer"
 USES_PER_UNIT = 5
 USES_FIXED = 3
 # The Workbricks code that signs: fetched at this commit and run only when each file's sha256 matches. A change is a
-# reviewed ailab change (and a re-measure of USES_PER_UNIT). The commit is P1's local head (workbricks
-# feat/publish-image-build-push-sign, stacked on workbricks #726). It is NOT on the forge yet, so no reviewer can check
-# the six sha256 against it: the unsuspend PR re-pins to P1's merge commit on main, with the files' sha256 there
-# (docs/runbooks/workbricks-cell.md, unsuspend condition 1).
+# reviewed ailab change (and a re-measure of USES_PER_UNIT). TODO(unsuspend, before WIP comes off): the commit is
+# P1's head on the forge (workbricks #746, feat/publish-image-build-push-sign, 6fe6e8fe); the unsuspend PR swaps it
+# for #746's merge commit on main once that merges, re-reading the six sha256 there (docs/runbooks/workbricks-cell.md,
+# unsuspend condition 1). Only publish_image.py's hash moved from the earlier local head 56be2cb1.
 # The files are every module publish_image.py loads at that commit (measured with `python3 -X importtime` in the
 # signer's image): it imports guards/check_vulnerabilities.py, which imports advisory_snapshot.py, check_contracts.py
 # and owner_approval.py, and advisory_snapshot.py imports workspaces.py. Modules imported only inside functions the
 # `sign` path never calls are not fetched; the load check (LAUNCH) refuses a tree that misses a module.
 PIN = {
-    "commit": "56be2cb19e6680e1b84596305ae83ee26c1d2e54",
+    "commit": "6fe6e8fe06507e2f3f3aa85275003b98f6fa112e",
     "files": {
-        "scripts/publish_image.py": "9f6744619b3dfbf18fbb0f19370baa13821ee50d3299773f30eda637e72ee6b9",
+        "scripts/publish_image.py": "b88acaeeca5789405f8c150368664c8368858929258c0669a2eeebcebc9630fc",
         "scripts/guards/check_vulnerabilities.py": "4b3e317b479d0f79148a2498d6ae16c8c065e48eb7d832b608a66bb76b788a0d",
         "scripts/advisory_snapshot.py": "3ac2d71a8e8783397af28050fa997f2e10aa99428d054772e8270fa72e245ee1",
         "scripts/workspaces.py": "2bce4ffc4c10c3815761a0a380369af10155571e694d9069c83c901d30a5ffe2",
