@@ -73,7 +73,7 @@ spec:
                 - { name: tools, mountPath: /tools }
           containers:
             - name: signer
-              image: registry.chifor.me/library/python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
+              image: registry.chifor.me/library/python:3.13-slim@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f
               command: ["python3", "-I", "/signer/signer.py"]
               env:
                 - { name: HOME, value: /work }
