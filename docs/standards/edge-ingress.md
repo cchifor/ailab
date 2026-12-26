@@ -128,7 +128,7 @@ PR. A feature rollback costs another shared proxy roll.
 | | DNS (Cloudflare) | Direct listener (:443) | Tunnel listener |
 |---|---|---|---|
 | public, `direct` | CNAME -> apex, DNS-only | any source | served |
-| public, `tunnel` | CNAME -> tunnel, proxied | LAN tier (admin tier if `access_gated`) | served |
+| public, `tunnel` | CNAME -> tunnel, proxied | LAN tier (admin tier if `access_gated`; + cluster tier with `cluster_access`; + agent tier with `agent_access`) | served |
 | public, `tunnel`, `publish: false` | none | LAN tier (+ cluster tier with `cluster_access`) | 404 |
 | private | A -> VIP, DNS-only | admin tier only | 404 |
 | private, `publish: false` | none | admin tier only | 404 |
@@ -179,10 +179,11 @@ and `cloudflared` in their NetworkPolicy.
 
 ### 5.3 Private access
 
-Source trust is decided by the **TCP peer only**, never by a header. There are three tiers.
+Source trust is decided by the **TCP peer only**, never by a header. There are four tiers.
 
 - **LAN**: 192.168.0.0/23, 192.168.50.0/24 (Trusted VLAN), 192.168.99.0/24 (Mgmt VLAN) and the VPN
-  range, **minus** the gateway 192.168.0.1 (the NAT-loopback source) and the Talos node addresses.
+  range, **minus** the gateway 192.168.0.1 (the NAT-loopback source), the Talos node addresses and the
+  Proxmox host addresses 192.168.0.2-.4 (the agent tier below).
   A tunnel-mode host that is not `access_gated` is served to the LAN on the direct listener; so is
   the HTTP redirect.
 - **Admin**: the LAN **minus the lab statics block** 192.168.0.0–.51, plus named exceptions (the
@@ -208,7 +209,26 @@ Source trust is decided by the **TCP peer only**, never by a header. There are t
   own authentication is the boundary. Each caller in a namespace that restricts egress needs a grant to edge-proxy
   TCP 8443. `just edge-callers-audit` checks every name in `cluster_access_hosts`.
 
-The registry (`trusted_sources`, `admin_sources`, `cluster_sources`) holds the lists, and the renderer turns each tier
+- **Agent**: the addresses Relay agent VMs arrive from (`agent_sources`: 192.168.0.2, .3 and .4, the
+  Proxmox hosts, which SNAT their agent VNets; ADR 0040, amendment 2026-12-25). A host with
+  `agent_access: true` admits LAN **or** agent sources on the **direct listener only**
+  (`@not_lan_or_agent`; with `cluster_access` as well, `@not_lan_or_cluster_or_agent`); every other
+  tunnel-mode host, every private or Access-gated host, every restricted path and the HTTP redirect
+  refuse them with 403. The flag is on `relay`, `git` and `router`, the set fixed by
+  `kubernetes/infra/relay-agent-identity/agent-pins.yaml`. Rules:
+  - An agent source MUST be a single IPv4 address, MUST also be in `trusted_sources.exclude`, and MUST
+    NOT overlap the cluster tier. The renderer refuses a registry where one is still inside the LAN
+    tier: the exclusion and the tier are one change.
+  - `agent_access` is allowed only on `auth: native`, non-`access_gated`, non-admin (not private, no
+    `restricted_paths`), published hosts with `lan_dns: true`: the host must authenticate every
+    request itself, because the caller is a guest that runs arbitrary code as root.
+  - The tier is never a maintenance-window bypass, and never reaches the admin tier.
+  - **The address is a host, not an agent.** Every agent VM of a Proxmox host, and the host itself,
+    share it. Nothing MAY ban, rate-limit or authorize by it; a backend that receives it in
+    `CF-Connecting-IP` learns the node and no more.
+  - A direct-mode host serves every source, agents included.
+
+The registry (`trusted_sources`, `admin_sources`, `cluster_sources`, `agent_sources`) holds the lists, and the renderer turns each tier
 into explicit CIDRs. Every new path into the LAN (a VLAN, a VPN, a loopback) MUST be measured before it
 is trusted, and a new lab static MUST land inside `.2`–`.51` (docs/network-plan.md), which keeps it out
 of the admin tier by construction.

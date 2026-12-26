@@ -29,6 +29,10 @@
 #                 the Talos node host entries read; default false, needs cluster_access. Without it no node pins
 #                 the name: a pod resolves it to the vip only by its own hostAliases. That is resolution, not
 #                 admission: any pod in the pod CIDR that sends the name to the vip is admitted
+#   agent_access  true admits the agent tier (agent_sources: the Proxmox hosts' addresses, which Relay agent VMs
+#                 are SNATed to) on the direct listener, besides the LAN; default false. Only for auth: native,
+#                 non-access_gated, non-admin, published hosts with lan_dns: true; the tunnel listener is unaffected.
+#                 The set is fixed by kubernetes/infra/relay-agent-identity/agent-pins.yaml (scripts/edge/agent_pins.py): relay, git, router
 #   lan_dns       the gateway serves a local A record -> vip (set once the LAN smoke passed)
 #   backend       url, or respond for a fixed answer; tls_insecure_skip_verify, tls_ca,
 #                 tls_server_name, host_header; forwarded_port (adds X-Forwarded-Port: 443); no_store
@@ -75,6 +79,9 @@ tunnel_id: f93d9a6a-5172-43d3-8bef-13460ea7607b
 #           listener and the HTTP redirect;
 #   admin = LAN - admin_sources.exclude + admin_sources.include: private hosts, Access-gated hosts in
 #           tunnel mode, restricted paths.
+# Two more tiers are admitted besides the LAN, each only on the hosts that opt in, and never to the admin tier:
+#   cluster = cluster_sources (hosts with cluster_access: true);
+#   agent   = agent_sources   (hosts with agent_access: true).
 trusted_sources:
   allow:
     - 192.168.0.0/23   # UniFi network Home (lab LAN, workstation, QNAP)
@@ -82,6 +89,13 @@ trusted_sources:
     - 192.168.99.0/24  # UniFi VLAN Mgmt
   exclude:
     - 192.168.0.1/32   # the UXG: source address of NAT-loopback traffic
+    # The Proxmox hosts: Relay agent VMs leave each host SNATed to its address (docs/runbooks/relay-agent-vm-edge-tier.md),
+    # so a host's address is no longer evidence of a trusted machine. They are the agent tier (agent_sources) instead.
+    # The hosts themselves lose the LAN tier with this. Listing an address here and in agent_sources is one change:
+    # render.py refuses an agent source that is still inside the LAN tier.
+    - 192.168.0.2/32   # ai-node1
+    - 192.168.0.3/32   # ai-node2
+    - 192.168.0.4/32   # ai-node3
     - 192.168.0.41/32  # talos-cp1
     - 192.168.0.42/32  # talos-cp2
     - 192.168.0.43/32  # talos-cp3
@@ -107,6 +121,14 @@ admin_sources:
 # The cluster tier: pods, admitted besides the LAN only on hosts with cluster_access: true.
 cluster_sources:
   - 10.244.0.0/16  # the cluster pod CIDR: pods reach the VIP with their pod IP (measured 2026-12-08)
+# The agent tier: the addresses Relay agent VMs arrive from, admitted besides the LAN only on hosts with
+# agent_access: true, and refused (403) everywhere else that is not direct. Single addresses, each also in
+# trusted_sources.exclude. All agent VMs of a host, and the host itself, share its address: it identifies the host,
+# never one agent, so nothing may ban, rate-limit or authorize by it.
+agent_sources:
+  - 192.168.0.2/32  # ai-node1 (the SNAT address of its agent VNet)
+  - 192.168.0.3/32  # ai-node2
+  - 192.168.0.4/32  # ai-node3
 # The tunnel listener trusts CF-Connecting-IP only from these peers; its NetworkPolicy admits only
 # the cloudflared pods.
 tunnel_trusted_proxies:
@@ -167,6 +189,7 @@ hosts:
     edge: default
     cluster_access: true
     cluster_dns: true # every pod resolves it to the vip (Talos host entries)
+    agent_access: true # Relay agent VMs: model calls with a hub-brokered Router key
     auth: native # llm-router bearer keys + Keycloak sign-in
     access_gated: false
     lan_dns: true
@@ -178,6 +201,7 @@ hosts:
     edge: default
     cluster_access: true
     cluster_dns: true # every pod resolves it to the vip (Talos host entries)
+    agent_access: true # Relay agent VMs: the connector channel and the nonce redemption
     auth: native # Relay owns browser and connector authentication
     access_gated: false
     lan_dns: true
@@ -237,6 +261,7 @@ hosts:
   git:
     exposure: public
     edge: default
+    agent_access: true # Relay agent VMs: the forge (live proof in S48 of the relay VM provider plan)
     auth: native # Gitea (Authelia OIDC for the UI, tokens for git)
     access_gated: false
     lan_dns: true

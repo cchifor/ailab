@@ -230,3 +230,37 @@ decision 0073 (https://git.chifor.me/cchifor/workbricks/pulls/723).
 - **The end.** The exception ends before any WAN exposure. That needs the owner's yes and a dedicated registrable
   domain with its public-suffix entry shipped. 0073 supersedes, in part and until then, Workbricks decision 0012's
   "registrable domain used for nothing else" (standard §10).
+
+## Amendment 2026-12-25: an agent tier, and the Proxmox hosts out of the LAN tier
+
+**Status of this amendment:** PROPOSED. It takes effect when the owner approves the edge change (owner act OA3 of
+the relay VM-per-agent provider plan) and the change is rolled out by
+`docs/runbooks/relay-agent-vm-edge-tier.md`. Until then the registry on `main` is as before.
+
+**Why.** Relay agent VMs (relay repository, `docs/plans/2026-12-25-vm-provider/plan.md`, section A5) sit on a
+Proxmox SDN VNet per host and leave it SNATed to the host's LAN address: `192.168.0.2`, `.3` or `.4`. Those
+addresses were in the LAN tier, so a guest that is root and runs code we did not write would have been served
+every tunnel-mode host. Excluding the three addresses alone would cut agents off from `relay`, `git` and `router`,
+which are tunnel-mode hosts served to the LAN tier only on the direct listener. Cloudflare is not a substitute:
+its origin timeout cuts long calls (amendment 2026-12-08).
+
+**What.** One change with two halves. The three addresses are added to `trusted_sources.exclude`. A fourth source
+tier, `agent_sources`, lists the same three addresses, and a per-host `agent_access` flag, true only on `relay`,
+`git` and `router`, admits that tier besides the LAN on the direct listener (`@not_lan_or_agent`,
+`@not_lan_or_cluster_or_agent`). The validator refuses an agent source that is not a single IPv4 address, that is
+still inside the LAN tier, or that overlaps the cluster tier or the tunnel's trusted proxies. It refuses
+`agent_access` on an `access_gated` host, a private or admin-tier host (restricted paths), a host without
+`auth: native`, a `publish: false` host and a host without `lan_dns`. The set of flagged hosts is fixed by the
+estate pin table (`kubernetes/infra/relay-agent-identity/agent-pins.yaml`).
+
+**What does not change.** The tunnel listener and the HTTP redirect are byte-identical. The admin tier, the rest
+of the LAN tier and the cluster tier are as before. Every other host answers an agent source with 403.
+
+**Costs accepted.**
+- The Proxmox hosts themselves lose the LAN tier: a host and its agent VMs share one address. What the hosts
+  fetch through the edge is read before the rollout and each fetch is kept working or moved (the runbook). A
+  dedicated SNAT address per host would undo this cost; it is open decision O19 of that plan.
+- The three hosts skip Cloudflare's WAF and rate limits for agent traffic, as LAN and in-cluster callers already
+  do. All three authenticate every request natively.
+- The address names a host, never one agent. Nothing may ban, limit or authorize by it.
+- A direct-mode host serves every source, the agent tier included; that is what direct means.
