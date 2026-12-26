@@ -2,7 +2,7 @@
 # (ansible role relay_agent_vm_deadline_stop, docs/runbooks/relay-agent-vm-deadline-stop.md "The filter-layer
 # guard"). The relay_agent_vm_deadline_stop_guard_* series are node_exporter textfile metrics the timer writes
 # on every run (job proxmox-node). They exist only on a host where the role is enabled: switching it off
-# deletes the file, so none of these can fire on a host without the role. A condition that is `off` has no
+# deletes the file, so no alert on them can fire on a host without the role. A condition that is `off` has no
 # guard_condition_bad series.
 #
 # RelayAgentVmGuardTripped: the guard saw the same filter-layer condition bad on two consecutive readings
@@ -29,6 +29,12 @@
 # RelayAgentVmDeadlineStopNotRunning: 300 s without a new run and `for: 5m` are ten minutes from the last run, as its
 # text says. The `for` is there for a boot: the old file is served at once and the timer's first run comes after 2min.
 # A host where no run ever ended is reported after 5m.
+#
+# RelayAgentVmDeadlineStopMissing (the last group): the two alerts above are silent on a host whose role is off, and a
+# host that lost the role looks the same as one that never had it. This one asks the agents' packet-filter table
+# instead: relay_agent_outer_filter_loaded is written by the table's own watch (role relay_agent_outer_filter, every half
+# minute) and exists only on a host with that role. The table without the deadline stop for 30m is a fault; the 30m are
+# for a first release, which loads the table in one converge and installs the deadline stop in the next.
 #
 # Prometheus runs in the cluster, so none can fire while the cluster is down. The record is the host's
 # journal, which needs nothing but the host.
@@ -99,3 +105,16 @@ spec:
           annotations:
             summary: "Proxmox host {{ $labels.instance }}: the Relay agent VM deadline stop fails"
             description: "Every run of relay-agent-vm-deadline-stop on {{ $labels.instance }} for 10 minutes had a read or a stop that failed. After a release that turned the unit's IPAddressDeny on, pvesh or qm may need IP on this host. The unit's journal names the failed call. Runbook: docs/runbooks/relay-agent-vm-deadline-stop.md \"The proof (the S35 success measure)\"."
+    - name: relay-agent-vm-deadline-stop-missing
+      rules:
+        - alert: RelayAgentVmDeadlineStopMissing
+          expr: |
+            relay_agent_outer_filter_loaded{job="proxmox-node"} == 1
+              unless on (job, instance)
+            relay_agent_vm_deadline_stop_enabled{job="proxmox-node"} == 1
+          for: 30m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Proxmox host {{ $labels.instance }}: the agents' packet-filter table is loaded and the deadline stop is not installed"
+            description: "On {{ $labels.instance }} the outer nftables table of the Relay agent VMs has been loaded for 30 minutes while the role relay_agent_vm_deadline_stop is off there. The table still filters. But nothing on the host stops an agent VM at its deadline, and nothing would stop it if the table went away. Two things leave a host like this: a release that takes both away while an agent VM still runs there (the role of the table then refuses, and the converge fails), and a second converge that failed. Start no agent VM on that host, stop the ones that run there, and publish a release that converges. On the host: `journalctl -u relay-agent-host-pull` names the failed task. Runbook: docs/runbooks/relay-agent-vm-deadline-stop.md \"Monitoring\"."

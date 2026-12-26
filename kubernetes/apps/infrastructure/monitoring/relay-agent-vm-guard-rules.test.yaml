@@ -176,3 +176,83 @@ tests:
             exp_annotations:
               summary: "Proxmox host 192.168.0.4:9100: the Relay agent VM deadline stop fails"
               description: "Every run of relay-agent-vm-deadline-stop on 192.168.0.4:9100 for 10 minutes had a read or a stop that failed. After a release that turned the unit's IPAddressDeny on, pvesh or qm may need IP on this host. The unit's journal names the failed call. Runbook: docs/runbooks/relay-agent-vm-deadline-stop.md \"The proof (the S35 success measure)\"."
+  # The table's own watch (role relay_agent_outer_filter) writes relay_agent_outer_filter_loaded, with the host's name in
+  # pve_node. It comes with a later part, so the last of these four is every host on the day this file is merged.
+  - interval: 1m
+    name: the agents' table loaded and no deadline stop alerts after 30m
+    input_series:
+      - series: 'relay_agent_outer_filter_loaded{job="proxmox-node", instance="192.168.0.4:9100", pve_node="ai-node3"}'
+        values: "1x40"
+    alert_rule_test:
+      - eval_time: 29m
+        alertname: RelayAgentVmDeadlineStopMissing
+        exp_alerts: []
+      - eval_time: 31m
+        alertname: RelayAgentVmDeadlineStopMissing
+        exp_alerts:
+          - exp_labels: {severity: critical, job: proxmox-node, instance: 192.168.0.4:9100, pve_node: ai-node3}
+            exp_annotations:
+              summary: "Proxmox host 192.168.0.4:9100: the agents' packet-filter table is loaded and the deadline stop is not installed"
+              description: "On 192.168.0.4:9100 the outer nftables table of the Relay agent VMs has been loaded for 30 minutes while the role relay_agent_vm_deadline_stop is off there. The table still filters. But nothing on the host stops an agent VM at its deadline, and nothing would stop it if the table went away. Two things leave a host like this: a release that takes both away while an agent VM still runs there (the role of the table then refuses, and the converge fails), and a second converge that failed. Start no agent VM on that host, stop the ones that run there, and publish a release that converges. On the host: `journalctl -u relay-agent-host-pull` names the failed task. Runbook: docs/runbooks/relay-agent-vm-deadline-stop.md \"Monitoring\"."
+  - interval: 1m
+    name: a release that takes the deadline stop away and leaves the table alerts 30m later, on that host only
+    input_series:
+      - series: 'relay_agent_outer_filter_loaded{job="proxmox-node", instance="192.168.0.4:9100", pve_node="ai-node3"}'
+        values: "1x100"
+      - series: 'relay_agent_vm_deadline_stop_enabled{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "1x20 stale"
+      # Another host with both.
+      - series: 'relay_agent_outer_filter_loaded{job="proxmox-node", instance="192.168.0.3:9100", pve_node="ai-node2"}'
+        values: "1x100"
+      - series: 'relay_agent_vm_deadline_stop_enabled{job="proxmox-node", instance="192.168.0.3:9100"}'
+        values: "1x100"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: RelayAgentVmDeadlineStopMissing
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: RelayAgentVmDeadlineStopMissing
+        exp_alerts: []
+      - eval_time: 52m
+        alertname: RelayAgentVmDeadlineStopMissing
+        exp_alerts:
+          - exp_labels: {severity: critical, job: proxmox-node, instance: 192.168.0.4:9100, pve_node: ai-node3}
+            exp_annotations:
+              summary: "Proxmox host 192.168.0.4:9100: the agents' packet-filter table is loaded and the deadline stop is not installed"
+              description: "On 192.168.0.4:9100 the outer nftables table of the Relay agent VMs has been loaded for 30 minutes while the role relay_agent_vm_deadline_stop is off there. The table still filters. But nothing on the host stops an agent VM at its deadline, and nothing would stop it if the table went away. Two things leave a host like this: a release that takes both away while an agent VM still runs there (the role of the table then refuses, and the converge fails), and a second converge that failed. Start no agent VM on that host, stop the ones that run there, and publish a release that converges. On the host: `journalctl -u relay-agent-host-pull` names the failed task. Runbook: docs/runbooks/relay-agent-vm-deadline-stop.md \"Monitoring\"."
+  - interval: 1m
+    name: a first release that loads the table and installs the deadline stop in its second converge is quiet
+    input_series:
+      - series: 'relay_agent_outer_filter_loaded{job="proxmox-node", instance="192.168.0.4:9100", pve_node="ai-node3"}'
+        values: "0x4 1x95"
+      - series: 'relay_agent_vm_deadline_stop_enabled{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "_x20 1x80"
+    alert_rule_test:
+      - eval_time: 36m
+        alertname: RelayAgentVmDeadlineStopMissing
+        exp_alerts: []
+      - eval_time: 90m
+        alertname: RelayAgentVmDeadlineStopMissing
+        exp_alerts: []
+  - interval: 1m
+    name: without the series of the table's watch the alert is silent, whatever else the host has
+    input_series:
+      # A host with nothing of the Relay agent VMs, one with the store and the SDN guard before its first table, one with
+      # the deadline stop alone.
+      - series: 'node_uname_info{job="proxmox-node", instance="192.168.0.2:9100", nodename="ai-node1"}'
+        values: "1x100"
+      - series: 'node_uname_info{job="proxmox-node", instance="192.168.0.4:9100", nodename="ai-node3"}'
+        values: "1x100"
+      - series: 'pve_thin_lv_data_percent{job="proxmox-node", instance="192.168.0.4:9100", lv="relay-agent-store"}'
+        values: "10x100"
+      - series: 'relay_agent_sdn_guard_rules_changed{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "0x100"
+      - series: 'relay_agent_vm_deadline_stop_enabled{job="proxmox-node", instance="192.168.0.3:9100"}'
+        values: "1x100"
+    alert_rule_test:
+      - eval_time: 31m
+        alertname: RelayAgentVmDeadlineStopMissing
+        exp_alerts: []
+      - eval_time: 90m
+        alertname: RelayAgentVmDeadlineStopMissing
+        exp_alerts: []
