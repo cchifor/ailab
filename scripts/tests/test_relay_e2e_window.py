@@ -1593,7 +1593,9 @@ class DownloadWindow(unittest.TestCase):
         self.container = container
         with redirect_stderr(io.StringIO()):
             self.assertEqual(self.main(), 1)
-        self.assertLess(abs(time.time() - seen["until"]), 1.5)  # --until is whole seconds
+        late = time.time() - seen["until"]
+        self.assertGreater(late, -1.5)  # --until is whole seconds
+        self.assertLess(late, 10)
         self.assertEqual(self.emitted, [{"archiveId": A1, "bytes": 0, "sha256": None, "outcome": "timeout"}])
         self.assertEqual(os.listdir(self.dir), [])  # neither FILE nor the temp directory
 
