@@ -2241,6 +2241,9 @@ class AgentTier(unittest.TestCase):
                              "agent_sources: 192.168.0.3/32 is inside the LAN tier")
         self.assert_rejected(lambda r: r["agent_sources"].append("192.168.0.8/32"),
                              "agent_sources: 192.168.0.8/32 is inside the LAN tier")
+        # ... and the admin tier cannot take one in either: what it includes has to be inside the LAN tier
+        self.assert_rejected(lambda r: r["admin_sources"]["include"].append("192.168.0.2/32"),
+                             "admin_sources.include: 192.168.0.2/32 is not inside the LAN tier")
         # ... and so no agent source is ever in the LAN or the admin tier
         import ipaddress
         lan, admin = render.source_tiers(committed())
@@ -2301,18 +2304,33 @@ class AgentTier(unittest.TestCase):
 class SmokeRoles(unittest.TestCase):
     """smoke.py --as: what each kind of source must get, and the curl script for a machine without the repository."""
 
+    ADDR = {"trusted": "192.168.0.86", "automation": "192.168.0.8", "agent": "192.168.0.2", "untrusted": "203.0.113.7"}
+
     def test_expected_outcomes_follow_the_renderer(self):
         import smoke
-        addr = {"trusted": "192.168.0.86", "automation": "192.168.0.8", "agent": "192.168.0.2", "untrusted": "203.0.113.7"}
-        self.assertEqual(sorted(addr), sorted(smoke.ROLES))
+        self.assertEqual(sorted(self.ADDR), sorted(smoke.ROLES))
         for state in ("whole", "closed"):
             reg = with_agent_tier(state)
             reg["hosts"]["vault"]["edge"] = "direct"
             for name in sorted(reg["hosts"]):
-                for role, ip in addr.items():
+                for role, ip in self.ADDR.items():
                     got = smoke.expected(reg, name, role, {"status": 299})
                     want = {"status": 299} if direct_answer(reg, name, ip) == "served" else {"status": 403}
                     self.assertEqual(got, want, (state, name, role))
+
+    def test_no_smoke_entry_asks_for_a_restricted_path(self):
+        # expected() knows hosts, not paths, so each entry is asked here with its own path
+        import smoke
+
+        def wrong(reg):
+            return [(name, path, role) for name, h in sorted(reg["hosts"].items())
+                    for entry in (h["smoke"] if isinstance(h["smoke"], list) else [h["smoke"]])
+                    for path in [entry.get("path", "/").split("?")[0]] for role, ip in self.ADDR.items()
+                    if (smoke.expected(reg, name, role, entry) is entry) != (direct_answer(reg, name, ip, path) == "served")]
+        reg = committed()
+        self.assertEqual(wrong(reg), [])
+        reg["hosts"]["vault"]["smoke"] = [{"status": 200}, {"path": "/admin", "status": 200}]
+        self.assertEqual(wrong(reg), [("vault", "/admin", "automation")])
 
     def test_the_emitted_script_carries_every_check_and_no_surprise(self):
         import smoke
@@ -2332,6 +2350,9 @@ class SmokeRoles(unittest.TestCase):
         self.assertIn("chk edge-smoke.c1.sandbox.chifor.me / 403 ''", checks)
         self.assertEqual([ln for ln in checks if "*" in ln], [])
         self.assertIn('--resolve "$1:443:192.168.0.51"', text)
+        # the one curl call reads no curlrc (-q counts only as the first option) and uses no proxy
+        (call,) = [ln[ln.index("curl "):] for ln in lines if "curl " in ln and not ln.startswith("#")]
+        self.assertTrue(call.startswith("curl -q --noproxy '*' -sS "), call)
         self.assertEqual(lines[-1], 'exit "$fail"')
         for word in ("Authorization", "Cookie", "token", "password", "--user", " -k", "--insecure", "--data"):
             self.assertNotIn(word, text)
@@ -2355,6 +2376,27 @@ class SmokeRoles(unittest.TestCase):
                 contextlib.redirect_stdout(out):
             self.assertEqual(smoke.main(["--as", "agent", "--emit-sh", "--host", "relay"]), 0)
         self.assertIn(f"chk relay.chifor.me / {200 if agent_tier_state(committed()) == 'whole' else 403} ''", out.getvalue())
+
+    def test_the_vip_argument_is_an_ipv4_address(self):
+        # it goes into the emitted script; the zone of an IPv6 address would be accepted by ip_address()
+        import contextlib
+        import io
+        import smoke
+
+        def emitted(vip):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                try:
+                    code = smoke.main(["--emit-sh", "--host", "relay", "--vip", vip])
+                except SystemExit as e:
+                    code = e.code
+            return code, out.getvalue()
+        for bad in ("$(id)", "192.168.0.51; id", '192.168.0.51" id "', "192.168.0.51\nid", "fe80::1%$(id)", "relay.chifor.me", ""):
+            self.assertEqual(emitted(bad), (2, ""), bad)
+        code, text = emitted("192.168.0.60")
+        self.assertEqual(code, 0)
+        self.assertIn('--resolve "$1:443:192.168.0.60"', text)
+        self.assertNotIn("192.168.0.51", text)
 
 
 def runtime_fixture():

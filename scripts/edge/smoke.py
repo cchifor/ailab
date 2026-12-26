@@ -6,7 +6,7 @@
     python3 scripts/edge/smoke.py --as automation      # from a lab static that is in the LAN tier, not the admin tier
     python3 scripts/edge/smoke.py --as agent           # from an agent-tier source (a Proxmox host, an agent VM)
     python3 scripts/edge/smoke.py --host router --host id
-    python3 scripts/edge/smoke.py --as agent --emit-sh | ssh root@192.168.0.2 sh   # run the checks ON that host
+    python3 scripts/edge/smoke.py --as agent --emit-sh > smoke.sh   # the checks as a curl script, for a machine without this repository
 
 Each host gets an anonymous `GET` over TLS to the VIP with SNI and Host set to its name, like
 `curl --resolve <name>:443:<vip>`, for each outcome its registry `smoke` lists (one, or a list, each
@@ -21,13 +21,15 @@ outcome on the `agent_access` hosts and on direct ones, and 403 for every other 
 
 `--emit-sh` opens no connection. It prints a POSIX sh script (curl only) that makes the same requests and
 compares the status and the Location, for a machine that has neither this repository nor PyYAML: a Proxmox
-host. The script carries host names, paths and expected statuses from the registry, and no credential.
+host. The script carries host names, paths and expected statuses from the registry, and no credential. Its curl
+reads no curlrc and uses no proxy, so the request leaves from that machine and goes to the VIP.
 Stdlib only, plus PyYAML through render.load.
 """
 from __future__ import annotations
 
 import argparse
 import http.client
+import ipaddress
 import pathlib
 import shlex
 import socket
@@ -103,7 +105,8 @@ ROLES = ["trusted", "automation", "agent", "untrusted"]
 def expected(reg, name, role, expect):
     """The outcome `role` must get for one smoke entry of host `name` on the direct listener (render._host_body,
     step 1): a direct-mode host serves every source; a private host and an Access-gated tunnel-mode host serve the
-    admin tier only; any other tunnel-mode host serves the LAN tier, and the agent tier when it has agent_access."""
+    admin tier only; any other tunnel-mode host serves the LAN tier, and the agent tier when it has agent_access.
+    It knows hosts, not paths: no smoke entry asks for a restricted path (SmokeRoles in test_edge_render.py)."""
     h = reg["hosts"][name]
     mode = render.effective_mode(reg, name)
     if mode == "direct" or role == "trusted":
@@ -122,7 +125,9 @@ def emit_sh(reg, names, role, vip) -> str:
              "# Anonymous GETs only: no credential is read or sent. Exit 1 when an outcome differs.",
              "fail=0",
              "chk() {  # name path statuses location-fragment",
-             f"  out=$(curl -sS -o /dev/null -m 15 -A edge-smoke/1 -H 'Accept: text/html,application/xhtml+xml,*/*;q=0.8' \\",
+             # -q has to be the first option: no curlrc. --noproxy: with a proxy, --resolve does not hold.
+             "  out=$(curl -q --noproxy '*' -sS -o /dev/null -m 15 -A edge-smoke/1 \\",
+             "    -H 'Accept: text/html,application/xhtml+xml,*/*;q=0.8' \\",
              f"    --resolve \"$1:443:{vip}\" -w '%{{http_code}} %{{redirect_url}}' \"https://$1$2\" 2>&1) || out=\"ERR $out\"",
              "  code=${out%% *}; loc=${out#* }",
              "  case \" $3 \" in *\" $code \"*) r=ok ;; *) r=FAIL ;; esac",
@@ -151,12 +156,13 @@ def main(argv=None) -> int:
     ap.add_argument("--as", dest="role", choices=ROLES, default="trusted")
     ap.add_argument("--emit-sh", action="store_true",
                     help="print the checks as a curl-only sh script instead of running them (no connection)")
-    ap.add_argument("--vip", help="address to connect to (default: the registry's vip)")
+    # IPv4 only: the address goes into the emitted script, and the zone of an IPv6 address can hold any text
+    ap.add_argument("--vip", type=ipaddress.IPv4Address, help="IPv4 address to connect to (default: the registry's vip)")
     ap.add_argument("--host", action="append", help="only these registry names (repeatable)")
     ap.add_argument("--insecure", action="store_true", help="skip certificate verification")
     args = ap.parse_args(argv)
     reg = render.load()
-    vip = args.vip or reg["vip"]
+    vip = str(args.vip or reg["vip"])
     names = sorted(args.host or reg["hosts"])
     unknown = [n for n in names if n not in reg["hosts"]]
     if unknown:

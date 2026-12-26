@@ -2,7 +2,7 @@
 
 Status: **comes with the merge of ailab #2741** (owner approval OA3). **The merge starts the rollout**:
 Flux reconciles `main`, and the generated Caddyfile rolls the shared edge proxy. The change is live when
-the reads of step 4 pass. Before the merge come the owner's approval (OA3) and steps 1 and 2 below.
+the three reads under "Live" in step 4 hold. Before the merge come the owner's approval (OA3) and steps 1 and 2 below.
 
 This is stage S20d of the VM-per-agent provider plan (relay repository,
 `docs/plans/2026-12-25-vm-provider/plan.md`, section A5 "Edge trust under SNAT"). The standard is
@@ -204,12 +204,16 @@ host (`AgentTier.test_the_registry_as_committed`, and `test_agent_pins` once the
 4. Merge the pull request on Gitea (squash). **This is the apply.** Gitea mirrors to GitHub in
    seconds; Flux reconciles the `edge-proxy` layer; the new ConfigMap hash rolls the DaemonSet one
    pod at a time.
-5. Watch it:
+5. Watch it, in this order:
 
    ```bash
-   flux --context admin@ai get kustomizations edge-proxy
+   kubectl --context admin@ai -n flux-system get kustomization edge-proxy -o jsonpath='{.status.lastAppliedRevision}'
    kubectl --context admin@ai -n edge rollout status ds/edge-proxy --timeout=10m
    ```
+
+   The first has to print `main@sha1:` with the merge commit (or a later commit of `main`). **Only then does the second one count:**
+   before Flux has applied the merge, it reports the old state as complete. Then do "Live" in step 4, and write down the time
+   at which it held.
 
 Nothing else is applied. The DNS records do not change (only the two hashes in
 `dns-records.json` move, as on any registry edit), and no `lan_dns` flag changed, so neither
@@ -218,16 +222,72 @@ and `just edge-gateway-plan` may be run as reads; both must report no change.
 
 ## Step 4. Read-back (each line proves one thing)
 
+Nobody logs in on a host for any of these reads.
+
+### Live
+
+The change is live when these three hold, in this order:
+
 | Read | Proves |
 | --- | --- |
+| The applied revision of `edge-proxy` is the merge commit (step 3, first command) | Flux has applied this change |
 | `kubectl --context admin@ai -n edge rollout status ds/edge-proxy` is complete, and every pod is `3/3` ready with no new restart | The proxy loaded the configuration on every node |
-| `kubectl --context admin@ai -n edge exec ds/edge-proxy -c caddy -- grep -c '@not_lan_or_agent\|@not_lan_or_cluster_or_agent' /etc/caddy/Caddyfile` prints 5 | The running pods mount this Caddyfile (2 matcher lines and 3 `respond` lines) |
+| The command below prints one line for **every** pod of `kubectl --context admin@ai -n edge get ds edge-proxy` (`DESIRED`), and each line ends with 5 | Every running pod has this Caddyfile (2 matcher lines and 3 `respond` lines) |
+
+```bash
+for pod in $(kubectl --context admin@ai -n edge get pods -l app.kubernetes.io/name=edge-proxy -o name); do
+  echo "$pod $(kubectl --context admin@ai -n edge exec "$pod" -c caddy -- \
+    grep -c '@not_lan_or_agent\|@not_lan_or_cluster_or_agent' /etc/caddy/Caddyfile)"
+done
+```
+
+`kubectl exec ds/edge-proxy` is not enough for the third read: it asks one pod only.
+
+### Nothing else changed
+
+| Read | Proves |
+| --- | --- |
 | `just edge-smoke` from the workstation ends `all passed` | Nothing changed for the admin tier |
 | A CI run after the merge is green | Nothing changed for the LAN tier: the runners fetch from `git` through the edge |
-| `relay_agent_sdn_guard_ready` is 1 for all three hosts, once they have the host tier | **The change itself**, from all three addresses: each host asks the edge, `relay` is served, and another name of the LAN is refused with 403 |
 | `just edge-callers-audit` exits 0 | No in-cluster caller lost its path |
-| The query of step 1 over the time since the merge: status 403 only on names that step 2 judged. Again after a day, a week and a month | No fetch of a host was missed |
 | The firing alerts in Alertmanager, compared with before: no new alert | The proxy is healthy, and nothing on a host depended on the edge for the quorum, etcd or the storage |
+
+### Confirmation, from the edge's access log
+
+The log shows what the new tier decided for `.2`, `.3` and `.4`. Each request has one line, written when it ends, with the source, the name
+and the status. A refused request is answered with 403 and so has its line too. No line: a connection that ended before a request was read,
+for example because the client did not accept the certificate; nothing was served to it. (Seen on 2026-12-26 with the pinned Caddy and this
+Caddyfile.)
+
+Read it at the end of the window that the operator names; for the first rollout that is 2026-12-27 17:00Z. **The window begins when
+"Live" held, not at the merge:** during the rollout a pod with the old Caddyfile still answers.
+
+```bash
+# read-only; [220m] is the time from "Live" to the end of the window. In Git Bash put MSYS_NO_PATHCONV=1 in front of kubectl
+Q='sum by (request_remote_ip, request_host, request_tls_version, status) (count_over_time({namespace="edge", container="caddy"} | json | msg="handled request" | request_remote_ip="192.168.0.2" or request_remote_ip="192.168.0.3" or request_remote_ip="192.168.0.4" [220m]))'
+kubectl --context admin@ai get --raw "/api/v1/namespaces/monitoring/services/loki:3100/proxy/loki/api/v1/query?time=2026-12-27T17:00:00Z&query=$(jq -rn --arg q "$Q" '$q|@uri')" |
+  jq -r '.data.result[] | [.metric.request_remote_ip, .metric.request_host, .metric.request_tls_version // "-", .metric.status, .value[1]] | @tsv'
+```
+
+The query also runs in Grafana, as in step 1. It asks Loki and not `kubectl logs`, which has only what the rotation of the node's log
+files left.
+
+| Row | It has to be |
+| --- | --- |
+| `relay`, `git`, `router`, with a TLS version | Served: the status is the service's own. A 403 can be the service's too; the edge's own refusal has `size` 0 in its line |
+| `edge-canary`, with a TLS version | 200 (a direct-mode host serves every source) |
+| Any other name, with a TLS version | 403. 404 only for a name that the edge does not have, or for the VIP by address |
+| Any name without a TLS version: port 80 | 403, for the three names too. 404 for a name that the edge does not have |
+| No row at all | No host asked the edge in that time. **Write that down; it is no failure.** The query itself is proven as in step 1, with `192.168.0.14` |
+
+Any other row says that the tier does not do what this page says: roll back. A 403 on a name that step 2 did not judge is a fetch that was
+missed: judge it there. Run the query of step 1 again after a day, a week and a month for the same reason.
+
+### Confirmation, later
+
+The read from the three addresses themselves, `smoke.py --as agent`, is a step of the reviewed program that a later part runs on the hosts.
+Once the hosts have the host tier, `relay_agent_sdn_guard_ready` is 1 for all three: each host asks the edge, `relay` is served, and another
+name of the LAN is refused with 403. "Live" waits for neither.
 
 Write the notice time and the reads into the pull request. The proof from inside a guest is the row `network.edge-other-names` of
 the probe of R0.
@@ -237,8 +297,9 @@ the probe of R0.
 **Abort before the merge** on any of: no OA3; an unresolved row in step 2; a
 red or skipped runtime fixture; the edge not healthy; a Relay window open.
 
-**Roll back after the merge** when a proxy pod does not become ready, when the workstation or
-dev-worker smoke fails, or when a host fetch that must work turned out to be cut:
+**Roll back after the merge** when "Live" in step 4 does not come to hold (a proxy pod does not become ready, or
+one has another Caddyfile), when the workstation or dev-worker smoke fails, when the access log has a row that
+step 4 does not allow, or when a host fetch that must work turned out to be cut:
 
 1. Revert the merge commit as one commit (the registry, the Caddyfile, the site file and
    `dns-records.json` together), on a branch. Run `python scripts/edge/render.py --check` and
