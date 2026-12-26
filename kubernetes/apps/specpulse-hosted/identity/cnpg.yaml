@@ -57,6 +57,27 @@ spec:
       owner: identity
       # No `secret:` -> the operator generates the password into `sp-identity-pg-app` (key `password`), which
       # Keycloak reads. Nobody ever sees it.
+  managed:
+    roles:
+      # The nightly dump and the restore drill (../identity-dump): reads every table, changes nothing. No bypassrls, as
+      # Keycloak has no row-level security: pg_dump would fail on it, not leave rows out.
+      - name: identity_dump
+        ensure: present
+        login: true
+        superuser: false
+        createdb: false
+        createrole: false
+        replication: false
+        bypassrls: false
+        inRoles:
+          - pg_read_all_data
+        passwordSecret:
+          # Made by ../identity-dump/pg-role-dump.yaml, so AFTER this layer is Ready. That is no deadlock. In CNPG
+          # 1.30.1 the role is not CREATED until this Secret exists. Until then the error is in
+          # `status.managedRolesStatus.cannotReconcile`, and the Cluster's condition Ready is untouched. The Secret's
+          # label `cnpg.io/reload` then wakes the operator.
+          # Not made in this layer: the site would then wait for external-secrets, and so for OpenBao.
+          name: sp-identity-pg-role-dump
   # NB: monitoring.enablePodMonitor stays OFF: the generated PodMonitor lacks the `release` label the kps Prometheus
   # selects. The hand-written one below carries it.
 ---

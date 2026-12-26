@@ -1,0 +1,108 @@
+# The nightly dump (pg-dump-cronjob.yaml) to the database, and the database's side of it. In policies of their own, so
+# that the ones of ../identity stay what they are. The dumps' holder needs nothing and gets nothing.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sp-identity-pg-dump
+  namespace: specpulse-hosted
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: sp-identity-pg-dump
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - to:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: sp-identity-pg
+      ports:
+        - { protocol: TCP, port: 5432 }
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: openbao
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: openbao
+      ports:
+        - { protocol: TCP, port: 8200 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sp-identity-pg-from-dump
+  namespace: specpulse-hosted
+spec:
+  podSelector:
+    matchLabels:
+      cnpg.io/cluster: sp-identity-pg
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: sp-identity-pg-dump
+      ports:
+        - { protocol: TCP, port: 5432 }
+---
+# The Job that opens a dump (pg-open-cronjob.yaml): DNS, the database and OpenBao. And the database's side of it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sp-identity-pg-open
+  namespace: specpulse-hosted
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: sp-identity-pg-open
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - to:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: sp-identity-pg
+      ports:
+        - { protocol: TCP, port: 5432 }
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: openbao
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: openbao
+      ports:
+        - { protocol: TCP, port: 8200 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sp-identity-pg-from-open
+  namespace: specpulse-hosted
+spec:
+  podSelector:
+    matchLabels:
+      cnpg.io/cluster: sp-identity-pg
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: sp-identity-pg-open
+      ports:
+        - { protocol: TCP, port: 5432 }

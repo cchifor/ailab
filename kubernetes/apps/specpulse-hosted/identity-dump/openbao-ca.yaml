@@ -1,6 +1,6 @@
 # The CA that signs OpenBao's certificate (ailab-root-ca, public, valid until 2036), for the two CronJobs that call
 # OpenBao. A copy of ansible/roles/openbao_agent/files/ailab-root-ca.crt, and a test compares them. A ConfigMap, not a
-# cert-manager Certificate as elsewhere: this layer has to be Ready before the site starts, and must not wait for one.
+# cert-manager Certificate as elsewhere: a public certificate needs no Secret, and the dump one program less.
 apiVersion: v1
 kind: ConfigMap
 metadata:

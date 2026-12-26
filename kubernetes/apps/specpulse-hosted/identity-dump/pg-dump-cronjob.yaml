@@ -128,7 +128,7 @@ spec:
         spec:
           restartPolicy: Never
           serviceAccountName: sp-identity-pg-dump
-          automountServiceAccountToken: false # one projected token, in the login container
+          automountServiceAccountToken: false # one projected token, below, for the login to OpenBao only
           enableServiceLinks: false
           affinity:
             podAffinity:
@@ -159,30 +159,18 @@ spec:
                 capabilities: { drop: ["ALL"] }
               volumeMounts:
                 - { name: tools, mountPath: /tools }
-            - name: login # the only container with the ServiceAccount's token; it leaves OpenBao's, for 30 minutes
+            - name: bao # a static binary of 200 MB: the dump logs in with it, once it holds the lock
               image: quay.io/openbao/openbao:2.6.6 # the provision Jobs' pin
-              command: ["/bin/sh", "-ec"]
-              args:
-                - |
-                  umask 077
-                  bao write -field=token auth/kubernetes/login role=sp-identity-dump-encrypt \
-                    jwt=@/var/run/secrets/openbao/token > /openbao-token/token
-                  [ -s /openbao-token/token ]
-              env:
-                - { name: BAO_ADDR, value: "https://openbao.openbao.svc.cluster.local:8200" }
-                - { name: BAO_CACERT, value: /openbao-ca/ca.crt }
-                - { name: HOME, value: /openbao-token }
+              command: ["/bin/sh", "-ec", 'cp "$(command -v bao)" /tools/bao'] # wherever the image has it
               resources:
-                requests: { cpu: 10m, memory: 32Mi }
-                limits: { memory: 128Mi }
+                requests: { cpu: 10m, memory: 16Mi }
+                limits: { memory: 64Mi }
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true
                 capabilities: { drop: ["ALL"] }
               volumeMounts:
-                - { name: openbao-token, mountPath: /openbao-token }
-                - { name: openbao-ca, mountPath: /openbao-ca, readOnly: true }
-                - { name: sa-token, mountPath: /var/run/secrets/openbao, readOnly: true }
+                - { name: tools, mountPath: /tools }
           containers:
             - name: dump
               image: ghcr.io/cloudnative-pg/postgresql:17.11 # the server's own build: change it with cnpg.yaml
@@ -200,8 +188,8 @@ spec:
                   # remove an oldest dump for want of space, and leave one. The lock ends with this process. A run that
                   # waits starts afterwards, with its own count of the dumps and of the space.
                   exec 9>> /dumps/.lock
-                  if ! flock -w 1200 9; then
-                    echo "FATAL: another dump has held the lock for 20 minutes, nothing started"; exit 1
+                  if ! flock -w 600 9; then
+                    echo "FATAL: another dump has held the lock for 10 minutes, nothing started"; exit 1
                   fi
                   STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
                   STAGE=""
@@ -240,13 +228,15 @@ spec:
                   sql() { psql -XAtq -v ON_ERROR_STOP=1 "$@" < /dev/null; }
 
                   cd / # sops looks for a .sops.yaml upwards from here, and there is none
-                  VAULT_TOKEN="$(cat /openbao-token/token)" # sops knows OpenBao by Vault's names
+                  # Only now, with the lock: OpenBao's token lasts 30 minutes, and the wait must not use them up.
+                  VAULT_TOKEN="$(/tools/bao write -field=token auth/kubernetes/login role=sp-identity-dump-encrypt \
+                    jwt=@/var/run/secrets/openbao/token)" # sops knows OpenBao by Vault's names
                   export VAULT_TOKEN VAULT_CACERT=/openbao-ca/ca.crt
 
-                  # Every database that this role owns, asked from the server: a restore makes one with a new name, and
-                  # it must be in the next dump without an edit here.
+                  # Every database that Keycloak's role owns, asked from the server: a restore makes one with a new
+                  # name, and it must be in the next dump without an edit here.
                   NAMES="$(sql -c "select datname from pg_database
-                    where datallowconn and not datistemplate and pg_get_userbyid(datdba) = current_user
+                    where datallowconn and not datistemplate and pg_get_userbyid(datdba) = 'identity'
                     order by 1")"
                   if [ -z "$NAMES" ]; then echo "FATAL: no database to dump"; exit 1; fi
 
@@ -347,12 +337,13 @@ spec:
                 # A dump writes nothing: what this session sends cannot either.
                 - name: PGOPTIONS
                   value: -c default_transaction_read_only=on
-                # The owner, whose Secret the operator generates (Keycloak uses the same): it reads every table without
-                # a grant.
+                # A role that can only read (pg-role-dump.yaml), never the owner that Keycloak uses.
                 - name: PGUSER
-                  valueFrom: { secretKeyRef: { name: sp-identity-pg-app, key: username } }
+                  valueFrom: { secretKeyRef: { name: sp-identity-pg-role-dump, key: username } }
                 - name: PGPASSWORD
-                  valueFrom: { secretKeyRef: { name: sp-identity-pg-app, key: password } }
+                  valueFrom: { secretKeyRef: { name: sp-identity-pg-role-dump, key: password } }
+                - { name: BAO_ADDR, value: "https://openbao.openbao.svc.cluster.local:8200" }
+                - { name: BAO_CACERT, value: /openbao-ca/ca.crt }
               resources:
                 requests: { cpu: 200m, memory: 256Mi }
                 limits: { memory: 1Gi }
@@ -363,13 +354,11 @@ spec:
                 - name: dumps
                   mountPath: /dumps
                 - { name: tools, mountPath: /tools, readOnly: true }
-                - { name: openbao-token, mountPath: /openbao-token, readOnly: true }
                 - { name: openbao-ca, mountPath: /openbao-ca, readOnly: true }
+                - { name: sa-token, mountPath: /var/run/secrets/openbao, readOnly: true }
           volumes:
             - name: tools
               emptyDir: {}
-            - name: openbao-token
-              emptyDir: { medium: Memory, sizeLimit: 1Mi }
             - name: openbao-ca
               configMap:
                 name: openbao-ca

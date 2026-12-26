@@ -323,7 +323,7 @@ spec:
               empty one: leave the dumps alone and follow "If the whole server is lost" in the runbook. Otherwise run
               one by hand as docs/runbooks/specpulse.md, "PostgreSQL instance", says; this alert clears with the next
               scheduled success.
-        # ── sp-identity-pg's nightly dump (specpulse-hosted/identity/pg-dump-cronjob.yaml, 22:30Z) ─────────
+        # ── sp-identity-pg's nightly dump (specpulse-hosted/identity-dump/pg-dump-cronjob.yaml, 22:30Z) ─────────
         # As the pair above, with the same deadlines. Rules of their own: each text names its runbook and its case.
         - alert: SpecpulseIdentityPgDumpStale
           expr: |
@@ -344,6 +344,21 @@ spec:
               backup, so a loss now loses more than a day of sign-ups. Check `kubectl -n specpulse-hosted get
               cronjob,jobs` and the newest Job's log; see docs/runbooks/specpulse-hosted.md, "Nightly dump of the
               identity database".
+        # Without the CronJob, "never succeeded" above, below and in Velero's rule has nothing to count from. Its Flux
+        # layer (specpulse-hosted-identity-dump) holds nothing else back, so nobody would notice that it does not apply.
+        - alert: SpecpulseIdentityPgDumpMissing
+          expr: absent(kube_cronjob_created{namespace="specpulse-hosted", cronjob="sp-identity-pg-dump"})
+          for: 30m
+          labels: { severity: warning }
+          annotations:
+            summary: "The CronJob that dumps sp-identity-pg does not exist"
+            description: >-
+              There has been no CronJob sp-identity-pg-dump in specpulse-hosted for 30 minutes, so specpulse.ai's
+              Keycloak database is not dumped, and the alerts on the age of its dumps, its restore drill and their
+              Velero copy may stay silent. Check `flux get kustomizations specpulse-hosted-identity-dump`: that layer
+              makes the CronJob, after specpulse-hosted-identity and external-secrets. The dumps that exist are on the
+              volume sp-identity-pg-dumps, which Flux never deletes. If other alerts on absent series fire too,
+              kube-state-metrics is down.
         # Scheduled runs only (digits after the name): a run by hand is watched by whoever started it.
         - alert: SpecpulseIdentityPgDumpFailed
           expr: |

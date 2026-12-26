@@ -10,8 +10,9 @@ Flux Kustomizations, each `dependsOn` the previous with `wait: true`: `specpulse
 CNPG, Keycloak) -> `specpulse-hosted-install` (the generated keys, Job `install-rN`; Flux waits for the Job to
 complete) -> `specpulse-hosted-app` (Google Secret, PVCs, Service, Deployment `specpulse-hosted` with `web` and
 `provision`). The only ingress is the edge proxy (phase 3, below): it reaches the app pod on 8000, and Keycloak's 8080
-is admitted to the edge proxy, the install Job and the app pod. The retirement commit (below) is merged by hand AFTER the Job has succeeded AND the pre-retirement
-checks pass.
+is admitted to the edge proxy, the install Job and the app pod. Beside that chain, `specpulse-hosted-identity-dump` (the
+nightly dump, its volume and the restore drill) comes after the identity layer, and nothing waits for it.
+The retirement commit (below) is merged by hand AFTER the Job has succeeded AND the pre-retirement checks pass.
 
 Secrets (never printed, never regenerated; names only): `specpulse-hosted-install` (`install`, identity layer),
 `specpulse-hosted-keys` (`policy`, `clients`, `root`, `provision`, install layer), `specpulse-hosted-google`
@@ -3507,8 +3508,8 @@ risk, as the owner accepted. The record is phase 4, step 4 ("Gates for the flip 
 
 ## Nightly dump of the identity database
 
-`identity/pg-dump-cronjob.yaml`: the CronJob `sp-identity-pg-dump` dumps every database of `sp-identity-pg` at 22:30 UTC
-to the volume `sp-identity-pg-dumps` (10Gi) and keeps the newest 7 complete ones. The Deployment
+`identity-dump/pg-dump-cronjob.yaml`: the CronJob `sp-identity-pg-dump` dumps every database of `sp-identity-pg` at
+22:30 UTC to the volume `sp-identity-pg-dumps` (10Gi) and keeps the newest 7 complete ones. The Deployment
 `sp-identity-pg-dumps-holder` keeps the volume mounted, read-only. Velero's schedule `velero-specpulse-identity` copies
 that volume at 01:30 and keeps it for 7 days, and `rclone-offsite` takes it off site at 04:00. Nothing else of this
 namespace is in Velero.
@@ -3531,6 +3532,14 @@ hold ciphertext only. Either of two keys opens a dump:
 - **The owner's escrow key**, for the day when OpenBao is lost. It needs the owner's passphrase
   (`docs/runbooks/owner-escrow.md`): "With OpenBao lost", below.
 
+**Read-only.** The dump and the drill sign in to the database as `identity_dump`, a role that can read everything and
+change nothing (`managed.roles` in `identity/cnpg.yaml`). Its password is in the Secret `sp-identity-pg-role-dump`,
+which external-secrets makes once in the cluster. Only the load of a real restore uses the owner's `sp-identity-pg-app`.
+`K get cluster sp-identity-pg -o jsonpath='{.status.managedRolesStatus}'` lists the role under `reconciled`. If a run
+ends with `password authentication failed`, look there and at `K describe externalsecret sp-identity-pg-role-dump`.
+`pg_read_all_data` does not cover large objects. Keycloak is not known to make any; with one, the dump fails and says
+so (`permission denied for large object`), it never leaves it out.
+
 So a dump also needs OpenBao up and unsealed at 22:30 UTC. If it is not, the run fails and the older dumps stay.
 
 Never copy a decrypted dump to a workstation, a pull request or a log.
@@ -3540,6 +3549,8 @@ marked *(to verify in the rehearsal)*. They rest on how the CNPG operator, Veler
 
 Alerts:
 
+- `SpecpulseIdentityPgDumpMissing`: the dump's CronJob has not existed for 30 minutes. The other alerts need it, so they
+  are silent then. Look at `flux --context admin@ai get kustomizations specpulse-hosted-identity-dump`.
 - `SpecpulseIdentityPgDumpStale`: no dump has succeeded for 26 hours.
 - `SpecpulseIdentityPgDumpFailed`: the newest scheduled dump failed. A failed dump by hand raises only `KubeJobFailed`.
 - `SpecpulseIdentityPgDrillStale`: no restore drill has passed for 8 days.
@@ -3562,7 +3573,7 @@ It succeeded only if `wait` answers `condition met` **and** the last line of the
 failed Job leaves `wait` standing until its timeout, so look at the log from a second terminal. It counts as one of the
 7 and so removes the oldest. Keep the name's form: the offline backup's check of the namespace's pods knows ended dumps
 by it. A dump that runs during an offline capture makes it refuse, so start no capture between 22:25 and the end of
-the night's dump. Two dumps never run at once: the second waits up to 20 minutes for the first, then fails with
+the night's dump. Two dumps never run at once: the second waits up to 10 minutes for the first, then fails with
 `FATAL: another dump has held the lock` and has changed nothing.
 
 ### The restore drill
@@ -3657,7 +3668,8 @@ If OpenBao is lost, step 5 has another way.
    ```
 
 5. Make the new database, and load it with the drill's Job in its other mode. The load is one transaction: it ends with
-   `LOAD_OK`, or nothing was loaded.
+   `LOAD_OK`, or nothing was loaded. The patch gives this one Job the owner's credential, because the drill's can only
+   read.
 
    ```sh
    K exec -i "$P" -c postgres -- psql -X -U postgres -v ON_ERROR_STOP=1 <<'SQL'
@@ -3665,6 +3677,9 @@ If OpenBao is lost, step 5 has another way.
    SQL
    job=sp-identity-pg-open-$(date -u +%Y%m%d%H%M%S)
    K create job --from=cronjob/sp-identity-pg-open "$job" --dry-run=client -o yaml |
+     kubectl patch --local -f - --type=strategic -o yaml -p '{"spec":{"template":{"spec":{"containers":[{"name":"open",
+       "env":[{"name":"PGUSER","valueFrom":{"secretKeyRef":{"name":"sp-identity-pg-app"}}},
+              {"name":"PGPASSWORD","valueFrom":{"secretKeyRef":{"name":"sp-identity-pg-app"}}}]}]}}}}' |
      kubectl set env --local -c open -f - MODE=load DUMP="$DUMP" -o yaml |
      K create -f -
    K wait --for=condition=complete --timeout=30m "job/$job"
@@ -3814,6 +3829,10 @@ before anything is deleted, and stay there until the restored database has its n
      -p '{"spec":{"suspend":true}}' --field-manager=specpulse-runbook
    ```
 
+   The layer `specpulse-hosted-identity-dump` needs no pause. It holds none of what step 4 deletes, and it leaves the
+   CronJob suspended: Git does not name that field, and Flux does not take back what this field manager wrote. Step 5
+   checks it again.
+
 4. Delete the `Cluster` and what is left of its claims. **Never `sp-identity-pg-dumps`.** The label is on the instances'
    claims only:
 
@@ -3823,10 +3842,12 @@ before anything is deleted, and stay there until the restored database has its n
    K get clusters.postgresql.cnpg.io,pvc,secret -o name | grep sp-identity-pg
    ```
 
-   Repeat the last command until it prints `persistentvolumeclaim/sp-identity-pg-dumps` and nothing else *(to verify in
-   the rehearsal)*.
+   Repeat the last command until it prints `persistentvolumeclaim/sp-identity-pg-dumps` and
+   `secret/sp-identity-pg-role-dump` and nothing else *(to verify in the rehearsal)*.
 
-   - `sp-identity-pg-app`, the password that Keycloak and the dump read, belongs to the `Cluster` object. Kubernetes
+   - `sp-identity-pg-role-dump`, the password of the dump's role, belongs to its ExternalSecret. It stays, and the new
+     server gets the role with the same password.
+   - `sp-identity-pg-app`, the password that Keycloak and a load read, belongs to the `Cluster` object. Kubernetes
      deletes it with the object, and the operator makes a new one with a **new** password *(to verify in the
      rehearsal)*. Both read it when their pod starts, so they need nothing. Wait until the old Secret is gone: made too
      early, the new `Cluster` could take it over just before it is deleted.
@@ -3862,11 +3883,30 @@ before anything is deleted, and stay there until the restored database has its n
 
 *(All of it to verify in the rehearsal.)* Only when the volume `sp-identity-pg-dumps` itself is lost. Velero does not
 write into a claim or a pod that exists, so the empty ones go first, with the dump suspended (step 1 above) and the
-layer paused (step 3 above, the same conditions):
+layer `specpulse-hosted-identity-dump` paused (the command and the conditions of step 3 above, with this name).
+
+**First choose the backup, before anything is deleted.** Two things must both be `Completed`: the backup itself, of the
+schedule `velero-specpulse-identity`, and its copy of the volume. A backup that found no holder also says `Completed`,
+and has no dumps in it. A copy can also be `Completed` in a backup that is `Failed` or `PartiallyFailed`: Velero does
+not refuse to restore from that one, and what the backup lacks is then missing.
 
 ```sh
-kubectl --context admin@ai -n velero get backups.velero.io -l velero.io/schedule-name=velero-specpulse-identity
-BACKUP='<name of the newest that is Completed>'
+V() { kubectl --context admin@ai -n velero "$@"; }
+{
+  V get backups.velero.io -l velero.io/schedule-name=velero-specpulse-identity --no-headers \
+    -o custom-columns='BACKUP:.metadata.name,PHASE:.status.phase'
+  V get podvolumebackups.velero.io --no-headers \
+    -o custom-columns='BACKUP:.metadata.labels.velero\.io/backup-name,NAMESPACE:.spec.pod.namespace,VOLUME:.spec.volume,PHASE:.status.phase,DONE:.status.completionTimestamp,BYTES:.status.progress.bytesDone'
+} | awk 'NF == 2 && $2 == "Completed" { good[$1] = 1 }
+  NF == 6 && ($1 in good) && $2 == "specpulse-hosted" && $3 == "dumps" && $4 == "Completed"' | sort -k5
+```
+
+Each line is a backup that passes both checks, the newest last. `BACKUP` is the first word of the last line, unless its
+bytes are far fewer than those of the lines before: the volume was then already damaged or empty, so take an older one.
+**If it prints nothing, stop: delete nothing.** Then:
+
+```sh
+BACKUP='<the first word of the chosen line>'
 K delete deploy sp-identity-pg-dumps-holder
 K delete pvc sp-identity-pg-dumps
 kubectl --context admin@ai create -f - <<YAML
@@ -3884,8 +3924,9 @@ kubectl --context admin@ai -n velero get restores.velero.io
 
 When the restore is `Completed`, look into the volume through the restored pod
 (`K get pods -l app.kubernetes.io/name=sp-identity-pg-dumps-holder`, then `ls /dumps`). Delete that pod, resume the
-layer as in step 5, and Flux makes the Deployment again on the same claim. If the QNAP itself is lost, Velero's bucket
-is lost with it, and the copy is on Google Drive (`docs/decisions/`, ADR 0010).
+layer `specpulse-hosted-identity-dump` as in step 5, and Flux makes the Deployment again on
+the same claim. If the QNAP itself is lost, Velero's bucket is lost with it, and the copy is on Google Drive
+(`docs/decisions/`, ADR 0010).
 
 ## Keycloak administration
 

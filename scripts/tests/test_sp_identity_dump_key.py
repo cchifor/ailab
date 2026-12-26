@@ -1,7 +1,7 @@
 """The OpenBao side of hosted SpecPulse's encrypted identity dumps (openbao/sp-identity-dump-provision-job.yaml): one
 transit key, a role that may only encrypt with it and one that may only decrypt. What the script does against a real
-OpenBao is in test-sp-identity-dump-provision.sh. The two CronJobs that log in are in specpulse-hosted/identity, whose
-test pins the same names."""
+OpenBao is in test-sp-identity-dump-provision.sh. The two CronJobs that log in are in specpulse-hosted/identity-dump,
+whose test pins the same names."""
 import pathlib
 import re
 import subprocess
@@ -23,6 +23,14 @@ class IdentityDumpKey(unittest.TestCase):
         self.assertIn(FILE, listed)
         volumes = self.job["spec"]["template"]["spec"]["volumes"]
         self.assertEqual([v["configMap"]["name"] for v in volumes if "configMap" in v], [self.cm["metadata"]["name"]])
+
+    def test_the_recovery_runbook_counts_the_job_among_the_privileged_consumers(self):
+        runbook = (OPENBAO.parents[4] / "docs/runbooks/openbao-recovery.md").read_text(encoding="utf-8")
+        part = runbook.split("### Privileged consumers to account for before a wipe")[1].split("\n## ")[0]
+        names = re.findall(r"^- \*\*`(openbao-[a-z-]+-provision)`\*\*", part, re.M)
+        self.assertIn(self.job["metadata"]["name"], names)
+        words = {4: "Four", 5: "Five", 6: "Six", 7: "Seven", 8: "Eight"}
+        self.assertIn(f"{words[len(names)]}\nmore privileged consumers", part)
 
     def test_one_role_encrypts_only_and_the_other_decrypts_only(self):
         policies = re.findall(r"bao policy write (\S+) - <<'EOF'\n(.*?)\nEOF", self.script, re.S)
