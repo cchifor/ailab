@@ -5,12 +5,15 @@
 #
 #   1. Its runs do not end well: for 26 hours none ended `applied` or `current`. The results `notice_sent` and `waiting` do not
 #      count as good: they are steps on the way, over within the hour, and a release that is announced again and again never
-#      arrives. A host that is new gets the same 26 hours.
+#      arrives. A host that is new gets the same 26 hours: the rule looks whether the series was there 25 to 31 hours ago.
+#      After a gap of more than 6 hours this case therefore pauses, from 31 hours after the gap began to 26 hours after its end.
 #   2. It does not run: the last run ended 26 hours ago, whatever its result was. The file stays when the program stops.
 #   3. Nothing says how it ended: the series was there within the last 25 hours and has been missing for one.
 #
 # SILENT where the program was never installed: each case needs a series that was there. So the third case ends by itself, 25
-# hours after the series was last seen. After a teardown the second one goes on until the file relay_agent_host_pull.prom is removed.
+# hours after the series was last seen. When a host gives the program up, the teardown of the owner bootstrap removes the file
+# relay_agent_host_pull.prom. The alert then comes once, an hour later, because the result is missing, and ends by itself 25
+# hours after the removal. While the file stays there, the second case goes on.
 #
 # It goes to the operators' stream by the default route. Fixtures: relay-agent-host-pull-rules.test.yaml.
 apiVersion: monitoring.coreos.com/v1
@@ -31,7 +34,7 @@ spec:
                 max_over_time(relay_agent_host_pull_last_result{job="proxmox-node", result=~"applied|current"}[25h])
               ) == 0
                 and on (job, instance)
-              max_over_time(relay_agent_host_pull_last_run_timestamp_seconds{job="proxmox-node"}[1h] offset 25h)
+              max_over_time(relay_agent_host_pull_last_run_timestamp_seconds{job="proxmox-node"}[6h] offset 25h)
             )
             or
             max by (job, instance) (

@@ -51,25 +51,26 @@ tests:
       - { eval_time: 27h30m, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [] }
       - { eval_time: 33h, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [] }
 
-  # Case 1. The last good run ends at 60m, so the alert is due at 27h. The host is away from 2h to 2h40m, just where
-  # the rule looks a day later whether it was there. The other host is well all the time. The good run at 30h ends the alert.
+  # Case 1. The last good run ends at 60m, so the alert is due at 27h. The host is away from 2h to 4h, just where the rule looks
+  # a day later whether it was there: the alert must not end for that. The other host is well all the time. The good run at 30h
+  # ends the alert.
   - interval: 5m
     name: every release is refused for more than a day
     input_series:
       - series: 'relay_agent_host_pull_last_result{job="proxmox-node", instance="192.168.0.4:9100", result="current"}'
-        values: "1x12 0x11 stale _x6 0x327 1x40"
+        values: "1x12 0x11 stale _x22 0x311 1x40"
       - series: 'relay_agent_host_pull_last_result{job="proxmox-node", instance="192.168.0.4:9100", result="applied"}'
-        values: "0x24 stale _x6 0x368"
+        values: "0x24 stale _x22 0x352"
       - series: 'relay_agent_host_pull_last_result{job="proxmox-node", instance="192.168.0.4:9100", result="refused"}'
-        values: "0x12 1x11 stale _x6 1x327 0x40"
+        values: "0x12 1x11 stale _x22 1x311 0x40"
       - series: 'relay_agent_host_pull_last_run_timestamp_seconds{job="proxmox-node", instance="192.168.0.4:9100"}'
-        values: "0+300x24 stale _x6 9600+300x368"
+        values: "0+300x24 stale _x22 14400+300x352"
       - series: 'relay_agent_host_pull_last_result{job="proxmox-node", instance="192.168.0.2:9100", result="current"}'
         values: "1x400"
       - series: 'relay_agent_host_pull_last_run_timestamp_seconds{job="proxmox-node", instance="192.168.0.2:9100"}'
         values: "0+300x400"
     alert_rule_test:
-      - { eval_time: 3h30m, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [] }
+      - { eval_time: 4h10m, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [] }
       - { eval_time: 26h55m, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [] }
       - eval_time: 27h10m
         alertname: RelayAgentHostPullNotCurrent
@@ -79,6 +80,8 @@ tests:
             exp_annotations:
               summary: "Proxmox host 192.168.0.4:9100: its pull of signed releases has not ended well for a day, does not run, or says nothing any more"
               description: "relay-agent-host-pull on 192.168.0.4:9100 had no run that ended `applied` or `current` for 26 hours, or has not run for 26 hours, or its result has been missing for 1h. The host keeps the release it has and takes no newer one. `relay_agent_host_pull_last_result` names the last result; the reason is on the host: `journalctl -u relay-agent-host-pull` and `systemctl status relay-agent-host-pull.timer`. `refused`: no newer release tag passed the checks, look at the tag and its signature. `refused_no_key`: the pinned key is missing or not as it has to be. `blocked`: the network step of that release failed, and a newer tag is needed. `failed` and `error`: the next run tries again, so the cause lasts. With no result at all, look first whether the host and its node_exporter answer. Runbook: docs/runbooks/relay-agent-host-pull.md \"Reading a host\"."
+      - { eval_time: 28h30m, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [*node3] }
+      - { eval_time: 29h30m, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [*node3] }
       - { eval_time: 29h55m, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [*node3] }
       - { eval_time: 30h10m, alertname: RelayAgentHostPullNotCurrent, exp_alerts: [] }
 

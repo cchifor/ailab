@@ -125,6 +125,26 @@ tests:
               description: "Kustomization flux-system/relay-agent-guards belongs to the verified source of the Relay agent VM applier and has not been Ready, or was suspended, for 1h. The applier stays at the last commit it has. A mirror that cannot be reached, an object that an admission rule refuses, or a source that somebody suspended looks like this; its Ready condition or its spec.suspend says which. Runbook: docs/runbooks/relay-agent-applier.md \"When the source stops\"."
       - { eval_time: 90m, alertname: RelayAgentSourceUnverified, exp_alerts: [] }
 
+  # The old source goes on Ready and verified, so only its unit says that the change never arrived.
+  - interval: 30s
+    name: a change of the source is refused, so its unit is not Ready
+    input_series:
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-source", suspended="false", ready="False"}'
+        values: "1x300"
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-guards", suspended="false", ready="True"}'
+        values: "1x300"
+      - series: 'gotk_resource_info{customresource_kind="GitRepository", exported_namespace="flux-system", name="relay-agent-verified", suspended="false", ready="True", verified="True", revision="main@sha1:a"}'
+        values: "1x300"
+    alert_rule_test:
+      - { eval_time: 59m30s, alertname: RelayAgentSourceNotReady, exp_alerts: [] }
+      - eval_time: 1h
+        alertname: RelayAgentSourceNotReady
+        exp_alerts:
+          - exp_labels: { severity: warning, customresource_kind: Kustomization, name: relay-agent-source }
+            exp_annotations:
+              summary: "Kustomization relay-agent-source is not Ready, or suspended, for an hour"
+              description: "Kustomization flux-system/relay-agent-source belongs to the verified source of the Relay agent VM applier and has not been Ready, or was suspended, for 1h. The applier stays at the last commit it has. A mirror that cannot be reached, an object that an admission rule refuses, or a source that somebody suspended looks like this; its Ready condition or its spec.suspend says which. Runbook: docs/runbooks/relay-agent-applier.md \"When the source stops\"."
+
   - interval: 30s
     name: the source is suspended while its unit is on, and keeps the conditions it had
     input_series:
