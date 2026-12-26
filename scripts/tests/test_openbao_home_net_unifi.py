@@ -7,6 +7,7 @@ test-home-net-unifi-provision.sh.
     python3 -m unittest scripts.tests.test_openbao_home_net_unifi
 """
 import contextlib
+import http.client
 import inspect
 import io
 import json
@@ -16,6 +17,7 @@ import re
 import ssl
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -239,6 +241,10 @@ class FakeBao:
         self.read_status = 200
         self.allowed = set()  # (method, path) the token may do on top of the read
         self.accepts_apiserver_audience = False
+        # sys/capabilities-self: None is the real scoped token's answer, 403, because the role gives no `default`
+        # policy (test-home-net-unifi-provision.sh shows it); a list is a 200 naming those capabilities on each path
+        # asked about, as OpenBao words it; a dict is a 200 with that payload as it is.
+        self.capabilities = None
 
     def __call__(self, ip, method, path, token=None, body=None):
         self.calls.append((ip, method, path, token, body))
@@ -253,6 +259,12 @@ class FakeBao:
             if self.read_status != 200:
                 return self.read_status, {"errors": ["permission denied"]}
             return 200, {"data": {"data": dict(self.document), "metadata": {"version": 1}}}
+        if (method, path) == ("POST", "sys/capabilities-self") and self.capabilities is not None:
+            if isinstance(self.capabilities, dict):
+                return 200, self.capabilities
+            answer = {p: list(self.capabilities) for p in body["paths"]}
+            answer["capabilities"] = list(self.capabilities)
+            return 200, dict(answer, data=dict(answer))
         if (method, path) in self.allowed:
             return 200, {"data": {}}
         return 403, {"errors": ["permission denied"]}
@@ -260,10 +272,20 @@ class FakeBao:
 
 @contextlib.contextmanager
 def openbao(fake):
-    with mock.patch.object(unifi_key.subprocess, "run", side_effect=kubectl), \
+    with mock.patch.object(unifi_key.subprocess, "run", side_effect=kubectl) as run, \
             mock.patch.object(unifi_key, "openbao_ip", return_value=IP), \
             mock.patch.object(unifi_key, "request", side_effect=fake):
-        yield
+        yield run
+
+
+def is_read_only(call):
+    """A call the live check may send: a read, a list, a login, the capability query, or the check-and-set create
+    (cas=0), which cannot change a document that exists."""
+    _, method, path, _, body = call
+    return (method in ("GET", "LIST")
+            or (method, path) == ("POST", "auth/kubernetes/login")
+            or ((method, path) == ("POST", "sys/capabilities-self") and body == {"paths": ["auth/token/create"]})
+            or ((method, path) == ("POST", unifi_key.SECRET_PATH) and body["options"] == {"cas": 0}))
 
 
 def no_credential(testcase, *texts):
@@ -333,6 +355,7 @@ class Client(unittest.TestCase):
             self.assertIn((method, path), sent)
         write = [c for c in fake.calls if c[1] == "POST" and c[2] == unifi_key.SECRET_PATH]
         self.assertEqual([c[4] for c in write], [{"options": {"cas": 0}, "data": {"probe": "x"}}])
+        self.assertIn(("POST", "sys/capabilities-self"), sent)
 
     def test_the_check_fails_on_each_wider_grant(self):
         def default_policy(f):
@@ -382,6 +405,93 @@ class Client(unittest.TestCase):
             self.assertEqual(unifi_key.check(out), 1)
         self.assertEqual([c for c in fake.calls if c[1] == "POST" and c[2] == unifi_key.SECRET_PATH], [])
         self.assertIn("not sent", out.getvalue())
+
+    def test_the_check_changes_nothing_even_on_a_drifted_vault(self):
+        """The check is run to find drift, so it must stay read-only on a vault whose role now gives a service
+        token that may mint children: no auth/token/create, and nothing but reads, the login and the capability
+        query."""
+        def drifted(f):
+            f.auth.update(token_type="service", renewable=True)
+            f.auth["policies"] = f.auth["token_policies"] = ["default", "home-net-unifi-read"]
+            f.allowed.add(("POST", "auth/token/create"))
+            f.capabilities = ["create", "update"]
+
+        def drifted_policy_alone(f):
+            f.allowed.add(("POST", "auth/token/create"))
+            f.capabilities = ["create", "update"]
+
+        self.assertEqual([p for _, p, _ in unifi_key.DENIED if p.startswith("auth/token/create")], [])
+        for change in (lambda f: None, drifted, drifted_policy_alone):
+            with self.subTest(change.__name__):
+                fake, out = FakeBao(), io.StringIO()
+                change(fake)
+                with openbao(fake):
+                    unifi_key.check(out)
+                self.assertEqual([c[1:3] for c in fake.calls if c[2].startswith("auth/token/create")], [])
+                self.assertEqual([c[1:3] for c in fake.calls if not is_read_only(c)], [])
+
+    def test_a_wrong_token_type_or_policy_stops_the_check_at_the_login(self):
+        """Once the login shows a token other than the batch token with home-net-unifi-read alone, nothing more is
+        sent: not the read, not a probe, not a second token request."""
+        def service_token(f):
+            f.auth.update(token_type="service", renewable=True)
+
+        def no_token_type(f):
+            del f.auth["token_type"]
+
+        def default_policy(f):
+            f.auth["policies"] = f.auth["token_policies"] = ["default", "home-net-unifi-read"]
+
+        def another_policy(f):
+            f.auth["token_policies"] = ["admin"]
+
+        for change in (service_token, no_token_type, default_policy, another_policy):
+            with self.subTest(change.__name__):
+                fake, out = FakeBao(), io.StringIO()
+                change(fake)
+                with openbao(fake) as run:
+                    self.assertEqual(unifi_key.check(out), 1, out.getvalue())
+                self.assertEqual(fake.calls, [
+                    (IP, "POST", "auth/kubernetes/login", None, {"role": "home-net-unifi", "jwt": JWT})])
+                self.assertEqual(run.call_count, 1)
+                self.assertIn("nothing more is sent", out.getvalue())
+                self.assertIn("check FAILED", out.getvalue())
+                no_credential(self, out.getvalue())
+
+    def test_the_capability_query_stands_in_for_a_token_creation(self):
+        """POST sys/capabilities-self for auth/token/create changes nothing. The scoped token may not ask (403: no
+        default policy), which passes, as an answer of `deny` alone does; any capability, or no answer, fails."""
+        for capabilities, passes in ((None, True), (["deny"], True), (["create", "update"], False), (["root"], False),
+                                     (["deny", "read"], False), ([], False), ({"data": {}}, False),
+                                     ({"data": {"auth/token/create": "deny"}}, False)):
+            with self.subTest(capabilities=capabilities):
+                fake, out = FakeBao(), io.StringIO()
+                fake.capabilities = capabilities
+                with openbao(fake):
+                    self.assertEqual(unifi_key.check(out), 0 if passes else 1, out.getvalue())
+                self.assertEqual([c for c in fake.calls if c[2] == "sys/capabilities-self"],
+                                 [(IP, "POST", "sys/capabilities-self", VAULT_TOKEN, {"paths": ["auth/token/create"]})])
+                self.assertIn(("ok   " if passes else "FAIL ") + "POST sys/capabilities-self", out.getvalue())
+
+    def test_the_check_and_the_reader_take_the_same_keys(self):
+        """`check passed` must mean that fetch() would return the key: a string that is not empty once stripped,
+        as read_key() takes it. A field of the right name holding anything else fails both."""
+        for n, (value, usable) in enumerate((
+                ("", False), ("   \n", False), (None, False), (123, False), (True, False), ([KEY], False),
+                ({"k": KEY}, False), (KEY, True), (f"  {KEY}\n", True))):
+            with self.subTest(n, type=type(value).__name__):
+                fake, out = FakeBao(), io.StringIO()
+                fake.document = {"api_token": value}
+                with openbao(fake):
+                    passed = unifi_key.check(out) == 0
+                    try:
+                        read = unifi_key.read_key(IP, VAULT_TOKEN) == KEY
+                    except unifi_key.UnifiKeyError:
+                        read = False
+                self.assertEqual((passed, read), (usable, usable), out.getvalue())
+                if not usable:
+                    self.assertIn(f"FAIL GET {unifi_key.SECRET_PATH}", out.getvalue())
+                no_credential(self, out.getvalue())
 
     def test_run_hands_the_key_to_the_command_in_its_environment_only(self):
         out, err = io.StringIO(), io.StringIO()
@@ -461,6 +571,13 @@ class Gateway(unittest.TestCase):
         self.assertNotIn('"exec"', source)
         self.assertIn("unifi_key.fetch()", source)
 
+    def test_the_runbook_says_what_the_check_does(self):
+        text = RUNBOOK.read_text(encoding="utf-8")
+        section = text.split("## The UniFi key from the workstation (scoped login)")[1].split("\n## ")[0]
+        for part in ("sys/capabilities-self", "nothing more is sent", "not empty", "the SOPS estate seeds"):
+            self.assertIn(part, section)
+        self.assertNotIn("`token/create`;", section)
+
     def test_the_runbook_shows_the_same_login(self):
         text = RUNBOOK.read_text(encoding="utf-8")
         section = text.split("## The UniFi key from the workstation (scoped login)")[1].split("\n## ")[0]
@@ -470,6 +587,121 @@ class Gateway(unittest.TestCase):
                      "**15 minutes**"):
             self.assertIn(part, section)
         self.assertNotIn(BREAKGLASS, section)
+
+
+SEEDS = yaml.safe_dump({"stringData": {"unifi.json": json.dumps({"api_token": KEY})}}).encode()
+
+
+def kubectl_and_sops(argv, **kwargs):
+    if argv[:2] == ["sops", "-d"]:
+        return subprocess.CompletedProcess(argv, 0, SEEDS, b"")
+    return kubectl(argv, **kwargs)
+
+
+class Transport(unittest.TestCase):
+    """Every failure on the way to OpenBao, the CA file and the HTTP exchange included, is an UnifiKeyError, so
+    gateway.api_key() goes on to the SOPS estate seeds; and TLS is not relaxed to get there."""
+
+    def setUp(self):
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("UNIFI_API_KEY", None)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = pathlib.Path(tmp.name)
+
+    def ca(self, text):
+        """OPENBAO_CA pointed at a file holding `text`, or at no file for None."""
+        path = self.tmp / ("absent.crt" if text is None else f"ca-{len(list(self.tmp.iterdir()))}.crt")
+        if text is not None:
+            path.write_text(text, encoding="utf-8")
+        return mock.patch.object(unifi_key, "OPENBAO_CA", path)
+
+    BAD_CAS = (("missing", None), ("empty", ""), ("not PEM", "not a certificate\n"),
+               ("a broken PEM", "-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydGlmaWNhdGU=\n-----END CERTIFICATE-----\n"))
+
+    def falls_back(self, *patches):
+        """gateway.api_key() under `patches`: the seeds' key, after a note naming the scoped login. The note."""
+        err = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            run = stack.enter_context(mock.patch.object(gateway.subprocess, "run", side_effect=kubectl_and_sops))
+            stack.enter_context(contextlib.redirect_stderr(err))
+            self.assertEqual(gateway.api_key(), KEY)
+        self.assertEqual(run.call_args[0][0][:2], ["sops", "-d"])
+        self.assertIn("the scoped OpenBao login gave no UniFi key", err.getvalue())
+        no_credential(self, err.getvalue())
+        return err.getvalue()
+
+    def no_dial(self):
+        return mock.patch.object(unifi_key.socket, "create_connection",
+                                 side_effect=AssertionError("a connection without the pinned CA"))
+
+    def test_a_bad_ca_reaches_the_offline_fallback_without_a_connection(self):
+        for name, text in self.BAD_CAS:
+            with self.subTest(name):
+                note = self.falls_back(self.ca(text), self.no_dial())
+                self.assertIn("CA", note)
+
+    def test_a_bad_ca_after_the_handshake_is_an_unifi_key_error_too(self):
+        """request() builds its own connection: the CA going between openbao_ip() and the call is handled there."""
+        for name, text in self.BAD_CAS:
+            with self.subTest(name):
+                with self.ca(text), self.no_dial(), \
+                        mock.patch.object(unifi_key.subprocess, "run", side_effect=kubectl), \
+                        mock.patch.object(unifi_key, "openbao_ip", return_value=IP):
+                    with self.assertRaises(unifi_key.UnifiKeyError):
+                        unifi_key.fetch()
+                    self.falls_back()
+
+    def test_the_check_reports_a_bad_ca_and_fails(self):
+        for name, text in self.BAD_CAS:
+            with self.subTest(name):
+                out = io.StringIO()
+                with self.ca(text), self.no_dial():
+                    self.assertEqual(unifi_key.check(out), 1)
+                self.assertIn("FAIL", out.getvalue())
+                self.assertIn("check FAILED", out.getvalue())
+
+    def test_an_http_protocol_failure_reaches_the_offline_fallback(self):
+        partial = json.dumps({"auth": {"client_token": VAULT_TOKEN}}).encode()[:-3]
+
+        def response(read_error):
+            r = mock.Mock(status=200)
+            r.read.side_effect = read_error
+            return r
+
+        for name, sent, answer in (
+                ("an incomplete body", None, response(http.client.IncompleteRead(partial, 3))),
+                ("a garbled status line", None, http.client.BadStatusLine("HTTP/9 ???")),
+                ("a header line too long", None, http.client.LineTooLong("header line")),
+                ("an unknown protocol", None, http.client.UnknownProtocol("HTTP/2.5")),
+                ("a closed connection", None, http.client.RemoteDisconnected("closed")),
+                ("a reset on send", ConnectionResetError(104, "reset"), None)):
+            with self.subTest(name):
+                getresponse = mock.Mock(side_effect=[answer]) if isinstance(answer, BaseException) else \
+                    mock.Mock(return_value=answer)
+                exchange = (mock.patch.object(unifi_key._PinnedHTTPS, "connect", lambda c: None),
+                            mock.patch.object(unifi_key._PinnedHTTPS, "request", side_effect=sent),
+                            mock.patch.object(unifi_key._PinnedHTTPS, "getresponse", getresponse))
+                with contextlib.ExitStack() as stack:
+                    for p in exchange + (mock.patch.object(unifi_key.subprocess, "run", side_effect=kubectl),):
+                        stack.enter_context(p)
+                    with self.assertRaises(unifi_key.UnifiKeyError) as e:
+                        unifi_key.fetch()
+                no_credential(self, str(e.exception))
+                self.assertIn("auth/kubernetes/login", str(e.exception))
+                self.assertNotIn(partial.decode(), str(e.exception))
+                getresponse.side_effect, getresponse.return_value = \
+                    ([answer] if isinstance(answer, BaseException) else None), answer
+                self.falls_back(*exchange)
+
+    def test_tls_verification_is_not_relaxed(self):
+        source = pathlib.Path(unifi_key.__file__).read_text(encoding="utf-8")
+        self.assertNotRegex(source, r"CERT_NONE|_create_unverified_context|check_hostname\s*=\s*False|verify_mode")
+        self.assertEqual(source.count("ssl.create_default_context(cafile=str(OPENBAO_CA))"), 1)
 
 
 if __name__ == "__main__":

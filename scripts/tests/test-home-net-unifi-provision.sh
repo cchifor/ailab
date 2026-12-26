@@ -11,7 +11,8 @@
 #          refused.
 #   3. least privilege of the login's own token: af/data/estate/unifi only; no metadata, no list, no write (a
 #      well-formed check-and-set write too: a malformed one fails on its input before the policy is asked), no
-#      delete, no other estate path, no sys/, no token lookup or creation, no raft snapshot.
+#      delete, no other estate path, no sys/, no token lookup or creation, no raft snapshot; and the capability
+#      query on token creation that `unifi_key.py check` sends instead of a creation is refused (no default policy).
 #   4. a role changed by hand (another ServiceAccount, a namespace selector, another audience, CIDRs, the default
 #      policy, a service token, 4 hours): cleared by the next run.
 #   5. a policy changed by hand: refused before anything is rewritten.
@@ -157,6 +158,7 @@ denied bao read sys/auth
 denied bao read "$R"
 denied bao token lookup
 denied bao token create -ttl=1m
+denied bao write sys/capabilities-self paths=auth/token/create
 denied bao read sys/storage/raft/snapshot
 [ "$(bao kv get -mount=af -field=api_token estate/unifi)" = "$SYN" ] || fail "the probes changed the document"
 [ "$(bao kv metadata get -format=json -mount=af estate/unifi | tr -d '[:space:]' | sed -n 's/.*"current_version":\([0-9]*\).*/\1/p')" = 1 ] \
