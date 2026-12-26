@@ -1,9 +1,8 @@
 # Runbook: the edge agent tier and the LAN-tier exclusion of the Proxmox hosts
 
-Status: **DRAFT, nothing applied.** The files this page describes are a draft for review. Unlike
-the other drafts of this plan, **merging this one is the rollout**: Flux reconciles `main`, and the
-generated Caddyfile rolls the shared edge proxy. The pull request stays unmerged until the owner
-has approved it (OA3) and steps 1 and 2 below are done.
+Status: **in force with the merge of ailab #2741** (owner approval OA3). Where this page is on `main`,
+the change is live. **The merge is the rollout**: Flux reconciles `main`, and the generated Caddyfile
+rolls the shared edge proxy. Before the merge come the owner's approval (OA3) and steps 1 and 2 below.
 
 This is stage S20d of the VM-per-agent provider plan (relay repository,
 `docs/plans/2026-12-25-vm-provider/plan.md`, section A5 "Edge trust under SNAT"). The standard is
@@ -35,15 +34,18 @@ pairing from one side: an `agent_sources` address that is still inside the LAN t
 | The exclusion, the tier and the three flags | `kubernetes/edge/hostnames.yaml`: `trusted_sources.exclude`, `agent_sources`, `agent_access: true` on `relay`, `git`, `router` |
 | The generator | `scripts/edge/render.py` (`agent_tier`, `tier_matcher`, the `agent_sources` and `agent_access` checks in `validate`) |
 | What it renders | `kubernetes/apps/apps/edge/proxy/Caddyfile` and `site-specpulse-ai.caddy`: `@not_lan_or_agent` (git), `@not_lan_or_cluster_or_agent` (relay, router), and a narrower `@not_lan` everywhere |
-| Unit tests | `scripts/tests/test_edge_render.py`: `AgentTier`, `SmokeRoles` |
+| Unit tests | `scripts/tests/test_edge_render.py`: `AgentTier` (the tier is whole or closed, nothing between), `SmokeRoles`, `RuntimeChecks`, `EitherStateMayBeCommitted` |
 | Runtime tests (the pinned Caddy, in docker) | `scripts/tests/edge_runtime.py`: the `agent` source in the committed, direct, forced and flipped suites |
-| Which hosts may carry the flag | `kubernetes/infra/relay-agent-identity/agent-pins.yaml` through `scripts/edge/agent_pins.py` (S20a); `test_agent_pins` fails on a mismatch, once both are on `main` |
+| Which hosts may carry the flag | `relay`, `git`, `router` and no other: `AgentTier.test_the_registry_as_committed` in `scripts/tests/test_edge_render.py`. Once the pin table (S20a: `kubernetes/infra/relay-agent-identity/agent-pins.yaml`, read by `scripts/edge/agent_pins.py`) is on `main` as well, `test_agent_pins` fails when the flags and the table differ |
 | The smoke, per kind of source | `scripts/edge/smoke.py --as trusted\|automation\|agent\|untrusted`, and `--emit-sh` for a machine without the repository |
 
 ## What each source gets, before and after
 
-On the direct listener (the VIP `192.168.0.51`, port 443). Nothing changes on the tunnel listener:
-it is byte-identical, which a unit test asserts.
+On the direct listener (the VIP `192.168.0.51`, port 443). The tunnel listener answers as before. Its
+text changes in one line, the list of LAN addresses, and nothing on that listener refuses by it. The
+HTTP redirect (port 80) does refuse by that list, so the three addresses get 403 there, where they got
+308. A unit test holds that the flags and `agent_sources` change neither of the two blocks; the
+exclusion does.
 
 | Source | Before | After |
 | --- | --- | --- |
@@ -66,6 +68,8 @@ Three consequences to read before approving:
   Private hosts, Access-gated hosts and restricted paths stay refused in every mode.
 - **The address identifies a host, never one agent.** Nothing may ban, rate-limit or authorize by
   `.2`, `.3` or `.4`. Attribution is by the per-incarnation credential (plan A5, "Attribution").
+  Two of the three hosts do not keep this rule yet: Relay and the router limit by the client address.
+  See "Open for the first agent VM".
 
 `agent_access: true` is refused by the generator on an Access-gated host, on a host whose `auth` is
 not `native`, on a private host, on a host with `restricted_paths`, on a `publish: false` host and
@@ -84,6 +88,21 @@ is never a maintenance-window bypass.
 | A local dead-man timer | **Not used here, deliberately.** A dead-man restores host networking when an operator may be locked out of a host. This change is a proxy configuration: no host is reconfigured, and SSH and the Proxmox UI on `.2`-`.4` do not pass through the edge. What can go wrong is a proxy that does not load its configuration, which the runtime fixture rules out before the merge and "Rollback" covers. The dead-man timers of this plan are in S20b (SDN apply) and S21c (firewall enable); neither is waived. |
 | `enable 0`, policies ACCEPT | Not this stage: they belong to the firewall code (S21b, S21c). Nothing here enables or configures `pve-firewall`. |
 
+## Open for the first agent VM
+
+- [ ] **Relay and the router limit by the client address, which a host and all its agents share.** Relay
+  counts failed authentications and pending access requests per address
+  (`RELAY_CLIENT_ADDRESS_HEADER` in `kubernetes/apps/apps/relay/relay.yaml`); the router counts sign-ins,
+  server registrations and `/agent/v1/*` calls per address (`ROUTER_AUTH_CLIENT_ADDRESS_HEADER` and
+  `clientAddressHeader` in `kubernetes/apps/apps/llm-router/router.yaml`). For `.2`, `.3` and `.4` that is
+  one budget per host. What it costs: when one guest uses the budget up, the same calls of the host and of
+  every other agent on it are refused (429), on Relay's agent API with a valid credential too, until the
+  time window is over or the pending requests are decided. It gives nobody access.
+  To close it, for the addresses of the agent tier: limit by the credential, or give these addresses a
+  limit that fits a whole host. The proof belongs to the two services: failed attempts up to the limit
+  from one agent-tier address, then a valid credential from the same address is served. This change does
+  not touch either limit and does not make it worse: the hosts have the same address there without it.
+
 ## Preconditions
 
 1. **OA3**: the owner has approved this change on the pull request, in words that name both halves
@@ -91,8 +110,10 @@ is never a maintenance-window bypass.
 2. CI is green on the pull request, including the step "Edge registry, generated Caddyfile and
    proxy runtime fixture" of the `manifests` workflow (`render.py --check`, the unit tests and
    `scripts/tests/edge_runtime.py`, which loads the rendered configuration into the pinned Caddy)
-   and the `script-tests` workflow (`test_agent_pins`). A red or skipped runtime fixture is a stop:
-   it is the only pre-merge proof that the proxy loads this configuration.
+   and the `script-tests` workflow. When the pin table is on `main` before this change, `test_agent_pins`
+   is one of its tests; when it is not, the set of the three hosts is held by
+   `AgentTier.test_the_registry_as_committed`, which is part of this change. A red or skipped runtime
+   fixture is a stop: it is the only pre-merge proof that the proxy loads this configuration.
 3. The edge is healthy now, from the workstation: `just edge-smoke` ends `all passed`, and
    `kubectl --context admin@ai -n edge get ds edge-proxy` shows every pod ready.
 4. Steps 1 and 2 are complete, with no row left "unresolved".
@@ -120,7 +141,9 @@ Query strings are already redacted in that log. Record host names and counts, no
 
 **Stop, and do not merge,** when the answer has a row whose `request_host` is not `relay.chifor.me`, `git.chifor.me`, `router.chifor.me`
 or `edge-canary.chifor.me` and whose `status` is below 400: that fetch works today and gets 403 after the merge. Judge it in step 2 first.
-A row with 403 or 404 is refused today too. Rows for the four names do not matter.
+A row with 403 or 404 is refused today too. Rows for the four names do not matter, **except with status 308**: that is port 80 (plain
+HTTP), whose redirect writes the same log and answers these addresses 403 after the merge, for these names too. Change that caller to
+`https://` first.
 
 **No row at all** means "none found" only when the query itself works: with the address of a CI runner,
 `request_remote_ip="192.168.0.14"`, and `[1d]`, it has to show `git.chifor.me`.
@@ -144,7 +167,7 @@ come from the hosts, where configuration made by hand or in the UI lives.
 
 | Found on a host | After the change | Disposition |
 | --- | --- | --- |
-| `relay.chifor.me`, `git.chifor.me`, `router.chifor.me` | served (agent tier) | Kept working. Nothing to do. |
+| `relay.chifor.me`, `git.chifor.me`, `router.chifor.me` | served (agent tier); a row with status 308 (port 80): 403 | Kept working. Nothing to do, except for a row with status 308: change that caller to `https://` first. The same goes for `edge-canary.chifor.me`. |
 | `ntfy.chifor.me` as a Proxmox notification target (webhook or gotify), or in a local alert script | 403 | Move. Either post to ntfy by a path that is not the edge, or change the target. A NodePort in front of ntfy does not exist today; adding one is its own change. Until moved, the built-in mail-to-root target keeps working. |
 | `id.chifor.me` or `sso.chifor.me` (a Proxmox OpenID realm) | 403 from the host | Move, or accept: the realm's discovery is fetched by the host. The local `root@pam` and `@pve` logins do not depend on it. Decide before the rollout; a broken realm is a lock-out of that realm only. |
 | ACME for a `*.chifor.me` host name | not through the edge | Kept working: the ACME directory is on the internet and a DNS-01 plugin calls the DNS provider. Record the plugin. An HTTP-01 challenge served by the host itself does not use the edge either. |
@@ -154,8 +177,9 @@ come from the hosts, where configuration made by hand or in the UI lives.
 | Nothing | | Write "none found", with the query and its time. |
 
 If a fetch cannot be moved and must keep working from the hosts, **stop**: do not add its host to
-the agent tier to fix it. That would open the host to every agent VM, and `agent_pins.py` refuses
-it. Take it to the owner with O19 (a dedicated SNAT address).
+the agent tier to fix it. That would open the host to every agent VM, and the tests refuse a fourth
+host (`AgentTier.test_the_registry_as_committed`, and `test_agent_pins` once the pin table is on
+`main`). Take it to the owner with O19 (a dedicated SNAT address).
 
 ## Step 3. The rollout (operator, after OA3)
 
@@ -226,9 +250,12 @@ re-applies `main`; revert in git.
 **Once any agent VM exists, the full revert is no longer a rollback.** It would put `.2`-`.4` back
 in the LAN tier with agents behind them. From then on:
 
-- to take the agent tier away, remove the three `agent_access` flags and empty `agent_sources`,
-  and **keep** the three `trusted_sources.exclude` lines. That fails closed: agents and hosts get
-  403 everywhere. The generator accepts it; `agent_pins.py` does not need the flags to be present;
+- to take the agent tier away, **close** it: remove the three `agent_access` flags, set
+  `agent_sources: []`, **keep** the three `trusted_sources.exclude` lines, and render
+  (`python scripts/edge/render.py`). That fails closed: agents and hosts get 403 everywhere, except on a
+  direct-mode host. The generator, the unit tests and the runtime fixture are green in this state, and
+  so is `test_agent_pins` once the pin table is on `main`. The unit tests refuse everything between the
+  whole tier and the closed one, so take all of it away in one commit;
 - to give the hosts the LAN tier back, first stop every agent VM on every host, as S21c's rollback
   rule already requires for the firewall.
 
@@ -249,8 +276,9 @@ this: `RELAY_CLIENT_ADDRESS_HEADER=cf-connecting-ip`.
 
 Evidence in this change: the runtime case `relay-agent` sends `relay.chifor.me` a request from the
 agent source with forged `CF-Connecting-IP`, `X-Forwarded-For`, `X-Real-IP`, `True-Client-IP` and
-`Forwarded` headers, and asserts that the backend receives the three headers equal to the peer and
-none of the forged values.
+`Forwarded` headers, and asserts that the backend receives each of the three headers exactly once,
+equal to the peer, and none of the forged values. The check reads the raw list of headers, so a forged
+value beside the right one is a failure too (`RuntimeChecks` in `scripts/tests/test_edge_render.py`).
 
 What D5b can and cannot build on:
 
@@ -277,7 +305,7 @@ What D5b can and cannot build on:
 So the edge **can** give the hub a trustworthy node address, and D5b's source check can be
 enforced. It does not need the fallback of shipping the pin response alone.
 
-## Not proven by this draft
+## Not proven before the merge
 
 - The proxy was not rolled. Of the estate only the edge's log was read (step 1).
   Steps 1 to 4 are the operator's.

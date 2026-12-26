@@ -32,7 +32,8 @@
 #   agent_access  true admits the agent tier (agent_sources: the Proxmox hosts' addresses, which Relay agent VMs
 #                 are SNATed to) on the direct listener, besides the LAN; default false. Only for auth: native,
 #                 non-access_gated, non-admin, published hosts with lan_dns: true; the tunnel listener is unaffected.
-#                 The set is fixed by kubernetes/infra/relay-agent-identity/agent-pins.yaml (scripts/edge/agent_pins.py): relay, git, router
+#                 The set is relay, git, router: test_edge_render (AgentTier) holds it, and test_agent_pins too once the
+#                 pin table (kubernetes/infra/relay-agent-identity/agent-pins.yaml) is on main
 #   lan_dns       the gateway serves a local A record -> vip (set once the LAN smoke passed)
 #   backend       url, or respond for a fixed answer; tls_insecure_skip_verify, tls_ca,
 #                 tls_server_name, host_header; forwarded_port (adds X-Forwarded-Port: 443); no_store
@@ -124,7 +125,8 @@ cluster_sources:
 # The agent tier: the addresses Relay agent VMs arrive from, admitted besides the LAN only on hosts with
 # agent_access: true, and refused (403) everywhere else that is not direct. Single addresses, each also in
 # trusted_sources.exclude. All agent VMs of a host, and the host itself, share its address: it identifies the host,
-# never one agent, so nothing may ban, rate-limit or authorize by it.
+# never one agent, so nothing may ban, rate-limit or authorize by it. (Relay and the router still limit by it: an open
+# item for the first agent VM, docs/runbooks/relay-agent-vm-edge-tier.md.)
 agent_sources:
   - 192.168.0.2/32  # ai-node1 (the SNAT address of its agent VNet)
   - 192.168.0.3/32  # ai-node2

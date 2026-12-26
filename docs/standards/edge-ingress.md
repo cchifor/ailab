@@ -214,8 +214,10 @@ Source trust is decided by the **TCP peer only**, never by a header. There are f
   `agent_access: true` admits LAN **or** agent sources on the **direct listener only**
   (`@not_lan_or_agent`; with `cluster_access` as well, `@not_lan_or_cluster_or_agent`); every other
   tunnel-mode host, every private or Access-gated host, every restricted path and the HTTP redirect
-  refuse them with 403. The flag is on `relay`, `git` and `router`, the set fixed by
-  `kubernetes/infra/relay-agent-identity/agent-pins.yaml`. Rules:
+  refuse them with 403. The flag is on `relay`, `git` and `router` and no other host. `test_edge_render`
+  (`AgentTier`) holds that set; once the estate pin table
+  (`kubernetes/infra/relay-agent-identity/agent-pins.yaml`) is on `main`, `test_agent_pins` holds that the
+  two agree. Rules:
   - An agent source MUST be a single IPv4 address, MUST also be in `trusted_sources.exclude`, and MUST
     NOT overlap the cluster tier. The renderer refuses a registry where one is still inside the LAN
     tier: the exclusion and the tier are one change.
@@ -225,7 +227,12 @@ Source trust is decided by the **TCP peer only**, never by a header. There are f
   - The tier is never a maintenance-window bypass, and never reaches the admin tier.
   - **The address is a host, not an agent.** Every agent VM of a Proxmox host, and the host itself,
     share it. Nothing MAY ban, rate-limit or authorize by it; a backend that receives it in
-    `CF-Connecting-IP` learns the node and no more.
+    `CF-Connecting-IP` learns the node and no more. **Relay and the router do not meet this yet**: both
+    limit by the client address, so a host and all its agents share one budget, and one guest that uses
+    it up makes the others wait. That is an open item for the first agent VM
+    (`docs/runbooks/relay-agent-vm-edge-tier.md`, "Open for the first agent VM").
+  - The tier is **whole** or **closed** (no flag, no agent source, the exclusions kept); the tests refuse
+    a registry between the two. Closing it is the way to take it away once an agent VM exists.
   - A direct-mode host serves every source, agents included.
 
 The registry (`trusted_sources`, `admin_sources`, `cluster_sources`, `agent_sources`) holds the lists, and the renderer turns each tier
