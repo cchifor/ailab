@@ -121,9 +121,16 @@ class RegistryZotSyncAllowlistTest(unittest.TestCase):
         self.assertEqual(mode, "restart")
         self.assertTrue(paths and all(p.startswith("extensions.sync") for p in paths), paths)
         runbook = (root / "docs/runbooks/workbricks-cell.md").read_text()
-        self.assertIn("3. `just registry -e registry_zot_config_allow_restart=true` has applied the `ghcr.io` sync entry",
-                      runbook)
-        self.assertIn("**This run restarts zot.**", runbook)
+        # The restart does not wait for the flag: the next run restarts zot, whether or not it is set.
+        flat = " ".join(runbook.split())
+        self.assertIn("3. A `just registry` run has applied the `ghcr.io` sync entry", flat)
+        self.assertIn("**Once this PR merges, the NEXT `just registry` run restarts zot, whether or not "
+                      "`registry_zot_config_allow_restart` is set**", flat)
+        self.assertIn("about 43 s", flat)
+        lines = (root / "ansible/roles/registry_zot/defaults/main.yml").read_text().splitlines()
+        defaults = " ".join(" ".join(line.lstrip("# ") for line in lines).split())
+        self.assertIn("the NEXT `just registry` run RESTARTS zot, whether or not registry_zot_config_allow_restart is set",
+                      defaults)
 
 
 if __name__ == "__main__":
