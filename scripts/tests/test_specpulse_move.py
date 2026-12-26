@@ -518,6 +518,16 @@ class LiveChecks(unittest.TestCase):
         self.whole = (REPO / "docs/runbooks/specpulse-postgresql-cutover.md").read_text(encoding="utf-8")
         self.section = re.search(r"^## Live checks\b.*?(?=^## )", self.whole, re.S | re.M).group(0)
 
+    def test_the_move_says_the_seconds_of_each_step_and_the_runbook_reads_those_of_schema(self):
+        """The emptying of the tables in `schema` is timed on the cluster by the move itself: its line must be there."""
+        script = (MOVE / "move.sh").read_text(encoding="utf-8")
+        self.assertIn('say "step $1: done seconds=$((SECONDS - began))"', script)
+        steps = re.search(r'for one in ([a-z ]+); do step "\$one"; done', script).group(1).split()
+        self.assertIn("schema", steps)  # run by `step`, so with its seconds
+        self.assertIn("grep -E '^step [a-z]+: done seconds='", self.section)
+        self.assertIn("`step schema: done seconds=<n>`", self.section)
+        self.assertIn("**`step schema` over 300 s: the move goes on, it is under its limit of 900 s;", self.section)
+
     def test_the_four_are_there_each_with_who_and_when(self):
         rows = re.findall(r"^\| ([0-9]) \| (.+) \|$", self.section, re.M)
         self.assertEqual([number for number, _ in rows], ["1", "2", "3", "4"])

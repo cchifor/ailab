@@ -679,6 +679,11 @@ done seconds=<n>` and `step pages: done seconds=<n>` of the move, `restored in <
 rehearsal. A Job that failed has no `END`: the second command has the times of its pod. The worker writes the seconds on
 the issue. They are the figures for a second window and for the hosted workspace's move.
 
+**`step schema` over 300 s: the move goes on, it is under its limit of 900 s; the figure is reported to the owner
+before the hosted move, which waits for a look if it is over 300 s.** That step holds one statement that empties every
+table, and how long it takes is a matter of the storage: nobody has measured it on the cluster, and the move itself is
+the first measurement. The line to read is `step schema: done seconds=<n>`, in the same output.
+
 | Over the bound | What is seen | Which gate fails, and the rule |
 |---|---|---|
 | MOVE, in `figures` or `pages` or before | `MOVE_FAILED step=<name> exit=143` at 108 minutes, with the note that it ended itself | there is no `MOVE_OK`, so no SWITCH. The one rule: BACK BEFORE SWITCH. Nothing is lost, and the target stays as it is |
@@ -707,7 +712,7 @@ cause afterwards, and for the pull request of the second try:
 |---|---|---|
 | 1. nothing done | `step=preflight` | the lines above it name the check |
 | 2. stopped, no whole copy | `step=stop` or `step=copy` | `not drained` twice: an unfinished backfill holds the work. After BACK, let it end |
-| 3. schema, no rows | `step=schema` or `step=load` | the load is one transaction. Broken off in the middle it leaves no row |
+| 3. schema, no rows | `step=schema` or `step=load` | the load is one transaction. Broken off in the middle it leaves no row. `QueryCanceled` in `the look at the seeds`: the storage was too slow for the emptying; BACK BEFORE SWITCH, and the figure goes to the owner |
 | 4. loaded | `step=post`, `step=index` | the rows are there, not verified |
 | 5. loaded, not equal | `step=verify exit=1`, and the log counts differences | the target is not the copy. Find the cause before any second try |
 | 6. verified, not open | `step=open` | |
