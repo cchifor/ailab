@@ -372,7 +372,10 @@ least 45 minutes.
 
 The maintenance page stays on. The operator and the owner get past it from the admin network.
 
-1. The pod is 2/2 Ready, and the log of its init container `migrate` says that the database is up to date.
+1. The pod is 2/2 Ready, and the log of its init container `migrate` says that the database is up to date. **Ready
+   alone proves little:** `/healthz` reads the registry only, and answered 200 in that run with a wrong mark, with a
+   database that was never opened and with the server stopped; `migrate` is what refuses those at a start. So the log
+   of the container `web` is read too: it has no line `Workspace tick failed`.
 2. `COMPARE_OK`. Without it no RESUME. Live check 2 is read here, and live check 4 for how long the pages took.
 3. The workspace's work is stopped. That comes with the data; there is no other switch for the scheduler. The hosted
    service looks every five seconds, finds work stopped and starts nothing. **A scheduled analysis that falls due now
@@ -467,7 +470,10 @@ names the same pair, and would refuse another database.
 **What this comparison does not check, and what stands in its place.** The private site's `compare` first waits until
 it sees a session of the site's server in the database (its step `site`). This one does not: the hosted service opens a
 session for each look of its poll and closes it again, and makes a workspace's own sessions at its first request, so
-behind the maintenance page there is none to wait for. No hosted service was run against PostgreSQL to try that wait.
+behind the maintenance page there is none to wait for. A run of the hosted service on PostgreSQL with a made-up
+workspace (2026-12-26) showed just that: before a member's first request no session of the name `specpulse` lasts
+longer than its look, 15 to 20 ms every five seconds; after that request the service keeps four to six idle ones,
+seen up to 65 s old. The comparison passed without the wait in each of four runs.
 In its place: Flux makes the Job only when the site's layer is Ready, which is after the pod's `migrate`
 (`dependsOn: specpulse-hosted-app` in `kubernetes/apps/clusters/ai/specpulse-hosted-move.yaml`, and `wait: true` of that
 layer in `kubernetes/apps/clusters/ai/specpulse-hosted.yaml`); and the reviewer reads the pod with the second command
@@ -610,8 +616,10 @@ covers it. Before SWITCH the way back is BACK BEFORE SWITCH, all three steps, ne
    step, and its entry in `test_manifest_paths.py`. Whichever of the two sets goes last takes
    `scripts/tests/test-specpulse-move.sh` with it: the step of each needs it.
 
-**These tools refuse the workspace after the move**, and say so: the offline backup (`workspace-missing-at-capture`,
-after the site was stopped: do not start it), the clone tool, and the commands `secret-set` of `specpulse.hosted`.
+**These tools refuse the workspace after the move**: the offline backup, which says so
+(`workspace-missing-at-capture`, after the site was stopped: do not start it), the clone tool, and the commands
+`secret-set` and `secret-check` of `specpulse.hosted`, which only say `error: the command failed (UnsupportedSQL)` and
+end with exit 2 (seen in a run on a made-up workspace, 2026-12-26).
 The registry in `/control` has no fresh backup from then on.
 
 ## A later workspace
