@@ -7,10 +7,12 @@ edits a copy of the real kube-prometheus-stack.yaml into a form that YAML, and s
 from what the cutter checks, and asserts a non-zero exit with the expected reason. Each ACCEPT case is an edit
 the cutter must cut exactly. Any miss, or an edit whose anchor is no longer in the file, fails the gate.
 
-One check of the config itself is here too, because amtool knows no inhibition: InfoInhibitor must not mute
-HostNetworkChange, the one info alert that is delivered. Each MUTED case is an edit that check must see. What the
+Two checks of the config itself are here too, because amtool knows no inhibition and no time. InfoInhibitor must not
+mute HostNetworkChange, the one info alert that is delivered. Each MUTED case is an edit that check must see. What the
 committed routes and inhibitions make of the labels the alert really carries is
-scripts/tests/test_relay_agent_network_change_alert.py, which comes with the programs that raise it.
+scripts/tests/test_relay_agent_network_change_alert.py, which comes with the programs that raise it. And
+RelayAgentSourceNotChecked rings the phone by day only, while no other route has hours. Each TIMED case is an edit that
+the second check must see.
 
 Run: python3 scripts/tests/test-alertmanager-config.py
 """
@@ -126,6 +128,36 @@ MUTED = [
     ("the inhibition gone", [(INFO_RULE, "")]),
 ]
 
+# The two routes of RelayAgentSourceNotChecked and the hours of the second, as they must stand. Compared as text, as above.
+DAY_ALERT = "RelayAgentSourceNotChecked"
+DAY_HOURS = "              active_time_intervals: [daytime]\n"
+STREAM_ROUTE = ("            - receiver: ntfy-low\n"
+                f"              matchers: ['alertname = \"{DAY_ALERT}\"']\n"
+                "              continue: true\n")
+DAY_ROUTE = ("            - receiver: ntfy\n"
+             f"              matchers: ['alertname = \"{DAY_ALERT}\"']\n"
+             "              repeat_interval: 4h\n" + DAY_HOURS)
+DAYTIME = ("        time_intervals:\n"
+           "          - name: daytime\n"
+           "            time_intervals:\n"
+           "              - times:\n"
+           '                  - start_time: "06:00"\n'
+           '                    end_time: "20:00"\n')
+CRITICAL = "              matchers: ['severity = \"critical\"', 'alertname != \"DevWorkerDiskFilling\"']\n"
+
+# (name, [(old, new)...]). The cutter cuts every one of them, and day_only must object.
+TIMED = [
+    ("the hours taken off the phone's route", [(DAY_HOURS, "")]),
+    ("the hours made longer", [('end_time: "20:00"', 'end_time: "24:00"')]),
+    ("a time zone added to the hours", [after(DAYTIME, "                location: Europe/London\n")]),
+    ("a second range added to the hours", [after(DAYTIME, '                  - start_time: "22:00"\n'
+                                                          '                    end_time: "24:00"\n')]),
+    ("the operators' stream keeps the alert for itself", [(STREAM_ROUTE, STREAM_ROUTE.replace("true", "false"))]),
+    ("the operators' stream has hours too", [after(STREAM_ROUTE, DAY_HOURS)]),
+    ("the alert named by an earlier route as well", [("SignalMissing|Ntfy", f"SignalMissing|{DAY_ALERT}|Ntfy")]),
+    ("the route of the critical alerts given hours", [after(CRITICAL, DAY_HOURS)]),
+]
+
 
 def info_inhibition(config):
     """What is wrong with the InfoInhibitor rules in CONFIG, the lines of a cut config; None when they are as pinned."""
@@ -141,6 +173,21 @@ def info_inhibition(config):
         rules[-1].append(text)
     found = [rule for rule in rules if any("InfoInhibitor" in text for text in rule)]
     return None if found == INFO_RULES else f"the rules that name InfoInhibitor are {found}"
+
+
+def day_only(config):
+    """What is wrong with the hours in CONFIG, the lines of a cut config; None when they are as pinned."""
+    text = "".join(f"{line}\n" for line in config if line.strip() and not line.strip().startswith("#"))
+    for what, block, end in ((f"the two routes of {DAY_ALERT}", STREAM_ROUTE + DAY_ROUTE, r"(?=    - |\S)"),
+                             ("the hours `daytime`", DAYTIME, r"(?=\S)")):
+        # `end`: the block stops where the next route or the next top-level key begins, so nothing was added to it.
+        if len(re.findall(re.escape(re.sub(r"^ {8}", "", block, flags=re.M)) + end, text)) != 1:
+            return f"{what} are not as pinned"
+    if text.count(DAY_ALERT) != 2:
+        return f"{DAY_ALERT} is named {text.count(DAY_ALERT)} times, expected in its two routes only"
+    if text.count("time_interval") != 3:  # the one route's, and two in the block of the hours
+        return "another route has hours, or there are other hours"
+    return None
 
 
 def apply(text, edits, name):
@@ -210,21 +257,22 @@ def main():
                 failed += 1
             else:
                 print(f"ok    accept: {name}")
-        for name, edits in [("the file as it is", [])] + MUTED:
-            run, out, _ = cut(apply(base, edits, name), tmp)
-            problem = f"refused: {run.stderr.strip()[:200]}" if run.returncode != 0 else None
-            if not problem:
-                objection = info_inhibition(read_lines(out))
-                if edits and not objection:
-                    problem = "info_inhibition did not see it"
-                elif not edits:
-                    problem = objection
-            if problem:
-                print(f"FAIL  inhibit: {name}: {problem}")
-                failed += 1
-            else:
-                print(f"ok    inhibit: {name}")
-    total = len(REFUSE) + len(ACCEPT) + 1 + len(MUTED)
+        for kind, check, cases in (("inhibit", info_inhibition, MUTED), ("hours", day_only, TIMED)):
+            for name, edits in [("the file as it is", [])] + cases:
+                run, out, _ = cut(apply(base, edits, name), tmp)
+                problem = f"refused: {run.stderr.strip()[:200]}" if run.returncode != 0 else None
+                if not problem:
+                    objection = check(read_lines(out))
+                    if edits and not objection:
+                        problem = f"{check.__name__} did not see it"
+                    elif not edits:
+                        problem = objection
+                if problem:
+                    print(f"FAIL  {kind}: {name}: {problem}")
+                    failed += 1
+                else:
+                    print(f"ok    {kind}: {name}")
+    total = len(REFUSE) + len(ACCEPT) + 1 + len(MUTED) + 1 + len(TIMED)
     if failed:
         sys.exit(f"test-alertmanager-config: {failed} of {total} cases failed")
     print(f"test-alertmanager-config: {total} cases passed")

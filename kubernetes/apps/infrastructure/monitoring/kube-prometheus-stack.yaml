@@ -107,9 +107,10 @@ spec:
       #   ntfy      -> topic ailab-alerts, THE PHONE: every critical except DevWorkerDiskFilling, plus the
       #                named warnings below. Repeats every 4h while firing. Plus one info alert,
       #                HostNetworkChange, which is a notice (2026-12-25, the estate operator's order).
+      #                One warning, RelayAgentSourceNotChecked, rings it from 06:00 to 20:00 UTC only.
       #   ntfy-low  -> topic ailab-alerts-low, everything else: the operators' stream, read in their
       #                sweeps (the iOS app cannot mute a topic, so the phone does not subscribe to it).
-      #                Repeats every 24h.
+      #                Repeats every 24h. RelayAgentSourceNotChecked comes here too, at any hour.
       #   "null"    -> the inhibition-only alerts and every other severity=info alert.
       # Nothing is hidden: Alertmanager, Grafana and Prometheus still show all of it.
       # Replayed over the same 7 days: phone 9 messages (1.3/day), low ~62/day.
@@ -176,6 +177,25 @@ spec:
             - receiver: ntfy
               matchers: ['severity = "warning"', 'alertname =~ "VLLMContentProbeMissing|SpecPulseProvisioningSignalMissing|NtfyUpstreamBudgetHigh"']
               repeat_interval: 4h
+            # RelayAgentSourceNotChecked (relay-agent-source-rules.yaml) can wait for the day, so the phone gets it in `daytime`
+            # only. Outside its hours a route still takes the alert and sends nothing, so the operators' stream has a route
+            # of its own before it, at any hour, and `continue` hands the alert on. One that began at night and still fires
+            # rings once the day begins, within one group_interval.
+            - receiver: ntfy-low
+              matchers: ['alertname = "RelayAgentSourceNotChecked"']
+              continue: true
+            - receiver: ntfy
+              matchers: ['alertname = "RelayAgentSourceNotChecked"']
+              repeat_interval: 4h
+              active_time_intervals: [daytime]
+        # UTC: without a `location` it needs no time zone data in the image. amtool knows no time, so
+        # scripts/tests/test-alertmanager-config.py holds these hours and the one route that has them.
+        time_intervals:
+          - name: daytime
+            time_intervals:
+              - times:
+                  - start_time: "06:00"
+                    end_time: "20:00"
         # Setting inhibit_rules REPLACES the chart's default list (Helm merges maps, not lists), so the
         # chart's four defaults are restated first; only the last rule is ours. ONE difference from the chart:
         # InfoInhibitor does not mute HostNetworkChange. It fires for every namespace with an info alert and no
@@ -601,6 +621,7 @@ spec:
                     labelsFromPath:
                       exported_namespace: [metadata, namespace]
                       ready: [status, conditions, "[type=Ready]", status]
+                      verified: [status, conditions, "[type=SourceVerified]", status]  # only with spec.verify: relay-agent-source-rules.yaml
                       suspended: [spec, suspend]
                       revision: [status, artifact, revision]
               - groupVersionKind: { group: source.toolkit.fluxcd.io, version: v1, kind: HelmRepository }
