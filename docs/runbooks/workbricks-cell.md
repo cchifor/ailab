@@ -298,17 +298,19 @@ for health. C5 is held: its ExternalSecret joins that unit in the unsuspend PR.
    measure the vault requests per unit again (`USES_PER_UNIT`).
 2. The cell's ImageValidatingPolicy (PR ii) is live and refused an unsigned image.
 3. A `just registry` run has applied the `ghcr.io` sync entry (`sigstore/cosign/cosign` only), so the init
-   container's image comes through the mirror. **Once this PR merges, the NEXT `just registry` run restarts zot,
-   whether or not `registry_zot_config_allow_restart` is set**, whoever runs it and for whatever change: the config
-   helper's `classify()` returns `restart` for any difference under `extensions.sync` (a sync entry is not on
-   `zot-config-apply.py`'s `RELOADABLE` list), as for ADR 0050's `registry.k8s.io` entry. The flag does not decide
-   that restart. It only turns a reload the same run cannot prove (`blocked`: a detached watch, a broken live config;
-   or an htpasswd change it cannot prove) into that same restart instead of failing the play. So give the operator's
-   10-minute notice before ANY `just registry` run after this merge, and run it as ADR 0050 did, `just registry -e
-   registry_zot_config_allow_restart=true` (after #2693's recipe change: today's `registry` recipe takes no
-   arguments): pulls and pushes fail for about 43 s while zot rebuilds its metaDB.
-   #2685's change (`accessControl` only, a reload on its own) goes in that run if it is merged by then: the
-   combined change is one restart, which applies both. Then check the pinned digest answers 200 through the mirror:
+   container's image comes through the mirror. **Since #2688 merged (2026-12-26), the NEXT `just registry` run
+   restarts zot, whether or not `registry_zot_config_allow_restart` is set**, whoever runs it and for whatever
+   change: the config helper's `classify()` returns `restart` for any difference under `extensions.sync` (a sync
+   entry is not on `zot-config-apply.py`'s `RELOADABLE` list), as for ADR 0050's `registry.k8s.io` entry. The flag
+   does not decide that restart. It only turns a reload the same run cannot prove (`blocked`: a detached watch, a
+   broken live config; or an htpasswd change it cannot prove) into that same restart instead of failing the play. So
+   give the operator's 10-minute notice before ANY `just registry` run after #2688, and run it as ADR 0050 did, `just
+   registry -e registry_zot_config_allow_restart=true` (after #2693's recipe change: today's `registry` recipe takes
+   no arguments): pulls and pushes fail for about 43 s while zot rebuilds its metaDB. That first run is probably the
+   one for #2710 (relay/vm-guest), not one for this unit: whichever change it is for, it restarts zot and applies
+   this entry too. The operator plans ONE run, with notice, after the owner's answer, and every registry change
+   merged by then (#2685's `accessControl`, a reload on its own, and #2710's) goes in it: one restart applies them
+   all. Then check the pinned digest answers 200 through the mirror:
    `curl -sSI -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json'
    https://registry.chifor.me/v2/sigstore/cosign/cosign/manifests/sha256:3b1a2e2742351ab440255626f079a337e6c263249644800a52f5eaa389a5b730`.
 4. C6 exists and ExternalSecret `workbricks-release-forge` is `Ready` (unit `workbricks-release-credentials`). The
@@ -316,10 +318,12 @@ for health. C5 is held: its ExternalSecret joins that unit in the unsuspend PR.
    `RegistryCredentialHeld`; after it merges, that ExternalSecret is `Ready` too before the first scheduled Job.
 5. The provision Job has run with `token_num_uses=13`.
 6. `WORKBRICKS_GIT=<clone> bash scripts/tests/test-workbricks-signer-offline.sh` passes for the `PIN` and the cosign
-   digest being unsuspended. The policy lets the pod reach DNS, OpenBao, the forge and the registry only, so a cosign
-   call that fetched the Sigstore TUF root, Rekor or Fulcio would hang to its timeout and nothing would be signed. The
-   check runs PIN's `publish_image.py sign` and `signer.py`'s verifies with every other packet dropped, and fails on
-   any DNS query or dropped packet. It passed on 2026-12-25 for PIN `56be2cb1` and cosign v3.1.3 (`3b1a2e27`).
+   digest being unsuspended (its docker network is 10.251.151.0/24; on a host where something else holds that, set
+   `WB_OFFLINE_SUBNET` to a free 10.251.x.0/24). The policy lets the pod reach DNS, OpenBao, the forge and the
+   registry only, so a cosign call that fetched the Sigstore TUF root, Rekor or Fulcio would hang to its timeout and
+   nothing would be signed. The check runs PIN's `publish_image.py sign` and `signer.py`'s verifies with every other
+   packet dropped, and fails on any DNS query or dropped packet. It passed on 2026-12-25 for PIN `56be2cb1` and
+   cosign v3.1.3 (`3b1a2e27`).
 7. One end-to-end sign and one more signer pass, with egress limited to this NetworkPolicy's destinations
    (`signer-network-policy.yaml`: DNS, OpenBao, the forge, the registry) and nothing else, at the `PIN` and images
    being unsuspended: `signer.py` itself, not only cosign, lists the forge, reads the registry, logs in to the vault,
