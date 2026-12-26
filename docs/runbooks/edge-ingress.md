@@ -36,6 +36,13 @@ kubectl --context admin@ai -n edge get svc edge-proxy -o jsonpath='{.status.load
 kubectl --context admin@ai -n edge logs ds/edge-proxy -c caddy --tail=50
 ```
 
+`just edge-smoke --as automation` expects what a lab static in the LAN tier gets (403 on the admin surfaces),
+`--as agent` what an agent-tier source gets (the `agent_access` hosts and the direct ones; 403 elsewhere), and
+`--as untrusted` 403 on everything that is not direct. For a machine that has no checkout,
+`python scripts/edge/smoke.py --as agent --emit-sh` prints the checks as a curl script. On a Proxmox host only the
+reviewed program for the hosts runs them; nobody logs in there for it. The agent tier, why the Proxmox hosts are
+outside the LAN tier, and what is read instead are in `docs/runbooks/relay-agent-vm-edge-tier.md`.
+
 To find which node announces the VIP, check `ip neigh show 192.168.0.51` on a LAN host and match
 the MAC to a control-plane VM, or read the speaker logs in `metallb-system`.
 
