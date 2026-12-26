@@ -35,7 +35,7 @@ pairing from one side: an `agent_sources` address that is still inside the LAN t
 | The generator | `scripts/edge/render.py` (`agent_tier`, `tier_matcher`, the `agent_sources` and `agent_access` checks in `validate`) |
 | What it renders | `kubernetes/apps/apps/edge/proxy/Caddyfile` and `site-specpulse-ai.caddy`: `@not_lan_or_agent` (git), `@not_lan_or_cluster_or_agent` (relay, router), and a narrower `@not_lan` everywhere |
 | Unit tests | `scripts/tests/test_edge_render.py`: `AgentTier` (the tier is whole or closed, nothing between), `SmokeRoles`, `RuntimeChecks`, `EitherStateMayBeCommitted` |
-| Runtime tests (the pinned Caddy, in docker) | `scripts/tests/edge_runtime.py`: the `agent` source in the committed, direct, forced and flipped suites |
+| Runtime tests (the pinned Caddy, in docker) | `scripts/tests/edge_runtime.py`: the `agent` source in the committed, sandbox, direct, forced and flipped suites |
 | Which hosts may carry the flag | `relay`, `git`, `router` and no other: `AgentTier.test_the_registry_as_committed` in `scripts/tests/test_edge_render.py`. Once the pin table (S20a: `kubernetes/infra/relay-agent-identity/agent-pins.yaml`, read by `scripts/edge/agent_pins.py`) is on `main` as well, `test_agent_pins` fails when the flags and the table differ |
 | The smoke, per kind of source | `scripts/edge/smoke.py --as trusted\|automation\|agent\|untrusted`, and `--emit-sh` for a machine without the repository |
 

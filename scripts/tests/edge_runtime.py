@@ -1038,6 +1038,8 @@ def suite_sandbox(reg):
         ("excluded", direct("apps-gw", APPS), lambda r: not_backend(r, 403) + policy(r)),
         ("untrusted", direct("apps-wan", APPS, headers=SPOOF), lambda r: not_backend(r, 403) + policy(r)),
         ("cluster", direct("apps-cluster", APPS), lambda r: not_backend(r, 403) + policy(r)),
+        # the agent source (a Proxmox host's address): refused here with the tier and without it, with the policy too
+        ("agent", direct("apps-agent", APPS), lambda r: not_backend(r, 403) + policy(r)),
         ("tunnel", tunnel("apps-tun", APPS, headers=APPS_COOKIES), lambda r: not_backend(r, 404)),
         # one label only: two labels down, and the wildcard's own base, are unknown names on the catch-all's pair; its
         # 404, which also answers the Apps' names until their pair is active, carries the policy
@@ -1048,6 +1050,8 @@ def suite_sandbox(reg):
         ("trusted", {"id": "apps-redir", "port": 8081, "host": APPS, "target": "/x"},
          lambda r: expect(r, 308, location=f"https://{APPS}/x") + policy(r)),
         ("untrusted", {"id": "apps-redir-wan", "port": 8081, "host": APPS, "target": "/x"},
+         lambda r: not_backend(r, 403) + policy(r)),
+        ("agent", {"id": "apps-redir-agent", "port": 8081, "host": APPS, "target": "/x"},
          lambda r: not_backend(r, 403) + policy(r)),
         ("trusted", {"id": "apps-redir-base", "port": 8081, "host": "c1.sandbox.chifor.me", "target": "/x"},
          lambda r: not_backend(r, 404) + policy(r)),
