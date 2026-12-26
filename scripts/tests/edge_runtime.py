@@ -385,8 +385,17 @@ def echo(res):
 
 
 def echo_headers(res):
+    """name -> the LAST value the backend got: enough to read one, never to show that there was only one."""
     e = echo(res)
     return {k.lower(): v for k, v in e["headers"]} if e else None
+
+
+def raw_headers(res):
+    """name -> every value the backend got, in order (the echo keeps duplicates)."""
+    got = {}
+    for k, v in (echo(res) or {}).get("headers", []):
+        got.setdefault(k.lower(), []).append(v)
+    return got
 
 
 SIGNIN_FORM = f"state=st-{SIGNIN_SENTINELS[2]}&code=cd-{SIGNIN_SENTINELS[2]}&iss=https%3A%2F%2Fauth.example%2Frealms%2Fx"
@@ -455,16 +464,12 @@ def one_forwarded_port(res):
 
 
 def forwarded_once(res, host, client):
-    """The raw header list the backend got (the echo keeps duplicates; echo_headers() would keep only the last):
-    exactly one client address in each of CF-Connecting-IP, X-Real-IP and X-Forwarded-For, the client's, and exactly
-    one X-Forwarded-Host (the host, whatever its case or trailing dot), X-Forwarded-Proto `https` and X-Forwarded-Port
-    `443`, whatever the client sent."""
-    e = echo(res)
-    if e is None:
+    """The raw header list the backend got: exactly one client address in each of CF-Connecting-IP, X-Real-IP and
+    X-Forwarded-For, the client's, and exactly one X-Forwarded-Host (the host, whatever its case or trailing dot),
+    X-Forwarded-Proto `https` and X-Forwarded-Port `443`, whatever the client sent."""
+    if echo(res) is None:
         return ["not an echo response"]
-    got = {}
-    for k, v in e["headers"]:
-        got.setdefault(k.lower(), []).append(v)
+    got = raw_headers(res)
     want = {"cf-connecting-ip": lambda v: v == client, "x-real-ip": lambda v: v == client,
             "x-forwarded-for": lambda v: v == client, "x-forwarded-host": lambda v: v.lower().rstrip(".") == host,
             "x-forwarded-proto": lambda v: v == "https", "x-forwarded-port": lambda v: v == "443"}
@@ -495,6 +500,10 @@ def distinct_answers(results, ids):
 
 
 def expect(res, status, backend=None, client=None, absent=(), present=None, location=None, sni=None):
+    """The answer has `status` (and `location`), and what reached the backend is as named. `client`: exactly one value
+    in each of CF-Connecting-IP, X-Real-IP and X-Forwarded-For, that address, and one X-Forwarded-Proto, https.
+    `present`: exactly one value of each header, that one. Both read the raw list, so a forged value beside the right
+    one is a fault, whichever comes first."""
     errs = []
     if res.get("error"):
         return [f"transport error {res['error']}"]
@@ -503,23 +512,19 @@ def expect(res, status, backend=None, client=None, absent=(), present=None, loca
     if location and not any(location in v for v in res["headers"].get("location", [])):
         errs.append(f"location {res['headers'].get('location')} lacks {location!r}")
     if backend or client or absent or present or sni:
-        eh = echo_headers(res)
+        eh, raw = echo_headers(res), raw_headers(res)
         if eh is None:
             return errs + ["not an echo response"]
         if backend and eh.get("x-test-backend") != backend:
             errs.append(f"backend {eh.get('x-test-backend')} != {backend}")
-        if client:
-            for h in ("cf-connecting-ip", "x-real-ip", "x-forwarded-for"):
-                if eh.get(h) != client:
-                    errs.append(f"{h}={eh.get(h)!r} != {client}")
-            if eh.get("x-forwarded-proto") != "https":
-                errs.append(f"x-forwarded-proto={eh.get('x-forwarded-proto')!r}")
+        once = {**({"cf-connecting-ip": client, "x-real-ip": client, "x-forwarded-for": client,
+                    "x-forwarded-proto": "https"} if client else {}), **(present or {})}
+        for h, v in once.items():
+            if raw.get(h.lower()) != [v]:
+                errs.append(f"{h} reached the backend as {raw.get(h.lower(), [])}, not once as {v!r}")
         for h in absent:
             if h.lower() in eh:
                 errs.append(f"{h} reached the backend: {eh[h.lower()]!r}")
-        for h, v in (present or {}).items():
-            if eh.get(h.lower()) != v:
-                errs.append(f"{h}={eh.get(h.lower())!r} != {v!r}")
         if sni and echo(res).get("sni") != sni:
             errs.append(f"SNI {echo(res).get('sni')!r} != {sni!r}")
     return errs

@@ -2265,5 +2265,44 @@ class SmokeRoles(unittest.TestCase):
         self.assertIn("chk relay.chifor.me / 200 ''", out.getvalue())
 
 
+def runtime_fixture():
+    """scripts/tests/edge_runtime.py as a module: its checks and its case lists need no docker."""
+    if str(ROOT / "scripts" / "tests") not in sys.path:
+        sys.path.append(str(ROOT / "scripts" / "tests"))
+    import edge_runtime
+    return edge_runtime
+
+
+def echoed(backend, headers):
+    """A result of the fixture's client: the echo backend's 200, with the headers that reached it, in order."""
+    return {"status": 200, "headers": {}, "body": json.dumps(
+        {"method": "GET", "target": "/", "sni": None, "headers": [["X-Test-Backend", backend], *headers], "body": ""})}
+
+
+class RuntimeChecks(unittest.TestCase):
+    """What the runtime fixture accepts from the real Caddy, tried on made-up answers."""
+
+    def test_expect_wants_each_forwarded_header_once(self):
+        fx, backend, peer, forged = runtime_fixture(), "http://relay.svc:80", "198.18.0.98", "6.6.6.6"
+        good = [["CF-Connecting-IP", peer], ["X-Real-IP", peer], ["X-Forwarded-For", peer], ["X-Forwarded-Proto", "https"],
+                ["X-Forwarded-Host", "relay.chifor.me"]]
+
+        def problems(headers):
+            return fx.expect(echoed(backend, headers), 200, backend, peer, present={"X-Forwarded-Host": "relay.chifor.me"})
+        self.assertEqual(problems(good), [])
+        # a forged address before the right one, which a dictionary of the headers would hide: all three are reported
+        doubled = [h for k, v in good[:3] for h in ([k, forged], [k, v])] + good[3:]
+        got = problems(doubled)
+        self.assertEqual(len(got), 3, got)
+        for name, problem in zip(("cf-connecting-ip", "x-real-ip", "x-forwarded-for"), got):
+            self.assertIn(name, problem)
+            self.assertIn(forged, problem)
+        for i, (name, value) in enumerate(good):  # and each header alone: forged first, forged last, repeated, absent
+            for variant in ([[name, forged], [name, value]], [[name, value], [name, forged]], [[name, value]] * 2, []):
+                got = problems(good[:i] + variant + good[i + 1:])
+                self.assertEqual(len(got), 1, (name, variant, got))
+                self.assertIn(name.lower(), got[0].lower())
+
+
 if __name__ == "__main__":
     unittest.main()
