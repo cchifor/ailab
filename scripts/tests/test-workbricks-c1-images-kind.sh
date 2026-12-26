@@ -47,8 +47,10 @@
 # Before both, the ReplicaSet guard alone, with real writes in workbricks-c1-data and signed images only (it needs no
 # image exception): a standalone ReplicaSet carrying an init container named bootstrap-controller (also one scaled to 0)
 # and an admin's label patch on a Deployment's ReplicaSet that carries it are refused by the guard (its whole message);
-# the real deployment-controller's CREATE of that ReplicaSet and its scale-down are admitted; an ordinary ReplicaSet
-# without that init container is admitted and patched as admin (replicaset-guard.json).
+# the real deployment-controller's CREATE of that ReplicaSet and its scale-down are admitted, and so are the
+# replicaset-controller's and the garbage collector's metadata writes on it; an ordinary ReplicaSet without that init
+# container is admitted and patched as admin, and an UPDATE adding the init container to it is refused as admin and as
+# either controller (replicaset-guard.json; the guard's type-checked status in replicaset-guard-status.json).
 # Results: $WBIMG_ARTIFACTS (default: a temp dir, printed), one JSON per run, registry-down.json,
 # replicaset-guard.json, cnpg-controllers.json and summary.json.
 #
@@ -308,6 +310,14 @@ PYX
 kflux apply -f "$WORK/release-own.json" >/dev/null || fail "workbricks-release refused its own objects from Flux"
 k apply -f "$WORK/policy.json" >/dev/null
 k apply -f "$WORK/replicaset-guard.json" >/dev/null
+# The guard is live once the API server has type-checked its current generation, with no warnings (what the runbook has
+# the operator check before the exception merges).
+i=0; until k get validatingadmissionpolicy workbricks-c1-data-replicasets -o json >"$ART/replicaset-guard-status.json" &&
+  "$PY" -c 'import json,sys; v=json.load(open(sys.argv[1])); s=v.get("status") or {}
+sys.exit(0 if s.get("observedGeneration") == v["metadata"]["generation"] and not (s.get("typeChecking") or {}).get("expressionWarnings") else 1)' \
+    "$ART/replicaset-guard-status.json"; do
+  i=$((i + 1)); [ $i -lt 60 ] || { cat "$ART/replicaset-guard-status.json" >&2; fail "the ReplicaSet guard is not type-checked, or warns"; }; sleep 2
+done
 for p in workbricks-c1-images workbricks-c1-images-ephemeral; do
   i=0; until [ "$(k get imagevalidatingpolicy "$p" -o jsonpath='{.status.conditionStatus.ready}' 2>/dev/null)" = true ]; do
     i=$((i + 1)); [ $i -lt 90 ] || { k get imagevalidatingpolicy "$p" -o yaml >&2; fail "policy $p not ready"; }; sleep 2
@@ -448,13 +458,18 @@ done
 # standalone ReplicaSet carrying the init container, with replicas and scaled to 0, is refused as admin. An ordinary
 # ReplicaSet without it (an unsigned image, no replicas) is admitted and patched as admin: the guard looks at no other.
 "$PY" - "$DIR" "http://127.0.0.1:$PPORT" "$SIGNED" "$UNSIGNED" "$ART/replicaset-guard.json" <<'PYX' || fail "the ReplicaSet guard (see $ART/replicaset-guard.json)"
-import json, sys, time
+import atexit, json, sys, time
 import yaml
 sys.path.insert(0, sys.argv[1])
 import admission_cases as ac
 api, signed, unsigned, out = ac.Api(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
-NS = "workbricks-c1-data"
+NS, SA = "workbricks-c1-data", "system:serviceaccount:kube-system:"
 rec, results = {"checks": {}}, []
+
+def save():  # also when an assert below stops the run: the checks so far are the evidence
+    json.dump(rec, open(out, "w"), indent=2)
+
+atexit.register(save)
 (vap,) = [d for d in yaml.safe_load_all(open(f"{sys.argv[1]}/policy/replicaset-guard.yaml")) if d and d["kind"] == "ValidatingAdmissionPolicy"]
 (guard_msg,) = [v["message"] for v in vap["spec"]["validations"]]
 refusal = f"ValidatingAdmissionPolicy '{vap['metadata']['name']}' with binding '{vap['metadata']['name']}' denied request: {guard_msg}"
@@ -528,15 +543,45 @@ results += [
     rs_write("standalone ReplicaSet carrying bootstrap-controller, scaled to 0, as admin", "POST", rs_path,
              carrying(0), None, "application/json", "guard"),
 ]
-# An ordinary ReplicaSet (no bootstrap-controller): the guard does not look at it.
+# The controllers' metadata writes on a ReplicaSet that already carries it are admitted (impersonated: neither has a
+# reason to write one here), the replicaset-controller's as a PUT (its role grants update, not patch).
+
+def put(name, path, change, user, want):
+    for _ in range(3):  # a 409 (the deployment-controller wrote in between) is retried, never a verdict
+        body = get(path)
+        change(body)
+        ok = rs_write(name, "PUT", path, body, user, "application/json", want)
+        if rec["checks"][name]["code"] != 409:
+            break
+    return ok
+
+relabel = lambda b: b["metadata"].setdefault("labels", {}).update({"wbimg/probe": "y"})
+dpath_rs = f"{rs_path}/{drs['metadata']['name']}"
+results += [
+    put("label update on the Deployment's ReplicaSet as the replicaset-controller", dpath_rs, relabel,
+        SA + "replicaset-controller", "admit"),
+    rs_write("label patch on the Deployment's ReplicaSet as the garbage collector", "PATCH", dpath_rs, label,
+             SA + "generic-garbage-collector", merge, "admit"),
+]
+# An ordinary ReplicaSet (no bootstrap-controller): the guard does not look at it. But an UPDATE that ADDS the init
+# container to it is refused, whoever writes it: the guard checks the template as it would be stored, and the two
+# controllers' allowance needs the old object to carry it already.
 ordinary = obj("ReplicaSet", "ordinary", 0, unsigned, False)
+ordinary_path = f"{rs_path}/wbimg-guard-ordinary"
+add_init = {"spec": {"template": {"spec": {"initContainers": [ac.container("bootstrap-controller", signed)]}}}}
 results += [
     rs_write("ordinary ReplicaSet as admin", "POST", rs_path, ordinary, None, "application/json", "admit"),
-    rs_write("label patch on the ordinary ReplicaSet as admin", "PATCH", f"{rs_path}/wbimg-guard-ordinary", label,
-             None, merge, "admit"),
+    rs_write("label patch on the ordinary ReplicaSet as admin", "PATCH", ordinary_path, label, None, merge, "admit"),
+    rs_write("init container added to the ordinary ReplicaSet as admin", "PATCH", ordinary_path, add_init, None, merge,
+             "guard"),
+    rs_write("init container added to the ordinary ReplicaSet as the garbage collector", "PATCH", ordinary_path, add_init,
+             SA + "generic-garbage-collector", merge, "guard"),
+    put("init container added to the ordinary ReplicaSet as the replicaset-controller", ordinary_path,
+        lambda b: b["spec"]["template"]["spec"].update(initContainers=add_init["spec"]["template"]["spec"]["initContainers"]),
+        SA + "replicaset-controller", "guard"),
 ]
+assert "initContainers" not in get(ordinary_path)["spec"]["template"]["spec"], "the ordinary ReplicaSet became a carrying one"
 rec["ok"] = all(results)
-json.dump(rec, open(out, "w"), indent=2)
 print("replicaset guard:", json.dumps({k: v.get("outcome", v.get("code")) for k, v in rec["checks"].items()}))
 assert rec["ok"], [k for k, v in rec["checks"].items() if v.get("pass") is False]
 PYX

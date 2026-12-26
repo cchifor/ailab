@@ -13,11 +13,15 @@
 # that filter is cluster-wide and lives in the platform repository, so this native policy, which the API
 # server evaluates itself, carries the check.
 #
-#   replicasets  in workbricks-c1-data, CREATE and UPDATE: a ReplicaSet whose pod template has an
-#                initContainer named bootstrap-controller only from the deployment-controller; UPDATEs also
-#                from the replicaset-controller and the garbage collector. Any other ReplicaSet is not
-#                looked at, and no image is checked here: the image policy checks the pods, so an old
-#                ReplicaSet's scale-down never waits on the registry, the allowlist or a key.
+#   replicasets  in workbricks-c1-data, CREATE and UPDATE: a ReplicaSet whose pod template (the object as it would
+#                be stored, so an UPDATE that adds the init container is checked too) has an initContainer named
+#                bootstrap-controller only from the deployment-controller; an UPDATE of one that ALREADY carried it
+#                (oldObject) also from the replicaset-controller and the garbage collector, so neither can turn an
+#                ordinary ReplicaSet into a carrying one. Those two only touch metadata (ownerReferences, finalizers;
+#                kube-controller-manager's own role for the replicaset-controller grants update on replicasets, though
+#                it writes replicasets/status, which this policy does not match): the guard must never block such a
+#                write. Any other ReplicaSet is not looked at, and no image is checked here: the image policy
+#                checks the pods, so an old ReplicaSet's scale-down never waits on the registry, the allowlist or a key.
 #
 # The usernames are kube-controller-manager's own: it runs each controller under its ServiceAccount in
 # kube-system (--use-service-account-credentials, as Talos and kind run it), and the kind run proves them
@@ -50,14 +54,19 @@ spec:
         has(object.spec.template) && has(object.spec.template.spec) &&
         has(object.spec.template.spec.initContainers) &&
         object.spec.template.spec.initContainers.exists(c, c.name == 'bootstrap-controller')
+    - name: carriedBootstrap
+      expression: >-
+        request.operation == 'UPDATE' && has(oldObject.spec.template) && has(oldObject.spec.template.spec) &&
+        has(oldObject.spec.template.spec.initContainers) &&
+        oldObject.spec.template.spec.initContainers.exists(c, c.name == 'bootstrap-controller')
   validations:
     - expression: >-
         !variables.carriesBootstrap ||
         variables.user == 'system:serviceaccount:kube-system:deployment-controller' ||
-        (request.operation == 'UPDATE' && variables.user in [
+        (variables.carriedBootstrap && variables.user in [
           'system:serviceaccount:kube-system:replicaset-controller',
           'system:serviceaccount:kube-system:generic-garbage-collector'])
-      message: "A ReplicaSet in workbricks-c1-data that carries the init container bootstrap-controller comes only from the deployment-controller (UPDATEs also from the replicaset-controller and the garbage collector): ADR 0051, decision 3."
+      message: "A ReplicaSet in workbricks-c1-data that carries the init container bootstrap-controller comes only from the deployment-controller (an UPDATE of one that already carried it also from the replicaset-controller and the garbage collector): ADR 0051, decision 3."
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
