@@ -2149,7 +2149,7 @@ print("restore points in all, MiB", total >> 20)
 PY
 ```
 
-**Delete none of them without the owner's decision.** The operator reported five older ones on `/data`, about 12 GB. The
+**Delete none of them without the owner's decision** (since then there is one: "Delete the old restore points"). The operator reported five older ones on `/data`, about 12 GB. The
 PR lists them by name, as an open point for the owner. The rule above, "Delete the directory once the next roll is
 verified", waits for that decision too. Only a failed copy of this same roll may go (step 5).
 
@@ -2737,6 +2737,49 @@ specpulse: the process did not end within 20 s and was cut after the server had 
   there `2aecf021` refuses a history that names `0038_release_policy`. Never upload a hosted copy there with the old
   image pinned.
 - `scripts/specpulse-clone/` still names `80bb608e`, as the entries above say.
+
+## Delete the old restore points
+
+The restore points `/data/.pre-roll-<label>` ("Updating the image") filled the volume `customers`. **The owner has decided on
+2026-12-26 that all but the newest two go**, once the newest is proven to open. That replaces the earlier decision
+that the older ones stay, which an entry above still states. It is for `/data` alone: those on `/control` stay.
+
+**Nobody types a command for it.** A reviewed Job does it, `prune-r1` in `kubernetes/apps/specpulse-hosted/prune/`. Flux applies
+it after the merge, beside the running site: the site never opens a restore point, so it stays up. Do not merge while a roll
+is under way or somebody runs a comparison with a restore point.
+
+What it does, in this order:
+
+1. It lists every restore point: its name, and of each file the size, the time and the SHA-256. A file is named for a
+   workspace, so the log has `database-1` instead.
+2. It keeps the newest two. The day in the name decides, and between two of one day the time at which the copies were
+   written.
+3. It opens every database of the newest one, read-only and without making a file beside it, and runs `PRAGMA integrity_check`.
+4. It deletes the others, oldest first, one at a time.
+5. It lists what is left. That must be exactly the two, with the sizes and digests of the first list.
+
+```sh
+kubectl --context admin@ai -n specpulse-hosted logs job/prune-r1
+```
+
+| The last line | What it means | What to do |
+|---|---|---|
+| `PRUNE_OK kept=2 deleted=<n> freed_bytes=<n>` | done. With `deleted=0` there was nothing to do | merge the pull request that takes the Job out |
+| `PRUNE_REFUSED <why>` | **nothing was deleted by this run** | the line has the reason (below). Correct the cause in a reviewed pull request, with the Job as `prune-r2` |
+| `PRUNE_FAILED <step>` | `delete`: a deletion ended with an error. `after`: the two that are left are not what they were, or not alone | take no roll that needs a restore point before it is clear why. The first list in the log has the digests |
+| none of these | the Job was cut off: its deadline of three hours, or the node | `prune-r2`: it deletes the rest of a half-deleted one and goes on |
+
+It refuses if there are fewer than two; if the newest does not open, is not whole, is empty or has a log beside it; if one of
+the two holds no database; if the names and the times do not give the same two; if a name that begins with `.pre-roll-` has
+another form; and if a restore point is a link or holds anything but files.
+
+**What it costs:** the way back to a build before the two that are kept is gone, wherever an entry above needs one of the
+deleted restore points for it.
+
+**Take it out when it has run.** The pull request from the branch `specpulse-hosted-prune-restore-points-out` removes the Job, its
+Flux file and its tests, and Flux then deletes the Job. Merge it **before the next offline backup and before the next image**: the
+offline backup refuses while the Job's pod is there, an ended one too, and a test keeps the Job on the site's image. Put
+the log on the pull request first: it goes with the Job.
 
 ## The kartra.com workspace: analyses with the standalone's keys
 

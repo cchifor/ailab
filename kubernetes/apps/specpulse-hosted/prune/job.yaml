@@ -1,0 +1,76 @@
+# Deletes the old restore points on the volume `customers`, all but the newest two, after the newest was opened and is whole.
+# The site stays up: it never opens a restore point. docs/runbooks/specpulse-hosted.md, "Delete the old restore points".
+#
+# No network: the namespace's default deny holds, and nothing here opens a connection. No Secret and no token.
+# A further try is a new name (prune-r2) in a reviewed pull request. No ttlSecondsAfterFinished: Flux would make a deleted Job
+# again, and the log is what is read.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: prune-r1
+  namespace: specpulse-hosted
+  annotations:
+    kustomize.toolkit.fluxcd.io/force: "enabled"
+  labels:
+    app.kubernetes.io/name: specpulse-hosted-prune
+    app.kubernetes.io/part-of: specpulse-hosted
+spec:
+  backoffLimit: 0 # one try. A run that was cut off is finished by the next one
+  # At most 54.8 GB of restore points (the 60Gi volume at 85 %) are read twice, and one database of about 4 GB a third time:
+  # 113.6 GB. At 31.8 MB/s, the copies of 2026-12-20, that is 60 minutes; at 11.0 MB/s, the slowest step of that day, 172.
+  # The second reading is of two restore points only, so the real run is shorter.
+  activeDeadlineSeconds: 10800
+  template:
+    metadata:
+      labels:
+        # Not the site's label: its Service and its NetworkPolicies select by it.
+        app.kubernetes.io/name: specpulse-hosted-prune
+        app.kubernetes.io/part-of: specpulse-hosted
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      affinity:
+        podAffinity: # the volume is ReadWriteOnce, and the site's pod holds it: on that pod's node
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: specpulse-hosted
+              topologyKey: kubernetes.io/hostname
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001 # as the site, which owns the files
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch # as the site: nothing on the volume is changed
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: prune
+          # The site's image, for its Python and SQLite.
+          image: registry.chifor.me/specpulse/specpulse@sha256:b437c5eceaacda2c870e4fb78b5edea057e810d38c38ec002a5aa27a6620a04a
+          command: ["python", "-I", "/opt/prune/prune.py", "/data"]
+          terminationMessagePolicy: FallbackToLogsOnError
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests: { cpu: 100m, memory: 64Mi }
+            limits: { memory: 512Mi }
+          volumeMounts:
+            - { name: script, mountPath: /opt/prune, readOnly: true }
+            - { name: customers, mountPath: /data }
+      volumes:
+        - name: script
+          configMap:
+            name: specpulse-hosted-prune
+            defaultMode: 292 # 0444
+        - name: customers
+          persistentVolumeClaim: { claimName: customers }

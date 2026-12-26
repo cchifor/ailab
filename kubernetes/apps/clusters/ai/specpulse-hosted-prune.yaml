@@ -1,0 +1,20 @@
+# Hosted SpecPulse: the Job that deletes the old restore points (kubernetes/apps/specpulse-hosted/prune), once. `wait: false`,
+# and nothing depends on it: a Job that refuses is an answer to read, and must not hold back the site. `prune: true` takes the
+# Job away when this file goes.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: specpulse-hosted-prune
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 2m
+  timeout: 5m
+  dependsOn:
+    - name: specpulse-hosted-app # the volume, and the site's pod, on whose node the Job has to run
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  path: ./kubernetes/apps/specpulse-hosted/prune
+  prune: true
+  wait: false
