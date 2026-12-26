@@ -269,9 +269,8 @@ gate: the cell unit takes none.
     (ClusterRole `flux-edit-flux-system`, `gotk-components.yaml`), and kustomize-controller runs without
     `--default-service-account`. So a subject bound to `cluster-admin`, `admin` or `edit`, in any
     namespace, is a trust root too: a Kustomization it creates there without a serviceAccountName
-    applies as kustomize-controller. In this repository that is ClusterRoleBinding `dsh-k8s-admin`
-    (`cluster-admin` for ServiceAccount `dsh/dsh-k8s-admin`, `apps/dsh/k8s-admin.yaml`), besides Flux's
-    own controllers. The test inventories the RBAC in this repository's manifests only: what a
+    applies as kustomize-controller. In this repository that is nobody besides Flux's own controllers
+    (dsh's binding is gone, ADR 0025). The test inventories the RBAC in this repository's manifests only: what a
     HelmRelease's chart renders, and what the trees of other repositories bind, are not in it.
   - **CloudNativePG's operator: its image tag and its ServiceAccount** (decision 3's amendment). The policies admit
     `bootstrap-controller` with the exact string on `cnpgImages` in what

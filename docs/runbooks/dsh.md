@@ -32,12 +32,14 @@ browser ──▶ Cloudflare Access ──▶ cloudflared ──▶ dsh Service 
 
 `dsh` can reach CoreDNS, SearXNG, the Kubernetes API, and public IPv4 HTTP(S) destinations — the
 last is also its only model path (llm-router's public hostname; see "Models: llm-router").
-Private ranges remain excluded from *direct* web egress. A separate
-`dsh-operator-ssh` NetworkPolicy allows TCP 22 to the explicitly approved operator hosts listed
-below. Since 2026-09-18 those exclusions bound only the pod's direct connections, not what the
-agent can reach: see the next section.
+Private ranges remain excluded from *direct* web egress. dsh's SSH path is closed (owner
+decision of 2026-12-26). From 2026-09-18 until then those exclusions bound only the pod's direct connections, not
+what the agent could reach: see the next section.
 
 ### Kubernetes access
+
+> **Ended (owner decision of 2026-12-26).** The binding is gone, and the network exclusions above are the boundary again
+> ([dsh-k8s-admin.md](dsh-k8s-admin.md)). What follows is the record until dsh is retired.
 
 The pod's ServiceAccount `dsh-k8s-admin` is bound to the built-in **`cluster-admin`** ClusterRole
 (`k8s-admin.yaml`, ADR 0025), and `kubectl` v1.31.4 is on the agent's PATH, installed by the
@@ -156,6 +158,9 @@ blocks; the DeepSeek row comes back with the patch row gone.
 ---
 
 ## Git access to the forge
+
+> **dsh is replaced (owner decision, 2026-12-26).** Its access to the repositories ends in a step of its own
+> ([dsh-k8s-admin.md](dsh-k8s-admin.md)). What follows is the record until dsh is retired.
 
 > **`dsh-team-conductor` lives at `cchifor/dsh-team-conductor` since 2026-09-18** (transferred by the
 > operator from the restricted `dsh` user, which could not initiate a transfer itself: a restricted
@@ -564,6 +569,9 @@ credential at all.
 
 ## Dedicated operator SSH
 
+> **dsh's SSH path is closed (owner decision of 2026-12-26).** Carry out "To revoke access", at the end of this section, on
+> each host listed there before this runbook is deleted.
+
 Provisioned on 2026-09-17 in the existing **`af/dsh/credentials`** KV-v2 document:
 
 | Field | Purpose |
@@ -587,7 +595,7 @@ The public key is authorized on **reviewer-1 (`192.168.0.24`)**, **reviewer-2
 | ci-runner-9 | `192.168.0.31` |
 | ci-runner-10 | `192.168.0.23` |
 
-These ten addresses are the only destinations allowed by `operator-ssh-networkpolicy.yaml`,
+These ten addresses were the only destinations that `operator-ssh-networkpolicy.yaml` allowed,
 on TCP 22 only. Retired runners and hypervisor hosts are not included.
 
 Host keys were obtained over SSH connections verified against the workstation's existing

@@ -2942,6 +2942,15 @@ class AllowlistDefaultsTest(unittest.TestCase):
             encoding="utf-8")
         self.assertEqual(self._strict_yaml(text)["pr_reviewer_pin_authors"], [])
 
+    def test_no_shipped_list_names_an_author_of_one_repository_or_an_unattended_one(self):
+        """dsh was the only author in both, and it is replaced (ADR 0025). The behavioural tests pass their own
+        lists here too, so only this goes red when a later change or a wrong merge puts an author back."""
+        text = (ROOT / "ansible" / "roles" / "pr_reviewer" / "defaults" / "main.yml").read_text(
+            encoding="utf-8")
+        shipped = self._strict_yaml(text)
+        self.assertEqual(shipped["pr_reviewer_merge_authors_by_repo"], {})
+        self.assertEqual(shipped["pr_reviewer_unattended_authors"], [])
+
     def test_every_live_slot_login_is_a_merge_author(self):
         """dev_worker_gitea_users is held to the live slot list by check-slot-enumerations.py;
         this holds the merge allowlist to IT, so a new slot cannot go live with PRs that never
@@ -9216,8 +9225,8 @@ class MergeAuthorTransitionTest(unittest.TestCase):
     Eligibility keys on the PR AUTHOR, which never changes: a PR the shared dev-worker-bot opened
     stays dev-worker-bot's after its slot is cut over and dev-worker-N-bot pushes to it. So the
     legacy login stays listed until no open PR is authored by it, and only the retirement case
-    below drops it. merge_authors_by_repo is ADDITIVE in this bot (o/r carries an override, as
-    cchifor/ailab does): an override never hides a global author."""
+    below drops it. merge_authors_by_repo is ADDITIVE in this bot (o/r carries an override): an
+    override never hides a global author."""
 
     SLOT_BOTS = ["dev-worker-1-bot", "dev-worker-2-bot", "dev-worker-3-bot", "dev-worker-4-bot"]
 
