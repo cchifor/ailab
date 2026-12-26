@@ -217,7 +217,9 @@ JWT = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJzeW50aGV0aWMifQ.c3ludGhldGljLXNpZ25hdHVyZ
 JWT_NO_AUD = "eyJhbGciOiJSUzI1NiJ9.eyJhdWQiOiJhcGlzZXJ2ZXIifQ.c3ludGhldGljLXNpZ25hdHVyZTI"
 VAULT_TOKEN = "b.AAAAAQsyntheticbatchtokenvalue"
 KEY = "synthetic0unifi0key0abcdef012345"
+CHILD_TOKEN = "s.syntheticchildtokenvalue"
 IP = "192.0.2.10"
+NO_VERSION = 2 ** 53 - 1  # a check-and-set version that no KV v2 document reaches
 
 
 def kubectl(argv, **kwargs):
@@ -228,7 +230,10 @@ def kubectl(argv, **kwargs):
 
 
 class FakeBao:
-    """The answers of a correctly provisioned OpenBao to the role's token, changeable per test."""
+    """The answers of a correctly provisioned OpenBao to the role's token, changeable per test. A call that a drifted
+    policy allows is answered as OpenBao answers it (test-home-net-unifi-provision.sh shows both): a batch token
+    cannot create tokens (400), and a KV v2 write with a check-and-set version lands only if that version is the
+    document's current one, 0 when there is none. What would have landed is kept in `minted` and `written`."""
 
     def __init__(self):
         self.calls = []
@@ -239,12 +244,10 @@ class FakeBao:
                                   "service_account_namespace": "openbao-clients"}}
         self.document = {"api_token": KEY}
         self.read_status = 200
+        self.version = 1  # the document's current version when the write arrives; 0: removed since the read
         self.allowed = set()  # (method, path) the token may do on top of the read
         self.accepts_apiserver_audience = False
-        # sys/capabilities-self: None is the real scoped token's answer, 403, because the role gives no `default`
-        # policy (test-home-net-unifi-provision.sh shows it); a list is a 200 naming those capabilities on each path
-        # asked about, as OpenBao words it; a dict is a 200 with that payload as it is.
-        self.capabilities = None
+        self.minted, self.written = [], []
 
     def __call__(self, ip, method, path, token=None, body=None):
         self.calls.append((ip, method, path, token, body))
@@ -259,12 +262,17 @@ class FakeBao:
             if self.read_status != 200:
                 return self.read_status, {"errors": ["permission denied"]}
             return 200, {"data": {"data": dict(self.document), "metadata": {"version": 1}}}
-        if (method, path) == ("POST", "sys/capabilities-self") and self.capabilities is not None:
-            if isinstance(self.capabilities, dict):
-                return 200, self.capabilities
-            answer = {p: list(self.capabilities) for p in body["paths"]}
-            answer["capabilities"] = list(self.capabilities)
-            return 200, dict(answer, data=dict(answer))
+        if (method, path) == ("POST", "auth/token/create") and (method, path) in self.allowed:
+            if self.auth.get("token_type") == "batch":
+                return 400, {"errors": ["batch tokens cannot create more tokens"]}
+            self.minted.append(body)
+            return 200, {"auth": {"client_token": CHILD_TOKEN}}
+        if (method, path) == ("POST", unifi_key.SECRET_PATH) and (method, path) in self.allowed:
+            cas = (body.get("options") or {}).get("cas")
+            if cas is not None and cas != self.version:
+                return 400, {"errors": ["check-and-set parameter did not match the current version"]}
+            self.written.append(body)
+            return 200, {"data": {"version": self.version + 1}}
         if (method, path) in self.allowed:
             return 200, {"data": {}}
         return 403, {"errors": ["permission denied"]}
@@ -278,19 +286,20 @@ def openbao(fake):
         yield run
 
 
-def is_read_only(call):
-    """A call the live check may send: a read, a list, a login, the capability query, or the check-and-set create
-    (cas=0), which cannot change a document that exists."""
+def is_read_only(call, fake):
+    """A call the live check may send: a read, a list, a login; a write whose check-and-set version no document has,
+    which OpenBao refuses whether the document exists or not (cas=0 is not one: it creates a document that is gone);
+    or a token creation by a batch token, which OpenBao refuses whatever the policy says."""
     _, method, path, _, body = call
     return (method in ("GET", "LIST")
             or (method, path) == ("POST", "auth/kubernetes/login")
-            or ((method, path) == ("POST", "sys/capabilities-self") and body == {"paths": ["auth/token/create"]})
-            or ((method, path) == ("POST", unifi_key.SECRET_PATH) and body["options"] == {"cas": 0}))
+            or ((method, path) == ("POST", unifi_key.SECRET_PATH) and body["options"] == {"cas": NO_VERSION})
+            or ((method, path) == ("POST", "auth/token/create") and fake.auth.get("token_type") == "batch"))
 
 
 def no_credential(testcase, *texts):
     for text in texts:
-        for secret in (JWT, JWT_NO_AUD, VAULT_TOKEN, KEY):
+        for secret in (JWT, JWT_NO_AUD, VAULT_TOKEN, KEY, CHILD_TOKEN):
             testcase.assertNotIn(secret, text)
 
 
@@ -354,8 +363,8 @@ class Client(unittest.TestCase):
         for method, path, _ in unifi_key.DENIED:
             self.assertIn((method, path), sent)
         write = [c for c in fake.calls if c[1] == "POST" and c[2] == unifi_key.SECRET_PATH]
-        self.assertEqual([c[4] for c in write], [{"options": {"cas": 0}, "data": {"probe": "x"}}])
-        self.assertIn(("POST", "sys/capabilities-self"), sent)
+        self.assertEqual([c[4] for c in write], [{"options": {"cas": NO_VERSION}, "data": {"probe": "x"}}])
+        self.assertIn(("POST", "auth/token/create"), sent)
 
     def test_the_check_fails_on_each_wider_grant(self):
         def default_policy(f):
@@ -407,28 +416,73 @@ class Client(unittest.TestCase):
         self.assertIn("not sent", out.getvalue())
 
     def test_the_check_changes_nothing_even_on_a_drifted_vault(self):
-        """The check is run to find drift, so it must stay read-only on a vault whose role now gives a service
-        token that may mint children: no auth/token/create, and nothing but reads, the login and the capability
-        query."""
-        def drifted(f):
+        """The check is run to find drift, so it must change nothing on a vault whose role or policy has drifted,
+        and fail there: no token minted, no document written, the document removed between the check's read and
+        its write included."""
+        def correct(f):
+            pass
+
+        def service_token_that_may_create(f):
             f.auth.update(token_type="service", renewable=True)
             f.auth["policies"] = f.auth["token_policies"] = ["default", "home-net-unifi-read"]
             f.allowed.add(("POST", "auth/token/create"))
-            f.capabilities = ["create", "update"]
 
-        def drifted_policy_alone(f):
+        def policy_allows_token_creation(f):
             f.allowed.add(("POST", "auth/token/create"))
-            f.capabilities = ["create", "update"]
 
-        self.assertEqual([p for _, p, _ in unifi_key.DENIED if p.startswith("auth/token/create")], [])
-        for change in (lambda f: None, drifted, drifted_policy_alone):
+        def policy_allows_writing(f):
+            f.allowed.add(("POST", unifi_key.SECRET_PATH))
+
+        def document_removed_before_the_write(f):
+            f.allowed.add(("POST", unifi_key.SECRET_PATH))
+            f.version = 0
+
+        for change in (correct, service_token_that_may_create, policy_allows_token_creation, policy_allows_writing,
+                       document_removed_before_the_write):
             with self.subTest(change.__name__):
                 fake, out = FakeBao(), io.StringIO()
                 change(fake)
                 with openbao(fake):
-                    unifi_key.check(out)
-                self.assertEqual([c[1:3] for c in fake.calls if c[2].startswith("auth/token/create")], [])
-                self.assertEqual([c[1:3] for c in fake.calls if not is_read_only(c)], [])
+                    code = unifi_key.check(out)
+                self.assertEqual((fake.minted, fake.written), ([], []), out.getvalue())
+                self.assertEqual([c[1:3] for c in fake.calls if not is_read_only(c, fake)], [])
+                self.assertEqual(code, 0 if change is correct else 1, out.getvalue())
+                no_credential(self, out.getvalue())
+
+    def test_a_policy_that_allows_token_creation_fails_the_check(self):
+        """The policy keeps its name and gains auth/token/create; the login still gives the batch token with that
+        policy alone. The check sends the creation itself, which a batch token cannot do: 403 is the policy's
+        refusal, and OpenBao's 400 (the policy allows it, the token type does not) fails."""
+        fake, out = FakeBao(), io.StringIO()
+        fake.allowed.add(("POST", "auth/token/create"))
+        with openbao(fake):
+            self.assertEqual(unifi_key.check(out), 1, out.getvalue())
+        self.assertIn("FAIL POST auth/token/create: 400", out.getvalue())
+        self.assertEqual([c[3:] for c in fake.calls if c[2] == "auth/token/create"], [(VAULT_TOKEN, {})])
+        self.assertEqual(fake.minted, [])
+        self.assertNotIn("sys/capabilities-self", [c[2] for c in fake.calls])
+
+    def test_the_write_probe_matches_no_version(self):
+        """cas=0 creates a document that is gone; the probe's version matches no document, present or not."""
+        self.assertEqual(unifi_key.WRITE_PROBE, {"options": {"cas": NO_VERSION}, "data": {"probe": "x"}})
+        for version in (0, 1):
+            with self.subTest(version=version):
+                fake, out = FakeBao(), io.StringIO()
+                fake.allowed.add(("POST", unifi_key.SECRET_PATH))
+                fake.version = version
+                with openbao(fake):
+                    self.assertEqual(unifi_key.check(out), 1, out.getvalue())
+                self.assertIn(f"FAIL POST {unifi_key.SECRET_PATH}: 400", out.getvalue())
+                self.assertEqual(fake.written, [])
+
+    def test_the_dev_server_test_sends_the_checks_own_probes(self):
+        """test-home-net-unifi-provision.sh sends the check's write body and its token creation, to the scoped token
+        and to one whose policy allows both."""
+        script = (ROOT / "scripts/tests/test-home-net-unifi-provision.sh").read_text(encoding="utf-8")
+        self.assertIn(f"WRITE='{json.dumps(unifi_key.WRITE_PROBE, separators=(',', ':'))}'", script)
+        for part in ("batch tokens cannot create more tokens", "check-and-set parameter did not match",
+                     "bao kv metadata delete -mount=af estate/unifi"):
+            self.assertIn(part, script)
 
     def test_a_wrong_token_type_or_policy_stops_the_check_at_the_login(self):
         """Once the login shows a token other than the batch token with home-net-unifi-read alone, nothing more is
@@ -455,23 +509,11 @@ class Client(unittest.TestCase):
                     (IP, "POST", "auth/kubernetes/login", None, {"role": "home-net-unifi", "jwt": JWT})])
                 self.assertEqual(run.call_count, 1)
                 self.assertIn("nothing more is sent", out.getvalue())
+                # The login's own token is the one thing the check leaves behind, and it says so.
+                self.assertIn("is not revoked", out.getvalue())
+                self.assertIn("valid until its TTL ends", out.getvalue())
                 self.assertIn("check FAILED", out.getvalue())
                 no_credential(self, out.getvalue())
-
-    def test_the_capability_query_stands_in_for_a_token_creation(self):
-        """POST sys/capabilities-self for auth/token/create changes nothing. The scoped token may not ask (403: no
-        default policy), which passes, as an answer of `deny` alone does; any capability, or no answer, fails."""
-        for capabilities, passes in ((None, True), (["deny"], True), (["create", "update"], False), (["root"], False),
-                                     (["deny", "read"], False), ([], False), ({"data": {}}, False),
-                                     ({"data": {"auth/token/create": "deny"}}, False)):
-            with self.subTest(capabilities=capabilities):
-                fake, out = FakeBao(), io.StringIO()
-                fake.capabilities = capabilities
-                with openbao(fake):
-                    self.assertEqual(unifi_key.check(out), 0 if passes else 1, out.getvalue())
-                self.assertEqual([c for c in fake.calls if c[2] == "sys/capabilities-self"],
-                                 [(IP, "POST", "sys/capabilities-self", VAULT_TOKEN, {"paths": ["auth/token/create"]})])
-                self.assertIn(("ok   " if passes else "FAIL ") + "POST sys/capabilities-self", out.getvalue())
 
     def test_the_check_and_the_reader_take_the_same_keys(self):
         """`check passed` must mean that fetch() would return the key: a string that is not empty once stripped,
@@ -574,9 +616,10 @@ class Gateway(unittest.TestCase):
     def test_the_runbook_says_what_the_check_does(self):
         text = RUNBOOK.read_text(encoding="utf-8")
         section = text.split("## The UniFi key from the workstation (scoped login)")[1].split("\n## ")[0]
-        for part in ("sys/capabilities-self", "nothing more is sent", "not empty", "the SOPS estate seeds"):
+        for part in ("nothing more is sent", "not empty", "the SOPS estate seeds", "batch tokens cannot create more "
+                     "tokens", f"`cas={NO_VERSION}`", "not revoked", "valid until its TTL ends"):
             self.assertIn(part, section)
-        self.assertNotIn("`token/create`;", section)
+        self.assertNotIn("sys/capabilities-self", section)
 
     def test_the_runbook_shows_the_same_login(self):
         text = RUNBOOK.read_text(encoding="utf-8")
