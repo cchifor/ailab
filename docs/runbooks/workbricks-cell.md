@@ -290,7 +290,8 @@ for health. C5's ExternalSecret joined that unit in the unsuspend PR.
 | C6, forge reader `workbricks-release-reader` (`read:repository` only, read collaborator on `cchifor/workbricks` only; the signer refuses a credential that can push to or administer that repository) | ExternalSecret `workbricks-release-forge`, from `af/workbricks/release/forge` `token`, which the operator writes |
 | C7, the store's login | SecretStore `workbricks-release-store`, SA `release-secrets`, audience `openbao-workbricks-release-secrets` |
 
-**It stays suspended until all of these hold. Then a reviewed change sets `suspend: false`:**
+**It ran suspended until all of these held; the unsuspend PR sets `suspend: false`, and merges only once they all
+hold. Re-suspend it (`suspend: true`, a reviewed change) if one stops holding:**
 
 1. Workbricks P1 (the `publish_image.py` build-push/sign split) and `release.yml` are on main. The unsuspend PR
    re-pins `signer.py`'s `PIN` to P1's merge commit, with the files' sha256 at that commit. Until #746 merges, the

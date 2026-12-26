@@ -717,9 +717,10 @@ class Manifests(unittest.TestCase):
     cron = docs["signer-cronjob.yaml"][0]
     pod = cron["spec"]["jobTemplate"]["spec"]["template"]["spec"]
 
-    def test_the_cronjob_is_suspended_and_runs_one_job_at_a_time(self):
+    def test_the_cronjob_runs_unsuspended_one_job_at_a_time(self):
+        """The unsuspend PR set suspend: false (runbook, conditions 1-10); a missing field would also run it."""
         s = self.cron["spec"]
-        self.assertIs(s["suspend"], True)
+        self.assertIs(s["suspend"], False)
         self.assertEqual((s["concurrencyPolicy"], s["jobTemplate"]["spec"]["backoffLimit"]), ("Forbid", 0))
         self.assertLess(s["jobTemplate"]["spec"]["activeDeadlineSeconds"], 600)
 
