@@ -25,6 +25,10 @@ COSIGN_IMG=${COSIGN_IMAGE:-$(image sigstore/cosign/cosign | sed 's|^registry.chi
 ZOT=ghcr.io/project-zot/zot-linux-amd64:v2.1.24
 BAO=quay.io/openbao/openbao:2.6.6
 LAB=wb-offline-lab NET=wb-offline-net
+# A pinned subnet in 10.251.x.0/24, this repo's range for throwaway docker networks, never docker's default pool: on
+# a host whose pool is used up, docker takes 192.168.x.0/20, which overlaps the LAN (and so the registry at
+# 192.168.0.36). 151 is used by no other script here.
+SUBNET=10.251.151.0/24
 down() { docker rm -fv wb-offline-fw wb-offline-bao wb-offline-zot $LAB >/dev/null 2>&1; docker network rm $NET >/dev/null 2>&1; }
 down; D=$(mktemp -d); mkdir -p "$D/bin" "$D/wb"
 trap 'down; rm -rf "$D"' EXIT
@@ -77,7 +81,7 @@ print(sys.argv[1], "->", ok)
 sys.exit(0 if ok else 1)
 EOF
 chmod -R a+rX "$D"   # mktemp made it 0700; the lab runs as 65532
-docker network create $NET >/dev/null
+docker network create --subnet "$SUBNET" $NET >/dev/null || { echo "FAIL: cannot create $NET on $SUBNET"; exit 1; }
 docker run -d --name $LAB --network $NET --tmpfs /work:uid=65532,gid=65532,mode=0700 -v "$D:/in:ro" \
   -v "$REL/signer.py:/signer/signer.py:ro" --entrypoint sleep "$PY" infinity >/dev/null
 docker run -d --name wb-offline-zot --network container:$LAB -v "$D/zot.json:/etc/zot/config.json:ro" "$ZOT" >/dev/null

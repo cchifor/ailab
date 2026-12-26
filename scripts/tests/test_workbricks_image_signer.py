@@ -738,6 +738,58 @@ class Manifests(unittest.TestCase):
         self.assertEqual(np["spec"]["policyTypes"], ["Ingress", "Egress"])
         self.assertNotIn("ingress", np["spec"])
 
+    def test_the_network_policy_reaches_exactly_dns_openbao_the_forge_and_the_registry(self):
+        """The signer's whole reach, pinned: a widened destination, port or peer fails here, not in review."""
+        np = self.docs["signer-network-policy.yaml"][0]
+
+        def peer(ns, **labels):
+            return {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": ns}},
+                    "podSelector": {"matchLabels": labels}}
+        self.assertEqual(np["spec"]["egress"], [
+            {"to": [peer("kube-system", **{"k8s-app": "kube-dns"})],
+             "ports": [{"port": 53, "protocol": "UDP"}, {"port": 53, "protocol": "TCP"}]},
+            {"to": [peer("openbao", **{"app.kubernetes.io/name": "openbao", "component": "server"})],
+             "ports": [{"port": 8200, "protocol": "TCP"}]},
+            {"to": [peer("gitea", **{"app.kubernetes.io/name": "gitea", "app.kubernetes.io/instance": "gitea"})],
+             "ports": [{"port": 3000, "protocol": "TCP"}]},
+            {"to": [{"ipBlock": {"cidr": "192.168.0.36/32"}}], "ports": [{"port": 443, "protocol": "TCP"}]},
+        ])
+        # The pod's endpoints are those destinations.
+        env = {e["name"]: e["value"] for e in self.pod["containers"][0]["env"]}
+        self.assertEqual((env["FORGE_URL"], env["VAULT_ADDR"]),
+                         ("http://gitea-http.gitea.svc.cluster.local:3000", "https://openbao.openbao.svc:8200"))
+
+    def test_every_secret_the_signer_mounts_is_one_the_credentials_unit_makes(self):
+        """Each secret volume names a Secret the credentials unit produces, and each key the pod reads is one that
+        Secret holds. The one declared exception is the registry password: its producer, ExternalSecret
+        workbricks-release-registry, arrives with the unsuspend PR (RegistryCredentialHeld), which moves it here."""
+        made = {}
+        for d in self.docs["credentials/secrets.yaml"]:
+            if d["kind"] == "ExternalSecret":
+                made[d["spec"]["target"]["name"]] = {x["secretKey"] for x in d["spec"]["data"]}
+            elif d["kind"] == "Certificate":
+                made[d["spec"]["secretName"]] = {"ca.crt", "tls.crt", "tls.key"}
+        later = {HELD_SECRET: {"password"}}
+        self.assertFalse(made.keys() & later.keys(), "the exception has a producer now: move it into `made`")
+        producers = {**made, **later}
+        c = self.pod["containers"][0]
+        env = {e["name"]: e["value"] for e in c["env"]}
+        mounts = {m["name"]: m["mountPath"] for m in c["volumeMounts"]}
+        volumes = {v["name"]: v["secret"] for v in self.pod["volumes"] if "secret" in v}
+        self.assertEqual(sorted(s["secretName"] for s in volumes.values()), sorted(producers))
+        read = set()
+        for vol, secret in volumes.items():
+            keys = producers[secret["secretName"]]
+            items = {i["path"]: i["key"] for i in secret.get("items") or []}
+            self.assertLessEqual(set(items.values()), keys, vol)
+            files = [path[len(mounts[vol]) + 1:] for path in env.values() if path.startswith(mounts[vol] + "/")]
+            self.assertEqual(len(files), 1, f"{vol}: exactly one variable names a file in it")
+            if items:
+                self.assertIn(files[0], items, f"{vol}: the file the pod reads is projected")
+            self.assertIn(items.get(files[0], files[0]), keys, vol)
+            read.add(vol)
+        self.assertEqual(read, {"openbao-ca", "forge", "registry"})
+
     def test_the_store_asks_only_for_c7s_audience(self):
         store = [d for d in self.docs["credentials/secrets.yaml"] if d["kind"] == "SecretStore"][0]
         ref = store["spec"]["provider"]["vault"]["auth"]["kubernetes"]
