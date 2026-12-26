@@ -60,6 +60,44 @@ the way:
    an image passes only if it is `registry.chifor.me/workbricks/<unit>@sha256:<hex>` with a signature
    from the active or standby key, or a digest on the policy's allowlist. Containers, initContainers and
    ephemeralContainers; `failurePolicy: Fail`; no digest mutation; tlog and SCT ignored (offline).
+
+   **Amendment (2026-12-26, operator's ruling): CloudNativePG's `bootstrap-controller`.** The operator puts its own
+   image, by tag (`OPERATOR_IMAGE_NAME`, `ghcr.io/cloudnative-pg/cloudnative-pg:1.30.1`), as the initContainer
+   `bootstrap-controller` in every pod it makes: the instance pods, its Jobs and the Pooler's Deployment. That image
+   is neither signed nor a digest. One exception admits it, per container and decided by the REQUESTER, with the
+   same text in both policies and their messages unchanged:
+   - `cnpgImages`: the exact strings admitted, a list so an operator upgrade can overlap the old and new strings
+     (`docs/runbooks/workbricks-cell.md`);
+   - `cnpgWrite`, in `workbricks-c1-data` only: the operator's ServiceAccount
+     (`system:serviceaccount:cnpg-system:cnpg-operator-cloudnative-pg`) writing a Pod, Job or Deployment; the
+     job-controller or replicaset-controller CREATING a Pod with a controller ownerReference to a `batch/v1` Job or
+     an `apps/v1` ReplicaSet (kube-controller-manager runs each controller under its own ServiceAccount, so the
+     requester is the controller); and an UPDATE of a Pod, Job or Deployment by the job, replicaset or deployment
+     controller or the garbage collector. The UPDATE clause is required: the job-controller removes the
+     `batch.kubernetes.io/job-tracking` finalizer with an UPDATE of the pod, and a Job is Complete only after that,
+     so without it CloudNativePG's initdb and join Jobs would never complete; the deployment-controller writes the
+     revision annotation with an UPDATE of the Deployment itself, which the autogen rule re-checks; the garbage
+     collector changes ownerReferences;
+   - `specImages` drops an initContainer only when `cnpgWrite` holds, its name is `bootstrap-controller` and its
+     image is on `cnpgImages`. Every other container of such a write, and this one under any other name or image, is
+     checked as before, so none of these requesters can bring in another image.
+
+   Not a `PolicyException` and not a `matchCondition` keyed on the operator: either would also admit the images the
+   operator copies from `Cluster.spec.imageName` and the Pooler template, which the allowlist decides. Pods in the
+   other two cell namespaces, the reconciler's writes, and anyone else's are refused with `[digest]` as before.
+   These stay refused, fail closed by design (the operator's ruling): an admin's `kubectl debug` (an ephemeral
+   container) or label patch on a CloudNativePG pod in `workbricks-c1-data`, and the reconciler updating a
+   Deployment the CloudNativePG operator owns (the Pooler's), because neither requester is on `cnpgWrite`. A pod's own
+   `bootstrap-controller` makes every such write refused, whatever it changes. The kind run proves it through the
+   real controllers (`scripts/tests/test-workbricks-c1-images-kind.sh`, `cnpg-controllers.json`): a Job and a
+   Deployment written as the operator reach Complete and Available; the same label or finalizer patch as admin, a
+   job-controller update that changes the image, and a hand-made pod carrying the Job's ownerReference are each
+   refused with `[digest]`. `live_gate.py` checks that the live operator's `OPERATOR_IMAGE_NAME` is on both live
+   policies' `cnpgImages` and that its ServiceAccount is their requester string.
+
+   **Follow-up (b), with the next CloudNativePG operator upgrade, not before:** pin `OPERATOR_IMAGE_NAME` by digest
+   (the platform repository's HelmRelease) and list that digest reference on `cnpgImages`, which closes R4's
+   mutable-tag residual.
 4. **The deploy stays git-only.** Workbricks' `release-publish.yml` verifies against the pinned public
    keys, writes the release record and opens the deploy PR; Flux applies `deploy/cells/c1` (OR-11).
 
@@ -169,6 +207,14 @@ gate: the cell unit takes none.
     (`cluster-admin` for ServiceAccount `dsh/dsh-k8s-admin`, `apps/dsh/k8s-admin.yaml`), besides Flux's
     own controllers. The test inventories the RBAC in this repository's manifests only: what a
     HelmRelease's chart renders, and what the trees of other repositories bind, are not in it.
+  - **CloudNativePG's operator: its image tag and its ServiceAccount** (decision 3's amendment). The policies admit
+    `bootstrap-controller` with the exact string on `cnpgImages` in what
+    `system:serviceaccount:cnpg-system:cnpg-operator-cloudnative-pg` writes (Pods, Jobs, Deployments) in
+    `workbricks-c1-data`, and in what the job, replicaset and deployment controllers and the garbage collector do for
+    it. So whoever can act as that ServiceAccount (the platform repository's `platform-cnpg-operator` unit and
+    whoever can change it, the `cnpg-system` namespace's writers) can run that image there, and whoever can push to
+    `ghcr.io/cloudnative-pg/cloudnative-pg` can replace what the tag `1.30.1` names: the residual is a mutable tag.
+    Closed by follow-up (b), a digest-pinned `OPERATOR_IMAGE_NAME`, with the next operator upgrade.
   - **`nodes/proxy`.** The kubelet's own exec, attach and port-forward never reach API admission, so the
     no-exec rule does not bind a holder of `nodes/proxy`.
   - **ConfigMap writers in `workbricks-release`.** The signer's code and pinned keys are a ConfigMap, so
