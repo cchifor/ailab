@@ -799,6 +799,8 @@ tests:
   - interval: 1m
     name: sp-data-pg-dump - a CronJob that is gone for 30 minutes while the server runs is reported
     input_series:
+      - series: 'kube_pod_info{namespace="specpulse-hosted", pod="sp-data-pg-1", node="talos-cp1"}'
+        values: "1+0x131"
       - series: 'kube_pod_status_ready{condition="true", namespace="specpulse-hosted", pod="sp-data-pg-1"}'
         values: "1+0x131"
       - series: 'kube_cronjob_created{namespace="specpulse-hosted", cronjob="sp-data-pg-dump"}'
@@ -829,9 +831,10 @@ tests:
               description: >-
                 The server sp-data-pg has a pod, and there has been no CronJob sp-data-pg-dump in specpulse-hosted for
                 30 minutes. So its database is not dumped, the alerts on the age of its dumps stay silent, and Velero
-                copies the same old dumps every night. Check `flux get kustomizations specpulse-hosted-data`: that
-                layer makes the server and the CronJob. See docs/runbooks/specpulse-hosted.md, "PostgreSQL server for
-                the workspace data".
+                copies the same old dumps every night. Check `kubectl --context admin@ai -n flux-system get
+                kustomization specpulse-hosted-data` (or `flux get kustomizations specpulse-hosted-data`): that layer
+                makes the server and the CronJob. See docs/runbooks/specpulse-hosted.md, "PostgreSQL server for the
+                workspace data".
       - eval_time: 71m
         alertname: SpecpulseDataPgDumpStale
         exp_alerts: []
@@ -842,30 +845,50 @@ tests:
         alertname: SpecpulseDataPgDumpMissing
         exp_alerts: []
 
-  # No server: the layer is not applied, or was taken away whole. The dump's own pods, the holder and the identity
-  # server are not the server.
+  # No server: the layer is not applied, or was taken away whole.
   - interval: 1m
     name: sp-data-pg-dump - with neither the server nor the CronJob nothing is missing
     input_series:
-      - series: 'kube_pod_status_ready{condition="true", namespace="specpulse-hosted", pod="sp-data-pg-dump-29000000-abcde"}'
+      - series: 'kube_cronjob_created{namespace="openbao", cronjob="openbao-snapshot"}'
+        values: "0+0x60"
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: SpecpulseDataPgDumpMissing
+        exp_alerts: []
+
+  # Not the server: the dump's own pods, the holder of its volume and the identity server.
+  - interval: 1m
+    name: sp-data-pg-dump - other pods of the namespace are not the server
+    input_series:
+      - series: 'kube_pod_info{namespace="specpulse-hosted", pod="sp-data-pg-dump-29000000-abcde", node="talos-cp1"}'
         values: "1+0x60"
-      - series: 'kube_pod_status_ready{condition="true", namespace="specpulse-hosted", pod="sp-data-pg-dumps-holder-7c9d-abcde"}'
+      - series: 'kube_pod_info{namespace="specpulse-hosted", pod="sp-data-pg-dumps-holder-7c9d-abcde", node="talos-cp1"}'
         values: "1+0x60"
-      - series: 'kube_pod_status_ready{condition="true", namespace="specpulse-hosted", pod="sp-identity-pg-1"}'
-        values: "1+0x60"
-      - series: 'kube_pod_status_ready{condition="true", namespace="specpulse", pod="sp-data-pg-1"}'
+      - series: 'kube_pod_info{namespace="specpulse-hosted", pod="sp-identity-pg-1", node="talos-cp1"}'
         values: "1+0x60"
     alert_rule_test:
       - eval_time: 45m
         alertname: SpecpulseDataPgDumpMissing
         exp_alerts: []
 
-  # A server that is not Ready is still a server whose dumps have stopped.
+  # Not this server: a pod of that name in another namespace.
   - interval: 1m
-    name: sp-data-pg-dump - a server that is not ready does not hide the missing CronJob
+    name: sp-data-pg-dump - a pod of the server's name in another namespace is not the server
     input_series:
-      - series: 'kube_pod_status_ready{condition="true", namespace="specpulse-hosted", pod="sp-data-pg-1"}'
-        values: "0+0x60"
+      - series: 'kube_pod_info{namespace="specpulse", pod="sp-data-pg-1", node="talos-cp2"}'
+        values: "1+0x60"
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: SpecpulseDataPgDumpMissing
+        exp_alerts: []
+
+  # A server whose pod waits for a node has no Ready condition yet, so no kube_pod_status_ready. Its dumps have stopped
+  # all the same.
+  - interval: 1m
+    name: sp-data-pg-dump - a server that is pending does not hide the missing CronJob
+    input_series:
+      - series: 'kube_pod_info{namespace="specpulse-hosted", pod="sp-data-pg-1", node=""}'
+        values: "1+0x60"
     alert_rule_test:
       - eval_time: 29m
         alertname: SpecpulseDataPgDumpMissing

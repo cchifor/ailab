@@ -401,13 +401,13 @@ spec:
               loses more than a day. Check `kubectl -n specpulse-hosted get cronjob,jobs` and the newest Job's log; see
               docs/runbooks/specpulse-hosted.md, "PostgreSQL server for the workspace data".
         # Without the CronJob the rules around this one have nothing to count from, and Velero goes on copying the old
-        # dumps. Only while the server's pod exists, Ready or not (ha-rules.yaml reads the same series): before the
-        # layer specpulse-hosted-data is applied there is nothing to dump.
+        # dumps. Only while the server has a pod, in any phase (kube_pod_info; kube_pod_status_ready has no series for
+        # a pod that waits for a node): before the layer specpulse-hosted-data is applied there is nothing to dump.
         - alert: SpecpulseDataPgDumpMissing
           expr: |
             absent(kube_cronjob_created{namespace="specpulse-hosted", cronjob="sp-data-pg-dump"})
             and on ()
-            count(kube_pod_status_ready{condition="true", namespace="specpulse-hosted", pod=~"sp-data-pg-[0-9]+"}) > 0
+            count(kube_pod_info{namespace="specpulse-hosted", pod=~"sp-data-pg-[0-9]+"}) > 0
           for: 30m
           labels: { severity: warning }
           annotations:
@@ -415,9 +415,9 @@ spec:
             description: >-
               The server sp-data-pg has a pod, and there has been no CronJob sp-data-pg-dump in specpulse-hosted for 30
               minutes. So its database is not dumped, the alerts on the age of its dumps stay silent, and Velero copies
-              the same old dumps every night. Check `flux get kustomizations specpulse-hosted-data`: that layer makes
-              the server and the CronJob. See docs/runbooks/specpulse-hosted.md, "PostgreSQL server for the workspace
-              data".
+              the same old dumps every night. Check `kubectl --context admin@ai -n flux-system get kustomization
+              specpulse-hosted-data` (or `flux get kustomizations specpulse-hosted-data`): that layer makes the server
+              and the CronJob. See docs/runbooks/specpulse-hosted.md, "PostgreSQL server for the workspace data".
         # Scheduled runs only (digits after the name): a run by hand is watched by whoever started it.
         - alert: SpecpulseDataPgDumpFailed
           expr: |

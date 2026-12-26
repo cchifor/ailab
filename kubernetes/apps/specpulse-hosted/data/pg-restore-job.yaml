@@ -34,6 +34,8 @@ metadata:
 spec:
   # No ttlSecondsAfterFinished: Flux would make a removed Job again. The pull request that ends the restore removes it.
   backoffLimit: 0
+  # Longer than the layer waits (timeout: 20m, clusters/ai/specpulse-hosted.yaml), on purpose: a load that is cut loses
+  # all of it, and no load of the real data was timed on this server. Step 3 of the runbook says what Flux shows then.
   activeDeadlineSeconds: 7200
   template:
     metadata:

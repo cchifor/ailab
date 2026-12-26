@@ -3976,7 +3976,8 @@ Alerts:
 - `SpecpulseDataPostgresPodCountLow`: the instance has not been Ready for 10 minutes. There is no standby.
 - `SpecpulseDataPgDumpStale`: no good dump for 26 hours. `SpecpulseDataPgDumpFailed`: the newest scheduled one failed.
 - `SpecpulseDataPgDumpMissing`: the server has a pod and the dump's CronJob has not existed for 30 minutes. The two
-  alerts above and Velero's are silent then. Look at `flux --context admin@ai get kustomizations specpulse-hosted-data`.
+  alerts above and Velero's are silent then. Look at `flux --context admin@ai get kustomizations specpulse-hosted-data`,
+  or without the flux CLI at `kubectl --context admin@ai -n flux-system get kustomization specpulse-hosted-data`.
 - `VeleroSpecpulseDataBackupStale`: Velero has not copied the volume `data-dumps` for 36 hours.
 - With the other servers: `CNPGVolumeNearlyFull`, `PostgresMetricsMissing`, `PostgresMetricsTargetDown`.
 
@@ -3989,12 +3990,15 @@ by hand is not seen by that test, so make none.
 
 ### The offline backup beside the data server
 
-The offline backup admits the server's instance, the holder and ended dumps. **Its set holds nothing of this server.**
+The offline backup admits the server's instance, the holder, ended dumps and the ended pod of a staged restore
+(`sp-data-pg-restore-rN`), which stays until the pull request that ends the restore. **Its set holds nothing of this
+server.**
 That is complete while nothing uses the server. Once the workspace has moved, its `app.db` is gone from `customers`, and
 the capture refuses with `workspace-missing-at-capture`, but only after the site was stopped. So the last set comes before
 the **move**, from a checkout that knows this server, and none after it. The move's Jobs, which are not written yet, must
 refuse to start if there is no set, or if the newest is older than 24 hours before the start of the window. A dump that is
-running makes a capture refuse too: start none between 19:55 UTC and the end of that dump.
+running makes a capture refuse too: start none between 19:55 UTC and the end of that dump. A restore that is running
+does the same.
 
 ### Restore a dump of the data server
 
@@ -4020,6 +4024,11 @@ not on the cluster.
 
    The last line is `LOAD_OK <time>/<from>.dump into <new>`. After any other end nothing was loaded: correct the cause in
    Git, and the changed Job runs again. A database that is loaded already refuses a second load.
+
+   Flux waits for the Job, as for everything in the layer, but for 20 minutes only, and the Job may run for 2 hours. A
+   load that takes longer makes `specpulse-hosted-data` not Ready, with a failed health check, while the Job still
+   works. That is no failure of the restore: nothing waits for that layer, Flux leaves the running Job as it is, and the
+   layer is Ready again when the Job has ended. Judge the restore by the Job and its log, not by the layer.
 4. The load brings no rights, and the application refuses the new database until its own two steps have run as the owner
    (`migrate` with the application's role, and the write gate's reset). **They are not written for this site yet. They
    come with the switch, as reviewed Jobs too.**

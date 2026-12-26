@@ -347,6 +347,18 @@ class DataServer(unittest.TestCase):
         self.assertEqual(listed, [LAYER / "kustomization.yaml"] if dump else [],
                          "A restore's pull request lists the file AND sets DUMP; the one that ends it takes both back.")
 
+    def test_the_restore_may_outlast_the_layer_s_wait_and_the_runbook_says_what_flux_shows(self):
+        """`wait: true` takes the listed Job in. A load that is cut at the layer's timeout loses all of it, so the Job
+        has longer, and step 3 of the runbook gives both figures. Change one of them, and change that text."""
+        layer = next(d["spec"] for d in base.load(base.FLUX) if d["metadata"]["name"] == "specpulse-hosted-data")
+        wait, limit = phase2.duration_seconds(layer["timeout"]), self.restore[1]["spec"]["activeDeadlineSeconds"]
+        self.assertIs(layer["wait"], True)
+        self.assertGreater(limit, wait, "A Job that ends within the layer's wait needs neither the note nor this test.")
+        said = " ".join(base.RUNBOOK.read_text(encoding="utf-8").split())
+        self.assertIn(f"but for {wait // 60} minutes only, and the Job may run for {limit // 3600} hours. A load that "
+                      "takes longer makes `specpulse-hosted-data` not Ready", said)
+        self.assertEqual((wait % 60, limit % 3600), (0, 0))  # or the text's whole minutes and hours are not the figures
+
     def test_the_restore_loads_into_a_new_database_like_the_server_s(self):
         database, job = self.restore
         spec, want = database["spec"], find(self.objs, "Cluster", "sp-data-pg")["spec"]["bootstrap"]["initdb"]

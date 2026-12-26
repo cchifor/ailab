@@ -36,6 +36,8 @@ DATA_PG_POD_RE = re.compile(r"^sp-data-pg-[0-9]+$")
 DATA_DUMP_CLAIM = "sp-data-pg-dumps"
 DATA_DUMP_HOLDER_RE = re.compile(r"^sp-data-pg-dumps-holder-[0-9a-z]+$")
 DATA_DUMP_JOB_RE = re.compile(r"^sp-data-pg-dump-(hand-)?[0-9]+$")
+# The staged restore (specpulse-hosted/data/pg-restore-job.yaml): its Job has no TTL and stays until a pull request ends it.
+DATA_RESTORE_JOB_RE = re.compile(r"^sp-data-pg-restore-r[0-9]+$")
 # The two stop commits may change exactly these Deployments' replica counts, in this order.
 STOP_FILES = ("kubernetes/apps/specpulse-hosted/app/deployment.yaml", "kubernetes/apps/specpulse-hosted/identity/keycloak.yaml")
 CALLBACK = "https://specpulse.ai/auth/callback"
@@ -200,8 +202,8 @@ def is_idle_dump_pod(pod):
 
 
 def is_data_server_pod(pod):
-    """A pod of the PostgreSQL server for the workspace's data: its instance, the holder of its dumps, or a dump that has
-    ENDED. Each has one volume, its own, so none can write anything of the set.
+    """A pod of the PostgreSQL server for the workspace's data: its instance, the holder of its dumps, or a dump or a
+    staged restore that has ENDED. Each has one volume, its own, so none can write anything of the set.
 
     THE SET HAS NOTHING OF THAT SERVER. Today it needs nothing: no program uses the server. Once a workspace has moved
     there, its app.db is gone from `customers`, and the capture refuses with workspace-missing-at-capture."""
@@ -215,7 +217,8 @@ def is_data_server_pod(pod):
         return False
     if kind == "ReplicaSet":
         return bool(DATA_DUMP_HOLDER_RE.match(name))
-    return kind == "Job" and bool(DATA_DUMP_JOB_RE.match(name)) and pod["phase"] in ("Succeeded", "Failed")
+    return (kind == "Job" and bool(DATA_DUMP_JOB_RE.match(name) or DATA_RESTORE_JOB_RE.match(name))
+            and pod["phase"] in ("Succeeded", "Failed"))
 
 
 def check_quiesced(snap, baseline, run, expected_revs):
