@@ -1072,6 +1072,26 @@ and continue at step 1 above (the revert must be in Git before Keycloak is scale
 completes, steps 4 and 5 apply: the app returns to 1 replica by a commit and `sp-login` must exist before any check). If a real realm exists,
 stop: that is a recovery decision for the owner, not a reset.
 
+## The `customers` claim grows to 80Gi (2026-12-26)
+
+The claim grows from 60Gi to 80Gi before the move of the one workspace to PostgreSQL. 49.9 of 58.9 GiB were used
+(85%). The move keeps a checked copy of the 3.93 GB workspace file on this volume, beside the old file, and a
+refresh's `check` must still fit afterwards (`pvc.yaml`). A claim never shrinks. Trident grows the volume online.
+
+### After the merge
+
+Read these; nothing is done by hand, and no pod is restarted for it. **The move does not start until the first two
+hold**: the claim grows to make room for it, and on the old size the move's copy leaves a refresh's `check` no room.
+
+- The PVC's `status.capacity` shows 80Gi (`kubectl -n specpulse-hosted get pvc customers -o yaml`).
+- `kubelet_volume_stats_capacity_bytes{namespace="specpulse-hosted",persistentvolumeclaim="customers"}` has grown
+  from the 58.9 GiB of the 60Gi claim to about 78.5 GiB. It is the size of the filesystem, so it never equals 80Gi;
+  78.5 is an estimate from the overhead at 60Gi, and `pvc.yaml` takes the measured figure once it is known.
+- While a `FileSystemResizePending` condition stands, both still show the old size. The filesystem normally grows
+  online within minutes, with the pod running. A condition that is still there after that is not waited out: a
+  scale to 0 only unmounts the volume, and nothing finishes the resize until the next pod mounts the claim. Read
+  the claim's events and the logs of the `trident-node` pod on the node that has the volume.
+
 ## Updating the image
 
 The hosted app and the standalone specpulse.chifor.me (`docs/runbooks/specpulse.md`) run the same
@@ -1373,7 +1393,8 @@ specpulse.chifor.me to specpulse.ai"): moved from `16e7e3c0` (specpulse `1abd7ac
 - **Going back to `16e7e3c0`** needs EVERY workspace restored from the restore point, because the migrations run on
   each one's next open. Today that is one workspace, kartra.com.
 - **`customers` grows from 40Gi to 60Gi** in the same PR, for the refresh's free-space check (`pvc.yaml`). A rollback
-  does not undo it: a claim never shrinks, so `pvc.yaml` stays at 60Gi in any re-pin PR.
+  does not undo it: a claim never shrinks, so `pvc.yaml` stays at its current size in any re-pin PR and is
+  never lowered (80Gi since 2026-12-26: "The `customers` claim grows to 80Gi").
 
 2026-12-24: moves from `80bb608e` (specpulse `682200b2`, publish run 206621) to `534a11a7` (specpulse `f3175eb3`, #181,
 #184, #186 to #188, #190, #194, #195 and #198, publish run 208102). That is the standalone's build once its second

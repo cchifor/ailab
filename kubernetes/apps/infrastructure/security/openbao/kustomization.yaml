@@ -79,6 +79,13 @@ resources:
   # identity dumps, and one encrypt-only and one decrypt-only policy + role. No KV document. A wipe REPLACES the key:
   # openbao-recovery.md, the TRANSIT rows.
   - sp-identity-dump-provision-job.yaml
+  # The narrow raft-snapshot shape for an identity OUTSIDE the cluster: owns policy home-net-unifi-read (`read` on
+  # af/data/estate/unifi only) and the k8s-auth role home-net-unifi OUTRIGHT, and creates NO KV document and NO token.
+  # The role's one login is the workstation's: a 10-minute TokenRequest for the ServiceAccount below, a 15-minute
+  # batch token (owner decision 2026-12-26; docs/runbooks/openbao-estate-credentials.md). The namespace holds only
+  # ServiceAccounts, and no workload: removing the ServiceAccount cuts the login off.
+  - openbao-clients.yaml # Namespace openbao-clients (PSA restricted, ServiceAccounts only) + ServiceAccount home-net-unifi
+  - home-net-unifi-provision-job.yaml # policy + role home-net-unifi: the UniFi API key for the workstation (breakglass-auth)
   # NOT HERE, and still a vault writer with the breakglass token: openbao-tofu-controller-provision, the in-cluster
   # applier's state passphrase (created once) with its policy and role. It is in ../../../tofu-controller-proof/, whose Flux
   # unit ships suspended, so that merging the applier writes nothing to the vault (ADR 0052).
