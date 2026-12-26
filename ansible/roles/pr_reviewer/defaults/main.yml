@@ -75,8 +75,8 @@ pr_reviewer_required_hook_events:
 pr_reviewer_repos:
   - cchifor/ailab
   - cchifor/platform
-  # dsh is replaced (owner decision of 2026-12-26, ADR 0025) and in none of the author lists below. What follows about it
-  # is the record.
+  # dsh is replaced (owner decision of 2026-12-26, ADR 0025) and no merge author any more. What follows about it is the
+  # record.
   # dsh-team-conductor joined 2026-09-18 (operator-directed): the DSH agent team's own repo,
   # transferred from the restricted `dsh` user into this org so the org webhooks, the hook
   # assertion and the org runners cover it like every other entry. Both reviewer identities have
@@ -510,8 +510,8 @@ pr_reviewer_merge_authors_by_repo: {}
 # paths, taken from the diff HEADERS so a rename into the directory counts. WHAT THIS DOES NOT
 # DO: make CI independent of an unattended author - the workflow runs the PR's own tests and
 # scripts. For such authors CI green is advisory and the two reviews are the operative gate.
-# Empty for the same reason as the list above.
-pr_reviewer_unattended_authors: []
+# dsh leaves this list last: when it is retired, after its access to the repository has ended.
+pr_reviewer_unattended_authors: [dsh]
 pr_reviewer_guarded_paths:
   - .gitea/workflows/
   - .github/workflows/

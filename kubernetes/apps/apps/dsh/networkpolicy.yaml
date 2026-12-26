@@ -83,7 +83,7 @@ spec:
     # code. It is the wrong one here, and the inconsistency was ours: the dev-worker VMs beside this
     # cluster run Claude Code and Codex with passwordless sudo and unrestricted internet. (When this
     # was written the pod held strictly less than a VM -- a LiteLLM key and its own cookie secret.
-    # From 2026-09-18 to 2026-12-26 it held strictly MORE: its ServiceAccount was cluster-admin,
+    # From 2026-09-18 until ailab#2761 it held strictly MORE: its ServiceAccount was cluster-admin,
     # ADR 0025. The egress argument stands on its own, without the comparison.) Current
     # guidance splits the two cases explicitly — allow-first/default-deny for regulated and
     # multi-tenant, deny-first for INTERACTIVE DEVELOPER USE, which is what this is.
@@ -93,7 +93,7 @@ spec:
     # network, or link-local (169.254.0.0/16 covers cloud-metadata). Those catch a mistake or a
     # prompt injection pointing INWARD over a raw socket, and they cost nothing. The cluster-admin
     # binding is gone (ADR 0025), so these exclusions are the BOUNDARY again: do not loosen them.
-    # From 2026-09-18 to 2026-12-26 they were none (docs/runbooks/dsh-k8s-admin.md).
+    # From 2026-09-18 until ailab#2761 they were none (docs/runbooks/dsh-k8s-admin.md).
     #
     # What it honestly does give up: outbound HTTP(S) is now a channel the agent controls. No
     # network rule can distinguish "fetch a docs page" from "POST the workspace somewhere", and the

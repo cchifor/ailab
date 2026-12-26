@@ -33,7 +33,7 @@ browser ──▶ Cloudflare Access ──▶ cloudflared ──▶ dsh Service 
 `dsh` can reach CoreDNS, SearXNG, the Kubernetes API, and public IPv4 HTTP(S) destinations — the
 last is also its only model path (llm-router's public hostname; see "Models: llm-router").
 Private ranges remain excluded from *direct* web egress. dsh's SSH path is closed (owner
-decision of 2026-12-26). From 2026-09-18 until then those exclusions bound only the pod's direct connections, not
+decision of 2026-12-26). From 2026-09-18 until ailab#2761 those exclusions bound only the pod's direct connections, not
 what the agent could reach: see the next section.
 
 ### Kubernetes access
