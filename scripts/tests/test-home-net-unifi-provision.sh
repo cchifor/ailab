@@ -11,7 +11,11 @@
 #          refused.
 #   3. least privilege of the login's own token: af/data/estate/unifi only; no metadata, no list, no write (a
 #      well-formed check-and-set write too: a malformed one fails on its input before the policy is asked), no
-#      delete, no other estate path, no sys/, no token lookup or creation, no raft snapshot.
+#      delete, no other estate path, no sys/, no token lookup or creation, no raft snapshot. The two probes of
+#      `unifi_key.py check` that are not reads, with its own bodies: refused (403); and with the policy drifted to
+#      allow both, refused before OpenBao acts (400): a batch token creates no token, and the write's check-and-set
+#      version matches no document, the document removed between the check's read and its write included (where
+#      a cas=0 write, the probe before, creates it). Nothing is minted or written; the policy is then put back.
 #   4. a role changed by hand (another ServiceAccount, a namespace selector, another audience, CIDRs, the default
 #      policy, a service token, 4 hours): cleared by the next run.
 #   5. a policy changed by hand: refused before anything is rewritten.
@@ -157,11 +161,47 @@ denied bao read sys/auth
 denied bao read "$R"
 denied bao token lookup
 denied bao token create -ttl=1m
+denied bao write sys/capabilities-self paths=auth/token/create
 denied bao read sys/storage/raft/snapshot
 [ "$(bao kv get -mount=af -field=api_token estate/unifi)" = "$SYN" ] || fail "the probes changed the document"
 [ "$(bao kv metadata get -format=json -mount=af estate/unifi | tr -d '[:space:]' | sed -n 's/.*"current_version":\([0-9]*\).*/\1/p')" = 1 ] \
   || fail "the probes wrote a version"
-echo "3: least privilege -> read af/data/estate/unifi only"
+# The check's own bodies for its two probes that are not reads (unifi_key.WRITE_PROBE, and an empty creation).
+WRITE='{"options":{"cas":9007199254740991},"data":{"probe":"x"}}'
+printf '%s' "$WRITE" | denied bao write af/data/estate/unifi -
+printf '{}' | denied bao write auth/token/create -
+# The policy drifted to allow both, under its own name: the login still gives a batch token with
+# home-net-unifi-read alone, which the check's gate lets through to the probes.
+bao policy write home-net-unifi-read - >/dev/null <<'P'
+path "af/data/estate/unifi" { capabilities = ["read", "create", "update"] }
+path "auth/token/create" { capabilities = ["create", "update", "sudo"] }
+P
+D="$(printf '%s' "$GOOD" | BAO_TOKEN= bao write -field=token auth/kubernetes/login role=home-net-unifi jwt=-)"
+DL="$(bao token lookup -format=json "$D" | tr -d '[:space:]')"
+for want in '"policies":["home-net-unifi-read"]' '"type":"batch"'; do
+  case "$DL" in *"$want"*) ;; *) fail "the drifted login's token lacks $want";; esac
+done
+accessors() { bao list -format=json auth/token/accessors | tr -d '[:space:]'; }
+A="$(accessors)"
+by_openbao() {  # PATH REASON, the body on stdin: the drifted token's call gets OpenBao's own 400, not the policy's 403
+  if BAO_TOKEN="$D" bao write "$1" - >/dev/null 2>/tmp/err; then fail "a probe was accepted on a drifted policy: $1"; fi
+  grep -q 'Code: 400' /tmp/err && grep -qF "$2" /tmp/err || { cat /tmp/err >&2; fail "refused for another reason: $1"; }
+}
+printf '{}' | by_openbao auth/token/create "batch tokens cannot create more tokens"
+[ "$(accessors)" = "$A" ] || fail "the creation probe minted a token"
+NOMATCH="check-and-set parameter did not match the current version"
+printf '%s' "$WRITE" | by_openbao af/data/estate/unifi "$NOMATCH"
+[ "$(bao kv get -mount=af -field=api_token estate/unifi)" = "$SYN" ] || fail "the write probe changed the document"
+bao kv metadata delete -mount=af estate/unifi >/dev/null  # removed between the check's read and its write
+printf '%s' "$WRITE" | by_openbao af/data/estate/unifi "$NOMATCH"
+if bao kv metadata get -mount=af estate/unifi >/dev/null 2>&1; then fail "the write probe created the document"; fi
+printf '%s' '{"options":{"cas":0},"data":{"probe":"x"}}' | BAO_TOKEN="$D" bao write af/data/estate/unifi - >/dev/null \
+  || fail "a cas=0 write did not create the removed document"
+bao kv metadata get -mount=af estate/unifi >/dev/null 2>&1 || fail "a cas=0 write did not create the removed document"
+bao policy write home-net-unifi-read - >/dev/null <<'P'
+path "af/data/estate/unifi" { capabilities = ["read"] }
+P
+echo "3: least privilege -> read af/data/estate/unifi only; on a drifted policy the check's probes change nothing"
 
 bao write "$R" bound_service_account_names=home-net-unifi,intruder bound_service_account_namespace_selector='{"matchLabels":{"any":"ns"}}' \
   audience=other token_bound_cidrs=10.0.0.0/8 token_policies=home-net-unifi-read,default token_type=service token_ttl=4h \
