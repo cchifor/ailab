@@ -67,6 +67,8 @@ ntfy-low,ntfy  alertname=RelayAgentControllerStopped severity=warning namespace=
 ntfy-low,ntfy  alertname=RelayAgentControllerStopped severity=warning namespace=relay-agent-vm-controller
 ntfy           alertname=RelayAgentSourceUnverified severity=critical name=relay-agent-verified
 ntfy-low       alertname=RelayAgentSourceNotReady severity=warning customresource_kind=GitRepository name=relay-agent-verified
+# A host whose pull of signed releases has not ended well for a day: the operators' stream, by the default route.
+ntfy-low       alertname=RelayAgentHostPullNotCurrent severity=warning job=proxmox-node instance=192.168.0.4:9100
 
 # A paging name is not enough: the named routes also require severity=warning.
 ntfy-low  alertname=KubeNodeNotReady
