@@ -18,6 +18,7 @@ Run:
     python3 -m unittest discover -s scripts/tests -p "test_*.py" -v
 """
 import json
+import re
 import unittest
 
 from test_registry_zot_retention import _load_defaults, _render_config
@@ -52,9 +53,26 @@ def _dockerhub_entry(parsed: dict) -> dict:
     raise AssertionError("no mirror.gcr.io sync registry in the rendered config")
 
 
+def parse_config(text: str) -> dict:
+    """The rendered config; a key that one object has twice is an error, where json.loads would keep the last."""
+    def unique(pairs):
+        repeated = sorted({k for k, _ in pairs if [key for key, _ in pairs].count(k) > 1})
+        if repeated:
+            raise ValueError("repeated key in one object of the zot config: %s" % repeated)
+        return dict(pairs)
+
+    return json.loads(text, object_pairs_hook=unique)
+
+
+def repeated_upstreams(parsed: dict) -> list:
+    """Upstreams that more than one sync entry (or one entry twice) names, however the URL is written."""
+    urls = [u.lower().rstrip("/") for r in parsed["extensions"]["sync"]["registries"] for u in r["urls"]]
+    return sorted({u for u in urls if urls.count(u) > 1})
+
+
 class RegistryZotSyncAllowlistTest(unittest.TestCase):
     def setUp(self):
-        self.parsed = json.loads(_render_config())
+        self.parsed = parse_config(_render_config())
         self.prefixes = [c["prefix"] for c in _dockerhub_entry(self.parsed)["content"]]
 
     def test_no_catch_all(self):
@@ -68,8 +86,6 @@ class RegistryZotSyncAllowlistTest(unittest.TestCase):
             self.assertRegex(p.split("/", 1)[0], NAMESPACE_RE, f"{p!r}: namespace must be literal")
 
     def test_literal_rule_rejects_a_wildcard_namespace(self):
-        import re
-
         for bad in ("**", "*", "str*/**", "stri?e/**", "[s]trive/**"):
             self.assertIsNone(re.match(NAMESPACE_RE, bad.split("/", 1)[0]), bad)
 
@@ -94,19 +110,37 @@ class RegistryZotSyncAllowlistTest(unittest.TestCase):
         self.assertEqual(regs["https://mcr.microsoft.com"], ["playwright", "playwright/**"])
         # ADR 0050: exactly the agent-sandbox controller, the one registry.k8s.io image the cluster pulls.
         self.assertEqual(regs["https://registry.k8s.io"], ["agent-sandbox/agent-sandbox-controller"])
-        # ADR 0051: exactly cosign, the one ghcr.io image the cluster pulls (the Workbricks image signer).
-        self.assertEqual(regs["https://ghcr.io"], ["sigstore/cosign/cosign"])
+        # Exactly four: cosign (ADR 0051, the Workbricks image signer), the applier's two images and its chart (ADR 0052).
+        self.assertEqual(regs["https://ghcr.io"], ["sigstore/cosign/cosign", "flux-iac/tofu-controller",
+                                                   "flux-iac/tf-runner", "flux-iac/charts/tofu-controller"])
         self.assertEqual(set(regs), {"https://quay.io", "https://mcr.microsoft.com", "https://registry.k8s.io",
                                      "https://ghcr.io", "https://mirror.gcr.io"})
 
     def test_every_upstream_url_is_in_one_entry_only(self):
         """test_other_upstreams_unchanged keys the entries by URL, so a second block for the same upstream (two PRs
         each adding an https://ghcr.io entry, say) would be invisible there. One entry per URL, holding every name."""
-        urls = [u for r in self.parsed["extensions"]["sync"]["registries"] for u in r["urls"]]
-        self.assertEqual(sorted(u for u in set(urls) if urls.count(u) > 1), [])
+        self.assertEqual(repeated_upstreams(self.parsed), [])
+        registries = self.parsed["extensions"]["sync"]["registries"]
+        for again in ("https://ghcr.io", "https://ghcr.io/", "https://GHCR.io"):
+            registries.append({"urls": [again], "content": [{"prefix": "**"}]})
+            self.assertEqual(repeated_upstreams(self.parsed), ["https://ghcr.io"])
+            registries.pop()
+
+    def test_a_second_content_key_in_one_entry_is_refused(self):
+        """Two PRs that each fill the one https://ghcr.io entry can also merge into two "content" lines in it. json.loads
+        keeps the last one and says nothing, so the list below would be right whatever the first one holds."""
+        text = _render_config()
+        content, = re.findall(r'^ *"content": \[.*"sigstore/cosign/cosign".*\]$', text, re.M)
+        twice = text.replace(content, '          "content": [{ "prefix": "**" }],\n' + content)
+        self.assertEqual(json.loads(twice), self.parsed)  # what the other tests would have seen
+        with self.assertRaisesRegex(ValueError, "repeated key.*content"):
+            parse_config(twice)
 
     def test_agent_sandbox_is_not_a_local_namespace(self):
         self.assertNotIn("agent-sandbox", LOCAL_NAMESPACES)
+
+    def test_flux_iac_is_not_a_local_namespace(self):
+        self.assertNotIn("flux-iac", LOCAL_NAMESPACES)
 
     def test_sigstore_is_not_a_local_namespace(self):
         self.assertNotIn("sigstore", LOCAL_NAMESPACES)

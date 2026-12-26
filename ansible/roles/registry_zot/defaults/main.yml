@@ -131,15 +131,18 @@ registry_zot_manage_ufw: true
 # prefixes and are listed FIRST; docker.io is listed LAST with the explicit allowlist below.
 # registry.k8s.io carries ONE repository, agent-sandbox/agent-sandbox-controller (ADR 0050: the cluster pulls
 # the controller as registry.chifor.me/agent-sandbox/agent-sandbox-controller@sha256:..., never upstream).
-# ghcr.io carries ONE repository, sigstore/cosign/cosign (ADR 0051: the Workbricks image signer's init container
-# copies cosign out of registry.chifor.me/sigstore/cosign/cosign@sha256:...; workbricks-release/signer-cronjob.yaml).
+# ghcr.io carries FOUR repositories, each by exact name and pulled by digest from here, never upstream:
+#   sigstore/cosign/cosign (ADR 0051: the Workbricks image signer's init container copies cosign out of
+#   registry.chifor.me/sigstore/cosign/cosign@sha256:...; workbricks-release/signer-cronjob.yaml), and
+#   flux-iac/{tofu-controller,tf-runner} with the chart flux-iac/charts/tofu-controller (ADR 0052: the in-cluster
+#   OpenTofu applier). One entry holds all four (scripts/tests/test_registry_zot_sync_allowlist.py).
 # A sync entry is not reload-safe: files/zot-config-apply.py's classify() returns `restart` for any difference under
 # extensions.sync (none of it is on RELOADABLE). So once an entry merges, the NEXT `just registry` run RESTARTS zot,
 # whether or not registry_zot_config_allow_restart is set, whoever runs it and for whatever change. That flag only
 # turns a `blocked` reload (a detached watch, a broken live config) into that same restart instead of failing the
 # play. Give the 10-minute notice before that run (pulls and pushes fail for about 43 s while zot rebuilds its
-# metaDB) and run it as ADR 0050 did: `just registry -e registry_zot_config_allow_restart=true` (after #2693's recipe
-# change: today's `registry` recipe takes no arguments), in a quiet window.
+# metaDB) and run it as ADR 0050 did: `just registry -e registry_zot_config_allow_restart=true` in a quiet
+# window.
 # See docs/decisions/0014-registry-pull-through-cache.md.
 #
 # docker.io is an ALLOWLIST, NEVER "**" (ailab#420; recurred 2026-09-26). A "**" catch-all also

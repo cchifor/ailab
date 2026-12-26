@@ -1,0 +1,94 @@
+# tofu-controller v0.17.0 (flux-iac, a community project; ADR 0052 says why this one and what it costs).
+#
+# NOTHING HERE IS FETCHED FROM THE INTERNET BY THE CLUSTER: the chart and both images come from
+# registry.chifor.me, by digest, through the ghcr.io entry of the zot sync allowlist
+# (ansible/roles/registry_zot/templates/config.json.j2). A digest the mirror cannot serve fails closed.
+# The three digests were read from ghcr.io on 2026-12-25 and must be re-read on every version change.
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: OCIRepository
+metadata:
+  name: tofu-controller-chart
+  namespace: tofu-controller
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+spec:
+  interval: 12h
+  url: oci://registry.chifor.me/flux-iac/charts/tofu-controller
+  ref:
+    # The digest decides; the tag is for the reader.
+    tag: 0.17.0
+    digest: sha256:d18189aa9ef11d5134eb9198bbb350856d53e78eb23193e57de96aeab2d8795d
+  layerSelector:
+    mediaType: application/vnd.cncf.helm.chart.content.v1.tar+gzip
+    operation: copy
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: tofu-controller
+  namespace: tofu-controller
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+spec:
+  interval: 1h
+  timeout: 5m
+  chartRef:
+    kind: OCIRepository
+    name: tofu-controller-chart
+  # The CRD terraforms.infra.contrib.fluxcd.io is the chart's crds/ file. Helm never deletes it.
+  install:
+    crds: CreateReplace
+  upgrade:
+    crds: CreateReplace
+  # THE WATCHED NAMESPACE IS NOT THE CONTROLLER'S OWN (namespace.yaml says why). With `watchAllNamespaces: false` the
+  # controller watches $RUNTIME_NAMESPACE (cmd/manager/main.go), which the chart always sets to the pod's own namespace.
+  # The chart has no value for it, and `extraEnv` would put a second variable of the same name next to it, so the
+  # rendered one is replaced. Its lease stays in the pod's own namespace. `test` fails the release, and nothing is
+  # installed, if a new chart moves the variable.
+  postRenderers:
+    - kustomize:
+        patches:
+          - target: { kind: Deployment, name: tofu-controller }
+            patch: |
+              - op: test
+                path: /spec/template/spec/containers/0/env/0/name
+                value: RUNTIME_NAMESPACE
+              - op: replace
+                path: /spec/template/spec/containers/0/env/0
+                value: { name: RUNTIME_NAMESPACE, value: tofu-controller-proof }
+  values:
+    # ONE NAMESPACE AND NOTHING ELSE. With `true` (the chart default) the controller's cache lists every
+    # Secret of the cluster, so it needs a ClusterRole that reads them all. With `false` it is confined to
+    # $RUNTIME_NAMESPACE and the Roles of rbac.yaml are enough.
+    watchAllNamespaces: false
+    allowCrossNamespaceRefs: false
+    rbac:
+      create: false # rbac.yaml: namespaced Roles instead of the chart's three ClusterRoles
+    runner:
+      image:
+        repository: registry.chifor.me/flux-iac/tf-runner
+        # The chart renders "<repository>:<tag>", so the digest rides in the tag. Same version as the
+        # controller, always: upstream supports no other pairing. It bundles OpenTofu 1.12.1.
+        tag: "v0.17.0@sha256:f355a568c4f803ee4276122f8b661382d058d7dc5cded285fd4616f824295516"
+      serviceAccount:
+        create: false # rbac.yaml
+        allowedNamespaces: []
+        namespacedRoleBindings: true
+    image:
+      repository: registry.chifor.me/flux-iac/tofu-controller
+      tag: "v0.17.0@sha256:0bda307fe93e9707d66224be44fbcc0e050c6c4533f449390b9ad81ed2201331"
+    replicaCount: 1
+    concurrency: 1
+    allowBreakTheGlass: false # no way to open an interactive runner
+    branchPlanner:
+      enabled: false # it plans pull-request branches; only merged main is ever planned here
+    awsPackage:
+      install: false # the chart default installs an unrelated OCIRepository
+    metrics:
+      enabled: false
+    # No Flux Alert selects Terraform objects, so no events are sent to the notification-controller and the
+    # network policy does not open it. Kubernetes Events and the object's status carry the same text.
+    eventsAddress: ""
+    resources:
+      requests: { cpu: 50m, memory: 128Mi }
+      limits: { cpu: 500m, memory: 512Mi }

@@ -98,6 +98,10 @@ EXPECTED_LOCAL_PATHS = frozenset(
         # a unit of their own with wait: false so a not-Ready ExternalSecret never gates workbricks-release.
         # Added deliberately.
         "./kubernetes/apps/infrastructure/workbricks-release/credentials",
+        # 2026-12-25 - ADR 0052: the in-cluster pull applier (tofu-controller) and, as a unit of its own, its
+        # no-op proof. Both ship suspended. Added deliberately.
+        "./kubernetes/apps/tofu-controller",
+        "./kubernetes/apps/tofu-controller-proof",
         # 2026-12-25 - ADR 0051: the cell's two ImageValidatingPolicies (signed unit digests or an
         # allowlist), after platform-kyverno. Their negative-test Jobs (the directory above it) ship
         # from the workbricks-release path, whose guards admit only that unit's Jobs. Added deliberately.

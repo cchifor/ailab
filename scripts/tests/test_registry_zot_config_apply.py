@@ -7,6 +7,9 @@ inotify/journal parsing, the inode-preserving write, the dry run, and the task w
 import importlib.util
 import json
 import os
+import re
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -59,6 +62,47 @@ def changed(**edits):
 
 
 DELETE = object()
+
+
+class JustRecipeTest(unittest.TestCase):
+    """`just registry -e registry_zot_config_allow_restart=true`, the command the runbooks give for a restart, reaches
+    ansible-playbook. THE RECIPE IS NEVER RUN: what runs is its text with a program that prints in ansible-playbook's place."""
+
+    ARGS = ["-e", "registry_zot_config_allow_restart=true", "-e", '{"note": "a b"}', "--limit", "it's",
+            "$(echo expanded)", "`echo expanded`", "; echo expanded", "* $HOME", "{{ansible_dir}}", "", "two\nlines"]
+
+    def setUp(self):
+        self.justfile = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
+        self.header, body = re.search(r"^(registry(?: [^:\n]*)?):\n((?:    .*\n)+)", self.justfile, re.M).groups()
+        self.body = " ".join(body.replace("\\\n", "").split())
+        # One command and no other: this is also what makes it safe to run the text with that command replaced.
+        self.assertEqual(self.body, "cd {{ansible_dir}} && SOPS_AGE_KEY_FILE=../kubernetes/infra/_out/age.agekey "
+                                    'ansible-playbook registry.yml "$@"')
+
+    def printing(self, text):
+        self.assertEqual(text.count("ansible-playbook registry.yml"), 1)
+        return text.replace("ansible-playbook registry.yml", "printf '%s\\0' registry.yml")
+
+    def test_the_recipe_passes_its_arguments_on_whole(self):
+        self.assertEqual(self.header, "registry *ARGS")  # without it, just takes `-e` for the name of a second recipe
+        # It fills "$@", which setUp demands: with {{ARGS}} the shell would split the values and expand them again.
+        self.assertIn("\nset positional-arguments\n", self.justfile)
+
+    @unittest.skipIf(os.name == "nt", "needs a POSIX bash; CI and WSL run it")
+    def test_a_value_is_neither_split_nor_expanded(self):
+        # How just runs a line of a recipe with `set positional-arguments`: the recipe's name is $0.
+        line = self.printing(self.body).replace("{{ansible_dir}}", "ansible")
+        done = subprocess.run(["bash", "-uc", line, "registry", *self.ARGS], cwd=REPO_ROOT, capture_output=True, text=True)
+        self.assertEqual((done.returncode, done.stdout.split("\0")), (0, ["registry.yml", *self.ARGS, ""]), done.stderr)
+
+    @unittest.skipUnless(shutil.which("just") and os.name != "nt", "no just here; the two tests above need none")
+    def test_just_itself_takes_them(self):
+        with tempfile.TemporaryDirectory() as work:
+            (Path(work) / "ansible").mkdir()
+            (Path(work) / "justfile").write_text(self.printing(self.justfile), encoding="utf-8")
+            for args in (self.ARGS, []):
+                done = subprocess.run(["just", "--justfile", work + "/justfile", "registry", *args], capture_output=True, text=True)
+                self.assertEqual((done.returncode, done.stdout.split("\0")), (0, ["registry.yml", *args, ""]), done.stderr)
 
 
 class DiffPathsTest(unittest.TestCase):
