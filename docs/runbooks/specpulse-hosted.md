@@ -2771,7 +2771,12 @@ kubectl --context admin@ai -n specpulse-hosted logs job/prune-r1
 
 It refuses if there are fewer than two; if the newest does not open, is not whole, is empty or has a log beside it; if one of
 the two holds no database; if the names and the times do not give the same two; if a name that begins with `.pre-roll-` has
-another form; and if a restore point is a link or holds anything but files.
+another form; and if a restore point is a link, or holds anything but files `<name>.db` with their `-wal`, `-shm` and
+`-journal`. That is all that a roll makes.
+
+**A copy whose name begins with `pre-model-accounts-` is never selected or touched, wherever it lives.** It was saved by
+itself and is never rotated. Beside the restore points or in another directory the Job does not look at it. Inside a restore
+point it stops the whole run by its name, before any file is opened: `a restore point holds a copy that is never deleted`.
 
 **What it costs:** the way back to a build before the two that are kept is gone, wherever an entry above needs one of the
 deleted restore points for it.

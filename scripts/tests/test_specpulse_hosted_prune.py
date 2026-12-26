@@ -33,6 +33,9 @@ POINTS = [".pre-roll-20260101-ffffffff", ".pre-roll-20260101-11111111", ".pre-ro
           ".pre-roll-20260103-eeeeeeee", ".pre-roll-20260103-33333333-2"]  # fmt: skip
 
 
+SAVED = "pre-model-accounts-0027-20261218.db"  # the operator's rule: never selected and never touched, wherever it lives
+
+
 class Killed(BaseException):
     """What nothing in the script catches."""
 
@@ -200,7 +203,7 @@ class Script(unittest.TestCase):
         self.addCleanup(os.close, root)
         for name in ("../data/" + POINTS[0], POINTS[0] + "/..", "workspaces", ".", "..", "/", ""):
             with self.assertRaises(prune.Failed):
-                prune.delete(root, name)
+                prune.delete(root, name, {})
         self.assertEqual(self.there(), sorted(POINTS))
 
     def test_a_link_is_refused_and_never_followed(self):
@@ -216,7 +219,7 @@ class Script(unittest.TestCase):
         self.refused("is a link or a file")
         link.unlink()
         for made in (lambda path: path.symlink_to(outside / ONE), lambda path: path.symlink_to(outside), pathlib.Path.mkdir):
-            inside = self.data / POINTS[0] / "x"
+            inside = self.data / POINTS[0] / "x.db"
             made(inside)
             self.refused("holds something that is no file")
             inside.rmdir() if inside.is_dir() and not inside.is_symlink() else inside.unlink()
@@ -224,13 +227,159 @@ class Script(unittest.TestCase):
         inside.symlink_to(outside / ONE)
         root = os.open(self.data, os.O_RDONLY)
         self.addCleanup(os.close, root)
-        prune.delete(root, POINTS[0])
+        prune.delete(root, POINTS[0], {ONE, TWO, "x.db"})
         self.assertEqual((outside / ONE).read_text(), "outside")
         (self.data / POINTS[1]).rename(outside / "moved")
         (self.data / POINTS[1]).symlink_to(outside / "moved")
         with self.assertRaises(OSError):
-            prune.delete(root, POINTS[1])
+            prune.delete(root, POINTS[1], {ONE, TWO})
         self.assertEqual(len(list((outside / "moved").iterdir())), 2)
+
+    def saved(self, place, name=SAVED):
+        place.mkdir(exist_ok=True)
+        self.database(place / name, 40)
+        os.utime(place / name, ns=(10**18 + 1, 10**18 + 1))
+        return place / name
+
+    def untouched(self, act):
+        """`act` without a single call on a file that has the saved copy's name: not opened, not asked about, not removed."""
+        asked = []
+
+        def watched(real):
+            def call(path, *args, **kwargs):
+                asked.append(str(path))
+                return real(path, *args, **kwargs)
+            return call
+
+        with contextlib.ExitStack() as held:
+            for name in ("open", "lstat", "stat", "unlink", "rmdir"):
+                held.enter_context(mock.patch.object(prune.os, name, watched(getattr(os, name))))
+            held.enter_context(mock.patch.object(prune.sqlite3, "connect", watched(sqlite3.connect)))
+            result = act()
+        self.assertTrue(asked)
+        self.assertFalse([path for path in asked if "pre-model-accounts" in path.lower()])
+        return result
+
+    def saved_is_refused(self, at, name=SAVED):
+        self.points()
+        file = self.saved(self.data / POINTS[at], name)
+        before, state = self.tree(), file.stat().st_mtime_ns
+        code, lines = self.untouched(self.run_it)
+        self.assertEqual(code, 1)
+        self.assertEqual(lines[-1], f"PRUNE_REFUSED a restore point holds a copy that is never deleted: {POINTS[at]}")
+        self.assertFalse([line for line in lines if line.startswith(("before ", "opens ", "deleted "))])
+        self.assertEqual((self.tree(), file.stat().st_mtime_ns), (before, state))
+
+    def test_pre_model_accounts_copy_is_never_selected_or_touched_in_an_old_restore_point(self):
+        self.saved_is_refused(0)
+
+    def test_pre_model_accounts_copy_is_never_selected_or_touched_in_the_newest(self):
+        self.saved_is_refused(-1)
+
+    def test_pre_model_accounts_copy_is_never_selected_or_touched_in_the_other_one_that_is_kept(self):
+        self.saved_is_refused(-2)
+
+    def test_pre_model_accounts_copy_is_never_selected_or_touched_whatever_follows_its_first_words(self):
+        for name in ("pre-model-accounts-", "pre-model-accounts-0031-20270101.db-wal", "Pre-Model-Accounts-1.db", "pre-model-accounts-x.txt"):
+            with self.subTest(name):
+                self.setUp()
+                self.saved_is_refused(1, name)
+        for make in (pathlib.Path.mkdir, lambda path: path.symlink_to("/")):  # nor what has the name and is no file
+            self.setUp()
+            self.points()
+            make(self.data / POINTS[1] / SAVED)
+            before = self.tree()
+            self.assertEqual(self.untouched(self.run_it)[0], 1)
+            self.assertEqual(self.tree(), before)
+
+    def saved_is_left(self, place):
+        self.points()
+        file = self.saved(place)
+        before = (hashlib.sha256(file.read_bytes()).hexdigest(), file.stat())
+        code, lines = self.untouched(self.run_it)
+        self.assertEqual((code, lines[-1].split()[:3]), (0, ["PRUNE_OK", "kept=2", "deleted=3"]))
+        now = file.stat()
+        self.assertEqual((hashlib.sha256(file.read_bytes()).hexdigest(), now.st_mtime_ns, now.st_ino, now.st_size),
+                         (before[0], before[1].st_mtime_ns, before[1].st_ino, before[1].st_size))  # fmt: skip
+        self.assertFalse([line for line in lines if "pre-model" in line])
+
+    def test_pre_model_accounts_copy_is_never_selected_or_touched_beside_the_restore_points(self):
+        self.saved_is_left(self.data)
+
+    def test_pre_model_accounts_copy_is_never_selected_or_touched_in_backups(self):
+        self.saved_is_left(self.data / "backups")
+
+    def test_pre_model_accounts_copy_that_appears_mid_run_is_never_touched(self):
+        self.points()
+        file = self.saved(self.data / "elsewhere")
+        before = (file.read_bytes(), file.stat().st_mtime_ns)
+        real = prune.opens
+
+        def then(*args):
+            real(*args)
+            os.rename(file, self.data / POINTS[1] / SAVED)
+
+        with mock.patch.object(prune, "opens", then):
+            code, lines = self.untouched(self.run_it)
+        self.assertEqual((code, lines[-1]), (2, f"PRUNE_FAILED delete: a restore point holds a copy that is never deleted: {POINTS[1]}"))
+        self.assertEqual(sorted(path.name for path in (self.data / POINTS[1]).iterdir()), sorted([SAVED, ONE, TWO]))
+        file = self.data / POINTS[1] / SAVED
+        self.assertEqual((file.read_bytes(), file.stat().st_mtime_ns), before)
+
+    def test_logs_that_a_killed_run_left_without_their_database_are_deleted(self):
+        self.points()
+        os.unlink(self.data / POINTS[0] / ONE)
+        for rest in ("-journal", "-shm", "-wal"):
+            (self.data / POINTS[0] / (ONE + rest)).write_text("x")
+        code, lines = self.run_it()
+        self.assertEqual((code, lines[-1].split()[:3]), (0, ["PRUNE_OK", "kept=2", "deleted=3"]))
+        self.assertEqual(self.there(), sorted(POINTS[3:]))
+
+    def test_anything_but_a_database_and_its_logs_is_refused_before_a_file_is_opened(self):
+        for name in ("manifest.json", ".db", "sp-a.db.bak", "sp-a.db-wal2", "sp-a.sqlite", "sp-a.db\n", "notes"):
+            for at in (0, -1):
+                with self.subTest(name, at=at):
+                    self.setUp()
+                    self.points()
+                    (self.data / POINTS[at] / name).write_text("x")
+                    with mock.patch.object(prune.hashlib, "file_digest", side_effect=AssertionError("it read a file")):
+                        self.refused("no copy of a database")
+
+    def test_a_file_that_appears_in_an_old_restore_point_mid_run_is_not_deleted(self):
+        self.points()
+        real = prune.opens
+
+        def then(*args):
+            real(*args)
+            (self.data / POINTS[0] / "new.db").write_text("new")
+
+        with mock.patch.object(prune, "opens", then):
+            code, lines = self.run_it()
+        self.assertEqual((code, lines[-1]), (2, f"PRUNE_FAILED delete: {POINTS[0]} holds a file that was not there before"))
+        self.assertEqual(self.there(), sorted(POINTS))
+        self.assertEqual(len(list((self.data / POINTS[0]).iterdir())), 3)
+
+    def test_a_restore_point_that_appears_mid_run_is_not_deleted_and_fails_the_check_after(self):
+        """Directly after the first listing: a newer one, one older than all, and one while there is nothing to delete."""
+        for count, name, hours in ((5, ".pre-roll-20260104-44444444", 90), (5, ".pre-roll-20251231-55555555", 0),
+                                   (2, ".pre-roll-20260104-44444444", 90)):  # fmt: skip
+            with self.subTest(name, count=count):
+                self.setUp()
+                self.points(count)
+                real, calls = prune.names, []
+
+                def then(root):
+                    found = real(root)
+                    if not calls:
+                        self.point(name, hours)
+                    calls.append(found)
+                    return found
+
+                with mock.patch.object(prune, "names", then):
+                    code, lines = self.run_it()
+                self.assertEqual((code, lines[-1]), (2, "PRUNE_FAILED after: 3 restore points are there, and not the two that were kept"))
+                self.assertEqual(self.there(), sorted([*POINTS[3:], name]))
+                self.assertTrue((self.data / name / ONE).stat().st_size)
 
     def test_a_kill_after_each_deletion_is_finished_by_the_next_run(self):
         steps = 3 * 3  # of each of three points two files and the directory

@@ -7,6 +7,11 @@ The newest is the one with the latest day in its name. Two of one day differ in 
 time decides at which their copies were last written; a reader does not change that. Where the names and those times do not
 choose the same two, nothing is deleted.
 
+A copy whose name begins with `pre-model-accounts-` was saved by itself and is never deleted, wherever it lives. This could meet
+one only inside a restore point: outside of those it looks at names alone, and only at those that begin with `.pre-roll-`. If
+a restore point holds one, or anything but `<name>.db` with its -wal, -shm and -journal, the run is refused by the name,
+before any file is opened.
+
 The last line is PRUNE_OK, PRUNE_REFUSED <why> (nothing was deleted by this run) or PRUNE_FAILED <step>. The log has the
 directories' names, sizes, times and digests. A file in one is named for a workspace, so the log has its number instead.
 """
@@ -23,6 +28,8 @@ from typing import NamedTuple
 
 START = ".pre-roll-"
 NAME = re.compile(r"\.pre-roll-([0-9]{8})-[0-9a-f]{8}(-[0-9]+)?")
+SAVED = "pre-model-accounts-"  # never opened, never deleted
+COPY = re.compile(r"(.+\.db)(-wal|-shm|-journal)?")  # what a roll makes, and what SQLite makes beside it
 KEEP = 2
 FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
@@ -67,12 +74,30 @@ def names(root):
     return found
 
 
+def entries(place, name):
+    """The names in one restore point, open as `place`. Nothing is asked about a file before all of them are known."""
+    found = sorted(os.listdir(place))
+    if any(entry.lower().startswith(SAVED) for entry in found):
+        raise Refused(f"a restore point holds a copy that is never deleted: {name}")
+    if not all(COPY.fullmatch(entry) for entry in found):
+        raise Refused(f"{name} holds something that is no copy of a database")
+    return found
+
+
+def look(root, name):
+    place = os.open(name, FOLDER, dir_fd=root)
+    try:
+        entries(place, name)
+    finally:
+        os.close(place)
+
+
 def read(root, name):
     """{file name: File} of one restore point. It holds files alone: a link or a directory in it is refused."""
     found = {}
     place = os.open(name, FOLDER, dir_fd=root)
     try:
-        for entry in sorted(os.listdir(place)):
+        for entry in entries(place, name):
             if not stat.S_ISREG(os.lstat(entry, dir_fd=place).st_mode):
                 raise Refused(f"{name} holds something that is no file")
             with open(os.open(entry, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=place), "rb") as file:
@@ -88,14 +113,18 @@ def databases(files):
     return [name for name in files if name.endswith(".db")]
 
 
+def numbers(files):
+    """{database: its number}, which the log has in place of the name. A log can be left without its database."""
+    return {entry: at for at, entry in enumerate(sorted({COPY.fullmatch(entry)[1] for entry in files}), 1)}
+
+
 def show(when, name, files):
     size = sum(file.size for file in files.values())
     say(f"{when} {name} files={len(files)} bytes={size}")
-    number = {entry: at for at, entry in enumerate(databases(files), 1)}
-    for at, (entry, file) in enumerate(files.items(), 1):
-        stem, dot, rest = entry.partition(".db")
-        known = number.get(stem + dot) if rest in ("", "-wal", "-shm", "-journal") else None
-        what = f"database-{known}{rest}" if known else f"other-{at}"
+    number = numbers(files)
+    for entry, file in files.items():
+        database, rest = COPY.fullmatch(entry).groups(default="")
+        what = f"database-{number[database]}{rest}"
         written = datetime.fromtimestamp(file.written / 1e9, UTC)
         say(f"{when} {name} {what} bytes={file.size} written={written:%Y-%m-%dT%H:%M:%SZ} sha256={file.sha256}")
 
@@ -118,7 +147,9 @@ def in_order(points):
 def opens(root, name, files):
     """The newest one: every database in it is whole. `immutable`: nothing is locked and no -wal or -shm is made beside the
     file, so it needs no room and changes nothing. SQLite would not see what a -wal holds then, so there may be none."""
-    for at, entry in enumerate(databases(files), 1):
+    number = numbers(files)
+    for entry in databases(files):
+        at = number[entry]
         if any(files[entry + rest].size for rest in ("-wal", "-journal") if entry + rest in files):
             raise Refused(f"{name} database-{at} has a log beside it: it was not closed")
         if not files[entry].size:  # to SQLite an empty file is an empty database, and whole
@@ -134,14 +165,17 @@ def opens(root, name, files):
         say(f"opens {name} database-{at} integrity_check=ok")
 
 
-def delete(root, name):
-    """The files one by one, then the directory. Whatever a kill leaves of it is a restore point still, by its name, and an
-    old one: the next run deletes the rest."""
+def delete(root, name, files):
+    """The files that were listed, one by one, then the directory. Whatever a kill leaves of it is a restore point still, by
+    its name, and an old one: the next run deletes the rest."""
     if not NAME.fullmatch(name):
         raise Failed("delete: this is not a restore point's name")
     place = os.open(name, FOLDER, dir_fd=root)
     try:
-        for entry in sorted(os.listdir(place)):
+        found = entries(place, name)
+        if set(found) - set(files):
+            raise Failed(f"delete: {name} holds a file that was not there before")
+        for entry in found:
             os.unlink(entry, dir_fd=place)  # a link itself, never what it points to; a directory is an error
         os.fsync(place)
     finally:
@@ -157,6 +191,8 @@ def prune(data):
     try:
         found = names(root)
         say(f"restore points: {len(found)}")
+        for name in found:
+            look(root, name)
         points = {}
         for name in found:
             points[name] = read(root, name)
@@ -172,7 +208,7 @@ def prune(data):
             say("nothing to delete")
         for name in order[:-KEEP]:
             step = "delete"
-            delete(root, name)
+            delete(root, name, points[name])
             size = sum(file.size for file in points[name].values())
             freed, deleted = freed + size, deleted + 1
             say(f"deleted {name} bytes={size}")
