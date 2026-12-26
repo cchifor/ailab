@@ -629,8 +629,18 @@ class Wildcards(unittest.TestCase):
         self.assertIn("\nset -u\n", sh)
 
     def test_smoke_probes_the_concrete_name(self):
-        src = (ROOT / "scripts/edge/smoke.py").read_text(encoding="utf-8")
-        self.assertIn("fqdn = render.probe_name(reg, name)", src)
+        import contextlib
+        import io
+        from unittest import mock
+        import smoke
+        asked = []
+
+        def check(vip, fqdn, *_, **__):
+            asked.append(fqdn)
+            return True, ""
+        with mock.patch.object(smoke, "check", check), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(smoke.main(["--host", SANDBOX]), 0)
+        self.assertEqual(asked, ["edge-smoke.c1.sandbox.chifor.me", "edge-smoke-unknown.chifor.me"])
         self.assertEqual(committed()["hosts"][SANDBOX]["smoke"], {"status_any": [404, 502]})
 
 
@@ -2429,8 +2439,9 @@ class EitherStateMayBeCommitted(unittest.TestCase):
             result = unittest.TestResult()
             with mock.patch.object(render, "REGISTRY", registry), mock.patch.object(render, "OUTPUT", out), \
                     mock.patch.object(render, "load", lambda *_: copy.deepcopy(reg)):
+                loader = unittest.TestLoader()  # its own: the shared one carries the -k of the command line
                 for case in (Rendering, AgentTier, SmokeRoles, RuntimeChecks):
-                    unittest.defaultTestLoader.loadTestsFromTestCase(case).run(result)
+                    loader.loadTestsFromTestCase(case).run(result)
         self.assertGreater(result.testsRun, 40)
         self.assertEqual([f"{t.id()}: {trace.strip().splitlines()[-1][:200]}" for t, trace in
                           [*result.failures, *result.errors]], [])

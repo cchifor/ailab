@@ -1,8 +1,8 @@
 # Runbook: the edge agent tier and the LAN-tier exclusion of the Proxmox hosts
 
-Status: **in force with the merge of ailab #2741** (owner approval OA3). Where this page is on `main`,
-the change is live. **The merge is the rollout**: Flux reconciles `main`, and the generated Caddyfile
-rolls the shared edge proxy. Before the merge come the owner's approval (OA3) and steps 1 and 2 below.
+Status: **comes with the merge of ailab #2741** (owner approval OA3). **The merge starts the rollout**:
+Flux reconciles `main`, and the generated Caddyfile rolls the shared edge proxy. The change is live when
+the reads of step 4 pass. Before the merge come the owner's approval (OA3) and steps 1 and 2 below.
 
 This is stage S20d of the VM-per-agent provider plan (relay repository,
 `docs/plans/2026-12-25-vm-provider/plan.md`, section A5 "Edge trust under SNAT"). The standard is
@@ -99,8 +99,10 @@ is never a maintenance-window bypass.
   these is one budget per host. What it costs: when one guest uses a budget up, the same calls of the host
   and of every other agent on it are refused (429), on Relay's agent API with a valid credential too, until
   the time window is over, or the pending requests are decided or expire. It gives nobody access.
-  To close it, for the addresses of the agent tier: limit by the credential, or give these addresses a
-  limit that fits a whole host. The proof belongs to the two services, once for each budget: one caller uses
+  To close it, for the addresses of the agent tier: a call with a valid credential is counted on that
+  credential and is not refused by the address's count. For the calls without a credential the two services
+  say what they count instead. A higher shared limit alone does not close it.
+  The proof belongs to the two services, once for each budget: one caller uses
   it up from an agent-tier address, then another caller at the same address (with its valid credential, where
   the call needs one) is served. This change touches none of these limits and does not make it worse: the
   hosts have the same address there without it.
@@ -112,10 +114,12 @@ is never a maintenance-window bypass.
 2. CI is green on the pull request, including the step "Edge registry, generated Caddyfile and
    proxy runtime fixture" of the `manifests` workflow (`render.py --check`, the unit tests and
    `scripts/tests/edge_runtime.py`, which loads the rendered configuration into the pinned Caddy)
-   and the `script-tests` workflow. When the pin table is on `main` before this change, `test_agent_pins`
-   is one of its tests; when it is not, the set of the three hosts is held by
-   `AgentTier.test_the_registry_as_committed`, which is part of this change. A red or skipped runtime
-   fixture is a stop: it is the only pre-merge proof that the proxy loads this configuration.
+   and the `script-tests` workflow. The pin table, `scripts/edge/agent_pins.py` and `test_agent_pins` come
+   with another part (#2739). When they are already on `main`, first bring `main` into this branch and wait
+   for CI on the new head; only then `test_agent_pins` is one of its tests. While they are not on `main`,
+   the set of the three hosts is held by `AgentTier.test_the_registry_as_committed`, which is part of this
+   change. A red or skipped runtime fixture is a stop: it is the only pre-merge proof that the proxy loads
+   this configuration.
 3. The edge is healthy now, from the workstation: `just edge-smoke` ends `all passed`, and
    `kubectl --context admin@ai -n edge get ds edge-proxy` shows every pod ready.
 4. Steps 1 and 2 are complete, with no row left "unresolved".
