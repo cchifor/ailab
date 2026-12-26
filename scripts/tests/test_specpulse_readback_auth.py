@@ -258,10 +258,10 @@ class AuthorizeTests(unittest.TestCase):
             self.assertEqual(got[-1], req)
             self.assertEqual(resp, b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nsuccess" + bytes(range(256)))
         # nothing listening behind it (rclone not started yet, or gone): the connection is closed, the forwarder lives on
-        dead = socket.create_server(("127.0.0.1", 0))
-        port = dead.getsockname()
-        dead.close()
-        srv2 = a.forward(("127.0.0.1", 0), port)
+        dead = socket.socket()
+        self.addCleanup(dead.close)
+        dead.bind(("127.0.0.1", 0))  # and does not listen; held until the end, so that no other test gets the port
+        srv2 = a.forward(("127.0.0.1", 0), dead.getsockname())
         self.addCleanup(srv2.close)
         for _ in range(2):
             with socket.create_connection(srv2.getsockname(), timeout=15) as c:
