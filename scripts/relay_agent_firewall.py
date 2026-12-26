@@ -449,6 +449,9 @@ def validate_inputs(inputs, nodes, gateways, *, incomplete=False) -> tuple[list[
             for agent in agent_nets:
                 if net.overlaps(agent):
                     errors.append(f"{key}[{i}] {net} overlaps the agent VNet {agent}")
+            node = KUBERNETES_NODES.get(str(net.network_address)) if net.prefixlen == 32 else None
+            if node:
+                errors.append(f"{key}[{i}]: {net} is a Kubernetes node ({node}), not a network of the hosts")
 
     peers = inputs.get("storage_peers")
     if "storage_peers" in unset:

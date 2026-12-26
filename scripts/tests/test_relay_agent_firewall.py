@@ -491,6 +491,8 @@ class Inputs(unittest.TestCase):
             "a corosync network over an agent VNet": with_("corosync_link_networks", ["172.31.240.0/20"]),
             "the whole internet as a link": with_("migration_networks", ["0.0.0.0/0"]),
             "a corosync network with a netmask": with_("corosync_link_networks", ["192.168.0.0/255.255.254.0"]),
+            "a Kubernetes node as a corosync network": with_("corosync_link_networks", ["192.168.0.41/32"]),
+            "a Kubernetes node as a migration network": with_("migration_networks", ["172.30.1.0/24", "192.168.0.52/32"]),
             "an IPv6 link": with_("migration_networks", ["fd00::/64"]),
             "no storage peer": with_("storage_peers", []),
             "a storage peer network": with_("storage_peers", [{"address": "172.30.9.0/24", "what": "x"}]),
@@ -664,9 +666,11 @@ class HostSide(unittest.TestCase):
         self.assertEqual(seen, 225)
 
     def test_a_set_that_would_hold_a_cidr_twice_is_refused(self):
-        # The one network that no list may leave out quietly: it is a node's own address.
+        # The checks of the inputs leave no way to it today. This is what holds when they miss one: a node's own address
+        # as a ring, which is an exclusion of the same set.
         inputs = {**FIXTURE_INPUTS, "corosync_link_networks": ["192.168.0.41/32"]}
-        with self.assertRaisesRegex(fw.FirewallError, r"192\.168\.0\.41/32 twice"):
+        with mock.patch.object(fw, "validate_inputs", return_value=([], [])), \
+                self.assertRaisesRegex(fw.FirewallError, r"192\.168\.0\.41/32 twice"):
             fixture_model(inputs=inputs)
 
     def test_names_fit_proxmox(self):

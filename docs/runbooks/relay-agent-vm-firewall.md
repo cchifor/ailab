@@ -106,8 +106,8 @@ the module. Run `plan`, `apply` and `destroy` through it and never with `tofu` a
 
 - It runs on **Linux** with `bash`, `tofu`, and `python3` with PyYAML. On a Windows machine that is its
   WSL distribution: a Windows program may ask the Windows certificate store and not read `SSL_CERT_DIR`.
-- The endpoint is `https://<ansible_host of the node in inventory/hosts.yml>:8006/`. The certificate names
-  that address; another name for the same host does not match.
+- The endpoint is `https://<ansible_host of the node in inventory/hosts.yml>:8006/`. The certificate has to
+  name that address; an endpoint that it does not name is refused, and so is `http`.
 - An `x509` error stops the command before the token is sent. It means that the host has another
   certificate than the one reported, or that something else answers. Find out which; if the hosts' CA was
   renewed, the automation reports the new one.
