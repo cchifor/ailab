@@ -70,7 +70,7 @@ Free static space: **none** (statics end at `.56`; the router DHCP pool starts a
 | ~~AI LLM LXCs~~ retired 2026-12-08 (ADR 0044); **`.45` / `.46` stay reserved until 2027-01-07** | .45 / .46 | 5002–5003 (gone) |
 | registry LXC (node3; the old CT 5004 on node1 was archived and destroyed 2026-11-22) | .36 | 5005 |
 | Edge ingress VIP (MetalLB pool `edge`, Caddy `edge-proxy`; WAN 443 forwarded here; `docs/standards/edge-ingress.md`) | .51 | — |
-| Cloud CI runner VMs (`cloud-ci-1..15` on **cloudlab** cloud1 ×5 / cloud2 ×3 / cloud3 ×7, all in service, `cloud-ci-6` included; opportunistic, offline at night by design; `../cloudlab/kubernetes/infra/ci-runners`, ailab `just cloud-runners`, ADR 0032) | .32 / .33 / .29 / .37 / .39 (cloud1) · .13 / .44 / .50 (cloud2) · .34 / .35 / .30 / .5 / .6 / .7 / .12 (cloud3) | 6101–6115 |
+| Cloud CI runner VMs (`cloud-ci-1..18` on **cloudlab** cloud1 ×5 / cloud2 ×6 / cloud3 ×7; on cloud2, `cloud-ci-9` is quarantined for bad RAM and `cloud-ci-18` is created stopped (2026-12-26, ADR 0032); opportunistic, offline at night by design; `../cloudlab/kubernetes/infra/ci-runners`, ailab `just cloud-runners`, ADR 0032) | .32 / .33 / .29 / .37 / .39 (cloud1) · .13 / .44 / .50 / .54 / .55 / .56 (cloud2) · .34 / .35 / .30 / .5 / .6 / .7 / .12 (cloud3) | 6101–6118 |
 | Cloud Windows 11 Pro VM `constantin-win-01` (**cloudlab** cloud3; RDP as `c4` with the `af/estate/cloudlab-win11` password, key-only SSH `ssh c4@192.168.0.38`; `../cloudlab/kubernetes/infra/windows-vm`) | .38 | 6201 |
 
 > **Renumbering a guest takes THREE edits**: the guest (netplan), the tofu variable, AND the Proxmox

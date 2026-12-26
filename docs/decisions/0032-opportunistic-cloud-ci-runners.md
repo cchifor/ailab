@@ -217,3 +217,42 @@ session 1 power-on; nothing changes before it.
 p95 > 1,300 s (+40 %, above the slowdown expected in point 1), or host CPU p99 > 85 %; or if the serving
 ratio falls below 95 %: single-stream decode tok/s with CI busy over the same probe with CI idle, taken at the
 plan's gate T7, which is its baseline.
+
+## Amendment 2026-12-26: cloud2 grows from two runners to five
+
+Owner order (2026-12-26): add runners on the cloud hosts, which sat mostly idle while about 80 jobs waited.
+cloud2 averaged under 4 % CPU. Its 7-day values: CPU p99 10 % of 128 threads, MemAvailable low 58.9 GiB
+with cloud-ci-10/11 at 24 GiB. So memory is its only limit. Sizes follow the 2026-12-21 CI capacity report
+(dev-worker-2, option 4). The VMs are in cloudlab #75 (two commits, both applied).
+
+1. **cloud-ci-16 (.54) and cloud-ci-17 (.55): new, 8 vCPU / 12 GiB, 300 GB on `local-nvme`.** The expected
+   cloud2 low is 58.9 - 2 x 12 = **~35 GiB**, which passes the 30 GiB gate.
+   - Each VM's RAM was scanned in the guest before the role ran: 8 parallel `memtester 1200M 1`, ~9.4 GiB
+     of 12. All 8 full loops passed with 0 failures on both VMs, and the kernel logged no error. Any failure
+     would have meant: stop, translate the address on the host, retire the page, and rescan.
+   - Both registered at 21:21Z and took jobs at once. A short canary (segfaults, EXT4 errors, failure rate)
+     follows before they count as in service.
+2. **cloud-ci-10 and cloud-ci-11 go from 24 to 12 GiB** at their next start. `reboot_after_update = false`,
+   so each shrink waits for the drained nightly power cycle. dev-worker-2 measured 74 workbricks `verify`
+   runs (2026-12-26): whole-VM peak p50 5.7 GiB, max 8.8.
+3. **Disks are 300 GB.** A workbricks run writes ~71 GB and grows used space by up to 44 GiB. The 200 GB
+   cloud disks peak at 91-94 %, at the runner cleanup's 92 % line. The module gained a per-runner
+   `rootfs_gb`. 16/17 were built at 200 and grown online; their filesystems follow at the next boot.
+4. **cloud-ci-18 (.56) is created stopped.** It starts (`started = true`, then scan, register, scrape
+   target) only after point 2 has taken effect. The low is then ~47 GiB.
+5. **cloud-ci-9 stays quarantined.** Its undo condition is still a clean memtest of cloud2. The bad cell
+   found on 2026-11-19 is retired at every boot, but no clean re-test has been recorded since.
+6. **More vCPU per runner was not chosen.** At capacity 1, a job is held inside the same 10 GiB cgroup, so
+   more cores would only run more compilers into that cap. Capacity > 1 stays unsafe: the hostexecutor
+   compose names collide.
+
+**The daytime pool:** 8 ailab + 5 cloud1 + 4 cloud2 + 7 cloud3 = **24**, and 25 once cloud-ci-18 runs.
+
+**Gates (cloud2), after two busy days:**
+- host MemAvailable never below 30 GiB;
+- host CPU p99 < 50 %;
+- in-guest write latency p99 < 15 ms;
+- no segfault or EXT4 error on the cloud2 runners;
+- cloud-llm-3 / cloud-exec-2 unaffected.
+
+Roll back one runner with `started = false`.
