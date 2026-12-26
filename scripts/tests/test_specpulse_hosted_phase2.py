@@ -28,17 +28,21 @@ import test_specpulse_hosted_identity as base  # noqa: E402  (a module import: i
 
 ROOT = base.REPO / "kubernetes/apps/specpulse-hosted"
 LAYERS = ("identity", "identity-dump", "data", "install", "app")
-# The standalone's build: SpecPulse main 993cb0d5, digest prefix b437c5ec (cchifor/specpulse#208, #219, #207, #196, #222
+# The release that can hold a workspace on PostgreSQL (cchifor/specpulse#168), the same digest as the Jobs of the move
+# (apps/specpulse-hosted-move). Before it: SpecPulse main 993cb0d5, digest prefix b437c5ec (cchifor/specpulse#208, #219, #207, #196, #222
 # and #199 to #202; workspace migrations to 0038, the only new one, and identity migrations to 0002, as before).
 # The install Job keeps its original digest, 1a3ff73e (the build of specpulse commit 00da414).
 # It is force-replaced on any template edit, so a new digest would re-run the
 # one-time installer. A re-run is a new Job name (docs/runbooks/specpulse-hosted.md, "Updating the image").
 IMAGE = ("registry.chifor.me/specpulse/specpulse@sha256:"
-         "b437c5eceaacda2c870e4fb78b5edea057e810d38c38ec002a5aa27a6620a04a")
+         "IMAGE_PIN_PLACEHOLDER")
 INSTALL_IMAGE = ("registry.chifor.me/specpulse/specpulse@sha256:"
                  "1a3ff73e93835d299431b24d44b477b6fb86c03f1c5d3b5831a4651bbe94b542")
 MODE_0440 = 0o440
 KEYS, INSTALL, GOOGLE = "specpulse-hosted-keys", "specpulse-hosted-install", "specpulse-hosted-google"
+# The one value that `web` reads by reference: the id of the workspace that moves to PostgreSQL. No credential, but not written
+# out, since the repository's mirror is public.
+WORKSPACE_ID = {"name": "SP_WORKSPACE_A", "valueFrom": {"secretKeyRef": {"name": KEYS, "key": "workspace-a"}}}
 MCP = "specpulse-hosted-metrics-mcp"  # 2026-12-23: the Metrics MCP keyring, the web container only
 # Exact Secret -> container mappings (Secret, key, file under /run/secrets), as the stack
 # (compose.hosted.yaml at cchifor/specpulse 00da4143) gives each role.
@@ -194,7 +198,7 @@ def secret_problems(pod_spec):
         if c.get("envFrom"):
             problems.append(f"{c['name']}: envFrom")
         for env in c.get("env", []):
-            if "valueFrom" in env:
+            if "valueFrom" in env and (c["name"], env) != ("web", WORKSPACE_ID):
                 problems.append(f"{c['name']}: env {env['name']} reads a reference")
         for m in c.get("volumeMounts", []):
             if m["name"] in projected:
@@ -389,6 +393,8 @@ class Phase2(unittest.TestCase):
         env = mutated(lambda s: s["containers"][0].setdefault("env", []).append(
             {"name": "ROOT", "valueFrom": {"secretKeyRef": {"name": KEYS, "key": "root"}}}))
         self.assertTrue(secret_problems(env))
+        ids = mutated(lambda s: s["containers"][1].setdefault("env", []).append(WORKSPACE_ID))
+        self.assertTrue(secret_problems(ids))  # web alone
         plain = mutated(lambda s: s["volumes"].append({"name": "p", "secret": {"secretName": KEYS}}))
         self.assertTrue(secret_problems(plain))
         init = mutated(lambda s: s["initContainers"][0].setdefault("volumeMounts", []).append(

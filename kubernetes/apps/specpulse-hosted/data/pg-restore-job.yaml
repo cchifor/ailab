@@ -86,6 +86,15 @@ spec:
                 if [ "$tries" -ge 30 ]; then echo "FATAL: no database ${PGDATABASE} after 5 minutes"; exit 1; fi
                 sleep 10
               done
+              # The right to connect, from the owner and before the load, so that a failure here loads nothing. The load
+              # brings no rights (--no-privileges). The application's `migrate` gives the roles every other right, and
+              # never this one to a database that names its workspace, which the dump of a moved workspace does: there it
+              # is the hosting side's to give. Without it the site cannot open the restored database.
+              for role in $CONNECT_ROLES; do
+                printf '%s\n' 'GRANT CONNECT ON DATABASE :"db" TO :"role";' \
+                  | psql -X -q -v ON_ERROR_STOP=1 -v db="$PGDATABASE" -v role="$role" > /dev/null 2>&1 \
+                  || { echo "FATAL: ${role} did not get the right to connect to ${PGDATABASE}, nothing was loaded"; exit 1; }
+              done
               # One transaction and no --clean: an error anywhere loads nothing, and a database that holds these tables
               # already is an error. PostgreSQL's messages can quote a row, and this log is collected: none of their
               # lines is shown, only how many hold each of four phrases.
@@ -98,11 +107,15 @@ spec:
                 echo "FATAL: the restore failed, nothing was loaded"
                 exit 1
               fi
+              echo "CONNECT on ${PGDATABASE}: ${CONNECT_ROLES}"
               echo "LOAD_OK ${DUMP}/${FROM}.dump into ${PGDATABASE}"
           env:
             - { name: DUMP, value: "" } # the time of a complete dump, set by the restore's pull request
             - { name: FROM, value: workspace_a } # the database that the application used, so the file with that name
             - { name: PGDATABASE, value: workspace_a_r1 } # the new one, as in the object above
+            # Every role that connects to the workspace's database: the application's, and each that the site's `migrate`
+            # names with the kind `connect`. Never one of the kind `server`, which gets nothing. A test compares them.
+            - { name: CONNECT_ROLES, value: "specpulse_app cnpg_metrics_exporter" }
             - { name: PGHOST, value: sp-data-pg-rw.specpulse-hosted.svc.cluster.local }
             - name: PGUSER # the owner, so everything it loads is the owner's
               valueFrom: { secretKeyRef: { name: sp-data-pg-app, key: username } }

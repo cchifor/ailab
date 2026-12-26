@@ -394,6 +394,33 @@ class DataServer(unittest.TestCase):
         self.assertEqual([got[k] for k in ("PGHOST", "PGUSER", "PGPASSWORD")],
                          [want[k] for k in ("PGHOST", "PGUSER", "PGPASSWORD")])
 
+    def test_the_restore_gives_the_right_to_connect_which_migrate_never_gives(self):
+        """`migrate` gives a database that names its workspace every right but CONNECT, so the restore names every role
+        that connects: the application's, and each that `migrate` is told of with the kind `connect`. None of `server`."""
+        box = self.restore[1]["spec"]["template"]["spec"]["containers"][0]
+        roles = next(e["value"] for e in box["env"] if e["name"] == "CONNECT_ROLES").split()
+        self.assertEqual(sorted(set(roles)), sorted(roles))
+        managed = find(self.objs, "Cluster", "sp-data-pg")["spec"]["managed"]["roles"]
+        self.assertEqual([r["name"] for r in managed], roles[:1])  # the application's role, which the server makes
+        owner = find(self.objs, "Cluster", "sp-data-pg")["spec"]["bootstrap"]["initdb"]["owner"]
+        self.assertNotIn(owner, roles)  # the owner has every right already
+        # Whoever runs `migrate` on this server names the roles with their kinds: the site, once it has switched, and the
+        # Jobs of the move while they are there.
+        pods = [d["spec"]["template"]["spec"] for d in self.all if d["kind"] == "Deployment"]
+        move = base.REPO / "kubernetes/apps/specpulse-hosted-move"
+        pods += [base.load(p)[0]["spec"]["template"]["spec"] for p in sorted(move.glob("*-job.yaml"))]
+        told = []
+        for pod in pods:
+            for c in [*pod.get("initContainers", []), *pod["containers"]]:
+                args, env = c.get("args") or [], {e["name"]: e.get("value") for e in c.get("env") or []}
+                pairs = [args[i + 1] for i, a in enumerate(args[:-1]) if a == "--access"]
+                if env.get("APPLICATION_ROLE"):
+                    pairs += [f"{env['APPLICATION_ROLE']}=application", *(env.get("OTHER_ROLES") or "").split()]
+                if pairs:
+                    told.append(sorted(p.partition("=")[0] for p in pairs if p.partition("=")[2] != "server"))
+        for names in told:
+            self.assertEqual(names, sorted(roles))
+
     # --- alerts ------------------------------------------------------------------------------------------------
     def test_the_alerts_name_this_server_s_objects(self):
         rules = {r["alert"]: r["expr"] for name in ("backup-rules.yaml", "ha-rules.yaml") for d in base.load(MONITORING / name)
@@ -507,7 +534,12 @@ class DumpScript(unittest.TestCase):
 class RestoreScript(unittest.TestCase):
     """The staged Job's own script, on a temporary directory. psql and pg_restore are stand-ins, sha256sum is real."""
 
-    STUBS = {"psql": '[ -z "$NODB" ]', "sleep": "true", "pg_restore": """
+    STUBS = {"sleep": "true", "psql": """
+        [ -z "$NODB" ] || exit 1
+        case " $* " in *" role="*) ;; *) exit 0 ;; esac
+        [ ! -e "$ROOT/loaded" ] || { echo "a grant after the load" >> "$ROOT/granted"; exit 0; }
+        { cat; printf '%s\\n' "$*"; } >> "$ROOT/granted"
+        case " $* " in *" role=$NOROLE "*) echo 'ERROR:  role "secret" does not exist' >&2; exit 3 ;; esac""", "pg_restore": """
         printf '%s\\n' "$*" > "$ROOT/loaded"
         [ -z "$ERROR" ] || { printf '%s\\n' "$ERROR" >&2; exit 1; }"""}
 
@@ -531,7 +563,7 @@ class RestoreScript(unittest.TestCase):
 
     def run_restore(self, **env):
         env = {**self.env, "PATH": f"{self.root}/bin:{os.environ['PATH']}", "ROOT": str(self.root), "NODB": "", "ERROR": "",
-               "DUMP": self.dump.name, **env}
+               "NOROLE": "", "DUMP": self.dump.name, **env}
         done = subprocess.run(["bash", "-c", self.script], env=env, text=True, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60, check=False)
         return done.returncode, done.stdout
@@ -550,6 +582,24 @@ class RestoreScript(unittest.TestCase):
         self.assertEqual((self.root / "loaded").read_text(encoding="utf-8").split(), [
             "--no-owner", "--no-privileges", "--single-transaction", "--exit-on-error", "-d", "workspace_a_r1",
             "workspace_a.dump"])  # no --clean
+
+    def test_the_roles_get_the_right_to_connect_from_the_owner_before_the_load(self):
+        code, out = self.run_restore()
+        self.assertEqual(code, 0, out)
+        said = 'GRANT CONNECT ON DATABASE :"db" TO :"role";'
+        options = "-X -q -v ON_ERROR_STOP=1 -v db=workspace_a_r1 -v role="
+        self.assertEqual((self.root / "granted").read_text(encoding="utf-8").splitlines(), [
+            said, options + "specpulse_app", said, options + "cnpg_metrics_exporter"])  # each role alone, none after the load
+        self.assertEqual(out.splitlines()[-2:], [
+            "CONNECT on workspace_a_r1: specpulse_app cnpg_metrics_exporter",
+            "LOAD_OK 20260131T200000Z/workspace_a.dump into workspace_a_r1"])
+
+    def test_a_role_that_cannot_get_the_right_stops_the_restore_before_the_load(self):
+        out = self.refused("FATAL: cnpg_metrics_exporter did not get the right to connect to workspace_a_r1, nothing was loaded",
+                           NOROLE="cnpg_metrics_exporter")
+        self.assertFalse((self.root / "loaded").exists())
+        self.assertNotIn("secret", out)  # no line of PostgreSQL's
+        self.assertNotIn("CONNECT on", out)
 
     def test_nothing_is_loaded_without_a_chosen_complete_and_undamaged_dump(self):
         self.refused("FATAL: DUMP must name one dump", DUMP="")  # as the file stands in Git
