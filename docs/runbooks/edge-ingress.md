@@ -22,7 +22,8 @@ delivers; until then the step does not exist yet.
 ## Credentials
 
 - **UniFi API key**: `UNIFI_API_KEY`, else the scoped OpenBao login `home-net-unifi`, which reads path
-  `af/estate/unifi`, field `api_token`, and nothing else (`scripts/edge/unifi_key.py`;
+  `af/estate/unifi`, field `api_token`; its one other grant is the guest Wi-Fi passphrase's copy,
+  `af/estate/unifi-guest-wifi`, read and update (`scripts/edge/unifi_key.py`;
   `docs/runbooks/openbao-estate-credentials.md`, "The UniFi key from the workstation"; never the breakglass
   token). Offline, `sops -d` the estate seeds (from P3). Never print it.
 - **Cloudflare token**: as for the module (`kubernetes/infra/cloudflare/README.md`).

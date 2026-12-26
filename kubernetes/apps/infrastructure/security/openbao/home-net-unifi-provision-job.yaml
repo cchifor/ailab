@@ -1,18 +1,28 @@
 # The OpenBao side of the workstation's scoped UniFi key reader (owner decision 2026-12-26). The workstation
 # session that manages the home network used to read the breakglass token for every UniFi controller call; it
-# now logs in with this role instead. This Job owns two vault objects WHOLE, the raft-snapshot / sp-identity-dump
+# now logs in with this role instead. This Job owns three vault objects WHOLE, the raft-snapshot / sp-identity-dump
 # shape, and creates no KV document and no token:
 #   * policy home-net-unifi-read       `read` on af/data/estate/unifi and nothing else: no metadata, no list, no
 #                                      write, no other estate path, no sys/, no token lookup (the role drops
 #                                      `default`).
+#   * policy home-net-unifi-guest-wifi `read` and `update` on af/data/estate/unifi-guest-wifi and nothing else
+#                                      (owner decision 2026-12-26: the session that sets the guest Wi-Fi
+#                                      passphrase on the controller keeps this copy current). `update` without
+#                                      `create` rewrites the document that exists and cannot make one; no
+#                                      `patch`, `delete`, `list` or metadata, so no version is deleted, destroyed
+#                                      or listed. `read` exposes nothing new: the UniFi key already reads the same
+#                                      passphrase from the controller.
 #   * k8s-auth role home-net-unifi     ServiceAccount home-net-unifi of namespace openbao-clients only
 #                                      (openbao-clients.yaml), audience openbao-home-net-unifi only, a 15-minute
-#                                      BATCH token (not renewable, cannot make child tokens), no default policy.
+#                                      BATCH token (not renewable, cannot make child tokens), no default policy,
+#                                      both policies.
 # The login (scripts/edge/unifi_key.py): the workstation mints `kubectl --context admin@ai -n openbao-clients
 # create token home-net-unifi --duration=10m --audience=openbao-home-net-unifi`, posts it to auth/kubernetes/login
 # over the LAN NodePort (openbao-lan.yaml) and reads af/data/estate/unifi, field api_token. The JWT, the vault token
-# and the key stay in that process's memory. docs/runbooks/openbao-estate-credentials.md, "The UniFi key from the
-# workstation", has the commands, the lifetimes and how to cut it off.
+# and the key stay in that process's memory. `unifi_key.py put-guest-wifi` writes the guest passphrase with the
+# same login: a check-and-set on the version it read, every other field written back unchanged.
+# docs/runbooks/openbao-estate-credentials.md, "The UniFi key from the workstation", has the commands, the lifetimes
+# and how to cut it off.
 #
 # A KV grant is per path, not per field. af/estate/unifi holds ONE field, api_token (the estate Job's MATRIX and
 # docs/runbooks/openbao-estate-credentials.md); a second field added there would reach this reader too, so
@@ -20,13 +30,14 @@
 #
 # Tested in scripts/tests/test-home-net-unifi-provision.sh under this Job's image against a real `bao server
 # -dev`: create, idempotent re-run, least privilege, a login through a stand-in TokenReview (right identity in,
-# another ServiceAccount, namespace or audience out), role drift cleared, policy drift refused.
+# another ServiceAccount, namespace or audience out), role drift cleared, drift of either policy refused before
+# anything is written.
 #
 # AUTH: the openbao-breakglass-token Secret, as for the sibling provision Jobs (the scoped provisioner token cannot
 # write policies or auth roles). `optional: false` so an absent Secret turns this Job red.
 #
-# OWNERSHIP: git owns the policy and the role whole. A hand change to the role is reverted on the next run; a policy
-# that matches no reviewed form is refused before anything is written. Removing this file does not undo its writes.
+# OWNERSHIP: git owns both policies and the role whole. A hand change to the role is reverted on the next run; a
+# policy that matches no reviewed form is refused before anything is written. Removing this file does not undo its writes.
 # The fastest cut-off needs no vault write: revert openbao-clients.yaml's ServiceAccount; Flux prunes it, and every
 # token minted for it stops passing TokenReview.
 apiVersion: v1
@@ -45,6 +56,7 @@ data:
     set -eu
 
     POLICY=home-net-unifi-read
+    WIFI_POLICY=home-net-unifi-guest-wifi
     ROLE=home-net-unifi
     SA=home-net-unifi
     NS=openbao-clients
@@ -56,9 +68,9 @@ data:
       exit 1
     }
 
-    # ---- 1. Drift guard, BEFORE anything is written --------------------------------------------------
-    # THE MAINTENANCE RULE (relay-budget-provision-job.yaml's): when the heredoc in section 2 changes, set
-    # DESIRED to the new normalised form AND BASELINE to the outgoing DESIRED, in the same change.
+    # ---- 1. Drift guard for BOTH policies, BEFORE anything is written --------------------------------
+    # THE MAINTENANCE RULE (relay-budget-provision-job.yaml's): when a heredoc in section 2 changes, set its
+    # *DESIRED to the new normalised form AND its *BASELINE to the outgoing *DESIRED, in the same change.
     normalise() {
       sed -e 's/^[[:space:]]*#.*$//' | tr -d '[:space:]'
     }
@@ -69,50 +81,70 @@ data:
     }
     BASELINE='path"af/data/estate/unifi"{capabilities=["read"]}'
     DESIRED="$BASELINE"
+    # New with this policy (2026-12-26): nothing wrote it before, so its one reviewed form is the desired one.
+    WIFI_BASELINE='path"af/data/estate/unifi-guest-wifi"{capabilities=["read","update"]}'
+    WIFI_DESIRED="$WIFI_BASELINE"
+    # An unreadable policy must not look like an absent one: absence comes from the policy LIST, and once a
+    # policy is known to exist its read must succeed or the Job stops. Both are checked before either is
+    # written, so a refusal leaves both policies and the role exactly as they were.
     POLICY_LIST="$(bao policy list -format=json)" || {
       echo "cannot list policies; aborting rather than writing blind" >&2
       exit 1
     }
-    if echo "$POLICY_LIST" | grep -q "\"${POLICY}\""; then
-      prev="$(bao policy read "$POLICY")" || {
-        echo "policy $POLICY exists but could not be read; aborting rather than writing blind" >&2
-        exit 1
-      }
-      echo "--- existing policy $POLICY (replaced below; kept here as the audit trail) ---"
-      echo "$prev"
-      echo "--- end existing policy ---"
-      prev_norm="$(printf '%s\n' "$prev" | normalise)"
-      if [ "$prev_norm" != "$BASELINE" ] && [ "$prev_norm" != "$DESIRED" ]; then
-        echo "REFUSING: policy $POLICY does not match the reviewed baseline or the desired document." >&2
-        echo "Something changed it outside git. Reconcile home-net-unifi-provision-job.yaml with the policy" >&2
-        echo "printed above before letting this Job run again. Nothing was written." >&2
-        exit 1
+    guard() { # <policy> <baseline> <desired>
+      if echo "$POLICY_LIST" | grep -q "\"$1\""; then
+        prev="$(bao policy read "$1")" || {
+          echo "policy $1 exists but could not be read; aborting rather than writing blind" >&2
+          exit 1
+        }
+        echo "--- existing policy $1 (replaced below; kept here as the audit trail) ---"
+        echo "$prev"
+        echo "--- end existing policy ---"
+        prev_norm="$(printf '%s\n' "$prev" | normalise)"
+        if [ "$prev_norm" != "$2" ] && [ "$prev_norm" != "$3" ]; then
+          echo "REFUSING: policy $1 does not match the reviewed baseline or the desired document." >&2
+          echo "Something changed it outside git. Reconcile home-net-unifi-provision-job.yaml with the policy" >&2
+          echo "printed above before letting this Job run again. Nothing was written." >&2
+          exit 1
+        fi
+        echo "policy $1 matches a reviewed form; safe to replace"
+      else
+        echo "policy $1 absent (fresh vault, or first run); creating it"
       fi
-      echo "policy $POLICY matches a reviewed form; safe to replace"
-    else
-      echo "policy $POLICY absent (fresh vault, or first run); creating it"
-    fi
+    }
+    guard "$POLICY" "$BASELINE" "$DESIRED"
+    guard "$WIFI_POLICY" "$WIFI_BASELINE" "$WIFI_DESIRED"
 
-    # ---- 2. The policy: one read on one KV v2 data path ------------------------------------------------
+    # ---- 2. The policies: each on one KV v2 data path ----------------------------------------------
+    # The API key: read. The guest Wi-Fi document: read and update, so a check-and-set rewrite of the
+    # document that exists; no create, patch, delete, list or metadata.
     bao policy write "$POLICY" - <<'EOF'
     path "af/data/estate/unifi" { capabilities = ["read"] }
+    EOF
+    bao policy write "$WIFI_POLICY" - <<'EOF'
+    path "af/data/estate/unifi-guest-wifi" { capabilities = ["read", "update"] }
     EOF
     [ "$(bao policy read "$POLICY" | normalise)" = "$DESIRED" ] || {
       echo "policy $POLICY does not equal its desired form after writing; aborting" >&2
       exit 1
     }
-    echo "policy $POLICY written and verified"
+    [ "$(bao policy read "$WIFI_POLICY" | normalise)" = "$WIFI_DESIRED" ] || {
+      echo "policy $WIFI_POLICY does not equal its desired form after writing; aborting" >&2
+      exit 1
+    }
+    echo "policies $POLICY and $WIFI_POLICY written and verified"
 
     # ---- 3. The role, WRITTEN and OWNED WHOLE -------------------------------------------------------
     # A role write is an UPDATE that keeps every omitted field, so every deciding field is written, the empty
-    # ones included, then read back from one whitespace-free JSON document.
+    # ones included, then read back from one whitespace-free JSON document. The policies go in sorted order,
+    # the order the token store gives a login's token, so the role and the token read back alike.
     bao write "$R" \
       bound_service_account_names="$SA" \
       bound_service_account_namespaces="$NS" \
       bound_service_account_namespace_selector="" \
       audience="$AUD" \
       token_bound_cidrs="" \
-      token_policies="$POLICY" \
+      token_policies="$WIFI_POLICY,$POLICY" \
       token_ttl=15m \
       token_max_ttl=15m \
       token_explicit_max_ttl=0 \
@@ -125,7 +157,7 @@ data:
       echo "cannot read back $R; aborting" >&2
       exit 1
     }
-    for want in "\"token_policies\":[\"$POLICY\"]" "\"bound_service_account_names\":[\"$SA\"]" \
+    for want in "\"token_policies\":[\"$WIFI_POLICY\",\"$POLICY\"]" "\"bound_service_account_names\":[\"$SA\"]" \
       "\"bound_service_account_namespaces\":[\"$NS\"]" '"bound_service_account_namespace_selector":""' \
       "\"audience\":\"$AUD\"" '"token_bound_cidrs":[]' '"token_ttl":900' '"token_max_ttl":900' \
       '"token_explicit_max_ttl":0' '"token_period":0' '"token_num_uses":0' '"token_type":"batch"' \
@@ -135,7 +167,8 @@ data:
         exit 1
       }
     done
-    echo "role $ROLE written: $SA@$NS, audience $AUD, carries $POLICY (15-minute batch token, no default policy)"
+    echo "role $ROLE written: $SA@$NS, audience $AUD, carries $WIFI_POLICY and $POLICY" \
+      "(15-minute batch token, no default policy)"
     echo "home-net-unifi provisioning complete"
 ---
 apiVersion: batch/v1

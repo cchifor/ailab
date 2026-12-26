@@ -148,9 +148,10 @@ naming this one. Two readers with one name need an entry each, as
 - **`openbao-raft-snapshot-provision`** (same directory, `raft-snapshot-provision-job.yaml`) — owns policy and k8s-auth
   role `openbao-snapshot`, with which the nightly CronJob saves a raft snapshot. Breakglass token, `optional: false`, as
   for the provision Jobs below.
-- **`openbao-home-net-unifi-provision`** (same directory, `home-net-unifi-provision-job.yaml`) — owns policy
-  `home-net-unifi-read` and k8s-auth role `home-net-unifi`: the workstation's read of `af/estate/unifi` through
-  ServiceAccount `openbao-clients/home-net-unifi` (owner decision 2026-12-26). No KV document, no token.
+- **`openbao-home-net-unifi-provision`** (same directory, `home-net-unifi-provision-job.yaml`) — owns policies
+  `home-net-unifi-read` and `home-net-unifi-guest-wifi` and k8s-auth role `home-net-unifi`: the workstation's read
+  of `af/estate/unifi` and its read and update of `af/estate/unifi-guest-wifi` (the guest Wi-Fi passphrase's copy)
+  through ServiceAccount `openbao-clients/home-net-unifi` (owner decisions 2026-12-26). No KV document, no token.
 - **`openbao-relay-budget-provision`** (same directory, `relay-budget-provision-job.yaml`) — owns policies and k8s-auth
   roles `af-app-relay-budget` and `af-app-router-budget`, the readers of `af/relay-budget/*`. No KV document.
 - **`openbao-relay-image-signing-provision`** (same directory, `relay-image-signing-provision-job.yaml`) — owns the two

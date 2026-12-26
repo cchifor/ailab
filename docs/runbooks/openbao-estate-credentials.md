@@ -62,6 +62,7 @@ Mount `af` (KV v2), prefix `estate/`, one path per system:
 | `af/estate/cloudlab-win11` | `admin_user`, `admin_password`, `product_key`, `bitlocker_recovery_password`, `bitlocker_recovery_id` | password generated 2026-09-30; `product_key` (the Windows 11 Pro retail key installed on the VM) from the operator's `win.license` file, added the same day for the cloudlab Windows 11 Pro VM `constantin-win-01` (`192.168.0.38`, vmid 6201 on cloud3; `../cloudlab/kubernetes/infra/windows-vm`) — this seed is its ORIGIN, not a copy | **the live Windows account `c4`** (RDP login, local Administrators; the password is set to never expire). `cloudlab/scripts/windows-setup-iso.py` reads it from here at build time into the setup ISO, which is deleted after the install. Rotating = change it in the guest (`Set-LocalUser c4 -Password …`, over the key-only SSH path) AND here, same change — the Job writes only the vault, so a guest-only change leaves this copy stale. `product_key`: no other home in git; the guest holds it installed (`SoftwareLicensingService`). `bitlocker_recovery_*`: the C: RecoveryPassword protector (the VM is sealed to a Proxmox vTPM - a restore without `tpmstate0` or a firmware change asks for it at boot); written by `cloudlab/scripts/windows-bitlocker.py`, which escrows BEFORE enabling protection. A rebuild or protector rotation changes it: re-run that script AND update this seed in the same change, or seed-wins reverts the vault to the dead value |
 | `af/estate/strive-fleet` | `apply_client_secret`, `plan_client_secret` | generated 2026-12-04 (32 random bytes, hex, in memory) for the platform's fleet App upgrade (platform `docs/specs/fleet-app-upgrade`, T09); this seed is their ORIGIN | **their argon2id hashes**, in the platform repo's `deploy/secrets/ailab/strive-gatekeeper/gatekeeper-secrets.enc.yaml` (`stringData.service-registry`, clients `svc-fleet-plan` / `svc-fleet-apply`). Rotating = a new secret here AND a new hash there AND `gatekeeper.serviceRegistry.checksum`, which is a Gatekeeper-rolling change (platform runbook `fleet-app-upgrade.md`, "Rollout, rotation and emergency disablement"). Owner-only on purpose: decision D1 keeps the apply secret off every worker, and the plan secret stays here too because no worker can reach Gatekeeper's `/auth/token` (its IngressRoute does not expose it; the worker grant excludes `strive-gatekeeper`). Consumer: the owner-op host only, injected into `FLEET_PLAN_CLIENT_SECRET` / `FLEET_APPLY_CLIENT_SECRET` of the platform's `scripts/ops/fleet-app-upgrade.py` through the ceremony below or `sops -d` of this seed. Each mint of the apply client fires `GatekeeperFleetApplyTokenMinted` (`strive-edge-rules.yaml`) |
 | `af/estate/unifi` | `api_token` | hand-placed in the vault 2026-09-08 (a UniFi Network API key on the Cloud Key at `192.168.1.152`); seeded from 2026-10-27 so a vault wipe no longer loses it (ADR 0040) | **the UniFi controller itself** (the key is created and revoked in UniFi OS, Settings → Control Plane → Integrations). Read by `scripts/edge/gateway.py` (`just edge-gateway-plan/apply`): `UNIFI_API_KEY`, else this path through the scoped login `home-net-unifi` (policy `home-net-unifi-read`, owner decision 2026-12-26; "The UniFi key from the workstation" below), else `sops -d` of this seed file (offline, when OpenBao or the cluster is down). Never with the breakglass token. A second field added here would reach that login too (a grant is per path): `scripts/tests/test_openbao_home_net_unifi.py` holds this path to `api_token` alone. Rotating = create the new key in UniFi, update this seed, then revoke the old key — the Job writes only the vault |
+| `af/estate/unifi-guest-wifi` | `ssid`, `network`, `vlan`, `passphrase` | written 2026-12-25 by the home-network session when it made the guest SSID `Casa Chifor Guest` (before the scoped login existed); the field names are as that write made them, and `unifi_key.py put-guest-wifi` prints the live names before it writes | **the UniFi controller itself**: the guest WLAN's passphrase lives there, and this is the copy to hand out. NOT seeded (no SOPS file, not in the estate Job's MATRIX): a vault wipe loses the copy, never the controller's value. Kept current by `python scripts/edge/unifi_key.py put-guest-wifi` through the scoped login `home-net-unifi` (policy `home-net-unifi-guest-wifi`, `read` and `update` on this path alone; owner decision 2026-12-26; "The UniFi key from the workstation" below). Never with the breakglass token. Rotating = set the new passphrase on the controller, then `put-guest-wifi` |
 | `af/estate/llm-router-sessions` | `session_key` | generated 2026-12-18 inside OpenBao (`sys/tools/random`, 32 bytes as 64 hex digits), never on a disk or in a transcript; this seed is its ESCROW (owner decision 2026-12-18), the first write was the live path ([llm-router-session-key.md](llm-router-session-key.md)) | `af/llm-router/claude-sessions` field `session_key`, projected by ESO into Secret `llm-router/llm-router-sessions` key `session-key` for the router (ailab #2437). The estate Job restores only `af/estate/*`: after a wipe, copy it back to the live path (same page). Rotation must change both and re-encrypt the seed in one change |
 
 **Verified-and-REJECTED candidates (2026-09-10, ADR 0021).** Every `*.sops.yaml` in the repo (57
@@ -193,12 +194,17 @@ with the breakglass token**. What it holds:
 |---|---|---|
 | ServiceAccount `openbao-clients/home-net-unifi` (`openbao-clients.yaml`) | the identity; no RBAC, nothing runs in the namespace | until removed from git |
 | its token, minted by `kubectl --context admin@ai create token` for the audience `openbao-home-net-unifi` | the login credential; useless for any other OpenBao role and for the Kubernetes API | **10 minutes** (the API's minimum) |
-| the login's OpenBao token | a **batch** token: not renewable, no child tokens, no `default` policy; its only policy is `home-net-unifi-read` | **15 minutes** (`token_ttl` = `token_max_ttl`) |
+| the login's OpenBao token | a **batch** token: not renewable, no child tokens, no `default` policy; its policies are `home-net-unifi-read` and `home-net-unifi-guest-wifi`, no other | **15 minutes** (`token_ttl` = `token_max_ttl`) |
 
 `home-net-unifi-read` is `read` on `af/data/estate/unifi`. Nothing else: no metadata, no list, no
-write, no other path, no `sys/`, not even a lookup of its own token. The policy and the k8s-auth
+write, no other path, no `sys/`, not even a lookup of its own token. `home-net-unifi-guest-wifi`
+(owner decision 2026-12-26) is `read` and `update` on `af/data/estate/unifi-guest-wifi`, the copy
+of the guest Wi-Fi passphrase: it rewrites that one document and cannot create it or any other,
+patch, delete, destroy, undelete, list or touch its metadata. Its `read` shows nothing new: the
+UniFi key already reads the same passphrase from the controller. Both policies and the k8s-auth
 role `home-net-unifi` are owned by `home-net-unifi-provision-job.yaml` (Flux, daily); nobody writes
-them by hand.
+them by hand. A policy change lands when that Job next runs (it re-runs once a day, when the
+finished Job is reaped), so `check` fails until then.
 
 **The login, stdin only.** Each credential passes on a pipe or stays in memory, never on a command
 line, in a file or in the transcript; print names and lengths, never a value:
@@ -207,7 +213,18 @@ line, in a file or in the transcript; print names and lengths, never a value:
 python scripts/edge/unifi_key.py check            # after a merge or a change: names, lengths, HTTP statuses
 just edge-gateway-plan                            # gateway.py logs in on its own (UNIFI_API_KEY still wins)
 python scripts/edge/unifi_key.py run -- CMD ...   # any other tool: UNIFI_API_KEY in CMD's environment only
+python scripts/edge/unifi_key.py put-guest-wifi --dry-run   # the guest document's field names, nothing written
+<passphrase on stdin> | python scripts/edge/unifi_key.py put-guest-wifi   # or no pipe: a prompt that does not echo
 ```
+
+**`put-guest-wifi`** keeps the guest passphrase's copy current after the passphrase changes on the
+controller. It reads `af/estate/unifi-guest-wifi` and prints its version and field NAMES; it writes
+the one field whose name holds `passphrase`, `password` or `psk` (another count refuses: name it
+with `--field NAME`, which must already exist), writes every other field back as it read it, as a
+**check-and-set on the version it read** (a writer in between makes OpenBao refuse it), then reads
+the document back and compares: version one higher, the passphrase field the new value, every other
+field unchanged. It prints booleans, never a value; the passphrase comes from stdin (one line, 8 to
+63 printable ASCII characters) or a prompt, never from argv. The same value again writes nothing.
 
 The same login by hand, on a host with the `bao` CLI (the name is not in the LAN DNS, so the
 address is an IP and the TLS name is set; `jwt=-` reads the token from stdin):
@@ -221,13 +238,16 @@ BAO_TOKEN="$(kubectl --context admin@ai -n openbao-clients create token home-net
   bao kv get -mount=af -field=api_token estate/unifi | <consumer>
 ```
 
-`check` changes nothing in the vault. It expects: policies `[home-net-unifi-read]`, a batch token,
-not renewable, 900 s, identity `home-net-unifi@openbao-clients`. If the login's token is not a
-batch token with `home-net-unifi-read` alone, the check stops there and nothing more is sent: such
-a token might be able to write or to mint children. Then: `af/estate/unifi` readable with the
-fields `[api_token]`, the key a string that is not empty once stripped, as `fetch()` takes it (its
-length is shown); 403 for `estate/proxmox`, `estate/wifi`, the metadata, a list, a check-and-set
-write (sent only once the read has shown the document exists, so it cannot change it),
+`check` changes nothing in the vault. It expects: policies `[home-net-unifi-guest-wifi,
+home-net-unifi-read]`, a batch token, not renewable, 900 s, identity
+`home-net-unifi@openbao-clients`. If the login's token is not a batch token with those two policies
+alone, the check stops there and nothing more is sent: such a token might be able to write more or
+to mint children. Then: `af/estate/unifi` readable with the fields `[api_token]`, the key a string
+that is not empty once stripped, as `fetch()` takes it (its length is shown);
+`af/estate/unifi-guest-wifi` readable (its field names shown, and the field `put-guest-wifi` would
+write; its update is not tried, since that would change it); 403 for `estate/proxmox`,
+`estate/wifi`, the metadata of both, a list, a check-and-set write to `estate/unifi` (sent only
+once the read has shown the document exists, so it cannot change it),
 `sys/policy`, `sys/auth`, `sys/mounts`, the role and `lookup-self`. Token creation is not tried:
 the capability query `sys/capabilities-self` for `auth/token/create` must be refused (403, as the
 token has no `default` policy) or answer `deny` alone. Last, a refused login for a token minted

@@ -40,7 +40,7 @@ ROLE_FIELDS = {
     "bound_service_account_namespace_selector": '""',
     "audience": '"$AUD"',
     "token_bound_cidrs": '""',
-    "token_policies": '"$POLICY"',
+    "token_policies": '"$WIFI_POLICY,$POLICY"',
     "token_ttl": "15m",
     "token_max_ttl": "15m",
     "token_explicit_max_ttl": "0",
@@ -51,6 +51,8 @@ ROLE_FIELDS = {
     "alias_name_source": "serviceaccount_uid",
 }
 POLICY_LINE = 'path "af/data/estate/unifi" { capabilities = ["read"] }'
+WIFI_POLICY_LINE = 'path "af/data/estate/unifi-guest-wifi" { capabilities = ["read", "update"] }'
+BOTH = '"token_policies":["home-net-unifi-guest-wifi","home-net-unifi-read"]'
 
 
 def provision():
@@ -85,37 +87,68 @@ class Manifests(unittest.TestCase):
         self.assertIn(JOB_FILE, listed)
 
     def test_the_names_are_the_clients(self):
-        for variable, constant in (("POLICY", unifi_key.POLICY), ("ROLE", unifi_key.ROLE),
+        for variable, constant in (("POLICY", unifi_key.POLICY), ("WIFI_POLICY", unifi_key.WIFI_POLICY),
+                                   ("ROLE", unifi_key.ROLE),
                                    ("SA", unifi_key.SERVICE_ACCOUNT), ("NS", unifi_key.NAMESPACE),
                                    ("AUD", unifi_key.AUDIENCE)):
             self.assertEqual(assigned(self.script, variable), constant, variable)
         self.assertEqual(assigned(self.script, "R"), '"auth/kubernetes/role/$ROLE"')
         self.assertEqual(unifi_key.SECRET_PATH, "af/data/estate/unifi")
         self.assertEqual(unifi_key.FIELD, "api_token")
+        self.assertEqual(unifi_key.WIFI_PATH, "af/data/estate/unifi-guest-wifi")
+        self.assertEqual(unifi_key.POLICIES, ["home-net-unifi-guest-wifi", "home-net-unifi-read"])
         self.assertEqual(unifi_key.TOKEN_TTL, 15 * 60)
         self.assertEqual(unifi_key.JWT_DURATION, "10m")
 
-    def test_the_policy_is_one_read_on_one_path(self):
-        self.assertEqual(re.findall(r"bao policy write \"\$POLICY\" - <<'EOF'\n(.*?)\nEOF", self.script, re.S),
-                         [POLICY_LINE])
-        self.assertEqual(self.script.count("bao policy write"), 1)
+    def test_each_policy_is_its_reviewed_document_on_one_path(self):
+        self.assertEqual(re.findall(r"bao policy write \"\$(\w+)\" - <<'EOF'\n(.*?)\nEOF", self.script, re.S),
+                         [("POLICY", POLICY_LINE), ("WIFI_POLICY", WIFI_POLICY_LINE)])
+        self.assertEqual(self.script.count("bao policy write"), 2)
         normalised = re.sub(r"\s", "", POLICY_LINE)
+        wifi_normalised = re.sub(r"\s", "", WIFI_POLICY_LINE)
         self.assertEqual(assigned(self.script, "BASELINE"), f"'{normalised}'")
         self.assertEqual(assigned(self.script, "DESIRED"), '"$BASELINE"')
-        # The script's own normalise() gives the same form.
-        got = subprocess.run(["sh", "-c", sh_function(self.script, "normalise") + "\nnormalise"], input=POLICY_LINE,
-                             capture_output=True, text=True, check=True).stdout
-        self.assertEqual(got, normalised)
+        # Nothing wrote the guest Wi-Fi policy before this Job, so its one reviewed form is the desired one.
+        self.assertEqual(assigned(self.script, "WIFI_BASELINE"), f"'{wifi_normalised}'")
+        self.assertEqual(assigned(self.script, "WIFI_DESIRED"), '"$WIFI_BASELINE"')
+        # The script's own normalise() gives the same forms.
+        for line, form in ((POLICY_LINE, normalised), (WIFI_POLICY_LINE, wifi_normalised)):
+            got = subprocess.run(["sh", "-c", sh_function(self.script, "normalise") + "\nnormalise"], input=line,
+                                 capture_output=True, text=True, check=True).stdout
+            self.assertEqual(got, form)
+        # Each verified after the write against its own desired form.
+        for name, desired in (("POLICY", "DESIRED"), ("WIFI_POLICY", "WIFI_DESIRED")):
+            self.assertEqual(self.script.count(f'[ "$(bao policy read "${name}" | normalise)" = "${desired}" ]'), 1)
+
+    def test_the_guest_wifi_grant_is_read_and_update_on_one_exact_path(self):
+        """`update` rewrites the document that exists; `create` could make another, `patch` merge without a read,
+        `delete` and metadata drop versions. A glob would reach other paths."""
+        path, capabilities = re.fullmatch(r'path "([^"]+)" \{ capabilities = \[(.*)\] \}', WIFI_POLICY_LINE).groups()
+        self.assertEqual(path, unifi_key.WIFI_PATH)
+        self.assertNotRegex(path, r"[*+]")
+        self.assertEqual(re.findall(r'"(\w+)"', capabilities), ["read", "update"])
+
+    def test_both_policies_are_guarded_before_anything_is_written(self):
+        """A drifted guest Wi-Fi policy must stop the Job before the read policy or the role is rewritten."""
+        guards = [m.start() for m in re.finditer(r'^guard "\$(?:POLICY|WIFI_POLICY)" ', self.script, re.M)]
+        self.assertEqual(len(guards), 2)
+        self.assertIn('guard "$POLICY" "$BASELINE" "$DESIRED"', self.script)
+        self.assertIn('guard "$WIFI_POLICY" "$WIFI_BASELINE" "$WIFI_DESIRED"', self.script)
+        first_write = min(self.script.index("bao policy write"), self.script.index('bao write "$R"'))
+        self.assertLess(max(guards), first_write)
+        guard = sh_function(self.script, "guard")
+        self.assertIn("exit 1", guard)
+        self.assertIn('[ "$prev_norm" != "$2" ] && [ "$prev_norm" != "$3" ]', guard)
 
     def test_every_role_field_is_written_and_read_back(self):
         self.assertEqual(role_write(self.script), ROLE_FIELDS)
         # The read-back list as the Job's shell expands it.
         source = re.search(r"for want in (.*?); do", self.script, re.S).group(1)
-        names = "\n".join(f"{v}={assigned(self.script, v)}" for v in ("POLICY", "SA", "NS", "AUD"))
+        names = "\n".join(f"{v}={assigned(self.script, v)}" for v in ("POLICY", "WIFI_POLICY", "SA", "NS", "AUD"))
         wants = subprocess.run(["sh", "-c", f'{names}\nfor want in {source}; do echo "$want"; done'],
                                capture_output=True, text=True, check=True).stdout.splitlines()
         self.assertEqual(wants, [
-            '"token_policies":["home-net-unifi-read"]', '"bound_service_account_names":["home-net-unifi"]',
+            BOTH, '"bound_service_account_names":["home-net-unifi"]',
             '"bound_service_account_namespaces":["openbao-clients"]', '"bound_service_account_namespace_selector":""',
             '"audience":"openbao-home-net-unifi"', '"token_bound_cidrs":[]', '"token_ttl":900', '"token_max_ttl":900',
             '"token_explicit_max_ttl":0', '"token_period":0', '"token_num_uses":0', '"token_type":"batch"',
@@ -133,6 +166,8 @@ class Manifests(unittest.TestCase):
                 ('"token_ttl":900', '"token_ttl":900', ('"token_ttl":9000', '"token_ttl":90')),
                 ('"token_policies":["home-net-unifi-read"]', '"token_policies":["home-net-unifi-read"]',
                  ('"token_policies":["home-net-unifi-read","default"]', '"token_policies":["default"]')),
+                (BOTH, BOTH, (BOTH[:-1] + ',"default"]', '"token_policies":["home-net-unifi-guest-wifi"]',
+                              '"token_policies":["home-net-unifi-read","home-net-unifi-guest-wifi"]')),
                 ('"bound_service_account_names":["home-net-unifi"]', '"bound_service_account_names":["home-net-unifi"]',
                  ('"bound_service_account_names":["home-net-unifi","intruder"]',))):
             for document in ('{%s,"x":1}', '{"x":1,%s}'):
@@ -217,7 +252,11 @@ JWT = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJzeW50aGV0aWMifQ.c3ludGhldGljLXNpZ25hdHVyZ
 JWT_NO_AUD = "eyJhbGciOiJSUzI1NiJ9.eyJhdWQiOiJhcGlzZXJ2ZXIifQ.c3ludGhldGljLXNpZ25hdHVyZTI"
 VAULT_TOKEN = "b.AAAAAQsyntheticbatchtokenvalue"
 KEY = "synthetic0unifi0key0abcdef012345"
+OLD_PSK = "synthetic0old0guest0passphrase"
+NEW_PSK = "synthetic new guest passphrase!"
 IP = "192.0.2.10"
+# The guest Wi-Fi document as the 2026-12-25 guest-network script wrote it (names; synthetic values).
+WIFI = {"ssid": "Synthetic Guest SSID", "network": "SyntheticGuestNet", "vlan": "60", "passphrase": OLD_PSK}
 
 
 def kubectl(argv, **kwargs):
@@ -232,8 +271,9 @@ class FakeBao:
 
     def __init__(self):
         self.calls = []
-        self.auth = {"client_token": VAULT_TOKEN, "policies": ["home-net-unifi-read"],
-                     "token_policies": ["home-net-unifi-read"], "token_type": "batch", "renewable": False,
+        self.auth = {"client_token": VAULT_TOKEN, "policies": ["home-net-unifi-guest-wifi", "home-net-unifi-read"],
+                     "token_policies": ["home-net-unifi-guest-wifi", "home-net-unifi-read"], "token_type": "batch",
+                     "renewable": False,
                      "lease_duration": 900, "orphan": True,
                      "metadata": {"role": "home-net-unifi", "service_account_name": "home-net-unifi",
                                   "service_account_namespace": "openbao-clients"}}
@@ -245,6 +285,13 @@ class FakeBao:
         # policy (test-home-net-unifi-provision.sh shows it); a list is a 200 naming those capabilities on each path
         # asked about, as OpenBao words it; a dict is a 200 with that payload as it is.
         self.capabilities = None
+        # The guest Wi-Fi document, which the role may read and update (a check-and-set on its version).
+        self.wifi = dict(WIFI)
+        self.wifi_version = 3
+        self.wifi_read_status = 200
+        self.wifi_write_answer = None  # (status, payload) instead of a correct vault's answer to the write
+        self.readback = None  # what a read after a write returns instead of the stored document
+        self.writes = []
 
     def __call__(self, ip, method, path, token=None, body=None):
         self.calls.append((ip, method, path, token, body))
@@ -259,6 +306,19 @@ class FakeBao:
             if self.read_status != 200:
                 return self.read_status, {"errors": ["permission denied"]}
             return 200, {"data": {"data": dict(self.document), "metadata": {"version": 1}}}
+        if (method, path) == ("GET", unifi_key.WIFI_PATH):
+            if self.wifi_read_status != 200:
+                return self.wifi_read_status, {"errors": ["permission denied"]}
+            document = self.readback if self.readback is not None and self.writes else self.wifi
+            return 200, {"data": {"data": dict(document), "metadata": {"version": self.wifi_version}}}
+        if (method, path) == ("POST", unifi_key.WIFI_PATH):
+            self.writes.append(body)
+            if self.wifi_write_answer is not None:
+                return self.wifi_write_answer
+            if (body.get("options") or {}).get("cas") != self.wifi_version:
+                return 400, {"errors": ["check-and-set parameter did not match the current version"]}
+            self.wifi, self.wifi_version = dict(body["data"]), self.wifi_version + 1
+            return 200, {"data": {"version": self.wifi_version, "destroyed": False, "deletion_time": ""}}
         if (method, path) == ("POST", "sys/capabilities-self") and self.capabilities is not None:
             if isinstance(self.capabilities, dict):
                 return 200, self.capabilities
@@ -290,7 +350,7 @@ def is_read_only(call):
 
 def no_credential(testcase, *texts):
     for text in texts:
-        for secret in (JWT, JWT_NO_AUD, VAULT_TOKEN, KEY):
+        for secret in (JWT, JWT_NO_AUD, VAULT_TOKEN, KEY, OLD_PSK, NEW_PSK):
             testcase.assertNotIn(secret, text)
 
 
@@ -348,6 +408,11 @@ class Client(unittest.TestCase):
         text = out.getvalue()
         self.assertIn(f"api_token: {len(KEY)} characters", text)
         self.assertIn("fields ['api_token']", text)
+        self.assertIn(f"GET {unifi_key.WIFI_PATH}: 200, fields ['network', 'passphrase', 'ssid', 'vlan']", text)
+        self.assertIn("put-guest-wifi writes field passphrase", text)
+        for value in (WIFI["ssid"], WIFI["network"], OLD_PSK):
+            self.assertNotIn(value, text)
+        self.assertEqual(fake.writes, [])
         self.assertNotIn("FAIL", text)
         no_credential(self, text)
         sent = {(m, p) for _, m, p, _, _ in fake.calls}
@@ -388,8 +453,14 @@ class Client(unittest.TestCase):
         def apiserver_audience(f):
             f.accepts_apiserver_audience = True
 
+        def guest_metadata(f):
+            f.allowed.add(("GET", "af/metadata/estate/unifi-guest-wifi"))
+
+        def guest_unreadable(f):
+            f.wifi_read_status = 403
+
         for change in (default_policy, service_token, long_life, another_identity, second_field, metadata, listing,
-                       writing, other_path, apiserver_audience):
+                       writing, other_path, apiserver_audience, guest_metadata, guest_unreadable):
             with self.subTest(change.__name__):
                 fake, out = FakeBao(), io.StringIO()
                 change(fake)
@@ -445,7 +516,17 @@ class Client(unittest.TestCase):
         def another_policy(f):
             f.auth["token_policies"] = ["admin"]
 
-        for change in (service_token, no_token_type, default_policy, another_policy):
+        def read_policy_alone(f):  # the role as it was before the guest Wi-Fi policy
+            f.auth["policies"] = f.auth["token_policies"] = ["home-net-unifi-read"]
+
+        def a_third_policy(f):
+            f.auth["policies"] = f.auth["token_policies"] = ["home-net-unifi-guest-wifi", "home-net-unifi-read", "x"]
+
+        def not_a_list(f):
+            f.auth["policies"] = "home-net-unifi-guest-wifi,home-net-unifi-read"
+
+        for change in (service_token, no_token_type, default_policy, another_policy, read_policy_alone,
+                       a_third_policy, not_a_list):
             with self.subTest(change.__name__):
                 fake, out = FakeBao(), io.StringIO()
                 change(fake)
@@ -534,6 +615,193 @@ class Client(unittest.TestCase):
                 unifi_key.openbao_ip()
 
 
+def put(fake, passphrase=NEW_PSK, **kwargs):
+    """put_guest_wifi() against `fake`: (result or the UnifiKeyError, its output, the kubectl mock)."""
+    out = io.StringIO()
+    with openbao(fake) as run:
+        try:
+            result = unifi_key.put_guest_wifi(passphrase, out=out, **kwargs)
+        except unifi_key.UnifiKeyError as e:
+            result = e
+    return result, out.getvalue(), run
+
+
+def sent(fake):
+    return [(m, p) for _, m, p, _, _ in fake.calls]
+
+
+LOGIN = ("POST", "auth/kubernetes/login")
+READ = ("GET", unifi_key.WIFI_PATH)
+WRITE = ("POST", unifi_key.WIFI_PATH)
+
+
+class GuestWifi(unittest.TestCase):
+    """put_guest_wifi(): the copy of the guest Wi-Fi passphrase in af/estate/unifi-guest-wifi (owner decision
+    2026-12-26). One field changes, every other field is written back as read, the write is a check-and-set on the
+    version read, and the result is compared, never shown."""
+
+    def test_the_one_passphrase_field_is_written_and_the_others_kept(self):
+        fake = FakeBao()
+        result, out, _ = put(fake)
+        self.assertEqual(result, "written", out)
+        self.assertEqual(sent(fake), [LOGIN, READ, WRITE, READ])
+        self.assertEqual(fake.writes, [{"options": {"cas": 3}, "data": dict(WIFI, passphrase=NEW_PSK)}])
+        self.assertEqual((fake.wifi, fake.wifi_version), (dict(WIFI, passphrase=NEW_PSK), 4))
+        self.assertTrue(all(c[3] == VAULT_TOKEN for c in fake.calls[1:]))
+        self.assertIn(f"{unifi_key.WIFI_PATH}: version 3, fields ['network', 'passphrase', 'ssid', 'vlan']", out)
+        self.assertIn("written: version 4; field passphrase holds the new passphrase", out)
+        self.assertIn("['network', 'ssid', 'vlan'] are unchanged (compared, not shown)", out)
+        for value in (WIFI["ssid"], WIFI["network"]):
+            self.assertNotIn(value, out)
+        no_credential(self, out)
+
+    def test_the_field_is_found_by_name_or_named(self):
+        def two(f):
+            f.wifi = dict(WIFI, wifi_password=OLD_PSK)
+
+        for name, change, field, outcome in (
+                ("upper case", lambda f: f.wifi.update({"Guest_PSK": f.wifi.pop("passphrase")}), None, "Guest_PSK"),
+                ("password", lambda f: f.wifi.update({"password": f.wifi.pop("passphrase")}), None, "password"),
+                ("two candidates", two, None, "2 passphrase-like fields"),
+                ("two, one named", two, "wifi_password", "wifi_password"),
+                ("none", lambda f: f.wifi.pop("passphrase"), None, "0 passphrase-like fields"),
+                ("a named field that is absent", lambda f: None, "guest_key", "has no field 'guest_key'"),
+                ("a named field that is not passphrase-like", lambda f: None, "ssid", "ssid")):
+            with self.subTest(name):
+                fake = FakeBao()
+                change(fake)
+                before = dict(fake.wifi)
+                result, out, _ = put(fake, field=field)
+                if isinstance(result, unifi_key.UnifiKeyError):
+                    self.assertIn(outcome, str(result))
+                    self.assertEqual(fake.writes, [])
+                    self.assertEqual(fake.wifi, before)
+                    no_credential(self, str(result), out)
+                else:
+                    self.assertEqual(result, "written", out)
+                    self.assertEqual(fake.wifi, dict(before, **{outcome: NEW_PSK}))
+                    no_credential(self, out)
+        fake = FakeBao()
+        two(fake)
+        result, _, _ = put(fake)
+        self.assertIn("--field NAME", str(result))
+
+    def test_a_passphrase_that_is_no_wpa_passphrase_sends_nothing(self):
+        for value, why in (("short12", "8 to 63"), ("x" * 64, "8 to 63"), ("", "8 to 63"),
+                           ("two\nlines-pass", "more than one line"), ("carriage\rreturn", "more than one line"),
+                           ("tab\tinside-it", "printable ASCII"), ("ünicode-passphrase", "printable ASCII"),
+                           (None, "not a string"), (12345678, "not a string")):
+            with self.subTest(why=why, length=len(value) if isinstance(value, str) else None):
+                fake = FakeBao()
+                result, out, run = put(fake, passphrase=value)
+                self.assertIsInstance(result, unifi_key.UnifiKeyError)
+                self.assertIn(why, str(result))
+                self.assertIn("nothing was sent", str(result))
+                self.assertEqual((fake.calls, run.call_count, out), ([], 0, ""))
+        for value in ("x" * 8, "y" * 63, "with spaces ~ and !@#$%^&*()"):
+            with self.subTest(length=len(value)):
+                result, out, _ = put(FakeBao(), passphrase=value)
+                self.assertEqual(result, "written", out)
+
+    def test_the_same_value_is_not_written_again(self):
+        fake = FakeBao()
+        fake.wifi["passphrase"] = NEW_PSK
+        result, out, _ = put(fake)
+        self.assertEqual(result, "unchanged")
+        self.assertEqual(sent(fake), [LOGIN, READ])
+        self.assertIn("already holds this passphrase; nothing written", out)
+
+    def test_a_dry_run_reads_and_names_the_field_and_writes_nothing(self):
+        fake = FakeBao()
+        result, out, _ = put(fake, passphrase=None, dry_run=True)
+        self.assertEqual(result, "dry run")
+        self.assertEqual(sent(fake), [LOGIN, READ])
+        self.assertIn("dry run: would write field passphrase as a check-and-set on version 3; nothing written", out)
+        no_credential(self, out)
+
+    def test_an_unreadable_document_gets_no_write(self):
+        for status in (403, 404):
+            with self.subTest(status=status):
+                fake = FakeBao()
+                fake.wifi_read_status = status
+                result, out, _ = put(fake)
+                self.assertIn(f"GET {unifi_key.WIFI_PATH} answered {status}", str(result))
+                self.assertEqual(sent(fake), [LOGIN, READ])
+
+    def test_a_refused_or_stale_write_is_an_error_that_shows_no_value(self):
+        def stale(f):  # another writer got there between the read and the write
+            f.wifi_version = 3
+            f.wifi_write_answer = (400, {"errors": ["check-and-set parameter did not match the current version"]})
+
+        def not_yet_granted(f):  # the role before the provision Job has run
+            f.wifi_write_answer = (403, {"errors": ["1 error occurred:\n\t* permission denied\n\n"]})
+
+        def echoes_the_value(f):  # OpenBao does not, but an error text never carries a value out
+            f.wifi_write_answer = (400, {"errors": [f"cannot store {NEW_PSK} over {OLD_PSK}"]})
+
+        def no_version(f):
+            f.wifi_write_answer = (200, {"data": {}})
+
+        for change, wanted in ((stale, "answered 400: check-and-set"), (not_yet_granted, "has the provision Job run"),
+                               (echoes_the_value, "<value>"), (no_version, "answered 200")):
+            with self.subTest(change.__name__):
+                fake = FakeBao()
+                change(fake)
+                result, out, _ = put(fake)
+                self.assertIsInstance(result, unifi_key.UnifiKeyError)
+                self.assertIn(wanted, str(result))
+                self.assertIn("check-and-set on version 3", str(result))
+                self.assertEqual(sent(fake), [LOGIN, READ, WRITE])
+                no_credential(self, str(result), out)
+
+    def test_a_read_back_that_differs_is_an_error(self):
+        for name, readback in (("another field changed", dict(WIFI, passphrase=NEW_PSK, vlan="61")),
+                               ("the old passphrase", dict(WIFI)),
+                               ("a field gone", {"passphrase": NEW_PSK})):
+            with self.subTest(name):
+                fake = FakeBao()
+                fake.readback = readback
+                result, out, _ = put(fake)
+                self.assertIsInstance(result, unifi_key.UnifiKeyError)
+                self.assertIn("does not read back as written", str(result))
+                self.assertIn(f"matches: {readback.get('passphrase') == NEW_PSK}", str(result))
+                no_credential(self, str(result), out)
+
+    def test_the_command_reads_the_passphrase_from_stdin_or_a_silent_prompt_never_argv(self):
+        class Tty(io.StringIO):
+            def isatty(self):
+                return True
+
+        for name, stdin, prompt, argv, wanted in (
+                ("a line", io.StringIO(NEW_PSK + "\n"), None, [], (NEW_PSK, None, False)),
+                ("a CRLF line", io.StringIO(NEW_PSK + "\r\n"), None, [], (NEW_PSK, None, False)),
+                ("no line end", io.StringIO(NEW_PSK), None, [], (NEW_PSK, None, False)),
+                ("a terminal", Tty("never read"), NEW_PSK, [], (NEW_PSK, None, False)),
+                ("a named field", io.StringIO(NEW_PSK + "\n"), None, ["--field", "psk"], (NEW_PSK, "psk", False)),
+                ("a dry run", Tty("never read"), None, ["--dry-run"], (None, None, True))):
+            with self.subTest(name):
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.object(unifi_key.sys, "stdin", stdin), \
+                        mock.patch.object(unifi_key.getpass, "getpass", return_value=prompt) as ask, \
+                        mock.patch.object(unifi_key, "put_guest_wifi", return_value="written") as write, \
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    self.assertEqual(unifi_key.main(["put-guest-wifi", *argv]), 0)
+                (passphrase,), kwargs = write.call_args
+                self.assertEqual((passphrase, kwargs["field"], kwargs["dry_run"]), wanted)
+                self.assertEqual(ask.call_count, 1 if prompt else 0)
+                no_credential(self, out.getvalue(), err.getvalue())
+
+        fake, err = FakeBao(), io.StringIO()
+        with openbao(fake), mock.patch.object(unifi_key.sys, "stdin", io.StringIO(NEW_PSK + "\nsecond line\n")), \
+                contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(unifi_key.main(["put-guest-wifi"]), 1)
+        self.assertIn("more than one line", err.getvalue())
+        self.assertEqual(fake.calls, [])
+        no_credential(self, err.getvalue())
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            unifi_key.main(["put-guest-wifi", NEW_PSK])  # no positional value: argv would show it
+
+
 class Gateway(unittest.TestCase):
     def setUp(self):
         env = mock.patch.dict(os.environ)
@@ -574,9 +842,26 @@ class Gateway(unittest.TestCase):
     def test_the_runbook_says_what_the_check_does(self):
         text = RUNBOOK.read_text(encoding="utf-8")
         section = text.split("## The UniFi key from the workstation (scoped login)")[1].split("\n## ")[0]
-        for part in ("sys/capabilities-self", "nothing more is sent", "not empty", "the SOPS estate seeds"):
+        for part in ("sys/capabilities-self", "nothing more is sent", "not empty", "the SOPS estate seeds",
+                     "`af/estate/unifi-guest-wifi` readable", "its update is not tried"):
             self.assertIn(part, section)
         self.assertNotIn("`token/create`;", section)
+
+    def test_the_runbook_says_what_put_guest_wifi_does_and_names_the_fields(self):
+        text = RUNBOOK.read_text(encoding="utf-8")
+        section = text.split("## The UniFi key from the workstation (scoped login)")[1].split("\n## ")[0]
+        for part in ("put-guest-wifi --dry-run", "**check-and-set on the version it read**", "`--field NAME`",
+                     "never from argv", "`home-net-unifi-guest-wifi`", "cannot create it", "`check` fails until then"):
+            self.assertIn(part, section)
+        # The layout table names the entry and its fields, names only, and says it is a copy that is not seeded.
+        row = re.search(r"(?m)^\| `af/estate/unifi-guest-wifi` \| `ssid`, `network`, `vlan`, `passphrase` \|.*$", text)
+        self.assertIsNotNone(row)
+        self.assertIn("NOT seeded", row.group(0))
+        self.assertIn("the UniFi controller itself", row.group(0))
+        docs = yaml.safe_load_all((OPENBAO / "estate-provision-job.yaml").read_text(encoding="utf-8"))
+        estate = next(d for d in docs if d and d.get("kind") == "ConfigMap")["data"]["provision.sh"]
+        self.assertNotIn("unifi-guest-wifi", estate)
+        self.assertEqual(unifi_key.PASSPHRASE_NAMES, ("passphrase", "password", "psk"))
 
     def test_the_runbook_shows_the_same_login(self):
         text = RUNBOOK.read_text(encoding="utf-8")
