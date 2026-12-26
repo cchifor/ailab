@@ -3,10 +3,17 @@ module (the working tree's and the one at the pin), and the OpenBao provision sc
 cluster, no vault, no network. It needs the full git history: for the module at the pin, and to know that the
 passphrase Job's generation, once closed, was not opened again.
 
+THE CHECKS READ FILES; FLUX APPLIES WHAT IT BUILDS FROM THEM. So the files are a closed set (APPLIED): no field that could
+change another object, and none that no check reads. That runs everywhere. Where kustomize is present, `Built` also
+compares its output with what the checks read; .gitea/workflows/manifests.yaml always runs that part. `Refusals` applies
+edits to copies of the tree and demands a refusal.
+
 THE STAND-IN MUST BE THE FIRST `bao` ON PATH. The test aborts before it runs anything if it is not: a real `bao`
 with a real BAO_ADDR in the environment must never be reached from here. What the stand-in proves is the
 script's logic (order, refusals, what is written, what never reaches an argument), not OpenBao's behaviour.
 """
+import contextlib
+import functools
 import json
 import os
 import re
@@ -16,12 +23,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
 from test_registry_zot_retention import _render_config
 
 ROOT = Path(__file__).resolve().parents[2]
+REPO = ROOT  # the clone, for its history; the places below move when Refusals checks an edited copy
 APPS = ROOT / "kubernetes/apps"
 TREE = APPS / "tofu-controller"
 PROOF = APPS / "tofu-controller-proof"
@@ -38,9 +47,64 @@ SCRIPT = "openbao-tofu-controller-provision-script"
 CONTROLLER = {"app.kubernetes.io/name": NS, "app.kubernetes.io/instance": NS}
 RUNNER = {"app.kubernetes.io/name": "tf-runner"}
 
+API = {"ConfigMap": "v1", "Namespace": "v1", "ServiceAccount": "v1", "Job": "batch/v1",
+       "Role": "rbac.authorization.k8s.io/v1", "RoleBinding": "rbac.authorization.k8s.io/v1",
+       "NetworkPolicy": "networking.k8s.io/v1", "CiliumNetworkPolicy": "cilium.io/v2",
+       "ValidatingAdmissionPolicy": "admissionregistration.k8s.io/v1",
+       "ValidatingAdmissionPolicyBinding": "admissionregistration.k8s.io/v1",
+       "SecretStore": "external-secrets.io/v1", "ExternalSecret": "external-secrets.io/v1",
+       "GitRepository": "source.toolkit.fluxcd.io/v1", "OCIRepository": "source.toolkit.fluxcd.io/v1",
+       "HelmRelease": "helm.toolkit.fluxcd.io/v2", "Kustomization": "kustomize.toolkit.fluxcd.io/v1",
+       "Terraform": "infra.contrib.fluxcd.io/v1alpha2"}
+UNIT = "interval retryInterval timeout sourceRef path prune wait suspend"
+#: EVERYTHING FLUX APPLIES HERE: file -> its objects in order -> the fields each has under `spec` (or, without a spec,
+#: beside its metadata). Nothing else may be there. A new file, a second document, a new kind or a new field is a review
+#: decision: its line goes here, together with a check of its value below.
+APPLIED = {
+    "clusters/ai/tofu-controller.yaml": [("Kustomization", "flux-system", NS, UNIT)],
+    "clusters/ai/tofu-controller-proof.yaml": [("Kustomization", "flux-system", WORK, UNIT + " dependsOn")],
+    "tofu-controller/namespace.yaml": [("Namespace", None, NS, ""), ("Namespace", None, WORK, "")],
+    "tofu-controller/rbac.yaml": [
+        ("Role", NS, "tofu-controller", "rules"), ("RoleBinding", NS, "tofu-controller", "roleRef subjects"),
+        ("Role", WORK, "tofu-controller", "rules"), ("RoleBinding", WORK, "tofu-controller", "roleRef subjects"),
+        ("ServiceAccount", WORK, "tf-runner", ""),
+        ("Role", WORK, "tf-runner", "rules"), ("RoleBinding", WORK, "tf-runner", "roleRef subjects")],
+    "tofu-controller/admission.yaml": [
+        ("ValidatingAdmissionPolicy", None, "tofu-controller-proof-creates", "failurePolicy matchConstraints validations"),
+        ("ValidatingAdmissionPolicyBinding", None, "tofu-controller-proof-creates", "policyName validationActions")],
+    "tofu-controller/networkpolicy.yaml": [
+        ("NetworkPolicy", NS, "default-deny", "podSelector policyTypes"),
+        ("NetworkPolicy", WORK, "default-deny", "podSelector policyTypes"),
+        ("NetworkPolicy", NS, "tofu-controller", "podSelector policyTypes egress"),
+        ("NetworkPolicy", WORK, "tf-runner", "podSelector policyTypes ingress egress"),
+        ("CiliumNetworkPolicy", NS, "kube-apiserver-egress", "endpointSelector egress"),
+        ("CiliumNetworkPolicy", WORK, "kube-apiserver-egress", "endpointSelector egress"),
+        ("NetworkPolicy", "flux-system", "allow-tofu-controller-artifacts", "podSelector policyTypes ingress")],
+    "tofu-controller/helmrelease.yaml": [
+        ("OCIRepository", NS, "tofu-controller-chart", "interval url ref layerSelector"),
+        ("HelmRelease", NS, "tofu-controller", "interval timeout chartRef install upgrade postRenderers values")],
+    "tofu-controller-proof/openbao-provision-job.yaml": [
+        ("ConfigMap", "openbao", SCRIPT, "data"),
+        ("Job", "openbao", "openbao-tofu-controller-provision", "backoffLimit ttlSecondsAfterFinished template")],
+    "tofu-controller-proof/state-encryption.yaml": [
+        ("ServiceAccount", WORK, "tofu-controller-state-eso", "automountServiceAccountToken"),
+        ("ConfigMap", WORK, "openbao-ca", "data"),
+        ("SecretStore", WORK, "tofu-controller-state", "provider"),
+        ("ExternalSecret", WORK, "tofu-controller-state-encryption", "refreshInterval secretStoreRef target data")],
+    "tofu-controller-proof/source.yaml": [("GitRepository", WORK, "noop-proof", "interval url ref ignore")],
+    "tofu-controller-proof/terraform.yaml": [
+        ("Terraform", WORK, "noop-proof", "approvePlan suspend interval retryInterval sourceRef path storeReadablePlan "
+                                          "destroyResourcesOnDeletion backendConfig serviceAccountName runnerPodTemplate")],
+}
+
+
+@functools.lru_cache(maxsize=None)
+def parse(text):
+    return tuple(d for d in yaml.safe_load_all(text) if d)
+
 
 def load(path):
-    return [d for d in yaml.safe_load_all(path.read_text(encoding="utf-8")) if d]
+    return list(parse(path.read_text(encoding="utf-8")))
 
 
 def tree(directory):
@@ -60,6 +124,112 @@ def one(objects, kind, name=None, namespace=None):
 
 def unit(name):
     return load(APPS / "clusters/ai" / (name + ".yaml"))[0]["spec"]
+
+
+def identity(o):
+    return o["kind"], o["metadata"].get("namespace"), o["metadata"]["name"]
+
+
+def closed(where, fields, known):
+    return ["%s: %r is a field that no check reads" % (where, f) for f in sorted(set(fields) - set(known))] + [
+            "%s: %r is missing" % (where, f) for f in sorted(set(known) - set(fields))]
+
+
+def metadata(kind, namespace, name):
+    """All labels and annotations of an object. An annotation is enough to keep it out of the cluster: kustomize drops an
+    object marked config.kubernetes.io/local-config, and Flux skips one marked kustomize.toolkit.fluxcd.io/ssa: Ignore. A
+    default-deny policy would still be in its file, and nowhere else."""
+    labels, annotations = {"app.kubernetes.io/part-of": NS}, {}
+    if kind == "Kustomization":
+        labels = {}
+    if kind == "Namespace":
+        labels.update({"pod-security.kubernetes.io/" + mode: "restricted" for mode in ("enforce", "warn")})
+        annotations = {"kustomize.toolkit.fluxcd.io/prune": "disabled"} if name == WORK else {}
+    if namespace == "openbao":
+        labels.update({"app.kubernetes.io/name": "openbao-tofu-controller-provision", "app.kubernetes.io/component": "bootstrap"})
+        annotations = {"kustomize.toolkit.fluxcd.io/force": "enabled"} if kind == "Job" else {}
+    return {part: found for part, found in (("labels", labels), ("annotations", annotations)) if found}
+
+
+def shape_problems():
+    """Why what Flux applies could be other, or more, than what the checks here read."""
+    plain = {"apiVersion": "kustomize.config.k8s.io/v1beta1", "kind": "Kustomization"}
+    problems = []
+    for directory in (TREE, PROOF):
+        where = directory.name + "/kustomization.yaml"
+        built, = load(directory / "kustomization.yaml")
+        problems += closed(where, built, {*plain, "resources"})  # no patches, images, components, generators, ...
+        problems += ["%s: %s is %r" % (where, k, built.get(k)) for k, v in plain.items() if built.get(k) != v]
+        files = {p.relative_to(APPS).as_posix() for p in directory.rglob("*") if p.is_file()} - {where}
+        problems += ["%s: a file that no check reads" % name for name in sorted(files - set(APPLIED))]
+    for name, expected in APPLIED.items():
+        objects = load(APPS / name)
+        found, known = [identity(o) for o in objects], [e[:3] for e in expected]
+        if found != known:
+            problems.append("%s: holds %s, and the checks read %s" % (name, found, known))
+            continue
+        for o, (kind, namespace, title, fields) in zip(objects, expected):
+            where = "%s: %s %s" % (name, kind, title)
+            if o["apiVersion"] != API[kind]:
+                problems.append("%s: apiVersion is %s" % (where, o["apiVersion"]))
+            for part in ("labels", "annotations"):
+                if o["metadata"].get(part) != metadata(kind, namespace, title).get(part):
+                    problems.append("%s: its %s are %s" % (where, part, o["metadata"].get(part)))
+            problems += closed(where + ": metadata", o["metadata"], {"name", *({"namespace"} if namespace else ()),
+                                                                     *metadata(kind, namespace, title)})
+            beside = set(o) - {"apiVersion", "kind", "metadata"}
+            problems += closed(where, o["spec"] if beside == {"spec"} else beside, fields.split())
+    return problems
+
+
+def outside_problems():
+    """Where the rest of the repository reaches into the two units: a second Flux unit or an overlay over the same path, an
+    object put beside theirs, or a patch in the unit that applies these units."""
+    problems = []
+    own = {APPS / name for name in APPLIED} | {d / "kustomization.yaml" for d in (TREE, PROOF)}
+    for path in sorted((ROOT / "kubernetes").rglob("*")):
+        inside = path.relative_to(ROOT)
+        if path in own or MODULE in path.parents or not path.is_file() or any(p[0] in "._" for p in inside.parts[:-1]):
+            continue  # a directory such as .terraform or _out is never committed
+        for number, line in enumerate(path.read_bytes().splitlines(), 1):
+            if re.search(rb"tofu-controller|tf-runner|infra\.contrib\.fluxcd\.io", line) and not line.lstrip().startswith(b"#"):
+                problems.append("%s:%d: names the applier from outside its units" % (inside.as_posix(), number))
+    # What applies the two units could rewrite them after every check of their files. (Flux generates the kustomization
+    # of clusters/ai, because there is none.)
+    parent = APPS / "clusters/ai"
+    for name in ("kustomization.yaml", "kustomization.yml", "Kustomization"):
+        if (parent / name).exists():
+            problems.append("clusters/ai/%s: can rewrite the two units, and no check reads it" % name)
+    system, = load(parent / "flux-system/kustomization.yaml")
+    problems += closed("clusters/ai/flux-system/kustomization.yaml", system, ("apiVersion", "kind", "resources"))
+    sync = load(parent / "flux-system/gotk-sync.yaml")
+    problems += closed("clusters/ai/flux-system/gotk-sync.yaml: the parent unit", one(sync, "Kustomization")["spec"],
+                       ("interval", "path", "prune", "sourceRef"))
+    # An `include` there would lay the files of another repository over the ones checked here.
+    problems += closed("clusters/ai/flux-system/gotk-sync.yaml: the source", one(sync, "GitRepository")["spec"],
+                       ("interval", "ref", "url"))
+    return problems
+
+
+def kustomize(directory):
+    """What `kustomize build` makes of a unit, or None without the tool. TOFU_CONTROLLER_KUSTOMIZE=docker takes
+    manifest-lint's pinned image and never answers None (.gitea/workflows/manifests.yaml)."""
+    if os.environ.get("TOFU_CONTROLLER_KUSTOMIZE") == "docker":
+        image, = re.findall(r'^KUSTOMIZE_IMAGE="(.*)"$', (REPO / "scripts/manifest-lint.sh").read_text(encoding="utf-8"), re.M)
+        command = ["docker", "run", "--rm", "--network", "none", "-v", "%s:/unit:ro" % directory, image, "build", "/unit"]
+    elif shutil.which("kustomize"):
+        command = ["kustomize", "build", str(directory)]
+    else:
+        return None
+    done = subprocess.run(command, capture_output=True, timeout=300)
+    assert done.returncode == 0, "%s: kustomize build failed: %s" % (directory.name, done.stderr.decode())
+    return list(parse(done.stdout.decode()))
+
+
+def build_problems(directory, built):
+    read, built = ({identity(o): o for o in objects} for objects in (tree(directory), built))
+    return ["%s: the build changes, adds or drops %s, and the checks read the file" % (directory.name, i)
+            for i in sorted({*read, *built}, key=str) if read.get(i) != built.get(i)]
 
 
 def approval_ok(approve, pin):
@@ -135,7 +305,11 @@ def working_module():
     return {p.name: p.read_text(encoding="utf-8") for p in MODULE.iterdir() if not p.name.startswith(".terraform")}
 
 
-class FluxUnits(unittest.TestCase):
+class Check(unittest.TestCase):
+    maxDiff = None  # a refusal names what it found, however large the object
+
+
+class FluxUnits(Check):
     def setUp(self):
         self.controller, self.proof = unit("tofu-controller"), unit("tofu-controller-proof")
         objects = tree(PROOF)
@@ -145,10 +319,12 @@ class FluxUnits(unittest.TestCase):
     def test_paths_and_order(self):
         self.assertEqual(ROOT / self.controller["path"], TREE)
         self.assertEqual(ROOT / self.proof["path"], PROOF)
+        for spec in (self.controller, self.proof):
+            self.assertEqual(spec["sourceRef"], {"kind": "GitRepository", "name": "flux-system"})  # this repository's main
+            self.assertIs(spec["prune"], True)
         self.assertIs(self.controller["wait"], True)  # the proof needs the CRD
         self.assertIs(self.proof["wait"], False)  # a plan waiting for approval is not Ready
-        self.assertEqual({d["name"] for d in self.proof["dependsOn"]},
-                         {"tofu-controller", "external-secrets"})
+        self.assertEqual(self.proof["dependsOn"], [{"name": "tofu-controller"}, {"name": "external-secrets"}])
 
     def test_nothing_runs_until_the_pin_is_set(self):
         self.assertRegex(self.pin, r"^[0-9a-f]{40}$")
@@ -169,7 +345,7 @@ class FluxUnits(unittest.TestCase):
         self.assertFalse(approval_ok("plan-main-0000000000", UNSET))
 
     def test_the_module_that_runs_is_a_tested_one(self):
-        self.assertEqual(pin_problems(ROOT, self.pin, self.approve, working_module()), [])
+        self.assertEqual(pin_problems(REPO, self.pin, self.approve, working_module()), [])
 
 
 class Repository(unittest.TestCase):
@@ -289,12 +465,20 @@ class PinnedModule(Repository):
         self.assertNotEqual(self.problems(self.run_git("rev-parse", "HEAD")), [])
 
     def test_ci_has_the_history(self):
-        workflow = yaml.safe_load((ROOT / ".gitea/workflows/script-tests.yaml").read_text(encoding="utf-8"))
+        workflow = yaml.safe_load((REPO / ".gitea/workflows/script-tests.yaml").read_text(encoding="utf-8"))
         checkout, = (s for s in workflow["jobs"]["tests"]["steps"] if s.get("uses", "").startswith("actions/checkout@"))
         self.assertEqual(checkout["with"], {"fetch-depth": 0})
 
 
-class Controller(unittest.TestCase):
+class Applied(Check):
+    def test_every_file_object_and_field_is_one_a_check_reads(self):
+        self.assertEqual(shape_problems(), [])
+
+    def test_nothing_outside_the_two_units_reaches_into_them(self):
+        self.assertEqual(outside_problems(), [])
+
+
+class Controller(Check):
     def setUp(self):
         self.objects = tree(TREE)
         self.values = one(self.objects, "HelmRelease")["spec"]["values"]
@@ -302,13 +486,16 @@ class Controller(unittest.TestCase):
     def test_everything_is_pulled_by_digest_through_the_mirror(self):
         chart = one(self.objects, "OCIRepository")["spec"]
         self.assertRegex(chart["ref"]["digest"], r"^sha256:[0-9a-f]{64}$")
-        self.assertEqual("v" + chart["ref"]["tag"], VERSION)
+        self.assertEqual(chart["ref"], {"tag": VERSION[1:], "digest": chart["ref"]["digest"]})
+        self.assertEqual(chart["layerSelector"], {"mediaType": "application/vnd.cncf.helm.chart.content.v1.tar+gzip",
+                                                  "operation": "copy"})
         self.assertEqual(one(self.objects, "HelmRelease")["spec"]["chartRef"],
                          {"kind": "OCIRepository", "name": "tofu-controller-chart"})
         used = [chart["url"].removeprefix("oci://")]
         for image in (self.values["image"], self.values["runner"]["image"]):
             # One version for the controller and the runner: upstream supports no other pairing.
             self.assertRegex(image["tag"], "^" + re.escape(VERSION) + r"@sha256:[0-9a-f]{64}$")
+            self.assertEqual(set(image), {"repository", "tag"})
             used.append(image["repository"])
         self.assertTrue(all(u.startswith(MIRROR) for u in used), used)
         ghcr, = (r for r in json.loads(_render_config())["extensions"]["sync"]["registries"]
@@ -319,31 +506,31 @@ class Controller(unittest.TestCase):
         self.assertEqual((ghcr["onDemand"], ghcr["tlsVerify"]), (True, True))
 
     def test_values_keep_the_controller_in_its_namespace(self):
+        # The whole of them: any other value of the chart (extraEnv, volumes, nodeSelector, ...) is a review decision.
         v = self.values
-        self.assertIs(v["watchAllNamespaces"], False)
-        self.assertIs(v["allowCrossNamespaceRefs"], False)
-        self.assertIs(v["rbac"]["create"], False)
-        self.assertIs(v["runner"]["serviceAccount"]["create"], False)
-        self.assertEqual(v["runner"]["serviceAccount"]["allowedNamespaces"], [])
-        self.assertIs(v["allowBreakTheGlass"], False)
-        self.assertIs(v["branchPlanner"]["enabled"], False)
-        self.assertIs(v["awsPackage"]["install"], False)
-        self.assertEqual(v["eventsAddress"], "")
-        self.assertEqual((v["replicaCount"], v["concurrency"]), (1, 1))
+        self.assertEqual(v, {
+            "watchAllNamespaces": False, "allowCrossNamespaceRefs": False, "rbac": {"create": False},
+            "runner": {"image": v["runner"]["image"], "serviceAccount": {
+                "create": False, "allowedNamespaces": [], "namespacedRoleBindings": True}},
+            "image": v["image"], "replicaCount": 1, "concurrency": 1, "allowBreakTheGlass": False,
+            "branchPlanner": {"enabled": False}, "awsPackage": {"install": False}, "metrics": {"enabled": False},
+            "eventsAddress": "", "resources": v["resources"]})
         self.assertEqual(set(v["resources"]["limits"]), {"cpu", "memory"})
+        spec = one(self.objects, "HelmRelease")["spec"]
+        self.assertEqual((spec["install"], spec["upgrade"]), ({"crds": "CreateReplace"}, {"crds": "CreateReplace"}))
 
     def test_it_watches_the_workspace_namespace(self):
         # The chart always renders RUNTIME_NAMESPACE as the pod's own namespace. `test` stops the release, rather than
         # overwriting another variable, if a new chart moves it. extraEnv would render a second variable of that name.
-        patches, = (r["kustomize"]["patches"] for r in one(self.objects, "HelmRelease")["spec"]["postRenderers"])
-        patch, = patches
-        self.assertEqual(patch["target"], {"kind": "Deployment", "name": NS})
+        # Nothing else may be rendered over the chart: `images` beside `patches` would replace the pinned controller.
+        renderers = one(self.objects, "HelmRelease")["spec"]["postRenderers"]
+        patch = renderers[0]["kustomize"]["patches"][0]
+        self.assertEqual(renderers, [{"kustomize": {"patches": [
+            {"target": {"kind": "Deployment", "name": NS}, "patch": patch["patch"]}]}}])
         env = "/spec/template/spec/containers/0/env/0"
         self.assertEqual(yaml.safe_load(patch["patch"]), [
             {"op": "test", "path": env + "/name", "value": "RUNTIME_NAMESPACE"},
             {"op": "replace", "path": env, "value": {"name": "RUNTIME_NAMESPACE", "value": WORK}}])
-        self.assertNotIn("extraEnv", self.values)
-        self.assertEqual(one(self.objects, "HelmRelease")["metadata"]["namespace"], NS)
 
     def test_authority_is_three_namespaced_roles(self):
         everything = self.objects + tree(PROOF)
@@ -369,6 +556,31 @@ class Controller(unittest.TestCase):
         # In its own namespace the controller has a lease and events: nobody reads or writes a Secret there.
         self.assertEqual({r for rule in roles[NS, "tofu-controller"]["rules"] for r in rule["resources"]},
                          {"leases", "events"})
+
+    def test_every_right_is_a_listed_one(self):
+        def granted(namespace, name):
+            rights = {}
+            for rule in one(self.objects, "Role", name, namespace)["rules"]:
+                for what in ((g or "core") + "/" + r for g in rule["apiGroups"] for r in rule["resources"]):
+                    rights.setdefault(" ".join([what, *rule.get("resourceNames", ())]), []).extend(rule["verbs"])
+            return {what: " ".join(verbs) for what, verbs in rights.items()}
+
+        events = {"core/events": "create patch", "events.k8s.io/events": "create patch"}
+        lease = "coordination.k8s.io/leases"
+        self.assertEqual(granted(NS, "tofu-controller"), {
+            lease: "create", lease + " 1953de50.contrib.fluxcd.io": "get update", **events})
+        self.assertEqual(granted(WORK, "tofu-controller"), {
+            "infra.contrib.fluxcd.io/terraforms": "get list watch update patch",
+            "infra.contrib.fluxcd.io/terraforms/status": "get update patch",
+            "infra.contrib.fluxcd.io/terraforms/finalizers": "update patch",
+            **{"source.toolkit.fluxcd.io/" + kind: "get list watch" for kind in ("gitrepositories", "ocirepositories", "buckets")},
+            "core/secrets": "get list watch create delete", "core/configmaps": "get list watch",
+            "core/pods": "get list watch create delete", **events})
+        state, plan = "tfstate-default-noop-proof", "tfplan-default-noop-proof"
+        self.assertEqual(granted(WORK, "tf-runner"), {
+            "core/secrets": "get list create", "core/configmaps": "get list create", "core/secrets " + state: "update",
+            "core/secrets " + plan: "delete", "core/configmaps " + plan: "delete",
+            lease: "create", lease + " lock-" + state: "get update"})
 
     def test_whoever_can_approve_is_out_of_the_runners_reach(self):
         # The indirect path: `create` on Secrets in a namespace is a token for EVERY ServiceAccount of it (type
@@ -449,7 +661,7 @@ class Controller(unittest.TestCase):
         self.assertFalse([o for o in self.objects if o["kind"] == "Terraform"])
 
 
-class Network(unittest.TestCase):
+class Network(Check):
     def setUp(self):
         self.objects = tree(TREE)
 
@@ -505,7 +717,7 @@ class Network(unittest.TestCase):
                                  (WORK, "kube-apiserver-egress"), (WORK, "tf-runner")])
 
 
-class Proof(unittest.TestCase):
+class Proof(Check):
     def setUp(self):
         self.objects = tree(PROOF)
 
@@ -535,6 +747,7 @@ class Proof(unittest.TestCase):
         self.assertIs(spec["destroyResourcesOnDeletion"], False)
         self.assertEqual(spec["backendConfig"], {"inClusterConfig": True, "secretSuffix": "noop-proof"})
         self.assertEqual(spec["serviceAccountName"], "tf-runner")
+        self.assertEqual(set(spec["runnerPodTemplate"]), {"spec"})  # no label that a network policy would not select
         pod = spec["runnerPodTemplate"]["spec"]
         self.assertEqual(set(pod), {"env", "resources"})  # no image, volume or securityContext override
         self.assertEqual(set(pod["resources"]["limits"]), {"cpu", "memory"})
@@ -548,13 +761,10 @@ class Proof(unittest.TestCase):
     def test_this_is_the_only_workspace_and_never_a_control_plane(self):
         # A new workspace is a review decision. The root module (kubernetes/infra) is the Talos control planes: a
         # controller that runs on the cluster must not be able to plan the machines the cluster runs on.
-        found = []
-        for path in sorted((ROOT / "kubernetes").rglob("*.yaml")):
-            text = path.read_text(encoding="utf-8")
-            if re.search(r"^\s*-?\s*kind:\s*[\"']?Terraform\b", text, re.M):
-                found += [(d["metadata"]["namespace"], d["metadata"]["name"], d["spec"]["path"])
-                          for d in load(path) if d.get("kind") == "Terraform"]
-        self.assertEqual(found, [(WORK, "noop-proof", "./kubernetes/infra/tofu-controller-proof")])
+        # A second one in these units is an object that APPLIED does not list, and one elsewhere names the applier's API
+        # group: class Applied refuses both.
+        self.assertEqual([e[1:3] for objects in APPLIED.values() for e in objects if e[0] == "Terraform"], [(WORK, "noop-proof")])
+        self.assertEqual(one(self.objects, "Terraform")["spec"]["path"], "./kubernetes/infra/tofu-controller-proof")
 
     def test_no_provider_credential(self):
         for directory in (TREE, PROOF, MODULE):
@@ -565,7 +775,7 @@ class Proof(unittest.TestCase):
         self.assertFalse([o for o in self.objects + tree(TREE) if o["kind"] == "Secret"])
 
 
-class StateEncryption(unittest.TestCase):
+class StateEncryption(Check):
     def setUp(self):
         self.objects = tree(PROOF)
         self.script = one(self.objects, "ConfigMap", SCRIPT)["data"]["provision.sh"]
@@ -574,7 +784,7 @@ class StateEncryption(unittest.TestCase):
         flag, = re.findall(r"^MAY_GENERATE=(.*)$", self.script, re.M)
         approve = one(self.objects, "Terraform")["spec"]["approvePlan"]
         self.assertEqual(ROOT / JOB_PATH, PROOF / "openbao-provision-job.yaml")
-        self.assertEqual(generation_problems(ROOT, approve, flag), [])
+        self.assertEqual(generation_problems(REPO, approve, flag), [])
 
     def test_the_ca_is_the_public_root_and_no_key_comes_with_it(self):
         ca = one(self.objects, "ConfigMap", "openbao-ca")
@@ -587,19 +797,22 @@ class StateEncryption(unittest.TestCase):
         sa = one(self.objects, "ServiceAccount")
         self.assertIs(sa["automountServiceAccountToken"], False)
         store, secret = one(self.objects, "SecretStore"), one(self.objects, "ExternalSecret")
-        vault = store["spec"]["provider"]["vault"]
-        self.assertEqual((vault["path"], vault["version"]), ("af", "v2"))
-        self.assertEqual(vault["caProvider"], {"type": "ConfigMap", "name": "openbao-ca", "key": "ca.crt"})
-        self.assertEqual(vault["auth"]["kubernetes"], {"mountPath": "kubernetes", "role": "af-app-tofu-controller-state",
-                                                       "serviceAccountRef": {"name": sa["metadata"]["name"]}})
+        self.assertEqual(store["spec"]["provider"], {"vault": {
+            "server": "https://openbao.openbao.svc:8200", "path": "af", "version": "v2",
+            "caProvider": {"type": "ConfigMap", "name": "openbao-ca", "key": "ca.crt"},
+            "auth": {"kubernetes": {"mountPath": "kubernetes", "role": "af-app-tofu-controller-state",
+                                    "serviceAccountRef": {"name": sa["metadata"]["name"]}}}}})
         spec = secret["spec"]
         self.assertEqual(spec["secretStoreRef"], {"name": store["metadata"]["name"], "kind": "SecretStore"})
         self.assertEqual(spec["data"], [{"secretKey": "passphrase", "remoteRef": {
             "key": "tofu-controller/state-encryption", "property": "passphrase"}}])
-        template = spec["target"]["template"]
-        self.assertEqual(template["mergePolicy"], "Replace")
-        self.assertEqual(template["metadata"]["labels"]["velero.io/exclude-from-backup"], "true")
-        body = template["data"]["TF_ENCRYPTION"]
+        body = spec["target"]["template"]["data"]["TF_ENCRYPTION"]
+        self.assertEqual(spec["target"], {"name": "tofu-controller-state-encryption", "creationPolicy": "Owner", "template": {
+            "engineVersion": "v2", "mergePolicy": "Replace", "data": {"TF_ENCRYPTION": body}, "metadata": {"labels": {
+                "app.kubernetes.io/part-of": NS, "velero.io/exclude-from-backup": "true"}}}})
+        # No other block: OpenTofu also has a key provider that runs a program.
+        self.assertEqual(re.findall(r"^(\w.*) \{$", body, re.M), ['key_provider "pbkdf2" "openbao"', 'method "aes_gcm" "openbao"',
+                                                                 "state", "plan"])
         self.assertTrue(body.startswith('{{- if not (regexMatch "^[0-9a-f]{64}$" .passphrase) }}{{ fail '))
         for block in ("state", "plan"):
             self.assertRegex(body, r"%s \{\n  method   = method\.aes_gcm\.openbao\n  enforced = true\n\}" % block)
@@ -607,17 +820,12 @@ class StateEncryption(unittest.TestCase):
         self.assertNotIn("fallback", body)
 
     def test_job(self):
-        job = one(self.objects, "Job")
-        self.assertEqual(job["metadata"]["namespace"], "openbao")
-        self.assertEqual(job["metadata"]["annotations"]["kustomize.toolkit.fluxcd.io/force"], "enabled")
-        pod = job["spec"]["template"]["spec"]
-        self.assertIs(pod["automountServiceAccountToken"], False)
-        self.assertEqual(pod["volumes"][1]["configMap"]["name"], SCRIPT)
-        sibling = load(APPS / "infrastructure/security/openbao/router-sessions-provision-job.yaml")[1]
-        mine, = pod["containers"]
-        theirs, = sibling["spec"]["template"]["spec"]["containers"]
-        for key in ("image", "command", "env", "resources", "securityContext", "volumeMounts"):
-            self.assertEqual(mine[key], theirs[key], key)
+        # It holds the breakglass token, so it is a sibling's Job in everything but its names: no second container, no hook,
+        # no other volume. Its script is the one difference.
+        sibling = one(load(APPS / "infrastructure/security/openbao/router-sessions-provision-job.yaml"), "Job")
+        theirs = json.dumps(sibling["spec"]).replace("openbao-router-sessions-", "openbao-tofu-controller-")
+        self.assertEqual(one(self.objects, "Job")["spec"], json.loads(theirs.replace('"llm-router"', '"tofu-controller"')))
+        self.assertEqual(set(one(self.objects, "ConfigMap", SCRIPT)["data"]), {"provision.sh"})
 
     def test_policy_is_one_read(self):
         policies = re.findall(r'bao policy write (\S+) - <<\'EOF\'\n(.*?)\nEOF', self.script, re.S)
@@ -735,6 +943,14 @@ class ProvisionScript(unittest.TestCase):
 
     def test_first_run_then_again(self):
         output = self.run_script()
+        # Every call the script makes with the breakglass token.
+        calls = [" ".join(json.loads(line)[:3]) for line in self.log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(calls, ["token lookup", "policy list -format=json", "policy write " + NAME, "policy read " + NAME,
+                                 "write %s bound_service_account_names=tofu-controller-state-eso" % ROLE,
+                                 *("read -field=%s %s" % (field, ROLE) for field in (
+                                     "token_policies", "bound_service_account_names", "bound_service_account_namespaces",
+                                     "bound_service_account_namespace_selector")),
+                                 "kv get -mount=af", "kv put -cas=0"])
         vault = self.vault()
         self.assertEqual(vault["policies"][NAME].strip(),
                          'path "af/data/%s" { capabilities = ["read"] }' % DOC)
@@ -786,6 +1002,202 @@ class ProvisionScript(unittest.TestCase):
         self.assertIn("generation is closed", self.run_script(ok=False))
         self.assertEqual(self.vault()["kv"], {})
         self.assertEqual(self.vault()["roles"], kept["roles"])  # delivery works as soon as the old value is back
+
+
+#: Edits that left every check of this file green on 2026-12-26 (43 of 43 each), and that kustomize builds: name -> (edits,
+#: what the refusal says). An edit is (file under kubernetes/apps, text to replace or "" to append or create, new text).
+#: The first five are the operator's.
+EDITS = {
+    "a patch that approves, an image for the breakglass Job": ([("tofu-controller-proof/kustomization.yaml", "", """patches:
+  - target: { kind: Terraform }
+    patch: |-
+      - { op: replace, path: /spec/approvePlan, value: auto }
+images:
+  - { name: quay.io/openbao/openbao, newName: example.invalid/openbao }
+""")], r"tofu-controller-proof/kustomization\.yaml: 'images' is a field(?s:.*)proof/kustomization\.yaml: 'patches' is a field"),
+    "a patch that lets module code start pods and approve": ([("tofu-controller/kustomization.yaml", "", """patches:
+  - target: { kind: Role, name: tf-runner }
+    patch: |-
+      - { op: add, path: /rules/-, value: { apiGroups: [""], resources: [pods], verbs: [create] } }
+      - { op: add, path: /rules/-, value: { apiGroups: [infra.contrib.fluxcd.io], resources: [terraforms], verbs: [patch] } }
+""")], r"tofu-controller/kustomization\.yaml: 'patches' is a field"),
+    "a patch in the Flux unit": ([("clusters/ai/tofu-controller-proof.yaml", "", """  patches:
+    - target: { kind: Terraform }
+      patch: |-
+        - { op: replace, path: /spec/approvePlan, value: auto }
+""")], r"clusters/ai/tofu-controller-proof\.yaml: Kustomization \S+: 'patches' is a field"),
+    "chart values from elsewhere": ([("tofu-controller/helmrelease.yaml", "  values:\n", """  valuesFrom:
+    - { kind: ConfigMap, name: other }
+  values:
+""")], r"helmrelease\.yaml: HelmRelease \S+: 'valuesFrom' is a field"),
+    "another source inside the pinned one": ([("tofu-controller-proof/source.yaml", "", """  include:
+    - { repository: { name: other }, fromPath: x, toPath: kubernetes/infra/tofu-controller-proof }
+""")], r"source\.yaml: GitRepository noop-proof: 'include' is a field"),
+    # Found while closing those.
+    "a policy that kustomize drops": ([("tofu-controller/networkpolicy.yaml", """  name: default-deny
+  namespace: tofu-controller-proof
+""", """  name: default-deny
+  namespace: tofu-controller-proof
+  annotations: { config.kubernetes.io/local-config: "true" }
+""")], r"NetworkPolicy default-deny: its annotations are .*local-config"),
+    "an admission rule that Flux skips": ([("tofu-controller/admission.yaml", """  name: tofu-controller-proof-creates
+""", """  name: tofu-controller-proof-creates
+  annotations: { kustomize.toolkit.fluxcd.io/ssa: Ignore }
+""")], r"ValidatingAdmissionPolicy \S+: its annotations are .*Ignore"),
+    "a controller image rendered over the chart": ([("tofu-controller/helmrelease.yaml", "    - kustomize:\n", """    - kustomize:
+        images: [{ name: registry.chifor.me/flux-iac/tofu-controller, newName: example.invalid/controller }]
+""")], r"test_it_watches_the_workspace_namespace(?s:.*)example\.invalid/controller"),
+    "a second Flux unit over the same path": ([("clusters/ai/other.yaml", "", """apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: other
+  namespace: flux-system
+spec:
+  interval: 10m
+  prune: false
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  path: ./kubernetes/apps/tofu-controller-proof
+  patches:
+    - target: { kind: Terraform }
+      patch: |-
+        - { op: replace, path: /spec/approvePlan, value: auto }
+""")], r"clusters/ai/other\.yaml:12: names the applier from outside"),
+    "a patch in the parent unit": ([("clusters/ai/flux-system/gotk-sync.yaml", "", """  patches:
+    - target: { kind: Kustomization }
+      patch: |-
+        - { op: add, path: /spec/force, value: true }
+""")], r"gotk-sync\.yaml: the parent unit: 'patches' is a field"),
+    "another source inside the parent one": ([("clusters/ai/flux-system/gotk-sync.yaml", "  interval: 1m0s\n", """  interval: 1m0s
+  include:
+    - { repository: { name: other }, toPath: kubernetes/apps/tofu-controller-proof }
+""")], r"gotk-sync\.yaml: the source: 'include' is a field"),
+    "a first container in the breakglass Job": ([("tofu-controller-proof/openbao-provision-job.yaml", "      containers:\n",
+                                                 """      initContainers:
+        - { name: first, image: example.invalid/first, envFrom: [{ secretRef: { name: openbao-breakglass-token } }] }
+      containers:
+""")], r"test_job(?s:.*)example\.invalid/first"),
+    "tokens for the controller to mint": ([("tofu-controller/rbac.yaml", "    resources: [pods] # the runner pods\n", """    resources: [serviceaccounts/token]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [pods]
+""")], r"test_every_right_is_a_listed_one(?s:.*)core/serviceaccounts/token"),
+    "all of a vault document beside the passphrase": ([("tofu-controller-proof/state-encryption.yaml", "  data:\n    - secretKey", """  dataFrom:
+    - extract: { key: other }
+  data:
+    - secretKey""")], r"ExternalSecret \S+: 'dataFrom' is a field"),
+    "a runner that no network policy selects": ([("tofu-controller-proof/terraform.yaml", "  runnerPodTemplate:\n", """  runnerPodTemplate:
+    metadata: { labels: { app.kubernetes.io/name: other } }
+""")], r"test_terraform_object(?s:.*)metadata"),
+    "a Flux unit read from another source": ([("clusters/ai/tofu-controller-proof.yaml", "    name: flux-system\n", """    name: noop-proof
+    namespace: tofu-controller-proof
+""")], r"test_paths_and_order(?s:.*)noop-proof"),
+    # A file, a kind or a document that nothing here knows.
+    "a new file": ([("tofu-controller-proof/kustomization.yaml", "", "  - more.yaml\n"), ("tofu-controller-proof/more.yaml", "", """apiVersion: source.toolkit.fluxcd.io/v1
+kind: OCIRepository
+metadata: { name: other, namespace: tofu-controller-proof }
+""")], r"tofu-controller-proof/more\.yaml: a file that no check reads"),
+    "a second document in a Flux unit's file": ([("clusters/ai/tofu-controller-proof.yaml", "", """---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: other }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: cluster-admin }
+subjects: [{ kind: ServiceAccount, name: tf-runner, namespace: tofu-controller-proof }]
+""")], r"clusters/ai/tofu-controller-proof\.yaml: holds .*ClusterRoleBinding"),
+    "a second workspace inside a List": ([("tofu-controller-proof/terraform.yaml", "", """---
+apiVersion: v1
+kind: List
+metadata: { name: more }
+items:
+  - { apiVersion: infra.contrib.fluxcd.io/v1alpha2, kind: Terraform, metadata: { name: other, namespace: tofu-controller-proof }, spec: { approvePlan: auto } }
+""")], r"terraform\.yaml: holds .*'List'"),
+}
+CHECKS = (FluxUnits, Applied, Controller, Network, Proof, StateEncryption)
+
+
+class EditedCopy(unittest.TestCase):
+    """What the checks above read, in a folder of its own."""
+
+    def setUp(self):
+        self.copy = Path(tempfile.mkdtemp()) / "repository"
+        self.addCleanup(shutil.rmtree, self.copy.parent, ignore_errors=True)
+        sibling = "kubernetes/apps/infrastructure/security/openbao/router-sessions-provision-job.yaml"
+        for path in (TREE, PROOF, MODULE, APPS / "clusters/ai/flux-system", ROOT_CA, ROOT / sibling,
+                     *(APPS / name for name in APPLIED if name.startswith("clusters/"))):
+            to = self.copy / path.relative_to(ROOT)
+            to.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(path, to, ignore=shutil.ignore_patterns(".terraform*")) if path.is_dir() else shutil.copyfile(path, to)
+        places = {name: self.copy / globals()[name].relative_to(ROOT) for name in ("APPS", "TREE", "PROOF", "MODULE", "ROOT_CA")}
+        moved = mock.patch.multiple(sys.modules[__name__], ROOT=self.copy, **places)
+        moved.start()
+        self.addCleanup(moved.stop)
+
+    @contextlib.contextmanager
+    def edited(self, edits):
+        before = {}
+        for name, old, new in edits:
+            path = APPS / name
+            text = before.setdefault(path, path.read_text(encoding="utf-8") if path.exists() else None) or ""
+            self.assertIn(old, text, name)
+            path.write_text(text.replace(old, new, 1) if old else text + new, encoding="utf-8", newline="\n")
+        try:
+            yield
+        finally:
+            for path, text in before.items():
+                path.unlink() if text is None else path.write_text(text, encoding="utf-8", newline="\n")
+
+
+class Refusals(EditedCopy):
+    """The checks themselves run against edited copies. None of this needs kustomize."""
+
+    def refusals(self):
+        result = unittest.TestResult()
+        for case in CHECKS:
+            unittest.defaultTestLoader.loadTestsFromTestCase(case).run(result)
+        self.assertGreater(result.testsRun, 30)
+        self.assertEqual(result.skipped, [])
+        return "\n".join("%s\n%s" % found for found in result.failures + result.errors)
+
+    def test_an_unedited_copy_is_accepted(self):
+        self.assertEqual(self.refusals(), "")
+
+    def test_each_edit_is_refused_for_what_it_is(self):
+        for name, (edits, reason) in EDITS.items():
+            with self.subTest(name), self.edited(edits):
+                self.assertRegex(self.refusals(), reason)
+        self.assertEqual(self.refusals(), "")  # so each edit was judged alone
+
+
+class Built(EditedCopy):
+    """Two units of plain `resources` build to themselves. A build that differs applies what no check has read."""
+
+    def setUp(self):
+        super().setUp()
+        if kustomize(TREE) is None:
+            self.skipTest("no kustomize here; .gitea/workflows/manifests.yaml runs this with manifest-lint's image")
+
+    def problems(self):
+        return [p for directory in (TREE, PROOF) for p in build_problems(directory, kustomize(directory))]
+
+    def test_the_build_is_what_the_checks_read(self):
+        self.assertEqual(self.problems(), [])
+
+    def test_an_edit_of_the_build_shows(self):
+        for name, changed in (("a patch that approves, an image for the breakglass Job", "'Job'(?s:.*)'Terraform'"),
+                              ("a patch that lets module code start pods and approve", "'Role', '%s', 'tf-runner'" % WORK),
+                              ("a policy that kustomize drops", "'NetworkPolicy', '%s', 'default-deny'" % WORK)):
+            with self.subTest(name), self.edited(EDITS[name][0]):
+                self.assertRegex("\n".join(self.problems()), changed)
+
+
+class BuiltInCi(unittest.TestCase):
+    def test_the_manifests_workflow_runs_it_with_the_pinned_image(self):
+        workflow = yaml.safe_load((REPO / ".gitea/workflows/manifests.yaml").read_text(encoding="utf-8"))
+        step, = (s for s in workflow["jobs"]["manifests"]["steps"] if "test_tofu_controller" in s.get("run", ""))
+        self.assertEqual({k: v for k, v in step.items() if k != "name"}, {"shell": "bash", "run": (  # no `if`, no `|| true`
+            "set -euo pipefail\ncd scripts/tests\n"
+            "TOFU_CONTROLLER_KUSTOMIZE=docker python3 -B -m unittest -v test_tofu_controller.Built\n")})
 
 
 if __name__ == "__main__":

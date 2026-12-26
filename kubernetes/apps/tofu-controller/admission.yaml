@@ -31,7 +31,7 @@ spec:
         request.resource.resource != 'secrets' || !has(object.type) ||
         object.type != 'kubernetes.io/service-account-token'
       message: "No ServiceAccount token Secrets in tofu-controller-proof; pods use projected tokens."
-    - expression: >-
+    - expression: |-
         request.userInfo.username != 'system:serviceaccount:tofu-controller-proof:tf-runner' ||
         object.metadata.name in {
           'secrets': ['tfstate-default-noop-proof', 'tfplan-default-noop-proof'],
