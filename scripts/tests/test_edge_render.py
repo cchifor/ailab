@@ -6,6 +6,7 @@ What Caddy then DOES with the rendered config is tested by scripts/tests/edge_ru
 """
 import base64
 import copy
+import functools
 import hashlib
 import json
 import pathlib
@@ -1654,10 +1655,11 @@ class Rendering(unittest.TestCase):
             self.assertEqual((render.OUTPUT.parent / name).read_text(encoding="utf-8"), text,
                              f"run `just edge-render` and commit {name}")
 
-    def site(self, header):
-        start = self.full.index(header)
-        end = self.full.index("\n}\n", start)
-        return self.full[start:end]
+    def site(self, header, full=None):
+        full = full or self.full
+        start = full.index(header)
+        end = full.index("\n}\n", start)
+        return full[start:end]
 
     def test_tunnel_listener_has_no_private_or_unknown_backends(self):
         reg = copy.deepcopy(self.reg)
@@ -1737,37 +1739,40 @@ class Rendering(unittest.TestCase):
             self.assertEqual(inside(ip, admin), in_admin, ip)
 
     def test_admin_surfaces_use_the_admin_tier(self):
-        direct = self.site("https://:8443 {")
-        for name, matcher in (("dsh", "@not_admin"), ("dw1", "@not_admin"), ("proxmox", "@not_admin"),
-                              ("router", "@not_lan_or_cluster_or_agent"), ("git", "@not_lan_or_agent"),
-                              ("sso", "@not_lan")):
-            block = direct[direct.index(f"handle @h_{name} {{"):]
-            block = block[:block.index("\n\t\t}\n")]
-            self.assertIn(f"respond {matcher} 403", block, name)
+        for state, router, git in (("whole", "@not_lan_or_cluster_or_agent", "@not_lan_or_agent"),
+                                   ("closed", "@not_lan_or_cluster", "@not_lan")):
+            direct = self.site("https://:8443 {", render.render_all(with_agent_tier(state)))
+            for name, matcher in (("dsh", "@not_admin"), ("dw1", "@not_admin"), ("proxmox", "@not_admin"),
+                                  ("router", router), ("relay", router), ("git", git), ("sso", "@not_lan")):
+                block = direct[direct.index(f"handle @h_{name} {{"):]
+                block = block[:block.index("\n\t\t}\n")]
+                self.assertIn(f"respond {matcher} 403", block, (state, name))
 
     def test_cluster_tier_only_on_the_cluster_access_direct_handlers(self):
-        sites = {"chifor.me": self.site("https://:8443 {"),
-                 "specpulse.ai": self.site("https://specpulse.ai:8443, https://auth.specpulse.ai:8443 {"),
-                 "sandbox.chifor.me": self.site("https://*.c1.sandbox.chifor.me:8443 {")}
-        # the matcher of each tier combination the site's hosts use: router and relay admit the cluster and the agent
-        # tier, the specpulse.ai names the cluster tier only; the pod CIDR follows the LAN in both
-        agents = " ".join(self.reg["agent_sources"])
-        for zone, matcher, tail in (("chifor.me", "@not_lan_or_cluster_or_agent", f" 10.244.0.0/16 {agents}"),
-                                    ("specpulse.ai", "@not_lan_or_cluster", " 10.244.0.0/16")):
-            line = next(ln for ln in sites[zone].splitlines() if ln.startswith(f"\t{matcher} not remote_ip "))
-            self.assertTrue(line.endswith(tail), line[-80:])
-        self.assertNotIn("\t@not_lan_or_cluster not remote_ip", sites["chifor.me"])  # no host of the base site is cluster-only
-        self.assertNotIn("not_lan_or_cluster", sites["sandbox.chifor.me"])  # no cluster_access host in that zone
-        for name in sorted(self.reg["hosts"]):
-            ident = name.replace("-", "_")
-            direct = sites[render.zone_of(self.reg, name)]
-            block = direct[direct.index(f"handle @h_{ident} {{"):]
-            block = block[:block.index("\n\t\t}\n")]
-            self.assertEqual(bool(re.search(r"respond @not_lan_or_cluster(_or_agent)? 403", block)),
-                             name in ("router", "relay", "specpulse-ai", "specpulse-ai-auth"), name)
-        for name in ("sso", "git"):
-            block = direct[direct.index(f"handle @h_{name} {{"):]
-            self.assertNotIn("not_lan_or_cluster", block[:block.index("\n\t\t}\n")])
+        # the matcher of each tier combination the site's hosts use: router and relay admit the cluster tier, and the
+        # agent tier while it is whole; the specpulse.ai names the cluster tier only. The pod CIDR follows the LAN.
+        agents = " ".join(f"{ip}/32" for ip in AGENT_IPS)
+        for state, base, tail, unused in (
+                ("whole", "@not_lan_or_cluster_or_agent", f" 10.244.0.0/16 {agents}", "@not_lan_or_cluster"),
+                ("closed", "@not_lan_or_cluster", " 10.244.0.0/16", "@not_lan_or_cluster_or_agent")):
+            reg = with_agent_tier(state)
+            full = render.render_all(reg)
+            sites = {"chifor.me": self.site("https://:8443 {", full),
+                     "specpulse.ai": self.site("https://specpulse.ai:8443, https://auth.specpulse.ai:8443 {", full),
+                     "sandbox.chifor.me": self.site("https://*.c1.sandbox.chifor.me:8443 {", full)}
+            for zone, matcher, end in (("chifor.me", base, tail), ("specpulse.ai", "@not_lan_or_cluster", " 10.244.0.0/16")):
+                line = next(ln for ln in sites[zone].splitlines() if ln.startswith(f"\t{matcher} not remote_ip "))
+                self.assertTrue(line.endswith(end), (state, line[-80:]))
+            self.assertNotIn(f"\t{unused} not remote_ip", sites["chifor.me"])  # no host of the base site uses it
+            self.assertNotIn("not_lan_or_cluster", sites["sandbox.chifor.me"])  # no cluster_access host in that zone
+            for name in sorted(reg["hosts"]):
+                direct = sites[render.zone_of(reg, name)]
+                block = direct[direct.index(f"handle @h_{name.replace('-', '_')} {{"):]
+                block = block[:block.index("\n\t\t}\n")]
+                self.assertEqual(bool(re.search(r"respond @not_lan_or_cluster(_or_agent)? 403", block)),
+                                 name in ("router", "relay", "specpulse-ai", "specpulse-ai-auth"), (state, name))
+                if name in ("sso", "git"):
+                    self.assertNotIn("not_lan_or_cluster", block)
 
     def test_tunnel_and_redirect_listeners_know_nothing_of_the_cluster_tier(self):
         self.assertNotIn("not_lan_or_cluster", self.site("http://:8080 {"))
@@ -2004,15 +2009,50 @@ AGENT_IPS = ("192.168.0.2", "192.168.0.3", "192.168.0.4")  # ai-node1..3: what a
 AGENT_HOSTS = ("git", "relay", "router")
 
 
+def agent_tier_state(reg):
+    """The state of the agent tier in a registry. There are two, and an AssertionError says what is wrong with a
+    registry that is in neither:
+      whole   the three addresses are the agent tier and the three hosts have the flag;
+      closed  no address and no flag: the only way to take the tier away once an agent VM exists
+              (docs/runbooks/relay-agent-vm-edge-tier.md, "Abort and rollback").
+    In both the three addresses stay out of the LAN tier: without that, closing would open."""
+    kept = [ip for ip in AGENT_IPS if f"{ip}/32" in reg["trusted_sources"]["exclude"]]
+    sources = reg["agent_sources"]
+    flagged = tuple(sorted(n for n, h in reg["hosts"].items() if h.get("agent_access")))
+    if kept == list(AGENT_IPS):
+        if sources == [f"{ip}/32" for ip in AGENT_IPS] and flagged == AGENT_HOSTS:
+            return "whole"
+        if sources == [] and flagged == ():
+            return "closed"
+    raise AssertionError(f"the agent tier is neither whole nor closed: agent_sources {sources}, agent_access on "
+                         f"{list(flagged)}, out of the LAN tier {kept}")
+
+
+def with_agent_tier(state, reg=None):
+    """`reg` (default: the committed registry) with the agent tier put into `state`. The exclusions stay as they are."""
+    reg = committed() if reg is None else reg
+    reg["agent_sources"] = [f"{ip}/32" for ip in AGENT_IPS] if state == "whole" else []
+    for name, h in reg["hosts"].items():
+        h.pop("agent_access", None)
+        if state == "whole" and name in AGENT_HOSTS:
+            h["agent_access"] = True
+    return reg
+
+
+@functools.lru_cache(maxsize=8)
+def direct_sites(registry):
+    """The rendered :8443 site blocks of a registry (as JSON, so that one rendering answers every question about it)."""
+    text = render.render_all(json.loads(registry))
+    return [text[m.start():text.index("\n}\n", m.start())] for m in re.finditer(r"^https://.*\{$", text, re.M)]
+
+
 def direct_answer(reg, name, ip, path="/"):
     """What the rendered direct listener does with a request from `ip` for host `name` before any backend: 403, or
     "served" (it goes on to the host's authentication and backend). A model of the two matcher shapes the renderer
     writes for source trust (`@m not remote_ip <nets>`, and a restricted path's `@m_not_admin { path_regexp, not
     remote_ip }`), read from the rendered text. scripts/tests/edge_runtime.py asks the real Caddy the same."""
     import ipaddress
-    text = render.render_all(reg)
-    sites = [text[m.start():text.index("\n}\n", m.start())] for m in re.finditer(r"^https://.*\{$", text, re.M)]
-    site = next(s for s in sites if f"\t@h_{name.replace('-', '_')} host " in s)
+    site = next(s for s in direct_sites(json.dumps(reg)) if f"\t@h_{name.replace('-', '_')} host " in s)
     inside = lambda nets: any(ipaddress.ip_address(ip) in ipaddress.ip_network(n) for n in nets.split())  # noqa: E731
     simple = dict(re.findall(r"^\t(@\w+) not remote_ip (.+)$", site, re.M))
     by_path = {m: (rx, nets) for m, rx, nets in
@@ -2033,35 +2073,74 @@ def direct_answer(reg, name, ip, path="/"):
 
 class AgentTier(unittest.TestCase):
     """S20d of the relay VM provider plan: the Proxmox hosts' addresses leave the LAN tier and become the agent tier,
-    admitted only on relay, git and router (docs/runbooks/relay-agent-vm-edge-tier.md)."""
+    admitted only on relay, git and router (docs/runbooks/relay-agent-vm-edge-tier.md). The committed registry is in
+    one of two states (agent_tier_state); every test here sets the state it is about, so both are tested whichever
+    is committed."""
 
     def assert_rejected(self, mutate, fragment):
-        reg = raw()
+        reg = with_agent_tier("whole", raw())
         mutate(reg)
         errors = render.validate(reg)
         self.assertTrue(any(fragment in e for e in errors), f"expected {fragment!r} in {errors}")
 
     def test_the_registry_as_committed(self):
-        reg = committed()
-        self.assertEqual(reg["agent_sources"], [f"{ip}/32" for ip in AGENT_IPS])
+        self.assertIn(agent_tier_state(committed()), ("whole", "closed"))
+
+    def test_nothing_between_the_two_states(self):
+        for state in ("whole", "closed"):
+            reg = with_agent_tier(state)
+            self.assertEqual(render.validate(reg), [])
+            self.assertEqual(agent_tier_state(reg), state)
+            for ip in AGENT_IPS:  # an address back in the LAN tier: neither state, with the tier or without it
+                between = copy.deepcopy(reg)
+                between["trusted_sources"]["exclude"].remove(f"{ip}/32")
+                self.assertRaises(AssertionError, agent_tier_state, between)
+
+        def differs(state, mutate):
+            reg = with_agent_tier(state)
+            mutate(reg)
+            self.assertRaises(AssertionError, agent_tier_state, reg)
+        for name in AGENT_HOSTS:
+            differs("whole", lambda r: r["hosts"][name].pop("agent_access"))       # one flag gone
+            differs("closed", lambda r: r["hosts"][name].update(agent_access=True))  # one flag left
+        for name in sorted(set(committed()["hosts"]) - set(AGENT_HOSTS)):
+            differs("whole", lambda r: r["hosts"][name].update(agent_access=True))  # a fourth host
         for ip in AGENT_IPS:
-            self.assertIn(f"{ip}/32", reg["trusted_sources"]["exclude"])
-        self.assertEqual(sorted(n for n, h in reg["hosts"].items() if h.get("agent_access")), list(AGENT_HOSTS))
+            differs("whole", lambda r: r["agent_sources"].remove(f"{ip}/32"))      # one address gone
+            differs("closed", lambda r: r["agent_sources"].append(f"{ip}/32"))     # one address left
+        differs("whole", lambda r: r["agent_sources"].append("192.168.0.52/32"))   # a fourth address
+        differs("whole", lambda r: r.update(agent_sources=[]))                     # the flags without the addresses
+        differs("closed", lambda r: r.update(agent_sources=[f"{ip}/32" for ip in AGENT_IPS]))  # and the reverse
+
+    def test_closing_the_tier_refuses_the_three_addresses_everywhere(self):
+        # what the runbook does once an agent VM exists: the flags and the addresses go, the exclusions stay
+        reg, whole = with_agent_tier("closed"), with_agent_tier("whole")
+        self.assertEqual(render.validate(reg), [])
+        for name in sorted(reg["hosts"]):
+            want = "served" if render.effective_mode(reg, name) == "direct" else 403
+            for ip in AGENT_IPS:
+                self.assertEqual(direct_answer(reg, name, ip), want, (ip, name))
+            # nobody else notices: the workstation, a dev-worker (the LAN tier), a pod, the gateway's NAT, the internet
+            for ip in ("192.168.0.86", "192.168.0.8", "10.244.0.220", "192.168.0.1", "203.0.113.7"):
+                self.assertEqual(direct_answer(reg, name, ip), direct_answer(whole, name, ip), (ip, name))
+        for name in AGENT_HOSTS:
+            self.assertEqual(direct_answer(reg, name, "192.168.0.8"), "served", name)
+        self.assertNotIn("_or_agent", render.render_all(reg))
 
     def test_agent_sources_are_the_proxmox_hosts(self):
         inventory = yaml.safe_load((ROOT / "inventory/hosts.yml").read_text(encoding="utf-8"))
         nodes = inventory["all"]["children"]["pve_nodes"]["hosts"]
-        self.assertEqual(sorted(f"{h['ansible_host']}/32" for h in nodes.values()), committed()["agent_sources"])
+        self.assertEqual(sorted(h["ansible_host"] for h in nodes.values()), list(AGENT_IPS))
 
     def test_admitted_on_the_three_hosts(self):
-        reg = committed()
+        reg = with_agent_tier("whole")
         for ip in AGENT_IPS:
             for name in AGENT_HOSTS:
                 self.assertEqual(direct_answer(reg, name, ip), "served", (ip, name))
 
-    def test_refused_everywhere_else_as_committed(self):
+    def test_refused_everywhere_else(self):
         # every other host of the committed registry is tunnel-mode or private, except the direct canary
-        reg = committed()
+        reg = with_agent_tier("whole")
         for name in sorted(reg["hosts"]):
             want = "served" if name in AGENT_HOSTS or render.effective_mode(reg, name) == "direct" else 403
             for ip in AGENT_IPS:
@@ -2069,7 +2148,7 @@ class AgentTier(unittest.TestCase):
         self.assertEqual([n for n in reg["hosts"] if render.effective_mode(reg, n) == "direct"], ["edge-canary"])
 
     def test_refused_on_a_private_host(self):
-        reg = committed()
+        reg = with_agent_tier("whole")
         self.assertEqual(reg["hosts"]["specpulse"]["exposure"], "private")
         for ip in AGENT_IPS:
             self.assertEqual(direct_answer(reg, "specpulse", ip), 403)
@@ -2080,21 +2159,21 @@ class AgentTier(unittest.TestCase):
             self.assertEqual(direct_answer(reg, "specpulse", ip), 403)
 
     def test_refused_on_an_access_gated_host(self):
-        reg = committed()
+        reg = with_agent_tier("whole")
         for name in ("dsh", "proxmox", "openbao", "dw1", "qnap"):  # authelia and native, all Access-gated
             self.assertTrue(reg["hosts"][name]["access_gated"])
             for ip in AGENT_IPS:
                 self.assertEqual(direct_answer(reg, name, ip), 403, (ip, name))
 
     def test_refused_on_a_publish_false_host(self):
-        reg = zoned(committed(), publish=False)  # a staged host: a copy of router without its tiers
+        reg = zoned(with_agent_tier("whole"), publish=False)  # a staged host: a copy of router without its tiers
         self.assertEqual(render.validate(reg), [])
         self.assertEqual(direct_answer(reg, "ex-apex", "192.168.0.86"), "served")  # the LAN tier reaches it
         for ip in AGENT_IPS:
             self.assertEqual(direct_answer(reg, "ex-apex", ip), 403)
 
     def test_refused_on_a_restricted_path(self):
-        reg = committed()
+        reg = with_agent_tier("whole")
         self.assertTrue(reg["hosts"]["vault"]["restricted_paths"])
         for ip in AGENT_IPS:
             self.assertEqual(direct_answer(reg, "vault", ip, "/admin"), 403)
@@ -2109,7 +2188,7 @@ class AgentTier(unittest.TestCase):
         self.assertEqual(direct_answer(reg, "vault", "192.168.0.86", "/admin"), "served")  # the admin tier
 
     def test_the_other_tiers_are_as_before(self):
-        reg = committed()
+        reg = with_agent_tier("whole")
         for name in sorted(reg["hosts"]):
             h, mode = reg["hosts"][name], render.effective_mode(reg, name)
             admin_only = mode == "private" or (mode == "tunnel" and h["access_gated"])
@@ -2159,7 +2238,7 @@ class AgentTier(unittest.TestCase):
             self.assertFalse(any(ipaddress.ip_address(ip) in n for n in [*lan, *admin]), ip)
 
     def test_the_matchers_list_the_agent_addresses_after_the_lan(self):
-        text = render.render(committed())
+        text = render.render(with_agent_tier("whole"))
         direct = text[text.index("https://:8443 {"):text.index("http://:8080 {")]
         tail = " 192.168.0.2/32 192.168.0.3/32 192.168.0.4/32"
         line = lambda m: next(ln for ln in direct.splitlines() if ln.startswith(f"\t{m} not remote_ip "))  # noqa: E731
@@ -2171,18 +2250,16 @@ class AgentTier(unittest.TestCase):
         self.assertNotIn("192.168.0.4/3", lan)
 
     def test_only_the_direct_listener_knows_the_agent_tier(self):
-        reg = committed()
+        reg = with_agent_tier("whole")
         text = render.render(reg)
         rest = text[text.index("http://:8080 {"):]  # the tunnel listener, the redirect, health and metrics
         self.assertNotIn("_or_agent", rest)
         # the HTTP redirect serves the LAN tier only, so an agent source gets its 403
         redirect = rest[rest.index("http://:8081 {"):]
         self.assertIn("respond @not_lan 403", redirect[:redirect.index("\n}\n")])
-        # the tunnel listener and the redirect are byte-identical with the flags and the tier removed
-        base = copy.deepcopy(reg)
-        base["agent_sources"] = []
-        for h in base["hosts"].values():
-            h.pop("agent_access", None)
+        # the flags and agent_sources do not touch the two: byte-identical in both states. (The exclusion does: the
+        # redirect answers the three addresses 403, where it answered 308 while they were in the LAN tier.)
+        base = with_agent_tier("closed")
         self.assertEqual(render.validate(base), [])
         plain = render.render(base)
         self.assertEqual(rest, plain[plain.index("http://:8080 {"):])
@@ -2192,14 +2269,14 @@ class AgentTier(unittest.TestCase):
 
     def test_the_flag_is_inert_on_a_direct_host(self):
         # edge_default: direct must still validate; a direct host has no source gate, so the flag adds nothing
-        reg = raw()
+        reg = with_agent_tier("whole", raw())
         reg["edge_default"] = "direct"
         self.assertEqual(render.validate(reg), [])
         for name in AGENT_HOSTS:
             self.assertFalse(any("_or_agent" in ln for ln in render._host_body(reg, name, "direct", None)), name)
 
     def test_the_agent_tier_is_never_a_maintenance_window_bypass(self):
-        reg = committed()
+        reg = with_agent_tier("whole")
         reg["hosts"]["specpulse-ai"]["agent_access"] = True  # a valid combination: native, published, not gated
         self.assertEqual(render.validate(reg), [])
         site = render.render_sites(reg)["site-specpulse-ai.caddy"]
@@ -2216,19 +2293,20 @@ class SmokeRoles(unittest.TestCase):
 
     def test_expected_outcomes_follow_the_renderer(self):
         import smoke
-        reg = committed()
-        reg["hosts"]["vault"]["edge"] = "direct"
         addr = {"trusted": "192.168.0.86", "automation": "192.168.0.8", "agent": "192.168.0.2", "untrusted": "203.0.113.7"}
         self.assertEqual(sorted(addr), sorted(smoke.ROLES))
-        for name in sorted(reg["hosts"]):
-            for role, ip in addr.items():
-                got = smoke.expected(reg, name, role, {"status": 299})
-                want = {"status": 299} if direct_answer(reg, name, ip) == "served" else {"status": 403}
-                self.assertEqual(got, want, (name, role))
+        for state in ("whole", "closed"):
+            reg = with_agent_tier(state)
+            reg["hosts"]["vault"]["edge"] = "direct"
+            for name in sorted(reg["hosts"]):
+                for role, ip in addr.items():
+                    got = smoke.expected(reg, name, role, {"status": 299})
+                    want = {"status": 299} if direct_answer(reg, name, ip) == "served" else {"status": 403}
+                    self.assertEqual(got, want, (state, name, role))
 
     def test_the_emitted_script_carries_every_check_and_no_surprise(self):
         import smoke
-        reg = committed()
+        reg = with_agent_tier("whole")
         text = smoke.emit_sh(reg, sorted(reg["hosts"]), "agent", reg["vip"])
         lines = text.splitlines()
         self.assertEqual(lines[0], "#!/bin/sh")
@@ -2247,6 +2325,10 @@ class SmokeRoles(unittest.TestCase):
         self.assertEqual(lines[-1], 'exit "$fail"')
         for word in ("Authorization", "Cookie", "token", "password", "--user", " -k", "--insecure", "--data"):
             self.assertNotIn(word, text)
+        # with the tier closed the same script asks for a refusal by the three hosts
+        shut = smoke.emit_sh(with_agent_tier("closed"), list(AGENT_HOSTS), "agent", reg["vip"]).splitlines()
+        self.assertEqual([ln for ln in shut if ln.startswith("chk ")][:-1],
+                         [f"chk {name}.chifor.me / 403 ''" for name in AGENT_HOSTS])
         # as automation: the redirect's Location fragment travels quoted, and the admin surfaces are 403
         text = smoke.emit_sh(reg, ["home", "dsh"], "automation", reg["vip"])
         self.assertIn("chk home.chifor.me / 302 sso.chifor.me", text)
@@ -2262,7 +2344,7 @@ class SmokeRoles(unittest.TestCase):
                 mock.patch.object(smoke.socket, "create_connection", side_effect=AssertionError("connected")), \
                 contextlib.redirect_stdout(out):
             self.assertEqual(smoke.main(["--as", "agent", "--emit-sh", "--host", "relay"]), 0)
-        self.assertIn("chk relay.chifor.me / 200 ''", out.getvalue())
+        self.assertIn(f"chk relay.chifor.me / {200 if agent_tier_state(committed()) == 'whole' else 403} ''", out.getvalue())
 
 
 def runtime_fixture():
@@ -2302,6 +2384,56 @@ class RuntimeChecks(unittest.TestCase):
                 got = problems(good[:i] + variant + good[i + 1:])
                 self.assertEqual(len(got), 1, (name, variant, got))
                 self.assertIn(name.lower(), got[0].lower())
+
+    def test_every_agent_case_expects_what_the_rendered_listener_answers(self):
+        # the fixture's cases follow the registry: with the tier closed they want the refusal, not the backend
+        from unittest import mock
+        fx, peer, refused = runtime_fixture(), "198.18.0.98", {"status": 403, "headers": {}, "body": ""}
+        addresses = {n: "198.18.0.100" for n in ("trusted", "untrusted", "automation", "cluster", "tunnel", "excluded")}
+        for state in ("whole", "closed"):
+            reg = with_agent_tier(state)
+            asked = set()
+            with mock.patch.dict(fx.CLIENT_IP, dict(addresses, agent=peer)):
+                direct, forced, flipped = fx.variant_direct(reg), fx.variant_forced(reg), fx.variant_flipped(reg)
+                for variant, suite in ((reg, fx.suite_committed(reg)), (direct, fx.suite_direct(direct)),
+                                       (forced, fx.suite_forced(forced)), (flipped, fx.suite_specpulse_pinned(flipped, "p"))):
+                    names = {render.fqdn(variant, n): n for n in variant["hosts"]}
+                    for source, case, check in suite:
+                        if source != "agent" or case["port"] != 8443:
+                            continue
+                        name = names[case["host"]]
+                        want = direct_answer(variant, name, AGENT_IPS[0], case["target"])
+                        self.assertEqual(403 if check(refused) == [] else "served", want, (state, case["id"]))
+                        if "url" in variant["hosts"][name]["backend"]:
+                            reached = echoed(variant["hosts"][name]["backend"]["url"], [
+                                ["CF-Connecting-IP", peer], ["X-Real-IP", peer], ["X-Forwarded-For", peer],
+                                ["X-Forwarded-Proto", "https"], ["X-Forwarded-Host", case["host"]]])
+                            self.assertEqual("served" if check(reached) == [] else 403, want, (state, case["id"]))
+                        asked.add(name)
+            self.assertLessEqual({*AGENT_HOSTS, "sso", "dsh", "specpulse", "vault"}, asked, state)
+
+
+class EitherStateMayBeCommitted(unittest.TestCase):
+    def test_the_tests_of_the_tier_hold_in_the_state_that_is_not_committed(self):
+        # closing the tier is an emergency step: a correct registry must not be red here, whichever state it is in
+        import shutil
+        import tempfile
+        from unittest import mock
+        reg = with_agent_tier("closed" if agent_tier_state(committed()) == "whole" else "whole")
+        with tempfile.TemporaryDirectory() as d:
+            registry, out = pathlib.Path(d, "hostnames.yaml"), pathlib.Path(d, "proxy", "Caddyfile")
+            registry.write_text(yaml.safe_dump(reg, sort_keys=False), encoding="utf-8")
+            shutil.copytree(render.OUTPUT.parent, out.parent)
+            for name, text in {out.name: render.render(reg), **render.render_sites(reg)}.items():
+                (out.parent / name).write_text(text, encoding="utf-8")
+            result = unittest.TestResult()
+            with mock.patch.object(render, "REGISTRY", registry), mock.patch.object(render, "OUTPUT", out), \
+                    mock.patch.object(render, "load", lambda *_: copy.deepcopy(reg)):
+                for case in (Rendering, AgentTier, SmokeRoles, RuntimeChecks):
+                    unittest.defaultTestLoader.loadTestsFromTestCase(case).run(result)
+        self.assertGreater(result.testsRun, 40)
+        self.assertEqual([f"{t.id()}: {trace.strip().splitlines()[-1][:200]}" for t, trace in
+                          [*result.failures, *result.errors]], [])
 
 
 if __name__ == "__main__":

@@ -717,6 +717,13 @@ def sp_tunnel_cases(reg, label, full=False):
     return cases
 
 
+def by_agent_flag(reg, name, admitted):
+    """The check of an agent-tier request to a host that may have agent_access: `admitted` with the flag, the edge's own
+    403 without it. So the fixture follows the registry when the tier is closed (the three flags gone, no agent source:
+    docs/runbooks/relay-agent-vm-edge-tier.md), and shows that the real Caddy then refuses the three hosts too."""
+    return admitted if reg["hosts"][name].get("agent_access") else lambda r: not_backend(r, 403)
+
+
 def suite_committed(reg):
     """The registry as committed (P2: every host tunnel-mode)."""
     be = lambda n: reg["hosts"][n]["backend"]["url"]  # noqa: E731
@@ -737,14 +744,16 @@ def suite_committed(reg):
         ("cluster", direct("dsh-cluster", "dsh.chifor.me", headers=[["X-Test-Auth", "allow"]]), lambda r: not_backend(r, 403)),
         ("excluded", direct("router-gw", "router.chifor.me"), lambda r: expect(r, 403)),
         # agent tier (a Proxmox host's address: its Relay agent VMs behind SNAT, and the host itself): relay, git and
-        # router admit it on the direct listener, with the peer as the client and the header policy; every other
-        # host refuses it, as do the admin surfaces, a restricted path and the HTTP redirect
-        ("agent", direct("relay-agent", "relay.chifor.me", headers=SPOOF + CF_SPOOF),
-         lambda r: expect(r, 200, be("relay"), CLIENT_IP["agent"], absent=["Cf-Ray", "Cf-Access-Jwt-Assertion", "Forwarded",
-                                                                          "True-Client-IP", "Remote-User", "Cdn-Loop"],
-                          present={"X-Forwarded-Host": "relay.chifor.me"})),
-        ("agent", direct("git-agent", "git.chifor.me"), lambda r: expect(r, 200, be("git"), CLIENT_IP["agent"])),
-        ("agent", direct("router-agent", "router.chifor.me"), lambda r: expect(r, 200, be("router"), CLIENT_IP["agent"])),
+        # router admit it on the direct listener, with the peer as the client and the header policy, while they have
+        # the flag; every other host refuses it, as do the admin surfaces, a restricted path and the HTTP redirect
+        ("agent", direct("relay-agent", "relay.chifor.me", headers=SPOOF + CF_SPOOF), by_agent_flag(
+            reg, "relay", lambda r: expect(r, 200, be("relay"), CLIENT_IP["agent"], absent=[
+                "Cf-Ray", "Cf-Access-Jwt-Assertion", "Forwarded", "True-Client-IP", "Remote-User", "Cdn-Loop"],
+                present={"X-Forwarded-Host": "relay.chifor.me"}))),
+        ("agent", direct("git-agent", "git.chifor.me"), by_agent_flag(
+            reg, "git", lambda r: expect(r, 200, be("git"), CLIENT_IP["agent"]))),
+        ("agent", direct("router-agent", "router.chifor.me"), by_agent_flag(
+            reg, "router", lambda r: expect(r, 200, be("router"), CLIENT_IP["agent"]))),
         ("agent", direct("sso-agent", "sso.chifor.me"), lambda r: not_backend(r, 403)),
         ("agent", direct("ntfy-agent", "ntfy.chifor.me"), lambda r: not_backend(r, 403)),
         ("agent", direct("id-agent", "id.chifor.me", "/realms/relay"), lambda r: not_backend(r, 403)),
