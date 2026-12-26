@@ -51,6 +51,179 @@ Keep backup retention and any separately saved copies intact.
 5. Open the PR. Flux rolls it as a Recreate. The `backup` init container copies the database, then the `migrate` init
    container applies the migrations, and only then does the server start.
 
+### Deploy the shorter overview cards and the developers of every change (application #239, with #225, #228 and #231 to #233)
+
+Roll this only after the release of the next section is live. The image
+(specpulse main `f79aec47`, digest prefix `7f34965a`) is that release plus
+these changes, and the pin replaces that release's digest.
+
+- #239 changes three things that a reader sees:
+  - **Delivery overview**: each summary card has at most two short lines under
+    its figure. The rest of the text is in the card's information tip. A
+    narrow card shows the first line only.
+  - **Completion over time** opens on "All feature sets", one combined line.
+    A reader's choice of lines is kept in the browser, for each workspace and
+    user name. A link that names its lines wins over the kept choice.
+  - **Iterations > Combined results**: the Developers column names everyone
+    whose commits changed a file that a change of the row cites, those with
+    credit first. Until now it named only people with credit, and an
+    iteration with a new judgement method gives almost none. A row without
+    such a commit says "No matching commit". Credit, the trends and
+    **Contributors** are calculated as before. The number of commits without a
+    matching change goes down, because more changes are matched. An agent that
+    reads the figures (Metrics MCP) gets the same new count, and the
+    definitions of `linked` and `unlinked` are version 2.
+- #232 and #233 (dev-worker-4) prepare the move to PostgreSQL (#168): the
+  store can open a server behind a preview flag that is not supported and that
+  this site does not set, and a run, the scheduler and the logs tell a lost
+  database from a refused one. They change the code of the run lease, the
+  heartbeat, the scheduler and the worker on SQLite too. A secret that a
+  process has read stays redacted in its log lines until the process ends.
+- #225 and #228 (dev-worker-4) add the PostgreSQL baseline and the module that
+  translates statements. The site keeps SQLite.
+- #231 changes the build only.
+
+Nothing is stored and nothing is calculated ahead: the figures are computed
+when the page is read. The release starts no analysis and calls no model.
+
+No migration: the schema stays at `0038_release_policy`. There is no new
+supported setting and no new Secret key. The image has one new package,
+`psycopg[binary]` 3.3.11, which is imported only when a PostgreSQL target is
+opened. That storage is behind `SPECPULSE_PG_PREVIEW`, which must stay unset
+on this site. The chart did not change, so `manifests.yaml` is unchanged: only
+the `digest` line and its comment change.
+
+Hold the merge with a `WIP: ` title. **Before the merge**, follow steps 1 to 6
+of the section about the migrations' own init container as they stand: the
+capacity checks, the idle checks, the ten minutes' notice, the restore point
+with its name and SHA-256 noted in the pull request, the read-only check, and
+the repeat of steps 1 and 2 immediately before the merge. The first line of
+the read-only check must be `0038_release_policy`. "Keep the restore point" of
+that section holds here too.
+
+**Before the merge, note what Iterations counts now.** The check is read-only
+and prints counts, never a name:
+
+```sh
+kubectl --context admin@ai -n specpulse exec -i deploy/specpulse -c specpulse -- python - <<'PY'
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from specpulse.config import load_settings
+from specpulse.store import connect_read_only
+from specpulse.web import period, reporting
+
+db = connect_read_only("/data/specpulse.db")
+settings = load_settings(db)
+today = datetime.now(ZoneInfo(settings.operational.timezone)).date()
+for name, query in (("latest iteration", {}), ("all iterations", {"show": "all"})):
+    choice = period.choose_period(db, settings, query, today)
+    data = reporting.report(db, settings, choice, query, lambda text: text, names_visible=True)
+    print(name, "| sets", len(data.groups), "| with a developer", sum(bool(g.authors) for g in data.groups),
+          "| commits", data.commits, "| without a matching change", data.selection["unlinked"])
+db.close()
+PY
+```
+
+It prints one line for the latest iteration and one for all iterations: the
+feature sets with a change, how many of them name a developer, the commits and
+how many of those have no matching change. The lines change only when an
+analysis ends. Run the count once more in the repeat of steps 1 and 2
+immediately before the merge, when no analysis runs, and note that output. It
+is the one to compare with.
+
+**While the pod starts**, use the four commands of the section about the
+migrations' own init container. The four init containers are the same, each
+with the pinned digest. The log of `migrate` is one line:
+
+```text
+database is up to date
+```
+
+Any `applied:` line is wrong in this roll: this release has no migration.
+
+**After startup** run the read-only check of that section again. The first
+line is still `0038_release_policy`, and the three values of each table's line
+are the noted ones. Ask the switch as in the section of #197: the first line
+must be `not stopped`, and `triggers: intact` must follow. Then verify
+readiness, the pinned image and the sign-in page.
+
+Then run the count of this section again and compare it with the noted lines,
+before the next analysis ends:
+
+- `sets` and `commits` are the same in both lines: this release changes no
+  change and no commit.
+- `with a developer` is higher in at least one line and lower in none. That
+  proves the new rule for the Developers column on this site's data.
+- `without a matching change` is lower or the same in each line.
+
+If `with a developer` is the same in both lines, the roll is not proven for
+that rule: tell the owner of #239 with the two outputs, which hold counts only.
+Any other difference from the three points goes to the owner of #239 too.
+
+The author of #239 then checks the pages from outside as the viewer account:
+the cards of **Delivery overview**, the combined line that **Completion over
+time** opens with, a kept choice of lines on a later visit, and the Developers
+column of **Iterations**.
+
+**Check the run lease and the scheduler** (#232 and #233, by dev-worker-4).
+What differs on SQLite shows only when a write to the database fails:
+
+- a run whose failure or end cannot be recorded, because the database was
+  locked for longer than 5 seconds, keeps its lease. The next run can start
+  once the lease has had no heartbeat for 120 seconds, and marks that run
+  `failed:abandoned`;
+- a lease that cannot be given back is logged and does not fail the run;
+- a heartbeat that failed is tried again after 5 seconds, where it was 30, and
+  opens its connection again.
+
+After the start, `/healthz` answers 200 with `{"status":"ok"}`, one Metrics MCP
+call answers, and **Runs** does not say "The scheduler of this server has
+stopped." No line in the log says that the scheduler has started. Ten minutes
+after the start, look for lines of trouble:
+
+```sh
+logs=$(kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse) && printf '%s\n' "$logs" | awk '/scheduler: stopped:|the heartbeat failed|the run lease was not given back|could not be recorded|ChildRunFailed/ {t++} /the heartbeat works again/ {w++} END {print "trouble", t+0, "heartbeat back", w+0, "lines", NR}'
+```
+
+It prints `trouble 0 heartbeat back 0` and how many lines it read. When the log
+cannot be read it prints kubectl's error and no counts: that is no result, so
+ask again. One `the heartbeat failed` that `the heartbeat works again` follows
+is a database that was busy for a moment. Tell the owner of #232 and #233
+about any other line of trouble.
+
+Start no analysis for this check: it would cost money. Run the same command
+once more after the next scheduled analysis has ended (Sundays, 04:00 UTC).
+While it runs, **Runs** shows it as running, also when it takes longer than two
+minutes.
+
+Count what the pod's log holds, with the two commands of the section about
+typed JSON readers. The first prints `StatementError 0 status 500 0`, the
+second `0`.
+
+**For an application rollback when the pod runs**, repeat the idle and capacity
+checks and revert this pin's change to `kustomization.yaml`. The previous
+digest is
+`sha256:dcf9f832799622719c10ba74f1f14e881a7fd15e53fdca89080192a5887d0e7c`.
+`manifests.yaml` stays: it did not change.
+
+- Both images are at 0038. The previous image's `migrate` prints
+  `database is up to date`.
+- A stopped database needs no resume before this rollback: both images have
+  the `specpulse work` commands.
+- This release stores no new value, key or file. dev-worker-4 tried the old
+  code, the new code and the old code again on one SQLite database: each start
+  answered `/healthz` with 200. A rollback during an analysis was not tried.
+  The idle check comes first for that reason. A lease that is left behind goes
+  stale after 120 seconds, and the next run takes it over.
+- The choice of chart lines stays in the browsers. The previous image does not
+  read it.
+
+**Database recovery needs no order here.** Both images accept a backup taken
+on 0038, the restore point of this roll included.
+
+Keep the 35Gi PVC, the keyring and the saved policy.
+
 ### Deploy Predictability for every measured iteration (application #229, with #224 and #230)
 
 Roll this only after the release of the next section is live. The image

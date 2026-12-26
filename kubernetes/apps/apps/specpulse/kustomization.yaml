@@ -623,9 +623,25 @@ images:
   # Previous image (infrastructure #2666, publish run 210798, main 993cb0d51f796d959115a949234378bdf308e666,
   # includes #192, #199 to #203, #223, schema 0038)
   # sha256:b437c5eceaacda2c870e4fb78b5edea057e810d38c38ec002a5aa27a6620a04a
+  #
+  # This release (main f79aec47, image digest prefix 7f34965a) adds application #239 (Delivery overview: each
+  # summary card has at most two short lines, the rest is in its information tip. Completion over time opens on
+  # one combined line, and a reader's choice of lines is kept in the browser. Iterations > Combined results: the
+  # Developers column names everyone whose commits changed a file that a change of the row cites, where it named
+  # only people with credit. Credit and trends are calculated as before), #232 and #233 (the store, the run lease,
+  # the scheduler and the worker tell a lost database from a refused one; the PostgreSQL storage behind a preview
+  # flag that this site must not set), #225 and #228 (the PostgreSQL baseline and the translation of statements;
+  # the site keeps SQLite) and #231 (the asset build only).
+  # The figures are computed when the page is read: nothing is stored, no analysis starts, no model is called.
+  # No migration: the schema stays at 0038_release_policy. No new supported setting and no new Secret key. One new
+  # package, psycopg[binary] 3.3.11, imported only when a PostgreSQL target is opened. manifests.yaml is unchanged.
+  # Checks and rollback: docs/runbooks/specpulse.md.
+  # Previous image (infrastructure #2672, publish run 211253, main a83fc57da59c9ed266e668275ee8f1fbdc64bb6a,
+  # includes #224, #229, #230, schema 0038)
+  # sha256:dcf9f832799622719c10ba74f1f14e881a7fd15e53fdca89080192a5887d0e7c
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:dcf9f832799622719c10ba74f1f14e881a7fd15e53fdca89080192a5887d0e7c # publish run 211253, main a83fc57da59c9ed266e668275ee8f1fbdc64bb6a, includes #224, #229, #230, schema 0038
+    digest: sha256:7f34965a45553a05a6e1abd85aec2b6448d4cfcfa2c3b1ed3d8733862be13efc # publish run 212290, main f79aec47c104ff5a23f45bb67f398d5c4275ee60, includes #225, #228, #231 to #233, #239, schema 0038
 patches:
   # The private edge overwrites both forwarded headers. Keep the rendered NetworkPolicy
   # selecting the edge namespace AND edge-proxy labels, so only those pods can reach port 8000.
