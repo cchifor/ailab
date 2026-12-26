@@ -212,16 +212,23 @@ class ReplicaSetGuard(unittest.TestCase):
             "user": "request.userInfo.username",
             "carriesBootstrap": "has(object.spec.template) && has(object.spec.template.spec) && "
                                 "has(object.spec.template.spec.initContainers) && "
-                                "object.spec.template.spec.initContainers.exists(c, c.name == 'bootstrap-controller')"})
+                                "object.spec.template.spec.initContainers.exists(c, c.name == 'bootstrap-controller')",
+            # The UPDATE allowance needs the OLD object to carry it: the replicaset-controller and the garbage collector
+            # touch metadata only, and must not turn an ordinary ReplicaSet into a carrying one (review of #2743).
+            "carriedBootstrap": "request.operation == 'UPDATE' && has(oldObject.spec.template) && "
+                                "has(oldObject.spec.template.spec) && has(oldObject.spec.template.spec.initContainers) && "
+                                "oldObject.spec.template.spec.initContainers.exists(c, c.name == 'bootstrap-controller')"})
         (rule,) = spec["validations"]
         self.assertEqual(norm(rule["expression"]).replace("[ ", "["),
                          "!variables.carriesBootstrap || "
                          f"variables.user == '{self.DEPLOYMENT_CONTROLLER}' || "
-                         "(request.operation == 'UPDATE' && variables.user in ["
+                         "(variables.carriedBootstrap && variables.user in ["
                          + ", ".join(f"'{u}'" for u in self.UPDATERS) + "])")
+        # carriesBootstrap reads `object` (the result of the write) and carriedBootstrap `oldObject`: never swapped.
+        self.assertNotIn("oldObject", spec["variables"][1]["expression"])
         self.assertEqual(rule["message"], "A ReplicaSet in workbricks-c1-data that carries the init container "
-                         "bootstrap-controller comes only from the deployment-controller (UPDATEs also from the "
-                         "replicaset-controller and the garbage collector): ADR 0051, decision 3.")
+                         "bootstrap-controller comes only from the deployment-controller (an UPDATE of one that already "
+                         "carried it also from the replicaset-controller and the garbage collector): ADR 0051, decision 3.")
         self.assertNotIn("reason", rule)
         # Only kube-controller-manager's own controllers: no human, no operator, no Flux.
         self.assertEqual(set(re.findall(r"'(system:[^']+)'", rule["expression"])),
@@ -1104,6 +1111,15 @@ class KindHarness(unittest.TestCase):
                      'rs_write("label patch on the Deployment\'s ReplicaSet as admin", "PATCH",',
                      'rs_write("ordinary ReplicaSet as admin", "POST", rs_path, ordinary, None, "application/json", "admit")',
                      'rs_write("label patch on the ordinary ReplicaSet as admin", "PATCH",',
+                     'rs_write("init container added to the ordinary ReplicaSet as admin", "PATCH", ordinary_path, add_init,',
+                     'rs_write("init container added to the ordinary ReplicaSet as the garbage collector", "PATCH", '
+                     'ordinary_path, add_init,',
+                     'put("init container added to the ordinary ReplicaSet as the replicaset-controller", ordinary_path,',
+                     'put("label update on the Deployment\'s ReplicaSet as the replicaset-controller", dpath_rs, relabel,',
+                     'assert "initContainers" not in get(ordinary_path)["spec"]["template"]["spec"]',
+                     'rs_write("label patch on the Deployment\'s ReplicaSet as the garbage collector", "PATCH",',
+                     'atexit.register(save)',
+                     '"$ART/replicaset-guard-status.json"',
                      'and old["spec"].get("replicas") == 0',
                      'guard = json.load(open(f"{art}/replicaset-guard.json"))'):
             self.assertIn(want, self.kind)

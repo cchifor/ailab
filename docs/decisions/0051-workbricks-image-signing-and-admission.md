@@ -76,9 +76,10 @@ the way:
    the API server evaluates itself, carries it: `workbricks-c1-data-replicasets` (`policy/replicaset-guard.yaml`, in
    the policies' unit), scoped by `namespaceSelector` to `workbricks-c1-data`, on `apps/v1` `replicasets` CREATE and
    UPDATE, `failurePolicy: Fail`, binding `validationActions: [Deny]`. It refuses a ReplicaSet whose pod template has
-   an initContainer named `bootstrap-controller` unless the requester is
-   `system:serviceaccount:kube-system:deployment-controller`, or, on UPDATE, the replicaset-controller or the garbage
-   collector: kube-controller-manager's own usernames (it runs each controller under its ServiceAccount,
+   an initContainer named `bootstrap-controller` (in the object as it would be stored, so an UPDATE that adds one is
+   checked too) unless the requester is `system:serviceaccount:kube-system:deployment-controller`, or, on an UPDATE of
+   one whose old object already carried it, the replicaset-controller or the garbage collector (they touch metadata
+   only, so neither can turn an ordinary ReplicaSet into a carrying one): kube-controller-manager's own usernames (it runs each controller under its ServiceAccount,
    `--use-service-account-credentials`, as Talos and kind run it). It checks no image and looks at no other
    ReplicaSet, so a ReplicaSet's scale-down never waits on the registry, the allowlist or a key.
 
@@ -92,7 +93,9 @@ the way:
    deployment-controller, signed images only (`replicaset-guard.json`): a standalone ReplicaSet carrying the init
    container, with replicas and scaled to 0, and an admin's label patch on a Deployment's ReplicaSet that carries it
    are refused with the guard's message; the deployment-controller's CREATE of that ReplicaSet and its scale-down
-   are admitted; an ordinary ReplicaSet is admitted and patched. Like every guard here, cluster-admin can delete it
+   are admitted, and so are the replicaset-controller's and the garbage collector's metadata writes on it; an ordinary
+   ReplicaSet is admitted and patched, and an UPDATE adding the init container to it is refused as admin and as either
+   of those two controllers. Like every guard here, cluster-admin can delete it
    (R4).
 4. **The deploy stays git-only.** Workbricks' `release-publish.yml` verifies against the pinned public
    keys, writes the release record and opens the deploy PR; Flux applies `deploy/cells/c1` (OR-11).
