@@ -101,6 +101,9 @@ else:
         commit(b"{}\n", "somebody else")
     if mode == "another file in between":
         commit(b"x", "somebody else", "other.txt")
+    if mode == "another file, then lost":
+        commit(b"x", "somebody else", "other.txt")
+        lost()
     if mode == "slow":
         time.sleep(20)
     live = git("rev-parse", "refs/heads/main:policy.json").decode().strip()
@@ -168,13 +171,17 @@ class ReviewerPolicyEditTest(unittest.TestCase):
         return subprocess.run(["git", "-C", self.repo, *args], input=data, stdout=subprocess.PIPE, check=True, env=self.env).stdout
 
     def commit(self, raw, name="policy.json"):
-        """One more commit on `main`: the file NAME is RAW."""
+        """One more commit on `main`: the file NAME, at the top or in a new directory, is RAW."""
         blob = self.git("hash-object", "-w", "--no-filters", "--stdin", data=raw).decode().strip()
+        top, _, inner = name.partition("/")
+        new = f"100644 blob {blob}\t{inner or top}\n"
+        if inner:
+            new = f"040000 tree {self.git('mktree', data=new.encode()).decode().strip()}\t{top}\n"
         parent, rows = [], []
         if self.git("for-each-ref", "refs/heads/main"):
             parent = ["-p", "refs/heads/main"]
-            rows = [r for r in self.git("ls-tree", "refs/heads/main").decode().splitlines() if not r.endswith(f"\t{name}")]
-        tree = self.git("mktree", data="\n".join([*rows, f"100644 blob {blob}\t{name}\n"]).encode()).decode().strip()
+            rows = [r for r in self.git("ls-tree", "refs/heads/main").decode().splitlines() if not r.endswith(f"\t{top}")]
+        tree = self.git("mktree", data="\n".join([*rows, new]).encode()).decode().strip()
         self.git("update-ref", "refs/heads/main", self.git("commit-tree", tree, *parent, "-m", "x").decode().strip())
 
     def start_from(self, raw):
@@ -284,6 +291,20 @@ class ReviewerPolicyEditTest(unittest.TestCase):
         self.assertIn("other.txt", out)
         self.assertEqual((json.loads(self.live()), self.git("cat-file", "blob", "refs/heads/main:other.txt")), (AFTER, b"x"))
         self.assertEqual(self.commits(), self.count + 2, "that one and ours")
+
+    def test_a_lost_write_names_the_file_that_was_committed_meanwhile(self):
+        self.set("mode", "another file, then lost")
+        out = self.run_tool("write", "--execute", code=4)
+        self.assertIn("other.txt", out.split("NOT LIVE")[1], "the next `write` will be refused because of it")
+        self.assertEqual((self.live(), self.commits()), (self.before, self.count + 1))
+        self.set("mode", "")
+        out = self.run_tool("write", "--execute", code=2)
+        self.assertIn("no longer", out)
+        self.assertIn("other.txt", out)
+
+    def test_a_file_in_a_directory_is_named_with_its_path(self):
+        self.commit(b"x", "docs/notes.md")
+        self.assertRegex(self.run_tool("verify", code=3), r"note: other files of main .*: docs/notes\.md\n")
 
     def test_another_file_is_refused_by_every_command(self):
         self.commit(self.before + b" ")

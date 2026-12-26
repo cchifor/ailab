@@ -159,8 +159,8 @@ def commit_of(git, name):
 
 
 def entries(git, commit):
-    """{name: mode, type and id} of everything at the top of the tree. A directory's id covers all that is in it."""
-    rows = [row.split("\t", 1) for row in git("ls-tree", "-z", commit).decode().split("\0") if row]
+    """{path: mode, type and id} of every file of the commit, those in directories too."""
+    rows = [row.split("\t", 1) for row in git("ls-tree", "-r", "-z", commit).decode().split("\0") if row]
     return {name: meta for meta, name in rows}
 
 
@@ -250,7 +250,7 @@ def change(wanted, execute):
         return 5 if code == 5 else 4
     if name != wanted:
         say("NOT LIVE: the former file is still there. After a lost answer the forge may still be at work: run `verify` in a "
-            "minute, then this command again.")
+            f"minute, then this command again.{note}")
         return 5 if code == 5 else 4
     say(f"LIVE: `{wanted}`. Both reviewers must report the digest {reader_digest(files[wanted])}\n"
         f"main is now commit {main}, and policy.json there is blob {blob_id(live)}{note}")
