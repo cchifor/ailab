@@ -49,6 +49,10 @@ SP_VERIFY_PG = os.path.join(PRESETS, "specpulse-main-require-verify-pg.ops")
 RELEASE_READ = os.path.join(PRESETS, "reviewer-release-read.ops")
 WB_RELEASE_READER = os.path.join(PRESETS, "workbricks-release-reader.ops")
 SECRET_SET = os.path.join(PRESETS, "actions-secret-set.ops")
+POLICY_MERGE = os.path.join(PRESETS, "reviewer-policy-merge.ops")
+POLICY_HEAD = "0123456789abcdef0123456789abcdef01234567"
+POLICY_ARGS = ("--var", "PR=12", "--var", "HEAD=" + POLICY_HEAD)
+POLICY_PATH = "/repos/chifor/reviewer-coord/pulls/12/merge"
 SECRET_ARGS = ("--var", "REPO=workbricks", "--var", "SECRET=REGISTRY_PASSWORD")
 SECRET_PATH = "/repos/cchifor/workbricks/actions/secrets/REGISTRY_PASSWORD"
 # A FAKE value, never a real one. It holds what could break an encoding: quotes, a backslash, JSON's and HTML's
@@ -273,7 +277,13 @@ RESPOND_PY = STATE_HELPERS + textwrap.dedent("""\
         reply(400, {"message": bad})
     if auth != "owner":
         reply(401, {"message": "invalid token"})
-    code, obj = SC.get("responses", {}).get(f"{method} {path}", [404, {"message": "not here"}])
+    key = f"{method} {path}"
+    answer = SC.get("responses", {}).get(key, [404, {"message": "not here"}])
+    if isinstance(answer[0], list):  # one answer per call, in order; the last one repeats
+        n = ST.setdefault("answered", {}).get(key, 0)
+        ST["answered"][key] = n + 1
+        answer = answer[min(n, len(answer) - 1)]
+    code, obj = answer
     if obj == "ECHO_TOKEN":
         obj = SC.get("echo_prefix", "") + json.dumps({"message": "rejected header: Authorization: token " + tok})
     if obj == "BIG":  # an error body far over the script's 1 MiB bound for a response held in memory
@@ -588,6 +598,11 @@ class GiteaOwnerOpTest(unittest.TestCase):
             # One secret, its value from stdin: 201 creates it, 204 replaces it (Gitea 28 CreateOrUpdateSecret).
             (SECRET_SET, list(SECRET_ARGS), "owner-op-actions-secret-set-workbricks-REGISTRY_PASSWORD",
              [f"1. PUT {SECRET_PATH}  body {{data}} from stdin-secret  expect 201,204"]),
+            # One pull request of the bots' policy at one commit: not merged before, merged after, never by force.
+            (POLICY_MERGE, list(POLICY_ARGS), f"owner-op-reviewer-policy-merge-{POLICY_HEAD}-12",
+             [f"1. GET {POLICY_PATH}  no body  expect 404",
+              f"2. POST {POLICY_PATH}  body reviewer-policy-merge.json {{Do, head_commit_id}}  expect 200",
+              f"3. GET {POLICY_PATH}  no body  expect 204"]),
         )
         for ops, args, name, lines in cases:
             with self.subTest(ops=os.path.basename(ops)):
@@ -615,7 +630,8 @@ class GiteaOwnerOpTest(unittest.TestCase):
                      "reviewer-release-read.ops", "reviewer-release-read-collaborator.json",
                      "workbricks-release-reader.ops", "workbricks-release-reader-collaborator.json",
                      "specpulse-main-require-verify-pg.ops", "specpulse-main-require-verify-pg.json",
-                     "required-contexts-specpulse.txt", "actions-secret-set.ops"):
+                     "required-contexts-specpulse.txt", "actions-secret-set.ops",
+                     "reviewer-policy-merge.ops", "reviewer-policy-merge.json"):
             with open(os.path.join(PRESETS, name), "rb") as f:
                 self.assertNotIn(b"\r", f.read(), name)
         # One call, the value from stdin only: the path takes the repository and the secret's NAME, never its value.
@@ -676,6 +692,51 @@ class GiteaOwnerOpTest(unittest.TestCase):
         self.assertEqual(contexts, check["status_check_contexts"])
         with open(TEMPLATE, encoding="utf-8") as f:
             self.assertIn(".gitea/branch-protection.json", f.read(), "point at where the protection is recorded")
+
+    # -- the merge of the review bots' policy ----------------------------------------------------------------
+    def policy_merge(self, **responses):
+        """Run the preset against a forge that answers the merge check first 404, then 204."""
+        answers = {"check": [[404, ""], [204, ""]], "merge": [200, ""]}
+        answers.update(responses)
+        self.scenario(responses={f"GET {POLICY_PATH}": answers["check"], f"POST {POLICY_PATH}": answers["merge"]})
+        return self.run_script(POLICY_MERGE, *POLICY_ARGS)
+
+    def test_the_policy_merge_pins_the_commit_and_checks_before_and_after(self):
+        r = self.policy_merge()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        calls = self.owner_calls()
+        self.assertEqual([(m, p) for m, p, _ in calls],
+                         [("GET", POLICY_PATH), ("POST", POLICY_PATH), ("GET", POLICY_PATH)])
+        # The whole body: a force_merge, or a missing head_commit_id, must fail this test.
+        self.assertEqual(json.loads(calls[1][2]), {"Do": "merge", "head_commit_id": POLICY_HEAD})
+        self.assertEqual(self.deletes(), [self.mints()[0][0]])
+        self.assert_no_token_in_argv_or_output(r)
+
+    def test_the_policy_merge_stops_when_it_is_merged_already(self):
+        r = self.policy_merge(check=[204, ""])
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertEqual([m for m, _, _ in self.owner_calls()], ["GET"], "no merge is asked for")
+        self.assertEqual(self.deletes(), [self.mints()[0][0]])
+
+    def test_the_policy_merge_stops_when_the_forge_refuses_the_commit(self):
+        r = self.policy_merge(merge=[409, {"message": "head out of date"}])
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertEqual([m for m, _, _ in self.owner_calls()], ["GET", "POST"], "one try, never a second or a forced one")
+        self.assertIn("HTTP 409, expected 200", r.stdout + r.stderr)
+        self.assertEqual(self.deletes(), [self.mints()[0][0]])
+
+    def test_the_policy_merge_fails_when_the_forge_does_not_show_it_as_merged(self):
+        r = self.policy_merge(check=[404, ""])
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn("HTTP 404, expected 204", r.stdout + r.stderr)
+
+    def test_the_policy_merge_needs_both_values_and_names_one_repository(self):
+        for args in (("--var", "PR=12"), ("--var", "HEAD=" + POLICY_HEAD)):
+            with self.subTest(args=args):
+                self.assert_nothing_called(self.run_script(POLICY_MERGE, *args))
+        with open(POLICY_MERGE, encoding="utf-8") as f:
+            paths = [l.split()[1] for l in f.read().splitlines() if l and not l.startswith("#")]
+        self.assertEqual(set(paths), {"/repos/chifor/reviewer-coord/pulls/${PR}/merge"})
 
     def test_path_rule_is_gitea_api_sh_s(self):
         with open(os.path.join(REPO, "scripts", "gitea-api.sh"), encoding="utf-8") as f:

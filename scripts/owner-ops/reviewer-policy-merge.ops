@@ -1,0 +1,21 @@
+# reviewer-policy-merge: merge ONE named pull request of the private chifor/reviewer-coord at ONE named commit. That
+# repository's `main` holds policy.json, which the two review bots read before every merge.
+#   scripts/gitea-owner-op.sh scripts/owner-ops/reviewer-policy-merge.ops --var PR=<number> --var HEAD=<commit>
+#   scripts/gitea-owner-op.sh scripts/owner-ops/reviewer-policy-merge.ops --var PR=<number> --var HEAD=<commit> --execute
+# Why a file of its own: scripts/gitea-owner-merge.sh merges in cchifor's repositories only, and only the owner may
+# merge there (docs/runbooks/dev-workers.md, "Protected files and the reviewer policy").
+# THIS HAS NO GATE. gitea-owner-merge.sh asks for both bots' approvals and for green checks; this asks for neither. So the
+# owner sees the whole difference before --execute and approves exactly this HEAD. Read before, from the forge: the pull
+# request is open, its base is `main`, its head is HEAD, and the difference is only what the owner is to approve, with the
+# policy's `epoch` unchanged. The base cannot be pinned here: the merge call has no field for it.
+# The calls:
+#   1. "is it merged?" must answer 404 (no). A second run stops here, before the merge.
+#   2. the merge, a plain merge commit, without force_merge. HEAD is the FULL commit id: the forge compares it with the
+#      pull request's head and refuses (409) when they differ, so a commit pushed after the owner looked is not merged.
+#   3. "is it merged?" must answer 204 (yes).
+# After it: both bots report a new canonical digest, equal to the digest of the merged policy.json. That, not call 3,
+# shows that they read it. To undo: a pull request with the former policy.json, merged in the same way.
+# scopes: write:repository
+GET /repos/chifor/reviewer-coord/pulls/${PR}/merge - 404
+POST /repos/chifor/reviewer-coord/pulls/${PR}/merge reviewer-policy-merge.json 200
+GET /repos/chifor/reviewer-coord/pulls/${PR}/merge - 204
