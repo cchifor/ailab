@@ -3,10 +3,13 @@
 # volume has room for the move, nothing runs, waits or holds the lease, and the site's own backup has a fresh copy. It
 # prints that copy's name and SHA-256. No Secret, no network, no write, no lock.
 # SOURCE_OK restore_point=.. sha256=.. bytes=..
+# -r2, in the window: it runs beside the backup off the volume (backup.yaml) and waits for the copy that the backup's
+# hook writes in the site's pod, so its last line names the copy that this backup holds. The gate lines of the move's
+# pull request take the name and the digest from it.
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: specpulse-source-r1
+  name: specpulse-source-r2
   namespace: specpulse
   annotations:
     # The repository's guard for every Job that Flux applies: an edited template replaces the Job, and so runs it again.
@@ -16,7 +19,7 @@ metadata:
     app.kubernetes.io/part-of: specpulse
 spec:
   backoffLimit: 0 # one try; a repeat is a new Job in a reviewed pull request
-  activeDeadlineSeconds: 900
+  activeDeadlineSeconds: 2400 # the wait for the hook, then the digest of its copy
   template:
     metadata:
       labels:
@@ -53,6 +56,11 @@ spec:
           env:
             - { name: HOME, value: /tmp } # the image's /data/home is not this Job's to write
             - { name: MOVE_FILE, value: specpulse.db } # the file in /data
+            # Seconds to wait for the hook's copy. Velero gives the hook 600 from its start; the backup begins first.
+            - { name: HOOK_WAIT, value: "1200" }
+            # Minutes after the time of Velero's weekly backup (Sundays 03:00 UTC) in which it still refuses: until
+            # 05:00 UTC. The clock proves nothing about that backup: that it is Completed is a gate line of the move.
+            - { name: WEEKLY_AFTER, value: "120" }
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001
