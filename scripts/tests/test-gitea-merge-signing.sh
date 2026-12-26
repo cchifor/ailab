@@ -234,10 +234,19 @@ ask() { # <base> <approved: yes|no> [where it starts from the base] [one more co
   if [ "$2" = yes ]; then quiet reviewer POST "/repos/owner/estate/pulls/$number/reviews" '{"event":"APPROVED","body":"fine"}'; fi
   for _ in $(seq 100); do call owner GET "/repos/owner/estate/pulls/$number" | grep -q '"mergeable":true' && break; sleep 0.2; done
 }
+merge_as() { # <user, or `token`> <repository> <json> ; the open pull request. After a push or an update the forge checks it anew, and
+  # says "Please try again later" before it looks at the rule or the style. Only then it is asked again, for 20 seconds.
+  for _ in $(seq 100); do
+    call "$1" POST "/repos/$2/pulls/$number/merge" "$3" >/tmp/answer 2>/tmp/refusal && return
+    grep -q '"message":"Please try again later"' /tmp/answer || return 1
+    sleep 0.2
+  done
+  fail "for 20 seconds the forge says \"try again later\" to the merge of pull request $number of $2"
+}
 merge() { # <how> [force] ; the pull request that is open, as the second account's token, or by force as the administrator
   who=token
   if [ "${2:-false}" = true ]; then who=owner; fi
-  call "$who" POST "/repos/owner/estate/pulls/$number/merge" "{\"Do\":\"$1\",\"force_merge\":${2:-false}}" >/tmp/answer 2>/tmp/refusal
+  merge_as "$who" owner/estate "{\"Do\":\"$1\",\"force_merge\":${2:-false}}"
 }
 pull() { # <base> <approved> <how it is merged> [force] [where it starts from the base] [one more commit] ; one pull request, merged
   ask "$1" "$2" "${5:-}" "${6:-}"
@@ -345,7 +354,7 @@ for style in update rebase rebase-merge; do
   if [ "$style" = update ]; then
     quiet outsider POST "/repos/$where/readable/pulls/$number/update?style=rebase"
   else
-    quiet outsider POST "/repos/$where/readable/pulls/$number/merge" "{\"Do\":\"$style\"}"
+    merge_as outsider "$where/readable" "{\"Do\":\"$style\"}" || fail "the merge in the fork as $style: $(cat /tmp/answer)"
   fi
   git fetch -q "$FORK" "$written" && rebased_unsigned main "$tip" || fail "$style, by the account outsider in $where/readable: a commit of the rebase is signed, or nothing was rebased"
 done
