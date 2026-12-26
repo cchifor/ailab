@@ -11,6 +11,10 @@ The rule does not decide alone. job.yaml gives the names that were reviewed: tho
 does not choose exactly these, or if the names are missing, nothing is deleted. So a further run with the same names deletes
 nothing.
 
+Every database that a restore point to delete holds has to be in both of those that stay. In the newest alone it would have
+one copy and no other to go back to. There is no exception for a workspace that was given up: that is a change of this rule,
+in a new reviewed pull request.
+
 Only the two that are kept are read by content: the digests show that the deletion changed neither, and both are opened
 before anything is deleted. Before each deletion they are compared with that reading once more, by names, inodes, sizes and
 times. Of the old ones the size and the time are enough, and the volume's storage is spared the reading.
@@ -255,6 +259,10 @@ def prune(data, delete_only, keep_only):
             say(f"will {what} {name} files={len(files)} bytes={sum(file.size for file in files.values())}")
         if sorted(delete_only) != sorted(order[:-KEEP]) or sorted(keep_only) != sorted(kept):
             raise Refused("the names to delete and to keep are not the reviewed names")
+        for name in order[:-KEEP]:
+            for entry, at in numbers(points[name]).items():
+                if not all(entry in points[stays] for stays in kept):
+                    raise Refused(f"{name} database-{at} is not in both of the restore points that stay")
         for name in kept:
             first, points[name] = points[name], read(root, name, content=True)
             show("keep", name, points[name])

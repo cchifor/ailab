@@ -275,8 +275,37 @@ class Script(unittest.TestCase):
         self.refused(f"{POINTS[4]} lacks a database that {POINTS[3]} holds")
         self.setUp()
         self.points()
-        (self.data / POINTS[3] / TWO).unlink()  # a workspace that is new since then
+        for name in POINTS[:4]:
+            (self.data / name / TWO).unlink()  # a workspace that is new since then
         self.assertEqual(self.run_it()[0], 0)
+
+    def test_a_database_of_an_older_one_has_to_be_in_both_that_are_kept(self):
+        for what, without in (("both lack it", POINTS[3:]), ("the newest lacks it", POINTS[4:]), ("the other one lacks it", POINTS[3:4])):
+            with self.subTest(what):
+                self.setUp()
+                for hours, name in enumerate(POINTS):
+                    self.point(name, hours, (ONE,) if name in without else (ONE, TWO))
+                with mock.patch.object(prune.hashlib, "file_digest", side_effect=AssertionError("it read a file")):
+                    lines = self.refused(f"{POINTS[4]} lacks a database that {POINTS[3]} holds" if without == POINTS[4:]
+                                         else f"{POINTS[0]} database-2 is not in both of the restore points that stay")  # fmt: skip
+                self.assertFalse([line for line in lines if line.startswith(("keep ", "opens ", "deleted "))])
+
+    def test_one_old_restore_point_alone_can_hold_the_last_copy(self):
+        for last in (NEW, NEW + "-wal"):  # a log says too that there was a database
+            for name in POINTS[:3]:
+                with self.subTest(last, name=name):
+                    self.setUp()
+                    self.points()
+                    if last == NEW:
+                        self.database(self.data / name / NEW, 5)
+                    else:
+                        (self.data / name / last).write_bytes(b"x")
+                    self.when(name, (1, 2, 25)[POINTS.index(name)])
+                    self.refused(f"{name} database-3 is not in both")
+                    for kept in POINTS[3:]:  # and with it in both of the others, that one can go
+                        self.database(self.data / kept / NEW, 5)
+                        self.when(kept, (49, 50)[POINTS.index(kept) - 3])
+                    self.assertEqual(self.run_it()[0], 0)
 
     def test_the_other_one_that_is_kept_has_to_open_too(self):
         self.points()

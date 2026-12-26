@@ -2780,12 +2780,13 @@ kubectl --context admin@ai -n specpulse-hosted logs job/prune-r1
 | `PRUNE_FAILED <step>` | `delete`: a deletion ended with an error, or one of the two that stay had changed. Nothing more was deleted. `after`: the two that are left are not what they were, or not alone | take no roll that needs a restore point before it is clear why. The `keep` lines in the log have the digests. If the line names a copy that is never deleted, or a file that is new or not the one that was listed, a person finds out what put it there before `prune-r2`; nobody deletes it |
 | none of these | the Job was cut off: its deadline of three hours, or the node | `prune-r2`, with the names that are still there: it deletes the rest of a half-deleted one and goes on |
 
-It refuses if the names are not the reviewed ones; if there are fewer than two; if one of the two does not open, is not
-whole, is empty, has a log beside it that is not empty, has a log without its database or holds no database, or the newest
-lacks one that the other holds; if the names and the times do not give the same two, or two have one time; if a name that
-begins with `.pre-roll-` has another form; and if a restore point is a link, or holds anything but files `sp-<32 hex>.db`
-with their `-wal`, `-shm` and `-journal`, each with one name only. That is all that a roll makes. It deletes a file only if
-it is still the one that it listed.
+It refuses if the names are not the reviewed ones; if a restore point to delete holds a database that is not in both of those
+that stay (there is no exception for a workspace that was given up: that is a new reviewed pull request); if there are fewer
+than two; if one of the two does not open, is not whole, is empty, has a log beside it that is not empty, has a log without
+its database or holds no database, or the newest lacks one that the other holds; if the names and the times do not give the
+same two, or two have one time; if a name that begins with `.pre-roll-` has another form; and if a restore point is a link,
+or holds anything but files `sp-<32 hex>.db` with their `-wal`, `-shm` and `-journal`, each with one name only. That is all
+that a roll makes. It deletes a file only if it is still the one that it listed.
 
 **A copy whose name begins with `pre-model-accounts-` is never selected or touched, wherever it lives.** It was saved by
 itself and is never rotated. Beside the restore points or in another directory the Job does not look at it. Inside a restore
