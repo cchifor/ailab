@@ -41,8 +41,8 @@ spec:
       # Headlamp is gated by Cloudflare Access (k8s.chifor.me) and uses a READ-ONLY ServiceAccount, so
       # authenticate every (already-Access'd) request AS that pod SA — this skips the token-paste prompt.
       # Flagged "unsafe" only because it drops per-user auth; safe here behind the Access proxy + RO RBAC.
-      # NOTE: with the Flux plugin's safe-ops RBAC (rbac-flux.yaml) this SA can now PATCH Flux CRs
-      # (reconcile/suspend/resume/force) — see docs/decisions/0015-headlamp-flux-safeops.md.
+      # The Flux plugin only reads too, since 2026-12-26: its buttons are still drawn and are refused. What to do
+      # instead of a button: docs/decisions/0015-headlamp-flux-safeops.md.
       unsafeUseServiceAccountToken: true
       # Load plugins (the Flux GitOps plugin) from a writable emptyDir that an initContainer seeds (below).
       # Overriding the default /headlamp/plugins; the bundled static plugins use a separate dir, so this is safe.

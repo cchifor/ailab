@@ -262,10 +262,8 @@ gate: the cell unit takes none.
 
     On `clusters/ai` only `envoy-gateway-crds-upstream` and `workbricks-c1` apply as a ServiceAccount of
     their own. The label check stops an accident only: any of these sources can write the label.
-  - **Whoever can change a Flux object.** Headlamp's ServiceAccount may `patch` every Kustomization,
-    HelmRelease and source (ClusterRole `headlamp-flux-safeops`, `apps/headlamp/rbac-flux.yaml`, ADR 0015),
-    so anyone past its Cloudflare Access can point a Kustomization or a GitRepository anywhere, or clear
-    a serviceAccountName. Flux aggregates its write verbs into the built-in `admin` and `edit` roles
+  - **Whoever can change a Flux object.** Headlamp's ServiceAccount is not one of them: it only reads
+    (ADR 0015, since 2026-12-26). Flux aggregates its write verbs into the built-in `admin` and `edit` roles
     (ClusterRole `flux-edit-flux-system`, `gotk-components.yaml`), and kustomize-controller runs without
     `--default-service-account`. So a subject bound to `cluster-admin`, `admin` or `edit`, in any
     namespace, is a trust root too: a Kustomization it creates there without a serviceAccountName

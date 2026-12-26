@@ -211,7 +211,6 @@ class TrustRootsTest(unittest.TestCase):
         self.assertEqual(roles, {
             ("ClusterRole", None, "crd-controller-flux-system"): "clusters/ai/flux-system/gotk-components.yaml",
             ("ClusterRole", None, "flux-edit-flux-system"): "clusters/ai/flux-system/gotk-components.yaml",
-            ("ClusterRole", None, "headlamp-flux-safeops"): "apps/headlamp/rbac-flux.yaml",
         })
         # flux-edit-flux-system aggregates into the built-in admin and edit, so a binding to either is a grant too.
         flux_edit = next(d for _, d in objects if d.get("kind") == "ClusterRole"
@@ -230,17 +229,15 @@ class TrustRootsTest(unittest.TestCase):
         def accounts(namespace: str, *names: str) -> set[tuple[str, str, str]]:
             return {("ServiceAccount", namespace, name) for name in names}
 
-        self.assertEqual(bindings, {  # Flux's own controllers, then dsh and Headlamp
+        self.assertEqual(bindings, {  # Flux's own controllers, then dsh
             ("ClusterRoleBinding", None, "cluster-reconciler-flux-system"):
                 ("cluster-admin", accounts("flux-system", "kustomize-controller", "helm-controller")),
             ("ClusterRoleBinding", None, "crd-controller-flux-system"):
                 ("crd-controller-flux-system", accounts("flux-system", "kustomize-controller", "helm-controller",
                                                         "source-controller", "notification-controller")),
             ("ClusterRoleBinding", None, "dsh-k8s-admin"): ("cluster-admin", accounts("dsh", "dsh-k8s-admin")),
-            ("ClusterRoleBinding", None, "headlamp-flux-safeops"):
-                ("headlamp-flux-safeops", accounts("headlamp", "headlamp")),
         })
-        self.assertTrue({"headlamp-flux-safeops", "flux-edit-flux-system", "dsh-k8s-admin"} <= named(r4()))
+        self.assertTrue({"flux-edit-flux-system", "dsh-k8s-admin"} <= named(r4()))
 
     def test_the_flux_system_patches_refuse_remote_bases_and_name_no_missing_account(self):
         objects, _ = manifests()

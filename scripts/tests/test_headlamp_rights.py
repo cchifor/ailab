@@ -1,0 +1,255 @@
+"""What Headlamp may read (kubernetes/apps/apps/headlamp/rbac.yaml), and that nobody else reads every Secret (relay#1051).
+
+Headlamp answers with the rights of its own ServiceAccount, so all of this is about that one account. Offline; it sees this
+repository's manifests, not what a chart renders.
+
+Run: python -m unittest scripts.tests.test_headlamp_rights
+"""
+import functools
+import pathlib
+import unittest
+
+import yaml
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+READS = {"get", "list", "watch", "*"}
+READ_ONLY = READS - {"*"}
+WAYS_IN = {"proxy", "exec", "attach", "portforward", "ephemeralcontainers", "token"}
+# The bindings that test_nobody_new_reads_every_secret expects. A new one is a decision.
+KNOWN = {"cluster-reconciler-flux-system", "crd-controller-flux-system", "dsh-k8s-admin"}
+# Who the account is to the API server, besides its own name.
+ITS_GROUPS = {"system:serviceaccounts", "system:serviceaccounts:headlamp", "system:authenticated"}
+# Kinds that can hold a value and not only the name of a Secret (read in the definitions of the versions this repository pins).
+# Headlamp gets none of them, so a group that has one is listed by resource.
+HOLD_A_VALUE = {
+    "": {"secrets"},
+    "aquasecurity.github.io": {"exposedsecretreports"},
+    "gateway.envoyproxy.io": {"envoypatchpolicies"},
+    "generators.external-secrets.io": {"clustergenerators", "fakes", "generatorstates", "vaultdynamicsecrets", "webhooks"},
+    "internal.kro.run": {"graphrevisions"},
+    "kro.run": {"resourcegraphdefinitions"},
+    "kyverno.io": {"updaterequests"},  # another repository installs Kyverno, so this one is not from a pinned version
+    "velero.io": {"downloadrequests"},
+}
+# Kinds in the manifests that Headlamp does not show, on purpose. Any other one has to be in the role.
+LEFT_OUT = {
+    ("", "Secret"),
+    ("generators.external-secrets.io", "VaultDynamicSecret"),  # its parameters take anything
+    ("infra.contrib.fluxcd.io", "Terraform"),  # the OpenTofu applier's own, see rbac.yaml
+    ("kustomize.config.k8s.io", "Component"), ("kustomize.config.k8s.io", "Kustomization"),  # files for kustomize, no objects
+}
+
+
+@functools.lru_cache(maxsize=None)
+def manifests():
+    return [path.read_text(encoding="utf-8") for path in sorted((ROOT / "kubernetes").rglob("*.yaml"))]
+
+
+def objects(texts=None):
+    """The roles and their bindings, of the cluster and of a namespace."""
+    for text in manifests() if texts is None else texts:
+        if "Role" in text:
+            for doc in yaml.load_all(text, Loader=LOADER):
+                for one in (doc.get("items") or [doc]) if isinstance(doc, dict) else []:  # a List holds them in its items
+                    if isinstance(one, dict) and one.get("kind") in ("ClusterRole", "ClusterRoleBinding", "Role", "RoleBinding"):
+                        yield one
+
+
+def kinds():
+    """(API group, kind) of every object in the manifests."""
+    found = set()
+    for text in manifests():
+        for doc in text.split("\n---"):
+            said = {key: value.partition("#")[0].strip(" '\"") for key, _, value in (
+                line.partition(":") for line in doc.splitlines() if line.startswith(("apiVersion:", "kind:")))}
+            if len(said) == 2:
+                found.add((said["apiVersion"].rpartition("/")[0], said["kind"]))
+    return found
+
+
+def resource(kind):
+    name = kind.lower()
+    return name[:-1] + "ies" if name[-1] == "y" and name[-2] not in "aeiou" else name + "es" if name.endswith("ss") else name.removesuffix("s") + "s"
+
+
+def reads_secrets(rule):
+    return bool({"", "*"} & set(rule.get("apiGroups") or []) and {"secrets", "*"} & set(rule.get("resources") or [])
+                and READS & set(rule.get("verbs") or []) and not rule.get("resourceNames"))
+
+
+def is_headlamp(subject):
+    kind, name = subject.get("kind"), subject.get("name")
+    return (kind == "ServiceAccount" and name == "headlamp" and subject.get("namespace", "headlamp") == "headlamp"
+            or kind == "User" and name == "system:serviceaccount:headlamp:headlamp" or kind == "Group" and name in ITS_GROUPS)
+
+
+def rules_of(found):
+    """The rules of each role. Several documents of one name add up: a patch beside its role, or one name in two folders whose
+    namespace kustomize sets. A role that is put together from others has a rule None: the API server fills it."""
+    rules = {}
+    for d in found:
+        if d["kind"] in ("ClusterRole", "Role"):
+            where = d["metadata"].get("namespace") if d["kind"] == "Role" else None
+            rules.setdefault((d["kind"], where, d["metadata"]["name"]), []).extend(
+                (d.get("rules") or []) + [None] * ("aggregationRule" in d))
+    return rules
+
+
+def rights(found):
+    """(role, rule) of everything that is bound to Headlamp's account, in the cluster or in one namespace. The rule is None
+    where the role has none in this repository: cluster-admin, admin, edit, or one that is put together from others."""
+    rules, out = rules_of(found), []
+    for d in found:
+        if d["kind"] in ("ClusterRoleBinding", "RoleBinding") and any(is_headlamp(s) for s in d.get("subjects") or []):
+            ref = d["roleRef"]
+            where = d["metadata"].get("namespace") if ref["kind"] == "Role" else None
+            out += [(ref["name"], rule) for rule in rules.get((ref["kind"], where, ref["name"])) or [None]]
+    return out
+
+
+def refused(role, rule):
+    """Why Headlamp's account may not have this rule, or nothing. A rule with resourceNames counts like one without: one Secret
+    by its name is a Secret."""
+    if rule is None:
+        return "the rules of this role are not in this repository"
+    verbs, groups, resources = (set(rule.get(key) or []) for key in ("verbs", "apiGroups", "resources"))
+    if rule.get("nonResourceURLs"):
+        return "" if verbs == {"get"} else "more than GET on a path"
+    if not verbs <= READ_ONLY:
+        return "a right to write"
+    if "*" in groups:
+        return "every API group"
+    if "" in groups and "*" in resources:
+        return "every resource of the core group: Secrets, and pods/exec and nodes/proxy too"
+    if {name.partition("/")[2] for name in resources} & WAYS_IN:
+        return "a way into a pod or a node"
+    held = {f"{group}/{name}" for group in groups & set(HOLD_A_VALUE) for name in resources & (HOLD_A_VALUE[group] | {"*"})}
+    return f"a value can be read in {', '.join(sorted(held))}" if held else ""
+
+
+def faults(found):
+    return [f"{role}: {why}: {rule}" for role, rule in rights(found) for why in [refused(role, rule)] if why]
+
+
+class Headlamp(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.found = list(objects())
+        cls.roles = {name: rules for (kind, _, name), rules in rules_of(cls.found).items() if kind == "ClusterRole"}
+        cls.bindings = [d for d in cls.found if d["kind"] == "ClusterRoleBinding"]
+        cls.held = [rule for _, rule in rights(cls.found) if rule]
+
+    def shown(self, group, name):
+        return any(group in rule.get("apiGroups", []) and {name, "*"} & set(rule["resources"])
+                   and READ_ONLY <= set(rule["verbs"]) for rule in self.held)
+
+    def test_it_reads_no_secret_and_opens_no_way_into_a_pod(self):
+        self.assertGreater(len(self.held), 3)
+        self.assertEqual(faults(self.found), [])
+
+    def test_the_role_that_reads_only_reads(self):
+        self.assertEqual({verb for rule in self.roles["headlamp-readonly"] for verb in rule["verbs"]}, READ_ONLY)
+
+    def test_a_rule_that_is_too_much_is_refused(self):
+        def rule(group, name, *verbs, **more):
+            return {"apiGroups": [group], "resources": [name], "verbs": list(verbs), **more}
+        for role, one in (
+                ("headlamp-readonly", rule("", "pods", "create")),
+                ("headlamp-readonly", rule("rbac.authorization.k8s.io", "*", "*")),
+                ("headlamp-readonly", rule("kustomize.toolkit.fluxcd.io", "kustomizations", "patch")),
+                ("headlamp-readonly", rule("", "secrets", "get", resourceNames=["one"])),
+                ("headlamp-readonly", rule("", "secrets", "list")),
+                ("headlamp-readonly", rule("*", "*", "get", "list", "watch")),
+                ("headlamp-readonly", rule("", "*", "get")),
+                ("headlamp-readonly", rule("", "*/exec", "get")),
+                ("headlamp-readonly", rule("", "nodes/proxy", "get")),
+                ("headlamp-readonly", rule("velero.io", "*", "get")),
+                ("headlamp-readonly", rule("velero.io", "downloadrequests", "get")),
+                ("headlamp-readonly", rule("generators.external-secrets.io", "*", "get")),
+                ("headlamp-readonly", rule("internal.kro.run", "*", "get")),
+                ("headlamp-readonly", rule("kyverno.io", "*", "get")),
+                ("headlamp-readonly", rule("kyverno.io", "updaterequests", "get")),
+                ("headlamp-readonly", {"nonResourceURLs": ["*"], "verbs": ["*"]}),
+                ("a-role-of-its-own", rule("helm.toolkit.fluxcd.io", "helmreleases", "patch")),
+                ("a-role-of-its-own", rule("rbac.authorization.k8s.io", "clusterroles", "patch"))):
+            with self.subTest(role=role, rule=one):
+                self.assertTrue(refused(role, one))
+        self.assertFalse(refused("headlamp-readonly", rule("", "pods", "get", "list", "watch")))
+
+    def test_a_right_in_one_namespace_counts_too(self):
+        def bound(kind, name, subject, *rules):
+            meta = {"name": "added", "namespace": "elsewhere"}
+            return [{"kind": "Role", "metadata": {**meta, "name": "own"}, "rules": list(rules)},
+                    {"kind": "RoleBinding", "metadata": meta, "roleRef": {"kind": kind, "name": name}, "subjects": [subject]}]
+        account = {"kind": "ServiceAccount", "name": "headlamp", "namespace": "headlamp"}
+        user = {"kind": "User", "name": "system:serviceaccount:headlamp:headlamp"}
+        secrets = {"apiGroups": [""], "resources": ["secrets"], "verbs": ["get", "list"]}
+        pods = {"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list"]}
+        for what, added in (
+                ("the account", bound("Role", "own", account, pods, secrets)),
+                ("the account as a user", bound("Role", "own", user, secrets)),
+                *((group, bound("Role", "own", {"kind": "Group", "name": group}, secrets)) for group in sorted(ITS_GROUPS)),
+                *((name, bound("ClusterRole", name, account)) for name in ("cluster-admin", "admin", "edit"))):
+            with self.subTest(what):
+                self.assertEqual(len(faults(added)), 1)
+        for what, seen, added in (("only pods", 1, bound("Role", "own", account, pods)),
+                                  ("another account", 0, bound("Role", "own", {**account, "namespace": "elsewhere"}, secrets))):
+            with self.subTest(what):
+                self.assertEqual((len(rights(added)), faults(added)), (seen, []))
+
+    def test_no_role_and_no_binding_is_overlooked(self):
+        """In a file of their own, in a List, and of one name in more than one place, whichever is read first."""
+        def text(kind, name, verb="get", more=""):
+            return f"kind: {kind}\nmetadata: {{name: {name}}}\n{more}rules: [{{apiGroups: [''], resources: [{verb}], verbs: [get]}}]\n"
+        binding = ("kind: {0}Binding\nmetadata: {{name: b}}\nroleRef: {{kind: {0}, name: own}}\n"
+                   "subjects: [{{kind: ServiceAccount, name: headlamp, namespace: headlamp}}]\n")
+        for kind in ("Role", "ClusterRole"):
+            secrets, pods, bound = text(kind, "own", "secrets"), text(kind, "own", "pods"), binding.format(kind)
+            listed = "kind: List\nitems:\n" + "".join(
+                "- " + part.rstrip("\n").replace("\n", "\n  ") + "\n" for part in (secrets, bound))
+            joined = text(kind, "own", "pods", "aggregationRule: {clusterRoleSelectors: []}\n")
+            for what, wrong, texts in (("pods only", 0, [pods, bound]), ("files", 1, [secrets, bound]), ("a List", 1, [listed]),
+                                       ("Secrets first", 1, [secrets, bound, pods]), ("Secrets last", 1, [pods + "---\n" + secrets, bound]),
+                                       ("put together from others", 1, [joined, bound])):
+                with self.subTest(kind=kind, what=what):
+                    self.assertEqual(len(faults(list(objects(texts)))), wrong)
+
+    def test_the_chart_makes_no_binding_of_its_own(self):
+        """What a chart renders is not seen here, so its values are looked at: the account gets its rights from this folder."""
+        path = ROOT / "kubernetes/apps/apps/headlamp/headlamp.yaml"
+        values, = (d["spec"]["values"] for d in yaml.load_all(path.read_text(encoding="utf-8"), Loader=LOADER)
+                   if d and d["kind"] == "HelmRelease")
+        self.assertIs(values["clusterRoleBinding"]["create"], False)
+        self.assertEqual(values["serviceAccount"]["name"], "headlamp")
+
+    def test_it_still_shows_what_it_is_for(self):
+        """The plain workloads, the nodes, what the Flux plugin lists, and the kinds that only a chart or an upstream brings."""
+        for group, name in (("", "pods"), ("", "nodes"), ("", "configmaps"), ("apps", "deployments"), ("batch", "jobs"),
+                            ("helm.toolkit.fluxcd.io", "helmreleases"), ("source.toolkit.fluxcd.io", "gitrepositories"),
+                            ("kustomize.toolkit.fluxcd.io", "kustomizations"),
+                            # Not installed. With the right the answer is 404, and the plugin's page says so (rbac.yaml).
+                            ("image.toolkit.fluxcd.io", "imagerepositories"), ("image.toolkit.fluxcd.io", "imagepolicies"),
+                            ("image.toolkit.fluxcd.io", "imageupdateautomations"),
+                            ("velero.io", "backups"), ("velero.io", "restores"), ("velero.io", "schedules"),
+                            ("aquasecurity.github.io", "vulnerabilityreports"), ("gateway.envoyproxy.io", "envoyproxies")):
+            self.assertTrue(self.shown(group, name), (group, name))
+        self.assertTrue([rule for rule in self.held if rule.get("resources") == ["pods/log"] and rule["verbs"] == ["get"]])
+
+    def test_every_kind_in_the_manifests_is_shown_or_left_out_on_purpose(self):
+        self.assertEqual([resource(kind) for kind in ("EnvoyProxy", "Gateway", "NetworkPolicy", "GatewayClass", "Endpoints")],
+                         ["envoyproxies", "gateways", "networkpolicies", "gatewayclasses", "endpoints"])
+        found = kinds()
+        self.assertLessEqual({("", "Namespace"), ("apps", "Deployment"), ("kustomize.toolkit.fluxcd.io", "Kustomization")}, found)
+        self.assertEqual({(group, kind) for group, kind in found - LEFT_OUT if not self.shown(group, resource(kind))}, set())
+
+    def test_nobody_new_reads_every_secret(self):
+        found = {d["metadata"]["name"] for d in self.bindings
+                 if d["roleRef"]["name"] in ("cluster-admin", "admin", "edit")
+                 or any(rule is None or reads_secrets(rule) for rule in self.roles.get(d["roleRef"]["name"], []))}
+        self.assertIn("cluster-reconciler-flux-system", found, "the manifests of Flux were not read")
+        self.assertEqual(found - KNOWN, set())
+
+
+if __name__ == "__main__":
+    unittest.main()

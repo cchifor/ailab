@@ -72,6 +72,15 @@ jobs:
           cd scripts/tests
           TOFU_CONTROLLER_KUSTOMIZE=docker python3 -B -m unittest -v test_tofu_controller.Built
 
+      # Headlamp's ServiceAccount only reads, and reads no Secret (ADR 0015): computed from every unit as it is built,
+      # with manifest-lint's pinned image. The module's other tests need no kustomize and are run by script-tests.yaml.
+      - name: Headlamp's account only reads, in the built manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd scripts/tests
+          HEADLAMP_RIGHTS_KUSTOMIZE=docker python3 -B -m unittest -v test_headlamp_built_rights.Built
+
       - name: v0.6.0 activation requires reviewed nonsecret evidence
         run: python3 scripts/tests/test_relay_v060_activation_gate.py
 

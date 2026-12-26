@@ -1,19 +1,135 @@
 # Read-only cluster access for Headlamp's ServiceAccount. Headlamp auto-uses the pod SA, so this
-# ClusterRole defines what the UI can see. get/list/watch on everything (incl cluster-scoped + CRDs)
-# + pod logs; NO write verbs (no create/update/delete/exec) — the UI is an inspector, not a mutator.
-# NOTE: this includes read on Secrets (decoded in the UI). It's an admin tool behind Cloudflare Access
-# + the LAN-only tunnel, and the operator can already `kubectl get secret`; tighten later if desired.
+# ClusterRole defines what the UI can see: get/list/watch, NO write verbs.
+# READING IS ALL THE ACCOUNT HAS. A change of a Flux object is a commit or a command of the operator:
+# docs/decisions/0015-headlamp-flux-safeops.md.
+#
+# NO SECRETS: a view of the cluster's objects needs the value of none. RBAC has no "all but", so the API
+# groups are listed, and the core group by resource.
+# Left out of it on purpose: `secrets`, and the subresources of pods, services and nodes that open a way in (exec, attach,
+# portforward, proxy; with nodes/proxy alone the kubelet runs a command in any pod).
+# WHAT THE UI DOES NOT SHOW: Secrets, the object list of a HelmRelease in the Flux plugin (it reads the release's Secret),
+# and objects of an API group or a kind that is not listed here. A new one is a line in this file. Not listed on purpose:
+# - the OpenTofu applier's own objects: scripts/tests/test_tofu_controller.py lets no file outside the applier name their group;
+# - kinds that can hold a value and not only the name of a Secret. A group that has one is listed by resource: Velero's
+#   DownloadRequest, Trivy's ExposedSecretReport, the generators of External Secrets except Password, Envoy Gateway's
+#   EnvoyPatchPolicy, which takes anything, and Kyverno's UpdateRequest, which may carry the request that it answers;
+# - kro's two groups, kro.run and internal.kro.run: their own kinds (ResourceGraphDefinition, GraphRevision) take anything,
+#   and this repository has no object of them. The kinds that a definition makes are in kro.run too, unless it names another
+#   group: each one is a line in this file;
+# - kinds of these operators that nothing makes here, for example Trivy's SBOM reports, which are switched off.
+# Held by scripts/tests/test_headlamp_rights.py.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: headlamp-readonly
 rules:
-  - apiGroups: ["*"]
-    resources: ["*"]
+  - apiGroups: [""]
+    resources:
+      - configmaps
+      - endpoints
+      - events
+      - limitranges
+      - namespaces
+      - nodes
+      - persistentvolumeclaims
+      - persistentvolumes
+      - pods
+      - podtemplates
+      - replicationcontrollers
+      - resourcequotas
+      - serviceaccounts
+      - services
     verbs: ["get", "list", "watch"]
   - apiGroups: [""]
     resources: ["pods/log"]
     verbs: ["get"]
+  - apiGroups:
+      # Kubernetes itself
+      - admissionregistration.k8s.io
+      - apiextensions.k8s.io
+      - apiregistration.k8s.io
+      - apps
+      - autoscaling
+      - batch
+      - certificates.k8s.io
+      - coordination.k8s.io
+      - discovery.k8s.io
+      - events.k8s.io
+      - flowcontrol.apiserver.k8s.io
+      - metrics.k8s.io
+      - networking.k8s.io
+      - node.k8s.io
+      - policy
+      - rbac.authorization.k8s.io
+      - resource.k8s.io
+      - scheduling.k8s.io
+      - storage.k8s.io
+      # Flux. The image group is not installed: with the right the answer is 404, and the plugin's page "Image Automations" says
+      # that the kind is not there. At 403 it loads for ever.
+      - helm.toolkit.fluxcd.io
+      - image.toolkit.fluxcd.io
+      - kustomize.toolkit.fluxcd.io
+      - notification.toolkit.fluxcd.io
+      - source.toolkit.fluxcd.io
+      # The estate's operators
+      - acme.cert-manager.io
+      - agents.x-k8s.io
+      - cert-manager.io
+      - cilium.io
+      - external-secrets.io
+      - gateway.networking.k8s.io
+      - metallb.io
+      - monitoring.coreos.com
+      - policies.kyverno.io
+      - postgresql.cnpg.io
+      - snapshot.storage.k8s.io
+      - tailscale.com
+      - trident.qnap.io
+    resources: ["*"]
+    verbs: ["get", "list", "watch"]
+  # The estate's operators, by resource: see "Not listed on purpose" above.
+  - apiGroups: ["velero.io"]
+    resources:
+      - backuprepositories
+      - backups
+      - backupstoragelocations
+      - deletebackuprequests
+      - podvolumebackups
+      - podvolumerestores
+      - restores
+      - schedules
+      - volumesnapshotlocations
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["aquasecurity.github.io"]
+    resources:
+      - clusterconfigauditreports
+      - clusterrbacassessmentreports
+      - configauditreports
+      - rbacassessmentreports
+      - vulnerabilityreports
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["gateway.envoyproxy.io"]
+    resources:
+      - backendtrafficpolicies
+      - clienttrafficpolicies
+      - envoyproxies
+      - securitypolicies
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["generators.external-secrets.io"]
+    resources: ["passwords"] # the rule for a password (its length), never the password
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["kyverno.io"]
+    resources:
+      - cleanuppolicies
+      - clustercleanuppolicies
+      - clusterpolicies
+      - globalcontextentries
+      - policies
+      - policyexceptions
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["talos.dev"]
+    resources: ["serviceaccounts"] # Talos's own kind: the roles that a namespace asks for
+    verbs: ["get", "list", "watch"]
   - nonResourceURLs: ["*"]
     verbs: ["get"]
 ---
