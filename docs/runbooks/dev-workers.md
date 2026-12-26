@@ -2420,37 +2420,40 @@ each protection again and diff its patterns against `owner_approval_paths_by_rep
 Gitea may match these patterns case-insensitively while the policy matches exact
 paths, so list any case variant that exists in the tree, or keep such a PR vetoed.
 
-**A decided change of `policy.json`** goes in as one commit that the operator sends. The policy is private, so this
-repository holds only the edits, in the code of `scripts/reviewer-policy-edit.py`. The tool takes one exact file, the
-one the operator read, and refuses every other. `epoch` and `v` always stay: a reviewer that sees another epoch stops
-until it is restarted.
+**A decided change of `policy.json`** goes in as one commit that the operator sends with
+`scripts/reviewer-policy-edit.py`. The policy is private, so this repository holds only the change, in the code of that
+tool. The present one takes dsh out of its three places, and adds the six paths of ADR 0052, condition 6, and
+`ansible/roles/pr_reviewer/` to the owner's paths of `cchifor/ailab`. `epoch` and `v` stay: a reviewer that sees another
+epoch stops until it is restarted.
+
+The tool knows two files, the one before and the one after the change, and does nothing while another one is live. It
+finds both itself, through git in the forge's pod, so nobody copies the policy or builds a request. Nobody types a token:
+`gitea-owner-op.sh` makes one for the one run and deletes it.
 
 1. dsh's access to the five repositories ends first: `dsh-collaborator-readout.sql`, `dsh-collaborator-remove.ops` and
-   the read-out again (`owner-credentials.md`).
-2. Build the request in a new private directory and read the difference it prints. `FILE` is the operator's copy, read
-   through git in the forge's pod: `git -C /data/git/gitea-repositories/chifor/reviewer-coord.git show main:policy.json`.
-   `dsh` takes dsh out of its three places. `owner-paths` adds the six paths of ADR 0052, condition 6, and
-   `ansible/roles/pr_reviewer/` to the owner's paths of `cchifor/ailab`, each only if it is not there yet.
+   the read-out again (`owner-credentials.md`). Until then the write is refused.
+2. Look at it. This sends nothing, and prints every line it would add or remove:
 
    ```bash
-   python3 scripts/reviewer-policy-edit.py FILE OUT dsh owner-paths   # both changes in one commit
-   python3 scripts/reviewer-policy-edit.py FILE OUT dsh               # or dsh now ...
-   python3 scripts/reviewer-policy-edit.py FILE OUT2 owner-paths --after dsh   # ... and the paths later
+   python3 scripts/reviewer-policy-edit.py write
    ```
 
-3. `scripts/gitea-owner-op.sh OUT/reviewer-policy-put.ops`, first as a dry run, then with `--execute`. The forge writes
-   only over the exact file the request names.
-4. In the forge's pod again, `git ls-tree main policy.json` in that repository must show the new blob id the tool gave.
-   Put `OUT/policy.json` into the escrow in place of the old copy.
-5. As root on **each** reviewer host. Both must print the digest the tool gave for the new file. A running reviewer reads
-   the policy again before every step, so nothing is restarted, and `reviewer_fenced` stays 0 on both.
+   A path that is not in the output has the owner's approval already.
+3. The same with `--execute`. It ends with `LIVE` and the digest that both reviewers must report. If the answer was lost
+   or the run was cut off, run it again: it reads first, and never writes twice.
+4. As root on **each** reviewer host. Both must print that digest (`reviewer-policy-edit.py verify` shows it again). A
+   running reviewer reads the policy again before every step, so nothing is restarted, and `reviewer_fenced` stays 0 on
+   both.
 
    ```bash
    /opt/reviewer/"${SHA:?}"/bin/reviewer policy gitea -c /etc/reviewer/config.toml | jq -cS . | sha256sum
    ```
 
-If a reviewer refuses the new file, it stops all its work. `OUT/undo/reviewer-policy-put.ops` puts the former file back in
-the same way.
+5. Put the new file into the escrow in place of the old copy.
+
+If a reviewer refuses the new file, it stops all its work. **To undo**, run `reviewer-policy-edit.py undo`, then the same
+with `--execute`: it puts back the exact bytes from before. Undo this first, and give dsh its access back only after it.
+For the next change, a reviewed pull request puts the new start and the new change into the tool.
 
 #### Optional removal as a separate step after validation
 

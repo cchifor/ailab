@@ -50,8 +50,6 @@ SP_VERIFY_PG = os.path.join(PRESETS, "specpulse-main-require-verify-pg.ops")
 RELEASE_READ = os.path.join(PRESETS, "reviewer-release-read.ops")
 WB_RELEASE_READER = os.path.join(PRESETS, "workbricks-release-reader.ops")
 SECRET_SET = os.path.join(PRESETS, "actions-secret-set.ops")
-POLICY_PUT = os.path.join(PRESETS, "reviewer-policy-put.ops")
-POLICY_FILE = "/repos/chifor/reviewer-coord/contents/policy.json"
 DSH_REMOVE = os.path.join(PRESETS, "dsh-collaborator-remove.ops")
 DSH_READOUT = os.path.join(PRESETS, "dsh-collaborator-readout.sql")
 DSH_REPOS = ("ailab", "llm-router", "dsh-team-conductor", "cloudlab", "platform")
@@ -690,47 +688,10 @@ class GiteaOwnerOpTest(unittest.TestCase):
         with open(TEMPLATE, encoding="utf-8") as f:
             self.assertIn(".gitea/branch-protection.json", f.read(), "point at where the protection is recorded")
 
-    # -- dsh leaves, and the new policy.json -----------------------------------------------------------------
-    def policy_put(self, gates=None, put=(200, {"content": {}})):
-        """Run the preset the way scripts/reviewer-policy-edit.py leaves it: a copy with the request next to it."""
-        body = {"branch": "main", "sha": "a" * 40, "content": "e30K", "message": "policy: dsh leaves"}
-        with open(POLICY_PUT, encoding="utf-8", newline="") as f:
-            ops = self.ops_file(f.read(), "reviewer-policy-put.ops", {"reviewer-policy-put.json": json.dumps(body)})
-        self.scenario(responses={**{f"GET {path}": [404, ""] for path in DSH_PATHS}, **(gates or {}),
-                                 f"PUT {POLICY_FILE}": list(put)})
-        return body, self.run_script(ops)
-
-    def test_the_policy_put_sends_the_request_after_the_five_proofs(self):
-        body, r = self.policy_put()
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual([(m, p) for m, p, _ in self.owner_calls()],
-                         [("GET", path) for path in DSH_PATHS] + [("PUT", POLICY_FILE)])
-        self.assertEqual(json.loads(self.owner_calls()[-1][2]), body)
-        self.assertEqual(self.deletes(), [self.mints()[0][0]])
-        self.assert_no_token_in_argv_or_output(r)
-
-    def test_the_policy_put_writes_nothing_while_dsh_is_a_collaborator(self):
-        for path in DSH_PATHS:
-            with self.subTest(path):
-                for f in ("argv.curl", "argv.kubectl", "events"):
-                    open(os.path.join(self.dir, f), "w").close()
-                _, r = self.policy_put(gates={f"GET {path}": [204, ""]})
-                self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
-                self.assertEqual([m for m, _, _ in self.owner_calls() if m != "GET"], [])
-                self.assertEqual(self.owner_calls()[-1][1], path)
-
-    def test_the_policy_put_shows_the_blob_that_is_live_when_it_is_another_one(self):
-        why = f"sha does not match [given: {'a' * 40}, expected: {'b' * 40}]"
-        _, r = self.policy_put(put=(422, {"message": why}))
-        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
-        self.assertEqual([m for m, _, _ in self.owner_calls()].count("PUT"), 1, "one try")
-        self.assertIn("HTTP 422, expected 200", r.stdout + r.stderr)
-        self.assertIn("b" * 40, r.stdout + r.stderr)
-
+    # -- dsh leaves (the new policy.json: test_reviewer_policy_edit.py) ---------------------------------------
     def test_the_policy_put_does_not_run_from_the_repository(self):
         # The request is private and is not here: without it nothing is minted.
-        self.assert_nothing_called(self.run_script(POLICY_PUT))
-        self.assertFalse(os.path.exists(os.path.join(PRESETS, "reviewer-policy-put.json")))
+        self.assert_nothing_called(self.run_script(os.path.join(PRESETS, "reviewer-policy-put.ops")))
 
     def test_dsh_removal_passes_twice_and_stops_when_an_entry_is_still_there(self):
         gone = {**{f"DELETE {path}": [204, ""] for path in DSH_PATHS}, **{f"GET {path}": [404, ""] for path in DSH_PATHS}}

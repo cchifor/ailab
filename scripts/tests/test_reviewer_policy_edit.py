@@ -1,36 +1,116 @@
-"""scripts/reviewer-policy-edit.py: what it changes in the review bots' policy.json, and what it refuses.
+"""scripts/reviewer-policy-edit.py: the decided change of the review bots' policy.json, its proof and its way back.
 
-The real file is private, so these tests bring a file of their own and tell the tool to start from that one. Only the
-START that ships is tested against a wrong file.
+The tool runs as the operator runs it, with the real gitea-owner-op.sh, against a fake forge: `kubectl` and `curl` on PATH
+are stand-ins, and policy.json lives in a real git repository that the fake PUT commits to. The real policy is private, so
+the tests bring a file of their own and run a copy of the tool that starts from it (its two ids are the only difference).
+Nothing here can reach the real forge: every run first proves that both names resolve to the stand-ins.
 """
-import base64
-import contextlib
 import hashlib
 import importlib.util
-import io
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TOOL = os.path.join(REPO, "scripts", "reviewer-policy-edit.py")
-PUT_OPS = os.path.join(REPO, "scripts", "owner-ops", "reviewer-policy-put.ops")
 ADR = os.path.join(REPO, "docs", "decisions", "0052-in-cluster-pull-applier.md")
-
+FIVE = ["ailab", "llm-router", "dsh-team-conductor", "cloudlab", "platform"]
 SIX = ["kubernetes/apps/tofu-controller/", "kubernetes/apps/tofu-controller-proof/",
        "kubernetes/apps/clusters/ai/tofu-controller.yaml", "kubernetes/apps/clusters/ai/tofu-controller-proof.yaml",
        "kubernetes/infra/tofu-controller-proof/", "scripts/tests/test_tofu_controller.py"]
 SEVEN = [*SIX, "ansible/roles/pr_reviewer/"]
 
+# The stand-in for both programs. State is files in FAKE: policy.git, token (the live owner token), dsh (the repositories
+# that still have dsh), mode (what goes wrong), calls (one line per call that matters).
+FAKE = r'''#!/usr/bin/env python3
+import base64, json, os, re, subprocess, sys, time
+D, args, me = os.environ["FAKE"], sys.argv[1:], os.path.basename(sys.argv[0])
+at = lambda name: os.path.join(D, name)
+def read(name):
+    with open(at(name)) as f:
+        return f.read()
+def put(name, text):
+    with open(at(name), "w") as f:
+        f.write(text)
+def note(line):
+    with open(at("calls"), "a") as f:
+        f.write(line + "\n")
+def git(*a, data=None):
+    return subprocess.run(["git", "-C", at("policy.git"), *a], input=data, stdout=subprocess.PIPE, check=True).stdout
+def commit(raw, message):
+    blob = git("hash-object", "-w", "--no-filters", "--stdin", data=raw).decode().strip()
+    tree = git("mktree", data=f"100644 blob {blob}\tpolicy.json\n".encode()).decode().strip()
+    git("update-ref", "refs/heads/main", git("commit-tree", tree, "-p", "refs/heads/main", "-m", message).decode().strip())
+mode = read("mode")
+if me == "kubectl":
+    assert args[:2] == ["--context", "admin@ai"], args
+    line = " ".join(args)
+    if " get pod " in line:
+        print("pod/infra-pg-1" if "infra-pg" in line else "pod/gitea-1")
+    elif " git -C " in line:
+        i = args.index("git")
+        assert args[2:i] == ["-n", "gitea", "exec", "gitea-1", "-c", "gitea", "--"], args
+        assert args[i + 2] == "/data/git/gitea-repositories/chifor/reviewer-coord.git", args
+        if mode == "no read-back" and "PUT" in read("calls"):
+            sys.exit("error: the pod does not answer")
+        sys.stdout.buffer.write(git(*args[i + 3:]))
+    elif "generate-access-token" in line:
+        note("MINT")
+        put("token", "c0ffee".ljust(40, "0"))
+        print(read("token"))
+    elif "psql" in line:
+        sql = sys.stdin.read()
+        if sql.startswith("delete") and mode != "token stays":
+            put("token", "")
+        elif sql.startswith("select") and read("token"):
+            print(re.search(r"'(owner-op-[^']+)'", read("sql")).group(1))
+        if sql.startswith("delete"):
+            put("sql", sql)
+    else:
+        sys.exit(f"unexpected: {line}")
+else:
+    opt = {k: args[args.index(k) + 1] for k in ("-X", "-o", "--data-binary") if k in args}
+    path = args[-1].split("/api/v1", 1)[1]
+    def answer(code, body=""):
+        with open(opt["-o"], "w") as f:
+            f.write(body)
+        print(code, end="")
+        sys.exit(0)
+    def lost():
+        print("000", end="")
+        sys.exit(28)
+    if not read("token") or read("token") not in sys.stdin.read():
+        answer(401)
+    note(f"{opt['-X']} {path}")
+    if path.endswith("/collaborators/dsh"):
+        answer(204 if path.split("/")[3] in read("dsh").split() else 404)
+    assert (opt["-X"], path) == ("PUT", "/repos/chifor/reviewer-coord/contents/policy.json"), args
+    body = json.load(open(opt["--data-binary"][1:]))
+    assert set(body) == {"branch", "sha", "content", "message"} and body["branch"] == "main", body
+    if mode == "lost before":
+        lost()
+    if mode == "changed in between":
+        commit(b"{}\n", "somebody else")
+    if mode == "slow":
+        time.sleep(20)
+    live = git("rev-parse", "refs/heads/main:policy.json").decode().strip()
+    if live != body["sha"]:
+        answer(422, json.dumps({"message": f"sha does not match [given: {body['sha']}, expected: {live}]"}))
+    commit(base64.b64decode(body["content"], validate=True), body["message"])
+    lost() if mode == "lost after" else answer(200, "{}")
+'''
+
 
 def policy(**changes):
     p = {"v": 2, "epoch": "00000000-0000-4000-8000-000000000000", "automerge": True, "merge_method": "merge",
-         "merge_personas": ["claude", "codex"], "multipart_default": True, "multipart_strict_repos": ["cchifor/forge"],
+         "merge_personas": ["claude", "codex"], "multipart_strict_repos": ["cchifor/forge"],
          "merge_authors": ["chifor", "renovate-bot"],
          "merge_authors_by_repo": {"cchifor/dsh-team-conductor": ["dsh"], "cchifor/ailab": ["dsh"]},
          "owner_approval_paths_by_repo": {"cchifor/ailab": [".gitea/workflows/"], "cchifor/other": ["mise.toml"]},
@@ -39,161 +119,304 @@ def policy(**changes):
     return p
 
 
+def compact(value):
+    return json.dumps(value).encode()  # on purpose not the layout the tool writes
+
+
+def tool_for(raw, blob=None):
+    """The source of the tool that ships, with RAW as the file before the change."""
+    with open(TOOL, encoding="utf-8") as f:
+        code = f.read()
+    blob = blob or hashlib.sha1(b"blob %d\0" % len(raw) + raw).hexdigest()
+    for name, value in (("BEFORE_BLOB", blob), ("BEFORE_SHA256", hashlib.sha256(raw).hexdigest())):
+        code, n = re.subn(rf'^{name} = "[0-9a-f]+"$', f'{name} = "{value}"', code, flags=re.M)
+        assert n == 1, name
+    return code
+
+
+AFTER = policy(merge_authors_by_repo={}, unattended_authors=[],
+               owner_approval_paths_by_repo={"cchifor/ailab": [".gitea/workflows/", *SEVEN], "cchifor/other": ["mise.toml"]})
+
+
+@unittest.skipUnless(os.name == "posix", "the stand-ins are POSIX programs")
 class ReviewerPolicyEditTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.fake, self.bin, self.tmpdir = (os.path.join(self.tmp, n) for n in ("fake", "bin", "tmpdir"))
+        for d in (self.fake, self.bin, self.tmpdir):
+            os.mkdir(d)
+        for name in ("kubectl", "curl"):
+            with open(os.path.join(self.bin, name), "w", encoding="utf-8") as f:
+                f.write(FAKE)
+            os.chmod(f.name, 0o755)
+        self.env = {**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], "FAKE": self.fake,
+                    "TMPDIR": self.tmpdir, "KUBECONFIG": os.path.join(self.tmp, "none"), "HTTPS_PROXY": "http://127.0.0.1:9",
+                    "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull,
+                    **{f"GIT_{who}_{what}": "test" for who in ("AUTHOR", "COMMITTER") for what in ("NAME", "EMAIL")}}
+        self.repo = os.path.join(self.fake, "policy.git")
+        subprocess.run(["git", "init", "-q", "--bare", self.repo], check=True, env=self.env)
+        self.first = compact(policy(automerge=False))
+        self.before = compact(policy())
+        self.start_from(self.before)
+
+    # -- the forge and the tool ------------------------------------------------------------------------------
+    def git(self, *args, data=None):
+        return subprocess.run(["git", "-C", self.repo, *args], input=data, stdout=subprocess.PIPE, check=True, env=self.env).stdout
+
+    def commit(self, raw):
+        """One more version of policy.json on `main`."""
+        blob = self.git("hash-object", "-w", "--no-filters", "--stdin", data=raw).decode().strip()
+        tree = self.git("mktree", data=f"100644 blob {blob}\tpolicy.json\n".encode()).decode().strip()
+        parent = ["-p", "refs/heads/main"] if self.git("for-each-ref") else []
+        self.git("update-ref", "refs/heads/main", self.git("commit-tree", tree, *parent, "-m", "x").decode().strip())
+
+    def start_from(self, raw):
+        """A forge whose live file is RAW, after an older one, and a tool that starts from RAW."""
+        for name in ("token", "dsh", "mode", "calls", "sql"):
+            self.set(name, "")
+        if self.git("for-each-ref"):
+            self.git("update-ref", "-d", "refs/heads/main")
+        self.commit(self.first)
+        self.commit(raw)
+        root = os.path.join(self.tmp, "repo", "scripts")
+        os.makedirs(os.path.join(root, "owner-ops"), exist_ok=True)
+        for name in ("gitea-owner-op.sh", os.path.join("owner-ops", "reviewer-policy-put.ops")):
+            shutil.copyfile(os.path.join(REPO, "scripts", name), os.path.join(root, name))
+        self.tool = os.path.join(root, "reviewer-policy-edit.py")
+        self.write_tool(tool_for(raw))
+
+    def write_tool(self, code):
+        with open(self.tool, "w", encoding="utf-8") as f:
+            f.write(code)
+
+    def set(self, name, text):
+        with open(os.path.join(self.fake, name), "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def calls(self):
+        with open(os.path.join(self.fake, "calls"), encoding="utf-8") as f:
+            return f.read().split("\n")[:-1]
+
+    def live(self):
+        return self.git("cat-file", "blob", "refs/heads/main:policy.json")
+
+    def commits(self):
+        return int(self.git("rev-list", "--count", "refs/heads/main"))
+
+    def run_tool(self, *args, code=0, tool=None):
+        for name in ("kubectl", "curl"):  # never the real ones, whatever PATH says
+            self.assertEqual(shutil.which(name, path=self.env["PATH"]), os.path.join(self.bin, name))
+        self.set("calls", "")
+        r = subprocess.run([sys.executable, tool or self.tool, *args], capture_output=True, text=True, env=self.env,
+                           stdin=subprocess.DEVNULL, timeout=120)
+        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+        self.assertEqual(os.listdir(self.tmpdir), [], "the private request is gone")
+        self.assertNotIn("c0ffee", r.stdout + r.stderr)
+        return r.stdout + r.stderr
+
+    def assert_sent(self, puts):
+        self.assertEqual([c for c in self.calls() if c.startswith("PUT")],
+                         ["PUT /repos/chifor/reviewer-coord/contents/policy.json"] * puts)
+
+    # -- write -----------------------------------------------------------------------------------------------
+    def test_a_dry_run_shows_exactly_the_change_and_sends_nothing(self):
+        out = self.run_tool("write")
+        self.assertEqual(sorted(l for l in out.splitlines() if re.match(r"[-+] ", l)), sorted([
+            '- merge_authors_by_repo > cchifor/ailab: "dsh"', '- merge_authors_by_repo > cchifor/dsh-team-conductor: "dsh"',
+            '- unattended_authors: "dsh"', "+ merge_authors_by_repo: {}", "+ unattended_authors: []",
+            *(f'+ owner_approval_paths_by_repo > cchifor/ailab: "{p}"' for p in SEVEN)]))
+        self.assertNotIn("mise.toml", out, "nothing else of the private policy is printed")
+        self.assertIn("DRY RUN", out)
+        self.assertEqual((self.calls(), self.live()), ([], self.before))
+
+    def test_write_from_the_right_start(self):
+        out = self.run_tool("write", "--execute")
+        self.assertEqual(json.loads(self.live()), AFTER)
+        self.assertEqual(list(json.loads(self.live())), list(policy()), "the order of the keys stays")
+        self.assertEqual(self.commits(), 3, "one commit")
+        self.assertEqual(self.calls(), ["MINT", *(f"GET /repos/cchifor/{r}/collaborators/dsh" for r in FIVE),
+                                        "PUT /repos/chifor/reviewer-coord/contents/policy.json"])
+        self.assertIn(self.git("rev-parse", "refs/heads/main:policy.json").decode().strip(), out)
+        # What both reviewers must report, by the runbook's own command.
+        jq = subprocess.run(["jq", "-cS", "."], input=self.live(), capture_output=True, check=True).stdout
+        self.assertIn(hashlib.sha256(jq).hexdigest(), out)
+        self.assertIn(hashlib.sha256(jq).hexdigest(), self.run_tool("verify"))
+
+    def test_write_again_changes_nothing(self):
+        self.run_tool("write", "--execute")
+        for args in (["write"], ["write", "--execute"]):
+            self.assertIn("nothing to do", self.run_tool(*args))
+            self.assertEqual((self.calls(), self.commits()), ([], 3))
+
+    def test_another_file_is_refused_by_every_command(self):
+        self.commit(self.before + b" ")
+        for args in (["write", "--execute"], ["undo", "--execute"], ["verify"]):
+            out = self.run_tool(*args, code=2)
+            self.assertIn("another policy.json is live", out)
+            self.assertIn(hashlib.sha256(self.before + b" ").hexdigest(), out, "it names the file, and does not print it")
+            self.assertNotIn("epoch", out)
+            self.assertEqual((self.calls(), self.commits()), ([], 3))
+        # Somebody changes the file after the write: the undo must not take that change away.
+        self.start_from(self.before)
+        self.run_tool("write", "--execute")
+        self.commit(compact({**AFTER, "merge_authors": ["chifor"]}))
+        self.assertIn("another policy.json is live", self.run_tool("undo", "--execute", code=2))
+        self.assertEqual(self.calls(), [])
+
+    def test_the_tool_that_ships_refuses_the_file_of_these_tests(self):
+        out = self.run_tool("write", "--execute", code=2, tool=TOOL)
+        self.assertIn("no file with the blob id 398c8563b98b218106c7a106939363bf763e08de", out)
+        self.assertEqual((self.calls(), self.live()), ([], self.before))
+
+    def test_only_the_blob_id_of_the_file_before_is_accepted(self):
+        # The id of the commit that holds the file looks the same and was once noted as its blob id.
+        commit = self.git("rev-parse", "refs/heads/main").decode().strip()
+        older = self.git("rev-parse", "refs/heads/main~1:policy.json").decode().strip()
+        for blob, why in ((commit, "no file with the blob id"), (older, "is another file")):
+            with self.subTest(why):
+                self.write_tool(tool_for(self.before, blob))
+                self.assertIn(why, self.run_tool("write", "--execute", code=2))
+                self.assertEqual((self.calls(), self.live()), ([], self.before))
+
+    def test_a_lost_answer_is_settled_by_reading_the_file(self):
+        self.set("mode", "lost after")
+        self.assertIn("LIVE", self.run_tool("write", "--execute"))
+        self.assertEqual((json.loads(self.live()), self.commits()), (AFTER, 3))
+        self.assertIn("nothing to do", self.run_tool("write", "--execute"))
+        self.assertEqual((self.calls(), self.commits()), ([], 3))
+        self.start_from(self.before)
+        self.set("mode", "lost before")
+        self.assertIn("NOT LIVE", self.run_tool("write", "--execute", code=4))
+        self.assertEqual(self.live(), self.before)
+        self.set("mode", "")
+        self.run_tool("write", "--execute")
+        self.assertEqual(json.loads(self.live()), AFTER)
+
+    def test_no_read_back_is_no_success(self):
+        self.set("mode", "no read-back")
+        self.assertIn("verify", self.run_tool("write", "--execute", code=4))
+        self.set("mode", "")
+        self.assertIn("nothing to do", self.run_tool("write", "--execute"))
+
+    def test_a_file_changed_between_the_read_and_the_write_stays(self):
+        self.set("mode", "changed in between")
+        out = self.run_tool("write", "--execute", code=4)
+        self.assertIn("sha does not match", out)
+        self.assertEqual(self.live(), b"{}\n")
+        self.assert_sent(1)
+
+    def test_nothing_is_written_while_dsh_is_a_collaborator(self):
+        for repo in FIVE:
+            with self.subTest(repo):
+                self.set("dsh", repo)
+                self.assertIn("NOT LIVE", self.run_tool("write", "--execute", code=4))
+                self.assert_sent(0)
+                self.assertEqual(self.live(), self.before)
+
+    def test_an_owner_token_that_may_be_alive_is_never_a_success(self):
+        self.set("mode", "token stays")
+        self.set("sql", "'owner-op-x'")
+        out = self.run_tool("write", "--execute", code=5)
+        self.assertIn("REVOCATION NOT CONFIRMED", out)
+        self.assertEqual(json.loads(self.live()), AFTER)
+
+    def test_ctrl_c_during_the_write_still_deletes_the_owner_token(self):
+        self.set("mode", "slow")
+        p = subprocess.Popen([sys.executable, self.tool, "write", "--execute"], stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, env=self.env, stdin=subprocess.DEVNULL, start_new_session=True)
+        self.addCleanup(p.stdout.close)
+        for _ in range(600):
+            if any(c.startswith("PUT") for c in self.calls()):
+                break
+            time.sleep(0.1)
+        os.killpg(p.pid, signal.SIGINT)
+        out, _ = p.communicate(timeout=60)
+        self.assertEqual(p.returncode, 4, out)
+        self.assertIn("deleted", out)
+        with open(os.path.join(self.fake, "token"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "", "no owner token is left")
+        self.assertIn("NOT LIVE", out)
+        self.assertEqual((self.live(), os.listdir(self.tmpdir)), (self.before, []))
+
+    # -- undo and verify -------------------------------------------------------------------------------------
+    def test_undo_restores_the_exact_bytes_and_a_second_one_changes_nothing(self):
+        self.assertIn("nothing to do", self.run_tool("undo", "--execute"))
+        self.run_tool("write", "--execute")
+        out = self.run_tool("undo")
+        self.assertIn('+ unattended_authors: "dsh"', out)
+        self.assertEqual((self.calls(), json.loads(self.live())), ([], AFTER))
+        self.run_tool("undo", "--execute")
+        self.assert_sent(1)
+        self.assertEqual((self.live(), self.commits()), (self.before, 4))
+        self.assertIn("nothing to do", self.run_tool("undo", "--execute"))
+        self.assertEqual((self.calls(), self.commits()), ([], 4))
+        self.run_tool("write", "--execute")  # and the change can go in again
+        self.assertEqual(json.loads(self.live()), AFTER)
+
+    def test_an_undo_with_a_lost_answer(self):
+        self.run_tool("write", "--execute")
+        self.set("mode", "lost after")
+        self.assertIn("LIVE", self.run_tool("undo", "--execute"))
+        self.assertEqual(self.live(), self.before)
+
+    def test_verify_tells_the_two_files_apart(self):
+        self.assertIn("before", self.run_tool("verify", code=3))
+        self.run_tool("write", "--execute")
+        self.assertIn("after", self.run_tool("verify"))
+        self.assertEqual(self.calls(), [])
+        # The digest is jq's for a file that is not plain ASCII, too.
+        self.start_from(compact(policy(epoch="caf\u00e9-\U0001f511")))
+        jq = subprocess.run(["jq", "-cS", "."], input=self.live(), capture_output=True, check=True).stdout
+        self.assertIn(hashlib.sha256(jq).hexdigest(), self.run_tool("verify", code=3))
+
+    # -- the change itself -----------------------------------------------------------------------------------
+    def module(self):
         spec = importlib.util.spec_from_file_location("reviewer_policy_edit", TOOL)
-        self.tool = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.tool)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
 
-    def live(self, content=None):
-        """Write the live file (compact on purpose: not the layout the tool writes) and start from it."""
-        raw = content if isinstance(content, bytes) else json.dumps(content or policy()).encode()
-        path = os.path.join(self.tmp, "live.json")
-        with open(path, "wb") as f:
-            f.write(raw)
-        self.tool.START = (len(raw), hashlib.sha256(raw).hexdigest()[:16])
-        return path
-
-    def run_tool(self, path, out, *args):
-        stdout, stderr = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-            code = self.tool.main([path, os.path.join(self.tmp, out), *args])
-        return code, stdout.getvalue(), stderr.getvalue()
-
-    def read(self, *parts):
-        with open(os.path.join(self.tmp, *parts), "rb") as f:
-            return f.read()
-
-    def build(self, path, out, *args):
-        code, stdout, stderr = self.run_tool(path, out, *args)
-        self.assertEqual(code, 0, stderr)
-        return self.read(out, "policy.json"), json.loads(self.read(out, "reviewer-policy-put.json")), stdout
-
-    def assert_refused(self, why, path, *args):
-        code, stdout, stderr = self.run_tool(path, "refused", *args)
-        self.assertEqual((code, stdout), (2, ""), stderr)
-        self.assertIn(why, stderr)
-        self.assertFalse(os.path.exists(os.path.join(self.tmp, "refused")), "nothing is written")
-
-    def blob(self, raw):
-        return subprocess.run(["git", "hash-object", "--no-filters", "--stdin"], input=raw, capture_output=True,
-                              check=True, cwd=self.tmp).stdout.decode().strip()
-
-    def test_both_edits_change_the_four_places_and_nothing_else(self):
-        path = self.live()
-        new, body, stdout = self.build(path, "both", "dsh", "owner-paths")
-        self.assertEqual(json.loads(new), policy(
-            merge_authors_by_repo={}, unattended_authors=[],
-            owner_approval_paths_by_repo={"cchifor/ailab": [".gitea/workflows/", *SEVEN], "cchifor/other": ["mise.toml"]}))
-        self.assertEqual(list(json.loads(new)), list(policy()), "the order of the keys stays")
-        # The request: the old blob id is what makes the forge refuse any other live file. No new branch, no force.
-        self.assertEqual(set(body), {"branch", "sha", "content", "message"})
-        self.assertEqual((body["branch"], body["sha"]), ("main", self.blob(self.read("live.json"))))
-        self.assertEqual(base64.b64decode(body["content"], validate=True), new)
-        with open(PUT_OPS, "rb") as f:
-            self.assertEqual(self.read("both", "reviewer-policy-put.ops"), f.read())
-        # The reader sees both ids of the new file, and the change itself without the noise of another layout.
-        self.assertIn(self.blob(new), stdout)
-        self.assertIn(hashlib.sha256(new).hexdigest(), stdout)
-        changed = [l for l in stdout.splitlines() if re.match(r"[-+] ", l)]
-        self.assertEqual(len([l for l in changed if '"dsh"' in l]), 3, stdout)
-        self.assertEqual(len([l for l in changed if "tofu" in l]), 6, stdout)
-        self.assertEqual(len([l for l in changed if "pr_reviewer/" in l]), 1, stdout)
-        self.assertNotIn("epoch", "".join(changed))
-
-    def test_dsh_first_and_the_paths_later_end_in_the_same_file(self):
-        path = self.live()
-        both, _, _ = self.build(path, "both", "dsh", "owner-paths")
-        self.assertEqual(self.build(path, "turned", "owner-paths", "dsh")[0], both)
-        first, _, _ = self.build(path, "first", "dsh")
-        self.assertEqual(json.loads(first), policy(merge_authors_by_repo={}, unattended_authors=[]))
-        # The second one starts from the same copy, but the forge takes it only when the first one is live.
-        second, body, _ = self.build(path, "second", "owner-paths", "--after", "dsh")
-        self.assertEqual(second, both)
-        self.assertEqual(body["sha"], self.blob(first))
-
-    def test_a_path_that_is_there_already_stays_where_it_is_and_the_others_join(self):
+    def test_a_path_that_is_there_already_stays_where_it_is(self):
         there = [SEVEN[-1], SEVEN[1], ".gitea/workflows/"]
-        path = self.live(policy(owner_approval_paths_by_repo={"cchifor/ailab": there}))
-        new, _, stdout = self.build(path, "out", "owner-paths")
-        self.assertEqual(json.loads(new)["owner_approval_paths_by_repo"], {"cchifor/ailab": [
-            *there, *(p for p in SEVEN if p not in there)]})
-        added = [l for l in stdout.splitlines() if re.match(r"\+ ", l) and l.strip("+ ,\"") in SEVEN]
-        self.assertEqual(len(added), 5, stdout)
+        self.start_from(compact(policy(owner_approval_paths_by_repo={"cchifor/ailab": there})))
+        out = self.run_tool("write", "--execute")
+        self.assertEqual(json.loads(self.live())["owner_approval_paths_by_repo"],
+                         {"cchifor/ailab": [*there, *(p for p in SEVEN if p not in there)]})
+        self.assertEqual(len(re.findall(r"^\+ owner_approval_paths_by_repo", out, re.M)), 5, out)
 
-    def test_the_way_back_is_ready_before_the_change_is_sent(self):
-        path = self.live()
-        new, body, _ = self.build(path, "out", "dsh")
-        undo = json.loads(self.read("out", "undo", "reviewer-policy-put.json"))
-        self.assertEqual((undo["branch"], undo["sha"]), ("main", self.blob(new)))
-        self.assertEqual(base64.b64decode(undo["content"], validate=True), self.read("live.json"), "the former bytes")
-        self.assertNotEqual(undo["message"], body["message"])
-        self.assertEqual(self.read("out", "undo", "reviewer-policy-put.ops"), self.read("out", "reviewer-policy-put.ops"))
-
-    def test_it_prints_the_digest_that_the_readers_report(self):
-        self.assertIsNotNone(shutil.which("jq"), "this test needs jq")
-        path = self.live(policy(epoch="caf\u00e9-\U0001f511"))
-        new, _, stdout = self.build(path, "out", "dsh")
-        for raw in (self.read("live.json"), new):
-            jq = subprocess.run(["jq", "-cS", "."], input=raw, capture_output=True, check=True).stdout
-            self.assertIn(hashlib.sha256(jq).hexdigest(), stdout)
-
-    def test_it_refuses_every_other_file(self):
-        path = self.live()
-        with open(path, "ab") as f:
-            f.write(b" ")
-        self.assert_refused("is not the file", path, "dsh")
-        # With the START that ships, from the command line.
-        r = subprocess.run([sys.executable, TOOL, path, os.path.join(self.tmp, "cli"), "dsh"], capture_output=True,
-                           text=True)
-        self.assertEqual((r.returncode, r.stdout), (2, ""), r.stderr)
-        self.assertIn("is not the file", r.stderr)
-
-    def test_it_refuses_a_file_in_which_the_edit_is_not_the_one_that_was_decided(self):
+    def test_it_refuses_a_file_in_which_the_change_is_not_the_one_that_was_decided(self):
         ailab, own = {"cchifor/ailab": ["dsh"]}, {"cchifor/dsh-team-conductor": ["dsh"]}
-        for why, name, changes in (
-                ("merge_authors_by_repo", "dsh", {"merge_authors_by_repo": ailab}),
-                ("merge_authors_by_repo", "dsh", {"merge_authors_by_repo": {**own, "cchifor/ailab": ["dsh", "chifor"]}}),
-                ("unattended_authors", "dsh", {"unattended_authors": ["dsh", "renovate-bot"]}),
-                ("merge_authors", "dsh", {"merge_authors": ["chifor", "DSH"]}),
-                ("merge_authors_by_repo", "dsh", {"merge_authors_by_repo": {**own, **ailab, "cchifor/other": ["dsh"]}}),
-                ("there already", "owner-paths", {"owner_approval_paths_by_repo": {"cchifor/ailab": SEVEN}})):
-            with self.subTest(changes):
-                self.assert_refused(why, self.live(policy(**changes)), name)
-        missing = policy()
-        del missing["unattended_authors"]
-        self.assert_refused("unattended_authors", self.live(missing), "dsh")
-        twice = json.dumps(policy())[:-1].encode() + b', "epoch": "another"}'
-        self.assert_refused("twice", self.live(twice), "dsh")
+        for why, raw in (
+                ("merge_authors_by_repo", compact(policy(merge_authors_by_repo=ailab))),
+                ("merge_authors_by_repo", compact(policy(merge_authors_by_repo={**own, "cchifor/ailab": ["dsh", "chifor"]}))),
+                ("unattended_authors", compact(policy(unattended_authors=["dsh", "renovate-bot"]))),
+                ("merge_authors", compact(policy(merge_authors=["chifor", "DSH"]))),
+                ("merge_authors_by_repo", compact(policy(merge_authors_by_repo={**own, **ailab, "cchifor/other": ["dsh"]}))),
+                ("unattended_authors", compact({k: v for k, v in policy().items() if k != "unattended_authors"})),
+                ("twice", compact(policy())[:-1] + b', "epoch": "another"}')):
+            with self.subTest(raw):
+                self.start_from(raw)
+                self.assertIn(why, self.run_tool("write", "--execute", code=2))
+                self.assertEqual((self.calls(), self.live()), ([], raw))
 
-    def test_it_refuses_an_edit_that_touches_anything_else(self):
-        edit, keys, text = self.tool.EDITS["dsh"]
+    def test_it_refuses_a_change_of_anything_else(self):
+        tool = self.module()
+        decided = tool.dsh_leaves
         for key, value in (("epoch", "another"), ("v", 3), ("automerge", False), ("surplus", [])):
             with self.subTest(key):
-                self.tool.EDITS["dsh"] = (lambda p, k=key, v=value: (edit(p), p.update({k: v})), keys, text)
-                self.assert_refused(key, self.live(), "dsh")
-
-    def test_it_refuses_a_wrong_command(self):
-        path = self.live()
-        self.assert_refused("twice", path, "dsh", "dsh")
-        self.assert_refused("twice", path, "dsh", "--after", "dsh")
-        os.mkdir(os.path.join(self.tmp, "there"))
-        self.assertEqual(self.run_tool(path, "there", "dsh")[0], 2)
-        self.assertEqual(os.listdir(os.path.join(self.tmp, "there")), [])
-        # The policy is private: never into the working tree.
-        inside = os.path.join(REPO, "scripts", "owner-ops", "out")
-        code, _, stderr = self.run_tool(path, inside, "dsh")
-        self.assertEqual(code, 2)
-        self.assertIn("outside", stderr)
-        self.assertFalse(os.path.exists(inside))
+                tool.dsh_leaves = lambda p, k=key, v=value: (decided(p), p.update({k: v}))
+                with self.assertRaisesRegex(tool.Refused, key):
+                    tool.changed(self.before)
 
     def test_the_paths_are_the_ones_of_the_decision(self):
         with open(ADR, encoding="utf-8") as f:
             block = re.search(r"```json\n(\s+\"kubernetes/apps/tofu-controller/\".*?)```", f.read(), re.S).group(1)
         self.assertEqual(json.loads(f"[{block}]"), SIX)
-        self.assertEqual(self.tool.OWNER_PATHS, SEVEN)
+        self.assertEqual(self.module().OWNER_PATHS, SEVEN)
+
+    def test_the_request_is_not_in_the_repository(self):
+        self.assertFalse(os.path.exists(os.path.join(REPO, "scripts", "owner-ops", "reviewer-policy-put.json")))
 
 
 if __name__ == "__main__":
