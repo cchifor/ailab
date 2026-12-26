@@ -500,6 +500,55 @@ class Steps(unittest.TestCase):
         self.assertNotRegex(text, r"(?i)drop\s+database|dropdb|create job|kubectl[^\n]* exec|\bk exec")
 
 
+class LiveChecks(unittest.TestCase):
+    """What could not be tried before the move is checked live, by reads alone: the runbook's section "Live checks"."""
+
+    def setUp(self):
+        self.whole = (REPO / "docs/runbooks/specpulse-postgresql-cutover.md").read_text(encoding="utf-8")
+        self.section = re.search(r"^## Live checks\b.*?(?=^## )", self.whole, re.S | re.M).group(0)
+
+    def test_the_four_are_there_each_with_who_and_when(self):
+        rows = re.findall(r"^\| ([0-9]) \| (.+) \|$", self.section, re.M)
+        self.assertEqual([number for number, _ in rows], ["1", "2", "3", "4"])
+        for number, rest in rows:
+            what, when, good, other = rest.split(" | ")
+            self.assertIn("the reviewer", when, number)  # who runs it; the first words of the cell say when
+            self.assertIn(f'"Live check {number}"', other, number)  # where the other answers are
+            self.assertIn(f"### Live check {number}: ", self.section)
+            self.assertIn("**Good:**", self.section.split(f"### Live check {number}: ")[1].split("### ")[0], number)
+        for words in ("The reviewer runs them.", "fills its gate lines", "Nobody runs anything by hand that changes the cluster"):
+            self.assertIn(words, self.section)
+        steps = self.whole.replace(self.section, "").lower()
+        for number in "1234":  # each is linked from the step that meets it
+            self.assertIn(f"live check {number}", steps)
+
+    def test_its_commands_only_read(self):
+        blocks = re.findall(r"^```sh\n(.*?)^```", self.section, re.S | re.M)
+        self.assertGreaterEqual(len(blocks), 4)
+        commands = "".join(blocks).replace("\\\n", " ").splitlines()
+        self.assertGreaterEqual(len(commands), 12)
+        for command in commands:
+            self.assertRegex(command, r"\A(k|kubectl --context admin@ai -n [a-z-]+) (get|logs) ", command)
+            bare = re.sub(r"'[^']*'", "''", command)  # a quoted pattern or path is no command
+            self.assertNotRegex(bare, r"[;&>`]|\$\(|\|(?! grep -E ''\Z)", command)  # one read, at most filtered
+
+    def test_the_places_that_it_names_are_as_it_says(self):
+        """Each is in the section, and wherever the file is there, the line holds those words."""
+        for name, line, words in (
+            ("recovery/scratch-database.yaml", 21, "databaseReclaimPolicy: delete"),
+            ("recovery/rehearsal-job.yaml", 16, "activeDeadlineSeconds: 5400"),
+            ("move-job.yaml", 15, "activeDeadlineSeconds: 6600"),
+            ("compare-job.yaml", 16, "activeDeadlineSeconds: 1800"),
+            ("resume-job.yaml", 17, "activeDeadlineSeconds: 1800"),
+            ("move.sh", 193, "flock -w 120"),
+        ):  # fmt: skip
+            self.assertIn(f"`kubernetes/apps/specpulse-move/{name}:{line}`", self.section)
+            if name != "move.sh":
+                self.assertIn(f"`{words}`", self.section, name)
+            if (MOVE / name).exists():
+                self.assertIn(words, (MOVE / name).read_text(encoding="utf-8").splitlines()[line - 1], name)
+
+
 class Image(unittest.TestCase):
     def test_the_image_is_set(self):
         """Fails as long as the pin is the placeholder, so that nothing can be merged with it."""

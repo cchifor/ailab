@@ -102,7 +102,8 @@ last line: treat that as a failure of the step that began last.
    one, another host name, or expired. The application itself would say only "no connection, run it again in two
    minutes": repeating never helps against a certificate. No password is sent before that check passes.
 3. `SOURCE_OK` of `specpulse-source-r1`: "The look at the file", below. It is the same Job that runs again in the
-   window, so what it would refuse then is known days before.
+   window, so what it would refuse then is known days before. It is also the first time that the volume is mounted
+   beside the running site: live check 1, in "Live checks", is read at this step.
 4. What no Job can see, the operator reads: free space on the server's volume (the dry run needed 5.0 GB for a file of
    4.1 GB: have 8 GB). The room on `/data` is checked by the look at the file, and over a week by the operator: "Room
    on the volume", below.
@@ -289,7 +290,8 @@ After step 2 of a way back the init container and the hook are there again, with
    at the moment that the move noted: `/api/v1/pages/<name>`. One line of the log for each: the name, the status, a
    digest and the bytes, and never a value. **Its limit:** it calls the application's code beside the site's pod, not
    the running server, the edge or a browser, and it does not see other filters, another period, or the details of one
-   run, set or change. A page that is switched off in the site's settings answers 404 on both sides.
+   run, set or change. A page that is switched off in the site's settings answers 404 on both sides. How long the
+   pages took, here and in MOVE, is live check 4.
 3. The operator compares the same pages as they are shown, just before MOVE and now. Only times and the notice that
    work is stopped may differ.
 4. **The operator reads in Prometheus** that the server's metrics are still collected, over 10 minutes. No alert watches
@@ -361,6 +363,7 @@ so the server's operator removes it. A test keeps that policy from every databas
   ```
 
   It does not list `specpulse-rehearsal-r1` any more. Otherwise the nightly dump would hold the scratch database too.
+  Live check 2 has the whole read, and what it means if the object stays. How long the rehearsal took is live check 4.
 
 **`REHEARSAL_FAILED`.** The line `FATAL:` above it says why. Merge REHEARSAL AWAY in every case, and **do not merge
 RESUME**. A refused name, a scratch database that is not empty or did not come within 5 minutes, or a restore that
@@ -370,6 +373,142 @@ hold everything. Both are findings, and the owner decides between BACK AFTER SWI
 
 **BACK AFTER SWITCH while the scratch database is there:** REHEARSAL AWAY first. The two pull requests of that way
 back are made for the state without it.
+
+## Live checks: what could not be tried before the move
+
+Four things were built and tested against stand-ins, and could not be tried on the cluster before the move. Each is
+checked live, at the first step that meets it. **Every command here only reads.** The reviewer runs them. The worker
+who holds the pull requests watches the pull request and fills its gate lines with what the reviewer read. The operator
+merges, as everywhere here. **Nobody runs anything by hand that changes the cluster**: another answer than the good one
+never means a repair by hand, it means the step that the last column names. `k` is the function of "Read a Job".
+
+| # | What was not tried | When, and who | The good answer | Another answer |
+|---|---|---|---|---|
+| 1 | the read-only mount beside the running site: `specpulse-source-r1` mounts `/data` read-only while the site's pod has it | at the merge of PIN, days before, once the site has rolled; the reviewer | the Job's pod ran on the site's node and ended with `SOURCE_OK ..`; the site's pod is the same one, Ready, with no restart | no window is announced: "Live check 1" |
+| 2 | the server's operator removes the scratch database when its object leaves Git | after the merge of REHEARSAL AWAY and before RESUME; the reviewer | the object `specpulse-rehearsal-r1` is gone, the server lists no `specpulse_rehearsal_r1`, and `specpulse` is there as before | RESUME waits: "Live check 2" |
+| 3 | BACK BEFORE SWITCH merged while the move Job still runs | only if that way back is taken, before its step 1 is merged; the reviewer | the move Job is not active any more and has its last line, `MOVE_FAILED step=<name> exit=<n>` | the move still runs: wait for its deadline. "Live check 3" |
+| 4 | how long the restore rehearsal and the comparison of the pages take on the real data | in the window, as MOVE, COMPARE and REHEARSAL end; the reviewer | each ended inside its bound, and its seconds are on the issue | over a bound the Job fails, and the rule of its step holds: "Live check 4" |
+
+### Live check 1: the read-only mount beside the running site
+
+`specpulse-source-r1` is made with PIN. PIN also rolls the site, and the Job's pod waits for the site's new pod, since it
+runs only beside it. The reviewer reads the site's pod when the roll has ended, and all four once the Job has ended:
+
+```sh
+k get pods -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse \
+  -o custom-columns=NAME:.metadata.name,STARTED:.status.startTime,READY:.status.containerStatuses[*].ready,RESTARTS:.status.containerStatuses[*].restartCount,NODE:.spec.nodeName
+k get pods -l job-name=specpulse-source-r1 -o custom-columns=NAME:.metadata.name,PHASE:.status.phase,NODE:.spec.nodeName
+k logs job/specpulse-source-r1 --tail=3
+k get events --field-selector type=Warning --sort-by=.lastTimestamp
+```
+
+**Good:** the Job's pod is `Succeeded`, on the node of the site's pod, and its last line is `SOURCE_OK restore_point=<name>
+sha256=<digest> bytes=<n>`. The site's pod has the name and the `STARTED` that it had after the roll, every `READY` is
+`true` and every `RESTARTS` is `0`. No warning names a mount of either pod.
+
+| Another answer | What it means | Way on |
+|---|---|---|
+| the Job's pod stays `Pending` or `ContainerCreating`, and a warning says `FailedScheduling`, `FailedMount` or `Multi-Attach` | the volume cannot be mounted a second time as it was built. The site is not touched; the Job ends itself after 15 minutes | no window is announced. The fix is a reviewed pull request with the next number for this Job, and COPY OFF's Job gets the one after it |
+| `SOURCE_FAILED step=<name>` | the mount works, and the look refuses something: "The look at the file" | correct what it names; the Job runs again under the next number |
+| the site's pod has another name or `STARTED`, a `RESTARTS` above 0, or is not Ready | the second mount disturbed the site | **no window is announced, and no COPY OFF**: its Job mounts the volume in the same way. A reviewed pull request takes `source-job.yaml` out of the list again; then find the cause |
+
+### Live check 2: the scratch database goes with its object
+
+No Job removes a database. The scratch database goes because its object says so, in
+`kubernetes/apps/specpulse-move/recovery/scratch-database.yaml:21`: `databaseReclaimPolicy: delete`. REHEARSAL AWAY takes the
+object and its Flux Kustomization out of Git, Flux deletes the object, and the server's operator removes the database
+`specpulse_rehearsal_r1` from the server before it lets the object go. That last part is the operator's documented
+behaviour for this policy and was not tried here. After the merge of REHEARSAL AWAY the reviewer reads:
+
+```sh
+k get databases.postgresql.cnpg.io \
+  -o custom-columns=NAME:.metadata.name,DATABASE:.spec.name,POLICY:.spec.databaseReclaimPolicy,DELETING:.metadata.deletionTimestamp,FINALIZERS:.metadata.finalizers
+k get clusters.postgresql.cnpg.io specpulse-pg
+kubectl --context admin@ai -n flux-system get kustomizations.kustomize.toolkit.fluxcd.io specpulse-pg-recovery
+```
+
+and, in Prometheus, the server's own list of its databases, one series for each:
+
+```promql
+cnpg_pg_database_size_bytes{namespace="specpulse"}
+```
+
+**Good:** the first command does not list `specpulse-rehearsal-r1` (with no other object of this kind it says that it
+found none). The server is healthy. The third answers `NotFound`. The query has a series with `datname="specpulse"`,
+with about the bytes that it had before REHEARSAL, and within five minutes none with
+`datname="specpulse_rehearsal_r1"`. The
+site's pod is Ready as before: the first command of live check 1. The worker writes the first answer into the gate line
+of RESUME, "the scratch database is gone".
+
+| Another answer | What it means | Way on |
+|---|---|---|
+| the object is listed, with a time under `DELETING` and an entry under `FINALIZERS` | Flux has deleted it, and the operator holds it until it could remove the database on the server. **This is what is seen for as long as the server cannot be reached**: the object keeps its finalizer, and goes by itself once the server answers and the database is removed | **RESUME waits for it.** Read the second command for the server's state. Nobody takes the finalizer off: the database would stay on the server, and every dump would hold it |
+| the object is listed, with nothing under `DELETING` | Flux has not deleted it yet: the third command still shows `specpulse-pg-recovery` | wait for Flux; RESUME waits |
+| the object is gone, and the query still has `specpulse_rehearsal_r1` after ten minutes | the database is still on the server, against the policy | no RESUME. A finding for the owner: the way to remove it is a reviewed pull request, never a command |
+| the query has no series at all | this server does not publish the list, and nothing here reads it in another way | the first command counts alone, and the owner hears that before the word. At RESUME the log of `specpulse-pg-dump-once-r1` has one line for each database that it wrote: `specpulse: <n> bytes, <n> entries`, and no other |
+| no series for `specpulse`, while there is one for another database, or the site's pod is not Ready | the site's database is not as it was | no RESUME: "When COMPARE or RESUME fails". BACK AFTER SWITCH is still open |
+
+### Live check 3: BACK BEFORE SWITCH and a move Job that still runs
+
+**The rule: BACK BEFORE SWITCH is merged once the move Job has ended**, by its last line or by its deadline, which is
+110 minutes after its start (`kubernetes/apps/specpulse-move/move-job.yaml:15`, `activeDeadlineSeconds: 6600`) and so
+before the stop rule. The script's test kills the move first and takes the way back after it; the two beside each other
+were never run. Before step 1 of that way back is merged, the reviewer reads:
+
+```sh
+k get job specpulse-move-r1 -o custom-columns=NAME:.metadata.name,START:.status.startTime,ACTIVE:.status.active,FAILED:.status.failed,SUCCEEDED:.status.succeeded
+k logs job/specpulse-move-r1 --tail=5
+k get pods -l job-name=specpulse-move-r1 -o jsonpath='{..terminated.message}'
+```
+
+**Good:** nothing under `ACTIVE`, `1` under `FAILED`, and the last line is `MOVE_FAILED step=<name> exit=<n>`, with
+`exit=143` if the deadline ended it. Then step 1 is merged, and the reviewer reads the way back itself:
+
+```sh
+k logs job/specpulse-back-r1 --tail=5
+```
+
+It ends with `LOSS 0` and `BACK_OK`.
+
+| Another answer | What it means | Way on |
+|---|---|---|
+| `1` under `ACTIVE` | the move runs | wait: it ends at `START` and 110 minutes at the latest. That is the rule |
+| nothing under `ACTIVE`, and no last line | the pod was killed from outside | a failure of the step that began last ("Read a Job"): step 1 may be merged |
+| `1` under `SUCCEEDED`, `MOVE_OK` | the move is complete | it is not a failure: SWITCH, or, if the owner goes back all the same, BACK BEFORE SWITCH as it is |
+| the owner will not wait, and step 1 is merged while `ACTIVE` is `1` | Flux removes the move Job, and its pod gets SIGTERM and 30 seconds. `specpulse-back-r1` waits up to 120 seconds for the lock that the move holds (`kubernetes/apps/specpulse-move/move.sh:193`) | with the lock it goes on as after any kill. Without it its log has `error: another Job of the move is at work` and `BACK_FAILED`, and it has changed nothing: the same Job with the next number, in a reviewed pull request |
+| `BACK_FAILED step=loss exit=3` | PostgreSQL holds writes | "The ways back": the owner decides |
+
+### Live check 4: the times of the rehearsal and of the pages
+
+Neither was timed on the real data. The bounds, and what holds them:
+
+| What | Its bound | Where |
+|---|---|---|
+| the restore rehearsal: the dump, the restore and the comparison together. Planned: 30 minutes | 90 minutes, the Job's deadline. In it the script waits at most 5 minutes for the scratch database; the dump, the restore and the comparison have no limit of their own | `kubernetes/apps/specpulse-move/recovery/rehearsal-job.yaml:16`, `activeDeadlineSeconds: 5400` |
+| the pages in MOVE, its steps `figures` and `pages`: every page of the menu from the copy and from PostgreSQL | no limit of their own: the Job's 110 minutes for all of its steps, and the stop rule of two hours | `kubernetes/apps/specpulse-move/move-job.yaml:15`, `activeDeadlineSeconds: 6600` |
+| the same pages in COMPARE, from PostgreSQL alone | 30 minutes, the Job's deadline | `kubernetes/apps/specpulse-move/compare-job.yaml:16`, `activeDeadlineSeconds: 1800` |
+| and once more in RESUME, before it lets the writes in | 30 minutes, the Job's deadline | `kubernetes/apps/specpulse-move/resume-job.yaml:17`, `activeDeadlineSeconds: 1800` |
+
+As each of them ends, the reviewer reads how long it took:
+
+```sh
+k get jobs -o custom-columns=NAME:.metadata.name,START:.status.startTime,END:.status.completionTime,FAILED:.status.failed,WHY:.status.conditions[*].reason
+k get pods -l job-name=specpulse-pg-rehearsal-r1 -o jsonpath='{..terminated.startedAt} {..terminated.finishedAt}'
+k logs job/specpulse-move-r1 | grep -E '^step [a-z]+: done seconds='
+k logs job/specpulse-pg-rehearsal-r1 | grep -E 'restored in|compared in|^RECOVERY_POINT|^REHEARSAL_'
+```
+
+**Good:** `END` is before `START` and the bound, nothing is under `FAILED`, and the log has the seconds: `step figures:
+done seconds=<n>` and `step pages: done seconds=<n>` of the move, `restored in <n> s` and `compared in <n> s` of the
+rehearsal. A Job that failed has no `END`: the second command has the times of its pod. The worker writes the seconds on
+the issue. They are the figures for a second window and for the hosted workspace's move.
+
+| Over the bound | What is seen | Which gate fails, and the rule |
+|---|---|---|
+| MOVE, in `figures` or `pages` or before | `MOVE_FAILED step=<name> exit=143` at 110 minutes | there is no `MOVE_OK`, so no SWITCH. The one rule: BACK BEFORE SWITCH. Nothing is lost, and the target stays as it is |
+| COMPARE | `COMPARE_FAILED step=<name> exit=143`, `WHY` is `DeadlineExceeded` | there is no `COMPARE_OK`, so no REHEARSAL and no RESUME. "When COMPARE or RESUME fails": the site shows its pages and nothing is urgent. A longer deadline is a pull request with the next number, or BACK AFTER SWITCH |
+| REHEARSAL | `WHY` is `DeadlineExceeded`. The last line is `REHEARSAL_FAILED exit=<n>`, or there is none: this script does not answer the signal itself | the gate line of RESUME, "the restore rehearsal", cannot be filled: no RESUME. "The restore rehearsal": REHEARSAL AWAY is merged in every case. The next rehearsal is a new pull request with `-r2` in its three names and the deadline that the time now seen asks for. The owner decides between waiting for it, with the site closed to writes, and BACK AFTER SWITCH |
+| RESUME, before it lets the writes in | `RESUME_FAILED step=<name> exit=143` | work stays stopped. "When COMPARE or RESUME fails": the next number |
 
 ## When MOVE fails
 
@@ -415,7 +554,8 @@ counts as the first write, after which there is no way back. The script refuses 
 
 **BACK BEFORE SWITCH is merged once the move Job has ended.** It ends itself: after 110 minutes of its own time the
 pod gets SIGTERM and 30 seconds, and its last line is `MOVE_FAILED step=<name> exit=143`. That is before the stop rule.
-A move that hangs is waited for in the same way. No pull request that only stops the Job is prepared.
+A move that hangs is waited for in the same way. No pull request that only stops the Job is prepared. Live check 3 has
+the read that shows that the Job has ended.
 
 If the owner will not wait: BACK BEFORE SWITCH 1 takes the move Job out of `kubernetes/apps/specpulse-move/` itself.
 Flux removes it within minutes, its pod gets SIGTERM and 30 seconds, and the last line goes with the pod: follow the
