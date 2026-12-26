@@ -16,7 +16,12 @@
 # - kro's two groups, kro.run and internal.kro.run: their own kinds (ResourceGraphDefinition, GraphRevision) take anything,
 #   and this repository has no object of them. The kinds that a definition makes are in kro.run too, unless it names another
 #   group: each one is a line in this file;
-# - kinds of these operators that nothing makes here, for example Trivy's SBOM reports, which are switched off.
+# - kinds of these operators that nothing makes here;
+# - Trivy's SBOM reports. They are in the cluster, though infrastructure/security/helmrelease.yaml sets
+#   sbomGenerationEnabled to false. They are large, and nothing reads them.
+# LISTED ALL THE SAME, though a field of theirs can hold a value: MetalLB's BGPPeer, the two stores of External Secrets, Kyverno's
+# policies and the Provider of Flux. They stay readable, because no object in this repository may hold a value there:
+# test_no_object_that_it_shows_holds_a_value in the file below.
 # Held by scripts/tests/test_headlamp_rights.py.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole

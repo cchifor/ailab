@@ -6,7 +6,9 @@ repository's manifests, not what a chart renders.
 Run: python -m unittest scripts.tests.test_headlamp_rights
 """
 import functools
+import json
 import pathlib
+import re
 import unittest
 
 import yaml
@@ -21,7 +23,7 @@ KNOWN = {"cluster-reconciler-flux-system", "crd-controller-flux-system", "dsh-k8
 # Who the account is to the API server, besides its own name.
 ITS_GROUPS = {"system:serviceaccounts", "system:serviceaccounts:headlamp", "system:authenticated"}
 # Kinds that can hold a value and not only the name of a Secret (read in the definitions of the versions this repository pins).
-# Headlamp gets none of them, so a group that has one is listed by resource.
+# Headlamp gets none of them, so a group that has one is listed by resource. The kinds of value_in() below are shown all the same.
 HOLD_A_VALUE = {
     "": {"secrets"},
     "aquasecurity.github.io": {"exposedsecretreports"},
@@ -132,6 +134,55 @@ def faults(found):
     return [f"{role}: {why}: {rule}" for role, rule in rights(found) for why in [refused(role, rule)] if why]
 
 
+# A text that names one of the kinds of value_in(), also where it stands in quotes inside another text.
+NAMES_ONE = re.compile(r"""kind[\\"']*:\s*[\\"']*(BGPPeer|(Cluster)?SecretStore|(Cluster)?Policy|(Namespaced)?GeneratingPolicy|Provider)\b""")
+
+
+def inside(value):
+    """Every mapping in a value: the items of a List, what a chart takes as values, and the YAML or JSON of a text that names
+    one of the kinds: a file with one document or more, or a text inside an object."""
+    if isinstance(value, str) and NAMES_ONE.search(value):
+        try:
+            value = [doc for doc in yaml.load_all(value, Loader=LOADER) if isinstance(doc, (dict, list))]
+        except yaml.YAMLError:
+            yield {"unreadable": True}
+    if isinstance(value, dict):
+        yield value
+        value = list(value.values())
+    for one in value if isinstance(value, list) else []:
+        yield from inside(one)
+
+
+def value_in(one):
+    """Where an object of a kind that Headlamp shows holds a value itself, or nothing."""
+    if "unreadable" in one:
+        return "a text that names one of these kinds and cannot be read"
+    group, kind = str(one.get("apiVersion")).rpartition("/")[0], one.get("kind")
+    spec = one["spec"] if isinstance(one.get("spec"), dict) else {}
+    if (group, kind) == ("metallb.io", "BGPPeer") and spec.get("password"):
+        return "spec.password; passwordSecret names a Secret"
+    if group == "external-secrets.io" and kind in ("SecretStore", "ClusterSecretStore") and set(spec.get("provider") or {}) - {"vault"}:
+        return "a provider that is not vault"
+    if group == "kyverno.io" and kind in ("Policy", "ClusterPolicy") and any(
+            {"data", "clone", "cloneList"} & set(part) for rule in spec.get("rules") or [] for part in inside(rule.get("generate"))):
+        return "generate with data or a clone"
+    if group == "policies.kyverno.io" and kind in ("GeneratingPolicy", "NamespacedGeneratingPolicy"):
+        return "a policy that generates: its expressions can hold what it writes"
+    if (group, kind) == ("notification.toolkit.fluxcd.io", "Provider") and spec.get("address") and not spec.get("secretRef"):
+        return "spec.address without a secretRef"
+    return ""
+
+
+def values_in(files):
+    return [f"{name}: {one.get('kind')}: {why}" for name, text in files for one in inside(text) for why in [value_in(one)] if why]
+
+
+def committed():
+    """(name, text) of each file that can hold an object. Flux applies nothing of this repository from outside kubernetes/."""
+    return [(path.relative_to(ROOT).as_posix(), path.read_text(encoding="utf-8"))
+            for path in sorted((ROOT / "kubernetes").rglob("*")) if path.suffix in (".yaml", ".yml", ".json")]
+
+
 class Headlamp(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -227,7 +278,8 @@ class Headlamp(unittest.TestCase):
         """The plain workloads, the nodes, what the Flux plugin lists, and the kinds that only a chart or an upstream brings."""
         for group, name in (("", "pods"), ("", "nodes"), ("", "configmaps"), ("apps", "deployments"), ("batch", "jobs"),
                             ("helm.toolkit.fluxcd.io", "helmreleases"), ("source.toolkit.fluxcd.io", "gitrepositories"),
-                            ("kustomize.toolkit.fluxcd.io", "kustomizations"),
+                            ("kustomize.toolkit.fluxcd.io", "kustomizations"), ("notification.toolkit.fluxcd.io", "alerts"),
+                            ("notification.toolkit.fluxcd.io", "providers"), ("notification.toolkit.fluxcd.io", "receivers"),
                             # Not installed. With the right the answer is 404, and the plugin's page says so (rbac.yaml).
                             ("image.toolkit.fluxcd.io", "imagerepositories"), ("image.toolkit.fluxcd.io", "imagepolicies"),
                             ("image.toolkit.fluxcd.io", "imageupdateautomations"),
@@ -242,6 +294,52 @@ class Headlamp(unittest.TestCase):
         found = kinds()
         self.assertLessEqual({("", "Namespace"), ("apps", "Deployment"), ("kustomize.toolkit.fluxcd.io", "Kustomization")}, found)
         self.assertEqual({(group, kind) for group, kind in found - LEFT_OUT if not self.shown(group, resource(kind))}, set())
+
+    def test_no_object_that_it_shows_holds_a_value(self):
+        """Some kinds that Headlamp shows have a field for a value (value_in above). No object in this repository may use it.
+
+        Read is what stands in the files under kubernetes/: every document, the items of a List, the values of a HelmRelease,
+        and YAML inside a text. NOT SEEN: what a kustomize patch, a component or a substitution of Flux makes of an object
+        afterwards; what a chart makes of its other values; objects that another repository, a program or a person makes; an
+        address with a value in it beside a secretRef."""
+        files = committed()
+        seen = {(str(one.get("apiVersion")).rpartition("/")[0], str(one.get("kind"))) for _, text in files for one in inside(text)}
+        self.assertLessEqual({("external-secrets.io", "SecretStore"), ("kyverno.io", "ClusterPolicy")}, seen)
+        self.assertEqual(values_in(files), [])
+
+    def test_a_value_in_an_object_is_found(self):
+        stores, policy, flux = "external-secrets.io/v1", "kyverno.io/v1", "notification.toolkit.fluxcd.io/v1beta3"
+        generate = {"kind": "ConfigMap", "name": "made", "synchronize": True}
+        wrong = [("metallb.io/v1beta2", "BGPPeer", {"myASN": 1, "password": "x"}),
+                 (stores, "SecretStore", {"provider": {"fake": {"data": [{"key": "a", "value": "x"}]}}}),
+                 (stores, "ClusterSecretStore", {"provider": {"webhook": {"url": "https://a.example", "headers": {"A": "x"}}}}),
+                 (stores, "SecretStore", {"provider": {"vault": {}, "fake": {"data": []}}}),
+                 (policy, "ClusterPolicy", {"rules": [{"name": "a"}, {"name": "b", "generate": {**generate, "data": {"data": {"A": "x"}}}}]}),
+                 (policy, "Policy", {"rules": [{"name": "a", "generate": {**generate, "clone": {"name": "a", "namespace": "b"}}}]}),
+                 (policy, "ClusterPolicy", {"rules": [{"name": "a", "generate": {"foreach": [{"list": "a", **generate, "data": {}}]}}]}),
+                 ("policies.kyverno.io/v1", "GeneratingPolicy", {}), ("policies.kyverno.io/v1", "NamespacedGeneratingPolicy", {}),
+                 (flux, "Provider", {"type": "generic", "address": "https://a.example/x"})]
+        right = [("metallb.io/v1beta2", "BGPPeer", {"myASN": 1, "passwordSecret": {"name": "a"}}),
+                 (stores, "SecretStore", {"provider": {"vault": {"server": "https://a.example"}}}),
+                 (stores, "ClusterSecretStore", {"provider": {"vault": {"server": "https://a.example"}}}),
+                 (policy, "ClusterPolicy", {"rules": [{"name": "a", "validate": {"message": "no"}}, {"name": "b", "mutate": {}}]}),
+                 ("policies.kyverno.io/v1", "ValidatingPolicy", {}), ("audit.k8s.io/v1", "Policy", {"rules": []}),
+                 (flux, "Provider", {"type": "generic", "secretRef": {"name": "a"}}),
+                 (flux, "Provider", {"type": "gitea", "address": "https://a.example/b/c", "secretRef": {"name": "a"}})]
+        for count, cases in ((1, wrong), (0, right)):
+            for version, kind, spec in cases:
+                one = {"apiVersion": version, "kind": kind, "metadata": {"name": "one"}, "spec": spec}
+                text, pod = yaml.safe_dump(one), {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "a"}}
+                release = {"apiVersion": "helm.toolkit.fluxcd.io/v2", "kind": "HelmRelease", "spec": {"values": {}}}
+                for where, whole in (
+                        ("a file", text), ("the second document", f"{yaml.safe_dump(pod)}---\n{text}"), ("JSON", json.dumps(one)),
+                        ("a List", yaml.safe_dump({"apiVersion": "v1", "kind": "List", "items": [pod, one]})),
+                        ("extraObjects", yaml.safe_dump({**release, "spec": {"values": {"sub": {"extraObjects": [one]}}}})),
+                        ("extraDeploy, as a text", yaml.safe_dump({**release, "spec": {"values": {"extraDeploy": [text]}}}))):
+                    with self.subTest(version=version, kind=kind, spec=spec, where=where):
+                        self.assertEqual(len(values_in([("a.yaml", whole)])), count)
+        template = "extraDeploy:\n  - |\n    kind: SecretStore\n    {{ if .Values.a }}\n    spec: {}\n    {{ end }}\n"
+        self.assertEqual(len(values_in([("a.yaml", "kind: HelmRelease\n" + template)])), 1, "what cannot be read is no pass")
 
     def test_nobody_new_reads_every_secret(self):
         found = {d["metadata"]["name"] for d in self.bindings
