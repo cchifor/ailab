@@ -8,14 +8,17 @@
     checks.py writes refuse|allow      the application may only read the database, or write too; every session of its role
                                        that began before the change is ended, and a new one is asked
     checks.py writes refused|allowed   it is so for a new session; changes nothing
-    checks.py written                  how many transactions wrote since the database was opened
+    checks.py let-in                   yes or no: a resume of this script gave the application the right to write
+    checks.py site --wait SECONDS      the site's server has signed in to the database, so its `migrate` has ended
+    checks.py written                  how many transactions wrote since the database was opened; fails where the
+                                       database has no record of an opening to count from
     checks.py mark                     the owner marks the database as TENANT's, `<realm>:<generation>`; one that has that mark
                                        already is left as it is, and one that has another is refused
     checks.py drop                     everything the owner has in the database, in one transaction (move.sh's `reset`)
     checks.py file PATH                the SQLite file is of the image's schema; opened so that nothing about it changes
     checks.py administrator PATH       the SQLite file has an administrator, as whom `pages` reads; opened in the same way
     checks.py digest                   stdin -> its SHA-256, bytes and lines
-    checks.py stopped                  stdin, the JSON of `work status` -> yes or no
+    checks.py stopped [--by REASON]    stdin, the JSON of `work status` -> yes or no; with --by: stopped for that reason
     checks.py idle FILE                the JSON of `work status` in FILE: nothing runs, waits or holds the lease, and no
                                        backfill is unfinished
     checks.py idle --as-it-stands DB   the same of the SQLite file DB, read with the product's own code and so that
@@ -381,32 +384,82 @@ def end_older(conn):
     raise Failed("a session of the application that began before the change does not end")
 
 
+def default_of_the_role(conn):
+    """What the server holds as this role's own default in this database: `on`, `off`, or None where it holds none.
+    Only this script sets it: `on` before the database is opened, `off` at the resume. So `off` says that a resume let
+    the application in, and no entry that the move never came to the opening, or that somebody took the entry away."""
+    found = one(conn, """
+        SELECT s.setconfig FROM pg_db_role_setting s JOIN pg_database d ON d.oid = s.setdatabase
+        JOIN pg_roles r ON r.oid = s.setrole WHERE d.datname = current_database() AND r.rolname = current_user""")
+    for entry in (found[0] if found and found[0] else []):
+        name, _, value = entry.partition("=")
+        if name == "default_transaction_read_only":
+            return value
+    return None
+
+
 def writes(how):
-    """Every session of the application begins with this setting of the server: a read-only one is refused each write,
-    whoever asks for it. The role sets it for itself."""
+    """Every session of the application begins with this setting of the server, and the application as it is released
+    never asks for another: its writing transaction is `BEGIN ISOLATION LEVEL READ COMMITTED`, and it sets the default
+    only ever to `on`. So each of its writes is refused. It is a default and no privilege: a session of this role that
+    asks for READ WRITE, and the owner's role, are not held by it. What writes all the same is counted (`written`).
+    The role sets it for itself."""
     from psycopg import sql
 
     role = environment("APPLICATION_ROLE")
     if how in ("refuse", "allow"):
-        change = "SET default_transaction_read_only = on" if how == "refuse" else "RESET default_transaction_read_only"
+        change = "SET default_transaction_read_only = " + ("on" if how == "refuse" else "off")
         with session(role, "APPLICATION_PASSWORD", writes=True) as conn:
             conn.execute(sql.SQL("ALTER ROLE CURRENT_USER IN DATABASE {} " + change).format(
                 sql.Identifier(environment("PG_DATABASE"))))  # fmt: skip
             end_older(conn)
     with session(role, "APPLICATION_PASSWORD", own=True) as conn:
         refused = one(conn, "SHOW transaction_read_only")[0] == "on"
-    passed = refused == how.startswith("refuse")
-    say(f"check writes: {'ok' if passed else 'FAILED'} (the application {'may not' if refused else 'MAY'} write)")
+        held = default_of_the_role(conn)
+    # Refused means both: a new session is read-only, and it is so by the entry that the move made.
+    passed = (refused and held == "on") if how.startswith("refuse") else not refused
+    say(f"check writes: {'ok' if passed else 'FAILED'} (the application {'may not' if refused else 'MAY'} write, "
+        f"the role's default in the database is {held or 'not set'})")  # fmt: skip
     if not passed:
         raise Failed("the application's right to write is not what it has to be here")
+
+
+def let_in():
+    """One word. `yes`: the role's default is `off`, which only a resume of this script sets."""
+    with session(environment("APPLICATION_ROLE"), "APPLICATION_PASSWORD", own=True) as conn:
+        say("yes" if default_of_the_role(conn) == "off" else "no")
+
+
+def site(wait):
+    """The site's server holds a session on the database. Its pod runs `migrate` and the other init containers before
+    the server starts, so they have ended. A Job that only has to be on the pod's node starts as soon as the pod is
+    scheduled, while they may still run. This Job's own sessions have another application name; the session must be
+    ten seconds old, so that it is the server's and not that of an init container, which ends at once."""
+    with session(environment("APPLICATION_ROLE"), "APPLICATION_PASSWORD", own=True) as conn:
+        began = time.monotonic()
+        while True:
+            [count] = one(conn, """
+                SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND usename = current_user
+                AND pid <> pg_backend_pid() AND application_name = 'specpulse'
+                AND backend_start <= clock_timestamp() - interval '10 seconds'""")
+            waited = int(time.monotonic() - began)
+            if count:
+                say(f"check site: ok (its server holds {count} sessions, seen after {waited} s)")
+                return
+            if waited >= wait:
+                break
+            time.sleep(5)
+    say(f"check site: FAILED (no session of the site's server in {wait} s)")
+    raise Failed("the site's server has not signed in to the database: its pod is not up, or not on PostgreSQL")
 
 
 def written():
     """The generation moves once in each transaction that writes. Counted from the record of the opening."""
     with session(environment("OWNER_ROLE"), "OWNER_PASSWORD") as conn:
         if not one(conn, "SELECT to_regclass('sp.state') IS NOT NULL")[0]:
-            say("0")
-            return
+            # Asked only where the database may have been opened. Without the product's record nothing can be counted:
+            # this is another database, or one that was emptied or replaced. Never 0.
+            raise Failed("the database has no record of the product: what was written is not known")
         opened, count = one(conn, """
             SELECT s.was_open, s.generation - (SELECT o.generation FROM sp.opening o) FROM sp.state s""")
     if opened and count is None:
@@ -467,11 +520,13 @@ def digest():
     say(f"{found.hexdigest()} bytes={size} lines={lines}")
 
 
-def stopped():
-    said = json.load(sys.stdin)["stopped"]
+def stopped(by=None):
+    """`by`: stopped, and with this reason, which is how the stop that the move made is told from a later one."""
+    seen = json.load(sys.stdin)
+    said = seen["stopped"]
     if type(said) is not bool:
         raise Failed("the status has no answer")
-    say("yes" if said else "no")
+    say("yes" if said and (by is None or seen.get("reason") == by) else "no")
 
 
 # ---- the file's side, before anything is stopped ---------------------------------------------------------------------
@@ -723,8 +778,10 @@ def pages(database, password_file, now):
 def main(argv):
     parser = argparse.ArgumentParser(prog="checks.py", allow_abbrev=False)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("image", "roles", "state", "written", "mark", "drop", "digest", "stopped"):
+    for name in ("image", "roles", "state", "written", "mark", "drop", "digest", "let-in"):
         sub.add_parser(name)
+    sub.add_parser("stopped").add_argument("--by")
+    sub.add_parser("site").add_argument("--wait", type=int, required=True)
     sub.add_parser("target").add_argument("who", choices=("beside-the-site", "alone"))
     sub.add_parser("writes").add_argument("how", choices=("refuse", "allow", "refused", "allowed"))
     sub.add_parser("file").add_argument("path")
@@ -752,6 +809,10 @@ def main(argv):
             target(args.who == "alone")
         elif args.command == "writes":
             writes(args.how)
+        elif args.command == "site":
+            site(args.wait)
+        elif args.command == "stopped":
+            stopped(args.by)
         elif args.command == "file":
             file(args.path)
         elif args.command == "administrator":
@@ -766,7 +827,7 @@ def main(argv):
             pages(args.db, args.password_file, args.now)
         else:
             {"image": image, "roles": roles, "state": state, "written": written, "mark": mark, "drop": drop,
-             "digest": digest, "stopped": stopped}[args.command]()  # fmt: skip
+             "digest": digest, "let-in": let_in}[args.command]()  # fmt: skip
     except Failed as error:
         print(f"error: {error}", file=sys.stderr, flush=True)
         return 1

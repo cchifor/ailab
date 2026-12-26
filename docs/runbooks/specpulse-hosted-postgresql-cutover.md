@@ -14,6 +14,26 @@ and `docs/runbooks/specpulse-postgresql-cutover.md` (below: "the private runbook
 **Nobody types a command into a pod or a database.** Every step is a Job in `kubernetes/apps/specpulse-hosted-move/`
 that Flux applies after a reviewed pull request. The site is down from MOVE until after RESUME, for everybody.
 
+**Before each merge of the window the operator reads Flux**, with a command that only reads: the gate line of each of
+those pull requests, and every gate line is this one command.
+
+```sh
+kubectl --context admin@ai -n flux-system get kustomizations.kustomize.toolkit.fluxcd.io apps specpulse-hosted-app specpulse-hosted-move -o custom-columns=NAME:.metadata.name,READY:.status.conditions[0].status,REV:.status.lastAppliedRevision
+```
+
+`READY` is `True` and `REV` names the commit of `main`: then the step before is applied, and this one is merged.
+`specpulse-hosted-app` is the site; the Jobs' layer, `specpulse-hosted-move`, comes after it by its `dependsOn`; `apps`
+holds the edge's maintenance page. The site's layer waits for its pod, up to 20 minutes (`timeout: 20m` in
+`kubernetes/apps/clusters/ai/specpulse-hosted.yaml`): a merge that arrives while it still waits for an earlier revision
+is applied only when that wait has ended, a way back included. Two more layers stand before the Jobs while they are in
+Git, `specpulse-hosted-move-gate` from GATE until SWITCH and `specpulse-hosted-move-copy` from COPY OFF until RESUME:
+read them with the same command and their names. **Merge only when Ready. The two exceptions are the first steps of
+the ways back**, whose gate lines hold what was read. BACK BEFORE SWITCH, step 1, is merged when `specpulse-hosted-app`
+is Ready at MOVE's commit, which is the site at 0 replicas, whatever the Jobs' layer and the two layers before it show:
+a backup or a gate that failed keeps all three not Ready, and this step takes those two layers out. BACK AFTER SWITCH,
+step 1, is also the way on when the pod never becomes Ready after SWITCH (the private runbook, "When COMPARE or RESUME
+fails", its first row): it sets 0 replicas, and it is applied when that wait has ended.
+
 ## What must be true first
 
 1. **The claim `customers` has grown to 80Gi, and the file system shows it** (`docs/runbooks/specpulse-hosted.md`, "The
@@ -171,6 +191,24 @@ The last line is `<MODE>_OK ..` or `<MODE>_FAILED step=<name> exit=<n>`. A Job t
 have an init container `key`: it makes the workspace's key from the hosted root secret with the application's own
 function, in memory, and prints nothing.
 
+**Only the step lines and the last line of a log are ever copied out of it**, to the issue or to a pull request, never
+the whole log:
+
+```sh
+k logs job/specpulse-hosted-move-r1 | grep -E '^(step [a-z]+: |[A-Z_]+_(OK|FAILED)( |$))'
+```
+
+Those lines are the script's own: steps, seconds and digests, no value of a row and no id of the workspace. The rest
+is not copied anywhere: in the step `pages` the application's own error output goes to the log as it is
+(`kubernetes/apps/specpulse-hosted-move/move.sh:504`), and what it says is not the script's to vouch for.
+
+**Every Job of this set that runs the script ends itself two minutes below its own deadline** (`MOVE_ENDS_AFTER`), as
+the private site's Jobs do and for the same reason: a deadline that is reached deletes the pod, and the log and the last
+line go with it. The pod then stays, as Failed, and its last line is `<MODE>_FAILED step=<name> exit=143`, after a
+`note:` that it ended itself. If a pod started more than two minutes after its Job was made, the deadline comes first
+all the same: `k get job` then shows `DeadlineExceeded`, and there is no pod and no log. The check of the offline set
+and the check of the restored copy have scripts of their own and no such end.
+
 ## The gate: the offline set
 
 No Job of the window is applied before the newest offline set is found fresh enough.
@@ -323,8 +361,9 @@ back.
 | the owner's word | RESUME, with the word in the pull request | LATE only, with loss |
 | `RESUME_OK` | MAINTENANCE OFF: a new commit, never a revert | |
 
-**Stop rule: no `MOVE_OK` two hours after T0 means BACK BEFORE SWITCH.** The Job ends itself after 110 minutes, which
-is before that, and BACK is merged once it has ended: "A move that still runs" of the private runbook, and live check 3
+**Stop rule: no `MOVE_OK` two hours after T0 means BACK BEFORE SWITCH.** The script ends itself 108 minutes after its
+start (`MOVE_ENDS_AFTER: 6480`), two minutes below the deadline of its Job (`activeDeadlineSeconds: 6600`, which counts
+from when the Job was made), so at the stop rule it has ended, and BACK is merged once it has ended: "A move that still runs" of the private runbook, and live check 3
 here for the read. No pull request that only stops the Job is prepared. These are the private site's figures for a file of 4.14 GB, kept for this one of 3.93 GB. After
 the private move they may be lowered by a pull request: the sum of its steps' seconds, times 0.95, doubled, but at
 least 45 minutes.
@@ -422,12 +461,24 @@ names the same pair, and would refuse another database.
 | `MOVE_FAILED step=tenant` | the database has another mark. Nothing was loaded | the one rule: BACK BEFORE SWITCH. Find out whose database it is before any second try |
 | the line ends with `and was before` | the database was marked already, with the same pair, though the preflight found it empty of rows | the move goes on. A finding for the issue: say who marked it |
 | after SWITCH the pod is not Ready: an init container did not end as `Completed`, or `RESTARTS` counts up | the site refuses the database, or `migrate` does | no RESUME. BACK AFTER SWITCH; nothing is lost. The log of the init container `migrate` says which of the two it is |
-| `COMPARE_FAILED` | "When COMPARE or RESUME fails" of the private runbook | as that table says |
+| no `specpulse-hosted-compare-r1` at all, minutes after SWITCH | the site's pod is not Ready, so `specpulse-hosted-app` is not Ready at SWITCH's revision, and Flux makes no Job of this set until it is | the command of the gate lines, in the introduction, shows `specpulse-hosted-app` with a `READY` that is not `True`, and the second command here shows the pod and its init containers. When the pod gets Ready the Job is made by itself. If it does not: BACK AFTER SWITCH, whose step 1 is applied when the wait of `specpulse-hosted-app` has ended, up to 20 minutes after its merge |
+| `COMPARE_FAILED` | "When COMPARE or RESUME fails" of the private runbook; its row of `step=site` is not met here | as that table says |
+
+**What this comparison does not check, and what stands in its place.** The private site's `compare` first waits until
+it sees a session of the site's server in the database (its step `site`). This one does not: the hosted service opens a
+session for each look of its poll and closes it again, and makes a workspace's own sessions at its first request, so
+behind the maintenance page there is none to wait for. No hosted service was run against PostgreSQL to try that wait.
+In its place: Flux makes the Job only when the site's layer is Ready, which is after the pod's `migrate`
+(`dependsOn: specpulse-hosted-app` in `kubernetes/apps/clusters/ai/specpulse-hosted-move.yaml`, and `wait: true` of that
+layer in `kubernetes/apps/clusters/ai/specpulse-hosted.yaml`); and the reviewer reads the pod with the second command
+above, before `COMPARE_OK` counts. No Job asks the running site itself: that is the owner's look ("After SWITCH,
+before the owner's word", 6).
 
 ### Live check 3: BACK BEFORE SWITCH and a move Job that still runs
 
-**The rule: BACK BEFORE SWITCH is merged once the move Job has ended**, by its last line or by its deadline, which is
-110 minutes after its start (`kubernetes/apps/specpulse-hosted-move/move-job.yaml:16`, `activeDeadlineSeconds: 6600`) and so before the stop rule. The
+**The rule: BACK BEFORE SWITCH is merged once the move Job has ended**, by its last line. The script ends itself 108
+minutes after its start, two minutes below the Job's deadline of 110 (`kubernetes/apps/specpulse-hosted-move/move-job.yaml:16`, `activeDeadlineSeconds: 6600`),
+and so before the stop rule: the pod stays, as Failed, with its last line. The
 script's test kills the move first and takes the way back after it; the two beside each other were never run. Before
 step 1 of that way back is merged, the reviewer reads:
 
@@ -438,7 +489,7 @@ k get pods -l job-name=specpulse-hosted-move-r1 -o jsonpath='{..terminated.messa
 ```
 
 **Good:** nothing under `ACTIVE`, `1` under `FAILED`, and the last line is `MOVE_FAILED step=<name> exit=<n>`, with
-`exit=143` if the deadline ended it. Then step 1 is merged, and the reviewer reads the way back itself:
+`exit=143`, after a `note:`, if it ended itself. Then step 1 is merged, and the reviewer reads the way back itself:
 
 ```sh
 k logs job/specpulse-hosted-back-r1 --tail=5
@@ -448,22 +499,27 @@ It ends with `LOSS 0` and `BACK_OK`.
 
 | Another answer | What it means | Way on |
 |---|---|---|
-| `1` under `ACTIVE` | the move runs | wait: it ends at `START` and 110 minutes at the latest. That is the rule |
+| `1` under `ACTIVE` | the move runs | wait: the script ends itself 108 minutes after its start, and the Job's deadline is at `START` and 110 minutes. That is the rule |
 | no Job of that name | Flux has not made it: the backup of COPY OFF is not `Completed`, or the gate did not pass | nothing of the move ran. BACK BEFORE SWITCH may be merged: the site is at 0 replicas and its file was not touched |
-| nothing under `ACTIVE`, and no last line | the pod was killed from outside | a failure of the step that began last: step 1 may be merged |
-| the owner will not wait, and step 1 is merged while `ACTIVE` is `1` | Flux removes the move Job, and its pod gets SIGTERM and 30 seconds. `specpulse-hosted-back-r1` waits up to 120 seconds for the lock that the move holds (`kubernetes/apps/specpulse-hosted-move/move.sh:195`) | with the lock it goes on as after any kill. Without it its log has `error: another Job of the move is at work` and `BACK_FAILED`, and it has changed nothing: the same Job with the next number, in a reviewed pull request |
+| nothing under `ACTIVE`, and no last line | the pod was killed from outside, or the Job met its deadline first, which deletes the pod | a failure of the step that began last: step 1 may be merged |
+| the owner will not wait, and step 1 is merged while `ACTIVE` is `1` | Flux removes the move Job, and its pod gets SIGTERM and 30 seconds. `specpulse-hosted-back-r1` waits up to 120 seconds for the lock that the move holds (`kubernetes/apps/specpulse-hosted-move/move.sh:227`) | with the lock it goes on as after any kill. Without it its log has `error: another Job of the move is at work` and `BACK_FAILED`, and it has changed nothing: the same Job with the next number, in a reviewed pull request |
 | `BACK_FAILED step=loss exit=3` | PostgreSQL holds writes | "What to merge when": the owner decides |
 
 ### Live check 4: the times of the move and of the pages
 
-The figures of the window are the private site's, for a file of about the same size. On this workspace's data nothing
-was timed. The bounds, and what holds them:
+The figures of the window are the private site's, for a file of about the same size. On this workspace's data, and on
+the cluster, nothing was timed. **Measured on 2026-12-26 on a worker's local disk, not on the cluster**, with the
+private site's scripts and PostgreSQL 17.12 with TLS, on a file of 4.1 GB, about the same size as this workspace's
+(counts and seconds only): the move 1121 seconds, of which `copy` 78, `schema` 4, `load` 676, `index` 74, `verify` 184,
+`figures` 33 and `pages` 56; the comparison 41; the resume 59; the way back 17. This set's copy of the script has one
+step more, `tenant`, which is one statement. **The cluster's storage is slower and was not measured: these are no
+promise for the window, and the bounds stand.** The bounds, and what holds them:
 
 | What | Its bound | Where |
 |---|---|---|
-| MOVE, all of its steps, with `figures` and `pages`: every page of the menu from the copy and from PostgreSQL | 110 minutes, the Job's deadline, and the stop rule of two hours. No step has a limit of its own | `kubernetes/apps/specpulse-hosted-move/move-job.yaml:16`, `activeDeadlineSeconds: 6600` |
-| the same pages in COMPARE, from PostgreSQL alone | 30 minutes, the Job's deadline | `kubernetes/apps/specpulse-hosted-move/compare-job.yaml:16`, `activeDeadlineSeconds: 1800` |
-| and once more in RESUME, before it lets the writes in | 30 minutes, the Job's deadline | `kubernetes/apps/specpulse-hosted-move/resume-job.yaml:17`, `activeDeadlineSeconds: 1800` |
+| MOVE, all of its steps, with `figures` and `pages`: every page of the menu from the copy and from PostgreSQL | 108 minutes, at which the script ends itself, two below the Job's deadline of 110, and the stop rule of two hours. No step has a limit of the script's own; in `schema` the product gives the statement that empties every table 900 seconds | `kubernetes/apps/specpulse-hosted-move/move-job.yaml:16`, `activeDeadlineSeconds: 6600` |
+| the same pages in COMPARE, from PostgreSQL alone | 28 minutes, at which the script ends itself, two below the Job's deadline of 30 | `kubernetes/apps/specpulse-hosted-move/compare-job.yaml:16`, `activeDeadlineSeconds: 1800` |
+| and once more in RESUME, before it lets the writes in | 28 minutes, at which the script ends itself, two below the Job's deadline of 30 | `kubernetes/apps/specpulse-hosted-move/resume-job.yaml:17`, `activeDeadlineSeconds: 1800` |
 
 As each of them ends, the reviewer reads how long it took:
 
@@ -477,11 +533,17 @@ k logs job/specpulse-hosted-move-r1 | grep -E '^step [a-z]+: done seconds='
 A Job that failed has no `END`: the second command has the times of its pod. The worker writes the seconds on the
 issue: the stop rule of a later workspace is made from them.
 
+**`step schema` over 300 s: the move goes on, it is under its limit of 900 s;** its figure goes to the owner with the
+others. The step empties every table in one statement, and the time of that is the storage's, not the rows': the
+product gives the statement 900 seconds. The line to read is `step schema: done seconds=<n>`, in the same output. Over
+the limit the move ends with `MOVE_FAILED step=schema`, and `QueryCanceled` in `the look at the seeds`: the storage was
+too slow for the emptying. The one rule: BACK BEFORE SWITCH, and the figure goes to the owner.
+
 | Over the bound | What is seen | Which gate fails, and the rule |
 |---|---|---|
-| MOVE | `MOVE_FAILED step=<name> exit=143` at 110 minutes | there is no `MOVE_OK`, so no SWITCH. The one rule: BACK BEFORE SWITCH, all three steps. Nothing is lost, and the target stays as it is |
-| COMPARE | `COMPARE_FAILED step=<name> exit=143`, `WHY` is `DeadlineExceeded` | there is no `COMPARE_OK`, so no RESUME. The site shows its pages behind the maintenance page and nothing is lost. A longer deadline is a pull request with the next number, or BACK AFTER SWITCH: the owner decides, since the site stays closed meanwhile |
-| RESUME, before it lets the writes in | `RESUME_FAILED step=<name> exit=143` | work stays stopped. "When COMPARE or RESUME fails" of the private runbook: the next number |
+| MOVE | `MOVE_FAILED step=<name> exit=143` at 108 minutes, with the note that it ended itself | there is no `MOVE_OK`, so no SWITCH. The one rule: BACK BEFORE SWITCH, all three steps. Nothing is lost, and the target stays as it is |
+| COMPARE | `COMPARE_FAILED step=<name> exit=143` at 28 minutes, with the note that it ended itself | there is no `COMPARE_OK`, so no RESUME. The site shows its pages behind the maintenance page and nothing is lost. A longer deadline is a pull request with the next number, or BACK AFTER SWITCH: the owner decides, since the site stays closed meanwhile |
+| RESUME, before it lets the writes in | `RESUME_FAILED step=<name> exit=143`, with another step than `resume` | work stays stopped. "When COMPARE or RESUME fails" of the private runbook: the next number. At `step=resume` the writes are in: its row there |
 
 ## What to merge when
 
@@ -508,8 +570,15 @@ Each step of the one leaves the same files as that step of the other. Only the s
 **Step 1** leaves the site at 0 replicas and puts the old file back to `app.db`, if the move had set it aside; it does
 not wait for the gate. Merge it once the move Job has ended. The script's test takes this way back after each command
 of the move that fails, after each comparison that differs, and after the deadline or a kill in each step.
-**Step 2** starts the site on it. Merged too early, the site refuses the workspace, because the application makes no
-file beside `before-postgresql/`; it opens after `BACK_OK`. Before RESUME nothing is lost (`LOSS 0`). After it the
+**Step 2** starts the site on it. **Never before `BACK_OK`. Merged earlier, the pod can keep the back Job from ever
+running; the way out is a reviewed pull request that sets 0 replicas again.** Why: the site's pod takes the claim
+`customers`, which is `ReadWriteOnce`, on its node. A back pod that is not yet there cannot come: its anti-affinity
+keeps it off the node of the site's pod (`back-job.yaml`, `podAntiAffinity` by `kubernetes.io/hostname`), and the claim
+keeps it off every other node. It waits unscheduled; set back to 0 replicas in time it runs, and after the Job's
+deadline of 30 minutes there is no pod and no last line, and the way back is the same Job with the next number. A back
+pod that has the volume already goes on. No init container holds this site's pod back, as one does at the private
+site: the site starts, and refuses the workspace, because the application makes no file beside `before-postgresql/`;
+it opens it after `BACK_OK`. Before RESUME nothing is lost (`LOSS 0`). After it the
 Job refuses with `BACK_FAILED step=loss exit=3` until a pull request names the number as `ACCEPT_LOSS`: the owner
 decides. **Step 3** empties the maintenance page again: a new commit, never a revert. The site is not back for its
 customers before it. **The target database stays as the move left it**: neither way back empties or removes it.
@@ -521,6 +590,12 @@ be told of `_m2` first.
 
 **No Job deletes the old file or drops a database.** The old file lies in `before-postgresql/m1/specpulse-live.db`
 until the owner decides.
+
+**Never revert MOVE while `specpulse-hosted-move-r1` runs: wait for its last line. And a revert is no way back at any
+time.** In one commit it takes the Job out of Git, gives the site its replica and takes the maintenance page away.
+Nothing keeps the site's pod off the node of a move pod that still runs: the anti-affinity is the Job's, and it is asked
+only when the Job's pod is scheduled. What happens then depends on the step the Job is at, and no check of this set
+covers it. Before SWITCH the way back is BACK BEFORE SWITCH, all three steps, never a revert.
 
 ## After the move
 

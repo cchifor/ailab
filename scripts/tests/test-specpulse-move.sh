@@ -691,10 +691,12 @@ for state in empty waiting loaded verified; do # nothing is open yet
   job 1 "RESUME_FAILED step=status exit=1" resume
 done
 echo empty > "$ST/target"
-printf 'checks site\n1\n' > "$ST/fail" # the site's server never signs in: nothing else is asked
-job 1 "COMPARE_FAILED step=site exit=1" compare
-[ "$(tail -n 1 "$ST/argv")" = "checks site --wait 300" ] || no "it asked on: $(tail -n 1 "$ST/argv")"
-job 1 "COMPARE_FAILED step=site exit=2" compare SITE_WAIT=soon
+if [ -z "$REALM" ]; then # the hosted workspace's copy has no such wait: its service holds no session between its looks
+  printf 'checks site\n1\n' > "$ST/fail" # the site's server never signs in: nothing else is asked
+  job 1 "COMPARE_FAILED step=site exit=1" compare
+  [ "$(tail -n 1 "$ST/argv")" = "checks site --wait 300" ] || no "it asked on: $(tail -n 1 "$ST/argv")"
+  job 1 "COMPARE_FAILED step=site exit=2" compare SITE_WAIT=soon
+fi
 job 1 "COMPARE_FAILED step=writes exit=1" compare
 echo refuse > "$ST/writes"
 job 1 "COMPARE_FAILED step=roles exit=1" compare

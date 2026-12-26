@@ -262,6 +262,10 @@ def problems(job):
     want((box["command"], box["args"]), (["bash", "/opt/specpulse-move/move.sh"], [mode]), "command")
 
     env = environment(box)
+    # The Job's deadline deletes the pod, and its last line with it. So the script is told to end itself below the
+    # deadline, by one to five minutes, and the pod stays to be read.
+    ends, deadline = env.pop("MOVE_ENDS_AFTER", None), job["spec"]["activeDeadlineSeconds"]
+    want(isinstance(ends, str) and ends.isdigit() and 60 <= deadline - int(ends) <= 300, True, "MOVE_ENDS_AFTER")
     if mode in ("preflight", "move", "compare", "resume"):
         want(env.pop("TENANT", None), f"$(REALM):{generation(env.get('PG_DATABASE', ''))}", "TENANT")
         # a reference to a later variable is not resolved
@@ -411,6 +415,11 @@ class Jobs(unittest.TestCase):
                 "a password in the environment": lambda job, spec, box: box["env"].append(
                     {"name": "PGPASSWORD", "valueFrom": {"secretKeyRef": {"name": "x", "key": "y"}}}),
                 "a knob of the tests": lambda job, spec, box: box["env"].append({"name": "MOVE_LIB", "value": "/tmp"}),
+                "no end of its own before the deadline": lambda job, spec, box: box["env"].remove(
+                    next(one for one in box["env"] if one["name"] == "MOVE_ENDS_AFTER")),
+                "an end of its own at the deadline": lambda job, spec, box: next(
+                    one for one in box["env"] if one["name"] == "MOVE_ENDS_AFTER").update(
+                        value=str(job["spec"]["activeDeadlineSeconds"])),
                 "another generation": lambda job, spec, box: [
                     one for one in box["env"] if one["name"] in ("REALM", "TENANT")][-1].update(value="$(REALM):9"),
                 "every workspace": lambda job, spec, box: mount(box, "customers").pop("subPathExpr"),
@@ -812,6 +821,33 @@ class Around(unittest.TestCase):
         self.assertEqual("".join(texts), "", "not recorded in script-differences.txt")
         self.assertEqual(noted - set(found), set(), "recorded, and no difference any more")
 
+    def test_the_comparison_waits_for_no_session_of_the_site_and_flux_orders_it(self):
+        """The one difference of the two scripts that is not the mark. The private site's `compare` first waits for a
+        session of the site's server. The hosted service holds none between its looks, so this copy has no such wait,
+        and Flux stands in its place: the Jobs' layer comes after the site's, which waits for its pod."""
+        if not PRIVATE.exists():
+            self.skipTest("the private site's move is tidied up: this is the only copy")
+        private, hosted = ((where / "move.sh").read_text(encoding="utf-8") for where in (PRIVATE, MOVE))
+        wait = '  must checks site --wait "$SITE_WAIT"\n'
+        self.assertEqual((private.count(wait), hosted.count(wait), hosted.count("checks site")), (1, 0, 0))
+        places = differences("move.sh", private, hosted)
+        [(digest, place)] = [(digest, changed) for digest, changed in places.items() if "checks site" in changed]
+        self.assertIn(("move.sh", digest), recorded(DIFFERENCES.read_text(encoding="utf-8")))
+        gone = [line[1:] for line in place.splitlines(keepends=True) if line.startswith("-")]
+        self.assertEqual(gone[1:], ["  STEP=site\n", '  whole "$SITE_WAIT" SITE_WAIT\n', wait])
+        self.assertTrue(gone[0].startswith("  # "))  # with the comment that explained it,
+        self.assertTrue(all(line.startswith("+  # ") for line in place.splitlines() if line.startswith("+")))  # for another
+        for other in places.values():  # and every other difference is the mark
+            if other != place:
+                self.assertRegex(other, "TENANT|tenant|UNMARKED", other)
+        [unit] = [doc for doc in load(FLUX) if doc["metadata"]["name"] == "specpulse-hosted-move"]
+        self.assertIn({"name": "specpulse-hosted-app"}, unit["spec"]["dependsOn"])
+        [site] = [doc for doc in load(FLUX.with_name("specpulse-hosted.yaml")) if doc["metadata"]["name"] == "specpulse-hosted-app"]
+        self.assertEqual((site["spec"]["path"], site["spec"]["wait"]), ("./kubernetes/apps/specpulse-hosted/app", True))
+        whole = RUNBOOK.read_text(encoding="utf-8")
+        self.assertIn("**What this comparison does not check, and what stands in its place.**", whole)
+        self.assertIn("| no `specpulse-hosted-compare-r1` at all, minutes after SWITCH |", whole)
+
     def test_a_difference_is_seen_and_can_be_recorded(self):
         one = "a\nb\nc\nd\n"
         self.assertEqual(differences("move.sh", one, one), {})
@@ -1004,6 +1040,16 @@ class LiveChecks(unittest.TestCase):
         for number in "1234":  # each is linked from the step that meets it
             self.assertIn(f"live check {number}", steps)
 
+    def test_the_move_says_the_seconds_of_each_step_and_the_runbook_reads_those_of_schema(self):
+        """The emptying of the tables in `schema` is timed on the cluster by the move itself: its line must be there."""
+        script = (MOVE / "move.sh").read_text(encoding="utf-8")
+        self.assertIn('say "step $1: done seconds=$((SECONDS - began))"', script)
+        steps = re.search(r'for one in ([a-z ]+); do step "\$one"; done', script).group(1).split()
+        self.assertIn("schema", steps)  # run by `step`, so with its seconds
+        self.assertIn("grep -E '^step [a-z]+: done seconds='", self.section)
+        self.assertIn("`step schema: done seconds=<n>`", self.section)
+        self.assertIn("**`step schema` over 300 s: the move goes on, it is under its limit of 900 s;", self.section)
+
     def test_its_commands_only_read(self):
         blocks = re.findall(r"^```sh\n(.*?)^```", self.section, re.S | re.M)
         self.assertGreaterEqual(len(blocks), 4)
@@ -1020,7 +1066,7 @@ class LiveChecks(unittest.TestCase):
             ("move-job.yaml", 16, "activeDeadlineSeconds: 6600"),
             ("compare-job.yaml", 16, "activeDeadlineSeconds: 1800"),
             ("resume-job.yaml", 17, "activeDeadlineSeconds: 1800"),
-            ("move.sh", 195, "flock -w 120"),
+            ("move.sh", 227, "flock -w 120"),
         ):  # fmt: skip
             self.assertIn(f"`kubernetes/apps/specpulse-hosted-move/{name}:{line}`", self.section)
             if name != "move.sh":
