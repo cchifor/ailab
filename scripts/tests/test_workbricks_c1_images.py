@@ -42,7 +42,7 @@ KEY_FILES = {"active": "docs/keys/workbricks-c1-image.pub", "standby": "docs/key
 EXPRESSIONS = [
     "!has(object.metadata.annotations) || !('kyverno.io/verify-images' in object.metadata.annotations)",
     "variables.specImages.all(i, i.matches('^registry\\\\.chifor\\\\.me/workbricks/(sandbox|sandbox-router)@sha256:"
-    "[a-f0-9]{64}$') || i in variables.allowlist)",
+    "[a-f0-9]{64}$') || (request.namespace == 'workbricks-c1-data' && i in variables.allowlist))",
     "variables.matched.all(i, verifyImageSignatures(i, [attestors.active]) > 0 || "
     "verifyImageSignatures(i, [attestors.standby]) > 0)",
 ]
@@ -58,7 +58,8 @@ MESSAGES = {
 # The policy's allowlist, entry for entry and in order, in both policies: the cell's database (the CloudNativePG
 # Cluster's imageName: the tag stays, CloudNativePG reads the major version from it), pooler and object store.
 # Third-party images we pin and review, unsigned by design, through the registry.chifor.me mirror by digest.
-# Adding an image is one line here and the same line in each policy's allowlist.
+# Admitted in workbricks-c1-data only. Adding an image is one line here, the same line in each policy's allowlist, and
+# an allowlisted-* role: in live-images.json, in the allowlisted-* cases of cases.json and in the role pins below.
 ALLOWLIST = (
     "registry.chifor.me/cloudnative-pg/postgresql:17.11@sha256:70664ebcfa1100361b5bdc28bbf06fdbe08db2dc4ad7bd14de33c5e05fe8ea8e",
     "registry.chifor.me/cloudnative-pg/pgbouncer@sha256:9bce905b0be1ce9c0de8c694ef0cfb8d3707f7dbfb4b51213fc867b5d66b87c3",
@@ -452,7 +453,8 @@ class CaseList(unittest.TestCase):
         cnpg = lambda c: any(r.startswith("cnpg") for r in c.get("containers", []) + c.get("initContainers", []))
         self.assertEqual(sorted(c["id"] for c in self.cases if cnpg(c) or c["as"] == "cnpg-operator"), sorted(want))
         self.assertEqual(sorted(c["id"] for c in self.cases if "admitIn" in c),
-                         ["cnpg-operator-deployment", "cnpg-operator-job", "cnpg-operator-pod"])
+                         ["allowlisted-admin-ephemeral", "allowlisted-admin-pod", "allowlisted-digests",
+                          "cnpg-operator-deployment", "cnpg-operator-job", "cnpg-operator-pod"])
         self.assertEqual({c["id"]: c["reasonIn"] for c in self.cases if "reasonIn" in c},
                          {"cnpg-operator-unsigned-main": {"workbricks-c1-data": "signature"},
                           "cnpg-operator-deployment-unsigned-main": {"workbricks-c1-data": "signature"}})
@@ -530,14 +532,21 @@ class CaseList(unittest.TestCase):
         self.runner.load_images(str(TREE / "live-images.json"))
 
     def test_the_allowlist_admits_its_entries_and_nothing_else_of_their_repositories(self):
-        # As the reconciler: the entries are admitted (the CloudNativePG Cluster's pods and the cell's deployments
-        # carry them); the database's repository by its tag alone, or by another digest, is refused by the [digest]
-        # rule. The roles are entries of ALLOWLIST, so a removed entry fails here, not in the live Jobs.
+        # The entries are admitted in workbricks-c1-data only (the CloudNativePG Cluster's pods and the object store run
+        # there), and refused by the [digest] rule in the other cell namespaces: as the reconciler's Deployment, an
+        # admin's Pod and an ephemeral container. The database's repository by its tag alone, or by another digest, is
+        # refused everywhere. The roles are entries of ALLOWLIST, so a removed entry fails here, not in the live Jobs.
         live = json.loads((TREE / "live-images.json").read_text(encoding="utf-8"))
         by = {c["id"]: c for c in self.cases}
-        self.assertEqual({k: by["allowlisted-digests"][k] for k in ("as", "op", "kind", "containers", "expect")},
-                         {"as": "reconciler", "op": "create", "kind": "Deployment", "expect": "admit",
-                          "containers": ["allowlisted-database", "allowlisted-pooler", "allowlisted-store"]})
+        entries = ["allowlisted-database", "allowlisted-pooler", "allowlisted-store"]
+        scoped = {"allowlisted-digests": ("reconciler", "create", "Deployment", entries, None),
+                  "allowlisted-admin-pod": ("admin", "create", "Pod", entries, None),
+                  "allowlisted-admin-ephemeral": ("admin", "ephemeral", "Pod", None, "allowlisted-database")}
+        for cid, want in scoped.items():
+            c = by[cid]
+            self.assertEqual(tuple(c.get(k) for k in ("as", "op", "kind", "containers", "image")), want, cid)
+            self.assertEqual([self.runner.expected(c, ns) for ns in CELL], ["kyverno", "admit", "kyverno"], cid)
+            self.assertEqual([self.runner.expected_reason(c, ns) for ns in CELL], ["digest", None, "digest"], cid)
         self.assertEqual([live[r] for r in by["allowlisted-digests"]["containers"]], list(ALLOWLIST))
         database, digest = live["allowlisted-database"].split("@")
         nosuch = hashlib.sha256(b"workbricks-c1-images negative test: no such image").hexdigest()
@@ -562,12 +571,13 @@ class CaseList(unittest.TestCase):
         # it copies from live-images.json. A role neither declares would be a skip, which the kind gate fails.
         live = json.loads((TREE / "live-images.json").read_text(encoding="utf-8"))
         kind = KIND_TEST.read_text(encoding="utf-8")
-        heredoc = kind[kind.index('cat >"$WORK/images.json" <<EOF'):]
-        heredoc = heredoc[:heredoc.index("\nEOF\n")]
+        start = kind.index('cat >"$WORK/images.json" <<EOF')
+        end = kind.index("\nEOF\n", start)
+        heredoc = kind[start:end]
         for want in ('"$PY" - "$WORK/images.json" "$DIR/live-images.json" "$ZOT" <<\'PYX\'',
                      'allow = {r: v for r, v in live.items() if r.startswith("allowlisted")}', "kind.update(allow)",
                      'cnpg = {r: v for r, v in live.items() if r.startswith("cnpg")}', "kind.update(cnpg)"):
-            self.assertIn(want, kind[kind.index("\nEOF\n"):kind.index('cp "$WORK/images.json" "$ART/kind-images.json"')])
+            self.assertIn(want, kind[end:kind.index('cp "$WORK/images.json" "$ART/kind-images.json"')])
         kind_roles = set(re.findall(r'"([a-z-]+)": ', heredoc)) | {r for r in live if r.startswith(("allowlisted", "cnpg"))}
         for c in self.cases:
             for role in self.runner.case_roles(c):
