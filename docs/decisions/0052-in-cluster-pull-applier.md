@@ -52,8 +52,11 @@ Job, not another operator: the modules, the encrypted states and the approval co
   annotation that keeps an object out of the cluster, a new kind or a second document fails. `manifests.yaml` also builds
   both units and compares them with what the tests read.
 - **Outside them** the test parses every YAML and JSON file of the repository, whatever its name or directory. None may name
-  the applier, hold a Flux unit over its paths, give a right to a group that its accounts are in, or open the network for
-  its pods.
+  the applier, give a right to a group that its accounts are in, or open the network for its pods.
+- **Only the parent unit applies `clusters/ai`.** A second Flux unit over that directory could patch both units after every
+  check of their files, for example unsuspend them. So no other unit and no kustomization may reach that directory or the
+  two units, by whatever path, and nothing else may define the parent unit or its source, or a second source of this
+  repository. The parent itself is pinned: its path, its source and the branch `main`.
 - **The tests are a tripwire, not the control.** They run from the pull request's own copy, and they see only what the
   files here say ("What the tests cannot see", below). **The controls before any unsuspend are conditions 6 and 7 below:**
   the reviewers' policy, which makes the owner approve these paths, and the admission rule on Terraform objects. Neither is
@@ -155,8 +158,11 @@ account gets in one of these ways serves module code only, and that is what `mai
 - **A name that is put together later.** Helm templates and chart values, values kept in an encrypted Secret, Flux's
   `postBuild`, a kustomize `namePrefix` or `replacements`, a script that a Job runs.
 - **An object that reaches the applier without naming it.** The test knows two: a binding to `system:serviceaccounts` or
-  `system:authenticated`, and a cluster-wide Cilium policy that is not bound to other namespaces. It does not know a Kyverno
-  policy or a webhook that matches everything, a selector on namespaces, or a wildcard in a name.
+  `system:authenticated`, and a cluster-wide Cilium policy that is not bound to other namespaces. It does not know a selector
+  on namespaces, a wildcard in a name, or a webhook or Kyverno policy that matches more than it names. One example is a
+  Kyverno ClusterPolicy that mutates every Flux Kustomization in `flux-system`, and so unsuspends these two.
+- **A digest that was swapped.** The test sees that the chart and the images are pinned by digest, not that the digest is the
+  reviewed one. Condition 9 covers that.
 - **What an account can do already.** Whoever holds `cluster-admin` needs no file at all (condition 7).
 - **Files that are no YAML.** Outside `kubernetes/` they are not read. Inside, and in three Helm templates of the `helmtest`
   smoke chart, the names are searched as text, line by line. No kustomization may build from any of these.
@@ -208,6 +214,10 @@ This change installs none. Each of these is a condition for one. Conditions 6, 7
    agent identity with `cluster-admin`: today a single `kubectl patch` by an agent approves a plan.
    The rule does not make that identity harmless. Whoever holds `cluster-admin` can still delete the policy or act as
    Flux, but no longer by one patch of one field.
+   **Before any credential lies in a namespace of the applier or of a workspace,** admission guards after the pattern of
+   ADR 0051 must also hold which workloads, ServiceAccounts and images may run there, and refuse foreign RoleBindings,
+   ExternalSecrets, NetworkPolicies and `exec`: a manifest anywhere in Flux can start a pod there and read the Secret
+   without touching a path that needs the owner.
 8. **The source is verified.** The pin and the approval come through `main` of the public mirror, which nothing
    authenticates: whoever can write there can approve, past the forge and its tests. Two sources
    have to be covered: the workspace's own, which carries the module, and `flux-system`, through which the pin and the

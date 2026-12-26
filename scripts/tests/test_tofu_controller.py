@@ -218,7 +218,13 @@ NAME_IT = {
 TEMPLATES = {"kubernetes/apps/infrastructure/helmtest/hack/smoke-chart/templates/" + name: "the smoke chart of helmtest"
              for name in ("deployment.yaml", "service.yaml", "tests/test-connection.yaml")}
 CLUSTER = "kubernetes/apps/clusters/ai/"
+SYNC = CLUSTER + "flux-system/gotk-sync.yaml"  # the parent unit and its source
 UNITS = ("/kubernetes/apps/tofu-controller/", "/kubernetes/apps/tofu-controller-proof/")
+#: Where a second applier could lay a patch over the units: their files, and the Flux units themselves (the parent's too).
+ONE_APPLIER = (*UNITS, "/" + CLUSTER)
+#: The directories from which a unit would do that, as `rooted` writes them.
+HOLDERS = ("/kubernetes/", "/kubernetes/apps/", "/kubernetes/apps/clusters/", "/" + CLUSTER, "/" + CLUSTER + "flux-system/")
+THIS_REPOSITORY = re.compile(r"(?i)(^|[/:])cchifor/ailab(\.git)?/*$")
 EVERYONE = ("system:serviceaccounts", "system:authenticated")  # groups that the applier's accounts are in
 KUSTOMIZATIONS = ("kustomization.yaml", "kustomization.yml", "Kustomization")
 #: The fields of a kustomization that name files or directories with objects or patches in them.
@@ -344,18 +350,28 @@ def document_problems(name, raw):
                 problem("%r names the applier from outside its units" % value[:200])
             if value in EVERYONE:
                 problem("%r includes the applier's accounts" % value)
-            if "/" in value and rooted(value) in ("/kubernetes/", "/kubernetes/apps/"):
+            if "/" in value and rooted(value) in HOLDERS and (name, at) != (SYNC, ".spec.path"):
                 problem("%r is a directory with the two units in it" % value)
             if value.startswith("ENC["):  # anyone can encrypt for Flux, and Flux decrypts any field of any object
                 kind = type_of(document)
                 if not (at.startswith((".data.", ".stringData.", ".sops.")) if kind == "Secret"
                         else name.startswith("ansible/secrets/") and not kind):
                     problem("an encrypted value outside the data of a Secret")
-        elif type_of(value) == "Kustomization" and {"path", "sourceRef", "<<"} & set(value.get("spec") or ()):
-            path = rooted(value["spec"].get("path") or "")
-            for unit_path in UNITS:
-                if unit_path.startswith(path) or path.startswith(unit_path):
-                    problem("a Flux unit at %s, which applies %s" % (path, unit_path))
+        elif type_of(value) in ("Kustomization", "GitRepository") and not (name == SYNC and value is document):
+            spec, metadata_ = value.get("spec") or {}, value.get("metadata") or {}
+            if metadata_.get("name") == "flux-system":  # a part of one is enough: Flux merges it into the object there is
+                problem("a second definition of the parent %s" % type_of(value))
+            if type_of(value) == "GitRepository":
+                if THIS_REPOSITORY.search(str(spec.get("url"))):
+                    problem("a second source of this repository")
+                if "include" in spec:
+                    problem("a source laid over another, so no path says what a unit applies")
+            elif {"path", "sourceRef", "components", "<<"} & set(spec):
+                path = rooted(spec.get("path") or "")
+                for applied in (path, *(rooted(path + str(c)) for c in spec.get("components") or ())):
+                    for ours in ONE_APPLIER:
+                        if ours.startswith(applied) or applied.startswith(ours):
+                            problem("a Flux unit at %s, which applies %s" % (applied, ours))
         elif type_of(value) == "CiliumClusterwideNetworkPolicy":
             if not all(bound_elsewhere(rule) for rule in [value.get("spec"), *(value.get("specs") or ())] if rule):
                 problem("a cluster-wide policy that is not bound to other namespaces")
@@ -411,6 +427,8 @@ def outside_problems():
         if posixpath.basename(name) in KUSTOMIZATIONS and not any("cannot be read" in p for p in found):
             for what in built_from(path.read_bytes()):
                 target = posixpath.normpath(posixpath.join(posixpath.dirname(name), what))
+                if (target + "/").startswith(CLUSTER) and name != CLUSTER + "flux-system/kustomization.yaml":
+                    problems.append("%s: builds from %r, which only the parent unit applies" % (name, what))
                 if target not in directories | checked:
                     problems.append("%s: builds from %r, which is no YAML file or directory that is checked" % (name, what))
     # What applies the two units could rewrite them after every check of their files. (Flux generates the kustomization
@@ -422,12 +440,16 @@ def outside_problems():
     problems += closed(CLUSTER + "flux-system/kustomization.yaml", system, ("apiVersion", "kind", "resources"))
     if system["resources"] != ["gotk-components.yaml", "gotk-sync.yaml"]:
         problems.append(CLUSTER + "flux-system/kustomization.yaml: its resources are %s" % system["resources"])
-    sync = load(parent / "gotk-sync.yaml")
-    problems += closed(CLUSTER + "flux-system/gotk-sync.yaml: the parent unit", one(sync, "Kustomization")["spec"],
-                       ("interval", "path", "prune", "sourceRef"))
-    # An `include` there would lay the files of another repository over the ones checked here.
-    problems += closed(CLUSTER + "flux-system/gotk-sync.yaml: the source", one(sync, "GitRepository")["spec"],
-                       ("interval", "ref", "url"))
+    sync = load(ROOT / SYNC)
+    # Another branch would be another main. An `include` would lay the files of another repository over the ones checked here.
+    for kind, free, pinned in (
+            ("GitRepository", ("interval", "url"), {"ref": {"branch": "main"}}),
+            ("Kustomization", ("interval",), {"path": "./" + CLUSTER.rstrip("/"), "prune": True,
+                                              "sourceRef": {"kind": "GitRepository", "name": "flux-system"}})):
+        spec = one(sync, kind)["spec"]
+        problems += closed("%s: the parent %s" % (SYNC, kind), spec, (*free, *pinned))
+        problems += ["%s: the parent %s: its %s is %s" % (SYNC, kind, field, spec.get(field))
+                     for field, value in pinned.items() if spec.get(field) != value]
     return problems
 
 
@@ -1265,6 +1287,15 @@ APPROVES = """  patches:
       patch: |-
         - { op: replace, path: /spec/approvePlan, value: auto }
 """
+UNSUSPENDS = """  patches:
+    - target: { kind: Kustomization%s }
+      patch: '- { op: add, path: /spec/suspend, value: false }'
+"""
+PARENT = """apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata: { name: flux-system, namespace: flux-system }
+spec:
+""" + UNSUSPENDS % ""
 ZZ = "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources: [%s]\n"
 FIRST = ("      containers:\n", """      initContainers:
         - { name: first, image: example.invalid/first, envFrom: [{ secretRef: { name: openbao-breakglass-token } }] }
@@ -1331,11 +1362,11 @@ spec:
     - target: { kind: Kustomization }
       patch: |-
         - { op: add, path: /spec/force, value: true }
-""")], r"gotk-sync\.yaml: the parent unit: 'patches' is a field"),
+""")], r"gotk-sync\.yaml: the parent Kustomization: 'patches' is a field"),
     "another source inside the parent one": ([("clusters/ai/flux-system/gotk-sync.yaml", "  interval: 1m0s\n", """  interval: 1m0s
   include:
     - { repository: { name: other }, toPath: kubernetes/apps/tofu-controller-proof }
-""")], r"gotk-sync\.yaml: the source: 'include' is a field"),
+""")], r"gotk-sync\.yaml: the parent GitRepository: 'include' is a field"),
     "a first container in the breakglass Job": ([("tofu-controller-proof/openbao-provision-job.yaml", *FIRST)],
                                                 r"test_job(?s:.*)the spec of the breakglass Job is not .*example\.invalid/first"),
     "tokens for the controller to mint": ([("tofu-controller/rbac.yaml", "    resources: [pods] # the runner pods\n", """    resources: [serviceaccounts/token]
@@ -1435,6 +1466,35 @@ spec:
       match: { any: [{ resources: { kinds: ["*"] } }] }
       mutate: { patchStrategicMerge: { spec: { approvePlan: auto } } }
 """)], r"ai/policy\.yaml: spec\.rules\.mutate\.patchStrategicMerge\.spec: 'approvePlan' names the applier"),
+    # The operator's third round (N11 to N18): a second applier of what the parent unit applies, and another branch for it.
+    "N11b: an overlay on clusters/ai that unsuspends": (
+        [("infrastructure/sources/kustomization.yaml", "", "  - zz-overlay.yaml\n"),
+         ("infrastructure/sources/zz-overlay.yaml", "", flux_unit("./" + CLUSTER.rstrip("/"), UNSUSPENDS % ""))],
+        r"sources/zz-overlay\.yaml: top: a Flux unit at /kubernetes/apps/clusters/ai/, which applies /kubernetes/apps/clusters/ai/"),
+    "N11c: the same for names that match a pattern": (
+        [("infrastructure/sources/kustomization.yaml", "", "  - zz-overlay.yaml\n"),
+         ("infrastructure/sources/zz-overlay.yaml", "", flux_unit("./" + CLUSTER + ".", UNSUSPENDS % ", name: tofu.controller.*"))],
+        r"sources/zz-overlay\.yaml: top: a Flux unit at /kubernetes/apps/clusters/ai/, which applies /kubernetes/apps/clusters/ai/"),
+    "N12: another branch for everything": (
+        [("clusters/ai/flux-system/gotk-sync.yaml", "    branch: main\n", "    branch: release\n")],
+        r"gotk-sync\.yaml: the parent GitRepository: its ref is \{'branch': 'release'\}"),
+    "N18: a patch of the parent unit, built elsewhere": (
+        [("docs/zy/kustomization.yaml", "", ZZ % ("../../" + CLUSTER + "flux-system") + """patches:
+  - target: { kind: Kustomization, name: flux-system }
+    patch: |-
+      - op: add
+        path: /spec/patches
+        value: [{ target: { kind: Kustomization }, patch: "- { op: add, path: /spec/suspend, value: false }" }]
+"""), ("clusters/ai/zy.yaml", "", flux_unit("./docs/zy"))],
+        r"docs/zy/kustomization\.yaml: builds from '\.\./\.\./kubernetes/apps/clusters/ai/flux-system', which only the parent unit applies"),
+    # The same door in other shapes.
+    "a part of the parent unit, for Flux to merge": (
+        [("infrastructure/sources/kustomization.yaml", "", "  - zz-parent.yaml\n"), ("infrastructure/sources/zz-parent.yaml", "", PARENT)],
+        r"sources/zz-parent\.yaml: top: a second definition of the parent Kustomization"),
+    "a component over the parent unit": (
+        [("docs/zy/kustomization.yaml", "", (ZZ % ("../../" + CLUSTER + "flux-system")).replace("v1beta1", "v1alpha1").replace(
+            "Kustomization", "Component")), ("clusters/ai/zy.yaml", "", flux_unit("./docs", "  components: [zy]\n"))],
+        r"docs/zy/kustomization\.yaml: builds from \S+, which only the parent unit applies"),
     # What cannot be read in one way only is refused, not skipped.
     "one of two equal keys": ([("clusters/ai/unit.yaml", "", json.dumps(yaml.safe_load(flux_unit("./docs"))).replace(
         '"spec": {', '"spec": {"path": "./kubernetes", '))], r"ai/unit\.yaml: cannot be read, .*a repeated key in a JSON object"),
@@ -1461,6 +1521,16 @@ class OneDocument(unittest.TestCase):
                 (flux_unit("./docs", "  <<: { path: ./kubernetes/apps }"), "is a directory with the two units"),  # which wins?
                 (flux_unit("./docs").replace("  path: ./docs", "  <<: { path: ./docs }"), "a Flux unit at /,"),
                 (flux_unit('""'), "a Flux unit at /,"),
+                *((flux_unit(path), "a Flux unit at .*, which applies /kubernetes/apps/clusters/ai/") for path in (
+                    "/", ".", "./docs/..", "kubernetes/apps/clusters", "./kubernetes/apps/clusters/ai/", "../../kubernetes//apps/clusters/ai",
+                    "./docs/../kubernetes/apps/clusters/ai/flux-system", CLUSTER + "../ai")),
+                (flux_unit("./docs/zz", "  components: [../../kubernetes/apps/clusters/ai/flux-system]"), "a Flux unit at /kubernetes/apps/cl"),
+                (flux_unit("./docs").replace("name: flux-system }", "name: other }").replace("./docs", CLUSTER), "a Flux unit at"),
+                (PARENT.replace("Kustomization\nmeta", "GitRepository\nmeta"), "a second definition of the parent GitRepository"),
+                ("kind: List\nitems: [%s]" % json.dumps(yaml.safe_load(PARENT)), "items: a second definition of the parent Kustom"),
+                ("kind: GitRepository\nspec: { url: 'ssh://git@GitHub.com/CChifor/ailab' }", "a second source of this repository"),
+                ("kind: GitRepository\nspec: { include: [{ repository: { name: flux-system } }] }", "a source laid over another"),
+                ("- { op: replace, path: /spec/path, value: ./kubernetes/apps/clusters/ai }", "is a directory with the two units"),
                 ("kind: List\nitems: [{ kind: Kustomization, spec: { path: /kubernetes/infra/../apps/ } }]",
                  "a Flux unit at /kubernetes/apps/,"),
                 (cilium("{}").replace("spec:\n  end", "specs:\n- end"), "a cluster-wide policy"),
@@ -1472,7 +1542,8 @@ class OneDocument(unittest.TestCase):
                 self.assertRegex(self.problems(text), reason)
 
     def test_what_does_not_is_left_alone(self):
-        for text in (flux_unit("./docs"), flux_unit("./kubernetes/apps/tofu"), binding("other", "other"), "# tf-runner\na: b",
+        for text in (flux_unit("./docs"), flux_unit("./kubernetes/apps/tofu"), flux_unit("./kubernetes/apps/clusters/ai2"),
+                     "kind: GitRepository\nspec: { url: 'https://github.com/cchifor/ailab-more' }", binding("other", "other"), "# tf-runner\na: b",
                      binding("system:serviceaccounts:other", "other")):
             with self.subTest(text):
                 self.assertEqual(self.problems(text), "")
