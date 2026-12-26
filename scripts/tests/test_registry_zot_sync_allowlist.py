@@ -164,8 +164,9 @@ class RegistryZotSyncAllowlistTest(unittest.TestCase):
         # The restart does not wait for the flag: the next run restarts zot, whether or not it is set.
         flat = " ".join(runbook.split())
         self.assertIn("3. A `just registry` run has applied the `ghcr.io` sync entry", flat)
-        self.assertIn("**Once this PR merges, the NEXT `just registry` run restarts zot, whether or not "
+        self.assertIn("**Since #2688 merged (2026-12-26), the NEXT `just registry` run restarts zot, whether or not "
                       "`registry_zot_config_allow_restart` is set**", flat)
+        self.assertIn("The operator plans ONE run, with notice, after the owner's answer", flat)
         self.assertIn("about 43 s", flat)
         lines = (root / "ansible/roles/registry_zot/defaults/main.yml").read_text().splitlines()
         defaults = " ".join(" ".join(line.lstrip("# ") for line in lines).split())

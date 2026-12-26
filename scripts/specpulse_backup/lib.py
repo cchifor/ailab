@@ -18,11 +18,15 @@ SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 OUTAGE_BUDGET = 90 * 60
 RESUME_RESERVE = 15 * 60
 CAPTURE_FLOOR = 20 * 60
+# The layers whose applied revision must be the stop commit's. Only compared: nothing here suspends a layer. NOT
+# `specpulse-hosted-identity-dump`: nothing of it is captured or stopped, its pods are judged one by one
+# (is_idle_dump_pod), and a dump layer that is stuck must not make this backup impossible. All four layers have the same
+# source, so a commit merged meanwhile shows as drift in these three.
 FLUX_KUSTOMIZATIONS = ("specpulse-hosted-identity", "specpulse-hosted-install", "specpulse-hosted-app")
 PG_POD_RE = re.compile(r"^sp-identity-pg-[0-9]+$")
 COPY_LABEL = {"ailab.io/purpose": "specpulse-backup-copy"}
 CLAIMS = ("control", "customers")
-# The nightly dump of the identity database (specpulse-hosted/identity/pg-dump-cronjob.yaml): its volume and its pods.
+# The nightly dump of the identity database (specpulse-hosted/identity-dump/pg-dump-cronjob.yaml): its volume and pods.
 DUMP_CLAIM = "sp-identity-pg-dumps"
 DUMP_HOLDER_RE = re.compile(r"^sp-identity-pg-dumps-holder-[0-9a-z]+$")
 DUMP_JOB_RE = re.compile(r"^sp-identity-pg-dump-(hand-)?[0-9]+$")

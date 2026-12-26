@@ -111,8 +111,14 @@ seed the answer is always "the live value wins over the seed".
 ### Privileged consumers to account for before a wipe
 
 The bootstrap workloads listed in the ceremony below (`openbao-init`, `openbao-unsealer`,
-`openbao-provision`) all run the orchestrator image and are covered by the repin in step 1. Four
-more privileged consumers do **not** ride that image:
+`openbao-provision`) all run the orchestrator image and are covered by the repin in step 1. The
+privileged consumers below do **not** ride that image. They are every workload in `kubernetes/` that reads the Secret
+`openbao-breakglass-token`: the provision Jobs and one CronJob. The three bootstrap workloads do not use it, and a new
+token needs nothing from them: their manifests do not name it, and their Roles (`unseal-rbac.yaml`) let them read only
+other Secrets, each by name. `scripts/tests/test_sp_identity_dump_key.py` compares this list with the manifests, so add
+or remove an entry together with its manifest. It cannot see a Role that may read all Secrets of the namespace without
+naming this one. Two readers with one name need an entry each, as
+**`name` (CronJob, openbao)**:
 
 - **`openbao-devworker-provision`** (ns `openbao`, `kubernetes/apps/infrastructure/security/openbao/
   devworker-provision-job.yaml`, ADR 0020) — the daily dev-worker AppRole/KV converger. It runs the
@@ -131,6 +137,32 @@ more privileged consumers do **not** ride that image:
   creates `af/litellm/chatgpt` once (empty `CHATGPT_*` keys + canary; the contents are the
   reviewer-2 publisher's). Breakglass token, `optional: false`; no seeds Secret. These two are what
   step (1) of the PUBLISHER-OWNED row above depends on.
+- **`openbao-sp-identity-dump-provision`** (same directory, `sp-identity-dump-provision-job.yaml`) — owns transit key
+  `sp-identity-dump`, policies `sp-identity-dump-encrypt` and `sp-identity-dump-decrypt` and the two k8s-auth roles of
+  the same names (the dumps of hosted SpecPulse's identity database). Breakglass token, `optional: false`; no seeds
+  Secret. What a wipe does to its key is in the TRANSIT row above.
+- **`openbao-raft-snapshot-provision`** (same directory, `raft-snapshot-provision-job.yaml`) — owns policy and k8s-auth
+  role `openbao-snapshot`, with which the nightly CronJob saves a raft snapshot. Breakglass token, `optional: false`, as
+  for the provision Jobs below.
+- **`openbao-relay-budget-provision`** (same directory, `relay-budget-provision-job.yaml`) — owns policies and k8s-auth
+  roles `af-app-relay-budget` and `af-app-router-budget`, the readers of `af/relay-budget/*`. No KV document.
+- **`openbao-relay-image-signing-provision`** (same directory, `relay-image-signing-provision-job.yaml`) — owns the two
+  transit keys `relay-image-signing` and `relay-image-signing-standby`, and policy and token role `relay-image-signer`.
+  It needs the `transit/` mount, which the Workbricks Job makes.
+- **`openbao-relay-router-provision`** (same directory, `relay-router-provision-job.yaml`) — owns three policies, two
+  k8s-auth roles and token role `relay-router-escrow` for the Relay Router connection. No KV document, no token.
+- **`openbao-router-sessions-provision`** (same directory, `router-sessions-provision-job.yaml`) — owns policy and
+  k8s-auth role `af-app-router-sessions`, the reader of `af/llm-router/{claude-sessions,management-keys}`. No KV
+  document.
+- **`openbao-strive-pg-harness-provision`** (same directory, `strive-pg-harness-provision-job.yaml`) — owns policy and
+  k8s-auth role `af-app-strive-pg-harness`, and creates the five `af/strive/pg-*` login documents once, each with a
+  generated password.
+- **`openbao-workbricks-c1-provision`** (same directory, `workbricks-c1-provision-job.yaml`) — enables the `transit/`
+  mount, and owns five transit keys and six policies with their k8s-auth roles for the Workbricks cell and its release
+  namespace.
+- **`openbao-snapshot-drill`** (same directory, `raft-snapshot.yaml`) — a CronJob that provisions nothing. It is
+  **suspended**, and only the operator starts it ("The drill", below). It mounts the token as a file, to count
+  what is in the live vault and in the copy it restores.
 - **The breakglass token is scoped to the CURRENT vault state — a wipe kills it.** After a fresh
   `openbao-init` the old root token is meaningless, and there is no way to make a new one later:
   2.5.5 disables `generate-root`, `openbao-keys` carries only `cluster_id` + `unseal_key` (no root
@@ -138,6 +170,57 @@ more privileged consumers do **not** ride that image:
   replacement breakglass token can be captured is during the re-bootstrap, while that fresh root
   token still exists — capture it then and rewrite the `openbao-breakglass-token` Secret, or the
   dev-worker subtree stops converging with no privileged path left to fix it.
+
+**Do not revoke the breakglass token: this estate has no rotation procedure for it.** It is a root token without an end,
+kept from the re-bootstrap of 2026-08-30. No runbook or script here describes how to replace one in a live vault, and
+nothing was rehearsed. What a procedure has to respect:
+- **A mistake cannot be undone.** With no valid root token only the wipe ceremony is left: `generate-root` is disabled
+  (recorded for 2.5.5; the server is 2.6.2 now, and this was not checked again).
+- **A token made with plain `bao token create` is a child of the old one and is revoked with it.** Only an orphan
+  survives. Seen on a throwaway OpenBao 2.6.2, not on this vault: after the old root token was revoked, the child was
+  dead, and a token made with `-orphan -policy=root` still worked. Do not rely on `-mode=orphan` at the revocation
+  instead: one forgotten flag then loses both.
+- **What dies with it:** every token that is its child. The token roles make none: `relay-image-signer`
+  (`relay-image-signing-provision-job.yaml`) and `relay-router-escrow` (`relay-router-provision-job.yaml`) both set
+  `orphan=true` and read it back, and step 5 of "Restoring OpenBao without its Secrets in Velero" mints the operator
+  token with `-orphan`. Policies, k8s-auth roles, transit keys and KV documents are no tokens and stay. **Open
+  check:** the repository cannot show tokens that somebody made by hand with the breakglass token.
+
+**After the Secret holds another token** (today only a re-bootstrap makes one, the last point of the list above):
+1. Run every provision Job above again: delete the finished ones, then
+   `flux reconcile kustomization openbao -n flux-system --context admin@ai`, or without the flux CLI (also a write: it
+   sets the annotation that asks Flux for a pass, and does not wait for it):
+
+   ```sh
+   kubectl --context admin@ai -n flux-system annotate --overwrite kustomization/openbao \
+     reconcile.fluxcd.io/requestedAt="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+   ```
+
+   Without either, each runs by itself within about 25 hours (`ttlSecondsAfterFinished` and Flux's hourly pass).
+   All must complete. One with a bad token stops at its first call (`openbao unreachable/sealed or the breakglass token
+   was rejected`, or a refused `bao token lookup`) and changes nothing.
+
+   **The order matters only in an empty vault**, after a re-bootstrap. No Job waits for another. Each one stops at what is
+   missing and is retried for some minutes (`backoffLimit: 6`), so Flux may make them all at once. What needs what:
+   1. `openbao-provision` before all but the image signing Job: it makes the `af` mount and the `kubernetes` auth method.
+   2. `openbao-estate-provision` before `openbao-workbricks-c1-provision`, whose last part copies a password from
+      `af/estate/registry`.
+   3. `openbao-workbricks-c1-provision` before `openbao-relay-image-signing-provision` and
+      `openbao-sp-identity-dump-provision`: it makes the `transit/` mount, before that last part.
+   4. `openbao-dsh-provision` needs the k8s-auth role `af-app-dsh`, and **no manifest here makes it**. In an empty vault
+      this Job fails until the operator writes the role; the comment in `kubernetes/apps/apps/dsh/openbao-eso.yaml` has
+      its shape.
+
+   A Job that used up its retries stays `Failed` for a day (`ttlSecondsAfterFinished`). Its log names what was missing.
+   Once that is there, delete the Job and ask Flux for a pass again, as above.
+2. Start the drill by hand. It must end with `RESULT: MATCH`. It needs no newer nightly snapshot: it takes its own from
+   the live vault, after its pod has read the Secret, and uses no stored one.
+3. Renew the owner's escrow bundle, which holds a copy (`docs/runbooks/owner-escrow.md`). A **stored** raft snapshot
+   from before knows only the old token: after a restore of it, the new one is not valid.
+
+Five operator scripts also read the Secret live, at each run, so they need no change but fail while it is wrong:
+`scripts/relay-operator.py`, `scripts/relay-image-sign.py`, `scripts/relay-e2e-window.py`,
+`scripts/openbao-revoke-slot-holder.sh` and `scripts/edge/gateway.py` (which then falls back to the SOPS seeds).
 
 ## The bootstrap Jobs, and disaster notes
 

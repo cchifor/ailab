@@ -848,6 +848,62 @@ tests:
         alertname: SpecpulseIdentityPgDumpFailed
         exp_alerts: []
 
+  # The CronJob goes at 40m, as when its objects move to another Flux layer. Back within 30 minutes: silent. Not back:
+  # reported, although nothing else can be. Its return clears the alert.
+  - interval: 1m
+    name: sp-identity-pg-dump - a CronJob that is gone for 30 minutes is reported
+    input_series:
+      - series: 'kube_cronjob_created{namespace="specpulse-hosted", cronjob="sp-identity-pg-dump"}'
+        values: "0+0x40 stale _x59 6000+0x30"
+      # Neither the drill's CronJob nor one of that name elsewhere stands in for it.
+      - series: 'kube_cronjob_created{namespace="specpulse-hosted", cronjob="sp-identity-pg-open"}'
+        values: "0+0x131"
+      - series: 'kube_cronjob_created{namespace="specpulse", cronjob="sp-identity-pg-dump"}'
+        values: "0+0x131"
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: SpecpulseIdentityPgDumpMissing
+        exp_alerts: []
+      - eval_time: 70m
+        alertname: SpecpulseIdentityPgDumpMissing
+        exp_alerts: []
+      - eval_time: 71m
+        alertname: SpecpulseIdentityPgDumpMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              namespace: specpulse-hosted
+              cronjob: sp-identity-pg-dump
+            exp_annotations:
+              summary: "The CronJob that dumps sp-identity-pg does not exist"
+              description: >-
+                There has been no CronJob sp-identity-pg-dump in specpulse-hosted for 30 minutes, so specpulse.ai's
+                Keycloak database is not dumped, and the alerts on the age of its dumps, its restore drill and their
+                Velero copy may stay silent. Check `kubectl -n flux-system get kustomization
+                specpulse-hosted-identity-dump` (or `flux get kustomizations specpulse-hosted-identity-dump`): that layer
+                makes the CronJob, after specpulse-hosted-identity and external-secrets. The dumps that exist are on
+                the volume sp-identity-pg-dumps, which Flux never deletes. If other alerts on absent series fire too,
+                kube-state-metrics is down.
+      - eval_time: 71m
+        alertname: SpecpulseIdentityPgDumpStale
+        exp_alerts: []
+      - eval_time: 102m
+        alertname: SpecpulseIdentityPgDumpMissing
+        exp_alerts: []
+
+  - interval: 1m
+    name: sp-identity-pg-dump - a move between Flux layers that takes 20 minutes is not reported
+    input_series:
+      - series: 'kube_cronjob_created{namespace="specpulse-hosted", cronjob="sp-identity-pg-dump"}'
+        values: "0+0x40 stale _x19 3600+0x60"
+    alert_rule_test:
+      - eval_time: 59m
+        alertname: SpecpulseIdentityPgDumpMissing
+        exp_alerts: []
+      - eval_time: 75m
+        alertname: SpecpulseIdentityPgDumpMissing
+        exp_alerts: []
+
   - interval: 1m
     name: sp-identity-pg-dump - a failed run newer than the last success is reported, and the next success clears it
     input_series:

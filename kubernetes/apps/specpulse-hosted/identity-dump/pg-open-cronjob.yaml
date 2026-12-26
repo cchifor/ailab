@@ -3,6 +3,7 @@
 #   MODE=drill  (as it stands here, every Sunday) restores the newest dump into a scratch database, compares the numbers
 #               of realms and of clients with the live database, and drops the scratch database.
 #   MODE=load   (by hand) loads a dump into the new database `identity_restored` of the live server, for a real restore.
+#               It needs the owner's credential, which the runbook puts into that one Job. The drill can only read.
 #
 # Sunday 23:30Z, an hour after the dump. It ends by 00:15Z at the latest, and its pod is gone an hour later: the offline
 # backup (`just sp-backup`) refuses to run beside it. SpecpulseIdentityPgDrillStale fires when none has passed for 8
@@ -55,7 +56,8 @@ spec:
             fsGroupChangePolicy: OnRootMismatch
             seccompProfile: { type: RuntimeDefault }
           initContainers:
-            # Both as in pg-dump-cronjob.yaml: change both. The role here may only decrypt.
+            # sops as in pg-dump-cronjob.yaml: change both. The role here may only decrypt. This Job waits for no lock,
+            # so it can log in first.
             - name: sops
               image: ghcr.io/getsops/sops@sha256:c004663671f8443f08bcff4ee2f292468c7ce0faff3098aa3955028cc0d66672
               command: ["cp", "/usr/local/bin/sops", "/tools/sops"]
@@ -177,14 +179,14 @@ spec:
                     echo "    live has changed since the dump, which holds what was live when it was made"
                   fi
                   echo "DRILL_OK ${DUMP}"
-              env: # the runbook sets MODE and DUMP for a real restore
+              env: # the runbook sets MODE, DUMP and the owner's two keys for a real restore
                 - { name: MODE, value: drill }
                 - { name: DUMP, value: "" } # empty: the newest complete one
                 - { name: PGHOST, value: sp-identity-pg-rw.specpulse-hosted.svc.cluster.local }
                 - name: PGUSER
-                  valueFrom: { secretKeyRef: { name: sp-identity-pg-app, key: username } }
+                  valueFrom: { secretKeyRef: { name: sp-identity-pg-role-dump, key: username } }
                 - name: PGPASSWORD
-                  valueFrom: { secretKeyRef: { name: sp-identity-pg-app, key: password } }
+                  valueFrom: { secretKeyRef: { name: sp-identity-pg-role-dump, key: password } }
               resources:
                 requests: { cpu: 200m, memory: 512Mi }
                 limits: { memory: 1Gi } # the scratch volume counts in it
