@@ -879,7 +879,8 @@ tests:
               description: >-
                 There has been no CronJob sp-identity-pg-dump in specpulse-hosted for 30 minutes, so specpulse.ai's
                 Keycloak database is not dumped, and the alerts on the age of its dumps, its restore drill and their
-                Velero copy may stay silent. Check `flux get kustomizations specpulse-hosted-identity-dump`: that layer
+                Velero copy may stay silent. Check `kubectl -n flux-system get kustomization
+                specpulse-hosted-identity-dump` (or `flux get kustomizations specpulse-hosted-identity-dump`): that layer
                 makes the CronJob, after specpulse-hosted-identity and external-secrets. The dumps that exist are on
                 the volume sp-identity-pg-dumps, which Flux never deletes. If other alerts on absent series fire too,
                 kube-state-metrics is down.

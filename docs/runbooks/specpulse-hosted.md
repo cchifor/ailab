@@ -3550,7 +3550,13 @@ marked *(to verify in the rehearsal)*. They rest on how the CNPG operator, Veler
 Alerts:
 
 - `SpecpulseIdentityPgDumpMissing`: the dump's CronJob has not existed for 30 minutes. The other alerts need it, so they
-  are silent then. Look at `flux --context admin@ai get kustomizations specpulse-hosted-identity-dump`.
+  are silent then. Look at `flux --context admin@ai get kustomizations specpulse-hosted-identity-dump`, or without the
+  flux CLI, for Ready, the applied revision, `suspended=` (empty or `false` is right) and the last message or error:
+
+  ```sh
+  kubectl --context admin@ai -n flux-system get kustomization specpulse-hosted-identity-dump \
+    -o jsonpath='{.status.conditions[?(@.type=="Ready")].status} {.status.lastAppliedRevision} suspended={.spec.suspend}{"\n"}{.status.conditions[?(@.type=="Ready")].message}{"\n"}'
+  ```
 - `SpecpulseIdentityPgDumpStale`: no dump has succeeded for 26 hours.
 - `SpecpulseIdentityPgDumpFailed`: the newest scheduled dump failed. A failed dump by hand raises only `KubeJobFailed`.
 - `SpecpulseIdentityPgDrillStale`: no restore drill has passed for 8 days.
@@ -3859,15 +3865,18 @@ before anything is deleted, and stay there until the restored database has its n
    ```sh
    kubectl --context admin@ai -n flux-system patch kustomization specpulse-hosted-identity --type=merge \
      -p '{"spec":{"suspend":false}}' --field-manager=specpulse-runbook
-   flux --context admin@ai get kustomizations specpulse-hosted-identity
+   kubectl --context admin@ai -n flux-system get kustomization specpulse-hosted-identity \
+     -o jsonpath='{.status.conditions[?(@.type=="Ready")].status} {.status.lastAppliedRevision} suspended={.spec.suspend}{"\n"}{.status.conditions[?(@.type=="Ready")].message}{"\n"}'
+   # with the flux CLI, the same: flux --context admin@ai get kustomizations specpulse-hosted-identity
    K wait --for=condition=Ready clusters.postgresql.cnpg.io/sp-identity-pg --timeout=20m
    K get deploy identity -o jsonpath='{.spec.replicas}{"\n"}'
    K get cronjob sp-identity-pg-dump -o jsonpath='{.spec.suspend}{"\n"}'
    ```
 
-   The second command must come to `Ready True` on the current revision of `main`, not suspended: repeat it until it
-   does, and tell the operator that merges may go on. Flux makes the object within 10 minutes. `NotFound` from the third
-   command means not yet: repeat it. The last two must print `0` and `true`.
+   The second command must come to `True`, the current revision of `main` and `suspended=false` (the flux CLI shows them
+   as `READY`, `REVISION` and `SUSPENDED`): repeat it until it does, and tell the operator that merges may go on.
+   Flux makes the object within 10 minutes. `NotFound` from the third command means not yet: repeat it. The last two must
+   print `0` and `true`.
 
 6. Restore: "Restore an identity dump", steps 1 and 4 to 9, with the dump and the list from step 2. The `identity` that
    is swapped out is the empty one, so the owner's word for dropping it is not needed. The dump by hand works while the

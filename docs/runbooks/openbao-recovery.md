@@ -110,8 +110,10 @@ seed the answer is always "the live value wins over the seed".
 ### Privileged consumers to account for before a wipe
 
 The bootstrap workloads listed in the ceremony below (`openbao-init`, `openbao-unsealer`,
-`openbao-provision`) all run the orchestrator image and are covered by the repin in step 1. Five
-more privileged consumers do **not** ride that image:
+`openbao-provision`) all run the orchestrator image and are covered by the repin in step 1. The
+privileged consumers below do **not** ride that image. They are every workload in `kubernetes/` that reads the Secret
+`openbao-breakglass-token`: the provision Jobs and one CronJob. `scripts/tests/test_sp_identity_dump_key.py` compares
+this list with the manifests by name, so add or remove an entry together with its manifest:
 
 - **`openbao-devworker-provision`** (ns `openbao`, `kubernetes/apps/infrastructure/security/openbao/
   devworker-provision-job.yaml`, ADR 0020) — the daily dev-worker AppRole/KV converger. It runs the
@@ -134,6 +136,52 @@ more privileged consumers do **not** ride that image:
   `sp-identity-dump`, policies `sp-identity-dump-encrypt` and `sp-identity-dump-decrypt` and the two k8s-auth roles of
   the same names (the dumps of hosted SpecPulse's identity database). Breakglass token, `optional: false`; no seeds
   Secret. What a wipe does to its key is in the TRANSIT row above.
+- **`openbao-raft-snapshot-provision`** (same directory, `raft-snapshot-provision-job.yaml`) — owns policy and k8s-auth
+  role `openbao-snapshot`, with which the nightly CronJob saves a raft snapshot. Breakglass token, `optional: false`, as
+  for the provision Jobs below.
+- **`openbao-relay-budget-provision`** (same directory, `relay-budget-provision-job.yaml`) — owns policies and k8s-auth
+  roles `af-app-relay-budget` and `af-app-router-budget`, the readers of `af/relay-budget/*`. No KV document.
+- **`openbao-relay-image-signing-provision`** (same directory, `relay-image-signing-provision-job.yaml`) — owns the two
+  transit keys `relay-image-signing` and `relay-image-signing-standby`, and policy and token role `relay-image-signer`.
+  It needs the `transit/` mount, which the Workbricks Job makes.
+- **`openbao-relay-router-provision`** (same directory, `relay-router-provision-job.yaml`) — owns three policies, two
+  k8s-auth roles and token role `relay-router-escrow` for the Relay Router connection. No KV document, no token.
+- **`openbao-router-sessions-provision`** (same directory, `router-sessions-provision-job.yaml`) — owns policy and
+  k8s-auth role `af-app-router-sessions`, the reader of `af/llm-router/{claude-sessions,management-keys}`. No KV
+  document.
+- **`openbao-strive-pg-harness-provision`** (same directory, `strive-pg-harness-provision-job.yaml`) — owns policy and
+  k8s-auth role `af-app-strive-pg-harness`, and creates the five `af/strive/pg-*` login documents once, each with a
+  generated password.
+- **`openbao-workbricks-c1-provision`** (same directory, `workbricks-c1-provision-job.yaml`) — enables the `transit/`
+  mount, and owns five transit keys and six policies with their k8s-auth roles for the Workbricks cell and its release
+  namespace.
+- **`openbao-snapshot-drill`** (same directory, `raft-snapshot.yaml`) — a CronJob that provisions nothing. It is
+  **suspended**, and only the operator starts it ("The drill", below). It mounts the token as a file, to count
+  what is in the live vault and in the copy it restores.
+
+**When the breakglass token is rotated or revoked:**
+1. Write the new token into the Secret (data key `root_token`, label `velero.io/exclude-from-backup: "true"`) **before**
+   the old one is revoked. With no valid token there is no way to make another one (the last point of this section).
+2. Run every provision Job above again: delete the finished ones, then
+   `flux reconcile kustomization openbao -n flux-system --context admin@ai`, or without the flux CLI (also a write: it
+   sets the annotation that asks Flux for a pass, and does not wait for it):
+
+   ```sh
+   kubectl --context admin@ai -n flux-system annotate --overwrite kustomization/openbao \
+     reconcile.fluxcd.io/requestedAt="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+   ```
+
+   Without either, each runs by itself within about 25 hours (`ttlSecondsAfterFinished` and Flux's hourly pass).
+   All must complete. One with a bad token stops at its first call (`openbao unreachable/sealed or the breakglass token
+   was rejected`, or a refused `bao token lookup`) and changes nothing. What the Jobs made before keeps working: no login or key they provision depends on the token.
+3. Start the drill by hand. It must end with `RESULT: MATCH`.
+4. Renew the owner's escrow bundle, which holds a copy (`docs/runbooks/owner-escrow.md`). A raft snapshot from before
+   the rotation knows only the old token: after a restore of it, the new one is not valid.
+
+Five operator scripts also read the Secret live, at each run, so they need no change but fail while it is wrong:
+`scripts/relay-operator.py`, `scripts/relay-image-sign.py`, `scripts/relay-e2e-window.py`,
+`scripts/openbao-revoke-slot-holder.sh` and `scripts/edge/gateway.py` (which then falls back to the SOPS seeds).
+
 - **The breakglass token is scoped to the CURRENT vault state — a wipe kills it.** After a fresh
   `openbao-init` the old root token is meaningless, and there is no way to make a new one later:
   2.5.5 disables `generate-root`, `openbao-keys` carries only `cluster_id` + `unseal_key` (no root
