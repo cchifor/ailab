@@ -102,6 +102,8 @@ spec:
             - { name: SPECPULSE_PG_PREVIEW, value: "1" }
             - { name: PGSSLMODE, value: verify-full }
             - { name: PGSSLROOTCERT, value: /run/specpulse-move/ca/ca.crt }
+            # The script ends itself two minutes below the Job's deadline, so that the pod and its last line stay.
+            - { name: MOVE_ENDS_AFTER, value: "1680" }
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001
