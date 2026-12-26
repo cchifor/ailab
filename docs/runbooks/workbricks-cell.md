@@ -305,13 +305,14 @@ for health. C5's ExternalSecret joined that unit in the unsuspend PR.
 **It ran suspended until all of these held; the unsuspend PR sets `suspend: false`, and merges only once they all
 hold. Re-suspend it (`suspend: true`, a reviewed change) if one stops holding:**
 
-1. Workbricks P1 (the `publish_image.py` build-push/sign split) and `release.yml` are on main. The unsuspend PR
-   re-pins `signer.py`'s `PIN` to P1's merge commit, with the files' sha256 at that commit. Until #746 merges, the
-   unsuspend PR's `PIN` names #746's head on the forge (`6fe6e8fe`), where a reviewer can check the six sha256 (only
-   `publish_image.py`'s moved from P1's earlier local head `56be2cb1`); P1's `sign` subcommand signs in cosign's
-   legacy format (`LEGACY_FORMAT`), which admission needs, and requires `PUBLISH_REGISTRY` (the CronJob and
-   `signer.py` both name `registry.chifor.me/workbricks`). When the pinned code changes, measure the vault requests
-   per unit again (`USES_PER_UNIT`).
+1. Workbricks P1 (the `publish_image.py` build-push/sign split, workbricks#754, which replaced #746) and
+   `release.yml` are on main. The unsuspend PR re-pins `signer.py`'s `PIN` to #754's merge commit, with
+   `publish_image.py`'s sha256 at that commit. It is the only file pinned: since #754, `sign` imports no repository
+   module and runs only isolated (`python3 -I <script>`, the signer's command line). Until #754 merges, `PIN` names
+   #754's head on the forge (`d5416aa3`), marked TODO, where a reviewer can check the sha256; P1's `sign` subcommand
+   signs in cosign's legacy format (`LEGACY_FORMAT`), which admission needs, and requires `PUBLISH_REGISTRY` (the
+   CronJob and `signer.py` both name `registry.chifor.me/workbricks`). When the pinned code changes, measure the
+   vault requests per unit again (`USES_PER_UNIT`).
 2. The cell's ImageValidatingPolicy (PR ii) is live and refused an unsigned image.
 3. A `just registry` run has applied the `ghcr.io` sync entry (`sigstore/cosign/cosign` only), so the init
    container's image comes through the mirror. **Since #2688 merged (2026-12-26), the NEXT `just registry` run

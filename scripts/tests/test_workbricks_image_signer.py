@@ -468,11 +468,10 @@ class PinnedCode(unittest.TestCase):
             signer.PIN = old
         self.assertTrue(all(f"ref={pin['commit']}" in c for c in forge.calls if "/raw/" in c))
 
-    def test_the_pin_names_a_commit_and_every_module_publish_image_loads(self):
+    def test_the_pin_names_a_commit_and_publish_image_py_alone(self):
+        """Since workbricks#754, `sign` imports no repository module: publish_image.py is the only file fetched."""
         self.assertRegex(signer.PIN["commit"], r"^[0-9a-f]{40}$")
-        self.assertEqual(set(signer.PIN["files"]), {
-            "scripts/publish_image.py", "scripts/guards/check_vulnerabilities.py", "scripts/advisory_snapshot.py",
-            "scripts/workspaces.py", "scripts/guards/check_contracts.py", "scripts/guards/owner_approval.py"})
+        self.assertEqual(set(signer.PIN["files"]), {"scripts/publish_image.py"})
         for h in signer.PIN["files"].values():
             self.assertRegex(h, r"^[0-9a-f]{64}$")
 
@@ -488,7 +487,8 @@ USAGE = "import sys\nif __name__ == '__main__':\n    print('usage: publish_image
 
 
 class PinnedCodeLoads(unittest.TestCase):
-    """The load check and the signing step run the fetched publish_image.py through LAUNCH, with a real interpreter."""
+    """The load check and the signing step run the fetched publish_image.py isolated (pinned_argv), with a real
+    interpreter."""
 
     def check(self, files: dict, cwd=None) -> str:
         with tempfile.TemporaryDirectory() as tmp:
@@ -503,10 +503,17 @@ class PinnedCodeLoads(unittest.TestCase):
             finally:
                 os.chdir(old)
 
-    def test_a_module_beside_the_script_is_found_as_by_python3_script(self):
-        """`python3 -I script` leaves the script's directory off sys.path (3.11+); LAUNCH puts it first."""
-        self.assertEqual(self.check({"scripts/publish_image.py": "import sibling\n" + USAGE,
-                                     "scripts/sibling.py": "X = 1\n"}), "loads")
+    def test_a_module_beside_the_script_stays_out(self):
+        """`python3 -I script` leaves the script's directory off sys.path (3.11+): a module planted beside the fetched
+        publish_image.py is never imported in its place (the shadowing path workbricks#754's isolation check closes)."""
+        got = self.check({"scripts/publish_image.py": "import sibling\n" + USAGE, "scripts/sibling.py": "X = 1\n"})
+        self.assertIn("No module named 'sibling'", got)
+
+    def test_the_script_runs_isolated(self):
+        """#754's `sign` refuses unless sys.flags.isolated: the load check's command line gives it."""
+        self.assertEqual(self.check({"scripts/publish_image.py":
+                                     "import sys\nassert sys.flags.isolated and sys.flags.safe_path\n" + USAGE}),
+                         "loads")
 
     def test_a_tree_that_misses_a_module_does_not_load(self):
         got = self.check({"scripts/publish_image.py": "import missing_module\n" + USAGE})
@@ -576,7 +583,7 @@ class Signing(unittest.TestCase):
 
         def run(argv, env, **kw):
             calls.append((argv, env))
-            return types.SimpleNamespace(returncode=rc, stdout=(argv[6] + "\n").encode() if rc == 0 else b"", stderr=b"")
+            return types.SimpleNamespace(returncode=rc, stdout=(argv[4] + "\n").encode() if rc == 0 else b"", stderr=b"")
         with tempfile.TemporaryDirectory() as tmp:
             try:
                 return signer.sign_plan(self.PLAN, self.UNSIGNED, vault, "jwt", self.PINNED, Path("/w/publish_image.py"),
@@ -590,8 +597,8 @@ class Signing(unittest.TestCase):
         self.assertEqual(out, [f"{r}@{d}" for r, d, _ in self.UNSIGNED])
         self.assertEqual(vault.assertion, {"role": "workbricks-c1-image-signer", "jwt": "jwt"})
         for (argv, env), (repo, digest, _) in zip(calls, self.UNSIGNED):
-            self.assertEqual(argv[1:7], ["-I", "-c", signer.LAUNCH, "/w/publish_image.py", "sign", f"{repo}@{digest}"])
-            self.assertEqual(argv[8:], [SHA, f"run={RUN}", "ref=refs/heads/main"])
+            self.assertEqual(argv[1:5], ["-I", "/w/publish_image.py", "sign", f"{repo}@{digest}"])
+            self.assertEqual(argv[6:], [SHA, f"run={RUN}", "ref=refs/heads/main"])
             self.assertEqual((env["VAULT_TOKEN"], env["PUBLISH_TRANSIT_KEY"]), ("s.tok", "workbricks-c1-image"))
             # P1's `sign` exits 2 without PUBLISH_REGISTRY and refuses a repository not directly under it.
             self.assertEqual(env["PUBLISH_REGISTRY"], "registry.chifor.me/workbricks")

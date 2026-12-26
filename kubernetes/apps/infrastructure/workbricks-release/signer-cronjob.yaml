@@ -16,8 +16,8 @@
 #   cosign  ghcr.io/sigstore/cosign/cosign:v3.1.3-dev (ghcr.io, mirrored by registry_zot: sigstore/cosign/cosign
 #           only). The -dev variant carries busybox, so the init container can copy the binary out; the signing
 #           container never runs that image's shell.
-# publish_image.py is NOT baked into an image: signer.py fetches it and the modules it loads at PIN's commit with the
-# reader's token and runs it only when each file's sha256 is PIN's (no image to build, publish or re-pin when the
+# publish_image.py is NOT baked into an image: signer.py fetches it alone at PIN's commit with the reader's token and
+# runs it, isolated (`python3 -I`), only when its sha256 is PIN's (no image to build, publish or re-pin when the
 # signing code moves).
 apiVersion: batch/v1
 kind: CronJob

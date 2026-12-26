@@ -15,8 +15,8 @@ workbricks-image-signer, and never builds or runs Workbricks code beyond the pin
      first-parent chain; it is the merge of a PR whose head is its second parent, merged by a review bot or the owner,
      whose head both review bots approved, by account id; each manifest's build_revision is the SHA; the registry
      serves each digest at its unit's repository. A refused run is reported and the next one is checked;
-  5. fetches publish_image.py and every module it loads at PIN's commit, refuses unless each file's sha256 is PIN's,
-     and refuses unless the fetched publish_image.py loads (LAUNCH);
+  5. fetches publish_image.py at PIN's commit, refuses unless its sha256 is PIN's, and refuses unless the fetched
+     publish_image.py loads, run isolated (`python3 -I <script>`, pinned_argv);
   6. logs in to OpenBao with the pod's projected token (role workbricks-c1-image-signer), refuses unless the token's
      use cap covers the run and the vault's public keys are the pinned ones, then runs
      `publish_image.py sign <repo>@<digest> <manifest file> <SHA> run=<id> ref=refs/heads/main` per unsigned unit;
@@ -94,30 +94,21 @@ VAULT_ROLE = "workbricks-c1-image-signer"
 # the role's token_num_uses (security/openbao/workbricks-c1-provision-job.yaml). Re-measure when PIN moves.
 USES_PER_UNIT = 5
 USES_FIXED = 3
-# The Workbricks code that signs: fetched at this commit and run only when each file's sha256 matches. A change is a
-# reviewed ailab change (and a re-measure of USES_PER_UNIT). TODO(unsuspend, before WIP comes off): the commit is
-# P1's head on the forge (workbricks #746, feat/publish-image-build-push-sign, 6fe6e8fe); the unsuspend PR swaps it
-# for #746's merge commit on main once that merges, re-reading the six sha256 there (docs/runbooks/workbricks-cell.md,
-# unsuspend condition 1). Only publish_image.py's hash moved from the earlier local head 56be2cb1.
-# The files are every module publish_image.py loads at that commit (measured with `python3 -X importtime` in the
-# signer's image): it imports guards/check_vulnerabilities.py, which imports advisory_snapshot.py, check_contracts.py
-# and owner_approval.py, and advisory_snapshot.py imports workspaces.py. Modules imported only inside functions the
-# `sign` path never calls are not fetched; the load check (LAUNCH) refuses a tree that misses a module.
+# The Workbricks code that signs: fetched at this commit and run only when its sha256 matches. A change is a reviewed
+# ailab change (and a re-measure of USES_PER_UNIT).
+# TODO(#754, before WIP comes off): PROVISIONAL. The commit and the sha256 are P1's head on the forge (workbricks
+# #754, feat/publish-image-signed-release, d5416aa3; #754 replaced #746); the unsuspend PR swaps the commit for #754's
+# merge commit on main once that merges and RE-READS publish_image.py's sha256 there (docs/runbooks/workbricks-cell.md,
+# unsuspend condition 1). Do not unsuspend on this value.
+# publish_image.py is the only file: since #754 its `sign` runs only isolated (sys.flags.isolated) and imports nothing
+# from the repository (scripts/guards joins the import path only where a Dockerfile is read, which `sign` never
+# does), so the signer fetches no other module and nothing beside the script is on the import path.
 PIN = {
-    "commit": "6fe6e8fe06507e2f3f3aa85275003b98f6fa112e",
+    "commit": "d5416aa304d889a9632dd86ba74ccaf0f4a83c70",  # TODO(#754): #754's merge commit
     "files": {
-        "scripts/publish_image.py": "b88acaeeca5789405f8c150368664c8368858929258c0669a2eeebcebc9630fc",
-        "scripts/guards/check_vulnerabilities.py": "4b3e317b479d0f79148a2498d6ae16c8c065e48eb7d832b608a66bb76b788a0d",
-        "scripts/advisory_snapshot.py": "3ac2d71a8e8783397af28050fa997f2e10aa99428d054772e8270fa72e245ee1",
-        "scripts/workspaces.py": "2bce4ffc4c10c3815761a0a380369af10155571e694d9069c83c901d30a5ffe2",
-        "scripts/guards/check_contracts.py": "58362a0bcddf0a5147a57bf334c92c86725c7e7b0a563156cd239af54d7ccfe3",
-        "scripts/guards/owner_approval.py": "2202af76b1f7773918f5c3ef88b0e52f7842f06cdbc818ece44858123156109f",
+        "scripts/publish_image.py": "a3d25e2028aad077e47af85edd3837ef9f4e1c169d3e9f94137c44508aac0d05",  # TODO(#754)
     },
 }
-# How the fetched publish_image.py runs: as `python3 <script>` would, with its own directory first on sys.path, but
-# isolated (-I: no working directory on sys.path, no PYTHON* variables, no user site directory).
-LAUNCH = ("import runpy, sys; sys.argv = sys.argv[1:]; sys.path.insert(0, sys.argv[0].rpartition('/')[0]); "
-          "runpy.run_path(sys.argv[0], run_name='__main__')")
 PREDICATE_TYPE = "urn:workbricks:build-manifest:v1"
 # Registry manifest types asked for: an image manifest, or an index or list (a multi-arch or provenance build).
 MANIFEST_TYPES = ("application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json",
@@ -498,13 +489,15 @@ def fetch_pinned(forge: Forge, dest: Path) -> Path:
 
 
 def pinned_argv(publish_image: Path, *args: str) -> list:
-    """The command line that runs the fetched publish_image.py with `args` (LAUNCH)."""
-    return [sys.executable, "-I", "-c", LAUNCH, str(publish_image), *args]
+    """The command line that runs the fetched publish_image.py with `args`: isolated (-I: neither the script's
+    directory nor the working directory on sys.path, no PYTHON* variables, no user site directory), which #754's
+    `sign` requires."""
+    return [sys.executable, "-I", str(publish_image), *args]
 
 
 def check_loads(publish_image: Path, env: dict, run=subprocess.run) -> None:
-    """Refused unless the fetched publish_image.py loads: run without arguments, it imports every module it needs and
-    prints its usage (exit 2). Checked before the vault login, so a tree that misses a module costs no token use."""
+    """Refused unless the fetched publish_image.py loads: run isolated without arguments, it imports what it needs and
+    prints its usage (exit 2). Checked before the vault login, so code that does not load costs no token use."""
     p = run(pinned_argv(publish_image), env=env, capture_output=True, timeout=BUDGET.timeout(LOAD_TIMEOUT))
     err = p.stderr.decode("utf-8", "replace")
     require(p.returncode == 2 and err.startswith("usage: "),
