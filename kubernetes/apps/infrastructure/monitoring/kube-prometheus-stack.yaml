@@ -177,6 +177,7 @@ spec:
         # chart's four defaults are restated first; only the last rule is ours. ONE difference from the chart:
         # InfoInhibitor does not mute HostNetworkChange. It fires for every namespace with an info alert and no
         # warning, so it would mute exactly the notice of a planned change on a quiet day.
+        # scripts/tests/test-alertmanager-config.py holds this rule as it stands here.
         inhibit_rules:
           - source_matchers: ['severity = "critical"']
             target_matchers: ['severity =~ "warning|info"']

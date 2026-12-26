@@ -4,9 +4,10 @@
 #
 # severity `info`, because nothing is wrong and nobody has to act. Every other info alert is dropped; this one has a
 # route of its own to the receiver `ntfy`, before the route that drops info, and InfoInhibitor does not mute it
-# (kube-prometheus-stack.yaml). alertmanager-routes.test.txt runs the routes through amtool;
-# scripts/tests/test_relay_agent_network_change_alert.py runs routes and inhibitions over the labels these rules
-# really give. A change of the name, of the severity or of the label set here is a change there.
+# (kube-prometheus-stack.yaml). alertmanager-routes.test.txt runs the routes through amtool, and
+# scripts/tests/test-alertmanager-config.py holds the exception in the inhibition. The programs that raise the alert come
+# later, and with them scripts/tests/test_relay_agent_network_change_alert.py, which runs routes and inhibitions over the
+# labels these rules really give. A change of the name, of the severity or of the label set here is a change there.
 #
 # Labels: `change_id` names one change and is the same before and after it; `phase` is `before` or `after`; `tier` is
 # `host` or `api`.

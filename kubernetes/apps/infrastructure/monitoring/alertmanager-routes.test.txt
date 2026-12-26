@@ -76,8 +76,9 @@ ntfy-low  alertname=SomethingWithoutSeverity
 
 # The one info alert that is delivered: the notice of a host network change (relay#1051), with the labels it
 # really carries (host-network-change-rules.test.yaml): from a host's textfile, and from kube-state-metrics for an SDN
-# apply. That InfoInhibitor does not mute it is in scripts/tests/test_relay_agent_network_change_alert.py (amtool
-# knows no inhibition).
+# apply. amtool knows no inhibition: that the InfoInhibitor rule leaves this name out is held by
+# scripts/tests/test-alertmanager-config.py; scripts/tests/test_relay_agent_network_change_alert.py, which runs the labels
+# through routes and inhibitions, comes with the programs that raise the alert.
 ntfy      alertname=HostNetworkChange severity=info phase=before tier=host change_id=ai-node3-v1-20261226T0100Z namespace=monitoring job=proxmox-node instance=192.168.0.4:9100
 ntfy      alertname=HostNetworkChange severity=info phase=after tier=host outcome=applied change_id=ai-node3-v1-20261226T0100Z namespace=monitoring job=proxmox-node instance=192.168.0.4:9100
 ntfy      alertname=HostNetworkChange severity=info phase=before tier=api change_id=sdn-plan-main-0123456789-20261226T0100Z namespace=relay-agent-vm

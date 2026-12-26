@@ -2,7 +2,7 @@
 # in-cluster Jobs that run a VM there enforce them themselves (kubernetes/apps/relay-agent-jobs/relay_agent_host_heat.py: they power their VM
 # off and record a stop that only a reviewed commit clears). These alerts watch the same four limits from outside, so
 # that somebody hears of them when no Job is alive to look, and whatever the heat comes from. They stop nothing.
-# scripts/tests/test_relay_agent_host_heat.py holds that both files use the same numbers.
+# scripts/tests/test_relay_agent_host_heat.py, which comes with those Jobs, holds that both files use the same numbers.
 #
 # Only ai-node3, by its name (node_uname_info): the limits were set for that host, and the NVMe one would fire on the
 # other two at their recorded working temperatures.

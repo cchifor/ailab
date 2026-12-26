@@ -7,6 +7,11 @@ edits a copy of the real kube-prometheus-stack.yaml into a form that YAML, and s
 from what the cutter checks, and asserts a non-zero exit with the expected reason. Each ACCEPT case is an edit
 the cutter must cut exactly. Any miss, or an edit whose anchor is no longer in the file, fails the gate.
 
+One check of the config itself is here too, because amtool knows no inhibition: InfoInhibitor must not mute
+HostNetworkChange, the one info alert that is delivered. Each MUTED case is an edit that check must see. What the
+committed routes and inhibitions make of the labels the alert really carries is
+scripts/tests/test_relay_agent_network_change_alert.py, which comes with the programs that raise it.
+
 Run: python3 scripts/tests/test-alertmanager-config.py
 """
 import os
@@ -103,6 +108,40 @@ ACCEPT = [
     ("a whitespace-only line deeper than the block", [after(GROUP_WAIT, " " * 14 + "\n")], [" " * 6]),
 ]
 
+# The rules of `inhibit_rules` that name InfoInhibitor, as they must stand in the cut config: the chart's two, the first
+# with one matcher more. Compared as text, so another spelling of the same rule is refused and not misread.
+EXCEPTION = ", 'alertname != \"HostNetworkChange\"'"
+INFO_RULE = ("          - source_matchers: ['alertname = \"InfoInhibitor\"']\n"
+             "            target_matchers: ['severity = \"info\"'" + EXCEPTION + "]\n"
+             "            equal: [namespace]\n")
+INFO_RULES = [[line.strip() for line in INFO_RULE.splitlines()],
+              ["- target_matchers: ['alertname = \"InfoInhibitor\"']"]]
+
+# (name, [(old, new)...]). The cutter cuts every one of them, and info_inhibition must object.
+MUTED = [
+    ("the chart's default target matcher restored", [(EXCEPTION, "")]),
+    ("the chart's default rule beside ours", [before(INFO_RULE, INFO_RULE.replace(EXCEPTION, ""))]),
+    ("the exception widened to a pattern", [(EXCEPTION, ", 'alertname !~ \"Host.+\"'")]),
+    ("the severity matcher dropped", [(INFO_RULE, INFO_RULE.replace("'severity = \"info\"', ", ""))]),
+    ("the inhibition gone", [(INFO_RULE, "")]),
+]
+
+
+def info_inhibition(config):
+    """What is wrong with the InfoInhibitor rules in CONFIG, the lines of a cut config; None when they are as pinned."""
+    rules = []
+    for line in config[config.index("inhibit_rules:") + 1:]:
+        text = line.strip()
+        if not text or text.startswith("#"):
+            continue
+        if not line.startswith("  "):
+            break
+        if line.startswith("  - "):
+            rules.append([])
+        rules[-1].append(text)
+    found = [rule for rule in rules if any("InfoInhibitor" in text for text in rule)]
+    return None if found == INFO_RULES else f"the rules that name InfoInhibitor are {found}"
+
 
 def apply(text, edits, name):
     for old, new in edits:
@@ -171,7 +210,21 @@ def main():
                 failed += 1
             else:
                 print(f"ok    accept: {name}")
-    total = len(REFUSE) + len(ACCEPT)
+        for name, edits in [("the file as it is", [])] + MUTED:
+            run, out, _ = cut(apply(base, edits, name), tmp)
+            problem = f"refused: {run.stderr.strip()[:200]}" if run.returncode != 0 else None
+            if not problem:
+                objection = info_inhibition(read_lines(out))
+                if edits and not objection:
+                    problem = "info_inhibition did not see it"
+                elif not edits:
+                    problem = objection
+            if problem:
+                print(f"FAIL  inhibit: {name}: {problem}")
+                failed += 1
+            else:
+                print(f"ok    inhibit: {name}")
+    total = len(REFUSE) + len(ACCEPT) + 1 + len(MUTED)
     if failed:
         sys.exit(f"test-alertmanager-config: {failed} of {total} cases failed")
     print(f"test-alertmanager-config: {total} cases passed")
