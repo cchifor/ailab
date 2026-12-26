@@ -80,14 +80,15 @@ registry_zot_scoped_push_users:
   # signatures (`sha256-<digest>.sig` tags) next to the signed images, from the workstation, and
   # nothing else. A LIST of exact repositories, not relay/**: the hub image and future Relay repos are
   # out of its reach. It is the UNION of every release line's set in scripts/relay-image-sign.py
-  # (SIGNED_REPOS_BY_LINE): v0.17's three, plus relay/worker-runtime-pi from v0.18.0. Never handed to
-  # CI; the password stays in SOPS.
+  # (SIGNED_REPOS_BY_LINE): v0.17's three, plus relay/worker-runtime-pi from v0.18.0, plus the guest
+  # artifact relay/vm-guest from v0.30.0 (relay#1051). Never handed to CI; the password stays in SOPS.
   - user: "relay-signer"
     repositories:
       - "relay/worker-runtime"
       - "relay/infrastructure-agent"
       - "relay/egress-proxy"
       - "relay/worker-runtime-pi"
+      - "relay/vm-guest"
 
 # Patterns where the shared `ci` user keeps read/create/update but LOSES delete. Relay release images
 # are signed (docs/runbooks/relay-image-signing.md), and the signature tags live next to them: with

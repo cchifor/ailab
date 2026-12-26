@@ -85,6 +85,15 @@ Which images a release signs is decided per release line (`v<major>.<minor>`) in
 | v0.27 | the same four as v0.18, in the same order |
 | v0.28 | the same four as v0.18, in the same order |
 | v0.29 | the same four as v0.18, in the same order |
+| v0.30 | the same four, then `relay/vm-guest` (last) |
+
+`relay/vm-guest` is the guest artifact of the VM-per-agent provider (relay#1051): what an agent VM image is built
+from. It is one OCI manifest and is signed like an image. It is in the table because the release's own fixed list
+holds it (relay `deploy/ci/publish-relay.py`, `SIGNED_REPOS`), and `plan` refuses an asset with another set: a v0.30
+release cut before relay publishes the artifact cannot be signed. **Before the first v0.30 release is signed, the
+operator reloads the registry with this scope (`just registry`).** The provider's other two images,
+`relay/vm-agent` and `relay/vm-agent-install`, are not released yet and get their own row with the release that
+holds them.
 
 The control-plane (hub) image is never signed. A tag whose line is not in the table is **refused** before any
 credential or network call. Lines are never inherited, so each new minor line is a reviewed decision. To add one,
@@ -175,7 +184,8 @@ Tests:
 ## Registry
 
 `relay-signer` (`registry_zot_scoped_push_users`) may read, create and update exactly the union of every line's
-images: `relay/worker-runtime`, `relay/infrastructure-agent`, `relay/egress-proxy` and `relay/worker-runtime-pi`.
+images: `relay/worker-runtime`, `relay/infrastructure-agent`, `relay/egress-proxy`, `relay/worker-runtime-pi`
+and `relay/vm-guest`.
 The shared `ci` user cannot delete under `relay/**`
 (`registry_zot_ci_no_delete_repositories`). It can still overwrite a tag, which makes verification fail closed
 but cannot forge a signature. Retention keeps every `relay/**` tag, signatures included
@@ -192,3 +202,5 @@ but cannot forge a signature. Retention keeps every `relay/**` tag, signatures i
 - 2026-12-03/04: v0.17.0 and v0.17.1 signed (receipts on #2124).
 - 2026-12-04: per-line image sets; v0.18 adds `relay/worker-runtime-pi`, last. The planner, the driver and
   `relay-signer`'s scope changed together; unlisted lines are refused.
+- 2026-12-26: v0.30 adds `relay/vm-guest`, last. Nothing of that line is released or signed yet, and the registry has
+  not been reloaded with the wider `relay-signer` list.
