@@ -305,8 +305,8 @@ for health. C5 is held: its ExternalSecret joins that unit in the unsuspend PR.
    does not decide that restart. It only turns a reload the same run cannot prove (`blocked`: a detached watch, a
    broken live config; or an htpasswd change it cannot prove) into that same restart instead of failing the play. So
    give the operator's 10-minute notice before ANY `just registry` run after #2688, and run it as ADR 0050 did, `just
-   registry -e registry_zot_config_allow_restart=true` (after #2693's recipe change: today's `registry` recipe takes
-   no arguments): pulls and pushes fail for about 43 s while zot rebuilds its metaDB. That first run is probably the
+   registry -e registry_zot_config_allow_restart=true` (the `registry` recipe passes its arguments on since
+   #2693): pulls and pushes fail for about 43 s while zot rebuilds its metaDB. That first run is probably the
    one for #2710 (relay/vm-guest), not one for this unit: whichever change it is for, it restarts zot and applies
    this entry too. The operator plans ONE run, with notice, after the owner's answer, and every registry change
    merged by then (#2685's `accessControl`, a reload on its own, and #2710's) goes in it: one restart applies them
@@ -445,8 +445,8 @@ The image signer reads `cchifor/workbricks` (release runs, their logs, the merge
 its own Gitea user, `workbricks-release-reader`: restricted, `read` on that one repository, a token with
 `read:repository` only, kept in OpenBao `af/workbricks/release/forge` field `token` (read only through C7).
 Gitea answers the branch-protection API to repository admins only, so this user cannot read the `main`
-rule; the signer PR settles where that check comes from. Steps, run once by the owner (steps 3 and 4 again to
-rotate):
+rule; the signer checks what `GET /repos/cchifor/workbricks/branches/main` says of it instead. Steps, run once by
+the owner (steps 3 and 4 again to rotate):
 
 ```bash
 K="kubectl --context admin@ai"; U=workbricks-release-reader
@@ -465,11 +465,13 @@ else echo "CREATE FAILED: stop; do not run steps 2 and 3"; fi
 [ "$CREATED" = 1 ] && scripts/gitea-owner-op.sh scripts/owner-ops/workbricks-release-reader.ops
 [ "$CREATED" = 1 ] && scripts/gitea-owner-op.sh scripts/owner-ops/workbricks-release-reader.ops --execute
 # 3. Its token, straight into OpenBao (an admin `bao` login): never printed, never in a file, and checked
-#    BEFORE anything is written, so a failed generation leaves the stored token as it was.
+#    BEFORE anything is written, so a failed generation leaves the stored token as it was. It needs CREATED=1:
+#    step 1 sets it on the first run; for a rotation, set it by hand only once check 1 of "Reusing an existing
+#    reader account" (below) holds for the account.
 W="put -cas=0"   # the first run: creates the document and refuses to replace one
 # W=patch        # a rotation: replaces the token field only
 set +x; NEW8=
-[ "$W" = patch ] || [ "$CREATED" = 1 ] || { echo "FIRST RUN WITHOUT STEP 1: stop"; false; } &&
+[ "$CREATED" = 1 ] || { echo "ACCOUNT NOT CONFIRMED (CREATED is not 1): stop"; false; } &&
 T=$(set -o pipefail; $K -n gitea exec "$GP" -c gitea -- gitea admin user generate-access-token --username "$U" \
   --token-name "wbrr-$(date -u +%Y%m%d%H%M%S)" --scopes read:repository --raw 2>/dev/null | tr -d '\r\n'); rc=$?
 if [ "$rc" -eq 0 ] && printf %s "$T" | grep -Eqx '[0-9a-f]{40}'; then
@@ -492,18 +494,27 @@ hdr() { printf 'Authorization: Basic %s\n' "$(printf '%s:%s' "$AU" "$AP" | base6
 hdr | curl -sf -H @- "$API/users/$U/tokens" | jq -r --arg n "$NEW8" '[length, .[0].token_last_eight == $n] | @tsv'  # 1 true
 unset AP OTP
 V=$(bao kv metadata get -mount=af -format=json workbricks/release/forge | jq .data.current_version)
-bao kv get -mount=af -version=$((V - 1)) -field=token workbricks/release/forge | sed '1s/^/Authorization: token /' |
-  curl -s -o /dev/null -w 'previous token: %{http_code}\n' -H @- "$API/repos/cchifor/workbricks"   # 401
+if [ "${V:-0}" -gt 1 ]; then   # at version 1, V - 1 is 0, which reads the LATEST token
+  bao kv get -mount=af -version=$((V - 1)) -field=token workbricks/release/forge | sed '1s/^/Authorization: token /' |
+    curl -s -o /dev/null -w 'previous token: %{http_code}\n' -H @- "$API/repos/cchifor/workbricks"   # 401
+else echo "NO PREVIOUS TOKEN CHECKED (current version: ${V:-not read}): right after a first run, wrong after a rotation"; fi
 ```
 
 Check: `GET /api/v1/repos/cchifor/workbricks` with that token answers 200, `GET /api/v1/repos/cchifor/ailab`
-answers 404, and a `PATCH` of the repository answers 403. To retire it, delete the collaborator, the user
-(`gitea admin user delete --username workbricks-release-reader`) and the KV document.
+answers 404, and a `PATCH` of the repository answers 403. To retire it, and only once check 1 below holds for the
+account, delete the collaborator, the user (`gitea admin user delete --username workbricks-release-reader`) and the
+KV document.
 
-**Reusing an existing reader account** (step 1 said CREATE FAILED because the name exists). Never reuse it until
-all of these hold, checked as an admin: the owner created it (the instance's audit or the owner's own record); it
-is restricted, not an admin, and its login is prohibited for password use (`gitea admin user list` and the admin
-UI); it has no repository access but `read` on `cchifor/workbricks` and no team (`GET /users/{u}/repos`, the org's
-teams); and it holds no token the owner can't account for (step 4's token list; revoke the rest). Only then set
-`CREATED=1` by hand in that shell and run steps 2 and 3. If any check fails, delete the account and start at
-step 1.
+**Reusing an existing reader account** (step 1 said CREATE FAILED because the name exists). It may be somebody
+else's account. Until check 1 holds, change nothing on it: no grant, no token, no revoke, no delete.
+
+1. **Whose it is.** The owner confirms, from the instance's audit or their own record, that this operation created
+   it as its reader. If nobody can confirm that, or it is somebody else's, stop and leave it as it is: escalate the
+   name conflict to the owner, or pick another reader name in a reviewed change (`U` above and the preset name it).
+2. **Its state**, checked as an admin after check 1: it is restricted and not an admin (`gitea admin user list` and
+   the admin UI); its sign-in is not disabled (Gitea would refuse its token too); it has no repository access but
+   `read` on `cchifor/workbricks` and no team (`GET /users/{u}/repos`, the org's teams); and it holds no token the
+   owner can't account for (step 4's token list; revoke the rest).
+
+When both hold, set `CREATED=1` by hand in that shell and run steps 2 and 3. If check 1 holds but check 2 does not,
+the owner may delete the account, once they confirm that nothing else uses it, and start at step 1.

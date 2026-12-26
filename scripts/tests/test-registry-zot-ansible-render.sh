@@ -19,14 +19,17 @@ VPY="$WORK/venv/bin/python"; [ -x "$VPY" ] || VPY="$WORK/venv/Scripts/python.exe
 "$VPY" -m pip install --quiet --disable-pip-version-check "ansible-core==$ANSIBLE_CORE" pyyaml
 ABIN="$(dirname "$VPY")"
 
-# The role's render-time assert that every exact accessControl pattern is longer than its `<prefix>/**` cover, taken
-# from tasks/main.yml by name so the play below runs the real task before it renders.
+# The role's render-time assert that every accessControl pattern is longer than its `<prefix>/**` cover, taken from
+# tasks/main.yml by name so the play below runs the real task before it renders. The role must run it before too.
 "$VPY" - "$REPO_ROOT" "$WORK/length-assert.yml" <<'PYX'
 import sys, yaml
 root, out = sys.argv[1:3]
 tasks = yaml.safe_load(open(f"{root}/ansible/roles/registry_zot/tasks/main.yml", encoding="utf-8"))
-task = [t for t in tasks if t.get("name") == "Every exact accessControl pattern is longer than each `<prefix>/**` pattern covering it"]
+names = [t.get("name") for t in tasks]
+task = [t for t in tasks if t.get("name") == "Every accessControl pattern is longer than each `<prefix>/**` pattern covering it"]
 assert len(task) == 1, "the length assert is missing from tasks/main.yml"
+assert names.index(task[0]["name"]) < names.index("Apply the zot config (render, verify, reload in place or restart)"), \
+    "the length assert runs after the zot config was applied"
 yaml.safe_dump(task, open(out, "w", encoding="utf-8"))
 PYX
 
@@ -122,20 +125,23 @@ assert t._effective_actions(acl, "x/nd/y", "x-ci") == {"read", "create", "update
 print("ansible cover render == jinja2 render (a covering user keeps its grant on an exact entry)")
 PYX
 
-# The length assert must refuse an exact pattern no longer than its cover: `x/ab` (4) under `x/**` (4) is a tie.
-"$VPY" - "$WORK/cover-vars.json" "$WORK/short-vars.json" <<'PYX'
+# The length assert must refuse a pattern no longer than its cover: `x/ab` (4) under `x/**` (4) is a tie, and the glob
+# `x/*` (3) is shorter, so `x/**` hides it. The cover render above has longer globs under `x/**`, which must pass.
+for short in 'x/ab' 'x/*'; do
+"$VPY" - "$WORK/cover-vars.json" "$WORK/short-vars.json" "$short" <<'PYX'
 import json, sys
 v = json.load(open(sys.argv[1], encoding="utf-8"))
-v["registry_zot_scoped_push_users"].append({"user": "x-short", "repositories": "x/ab"})
+v["registry_zot_scoped_push_users"].append({"user": "x-short", "repositories": sys.argv[3]})
 json.dump(v, open(sys.argv[2], "w", encoding="utf-8"))
 PYX
 if ANSIBLE_NOCOLOR=1 ANSIBLE_LOCALHOST_WARNING=0 ANSIBLE_INVENTORY_UNPARSED_WARNING=0 \
   "$ABIN/ansible-playbook" -i localhost, "$WORK/render.yml" -e "repo=$REPO_ROOT" -e "work=$WORK" -e "out=$WORK/short.json" \
   -e "@$WORK/short-vars.json" >"$WORK/play-short.log" 2>&1; then
-  echo "FAIL: the length assert passed an exact pattern (x/ab) no longer than its cover (x/**)" >&2; exit 1
+  echo "FAIL: the length assert passed a pattern ($short) no longer than its cover (x/**)" >&2; exit 1
 fi
-grep -q "An exact accessControl pattern under x/\*\* is not longer than it" "$WORK/play-short.log" \
+grep -q "An accessControl pattern under x/\*\* is not longer than it" "$WORK/play-short.log" \
   || { cat "$WORK/play-short.log" >&2; echo "FAIL: the short-pattern play failed, but not on the length assert" >&2; exit 1; }
 [ ! -e "$WORK/short.json" ] || { echo "FAIL: the template rendered despite the failed length assert" >&2; exit 1; }
-echo "length assert refuses x/ab under x/** before the render"
+echo "length assert refuses $short under x/** before the render"
+done
 echo "test-registry-zot-ansible-render: OK (ansible-core $ANSIBLE_CORE)"

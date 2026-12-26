@@ -339,11 +339,11 @@ class RegistryZotScopedPushAccessTest(unittest.TestCase):
                                      {"read", "create", "update"}, (pattern, q["user"]))
 
     def test_every_covered_entry_is_longer_than_its_cover(self):
-        # zot compares pattern LENGTHS: a covered exact entry no longer than its `<prefix>/**` cover is never
-        # used (shorter) or picked at random (equal), so its user's grant would vanish or flap.
+        # zot compares pattern LENGTHS: a covered entry no longer than its `<prefix>/**` cover is never used
+        # (shorter, as the glob `<prefix>/*` always is) or picked at random (equal), so its grants would vanish or flap.
         for pattern in self.repos:
             for cover in self.repos:
-                if _covered([cover], pattern):
+                if cover.endswith("/**") and pattern != cover and pattern.startswith(cover[:-2]):
                     self.assertGreater(len(pattern), len(cover), (pattern, cover))
 
     def test_a_covering_pattern_reaches_a_synthetic_exact_entry(self):
