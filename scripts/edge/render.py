@@ -85,6 +85,9 @@ COOKIELESS_DOMAINS = {"sandbox.chifor.me"}
 # own, the edge's own answers included. Workbricks rule 12: worker-src resolves to 'none' on every answer there, or App
 # script could register a root-scoped service worker from a policy-less document of its origin through a sibling frame.
 APP_POLICY = "default-src 'none'"
+# The second policy field of every answer there, whatever policy it has: a browser enforces every field, so this
+# holds worker-src at 'none' under an upstream policy that would allow workers, and never loosens one.
+WORKER_POLICY = "worker-src 'none'"
 # A smoke path: an origin-form target with no spaces or quotes.
 SMOKE_PATH_RE = re.compile(r"^/[A-Za-z0-9._~!$&'()*+,;=:@%/?-]*$")
 # Names whose edge is the tunnel and nothing else (plans/2026-12-14-specpulse-hosted-signin.md, D7): their only
@@ -861,13 +864,20 @@ def _error_log():
             "\t\t\tlog_append upstream_target {http.reverse_proxy.upstream.hostport}"]
 
 
+def _own_policies(indent, matcher=""):
+    """An answer the edge writes itself on an App host (rule 12): the default policy, set, and WORKER_POLICY added as a
+    second field. Immediate ops, in this order: the set would drop an earlier add."""
+    m = f"{matcher} " if matcher else ""
+    return [f'{indent}header {m}Content-Security-Policy "{APP_POLICY}"',
+            f'{indent}header {m}+Content-Security-Policy "{WORKER_POLICY}"']
+
+
 def _app_errors():
     """The error route of a site of App hosts, for every status: a failed request (reverse_proxy's 502, 503 or 504)
-    leaves through here, past every header op of the host's route, so this sets the policy again (rule 12) and drops
-    Server, answering the error's own status with that status as the body."""
-    return ["\thandle_errors {", "\t\troute {", *_error_log(), "\t\t\theader -Server",
-            f'\t\t\theader Content-Security-Policy "{APP_POLICY}"', '\t\t\trespond "{err.status_code}"', "\t\t}",
-            "\t}"]
+    leaves through here, past every header op of the host's route, so this sets both policy fields again (rule 12)
+    and drops Server, answering the error's own status with that status as the body."""
+    return ["\thandle_errors {", "\t\troute {", *_error_log(), "\t\t\theader -Server", *_own_policies("\t\t\t"),
+            '\t\t\trespond "{err.status_code}"', "\t\t}", "\t}"]
 
 
 def _answers(reg):
@@ -921,10 +931,17 @@ def _host_body(reg, name, listener, profile):
     if b.get("strip_cookies"):
         add("\t\t\t\theader -Set-Cookie")
         add("\t\t\t\theader -Clear-Site-Data")
-    # 0c. an App host: every answer leaves with a policy (rule 12). `?` sets it only on an answer that has none, and is
-    #     deferred, so it covers the 403 below and the router's answers, and the router's own policy is kept. A failed
-    #     request skips it: the site's error route (_app_errors) sets it there
+    # 0c. an App host: every answer leaves with a policy and worker-src 'none' (rule 12). Both deferred, so they cover
+    #     the 403 below and the router's answers: `?` sets the default only on an answer that has none, so the
+    #     router's own policy is kept, and `+` adds WORKER_POLICY beside whichever it has. The add comes first: the
+    #     last deferred op wraps the answer innermost and runs first, so the `?` still sees an answer without a
+    #     policy; and in one block the `?` would make the add conditional too. A failed request skips both: the
+    #     site's error route (_app_errors) sets them there
     if app_host(reg, name):
+        add("\t\t\t\theader {")
+        add(f'\t\t\t\t\t+Content-Security-Policy "{WORKER_POLICY}"')
+        add("\t\t\t\t\tdefer")
+        add("\t\t\t\t}")
         add(f'\t\t\t\theader ?Content-Security-Policy "{APP_POLICY}"')
     # 1. who may reach the host at all on this listener: admin surfaces (private hosts, Access-gated
     #    hosts still in the tunnel) the admin tier; other tunnel-mode hosts the LAN tier
@@ -1020,9 +1037,9 @@ def _direct_site(reg, address, pair, names, lan, admin, profile):
         o.append(f"\t\thandle @h_{_ident(name)} {{")
         o.extend(_host_body(reg, name, "direct", profile))
         o.append("\t\t}")
-    # a name the site does not serve: on the catch-all, also every App host's name until its zone's pair is active
-    o += ["\t\thandle {", f'\t\t\theader Content-Security-Policy "{APP_POLICY}"', "\t\t\trespond 404", "\t\t}",
-          "\t}", "}", ""]
+    # a name the site does not serve: on the catch-all, also every App host's name until its zone's pair is active, and
+    # every other name at or under the apps domain
+    o += ["\t\thandle {", *_own_policies("\t\t\t"), "\t\t\trespond 404", "\t\t}", "\t}", "}", ""]
     return o
 
 
@@ -1194,12 +1211,12 @@ def render(reg: dict, profile: dict | None = None) -> str:
     w("\timport edge_log")
     o.extend(_peer_matchers(lan, admin))
     w("\t@unknown_host not host " + " ".join(fqdn(reg, n) for n in names))
-    apps = [fqdn(reg, n) for n in names if app_host(reg, n)]
-    if apps:
-        w("\t@app_hosts host " + " ".join(apps))
+    # every name at or under the apps domain (app_host(): its base and any depth, as the :8443 fallbacks cover them;
+    # Caddy's host matcher takes one label per `*`), in any case, with or without the root's dot
+    domains = "|".join(re.escape(d) for d in sorted(COOKIELESS_DOMAINS))
+    w(f"\t@app_hosts vars_regexp {{http.request.host}} `(?i)^(.+\\.)?({domains})\\.?$`")
     w("\troute {")
-    if apps:  # an App host's 403 and 308 carry the policy too (rule 12)
-        w(f'\t\theader @app_hosts Content-Security-Policy "{APP_POLICY}"')
+    o.extend(_own_policies("\t\t", "@app_hosts"))  # an App host's 404, 403 and 308 carry both too (rule 12)
     w("\t\trespond @unknown_host 404")
     w("\t\trespond @not_lan 403")
     w("\t\tredir https://{host}{uri} 308")

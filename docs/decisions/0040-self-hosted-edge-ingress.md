@@ -240,15 +240,20 @@ own answers on `*.c1.sandbox.chifor.me` had no policy: the admin-tier 403, the e
 fails with, the 404 fallbacks, and the redirect listener's 403 and 308.
 
 **What.**
-- **The default policy.** An App host is any name at or under `sandbox.chifor.me` (`render.app_host`). Its route
-  starts with a deferred `header ?Content-Security-Policy "default-src 'none'"`. Every answer without a policy gets
-  one, the 403 included. The router's own policy passes as sent.
+- **Two policy fields.** An App host is any name at or under `sandbox.chifor.me` (`render.app_host`). Its route
+  starts with two deferred ops. The first adds `worker-src 'none'` as a field of its own to every answer
+  (`header +Content-Security-Policy`). The second sets `default-src 'none'` on an answer without a policy
+  (`header ?Content-Security-Policy`). Both cover the 403 too. The router's own policy passes unchanged, with
+  `worker-src 'none'` beside it. A browser enforces every policy field, so the second field holds `worker-src` at
+  `'none'` under any policy the router sends, `script-src 'self'` for one, and never loosens one. The add comes first
+  in the route because the last deferred op runs first: the `?` must see the answer before the add gives it a field.
 - **The error route.** A failed request skips the route's header ops. So a site of App hosts has an error route for
-  every status. It logs the failure as the other error routes do, drops `Server`, sets the policy, and answers with
-  the error's status, which is also the body.
-- **The fallback.** Every `:8443` site's fallback 404 carries the policy. The catch-all's fallback also answers the
-  Apps' names until their pair is active.
-- **The redirect listener** sets the policy on the App hosts' 403 and 308 (`@app_hosts`).
+  every status. It logs the failure as the other error routes do, drops `Server`, sets both fields, and answers
+  with the error's status, which is also the body.
+- **The fallback.** Every `:8443` site's fallback 404 carries both fields. The catch-all's fallback also answers the
+  Apps' names until their pair is active, and every other name under `sandbox.chifor.me`.
+- **The redirect listener** sets both fields on its 404, 403 and 308 for every name at or under `sandbox.chifor.me`,
+  its base and any depth (`@app_hosts`, a regexp built from the apps domain).
 - **The registry** keeps every App host in a zone at or under the apps domain, so its site holds App hosts only. It
   also refuses an `unavailable_page` on one. The renderer refuses a site that mixes App hosts with others.
 
