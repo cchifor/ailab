@@ -456,7 +456,5 @@ If a host is unreachable at any point: `pve-firewall stop` from its console. It 
   are the behavioural proof.
 - That writing `enable: 0` and the host options changes nothing on a running host. Step 3 of Apply
   is the proof, under the timer.
-- One cluster group holds port 53 to all three gateways, so the group alone does not stop a VM on
-  one host from naming another host's gateway on port 53. That address is private, so the outer
-  filter of S20e drops it (its hard-deny rule). For this one S25a row the outer filter is the only
-  layer.
+- One cluster group holds port 53 to all three gateways. Another host's gateway on port 53 is the
+  outer filter's row (S20e, its hard-deny rule for private addresses): S25a measures it there.
