@@ -700,6 +700,13 @@ class OfflineScript(unittest.TestCase):
         text = (ROOT / "scripts/tests/test-workbricks-signer-offline.sh").read_text(encoding="utf-8")
         self.assertEqual(re.findall(r"^SUBNET=.*$", text, re.M), ["SUBNET=${WB_OFFLINE_SUBNET:-10.251.151.0/24}"])
         self.assertEqual(re.findall(r"docker network create[^|]*", text), ['docker network create --subnet "$SUBNET" $NET >/dev/null '])
+        self.assertEqual(text.count("10.251.151"), 1, "no other line names an address on the default subnet")
+        self.assertIn('[[ $SUBNET =~ ^10\\.251\\.([0-9]{1,3})\\.0/24$ ]] && (( BASH_REMATCH[1] <= 255 )) ||\n'
+                      '  { echo "FAIL: WB_OFFLINE_SUBNET must be a 10.251.x.0/24, not $SUBNET"; exit 2; }', text)
+        # Every container and the network carry the octet: a run on another subnet leaves a .151 run alone.
+        self.assertEqual(re.findall(r"--name (\S+)", text), ["$LAB", "$ZOTC", "$BAOC", "$FW"])
+        self.assertIn("LAB=wb-offline-lab-$X NET=wb-offline-net-$X FW=wb-offline-fw-$X BAOC=wb-offline-bao-$X "
+                      "ZOTC=wb-offline-zot-$X\n", text)
 
 
 class Manifests(unittest.TestCase):
@@ -896,27 +903,51 @@ def _manifests(text: str) -> list[dict]:
     return [d for d in yaml.safe_load_all(text) if isinstance(d, dict)]
 
 
+def _has_kustomization(directory: Path) -> bool:
+    return any((directory / n).is_file() for n in manifest_paths._KUSTOMIZATION_FILENAMES)
+
+
+def _flux_generated(directory: Path, raw: list[Path], built: list[Path]) -> None:
+    """What Flux's generated kustomization for a directory without one holds: each manifest file, walking down, except
+    that a subdirectory with its own kustomization file is one resource, built with its transforms."""
+    for entry in sorted(directory.iterdir()):
+        if entry.is_dir() and _has_kustomization(entry):
+            built.append(entry)
+        elif entry.is_dir():
+            _flux_generated(entry, raw, built)
+        elif entry.suffix in (".yaml", ".yml", ".json"):
+            raw.append(entry)
+
+
 def build_units(root: Path, paths: list[str]) -> dict[str, list[dict]]:
-    """Each path's render. A path with a kustomization file is built as scripts/manifest-lint.sh builds it (its pinned
-    image, the tree mounted read-only), in one container; one without is read as Flux reads it: every manifest under it."""
-    out, built = {}, []
+    """Each path's render. A directory with a kustomization file is built as scripts/manifest-lint.sh builds it (its
+    pinned image, the tree mounted read-only), all in one container; one without is rendered as Flux renders it."""
+    root = root.resolve()
+    parts, built = {}, []
     for p in paths:
         target = (root / p).resolve()
-        if not target.is_relative_to(root.resolve()) or not target.is_dir():
+        if not target.is_relative_to(root) or not target.is_dir():
             raise AssertionError(f"unit path {p} is not a directory of this tree")
-        if any((target / n).is_file() for n in manifest_paths._KUSTOMIZATION_FILENAMES):
-            built.append(p)
+        raw, dirs = [], []
+        if _has_kustomization(target):
+            dirs.append(target)
         else:
-            out[p] = [d for f in sorted(target.rglob("*")) if f.is_file() and f.suffix in (".yaml", ".yml")
-                      for d in _manifests(f.read_text())]
-    if not built:
-        return out
+            _flux_generated(target, raw, dirs)
+        rels = [d.relative_to(root).as_posix() or "." for d in dirs]
+        built += [r for r in rels if r not in built]
+        parts[p] = ([d for f in raw for d in _manifests(f.read_text()) if "apiVersion" in d and "kind" in d], rels)
+    out = build_dirs(root, built) if built else {}
+    return {p: docs + [d for r in rels for d in out[r]] for p, (docs, rels) in parts.items()}
+
+
+def build_dirs(root: Path, built: list[str]) -> dict[str, list[dict]]:
+    out = {}
     if not shutil.which("docker"):
         raise AssertionError("docker is required: the held check scans the units as kustomize renders them")
     with tempfile.TemporaryDirectory() as tmp:
         r = subprocess.run(
             ["docker", "run", "--rm", "--network", "none", "--user", f"{os.getuid()}:{os.getgid()}",
-             "-v", f"{root.resolve()}:/work:ro", "-v", f"{tmp}:/out", "-w", "/work", "--entrypoint", "sh",
+             "-v", f"{root}:/work:ro", "-v", f"{tmp}:/out", "-w", "/work", "--entrypoint", "sh",
              kustomize_image(), "-c", 'set -e; i=0; for p; do i=$((i+1)); kustomize build "$p" >"/out/$i.yaml"; done',
              "sh", *built], capture_output=True, text=True, timeout=900)
         if r.returncode:
@@ -938,26 +969,31 @@ def render_units(root: Path = ROOT) -> dict[str, list[dict]]:
     sources = manifest_paths.declared_git_repositories(cluster_ai)
     with contextlib.redirect_stderr(io.StringIO()):
         todo = list(manifest_paths.discover_paths(cluster_ai))
-    todo += [d["spec"]["path"] for f in sorted((cluster_ai / "flux-system").glob("*.yaml")) for d in _manifests(f.read_text())
-             if str(d.get("apiVersion", "")).startswith("kustomize.toolkit.fluxcd.io/")]
+    seeds = [(f.relative_to(root).as_posix(), d) for f in sorted((cluster_ai / "flux-system").glob("*.yaml"))
+             for d in _manifests(f.read_text())]
+    todo += [p for where, d in seeds if (p := _local_unit_path(d, sources, where))]
     rendered: dict[str, list[dict]] = {}
     while todo:
         batch = sorted({_unit_key(p) for p in todo} - rendered.keys())
         todo = []
         rendered.update(build_units(root, batch))
-        for p in batch:
-            for d in rendered[p]:
-                if not str(d.get("apiVersion", "")).startswith("kustomize.toolkit.fluxcd.io/") or d.get("kind") != "Kustomization":
-                    continue
-                where = f"{p}: Kustomization {d['metadata'].get('name')}"
-                verdict, _, _ = manifest_paths._resolve_source(d, sources, where)
-                if verdict != "local":
-                    continue
-                used = [k for k in FLUX_TRANSFORMS if k in (d.get("spec") or {})]
-                if used:
-                    raise AssertionError(f"{where} transforms its render in Flux ({used}): the held check cannot follow that")
-                todo.append(d["spec"]["path"])
+        todo += [p for unit in batch for d in rendered[unit] if (p := _local_unit_path(d, sources, unit))]
     return rendered
+
+
+def _local_unit_path(d: dict, sources, where: str) -> str | None:
+    """A Flux Kustomization's path when it applies this repository (spec.path defaults to its root, as in Flux); a
+    unit that transforms its render in Flux fails."""
+    if not str(d.get("apiVersion", "")).startswith("kustomize.toolkit.fluxcd.io/") or d.get("kind") != "Kustomization":
+        return None
+    where = f"{where}: Kustomization {(d.get('metadata') or {}).get('name')}"
+    verdict, _, _ = manifest_paths._resolve_source(d, sources, where)
+    if verdict != "local":
+        return None
+    used = [k for k in FLUX_TRANSFORMS if k in (d.get("spec") or {})]
+    if used:
+        raise AssertionError(f"{where} transforms its render in Flux ({used}): the held check cannot follow that")
+    return (d.get("spec") or {}).get("path") or "./"
 
 
 def _parts(key) -> tuple:
@@ -978,18 +1014,10 @@ def reaches_copy(key) -> bool:
 
 def find_reaches_copy(find: dict) -> bool:
     """A dataFrom.find lists every key under its path (the store's root when none) and keeps the ones its name regexp
-    matches: it reaches the copy unless its path is elsewhere or its regexp matches no way of writing the copy's path."""
+    or tags match. It reaches the copy unless its path is elsewhere: whatever the regexp, since External Secrets
+    evaluates it with Go's regexp, which Python's re does not reproduce (POSIX classes, for one)."""
     path = _parts(find.get("path") or "")
-    if path[:len(REGISTRY_KEY)] != REGISTRY_KEY[:len(path)]:
-        return False
-    regexp = (find.get("name") or {}).get("regexp")
-    if regexp is None:
-        return True
-    names = ("/".join(REGISTRY_KEY[i:]) for i in range(len(REGISTRY_KEY)))
-    try:
-        return any(re.search(regexp, n) for n in (*names, "af/" + HELD_COPY, "af/data/" + HELD_COPY))
-    except re.error:
-        return True
+    return path[:len(REGISTRY_KEY)] == REGISTRY_KEY[:len(path)]
 
 
 def _objects(rendered: dict[str, list[dict]]):
@@ -1020,8 +1048,9 @@ def held_producers(rendered) -> list:
                 (d.get("spec") or {}).get("externalSecretName") if kind == "ClusterExternalSecret" else None) or name
             if made == HELD_SECRET:
                 found.append((unit, _ident(d)))
-        elif kind == "PushSecret":
+        elif kind in ("PushSecret", "ClusterPushSecret"):
             s = d.get("spec") or {}
+            s = (s.get("pushSecretSpec") or {}) if kind == "ClusterPushSecret" else s
             pushed = [((x.get("match") or {}).get("remoteRef") or {}).get("remoteKey") for x in s.get("data") or []]
             if ((s.get("selector") or {}).get("secret") or {}).get("name") == HELD_SECRET or any(
                     k and reaches_copy(k) for k in pushed):
@@ -1030,8 +1059,20 @@ def held_producers(rendered) -> list:
 
 
 def held_readers(rendered) -> list:
-    """External Secrets objects whose data or dataFrom (key, extract, find) reaches the copy, and encrypted ones the
-    check cannot read."""
+    """External Secrets objects whose data or dataFrom (key, extract, find) reaches the copy, or that take data from a
+    generator which may: one not rendered, a VaultDynamicSecret whose path reaches the copy, or a kind not known to
+    read nothing (only Password and UUID are)."""
+    generators = {_ident(d): d for _, d in _objects(rendered)
+                  if str(d.get("apiVersion", "")).startswith("generators.external-secrets.io/")}
+
+    def risky(ref, ns):
+        g = generators.get((ref.get("kind"), None if ref.get("kind") == "ClusterGenerator" else ns, ref.get("name")))
+        if g is None:
+            return True
+        kind = (g.get("spec") or {}).get("kind") if g["kind"] == "ClusterGenerator" else g["kind"]
+        if kind == "VaultDynamicSecret" and g["kind"] == "VaultDynamicSecret":
+            return reaches_copy((g.get("spec") or {}).get("path", ""))
+        return kind not in ("Password", "UUID")
     found = []
     for unit, d in _objects(rendered):
         if not str(d.get("apiVersion", "")).startswith(ESO) or d.get("kind") not in ("ExternalSecret", "ClusterExternalSecret"):
@@ -1039,7 +1080,10 @@ def held_readers(rendered) -> list:
         spec = _eso_spec(d)
         keys = [(x.get("remoteRef") or {}).get("key") for x in spec.get("data") or []]
         keys += [(x.get("extract") or {}).get("key") for x in spec.get("dataFrom") or []]
-        if "sops" in d or any(k is not None and reaches_copy(k) for k in keys) or any(
+        ns = (d.get("metadata") or {}).get("namespace")
+        generated = [x for x in [*(spec.get("data") or []), *(spec.get("dataFrom") or [])]
+                     if (ref := (x.get("sourceRef") or {}).get("generatorRef")) and risky(ref, ns)]
+        if generated or any(k is not None and reaches_copy(k) for k in keys) or any(
                 "find" in x and find_reaches_copy(x["find"] or {}) for x in spec.get("dataFrom") or []):
             found.append((unit, _ident(d)))
     return found
@@ -1048,7 +1092,18 @@ def held_readers(rendered) -> list:
 def copy_namers(rendered) -> list:
     """Objects other than the provision script whose render names the copy's path."""
     return [(unit, _ident(d)) for unit, d in _objects(rendered)
-            if _ident(d) != COPY_WRITER and HELD_COPY in json.dumps(d)]
+            if _ident(d) != COPY_WRITER and HELD_COPY in _squashed(json.dumps(d))]
+
+
+def _squashed(text: str) -> str:
+    return re.sub(r"/(?:\.?/)+", "/", text)
+
+
+def unreadable(rendered) -> list:
+    """SOPS-encrypted documents other than a plaintext-kind core Secret: Flux decrypts and applies them, the check
+    cannot read them (sops' default encrypts every value, apiVersion and kind included)."""
+    return [(unit, _ident(d)) for unit, d in _objects(rendered)
+            if "sops" in d and (d.get("apiVersion"), d.get("kind")) != ("v1", "Secret")]
 
 
 def _roles(node):
@@ -1063,10 +1118,9 @@ def _roles(node):
 
 
 def release_stores(rendered) -> list:
-    """SecretStores and ClusterSecretStores that log in with the workbricks-release-secrets role."""
-    return [(unit, _ident(d)) for unit, d in _objects(rendered)
-            if str(d.get("apiVersion", "")).startswith(ESO) and d.get("kind") in ("SecretStore", "ClusterSecretStore")
-            and RELEASE_ROLE in _roles((d.get("spec") or {}).get("provider"))]
+    """Rendered objects that log in with the workbricks-release-secrets role (a `role` field naming it, at any depth):
+    stores, and generators such as VaultDynamicSecret, which carry a vault provider of their own."""
+    return [(unit, _ident(d)) for unit, d in _objects(rendered) if RELEASE_ROLE in _roles(d.get("spec"))]
 
 class RegistryCredentialHeld(unittest.TestCase):
     """HELD until the unsuspend PR: merging PR (iii) must not put the zot user workbricks-ci's password (write on
@@ -1074,43 +1128,9 @@ class RegistryCredentialHeld(unittest.TestCase):
     already copies it to af/workbricks/release/registry, so any ExternalSecret for that copy would go Ready about a
     minute after merge. Only the forge ExternalSecret ships, and it waits for C6 (#2685's owner step).
 
-    The rendered checks scan what Flux applies, not the files: every local unit under kubernetes/apps/clusters/ai
-    (manifest-paths.py's, the bootstrap unit, and any unit a render declares), built by manifest-lint.sh's pinned
-    kustomize, so a namespace transformer, a replacement, a patch or a unit path outside kubernetes/ is seen as
-    applied. A unit whose Flux object transforms its render further (postBuild substitution, patches, components,
-    a name prefix or suffix) fails rather than being guessed at. NOT covered: the other repositories' units
-    (platform, trueswarm and the rest, which manifest-paths.py excludes), Helm charts, objects a controller or a Job
-    creates at run time (except by the copy's path appearing in their render), and a vault path spelled in a way
-    the path normalisation (empty and '.' segments, the 'af' mount, KV v2 'data') does not undo.
-
-    THE UNSUSPEND PR REMOVES THIS TEST OR FLIPS IT: it adds ExternalSecret workbricks-release-registry, and then
+    THE UNSUSPEND PR REMOVES THESE TESTS OR FLIPS THEM (this class and
+    RegistryCredentialHeldRendered): it adds ExternalSecret workbricks-release-registry, and then
     requires that one producer and nothing else."""
-
-    @classmethod
-    def setUpClass(cls):
-        cls.rendered = render_units()
-
-    def test_the_render_covers_every_unit_manifest_lint_builds(self):
-        with contextlib.redirect_stderr(io.StringIO()):
-            built = {_unit_key(p) for p in manifest_paths.discover_paths()}
-        self.assertLessEqual(built | {"kubernetes/apps/clusters/ai"}, self.rendered.keys())
-        self.assertIn(("SecretStore", "workbricks-release", "workbricks-release-store"),
-                      [_ident(d) for _, d in _objects(self.rendered)], "the scan is vacuous")
-
-    def test_no_rendered_object_makes_the_registry_secret(self):
-        self.assertEqual(held_producers(self.rendered), [])
-
-    def test_no_rendered_external_secret_reaches_the_registry_copy(self):
-        self.assertEqual(held_readers(self.rendered), [])
-
-    def test_only_the_provision_script_names_the_registry_copy_in_any_render(self):
-        self.assertEqual(copy_namers(self.rendered), [])
-        self.assertIn(COPY_WRITER, [_ident(d) for _, d in _objects(self.rendered) if HELD_COPY in json.dumps(d)])
-
-    def test_exactly_one_store_logs_in_as_release_secrets(self):
-        self.assertEqual(release_stores(self.rendered),
-                         [("kubernetes/apps/infrastructure/workbricks-release/credentials",
-                           ("SecretStore", "workbricks-release", "workbricks-release-store"))])
 
     def test_nothing_in_the_repo_makes_the_registry_secret(self):
         cron = RELEASE / "signer-cronjob.yaml"
@@ -1153,6 +1173,116 @@ class RegistryCredentialHeld(unittest.TestCase):
             return []
 
 
+class RegistryCredentialHeldRendered(unittest.TestCase):
+    """RegistryCredentialHeld on what Flux applies, not the files.
+
+    The rendered checks scan what Flux applies, not the files: every local unit under kubernetes/apps/clusters/ai
+    (manifest-paths.py's, the bootstrap unit, and any unit a render declares), built by manifest-lint.sh's pinned
+    kustomize, so a namespace transformer, a replacement, a patch or a unit path outside kubernetes/ is seen as
+    applied (a unit path without a kustomization file as Flux generates one). A unit whose Flux object transforms its render further (postBuild substitution, patches, components,
+    a name prefix or suffix) fails rather than being guessed at. NOT covered: the other repositories' units
+    (platform, trueswarm and the rest, which manifest-paths.py excludes), Helm charts, objects a controller or a Job
+    creates at run time (except by the copy's path appearing in their render), and a vault path spelled in a way
+    the path normalisation (empty and '.' segments, the 'af' mount, KV v2 'data') does not undo. A SOPS-encrypted
+    document other than a core Secret fails, as does any dataFrom.find whose path holds the copy, whatever its
+    regexp, and any generator."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.rendered = render_units()
+
+    def test_the_render_covers_every_unit_manifest_lint_builds(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            built = {_unit_key(p) for p in manifest_paths.discover_paths()}
+        self.assertLessEqual(built | {"kubernetes/apps/clusters/ai"}, self.rendered.keys())
+        self.assertIn(("SecretStore", "workbricks-release", "workbricks-release-store"),
+                      [_ident(d) for _, d in _objects(self.rendered)], "the scan is vacuous")
+
+    def test_no_rendered_object_makes_the_registry_secret(self):
+        self.assertEqual(held_producers(self.rendered), [])
+
+    def test_no_rendered_external_secret_reaches_the_registry_copy(self):
+        self.assertEqual(held_readers(self.rendered), [])
+
+    def test_only_the_provision_script_names_the_registry_copy_in_any_render(self):
+        self.assertEqual(copy_namers(self.rendered), [])
+        self.assertIn(COPY_WRITER, [_ident(d) for _, d in _objects(self.rendered) if HELD_COPY in json.dumps(d)])
+
+    def test_every_rendered_external_secrets_object_is_readable(self):
+        self.assertEqual(unreadable(self.rendered), [])
+
+    def test_exactly_one_store_logs_in_as_release_secrets(self):
+        self.assertEqual(release_stores(self.rendered),
+                         [("kubernetes/apps/infrastructure/workbricks-release/credentials",
+                           ("SecretStore", "workbricks-release", "workbricks-release-store"))])
+
+
+
+class HeldCheckCases(unittest.TestCase):
+    """The rendered checks on the shapes a review found them blind to."""
+
+    @staticmethod
+    def es(**spec):
+        return {"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecret",
+                "metadata": {"name": "x", "namespace": "workbricks-release"},
+                "spec": {"secretStoreRef": {"name": "workbricks-release-store", "kind": "SecretStore"}, **spec}}
+
+    def test_a_find_reaches_the_copy_whatever_its_regexp(self):
+        # Go's regexp matches this POSIX class against the copy's path; Python's re reads it otherwise.
+        for find in ({"name": {"regexp": "^[[:alpha:]/]+$"}}, {"path": "workbricks/release", "name": {"regexp": "^$"}},
+                     {"path": "workbricks", "tags": {"a": "b"}}, {}):
+            self.assertTrue(find_reaches_copy(find), find)
+        self.assertFalse(find_reaches_copy({"path": "workbricks/release/forge"}))
+        self.assertEqual(len(held_readers({"u": [self.es(dataFrom=[{"find": {"name": {"regexp": "^[[:alpha:]/]+$"}}}])]})), 1)
+
+    def test_a_generator_is_a_reader_and_its_role_counts(self):
+        gen = {"apiVersion": "generators.external-secrets.io/v1alpha1", "kind": "VaultDynamicSecret",
+               "metadata": {"name": "g", "namespace": "workbricks-release"},
+               "spec": {"path": "af/data/workbricks/release//registry", "method": "GET",
+                        "provider": {"auth": {"kubernetes": {"role": RELEASE_ROLE}}}}}
+        use = self.es(dataFrom=[{"sourceRef": {"generatorRef": {"kind": "VaultDynamicSecret", "name": "g"}}}])
+        rendered = {"u": [gen, use]}
+        self.assertEqual(held_readers(rendered), [("u", _ident(use))])
+        elsewhere = copy.deepcopy(gen)
+        elsewhere["spec"]["path"] = "af/data/relay/escrow"
+        self.assertEqual(held_readers({"u": [elsewhere, use]}), [], "a VaultDynamicSecret on another path reads no copy")
+        self.assertEqual(held_readers({"u": [use]}), [("u", _ident(use))], "an unrendered generator may read anything")
+        pw = {"apiVersion": "generators.external-secrets.io/v1alpha1", "kind": "Password",
+              "metadata": {"name": "g", "namespace": "workbricks-release"}, "spec": {"length": 32}}
+        by_pw = self.es(dataFrom=[{"sourceRef": {"generatorRef": {"kind": "Password", "name": "g"}}}])
+        self.assertEqual(held_readers({"u": [pw, by_pw]}), [], "a Password generator reads nothing")
+        self.assertEqual(release_stores(rendered), [("u", _ident(gen))])
+        self.assertEqual(copy_namers(rendered), [("u", _ident(gen))], "the doubled slash is undone")
+
+    def test_a_cluster_push_secret_to_the_copy_is_a_producer(self):
+        cps = {"apiVersion": "external-secrets.io/v1alpha1", "kind": "ClusterPushSecret", "metadata": {"name": "c"},
+               "spec": {"pushSecretSpec": {"data": [{"match": {"remoteRef": {"remoteKey": "af/workbricks/release/registry"}}}]}}}
+        self.assertEqual(held_producers({"u": [cps]}), [("u", _ident(cps))])
+
+    def test_an_encrypted_document_fails_unless_it_is_a_core_secret(self):
+        enc = {"apiVersion": "ENC[AES256_GCM,data:x]", "kind": "ENC[AES256_GCM,data:y]", "sops": {"age": []}}
+        secret = {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "s"}, "data": {"k": "ENC[...]"}, "sops": {}}
+        self.assertEqual(unreadable({"u": [enc, secret]}), [("u", _ident(enc))])
+
+    def test_a_flux_generated_unit_builds_a_nested_kustomization_with_its_transforms(self):
+        """A unit path without a kustomization file: its plain manifests are read, and a subdirectory with its own
+        kustomization file is built, so a replacement there that turns the forge key into the registry key is seen."""
+        with tempfile.TemporaryDirectory() as tmp:
+            held = Path(tmp, "held")
+            (held / "sub").mkdir(parents=True)
+            (held / "plain.yaml").write_text(yaml.safe_dump(self.es(target={"name": "plain"})))
+            (held / "sub" / "es.yaml").write_text(yaml.safe_dump_all([
+                {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "src"}, "data": {"part": "registry"}},
+                self.es(data=[{"secretKey": "p", "remoteRef": {"key": "workbricks/release/forge"}}])]))
+            (held / "sub" / "kustomization.yaml").write_text(yaml.safe_dump({
+                "resources": ["es.yaml"],
+                "replacements": [{"source": {"kind": "ConfigMap", "name": "src", "fieldPath": "data.part"},
+                                  "targets": [{"select": {"kind": "ExternalSecret"},
+                                               "fieldPaths": ["spec.data.0.remoteRef.key"],
+                                               "options": {"delimiter": "/", "index": 2}}]}]}))
+            rendered = build_units(Path(tmp), ["held"])
+        self.assertEqual(sorted(d["kind"] for d in rendered["held"]), ["ConfigMap", "ExternalSecret", "ExternalSecret"])
+        self.assertEqual(held_readers(rendered), [("held", ("ExternalSecret", "workbricks-release", "x"))])
 class _Redirecting(http.server.BaseHTTPRequestHandler):
     seen = []
 

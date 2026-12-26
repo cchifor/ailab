@@ -24,13 +24,17 @@ PY=$(image library/python)
 COSIGN_IMG=${COSIGN_IMAGE:-$(image sigstore/cosign/cosign | sed 's|^registry.chifor.me/|ghcr.io/|; s|:[^@]*@|@|')}
 ZOT=ghcr.io/project-zot/zot-linux-amd64:v2.1.24
 BAO=quay.io/openbao/openbao:2.6.6
-LAB=wb-offline-lab NET=wb-offline-net
 # A pinned subnet in 10.251.x.0/24, this repo's range for throwaway docker networks, never docker's default pool: on
 # a host whose pool is used up, docker takes 192.168.x.0/20, which overlaps the LAN (and so the registry at
-# 192.168.0.36). 151 is used by no other script here; WB_OFFLINE_SUBNET picks another /24 on a host where something
-# else already holds it.
+# 192.168.0.36). 151 is used by no other script here; WB_OFFLINE_SUBNET picks another 10.251.x.0/24 on a host where
+# something else already holds it. Nothing else here names an address: the containers share the lab's namespace.
 SUBNET=${WB_OFFLINE_SUBNET:-10.251.151.0/24}
-down() { docker rm -fv wb-offline-fw wb-offline-bao wb-offline-zot $LAB >/dev/null 2>&1; docker network rm $NET >/dev/null 2>&1; }
+[[ $SUBNET =~ ^10\.251\.([0-9]{1,3})\.0/24$ ]] && (( BASH_REMATCH[1] <= 255 )) ||
+  { echo "FAIL: WB_OFFLINE_SUBNET must be a 10.251.x.0/24, not $SUBNET"; exit 2; }
+# The names carry the subnet's third octet, so a run on another subnet never removes this script's run on .151.
+X=${BASH_REMATCH[1]}
+LAB=wb-offline-lab-$X NET=wb-offline-net-$X FW=wb-offline-fw-$X BAOC=wb-offline-bao-$X ZOTC=wb-offline-zot-$X
+down() { docker rm -fv $FW $BAOC $ZOTC $LAB >/dev/null 2>&1; docker network rm $NET >/dev/null 2>&1; }
 down; D=$(mktemp -d); mkdir -p "$D/bin" "$D/wb"
 trap 'down; rm -rf "$D"' EXIT
 docker pull -q "$COSIGN_IMG" >/dev/null && cid=$(docker create "$COSIGN_IMG") && docker cp -q "$cid:/ko-app/cosign" "$D/bin/cosign" \
@@ -85,10 +89,10 @@ chmod -R a+rX "$D"   # mktemp made it 0700; the lab runs as 65532
 docker network create --subnet "$SUBNET" $NET >/dev/null || { echo "FAIL: cannot create $NET on $SUBNET"; exit 1; }
 docker run -d --name $LAB --network $NET --tmpfs /work:uid=65532,gid=65532,mode=0700 -v "$D:/in:ro" \
   -v "$REL/signer.py:/signer/signer.py:ro" --entrypoint sleep "$PY" infinity >/dev/null
-docker run -d --name wb-offline-zot --network container:$LAB -v "$D/zot.json:/etc/zot/config.json:ro" "$ZOT" >/dev/null
-docker run -d --name wb-offline-bao --network container:$LAB --cap-add IPC_LOCK -e BAO_DEV_ROOT_TOKEN_ID=root "$BAO" >/dev/null
-docker run -d --name wb-offline-fw --network container:$LAB --cap-add NET_ADMIN --entrypoint sleep alpine:3.20 infinity >/dev/null
-fw() { docker exec wb-offline-fw "$@"; }
+docker run -d --name $ZOTC --network container:$LAB -v "$D/zot.json:/etc/zot/config.json:ro" "$ZOT" >/dev/null
+docker run -d --name $BAOC --network container:$LAB --cap-add IPC_LOCK -e BAO_DEV_ROOT_TOKEN_ID=root "$BAO" >/dev/null
+docker run -d --name $FW --network container:$LAB --cap-add NET_ADMIN --entrypoint sleep alpine:3.20 infinity >/dev/null
+fw() { docker exec $FW "$@"; }
 fw apk add -q iptables ip6tables >/dev/null || { echo "FAIL: no iptables in the sidecar"; exit 1; }
 fw iptables -A OUTPUT -d 127.0.0.11 -m owner --uid-owner 65532 -j ACCEPT   # the signer user's DNS queries
 fw iptables -A OUTPUT -o lo -j ACCEPT                                        # the registry and the vault
@@ -96,7 +100,7 @@ fw iptables -A OUTPUT -m owner --uid-owner 65532 -j DROP                     # t
 fw iptables -A OUTPUT -j DROP
 fw ip6tables -A OUTPUT -o lo -j ACCEPT && fw ip6tables -A OUTPUT -j DROP
 sleep 3
-bao() { docker exec -e BAO_ADDR=http://127.0.0.1:8200 -e BAO_TOKEN=root wb-offline-bao bao "$@"; }
+bao() { docker exec -e BAO_ADDR=http://127.0.0.1:8200 -e BAO_TOKEN=root $BAOC bao "$@"; }
 bao secrets enable transit >/dev/null && bao write -f transit/keys/workbricks-c1-image type=ecdsa-p256 >/dev/null
 bao read -format=json transit/keys/workbricks-c1-image | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["keys"]["1"]["public_key"])' \
   | docker exec -i -u 65532 $LAB sh -c 'cat > /work/k.pub'
