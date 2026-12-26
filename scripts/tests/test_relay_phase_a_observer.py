@@ -313,7 +313,8 @@ class Gate(unittest.TestCase):
                 clients.append(slow)
                 slow.connect(self.sock)
                 with self.gate.cond:
-                    self.assertTrue(self.gate.cond.wait_for(lambda: len(self.gate.refusals) == count, 20))
+                    # The first reader leaves after READ_S: a longer wait gives no more room.
+                    self.assertTrue(self.gate.cond.wait_for(lambda: len(self.gate.refusals) == count, self.G.READ_S))
             for _ in range(2):
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as excess:
                     excess.settimeout(3)

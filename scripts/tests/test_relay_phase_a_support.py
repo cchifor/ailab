@@ -308,6 +308,7 @@ class ReaderTests(unittest.TestCase):
         path=self.f.root/'router.db'
         expected=sqlite_read(path,NATIVE,{'epoch':'e','operation':'turn-pending','state':'complete','updatedAt':C.now_ms()})
         code=(SCRIPTS/'relay-phase-a/remote/router.js').read_bytes()
+        # Only a budget: nothing here checks router.js's deadline, and with 3 s it gives up (exit 4) on a busy runner.
         p=subprocess.run(['node','-',str(C.now_ms()+30000),'branch','default','key:'+KEY,
                           NATIVE['conversation'],NATIVE['branch']],input=code,capture_output=True,timeout=40,
                          env={'PATH':os.environ['PATH'],'ROUTER_DATABASE':str(path)})
@@ -343,6 +344,7 @@ class ReaderTests(unittest.TestCase):
             env = {'PATH':os.environ['PATH'], 'ROUTER_DATABASE':str(path),
                    'ROUTER_ADMIN_TOKEN':'synthetic-config-reader'}
             def invoke(*args):
+                # Only a budget, as in the test above.
                 p = subprocess.run(['node','-',str(C.now_ms()+30000),*args], input=source,
                                    capture_output=True, timeout=40, env=env)
                 self.assertEqual(p.returncode, 0, p.stderr)
