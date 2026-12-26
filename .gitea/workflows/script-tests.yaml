@@ -75,8 +75,8 @@ jobs:
           # inside phase A add up to 1140. --foreground keeps it in the process group of the step.
           alone="test_relay_candidate_journal test_relay_researcher_agent_pin test_pi_owner_finalization"
           slow="test_pi_owner_phase_a test_pi_owner_phase_b"
-          logs=$(mktemp -d) rest="" red=0 modules=0 tests=0
           files=$(ls -S scripts/tests/test_*.py)  # the biggest first, so that none of them is the last to begin
+          logs=$(mktemp -d) rest="" red=0 modules=0 tests=0
           for file in $files; do
             module=$(basename "$file" .py) modules=$((modules + 1))
             case " $alone $slow " in *" $module "*) ;; *) rest="$rest $module" ;; esac

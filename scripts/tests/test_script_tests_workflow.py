@@ -106,6 +106,7 @@ class Step(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 os.killpg(done.pid, signal.SIGKILL)  # with every module that still runs
                 raise
+        self.assertEqual(list((self.checkout / "tmp").iterdir()), [], "nothing is left behind")
         return done.returncode, out
 
     def test_every_module_runs_once_and_is_counted(self):
@@ -114,7 +115,6 @@ class Step(unittest.TestCase):
         self.module("test_skipped", SKIPPED)
         code, out = self.run_step()
         self.assertEqual(code, 0, out)
-        self.assertEqual(list((self.checkout / "tmp").iterdir()), [], "nothing is left behind")
         modules = sorted(path.stem for path in (self.checkout / "scripts/tests").glob("test_*.py"))
         self.assertEqual(sorted(re.findall(r"(?m)^ok (\S+) \d+s$", out)), modules, "one line for each, with its time")
         tests = len(named("alone")) + 2 * len(named("slow")) + 2 * 8
