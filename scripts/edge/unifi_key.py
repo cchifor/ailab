@@ -35,6 +35,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import warnings
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 KUBE_CONTEXT = "admin@ai"
@@ -175,17 +176,22 @@ def request(ip: str, method: str, path: str, token: str | None = None, body=None
         return status, None
 
 
+def _hide(text: str, values) -> str:
+    """`text` with each value taken out, as it came and with its whitespace collapsed, the longest form first: a
+    value inside another, taken out first, would leave the rest of the longer one in the text."""
+    forms = {form for value in values if isinstance(value, str) for form in (value, " ".join(value.split()))}
+    for form in sorted(forms - {""}, key=len, reverse=True):
+        text = text.replace(form, "<value>")
+    return text
+
+
 def _errors(payload, hide=()) -> str:
-    """OpenBao's error text on one bounded line. Each value in `hide` is taken out first, as it came and with its
-    whitespace collapsed, BEFORE _scrub() collapses and cuts the text, so no form or prefix of it is left."""
+    """OpenBao's error text on one bounded line. Each value in `hide` is taken out first (_hide()), BEFORE
+    _scrub() collapses and cuts the text, so no form or prefix of it is left."""
     errors = payload.get("errors") if isinstance(payload, dict) else None
     if not (isinstance(errors, list) and errors):
         return "no error text"
-    text = "; ".join(map(str, errors))
-    for value in hide:
-        for form in {value, " ".join(value.split())} - {""}:
-            text = text.replace(form, "<value>")
-    return _scrub(text)
+    return _scrub(_hide("; ".join(map(str, errors)), hide))
 
 
 def _document(payload):
@@ -262,13 +268,18 @@ def passphrase_invalid(value) -> str | None:
 
 
 def passphrase_field(document: dict, field: str | None = None) -> str:
-    """The field put_guest_wifi() writes: `field`, which must exist, else the one field whose name holds one of
-    PASSPHRASE_NAMES. Errors name fields, never values."""
+    """The field put_guest_wifi() writes: `field`, which must exist and be passphrase-like, else the one field
+    whose name holds one of PASSPHRASE_NAMES. --field only picks among passphrase-like fields: the secret never
+    lands in a field such as `ssid`, which readers of the document treat as plain. Errors name fields, never
+    values."""
     names = sorted(document)
     if field is not None:
         if field not in document:  # the name given is not repeated: a passphrase put there by mistake stays unshown
             raise UnifiKeyError(f"{WIFI_PATH} has no field of the name given with --field, and none is created; "
                                 f"its fields: {names}")
+        if not any(p in field.lower() for p in PASSPHRASE_NAMES):
+            raise UnifiKeyError(f"--field names {field}, whose name holds none of {list(PASSPHRASE_NAMES)}: it picks "
+                                f"only among passphrase-like fields, so nothing is written; its fields: {names}")
         return field
     found = [n for n in names if any(p in n.lower() for p in PASSPHRASE_NAMES)]
     if len(found) != 1:
@@ -277,16 +288,36 @@ def passphrase_field(document: dict, field: str | None = None) -> str:
     return found[0]
 
 
-def _guest_document(ip: str, token: str, hide=()):
+def _not_found(payload) -> str:
+    """What a 404 on the guest document means. KV v2 answers 404 for a document that is not there, and also for one
+    whose current version is soft-deleted or destroyed, with that version's metadata."""
+    data = payload.get("data") if isinstance(payload, dict) else None
+    meta = data.get("metadata") if isinstance(data, dict) else None
+    if isinstance(meta, dict):
+        version = meta.get("version") if isinstance(meta.get("version"), int) else "N"
+        if meta.get("destroyed") is True:
+            return (f"its current version {version} is destroyed: the owner writes the document again with their own "
+                    "login")
+        if meta.get("deletion_time"):
+            return (f"its current version {version} is deleted, not gone: the owner undeletes it with their own login "
+                    f"(bao kv undelete -mount=af -versions={version} estate/unifi-guest-wifi); this login cannot")
+    return ("the document is gone, after a vault wipe: the owner re-creates it once with their own login; this login "
+            "cannot create it")
+
+
+def _guest_document(ip: str, token: str, hide=(), hints=True):
     """(fields, version) of the guest Wi-Fi document. A 403 is what the login gets before the provision Job has
-    given the role home-net-unifi-guest-wifi; a 404, that the document is gone (after a vault wipe)."""
+    given the role home-net-unifi-guest-wifi; a 404, a document gone or a current version deleted (_not_found()).
+    `hints` False: no such reading, for a read after a write, where neither applies."""
     status, payload = request(ip, "GET", WIFI_PATH, token=token)
     document, version = _document(payload), _version(payload)
     if status != 200 or document is None or version is None:
-        hint = {403: " (has the provision Job run since home-net-unifi-guest-wifi merged? Until it has, the login "
-                     "carries home-net-unifi-read alone)",
-                404: " (the document is gone, after a vault wipe: the owner re-creates it once with their own "
-                     "login; this login cannot create it)"}.get(status, "")
+        hint = ""
+        if hints and status == 403:
+            hint = (" (has the provision Job run since home-net-unifi-guest-wifi merged? Until it has, the login "
+                    "carries home-net-unifi-read alone)")
+        elif hints and status == 404:
+            hint = f" ({_not_found(payload)})"
         raise UnifiKeyError(f"GET {WIFI_PATH} answered {status}: {_errors(payload, hide)}{hint}")
     return document, version
 
@@ -330,7 +361,11 @@ def put_guest_wifi(passphrase: str | None, field: str | None = None, dry_run: bo
             raise UnifiKeyError(f"POST {WIFI_PATH} as a check-and-set on version {version} answered 200 without "
                                 f"version {version + 1}: whether it wrote is not known; run put-guest-wifi --dry-run "
                                 "to see the document's version")
-        after, after_version = _guest_document(ip, token, hidden)
+        try:
+            after, after_version = _guest_document(ip, token, hidden, hints=False)
+        except UnifiKeyError as e:
+            raise UnifiKeyError(f"the write landed as version {version + 1} (OpenBao answered 200 with it); only the "
+                                f"read-back failed, so the stored value is not compared: {e}") from None
         others = sorted(n for n in wanted if n != name)
         if after_version != version + 1 or after != wanted:
             raise UnifiKeyError(f"{WIFI_PATH} does not read back as written: version {after_version} (wanted "
@@ -340,11 +375,7 @@ def put_guest_wifi(passphrase: str | None, field: str | None = None, dry_run: bo
               f"{others} are unchanged (compared, not shown)", file=out)
         return "written"
     except UnifiKeyError as e:  # a second pass over the whole text: login and transport errors included
-        text = str(e)
-        for value in hidden:
-            for form in {value, " ".join(value.split())} - {""}:
-                text = text.replace(form, "<value>")
-        raise UnifiKeyError(text) from None
+        raise UnifiKeyError(_hide(str(e), hidden)) from None
 
 
 def _is_terminal(stdin) -> bool:
@@ -370,7 +401,15 @@ def read_passphrase(stdin=None) -> str:
     fails put_guest_wifi()'s check."""
     stdin = stdin or sys.stdin
     if _is_terminal(stdin):
-        return getpass.getpass("guest Wi-Fi passphrase (not echoed): ")
+        # getpass falls back to a read WITH echo, warning GetPassWarning first, when it cannot turn echo off: that
+        # warning is made an error here, so it stops the command before the read.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            try:
+                return getpass.getpass("guest Wi-Fi passphrase (not echoed): ")
+            except getpass.GetPassWarning:
+                raise UnifiKeyError("the prompt cannot turn echo off here, so nothing was read: pass the passphrase "
+                                    "on stdin instead") from None
     text = stdin.read(1024)
     if text.endswith("\n"):
         text = text[:-1]
@@ -390,13 +429,13 @@ def _probe(ip: str, token: str, report, out):
     if document is not None:
         print(f"     {FIELD}: {_shape(document)}", file=out)
     # The guest Wi-Fi document: readable, its field NAMES shown. Its update is not tried: that would change it. A
-    # 404 is a read the policy allowed (a refused one is 403) of a document that is gone, after a vault wipe: the
-    # login is fine, and the runbook says how the document comes back.
+    # 404 is a read the policy allowed (a refused one is 403) of a document that is gone, after a vault wipe, or
+    # whose current version is deleted or destroyed (_not_found()): the login is fine, and the runbook says how the
+    # document comes back.
     status, payload = request(ip, "GET", WIFI_PATH, token=token)
     wifi = _document(payload)
     if status == 404:
-        report(True, f"GET {WIFI_PATH}: 404, the document is gone (a refused read would be 403)")
-        print("     the owner re-creates it once with their own login, then put-guest-wifi keeps it current", file=out)
+        report(True, f"GET {WIFI_PATH}: 404, {_not_found(payload)} (a refused read would be 403)")
     else:
         report(status == 200 and wifi is not None and _version(payload) is not None,
                f"GET {WIFI_PATH}: {status}, fields {sorted(wifi) if wifi is not None else None}")
@@ -484,8 +523,8 @@ def main(argv=None) -> int:
     run.add_argument("command", nargs=argparse.REMAINDER, help="-- CMD [ARGS...]")
     put = sub.add_parser("put-guest-wifi", help="store the guest Wi-Fi passphrase, from stdin (one line) or a "
                                                 "prompt that does not echo, in af/estate/unifi-guest-wifi")
-    put.add_argument("--field", help="the field to write, which must exist (default: the one field whose name "
-                                     "holds passphrase, password or psk)")
+    put.add_argument("--field", help="the field to write, among the passphrase-like ones; it must exist and its "
+                                     "name hold passphrase, password or psk (default: the one such field)")
     put.add_argument("--dry-run", action="store_true",
                      help="show the field names and the field that would be written; read no passphrase, write nothing")
     args = ap.parse_args(argv)

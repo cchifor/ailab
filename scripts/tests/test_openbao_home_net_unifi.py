@@ -7,6 +7,7 @@ test-home-net-unifi-provision.sh.
     python3 -m unittest scripts.tests.test_openbao_home_net_unifi
 """
 import contextlib
+import getpass
 import http.client
 import inspect
 import io
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
 from unittest import mock
 
 import yaml
@@ -296,6 +298,8 @@ class FakeBao:
         self.readback = None  # what a read after a write returns instead of the stored document
         self.readback_version = None  # the version a read after a write reports instead of the stored one
         self.wifi_read_payload = None  # a 200 read answer to return as it is
+        self.wifi_read_error = {"errors": ["permission denied"]}  # the answer to a read that is not 200
+        self.readback_status = None  # the status of a read after a write, instead of 200
         self.writes = []
         self.minted, self.written = [], []
 
@@ -314,7 +318,9 @@ class FakeBao:
             return 200, {"data": {"data": dict(self.document), "metadata": {"version": 1}}}
         if (method, path) == ("GET", unifi_key.WIFI_PATH):
             if self.wifi_read_status != 200:
-                return self.wifi_read_status, {"errors": ["permission denied"]}
+                return self.wifi_read_status, self.wifi_read_error
+            if self.readback_status is not None and self.writes:
+                return self.readback_status, {"errors": ["internal error"]}
             if self.wifi_read_payload is not None:
                 return 200, self.wifi_read_payload
             document = self.readback if self.readback is not None and self.writes else self.wifi
@@ -733,7 +739,10 @@ class GuestWifi(unittest.TestCase):
                 ("none", lambda f: f.wifi.pop("passphrase"), None, REFUSES, "0 passphrase-like fields"),
                 ("a named field that is absent", lambda f: None, "guest_key", REFUSES,
                  "has no field of the name given with --field"),
-                ("a named field that is not passphrase-like", lambda f: None, "ssid", WRITES, "ssid")):
+                ("a named field that is not passphrase-like", lambda f: None, "ssid", REFUSES,
+                 "holds none of ['passphrase', 'password', 'psk']"),
+                ("a passphrase-like field named in another case", lambda f: None, "PassPhrase", REFUSES,
+                 "has no field of the name given with --field")):
             with self.subTest(name):
                 fake = FakeBao()
                 change(fake)
@@ -851,6 +860,87 @@ class GuestWifi(unittest.TestCase):
                 for value in (passphrase, OLD_PSK):
                     for form in (value, " ".join(value.split()), value[:6]):
                         self.assertNotIn(form, text, form)
+
+    def test_a_value_inside_another_is_taken_out_whole(self):
+        """Values leave an error text longest first. A new passphrase inside the old one, taken out first, would
+        turn the old one into `<value>` plus its rest, which then matches nothing and stays (reviewer-claude)."""
+        text = unifi_key._errors({"errors": ["old guestpass2026tail new guestpass"]},
+                                 hide=("guestpass", "guestpass2026tail"))
+        self.assertNotIn("2026tail", text)
+        self.assertNotIn("guestpass", text)
+        old = NEW_PSK + "2026tail"
+        fake = FakeBao()
+        fake.wifi = dict(WIFI, passphrase=old)
+        fake.wifi_write_answer = (400, {"errors": [f"cannot store {NEW_PSK} over {old}"]})
+        result, out, _ = put(fake)
+        self.assertIsInstance(result, unifi_key.UnifiKeyError)
+        self.assertNotIn("2026tail", str(result))
+        no_credential(self, str(result), out)
+
+    def test_a_failed_read_back_after_the_write_says_the_write_landed(self):
+        """By the read-back the write is confirmed (200 with version + 1). A read that then fails must say that the
+        new value is stored and only its comparison failed, without the hints meant for a read before any write."""
+        for status in (403, 404, 500):
+            with self.subTest(status=status):
+                fake = FakeBao()
+                fake.readback_status = status
+                result, out, _ = put(fake)
+                self.assertIsInstance(result, unifi_key.UnifiKeyError)
+                self.assertIn("the write landed as version 4", str(result))
+                self.assertIn("only the read-back failed", str(result))
+                self.assertNotIn("provision Job", str(result))
+                self.assertNotIn("re-creates", str(result))
+                self.assertEqual(sent(fake), [LOGIN, READ, WRITE, READ])
+                self.assertEqual(fake.wifi_version, 4)
+                no_credential(self, str(result), out)
+
+    def test_a_deleted_or_destroyed_version_is_told_apart_from_a_gone_document(self):
+        """KV v2 answers 404 for a document that is not there, and also for one whose current version is
+        soft-deleted or destroyed, with that version's metadata. A deleted version is undeleted by the owner, not
+        re-created; a destroyed one is written again by the owner (reviewer-codex)."""
+        meta = {"version": 3, "created_time": "2026-12-25T13:00:00Z", "custom_metadata": None}
+        gone_at = dict(meta, deletion_time="2026-12-26T21:00:00Z", destroyed=False)
+        deleted = {"errors": [], "data": {"data": None, "metadata": gone_at}}
+        destroyed = {"errors": [], "data": {"data": None, "metadata": dict(meta, deletion_time="", destroyed=True)}}
+        for name, answer, wanted, unwanted in (
+                ("deleted", deleted, "version 3 is deleted, not gone", "re-creates"),
+                ("destroyed", destroyed, "version 3 is destroyed", "undelete"),
+                ("gone", {"errors": []}, "the owner re-creates it once", "undelete")):
+            with self.subTest(name):
+                fake = FakeBao()
+                fake.wifi_read_status, fake.wifi_read_error = 404, answer
+                result, out, _ = put(fake)
+                self.assertIn(wanted, str(result))
+                self.assertNotIn(unwanted, str(result))
+                self.assertEqual(sent(fake), [LOGIN, READ])
+                fake, out = FakeBao(), io.StringIO()
+                fake.wifi_read_status, fake.wifi_read_error = 404, answer
+                with openbao(fake):
+                    self.assertEqual(unifi_key.check(out), 0, out.getvalue())
+                self.assertIn(f"ok   GET {unifi_key.WIFI_PATH}: 404, ", out.getvalue())
+                self.assertIn(wanted, out.getvalue())
+                self.assertNotIn(unwanted, out.getvalue())
+        # The deleted case names the owner's command, with the version from the answer.
+        fake = FakeBao()
+        fake.wifi_read_status, fake.wifi_read_error = 404, deleted
+        result, _, _ = put(fake)
+        self.assertIn("bao kv undelete -mount=af -versions=3 estate/unifi-guest-wifi", str(result))
+
+    def test_a_prompt_that_would_echo_is_refused_before_any_input(self):
+        """getpass falls back to an echoing read, with a GetPassWarning, when it cannot turn echo off. That warning
+        must stop the command before anything is read or any vault call is made (reviewer-codex)."""
+        def echoing(prompt):
+            warnings.warn("Can not control echo on the terminal.", getpass.GetPassWarning)
+            return NEW_PSK
+
+        fake, err = FakeBao(), io.StringIO()
+        with openbao(fake), mock.patch.object(unifi_key, "_is_terminal", return_value=True), \
+                mock.patch.object(unifi_key.getpass, "getpass", side_effect=echoing), \
+                contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(unifi_key.main(["put-guest-wifi"]), 1)
+        self.assertIn("cannot turn echo off", err.getvalue())
+        self.assertEqual(fake.calls, [])
+        no_credential(self, err.getvalue())
 
     def test_a_read_back_that_differs_is_an_error(self):
         for name, readback in (("another field changed", dict(WIFI, passphrase=NEW_PSK, vlan="61")),
@@ -991,7 +1081,8 @@ class Gateway(unittest.TestCase):
         text = RUNBOOK.read_text(encoding="utf-8")
         section = text.split("## The UniFi key from the workstation (scoped login)")[1].split("\n## ")[0]
         for part in ("put-guest-wifi --dry-run", "**check-and-set on the version it read**", "`--field NAME`",
-                     "never from argv", "`home-net-unifi-guest-wifi`", "cannot create it", "`check` fails until then"):
+                     "never from argv", "`home-net-unifi-guest-wifi`", "cannot create it", "`check` fails until then",
+                     "only among passphrase-like fields", "soft-deleted", "bao kv undelete"):
             self.assertIn(part, section)
         # The layout table names the entry and its fields, names only, and says it is a copy that is not seeded.
         row = re.search(r"(?m)^\| `af/estate/unifi-guest-wifi` \| `ssid`, `network`, `vlan`, `passphrase` \|.*$", text)
@@ -1002,6 +1093,11 @@ class Gateway(unittest.TestCase):
         estate = next(d for d in docs if d and d.get("kind") == "ConfigMap")["data"]["provision.sh"]
         self.assertNotIn("unifi-guest-wifi", estate)
         self.assertEqual(unifi_key.PASSPHRASE_NAMES, ("passphrase", "password", "psk"))
+
+    def test_the_recovery_runbook_names_the_job_by_its_file(self):
+        text = (ROOT / "docs/runbooks/openbao-recovery.md").read_text(encoding="utf-8")
+        self.assertNotRegex(text, r"`openbao-home-net-unifi-provision` Job")
+        self.assertIn("home-net-unifi-provision-job.yaml", text)
 
     def test_the_runbook_shows_the_same_login(self):
         text = RUNBOOK.read_text(encoding="utf-8")
