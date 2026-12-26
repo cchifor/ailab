@@ -12,8 +12,12 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
+
+if os.name != "nt":
+    import pty
 
 import yaml
 
@@ -48,11 +52,19 @@ WAITS = CASE + """    def test_one(self):
             self.assertLess(time.monotonic(), end, "nothing took the place of the module that failed")
             time.sleep(0.01)
 """
+INNER = CASE + "    def test_one(self):\n        os.write(2, b'\\nRan 9 tests in 0.001s\\n\\nOK\\n')\n"
+HANGS = CASE.replace("signal, ", "signal, subprocess, ") + """    def test_one(self):
+        child = subprocess.Popen(["sleep", "100"])
+        pathlib.Path("begun").write_text("%d %d" % (os.getpid(), child.pid))
+        pathlib.Path("begun").rename("running")
+        time.sleep(100)
+"""
 RED = {  # what a module does -> what its log must say of it
     "fails": (CASE + "    def test_one(self):\n        self.fail('a made-up reason')\n", "a made-up reason"),
     "cannot_be_imported": ("import there_is_no_such_module\n", "there_is_no_such_module"),
     "is_killed": (CASE + "    def test_one(self):\n        os.kill(os.getpid(), signal.SIGKILL)\n", "test_one"),
     "ends_the_process": (CASE + "    def test_one(self):\n        os._exit(0)\n", "test_one"),
+    "ends_the_process_after_a_good_inner_run": (INNER + "        os._exit(0)\n", "Ran 9 tests in 0.001s\n\nOK\n"),
     "has_no_test": ("import unittest\n", "Ran 0 tests"),
 }
 
@@ -60,6 +72,13 @@ RED = {  # what a module does -> what its log must say of it
 def named(variable):
     """The modules that the step names in one of its lists."""
     return re.search(rf'(?m)^{variable}="([^"]+)"$', STEP)[1].split()
+
+
+def runs(pid):
+    try:
+        return pathlib.Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
+    except (FileNotFoundError, ProcessLookupError):
+        return False
 
 
 class Names(unittest.TestCase):
@@ -91,6 +110,10 @@ class Names(unittest.TestCase):
             for module in named(variable):
                 self.assertTrue((ROOT / f"scripts/tests/{module}.py").is_file(), f"{variable} names {module}")
 
+    def test_no_module_is_where_the_step_does_not_look(self):
+        """`unittest discover` also goes into the packages below this directory, and the step lists only the directory."""
+        self.assertEqual([path for path in (ROOT / "scripts/tests").glob("*/**/test*.py") if (path.parent / "__init__.py").exists()], [])
+
     def test_a_module_that_makes_files_in_the_checkout_runs_alone(self):
         """Others list the checkout and walk through it: a file that goes away meanwhile fails them now and then."""
         makes = re.compile(r"(?:TemporaryDirectory|NamedTemporaryFile|mkdtemp|mkstemp)\([^)]*\bdir=(?:str\()?(?:ROOT|REPO|HERE)\b")
@@ -99,7 +122,7 @@ class Names(unittest.TestCase):
         self.assertTrue(found, "the pattern finds none any more")
 
 
-@unittest.skipIf(os.name == "nt" or not all(map(shutil.which, ("bash", "xargs", "awk", "timeout"))), "needs bash, xargs, awk and timeout")
+@unittest.skipIf(os.name == "nt" or not all(map(shutil.which, ("bash", "xargs", "setpriv", "timeout"))), "needs bash, xargs, setpriv and timeout")
 class Step(unittest.TestCase):
     def setUp(self):
         self.checkout = pathlib.Path(tempfile.mkdtemp(prefix="script-tests-step-"))
@@ -115,10 +138,23 @@ class Step(unittest.TestCase):
     def module(self, name, text):
         (self.checkout / f"scripts/tests/{name}.py").write_text(text, encoding="utf-8")
 
+    def environment(self):
+        return {**os.environ, "PATH": f"{self.checkout / 'bin'}{os.pathsep}{os.environ['PATH']}", "TMPDIR": str(self.checkout / "tmp")}
+
+    def assert_ended(self):
+        """The module HANGS and the program it started: neither runs any more, within ten seconds."""
+        pids = (self.checkout / "running").read_text().split()
+        end = time.monotonic() + 10
+        while left := [pid for pid in pids if runs(pid)]:
+            if time.monotonic() > end:
+                for pid in left:
+                    os.kill(int(pid), signal.SIGKILL)
+                self.fail(f"of the module and its child {pids}, {left} still ran")
+            time.sleep(0.05)
+
     def run_step(self, step=STEP):
-        env = {**os.environ, "PATH": f"{self.checkout / 'bin'}{os.pathsep}{os.environ['PATH']}", "TMPDIR": str(self.checkout / "tmp")}
-        with subprocess.Popen(["bash", "-c", step], cwd=self.checkout, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              text=True, start_new_session=True) as done:
+        with subprocess.Popen(["bash", "-c", step], cwd=self.checkout, env=self.environment(), stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, start_new_session=True) as done:
             try:
                 out, _ = done.communicate(timeout=120)
             except subprocess.TimeoutExpired:
@@ -131,11 +167,12 @@ class Step(unittest.TestCase):
         for number in range(8):
             self.module(f"test_good_{number}", GOOD)
         self.module("test_skipped", SKIPPED)
+        self.module("test_inner", INNER)
         code, out = self.run_step()
         self.assertEqual(code, 0, out)
         modules = sorted(path.stem for path in (self.checkout / "scripts/tests").glob("test_*.py"))
         self.assertEqual(sorted(re.findall(r"(?m)^ok (\S+) \d+s$", out)), modules, "one line for each, with its time")
-        tests = len(named("alone")) + 2 * len(named("slow")) + 2 * 8
+        tests = len(named("alone")) + 2 * len(named("slow")) + 2 * 8 + 1  # and not the nine that `test_inner` prints
         self.assertEqual(out.splitlines()[-1], f"{tests} tests in {len(modules)} modules")
 
     def test_a_module_without_a_good_end_makes_the_step_red(self):
@@ -164,12 +201,31 @@ class Step(unittest.TestCase):
         self.assertLess(out.index("\nFAILED test_red "), out.index("\nok test_queued "))
 
     def test_a_module_without_an_end_makes_the_step_red_and_its_log_names_the_test(self):
-        limit = "timeout --foreground -k 30 1500 "
+        limit = " timeout -k 30 1500 "
         self.assertEqual(STEP.count(limit), 1)
-        self.module("test_red", CASE + "    def test_one(self):\n        time.sleep(100)\n")
-        code, out = self.run_step(STEP.replace(limit, "timeout --foreground -k 1 10 "))
+        self.module("test_red", HANGS)
+        code, out = self.run_step(STEP.replace(limit, " timeout -k 1 10 "))
         self.assertEqual((code, re.findall(r"(?m)^NOT OK: (\S+)$", out)), (1, ["test_red"]), out)
         self.assertIn("test_one", out.partition("\n=== FAILED.test_red\n")[2])
+        self.assert_ended()
+
+    def test_a_cancelled_run_leaves_no_module_behind(self):
+        """The runner gives the step a terminal and kills only its shell. The system then hangs up on what belongs to it."""
+        self.module("test_hangs", HANGS)
+        shell, terminal = pty.fork()
+        if not shell:
+            try:
+                os.chdir(self.checkout)
+                os.execvpe("bash", ["bash", "-c", STEP], self.environment())
+            finally:
+                os._exit(127)
+        self.addCleanup(os.close, terminal)
+        end = time.monotonic() + 60
+        while not (self.checkout / "running").exists() and time.monotonic() < end:
+            time.sleep(0.05)
+        os.kill(shell, signal.SIGKILL)
+        os.waitpid(shell, 0)
+        self.assert_ended()
 
     def test_a_list_of_modules_that_is_not_whole_makes_the_step_red(self):
         self.module("test_zz_good", GOOD)
