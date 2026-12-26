@@ -33,10 +33,19 @@ case "$1 ${2:-}" in
     cat > "$FAKE_STATE/written-policy"
     exit 0
     ;;
-  "read -field=token_policies")
-    [ "${FAKE_ROLE_MISSING:-0}" = 1 ] && exit 1
-    # The real CLI prints a bracketed, space-separated list on one line with NO trailing newline.
-    printf '[%s]' "${FAKE_ROLE_POLICIES:-af-app-dsh}"
+  "read -format=json")
+    # A role written during the run reads back as the test's role-after-write.
+    [ "${FAKE_ROLE_READ_FAIL:-0}" = 1 ] && { echo "Error reading $3: Code: 503" >&2; exit 2; }
+    if [ -f "$FAKE_STATE/role-written" ]; then
+      cat "$FAKE_STATE/role-after-write"; exit 0
+    fi
+    [ "${FAKE_ROLE_MISSING:-0}" = 1 ] && { echo "No value found at $3" >&2; exit 2; }
+    cat "$FAKE_STATE/role"
+    exit 0
+    ;;
+  "write auth/kubernetes/role/af-app-dsh")
+    [ "${FAKE_ROLE_WRITE_FAIL:-0}" = 1 ] && { echo "Error writing data to $2: Code: 404" >&2; exit 2; }
+    printf '1' > "$FAKE_STATE/role-written"
     exit 0
     ;;
   "kv get")
