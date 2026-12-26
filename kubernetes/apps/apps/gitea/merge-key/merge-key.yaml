@@ -1,0 +1,131 @@
+# THE KEY THAT SIGNS THE FORGE'S MERGES: a Secret that Git declares empty, and a Job that makes the key in the cluster and
+# fills it once. docs/runbooks/gitea-merge-signing.md has the why, the check and the way back.
+#
+# ONE PLACE. No person and no workstation ever holds the private half. It is not on the forge's data volume, which Velero
+# copies, and Velero skips the Secret by its label. It is not in OpenBao either: that would be a second copy, kept in every
+# snapshot, and the forge would need the vault to start on a new cluster. A lost key is no loss of data: the Job makes the
+# next one, and whoever pins the key pins that one through a reviewed pull request.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: gitea-merge-key
+  labels:
+    app.kubernetes.io/part-of: gitea
+    velero.io/exclude-from-backup: "true" # Velero looks at the item's own label
+    reconcile.fluxcd.io/watch: Enabled # helm-controller acts on a change at once: a new key restarts the forge
+  annotations:
+    # A revert of this work keeps the key, so the public half that readers pinned is still the right one when it comes back.
+    # To give the key up for good: take this line away first, and the unit after that (runbook, "The way back").
+    kustomize.toolkit.fluxcd.io/prune: disabled
+type: Opaque
+# No `data` here. The Job owns those fields (fieldManager gitea-merge-key), and Flux leaves fields alone that Git does not name.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gitea-merge-key
+  labels: { app.kubernetes.io/part-of: gitea }
+automountServiceAccountToken: false
+---
+# This one Secret, all of it: RBAC knows no right to metadata only, so that is what make-key.sh asks for. It cannot make, list or
+# delete any.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: gitea-merge-key
+  labels: { app.kubernetes.io/part-of: gitea }
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["gitea-merge-key"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: gitea-merge-key
+  labels: { app.kubernetes.io/part-of: gitea }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: gitea-merge-key }
+subjects:
+  - { kind: ServiceAccount, name: gitea-merge-key, namespace: gitea }
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: gitea-merge-key
+  annotations:
+    kustomize.toolkit.fluxcd.io/force: "enabled" # a Job's template cannot be changed, so Flux replaces the Job
+  labels: { app.kubernetes.io/name: gitea-merge-key, app.kubernetes.io/part-of: gitea }
+spec:
+  backoffLimit: 6
+  activeDeadlineSeconds: 600
+  ttlSecondsAfterFinished: 3600 # Flux then applies it again: a run that failed is repeated, and a lost Secret gets a key
+  template:
+    metadata:
+      annotations:
+        backup.velero.io/backup-volumes-excludes: work
+      labels: { app.kubernetes.io/name: gitea-merge-key, app.kubernetes.io/part-of: gitea }
+    spec:
+      restartPolicy: OnFailure
+      enableServiceLinks: false
+      serviceAccountName: gitea-merge-key
+      automountServiceAccountToken: true # it fills the Secret through the API server
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000 # the image's `git`
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: make-key
+          image: docker.gitea.com/gitea:28.4.0-rootless # the forge's own image: it has gpg and curl
+          command: ["bash", "/scripts/make-key.sh"]
+          env:
+            # ANOTHER KEY: raise this number, in a pull request (runbook, "Another key"). A lower one changes nothing, so never
+            # revert that pull request: go on to the next number.
+            - { name: KEY_NUMBER, value: "1" }
+            - { name: TMPDIR, value: /work }
+          volumeMounts:
+            - { name: work, mountPath: /work }
+            - { name: script, mountPath: /scripts, readOnly: true }
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { memory: 128Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+            readOnlyRootFilesystem: true
+      volumes:
+        - name: work
+          emptyDir: { medium: Memory, sizeLimit: 8Mi } # the key is never on a disk of this pod
+        - name: script
+          configMap: { name: gitea-merge-key-script, defaultMode: 0555 }
+---
+# Selecting the pod denies every other way in and out: it reaches DNS and the API server.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: gitea-merge-key
+  labels: { app.kubernetes.io/part-of: gitea }
+spec:
+  endpointSelector:
+    matchLabels: { app.kubernetes.io/name: gitea-merge-key }
+  ingress:
+    - {}
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - { port: "53", protocol: UDP }
+            - { port: "53", protocol: TCP }
+          rules:
+            dns:
+              - matchPattern: "*"
+    - toEntities:
+        - kube-apiserver
+      toPorts:
+        - ports:
+            - { port: "6443", protocol: TCP }

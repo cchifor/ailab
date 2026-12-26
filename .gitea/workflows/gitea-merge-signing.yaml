@@ -1,0 +1,49 @@
+# What the forge signs, and what it does not (docs/runbooks/gitea-merge-signing.md): the Job that makes the key, the init script
+# and the settings of gitea.yaml, and the merge settings of cchifor/ailab, under the forge's own pinned image and without a
+# network, with real merges in every style, a mirror, starts without the key, another key and a revert.
+# scripts/tests/test-gitea-merge-signing.sh holds every expectation; this file only runs it.
+#
+# Its own workflow, path-filtered: it takes minutes, and the job of manifests.yaml has few left. It runs when one of the files
+# that it reads changes, so also for every new version of Gitea, before the merge. The manifests themselves are held by
+# scripts/tests/test_gitea_merge_key.py, on every pull request (script-tests.yaml). Same trust note as manifests.yaml:
+# pull_request runs the PR's own script on a self-hosted runner, acceptable on this closed forge.
+name: gitea-merge-signing
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - kubernetes/apps/apps/gitea/gitea.yaml
+      - kubernetes/apps/apps/gitea/merge-key/**
+      - scripts/owner-ops/ailab-merge-styles.json
+      - scripts/tests/test-gitea-merge-signing.sh
+      - .gitea/workflows/gitea-merge-signing.yaml
+  pull_request:
+    paths:
+      - kubernetes/apps/apps/gitea/gitea.yaml
+      - kubernetes/apps/apps/gitea/merge-key/**
+      - scripts/owner-ops/ailab-merge-styles.json
+      - scripts/tests/test-gitea-merge-signing.sh
+      - .gitea/workflows/gitea-merge-signing.yaml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gitea-merge-signing-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  signing:
+    name: the forge's signature under its own image
+    runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      # PyYAML is the runner's system package.
+      - name: merges, keys, starts and a revert under Gitea
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/tests/test-gitea-merge-signing.sh

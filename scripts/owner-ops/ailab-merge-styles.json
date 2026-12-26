@@ -1,0 +1,8 @@
+{
+  "allow_rebase": false,
+  "allow_rebase_explicit": false,
+  "allow_fast_forward_only_merge": false,
+  "allow_rebase_update": false,
+  "allow_merge_update": true,
+  "default_update_style": "merge"
+}

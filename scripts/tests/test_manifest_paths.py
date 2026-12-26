@@ -149,6 +149,9 @@ EXPECTED_LOCAL_PATHS = frozenset(
         # 2026-12-25 - the nightly dump of its identity database, out of the identity layer so that nothing waits for
         # it. Added deliberately.
         "./kubernetes/apps/specpulse-hosted/identity-dump",
+        # 2026-12-26 - the key that signs the forge's merges, out of `apps`, whose HelmRelease gitea waits for it
+        # (docs/runbooks/gitea-merge-signing.md). Added deliberately.
+        "./kubernetes/apps/apps/gitea/merge-key",
     }
 )
 

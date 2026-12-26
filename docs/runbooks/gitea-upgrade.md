@@ -11,6 +11,10 @@ written for 1.26.1 → 1.27.3 (chart 12.6.0 → 12.7.0, 2026-11-08); the plan an
 - **No rollback remediation.** `kubernetes/apps/apps/gitea/gitea.yaml` sets `upgrade.strategy.name: RetryOnFailure`:
   a failed or slow upgrade is retried and never rolled back.
 - **Pinned image.** The release pins `image.tag`, so the chart's default appVersion never slips in unreviewed.
+- **The key of the merges comes first.** Helm changes nothing of the forge while Secret `gitea-merge-key` has no fingerprint
+  (HelmRelease `gitea` says `ValuesError`). So look before you freeze anything, and start no upgrade without it:
+  `kubectl -n gitea get secret gitea-merge-key -o jsonpath='{.data.fingerprint}' | wc -c` is 56 with a key and 0 without one.
+  CI runs the signing under the new image before the merge: `docs/runbooks/gitea-merge-signing.md`.
 - **No native database backup.** infra-pg has no WAL archive or Barman, and Velero skips its data volumes. The upgrade
   backup is therefore a `pg_dump` taken during a write freeze, kept off-cluster.
 - **`app.ini` is merged, never rewritten.** The chart's `init-app-ini` container runs
@@ -169,7 +173,8 @@ Tools: `kubectl --context admin@ai`, `helm` 4.x, Docker. Owner-only API steps us
      Ready for its current generation (HelmRelease revisions name charts, not Git commits);
    - `scripts/gitea-api.sh GET /user`;
    - clone and push a scratch branch, and a CI run on it goes green (runner pick-up, logs, artifacts);
-   - a merged PR mirrors to GitHub;
+   - a merged PR mirrors to GitHub, and an approved one still has the forge's signature
+     (`docs/runbooks/gitea-merge-signing.md`, "The check afterwards");
    - a real OIDC login through Authelia (the owner);
    - the reviewer bots post a review;
    - the credential-inventory metrics are present.

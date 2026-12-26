@@ -734,6 +734,27 @@ class GiteaOwnerOpTest(unittest.TestCase):
         self.assertEqual(collaborators, [])
         self.assertEqual(accounts, {n: "REPOSITORY NOT FOUND: this proves nothing" for n in OLD_NINE})
 
+    def test_the_ailab_merge_styles_allow_no_rebase_and_change_nothing_else(self):
+        # The forge signs what a rebase writes, merged or not (docs/runbooks/gitea-merge-signing.md). What the pinned Gitea
+        # does with this body: scripts/tests/test-gitea-merge-signing.sh.
+        ops = os.path.join(PRESETS, "ailab-merge-styles.ops")
+        body = {"allow_rebase": False, "allow_rebase_explicit": False, "allow_fast_forward_only_merge": False,
+                "allow_rebase_update": False, "allow_merge_update": True, "default_update_style": "merge"}
+        with open(ops[:-len("ops")] + "json", "rb") as f:
+            raw = f.read()
+        self.assertNotIn(b"\r", raw)
+        self.assertEqual(json.loads(raw), body)
+        self.assertTrue(all(isinstance(v, (bool, str)) for v in json.loads(raw).values()), "JSON booleans, not 0 and 1")
+        with open(ops, "rb") as f:
+            self.assertNotIn(b"\r", f.read())
+        r = self.run_script(ops, execute=False)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("owner-op-ailab-merge-styles-<utc>-<random>, scopes write:repository\n", r.stdout)
+        plan = [m.group(1) for l in r.stdout.splitlines() for m in [re.match(r"\[[^]]*\]\s+(\d+\. .*)$", l)] if m]
+        self.assertEqual(plan, ["1. PATCH /repos/cchifor/ailab  body ailab-merge-styles.json {" + ", ".join(body)
+                                + "}  expect 200"])
+        self.assertEqual(self.read("argv.kubectl") + self.read("argv.curl"), [])
+
     def test_shipped_preset_files_are_lf_and_hold_the_recorded_settings(self):
         for name in ("renovate-onboard.ops", "renovate-onboard-collaborator.json",
                      "repository-template-settings.ops", "repository-template-settings.json",

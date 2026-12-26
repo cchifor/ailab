@@ -43,6 +43,16 @@ spec:
         kind: HelmRepository
         name: gitea
         namespace: gitea
+  # THE KEY FIRST, THEN THE ONE RESTART. The fingerprint of the key that signs the forge's merges (merge-key/) becomes an
+  # annotation of the pod. While the key is not there, helm-controller does not install or upgrade, and the running forge
+  # stays as it is; when it is there, one upgrade brings the settings and the key. Another key is another annotation, so the
+  # forge restarts by itself. Only the fingerprint is read here: Helm keeps the values of every release. The layer `apps`
+  # waits for this release, so a key that does not come holds that layer up too: the runbook has the deadline.
+  valuesFrom:
+    - kind: Secret
+      name: gitea-merge-key
+      valuesKey: fingerprint
+      targetPath: gitea.podAnnotations.merge-key
   values:
     fullnameOverride: gitea
     replicaCount: 1
@@ -88,9 +98,27 @@ spec:
       - name: actions-storage
         persistentVolumeClaim:
           claimName: gitea-actions-storage
+      # The key that signs the merges, for the init containers only. Optional: the forge starts without it.
+      - name: merge-key
+        secret: { secretName: gitea-merge-key, optional: true, defaultMode: 0440, items: [{ key: private.asc, path: private.asc }] }
+      # gpg's home, with the imported key. In memory, and not in a backup (podAnnotations below).
+      - name: merge-key-home
+        emptyDir: { medium: Memory, sizeLimit: 8Mi }
     extraContainerVolumeMounts:
       - name: actions-storage
         mountPath: /data-actions
+      - name: merge-key-home
+        mountPath: /merge-key-home
+    extraInitVolumeMounts:
+      - name: merge-key
+        mountPath: /merge-key
+        readOnly: true
+      - name: merge-key-home
+        mountPath: /merge-key-home
+    deployment:
+      env:
+        - name: GNUPGHOME # Gitea hands it on to git and gpg
+          value: /merge-key-home/gnupg
     service:
       http: { type: ClusterIP, port: 3000 }
       ssh: { type: ClusterIP, port: 22 }
@@ -101,7 +129,37 @@ spec:
       # headroom for ~4 concurrent host-mode jobs streaming logs. Revisit if the pool/concurrency grows.
       requests: { cpu: 50m, memory: 512Mi }
       limits: { memory: 3Gi }
+    # THE FORGE SIGNS ITS APPROVED MERGES (docs/runbooks/gitea-merge-signing.md). This runs first at every start of a pod: it
+    # takes the key from the Secret into gpg's home. [repository.signing] below says what is signed;
+    # scripts/tests/test-gitea-merge-signing.sh runs this script and those settings under the pinned image.
+    #
+    # A KEY THAT IS MISSING OR BROKEN AT THE START DOES NOT KEEP THE FORGE FROM MERGING. Gitea signs only when the global Git
+    # configuration of its own Git home, [git] HOME_PATH below, says so (commit.gpgsign, read once, when it first needs it).
+    # The first line here takes that home away, and the last one writes the word, after the key has made one good signature.
+    # So such a key means unsigned merges, not refused ones, and so does a revert of all this. The first line stands before
+    # everything that can fail, because /tmp outlives a hard stop of the node and the key in memory does not; on the data
+    # volume the word would outlive a revert too. (An id in SIGNING_KEY instead of `default` would refuse merges as well.)
+    # Printed: the fingerprint, which is public.
+    initPreScript: |
+      rm -rf /tmp/git-home /merge-key-home/gnupg
+      bash -euo pipefail <<'MERGE_KEY' || echo "merge key: NOT READY, merges stay unsigned" >&2
+      umask 077
+      export HOME=/tmp/git-home
+      mkdir -p "$HOME" "$GNUPGHOME"
+      gpg --batch --quiet --import /merge-key/private.asc
+      key="$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "fpr" { print $10 }')"
+      echo test | gpg --batch --quiet --local-user "$key" --detach-sign | gpg --batch --quiet --verify - <(echo test) 2>/dev/null
+      gpgconf --kill all
+      git config --global gpg.format openpgp
+      git config --global user.signingkey "$key"
+      git config --global commit.gpgsign true
+      echo "merge key: $key"
+      MERGE_KEY
     gitea:
+      # Velero copies the volumes of a pod unless they are named here. The other annotation of the pod, `merge-key`, is the
+      # key's fingerprint, from valuesFrom above.
+      podAnnotations:
+        backup.velero.io/backup-volumes-excludes: merge-key-home
       # Break-glass local admin; OIDC is the day-to-day login. passwordMode keepUpdated re-syncs the
       # password from the secret on every start.
       admin:
@@ -216,6 +274,23 @@ spec:
           # Adds repo.actions to the default unit set — NEW repos only. Existing repos (platform,
           # ailab) must enable Actions per-repo (Settings -> Units) — go-gitea #23724 (no retro switch).
           DEFAULT_REPO_UNITS: repo.code,repo.releases,repo.issues,repo.pulls,repo.wiki,repo.projects,repo.packages,repo.actions
+        # WHAT THE FORGE SIGNS (docs/runbooks/gitea-merge-signing.md): what it writes for a pull request that has one counted
+        # approval and goes to a protected branch. An unsigned merge still merges. `approved` does NOT mean that the merge kept
+        # the rule of the branch, and the signature names neither the repository nor who approved or merged. What a REBASE
+        # writes is signed too, merged or not, so a repository whose signatures somebody reads allows no rebase
+        # (scripts/owner-ops/ailab-merge-styles.ops). All four are named, because the defaults also sign the first commit of
+        # every new repository and some web edits. `default` = the key that initPreScript took. Off again: SIGNING_KEY `none`;
+        # a key taken out of these values stays in app.ini (docs/runbooks/gitea-upgrade.md).
+        repository.signing:
+          SIGNING_KEY: default
+          MERGES: approved
+          CRUD_ACTIONS: never
+          WIKI: never
+          INITIAL_COMMIT: never
+        git:
+          # Not on the data volume (the default, /data/home): see initPreScript. Gitea writes its own settings there at every
+          # start. /tmp is a volume of the pod that is always there; app.ini keeps this path when it leaves these values.
+          HOME_PATH: /tmp/git-home
         actions:
           ENABLED: true
           DEFAULT_ACTIONS_URL: github # `uses: actions/checkout@vN` resolves from github.com
