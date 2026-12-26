@@ -221,18 +221,22 @@ BAO_TOKEN="$(kubectl --context admin@ai -n openbao-clients create token home-net
   bao kv get -mount=af -field=api_token estate/unifi | <consumer>
 ```
 
-`check` changes nothing in the vault. It expects: policies `[home-net-unifi-read]`, a batch token,
-not renewable, 900 s, identity `home-net-unifi@openbao-clients`. If the login's token is not a
-batch token with `home-net-unifi-read` alone, the check stops there and nothing more is sent: such
-a token might be able to write or to mint children. Then: `af/estate/unifi` readable with the
-fields `[api_token]`, the key a string that is not empty once stripped, as `fetch()` takes it (its
-length is shown); 403 for `estate/proxmox`, `estate/wifi`, the metadata, a list, a check-and-set
-write (sent only once the read has shown the document exists, so it cannot change it),
-`sys/policy`, `sys/auth`, `sys/mounts`, the role and `lookup-self`. Token creation is not tried:
-the capability query `sys/capabilities-self` for `auth/token/create` must be refused (403, as the
-token has no `default` policy) or answer `deny` alone. Last, a refused login for a token minted
-without the audience. Any other answer: stop using the login and tell the owner. A field other
-than `api_token` under `estate/unifi` means the grant reads more than the key.
+Apart from the login itself, `check` changes nothing in the vault. It expects: policies
+`[home-net-unifi-read]`, a batch token, not renewable, 900 s, identity
+`home-net-unifi@openbao-clients`. If the login's token is not a batch token with
+`home-net-unifi-read` alone, the check stops there and nothing more is sent: such a token might be
+able to write or to mint children. The token that login minted is not revoked (that would be one
+more call) and stays valid until its TTL ends: tell the owner. Then: `af/estate/unifi` readable
+with the fields `[api_token]`, the key a string that is not empty once stripped, as `fetch()`
+takes it (its length is shown); 403 for `estate/proxmox`, `estate/wifi`, the metadata, a list, a
+write, `sys/policy`, `sys/auth`, `sys/mounts`, the role, `lookup-self` and `token/create`. The
+write and the token creation cannot change anything, even where a drifted policy allows them
+(`test-home-net-unifi-provision.sh` shows both against a real server): the write is a
+check-and-set at `cas=9007199254740991`, a version no document reaches, which OpenBao refuses
+(400) whether the document exists or not; and a batch token may not create tokens (400,
+`batch tokens cannot create more tokens`). Last, a refused login for a token minted without the
+audience. Any other answer: stop using the login and tell the owner. A field other than
+`api_token` under `estate/unifi` means the grant reads more than the key.
 
 A CA file that is missing or does not load, a NodePort that does not answer with a verified
 certificate, or a broken HTTP exchange is a failed login, never a weaker TLS check: `check`

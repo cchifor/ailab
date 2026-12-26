@@ -47,11 +47,13 @@ OPENBAO_PORT = 30820
 OPENBAO_IPS = ("192.168.0.41", "192.168.0.42", "192.168.0.43")
 OPENBAO_CA = ROOT / "ansible" / "roles" / "openbao_agent" / "files" / "ailab-root-ca.crt"
 
-# What the check expects the token to be refused (403). The write is a check-and-set create (cas=0) and is only sent
-# once the read has shown that the document exists, so even a token that could write would change nothing. Token
-# creation is not probed by trying it, since a token that may create would create one: the check asks
-# sys/capabilities-self about CAPABILITY_PROBE instead, which changes nothing.
-WRITE_PROBE = {"options": {"cas": 0}, "data": {"probe": "x"}}
+# What the check expects the token to be refused (403). Neither probe that is not a read can change anything, even
+# where a drifted policy allows it, as test-home-net-unifi-provision.sh shows against a real server: the write's
+# check-and-set version is one no document reaches (KV v2 writes only at the current version, 0 for no document, so
+# cas=0 would create a document removed after the read), and OpenBao answers 400 to a check-and-set mismatch; and
+# the check sends these only with a batch token (check()'s gate), and OpenBao refuses any token creation by a batch
+# token (400).
+WRITE_PROBE = {"options": {"cas": 2 ** 53 - 1}, "data": {"probe": "x"}}
 DENIED = (
     ("GET", "af/data/estate/proxmox", None),
     ("GET", "af/data/estate/wifi", None),
@@ -63,8 +65,8 @@ DENIED = (
     ("GET", "sys/mounts", None),
     ("GET", f"auth/kubernetes/role/{ROLE}", None),
     ("GET", "auth/token/lookup-self", None),
+    ("POST", "auth/token/create", {}),
 )
-CAPABILITY_PROBE = "auth/token/create"
 
 _JWT = re.compile(r"eyJ[\w-]*\.[\w-]*\.[\w-]*")
 
@@ -219,8 +221,8 @@ def fetch() -> str:
 
 
 def _probe(ip: str, token: str, report, out):
-    """check()'s calls with the role's batch token: the read, the refusals, the capability query; then a login with
-    a token minted for the API server's audience."""
+    """check()'s calls with the role's batch token: the read and the refusals; then a login with a token minted for
+    the API server's audience."""
     status, payload = request(ip, "GET", SECRET_PATH, token=token)
     document = _document(payload)
     fields = sorted(document) if document is not None else None
@@ -235,14 +237,6 @@ def _probe(ip: str, token: str, report, out):
         got, _ = request(ip, method, path, token=token, body=body)
         report(got == 403, f"{method} {path}: {got} (403 expected)")
 
-    # The token has no default policy, so OpenBao refuses the query itself (403); an answer must be `deny` alone.
-    status, payload = request(ip, "POST", "sys/capabilities-self", token=token, body={"paths": [CAPABILITY_PROBE]})
-    data = payload.get("data") if isinstance(payload, dict) else None
-    capabilities = data.get(CAPABILITY_PROBE) if isinstance(data, dict) else None
-    answer = "" if status == 403 else f", capabilities {_scrub(repr(capabilities))}"
-    report(status == 403 or (status == 200 and capabilities == ["deny"]),
-           f"POST sys/capabilities-self for {CAPABILITY_PROBE}: {status}{answer} (403, or deny alone, expected)")
-
     status, payload = request(ip, "POST", "auth/kubernetes/login",
                               body={"role": ROLE, "jwt": mint_jwt(audience=None)})
     refused = 400 <= status < 500 and not (isinstance(payload, dict) and payload.get("auth"))
@@ -250,10 +244,11 @@ def _probe(ip: str, token: str, report, out):
 
 
 def check(out=None) -> int:
-    """The post-merge verification of the scoped login. Prints names, lengths and statuses only. It changes
-    nothing: past the login it sends reads, refused probes, the check-and-set create and a capability query, and
-    only with the role's own token; a login that shows another kind of token (not a batch token with POLICY alone,
-    so one that might mint children) ends the check before any further call."""
+    """The post-merge verification of the scoped login. Prints names, lengths and statuses only. Apart from the
+    login itself, it changes nothing: past the login it sends reads and probes that OpenBao refuses before acting
+    (DENIED), and only with the role's own token; a login that shows another kind of token (not a batch token with
+    POLICY alone, so one that might mint children) ends the check before any further call, and that token, which is
+    not revoked, stays valid until its TTL ends."""
     out = out or sys.stdout
     failed = []
 
@@ -280,7 +275,8 @@ def check(out=None) -> int:
             _probe(ip, auth["client_token"], report, out)
         else:
             print(f"     the token is not a batch token with {POLICY} alone, and such a token may be able to change "
-                  "things: the check stops here, nothing more is sent", file=out)
+                  "things: the check stops here, nothing more is sent. The token this login minted is not revoked "
+                  "(that would be one more call) and stays valid until its TTL ends: tell the owner", file=out)
     except UnifiKeyError as e:
         report(False, str(e))
     print(f"check {'FAILED: ' + str(len(failed)) + ' failure(s)' if failed else 'passed'}", file=out)
