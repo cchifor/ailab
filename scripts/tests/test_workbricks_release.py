@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import re
 import unittest
@@ -78,6 +79,41 @@ def manifests() -> tuple[tuple[tuple[str, dict], ...], frozenset[str]]:
 def identity(d: dict) -> tuple[str, str | None, str]:
     metadata = d.get("metadata") or {}
     return d["kind"], metadata.get("namespace"), metadata["name"]
+
+
+FLUX_COMPONENTS = "clusters/ai/flux-system/gotk-components.yaml"
+
+
+def flux_system_patched(objects):
+    """The objects as Flux applies them: clusters/ai/flux-system/kustomization.yaml's JSON6902 patches applied to their
+    targets in gotk-components.yaml (by kind and name). Only the operations it uses are known (test, add, remove); a
+    target that is not exactly one object, or another operation, fails."""
+    (kustomization,) = docs(APPS / "clusters/ai/flux-system/kustomization.yaml")
+    out = [(path, copy.deepcopy(d) if path == FLUX_COMPONENTS else d) for path, d in objects]
+    for entry in kustomization.get("patches") or []:
+        target = entry["target"]
+        (obj,) = [d for path, d in out if path == FLUX_COMPONENTS and d.get("kind") == target["kind"]
+                  and d["metadata"]["name"] == target["name"]]
+        for op in yaml.safe_load(entry["patch"]):
+            *parents, last = op["path"].lstrip("/").split("/")
+            node = obj
+            for key in parents:
+                node = node[int(key)] if isinstance(node, list) else node[key]
+            if isinstance(node, list):
+                index = len(node) if last == "-" else int(last)
+            else:
+                index = last
+            if op["op"] == "test":
+                assert node[index] == op["value"], f"{target}: {op}"
+            elif op["op"] == "remove":
+                del node[index]
+            elif op["op"] == "add" and isinstance(node, list):
+                node.insert(index, op["value"])
+            elif op["op"] == "add":
+                node[index] = op["value"]
+            else:
+                raise AssertionError(f"{target}: an operation this reader does not know: {op}")
+    return out
 
 
 def policy(name: str) -> dict:
@@ -176,10 +212,11 @@ class TrustRootsTest(unittest.TestCase):
         self.assertEqual(labels["rbac.authorization.k8s.io/aggregate-to-admin"], "true")
         self.assertEqual(labels["rbac.authorization.k8s.io/aggregate-to-edit"], "true")
         granting = {name for _, _, name in roles} | {"cluster-admin", "admin", "edit"}
-        # Each binding with its whole subject list, so a subject added to an existing binding fails too.
+        # Each binding with its whole subject list, so a subject added to an existing binding fails too. As Flux
+        # applies it: flux-system/kustomization.yaml patches crd-controller-flux-system.
         bindings = {identity(d): (d["roleRef"]["name"], {(s["kind"], s.get("namespace"), s["name"])
                                                          for s in d.get("subjects") or []})
-                    for _, d in objects
+                    for _, d in flux_system_patched(objects)
                     if d.get("kind") in ("RoleBinding", "ClusterRoleBinding") and d["roleRef"]["name"] in granting}
 
         def accounts(namespace: str, *names: str) -> set[tuple[str, str, str]]:
@@ -190,14 +227,38 @@ class TrustRootsTest(unittest.TestCase):
                 ("cluster-admin", accounts("flux-system", "kustomize-controller", "helm-controller")),
             ("ClusterRoleBinding", None, "crd-controller-flux-system"):
                 ("crd-controller-flux-system", accounts("flux-system", "kustomize-controller", "helm-controller",
-                                                        "source-controller", "notification-controller",
-                                                        "image-reflector-controller", "image-automation-controller",
-                                                        "source-watcher")),
+                                                        "source-controller", "notification-controller")),
             ("ClusterRoleBinding", None, "dsh-k8s-admin"): ("cluster-admin", accounts("dsh", "dsh-k8s-admin")),
             ("ClusterRoleBinding", None, "headlamp-flux-safeops"):
                 ("headlamp-flux-safeops", accounts("headlamp", "headlamp")),
         })
         self.assertTrue({"headlamp-flux-safeops", "flux-edit-flux-system", "dsh-k8s-admin"} <= named(r4()))
+
+    def test_the_flux_system_patches_refuse_remote_bases_and_name_no_missing_account(self):
+        objects, _ = manifests()
+        patched = flux_system_patched(objects)
+
+        def one(found, kind, name):
+            (d,) = [d for path, d in found if path == FLUX_COMPONENTS and d.get("kind") == kind
+                    and d["metadata"]["name"] == name]
+            return d
+
+        # The file Flux generates names the three; the patch is what takes them out.
+        raw = {s["name"] for s in one(objects, "ClusterRoleBinding", "crd-controller-flux-system")["subjects"]}
+        gone = {"image-reflector-controller", "image-automation-controller", "source-watcher"}
+        self.assertTrue(gone <= raw)
+        kept = [s["name"] for s in one(patched, "ClusterRoleBinding", "crd-controller-flux-system")["subjects"]]
+        self.assertEqual(kept, ["kustomize-controller", "helm-controller", "source-controller", "notification-controller"])
+        # Every account the cluster-wide bindings of flux-system name is one this repository defines.
+        defined = {d["metadata"]["name"] for _, d in patched
+                   if d.get("kind") == "ServiceAccount" and (d.get("metadata") or {}).get("namespace") == "flux-system"}
+        for binding in ("crd-controller-flux-system", "cluster-reconciler-flux-system"):
+            named_here = {s["name"] for s in one(patched, "ClusterRoleBinding", binding)["subjects"]}
+            self.assertLessEqual(named_here, defined, binding)
+        self.assertFalse(gone & defined)
+        (manager,) = one(patched, "Deployment", "kustomize-controller")["spec"]["template"]["spec"]["containers"]
+        self.assertEqual(manager["name"], "manager")
+        self.assertIn("--no-remote-bases=true", manager["args"])
 
 
 class FluxLabelTest(unittest.TestCase):

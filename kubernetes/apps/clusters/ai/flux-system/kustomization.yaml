@@ -3,3 +3,42 @@ kind: Kustomization
 resources:
 - gotk-components.yaml
 - gotk-sync.yaml
+# Two changes to what `flux install` generates. They are patches here, not edits of gotk-components.yaml, so a
+# regenerated gotk-components.yaml keeps them. Each starts with `test` operations: if a regeneration moves what a
+# patch edits, `kustomize build` fails (CI: manifests) instead of editing another entry. Exact copies of both are
+# pinned in scripts/tests/test_tofu_controller.py, which must change with them.
+patches:
+# kustomize-controller refuses remote bases: a kustomization.yaml that pulls resources over http, git or oci from
+# outside its source artifact. No source it applies uses one (all applied artifacts read 2026-12-26).
+- target:
+    kind: Deployment
+    name: kustomize-controller
+  patch: |
+    - op: test
+      path: /spec/template/spec/containers/0/name
+      value: manager
+    - op: add
+      path: /spec/template/spec/containers/0/args/-
+      value: --no-remote-bases=true
+# crd-controller-flux-system (cluster-wide get/list/watch on secrets, create on serviceaccounts/token) also names
+# the ServiceAccounts of three controllers that are not installed. None of them exists, and whoever created one in
+# flux-system would get those rights. Removed from the highest index down.
+- target:
+    kind: ClusterRoleBinding
+    name: crd-controller-flux-system
+  patch: |
+    - op: test
+      path: /subjects/6
+      value: {kind: ServiceAccount, name: source-watcher, namespace: flux-system}
+    - op: test
+      path: /subjects/5
+      value: {kind: ServiceAccount, name: image-automation-controller, namespace: flux-system}
+    - op: test
+      path: /subjects/4
+      value: {kind: ServiceAccount, name: image-reflector-controller, namespace: flux-system}
+    - op: remove
+      path: /subjects/6
+    - op: remove
+      path: /subjects/5
+    - op: remove
+      path: /subjects/4

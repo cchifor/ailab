@@ -120,7 +120,6 @@ EXPECTED_LOCAL_PATHS = frozenset(
         "./kubernetes/apps/platform-bootstrap",
         "./kubernetes/apps/muse-stream-bootstrap",
         "./kubernetes/apps/cloudlab-bootstrap",
-        "./kubernetes/apps/trueswarm-bootstrap",
         "./kubernetes/apps/trueswarm-admin-bootstrap",
         "./kubernetes/apps/trueswarm-admin-executor-bootstrap",
         # 2026-10-04 — ADR 0035: the per-worker Trueswarm e2e token sync (ns openbao) + its Secret Roles.
@@ -353,12 +352,12 @@ class DiscoverPathsAgainstRealRepo(unittest.TestCase):
         sources = mp.declared_git_repositories()
         self.assertEqual(
             set(sources),
-            {("flux-system", "flux-system"), ("flux-system", "platform"), ("flux-system", "muse-stream"), ("flux-system", "trueswarm"), ("flux-system", "trueswarm-admin"), ("flux-system", "cloudlab"), ("flux-system", "envoy-gateway"), ("flux-system", "workbricks-c1")},
+            {("flux-system", "flux-system"), ("flux-system", "platform"), ("flux-system", "muse-stream"), ("flux-system", "trueswarm-admin"), ("flux-system", "cloudlab"), ("flux-system", "envoy-gateway"), ("flux-system", "workbricks-c1")},
         )
         self.assertTrue(mp.is_this_repo(sources[("flux-system", "flux-system")]))
         self.assertFalse(mp.is_this_repo(sources[("flux-system", "platform")]))
         self.assertFalse(mp.is_this_repo(sources[("flux-system", "muse-stream")]))
-        self.assertFalse(mp.is_this_repo(sources[("flux-system", "trueswarm")]))
+        self.assertFalse(mp.is_this_repo(sources[("flux-system", "trueswarm-admin")]))
         # cloudlab shares a PATH with a directory in this repo (./kubernetes/apps/infrastructure/
         # monitoring); only the resolved url says it is not this repo.
         self.assertEqual(sources[("flux-system", "cloudlab")],
