@@ -91,7 +91,11 @@ Which images a release signs is decided per release line (`v<major>.<minor>`) in
 from. It is one OCI manifest and is signed like an image. It is in the table because the release's own fixed list
 holds it (relay `deploy/ci/publish-relay.py`, `SIGNED_REPOS`), and `plan` refuses an asset with another set: a v0.30
 release cut before relay publishes the artifact cannot be signed. **Before the first v0.30 release is signed, the
-operator reloads the registry with this scope (`just registry`).** The provider's other two images,
+operator deploys this scope with `just registry`.** Alone it is an access-control change, which zot reloads in place;
+zot restarts only when the same play carries a change that is not reload-safe (`registry-cache.md`, "Reload or
+restart"). If the step is forgotten, the first four are signed, the registry refuses the push for `relay/vm-guest`,
+and the run ends with `sign-failed` for it, `ok: false` and a non-zero exit. Nothing has to be undone: run
+`just registry`, then the same `sign` command again, which skips the four and signs the fifth. The provider's other two images,
 `relay/vm-agent` and `relay/vm-agent-install`, are not released yet and get their own row with the release that
 holds them.
 
@@ -179,7 +183,8 @@ Tests:
   a throwaway registry and the pinned cosign. It checks that the sign-only token signs, that each signature
   verifies with the active key and not the standby, the `.sig` tags, idempotence, that the annotations bind the
   version, that a token without the policy cannot sign, and the per-line sets: v0.17 signs three and leaves the Pi
-  image alone, v0.18 signs four with the Pi image last, and other sets or lines are refused.
+  image alone, v0.18 signs four with the Pi image last, v0.30 signs five with the guest artifact last (a manifest that is no
+  image), and other sets or lines are refused.
 
 ## Registry
 
