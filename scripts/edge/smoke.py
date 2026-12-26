@@ -132,7 +132,7 @@ def emit_sh(reg, names, role, vip) -> str:
              "}",
              f"echo \"edge smoke via {vip} as {role} from $(hostname) at $(date -u +%Y-%m-%dT%H:%M:%SZ)\""]
     for name in names:
-        fqdn = render.fqdn(reg, name)
+        fqdn = render.probe_name(reg, name)  # a wildcard host's concrete name, as in main(): curl refuses a `*`
         h = reg["hosts"][name]
         for expect in h["smoke"] if isinstance(h["smoke"], list) else [h["smoke"]]:
             path = expect.get("path", "/")

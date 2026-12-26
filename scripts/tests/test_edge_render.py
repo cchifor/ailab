@@ -2240,6 +2240,9 @@ class SmokeRoles(unittest.TestCase):
         self.assertIn("chk sso.chifor.me / 403 ''", checks)
         self.assertIn("chk proxmox.chifor.me / 403 ''", checks)
         self.assertIn("chk edge-smoke-unknown.chifor.me / 404 ''", checks)
+        # a wildcard host is asked by its probe name, as main() asks it: curl refuses a URL with a `*`
+        self.assertIn("chk edge-smoke.c1.sandbox.chifor.me / 403 ''", checks)
+        self.assertEqual([ln for ln in checks if "*" in ln], [])
         self.assertIn('--resolve "$1:443:192.168.0.51"', text)
         self.assertEqual(lines[-1], 'exit "$fail"')
         for word in ("Authorization", "Cookie", "token", "password", "--user", " -k", "--insecure", "--data"):
