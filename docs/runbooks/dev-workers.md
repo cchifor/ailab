@@ -2429,6 +2429,8 @@ until it is restarted.
    the read-out again (`owner-credentials.md`).
 2. Build the request in a new private directory and read the difference it prints. `FILE` is the operator's copy, read
    through git in the forge's pod: `git -C /data/git/gitea-repositories/chifor/reviewer-coord.git show main:policy.json`.
+   `dsh` takes dsh out of its three places. `owner-paths` adds the six paths of ADR 0052, condition 6, and
+   `ansible/roles/pr_reviewer/` to the owner's paths of `cchifor/ailab`, each only if it is not there yet.
 
    ```bash
    python3 scripts/reviewer-policy-edit.py FILE OUT dsh owner-paths   # both changes in one commit

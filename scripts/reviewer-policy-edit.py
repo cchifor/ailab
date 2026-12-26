@@ -9,7 +9,8 @@ chifor/reviewer-coord (START). OUT is a new directory outside this repository, b
   undo/                     the same two for the way back: the former file, in place of the new one
 The edits:
   dsh          dsh leaves the merge authors (two repositories) and the unattended authors
-  owner-paths  the six paths of ADR 0052, condition 6, need the owner's approval in cchifor/ailab
+  owner-paths  the six paths of ADR 0052, condition 6, and the role that installs the review bots need the owner's
+               approval in cchifor/ailab; a path that has it already stays as it is
 Both in one request:         reviewer-policy-edit.py FILE OUT dsh owner-paths
 One now, the other later:    reviewer-policy-edit.py FILE OUT dsh
                              reviewer-policy-edit.py FILE OUT2 owner-paths --after dsh
@@ -33,6 +34,7 @@ OWNER_PATHS = [
     "kubernetes/apps/tofu-controller/", "kubernetes/apps/tofu-controller-proof/",
     "kubernetes/apps/clusters/ai/tofu-controller.yaml", "kubernetes/apps/clusters/ai/tofu-controller-proof.yaml",
     "kubernetes/infra/tofu-controller-proof/", "scripts/tests/test_tofu_controller.py",
+    "ansible/roles/pr_reviewer/",
 ]
 
 
@@ -58,14 +60,15 @@ def dsh_leaves(policy):
 
 def owner_paths(policy):
     paths = policy["owner_approval_paths_by_repo"].setdefault("cchifor/ailab", [])
-    need(not set(paths) & set(OWNER_PATHS), "one of the six paths is there already")
-    paths.extend(OWNER_PATHS)
+    missing = [path for path in OWNER_PATHS if path not in paths]
+    need(missing, "the owner's paths are all there already")
+    paths.extend(missing)
 
 
 # name: (the edit, the only keys it may change, its part of the commit message)
 EDITS = {
     "dsh": (dsh_leaves, {"merge_authors_by_repo", "unattended_authors"}, "dsh leaves"),
-    "owner-paths": (owner_paths, {"owner_approval_paths_by_repo"}, "owner approval for the in-cluster applier's paths"),
+    "owner-paths": (owner_paths, {"owner_approval_paths_by_repo"}, "owner approval for the applier's paths and the reviewers' role"),
 }
 
 

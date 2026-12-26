@@ -25,6 +25,7 @@ ADR = os.path.join(REPO, "docs", "decisions", "0052-in-cluster-pull-applier.md")
 SIX = ["kubernetes/apps/tofu-controller/", "kubernetes/apps/tofu-controller-proof/",
        "kubernetes/apps/clusters/ai/tofu-controller.yaml", "kubernetes/apps/clusters/ai/tofu-controller-proof.yaml",
        "kubernetes/infra/tofu-controller-proof/", "scripts/tests/test_tofu_controller.py"]
+SEVEN = [*SIX, "ansible/roles/pr_reviewer/"]
 
 
 def policy(**changes):
@@ -85,7 +86,7 @@ class ReviewerPolicyEditTest(unittest.TestCase):
         new, body, stdout = self.build(path, "both", "dsh", "owner-paths")
         self.assertEqual(json.loads(new), policy(
             merge_authors_by_repo={}, unattended_authors=[],
-            owner_approval_paths_by_repo={"cchifor/ailab": [".gitea/workflows/", *SIX], "cchifor/other": ["mise.toml"]}))
+            owner_approval_paths_by_repo={"cchifor/ailab": [".gitea/workflows/", *SEVEN], "cchifor/other": ["mise.toml"]}))
         self.assertEqual(list(json.loads(new)), list(policy()), "the order of the keys stays")
         # The request: the old blob id is what makes the forge refuse any other live file. No new branch, no force.
         self.assertEqual(set(body), {"branch", "sha", "content", "message"})
@@ -99,6 +100,7 @@ class ReviewerPolicyEditTest(unittest.TestCase):
         changed = [l for l in stdout.splitlines() if re.match(r"[-+] ", l)]
         self.assertEqual(len([l for l in changed if '"dsh"' in l]), 3, stdout)
         self.assertEqual(len([l for l in changed if "tofu" in l]), 6, stdout)
+        self.assertEqual(len([l for l in changed if "pr_reviewer/" in l]), 1, stdout)
         self.assertNotIn("epoch", "".join(changed))
 
     def test_dsh_first_and_the_paths_later_end_in_the_same_file(self):
@@ -111,6 +113,15 @@ class ReviewerPolicyEditTest(unittest.TestCase):
         second, body, _ = self.build(path, "second", "owner-paths", "--after", "dsh")
         self.assertEqual(second, both)
         self.assertEqual(body["sha"], self.blob(first))
+
+    def test_a_path_that_is_there_already_stays_where_it_is_and_the_others_join(self):
+        there = [SEVEN[-1], SEVEN[1], ".gitea/workflows/"]
+        path = self.live(policy(owner_approval_paths_by_repo={"cchifor/ailab": there}))
+        new, _, stdout = self.build(path, "out", "owner-paths")
+        self.assertEqual(json.loads(new)["owner_approval_paths_by_repo"], {"cchifor/ailab": [
+            *there, *(p for p in SEVEN if p not in there)]})
+        added = [l for l in stdout.splitlines() if re.match(r"\+ ", l) and l.strip("+ ,\"") in SEVEN]
+        self.assertEqual(len(added), 5, stdout)
 
     def test_the_way_back_is_ready_before_the_change_is_sent(self):
         path = self.live()
@@ -148,7 +159,7 @@ class ReviewerPolicyEditTest(unittest.TestCase):
                 ("unattended_authors", "dsh", {"unattended_authors": ["dsh", "renovate-bot"]}),
                 ("merge_authors", "dsh", {"merge_authors": ["chifor", "DSH"]}),
                 ("merge_authors_by_repo", "dsh", {"merge_authors_by_repo": {**own, **ailab, "cchifor/other": ["dsh"]}}),
-                ("there already", "owner-paths", {"owner_approval_paths_by_repo": {"cchifor/ailab": SIX[2:3]}})):
+                ("there already", "owner-paths", {"owner_approval_paths_by_repo": {"cchifor/ailab": SEVEN}})):
             with self.subTest(changes):
                 self.assert_refused(why, self.live(policy(**changes)), name)
         missing = policy()
@@ -182,7 +193,7 @@ class ReviewerPolicyEditTest(unittest.TestCase):
         with open(ADR, encoding="utf-8") as f:
             block = re.search(r"```json\n(\s+\"kubernetes/apps/tofu-controller/\".*?)```", f.read(), re.S).group(1)
         self.assertEqual(json.loads(f"[{block}]"), SIX)
-        self.assertEqual(self.tool.OWNER_PATHS, SIX)
+        self.assertEqual(self.tool.OWNER_PATHS, SEVEN)
 
 
 if __name__ == "__main__":
