@@ -15,6 +15,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -863,14 +864,244 @@ def holding(needle: str) -> set[str]:
     return found
 
 
+_MP = importlib.util.spec_from_file_location("workbricks_held_manifest_paths", ROOT / "scripts" / "manifest-paths.py")
+manifest_paths = importlib.util.module_from_spec(_MP)
+sys.modules[_MP.name] = manifest_paths
+_MP.loader.exec_module(manifest_paths)
+
+RELEASE_ROLE = "workbricks-release-secrets"
+#: The one object a render may hold the copy's path in: the provision Job's script, which writes the copy (PR i).
+COPY_WRITER = ("ConfigMap", "openbao", "openbao-workbricks-c1-provision-script")
+#: Flux unit fields that change a render after kustomize build: the check cannot follow them, so a unit using one fails.
+FLUX_TRANSFORMS = ("postBuild", "patches", "components", "namePrefix", "nameSuffix")
+ESO = "external-secrets.io/"
+
+
+def kustomize_image() -> str:
+    """The kustomize image scripts/manifest-lint.sh pins: one pin for both."""
+    (image,) = re.findall(r'^KUSTOMIZE_IMAGE="([^"]+)"$', (ROOT / "scripts" / "manifest-lint.sh").read_text(), re.M)
+    return image
+
+
+def _manifests(text: str) -> list[dict]:
+    return [d for d in yaml.safe_load_all(text) if isinstance(d, dict)]
+
+
+def build_units(root: Path, paths: list[str]) -> dict[str, list[dict]]:
+    """Each path's render. A path with a kustomization file is built as scripts/manifest-lint.sh builds it (its pinned
+    image, the tree mounted read-only), in one container; one without is read as Flux reads it: every manifest under it."""
+    out, built = {}, []
+    for p in paths:
+        target = (root / p).resolve()
+        if not target.is_relative_to(root.resolve()) or not target.is_dir():
+            raise AssertionError(f"unit path {p} is not a directory of this tree")
+        if any((target / n).is_file() for n in manifest_paths._KUSTOMIZATION_FILENAMES):
+            built.append(p)
+        else:
+            out[p] = [d for f in sorted(target.rglob("*")) if f.is_file() and f.suffix in (".yaml", ".yml")
+                      for d in _manifests(f.read_text())]
+    if not built:
+        return out
+    if not shutil.which("docker"):
+        raise AssertionError("docker is required: the held check scans the units as kustomize renders them")
+    with tempfile.TemporaryDirectory() as tmp:
+        r = subprocess.run(
+            ["docker", "run", "--rm", "--network", "none", "--user", f"{os.getuid()}:{os.getgid()}",
+             "-v", f"{root.resolve()}:/work:ro", "-v", f"{tmp}:/out", "-w", "/work", "--entrypoint", "sh",
+             kustomize_image(), "-c", 'set -e; i=0; for p; do i=$((i+1)); kustomize build "$p" >"/out/$i.yaml"; done',
+             "sh", *built], capture_output=True, text=True, timeout=900)
+        if r.returncode:
+            raise AssertionError(f"kustomize build failed ({r.returncode}): {r.stderr[-3000:]}")
+        for i, p in enumerate(built, 1):
+            out[p] = _manifests(Path(tmp, f"{i}.yaml").read_text())
+    return out
+
+
+def _unit_key(path: str) -> str:
+    return os.path.normpath(path.removeprefix("./"))
+
+
+def render_units(root: Path = ROOT) -> dict[str, list[dict]]:
+    """Every object the Flux units of root's kubernetes/apps/clusters/ai apply from this repository, by unit path: the
+    units manifest-paths.py finds (the ones manifest-lint.sh builds), the bootstrap unit in flux-system/ (the
+    clusters/ai directory itself), and every local unit any render declares, until no render names a new one."""
+    cluster_ai = root / "kubernetes" / "apps" / "clusters" / "ai"
+    sources = manifest_paths.declared_git_repositories(cluster_ai)
+    with contextlib.redirect_stderr(io.StringIO()):
+        todo = list(manifest_paths.discover_paths(cluster_ai))
+    todo += [d["spec"]["path"] for f in sorted((cluster_ai / "flux-system").glob("*.yaml")) for d in _manifests(f.read_text())
+             if str(d.get("apiVersion", "")).startswith("kustomize.toolkit.fluxcd.io/")]
+    rendered: dict[str, list[dict]] = {}
+    while todo:
+        batch = sorted({_unit_key(p) for p in todo} - rendered.keys())
+        todo = []
+        rendered.update(build_units(root, batch))
+        for p in batch:
+            for d in rendered[p]:
+                if not str(d.get("apiVersion", "")).startswith("kustomize.toolkit.fluxcd.io/") or d.get("kind") != "Kustomization":
+                    continue
+                where = f"{p}: Kustomization {d['metadata'].get('name')}"
+                verdict, _, _ = manifest_paths._resolve_source(d, sources, where)
+                if verdict != "local":
+                    continue
+                used = [k for k in FLUX_TRANSFORMS if k in (d.get("spec") or {})]
+                if used:
+                    raise AssertionError(f"{where} transforms its render in Flux ({used}): the held check cannot follow that")
+                todo.append(d["spec"]["path"])
+    return rendered
+
+
+def _parts(key) -> tuple:
+    """A vault path as the store reads it: no empty or '.' segments, no 'af' mount, no KV v2 'data' segment."""
+    parts = [p for p in str(key).split("/") if p not in ("", ".")]
+    for prefix in ("af", "data"):
+        if parts[:1] == [prefix]:
+            parts = parts[1:]
+    return tuple(parts)
+
+
+REGISTRY_KEY = _parts(HELD_COPY)
+
+
+def reaches_copy(key) -> bool:
+    return _parts(key)[:len(REGISTRY_KEY)] == REGISTRY_KEY
+
+
+def find_reaches_copy(find: dict) -> bool:
+    """A dataFrom.find lists every key under its path (the store's root when none) and keeps the ones its name regexp
+    matches: it reaches the copy unless its path is elsewhere or its regexp matches no way of writing the copy's path."""
+    path = _parts(find.get("path") or "")
+    if path[:len(REGISTRY_KEY)] != REGISTRY_KEY[:len(path)]:
+        return False
+    regexp = (find.get("name") or {}).get("regexp")
+    if regexp is None:
+        return True
+    names = ("/".join(REGISTRY_KEY[i:]) for i in range(len(REGISTRY_KEY)))
+    try:
+        return any(re.search(regexp, n) for n in (*names, "af/" + HELD_COPY, "af/data/" + HELD_COPY))
+    except re.error:
+        return True
+
+
+def _objects(rendered: dict[str, list[dict]]):
+    for unit, docs in sorted(rendered.items()):
+        for d in docs:
+            yield unit, d
+
+
+def _ident(d: dict) -> tuple:
+    m = d.get("metadata") or {}
+    return d.get("kind"), m.get("namespace"), m.get("name")
+
+
+def _eso_spec(d: dict) -> dict:
+    spec = d.get("spec") or {}
+    return (spec.get("externalSecretSpec") or {}) if d.get("kind") == "ClusterExternalSecret" else spec
+
+
+def held_producers(rendered) -> list:
+    """External Secrets objects that make Secret workbricks-release-registry, or push to the copy."""
+    found = []
+    for unit, d in _objects(rendered):
+        if not str(d.get("apiVersion", "")).startswith(ESO):
+            continue
+        spec, kind, name = _eso_spec(d), d.get("kind"), (d.get("metadata") or {}).get("name")
+        if kind in ("ExternalSecret", "ClusterExternalSecret"):
+            made = (spec.get("target") or {}).get("name") or (
+                (d.get("spec") or {}).get("externalSecretName") if kind == "ClusterExternalSecret" else None) or name
+            if made == HELD_SECRET:
+                found.append((unit, _ident(d)))
+        elif kind == "PushSecret":
+            s = d.get("spec") or {}
+            pushed = [((x.get("match") or {}).get("remoteRef") or {}).get("remoteKey") for x in s.get("data") or []]
+            if ((s.get("selector") or {}).get("secret") or {}).get("name") == HELD_SECRET or any(
+                    k and reaches_copy(k) for k in pushed):
+                found.append((unit, _ident(d)))
+    return found
+
+
+def held_readers(rendered) -> list:
+    """External Secrets objects whose data or dataFrom (key, extract, find) reaches the copy, and encrypted ones the
+    check cannot read."""
+    found = []
+    for unit, d in _objects(rendered):
+        if not str(d.get("apiVersion", "")).startswith(ESO) or d.get("kind") not in ("ExternalSecret", "ClusterExternalSecret"):
+            continue
+        spec = _eso_spec(d)
+        keys = [(x.get("remoteRef") or {}).get("key") for x in spec.get("data") or []]
+        keys += [(x.get("extract") or {}).get("key") for x in spec.get("dataFrom") or []]
+        if "sops" in d or any(k is not None and reaches_copy(k) for k in keys) or any(
+                "find" in x and find_reaches_copy(x["find"] or {}) for x in spec.get("dataFrom") or []):
+            found.append((unit, _ident(d)))
+    return found
+
+
+def copy_namers(rendered) -> list:
+    """Objects other than the provision script whose render names the copy's path."""
+    return [(unit, _ident(d)) for unit, d in _objects(rendered)
+            if _ident(d) != COPY_WRITER and HELD_COPY in json.dumps(d)]
+
+
+def _roles(node):
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k == "role" and isinstance(v, str):
+                yield v
+            yield from _roles(v)
+    elif isinstance(node, list):
+        for v in node:
+            yield from _roles(v)
+
+
+def release_stores(rendered) -> list:
+    """SecretStores and ClusterSecretStores that log in with the workbricks-release-secrets role."""
+    return [(unit, _ident(d)) for unit, d in _objects(rendered)
+            if str(d.get("apiVersion", "")).startswith(ESO) and d.get("kind") in ("SecretStore", "ClusterSecretStore")
+            and RELEASE_ROLE in _roles((d.get("spec") or {}).get("provider"))]
+
 class RegistryCredentialHeld(unittest.TestCase):
     """HELD until the unsuspend PR: merging PR (iii) must not put the zot user workbricks-ci's password (write on
     workbricks/**) in the cluster, against the operator's hold on the registry push credential. The provision Job
     already copies it to af/workbricks/release/registry, so any ExternalSecret for that copy would go Ready about a
     minute after merge. Only the forge ExternalSecret ships, and it waits for C6 (#2685's owner step).
 
+    The rendered checks scan what Flux applies, not the files: every local unit under kubernetes/apps/clusters/ai
+    (manifest-paths.py's, the bootstrap unit, and any unit a render declares), built by manifest-lint.sh's pinned
+    kustomize, so a namespace transformer, a replacement, a patch or a unit path outside kubernetes/ is seen as
+    applied. A unit whose Flux object transforms its render further (postBuild substitution, patches, components,
+    a name prefix or suffix) fails rather than being guessed at. NOT covered: the other repositories' units
+    (platform, trueswarm and the rest, which manifest-paths.py excludes), Helm charts, objects a controller or a Job
+    creates at run time (except by the copy's path appearing in their render), and a vault path spelled in a way
+    the path normalisation (empty and '.' segments, the 'af' mount, KV v2 'data') does not undo.
+
     THE UNSUSPEND PR REMOVES THIS TEST OR FLIPS IT: it adds ExternalSecret workbricks-release-registry, and then
     requires that one producer and nothing else."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.rendered = render_units()
+
+    def test_the_render_covers_every_unit_manifest_lint_builds(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            built = {_unit_key(p) for p in manifest_paths.discover_paths()}
+        self.assertLessEqual(built | {"kubernetes/apps/clusters/ai"}, self.rendered.keys())
+        self.assertIn(("SecretStore", "workbricks-release", "workbricks-release-store"),
+                      [_ident(d) for _, d in _objects(self.rendered)], "the scan is vacuous")
+
+    def test_no_rendered_object_makes_the_registry_secret(self):
+        self.assertEqual(held_producers(self.rendered), [])
+
+    def test_no_rendered_external_secret_reaches_the_registry_copy(self):
+        self.assertEqual(held_readers(self.rendered), [])
+
+    def test_only_the_provision_script_names_the_registry_copy_in_any_render(self):
+        self.assertEqual(copy_namers(self.rendered), [])
+        self.assertIn(COPY_WRITER, [_ident(d) for _, d in _objects(self.rendered) if HELD_COPY in json.dumps(d)])
+
+    def test_exactly_one_store_logs_in_as_release_secrets(self):
+        self.assertEqual(release_stores(self.rendered),
+                         [("kubernetes/apps/infrastructure/workbricks-release/credentials",
+                           ("SecretStore", "workbricks-release", "workbricks-release-store"))])
 
     def test_nothing_in_the_repo_makes_the_registry_secret(self):
         cron = RELEASE / "signer-cronjob.yaml"
