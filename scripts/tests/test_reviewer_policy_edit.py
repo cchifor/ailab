@@ -309,7 +309,9 @@ class ReviewerPolicyEditTest(unittest.TestCase):
                 self.write_tool(tool_for(self.before, commit, blob))
                 self.assertIn(why, self.run_tool("write", "--execute", code=2))
                 self.assertEqual((self.calls(), self.live()), ([], self.before))
-        # And the other way round: a file's id is no commit.
+        # A commit that holds another file, and the other way round: a file's id is no commit.
+        self.write_tool(tool_for(self.before, self.git("rev-parse", "refs/heads/main~1").decode().strip()))
+        self.assertIn("does not hold", self.run_tool("write", "--execute", code=2))
         self.write_tool(tool_for(self.before, self.git("rev-parse", "refs/heads/main:policy.json").decode().strip()))
         self.run_tool("write", "--execute", code=2)
         self.assertEqual((self.calls(), self.live()), ([], self.before))
