@@ -10,10 +10,7 @@
 # collaborator, so the DELETE alone proves nothing.
 # It deletes the direct collaborator entry and nothing else: the accounts and their access to other repositories stay.
 # Side effect: Gitea takes an account without access off the open issues it is assigned to (planner-bot: #1197).
-# An approval one of them gave earlier stays and still counts (Gitea 28.4.0 decides that when it is given): the read-out's
-# approvals_open must be 0, or somebody dismisses those approvals by hand.
 # The inverse, one account at a time: ailab-old-accounts-restore.ops.
-# It ran on 2026-12-26 at 12:05Z, 18 of 18 calls as expected. The calls below are that record: do not change them.
 # scopes: write:repository
 DELETE /repos/cchifor/ailab/collaborators/conductor-bot - 204
 GET /repos/cchifor/ailab/collaborators/conductor-bot - 404

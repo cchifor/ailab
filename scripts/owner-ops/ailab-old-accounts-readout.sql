@@ -10,8 +10,9 @@
 --    and pull-request (3) units over the organization's teams that cover this repository (owners team = 4).
 --    access = the mode Gitea itself computed from entries and teams (its table `access`): a second proof beside the three
 --    before it, not in their place, since write that a team gives for single units does not show there.
---    approvals_open = this account's approvals on open pull requests that still count. Gitea keeps them when the access
---    goes; the API names them (GET /repos/cchifor/ailab/pulls/<number>/reviews).
+--    approvals_open = this account's approvals on open pull requests that still count. The removal does not touch them:
+--    Gitea 28.4.0 decides whether an approval counts when it is given, not when the change is merged. Somebody must
+--    dismiss any that is left by hand; the API names them (GET /repos/cchifor/ailab/pulls/<number>/reviews).
 --    A token counts as used only when it was updated after its creation.
 select 'collaborator', u.lower_name, concat('mode ', c.mode)
 from collaboration c join repository r on r.id = c.repo_id join "user" o on o.id = r.owner_id join "user" u on u.id = c.user_id

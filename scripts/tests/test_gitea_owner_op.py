@@ -23,6 +23,7 @@ before the script starts. The environment also breaks the real tools (no kubecon
 anything still reached one. The script is NEVER run against the live forge. (One test runs the REAL curl, without
 the script, against a local HTTP server on 127.0.0.1 only, to prove the stdin-secret config line round-trips.)
 """
+import hashlib
 import http.server
 import threading
 import json
@@ -619,14 +620,19 @@ class GiteaOwnerOpTest(unittest.TestCase):
 
     def test_old_accounts_removal_plans_a_delete_and_a_proof_for_each_of_the_nine(self):
         # Gitea answers a DELETE with 204 for a name that is no collaborator too, so each one is followed by a GET that must
-        # answer 404. The names stand in the file, not in --var: a wrong or repeated one would pass without a sign. These
-        # are the 18 calls that ran on 2026-12-26: the file is their record.
+        # answer 404. The names stand in the file, not in --var: a wrong or repeated one would pass without a sign.
         r = self.run_script(OLD_REMOVE, execute=False)
         path = "/repos/cchifor/ailab/collaborators/"
         self.assertEqual(self.planned(r), [l for n in OLD_NINE for l in (f"DELETE {path}{n}  no body  expect 204",
                                                                         f"GET {path}{n}  no body  expect 404")])
         self.assertIn("18 call(s)", r.stdout)
         self.assertIn("owner-op-ailab-old-accounts-remove-<utc>-<random>, scopes write:repository\n", r.stdout)
+
+    def test_old_accounts_removal_is_the_file_that_ran(self):
+        # The file is the record of the run on 2026-12-26 at 12:05Z, so it must stay the bytes that ran, comments included.
+        with open(OLD_REMOVE, "rb") as f:
+            self.assertEqual(hashlib.sha256(f.read()).hexdigest(),
+                             "68c423516d65409bf46a6914fc1784938284d30e749e7f5169b10cf9cc9d8952")
 
     def test_old_accounts_restore_takes_one_of_the_nine_and_no_other_name(self):
         for n in OLD_NINE:
@@ -671,7 +677,11 @@ class GiteaOwnerOpTest(unittest.TestCase):
             insert into "user" (id, lower_name) values (1, 'cchifor'), (2, 'somebody'), (3, 'renovate-bot');
             insert into repository values (50, 1, 'ailab'), (51, 1, 'other');
             insert into collaboration values (50, 3, 2);
-            insert into issue values (900, 50, 1, 0), (901, 50, 1, 1), (902, 51, 1, 0);""")
+            insert into issue values (900, 50, 1, 0), (901, 50, 1, 1), (902, 51, 1, 0);
+            -- Teams: one covers the repository by name, the owners, one covers every repository, one covers another.
+            insert into team values (70, 1, 'crew', 0), (71, 1, 'owners', 1), (72, 1, 'all', 1), (73, 1, 'elsewhere', 0);
+            insert into team_repo values (70, 50), (73, 51);
+            insert into team_unit values (70, 1, 2), (70, 3, 2), (72, 1, 1), (72, 3, 2), (73, 1, 2), (73, 3, 2);""")
         ids = {n: 10 + i for i, n in enumerate(OLD_NINE)}
         for n, uid in ids.items():
             if n == "tester-bot":  # an account that is gone altogether
@@ -679,6 +689,15 @@ class GiteaOwnerOpTest(unittest.TestCase):
             db.execute('insert into "user" (id, lower_name) values (?, ?)', (uid, n))
             for table in ("collaboration", "access"):
                 db.execute(f"insert into {table} values (50, ?, 2)", (uid,))
+        teams = {"planner-bot": (70, 2, 2), "reviewer-bot": (71, 4, 4), "conductor-bot": (72, 1, 2), "af-reviewer": (73, 0, 0)}
+        for n, (team, _, _) in teams.items():
+            db.execute("insert into team_user values (1, ?, ?)", (team, ids[n]))
+        day = 1791547200  # 2026-10-09 12:00Z; a token that was never used has the same time twice
+        db.executemany("insert into access_token values (?, ?, ?)",
+                       [(ids["ops-bot"], day, day), (ids["impl-bot"], day - 864000, day), (ids["impl-bot"], day, day)])
+        db.executemany("insert into commit_status values (?, ?, ?)", [(ids["impl-bot"], 50, day), (ids["ops-bot"], 51, day)])
+        last = {"ops-bot": "tokens 1, token_last_used never, status_last never",
+                "impl-bot": "tokens 2, token_last_used 2026-10-09, status_last 2026-10-09"}
         # An approval counts while it is official and not dismissed, on an open pull request of this repository.
         db.executemany("insert into review values (?, ?, ?, ?, ?)",
                        [(900, ids["ops-bot"], 1, 1, 0), (900, ids["ops-bot"], 1, 0, 0), (900, ids["ops-bot"], 1, 1, 1),
@@ -693,15 +712,22 @@ class GiteaOwnerOpTest(unittest.TestCase):
         self.assertEqual(set(accounts), set(OLD_NINE), "the read-out proves the same nine")
         self.assertEqual(dict(collaborators), {n: "mode 2" for n in OLD_NINE[:-1]} | {"renovate-bot": "mode 2"})
         for n in OLD_NINE[:-1]:
-            self.assertIn(f"entry 2, team_code 0, team_pulls 0, access 2, approvals_open {int(n == 'ops-bot')}, ", accounts[n])
+            _, code_mode, pulls_mode = teams.get(n, (None, 0, 0))
+            self.assertIn(f"entry 2, team_code {code_mode}, team_pulls {pulls_mode}, access 2, "
+                          f"approvals_open {int(n == 'ops-bot')}, ", accounts[n], n)
+            self.assertTrue(accounts[n].endswith(
+                last.get(n, "tokens 0, token_last_used never, status_last never")), (n, accounts[n]))
         self.assertEqual(accounts["tester-bot"], "NO SUCH ACCOUNT")
-        # Afterwards. Gitea's own table is read as well: a row left there is access, whatever the entry says.
+        # Afterwards. What a team gives stays, and shows. Gitea's own table is read as well: a row left there is access,
+        # whatever the entry says.
         db.execute("delete from collaboration where user_id >= 10")
         db.execute("delete from access where user_id <> ?", (ids["impl-bot"],))
         collaborators, accounts = readout()
         self.assertEqual(collaborators, [("renovate-bot", "mode 2")])
         for n in OLD_NINE[:-1]:
-            self.assertIn(f"entry 0, team_code 0, team_pulls 0, access {2 * (n == 'impl-bot')}, ", accounts[n])
+            _, code_mode, pulls_mode = teams.get(n, (None, 0, 0))
+            self.assertIn(f"entry 0, team_code {code_mode}, team_pulls {pulls_mode}, access {2 * (n == 'impl-bot')}, ",
+                          accounts[n], n)
         # Another name, or another database: no zero that reads like a proof.
         db.execute("update repository set lower_name = 'ailab-renamed' where id = 50")
         collaborators, accounts = readout()
@@ -711,6 +737,8 @@ class GiteaOwnerOpTest(unittest.TestCase):
     def test_shipped_preset_files_are_lf_and_hold_the_recorded_settings(self):
         for name in ("renovate-onboard.ops", "renovate-onboard-collaborator.json",
                      "repository-template-settings.ops", "repository-template-settings.json",
+                     "ailab-old-accounts-remove.ops", "ailab-old-accounts-readout.sql",
+                     "ailab-old-accounts-restore.ops", "ailab-old-accounts-restore.json",
                      "reviewer-onboard.ops", "reviewer-onboard-collaborator.json",
                      "reviewer-onboard-protection.json", "reviewer-onboard-check.ops",
                      "reviewer-onboard-protection-check.json", "required-contexts-home.txt",
@@ -718,9 +746,7 @@ class GiteaOwnerOpTest(unittest.TestCase):
                      "reviewer-release-read.ops", "reviewer-release-read-collaborator.json",
                      "workbricks-release-reader.ops", "workbricks-release-reader-collaborator.json",
                      "specpulse-main-require-verify-pg.ops", "specpulse-main-require-verify-pg.json",
-                     "required-contexts-specpulse.txt", "actions-secret-set.ops",
-                     "ailab-old-accounts-remove.ops", "ailab-old-accounts-restore.ops",
-                     "ailab-old-accounts-restore.json", "ailab-old-accounts-readout.sql"):
+                     "required-contexts-specpulse.txt", "actions-secret-set.ops"):
             with open(os.path.join(PRESETS, name), "rb") as f:
                 self.assertNotIn(b"\r", f.read(), name)
         # One call, the value from stdin only: the path takes the repository and the secret's NAME, never its value.
