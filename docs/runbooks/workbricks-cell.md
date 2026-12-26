@@ -470,40 +470,71 @@ else echo "CREATE FAILED: stop; do not run steps 2 and 3"; fi
 #    reader account" (below) holds for the account.
 W="put -cas=0"   # the first run: creates the document; OpenBao refuses it while any version of one exists
 # W=patch        # a document is there (a rotation, a reused or re-created account): replaces the token field only
-set +x; NEW8=; N=
+set +x
+#    What OpenBao holds now: new (the token last minted in this shell; H is its digest), other (another token, or none),
+#    unclear, or none minted. A write that failed may have been made all the same, so only "other" lets step 4 revoke
+#    the new token.
+held() { local s; s=$(bao kv get -mount=af -field=token workbricks/release/forge 2>/dev/null)
+  if [ -z "$H" ]; then echo none minted
+  elif [[ $s =~ ^[0-9a-f]{40}$ ]]; then [ "$(printf %s "$s" | sha256sum)" = "$H" ] && echo new || echo other
+  elif bao kv get -mount=af workbricks/release/forge 2>&1 | grep -q '^No value found at '; then echo other
+  else echo unclear; fi; }
 #    Would OpenBao take the token? Asked BEFORE it is minted: refused afterwards, it stays live with nobody using it.
-#    A deleted document (`bao kv delete`) takes neither: remove it whole first, with every version it kept
-#    (`bao kv metadata delete -mount=af workbricks/release/forge`), then use put -cas=0.
+#    A document whose current version is deleted or destroyed takes neither W. Deleted: bring that version back, which
+#    keeps the history (`bao kv undelete -mount=af -versions=<current_version> workbricks/release/forge`), then W=patch.
+#    Destroyed (undelete says Success and does nothing): remove the document whole, with every version it kept
+#    (`bao kv metadata delete -mount=af workbricks/release/forge`), then put -cas=0.
 D=$(bao kv metadata get -mount=af -format=json workbricks/release/forge 2>/dev/null | jq -r '.data
-  | .versions[.current_version | tostring] | if .deletion_time == "" and .destroyed == false then "live" else "deleted" end')
+  | .versions[.current_version | tostring] as $v | if .current_version == 0 then "none"
+    elif $v.deletion_time == "" and $v.destroyed == false then "live" elif $v.destroyed then "destroyed" else "deleted" end')
 [ -n "$D" ] || ! bao kv metadata get -mount=af workbricks/release/forge 2>&1 | grep -q '^No value found at ' || D=none
-[ "$CREATED" = 1 ] || { echo "ACCOUNT NOT CONFIRMED (CREATED is not 1): stop"; false; } &&
-case "$W/$D" in "put -cas=0/none" | patch/live) ;;
-  *) echo "NOTHING MINTED: W=$W does not fit the document (${D:-not readable})"; false ;; esac &&
-N="wbrr-$(date -u +%Y%m%d%H%M%S)" &&
-T=$(set -o pipefail; $K -n gitea exec "$GP" -c gitea -- gitea admin user generate-access-token --username "$U" \
-  --token-name "$N" --scopes read:repository --raw 2>/dev/null | tr -d '\r\n'); rc=$?
-if [ "$rc" -eq 0 ] && printf %s "$T" | grep -Eqx '[0-9a-f]{40}'; then
-  if printf %s "$T" | bao kv $W -mount=af workbricks/release/forge token=- >/dev/null; then NEW8=${T: -8}; N=; echo stored
-  else echo "STORE FAILED: the stored token is unchanged, and $N is live: run step 4, it revokes $N"; fi
+if [[ ${N:-} == wbrr-* ]]; then echo "$N WAS MINTED AND NOT STORED, it may be live: run step 4 first"
+elif [ "$CREATED" != 1 ]; then echo "ACCOUNT NOT CONFIRMED (CREATED is not 1): stop"
+elif [[ "$W/$D" != "put -cas=0/none" && "$W/$D" != patch/live ]]; then
+  echo "NOTHING MINTED: W=$W does not fit the document (${D:-not readable})"
+elif ! R=$(openssl rand -hex 4); then echo "NOTHING MINTED: no random suffix for its name (openssl)"
 else
-  echo "GENERATE FAILED (rc=$rc): OpenBao untouched${N:+; run step 4, it revokes $N if it was made}"
+  N="wbrr-$(date -u +%Y%m%d%H%M%S)-$R"   # step 4 revokes by this name, so two runs in one second must not share it
+  T=$(set -o pipefail; $K -n gitea exec "$GP" -c gitea -- gitea admin user generate-access-token --username "$U" \
+    --token-name "$N" --scopes read:repository --raw 2>/dev/null | tr -d '\r\n'); rc=$?
+  H=$(printf %s "$T" | sha256sum); NEW8=${T: -8}
+  if [ "$rc" -ne 0 ] || ! printf %s "$T" | grep -Eqx '[0-9a-f]{40}'; then
+    echo "GENERATE FAILED (rc=$rc): OpenBao untouched; run step 4, it revokes $N if it was made"
+  elif printf %s "$T" | bao kv $W -mount=af workbricks/release/forge token=- >/dev/null || [ "$(held)" = new ]; then
+    N=; echo stored
+  elif [ "$(held)" = other ]; then echo "STORE FAILED: OpenBao does not hold $N, which is live: run step 4, it revokes $N"
+  else echo "STORE UNCLEAR: the write failed and OpenBao does not say what it holds, so $N may be the stored token." \
+    "Revoke nothing by hand: see why (bao status, bao token lookup), then run step 4, which asks again"; fi
 fi
 unset T
 bao kv get -mount=af -field=token workbricks/release/forge | grep -Eqx '[0-9a-f]{40}' && echo "a token is stored"
 # 4. A rotation only, once the new token passes the Check below: revoke every OTHER token of the user, so a
-#    rotated (perhaps leaked) token stops working. Gitea lists and deletes a user's tokens only under BASIC
-#    auth by that user or an admin, plus the X-Gitea-OTP header with 2FA (a code lasts about 30 s: run the
-#    block at once). Every credential goes to curl on stdin (-H @-), never in its argv. Without NEW8 (step 3
-#    stored nothing in this shell) no other token is revoked. Run it after STORE FAILED or GENERATE FAILED too:
-#    it then revokes only $N, the token step 3 minted and did not store.
+#    rotated (perhaps leaked) token stops working. Run it after GENERATE FAILED, STORE FAILED or STORE UNCLEAR too: it
+#    asks OpenBao again, then revokes only $N, the token step 3 minted and did not store, and nothing without a clear
+#    answer. Gitea lists and deletes a user's tokens only under BASIC auth by that user or an admin, plus the
+#    X-Gitea-OTP header with 2FA (a code lasts about 30 s: run the block at once). Every credential goes to curl on
+#    stdin (-H @-), never in its argv.
 API=https://git.chifor.me/api/v1; read -rp 'admin login: ' AU; read -rsp 'admin password: ' AP; echo; read -rp 'OTP (empty without 2FA): ' OTP
 hdr() { printf 'Authorization: Basic %s\n' "$(printf '%s:%s' "$AU" "$AP" | base64 -w0)"; [ -z "$OTP" ] || printf 'X-Gitea-OTP: %s\n' "$OTP"; }
-revoke() { hdr | curl -sf -H @- "$API/users/$U/tokens" | jq -r --arg n "$2" ".[] | select($1) | .id" |
-  while read -r id; do hdr | curl -s -o /dev/null -w "revoke $id: %{http_code}\n" -X DELETE -H @- "$API/users/$U/tokens/$id"; done; }  # 204 each
-[ "${#NEW8}" -eq 8 ] && revoke '.token_last_eight != $n' "$NEW8"
-[ -n "$N" ] && revoke '.name == $n' "$N"
-hdr | curl -sf -H @- "$API/users/$U/tokens" | jq -r --arg n "$NEW8" '[length, .[0].token_last_eight == $n] | @tsv'  # 1 true, once stored
+#    list: the user's tokens where $1 ($n is $2), as jq's $3; prints nothing when the call fails. revoke: revokes those,
+#    then lists them again, since a failed call revokes nothing and says nothing; $3 is what the messages call them.
+list() { hdr | curl -sf -H @- "$API/users/$U/tokens" | jq -r --arg n "$2" "[.[] | select($1)] | $3"; }
+revoke() { list "$1" "$2" '.[].id' | while read -r id; do
+    hdr | curl -s -o /dev/null -w "revoke $id: %{http_code}\n" -X DELETE -H @- "$API/users/$U/tokens/$id"; done   # 204 each
+  case $(list "$1" "$2" length) in
+    0) echo "GONE: $3" ;;
+    "") echo "LIST FAILED (password? a fresh OTP?), so this may be live: $3. Run step 4 again"; return 1 ;;
+    *) echo "STILL LIVE: $3. Run step 4 again"; return 1 ;;
+  esac; }
+case "$(held)/$N" in
+  new/) revoke '.token_last_eight != $n' "$NEW8" "every other token of $U"
+    echo "the stored token is listed: $(list '.token_last_eight == $n' "$NEW8" length)" ;;   # 1
+  new/*) echo "NOTHING REVOKED: $N IS STORED after all. Run the Check, then step 4 again"; N= ;;
+  other/wbrr-*) revoke '.name == $n' "$N" "$N" && N= ;;
+  other/ | none*) echo "NOTHING REVOKED: what OpenBao holds was not minted in this shell" ;;
+  *) echo "NOTHING REVOKED: OpenBao does not say what it holds${N:+, and $N may be live}: see why (bao status, bao token" \
+    "lookup), then run step 4 again" ;;
+esac
 unset AP OTP
 V=$(bao kv metadata get -mount=af -format=json workbricks/release/forge | jq .data.current_version)
 if [ "${V:-0}" -gt 1 ]; then   # at version 1, V - 1 is 0, which reads the LATEST token
