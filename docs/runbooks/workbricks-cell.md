@@ -76,6 +76,38 @@ reference. A
 change to `policy/image-policy.yaml` (keys, allowlist, rules) re-runs the three Jobs once Flux applies it; `live_gate.py`
 is what shows that it has.
 
+**The ReplicaSet guard is verified enforcing before the bootstrap-controller exception (#2732) merges.** The
+ValidatingAdmissionPolicy `workbricks-c1-data-replicasets` (`policy/replicaset-guard.yaml`, in the
+`workbricks-c1-images` unit; ADR 0051, decision 3) admits a ReplicaSet in `workbricks-c1-data` whose template carries an
+init container named `bootstrap-controller` only from the deployment-controller (an UPDATE of one that already carried
+it also from the replicaset-controller and the garbage collector); Kyverno never sees a ReplicaSet (its
+`resourceFilters` drop them). It ships alone, ahead of the exception that relies on it. Once Flux has applied it, and
+before the exception's PR merges, the operator confirms all four (read-only, the third a server dry run; bash or zsh):
+
+```bash
+k() { kubectl --context admin@ai "$@"; }
+# 1. the binding enforces: prints  workbricks-c1-data-replicasets ["Deny"]
+k get validatingadmissionpolicybinding workbricks-c1-data-replicasets -o jsonpath='{.spec.policyName} {.spec.validationActions}{"\n"}'
+# 2. the policy is type-checked: two equal generations, and no expressionWarnings
+k get validatingadmissionpolicy workbricks-c1-data-replicasets -o jsonpath='{.metadata.generation} {.status.observedGeneration} {.status.typeChecking}{"\n"}'
+# 3. a carrying ReplicaSet is refused: prints the guard's message (nothing printed = not enforcing)
+k -n workbricks-c1-data create --dry-run=server -o name -f - <<'EOF' 2>&1 | grep -F 'comes only from the deployment-controller'
+{"apiVersion": "apps/v1", "kind": "ReplicaSet", "metadata": {"name": "guard-probe"}, "spec": {"replicas": 0,
+ "selector": {"matchLabels": {"guard-probe": "x"}}, "template": {"metadata": {"labels": {"guard-probe": "x"}},
+ "spec": {"initContainers": [{"name": "bootstrap-controller", "image": "busybox"}], "containers": [{"name": "c", "image": "busybox"}]}}}}
+EOF
+# 4. none is stored: prints  true  and exits 0; a failed read or a carrying ReplicaSet exits non-zero
+rs="$(k -n workbricks-c1-data get replicasets -o json)" && jq -e '[.items[]
+  | select(any(.spec.template.spec.initContainers[]?; .name == "bootstrap-controller")) | .metadata.name]
+  | if length == 0 then true else error("carrying bootstrap-controller: \(join(", "))") end' <<<"$rs"
+```
+
+Each must read as its comment says; the fourth must also exit 0 (`echo $?` right after it): an empty answer from a
+failed read is not an empty namespace. No ReplicaSet there may carry the init container, also none scaled to 0 (one
+stored before the guard never met it). A ReplicaSet the fourth names is deleted by hand, reviewed, before the exception
+merges. A dev worker cannot read `workbricks-c1-data`, so the operator runs these. Later, a write refused with the
+guard's message is the guard working: that ReplicaSet was not made by the deployment-controller.
+
 **The allowlist's third-party images come through the mirror, by digest.** The cell's data runs RustFS
 (`registry.chifor.me/rustfs/rustfs`, under the docker.io sync allowlist's `rustfs/**`) and CloudNativePG: the database
 (`cloudnative-pg/postgresql`) and the pooler (`cloudnative-pg/pgbouncer`). The two CloudNativePG names are in zot's
