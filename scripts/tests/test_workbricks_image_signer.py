@@ -788,17 +788,15 @@ class Manifests(unittest.TestCase):
 
     def test_every_secret_the_signer_mounts_is_one_the_credentials_unit_makes(self):
         """Each secret volume names a Secret the credentials unit produces, and each key the pod reads is one that
-        Secret holds. The one declared exception is the registry password: its producer, ExternalSecret
-        workbricks-release-registry, arrives with the unsuspend PR (RegistryCredentialHeld), which moves it here."""
+        Secret holds: the registry password too, since the unsuspend PR added its ExternalSecret."""
         made = {}
         for d in self.docs["credentials/secrets.yaml"]:
             if d["kind"] == "ExternalSecret":
                 made[d["spec"]["target"]["name"]] = {x["secretKey"] for x in d["spec"]["data"]}
             elif d["kind"] == "Certificate":
                 made[d["spec"]["secretName"]] = {"ca.crt", "tls.crt", "tls.key"}
-        later = {HELD_SECRET: {"password"}}
-        self.assertFalse(made.keys() & later.keys(), "the exception has a producer now: move it into `made`")
-        producers = {**made, **later}
+        self.assertEqual(made.get(HELD_SECRET), {"password"})
+        producers = made
         c = self.pod["containers"][0]
         env = {e["name"]: e["value"] for e in c["env"]}
         mounts = {m["name"]: m["mountPath"] for m in c["volumeMounts"]}
@@ -844,6 +842,7 @@ class Manifests(unittest.TestCase):
         kinds = sorted((d["kind"], d["metadata"]["name"]) for d in self.docs["credentials/secrets.yaml"])
         self.assertEqual(kinds, [("Certificate", "workbricks-release-openbao-ca"),
                                  ("ExternalSecret", "workbricks-release-forge"),
+                                 ("ExternalSecret", "workbricks-release-registry"),
                                  ("SecretStore", "workbricks-release-store")])
         self.assertEqual({d["metadata"]["namespace"] for d in self.docs["credentials/secrets.yaml"]}, {"workbricks-release"})
         self.assertEqual(unit_files(RELEASE / "credentials"), {(RELEASE / "credentials" / "secrets.yaml").resolve()})
@@ -860,8 +859,13 @@ class Manifests(unittest.TestCase):
                 self.assertEqual(other.read_bytes(), ours, other)
 
 
+# The registry credential (C5), HELD until the unsuspend PR, which added its one producer and reader. The names keep
+# "held": the checks below now pin that producer as the only one.
 HELD_SECRET = "workbricks-release-registry"
 HELD_COPY = "workbricks/release/registry"
+REGISTRY_ES = ("kubernetes/apps/infrastructure/workbricks-release/credentials",
+               ("ExternalSecret", "workbricks-release", HELD_SECRET))
+CREDENTIALS = RELEASE / "credentials" / "secrets.yaml"
 PROVISION = ROOT / "kubernetes/apps/infrastructure/security/openbao/workbricks-c1-provision-job.yaml"
 
 
@@ -1150,31 +1154,32 @@ def release_stores(rendered) -> list:
     stores, and generators such as VaultDynamicSecret, which carry a vault provider of their own."""
     return [(unit, _ident(d)) for unit, d in _objects(rendered) if RELEASE_ROLE in _roles(d.get("spec"))]
 
-class RegistryCredentialHeld(unittest.TestCase):
-    """HELD until the unsuspend PR: merging PR (iii) must not put the zot user workbricks-ci's password (write on
-    workbricks/**) in the cluster, against the operator's hold on the registry push credential. The provision Job
-    already copies it to af/workbricks/release/registry, so any ExternalSecret for that copy would go Ready about a
-    minute after merge. Only the forge ExternalSecret ships, and it waits for C6 (#2685's owner step).
+class RegistryCredential(unittest.TestCase):
+    """The zot user workbricks-ci's password (write on workbricks/**) reaches the cluster through one object only:
+    ExternalSecret workbricks-release-registry in credentials/secrets.yaml, added by the unsuspend PR (it was held
+    until then, against the operator's hold on the registry push credential). Nothing else makes that Secret or reads
+    the provision Job's copy, and the External Secrets objects that can use release-secrets' store read exactly the
+    forge token and the registry password, by name, with no dataFrom."""
 
-    THE UNSUSPEND PR REMOVES THESE TESTS OR FLIPS THEM (this class and
-    RegistryCredentialHeldRendered): it adds ExternalSecret workbricks-release-registry, and then
-    requires that one producer and nothing else."""
-
-    def test_nothing_in_the_repo_makes_the_registry_secret(self):
+    def test_only_the_registry_external_secret_makes_the_registry_secret(self):
         cron = RELEASE / "signer-cronjob.yaml"
-        # Only the CronJob names it, once, as the secret of its `registry` volume: a consumer, not a producer.
-        self.assertEqual(holding(HELD_SECRET), {cron.relative_to(ROOT).as_posix()})
+        # The CronJob names it once, as the secret of its `registry` volume (a consumer); credentials/secrets.yaml
+        # names it as its ExternalSecret's name and target (the producer).
+        self.assertEqual(holding(HELD_SECRET), {cron.relative_to(ROOT).as_posix(), CREDENTIALS.relative_to(ROOT).as_posix()})
         self.assertEqual(cron.read_text().count(HELD_SECRET), 1)
         (pod,) = [d["spec"]["jobTemplate"]["spec"]["template"]["spec"] for d in yaml.safe_load_all(cron.read_text()) if d]
         self.assertEqual([v["name"] for v in pod["volumes"] if v.get("secret", {}).get("secretName") == HELD_SECRET],
                          ["registry"])
+        made = [d for d in self._docs(CREDENTIALS) if HELD_SECRET in json.dumps(d)]
+        self.assertEqual([(d["kind"], d["metadata"]["name"], d["spec"]["target"]) for d in made],
+                         [("ExternalSecret", HELD_SECRET, {"name": HELD_SECRET, "creationPolicy": "Owner"})])
 
-    def test_nothing_in_the_repo_reads_the_registry_copy(self):
-        # The provision Job writes the copy (PR i). Nothing else may name it.
-        self.assertEqual(holding(HELD_COPY), {PROVISION.relative_to(ROOT).as_posix()})
+    def test_only_the_provision_job_and_the_registry_external_secret_name_the_copy(self):
+        # The provision Job writes the copy (PR i); the registry ExternalSecret reads it.
+        self.assertEqual(holding(HELD_COPY), {PROVISION.relative_to(ROOT).as_posix(), CREDENTIALS.relative_to(ROOT).as_posix()})
         # release-secrets may read all of af/workbricks/release/*, so a dataFrom (extract, find) through any store
         # could reach the copy without naming it: every External Secrets object reads named keys, and the ones
-        # that can use release-secrets' store read the forge token alone.
+        # that can use release-secrets' store read the forge token and the registry password alone.
         objects = [(path, d) for path in repo_files()
                    if path.suffix in (".yaml", ".yml") and path.relative_to(ROOT).parts[0] == "kubernetes"
                    for d in self._docs(path)
@@ -1190,8 +1195,14 @@ class RegistryCredentialHeld(unittest.TestCase):
             if store == "workbricks-release-store" or (d.get("metadata") or {}).get("namespace") == "workbricks-release":
                 self.assertEqual(d["kind"], "ExternalSecret", path)
                 self.assertNotIn("dataFrom", spec, path)
-                release.append(sorted((x["remoteRef"]["key"], x["remoteRef"].get("property")) for x in spec["data"]))
-        self.assertEqual(release, [[("workbricks/release/forge", "token")]])
+                release.append((path.relative_to(ROOT).as_posix(), d["metadata"]["name"],
+                                sorted((x["secretKey"], x["remoteRef"]["key"], x["remoteRef"].get("property"))
+                                       for x in spec["data"])))
+        creds = CREDENTIALS.relative_to(ROOT).as_posix()
+        self.assertEqual(sorted(release), [
+            (creds, "workbricks-release-forge", [("token", "workbricks/release/forge", "token")]),
+            (creds, HELD_SECRET, [("password", HELD_COPY, "password")]),
+        ])
 
     @staticmethod
     def _docs(path: Path) -> list[dict]:
@@ -1201,8 +1212,8 @@ class RegistryCredentialHeld(unittest.TestCase):
             return []
 
 
-class RegistryCredentialHeldRendered(unittest.TestCase):
-    """RegistryCredentialHeld on what Flux applies, not the files.
+class RegistryCredentialRendered(unittest.TestCase):
+    """RegistryCredential on what Flux applies, not the files.
 
     The rendered checks scan what Flux applies, not the files: every local unit under kubernetes/apps/clusters/ai
     (manifest-paths.py's, the bootstrap unit, and any unit a render declares), built by manifest-lint.sh's pinned
@@ -1226,14 +1237,14 @@ class RegistryCredentialHeldRendered(unittest.TestCase):
         self.assertIn(("SecretStore", "workbricks-release", "workbricks-release-store"),
                       [_ident(d) for _, d in _objects(self.rendered)], "the scan is vacuous")
 
-    def test_no_rendered_object_makes_the_registry_secret(self):
-        self.assertEqual(held_producers(self.rendered), [])
+    def test_only_the_registry_external_secret_makes_the_registry_secret(self):
+        self.assertEqual(held_producers(self.rendered), [REGISTRY_ES])
 
-    def test_no_rendered_external_secret_reaches_the_registry_copy(self):
-        self.assertEqual(held_readers(self.rendered), [])
+    def test_only_the_registry_external_secret_reaches_the_registry_copy(self):
+        self.assertEqual(held_readers(self.rendered), [REGISTRY_ES])
 
-    def test_only_the_provision_script_names_the_registry_copy_in_any_render(self):
-        self.assertEqual(copy_namers(self.rendered), [])
+    def test_only_the_provision_script_and_the_registry_external_secret_name_the_copy_in_any_render(self):
+        self.assertEqual(copy_namers(self.rendered), [REGISTRY_ES])
         self.assertIn(COPY_WRITER, [_ident(d) for _, d in _objects(self.rendered) if HELD_COPY in json.dumps(d)])
 
     def test_every_rendered_external_secrets_object_is_readable(self):
@@ -1320,7 +1331,7 @@ class HeldCheckCases(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "held").mkdir()
             Path(tmp, "held", "listed.yaml").write_text(yaml.safe_dump_all(docs))
-            return build_units(Path(tmp), ["held"]), RegistryCredentialHeld._docs(Path(tmp, "held", "listed.yaml"))
+            return build_units(Path(tmp), ["held"]), RegistryCredential._docs(Path(tmp, "held", "listed.yaml"))
 
     def test_a_list_wrapped_reader_in_a_flux_generated_unit_is_seen(self):
         """Flux builds a unit path without a kustomization file with kustomize, which applies a List's items."""

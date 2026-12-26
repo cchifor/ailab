@@ -124,8 +124,7 @@ spec:
                 items: [{ key: ca.crt, path: ca.crt }]
             - name: forge
               secret: { secretName: workbricks-release-forge }
-            # The registry password (C5): HELD. Its ExternalSecret arrives with the unsuspend PR (credentials/secrets.yaml),
-            # so until then no Secret by this name exists and a pod of this template could not start.
+            # The registry password (C5), from its ExternalSecret in credentials/secrets.yaml.
             - name: registry
               secret: { secretName: workbricks-release-registry }
             # The login token: audience openbao-workbricks-image-signer only (the role demands it), 10 minutes (the
