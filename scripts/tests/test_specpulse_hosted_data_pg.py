@@ -550,10 +550,34 @@ class RestoreScript(unittest.TestCase):
         self.refused("FATAL: this dump is not complete")
         self.assertFalse((self.root / "loaded").exists())
 
-    def test_a_failed_load_never_shows_a_row(self):
-        out = self.refused("FATAL: the restore failed", ERROR='ERROR:  relation "t" already exists\nCONTEXT:  row: secret')
-        self.assertIn('relation "t" already exists', out)
-        self.assertNotIn("secret", out)
+    def test_the_chosen_file_needs_its_own_line_in_the_checksums(self):
+        """sha256sum -c passes a list of other good lines, also of names that hold the chosen one."""
+        good = hashlib.sha256(b"data").hexdigest()
+        for other in ("workspace_b.dump", "workspace_a.dump.old", "old.workspace_a.dump"):
+            (self.dump / other).write_text("data", encoding="utf-8")
+            for sums in (f"{good}  ./{other}\n", f"{good}  ./{other}\n{good}  workspace_a.dump\n"):
+                (self.dump / "SHA256SUMS").write_text(sums, encoding="utf-8")
+                out = self.refused("FATAL: SHA256SUMS does not vouch for workspace_a.dump")
+                self.assertIn(f"./{other}: OK", out)  # the list itself is good
+        self.assertFalse((self.root / "loaded").exists())
+        (self.dump / "SHA256SUMS").write_text(f"{good}  ./workspace_b.dump\n{good}  ./workspace_a.dump\n", encoding="utf-8")
+        self.assertEqual(self.run_restore()[0], 0)
+
+    def test_a_failed_load_never_shows_a_line_of_postgresql_s(self):
+        said = ('pg_restore: error: could not execute query: ERROR:  relation "t" already exists\n'
+                "Command was: CREATE TABLE t (note text);\n"
+                "ERROR:  must be owner of table t\n"
+                'CONTEXT:  COPY t, line 3, column note: "secret: permission denied to the customer"\n'
+                "CONTEXT:  row: secret")
+        out = self.refused("FATAL: the restore failed", ERROR=said)
+        self.assertEqual(out.splitlines()[2:], [
+            'pg_restore: 1 line(s) with "already exists"',
+            'pg_restore: 1 line(s) with "permission denied"',
+            'pg_restore: 1 line(s) with "must be owner"',
+            "FATAL: the restore failed, nothing was loaded"])
+        for part in ("secret", "customer", "CONTEXT", "COPY", "column note", "relation", "Command was", "CREATE TABLE",
+                     "of table"):
+            self.assertNotIn(part, out)
 
 
 if __name__ == "__main__":

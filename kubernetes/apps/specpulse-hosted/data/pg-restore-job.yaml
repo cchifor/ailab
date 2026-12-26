@@ -73,6 +73,10 @@ spec:
               [ -f COMPLETE ] || { echo "FATAL: this dump is not complete"; exit 1; }
               sha256sum -c SHA256SUMS
               [ -f "$FROM.dump" ] || { echo "FATAL: this dump has no file ${FROM}.dump"; exit 1; }
+              # sha256sum -c passes a list that has lost a line, so the chosen file's own line must be in it: the whole
+              # line, with the checksum that the file has now.
+              SUM="$(sha256sum "./$FROM.dump")"
+              grep -qxF -- "$SUM" SHA256SUMS || { echo "FATAL: SHA256SUMS does not vouch for ${FROM}.dump"; exit 1; }
               # The operator makes the database from the object above, at about the same time as this Job starts.
               tries=0
               until psql -XAtqc "select 1" > /dev/null; do
@@ -81,12 +85,14 @@ spec:
                 sleep 10
               done
               # One transaction and no --clean: an error anywhere loads nothing, and a database that holds these tables
-              # already is an error. PostgreSQL's messages can quote a row, and this log is collected: only harmless
-              # ones are shown.
+              # already is an error. PostgreSQL's messages can quote a row, and this log is collected: none of their
+              # lines is shown, only how many hold each of four phrases.
               if ! ERRORS="$(pg_restore --no-owner --no-privileges --single-transaction --exit-on-error \
                 -d "$PGDATABASE" "$FROM.dump" 2>&1)"; then
-                printf '%s\n' "$ERRORS" |
-                  grep -E 'already exists$|does not exist$|permission denied|must be owner' || true
+                for kind in 'already exists$' 'does not exist$' 'permission denied' 'must be owner'; do
+                  n="$(printf '%s\n' "$ERRORS" | grep -cE -- "$kind" || true)"
+                  [ "$n" = 0 ] || echo "pg_restore: ${n} line(s) with \"${kind%\$}\""
+                done
                 echo "FATAL: the restore failed, nothing was loaded"
                 exit 1
               fi

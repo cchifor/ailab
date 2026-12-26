@@ -14,8 +14,8 @@
 #
 # The offline backup (scripts/specpulse_backup/lib.py) knows the server's pod, the holder and the ended dumps by name.
 #
-# Alerts: SpecpulseDataPgDumpStale, SpecpulseDataPgDumpFailed and VeleroSpecpulseDataBackupStale
-# (monitoring/backup-rules.yaml).
+# Alerts: SpecpulseDataPgDumpStale, SpecpulseDataPgDumpMissing, SpecpulseDataPgDumpFailed and
+# VeleroSpecpulseDataBackupStale (monitoring/backup-rules.yaml).
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:

@@ -794,6 +794,86 @@ tests:
         alertname: SpecpulseDataPgDumpFailed
         exp_alerts: []
 
+  # The CronJob goes at 40m and the server stays. Velero copies the volume as before, so nothing else can report it.
+  # Its return clears the alert.
+  - interval: 1m
+    name: sp-data-pg-dump - a CronJob that is gone for 30 minutes while the server runs is reported
+    input_series:
+      - series: 'kube_pod_status_ready{condition="true", namespace="specpulse-hosted", pod="sp-data-pg-1"}'
+        values: "1+0x131"
+      - series: 'kube_cronjob_created{namespace="specpulse-hosted", cronjob="sp-data-pg-dump"}'
+        values: "0+0x40 stale _x59 6000+0x30"
+      - series: 'velero_podvolumebackup_completion_timestamp{backup="velero-specpulse-identity-1", pod_namespace="specpulse-hosted", volume="data-dumps", phase="Completed"}'
+        values: "0+60x131"
+      # Neither the identity dump's CronJob nor one of that name elsewhere stands in for it.
+      - series: 'kube_cronjob_created{namespace="specpulse-hosted", cronjob="sp-identity-pg-dump"}'
+        values: "0+0x131"
+      - series: 'kube_cronjob_created{namespace="specpulse", cronjob="sp-data-pg-dump"}'
+        values: "0+0x131"
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: SpecpulseDataPgDumpMissing
+        exp_alerts: []
+      - eval_time: 70m
+        alertname: SpecpulseDataPgDumpMissing
+        exp_alerts: []
+      - eval_time: 71m
+        alertname: SpecpulseDataPgDumpMissing
+        exp_alerts: &specpulse_data_dump_missing
+          - exp_labels:
+              severity: warning
+              namespace: specpulse-hosted
+              cronjob: sp-data-pg-dump
+            exp_annotations:
+              summary: "The CronJob that dumps sp-data-pg does not exist"
+              description: >-
+                The server sp-data-pg has a pod, and there has been no CronJob sp-data-pg-dump in specpulse-hosted for
+                30 minutes. So its database is not dumped, the alerts on the age of its dumps stay silent, and Velero
+                copies the same old dumps every night. Check `flux get kustomizations specpulse-hosted-data`: that
+                layer makes the server and the CronJob. See docs/runbooks/specpulse-hosted.md, "PostgreSQL server for
+                the workspace data".
+      - eval_time: 71m
+        alertname: SpecpulseDataPgDumpStale
+        exp_alerts: []
+      - eval_time: 71m
+        alertname: VeleroSpecpulseDataBackupStale
+        exp_alerts: []
+      - eval_time: 102m
+        alertname: SpecpulseDataPgDumpMissing
+        exp_alerts: []
+
+  # No server: the layer is not applied, or was taken away whole. The dump's own pods, the holder and the identity
+  # server are not the server.
+  - interval: 1m
+    name: sp-data-pg-dump - with neither the server nor the CronJob nothing is missing
+    input_series:
+      - series: 'kube_pod_status_ready{condition="true", namespace="specpulse-hosted", pod="sp-data-pg-dump-29000000-abcde"}'
+        values: "1+0x60"
+      - series: 'kube_pod_status_ready{condition="true", namespace="specpulse-hosted", pod="sp-data-pg-dumps-holder-7c9d-abcde"}'
+        values: "1+0x60"
+      - series: 'kube_pod_status_ready{condition="true", namespace="specpulse-hosted", pod="sp-identity-pg-1"}'
+        values: "1+0x60"
+      - series: 'kube_pod_status_ready{condition="true", namespace="specpulse", pod="sp-data-pg-1"}'
+        values: "1+0x60"
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: SpecpulseDataPgDumpMissing
+        exp_alerts: []
+
+  # A server that is not Ready is still a server whose dumps have stopped.
+  - interval: 1m
+    name: sp-data-pg-dump - a server that is not ready does not hide the missing CronJob
+    input_series:
+      - series: 'kube_pod_status_ready{condition="true", namespace="specpulse-hosted", pod="sp-data-pg-1"}'
+        values: "0+0x60"
+    alert_rule_test:
+      - eval_time: 29m
+        alertname: SpecpulseDataPgDumpMissing
+        exp_alerts: []
+      - eval_time: 31m
+        alertname: SpecpulseDataPgDumpMissing
+        exp_alerts: *specpulse_data_dump_missing
+
   - interval: 1m
     name: sp-data-pg-dump - a failed run newer than the last success is reported, and the next success clears it
     input_series:

@@ -3975,6 +3975,8 @@ Alerts:
 
 - `SpecpulseDataPostgresPodCountLow`: the instance has not been Ready for 10 minutes. There is no standby.
 - `SpecpulseDataPgDumpStale`: no good dump for 26 hours. `SpecpulseDataPgDumpFailed`: the newest scheduled one failed.
+- `SpecpulseDataPgDumpMissing`: the server has a pod and the dump's CronJob has not existed for 30 minutes. The two
+  alerts above and Velero's are silent then. Look at `flux --context admin@ai get kustomizations specpulse-hosted-data`.
 - `VeleroSpecpulseDataBackupStale`: Velero has not copied the volume `data-dumps` for 36 hours.
 - With the other servers: `CNPGVolumeNearlyFull`, `PostgresMetricsMissing`, `PostgresMetricsTargetDown`.
 
