@@ -74,7 +74,10 @@ variable "relay_worker_talos_version" {
     records the upgrade. For the v1.15.0 move that is the lift PR (ailab#2700: after gates 1-6, before
     gate 7), a bump in code only. relay-worker-1 ran v1.14.2, then v1.14.9 after hop 1; it runs
     v1.15.0 since the 2026-12-26 hop 2. Staging the v1.15.0 image and the tofu apply follow later,
-    from a host with sound memory. Do not reset or reinstall relay-worker-1 until that apply has run.
+    from a host with sound memory. Until the v1.15.0 image is staged and sha256-checked on ai-node3
+    and the agent-nodes apply has run: do not reset or reinstall relay-worker-1, do not re-create
+    vmid 4304, and do not add a relay worker. The reason: the applied machine config still names
+    the v1.14.x installer, whose gVisor is the pre-fix 20260831.0.
     The two re-converge in the cluster-wide 1.15 move.
   EOT
   type        = string
