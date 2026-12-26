@@ -151,14 +151,17 @@ readiness, the pinned image and the sign-in page.
 Then run the count of this section again and compare it with the noted lines,
 before the next analysis ends:
 
-- `sets` and `commits` are the same in both lines: this release changes no
-  change and no commit.
-- `with a developer` is higher in at least one line and lower in none. That
-  proves the new rule for the Developers column on this site's data.
-- `without a matching change` is lower or the same in each line.
+Compare each line with the noted line of the same name:
 
-If `with a developer` is the same in both lines, the roll is not proven for
-that rule: tell the owner of #239 with the two outputs, which hold counts only.
+- `sets` and `commits` equal the noted values: this release changes no change
+  and no commit.
+- `with a developer` is higher than noted in at least one line and lower than
+  noted in none. That proves the new rule for the Developers column on this
+  site's data.
+- `without a matching change` is not higher than noted in either line.
+
+If `with a developer` equals the noted value in both lines, the roll is not
+proven for that rule: tell the owner of #239 with the two outputs, which hold counts only.
 Any other difference from the three points goes to the owner of #239 too.
 
 The author of #239 then checks the pages from outside as the viewer account:
@@ -182,25 +185,47 @@ What differs on SQLite shows only when a write to the database fails:
 
 After the start, `/healthz` answers 200 with `{"status":"ok"}`, one Metrics MCP
 call answers, and **Runs** does not say "The scheduler of this server has
-stopped." No line in the log says that the scheduler has started. Ten minutes
-after the start, look for lines of trouble:
+stopped." No line in the log says that the scheduler has started.
+
+Ten minutes after the start, look for lines of trouble. First ask for the
+restart count, with the second command of the section about typed JSON readers.
+It must print `0`: `kubectl logs` shows the running container only. Then:
 
 ```sh
-logs=$(kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse) && printf '%s\n' "$logs" | awk '/scheduler: stopped:|the heartbeat failed|the run lease was not given back|could not be recorded|ChildRunFailed/ {t++} /the heartbeat works again/ {w++} END {print "trouble", t+0, "heartbeat back", w+0, "lines", NR}'
+logs=$(kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse --timestamps) && printf '%s\n' "$logs" | awk '
+  NR == 1 {from = $1}
+  /scheduler: stopped:/ {print $1, "scheduler stopped"; t++}
+  /ChildRunFailed/ {print $1, "analysis child failed"; t++}
+  /the run lease was not given back/ {print $1, "lease not given back"; t++}
+  /could not be recorded/ {print $1, "end or failure not recorded"; t++}
+  /the heartbeat failed \(/ {type = $0; sub(/.*the heartbeat failed \(/, "", type); sub(/\).*/, "", type); gsub(/[^A-Za-z0-9_.]/, "", type); print $1, "heartbeat failed", type; t++}
+  /the heartbeat works again/ {print $1, "heartbeat back"; w++}
+  END {print "trouble", t + 0, "heartbeat back", w + 0, "lines", NR, "from", from}'
 ```
 
-It prints `trouble 0 heartbeat back 0` and how many lines it read. When the log
-cannot be read it prints kubectl's error and no counts: that is no result, so
-ask again. One `the heartbeat failed (<type>)` that `the heartbeat works again`
-follows is an error other than a busy database, from which the heartbeat
-recovered on a new connection. The run goes on and nothing is to be done at
-once, but tell the owner of #232 and #233 the type in the brackets. Any other
-line of trouble goes to them at once. A single `scheduler: ChildRunFailed`
-means that one analysis ended with an error, as **Runs** then shows. Look at
-that run: it is trouble of this release only when it repeats.
+It prints one line for each event, in the order of the log: the time, what
+happened and, for a heartbeat, the type of the error. It prints nothing else
+of the log. The last line has the totals. `trouble 0 heartbeat back 0` is the
+result to expect, and `from` is the time of the first line that was read. When
+the log cannot be read it prints kubectl's error and no totals: that is no
+result, so ask again.
 
-Start no analysis for this check: it would cost money. Run the same command
-once more after the next scheduled analysis has ended (Sundays, 04:00 UTC).
+- `heartbeat failed <type>` with a later `heartbeat back` is an error other
+  than a busy database, from which the heartbeat recovered on a new
+  connection. The run goes on and nothing is to be done at once, but tell the
+  owner of #232 and #233 the type.
+- `heartbeat failed <type>` without a later `heartbeat back` goes to them at
+  once, and so do `scheduler stopped`, `lease not given back` and
+  `end or failure not recorded`.
+- One `analysis child failed` means that one analysis ended with an error, as
+  **Runs** then shows. Look at that run: it is trouble of this release only
+  when it repeats.
+
+Start no analysis for this check: it would cost money. Run both commands once
+more after the next scheduled analysis has ended (Sundays, 04:00 UTC). The time
+after `from` must then be before that analysis started. When it is later, or
+the restart count is not `0`, the log does not cover the analysis: that is no
+result, so look at the analysis on **Runs** instead.
 While it runs, **Runs** shows it as running, also when it takes longer than two
 minutes.
 
@@ -209,8 +234,8 @@ typed JSON readers. The first prints `StatementError 0 status 500 0`, the
 second `0`.
 
 **For an application rollback when the pod runs**, repeat the idle and capacity
-checks and revert this pin's change to `kustomization.yaml`. The previous
-digest is
+checks and revert only this pin's change to `kustomization.yaml`. This section
+stays, with its rollback notes. The previous digest is
 `sha256:dcf9f832799622719c10ba74f1f14e881a7fd15e53fdca89080192a5887d0e7c`.
 `manifests.yaml` stays: it did not change.
 
