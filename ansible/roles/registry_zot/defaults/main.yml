@@ -85,14 +85,15 @@ registry_zot_scoped_push_users:
   # signatures (`sha256-<digest>.sig` tags) next to the signed images, from the workstation, and
   # nothing else. A LIST of exact repositories, not relay/**: the hub image and future Relay repos are
   # out of its reach. It is the UNION of every release line's set in scripts/relay-image-sign.py
-  # (SIGNED_REPOS_BY_LINE): v0.17's three, plus relay/worker-runtime-pi from v0.18.0. Never handed to
-  # CI; the password stays in SOPS.
+  # (SIGNED_REPOS_BY_LINE): v0.17's three, plus relay/worker-runtime-pi from v0.18.0, plus the guest
+  # artifact relay/vm-guest from v0.30.0 (relay#1051). Never handed to CI; the password stays in SOPS.
   - user: "relay-signer"
     repositories:
       - "relay/worker-runtime"
       - "relay/infrastructure-agent"
       - "relay/egress-proxy"
       - "relay/worker-runtime-pi"
+      - "relay/vm-guest"
 
 # Patterns where the shared `ci` user keeps read/create/update but LOSES delete. Relay release images
 # are signed (docs/runbooks/relay-image-signing.md), and the signature tags live next to them: with
@@ -143,6 +144,18 @@ registry_zot_manage_ufw: true
 # prefixes and are listed FIRST; docker.io is listed LAST with the explicit allowlist below.
 # registry.k8s.io carries ONE repository, agent-sandbox/agent-sandbox-controller (ADR 0050: the cluster pulls
 # the controller as registry.chifor.me/agent-sandbox/agent-sandbox-controller@sha256:..., never upstream).
+# ghcr.io carries FOUR repositories, each by exact name and pulled by digest from here, never upstream:
+#   sigstore/cosign/cosign (ADR 0051: the Workbricks image signer's init container copies cosign out of
+#   registry.chifor.me/sigstore/cosign/cosign@sha256:...; workbricks-release/signer-cronjob.yaml), and
+#   flux-iac/{tofu-controller,tf-runner} with the chart flux-iac/charts/tofu-controller (ADR 0052: the in-cluster
+#   OpenTofu applier). One entry holds all four (scripts/tests/test_registry_zot_sync_allowlist.py).
+# A sync entry is not reload-safe: files/zot-config-apply.py's classify() returns `restart` for any difference under
+# extensions.sync (none of it is on RELOADABLE). So once an entry merges, the NEXT `just registry` run RESTARTS zot,
+# whether or not registry_zot_config_allow_restart is set, whoever runs it and for whatever change. That flag only
+# turns a `blocked` reload (a detached watch, a broken live config) into that same restart instead of failing the
+# play. Give the 10-minute notice before that run (pulls and pushes fail for about 43 s while zot rebuilds its
+# metaDB) and run it as ADR 0050 did: `just registry -e registry_zot_config_allow_restart=true` in a quiet
+# window.
 # See docs/decisions/0014-registry-pull-through-cache.md.
 #
 # docker.io is an ALLOWLIST, NEVER "**" (ailab#420; recurred 2026-09-26). A "**" catch-all also
@@ -225,7 +238,8 @@ registry_zot_sync_credentials_file: "{{ registry_zot_config_dir }}/sync-credenti
 # ---- Config apply (files/zot-config-apply.py) ----
 # When a change is reload-safe but zot cannot be reloaded (its watch on config.json is gone, e.g. the file was
 # replaced since zot started, or the live config.json is not valid JSON), the helper FAILS the play instead of
-# restarting: a restart is a 19 min registry outage (2026-11-17). Set true for ONE apply, in a quiet window, to
+# restarting: a restart is a registry outage while zot rebuilds its metaDB (about 43 s at the operator's latest
+# measurement; 19 min on 2026-11-17; docs/runbooks/registry-cache.md). Set true for ONE apply, in a quiet window, to
 # accept that restart: `-e registry_zot_config_allow_restart=true`. Restart-only changes (sync, auth, ports, ...)
 # and a first deploy restart regardless, as before. docs/runbooks/registry-cache.md "Reload or restart".
 registry_zot_config_allow_restart: false

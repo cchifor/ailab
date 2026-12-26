@@ -156,11 +156,12 @@ spec:
               The cert-probe sidecar on {{ $labels.pod }} has not read a served certificate covering
               the name it probes for 15m (Caddy's TLS listener or its certificate selection, the
               sidecar, or its metrics endpoint), so EdgeCertServedExpiringSoon is blind there.
-        # One series per certificate the edge serves: edge-wildcard (*.chifor.me) and specpulse-ai
-        # (specpulse.ai, auth.specpulse.ai; apps/edge/certificates). A new registry zone adds its name here.
+        # One series per certificate the edge serves: edge-wildcard (*.chifor.me), specpulse-ai
+        # (specpulse.ai, auth.specpulse.ai) and sandbox-c1 (*.c1.sandbox.chifor.me; both apps/edge/certificates).
+        # A new registry zone adds its name here.
         - alert: EdgeCertExpiringSoon
           expr: >-
-            certmanager_certificate_expiration_timestamp_seconds{exported_namespace="edge",name=~"edge-wildcard|specpulse-ai"}
+            certmanager_certificate_expiration_timestamp_seconds{exported_namespace="edge",name=~"edge-wildcard|specpulse-ai|sandbox-c1"}
             - time() < 14 * 86400
           for: 1h
           labels:

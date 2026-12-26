@@ -90,6 +90,22 @@ EXPECTED_LOCAL_PATHS = frozenset(
         "./kubernetes/apps/infrastructure/workbricks-c1-gateway",
         # 2026-10-22 — the read-only deploy key for the cell's own Flux unit (workbricks-c1-git-auth).
         "./kubernetes/apps/workbricks-c1-bootstrap",
+        # 2026-12-25 - ADR 0051: the Workbricks image signer's namespace (workbricks-release: PSA
+        # restricted, default deny, the VAPs that decide who may run pods or mint tokens there).
+        # Added deliberately.
+        "./kubernetes/apps/infrastructure/workbricks-release",
+        # 2026-12-26 - ADR 0051: the image signer's credentials (OpenBao CA, SecretStore, two ExternalSecrets),
+        # a unit of their own with wait: false so a not-Ready ExternalSecret never gates workbricks-release.
+        # Added deliberately.
+        "./kubernetes/apps/infrastructure/workbricks-release/credentials",
+        # 2026-12-25 - ADR 0052: the in-cluster pull applier (tofu-controller) and, as a unit of its own, its
+        # no-op proof. Both ship suspended. Added deliberately.
+        "./kubernetes/apps/tofu-controller",
+        "./kubernetes/apps/tofu-controller-proof",
+        # 2026-12-25 - ADR 0051: the cell's two ImageValidatingPolicies (signed unit digests or an
+        # allowlist), after platform-kyverno. Their negative-test Jobs (the directory above it) ship
+        # from the workbricks-release path, whose guards admit only that unit's Jobs. Added deliberately.
+        "./kubernetes/apps/infrastructure/workbricks-c1-images/policy",
         # 2026-11-14 — the independent Relay worker budget ledger (activation overlay over
         # kubernetes/optional/relay-budget-authority) and its ESO credential delivery
         # (docs/runbooks/relay-worker-budget-authority.md). Added deliberately.
@@ -131,6 +147,9 @@ EXPECTED_LOCAL_PATHS = frozenset(
         # 2026-12-14 - hosted SpecPulse, phase 2: the install Job (after identity) and the app (after install).
         "./kubernetes/apps/specpulse-hosted/install",
         "./kubernetes/apps/specpulse-hosted/app",
+        # 2026-12-25 - the nightly dump of its identity database, out of the identity layer so that nothing waits for
+        # it. Added deliberately.
+        "./kubernetes/apps/specpulse-hosted/identity-dump",
     }
 )
 

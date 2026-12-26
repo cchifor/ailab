@@ -428,6 +428,16 @@ pr_reviewer_owner_approval_paths_by_repo:
     - scripts/fleet-converge-daily.sh
     - scripts/fleet-converge-bootstrap.sh
     - scripts/tests/test_reviewbot.py
+    # The in-cluster applier (tofu-controller, #2693). For it, MERGING IS THE ACT: it plans and applies what main says,
+    # so a merged approval, unsuspend or pin change runs without another gate. Listed: the controller, its proof
+    # workspace, the Flux files that start both, the plan's own code, and the test that holds the rules. An entry is a
+    # directory or one exact path, never a pattern, so each Flux file has its own line.
+    - kubernetes/apps/tofu-controller/
+    - kubernetes/apps/tofu-controller-proof/
+    - kubernetes/apps/clusters/ai/tofu-controller.yaml
+    - kubernetes/apps/clusters/ai/tofu-controller-proof.yaml
+    - kubernetes/infra/tofu-controller-proof/
+    - scripts/tests/test_tofu_controller.py
 # Owner decision, 2026-11-10 ("Your Approve survives a conflict-free main merge that both bots
 # re-approved"): in these repos an owner's APPROVED at an earlier commit also counts at the current
 # head when every commit since it, following first parents, is a two-parent merge of a commit

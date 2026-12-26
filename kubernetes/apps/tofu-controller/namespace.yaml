@@ -1,0 +1,30 @@
+# TWO NAMESPACES, because a Role cannot keep module code away from an identity it shares a namespace with: whoever may
+# create Secrets in a namespace can have a token made for every ServiceAccount of it, and RBAC cannot tie `create` to a
+# name.
+#   tofu-controller        the controller and its ServiceAccount, the one identity here that can approve a plan by
+#                          patching a Terraform object. No Secret of the applier, and no right for anybody to read one.
+#   tofu-controller-proof  the one namespace the controller watches: the Terraform object, the runner pods, plan, state,
+#                          mTLS material and the passphrase of ONE workspace.
+# A workspace with another credential gets a pair of its own (ADR 0052).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tofu-controller
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+    # Both pods meet `restricted` as upstream builds them (chart securityContext; controllers/runner_pod.go):
+    # non-root 65532, no capability, no privilege escalation, read-only root, RuntimeDefault seccomp.
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tofu-controller-proof
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+  annotations:
+    # It holds the OpenTofu state Secret. Removing the unit from git must never delete that with it.
+    kustomize.toolkit.fluxcd.io/prune: disabled

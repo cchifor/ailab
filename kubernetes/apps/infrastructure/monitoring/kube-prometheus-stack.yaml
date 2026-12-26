@@ -481,12 +481,31 @@ spec:
           - apiGroups: ["source.toolkit.fluxcd.io"]
             resources: ["gitrepositories", "helmrepositories", "helmcharts", "ocirepositories", "buckets"]
             verbs: ["list", "watch"]
+          - apiGroups: ["velero.io"]
+            resources: ["podvolumebackups"]
+            verbs: ["list", "watch"]
       customResourceState:
         enabled: true
         config:
           kind: CustomResourceStateMetrics
           spec:
             resources:
+              # One series for each volume that Velero copied: velero_podvolumebackup_completion_timestamp. Velero's own
+              # metrics do not name a volume. Read by VeleroSpecpulseIdentityBackupStale (backup-rules.yaml).
+              - groupVersionKind: { group: velero.io, version: v1, kind: PodVolumeBackup }
+                metricNamePrefix: velero
+                metrics:
+                  - name: podvolumebackup_completion_timestamp
+                    help: "Unix time at which the copy of this pod volume ended, whatever its phase."
+                    each:
+                      type: Gauge
+                      gauge:
+                        path: [status, completionTimestamp]
+                    labelsFromPath:
+                      backup: [metadata, labels, velero.io/backup-name]
+                      pod_namespace: [spec, pod, namespace]
+                      volume: [spec, volume]
+                      phase: [status, phase]
               - groupVersionKind: { group: kustomize.toolkit.fluxcd.io, version: v1, kind: Kustomization }
                 metricNamePrefix: gotk
                 metrics:

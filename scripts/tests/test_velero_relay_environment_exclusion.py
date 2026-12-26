@@ -66,7 +66,9 @@ def excluded(name):
 
 class VeleroRelayEnvironmentExclusion(unittest.TestCase):
     def test_both_schedules_carry_the_patterns(self):
-        s = schedules()
+        s = dict(schedules())
+        # The third schedule names its one namespace, so no environment can be in it.
+        self.assertEqual(s.pop("specpulse-identity")["template"]["includedNamespaces"], ["specpulse-hosted"])
         self.assertEqual(set(s), {"daily", "weekly"})
         for name, schedule in s.items():
             for pattern in PATTERNS:

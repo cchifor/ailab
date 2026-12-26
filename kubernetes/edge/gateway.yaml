@@ -28,7 +28,7 @@ lan:
   network_name: Home
   network_id: c7406446-259e-48df-9f99-06a0d833fe8a # re-IDed by the controller after 2026-10-27 (was 6584469af81ca8458f9a6af1); UniFi now answers UUIDs
   subnet: 192.168.0.1/23
-  dhcp_start: 192.168.0.57 # .2-.56 are lab statics (.51 = the edge VIP, .52 = relay-worker-1, .54-.56 = cloud2 CI runners, owner 2026-12-21; .53 frees when the mxchip lease renews); was .53 (applied 2026-11-08, plan 1255431b5b8215b942fc)
+  dhcp_start: 192.168.0.57 # .2-.56 are lab statics (.51 = the edge VIP, .52 = relay-worker-1, .54-.56 = cloud2 CI runners, owner 2026-12-21; .53 = a free lab static, verified 2026-12-25 after the mxchip lease moved into the pool); was .53 (applied 2026-11-08, plan 1255431b5b8215b942fc)
   dhcp_stop: 192.168.1.254
 
 # WAN TCP 443 -> the VIP. Created only once the VIP answers (the reconciler checks it), and only while

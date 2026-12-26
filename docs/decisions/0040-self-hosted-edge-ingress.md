@@ -188,3 +188,45 @@ The registry had three limits:
 - The site of another zone comes up a few seconds after a new pod's Caddy, at the reloader's first pass. Until then,
   that pod answers the zone's names with the catch-all's 404. A pod's readiness does not depend on it, so that this
   zone can never hold the VIP back.
+
+## Amendment 2026-12-25: nested zones, a private wildcard, and cookie stripping (the Workbricks Apps, interim)
+
+**Why.** The Workbricks cell `c1` serves each App installation at `<label>.c1.sandbox.chifor.me`, one label under
+its `APPS_DOMAIN`. Until a cell Gateway takes over, the edge proxy routes those names straight to the cell's
+`sandbox-router`. Owner decisions, through the operator: LAN only, a cert-manager DNS-01 certificate plus a UniFi
+local wildcard record, and no public DNS record. The registry could not express this: it refused nested zones and
+wildcard names, and nothing kept cookies from an App.
+
+**What.**
+- **Nested zones.** A zone may sit inside another (`sandbox.chifor.me` in `chifor.me`). Every name belongs to its most
+  specific zone, so each name has one site and one certificate. A zone of unpublished hosts needs no Cloudflare zone
+  id; the module refuses a record in a zone it has no id for.
+- **Wildcard names.** A leftmost `*` label matches exactly one label, as Caddy, a certificate and a resolver match it.
+  It is allowed only on a private host with `publish: false`, outside the default zone. The default zone's site is
+  the catch-all, and `*.chifor.me` cannot cover a wildcard below it. A wildcard that covers another host's name is
+  refused, not ordered.
+- **Consumers.** The smoke and the cert-probe send `edge-smoke.<rest>`, and `lan-hosts.json` leaves wildcards out,
+  because it feeds `/etc/hosts`. The gateway serves one wildcard CNAME to `edge-vip.lan`. `cert-reloader` checks the
+  wildcard itself, so a certificate for one name under it is refused.
+- **`publish: false` on a private host** is a lasting state: no Cloudflare record, not even the A record to the VIP.
+  The host is served only on the LAN, through the gateway's local record.
+- **`strip_cookies`.** The request's `Cookie` never reaches the upstream. No `Set-Cookie` reaches the client, a 101
+  Switching Protocols included, which is why the host-level `header -Set-Cookie` sits next to `header_down`. No
+  `Clear-Site-Data` does either (host-level `header -Clear-Site-Data`): its `"cookies"` type clears the cookies of the
+  answer's registrable domain, so one App answer would sign the browser out of every `chifor.me` service. It is
+  required for every name at or under `sandbox.chifor.me`, whatever its zone (Workbricks decision 0012), and so is
+  private with `publish: false`.
+- **The host** `sandbox-c1-apps` (`*.c1.sandbox.chifor.me`) uses certificate `edge/sandbox-c1` in the layer
+  `edge-certificates`. The admin tier reaches it on the direct listener; the tunnel listener answers 404.
+
+**Risk accepted (interim), by the owner** on 2026-12-25 ("sandbox.chifor.me, private only"), as recorded in Workbricks
+decision 0073 (https://git.chifor.me/cchifor/workbricks/pulls/723).
+- **The risk.** App pages share `chifor.me`'s registrable domain, so they are same-site with `sso`, `id`, `relay`, the
+  router and every other App. Their script can read non-HttpOnly `chifor.me` cookies and set `Domain=chifor.me` ones,
+  and the cookie strip protects only the Workbricks servers.
+- **The grounds.** Only first-party App code runs, with the runtime's cookie APIs turned off, and only on the LAN.
+- **The guard.** The route is never published: the registry refuses any name at or under `sandbox.chifor.me` that is
+  not private with `publish: false`.
+- **The end.** The exception ends before any WAN exposure. That needs the owner's yes and a dedicated registrable
+  domain with its public-suffix entry shipped. 0073 supersedes, in part and until then, Workbricks decision 0012's
+  "registrable domain used for nothing else" (standard §10).

@@ -1,0 +1,71 @@
+# The Workbricks cell c1's CiliumNetworkPolicies, ALL of them operator-owned (2026-12-25): the cell's own
+# deployment carries none (its test asserts it renders no CiliumNetworkPolicy), and its reconciler holds no write
+# verb on any cilium.io kind (sandbox-runtime-rbac.yaml; scripts/tests/test_workbricks_c1_rbac.py), so the cell
+# can neither change, delete nor add to them. The specs are the ones the cell used to ship (cchifor/workbricks
+# deploy/cells/c1/network/cilium.yaml, f31fc0978), moved here unchanged.
+#   * cell-default-deny (workbricks-c1-sandbox): selects every endpoint, with one empty ingress and one empty
+#     egress rule, so both directions are default-deny and nothing is allowed by it. The sandbox backend refuses
+#     to start an instance unless it exists, is not being deleted, and selects every endpoint
+#     (packages/sandbox-cluster-backend/src/network.rs default_deny_present); it only reads it.
+#   * sandbox-kube-apiserver (workbricks-c1) and kube-apiserver (workbricks-c1-data): egress to the kube-apiserver
+#     entity on 6443/TCP and 443/TCP, which a networking.k8s.io NetworkPolicy cannot express. For the sandbox
+#     service, and for every pod in the data namespace (the CloudNativePG pods need the API). The cell's own
+#     default-deny NetworkPolicies already make these namespaces default-deny, so these only add that allow.
+# Labelled operator-owned, so workbricks-c1-operator-owned (cell-admission-guards.yaml) also refuses any change or
+# delete by the reconciler. Pruned like the other operator objects (no prune annotation).
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: cell-default-deny
+  namespace: workbricks-c1-sandbox
+  labels:
+    workbricks/cell: c1
+    workbricks/operator-owned: "true"
+spec:
+  endpointSelector: {}
+  ingress:
+    - {}
+  egress:
+    - {}
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: sandbox-kube-apiserver
+  namespace: workbricks-c1
+  labels:
+    workbricks/cell: c1
+    workbricks/operator-owned: "true"
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: sandbox
+  egress:
+    - toEntities:
+        - kube-apiserver
+      toPorts:
+        - ports:
+            - port: "6443"
+              protocol: TCP
+            - port: "443"
+              protocol: TCP
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: kube-apiserver
+  namespace: workbricks-c1-data
+  labels:
+    workbricks/cell: c1
+    workbricks/operator-owned: "true"
+spec:
+  endpointSelector: {}
+  egress:
+    - toEntities:
+        - kube-apiserver
+      toPorts:
+        - ports:
+            - port: "6443"
+              protocol: TCP
+            - port: "443"
+              protocol: TCP

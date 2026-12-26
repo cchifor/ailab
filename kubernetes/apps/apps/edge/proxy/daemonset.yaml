@@ -10,6 +10,9 @@
 #     reads only the copy cert-reloader validated alone and staged in certs-staged, and serves that zone's site
 #     (site-specpulse-ai.caddy) only once it is staged. A missing, stuck or broken specpulse.ai pair therefore
 #     never stops the pod starting, nor *.chifor.me loading or renewing (cert-reloader.sh has the details).
+#   - sandbox-c1-tls (*.c1.sandbox.chifor.me, the Workbricks cell c1's Apps; ../certificates) at /certs-sandbox-c1, the
+#     same way: cert-reloader only, optional, its site (site-sandbox-c1.caddy) served only once staged. The probe
+#     names it as edge-smoke.c1.sandbox.chifor.me (a wildcard cannot be sent as SNI).
 # scripts/tests/test_edge_render.py holds these to the registry; scripts/tests/edge_runtime.py runs them.
 #
 # Listeners (the generated Caddyfile, scripts/edge/render.py):
@@ -131,7 +134,7 @@ spec:
             - { name: XDG_DATA_HOME, value: /data }
             - { name: XDG_CONFIG_HOME, value: /config }
             - { name: RELOAD_INTERVAL, value: "300" }
-            - { name: CERT_PAIRS, value: "edge-wildcard=/certs specpulse-ai=/certs-specpulse-ai" }
+            - { name: CERT_PAIRS, value: "edge-wildcard=/certs specpulse-ai=/certs-specpulse-ai sandbox-c1=/certs-sandbox-c1" }
             - { name: BASE_CERTIFICATE, value: edge-wildcard } # the pair the Caddyfile reads from its mount
             - { name: STAGED_DIR, value: /certs-staged }
           resources:
@@ -147,6 +150,7 @@ spec:
             - { name: caddyfile, mountPath: /etc/caddy, readOnly: true }
             - { name: certs, mountPath: /certs, readOnly: true }
             - { name: certs-specpulse-ai, mountPath: /certs-specpulse-ai, readOnly: true }
+            - { name: certs-sandbox-c1, mountPath: /certs-sandbox-c1, readOnly: true }
             - { name: certs-staged, mountPath: /certs-staged }
             - { name: openbao-ca, mountPath: /openbao-ca, readOnly: true }
             - { name: data, mountPath: /data }
@@ -154,12 +158,12 @@ spec:
         - name: cert-probe
           # Reads the certificate this pod's Caddy SERVES (TLS to localhost), which no other signal can
           # see when a node's Secret projection goes stale. cert-probe.sh has the details.
-          image: alpine/openssl:3.5.10@sha256:72ac6c059a033219aa3360ed623af5f77e875f03e8ed652c6a122b40c940e272
+          image: alpine/openssl:3.5.10@sha256:f401ae0371b85a817461243aed367f9381e71189c284c8939d6f0addd97ab002
           imagePullPolicy: IfNotPresent
           command: [sh, /etc/caddy/cert-probe.sh]
           env:
             - { name: PROBE_INTERVAL, value: "60" }
-            - { name: PROBE_SNIS, value: "edge-canary.chifor.me specpulse.ai auth.specpulse.ai" }
+            - { name: PROBE_SNIS, value: "edge-canary.chifor.me specpulse.ai auth.specpulse.ai edge-smoke.c1.sandbox.chifor.me" }
           resources:
             requests: { cpu: 5m, memory: 16Mi }
             limits: { cpu: 100m, memory: 64Mi }
@@ -186,6 +190,11 @@ spec:
         - name: certs-specpulse-ai
           secret:
             secretName: specpulse-ai-tls # Certificate specpulse-ai (../certificates); a directory mount, never subPath
+            defaultMode: 0440
+            optional: true # absent until its first issuance: an empty directory, and the site stays inactive
+        - name: certs-sandbox-c1
+          secret:
+            secretName: sandbox-c1-tls # Certificate sandbox-c1 (../certificates); a directory mount, never subPath
             defaultMode: 0440
             optional: true # absent until its first issuance: an empty directory, and the site stays inactive
         - name: certs-staged

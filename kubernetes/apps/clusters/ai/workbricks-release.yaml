@@ -1,0 +1,33 @@
+# The Workbricks image signer's namespace (ADR 0051): signs the cell's container images with OpenBao
+# transit key workbricks-c1-image, for reviewed main merges only, as a Job. Its own unit, apart from
+# workbricks-c1-operator: the cell's reconciler has no RoleBinding in it, and it carries none of the
+# cell's labels. The vault side (key, k8s-auth roles workbricks-c1-image-signer and
+# workbricks-release-secrets) is security/openbao/workbricks-c1-provision-job.yaml.
+# It also ships the negative-test Jobs of the cell's image policy (infrastructure/workbricks-c1-images,
+# listed in this unit's kustomization.yaml): they run here, and the guards here admit a Flux-written Job
+# only with this unit's labels. So this unit depends on workbricks-c1-images (the policies the Jobs test
+# must be in place before they run: a Job runs once per pod template, so a run against a missing policy
+# would stand failed) and on workbricks-c1-operator (the cell namespaces and the reconciler the Jobs
+# impersonate). Neither depends on this unit. timeout 10m: wait covers the Jobs (activeDeadlineSeconds
+# 600), and a FAILED Job (a case admitted that must be refused) leaves this unit not Ready.
+# The signer's ExternalSecret, SecretStore and OpenBao-CA Certificate are NOT here: they are
+# workbricks-release-credentials (wait: false), because an ExternalSecret stays not Ready until C6 exists
+# and, under this unit's wait, would fail every reconcile's health check.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: workbricks-release
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 1m
+  timeout: 10m
+  dependsOn:
+    - name: workbricks-c1-images
+    - name: workbricks-c1-operator
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  path: ./kubernetes/apps/infrastructure/workbricks-release
+  prune: true
+  wait: true

@@ -60,6 +60,33 @@ variable "talos_version" {
   type    = string
   default = "v1.14.2"
 }
+# The relay-worker pool's own Talos version (relay-workers.tf). It may run AHEAD of talos_version, which
+# stays what the CPs and agent-node-1..3 run. See docs/runbooks/talos-upgrade.md, "Tofu after an upgrade"
+# and "relay-worker-1: v1.14.2 to v1.15.0 (gVisor fix)".
+variable "relay_worker_talos_version" {
+  description = <<-EOT
+    The RUNNING Talos of the relay-worker pool only: it builds that pool's machine.install.image and its
+    staged image name. It may run ahead of talos_version. The gVisor fix for the escape chain Xint
+    published on 2026-12-08 ships only with Talos v1.15.0 (gVisor 20261207.1); no v1.14.x gvisor
+    extension carries it. So relay-worker-1 moved to v1.15.0 alone (scripts/talos-upgrade-node.sh,
+    v1.14.2 -> v1.14.9 -> v1.15.0), while the CPs and agent-node-1..3 stay on talos_version.
+    Set it to the target only after that node's upgrade has passed its gates, in the same PR that
+    records the upgrade. For the v1.15.0 move that is the lift PR (ailab#2700: after gates 1-6, before
+    gate 7), a bump in code only. relay-worker-1 ran v1.14.2, then v1.14.9 after hop 1; it runs
+    v1.15.0 since the 2026-12-26 hop 2. Staging the v1.15.0 image and the tofu apply follow later,
+    from a host with sound memory. Until the v1.15.0 image is staged and sha256-checked on ai-node3
+    and the agent-nodes apply has run: do not reset or reinstall relay-worker-1, do not re-create
+    vmid 4304, and do not add a relay worker. The reason: the applied machine config still names
+    the v1.14.x installer, whose gVisor is the pre-fix 20260831.0.
+    The two re-converge in the cluster-wide 1.15 move.
+  EOT
+  type        = string
+  default     = "v1.15.0"
+  validation {
+    condition     = can(regex("^v\\d+\\.\\d+\\.\\d+$", var.relay_worker_talos_version))
+    error_message = "relay_worker_talos_version must be a Talos release tag, vX.Y.Z (e.g. v1.14.2)."
+  }
+}
 variable "kubernetes_version" {
   type    = string
   default = "v1.35.9" # live since the 2026-10-09 hop (upgrade-k8s + per-node kubelet roll); bump right after every hop

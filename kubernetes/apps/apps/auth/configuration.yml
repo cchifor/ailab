@@ -1,6 +1,39 @@
 theme: 'light'
 server:
   address: 'tcp://0.0.0.0:9091'
+  # The read buffer is also Authelia's request-HEADER limit: fasthttp refuses a request whose request
+  # line and headers do not fit in it, and Authelia answers 431 (Request Header Fields Too Large). At
+  # the 4096 default about 3-4 KB of cookies is enough. Every `chifor.me` host shares one cookie jar,
+  # and script on an App under `*.c1.sandbox.chifor.me` can set `Domain=chifor.me` cookies (the
+  # accepted risk in docs/runbooks/edge-ingress.md, workbricks#723). Those cookies ride every request
+  # to sso.chifor.me and every forward-auth call the edge makes for alertmanager, dsh, hubble, k8s, pi
+  # and prometheus, so a few KB of them locked the browser out of all of those.
+  #
+  # So the buffer has to hold every request head the edge proxy passes on. The edge caps headers at
+  # `max_header_size 64KB`, which Caddy reads as 64000 bytes (scripts/edge/render.py). Go lets an
+  # HTTP/1.1 head run 4096 bytes past that cap, and the edge adds headers of its own (forward_auth's
+  # X-Forwarded-Method and -Uri, and the header_up lines) to the copy it sends here. 69632 is the
+  # first multiple of 4 KiB at or above 64000 + 4096 + 512, the 512 being room for those added
+  # headers. On a path through the edge proxy, a head too big for Authelia is then refused by the
+  # edge first, the same for every host the edge serves, so a cookie flood can no longer lock the
+  # browser out of sso.chifor.me and the forward-auth hosts there while the other hosts still work.
+  # scripts/tests/test_authelia_server_buffers.py holds `read` at or above that sum, and `write`
+  # equal to `read`.
+  #
+  # That covers edge-routed traffic only: sso.chifor.me from the LAN (its LAN record points at the
+  # edge's VIP) and every forward-auth check, which only the edge makes. sso.chifor.me's WAN path is
+  # tunnel mode (kubernetes/edge/dns-records.json), and cloudflared sends it straight to
+  # authelia:9091 (kubernetes/apps/apps/edge/cloudflared.yaml), not through the edge. There
+  # Cloudflare's own request-header limit, 128 KB in total, applies instead, and a head between
+  # this buffer and that limit still gets a 431 from Authelia on sso.chifor.me alone. #2705 tracks
+  # that path.
+  #
+  # `write` matches `read`, as upstream's server docs advise. Bare integers, in bytes: 4.39.28 has no
+  # upper bound and treats a value <= 0 as the 4096 default. Cost: up to 68 KiB per buffer per open
+  # connection, small against the pods' 192Mi memory limit.
+  buffers:
+    read: 69632
+    write: 69632
 log:
   level: 'info'
   format: 'text'

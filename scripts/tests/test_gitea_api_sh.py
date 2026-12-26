@@ -9,6 +9,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -33,16 +34,32 @@ FAKE_GIT = textwrap.dedent(f"""\
     exit 1
     """)
 
+# A NATIVE Windows program under Git Bash. With MSYS_NO_PATHCONV or MSYS2_ARG_CONV_EXCL in its environment the MSYS
+# runtime hands it a POSIX path such as /tmp/tmp.X unconverted, and it opens C:\tmp\tmp.X: not the file bash's
+# mktemp, cat and rm see. The fakes play that on Linux: such a path lands under $FAKE_LOG/native instead, and
+# each call logs whether either opt-out reached it.
+NATIVE = textwrap.dedent("""\
+    printf '%s MSYS_NO_PATHCONV=%s MSYS2_ARG_CONV_EXCL=%s\\n' \\
+      "${0##*/}" "${MSYS_NO_PATHCONV-<unset>}" "${MSYS2_ARG_CONV_EXCL-<unset>}" >> "$FAKE_LOG/nativeenv"
+    native() {
+      if [ -n "${MSYS_NO_PATHCONV+x}${MSYS2_ARG_CONV_EXCL+x}" ] && [ "${1#/}" != "$1" ]; then
+        mkdir -p "$FAKE_LOG/native$(dirname "$1")"; printf '%s' "$FAKE_LOG/native$1"
+      else
+        printf '%s' "$1"
+      fi
+    }
+    """)
+NATIVE_UNSET = "MSYS_NO_PATHCONV=<unset> MSYS2_ARG_CONV_EXCL=<unset>"
+
 # Emulates the curl options the script uses: -o FILE, -w '%{{http_code}}', -X, -H @- (headers on stdin), the URL.
-FAKE_CURL = textwrap.dedent("""\
-    #!/usr/bin/env bash
+FAKE_CURL = "#!/usr/bin/env bash\n" + NATIVE + textwrap.dedent("""\
     printf '%s\\n' "$*" >> "$FAKE_LOG/argv"
     if [ -n "${FAKE_CURL_EXIT:-}" ]; then echo "curl: (7) Failed to connect" >&2; exit "$FAKE_CURL_EXIT"; fi
     out=""; url=""; data=""
     while [ $# -gt 0 ]; do
       case "$1" in
-        -o) out=$2; shift 2;;
-        --data-binary) data=${2#@}; shift 2;;
+        -o) out=$(native "$2"); shift 2;;
+        --data-binary) data=$(native "${2#@}"); shift 2;;
         https://*|http://*) url=$1; shift;;
         *) shift;;
       esac
@@ -55,6 +72,13 @@ FAKE_CURL = textwrap.dedent("""\
     esac
     printf '%s' "$body" > "$out"
     printf '%s' "$code"
+    """)
+
+# The script's python (the identity guard, the run marker) is native too: this one runs the real interpreter.
+FAKE_PYTHON = "#!/usr/bin/env bash\n" + NATIVE + textwrap.dedent("""\
+    args=()
+    for a in "$@"; do case "$a" in /*) args+=("$(native "$a")");; *) args+=("$a");; esac; done
+    exec "$REAL_PYTHON" "${args[@]}"
     """)
 
 
@@ -71,20 +95,23 @@ class GiteaApiShTest(unittest.TestCase):
             with open(p, "w", encoding="utf-8", newline="\n") as f:
                 f.write(src)
             os.chmod(p, os.stat(p).st_mode | stat.S_IEXEC)
-        for f in ("argv", "stdin", "gitenv"):
+        for f in ("argv", "stdin", "gitenv", "nativeenv"):
             open(os.path.join(self.log, f), "w").close()
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def run_script(self, *args, user_json='{"login":"workstation-bot","is_admin":false}', **env):
+    def run_script(self, *args, user_json='{"login":"workstation-bot","is_admin":false}', cwd=None, **env):
         e = dict(os.environ)
-        e.pop("AILAB_RUN_ID", None)  # a session's own id must not leak into the fixtures
+        # A session's own run id or Git Bash opt-outs must not leak into the fixtures.
+        for name in ("AILAB_RUN_ID", "MSYS_NO_PATHCONV", "MSYS2_ARG_CONV_EXCL"):
+            e.pop(name, None)
         e["PATH"] = self.bin + os.pathsep + e["PATH"]
         e["FAKE_LOG"] = self.log
         e["FAKE_USER_JSON"] = user_json
+        e["REAL_PYTHON"] = sys.executable
         e.update(env)
-        return subprocess.run([BASH, SCRIPT, *args], capture_output=True, text=True, env=e, timeout=30)
+        return subprocess.run([BASH, SCRIPT, *args], capture_output=True, text=True, env=e, cwd=cwd, timeout=30)
 
     def calls(self):
         with open(os.path.join(self.log, "argv"), encoding="utf-8") as f:
@@ -352,6 +379,64 @@ class GiteaApiShTest(unittest.TestCase):
         self.assertNotEqual(copy, os.path.join(self.tmp, "body.json"))
         gone = subprocess.run([BASH, "-c", 'test ! -e "$1"', "_", copy], timeout=30)
         self.assertEqual(gone.returncode, 0, copy)
+
+    # ---- Git Bash path conversion: MSYS_NO_PATHCONV / MSYS2_ARG_CONV_EXCL in the caller's environment ----
+    # Agents export MSYS_NO_PATHCONV=1 for `git show ref:path`. Under it (2026-12-25) the native curl wrote the body
+    # to C:\tmp while `cat` read the empty MSYS /tmp file: HTTP 200 with NO body, and a copy the trap never removed.
+    OPT_OUTS = ({"MSYS_NO_PATHCONV": "1"}, {"MSYS2_ARG_CONV_EXCL": "*"},
+                {"MSYS_NO_PATHCONV": "1", "MSYS2_ARG_CONV_EXCL": "*"})
+
+    def use_native_python(self):
+        for name in ("python3", "python"):
+            p = os.path.join(self.bin, name)
+            with open(p, "w", encoding="utf-8", newline="\n") as f:
+                f.write(FAKE_PYTHON)
+            os.chmod(p, os.stat(p).st_mode | stat.S_IEXEC)
+
+    def reset_native(self):
+        shutil.rmtree(os.path.join(self.log, "native"), ignore_errors=True)
+        open(os.path.join(self.log, "nativeenv"), "w").close()
+
+    def native_files(self):
+        """Files a native tool wrote where bash cannot see (or remove) them: C:\\tmp on the workstation."""
+        return [os.path.join(d, f) for d, _, fs in os.walk(os.path.join(self.log, "native")) for f in fs]
+
+    def assert_no_opt_out_reached_a_native_tool(self):
+        """curl and python both ran, and neither saw an opt-out: the runtime would convert every path."""
+        with open(os.path.join(self.log, "nativeenv"), encoding="utf-8") as f:
+            seen = [line.split(" ", 1) for line in f.read().splitlines()]
+        self.assertEqual({tool for tool, _ in seen} - {"python"}, {"curl", "python3"}, seen)
+        self.assertEqual({env for _, env in seen}, {NATIVE_UNSET}, seen)
+
+    def test_path_conversion_opt_outs_still_print_the_body(self):
+        self.use_native_python()
+        for env in self.OPT_OUTS:
+            with self.subTest(env=env):
+                self.reset_native()
+                r = self.run_script("GET", "/version", FAKE_BODY='{"version":"28.4.0"}', **env)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout, 'HTTP 200\n{"version":"28.4.0"}\n')
+                self.assertEqual(self.native_files(), [])
+                self.assert_no_opt_out_reached_a_native_tool()
+
+    def test_path_conversion_opt_outs_leave_no_marked_copy(self):
+        # The marked copy had the same exposure: python wrote it to C:\tmp, curl sent it from there, and the trap
+        # removed only the empty MSYS file, leaving the comment's JSON behind. A body path bash can see must reach
+        # python and curl as the same file, relative or absolute.
+        self.use_native_python()
+        with open(os.path.join(self.tmp, "body.json"), "w", encoding="utf-8") as f:
+            json.dump({"body": "done"}, f)
+        for env in self.OPT_OUTS:
+            for body in ("body.json", os.path.join(self.tmp, "body.json")):
+                with self.subTest(env=env, body=body):
+                    self.reset_native()
+                    open(os.path.join(self.log, "data"), "wb").close()
+                    r = self.run_script("POST", self.COMMENTS, body, AILAB_RUN_ID=self.RUN, cwd=self.tmp, **env)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    with open(os.path.join(self.log, "data"), encoding="utf-8") as f:
+                        self.assertEqual(json.load(f)["body"], "done" + self.MARK)
+                    self.assertEqual(self.native_files(), [])
+                    self.assert_no_opt_out_reached_a_native_tool()
 
 
 if __name__ == "__main__":

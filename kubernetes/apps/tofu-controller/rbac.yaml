@@ -1,0 +1,159 @@
+# The whole authority of the applier: three Roles in its two namespaces. NO ClusterRole and NO ClusterRoleBinding.
+#
+# The chart's own RBAC (`rbac.create: false` in helmrelease.yaml) would give the controller create, update and
+# delete on Secrets, ConfigMaps and Pods in EVERY namespace, which amounts to cluster-admin. The rules below are
+# the API calls of the v0.17.0 sources (controllers/, mtls/, runner/) and of the Kubernetes backend of the OpenTofu it
+# bundles, and the real images ran the whole proof with them against a local kube-apiserver without one refusal
+# (runbook, "What has been run"). A missing verb shows as a `forbidden` line in the log and nothing is applied. Re-read
+# them on every upgrade.
+#
+# In its own namespace the controller elects a leader and nothing else. The lease name is fixed in the binary, so two
+# controllers cannot share this namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: tofu-controller
+  namespace: tofu-controller
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [create]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    resourceNames: [1953de50.contrib.fluxcd.io]
+    verbs: [get, update]
+  - apiGroups: ["", events.k8s.io]
+    resources: [events]
+    verbs: [create, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: tofu-controller
+  namespace: tofu-controller
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: tofu-controller
+subjects:
+  - kind: ServiceAccount
+    name: tofu-controller # created by the chart
+    namespace: tofu-controller
+---
+# What it does in the namespace it watches.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: tofu-controller
+  namespace: tofu-controller-proof
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+rules:
+  - apiGroups: [infra.contrib.fluxcd.io]
+    resources: [terraforms]
+    verbs: [get, list, watch, update, patch] # update/patch: the finalizer
+  - apiGroups: [infra.contrib.fluxcd.io]
+    resources: [terraforms/status]
+    verbs: [get, update, patch]
+  - apiGroups: [infra.contrib.fluxcd.io]
+    resources: [terraforms/finalizers]
+    verbs: [update, patch]
+  - apiGroups: [source.toolkit.fluxcd.io]
+    # All three informers start whatever the Terraform objects use.
+    resources: [gitrepositories, ocirepositories, buckets]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    # create/delete: the runner's mTLS Secret. No update and no patch: that Secret is immutable, a new CA (kept in memory,
+    # mtls/rotator.go) gets a new Secret under a new name. Reading: the environment and variables handed to the runner.
+    resources: [secrets]
+    verbs: [get, list, watch, create, delete]
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [pods] # the runner pods
+    verbs: [get, list, watch, create, delete]
+  - apiGroups: ["", events.k8s.io]
+    resources: [events]
+    verbs: [create, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: tofu-controller
+  namespace: tofu-controller-proof
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: tofu-controller
+subjects:
+  - kind: ServiceAccount
+    name: tofu-controller
+    namespace: tofu-controller
+---
+# The identity module code runs under. It writes the state, the plan and the lock of ONE workspace, by name, and
+# reaches no other kind of object: no pods, no Terraform objects (it cannot approve its own plan), nothing outside.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: tf-runner
+  namespace: tofu-controller-proof
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: tf-runner
+  namespace: tofu-controller-proof
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+rules:
+  # READING CANNOT BE NARROWED BY NAME: the runner finds its plan, and OpenTofu its workspaces, with a LIST by label, and
+  # the name of its mTLS Secret is a timestamp. So this namespace holds nothing the runner is not handed anyway.
+  - apiGroups: [""]
+    resources: [secrets, configmaps]
+    verbs: [get, list]
+  # RBAC cannot tie `create` to a name either: admission.yaml does, for these same names.
+  - apiGroups: [""]
+    resources: [secrets, configmaps]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [tfstate-default-noop-proof]
+    verbs: [update]
+  - apiGroups: [""]
+    # The plan and the readable plan: every plan deletes the last one and creates its own. A plan over 1 MiB is split
+    # into <name>-0, <name>-1 and so on; a workspace that large needs those names here and in admission.yaml.
+    resources: [secrets, configmaps]
+    resourceNames: [tfplan-default-noop-proof]
+    verbs: [delete]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [create]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    resourceNames: [lock-tfstate-default-noop-proof]
+    verbs: [get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: tf-runner
+  namespace: tofu-controller-proof
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: tf-runner
+subjects:
+  - kind: ServiceAccount
+    name: tf-runner
+    namespace: tofu-controller-proof

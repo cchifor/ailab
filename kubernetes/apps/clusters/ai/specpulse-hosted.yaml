@@ -32,6 +32,31 @@ spec:
     secretRef:
       name: sops-age
 ---
+# The nightly dump of the identity database, its volume and the restore drill. NOTHING may depend on it: a dump that
+# cannot run, or a holder that cannot start, must not hold back the site.
+#
+# Until 2026-12-25 these objects were in the layer above. When both layers change in one commit, the layer above prunes
+# what left it, except the claim `sp-identity-pg-dumps`: it carries `prune: disabled` and stays, with its data, until
+# this layer adopts it. Never take that annotation off in the same commit as a move.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: specpulse-hosted-identity-dump
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 2m
+  timeout: 20m # above the holder's progressDeadlineSeconds (900s)
+  dependsOn:
+    - name: specpulse-hosted-identity # the namespace, the database and its role
+    - name: external-secrets # makes the role's password
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  path: ./kubernetes/apps/specpulse-hosted/identity-dump
+  prune: true
+  wait: true
+---
 # Phase 2a: the generated keys, the install Job's grants and the Job. `wait: true` waits for the Job to complete, so
 # `specpulse-hosted-app` never starts before Keycloak holds sp-provision. A re-run is a new Job name (install-rN).
 apiVersion: kustomize.toolkit.fluxcd.io/v1

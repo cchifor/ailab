@@ -1,0 +1,11 @@
+{
+  "about": "Image roles for the in-cluster negative-test Jobs. None of these references is served by registry.chifor.me (the digests are sha256 of 'workbricks-c1-images negative test: no such image', and for 'missing' its own, of 'workbricks-c1-images negative test: missing digest', so 'unsigned' can become served alone while 'missing' stays a true missing-image check), so each must be refused; `unserved` lists them, the only roles a refusal for a missing image may come from (the registry answered 404 NAME_UNKNOWN for each, 2026-12-25). 'missing' is the subject of the missing-digest case. With --check-reasons a case whose expected reason is a policy rule but which holds an `unserved` reference is refused for the missing image before any rule runs: it is reported skip (unprovable), never pass. A role may be any registry.chifor.me reference by digest; each case's expected reason is its own `reason` in cases.json, never inferred from the repository. unsigned-digest, statefulset-unsigned and daemonset-unsigned (all on 'unsigned') stay skipped here until a served unsigned digest exists (the owner's decision): then set 'unsigned' to it and drop 'unsigned' from `unserved`. Only a unit repository (workbricks/sandbox or sandbox-router) reaches the [signature] rule; any other is refused by the [digest] rule first, so those cases would fail, not pass. The REGISTRY_* step requires them to pass (live_gate.py --require-pass). 'signed' and 'signed-standby' stay empty until the first signed release digest exists: until then the admit cases are skipped and a refusal is not isolated to the case's subject (the kind run proves that). The deploy PR may set them to the released digests.",
+  "unsigned": "registry.chifor.me/workbricks/sandbox@sha256:eb50502f6ff4ad826b6343d95ee7c0252ff6b0f9b7d92055fd9e6c617efaa4cb",
+  "tag": "registry.chifor.me/workbricks/sandbox:latest",
+  "foreign": "mirror.gcr.io/library/busybox@sha256:eb50502f6ff4ad826b6343d95ee7c0252ff6b0f9b7d92055fd9e6c617efaa4cb",
+  "unlisted": "registry.chifor.me/workbricks/unlisted@sha256:eb50502f6ff4ad826b6343d95ee7c0252ff6b0f9b7d92055fd9e6c617efaa4cb",
+  "missing": "registry.chifor.me/workbricks/sandbox@sha256:13ff227c501fced8b6ce9ff93d2e07511a30bcd58d6fbffa8e5833e5bd4a1c4f",
+  "signed": "",
+  "signed-standby": "",
+  "unserved": ["unsigned", "tag", "unlisted", "missing"]
+}

@@ -53,6 +53,8 @@ REPOS_BY_LINE = {
     (0, 27): _LINE_V017 + ("relay/worker-runtime-pi",),   # v0.18's four, same order (operator, owner's delegation, 2026-12-22)
     (0, 28): _LINE_V017 + ("relay/worker-runtime-pi",),   # v0.18's four, same order (operator, owner's delegation, 2026-12-23)
     (0, 29): _LINE_V017 + ("relay/worker-runtime-pi",),   # v0.18's four, same order (operator, owner's delegation, 2026-12-23)
+    # The VM-per-agent provider (relay#1051): v0.18's four, then the guest artifact an agent VM image is built from.
+    (0, 30): _LINE_V017 + ("relay/worker-runtime-pi", "relay/vm-guest"),
 }
 # The format Relay's verifier reads (bus 2614/2619): cosign v2 defaults, spelled out so a default change cannot move it.
 FORMAT_FLAGS = ["--new-bundle-format=false", "--use-signing-config=false", "--tlog-upload=false"]

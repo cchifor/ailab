@@ -1,0 +1,373 @@
+# Nightly logical backup of sp-identity-pg, the database of specpulse.ai's Keycloak. Its standby is no backup: it
+# repeats every mistake at once, and both volumes are on the same QNAP.
+#
+# The claim, the holder and most of the script are apps/specpulse/pg-dump-cronjob.yaml's, which has the reasons: change
+# both. Different here: the encryption, the hours, the volume's size, and the sign that a database holds data.
+#
+# ENCRYPTED BEFORE THE VOLUME. A dump holds realm signing keys and client secrets. pg_dump goes through a pipe into
+# sops, which works in memory, so neither the volume nor anything copied from it ever holds plaintext, and no temporary
+# file does either. sops gives every file a key of its own and wraps that key twice. Either one opens it:
+#   - OpenBao's transit key `sp-identity-dump`, which never leaves OpenBao. This Job's role may only encrypt with
+#     it, so it cannot open what it wrote. pg-open-cronjob.yaml's role may only decrypt.
+#   - the owner's escrow key (docs/runbooks/owner-escrow.md), for when OpenBao is lost.
+# So a dump needs OpenBao up and unsealed; without it the run fails and the older dumps stay.
+#
+# How the dumps leave the cluster: the daily and weekly Velero backups leave this namespace out, and keep doing so. A
+# schedule of its own (velero-specpulse-identity, backup/velero/helmrelease.yaml) takes the holder's pod, this claim and
+# its volume at 01:30, by the label app.kubernetes.io/name below, and nothing else. rclone-offsite (04:00) mirrors
+# Velero's bucket.
+#
+# This is NOT the matched set of the offline backup (docs/runbooks/specpulse-hosted.md): it has nothing of the
+# application's volumes. That recipe knows the holder and the ended dump Jobs by name (scripts/specpulse_backup/lib.py).
+#
+# Alerts: SpecpulseIdentityPgDumpStale and SpecpulseIdentityPgDumpFailed (monitoring/backup-rules.yaml).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sp-identity-pg-dumps
+  namespace: specpulse-hosted
+  labels:
+    app.kubernetes.io/name: sp-identity-pg-dumps-holder # as the pod: Velero's schedule selects by it
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled # a Git change must never delete the backups
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: qnap-iscsi
+  resources:
+    requests:
+      # The script starts only with 4 GiB free, so 7 dumps have about 5.7 GiB: 0.8 GiB each, or 0.4 GiB for each of
+      # two databases after a restore. Keycloak's data is MB-scale (cnpg.yaml), and a dump is compressed. CHECK
+      # against the first real dump. Larger dumps mean fewer kept, never below two. One-way, never lower.
+      storage: 10Gi
+---
+# Keeps the dumps mounted for Velero, read-only, and is where a person reads them from. It has no credential.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sp-identity-pg-dumps-holder
+  namespace: specpulse-hosted
+  labels:
+    app.kubernetes.io/name: sp-identity-pg-dumps-holder
+spec:
+  replicas: 1
+  progressDeadlineSeconds: 900
+  strategy:
+    type: Recreate # a surge pod could wait for ever for a ReadWriteOnce volume
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sp-identity-pg-dumps-holder
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sp-identity-pg-dumps-holder
+      annotations:
+        backup.velero.io/backup-volumes: dumps
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 5
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 26 # the dump's user: its files are readable by that user and group only
+        runAsGroup: 26
+        fsGroup: 26
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: holder
+          image: mirror.gcr.io/library/busybox:1.38.0
+          command: ["sh", "-c", "trap 'exit 0' TERM; while :; do sleep 3600 & wait $!; done"]
+          resources:
+            requests: { cpu: 5m, memory: 16Mi }
+            limits: { memory: 32Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - name: dumps
+              mountPath: /dumps
+              readOnly: true
+      volumes:
+        - name: dumps
+          persistentVolumeClaim:
+            claimName: sp-identity-pg-dumps
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sp-identity-pg-dump # OpenBao's role sp-identity-dump-encrypt admits it
+  namespace: specpulse-hosted
+automountServiceAccountToken: false
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: sp-identity-pg-dump
+  namespace: specpulse-hosted
+spec:
+  # 22:30 UTC: before specpulse-pg's dump (23:00) and infra-pg's (00:00) on the same QNAP, and before this volume's own
+  # Velero schedule (01:30), which must find the night's dump on it.
+  schedule: "30 22 * * *"
+  concurrencyPolicy: Forbid
+  # Over before Velero comes at 01:30, or it copies the volume without this night's dump: a start is at most 30 minutes
+  # late (23:00), and a run, its retry included, ends after 2 hours: 01:00 at the latest.
+  startingDeadlineSeconds: 1800
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 7200 # see above. The sweep below (8 h) must stay longer than this.
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: sp-identity-pg-dump # networkpolicies.yaml admits this label to 5432
+          annotations:
+            backup.velero.io/backup-volumes-excludes: dumps # Velero reads the volume through the holder
+        spec:
+          restartPolicy: Never
+          serviceAccountName: sp-identity-pg-dump
+          automountServiceAccountToken: false # one projected token, below, for the login to OpenBao only
+          enableServiceLinks: false
+          affinity:
+            podAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - labelSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: sp-identity-pg-dumps-holder
+                  topologyKey: kubernetes.io/hostname
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 26 # postgres in the CNPG image
+            runAsGroup: 26
+            fsGroup: 26
+            fsGroupChangePolicy: OnRootMismatch
+            seccompProfile: { type: RuntimeDefault }
+          initContainers:
+            # The server's image has pg_dump and no sops. This is the sops pin of raft-snapshot.yaml (3.10.2), a
+            # static binary, so that the dump itself still runs in the server's own build.
+            - name: sops
+              image: ghcr.io/getsops/sops@sha256:c004663671f8443f08bcff4ee2f292468c7ce0faff3098aa3955028cc0d66672
+              command: ["cp", "/usr/local/bin/sops", "/tools/sops"]
+              resources:
+                requests: { cpu: 10m, memory: 16Mi }
+                limits: { memory: 64Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: { drop: ["ALL"] }
+              volumeMounts:
+                - { name: tools, mountPath: /tools }
+            - name: bao # a static binary of 200 MB: the dump logs in with it, once it holds the lock
+              image: quay.io/openbao/openbao:2.6.6 # the provision Jobs' pin
+              command: ["/bin/sh", "-ec", 'cp "$(command -v bao)" /tools/bao'] # wherever the image has it
+              resources:
+                requests: { cpu: 10m, memory: 16Mi }
+                limits: { memory: 64Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: { drop: ["ALL"] }
+              volumeMounts:
+                - { name: tools, mountPath: /tools }
+          containers:
+            - name: dump
+              image: ghcr.io/cloudnative-pg/postgresql:17.11 # the server's own build: change it with cnpg.yaml
+              command: ["/bin/bash", "-c"]
+              args:
+                - |
+                  # Any failure ends the run before the rename and the prune, so a broken run never replaces or
+                  # deletes a good dump. Every pipe counts (pipefail).
+                  set -euo pipefail
+                  shopt -s inherit_errexit # in $( ) too
+                  umask 077
+                  KEEP=7
+                  SEEN=/dumps/.application-data
+                  # One run at a time: concurrencyPolicy does not count a Job made by hand. Two at once could each
+                  # remove an oldest dump for want of space, and leave one. The lock ends with this process. A run that
+                  # waits starts afterwards, with its own count of the dumps and of the space.
+                  exec 9>> /dumps/.lock
+                  if ! flock -w 600 9; then
+                    echo "FATAL: another dump has held the lock for 10 minutes, nothing started"; exit 1
+                  fi
+                  STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+                  STAGE=""
+                  FINAL="/dumps/${STAMP}"
+                  WORK="$(mktemp -d)" # one named pipe, no data
+                  trap '[ -z "$STAGE" ] || rm -rf "$STAGE"; rm -rf "$WORK"' EXIT
+                  trap 'exit 1' INT TERM
+                  echo "=== sp-identity-pg dump ${STAMP} ==="
+
+                  complete() { # the complete dumps, oldest first
+                    for d in /dumps/[0-9]*; do
+                      if [ -f "$d/COMPLETE" ]; then printf '%s\n' "$d"; fi
+                    done | sort
+                  }
+                  free_mb() { df -Pm /dumps | awk 'NR==2{print $4}'; }
+                  # Standard input, encrypted, to the file $1. This Job cannot open it again. So only the outside is
+                  # checked: encrypted data, and exactly two wrapped keys, OpenBao's and the owner's.
+                  seal() {
+                    /tools/sops encrypt --hc-vault-transit "$TRANSIT_KEY" --age "$ESCROW" --input-type binary \
+                      --output-type json --filename-override dump > "$1"
+                    if ! grep -q '^."data": "ENC\[AES256_GCM,data:' "$1" || [ "$(grep -c '"enc": ' "$1")" != 2 ] ||
+                      [ "$(grep -cF "\"key_name\": \"${TRANSIT_KEY##*/}\"" "$1")" != 1 ] ||
+                      [ "$(grep -cF "\"recipient\": \"$ESCROW\"" "$1")" != 1 ]; then
+                      echo "FATAL: $1 is not a sops file for OpenBao and the owner"; return 1
+                    fi
+                  }
+                  # What the drill compares: how many realms and clients the live database has. Nothing without tables.
+                  tally() {
+                    local has # an assignment, not a test: a query that fails must end the run
+                    has="$(sql -d identity -c "select to_regclass('public.client') is not null")"
+                    if [ "$has" = t ]; then
+                      sql -d identity -c "select (select count(*) from public.realm) || ' realms, '
+                        || (select count(*) from public.client) || ' clients'"
+                    fi
+                  }
+                  sql() { psql -XAtq -v ON_ERROR_STOP=1 "$@" < /dev/null; }
+
+                  cd / # sops looks for a .sops.yaml upwards from here, and there is none
+                  # Only now, with the lock: OpenBao's token lasts 30 minutes, and the wait must not use them up.
+                  VAULT_TOKEN="$(/tools/bao write -field=token auth/kubernetes/login role=sp-identity-dump-encrypt \
+                    jwt=@/var/run/secrets/openbao/token)" # sops knows OpenBao by Vault's names
+                  export VAULT_TOKEN VAULT_CACERT=/openbao-ca/ca.crt
+
+                  # Every database that Keycloak's role owns, asked from the server: a restore makes one with a new
+                  # name, and it must be in the next dump without an edit here.
+                  NAMES="$(sql -c "select datname from pg_database
+                    where datallowconn and not datistemplate and pg_get_userbyid(datdba) = 'identity'
+                    order by 1")"
+                  if [ -z "$NAMES" ]; then echo "FATAL: no database to dump"; exit 1; fi
+
+                  # A server that replaced a lost one has an EMPTY database. Dumped every night, it would push out every
+                  # dump that holds data, each time as a success. So once a dump held a customer's realm, a run that
+                  # finds none stops here, before anything is removed or published.
+                  # The sign is a customer's realm, `sp-` and 32 hex digits. The table `realm` alone is not enough: any
+                  # Keycloak that starts on an empty database makes it, with `master`. Nor is `sp-login`: the
+                  # application makes that realm by itself in an empty Keycloak.
+                  WITH_DATA=""
+                  while IFS= read -r db; do
+                    case "$db" in *[!A-Za-z0-9_-]*) echo "FATAL: unsafe database name"; exit 1 ;; esac
+                    # An assignment, not a test: a query that fails must end the run.
+                    is="$(sql -d "$db" -c "select to_regclass('public.realm') is not null")"
+                    if [ "$is" = t ]; then
+                      is="$(sql -d "$db" -c "select exists
+                        (select from public.realm where name ~ '^sp-[0-9a-f]{32}\$')")"
+                    fi
+                    if [ "$is" = t ]; then WITH_DATA="$db"; fi
+                  done <<< "$NAMES"
+                  if [ -e "$SEEN" ] && [ -z "$WITH_DATA" ]; then
+                    echo "FATAL: no database here holds a customer's realm, and earlier dumps do:" \
+                      "nothing published, nothing removed"
+                    exit 1
+                  fi
+
+                  # Before the space check: what a killed run left could fail that check for ever.
+                  find /dumps -maxdepth 1 -name '.staging-*' -type d -mmin +480 -exec rm -rf {} +
+                  AVAIL_MB="$(free_mb)"
+                  echo "    free: ${AVAIL_MB} MiB"
+                  # The prune below runs only after a dump was published, so without this a full volume would stop every
+                  # later dump. The oldest go first, and never below TWO: this run may still fail, and then one dump
+                  # would be all there is. If that one is damaged, or already has the fault to go back from, nothing is
+                  # left. The rename makes the sweep above finish a removal that was killed.
+                  while [ "$AVAIL_MB" -lt 4096 ]; do
+                    have="$(complete | wc -l)"
+                    if [ "$have" -le 2 ]; then
+                      echo "FATAL: under 4 GiB free with two or fewer complete dumps, nothing started"; exit 1
+                    fi
+                    old="$(complete | sed -n 1p)"
+                    echo "    low on space, removing $old"
+                    mv -T "$old" "/dumps/.staging-old-${old##*/}"
+                    rm -rf "/dumps/.staging-old-${old##*/}"
+                    AVAIL_MB="$(free_mb)"
+                    echo "    free: ${AVAIL_MB} MiB"
+                  done
+                  STAGE="$(mktemp -d "/dumps/.staging-${STAMP}-XXXXXX")"
+
+                  # Roles and their settings. No password is in it, which also is why no superuser is needed.
+                  pg_dumpall --globals-only --no-role-passwords | seal "$STAGE/globals.sql.sops"
+
+                  while IFS= read -r db; do
+                    # Nothing can read the dump once it is on the volume. So pg_restore reads all of it on the way,
+                    # through the named pipe, and an archive that it refuses ends the run. The proof is the drill
+                    # (the runbook).
+                    if [ "$db" = identity ]; then BEFORE="$(tally)"; fi
+                    mkfifo "$WORK/check"
+                    pg_restore -f /dev/null < "$WORK/check" &
+                    check=$!
+                    pg_dump -Fc -d "$db" < /dev/null | tee "$WORK/check" | seal "$STAGE/$db.dump.sops"
+                    wait "$check"
+                    rm "$WORK/check"
+                    if [ "$db" = identity ]; then
+                      AFTER="$(tally)"
+                      printf '%s\n' "$BEFORE" "$AFTER" | seal "$STAGE/counts.sops"
+                    fi
+                    size="$(stat -c %s "$STAGE/$db.dump.sops")"
+                    echo "    $db: $size bytes, encrypted"
+                  done <<< "$NAMES"
+
+                  # Publish: checksums, the marker, then one rename.
+                  ( cd "$STAGE" && sha256sum ./*.sops > SHA256SUMS )
+                  date -u +%Y-%m-%dT%H:%M:%SZ > "$STAGE/COMPLETE"
+                  sync
+                  mv -T "$STAGE" "$FINAL"
+                  STAGE=""
+                  # Before the prune. The runbook says when this file may go.
+                  if [ -n "$WITH_DATA" ] && [ ! -e "$SEEN" ]; then echo "$FINAL $WITH_DATA" > "$SEEN"; fi
+                  sync
+
+                  # Only now, and only complete dumps count and go.
+                  complete | head -n -"$KEEP" | while IFS= read -r old; do
+                    echo "    removing $old"; rm -rf "$old"
+                  done
+                  AVAIL_MB="$(free_mb)"
+                  echo "    free after: ${AVAIL_MB} MiB"
+                  echo "DUMP_OK ${FINAL}"
+              env:
+                # Both are written into every dump: a later change here counts for new dumps only.
+                - name: TRANSIT_KEY
+                  value: https://openbao.openbao.svc.cluster.local:8200/v1/transit/keys/sp-identity-dump
+                # scripts/escrow/recipient.txt; a test compares them.
+                - { name: ESCROW, value: age19376n7gyfnrl0tfwzjwxu5mfjqr89ls53fjq5r34ewltlcrwmy5q9dnjdw }
+                - name: PGHOST
+                  value: sp-identity-pg-rw.specpulse-hosted.svc.cluster.local
+                - name: PGDATABASE # pg_dumpall and the list of databases connect here
+                  value: postgres
+                # A dump writes nothing: what this session sends cannot either.
+                - name: PGOPTIONS
+                  value: -c default_transaction_read_only=on
+                # A role that can only read (pg-role-dump.yaml), never the owner that Keycloak uses.
+                - name: PGUSER
+                  valueFrom: { secretKeyRef: { name: sp-identity-pg-role-dump, key: username } }
+                - name: PGPASSWORD
+                  valueFrom: { secretKeyRef: { name: sp-identity-pg-role-dump, key: password } }
+                - { name: BAO_ADDR, value: "https://openbao.openbao.svc.cluster.local:8200" }
+                - { name: BAO_CACERT, value: /openbao-ca/ca.crt }
+              resources:
+                requests: { cpu: 200m, memory: 256Mi }
+                limits: { memory: 1Gi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities: { drop: ["ALL"] }
+              volumeMounts:
+                - name: dumps
+                  mountPath: /dumps
+                - { name: tools, mountPath: /tools, readOnly: true }
+                - { name: openbao-ca, mountPath: /openbao-ca, readOnly: true }
+                - { name: sa-token, mountPath: /var/run/secrets/openbao, readOnly: true }
+          volumes:
+            - name: tools
+              emptyDir: {}
+            - name: openbao-ca
+              configMap:
+                name: openbao-ca
+            - name: sa-token
+              projected:
+                sources:
+                  - serviceAccountToken:
+                      path: token
+                      expirationSeconds: 600
+            - name: dumps
+              persistentVolumeClaim:
+                claimName: sp-identity-pg-dumps

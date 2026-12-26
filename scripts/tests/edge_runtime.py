@@ -23,9 +23,11 @@ force_tunnel), so both modes, both global switches and the private rules are exe
 rollout phase. While specpulse.ai and auth.specpulse.ai are `publish: false`, a fourth, PUBLISHED, runs
 them published (phase 4 ahead of its flip). Each registry zone's certificate pair is mounted where the DaemonSet
 mounts it, and the certificate reloader runs beside Caddy as in the pod (it stages and activates the other zones'
-sites), so SNI selection is real. The reloader's own cases (renewals, broken and missing pairs, a cold start without
-another zone's Secret, a Caddy restart on the staged copies) and log redaction are tested last, after the
-failure cases that make Caddy write error logs.
+sites), so SNI selection is real. The Workbricks Apps wildcard *.c1.sandbox.chifor.me gets its own suite (one label,
+the admin tier only, both cookie removals and the Clear-Site-Data one, never the tunnel), and its pair the same
+reloader cases, probed by one concrete name under it (render.probe_name). The reloader's own cases (renewals, broken
+and missing pairs, a cold start without another zone's Secret, a Caddy restart on the staged copies) and log redaction
+are tested last, after the failure cases that make Caddy write error logs.
 
 NOT covered here, by construction: Kubernetes NetworkPolicy (docker networks do not apply it).
 scripts/edge/netpol-check.sh exercises the tunnel listener's policy in the cluster.
@@ -179,10 +181,12 @@ class Fixture:
         # one self-signed pair per registry zone, in work/<cert_dir>, mounted at cert_dir as daemonset.yaml does:
         # the default zone's wildcard, every other zone's own names
         self.zone_certs = {}
+        self.zone_probes = {}  # certificate -> the concrete names a client sends for its zone (a wildcard's probe name)
         for zone, z in reg["zones"].items():
-            names = [f"*.{zone}"] if zone == reg["zone"] else \
-                [render.fqdn(reg, n) for n in sorted(reg["hosts"]) if render.zone_of(reg, n) == zone]
+            in_zone = [n for n in sorted(reg["hosts"]) if render.zone_of(reg, n) == zone]
+            names = [f"*.{zone}"] if zone == reg["zone"] else [render.fqdn(reg, n) for n in in_zone]
             self.zone_certs[z["certificate"]] = (z["cert_dir"].strip("/"), z["cert_dir"], names)
+            self.zone_probes[z["certificate"]] = [render.probe_name(reg, n) for n in in_zone]
 
     def up(self):
         remove_stale_runs()
@@ -849,6 +853,94 @@ def sentinel_cases(reg):
     ]
 
 
+APPS = "app1.c1.sandbox.chifor.me"  # one label under the Workbricks cell c1's wildcard (registry sandbox-c1-apps)
+APPS_COOKIES = [["Cookie", f"wb_x={SIGNIN_SENTINELS[1]}"], ["X-Test-Reply", "oauth"]]
+APPS_UPGRADE = [["Cookie", f"wb_x={SIGNIN_SENTINELS[1]}"], ["X-Test-Reply", "upgrade"]]
+APPS_SITE_DATA = [["X-Test-Reply", "clear-site-data"]]
+# what the echo's `X-Test-Reply: clear-site-data` (a 200) and `upgrade` (the 101) answers carry (edge_runtime/servers.py)
+CLEAR_SITE_DATA = '"cookies", "storage"'
+
+
+def cookies_stripped(res, backend, host):
+    """Through the router: the request's Cookie never reached it, and its Set-Cookie never reached the client, while
+    the rest of its answer (status, Location) did."""
+    errs = expect(res, 303, backend, CLIENT_IP["trusted"], absent=["Cookie"], present={"Host": host})
+    if errs:
+        return errs
+    if res["headers"].get("set-cookie"):
+        errs.append(f"Set-Cookie reached the client: {res['headers']['set-cookie']}")
+    if not any(REPLY_SENTINELS[0] in v for v in res["headers"].get("location", [])):
+        errs.append(f"Location changed: {res['headers'].get('location')}")
+    return errs
+
+
+def site_data_kept(res, backend, kept):
+    """The echo's 200 with a Clear-Site-Data: on an App host the client never sees it, on any other host it arrives as
+    sent. Its "cookies" type clears the cookies of the answer's registrable domain, chifor.me with every name under it,
+    so an App that sent one would sign the browser out of every admin service."""
+    errs = expect(res, 200, backend, CLIENT_IP["trusted"])
+    if errs:
+        return errs
+    want, got = [CLEAR_SITE_DATA] if kept else [], res["headers"].get("clear-site-data", [])
+    if got != want:
+        errs.append(f"Clear-Site-Data {got} reached the client (want {want or 'none'})")
+    return errs
+
+
+def upgraded(res, kept, cookie_seen):
+    """A 101 from the echo: whether its Set-Cookie and Clear-Site-Data reached the client (both or neither: they are
+    one host's rule), and whether the request's Cookie reached it."""
+    if res.get("error"):
+        return [f"transport error {res['error']}"]
+    if res["status"] != 101:
+        return [f"status {res['status']} != 101 (body {res['body'][:120]!r})"]
+    errs = []
+    for h in ("set-cookie", "clear-site-data"):
+        if bool(res["headers"].get(h)) != kept:
+            errs.append(f"{h} on the 101: {res['headers'].get(h)} (want {'one' if kept else 'none'})")
+    if res["headers"].get("x-test-cookie") != [cookie_seen]:
+        errs.append(f"the backend saw Cookie {res['headers'].get('x-test-cookie')} (want {cookie_seen})")
+    return errs
+
+
+def suite_sandbox(reg):
+    """*.c1.sandbox.chifor.me: any one label goes to the cell's sandbox-router, on its own pair by SNI, for the admin
+    tier only on the direct listener, with no cookie either way; nothing else under the zone is served, and the tunnel
+    listener does not know it."""
+    router = reg["hosts"]["sandbox-c1-apps"]["backend"]["url"]
+    T = CLIENT_IP["trusted"]
+    deep = "a.b.c1.sandbox.chifor.me"
+    return [
+        ("trusted", direct("apps-lan", APPS, headers=SPOOF + CF_SPOOF),
+         lambda r: expect(r, 200, router, T, absent=["Cf-Ray", "Forwarded", "Remote-User"],
+                          present={"Host": APPS, "X-Forwarded-Host": APPS}) + served(r, "sandbox-c1")),
+        ("trusted", direct("apps-probe", render.probe_name(reg, "sandbox-c1-apps")),
+         lambda r: expect(r, 200, router) + served(r, "sandbox-c1")),
+        ("trusted", direct("apps-cookies", APPS, headers=APPS_COOKIES), lambda r: cookies_stripped(r, router, APPS)),
+        # the router's Clear-Site-Data never reaches the browser; router.chifor.me (no strip_cookies) passes it, so the
+        # case can fail
+        ("trusted", direct("apps-site-data", APPS, headers=APPS_SITE_DATA), lambda r: site_data_kept(r, router, False)),
+        ("trusted", direct("apps-site-data-control", "router.chifor.me", headers=APPS_SITE_DATA),
+         lambda r: site_data_kept(r, reg["hosts"]["router"]["backend"]["url"], True)),
+        # an Upgrade (a WebSocket handshake): the 101 carries no Set-Cookie or Clear-Site-Data either, and the Cookie
+        # never reaches the router; the same exchange with router.chifor.me keeps all three, so the case can fail
+        ("trusted", dict(direct("apps-upgrade", APPS, headers=APPS_UPGRADE), upgrade=True),
+         lambda r: upgraded(r, kept=False, cookie_seen="absent")),
+        ("trusted", dict(direct("apps-upgrade-control", "router.chifor.me", headers=APPS_UPGRADE), upgrade=True),
+         lambda r: upgraded(r, kept=True, cookie_seen="present")),
+        ("automation", direct("apps-automation", APPS), lambda r: not_backend(r, 403)),
+        ("excluded", direct("apps-gw", APPS), lambda r: not_backend(r, 403)),
+        ("untrusted", direct("apps-wan", APPS, headers=SPOOF), lambda r: not_backend(r, 403)),
+        ("cluster", direct("apps-cluster", APPS), lambda r: not_backend(r, 403)),
+        ("tunnel", tunnel("apps-tun", APPS, headers=APPS_COOKIES), lambda r: not_backend(r, 404)),
+        # one label only: two labels down, and the wildcard's own base, are unknown names on the catch-all's pair
+        ("trusted", direct("apps-deep", deep), lambda r: not_backend(r, 404) + served(r, "edge-wildcard")),
+        ("trusted", direct("apps-base", "c1.sandbox.chifor.me"), lambda r: not_backend(r, 404)),
+        ("trusted", {"id": "apps-redir", "port": 8081, "host": APPS, "target": "/x"},
+         lambda r: expect(r, 308, location=f"https://{APPS}/x")),
+    ]
+
+
 PAGES = render.OUTPUT.parent / "pages"
 BROWSER = [["Accept", "text/html"]]
 PRIVATE_SP = "specpulse.chifor.me"
@@ -1401,12 +1493,15 @@ def gauge(fx, cert, value):
     return f'edge_cert_files_not_loaded{{certificate="{cert}"}} {value}' in reloader_metrics(fx)
 
 
-def site_responses(fx, reg, label):
-    """A request to each zone's hosts: (chifor.me answered by its backend, specpulse.ai's app, auth.specpulse.ai's
-    discovery), as {id: result}."""
-    cases = [direct(f"{label}-router", "router.chifor.me"), direct(f"{label}-sp", SP, "/login"),
-             direct(f"{label}-spa", SPA, DISCOVERY)]
-    return {r["id"]: r for r in fx.request("trusted", cases)}
+# a path each host's backend answers 200 for (zone_cases); "/" for every other host
+UP_PATHS = {"specpulse-ai": "/login", "specpulse-ai-auth": DISCOVERY}
+
+
+def zone_cases(reg, cert, label):
+    """One request per host of `cert`'s zone, sent to its probe name (a wildcard's concrete name): [(case, backend)]."""
+    zone = next(z for z, v in reg["zones"].items() if v["certificate"] == cert)
+    return [(direct(f"{label}-{h}", render.probe_name(reg, h), UP_PATHS.get(h, "/")), reg["hosts"][h]["backend"]["url"])
+            for h in sorted(reg["hosts"]) if render.zone_of(reg, h) == zone]
 
 
 def check_reloader(fx, reg):
@@ -1427,7 +1522,7 @@ def check_reloader(fx, reg):
                       wait_for(lambda: served_fingerprint() == early))
     failures += check("reloader first pass stages and activates every other zone's pair",
                       wait_for(fx.reloader_settled)
-                      and all(served_fingerprint(n) == CERT_SHA[c] for c in others for n in fx.zone_certs[c][2]))
+                      and all(served_fingerprint(n) == CERT_SHA[c] for c in others for n in fx.zone_probes[c]))
     failures += check("reloader heartbeat and a loaded gauge per certificate exported",
                       all(gauge(fx, c, 0) for c, _ in cert_pairs())
                       and "edge_cert_reloader_heartbeat_seconds" in reloader_metrics(fx))
@@ -1454,14 +1549,16 @@ def check_reloader(fx, reg):
     failures += check("valid renewal served after repair",
                       wait_for(lambda: served_fingerprint() == good) and wait_for(lambda: gauge(fx, "edge-wildcard", 0)))
     for cert in others:
-        names = fx.zone_certs[cert][2]
+        sans, names = fx.zone_certs[cert][2], fx.zone_probes[cert]  # the certificate's names; the names clients send
         kept = served_fingerprint(names[0])
-        # 0. a VALID pair for the wrong names (another domain; then one that covers only some of the site's names):
-        #    refused like a broken one, counted, flagged for it only, and the previous copy still served for each name
-        for tag, cn, sans in (("otherdomain", "other.example", ("auth.other.example",)), ("partial", names[0], ())):
+        # 0. a VALID pair for the wrong names (another domain; then one that covers only some of the site's names, or
+        #    for a wildcard site one name under the wildcard without the wildcard itself): refused like a broken one,
+        #    counted, flagged for it only, and the previous copy still served for each name
+        partial = sans[0] if len(sans) > 1 else names[0]
+        for tag, cn, extra in (("otherdomain", "other.example", ("auth.other.example",)), ("partial", partial, ())):
             before = invalid_total(fx)
-            wrong = renew_as(fx, cert, tag, cn, sans)
-            failures += check(f"a {cert} pair valid only for {', '.join((cn, *sans))} is refused, the previous one served",
+            wrong = renew_as(fx, cert, tag, cn, extra)
+            failures += check(f"a {cert} pair valid only for {', '.join((cn, *extra))} is refused, the previous one served",
                               wait_for(lambda: invalid_total(fx) > before and gauge(fx, cert, 1))
                               and gauge(fx, "edge-wildcard", 0)
                               and all(served_fingerprint(n) == kept for n in names)
@@ -1516,7 +1613,7 @@ def check_cold_start(fx, reg):
     for cert, _ in cert_pairs():
         if cert == "edge-wildcard":
             continue
-        names = fx.zone_certs[cert][2]
+        names = fx.zone_probes[cert]
         remove_pair(fx, cert)
         try:
             fx.start_proxy(reg)  # waits for the base pair only: this zone's is not mounted
@@ -1527,11 +1624,12 @@ def check_cold_start(fx, reg):
         wild = served_fingerprint()
         failures += check(f"cold start without the {cert} Secret: *.chifor.me served on its own pair",
                           wild == fx.fingerprint("certs") and served_fingerprint("edge-canary.chifor.me") == wild)
-        got = site_responses(fx, reg, f"cold-{cert}")
+        cases = zone_cases(reg, cert, f"cold-{cert}")
+        got = {r["id"]: r for r in fx.request("trusted", [direct(f"cold-{cert}-router", "router.chifor.me")]
+                                               + [c for c, _ in cases])}
         failures += check(f"cold start without the {cert} Secret: chifor.me answered, the zone's names refused",
                           not expect(got.get(f"cold-{cert}-router", {}), 200, reg["hosts"]["router"]["backend"]["url"])
-                          and not not_backend(got.get(f"cold-{cert}-sp", {}), 404)
-                          and not not_backend(got.get(f"cold-{cert}-spa", {}), 404)
+                          and all(not not_backend(got.get(c["id"], {}), 404) for c, _ in cases)
                           and all(served_fingerprint(n) == wild for n in names) and not fx.active(cert)
                           and gauge(fx, cert, 1) and gauge(fx, "edge-wildcard", 0)
                           and "edge_cert_invalid_total 0\n" in reloader_metrics(fx),
@@ -1540,11 +1638,12 @@ def check_cold_start(fx, reg):
         failures += check(f"cold start without the {cert} Secret: a wildcard renewal is served",
                           wait_for(lambda: served_fingerprint() == w) and wait_for(lambda: gauge(fx, "edge-wildcard", 0)))
         first = renew(fx, cert, "first-issuance")
-        app = reg["hosts"]["specpulse-ai"]["backend"]["url"]
+        up = zone_cases(reg, cert, f"up-{cert}")
         failures += check(f"the {cert} Secret appears: its site comes up on its own pair",
                           wait_for(lambda: fx.active(cert) and all(served_fingerprint(n) == first for n in names), 30)
                           and wait_for(lambda: gauge(fx, cert, 0)) and served_fingerprint() == w
-                          and not expect(site_responses(fx, reg, f"up-{cert}").get(f"up-{cert}-sp", {}), 200, app))
+                          and all(not expect(r, 200, be) for r, (_, be) in
+                                  zip(fx.request("trusted", [c for c, _ in up]), up)))
         CERT_SHA[cert], CERT_SHA["edge-wildcard"] = first, w
     return failures
 
@@ -1571,6 +1670,7 @@ def main() -> int:
         print(f"edge runtime fixture {RUN}: registry as committed")
         fx.start_proxy(reg)
         failures += run_suite(fx, "committed", suite_committed(reg))
+        failures += run_suite(fx, "sandbox", suite_sandbox(reg))
         failures += run_suite(fx, "specpulse", suite_specpulse(reg))
         failures += run_suite(fx, "specpulse", suite_specpulse_repeats(reg), specpulse_groups())
         if render.published(reg, "specpulse-ai"):  # after the flip; before it, the flipped variant below

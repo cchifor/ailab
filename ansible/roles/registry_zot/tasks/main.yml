@@ -566,7 +566,8 @@
         msg: >-
           {{ ansible_failed_task.name }} failed ({{ ansible_failed_result.stdout | default('details hidden') }}).
           zot was not restarted and keeps the credentials it had loaded. Check `journalctl -u zot | grep htpasswd`,
-          or accept a restart (a ~19 min registry outage) in a quiet window: -e registry_zot_config_allow_restart=true.
+          or accept a restart (pulls and pushes fail for about 43 s while zot rebuilds its metaDB) in a quiet window:
+          -e registry_zot_config_allow_restart=true. docs/runbooks/registry-cache.md.
       when: not (registry_zot_config_allow_restart | bool)
 
 # ---- Firewall ----

@@ -41,6 +41,9 @@ INTENDED = {
     # October fixture.
     "specpulse-ai": "new",
     "specpulse-ai-auth": "new",
+    # new (2026-12-25): the Workbricks cell c1's Apps, *.c1.sandbox.chifor.me, LAN admin tier only, straight to the
+    # cell's sandbox-router (an interim shortcut until a cell Gateway); never in the tunnel.
+    "sandbox-c1-apps": "new",
 }
 # cloudflared hostnames the registry deliberately does not carry.
 DROPPED = {
@@ -266,7 +269,6 @@ class ZonesAndPublish(unittest.TestCase):
         z = lambda d, c="c": {"cert_dir": d, "certificate": c}  # noqa: E731
         for zones, fragment in (({}, "a non-empty mapping"),
                                 ({"example.net": z("/c")}, "the default zone 'chifor.me' is not in zones"),
-                                ({"chifor.me": z("/certs"), "a.chifor.me": z("/c2", "c2")}, "nested"),
                                 ({"chifor.me": z("/certs"), "example.net": z("/certs", "c2")}, "the same cert_dir"),
                                 ({"chifor.me": z("/certs"), "example.net": z("/c2")}, "the same certificate"),
                                 ({"chifor.me": z("certs")}, "an absolute path"),
@@ -403,6 +405,234 @@ SP_GUARDED = ["/./healthz", "/x/../healthz", "/healthz;x", "/healthz%2f", "/%2e/
               "/realms/sp-login/%252e%252e/master/", "/resources/..%5cadmin", "/resources/%2e%2e/admin/"]
 
 
+SANDBOX = "sandbox-c1-apps"
+
+
+def apps(reg, hid="ex-apps", name="app1.c1", **fields):
+    """`reg` with another private host in zone sandbox.chifor.me (a copy of the committed wildcard host, renamed)."""
+    h = copy.deepcopy(reg["hosts"][SANDBOX])
+    h.update(name=name, **fields)
+    reg["hosts"][hid] = h
+    return reg
+
+
+class Wildcards(unittest.TestCase):
+    """*.c1.sandbox.chifor.me: a wildcard record name (one label in place of the `*`), only on a private, unpublished
+    host outside the default zone, never covering another host; its zone nests in chifor.me; every host there strips
+    cookies both ways (Workbricks decision 0012)."""
+
+    def assert_rejected(self, reg, fragment):
+        errors = render.validate(reg)
+        self.assertTrue(any(fragment in e for e in errors), f"expected {fragment!r} in {errors}")
+
+    def test_the_committed_host(self):
+        reg = committed()
+        h = reg["hosts"][SANDBOX]
+        self.assertEqual(render.fqdn(reg, SANDBOX), "*.c1.sandbox.chifor.me")
+        self.assertEqual(render.probe_name(reg, SANDBOX), "edge-smoke.c1.sandbox.chifor.me")
+        self.assertTrue(render.is_wildcard(reg, SANDBOX))
+        self.assertEqual(render.probe_name(reg, "router"), "router.chifor.me")
+        self.assertFalse(render.is_wildcard(reg, "router"))
+        self.assertEqual((h["exposure"], h["publish"], h["auth"], h["access_gated"], h["lan_dns"]),
+                         ("private", False, "native", False, True))
+        self.assertEqual(h["backend"], {"url": "http://sandbox-router.workbricks-c1.svc.cluster.local:8080",
+                                        "strip_cookies": True})
+        self.assertEqual(render.effective_mode(reg, SANDBOX), "private")
+        self.assertEqual(reg["zones"]["sandbox.chifor.me"], {"cert_dir": "/certs-sandbox-c1", "certificate": "sandbox-c1"})
+
+    def test_wildcard_names(self):
+        reg = raw()
+        reg["hosts"][SANDBOX]["name"] = "*"
+        self.assertEqual(render.validate(reg), [])
+        self.assertEqual(render.fqdn(reg, SANDBOX), "*.sandbox.chifor.me")
+        reg["hosts"][SANDBOX]["name"] = "*.a.b-c"
+        self.assertEqual(render.validate(reg), [])
+        for bad in ("**", "*a", "a.*", "*.", "*.*", "a*.b", "*.-a", "*..a", "*.A", " *"):
+            reg = raw()
+            reg["hosts"][SANDBOX]["name"] = bad
+            self.assert_rejected(reg, "@ (the zone apex) or dot-separated DNS labels")
+
+    def test_only_on_a_private_unpublished_host_outside_the_default_zone(self):
+        # public (pinned to the tunnel, unpublished: otherwise valid), with or without its own gate
+        reg = raw()
+        reg["hosts"][SANDBOX].update(exposure="public", edge="tunnel")
+        self.assert_rejected(reg, "a wildcard name is only for a private host")
+        # published, explicitly or by default: a public record would resolve every name under it
+        for publish in (True, None):
+            reg = raw()
+            if publish is None:
+                reg["hosts"][SANDBOX].pop("publish")
+            else:
+                reg["hosts"][SANDBOX]["publish"] = publish
+            self.assert_rejected(reg, "a wildcard host needs publish: false")
+        # the default zone: its site is the catch-all and *.chifor.me cannot cover a wildcard below it
+        reg = raw()
+        h = reg["hosts"][SANDBOX]
+        h.pop("zone")
+        h["backend"].pop("strip_cookies")
+        h["name"] = "*.apps"
+        self.assert_rejected(reg, "a wildcard host may not be in the default zone chifor.me")
+        # an explicit name in the zone is fine (not a wildcard rule), and the committed one is valid
+        self.assertEqual(render.validate(apps(raw(), name="c1")), [])
+        self.assertEqual(render.validate(raw()), [])
+
+    def test_a_wildcard_never_shadows_another_host(self):
+        # one label under it, in its own zone or (named through the parent) in chifor.me: refused, never ordered
+        self.assert_rejected(apps(raw()), "app1.c1.sandbox.chifor.me is covered by the wildcard hosts.sandbox-c1-apps")
+        reg = raw()
+        reg["hosts"]["ex-parent"] = copy.deepcopy(reg["hosts"]["specpulse"]) | {"name": "app2.c1.sandbox"}
+        self.assert_rejected(reg, "app2.c1.sandbox.chifor.me is covered by the wildcard")
+        # two wildcards on one name: one host per name
+        self.assert_rejected(apps(raw(), name="*.c1"), "*.c1.sandbox.chifor.me is also hosts.")
+        # names it does not match: its own base and two labels down
+        self.assertEqual(render.validate(apps(raw(), name="c1")), [])
+        self.assertEqual(render.validate(apps(raw(), name="a.b.c1")), [])
+        self.assertEqual(render.validate(apps(raw(), name="*.c2")), [])  # another cell's wildcard
+        for wild, name, want in (("*.c1.x", "a.c1.x", True), ("*.c1.x", "a-1.c1.x", True), ("*.c1.x", "a.b.c1.x", False),
+                                 ("*.c1.x", "c1.x", False), ("*.c1.x", "*.c1.x", False), ("*.c1.x", "a.c2.x", False),
+                                 ("*.x", "c1.x", True), ("*.x", "a.c1.x", False)):
+            self.assertEqual(render.covered(wild, name), want, (wild, name))
+
+    def test_a_zone_nests_and_each_name_belongs_to_its_most_specific_zone(self):
+        reg = raw()
+        self.assertEqual(render.validate(reg), [])
+        self.assertTrue("sandbox.chifor.me".endswith("." + reg["zone"]))  # nested in the default zone
+        # a chifor.me host whose name falls inside sandbox.chifor.me: refused (its site and certificate would be wrong)
+        for name in ("x.sandbox", "sandbox"):
+            reg = raw()
+            reg["hosts"]["ex-parent"] = copy.deepcopy(reg["hosts"]["specpulse"]) | {"name": name}
+            self.assert_rejected(reg, "is inside zone sandbox.chifor.me, a more specific registry zone")
+        # the same name given the inner zone is fine
+        reg = apps(raw(), name="c1")
+        self.assertEqual(render.fqdn(reg, "ex-apps"), "c1.sandbox.chifor.me")
+        self.assertEqual(render.validate(reg), [])
+
+    def test_strip_cookies(self):
+        # required for every name under sandbox.chifor.me: the wildcard, and any explicit host there
+        reg = raw()
+        reg["hosts"][SANDBOX]["backend"].pop("strip_cookies")
+        self.assert_rejected(reg, "*.c1.sandbox.chifor.me is under sandbox.chifor.me, so it needs backend strip_cookies: true")
+        reg = raw()
+        reg["hosts"][SANDBOX]["backend"]["strip_cookies"] = False
+        self.assert_rejected(reg, "is under sandbox.chifor.me, so it needs backend strip_cookies: true")
+        reg = apps(raw(), name="c1")
+        reg["hosts"]["ex-apps"]["backend"] = {"url": "http://x.svc:80"}
+        self.assert_rejected(reg, "hosts.ex-apps: c1.sandbox.chifor.me is under sandbox.chifor.me, so it needs backend")
+        # typed, and only with an upstream
+        reg = raw()
+        reg["hosts"][SANDBOX]["backend"]["strip_cookies"] = "yes"
+        self.assert_rejected(reg, "backend.strip_cookies: must be a bool")
+        reg = raw()
+        reg["hosts"]["edge-canary"]["backend"]["strip_cookies"] = True
+        self.assert_rejected(reg, "hosts.edge-canary.backend.strip_cookies: needs an upstream url")
+        # allowed elsewhere (any host may opt in), never forced there
+        reg = raw()
+        reg["hosts"]["router"]["backend"]["strip_cookies"] = True
+        self.assertEqual(render.validate(reg), [])
+        self.assertEqual(render.COOKIELESS_DOMAINS, {"sandbox.chifor.me"})
+
+    def test_a_deeper_zone_cannot_step_around_the_cookie_rule(self):
+        # the rule follows the resolved name, not the zone: a zone nested under sandbox.chifor.me (c2.sandbox.chifor.me,
+        # another cell) is held to it too, and so is a host at the domain itself
+        for zone, name in (("c2.sandbox.chifor.me", "app"), ("c2.sandbox.chifor.me", "*"), ("sandbox.chifor.me", "@")):
+            reg = raw()
+            reg["zones"]["c2.sandbox.chifor.me"] = {"cert_dir": "/certs-sandbox-c2", "certificate": "sandbox-c2"}
+            apps(reg, name=name, zone=zone)
+            self.assertEqual(render.validate(reg), [], (zone, name))  # with strip_cookies, private, unpublished
+            reg["hosts"]["ex-apps"]["backend"] = {"url": "http://x.svc:80"}
+            self.assert_rejected(reg, "is under sandbox.chifor.me, so it needs backend strip_cookies: true")
+
+    def test_names_under_the_apps_domain_stay_private_and_unpublished(self):
+        # the Apps share chifor.me's registrable domain with the admin services (the standard's accepted risks), so
+        # nothing under sandbox.chifor.me is served beyond the LAN admin tier, wildcard or not
+        for change in ({"publish": True}, {"exposure": "public", "edge": "tunnel"}):
+            reg = apps(raw(), name="c1")
+            reg["hosts"]["ex-apps"].update(change)
+            self.assert_rejected(reg, "c1.sandbox.chifor.me is under sandbox.chifor.me, so it must be private with "
+                                      "publish: false")
+        reg = apps(raw(), name="c1")
+        reg["hosts"]["ex-apps"].pop("publish")
+        self.assert_rejected(reg, "so it must be private with publish: false")
+        self.assertEqual(render.validate(apps(raw(), name="c1")), [])
+
+    def test_rendered_site(self):
+        reg = committed()
+        text, site = render.render(reg), render.render_sites(reg)["site-sandbox-c1.caddy"]
+        # its own :8443 site, by SNI, from the staged pair; one label (Caddy's host matcher and site address)
+        self.assertIn("\nhttps://*.c1.sandbox.chifor.me:8443 {\n\ttls /certs-staged/sandbox-c1.pem "
+                      "/certs-staged/sandbox-c1.pem\n", site)
+        self.assertIn("\t@h_sandbox_c1_apps host *.c1.sandbox.chifor.me\n", site)
+        self.assertNotIn("https://*.c1.sandbox.chifor.me:8443", text)
+        self.assertNotIn("/certs-sandbox-c1", text + site)
+        base = [ln for ln in text.splitlines() if ln.startswith(render.BASE_NAMES_MARK)][0]
+        self.assertNotIn("sandbox", base)
+        # the host's deferred Set-Cookie and Clear-Site-Data removals first (they cover a 101, which header_down does
+        # not), the admin tier only, then the router, with both cookie removals inside its reverse_proxy block
+        block = site[site.index("handle @h_sandbox_c1_apps {"):]
+        block = block[:block.index("\n\t\t}\n")]
+        self.assertEqual(block.split("\n")[1:8], [
+            "\t\t\troute {", "\t\t\t\theader -Set-Cookie", "\t\t\t\theader -Clear-Site-Data",
+            "\t\t\t\trespond @not_admin 403",
+            "\t\t\t\treverse_proxy http://sandbox-router.workbricks-c1.svc.cluster.local:8080 {",
+            "\t\t\t\t\timport edge_upstream", "\t\t\t\t\theader_up -Cookie"])
+        self.assertIn("\t\t\t\t\theader_down -Set-Cookie\n", block)
+        self.assertEqual(block.count("reverse_proxy"), 1)
+        # never on the tunnel listener (private, unpublished): an unknown host there; the redirect listener knows it
+        tunnel = text[text.index("http://:8080 {"):]
+        tunnel = tunnel[:tunnel.index("\n}\n")]
+        self.assertNotIn("sandbox", tunnel)
+        redirect = text[text.index("http://:8081 {"):]
+        self.assertIn("*.c1.sandbox.chifor.me", redirect[:redirect.index("\n}\n")])
+        # no other host strips cookies: the sign-in hosts must keep theirs
+        full = render.render_all(reg)
+        self.assertEqual(full.count("header_up -Cookie"), 1)
+        self.assertEqual(full.count("header_down -Set-Cookie"), 1)
+        self.assertEqual(full.count("header -Set-Cookie"), 1)
+        self.assertEqual(full.count("Clear-Site-Data"), 1)
+
+    def test_strip_cookies_on_every_proxy_of_the_host(self):
+        reg = committed()
+        reg["hosts"]["trueswarm"]["backend"]["strip_cookies"] = True  # a route to another upstream keeps the rule
+        body = "\n".join(render._host_body(reg, "trueswarm", "direct", None))
+        self.assertEqual(body.count("reverse_proxy"), 2)
+        self.assertEqual(body.count("header_up -Cookie"), 2)
+        self.assertEqual(body.count("header_down -Set-Cookie"), 2)
+        self.assertEqual(body.count("header -Set-Cookie"), 1)  # once for the host, before its routes
+        # once for the host too: a deferred deletion covers every answer of its routes, whichever upstream sent it
+        self.assertEqual(body.count("header -Clear-Site-Data"), 1)
+        plain = "\n".join(render._host_body(committed(), "trueswarm", "direct", None))
+        self.assertNotIn("Cookie", plain)
+        self.assertNotIn("Clear-Site-Data", plain)
+
+    def test_no_record_and_no_lan_hosts_entry(self):
+        reg = committed()
+        for default in ("tunnel", "direct"):
+            for force in (False, True):
+                reg["edge_default"], reg["force_tunnel"] = default, force
+                self.assertNotIn(SANDBOX, render.dns_records(reg))
+        doc = json.loads(render.render_lan_hosts(committed()))
+        self.assertFalse([h for h in doc["hosts"] + doc["cluster_hosts"] + doc["cluster_access_hosts"] if "sandbox" in h])
+
+    def test_the_reloader_keeps_a_wildcard_site_name_literal(self):
+        # names_ok splits a site's names with pathname expansion off, so *.c1.sandbox.chifor.me never becomes a file
+        # list; scoped to that function (set -f, then set +f before it returns), the rest of the script unchanged
+        sh = (ROOT / "kubernetes/apps/apps/edge/proxy/cert-reloader.sh").read_text(encoding="utf-8")
+        body = sh[sh.index("names_ok() {"):]
+        body = body[:body.index("\n}\n")]
+        loops = [i for i in range(len(body)) if body.startswith("for n in $names", i)]
+        self.assertEqual(len(loops), 2)
+        self.assertLess(body.index("\tset -f\n"), loops[0])
+        self.assertGreater(body.index("\tset +f\n"), loops[-1])
+        self.assertNotIn("return", body[body.index("\tset -f\n"):body.index("\tset +f\n")])
+        self.assertEqual(sh.count("set -f"), 1)
+        self.assertIn("\nset -u\n", sh)
+
+    def test_smoke_probes_the_concrete_name(self):
+        src = (ROOT / "scripts/edge/smoke.py").read_text(encoding="utf-8")
+        self.assertIn("fqdn = render.probe_name(reg, name)", src)
+        self.assertEqual(committed()["hosts"][SANDBOX]["smoke"], {"status_any": [404, 502]})
+
+
 class SpecpulseHosts(unittest.TestCase):
     """specpulse.ai and auth.specpulse.ai (plans/2026-12-14-specpulse-hosted-signin.md, phases 3 and 4): published
     in the tunnel, the app's health endpoint refused, Keycloak behind an anchored allowlist."""
@@ -515,7 +745,20 @@ class SpecpulseHosts(unittest.TestCase):
                      {"hostname": "", "service": "http_status:404"}, {"hostname": "*", "service": render.TUNNEL_LISTENER},
                      {"hostname": "specpulse.ai.", "service": render.TUNNEL_LISTENER},
                      {"hostname": "other.specpulse.ai.example", "service": "http://x.svc:80"},
-                     {"hostname": "*.chifor.me", "service": "http://x.svc:80"}):
+                     {"hostname": "*.example.org", "service": "http://x.svc:80"}):
+            self.assertEqual(render.connector_route_problems(reg, ingress[:-1] + [rule]), [], rule)
+        # the unpublished wildcard *.c1.sandbox.chifor.me: a cloudflared wildcard over it (any depth), or a rule for any
+        # one name it serves, would carry that name past the proxy; a name it does not serve would not
+        for rule in ({"hostname": "*.chifor.me", "service": "http://x.svc:80"},
+                     {"hostname": "*.sandbox.chifor.me", "service": "http://x.svc:80"},
+                     {"hostname": "*.c1.sandbox.chifor.me", "service": "http://x.svc:80"},
+                     {"hostname": "app1.c1.sandbox.chifor.me", "service": "http://x.svc:80"},
+                     {"hostname": "App1.C1.sandbox.chifor.me.", "service": "http://x.svc:80"}):
+            problems = render.connector_route_problems(reg, ingress[:-1] + [rule])
+            self.assertTrue(any("*.c1.sandbox.chifor.me" in p for p in problems), (rule, problems))
+        for rule in ({"hostname": "c1.sandbox.chifor.me", "service": "http://x.svc:80"},
+                     {"hostname": "a.b.c1.sandbox.chifor.me", "service": "http://x.svc:80"},
+                     {"hostname": "app1.c1.sandbox.chifor.me", "service": render.TUNNEL_LISTENER}):
             self.assertEqual(render.connector_route_problems(reg, ingress[:-1] + [rule]), [], rule)
         self.assertEqual(render.TUNNEL_LISTENER, "http://edge-proxy-tunnel.edge.svc.cluster.local:8080")
         svc = (ROOT / "kubernetes/apps/apps/edge/proxy/services.yaml").read_text(encoding="utf-8")
@@ -748,13 +991,16 @@ class Certificates(unittest.TestCase):
     def test_every_certificate_is_probed_by_the_names_it_serves(self):
         snis = self.env("cert-probe")["PROBE_SNIS"].split()
         self.assertNotIn("PROBE_SNI", self.env("cert-probe"))
-        hosts = {render.fqdn(self.reg, n) for n in self.reg["hosts"]}
+        # a wildcard host is probed by its one concrete name (edge-smoke.<rest>): a wildcard is no SNI
+        hosts = {render.probe_name(self.reg, n) for n in self.reg["hosts"]}
         self.assertEqual(set(snis) - hosts, set(), "a probe name that is not a registry host")
+        self.assertIn("edge-smoke.c1.sandbox.chifor.me", snis)
         for zone in self.reg["zones"]:
             if zone == self.reg["zone"]:
                 self.assertIn("edge-canary.chifor.me", snis)
             else:  # each name its site lists: a selection gone wrong for one of them shows
-                self.assertEqual(set(self.in_zone(zone)) - set(snis), set(), zone)
+                probes = {render.probe_name(self.reg, n) for n in self.reg["hosts"] if render.zone_of(self.reg, n) == zone}
+                self.assertEqual(probes - set(snis), set(), zone)
 
     def test_the_expiry_alert_names_every_certificate(self):
         doc = yaml.safe_load((ROOT / "kubernetes/apps/infrastructure/monitoring/edge-proxy-rules.yaml").read_text(encoding="utf-8"))
@@ -1027,8 +1273,17 @@ class DnsRecords(unittest.TestCase):
                       resource)
         reg = committed()
         self.assertEqual(reg["direct_target"], "chifor.me")
-        self.assertEqual(set(reg["zones"]) - {"chifor.me", "specpulse.ai"}, set(),
-                         "a registry zone with no zone id in dns.tf local.edge_zone_ids")
+        # every zone that holds a published host has a zone id; a zone of unpublished hosts (sandbox.chifor.me, not a
+        # Cloudflare zone: its names live in chifor.me's) has no record, so it needs none, and guard 4 refuses a
+        # record in it until one is mapped
+        ids = tf[tf.index("edge_zone_ids = {"):]
+        ids = set(re.findall(r'^\s*"([a-z0-9.-]+)"\s*=', ids[:ids.index("}")], re.M))
+        self.assertEqual(ids, {"chifor.me", "specpulse.ai"})
+        self.assertEqual({render.zone_of(reg, n) for n in reg["hosts"] if render.published(reg, n)} - ids, set(),
+                         "a zone with a published host and no zone id in dns.tf local.edge_zone_ids")
+        self.assertNotIn("sandbox.chifor.me", ids)
+        self.assertFalse([n for n in reg["hosts"] if render.zone_of(reg, n) == "sandbox.chifor.me"
+                          and render.published(reg, n)])
 
 
 class SpecpulseZoneSettings(unittest.TestCase):
@@ -1235,10 +1490,14 @@ class LanHosts(unittest.TestCase):
         reg = committed()
         doc = json.loads(render.render_lan_hosts(reg))
         self.assertEqual(doc["vip"], reg["vip"])
-        want = sorted(render.fqdn(reg, n) for n, h in reg["hosts"].items() if h["lan_dns"])
+        # not a wildcard: the runner role writes these into /etc/hosts (the gateway serves the wildcard itself)
+        want = sorted(render.fqdn(reg, n) for n, h in reg["hosts"].items() if h["lan_dns"] and not render.is_wildcard(reg, n))
         self.assertEqual(doc["hosts"], want)
         self.assertIn(f"router.{reg['zone']}", doc["hosts"])
-        self.assertTrue(all(not h["lan_dns"] for n, h in reg["hosts"].items() if render.fqdn(reg, n) not in doc["hosts"]))
+        self.assertTrue(reg["hosts"]["sandbox-c1-apps"]["lan_dns"])
+        self.assertFalse([h for h in doc["hosts"] if "*" in h])
+        self.assertTrue(all(not h["lan_dns"] or render.is_wildcard(reg, n)
+                            for n, h in reg["hosts"].items() if render.fqdn(reg, n) not in doc["hosts"]))
 
     def test_cluster_hosts_are_exactly_the_cluster_dns_hosts_and_a_subset(self):
         import json
@@ -1463,7 +1722,9 @@ class Rendering(unittest.TestCase):
             ("192.168.0.1", False, False),    # the gateway (NAT loopback)
             ("192.168.0.41", False, False),   # talos-cp1
             ("192.168.0.52", False, False),   # Relay worker SNAT source
-            ("192.168.0.53", True, True),     # first remaining DHCP address
+            ("192.168.0.53", True, False),    # a free lab static: out of admin before it is allocated
+            ("192.168.0.56", True, False),    # reserved for a cloud2 CI runner
+            ("192.168.0.57", True, True),     # the first DHCP address
             ("192.168.2.10", False, False),   # Lab VLAN
             ("192.168.60.10", False, False),  # Guest VLAN
             ("8.8.8.8", False, False),
@@ -1480,13 +1741,17 @@ class Rendering(unittest.TestCase):
             self.assertIn(f"respond {matcher} 403", block, name)
 
     def test_cluster_tier_only_on_the_cluster_access_direct_handlers(self):
-        sites = [self.site("https://:8443 {"), self.site("https://specpulse.ai:8443, https://auth.specpulse.ai:8443 {")]
-        for direct in sites:
+        sites = {"chifor.me": self.site("https://:8443 {"),
+                 "specpulse.ai": self.site("https://specpulse.ai:8443, https://auth.specpulse.ai:8443 {"),
+                 "sandbox.chifor.me": self.site("https://*.c1.sandbox.chifor.me:8443 {")}
+        for zone in ("chifor.me", "specpulse.ai"):
+            direct = sites[zone]
             self.assertIn("@not_lan_or_cluster not remote_ip ", direct)
             self.assertTrue(direct[direct.index("@not_lan_or_cluster"):].split("\n")[0].endswith(" 10.244.0.0/16"))
+        self.assertNotIn("not_lan_or_cluster", sites["sandbox.chifor.me"])  # no cluster_access host in that zone
         for name in sorted(self.reg["hosts"]):
             ident = name.replace("-", "_")
-            direct = sites[1] if render.zone_of(self.reg, name) == "specpulse.ai" else sites[0]
+            direct = sites[render.zone_of(self.reg, name)]
             block = direct[direct.index(f"handle @h_{ident} {{"):]
             block = block[:block.index("\n\t\t}\n")]
             self.assertEqual("respond @not_lan_or_cluster 403" in block,
@@ -1523,7 +1788,7 @@ class Rendering(unittest.TestCase):
         zoned(reg, hid="ex-auth", name="auth")
         text = render.render(reg)
         sites = render.render_sites(reg)
-        self.assertEqual(set(sites), {"site-certs-example.caddy", "site-specpulse-ai.caddy"})
+        self.assertEqual(set(sites), {"site-certs-example.caddy", "site-specpulse-ai.caddy", "site-sandbox-c1.caddy"})
         site = sites["site-certs-example.caddy"]
         self.assertIn("https://example.net:8443, https://auth.example.net:8443 {\n\ttls /certs-staged/certs-example.pem "
                       "/certs-staged/certs-example.pem\n", site)

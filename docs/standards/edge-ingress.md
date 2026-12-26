@@ -1,6 +1,6 @@
 # Standard: edge ingress (`*.chifor.me`, `specpulse.ai`)
 
-**Status:** adopted 2026-10-27 (ADR 0040; amendments 2026-12-08 and 2026-12-14). Plan and review trail:
+**Status:** adopted 2026-10-27 (ADR 0040; amendments 2026-12-08, 2026-12-14 and 2026-12-25). Plan and review trail:
 `plans/2026-10-27-edge-ingress-plan.md`. Operations: `docs/runbooks/edge-ingress.md`.
 
 This standard defines how the estate's web hostnames reach their backends, from the internet and
@@ -11,7 +11,8 @@ that breaks one is a change to this standard and needs an ADR.
 ## 1. Scope
 
 In scope: every hostname listed in `kubernetes/edge/hostnames.yaml` (the **registry**), in the zones it lists
-(`chifor.me`, the default, and `specpulse.ai`).
+(`chifor.me`, the default, `specpulse.ai`, and `sandbox.chifor.me`, nested in `chifor.me`: the Workbricks cell c1's
+Apps, LAN only).
 
 Out of scope, and unchanged by this standard:
 - `registry.chifor.me`: a DNS-only A record to the zot LXC.
@@ -37,7 +38,8 @@ Out of scope, and unchanged by this standard:
 `kubernetes/edge/hostnames.yaml` is the single source of truth. `scripts/edge/render.py` validates
 it and fails CI on any violation. Hosts are keyed by a stable id, which is also the Caddy matcher name, the
 `dns-records.json` key and the OpenTofu address. `zones` lists every zone with the certificate the direct listener
-serves for it. `direct_target` is the CNAME target of direct hosts in every zone. Every entry MUST declare:
+serves for it; a zone may nest in another, and every name belongs to its most specific zone. `direct_target` is the
+CNAME target of direct hosts in every zone. Every entry MUST declare:
 
 | Field | Values | Meaning |
 |---|---|---|
@@ -45,9 +47,9 @@ serves for it. `direct_target` is the CNAME target of direct hosts in every zone
 | `edge` | `default`, `direct`, `tunnel` | public only |
 | `auth` | `native`, `authelia`, `none` | who authenticates people; `none` only for public content or a fixed `respond` backend |
 | `access_gated` | bool | relies on Cloudflare Access while in tunnel mode |
-| `zone`, `name` | optional | the host's zone (default `zone`, `chifor.me`) and its record name (default: the id; `@` is the apex) |
-| `publish` | bool, optional (default true) | false: no Cloudflare record and no tunnel route, a staging state (§4) |
-| `backend` | URL (+ TLS and Host options) or a fixed response | where requests go |
+| `zone`, `name` | optional | the host's zone (default `zone`, `chifor.me`) and its record name (default: the id; `@` is the apex; a leftmost `*` label is a wildcard, matching one label) |
+| `publish` | bool, optional (default true) | false: no Cloudflare record and no tunnel route; a staging state on a public host, lasting on a private one (§4) |
+| `backend` | URL (+ TLS and Host options) or a fixed response | where requests go; `strip_cookies` drops `Cookie` upstream and `Set-Cookie` and `Clear-Site-Data` downstream |
 | `routes` | ordered path rules | exceptions: path guards, splits, restricted paths |
 | `lan_dns` | bool | the gateway serves a local record for it |
 | `cluster_access` | bool, optional (default false) | admits the cluster tier (pods) besides the LAN on the direct listener (§5.3); `auth: native`, not `access_gated`, not admin-tier; listed in `lan-hosts.json` `cluster_access_hosts` |
@@ -72,7 +74,12 @@ Validation MUST reject:
   or a host that is not `auth: native`, and `cluster_sources` that are not CIDRs or that overlap the
   LAN tier;
 - `auth: none` on a private host, unless its backend is a fixed `respond` (no upstream: the canary,
-  which must be able to rehearse every mode).
+  which must be able to rehearse every mode);
+- a wildcard name on a host that is not private and `publish: false`, or in the default zone, and a wildcard that
+  covers another host's name (refused, never ordered);
+- a host whose name lies inside a more specific registry zone than its own;
+- a host at or under `sandbox.chifor.me`, whatever its zone, without `strip_cookies: true` (no cookie reaches a server
+  on the Workbricks apps domain, Workbricks decision 0012), or that is not private with `publish: false` (§10).
 
 A parity test MUST hold every backend equal to the routing it replaced (the frozen 2026-10-27
 cloudflared ingress), except for differences listed in the test with a reason.
@@ -124,6 +131,7 @@ PR. A feature rollback costs another shared proxy roll.
 | public, `tunnel` | CNAME -> tunnel, proxied | LAN tier (admin tier if `access_gated`) | served |
 | public, `tunnel`, `publish: false` | none | LAN tier (+ cluster tier with `cluster_access`) | 404 |
 | private | A -> VIP, DNS-only | admin tier only | 404 |
+| private, `publish: false` | none | admin tier only | 404 |
 | unknown host | none | 404 | 404 |
 
 The apex `chifor.me` A record (`direct_target`) follows the WAN address through the gateway's DDNS; direct hosts
@@ -136,7 +144,8 @@ only record is an A to the VIP). A local A record per host is not enough: the re
 AAAA queries for the name, and a dual-stack client then takes Cloudflare's IPv6. A CNAME to an A-only
 name in the resolver's own local domain answers AAAA with no data. That is intended: the VIP is IPv4 only, so
 on the gateway resolver a `lan_dns` host has no AAAA at all. Dual-stack clients use the A record; an
-IPv6-only LAN client would need an IPv6 VIP, which is not designed (the LAN has none today).
+IPv6-only LAN client would need an IPv6 VIP, which is not designed (the LAN has none today). A wildcard host's
+local record is one wildcard CNAME; `lan-hosts.json` leaves wildcards out (it feeds `/etc/hosts`).
 
 ## 5. Trust model
 
@@ -220,9 +229,9 @@ Authentication never depends on the edge mode.
 |---|---|
 | Edge proxy | Caddy (pinned digest), DaemonSet on the control-plane nodes. Listeners: 8443 TLS, 8081 redirect, 8080 tunnel (ClusterIP only), 8082 health (503 while `/config/drain` exists), 9180 metrics. No HTTP/3, no proxy response timeouts, `stream_close_delay 5m`, `grace_period 90s` |
 | Address | MetalLB L2, `loadBalancerClass: metallb.io/metallb`, pool `edge` = the VIP only (`autoAssign: false`), advertised from control-plane nodes only. `externalTrafficPolicy: Local`, because MetalLB elects the announcing node among nodes with a ready endpoint. The Service names the pool and the IP explicitly |
-| Certificate | One cert-manager Certificate per registry zone (DNS-01, `letsencrypt-cloudflare`). The base pair is the wildcard `*.chifor.me` (`edge-wildcard`), the catch-all pair for no SNI or an unknown name; the Caddyfile reads it from its mount, which is required. Every other zone's pair (`specpulse-ai` for `specpulse.ai` and `auth.specpulse.ai`) issues in the Flux layer `edge-certificates`, which nothing depends on. Its mount is optional and only the reloader reads it. Its site is a separate file that Caddy loads only after the reloader has validated that pair alone (it loads, pairs, and covers every name of the site) and staged a copy. No other zone's pair, missing, stuck or broken, can stop the base pair from loading or renewing. A new base pair is loaded only if it also covers every default-zone host (the Caddyfile's generated `# base-names:` line); a valid pair for another domain keeps the working one served. Caddy picks the pair by SNI. The reloader judges each pair alone and reloads only with validated pairs. A probe checks the served certificate for each name. Both alert per certificate or SNI on failure or near expiry |
+| Certificate | One cert-manager Certificate per registry zone (DNS-01, `letsencrypt-cloudflare`). The base pair is the wildcard `*.chifor.me` (`edge-wildcard`), the catch-all pair for no SNI or an unknown name; the Caddyfile reads it from its mount, which is required. Every other zone's pair (`specpulse-ai` for `specpulse.ai` and `auth.specpulse.ai`, `sandbox-c1` for `*.c1.sandbox.chifor.me`) issues in the Flux layer `edge-certificates`, which nothing depends on. Its mount is optional and only the reloader reads it. Its site is a separate file that Caddy loads only after the reloader has validated that pair alone (it loads, pairs, and covers every name of the site) and staged a copy. No other zone's pair, missing, stuck or broken, can stop the base pair from loading or renewing. A new base pair is loaded only if it also covers every default-zone host (the Caddyfile's generated `# base-names:` line); a valid pair for another domain keeps the working one served. Caddy picks the pair by SNI. The reloader judges each pair alone and reloads only with validated pairs. A probe checks the served certificate for each name. Both alert per certificate or SNI on failure or near expiry |
 | Gateway reconciler | `scripts/edge/gateway.py`. Owns only the objects recorded in `kubernetes/edge/gateway-state.yaml`. Plan/apply bound by hash; aborts on partial reads, collisions and drift |
-| Cloudflare | DNS records from the registry's published hosts (`kubernetes/infra/cloudflare`), one zone id per registry zone. Access stays only where `access_gated` hosts remain in tunnel mode |
+| Cloudflare | DNS records from the registry's published hosts (`kubernetes/infra/cloudflare`), one zone id per registry zone that holds one. Access stays only where `access_gated` hosts remain in tunnel mode |
 | cloudflared | One catch-all route to the proxy's tunnel listener |
 
 ## 7. Gateway contract
@@ -291,3 +300,11 @@ The runbook records each run.
 - **Offline guarantee**: it covers only LAN clients on the gateway resolver using bearer-token APIs.
 - **Concurrent edits**: UniFi has no conditional update, so a concurrent controller edit between
   read and write can be lost. Network-config changes run in a declared window.
+- **Workbricks Apps under `chifor.me`** (interim; the owner's decision of 2026-12-25, "sandbox.chifor.me, private only",
+  recorded as Workbricks decision 0073, https://git.chifor.me/cchifor/workbricks/pulls/723): App pages at `*.c1.sandbox.chifor.me` are same-site
+  with `sso`, `id`, `relay`, the router and every other App. Their script can read non-HttpOnly `chifor.me` cookies
+  and set `Domain=chifor.me` ones; stripping cookies protects only the Workbricks servers. The owner accepts this for
+  first-party App code only (the runtime's cookie APIs off) on the LAN only. The route MUST never be published: the
+  registry refuses any name at or under `sandbox.chifor.me` that is not private with `publish: false`. The exception
+  ends before any WAN exposure, which needs the owner's yes and a dedicated registrable domain with its public-suffix
+  entry shipped (0073 supersedes, in part and until then, 0012's "registrable domain used for nothing else").
