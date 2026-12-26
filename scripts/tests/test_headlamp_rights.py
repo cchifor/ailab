@@ -19,7 +19,7 @@ READS = {"get", "list", "watch", "*"}
 READ_ONLY = READS - {"*"}
 WAYS_IN = {"proxy", "exec", "attach", "portforward", "ephemeralcontainers", "token"}
 # The bindings that test_nobody_new_reads_every_secret expects. A new one is a decision.
-KNOWN = {"cluster-reconciler-flux-system", "crd-controller-flux-system", "dsh-k8s-admin"}
+KNOWN = {"cluster-reconciler-flux-system", "crd-controller-flux-system"}
 # Who the account is to the API server, besides its own name.
 ITS_GROUPS = {"system:serviceaccounts", "system:serviceaccounts:headlamp", "system:authenticated"}
 # Kinds that can hold a value and not only the name of a Secret (read in the definitions of the versions this repository pins).

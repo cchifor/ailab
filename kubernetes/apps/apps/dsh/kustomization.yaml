@@ -5,7 +5,7 @@ namespace: dsh
 resources:
   - namespace.yaml
   - openbao-eso.yaml   # SA + CA + SecretStore + ExternalSecret: af/dsh/credentials (incl. the llm-router key)
-  - k8s-admin.yaml     # ServiceAccount + ClusterRoleBinding to cluster-admin (ADR 0025)
+  - k8s-admin.yaml     # the pod's ServiceAccount; its ClusterRoleBinding is gone (ADR 0025)
   - pvc.yaml
   - install-job.yaml   # one-shot: npm-installs dsh into the app PVC (see the file for why not an image)
   - deployment.yaml
@@ -15,7 +15,6 @@ resources:
   - service.yaml
   - networkpolicy.yaml # default-deny both ways; only cloudflared in; DNS + SearXNG + 443 out (models: router.chifor.me)
   - api-egress-cilium.yaml # Cilium service translation for kubernetes.default.svc:443
-  - operator-ssh-networkpolicy.yaml # dedicated SSH account on explicitly approved hosts
 
 configMapGenerator:
   # Content hash rolls the pod when the reviewed artifact rebuilder changes.

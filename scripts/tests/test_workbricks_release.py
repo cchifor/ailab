@@ -229,15 +229,14 @@ class TrustRootsTest(unittest.TestCase):
         def accounts(namespace: str, *names: str) -> set[tuple[str, str, str]]:
             return {("ServiceAccount", namespace, name) for name in names}
 
-        self.assertEqual(bindings, {  # Flux's own controllers, then dsh
+        self.assertEqual(bindings, {  # Flux's own controllers, and nobody else
             ("ClusterRoleBinding", None, "cluster-reconciler-flux-system"):
                 ("cluster-admin", accounts("flux-system", "kustomize-controller", "helm-controller")),
             ("ClusterRoleBinding", None, "crd-controller-flux-system"):
                 ("crd-controller-flux-system", accounts("flux-system", "kustomize-controller", "helm-controller",
                                                         "source-controller", "notification-controller")),
-            ("ClusterRoleBinding", None, "dsh-k8s-admin"): ("cluster-admin", accounts("dsh", "dsh-k8s-admin")),
         })
-        self.assertTrue({"flux-edit-flux-system", "dsh-k8s-admin"} <= named(r4()))
+        self.assertIn("flux-edit-flux-system", named(r4()))
 
     def test_the_flux_system_patches_refuse_remote_bases_and_name_no_missing_account(self):
         objects, _ = manifests()
