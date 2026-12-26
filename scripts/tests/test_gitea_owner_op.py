@@ -1114,6 +1114,27 @@ class GiteaOwnerOpTest(unittest.TestCase):
         self.assertIn("may still complete in the pod", r.stderr)
         self.assert_no_token_in_argv_or_output(r)
 
+    def test_a_timeout_that_ends_with_143_is_a_mint_that_timed_out(self):
+        # BusyBox's `timeout` ends with the status of the program that it stopped (128 + TERM), and not with 124.
+        for stall in ("before_output", "after_output"):
+            with self.subTest(stall):
+                self.tearDown()
+                self.setUp()
+                p = os.path.join(self.bin, "timeout")
+                with open(p, "w", encoding="utf-8", newline="\n") as f:
+                    f.write('#!/usr/bin/env bash\nreal=$(PATH=${PATH#*:}; command -v timeout)\n"$real" "$@"\nrc=$?\n'
+                            '[ "$rc" -ne 124 ] || rc=143\nexit "$rc"\n')
+                os.chmod(p, os.stat(p).st_mode | stat.S_IEXEC)
+                self.scenario(stall_mint=stall)
+                r, elapsed = self.timed_run(RENOVATE, "--var", "REPO=relay")
+                self.assertLess(elapsed, 45)
+                self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+                self.assertIn("the mint timed out after 2s", r.stderr)
+                self.assertIn("may still complete in the pod", r.stderr)
+                self.assertEqual(self.owner_calls(), [], "an uncertain mint makes no call")
+                self.assertEqual(self.deletes(), [self.mints()[0][0]])
+                self.assert_no_token_in_argv_or_output(r)
+
     def test_a_delete_that_stalls_is_cut_off_and_not_confirmed(self):
         self.scenario(stall_delete=True)
         r, elapsed = self.timed_run(RENOVATE, "--var", "REPO=relay")
