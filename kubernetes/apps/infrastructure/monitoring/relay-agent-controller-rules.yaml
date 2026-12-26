@@ -7,7 +7,8 @@
 #
 # NO ANSWER IS NOT "ALL WELL". With the unit on, a controller of which nothing says how many replicas it wants alerts as well. When
 # kube-state-metrics says nothing about any unit, this one counts as on for one more day after it was last seen on. When others are
-# reported and this one is not, the applier was taken down, and the alert is silent.
+# reported and this one is not, the applier was taken down, and a missing controller does not alert.
+# A controller that is there and wants 0 alerts unless the unit is seen suspended: also when the unit is gone and left it behind.
 #
 # Each of the two namespaces has one Deployment, its controller, and the rule reads the namespace: the controller's name may
 # stand only in the applier's own files (scripts/tests/test_tofu_controller.py). A second Deployment there would count as well.

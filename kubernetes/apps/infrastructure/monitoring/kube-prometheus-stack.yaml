@@ -204,6 +204,7 @@ spec:
         # warning, so it would mute exactly the notice of a planned change on a quiet day.
         # scripts/tests/test-alertmanager-config.py holds this rule as it stands here.
         inhibit_rules:
+          # A critical alert mutes only the lower ones of its own name: `alertname` is compared too.
           - source_matchers: ['severity = "critical"']
             target_matchers: ['severity =~ "warning|info"']
             equal: [namespace, alertname]

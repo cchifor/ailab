@@ -7,8 +7,8 @@ edits a copy of the real kube-prometheus-stack.yaml into a form that YAML, and s
 from what the cutter checks, and asserts a non-zero exit with the expected reason. Each ACCEPT case is an edit
 the cutter must cut exactly. Any miss, or an edit whose anchor is no longer in the file, fails the gate.
 
-Two checks of the config itself are here too, because amtool knows no inhibition and no time. InfoInhibitor must not
-mute HostNetworkChange, the one info alert that is delivered. Each MUTED case is an edit that check must see. What the
+Two checks of the config itself are here too, because amtool knows no inhibition and no time. No other alert, InfoInhibitor
+included, may mute HostNetworkChange, the one info alert that is delivered. Each MUTED case is an edit that check must see. What the
 committed routes and inhibitions make of the labels the alert really carries is
 scripts/tests/test_relay_agent_network_change_alert.py, which comes with the programs that raise it. And
 RelayAgentSourceNotChecked and RelayAgentControllerStopped ring the phone by day only, while no other route has hours.
@@ -119,8 +119,21 @@ INFO_RULE = ("          - source_matchers: ['alertname = \"InfoInhibitor\"']\n"
 INFO_RULES = [[line.strip() for line in INFO_RULE.splitlines()],
               ["- target_matchers: ['alertname = \"InfoInhibitor\"']"]]
 
+# The chart's two rules by severity. They compare `alertname` too, so an alert mutes only the lower ones of its own name.
+SEVERITY_RULES = [f"          - source_matchers: ['severity = \"{source}\"']\n"
+                  f"            target_matchers: ['severity {target}\"']\n"
+                  "            equal: [namespace, alertname]\n"
+                  for source, target in (("critical", '=~ "warning|info'), ("warning", '= "info'))]
+# What a rule has to take in to mute the notice, and how a matcher is written.
+NOTICE = {"alertname": "HostNetworkChange", "severity": "info"}
+MATCHER = re.compile(r'(\w+)\s*(=~|!~|!=|=)\s*"([^"]*)"')
+
 # (name, [(old, new)...]). The cutter cuts every one of them, and info_inhibition must object.
 MUTED = [
+    *((f"{what} mutes every lower one in its namespace", [(rule, rule.replace(", alertname", ""))])
+      for what, rule in zip(("a critical alert", "a warning"), SEVERITY_RULES)),
+    ("a new rule that names no severity", [before(INFO_RULE, "          - source_matchers: ['alertname = \"Another\"']\n"
+                                                             "            target_matchers: ['namespace = \"monitoring\"']\n")]),
     ("the chart's default target matcher restored", [(EXCEPTION, "")]),
     ("the chart's default rule beside ours", [before(INFO_RULE, INFO_RULE.replace(EXCEPTION, ""))]),
     ("the exception widened to a pattern", [(EXCEPTION, ", 'alertname !~ \"Host.+\"'")]),
@@ -158,8 +171,23 @@ TIMED = [
 ]
 
 
+def mutes_the_notice(rule):
+    """Whether RULE, its lines, can mute HostNetworkChange because of another alert: its target takes the notice in, and it does
+    not compare `alertname`. What is not read here as a matcher or as `equal` leaves nothing out."""
+    text = " ".join(rule)
+    if re.search(r"\bequal: \[[^\]]*\balertname\b", text):
+        return False
+    target = re.search(r"\btarget_matchers:(.*?)(?=\b(?:source_matchers|equal):|$)", text)
+    for label, sign, value in MATCHER.findall(target.group(1)) if target else []:
+        same = re.fullmatch(value if "~" in sign else re.escape(value), NOTICE.get(label, ""))
+        if label in NOTICE and bool(same) == sign.startswith("!"):
+            return False
+    return True
+
+
 def info_inhibition(config):
-    """What is wrong with the InfoInhibitor rules in CONFIG, the lines of a cut config; None when they are as pinned."""
+    """What is wrong with the inhibitions of an info alert in CONFIG, the lines of a cut config: the InfoInhibitor rules are not
+    as pinned, or another rule can mute the notice. None when nothing is."""
     rules = []
     for line in config[config.index("inhibit_rules:") + 1:]:
         text = line.strip()
@@ -171,7 +199,10 @@ def info_inhibition(config):
             rules.append([])
         rules[-1].append(text)
     found = [rule for rule in rules if any("InfoInhibitor" in text for text in rule)]
-    return None if found == INFO_RULES else f"the rules that name InfoInhibitor are {found}"
+    if found != INFO_RULES:
+        return f"the rules that name InfoInhibitor are {found}"
+    loud = [rule for rule in rules if mutes_the_notice(rule)]
+    return f"HostNetworkChange can be muted because of another alert: {loud}" if loud else None
 
 
 def day_only(config):
