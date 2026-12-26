@@ -150,8 +150,6 @@ EXPECTED_LOCAL_PATHS = frozenset(
         # 2026-12-25 - the nightly dump of its identity database, out of the identity layer so that nothing waits for
         # it. Added deliberately.
         "./kubernetes/apps/specpulse-hosted/identity-dump",
-        # 2026-12-26 - one Job that deletes its old restore points, all but the newest two. It goes when it has run.
-        "./kubernetes/apps/specpulse-hosted/prune",
     }
 )
 
