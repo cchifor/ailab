@@ -1,5 +1,6 @@
-# DRAFT (relay VM-per-agent provider plan, delta stage D14). The filter-layer guard of the host deadline timer
-# (ansible role relay_agent_vm_deadline_stop, docs/runbooks/relay-agent-vm-deadline-stop.md "The filter-layer
+# The guards on a Proxmox host that runs Relay agent VMs (relay VM-per-agent provider, relay issue 1051), in four groups.
+# No series of them exists before the host roles of a later part are on. First the filter-layer guard of the host
+# deadline timer (ansible role relay_agent_vm_deadline_stop, docs/runbooks/relay-agent-vm-deadline-stop.md "The filter-layer
 # guard"). The relay_agent_vm_deadline_stop_guard_* series are node_exporter textfile metrics the timer writes
 # on every run (job proxmox-node). They exist only on a host where the role is enabled: switching it off
 # deletes the file, so no alert on them can fire on a host without the role. A condition that is `off` has no

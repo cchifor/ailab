@@ -13,7 +13,8 @@
 # image volume are in the store too. Hence 70 and 85, below the 85 and 95 of thin-pool-rules.yaml.
 #
 # THE THIRD compares the disks with the guests' files, on the host (relay-agent-host-pull, every run; it only reads). Two
-# hours, because a clone has its disks some time before its file names them.
+# hours, because a clone has its disks some time before its file names them. THE FOURTH says that this comparison could
+# not be made (the value is -1). It is an alert of its own, with a time of its own: it says nothing about any disk.
 #
 # NOT HERE: the host's pool as a whole (thin-pool-rules.yaml), and an exporter that stopped or cannot read
 # (ProxmoxThinTextfileStale, -Missing and -ReadErrors there, which cover this series too).
@@ -35,7 +36,7 @@ spec:
           labels:
             severity: warning
           annotations:
-            summary: "Proxmox host {{ $labels.instance }}: the Relay agent VM store is {{ $value }}% full"
+            summary: "Proxmox host {{ $labels.instance }}: the Relay agent VM store is {{ $value | printf \"%.1f\" }}% full"
             description: "The store is one volume of fixed size, pve/relay-agent-store, that holds every disk of the Relay agent VMs (storage relay-agent-vm) and the image volume. On {{ $labels.instance }} more than 70% of it has been allocated for 15m. Nothing outside the store can fill it, and it cannot take more of the host's pool than its size: only the agent VMs are at risk. On the host: `lvs -o lv_name,lv_size,data_percent,pool_lv relayagent` shows which volume holds it. Runbook: docs/runbooks/relay-agent-bootstrap.md \"The store\"."
         - alert: RelayAgentStoreCritical
           expr: pve_thin_lv_data_percent{job="proxmox-node", lv="relay-agent-store"} > 85
@@ -43,13 +44,21 @@ spec:
           labels:
             severity: critical
           annotations:
-            summary: "Proxmox host {{ $labels.instance }}: the Relay agent VM store is {{ $value }}% full, about to fail the agent VMs' writes"
+            summary: "Proxmox host {{ $labels.instance }}: the Relay agent VM store is {{ $value | printf \"%.1f\" }}% full, about to fail the agent VMs' writes"
             description: "The store of the Relay agent VMs on {{ $labels.instance }} is over 85% allocated. When its thin pool fills, every agent VM on the host gets write errors; no other guest does. Take no new agent VM on this host until a volume is gone. On the host: `lvs -o lv_name,lv_size,data_percent,pool_lv relayagent`. The size is storage.dedicated.size_gib of kubernetes/infra/relay-agent-identity/identity.yaml; it is not grown by hand. Runbook: docs/runbooks/relay-agent-bootstrap.md \"The store\"."
         - alert: RelayAgentOrphanDisks
-          expr: relay_agent_host_pull_orphan_volumes{job="proxmox-node"} != 0
+          expr: relay_agent_host_pull_orphan_volumes{job="proxmox-node"} > 0
           for: 2h
           labels:
             severity: warning
           annotations:
-            summary: "Proxmox host {{ $labels.instance }}: disks of Relay agent VMs that no VM names ({{ $value }}; -1 means they could not be read)"
+            summary: "Proxmox host {{ $labels.instance }}: disks of Relay agent VMs that no VM names: {{ $value }}"
             description: "For 2h the store of the Relay agent VMs on {{ $labels.instance }} has held disks of agent or test VMs that no VM's configuration names, so nothing will ever remove them and they take their space from the agents. Nothing was deleted. Their names are in the journal of the host: `journalctl -u relay-agent-host-pull`. A disk may be all that is left of an agent's work: look before you remove one. Runbook: docs/runbooks/relay-agent-bootstrap.md \"The store\"."
+        - alert: RelayAgentOrphanDisksNotRead
+          expr: relay_agent_host_pull_orphan_volumes{job="proxmox-node"} < 0
+          for: 2h
+          labels:
+            severity: warning
+          annotations:
+            summary: "Proxmox host {{ $labels.instance }}: the disks of the Relay agent VMs could not be compared with the VMs"
+            description: "For 2h relay-agent-host-pull on {{ $labels.instance }} could not list the disks of the Relay agent VMs' store, or could not read the VMs' configuration files. Whether there are disks that no VM names is not known, and RelayAgentOrphanDisks is silent meanwhile. This is no reason to remove a disk. The cause is in the journal of the host: `journalctl -u relay-agent-host-pull`. Runbook: docs/runbooks/relay-agent-bootstrap.md \"The store\"."

@@ -21,7 +21,8 @@
 #   tier api    an SDN apply through the Proxmox API, which reloads networking on every Proxmox host. The change
 #               notice (kubernetes/apps/relay-agent-jobs, change-notice-cronjob.yaml) writes the change id as a label
 #               of its own ConfigMap, and kube-state-metrics exports it (metricLabelsAllowlist). The ten minutes start
-#               only when that Job has seen this very alert firing.
+#               only when that Job has seen this very alert firing, and it adds two minutes for the delivery (the route
+#               waits 30 s). The Job takes the label of phase `after` away after 30 minutes.
 #
 # Fixtures: host-network-change-rules.test.yaml.
 apiVersion: monitoring.coreos.com/v1

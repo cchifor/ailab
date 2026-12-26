@@ -133,7 +133,10 @@ spec:
             # THE ONE INFO ALERT THAT IS DELIVERED: the notice before, and the report after, a change of a
             # Proxmox host's network (host-network-change-rules.yaml, relay#1051). It has to stand before the
             # route that drops info. One group per change and phase, so that a notice never waits for another
-            # change's group_interval: the change starts ten minutes after it. Repeats as the default, daily.
+            # change's group_interval: the change starts ten minutes after it. group_wait is the root's 30s: the two
+            # programs that wait those ten minutes begin to count only when the message can have been delivered, and
+            # take this wait into account twice. They come with a later part, and a test there compares them with this
+            # route: a longer group_wait here needs a longer lead there. Repeats as the default, daily.
             - receiver: ntfy
               matchers: ['severity = "info"', 'alertname = "HostNetworkChange"']
               group_by: ['alertname', 'change_id', 'phase']
