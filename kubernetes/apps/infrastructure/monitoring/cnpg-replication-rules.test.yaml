@@ -385,3 +385,44 @@ tests:
       - eval_time: 50m
         alertname: CNPGClusterHasNoStreamingReplica
         exp_alerts: []
+
+  # sp-data-pg (hosted SpecPulse's data, one instance): the same.
+  - interval: 1m
+    name: sp-data-pg - the data volume is covered, the dumps' volume is not, and no replica rule fires
+    input_series:
+      - series: 'kubelet_volume_stats_used_bytes{namespace="specpulse-hosted", persistentvolumeclaim="sp-data-pg-1"}'
+        values: "90+0x60"
+      - series: 'kubelet_volume_stats_capacity_bytes{namespace="specpulse-hosted", persistentvolumeclaim="sp-data-pg-1"}'
+        values: "100+0x60"
+      - series: 'kubelet_volume_stats_used_bytes{namespace="specpulse-hosted", persistentvolumeclaim="sp-data-pg-dumps"}'
+        values: "95+0x60"
+      - series: 'kubelet_volume_stats_capacity_bytes{namespace="specpulse-hosted", persistentvolumeclaim="sp-data-pg-dumps"}'
+        values: "100+0x60"
+      - series: 'cnpg_pg_replication_in_recovery{namespace="specpulse-hosted", pod="sp-data-pg-1"}'
+        values: "0+0x60"
+      - series: 'cnpg_pg_replication_streaming_replicas{namespace="specpulse-hosted", pod="sp-data-pg-1"}'
+        values: "0+0x60"
+      - series: 'cnpg_pg_replication_is_wal_receiver_up{namespace="specpulse-hosted", pod="sp-data-pg-1"}'
+        values: "0+0x60"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: CNPGVolumeNearlyFull
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              namespace: specpulse-hosted
+              persistentvolumeclaim: sp-data-pg-1
+            exp_annotations:
+              summary: "CNPG volume specpulse-hosted/sp-data-pg-1 is 90% full"
+              description: >-
+                A Postgres data/WAL volume is over 85% full. A WAL surge (lagging checkpoints, a retained
+                slot) can take it to 100% within hours, and CNPG then refuses to start the instance
+                ("Detected low-disk space condition") — on 2026-09-29 that took down both infra-pg instances.
+                Expand now: raise spec.storage.size in the Cluster manifest (qnap-iscsi expands online; the
+                PVCs can be patched directly during an incident), then find what grew.
+      - eval_time: 50m
+        alertname: CNPGReplicaNotStreaming
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: CNPGClusterHasNoStreamingReplica
+        exp_alerts: []

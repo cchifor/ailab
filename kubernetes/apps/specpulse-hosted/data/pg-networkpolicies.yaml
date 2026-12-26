@@ -1,0 +1,101 @@
+# sp-data-pg's pods, the one that runs initdb included (it has the same label), and the dump's. A copy of
+# apps/specpulse/pg-networkpolicies.yaml. Different here: this namespace has a default deny (../identity), so the dump
+# needs a grant of its own.
+#
+# The hosted pod is admitted here, but its own policy (../app/networkpolicies.yaml) admits no egress to 5432. So it
+# cannot connect before the switch adds that rule. Both its containers, web and provision, have the one label.
+#
+# Ingress: 5432 from the hosted pod and from the dump, 8000 (the instance manager's status) from the operator, 9187
+# (metrics) from Prometheus. Egress: DNS, and the Kubernetes API in the CiliumNetworkPolicy below. Nothing between
+# instances, because there is one.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sp-data-pg
+  namespace: specpulse-hosted
+spec:
+  podSelector:
+    matchLabels:
+      cnpg.io/cluster: sp-data-pg
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: specpulse-hosted
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: sp-data-pg-dump
+      ports:
+        - { protocol: TCP, port: 5432 }
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: cnpg-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: cloudnative-pg
+      ports:
+        - { protocol: TCP, port: 8000 }
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+              app.kubernetes.io/instance: kube-prometheus-stack-prometheus
+      ports:
+        - { protocol: TCP, port: 9187 }
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+---
+# The instance manager talks to the Kubernetes API, which under Cilium only the `kube-apiserver` entity matches.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: sp-data-pg-api-egress
+  namespace: specpulse-hosted
+spec:
+  endpointSelector:
+    matchLabels:
+      cnpg.io/cluster: sp-data-pg
+  egress:
+    - toEntities: [kube-apiserver]
+      toPorts:
+        - ports:
+            - { port: "443", protocol: TCP }
+            - { port: "6443", protocol: TCP }
+---
+# The nightly dump (pg-dump-cronjob.yaml) to the database. The dumps' holder needs nothing and gets nothing.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sp-data-pg-dump
+  namespace: specpulse-hosted
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: sp-data-pg-dump
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - to:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: sp-data-pg
+      ports:
+        - { protocol: TCP, port: 5432 }

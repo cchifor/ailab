@@ -154,6 +154,9 @@ EXPECTED_LOCAL_PATHS = frozenset(
         # Added deliberately.
         "./kubernetes/apps/specpulse-move",
         "./kubernetes/apps/specpulse-move/recovery",
+        # 2026-12-25 - the PostgreSQL server for its workspace data, with its nightly dump: a layer of its own, which
+        # nothing waits for. Added deliberately.
+        "./kubernetes/apps/specpulse-hosted/data",
     }
 )
 
