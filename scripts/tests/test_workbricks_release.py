@@ -9,7 +9,9 @@
    accident stop only: any Flux source can set the labels.
 3. Every CONNECT subresource that reaches a pod (exec, attach, port-forward, pod and service proxy) is matched and
    refused.
-4. The Workbricks provision Job's pod template carries its script's hash, so a script-only change re-creates the Job
+4. ConfigMaps, which hold the signer's code and pinned keys, come only from Flux, and kube-root-ca.crt also from the
+   controller-manager's root-ca-cert-publisher (creates and updates; the kind test runs both paths).
+5. The Workbricks provision Job's pod template carries its script's hash, so a script-only change re-creates the Job
    (its kustomize.toolkit.fluxcd.io/force annotation makes Flux delete and re-create it).
 """
 from __future__ import annotations
@@ -248,6 +250,33 @@ class ConnectTest(unittest.TestCase):
         self.assertEqual(subresources - refused, set())
         self.assertIn("proxy", refused)
 
+
+
+class ConfigMapGuardTest(unittest.TestCase):
+    """ADR 0051: whoever writes a ConfigMap in workbricks-release chooses the signer's code (configMapGenerator
+    workbricks-image-signer), so the guard admits Flux and, for kube-root-ca.crt alone, the root-CA publisher."""
+
+    def test_configmaps_come_only_from_flux_and_the_root_ca_publisher(self):
+        guard = policy("workbricks-release-configmaps")
+        spec = guard["spec"]
+        self.assertEqual(spec["failurePolicy"], "Fail")
+        self.assertEqual(spec["matchConstraints"]["namespaceSelector"],
+                         {"matchLabels": {"kubernetes.io/metadata.name": "workbricks-release"}})
+        self.assertEqual(spec["matchConstraints"]["resourceRules"], [
+            {"apiGroups": [""], "apiVersions": ["*"], "operations": ["CREATE", "UPDATE"], "resources": ["configmaps"]}])
+        (rule,) = spec["validations"]
+        expr = " ".join(rule["expression"].split())
+        self.assertEqual(set(re.findall(r"'(system:[^']+)'", expr)),
+                         {FLUX, "system:serviceaccount:kube-system:root-ca-cert-publisher"})
+        self.assertIn("(request.userInfo.username == 'system:serviceaccount:kube-system:root-ca-cert-publisher' && "
+                      "object.metadata.name == 'kube-root-ca.crt')", expr)
+        (binding,) = [d for d in docs(GUARDS) if d["kind"] == "ValidatingAdmissionPolicyBinding"
+                      and d["spec"]["policyName"] == "workbricks-release-configmaps"]
+        self.assertEqual(binding["spec"]["validationActions"], ["Deny"])
+        # The signer's ConfigMap is in the guarded namespace.
+        unit = yaml.safe_load((GUARDS.parent / "kustomization.yaml").read_text())
+        (gen,) = [g for g in unit["configMapGenerator"] if g["name"] == "workbricks-image-signer"]
+        self.assertEqual(gen["namespace"], "workbricks-release")
 
 class ProvisionScriptHashTest(unittest.TestCase):
     """The provision Job's pod template carries its script's hash, so a script-only change re-creates the Job."""

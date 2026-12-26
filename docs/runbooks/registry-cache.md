@@ -57,7 +57,8 @@ the pin is the gate.
 
 **A zot restart is an outage, and an expensive one.** zot re-parses the whole store into its BoltDB metaDB
 (`/var/lib/registry/store/meta.db`) before it binds :443. On 2026-11-17 that took **19 min** (161 repos, ~45.6k
-manifests) and wrote **~265 GB** to ai-node1's worn NVMe, stalling etcd on cp1. Pulls and pushes fail meanwhile.
+manifests) and wrote **~265 GB** to ai-node1's worn NVMe, stalling etcd on cp1. The operator's latest measured
+rebuild took **about 43 s**, the figure the role's messages quote. Pulls and pushes fail meanwhile.
 Poll `GET https://registry.chifor.me/v2/` for 200 (`systemctl is-active` reports active early).
 
 So `config.json` is not templated straight into place. Each play renders its OWN candidate,

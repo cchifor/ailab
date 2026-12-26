@@ -131,6 +131,15 @@ registry_zot_manage_ufw: true
 # prefixes and are listed FIRST; docker.io is listed LAST with the explicit allowlist below.
 # registry.k8s.io carries ONE repository, agent-sandbox/agent-sandbox-controller (ADR 0050: the cluster pulls
 # the controller as registry.chifor.me/agent-sandbox/agent-sandbox-controller@sha256:..., never upstream).
+# ghcr.io carries ONE repository, sigstore/cosign/cosign (ADR 0051: the Workbricks image signer's init container
+# copies cosign out of registry.chifor.me/sigstore/cosign/cosign@sha256:...; workbricks-release/signer-cronjob.yaml).
+# A sync entry is not reload-safe: files/zot-config-apply.py's classify() returns `restart` for any difference under
+# extensions.sync (none of it is on RELOADABLE). So once an entry merges, the NEXT `just registry` run RESTARTS zot,
+# whether or not registry_zot_config_allow_restart is set, whoever runs it and for whatever change. That flag only
+# turns a `blocked` reload (a detached watch, a broken live config) into that same restart instead of failing the
+# play. Give the 10-minute notice before that run (pulls and pushes fail for about 43 s while zot rebuilds its
+# metaDB) and run it as ADR 0050 did: `just registry -e registry_zot_config_allow_restart=true` (after #2693's recipe
+# change: today's `registry` recipe takes no arguments), in a quiet window.
 # See docs/decisions/0014-registry-pull-through-cache.md.
 #
 # docker.io is an ALLOWLIST, NEVER "**" (ailab#420; recurred 2026-09-26). A "**" catch-all also
@@ -213,7 +222,8 @@ registry_zot_sync_credentials_file: "{{ registry_zot_config_dir }}/sync-credenti
 # ---- Config apply (files/zot-config-apply.py) ----
 # When a change is reload-safe but zot cannot be reloaded (its watch on config.json is gone, e.g. the file was
 # replaced since zot started, or the live config.json is not valid JSON), the helper FAILS the play instead of
-# restarting: a restart is a 19 min registry outage (2026-11-17). Set true for ONE apply, in a quiet window, to
+# restarting: a restart is a registry outage while zot rebuilds its metaDB (about 43 s at the operator's latest
+# measurement; 19 min on 2026-11-17; docs/runbooks/registry-cache.md). Set true for ONE apply, in a quiet window, to
 # accept that restart: `-e registry_zot_config_allow_restart=true`. Restart-only changes (sync, auth, ports, ...)
 # and a first deploy restart regardless, as before. docs/runbooks/registry-cache.md "Reload or restart".
 registry_zot_config_allow_restart: false

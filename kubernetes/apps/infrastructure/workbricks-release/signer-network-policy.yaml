@@ -1,0 +1,32 @@
+# The signer's whole reach (ADR 0051), on top of network-policy.yaml's default deny: DNS, the OpenBao server pods
+# (login, the two key reads, the signatures, revoke-self), the in-cluster forge by pod label on its http port (Service
+# gitea-http:3000, as ci-rerun-watchdog reads it), and the registry LXC (registry.chifor.me, 192.168.0.36:443;
+# docs/network-plan.md) for the anonymous manifest reads and the signature pushes. No ingress. cosign needs nothing
+# more: no Sigstore TUF repository, Rekor or Fulcio (its offline flags, signer.py TUF_DIR; checked with every other
+# packet dropped by scripts/tests/test-workbricks-signer-offline.sh, an unsuspend condition).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: workbricks-image-signer
+  namespace: workbricks-release
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: workbricks-image-signer
+  policyTypes: ["Ingress", "Egress"]
+  egress:
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+          podSelector: { matchLabels: { k8s-app: kube-dns } }
+      ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: openbao } }
+          podSelector: { matchLabels: { app.kubernetes.io/name: openbao, component: server } }
+      ports: [{ port: 8200, protocol: TCP }]
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: gitea } }
+          podSelector: { matchLabels: { app.kubernetes.io/name: gitea, app.kubernetes.io/instance: gitea } }
+      ports: [{ port: 3000, protocol: TCP }]
+    - to:
+        - ipBlock: { cidr: 192.168.0.36/32 }
+      ports: [{ port: 443, protocol: TCP }]

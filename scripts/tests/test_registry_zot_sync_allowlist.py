@@ -94,11 +94,49 @@ class RegistryZotSyncAllowlistTest(unittest.TestCase):
         self.assertEqual(regs["https://mcr.microsoft.com"], ["playwright", "playwright/**"])
         # ADR 0050: exactly the agent-sandbox controller, the one registry.k8s.io image the cluster pulls.
         self.assertEqual(regs["https://registry.k8s.io"], ["agent-sandbox/agent-sandbox-controller"])
+        # ADR 0051: exactly cosign, the one ghcr.io image the cluster pulls (the Workbricks image signer).
+        self.assertEqual(regs["https://ghcr.io"], ["sigstore/cosign/cosign"])
         self.assertEqual(set(regs), {"https://quay.io", "https://mcr.microsoft.com", "https://registry.k8s.io",
-                                     "https://mirror.gcr.io"})
+                                     "https://ghcr.io", "https://mirror.gcr.io"})
+
+    def test_every_upstream_url_is_in_one_entry_only(self):
+        """test_other_upstreams_unchanged keys the entries by URL, so a second block for the same upstream (two PRs
+        each adding an https://ghcr.io entry, say) would be invisible there. One entry per URL, holding every name."""
+        urls = [u for r in self.parsed["extensions"]["sync"]["registries"] for u in r["urls"]]
+        self.assertEqual(sorted(u for u in set(urls) if urls.count(u) > 1), [])
 
     def test_agent_sandbox_is_not_a_local_namespace(self):
         self.assertNotIn("agent-sandbox", LOCAL_NAMESPACES)
+
+    def test_sigstore_is_not_a_local_namespace(self):
+        self.assertNotIn("sigstore", LOCAL_NAMESPACES)
+
+    def test_the_ghcr_entry_restarts_zot_and_the_runbook_says_so(self):
+        """A sync entry is not reload-safe: the helper classes adding the ghcr.io one as a restart (a registry outage),
+        and the signer's unsuspend condition names the run that accepts it."""
+        import copy, importlib.util, pathlib
+        root = pathlib.Path(__file__).resolve().parents[2]
+        spec = importlib.util.spec_from_file_location(
+            "zot_config_apply_sync", root / "ansible/roles/registry_zot/files/zot-config-apply.py")
+        zca = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(zca)
+        before = copy.deepcopy(self.parsed)
+        regs = before["extensions"]["sync"]["registries"]
+        regs[:] = [r for r in regs if r["urls"] != ["https://ghcr.io"]]
+        mode, paths, _ = zca.classify(before, self.parsed)
+        self.assertEqual(mode, "restart")
+        self.assertTrue(paths and all(p.startswith("extensions.sync") for p in paths), paths)
+        runbook = (root / "docs/runbooks/workbricks-cell.md").read_text()
+        # The restart does not wait for the flag: the next run restarts zot, whether or not it is set.
+        flat = " ".join(runbook.split())
+        self.assertIn("3. A `just registry` run has applied the `ghcr.io` sync entry", flat)
+        self.assertIn("**Once this PR merges, the NEXT `just registry` run restarts zot, whether or not "
+                      "`registry_zot_config_allow_restart` is set**", flat)
+        self.assertIn("about 43 s", flat)
+        lines = (root / "ansible/roles/registry_zot/defaults/main.yml").read_text().splitlines()
+        defaults = " ".join(" ".join(line.lstrip("# ") for line in lines).split())
+        self.assertIn("the NEXT `just registry` run RESTARTS zot, whether or not registry_zot_config_allow_restart is set",
+                      defaults)
 
 
 if __name__ == "__main__":
