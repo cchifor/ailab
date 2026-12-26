@@ -27,8 +27,9 @@
 # The third group is the deadline stop itself, for normal times (docs/runbooks/relay-agent-vm-deadline-stop.md).
 #
 # RelayAgentVmDeadlineStopNotRunning: 300 s without a new run and `for: 5m` are ten minutes from the last run, as its
-# text says. The `for` is there for a boot: the old file is served at once and the timer's first run comes after 2min.
-# A host where no run ever ended is reported after 5m.
+# text says; last_over_time keeps them ten when the time of the last run is no longer reported. The `for` is there for a
+# boot: the old file is served at once and the timer's first run comes after 2min. A host where no run ever ended is
+# reported after 5m.
 #
 # RelayAgentVmDeadlineStopMissing (the last group): the two alerts above are silent on a host whose role is off, and a
 # host that lost the role looks the same as one that never had it. This one asks the agents' packet-filter table
@@ -90,7 +91,7 @@ spec:
           expr: |
             relay_agent_vm_deadline_stop_enabled{job="proxmox-node"} == 1
               unless on (job, instance)
-            (time() - relay_agent_vm_deadline_stop_last_run_timestamp_seconds{job="proxmox-node"} < 300)
+            (time() - last_over_time(relay_agent_vm_deadline_stop_last_run_timestamp_seconds{job="proxmox-node"}[5m]) < 300)
           for: 5m
           labels:
             severity: critical
@@ -117,4 +118,4 @@ spec:
             severity: critical
           annotations:
             summary: "Proxmox host {{ $labels.instance }}: the agents' packet-filter table is loaded and the deadline stop is not installed"
-            description: "On {{ $labels.instance }} the outer nftables table of the Relay agent VMs has been loaded for 30 minutes while the role relay_agent_vm_deadline_stop is off there. The table still filters. But nothing on the host stops an agent VM at its deadline, and nothing would stop it if the table went away. Two things leave a host like this: a release that takes both away while an agent VM still runs there (the role of the table then refuses, and the converge fails), and a second converge that failed. Start no agent VM on that host, stop the ones that run there, and publish a release that converges. On the host: `journalctl -u relay-agent-host-pull` names the failed task. Runbook: docs/runbooks/relay-agent-vm-deadline-stop.md \"Monitoring\"."
+            description: "On {{ $labels.instance }} the outer nftables table of the Relay agent VMs has been loaded for 30 minutes while the role relay_agent_vm_deadline_stop is off there. By the last reading of its own watch the table still filters; `nft list table inet relay_agent_outer` on the host shows whether it is there. But nothing on the host stops an agent VM at its deadline, and nothing would stop it if the table went away. Two things leave a host like this: a release that takes both away while an agent VM still runs there (the role of the table then refuses, and the converge fails), and a second converge that failed. Start no agent VM on that host, stop the ones that run there, and publish a release that converges. On the host: `journalctl -u relay-agent-host-pull` names the failed task. Runbook: docs/runbooks/relay-agent-vm-deadline-stop.md \"Monitoring\"."
