@@ -215,7 +215,8 @@ What keeps checking it afterwards:
 - **In this repository**, by the test above on every change: no overlap with `192.168.0.0/23`, any UniFi
   VLAN above, the storage links (`10.55.0.0/24`, `10.55.1.0/24`), the Docker pool inside dev-workers and
   agent VMs (`10.251.0.0/16`), the pod CIDR and the service CIDR (below), or each other. The test reads
-  each of them from the file that owns it.
+  each of them from the file that owns it. The Docker pool is the exception: until the role that sets it
+  is in this repository, the test takes it from `DENIED_NETWORKS` in `scripts/edge/agent_pins.py`.
 - **On the hosts**, by the owner bootstrap's preflight, before any credential for this work exists: the
   corosync ring networks, and every address, route and SDN object the three hosts carry
   (`docs/runbooks/relay-agent-bootstrap.md`). Nobody copies those into a file.

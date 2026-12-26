@@ -11,8 +11,8 @@ network is READ from the file that owns it, so a change there fails here:
     the pod CIDR                           kubernetes/edge/hostnames.yaml, `cluster_sources`
     the service CIDR                       the Gitea release's webhook allow list, and docs/network-plan.md
     a pod or service CIDR of the cluster   kubernetes/infra (Talos machine config), when it ever names one
-    the Docker pools                       ansible/roles/relay_agent_vm/defaults/main.yml, and any dev-worker pool
 
+The Docker pool is taken from scripts/edge/agent_pins.py (DENIED_NETWORKS): the role that sets it comes later.
 What a repository cannot know (the corosync rings, the live routes) is read on the hosts by the owner bootstrap's
 preflight: scripts/tests/test_relay_agent_owner_bootstrap.py. No network, no credential, no Proxmox here.
 """
@@ -90,17 +90,6 @@ def inventory_networks():
 
     walk(INVENTORY["all"])
     out[ipaddress.ip_network(INVENTORY["all"]["vars"]["storage_service_ip"] + "/32")] = "the NAS service address"
-    return out
-
-
-def docker_pools():
-    out = {}
-    for path in ("ansible/roles/relay_agent_vm/defaults/main.yml", "ansible/roles/dev_worker/defaults/main.yml"):
-        doc = agent_pins.load_yaml(ROOT / path)
-        for key, value in doc.items():
-            if key.endswith("_docker_address_pools"):
-                for pool in value or []:
-                    out[ipaddress.ip_network(pool["base"])] = f"{path} {key}"
     return out
 
 
@@ -203,6 +192,11 @@ class NoOverlap(unittest.TestCase):
         self.assertIn(ipaddress.ip_network("10.55.0.0/24"), nets)
         self.assertIn(ipaddress.ip_network("10.55.1.0/24"), nets)
         self.refuse_overlap(nets)
+
+    def test_the_list_every_reader_refuses_and_the_docker_pool_in_it(self):
+        denied = {ipaddress.ip_network(cidr): why for cidr, why in agent_pins.DENIED_NETWORKS.items()}
+        self.assertIn(ipaddress.ip_network("10.251.0.0/16"), denied)
+        self.refuse_overlap(denied)
 
     def test_the_pod_cidr_of_the_edge_registry(self):
         registry = agent_pins.load_yaml(ROOT / "kubernetes/edge/hostnames.yaml")
