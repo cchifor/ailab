@@ -1,0 +1,90 @@
+# The notice before, and the report after, a change of a Proxmox host's network (relay#1051; the estate operator's
+# order of 2026-12-25). No program sends it anywhere or knows an address: a host, or the applier's notice Job,
+# says what it is about to do in a metric, and these rules turn that into ONE alert name, HostNetworkChange.
+#
+# severity `info`, because nothing is wrong and nobody has to act. Every other info alert is dropped; this one has a
+# route of its own to the receiver `ntfy`, before the route that drops info, and InfoInhibitor does not mute it
+# (kube-prometheus-stack.yaml). alertmanager-routes.test.txt runs the routes through amtool;
+# scripts/tests/test_relay_agent_network_change_alert.py runs routes and inhibitions over the labels these rules
+# really give. A change of the name, of the severity or of the label set here is a change there.
+#
+# Labels: `change_id` names one change and is the same before and after it; `phase` is `before` or `after`; `tier` is
+# `host` or `api`.
+#
+#   tier host   a Proxmox host that converges itself from a signed release (ansible role relay_agent_host_pull,
+#               docs/runbooks/relay-agent-host-pull.md "The network-change protocol"). node_exporter textfile, job
+#               proxmox-node: relay_agent_host_network_change_timestamp_seconds{change_id, phase, outcome}. Its value
+#               is, before the change, the earliest moment it can start; after it, the moment it ended. `outcome`
+#               (after only): applied, failed (undone, or left for the dead-man timer to undo) or withdrawn (it never
+#               started). The host starts nothing until ten minutes after this alert can have been delivered.
+#   tier api    an SDN apply through the Proxmox API, which reloads networking on every Proxmox host. The change
+#               notice (kubernetes/apps/relay-agent-jobs, change-notice-cronjob.yaml) writes the change id as a label
+#               of its own ConfigMap, and kube-state-metrics exports it (metricLabelsAllowlist). The ten minutes start
+#               only when that Job has seen this very alert firing.
+#
+# Fixtures: host-network-change-rules.test.yaml.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: host-network-change
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: host-network-change
+      rules:
+        - alert: HostNetworkChange
+          expr: |
+            max by (namespace, job, instance, change_id) (
+              relay_agent_host_network_change_timestamp_seconds{job="proxmox-node", phase="before"}
+            ) > 0
+          labels:
+            severity: info
+            phase: before
+            tier: host
+          annotations:
+            summary: "{{ $labels.change_id }}: the network of this Proxmox host changes at {{ $value | humanizeTimestamp }} or later. Its dev-workers can lose their connection for some seconds."
+            description: "The Proxmox host {{ $labels.instance }} has verified a signed release that changes its own network (the agent VNet's DNS, the outer nftables table or the SDN guard) and starts it by itself at {{ $value | humanizeTimestamp }} or later. In an emergency, `systemctl stop relay-agent-host-pull.timer` on that host holds it. The alert ends when the change has ended; a second one with phase `after` says how. Runbook: docs/runbooks/relay-agent-host-pull.md \"The network-change protocol\"."
+        - alert: HostNetworkChange
+          expr: |
+            max by (namespace, job, instance, change_id, outcome) (
+              relay_agent_host_network_change_timestamp_seconds{job="proxmox-node", phase="after"}
+            ) > time() - 1800
+          labels:
+            severity: info
+            phase: after
+            tier: host
+          annotations:
+            summary: "{{ $labels.change_id }}: the network change of this Proxmox host has ended: {{ $labels.outcome }}."
+            description: "The announced network change of the Proxmox host {{ $labels.instance }} ended at {{ $value | humanizeTimestamp }} with the outcome {{ $labels.outcome }}. `applied`: the host's health check was green. `failed`: it was red; a table that was loaded is removed by the dead-man timer within ten minutes, and this release is not tried again. `withdrawn`: nothing was changed. The rule sets before and after, and their difference, are in the host's journal: `journalctl -u relay-agent-host-pull`. Runbook: docs/runbooks/relay-agent-host-pull.md \"The network-change protocol\"."
+        - alert: HostNetworkChange
+          expr: |
+            max by (namespace, change_id) (
+              label_replace(
+                kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-change-notice", label_relay_agent_jobs_change_before!=""},
+                "change_id", "$1", "label_relay_agent_jobs_change_before", "(.+)"
+              )
+            )
+          labels:
+            severity: info
+            phase: before
+            tier: api
+          annotations:
+            summary: "{{ $labels.change_id }}: an SDN apply waits for approval and starts ten minutes from now or later. It reloads networking on ALL Proxmox hosts: dev-workers can lose their connection for some seconds."
+            description: "The applier has a plan of the Relay agent SDN workspace that waits for approval. An SDN apply reloads networking on every Proxmox host. It is offered for approval ten minutes after this alert was seen firing, not before, and starts when the approval is merged. The alert ends when the plan no longer waits; a second one with phase `after` says so. Runbook: docs/runbooks/relay-agent-jobs.md \"The change notice\"."
+        - alert: HostNetworkChange
+          expr: |
+            max by (namespace, change_id) (
+              label_replace(
+                kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-change-notice", label_relay_agent_jobs_change_after!=""},
+                "change_id", "$1", "label_relay_agent_jobs_change_after", "(.+)"
+              )
+            )
+          labels:
+            severity: info
+            phase: after
+            tier: api
+          annotations:
+            summary: "{{ $labels.change_id }}: the announced SDN apply no longer waits. It was applied, or its plan was replaced or withdrawn."
+            description: "The plan of the Relay agent SDN workspace that was announced under {{ $labels.change_id }} no longer waits for approval: it was applied, or replaced by another plan (which gets a notice of its own), or withdrawn. What each host made of an apply is its SDN guard's: RelayAgentSdnApplyUndone fires where one was undone. Runbook: docs/runbooks/relay-agent-jobs.md \"The change notice\"."

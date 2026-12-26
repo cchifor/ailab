@@ -1,0 +1,97 @@
+# DRAFT (relay VM-per-agent provider plan, delta stage D14). The filter-layer guard of the host deadline timer
+# (ansible role relay_agent_vm_deadline_stop, docs/runbooks/relay-agent-vm-deadline-stop.md "The filter-layer
+# guard"). The relay_agent_vm_deadline_stop_guard_* series are node_exporter textfile metrics the timer writes
+# on every run (job proxmox-node). They exist only on a host where the role is enabled: switching it off
+# deletes the file, so none of these can fire on a host without the role. A condition that is `off` has no
+# guard_condition_bad series.
+#
+# RelayAgentVmGuardTripped: the guard saw the same filter-layer condition bad on two consecutive readings
+# within the last hour. Armed, it stopped every running VM of its pools on that host; in `report` it only
+# said so. Read from the trip's timestamp, which the guard keeps in its state file, and not from
+# guard_tripped: that gauge is 1 for one run and a scrape can miss it when a later reading is good.
+#
+# RelayAgentVmGuardConditionBad: one condition has read bad for 3m. Armed, the trip alert above fires with it;
+# in `report` this is the only sign. In the first version only `outer_table` is on; the other three are bad by
+# design until the Proxmox firewall is enabled (S21c), and off until then.
+#
+# The second group reads relay-agent-sdn-guard, on every host of the cluster (role relay_agent_sdn_guard,
+# docs/runbooks/relay-agent-host-pull.md "The SDN guard"). Its series exist only where that role is present.
+#
+# RelayAgentSdnApplyUndone: the guard put a host's network files back within the last hour. Proxmox still
+# believes the zone is applied there.
+#
+# RelayAgentSdnRulesChanged: after such an undo a packet-filter rule or a forwarding switch of the host still
+# differs from before the apply. The guard deletes only the two rules Proxmox's SDN writes; the rest is a
+# person's. The gauge falls to 0 by itself when the difference is gone.
+#
+# The third group is the deadline stop itself, for normal times (docs/runbooks/relay-agent-vm-deadline-stop.md).
+#
+# Prometheus runs in the cluster, so none can fire while the cluster is down. The record is the host's
+# journal, which needs nothing but the host.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: relay-agent-vm-guard
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: relay-agent-vm-guard
+      rules:
+        - alert: RelayAgentVmGuardTripped
+          expr: |
+            relay_agent_vm_deadline_stop_guard_last_trip_timestamp_seconds{job="proxmox-node"} > 0
+              and time() - relay_agent_vm_deadline_stop_guard_last_trip_timestamp_seconds{job="proxmox-node"} < 3600
+          labels:
+            severity: critical
+          annotations:
+            summary: "Proxmox host {{ $labels.instance }}: the Relay agent VM filter-layer guard tripped"
+            description: "On {{ $labels.instance }} a filter layer of the Relay agent VMs read bad on two consecutive runs of relay-agent-vm-deadline-stop within the last hour. If that condition is armed (relay_agent_vm_deadline_stop_guard_mode 2) every running VM of its pools on that host was stopped. Do not start an agent VM there until the cause is found. On the host: `journalctl -u relay-agent-vm-deadline-stop.service -p crit` names the condition; then `pve-firewall status`, `relay-agent-outer-filter check --require-enabled`, and the group in /etc/pve/firewall/cluster.fw. Runbook: docs/runbooks/relay-agent-vm-deadline-stop.md \"When the guard tripped\"."
+        - alert: RelayAgentVmGuardConditionBad
+          expr: relay_agent_vm_deadline_stop_guard_condition_bad{job="proxmox-node"} == 1
+          for: 3m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Proxmox host {{ $labels.instance }}: Relay agent VM filter layer {{ $labels.condition }} reads bad"
+            description: "The guard of relay-agent-vm-deadline-stop on {{ $labels.instance }} has read the condition {{ $labels.condition }} as bad for 3m (pve_firewall: `pve-firewall status` is not enabled/running; vm_firewall: a running pool VM has a NIC without firewall=1 or its VM-level firewall off; outer_table: the outer nftables table is missing or differs from its rendered file; cluster_fw: the relay-agent-egress group or the agent-public-v4 set differs from the committed hash). If it is armed the guard has stopped the pools' VMs; in report mode nothing was stopped. On the host: `journalctl -u relay-agent-vm-deadline-stop.service -p warning -n 20`. Runbook: docs/runbooks/relay-agent-vm-deadline-stop.md \"The filter-layer guard\"."
+    - name: relay-agent-sdn-guard
+      rules:
+        - alert: RelayAgentSdnApplyUndone
+          expr: |
+            relay_agent_sdn_guard_last_restore_timestamp_seconds{job="proxmox-node"} > 0
+              and time() - relay_agent_sdn_guard_last_restore_timestamp_seconds{job="proxmox-node"} < 3600
+          labels:
+            severity: critical
+          annotations:
+            summary: "Proxmox host {{ $labels.instance }}: an SDN apply was undone by the host itself"
+            description: "The SDN guard on {{ $labels.instance }} put /etc/network/interfaces and /etc/network/interfaces.d/sdn back to the last-known-good and reloaded networking within the last hour, because the host's health stayed red after a change or the change added a rule or moved a forwarding switch beyond the host's own agent VNet. Proxmox still believes the SDN zone is applied: do not reboot the host and do not apply SDN there until the cause is found. On the host: `journalctl -u relay-agent-sdn-guard.service` names the lines. Runbook: docs/runbooks/relay-agent-sdn.md \"If a timer fired\"."
+        - alert: RelayAgentSdnRulesChanged
+          expr: relay_agent_sdn_guard_rules_changed{job="proxmox-node"} > 0
+          labels:
+            severity: critical
+          annotations:
+            summary: "Proxmox host {{ $labels.instance }}: {{ $value }} rules or forwarding switches still differ after an undone SDN apply"
+            description: "After the SDN guard on {{ $labels.instance }} undid an SDN apply, packet-filter rules or forwarding switches of the host still differ from its reading before the apply. They may affect every guest of the host, the control plane included. On the host: `relay-agent-sdn-guard status` lists them, and /var/lib/relay-agent-sdn-guard/rules-changed.json holds them. The guard stays not ready, so no SDN plan is announced, until they are gone. Runbook: docs/runbooks/relay-agent-host-pull.md \"The SDN guard\"."
+    - name: relay-agent-vm-deadline-stop
+      rules:
+        - alert: RelayAgentVmDeadlineStopNotRunning
+          expr: |
+            relay_agent_vm_deadline_stop_enabled{job="proxmox-node"} == 1
+              unless on (job, instance)
+            (time() - relay_agent_vm_deadline_stop_last_run_timestamp_seconds{job="proxmox-node"} < 600)
+          for: 10m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Proxmox host {{ $labels.instance }}: the Relay agent VM deadline stop does not run"
+            description: "The role relay_agent_vm_deadline_stop is on for {{ $labels.instance }} and no run of relay-agent-vm-deadline-stop.timer ended in the last 10 minutes. While the cluster or the Relay VM agent is down nothing would stop an agent VM at its deadline there. Runbook: docs/runbooks/relay-agent-vm-deadline-stop.md \"Monitoring\"."
+        - alert: RelayAgentVmDeadlineStopFailing
+          expr: relay_agent_vm_deadline_stop_run_ok{job="proxmox-node"} == 0
+          for: 10m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Proxmox host {{ $labels.instance }}: the Relay agent VM deadline stop fails"
+            description: "Every run of relay-agent-vm-deadline-stop on {{ $labels.instance }} for 10 minutes had a read or a stop that failed. After a release that turned the unit's IPAddressDeny on, pvesh or qm may need IP on this host. The unit's journal names the failed call. Runbook: docs/runbooks/relay-agent-vm-deadline-stop.md \"The proof (the S35 success measure)\"."

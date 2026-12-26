@@ -1,0 +1,107 @@
+# The heat limits of ai-node3 for the Relay agent VM work (relay#1051), set by the estate operator on 2026-12-25. The
+# in-cluster Jobs that run a VM there enforce them themselves (kubernetes/apps/relay-agent-jobs/relay_agent_host_heat.py: they power their VM
+# off and record a stop that only a reviewed commit clears). These alerts watch the same four limits from outside, so
+# that somebody hears of them when no Job is alive to look, and whatever the heat comes from. They stop nothing.
+# scripts/tests/test_relay_agent_host_heat.py holds that both files use the same numbers.
+#
+# Only ai-node3, by its name (node_uname_info): the limits were set for that host, and the NVMe one would fire on the
+# other two at their recorded working temperatures.
+#
+# RelayAgentHostApuHot (critical): the 5-minute average of the APU temperature, the higher of the EC's and Tctl's, at
+# 95 C or more. The processor throttles itself at Tctl 100 C. Short 97-98 C peaks under CI do not reach it.
+#
+# RelayAgentHostCpuFansFull (critical): a CPU fan at 100 % for 5m. One momentary 98 C puts the fans there and the
+# governor holds them for 180 s, so 5m is heat that lasts (ansible/roles/pve_ec_fan/defaults/main.yml).
+#
+# RelayAgentHostNvmeSensorHot (warning): any NVMe sensor at 90 C or more, in one sample. A warning and not critical,
+# because the drive's own load can reach it: control-plane-storage-rules.yaml records the controller sensor at 82-92 C
+# at rest and 92-101 C at peak on 2026-10-07 (node-maintenance.md: 74-84 C at most on ai-node3 on 2026-11-22).
+# ProxmoxNvmeTemperatureHigh (95 C for 15m, every host) stays what it is.
+#
+# RelayAgentHostNvmeCompositeHot (critical): the NVMe composite above 86 C, the drive's own warning threshold, for 5m.
+#
+# RelayAgentHostHeatNotMeasured (warning): one of the metrics above is not there for ai-node3 for 10m. A rule with no
+# series never fires, and the Jobs refuse to start a VM in that state. That ec_fan.prom is old while its series are
+# still served is ProxmoxEcFanTextfileStale (pve-ec-fan-rules.yaml).
+# Fixtures: relay-agent-host-heat-rules.test.yaml.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: relay-agent-host-heat
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: relay-agent-host-heat
+      rules:
+        - alert: RelayAgentHostApuHot
+          expr: |
+            max by (job, instance) (
+              avg_over_time(ec_temp_celsius{job="proxmox-node"}[5m])
+              or
+              avg_over_time(node_hwmon_temp_celsius{job="proxmox-node", sensor="temp1"}[5m])
+                * on (job, instance, chip) group_left ()
+                node_hwmon_chip_names{job="proxmox-node", chip_name="k10temp"}
+            ) >= 95
+              and on (job, instance) node_uname_info{job="proxmox-node", nodename="ai-node3"}
+          labels:
+            severity: critical
+          annotations:
+            summary: "ai-node3: the APU averaged {{ $value | printf \"%.1f\" }} C over 5 minutes"
+            description: "The 5-minute average of the APU temperature on ai-node3 ({{ $labels.instance }}), the higher of the EC's and Tctl's, is at or above 95 C, the limit at which the Relay agent VM work there stops. A running image-build or probe Job powers its VM off by itself and records the stop; if none is running, power off the Relay agent VMs on that host. Then look at the fans and the load: docs/runbooks/node-maintenance.md \"EC fan curve\"."
+        - alert: RelayAgentHostCpuFansFull
+          expr: |
+            ec_fan_level{job="proxmox-node", fan=~"1|2"} >= 5
+              and on (job, instance) node_uname_info{job="proxmox-node", nodename="ai-node3"}
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "ai-node3: CPU fan {{ $labels.fan }} at 100 % for 5 minutes"
+            description: "CPU fan {{ $labels.fan }} on ai-node3 ({{ $labels.instance }}) has been at level 5 (100 %) for 5m, longer than the governor holds it after a short peak, so the heat lasts. This is a limit at which the Relay agent VM work there stops. A running image-build or probe Job powers its VM off by itself and records the stop; if none is running, power off the Relay agent VMs on that host. Runbook: docs/runbooks/node-maintenance.md \"EC fan curve\"."
+        - alert: RelayAgentHostNvmeSensorHot
+          expr: |
+            node_hwmon_temp_celsius{job="proxmox-node", chip=~"nvme_.*"} >= 90
+              and on (job, instance) node_uname_info{job="proxmox-node", nodename="ai-node3"}
+          labels:
+            severity: warning
+          annotations:
+            summary: "ai-node3: NVMe sensor {{ $labels.sensor }} at {{ $value | printf \"%.0f\" }} C"
+            description: "Sensor {{ $labels.sensor }} of {{ $labels.chip }} on ai-node3 ({{ $labels.instance }}) read 90 C or more (temp1 is the composite, temp2 the controller). This is a limit at which the Relay agent VM work there stops: a running image-build or probe Job powers its VM off by itself and records the stop. The drive's own write load can reach it without any Relay VM; ProxmoxNvmeTemperatureHigh says when it lasts. Dashboard: Local Drives."
+        - alert: RelayAgentHostNvmeCompositeHot
+          expr: |
+            node_hwmon_temp_celsius{job="proxmox-node", chip=~"nvme_.*", sensor="temp1"} > 86
+              and on (job, instance) node_uname_info{job="proxmox-node", nodename="ai-node3"}
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "ai-node3: the NVMe composite temperature is at {{ $value | printf \"%.0f\" }} C"
+            description: "The composite temperature of {{ $labels.chip }} on ai-node3 ({{ $labels.instance }}) has been above 86 C, the drive's own warning threshold, for 5m; it throttles writes when hot, and every local guest disk of that host is on it. This is a limit at which the Relay agent VM work there stops. A running image-build or probe Job powers its VM off by itself and records the stop; if none is running, power off the Relay agent VMs on that host. Dashboard: Local Drives."
+        - alert: RelayAgentHostHeatNotMeasured
+          expr: |
+            max by (job, instance, nodename) (
+              absent(node_uname_info{job="proxmox-node", nodename="ai-node3"})
+              or
+              (
+                node_uname_info{job="proxmox-node", nodename="ai-node3"}
+                unless on (job, instance) (
+                  ec_temp_celsius{job="proxmox-node"}
+                  and on (job, instance) ec_fan_level{job="proxmox-node", fan="1"}
+                  and on (job, instance) ec_fan_level{job="proxmox-node", fan="2"}
+                  and on (job, instance) (
+                    node_hwmon_temp_celsius{job="proxmox-node", sensor="temp1"}
+                    and on (job, instance, chip) node_hwmon_chip_names{job="proxmox-node", chip_name="k10temp"}
+                  )
+                  and on (job, instance) node_hwmon_temp_celsius{job="proxmox-node", chip="nvme_nvme0", sensor="temp1"}
+                  and on (job, instance) node_hwmon_temp_celsius{job="proxmox-node", chip="nvme_nvme0", sensor="temp2"}
+                )
+              )
+            )
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "ai-node3: a temperature or fan reading the Relay agent VM work depends on is missing"
+            description: "For 10m at least one of these has not been there for ai-node3: ec_temp_celsius, ec_fan_level of fans 1 and 2, the k10temp chip, the NVMe composite and controller sensors, or the host itself. The heat alerts of this file cannot fire without them, and the Relay agent VM Jobs refuse to start a VM. Check the node_exporter target (job proxmox-node), then `systemctl status ec-fan-textfile.timer` and `ls /sys/class/ec_su_axb35 /sys/class/hwmon` on the host. Runbook: docs/runbooks/node-maintenance.md \"EC fan curve\"."

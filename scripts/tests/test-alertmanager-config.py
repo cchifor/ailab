@@ -23,7 +23,7 @@ SPEC = "      alertmanagerSpec:\n"
 SPEC_BLOCK = re.compile(r"^      alertmanagerSpec:\n(?:        .*\n)+", re.M)
 NULL = '          - name: "null"\n'
 LOW = "          - name: ntfy-low\n            webhook_configs:\n"
-GROUP_BY = "          group_by: ["
+GROUP_BY = "          group_by: ['alertname', 'namespace']\n"  # the root route's; a sub-route has one of its own
 GROUP_WAIT = "          group_wait: 30s\n"
 
 

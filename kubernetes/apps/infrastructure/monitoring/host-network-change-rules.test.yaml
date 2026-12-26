@@ -1,0 +1,129 @@
+# `promtool test rules` fixtures for host-network-change-rules.yaml. Run by scripts/rules-lint.sh on every PR.
+# `rule_files` is the extracted spec name (rules-lint.sh hands promtool each PrometheusRule's `spec:`
+# body under the manifest's basename). promtool's clock starts at 0, so time() is the eval time.
+rule_files:
+  - host-network-change-rules.yaml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    name: a host that never announced a change has no series and no alert
+    input_series:
+      - series: 'node_uname_info{job="proxmox-node", instance="192.168.0.4:9100", nodename="ai-node3"}'
+        values: "1x30"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: HostNetworkChange
+        exp_alerts: []
+  - interval: 1m
+    name: the notice fires on its first sample, names the earliest moment, and gives way to the report, which lasts 30 minutes
+    input_series:
+      - series: 'relay_agent_host_network_change_timestamp_seconds{namespace="monitoring", service="proxmox-node", endpoint="metrics", job="proxmox-node", instance="192.168.0.4:9100", change_id="ai-node3-v1-19700101T0000Z", phase="before"}'
+        values: "_x5 1080x20 stale"
+      - series: 'relay_agent_host_network_change_timestamp_seconds{namespace="monitoring", service="proxmox-node", endpoint="metrics", job="proxmox-node", instance="192.168.0.4:9100", change_id="ai-node3-v1-19700101T0000Z", phase="after", outcome="applied"}'
+        values: "_x26 1500x60"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: HostNetworkChange
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: HostNetworkChange
+        exp_alerts:
+          - exp_labels: {severity: info, phase: before, tier: host, change_id: ai-node3-v1-19700101T0000Z, namespace: monitoring, job: proxmox-node, instance: "192.168.0.4:9100"}
+            exp_annotations:
+              summary: "ai-node3-v1-19700101T0000Z: the network of this Proxmox host changes at 1970-01-01 00:18:00 +0000 UTC or later. Its dev-workers can lose their connection for some seconds."
+              description: "The Proxmox host 192.168.0.4:9100 has verified a signed release that changes its own network (the agent VNet's DNS, the outer nftables table or the SDN guard) and starts it by itself at 1970-01-01 00:18:00 +0000 UTC or later. In an emergency, `systemctl stop relay-agent-host-pull.timer` on that host holds it. The alert ends when the change has ended; a second one with phase `after` says how. Runbook: docs/runbooks/relay-agent-host-pull.md \"The network-change protocol\"."
+      - eval_time: 25m
+        alertname: HostNetworkChange
+        exp_alerts:
+          - exp_labels: {severity: info, phase: before, tier: host, change_id: ai-node3-v1-19700101T0000Z, namespace: monitoring, job: proxmox-node, instance: "192.168.0.4:9100"}
+            exp_annotations:
+              summary: "ai-node3-v1-19700101T0000Z: the network of this Proxmox host changes at 1970-01-01 00:18:00 +0000 UTC or later. Its dev-workers can lose their connection for some seconds."
+              description: "The Proxmox host 192.168.0.4:9100 has verified a signed release that changes its own network (the agent VNet's DNS, the outer nftables table or the SDN guard) and starts it by itself at 1970-01-01 00:18:00 +0000 UTC or later. In an emergency, `systemctl stop relay-agent-host-pull.timer` on that host holds it. The alert ends when the change has ended; a second one with phase `after` says how. Runbook: docs/runbooks/relay-agent-host-pull.md \"The network-change protocol\"."
+      - eval_time: 26m
+        alertname: HostNetworkChange
+        exp_alerts:
+          - exp_labels: {severity: info, phase: after, tier: host, change_id: ai-node3-v1-19700101T0000Z, outcome: applied, namespace: monitoring, job: proxmox-node, instance: "192.168.0.4:9100"}
+            exp_annotations:
+              summary: "ai-node3-v1-19700101T0000Z: the network change of this Proxmox host has ended: applied."
+              description: "The announced network change of the Proxmox host 192.168.0.4:9100 ended at 1970-01-01 00:25:00 +0000 UTC with the outcome applied. `applied`: the host's health check was green. `failed`: it was red; a table that was loaded is removed by the dead-man timer within ten minutes, and this release is not tried again. `withdrawn`: nothing was changed. The rule sets before and after, and their difference, are in the host's journal: `journalctl -u relay-agent-host-pull`. Runbook: docs/runbooks/relay-agent-host-pull.md \"The network-change protocol\"."
+      - eval_time: 54m
+        alertname: HostNetworkChange
+        exp_alerts:
+          - exp_labels: {severity: info, phase: after, tier: host, change_id: ai-node3-v1-19700101T0000Z, outcome: applied, namespace: monitoring, job: proxmox-node, instance: "192.168.0.4:9100"}
+            exp_annotations:
+              summary: "ai-node3-v1-19700101T0000Z: the network change of this Proxmox host has ended: applied."
+              description: "The announced network change of the Proxmox host 192.168.0.4:9100 ended at 1970-01-01 00:25:00 +0000 UTC with the outcome applied. `applied`: the host's health check was green. `failed`: it was red; a table that was loaded is removed by the dead-man timer within ten minutes, and this release is not tried again. `withdrawn`: nothing was changed. The rule sets before and after, and their difference, are in the host's journal: `journalctl -u relay-agent-host-pull`. Runbook: docs/runbooks/relay-agent-host-pull.md \"The network-change protocol\"."
+      - eval_time: 55m
+        alertname: HostNetworkChange
+        exp_alerts: []
+  - interval: 1m
+    name: a change that failed and one that never started are reported as what they are
+    input_series:
+      - series: 'relay_agent_host_network_change_timestamp_seconds{namespace="monitoring", service="proxmox-node", endpoint="metrics", job="proxmox-node", instance="192.168.0.4:9100", change_id="ai-node3-v1-19700101T0000Z", phase="after", outcome="failed"}'
+        values: "1500x40"
+      - series: 'relay_agent_host_network_change_timestamp_seconds{namespace="monitoring", service="proxmox-node", endpoint="metrics", job="proxmox-node", instance="192.168.0.2:9100", change_id="ai-node1-v1-19700101T0000Z", phase="after", outcome="withdrawn"}'
+        values: "1500x40"
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: HostNetworkChange
+        exp_alerts:
+          - exp_labels: {severity: info, phase: after, tier: host, change_id: ai-node3-v1-19700101T0000Z, outcome: failed, namespace: monitoring, job: proxmox-node, instance: "192.168.0.4:9100"}
+            exp_annotations:
+              summary: "ai-node3-v1-19700101T0000Z: the network change of this Proxmox host has ended: failed."
+              description: "The announced network change of the Proxmox host 192.168.0.4:9100 ended at 1970-01-01 00:25:00 +0000 UTC with the outcome failed. `applied`: the host's health check was green. `failed`: it was red; a table that was loaded is removed by the dead-man timer within ten minutes, and this release is not tried again. `withdrawn`: nothing was changed. The rule sets before and after, and their difference, are in the host's journal: `journalctl -u relay-agent-host-pull`. Runbook: docs/runbooks/relay-agent-host-pull.md \"The network-change protocol\"."
+          - exp_labels: {severity: info, phase: after, tier: host, change_id: ai-node1-v1-19700101T0000Z, outcome: withdrawn, namespace: monitoring, job: proxmox-node, instance: "192.168.0.2:9100"}
+            exp_annotations:
+              summary: "ai-node1-v1-19700101T0000Z: the network change of this Proxmox host has ended: withdrawn."
+              description: "The announced network change of the Proxmox host 192.168.0.2:9100 ended at 1970-01-01 00:25:00 +0000 UTC with the outcome withdrawn. `applied`: the host's health check was green. `failed`: it was red; a table that was loaded is removed by the dead-man timer within ten minutes, and this release is not tried again. `withdrawn`: nothing was changed. The rule sets before and after, and their difference, are in the host's journal: `journalctl -u relay-agent-host-pull`. Runbook: docs/runbooks/relay-agent-host-pull.md \"The network-change protocol\"."
+  - interval: 1m
+    name: the same metric from another job is nobody's notice
+    input_series:
+      - series: 'relay_agent_host_network_change_timestamp_seconds{namespace="monitoring", service="proxmox-node", endpoint="metrics", job="dev-worker-node", instance="192.168.0.4:9100", change_id="ai-node3-v1-19700101T0000Z", phase="before"}'
+        values: "1080x20"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: HostNetworkChange
+        exp_alerts: []
+  - interval: 1m
+    name: an SDN apply is announced from the label of the one ConfigMap, and reported when it no longer waits
+    input_series:
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-change-notice", job="kube-state-metrics", instance="10.244.0.9:8080", label_relay_agent_jobs_change_before="sdn-main-0123456789-19700101T0000Z"}'
+        values: "_x5 1x20 stale"
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-change-notice", job="kube-state-metrics", instance="10.244.0.9:8080", label_relay_agent_jobs_change_after="sdn-main-0123456789-19700101T0000Z"}'
+        values: "_x26 1x5 stale"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: HostNetworkChange
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: HostNetworkChange
+        exp_alerts:
+          - exp_labels: {severity: info, phase: before, tier: api, change_id: sdn-main-0123456789-19700101T0000Z, namespace: relay-agent-vm}
+            exp_annotations:
+              summary: "sdn-main-0123456789-19700101T0000Z: an SDN apply waits for approval and starts ten minutes from now or later. It reloads networking on ALL Proxmox hosts: dev-workers can lose their connection for some seconds."
+              description: "The applier has a plan of the Relay agent SDN workspace that waits for approval. An SDN apply reloads networking on every Proxmox host. It is offered for approval ten minutes after this alert was seen firing, not before, and starts when the approval is merged. The alert ends when the plan no longer waits; a second one with phase `after` says so. Runbook: docs/runbooks/relay-agent-jobs.md \"The change notice\"."
+      - eval_time: 26m
+        alertname: HostNetworkChange
+        exp_alerts:
+          - exp_labels: {severity: info, phase: after, tier: api, change_id: sdn-main-0123456789-19700101T0000Z, namespace: relay-agent-vm}
+            exp_annotations:
+              summary: "sdn-main-0123456789-19700101T0000Z: the announced SDN apply no longer waits. It was applied, or its plan was replaced or withdrawn."
+              description: "The plan of the Relay agent SDN workspace that was announced under sdn-main-0123456789-19700101T0000Z no longer waits for approval: it was applied, or replaced by another plan (which gets a notice of its own), or withdrawn. What each host made of an apply is its SDN guard's: RelayAgentSdnApplyUndone fires where one was undone. Runbook: docs/runbooks/relay-agent-jobs.md \"The change notice\"."
+      - eval_time: 40m
+        alertname: HostNetworkChange
+        exp_alerts: []
+  - interval: 1m
+    name: the label on another ConfigMap or in another namespace, or an empty one, announces nothing
+    input_series:
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-vm-image", job="kube-state-metrics", instance="10.244.0.9:8080", label_relay_agent_jobs_change_before="sdn-main-0123456789-19700101T0000Z"}'
+        values: "1x20"
+      - series: 'kube_configmap_labels{namespace="default", configmap="relay-agent-change-notice", job="kube-state-metrics", instance="10.244.0.9:8080", label_relay_agent_jobs_change_before="sdn-main-0123456789-19700101T0000Z"}'
+        values: "1x20"
+      - series: 'kube_configmap_labels{namespace="relay-agent-vm", configmap="relay-agent-change-notice", job="kube-state-metrics"}'
+        values: "1x20"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: HostNetworkChange
+        exp_alerts: []

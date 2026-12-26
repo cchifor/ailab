@@ -1,0 +1,159 @@
+# `promtool test rules` fixtures for relay-agent-vm-guard-rules.yaml. Run by scripts/rules-lint.sh on every PR.
+# `rule_files` is the extracted spec name (rules-lint.sh hands promtool each PrometheusRule's `spec:`
+# body under the manifest's basename). promtool's clock starts at 0, so time() is the eval time.
+rule_files:
+  - relay-agent-vm-guard-rules.yaml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    name: a guard that never tripped (timestamp 0) does not alert
+    input_series:
+      - series: 'relay_agent_vm_deadline_stop_guard_last_trip_timestamp_seconds{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "0x30"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: RelayAgentVmGuardTripped
+        exp_alerts: []
+  - interval: 1m
+    name: a trip alerts at once and for one hour after it
+    input_series:
+      # Never tripped for 10 minutes, then a trip at t = 600 s that the state file keeps.
+      - series: 'relay_agent_vm_deadline_stop_guard_last_trip_timestamp_seconds{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "0x9 600x90"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: RelayAgentVmGuardTripped
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: RelayAgentVmGuardTripped
+        exp_alerts:
+          - exp_labels: {severity: critical, job: proxmox-node, instance: 192.168.0.4:9100}
+            exp_annotations:
+              summary: "Proxmox host 192.168.0.4:9100: the Relay agent VM filter-layer guard tripped"
+              description: "On 192.168.0.4:9100 a filter layer of the Relay agent VMs read bad on two consecutive runs of relay-agent-vm-deadline-stop within the last hour. If that condition is armed (relay_agent_vm_deadline_stop_guard_mode 2) every running VM of its pools on that host was stopped. Do not start an agent VM there until the cause is found. On the host: `journalctl -u relay-agent-vm-deadline-stop.service -p crit` names the condition; then `pve-firewall status`, `relay-agent-outer-filter check --require-enabled`, and the group in /etc/pve/firewall/cluster.fw. Runbook: docs/runbooks/relay-agent-vm-deadline-stop.md \"When the guard tripped\"."
+      - eval_time: 69m
+        alertname: RelayAgentVmGuardTripped
+        exp_alerts:
+          - exp_labels: {severity: critical, job: proxmox-node, instance: 192.168.0.4:9100}
+            exp_annotations:
+              summary: "Proxmox host 192.168.0.4:9100: the Relay agent VM filter-layer guard tripped"
+              description: "On 192.168.0.4:9100 a filter layer of the Relay agent VMs read bad on two consecutive runs of relay-agent-vm-deadline-stop within the last hour. If that condition is armed (relay_agent_vm_deadline_stop_guard_mode 2) every running VM of its pools on that host was stopped. Do not start an agent VM there until the cause is found. On the host: `journalctl -u relay-agent-vm-deadline-stop.service -p crit` names the condition; then `pve-firewall status`, `relay-agent-outer-filter check --require-enabled`, and the group in /etc/pve/firewall/cluster.fw. Runbook: docs/runbooks/relay-agent-vm-deadline-stop.md \"When the guard tripped\"."
+      - eval_time: 71m
+        alertname: RelayAgentVmGuardTripped
+        exp_alerts: []
+  - interval: 1m
+    name: one bad reading does not warn; a condition bad for 3m does, and only that condition
+    input_series:
+      - series: 'relay_agent_vm_deadline_stop_guard_condition_bad{job="proxmox-node", instance="192.168.0.4:9100", condition="pve_firewall"}'
+        values: "0 1 0x3 1x10"
+      - series: 'relay_agent_vm_deadline_stop_guard_condition_bad{job="proxmox-node", instance="192.168.0.4:9100", condition="outer_table"}'
+        values: "0x15"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: RelayAgentVmGuardConditionBad
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: RelayAgentVmGuardConditionBad
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: RelayAgentVmGuardConditionBad
+        exp_alerts:
+          - exp_labels: {severity: warning, job: proxmox-node, instance: 192.168.0.4:9100, condition: pve_firewall}
+            exp_annotations:
+              summary: "Proxmox host 192.168.0.4:9100: Relay agent VM filter layer pve_firewall reads bad"
+              description: "The guard of relay-agent-vm-deadline-stop on 192.168.0.4:9100 has read the condition pve_firewall as bad for 3m (pve_firewall: `pve-firewall status` is not enabled/running; vm_firewall: a running pool VM has a NIC without firewall=1 or its VM-level firewall off; outer_table: the outer nftables table is missing or differs from its rendered file; cluster_fw: the relay-agent-egress group or the agent-public-v4 set differs from the committed hash). If it is armed the guard has stopped the pools' VMs; in report mode nothing was stopped. On the host: `journalctl -u relay-agent-vm-deadline-stop.service -p warning -n 20`. Runbook: docs/runbooks/relay-agent-vm-deadline-stop.md \"The filter-layer guard\"."
+  - interval: 1m
+    name: an undone SDN apply alerts at once and for one hour after it; a guard that never fired does not
+    input_series:
+      - series: 'relay_agent_sdn_guard_last_restore_timestamp_seconds{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "0x9 600x90"
+      - series: 'relay_agent_sdn_guard_last_restore_timestamp_seconds{job="proxmox-node", instance="192.168.0.2:9100"}'
+        values: "0x100"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: RelayAgentSdnApplyUndone
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: RelayAgentSdnApplyUndone
+        exp_alerts:
+          - exp_labels: {severity: critical, job: proxmox-node, instance: 192.168.0.4:9100}
+            exp_annotations:
+              summary: "Proxmox host 192.168.0.4:9100: an SDN apply was undone by the host itself"
+              description: "The SDN guard on 192.168.0.4:9100 put /etc/network/interfaces and /etc/network/interfaces.d/sdn back to the last-known-good and reloaded networking within the last hour, because the host's health stayed red after a change or the change added a rule or moved a forwarding switch beyond the host's own agent VNet. Proxmox still believes the SDN zone is applied: do not reboot the host and do not apply SDN there until the cause is found. On the host: `journalctl -u relay-agent-sdn-guard.service` names the lines. Runbook: docs/runbooks/relay-agent-sdn.md \"If a timer fired\"."
+      - eval_time: 71m
+        alertname: RelayAgentSdnApplyUndone
+        exp_alerts: []
+  - interval: 1m
+    name: rules left different alert at once, with their number, and stop when they are gone
+    input_series:
+      - series: 'relay_agent_sdn_guard_rules_changed{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "0x4 2x4 0x5"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: RelayAgentSdnRulesChanged
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: RelayAgentSdnRulesChanged
+        exp_alerts:
+          - exp_labels: {severity: critical, job: proxmox-node, instance: 192.168.0.4:9100}
+            exp_annotations:
+              summary: "Proxmox host 192.168.0.4:9100: 2 rules or forwarding switches still differ after an undone SDN apply"
+              description: "After the SDN guard on 192.168.0.4:9100 undid an SDN apply, packet-filter rules or forwarding switches of the host still differ from its reading before the apply. They may affect every guest of the host, the control plane included. On the host: `relay-agent-sdn-guard status` lists them, and /var/lib/relay-agent-sdn-guard/rules-changed.json holds them. The guard stays not ready, so no SDN plan is announced, until they are gone. Runbook: docs/runbooks/relay-agent-host-pull.md \"The SDN guard\"."
+      - eval_time: 10m
+        alertname: RelayAgentSdnRulesChanged
+        exp_alerts: []
+  - interval: 1m
+    name: a deadline stop that runs every minute is quiet, one that stopped alerts, one that never ran alerts
+    input_series:
+      - series: 'relay_agent_vm_deadline_stop_enabled{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "1x90"
+      - series: 'relay_agent_vm_deadline_stop_last_run_timestamp_seconds{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "0+60x30 1800x60"
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: RelayAgentVmDeadlineStopNotRunning
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: RelayAgentVmDeadlineStopNotRunning
+        exp_alerts: []
+      - eval_time: 51m
+        alertname: RelayAgentVmDeadlineStopNotRunning
+        exp_alerts:
+          - exp_labels: {severity: critical, job: proxmox-node, instance: 192.168.0.4:9100}
+            exp_annotations:
+              summary: "Proxmox host 192.168.0.4:9100: the Relay agent VM deadline stop does not run"
+              description: "The role relay_agent_vm_deadline_stop is on for 192.168.0.4:9100 and no run of relay-agent-vm-deadline-stop.timer ended in the last 10 minutes. While the cluster or the Relay VM agent is down nothing would stop an agent VM at its deadline there. Runbook: docs/runbooks/relay-agent-vm-deadline-stop.md \"Monitoring\"."
+  - interval: 1m
+    name: a host where the role is on and no run ever ended alerts; a host without the role does not
+    input_series:
+      - series: 'relay_agent_vm_deadline_stop_enabled{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "1x30"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: RelayAgentVmDeadlineStopNotRunning
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: RelayAgentVmDeadlineStopNotRunning
+        exp_alerts:
+          - exp_labels: {severity: critical, job: proxmox-node, instance: 192.168.0.4:9100}
+            exp_annotations:
+              summary: "Proxmox host 192.168.0.4:9100: the Relay agent VM deadline stop does not run"
+              description: "The role relay_agent_vm_deadline_stop is on for 192.168.0.4:9100 and no run of relay-agent-vm-deadline-stop.timer ended in the last 10 minutes. While the cluster or the Relay VM agent is down nothing would stop an agent VM at its deadline there. Runbook: docs/runbooks/relay-agent-vm-deadline-stop.md \"Monitoring\"."
+  - interval: 1m
+    name: one failed run does not alert, ten minutes of them do
+    input_series:
+      - series: 'relay_agent_vm_deadline_stop_run_ok{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "1x4 0 1x4 0x20"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: RelayAgentVmDeadlineStopFailing
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: RelayAgentVmDeadlineStopFailing
+        exp_alerts:
+          - exp_labels: {severity: critical, job: proxmox-node, instance: 192.168.0.4:9100}
+            exp_annotations:
+              summary: "Proxmox host 192.168.0.4:9100: the Relay agent VM deadline stop fails"
+              description: "Every run of relay-agent-vm-deadline-stop on 192.168.0.4:9100 for 10 minutes had a read or a stop that failed. After a release that turned the unit's IPAddressDeny on, pvesh or qm may need IP on this host. The unit's journal names the failed call. Runbook: docs/runbooks/relay-agent-vm-deadline-stop.md \"The proof (the S35 success measure)\"."

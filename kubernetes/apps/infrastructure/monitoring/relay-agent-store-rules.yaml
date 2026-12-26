@@ -1,0 +1,55 @@
+# The Relay agent VMs' own storage on a Proxmox host: how full it is (relay VM-per-agent provider, relay issue 1051,
+# owner decision D23). docs/runbooks/relay-agent-bootstrap.md "The store".
+#
+# A Proxmox storage alias over an existing thin pool has no quota, so the agent disks are on a store of their own:
+# one thin volume of fixed size in the host's pool, pve/relay-agent-store, with a volume group and a thin pool
+# inside it (kubernetes/infra/relay-agent-identity/identity.yaml, storage.dedicated). That size is the cap. A full
+# store fails the agent VMs' writes and nobody else's.
+#
+# THE SERIES OF THE FIRST TWO ALERTS IS THERE ALREADY: pve-thin-textfile (role pve_base, tag thin_textfile; job proxmox-node) exports every
+# thin volume of pve/data, so nothing has to be switched on for the store. What it reads is the store's own
+# allocation in the host's pool. That is never less than what the inner thin pool has allocated (the inner pool
+# writes every block it hands out), and the inner pool is full at about 93 % here, because its metadata and the
+# image volume are in the store too. Hence 70 and 85, below the 85 and 95 of thin-pool-rules.yaml.
+#
+# THE THIRD compares the disks with the guests' files, on the host (relay-agent-host-pull, every run; it only reads). Two
+# hours, because a clone has its disks some time before its file names them.
+#
+# NOT HERE: the host's pool as a whole (thin-pool-rules.yaml), and an exporter that stopped or cannot read
+# (ProxmoxThinTextfileStale, -Missing and -ReadErrors there, which cover this series too).
+# Fixtures: relay-agent-store-rules.test.yaml.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: relay-agent-store
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: relay-agent-store
+      rules:
+        - alert: RelayAgentStoreHigh
+          expr: pve_thin_lv_data_percent{job="proxmox-node", lv="relay-agent-store"} > 70
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Proxmox host {{ $labels.instance }}: the Relay agent VM store is {{ $value }}% full"
+            description: "The store is one volume of fixed size, pve/relay-agent-store, that holds every disk of the Relay agent VMs (storage relay-agent-vm) and the image volume. On {{ $labels.instance }} more than 70% of it has been allocated for 15m. Nothing outside the store can fill it, and it cannot take more of the host's pool than its size: only the agent VMs are at risk. On the host: `lvs -o lv_name,lv_size,data_percent,pool_lv relayagent` shows which volume holds it. Runbook: docs/runbooks/relay-agent-bootstrap.md \"The store\"."
+        - alert: RelayAgentStoreCritical
+          expr: pve_thin_lv_data_percent{job="proxmox-node", lv="relay-agent-store"} > 85
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Proxmox host {{ $labels.instance }}: the Relay agent VM store is {{ $value }}% full, about to fail the agent VMs' writes"
+            description: "The store of the Relay agent VMs on {{ $labels.instance }} is over 85% allocated. When its thin pool fills, every agent VM on the host gets write errors; no other guest does. Take no new agent VM on this host until a volume is gone. On the host: `lvs -o lv_name,lv_size,data_percent,pool_lv relayagent`. The size is storage.dedicated.size_gib of kubernetes/infra/relay-agent-identity/identity.yaml; it is not grown by hand. Runbook: docs/runbooks/relay-agent-bootstrap.md \"The store\"."
+        - alert: RelayAgentOrphanDisks
+          expr: relay_agent_host_pull_orphan_volumes{job="proxmox-node"} != 0
+          for: 2h
+          labels:
+            severity: warning
+          annotations:
+            summary: "Proxmox host {{ $labels.instance }}: disks of Relay agent VMs that no VM names ({{ $value }}; -1 means they could not be read)"
+            description: "For 2h the store of the Relay agent VMs on {{ $labels.instance }} has held disks of agent or test VMs that no VM's configuration names, so nothing will ever remove them and they take their space from the agents. Nothing was deleted. Their names are in the journal of the host: `journalctl -u relay-agent-host-pull`. A disk may be all that is left of an agent's work: look before you remove one. Runbook: docs/runbooks/relay-agent-bootstrap.md \"The store\"."

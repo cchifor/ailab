@@ -1,0 +1,80 @@
+# `promtool test rules` fixtures for relay-agent-store-rules.yaml. Run by scripts/rules-lint.sh on every PR.
+# `rule_files` is the extracted spec name (rules-lint.sh hands promtool each PrometheusRule's `spec:`
+# body under the manifest's basename). `vmid` is empty on this volume (its name carries none), and Prometheus
+# drops an empty label.
+rule_files:
+  - relay-agent-store-rules.yaml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    name: a store at 70 percent, and a full volume of another guest, do not alert
+    input_series:
+      - series: 'pve_thin_lv_data_percent{job="proxmox-node", instance="192.168.0.4:9100", pool="pve/data", lv="relay-agent-store", vmid=""}'
+        values: "70x40"
+      - series: 'pve_thin_lv_data_percent{job="proxmox-node", instance="192.168.0.4:9100", pool="pve/data", lv="vm-4003-disk-0", vmid="4003"}'
+        values: "99x40"
+      - series: 'pve_thin_lv_data_percent{job="something-else", instance="192.168.0.4:9100", pool="pve/data", lv="relay-agent-store", vmid=""}'
+        values: "99x40"
+    alert_rule_test:
+      - eval_time: 35m
+        alertname: RelayAgentStoreHigh
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: RelayAgentStoreCritical
+        exp_alerts: []
+  - interval: 1m
+    name: over 70 percent warns after 15 minutes, not before, and is not critical
+    input_series:
+      - series: 'pve_thin_lv_data_percent{job="proxmox-node", instance="192.168.0.4:9100", pool="pve/data", lv="relay-agent-store", vmid=""}'
+        values: "72.5x40"
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: RelayAgentStoreHigh
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: RelayAgentStoreHigh
+        exp_alerts:
+          - exp_labels: {severity: warning, job: proxmox-node, instance: 192.168.0.4:9100, pool: pve/data, lv: relay-agent-store}
+            exp_annotations:
+              summary: "Proxmox host 192.168.0.4:9100: the Relay agent VM store is 72.5% full"
+              description: "The store is one volume of fixed size, pve/relay-agent-store, that holds every disk of the Relay agent VMs (storage relay-agent-vm) and the image volume. On 192.168.0.4:9100 more than 70% of it has been allocated for 15m. Nothing outside the store can fill it, and it cannot take more of the host's pool than its size: only the agent VMs are at risk. On the host: `lvs -o lv_name,lv_size,data_percent,pool_lv relayagent` shows which volume holds it. Runbook: docs/runbooks/relay-agent-bootstrap.md \"The store\"."
+      - eval_time: 16m
+        alertname: RelayAgentStoreCritical
+        exp_alerts: []
+  - interval: 1m
+    name: over 85 percent is critical after 5 minutes
+    input_series:
+      - series: 'pve_thin_lv_data_percent{job="proxmox-node", instance="192.168.0.4:9100", pool="pve/data", lv="relay-agent-store", vmid=""}'
+        values: "50x9 86x20"
+    alert_rule_test:
+      - eval_time: 13m
+        alertname: RelayAgentStoreCritical
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: RelayAgentStoreCritical
+        exp_alerts:
+          - exp_labels: {severity: critical, job: proxmox-node, instance: 192.168.0.4:9100, pool: pve/data, lv: relay-agent-store}
+            exp_annotations:
+              summary: "Proxmox host 192.168.0.4:9100: the Relay agent VM store is 86% full, about to fail the agent VMs' writes"
+              description: "The store of the Relay agent VMs on 192.168.0.4:9100 is over 85% allocated. When its thin pool fills, every agent VM on the host gets write errors; no other guest does. Take no new agent VM on this host until a volume is gone. On the host: `lvs -o lv_name,lv_size,data_percent,pool_lv relayagent`. The size is storage.dedicated.size_gib of kubernetes/infra/relay-agent-identity/identity.yaml; it is not grown by hand. Runbook: docs/runbooks/relay-agent-bootstrap.md \"The store\"."
+  - interval: 5m
+    name: disks that no VM names alert after two hours, a clone in between does not
+    input_series:
+      - series: 'relay_agent_host_pull_orphan_volumes{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "0x5 2x20 0x5 -1x30"
+    alert_rule_test:
+      - eval_time: 125m
+        alertname: RelayAgentOrphanDisks
+        exp_alerts: []
+      - eval_time: 155m
+        alertname: RelayAgentOrphanDisks
+        exp_alerts: []
+      - eval_time: 300m
+        alertname: RelayAgentOrphanDisks
+        exp_alerts:
+          - exp_labels: {severity: warning, job: proxmox-node, instance: 192.168.0.4:9100}
+            exp_annotations:
+              summary: "Proxmox host 192.168.0.4:9100: disks of Relay agent VMs that no VM names (-1; -1 means they could not be read)"
+              description: "For 2h the store of the Relay agent VMs on 192.168.0.4:9100 has held disks of agent or test VMs that no VM's configuration names, so nothing will ever remove them and they take their space from the agents. Nothing was deleted. Their names are in the journal of the host: `journalctl -u relay-agent-host-pull`. A disk may be all that is left of an agent's work: look before you remove one. Runbook: docs/runbooks/relay-agent-bootstrap.md \"The store\"."

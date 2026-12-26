@@ -1,0 +1,661 @@
+# `promtool test rules` fixtures for relay-agent-host-heat-rules.yaml. Run by scripts/rules-lint.sh on every PR.
+# `rule_files` is the extracted spec name (rules-lint.sh hands promtool each PrometheusRule's `spec:`
+# body under the manifest's basename). One sample per 30 s, as the hosts are scraped; ai-node3 is 192.168.0.4.
+rule_files:
+  - relay-agent-host-heat-rules.yaml
+
+evaluation_interval: 30s
+
+tests:
+  - interval: 30s
+    name: ordinary CI load with its short peaks, a warm drive and a full fan3 fires nothing
+    input_series:
+      - series: 'node_uname_info{job="proxmox-node", instance="192.168.0.4:9100", nodename="ai-node3", release="7.0.2-6-pve"}'
+        values: "1x60"
+      - series: 'node_hwmon_chip_names{job="proxmox-node", instance="192.168.0.4:9100", chip="pci0000:00_0000:00_18_3", chip_name="k10temp"}'
+        values: "1x60"
+      - series: 'node_hwmon_chip_names{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", chip_name="nvme"}'
+        values: "1x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="pci0000:00_0000:00_18_3", sensor="temp1"}'
+        values: "80 82 97 84 78 98 83 81 79 81 80 82 97 84 78 98 83 81 79 81 80x40"
+      - series: 'ec_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "79 81 96 83 77 97 82 80 78 80 79 81 96 83 77 97 82 80 78 80 79x40"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="1"}'
+        values: "2x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="2"}'
+        values: "2x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="3"}'
+        values: "5x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp1"}'
+        values: "46x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp2"}'
+        values: "78x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp3"}'
+        values: "61x60"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: RelayAgentHostApuHot
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: RelayAgentHostCpuFansFull
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: RelayAgentHostNvmeSensorHot
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: RelayAgentHostNvmeCompositeHot
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: RelayAgentHostHeatNotMeasured
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: RelayAgentHostApuHot
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: RelayAgentHostCpuFansFull
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: RelayAgentHostNvmeSensorHot
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: RelayAgentHostNvmeCompositeHot
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: RelayAgentHostHeatNotMeasured
+        exp_alerts: []
+  - interval: 30s
+    name: just below every limit fires nothing
+    input_series:
+      - series: 'node_uname_info{job="proxmox-node", instance="192.168.0.4:9100", nodename="ai-node3", release="7.0.2-6-pve"}'
+        values: "1x60"
+      - series: 'node_hwmon_chip_names{job="proxmox-node", instance="192.168.0.4:9100", chip="pci0000:00_0000:00_18_3", chip_name="k10temp"}'
+        values: "1x60"
+      - series: 'node_hwmon_chip_names{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", chip_name="nvme"}'
+        values: "1x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="pci0000:00_0000:00_18_3", sensor="temp1"}'
+        values: "94.9x60"
+      - series: 'ec_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "94x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="1"}'
+        values: "4x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="2"}'
+        values: "4x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="3"}'
+        values: "5x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp1"}'
+        values: "86x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp2"}'
+        values: "89.9x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp3"}'
+        values: "61x60"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: RelayAgentHostApuHot
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: RelayAgentHostCpuFansFull
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: RelayAgentHostNvmeSensorHot
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: RelayAgentHostNvmeCompositeHot
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: RelayAgentHostHeatNotMeasured
+        exp_alerts: []
+  - interval: 30s
+    name: ai-node1 above every limit fires nothing, its limits are not these
+    input_series:
+      - series: 'node_uname_info{job="proxmox-node", instance="192.168.0.2:9100", nodename="ai-node1", release="7.0.2-6-pve"}'
+        values: "1x60"
+      - series: 'node_hwmon_chip_names{job="proxmox-node", instance="192.168.0.2:9100", chip="pci0000:00_0000:00_18_3", chip_name="k10temp"}'
+        values: "1x60"
+      - series: 'node_hwmon_chip_names{job="proxmox-node", instance="192.168.0.2:9100", chip="nvme_nvme0", chip_name="nvme"}'
+        values: "1x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.2:9100", chip="pci0000:00_0000:00_18_3", sensor="temp1"}'
+        values: "99x60"
+      - series: 'ec_temp_celsius{job="proxmox-node", instance="192.168.0.2:9100"}'
+        values: "98x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.2:9100", fan="1"}'
+        values: "5x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.2:9100", fan="2"}'
+        values: "5x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.2:9100", fan="3"}'
+        values: "5x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.2:9100", chip="nvme_nvme0", sensor="temp1"}'
+        values: "88x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.2:9100", chip="nvme_nvme0", sensor="temp2"}'
+        values: "99x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.2:9100", chip="nvme_nvme0", sensor="temp3"}'
+        values: "61x60"
+      - series: 'node_uname_info{job="proxmox-node", instance="192.168.0.4:9100", nodename="ai-node3", release="7.0.2-6-pve"}'
+        values: "1x60"
+      - series: 'node_hwmon_chip_names{job="proxmox-node", instance="192.168.0.4:9100", chip="pci0000:00_0000:00_18_3", chip_name="k10temp"}'
+        values: "1x60"
+      - series: 'node_hwmon_chip_names{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", chip_name="nvme"}'
+        values: "1x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="pci0000:00_0000:00_18_3", sensor="temp1"}'
+        values: "84x60"
+      - series: 'ec_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "83x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="1"}'
+        values: "2x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="2"}'
+        values: "2x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="3"}'
+        values: "5x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp1"}'
+        values: "46x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp2"}'
+        values: "78x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp3"}'
+        values: "61x60"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: RelayAgentHostApuHot
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: RelayAgentHostCpuFansFull
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: RelayAgentHostNvmeSensorHot
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: RelayAgentHostNvmeCompositeHot
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: RelayAgentHostHeatNotMeasured
+        exp_alerts: []
+  - interval: 30s
+    name: a 5-minute average of 95 C from Tctl alone fires, and not before the average is there
+    input_series:
+      - series: 'node_uname_info{job="proxmox-node", instance="192.168.0.4:9100", nodename="ai-node3", release="7.0.2-6-pve"}'
+        values: "1x60"
+      - series: 'node_hwmon_chip_names{job="proxmox-node", instance="192.168.0.4:9100", chip="pci0000:00_0000:00_18_3", chip_name="k10temp"}'
+        values: "1x60"
+      - series: 'node_hwmon_chip_names{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", chip_name="nvme"}'
+        values: "1x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="pci0000:00_0000:00_18_3", sensor="temp1"}'
+        values: "84x20 95x40"
+      - series: 'ec_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "83x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="1"}'
+        values: "2x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="2"}'
+        values: "2x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="3"}'
+        values: "5x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp1"}'
+        values: "46x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp2"}'
+        values: "78x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp3"}'
+        values: "61x60"
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: RelayAgentHostApuHot
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: RelayAgentHostApuHot
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: "proxmox-node"
+              instance: "192.168.0.4:9100"
+            exp_annotations:
+              summary: "ai-node3: the APU averaged 95.0 C over 5 minutes"
+              description: "The 5-minute average of the APU temperature on ai-node3 (192.168.0.4:9100), the higher of the EC's and Tctl's, is at or above 95 C, the limit at which the Relay agent VM work there stops. A running image-build or probe Job powers its VM off by itself and records the stop; if none is running, power off the Relay agent VMs on that host. Then look at the fans and the load: docs/runbooks/node-maintenance.md \"EC fan curve\"."
+  - interval: 30s
+    name: the EC alone fires it too, the higher of the two counts
+    input_series:
+      - series: 'node_uname_info{job="proxmox-node", instance="192.168.0.4:9100", nodename="ai-node3", release="7.0.2-6-pve"}'
+        values: "1x60"
+      - series: 'node_hwmon_chip_names{job="proxmox-node", instance="192.168.0.4:9100", chip="pci0000:00_0000:00_18_3", chip_name="k10temp"}'
+        values: "1x60"
+      - series: 'node_hwmon_chip_names{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", chip_name="nvme"}'
+        values: "1x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="pci0000:00_0000:00_18_3", sensor="temp1"}'
+        values: "84x60"
+      - series: 'ec_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "95.5x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="1"}'
+        values: "2x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="2"}'
+        values: "2x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="3"}'
+        values: "5x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp1"}'
+        values: "46x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp2"}'
+        values: "78x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp3"}'
+        values: "61x60"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: RelayAgentHostApuHot
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: "proxmox-node"
+              instance: "192.168.0.4:9100"
+            exp_annotations:
+              summary: "ai-node3: the APU averaged 95.5 C over 5 minutes"
+              description: "The 5-minute average of the APU temperature on ai-node3 (192.168.0.4:9100), the higher of the EC's and Tctl's, is at or above 95 C, the limit at which the Relay agent VM work there stops. A running image-build or probe Job powers its VM off by itself and records the stop; if none is running, power off the Relay agent VMs on that host. Then look at the fans and the load: docs/runbooks/node-maintenance.md \"EC fan curve\"."
+  - interval: 30s
+    name: a CPU fan at 100 % fires after 5m and not after the 3 minutes the governor holds a peak
+    input_series:
+      - series: 'node_uname_info{job="proxmox-node", instance="192.168.0.4:9100", nodename="ai-node3", release="7.0.2-6-pve"}'
+        values: "1x60"
+      - series: 'node_hwmon_chip_names{job="proxmox-node", instance="192.168.0.4:9100", chip="pci0000:00_0000:00_18_3", chip_name="k10temp"}'
+        values: "1x60"
+      - series: 'node_hwmon_chip_names{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", chip_name="nvme"}'
+        values: "1x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="pci0000:00_0000:00_18_3", sensor="temp1"}'
+        values: "84x60"
+      - series: 'ec_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "83x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="1"}'
+        values: "2x9 5x6 2x9 5x30"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="2"}'
+        values: "2x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="3"}'
+        values: "5x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp1"}'
+        values: "46x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp2"}'
+        values: "78x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp3"}'
+        values: "61x60"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: RelayAgentHostCpuFansFull
+        exp_alerts: []
+      - eval_time: 18m
+        alertname: RelayAgentHostCpuFansFull
+        exp_alerts: []
+      - eval_time: 18m30s
+        alertname: RelayAgentHostCpuFansFull
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: "proxmox-node"
+              instance: "192.168.0.4:9100"
+              fan: "1"
+            exp_annotations:
+              summary: "ai-node3: CPU fan 1 at 100 % for 5 minutes"
+              description: "CPU fan 1 on ai-node3 (192.168.0.4:9100) has been at level 5 (100 %) for 5m, longer than the governor holds it after a short peak, so the heat lasts. This is a limit at which the Relay agent VM work there stops. A running image-build or probe Job powers its VM off by itself and records the stop; if none is running, power off the Relay agent VMs on that host. Runbook: docs/runbooks/node-maintenance.md \"EC fan curve\"."
+  - interval: 30s
+    name: an NVMe sensor at 90 C fires at once, whichever sensor it is
+    input_series:
+      - series: 'node_uname_info{job="proxmox-node", instance="192.168.0.4:9100", nodename="ai-node3", release="7.0.2-6-pve"}'
+        values: "1x60"
+      - series: 'node_hwmon_chip_names{job="proxmox-node", instance="192.168.0.4:9100", chip="pci0000:00_0000:00_18_3", chip_name="k10temp"}'
+        values: "1x60"
+      - series: 'node_hwmon_chip_names{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", chip_name="nvme"}'
+        values: "1x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="pci0000:00_0000:00_18_3", sensor="temp1"}'
+        values: "84x60"
+      - series: 'ec_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "83x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="1"}'
+        values: "2x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="2"}'
+        values: "2x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="3"}'
+        values: "5x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp1"}'
+        values: "46x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp2"}'
+        values: "78x20 90x2 78x30"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp3"}'
+        values: "61x40 93x2 61x10"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: RelayAgentHostNvmeSensorHot
+        exp_alerts: []
+      - eval_time: 10m30s
+        alertname: RelayAgentHostNvmeSensorHot
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: "proxmox-node"
+              instance: "192.168.0.4:9100"
+              chip: "nvme_nvme0"
+              sensor: "temp2"
+            exp_annotations:
+              summary: "ai-node3: NVMe sensor temp2 at 90 C"
+              description: "Sensor temp2 of nvme_nvme0 on ai-node3 (192.168.0.4:9100) read 90 C or more (temp1 is the composite, temp2 the controller). This is a limit at which the Relay agent VM work there stops: a running image-build or probe Job powers its VM off by itself and records the stop. The drive's own write load can reach it without any Relay VM; ProxmoxNvmeTemperatureHigh says when it lasts. Dashboard: Local Drives."
+      - eval_time: 13m
+        alertname: RelayAgentHostNvmeSensorHot
+        exp_alerts: []
+      - eval_time: 20m30s
+        alertname: RelayAgentHostNvmeSensorHot
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: "proxmox-node"
+              instance: "192.168.0.4:9100"
+              chip: "nvme_nvme0"
+              sensor: "temp3"
+            exp_annotations:
+              summary: "ai-node3: NVMe sensor temp3 at 93 C"
+              description: "Sensor temp3 of nvme_nvme0 on ai-node3 (192.168.0.4:9100) read 90 C or more (temp1 is the composite, temp2 the controller). This is a limit at which the Relay agent VM work there stops: a running image-build or probe Job powers its VM off by itself and records the stop. The drive's own write load can reach it without any Relay VM; ProxmoxNvmeTemperatureHigh says when it lasts. Dashboard: Local Drives."
+  - interval: 30s
+    name: the NVMe composite above 86 C fires after 5m
+    input_series:
+      - series: 'node_uname_info{job="proxmox-node", instance="192.168.0.4:9100", nodename="ai-node3", release="7.0.2-6-pve"}'
+        values: "1x60"
+      - series: 'node_hwmon_chip_names{job="proxmox-node", instance="192.168.0.4:9100", chip="pci0000:00_0000:00_18_3", chip_name="k10temp"}'
+        values: "1x60"
+      - series: 'node_hwmon_chip_names{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", chip_name="nvme"}'
+        values: "1x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="pci0000:00_0000:00_18_3", sensor="temp1"}'
+        values: "84x60"
+      - series: 'ec_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "83x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="1"}'
+        values: "2x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="2"}'
+        values: "2x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="3"}'
+        values: "5x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp1"}'
+        values: "46x9 87x40"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp2"}'
+        values: "78x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp3"}'
+        values: "61x60"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: RelayAgentHostNvmeCompositeHot
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: RelayAgentHostNvmeCompositeHot
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: "proxmox-node"
+              instance: "192.168.0.4:9100"
+              chip: "nvme_nvme0"
+              sensor: "temp1"
+            exp_annotations:
+              summary: "ai-node3: the NVMe composite temperature is at 87 C"
+              description: "The composite temperature of nvme_nvme0 on ai-node3 (192.168.0.4:9100) has been above 86 C, the drive's own warning threshold, for 5m; it throttles writes when hot, and every local guest disk of that host is on it. This is a limit at which the Relay agent VM work there stops. A running image-build or probe Job powers its VM off by itself and records the stop; if none is running, power off the Relay agent VMs on that host. Dashboard: Local Drives."
+  - interval: 30s
+    name: a composite that dips to 86 C starts its 5 minutes again
+    input_series:
+      - series: 'node_uname_info{job="proxmox-node", instance="192.168.0.4:9100", nodename="ai-node3", release="7.0.2-6-pve"}'
+        values: "1x60"
+      - series: 'node_hwmon_chip_names{job="proxmox-node", instance="192.168.0.4:9100", chip="pci0000:00_0000:00_18_3", chip_name="k10temp"}'
+        values: "1x60"
+      - series: 'node_hwmon_chip_names{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", chip_name="nvme"}'
+        values: "1x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="pci0000:00_0000:00_18_3", sensor="temp1"}'
+        values: "84x60"
+      - series: 'ec_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "83x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="1"}'
+        values: "2x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="2"}'
+        values: "2x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="3"}'
+        values: "5x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp1"}'
+        values: "87x8 86 87x8 86 87x8"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp2"}'
+        values: "78x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp3"}'
+        values: "61x60"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: RelayAgentHostNvmeCompositeHot
+        exp_alerts: []
+      - eval_time: 13m
+        alertname: RelayAgentHostNvmeCompositeHot
+        exp_alerts: []
+  - interval: 30s
+    name: without the EC temperature the gap is reported after 10m
+    input_series:
+      - series: 'node_uname_info{job="proxmox-node", instance="192.168.0.4:9100", nodename="ai-node3", release="7.0.2-6-pve"}'
+        values: "1x60"
+      - series: 'node_hwmon_chip_names{job="proxmox-node", instance="192.168.0.4:9100", chip="pci0000:00_0000:00_18_3", chip_name="k10temp"}'
+        values: "1x60"
+      - series: 'node_hwmon_chip_names{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", chip_name="nvme"}'
+        values: "1x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="pci0000:00_0000:00_18_3", sensor="temp1"}'
+        values: "84x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="1"}'
+        values: "2x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="2"}'
+        values: "2x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="3"}'
+        values: "5x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp1"}'
+        values: "46x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp2"}'
+        values: "78x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp3"}'
+        values: "61x60"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: RelayAgentHostHeatNotMeasured
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: RelayAgentHostHeatNotMeasured
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: "proxmox-node"
+              instance: "192.168.0.4:9100"
+              nodename: "ai-node3"
+            exp_annotations:
+              summary: "ai-node3: a temperature or fan reading the Relay agent VM work depends on is missing"
+              description: "For 10m at least one of these has not been there for ai-node3: ec_temp_celsius, ec_fan_level of fans 1 and 2, the k10temp chip, the NVMe composite and controller sensors, or the host itself. The heat alerts of this file cannot fire without them, and the Relay agent VM Jobs refuse to start a VM. Check the node_exporter target (job proxmox-node), then `systemctl status ec-fan-textfile.timer` and `ls /sys/class/ec_su_axb35 /sys/class/hwmon` on the host. Runbook: docs/runbooks/node-maintenance.md \"EC fan curve\"."
+  - interval: 30s
+    name: without the level of a CPU fan the gap is reported after 10m
+    input_series:
+      - series: 'node_uname_info{job="proxmox-node", instance="192.168.0.4:9100", nodename="ai-node3", release="7.0.2-6-pve"}'
+        values: "1x60"
+      - series: 'node_hwmon_chip_names{job="proxmox-node", instance="192.168.0.4:9100", chip="pci0000:00_0000:00_18_3", chip_name="k10temp"}'
+        values: "1x60"
+      - series: 'node_hwmon_chip_names{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", chip_name="nvme"}'
+        values: "1x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="pci0000:00_0000:00_18_3", sensor="temp1"}'
+        values: "84x60"
+      - series: 'ec_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "83x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="1"}'
+        values: "2x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="3"}'
+        values: "5x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp1"}'
+        values: "46x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp2"}'
+        values: "78x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp3"}'
+        values: "61x60"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: RelayAgentHostHeatNotMeasured
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: RelayAgentHostHeatNotMeasured
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: "proxmox-node"
+              instance: "192.168.0.4:9100"
+              nodename: "ai-node3"
+            exp_annotations:
+              summary: "ai-node3: a temperature or fan reading the Relay agent VM work depends on is missing"
+              description: "For 10m at least one of these has not been there for ai-node3: ec_temp_celsius, ec_fan_level of fans 1 and 2, the k10temp chip, the NVMe composite and controller sensors, or the host itself. The heat alerts of this file cannot fire without them, and the Relay agent VM Jobs refuse to start a VM. Check the node_exporter target (job proxmox-node), then `systemctl status ec-fan-textfile.timer` and `ls /sys/class/ec_su_axb35 /sys/class/hwmon` on the host. Runbook: docs/runbooks/node-maintenance.md \"EC fan curve\"."
+  - interval: 30s
+    name: without Tctl the gap is reported after 10m
+    input_series:
+      - series: 'node_uname_info{job="proxmox-node", instance="192.168.0.4:9100", nodename="ai-node3", release="7.0.2-6-pve"}'
+        values: "1x60"
+      - series: 'node_hwmon_chip_names{job="proxmox-node", instance="192.168.0.4:9100", chip="pci0000:00_0000:00_18_3", chip_name="k10temp"}'
+        values: "1x60"
+      - series: 'node_hwmon_chip_names{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", chip_name="nvme"}'
+        values: "1x60"
+      - series: 'ec_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "83x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="1"}'
+        values: "2x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="2"}'
+        values: "2x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="3"}'
+        values: "5x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp1"}'
+        values: "46x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp2"}'
+        values: "78x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp3"}'
+        values: "61x60"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: RelayAgentHostHeatNotMeasured
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: RelayAgentHostHeatNotMeasured
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: "proxmox-node"
+              instance: "192.168.0.4:9100"
+              nodename: "ai-node3"
+            exp_annotations:
+              summary: "ai-node3: a temperature or fan reading the Relay agent VM work depends on is missing"
+              description: "For 10m at least one of these has not been there for ai-node3: ec_temp_celsius, ec_fan_level of fans 1 and 2, the k10temp chip, the NVMe composite and controller sensors, or the host itself. The heat alerts of this file cannot fire without them, and the Relay agent VM Jobs refuse to start a VM. Check the node_exporter target (job proxmox-node), then `systemctl status ec-fan-textfile.timer` and `ls /sys/class/ec_su_axb35 /sys/class/hwmon` on the host. Runbook: docs/runbooks/node-maintenance.md \"EC fan curve\"."
+  - interval: 30s
+    name: without the NVMe composite the gap is reported after 10m, although temp3 answers
+    input_series:
+      - series: 'node_uname_info{job="proxmox-node", instance="192.168.0.4:9100", nodename="ai-node3", release="7.0.2-6-pve"}'
+        values: "1x60"
+      - series: 'node_hwmon_chip_names{job="proxmox-node", instance="192.168.0.4:9100", chip="pci0000:00_0000:00_18_3", chip_name="k10temp"}'
+        values: "1x60"
+      - series: 'node_hwmon_chip_names{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", chip_name="nvme"}'
+        values: "1x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="pci0000:00_0000:00_18_3", sensor="temp1"}'
+        values: "84x60"
+      - series: 'ec_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "83x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="1"}'
+        values: "2x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="2"}'
+        values: "2x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="3"}'
+        values: "5x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp2"}'
+        values: "78x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp3"}'
+        values: "76.85x60" # the reading that is stuck on ai-node3
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: RelayAgentHostHeatNotMeasured
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: RelayAgentHostHeatNotMeasured
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: "proxmox-node"
+              instance: "192.168.0.4:9100"
+              nodename: "ai-node3"
+            exp_annotations:
+              summary: "ai-node3: a temperature or fan reading the Relay agent VM work depends on is missing"
+              description: "For 10m at least one of these has not been there for ai-node3: ec_temp_celsius, ec_fan_level of fans 1 and 2, the k10temp chip, the NVMe composite and controller sensors, or the host itself. The heat alerts of this file cannot fire without them, and the Relay agent VM Jobs refuse to start a VM. Check the node_exporter target (job proxmox-node), then `systemctl status ec-fan-textfile.timer` and `ls /sys/class/ec_su_axb35 /sys/class/hwmon` on the host. Runbook: docs/runbooks/node-maintenance.md \"EC fan curve\"."
+  - interval: 30s
+    name: without the NVMe controller sensor the gap is reported after 10m, although temp3 answers
+    input_series:
+      - series: 'node_uname_info{job="proxmox-node", instance="192.168.0.4:9100", nodename="ai-node3", release="7.0.2-6-pve"}'
+        values: "1x60"
+      - series: 'node_hwmon_chip_names{job="proxmox-node", instance="192.168.0.4:9100", chip="pci0000:00_0000:00_18_3", chip_name="k10temp"}'
+        values: "1x60"
+      - series: 'node_hwmon_chip_names{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", chip_name="nvme"}'
+        values: "1x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="pci0000:00_0000:00_18_3", sensor="temp1"}'
+        values: "84x60"
+      - series: 'ec_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "83x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="1"}'
+        values: "2x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="2"}'
+        values: "2x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.4:9100", fan="3"}'
+        values: "5x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp1"}'
+        values: "46x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.4:9100", chip="nvme_nvme0", sensor="temp3"}'
+        values: "76.85x60" # the reading that is stuck on ai-node3
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: RelayAgentHostHeatNotMeasured
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: RelayAgentHostHeatNotMeasured
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: "proxmox-node"
+              instance: "192.168.0.4:9100"
+              nodename: "ai-node3"
+            exp_annotations:
+              summary: "ai-node3: a temperature or fan reading the Relay agent VM work depends on is missing"
+              description: "For 10m at least one of these has not been there for ai-node3: ec_temp_celsius, ec_fan_level of fans 1 and 2, the k10temp chip, the NVMe composite and controller sensors, or the host itself. The heat alerts of this file cannot fire without them, and the Relay agent VM Jobs refuse to start a VM. Check the node_exporter target (job proxmox-node), then `systemctl status ec-fan-textfile.timer` and `ls /sys/class/ec_su_axb35 /sys/class/hwmon` on the host. Runbook: docs/runbooks/node-maintenance.md \"EC fan curve\"."
+  - interval: 30s
+    name: without the host at all the gap is reported
+    input_series:
+      - series: 'node_uname_info{job="proxmox-node", instance="192.168.0.2:9100", nodename="ai-node1", release="7.0.2-6-pve"}'
+        values: "1x60"
+      - series: 'node_hwmon_chip_names{job="proxmox-node", instance="192.168.0.2:9100", chip="pci0000:00_0000:00_18_3", chip_name="k10temp"}'
+        values: "1x60"
+      - series: 'node_hwmon_chip_names{job="proxmox-node", instance="192.168.0.2:9100", chip="nvme_nvme0", chip_name="nvme"}'
+        values: "1x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.2:9100", chip="pci0000:00_0000:00_18_3", sensor="temp1"}'
+        values: "84x60"
+      - series: 'ec_temp_celsius{job="proxmox-node", instance="192.168.0.2:9100"}'
+        values: "83x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.2:9100", fan="1"}'
+        values: "2x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.2:9100", fan="2"}'
+        values: "2x60"
+      - series: 'ec_fan_level{job="proxmox-node", instance="192.168.0.2:9100", fan="3"}'
+        values: "5x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.2:9100", chip="nvme_nvme0", sensor="temp1"}'
+        values: "46x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.2:9100", chip="nvme_nvme0", sensor="temp2"}'
+        values: "78x60"
+      - series: 'node_hwmon_temp_celsius{job="proxmox-node", instance="192.168.0.2:9100", chip="nvme_nvme0", sensor="temp3"}'
+        values: "61x60"
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: RelayAgentHostHeatNotMeasured
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: "proxmox-node"
+              nodename: "ai-node3"
+            exp_annotations:
+              summary: "ai-node3: a temperature or fan reading the Relay agent VM work depends on is missing"
+              description: "For 10m at least one of these has not been there for ai-node3: ec_temp_celsius, ec_fan_level of fans 1 and 2, the k10temp chip, the NVMe composite and controller sensors, or the host itself. The heat alerts of this file cannot fire without them, and the Relay agent VM Jobs refuse to start a VM. Check the node_exporter target (job proxmox-node), then `systemctl status ec-fan-textfile.timer` and `ls /sys/class/ec_su_axb35 /sys/class/hwmon` on the host. Runbook: docs/runbooks/node-maintenance.md \"EC fan curve\"."
+  - interval: 30s
+    name: no data at all is a gap and not four quiet alerts
+    input_series:
+      - series: 'up{job="another"}'
+        values: "1x60"
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: RelayAgentHostApuHot
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: RelayAgentHostHeatNotMeasured
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: "proxmox-node"
+              nodename: "ai-node3"
+            exp_annotations:
+              summary: "ai-node3: a temperature or fan reading the Relay agent VM work depends on is missing"
+              description: "For 10m at least one of these has not been there for ai-node3: ec_temp_celsius, ec_fan_level of fans 1 and 2, the k10temp chip, the NVMe composite and controller sensors, or the host itself. The heat alerts of this file cannot fire without them, and the Relay agent VM Jobs refuse to start a VM. Check the node_exporter target (job proxmox-node), then `systemctl status ec-fan-textfile.timer` and `ls /sys/class/ec_su_axb35 /sys/class/hwmon` on the host. Runbook: docs/runbooks/node-maintenance.md \"EC fan curve\"."

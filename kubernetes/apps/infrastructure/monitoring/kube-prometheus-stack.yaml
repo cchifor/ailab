@@ -105,11 +105,12 @@ spec:
       # went to the one topic the phone subscribes to: 726 pushes in the 7 days to 12-15 (~104/day, max
       # 158), of which the phone list below accounts for 9. Now:
       #   ntfy      -> topic ailab-alerts, THE PHONE: every critical except DevWorkerDiskFilling, plus the
-      #                named warnings below. Repeats every 4h while firing.
+      #                named warnings below. Repeats every 4h while firing. Plus one info alert,
+      #                HostNetworkChange, which is a notice (2026-12-25, the estate operator's order).
       #   ntfy-low  -> topic ailab-alerts-low, everything else: the operators' stream, read in their
       #                sweeps (the iOS app cannot mute a topic, so the phone does not subscribe to it).
       #                Repeats every 24h.
-      #   "null"    -> the inhibition-only alerts and every severity=info alert.
+      #   "null"    -> the inhibition-only alerts and every other severity=info alert.
       # Nothing is hidden: Alertmanager, Grafana and Prometheus still show all of it.
       # Replayed over the same 7 days: phone 9 messages (1.3/day), low ~62/day.
       # VOLUME IS A DELIVERY CONSTRAINT, not just comfort: ntfy.yaml's upstream-base-url makes EVERY
@@ -129,6 +130,13 @@ spec:
             # time any namespace gained or lost an info alert, e.g. a CPUThrottlingHigh blip).
             - receiver: "null"
               matchers: ['alertname =~ "Watchdog|InfoInhibitor|CloudlabAsleep"']
+            # THE ONE INFO ALERT THAT IS DELIVERED: the notice before, and the report after, a change of a
+            # Proxmox host's network (host-network-change-rules.yaml, relay#1051). It has to stand before the
+            # route that drops info. One group per change and phase, so that a notice never waits for another
+            # change's group_interval: the change starts ten minutes after it. Repeats as the default, daily.
+            - receiver: ntfy
+              matchers: ['severity = "info"', 'alertname = "HostNetworkChange"']
+              group_by: ['alertname', 'change_id', 'phase']
             # info means "nothing to address" here (e.g. AiNodeNvmeWearHigh: the owner ruled on 2026-11-28
             # that the drives run to failure). InfoInhibitor only mutes info in namespaces with no warning,
             # so info in a busy namespace like `monitoring` still reached the phone every 4h (52 pushes/7d).
@@ -166,7 +174,9 @@ spec:
               matchers: ['severity = "warning"', 'alertname =~ "VLLMContentProbeMissing|SpecPulseProvisioningSignalMissing|NtfyUpstreamBudgetHigh"']
               repeat_interval: 4h
         # Setting inhibit_rules REPLACES the chart's default list (Helm merges maps, not lists), so the
-        # chart's four defaults are restated verbatim first; only the last rule is ours.
+        # chart's four defaults are restated first; only the last rule is ours. ONE difference from the chart:
+        # InfoInhibitor does not mute HostNetworkChange. It fires for every namespace with an info alert and no
+        # warning, so it would mute exactly the notice of a planned change on a quiet day.
         inhibit_rules:
           - source_matchers: ['severity = "critical"']
             target_matchers: ['severity =~ "warning|info"']
@@ -175,7 +185,7 @@ spec:
             target_matchers: ['severity = "info"']
             equal: [namespace, alertname]
           - source_matchers: ['alertname = "InfoInhibitor"']
-            target_matchers: ['severity = "info"']
+            target_matchers: ['severity = "info"', 'alertname != "HostNetworkChange"']
             equal: [namespace]
           - target_matchers: ['alertname = "InfoInhibitor"']
           # The generic TargetDown for cloudlab's scrape jobs while cloudlab is powered off or
@@ -468,8 +478,16 @@ spec:
       # The one Secret label exported: OpenBaoSecretNotExcludedFromBackup (openbao-backup-exclusion-rules.yaml)
       # reads it as kube_secret_labels{label_velero_io_exclude_from_backup}. Without this entry the alert
       # fires for every present OpenBao root-material Secret, so losing it is loud.
+      # The two ConfigMap labels: HostNetworkChange (host-network-change-rules.yaml) reads them as
+      # kube_configmap_labels{label_relay_agent_jobs_change_before|_after}, the change id of an SDN apply that the
+      # relay-agent change notice announces. The entry adds one series per ConfigMap of the cluster. Without it no
+      # SDN plan is ever offered for approval: the notice Job waits until Prometheus says the alert fires.
+      # image-state and image-release: what the VM image's ConfigMap says about its build (relay_agent_vm_job.py). The
+      # notice Job puts them into its report; without them no replacement of a failed build is ever proposed.
+      # r0-passed: the checksum of the record of a passed network probe. The gate of the first release reads it here.
       metricLabelsAllowlist:
         - secrets=[velero.io/exclude-from-backup]
+        - configmaps=[relay-agent-jobs/change-before,relay-agent-jobs/change-after,relay-agent-jobs/image-state,relay-agent-jobs/image-release,relay-agent-jobs/r0-passed]
       rbac:
         extraRules:
           - apiGroups: ["kustomize.toolkit.fluxcd.io"]
