@@ -99,6 +99,12 @@ class RegistryZotSyncAllowlistTest(unittest.TestCase):
         self.assertEqual(set(regs), {"https://quay.io", "https://mcr.microsoft.com", "https://registry.k8s.io",
                                      "https://ghcr.io", "https://mirror.gcr.io"})
 
+    def test_every_upstream_url_is_in_one_entry_only(self):
+        """test_other_upstreams_unchanged keys the entries by URL, so a second block for the same upstream (two PRs
+        each adding an https://ghcr.io entry, say) would be invisible there. One entry per URL, holding every name."""
+        urls = [u for r in self.parsed["extensions"]["sync"]["registries"] for u in r["urls"]]
+        self.assertEqual(sorted(u for u in set(urls) if urls.count(u) > 1), [])
+
     def test_agent_sandbox_is_not_a_local_namespace(self):
         self.assertNotIn("agent-sandbox", LOCAL_NAMESPACES)
 

@@ -278,7 +278,8 @@ for health. C5 is held: its ExternalSecret joins that unit in the unsuspend PR.
    that restart. It only turns a reload the same run cannot prove (`blocked`: a detached watch, a broken live config;
    or an htpasswd change it cannot prove) into that same restart instead of failing the play. So give the operator's
    10-minute notice before ANY `just registry` run after this merge, and run it as ADR 0050 did, `just registry -e
-   registry_zot_config_allow_restart=true`: pulls and pushes fail for about 43 s while zot rebuilds its metaDB.
+   registry_zot_config_allow_restart=true` (after #2693's recipe change: today's `registry` recipe takes no
+   arguments): pulls and pushes fail for about 43 s while zot rebuilds its metaDB.
    #2685's change (`accessControl` only, a reload on its own) goes in that run if it is merged by then: the
    combined change is one restart, which applies both. Then check the pinned digest answers 200 through the mirror:
    `curl -sSI -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json'
