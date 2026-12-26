@@ -91,22 +91,22 @@ VAULT_ROLE = "workbricks-c1-image-signer"
 # The vault requests one run makes, measured with cosign 3.1.3 and PIN's publish_image.py against OpenBao 2.6 (a
 # token's num_uses read before and after each `sign`): 5 per unit (cosign sign: key read + sign; cosign attest: key
 # read + sign; publish_image's verify: key read), plus this script's two key reads and its revoke-self. Two units: 13,
-# the role's token_num_uses (security/openbao/workbricks-c1-provision-job.yaml). Re-measure when PIN moves.
+# the role's token_num_uses (security/openbao/workbricks-c1-provision-job.yaml). Re-measure when PIN moves: the
+# offline check (scripts/tests/test-workbricks-signer-offline.sh) fails when one unit's `sign` spends another count
+# (5 at PIN 1a04de24, 2026-12-26).
 USES_PER_UNIT = 5
 USES_FIXED = 3
 # The Workbricks code that signs: fetched at this commit and run only when its sha256 matches. A change is a reviewed
 # ailab change (and a re-measure of USES_PER_UNIT).
-# TODO(#754, before WIP comes off): PROVISIONAL. The commit and the sha256 are P1's head on the forge (workbricks
-# #754, feat/publish-image-signed-release, d5416aa3; #754 replaced #746); the unsuspend PR swaps the commit for #754's
-# merge commit on main once that merges and RE-READS publish_image.py's sha256 there (docs/runbooks/workbricks-cell.md,
-# unsuspend condition 1). Do not unsuspend on this value.
+# The commit is P1's merge on main (workbricks #754, which replaced #746: 1a04de24), the sha256 publish_image.py's
+# there (docs/runbooks/workbricks-cell.md, unsuspend condition 1).
 # publish_image.py is the only file: since #754 its `sign` runs only isolated (sys.flags.isolated) and imports nothing
 # from the repository (scripts/guards joins the import path only where a Dockerfile is read, which `sign` never
 # does), so the signer fetches no other module and nothing beside the script is on the import path.
 PIN = {
-    "commit": "d5416aa304d889a9632dd86ba74ccaf0f4a83c70",  # TODO(#754): #754's merge commit
+    "commit": "1a04de244ff8bc606a3b29d1420090188b7d5c59",
     "files": {
-        "scripts/publish_image.py": "a3d25e2028aad077e47af85edd3837ef9f4e1c169d3e9f94137c44508aac0d05",  # TODO(#754)
+        "scripts/publish_image.py": "a3d25e2028aad077e47af85edd3837ef9f4e1c169d3e9f94137c44508aac0d05",
     },
 }
 PREDICATE_TYPE = "urn:workbricks:build-manifest:v1"

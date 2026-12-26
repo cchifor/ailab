@@ -718,6 +718,21 @@ class OfflineScript(unittest.TestCase):
         self.assertIn("LAB=wb-offline-lab-$X NET=wb-offline-net-$X FW=wb-offline-fw-$X BAOC=wb-offline-bao-$X "
                       "ZOTC=wb-offline-zot-$X\n", text)
 
+    def test_it_signs_as_754s_sign_needs_and_counts_the_vault_uses(self):
+        """The offline check (runbook condition 6) feeds Workbricks #754's `sign` what a release gives it (a labelled
+        image, its canonical manifest, PUBLISH_REGISTRY), through a token of the role's own policy, and fails unless
+        one unit's sign spends signer.py's USES_PER_UNIT and the label, canonical-form and registry refusals spend
+        none."""
+        text = (ROOT / "scripts/tests/test-workbricks-signer-offline.sh").read_text(encoding="utf-8")
+        self.assertIn("open('$D/uses', 'w').write(str(m.USES_PER_UNIT))", text)
+        self.assertIn('if [ "$SIGN_USES" = "$(cat "$D/uses")" ]; then', text)
+        self.assertIn("workbricks-c1-provision-job.yaml", text)
+        self.assertIn('-policy=workbricks-c1-image-signer -no-default-policy', text)
+        self.assertIn('-e PUBLISH_REGISTRY="${REGISTRY_FOR_SIGN:-127.0.0.1:5000/workbricks}"', text)
+        self.assertIn('"config": {"Labels": {"org.workbricks.build-manifest": label}}', text)
+        self.assertEqual(len(re.findall(r"^\s*(?:\S+=\S+ \\\n\s*)?step refusal ", text, re.M)), 3)
+        self.assertIn('[ "${c[0]}${c[2]}${c[3]}$v6$USED" = 00000 ]', text)
+
 
 class Manifests(unittest.TestCase):
     docs = rendered()

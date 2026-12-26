@@ -306,13 +306,12 @@ for health. C5's ExternalSecret joined that unit in the unsuspend PR.
 hold. Re-suspend it (`suspend: true`, a reviewed change) if one stops holding:**
 
 1. Workbricks P1 (the `publish_image.py` build-push/sign split, workbricks#754, which replaced #746) and
-   `release.yml` are on main. The unsuspend PR re-pins `signer.py`'s `PIN` to #754's merge commit, with
-   `publish_image.py`'s sha256 at that commit. It is the only file pinned: since #754, `sign` imports no repository
-   module and runs only isolated (`python3 -I <script>`, the signer's command line). Until #754 merges, `PIN` names
-   #754's head on the forge (`d5416aa3`), marked TODO, where a reviewer can check the sha256; P1's `sign` subcommand
-   signs in cosign's legacy format (`LEGACY_FORMAT`), which admission needs, and requires `PUBLISH_REGISTRY` (the
-   CronJob and `signer.py` both name `registry.chifor.me/workbricks`). When the pinned code changes, measure the
-   vault requests per unit again (`USES_PER_UNIT`).
+   `release.yml` are on main. `signer.py`'s `PIN` names #754's merge commit on main (`1a04de24`, merged
+   2026-12-26), with `publish_image.py`'s sha256 at that commit. It is the only file pinned: since #754, `sign`
+   imports no repository module and runs only isolated (`python3 -I <script>`, the signer's command line). P1's
+   `sign` subcommand signs in cosign's legacy format (`LEGACY_FORMAT`), which admission needs, and requires
+   `PUBLISH_REGISTRY` (the CronJob and `signer.py` both name `registry.chifor.me/workbricks`). When the pinned code
+   changes, measure the vault requests per unit again (`USES_PER_UNIT`; condition 6's check measures them).
 2. The cell's ImageValidatingPolicy (PR ii) is live and refused an unsigned image.
 3. A `just registry` run has applied the `ghcr.io` sync entry (`sigstore/cosign/cosign` only), so the init
    container's image comes through the mirror. **Since #2688 merged (2026-12-26), the NEXT `just registry` run
@@ -340,8 +339,12 @@ hold. Re-suspend it (`suspend: true`, a reviewed change) if one stops holding:**
    `WB_OFFLINE_SUBNET` to a free 10.251.x.0/24). The policy lets the pod reach DNS, OpenBao, the forge and the
    registry only, so a cosign call that fetched the Sigstore TUF root, Rekor or Fulcio would hang to its timeout and
    nothing would be signed. The check runs PIN's `publish_image.py sign` and `signer.py`'s verifies with every other
-   packet dropped, and fails on any DNS query or dropped packet. It passed on 2026-12-25 for PIN `56be2cb1` and
-   cosign v3.1.3 (`3b1a2e27`).
+   packet dropped, and fails on any DNS query or dropped packet. It signs what release.yml's build pushes since #754:
+   an image whose config label `org.workbricks.build-manifest` is the hash of its canonical build manifest, with
+   `PUBLISH_REGISTRY` set, through a token of the signer role's policy (read from the provision Job). That `sign`
+   must spend exactly `USES_PER_UNIT` vault uses, and three refusals must cost none: a manifest the label does not
+   name, one not in its canonical form, and a `PUBLISH_REGISTRY` that is not the image's. It passed on 2026-12-26
+   for PIN `1a04de24` and cosign v3.1.3 (`3b1a2e27`): one unit's `sign` spent 5 uses, `USES_PER_UNIT`.
 7. One end-to-end sign and one more signer pass, with egress limited to this NetworkPolicy's destinations
    (`signer-network-policy.yaml`: DNS, OpenBao, the forge, the registry) and nothing else, at the `PIN` and images
    being unsuspended: `signer.py` itself, not only cosign, lists the forge, reads the registry, logs in to the vault,
