@@ -230,6 +230,11 @@ class DeniedAddresses(unittest.TestCase):
                     'corosync_link_networks: ["198.51.100.0/24"]\nmigration_networks: ["198.51.100.0/24", "203.0.113.0/24"]\n',
                     encoding="utf-8")
                 found = agent_pins._reported_links()
+                for bad in ('""', "null", '"198.51.100.0/24"', "{}"):
+                    agent_pins.HOST_FACTS.write_text(
+                        f"corosync_link_networks: {bad}\nmigration_networks: []\n", encoding="utf-8")
+                    with self.subTest(value=bad), self.assertRaisesRegex(ValueError, "corosync_link_networks must be a list"):
+                        agent_pins._reported_links()
             finally:
                 agent_pins.HOST_FACTS = saved
         self.assertEqual(sorted(found), ["198.51.100.0/24", "203.0.113.0/24"])

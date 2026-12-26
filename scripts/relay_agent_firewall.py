@@ -823,6 +823,7 @@ def load_inputs(path=INPUTS, facts_path=HOST_FACTS):
 
 def compile_committed() -> dict:
     """The model from the committed pin table, inputs and stage. The pin table is read in its complete form."""
+    inputs = load_inputs()  # first: it refuses a wrong host-facts.yaml, which the reader of the pin table stops at
     pins = _agent_pins()
     try:
         table = pins.load(complete=True)
@@ -830,7 +831,7 @@ def compile_committed() -> dict:
         raise FirewallError([f"pin table: {line}" for line in exc.errors]) from exc
     nodes = pins.pve_nodes(pins.load_yaml(pins.INVENTORY))
     allows = {node: pins.group_allows(table, node) for node in nodes}
-    return build_model(load_stage(), load_inputs(), nodes, allows)
+    return build_model(load_stage(), inputs, nodes, allows)
 
 
 def committed_hosts() -> tuple[list[str], dict]:
@@ -909,12 +910,16 @@ def main(argv=None) -> int:
 
     try:
         if args.cmd == "hash":
+            expected = None if args.expect is None else args.expect.strip().lower()
+            if expected is not None and not re.fullmatch(r"[0-9a-f]{64}", expected):
+                raise FirewallError([f"--expect must be a sha256 of 64 hexadecimal characters, got {expected!r}. An empty "
+                                     "one means that the file with the hash is not there; nothing was compared"])
             text = (sys.stdin.read() if args.cluster_fw == "-"
                     else pathlib.Path(args.cluster_fw).read_text(encoding="utf-8"))
             found = hash_cluster_fw(text)
             print(found)
-            if args.expect and found != args.expect.strip().lower():
-                print(f"MISMATCH: expected {args.expect.strip().lower()}", file=sys.stderr)
+            if expected is not None and found != expected:
+                print(f"MISMATCH: expected {expected}", file=sys.stderr)
                 return 1
             return 0
         if args.cmd == "check":

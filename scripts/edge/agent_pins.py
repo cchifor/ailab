@@ -133,8 +133,11 @@ DENIED_NETWORKS = {
 
 def _reported_links() -> dict[str, str]:
     facts = load_yaml(HOST_FACTS)
-    out = {net: "migration network, reported by the hosts" for net in facts["migration_networks"]}
-    out.update({net: "corosync ring, reported by the hosts" for net in facts["corosync_link_networks"]})
+    out = {}
+    for key, name in (("migration_networks", "migration network"), ("corosync_link_networks", "corosync ring")):
+        if not isinstance(facts[key], list):  # an empty text would read as "no networks"
+            raise ValueError(f"{HOST_FACTS.name}: {key} must be a list of networks")
+        out.update({net: f"{name}, reported by the hosts" for net in facts[key]})
     return out
 
 

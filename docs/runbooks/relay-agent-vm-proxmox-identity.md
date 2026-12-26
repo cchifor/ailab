@@ -59,8 +59,8 @@ Two decisions of the first draft are settled by the release plan for the first v
 keys: enrolment is the delivered secret (O12), written through the guest agent's file write, and
 the template owns the NIC (O13), so no runtime token holds `VM.Config.Network`.
 
-The validator refuses: a band inside 4000-6999 (every guest of ailab and cloudlab is there, see
-`CLAUDE.md`, Inventory); bands or the `next-id` range that overlap; a template VMID inside a band;
+The validator refuses: a band or a `next-id` range that touches 4000-6999 (every guest of ailab and cloudlab
+is there, see `CLAUDE.md`, Inventory); bands or the `next-id` range that overlap; a template VMID inside a band;
 the template in the agent pool; an ACL path or a privilege outside the forms it lists for that
 token; propagation anywhere but `/sdn` for the SDN token and the zone path for the VM token.
 

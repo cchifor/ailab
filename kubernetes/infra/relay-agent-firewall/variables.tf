@@ -12,6 +12,17 @@
 variable "pve_endpoint" {
   description = "Proxmox API endpoint: https://<the LAN address of a Proxmox host>:8006/, the address its certificate names. Owner or operator supplies it (OA1 decides where the apply runs)."
   type        = string
+
+  # The `ansible_host` of each host of `pve_nodes` in inventory/hosts.yml, and nothing else: the provider sends its
+  # credential to this address. A test holds the list equal to the inventory.
+  validation {
+    condition = contains([
+      "https://192.168.0.2:8006/",
+      "https://192.168.0.3:8006/",
+      "https://192.168.0.4:8006/",
+    ], var.pve_endpoint)
+    error_message = "pve_endpoint must be https://<ansible_host of a Proxmox host in inventory/hosts.yml>:8006/, written exactly like this."
+  }
 }
 
 variable "pve_api_token" {

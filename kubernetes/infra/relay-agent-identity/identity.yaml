@@ -18,8 +18,8 @@
 # scripts/tests/test_relay_agent_identity.py (CI: script-tests):
 #   - `check` accepts nulls; `check --complete` and `plan` refuse any null, and refuse while the node's row of
 #     kubernetes/infra/relay-agent-sdn/vnets.yaml has no zone or VNet (the SDN.Use paths name them);
-#   - a VMID band lies outside 4000-6999 (every existing guest of ailab and cloudlab), the two bands and the
-#     next-id range are pairwise disjoint, and the template VMID is in none of them;
+#   - the two VMID bands and the next-id range lie outside 4000-6999 (every existing guest of ailab and cloudlab)
+#     and are pairwise disjoint, and the template VMID is in none of them;
 #   - the template is a member of the build pool, never of the agent pool: the runtime provider tokens hold
 #     VM.Allocate on the agent pool, which is the right to delete a member;
 #   - one token per user, privilege-separated; the bootstrap sets every ACL row for the user AND for its

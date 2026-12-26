@@ -426,6 +426,21 @@ class Hash(unittest.TestCase):
             self.assertIn("MISMATCH", err.getvalue())
             self.assertIn("REFUSED", err.getvalue())
 
+    def test_a_hash_that_is_none_is_refused_and_not_left_out(self):
+        # The runbook takes it from a file: `--expect "$(cat <the file>)"` is empty when the file is not there.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cluster.fw"
+            path.write_text(self.text, encoding="utf-8")
+            for given in ("", "  \n", self.model["hash"][:63], self.model["hash"] + "0", "g" * 64):
+                out, err = io.StringIO(), io.StringIO()
+                with self.subTest(expect=given), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    self.assertEqual(fw.main(["hash", "--cluster-fw", str(path), "--expect", given]), 1)
+                    self.assertIn("REFUSED: --expect", err.getvalue())
+                    self.assertEqual(out.getvalue(), "", "a hash was printed as if it had been compared")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    fw.main(["hash", "--cluster-fw", str(path), "--expect", f" {self.model['hash'].upper()}\n"]), 0)
+
     def test_the_host_path_needs_the_standard_library_only(self):
         tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
         top = set()
@@ -746,6 +761,14 @@ class ModuleFiles(unittest.TestCase):
         self.assertEqual(found, {"providers.tf": [["insecure", "=", "false"]]})
         self.assertNotIn("insecure", json.dumps(fixture_model()["tfvars"]))
 
+    def test_the_endpoint_can_only_be_a_proxmox_host_of_the_inventory(self):
+        hosts = pins.load_yaml(pins.INVENTORY)["all"]["children"]["pve_nodes"]["hosts"]
+        block = re.search(r'(?ms)^variable "pve_endpoint" \{\n(.*?)^\}', self.variables).group(1)
+        listed = re.search(r"(?s)condition = contains\(\[(.*?)\], var\.pve_endpoint\)\n", block)
+        self.assertIsNotNone(listed, "pve_endpoint has no list of the endpoints it accepts")
+        self.assertEqual(re.findall(r'"([^"]*)"', listed.group(1)),
+                         [f"https://{hosts[name]['ansible_host']}:8006/" for name in sorted(hosts)])
+
     def test_resources(self):
         kinds = re.findall(r'^resource "([a-z_]+)" "([a-z_]+)"', self.main, re.M)
         self.assertEqual(sorted(kinds), [
@@ -770,11 +793,14 @@ class TofuWithTheCa(unittest.TestCase):
     """tofu.sh, in a scratch tree, with a stand-in `tofu` first on PATH: it records what it was started with."""
 
     CERTIFICATE = "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n"  # the form, not a certificate
-    # Of the environment it records the names of the provider's variables and the value of SSL_CERT_DIR, nothing else.
+    # Of the environment it records the names of the provider's variables and the values of SSL_CERT_FILE and
+    # SSL_CERT_DIR, nothing else.
     STAND_IN = """#!/bin/sh
 { printf 'arg %s\\n' "$@"
-  env | sed -n -e 's/^\\(P[A-Z]*_VE_[A-Z0-9_]*\\)=.*/env \\1/p' -e 's/^SSL_CERT_DIR=/env &/p'
-  cat "$SSL_CERT_DIR"/*; } >"$RECORD"
+  env | sed -n -e 's/^\\(P[A-Z]*_VE_[A-Z0-9_]*\\)=.*/env \\1/p' -e 's/^SSL_CERT_DIR=/env &/p' \\
+    -e 's/^SSL_CERT_FILE=/env &/p'
+  ls "$SSL_CERT_DIR"
+  cat "$SSL_CERT_FILE"; } >"$RECORD"
 exit 7
 """
 
@@ -808,15 +834,20 @@ exit 7
     def test_it_trusts_the_reported_ca_and_drops_the_providers_own_variables(self):
         done = self.run_it(self.CERTIFICATE, "plan", "-var=a=b c", PROXMOX_VE_INSECURE="true", PM_VE_INSECURE="1",
                            PROXMOX_VE_ENDPOINT="https://192.0.2.9:8006/", SSL_CERT_DIR="/somewhere/else",
-                           NOT_OF_THIS_MODULE="a-marker")
+                           SSL_CERT_FILE="/somewhere/else.pem", NOT_OF_THIS_MODULE="a-marker")
         self.assertEqual(done.returncode, 7, done.stderr)  # tofu's own status: `plan -detailed-exitcode` uses it
         record = self.record.read_text(encoding="utf-8")
-        # The assertions below print the record when they fail, so it holds no value of the environment but one.
+        # The assertions below print the record when they fail, so it holds no value of the environment but two.
         self.assertFalse("a-marker" in record, "the stand-in records more of the environment than the test needs")
         self.assertEqual(re.findall(r"(?m)^arg (.*)$", record), [f"-chdir={self.module}", "plan", "-var=a=b c"])
         self.assertNotRegex(record, r"(?m)^env (PROXMOX|PM)_VE_")
-        self.assertTrue(record.endswith(self.CERTIFICATE), record)
-        trust = re.search(r"(?m)^env SSL_CERT_DIR=(.*)$", record).group(1)
+        # Both places, and nothing in them but the reported CA: with one of the two the machine's own CAs count too.
+        self.assertTrue(record.endswith("\npve-root-ca.pem\n" + self.CERTIFICATE), record)
+        named = dict(re.findall(r"(?m)^env (SSL_CERT_[A-Z]+)=(.*)$", record))
+        self.assertEqual(sorted(named), ["SSL_CERT_DIR", "SSL_CERT_FILE"])
+        trust = named["SSL_CERT_DIR"]
+        self.assertEqual(named["SSL_CERT_FILE"], f"{trust}/pve-root-ca.pem")
+        self.assertNotIn("/somewhere", record)
         self.assertFalse(Path(trust).exists(), "the directory of the run is gone after it")
 
     def test_without_a_reported_ca_nothing_is_run(self):

@@ -5,15 +5,16 @@
 #   bash kubernetes/infra/relay-agent-firewall/tofu.sh plan -var-file=generated/firewall.tfvars.json ...
 #
 # WHAT IT TRUSTS: `proxmox_ca_certificate` of ../relay-agent-identity/host-facts.yaml, the reviewed copy of the hosts'
-# CA, beside the public CAs of this machine. It writes the certificate into a directory of this one run and names it in
-# SSL_CERT_DIR, as the runners of the sibling modules do. Nothing is installed on the machine and nobody copies a
-# certificate. While no CA is reported, it runs nothing.
+# CA, and no other: not the public CAs of this machine either. It writes the certificate into a directory of this one run
+# and names it twice, in SSL_CERT_FILE and in SSL_CERT_DIR. With only one of the two set, OpenTofu and the provider read
+# the machine's own CAs from the other place. Nothing is installed on the machine and nobody copies a certificate.
+# While no CA is reported, it runs nothing. `tofu init` needs the public CAs (the registry) and does not go through here.
 #
 # WHAT IT TAKES AWAY: every PROXMOX_VE_* and PM_VE_* variable. The provider reads them for each setting that the
 # configuration does not give, and it takes `insecure = false` for "not given" (bpg/proxmox v0.127.0,
 # proxmoxtf/provider/provider.go). The files of this module are the whole configuration.
 #
-# LINUX ONLY: on other systems a program may ask the system's own certificate store and not read SSL_CERT_DIR.
+# LINUX ONLY: on other systems a program may ask the system's own certificate store and read neither variable.
 set -euo pipefail
 
 die() {
@@ -48,4 +49,4 @@ for name in $(compgen -e); do
   case $name in PROXMOX_VE_* | PM_VE_*) unset "$name" ;; esac
 done
 
-SSL_CERT_DIR="$trust" tofu -chdir="$module" "$@"
+SSL_CERT_FILE="$trust/pve-root-ca.pem" SSL_CERT_DIR="$trust" tofu -chdir="$module" "$@"

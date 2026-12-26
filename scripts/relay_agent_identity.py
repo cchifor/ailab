@@ -163,8 +163,8 @@ def _keys(value, allowed, where, errors):
     return set(value) == allowed
 
 
-def _band(value, where, errors, unset, *, estate=True):
-    """(lower, upper) when both are set and sound; None otherwise."""
+def _band(value, where, errors, unset):
+    """(lower, upper) when both are set, sound and outside the range of the estate's own guests; None otherwise."""
     if not _keys(value, BAND_KEYS, where, errors):
         return None
     lower, upper = value["lower"], value["upper"]
@@ -180,7 +180,7 @@ def _band(value, where, errors, unset, *, estate=True):
     if not VMID_MIN <= lower <= upper <= VMID_MAX:
         errors.append(f"{where}: needs {VMID_MIN} <= lower <= upper <= {VMID_MAX}, got {lower}-{upper}")
         return None
-    if estate and not (upper < ESTATE_VMIDS[0] or lower > ESTATE_VMIDS[1]):
+    if not (upper < ESTATE_VMIDS[0] or lower > ESTATE_VMIDS[1]):
         errors.append(
             f"{where}: {lower}-{upper} touches {ESTATE_VMIDS[0]}-{ESTATE_VMIDS[1]}, where every existing guest "
             "of ailab and cloudlab lives"
@@ -322,9 +322,8 @@ def validate(spec, nodes, *, complete=False, vnets=None) -> list[str]:
     template_vmid = None
     if _keys(spec["vmid"], VMID_KEYS, "vmid", errors):
         vmid = spec["vmid"]
-        for key in ("agent_band", "build_band"):
+        for key in ("agent_band", "build_band", "next_id"):
             bands[key] = _band(vmid[key], f"vmid.{key}", errors, unset)
-        bands["next_id"] = _band(vmid["next_id"], "vmid.next_id", errors, unset, estate=False)
         if vmid["template"] is None:
             unset.append("vmid.template")
         elif not _whole(vmid["template"]) or not VMID_MIN <= vmid["template"] <= VMID_MAX:

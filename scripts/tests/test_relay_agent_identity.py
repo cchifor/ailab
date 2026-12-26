@@ -240,6 +240,16 @@ class CompleteSample(unittest.TestCase):
             spec["vmid"]["agent_band"] = band
             one_error(self, spec, "touches 4000-6999")
 
+    def test_a_next_id_range_over_the_estate_range_is_refused(self):
+        for lower, upper in ((4000, 6999), (100, 4000), (6999, 9000), (5000, 5000), (100, 9000)):
+            with self.subTest(lower=lower, upper=upper):
+                spec = complete()
+                spec["vmid"]["next_id"] = {"lower": lower, "upper": upper}
+                one_error(self, spec, f"vmid.next_id: {lower}-{upper} touches 4000-6999")
+        spec = complete()
+        spec["vmid"]["next_id"] = {"lower": 100, "upper": 3999}
+        self.assertEqual(errors(spec), [])
+
     def test_overlapping_bands_are_refused(self):
         spec = complete()
         spec["vmid"]["build_band"] = {"lower": 100999, "upper": 101099}

@@ -99,15 +99,18 @@ CA. Its certificate is public and is `proxmox_ca_certificate` of
 the pull request ([relay-agent-automation.md](relay-agent-automation.md), "Host facts").
 
 The applying machine trusts that CA for one command at a time, and nobody installs or copies a
-certificate: `tofu.sh` writes the reviewed CA into a directory of the run and names it in `SSL_CERT_DIR`,
-as the runners of the sibling modules do. It refuses to run while the CA is not reported, and it removes
-the provider's own environment variables (`PROXMOX_VE_*`, `PM_VE_*`), which could say something else than
-the module. Run `plan`, `apply` and `destroy` through it and never with `tofu` alone.
+certificate: `tofu.sh` writes the reviewed CA into a directory of the run and names it in `SSL_CERT_FILE`
+and in `SSL_CERT_DIR`. Both, because with one of them the machine's own public CAs are still read from the
+other place: during these commands only the hosts' CA counts. `tofu.sh` refuses to run while the CA is not
+reported, and it removes the provider's own environment variables (`PROXMOX_VE_*`, `PM_VE_*`), which could
+say something else than the module. Run `plan`, `apply` and `destroy` through it and never with `tofu`
+alone. `tofu init` is the one command without it: it asks the registry, which has a public certificate.
 
 - It runs on **Linux** with `bash`, `tofu`, and `python3` with PyYAML. On a Windows machine that is its
-  WSL distribution: a Windows program may ask the Windows certificate store and not read `SSL_CERT_DIR`.
-- The endpoint is `https://<ansible_host of the node in inventory/hosts.yml>:8006/`. The certificate has to
-  name that address; an endpoint that it does not name is refused, and so is `http`.
+  WSL distribution: a Windows program may ask the Windows certificate store and read neither variable.
+- The endpoint is `https://<ansible_host of the node in inventory/hosts.yml>:8006/`, written exactly like
+  this. `variables.tf` refuses every other value, `http` too, before anything is sent. The certificate has to
+  name that address.
 - An `x509` error stops the command before the token is sent. The error says which check failed: the date
   (look at the clock of this machine too), the address, or the signer. An unknown signer means that the
   hosts' CA is not the one reported, or that something else answers. Find out which; if the hosts' CA was
