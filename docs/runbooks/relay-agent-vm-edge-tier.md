@@ -121,7 +121,10 @@ is never a maintenance-window bypass.
    change. A red or skipped runtime fixture is a stop: it is the only pre-merge proof that the proxy loads
    this configuration.
 3. The edge is healthy now, from the workstation: `just edge-smoke` ends `all passed`, and
-   `kubectl --context admin@ai -n edge get ds edge-proxy` shows every pod ready.
+   `kubectl --context admin@ai -n edge get ds edge-proxy` shows every pod ready. And
+   `kubectl --context admin@ai -n flux-system get kustomization infrastructure apps edge-proxy` shows `READY` `True` for all
+   three: Flux applies them in this order, so while one of the first two is not ready, neither this change nor its **revert** reaches
+   the proxy.
 4. Steps 1 and 2 are complete, with no row left "unresolved".
 5. No Relay window is open (`docs/runbooks/relay-e2e-window.md`), and no control-plane or QNAP
    maintenance is in progress.
@@ -193,9 +196,10 @@ host (`AgentTier.test_the_registry_as_committed`, and `test_agent_pins` once the
    announced: "the edge proxy rolls at HH:MM UTC; long calls through `192.168.0.51` may be cut once
    per proxy pod". A request in flight is given the proxy's 90 s grace period.
 2. Re-check preconditions 3 and 5 at HH:MM.
-3. On the pull request's head, from a clean checkout:
+3. On the pull request's head, from a clean checkout (the other commands pass on `main` too, so read the commit first):
 
    ```bash
+   git rev-parse HEAD                        # the head of the pull request
    python scripts/edge/render.py --check     # every generated file is the renderer's output
    python scripts/edge/agent_pins.py check   # the flagged hosts are the table's; only once the pin table is on main
    just edge-test                            # unit tests and the runtime fixture (needs docker)
@@ -211,9 +215,33 @@ host (`AgentTier.test_the_registry_as_committed`, and `test_agent_pins` once the
    kubectl --context admin@ai -n edge rollout status ds/edge-proxy --timeout=10m
    ```
 
-   The first has to print `main@sha1:` with the merge commit (or a later commit of `main`). **Only then does the second one count:**
-   before Flux has applied the merge, it reports the old state as complete. Then do "Live" in step 4, and write down the time
-   at which it held.
+   The first has to print `main@sha1:` with the merge commit, or with a later one: then
+   `git merge-base --is-ancestor <merge commit> <printed commit>` exits 0. **Only then does the second one count:** before that it reports the old state as complete.
+   Then do "Live" in step 4, and write down the time at which it held.
+
+**How long it takes:** about ten minutes from the merge (reckoned, not measured): Flux looks at `main` every minute, `infrastructure`
+and `apps` go first, and each proxy pod takes up to two minutes. A **revert** after a rollout that hangs takes up to ten minutes more,
+because Flux first waits for the hanging one to time out.
+
+### When the revision does not come
+
+Flux writes the applied revision only when every new pod is ready. So a rollout that hangs shows the **old** revision too. When the
+revision is not there 20 minutes after the merge (30 for a revert after a rollout that hangs), or a pod is not ready, the operator reads
+where it stands:
+
+```bash
+kubectl --context admin@ai -n flux-system get gitrepository flux-system
+kubectl --context admin@ai -n flux-system get kustomization infrastructure apps edge-proxy
+```
+
+| What it says | What it means | What to do |
+| --- | --- | --- |
+| The first command does not have the commit | It is not on the mirror yet, or Flux cannot read it. The proxy runs as before | Repair that way. A revert waits there too |
+| `edge-proxy`: a dependency is not ready, or its revision is not up to date | `infrastructure` or `apps` holds it back. The proxy runs as before | Repair that layer by a commit. A revert waits there too |
+| `edge-proxy`: the health check failed, or it still runs | The new configuration is there, and a pod does not become ready | The change: roll back. The revert: read the log of that pod |
+
+This is the operator's, for the revert and the closed tier too. Nobody deletes a pod, edits the DaemonSet or undoes the rollout by hand:
+Flux puts `main` back.
 
 Nothing else is applied. The DNS records do not change (only the two hashes in
 `dns-records.json` move, as on any registry edit), and no `lan_dns` flag changed, so neither
@@ -231,26 +259,47 @@ The change is live when these three hold, in this order:
 | Read | Proves |
 | --- | --- |
 | The applied revision of `edge-proxy` is the merge commit (step 3, first command) | Flux has applied this change |
-| `kubectl --context admin@ai -n edge rollout status ds/edge-proxy` is complete, and every pod is `3/3` ready with no new restart | The proxy loaded the configuration on every node |
-| The command below prints one line for **every** pod of `kubectl --context admin@ai -n edge get ds edge-proxy` (`DESIRED`), and each line ends with 5 | Every running pod has this Caddyfile (2 matcher lines and 3 `respond` lines) |
+| After it, `kubectl --context admin@ai -n edge rollout status ds/edge-proxy` is complete, and every pod is `3/3` ready with no new restart | The proxy loaded the configuration on every node |
+| The command below prints two lines for **every** pod of `kubectl --context admin@ai -n edge get ds edge-proxy` (`DESIRED`): **5 and 5** | Every running pod has this Caddyfile, with the tier and with the exclusion |
 
 ```bash
+# read-only. In Git Bash first: export MSYS_NO_PATHCONV=1
 for pod in $(kubectl --context admin@ai -n edge get pods -l app.kubernetes.io/name=edge-proxy -o name); do
-  echo "$pod $(kubectl --context admin@ai -n edge exec "$pod" -c caddy -- \
-    grep -c '@not_lan_or_agent\|@not_lan_or_cluster_or_agent' /etc/caddy/Caddyfile)"
+  for line in '_or_agent' '192\.168\.0\.5/32'; do
+    echo "$pod $line: $(kubectl --context admin@ai -n edge exec "$pod" -c caddy -- grep -c "$line" /etc/caddy/Caddyfile)"
+  done
 done
 ```
 
-`kubectl exec ds/edge-proxy` is not enough for the third read: it asks one pod only.
+The two numbers of a pod say which state it is in:
+
+| State | `_or_agent` (the agent tier) | `192.168.0.5/32` (the LAN tier without the three hosts) |
+| --- | --- | --- |
+| This change | 5 | 5 |
+| Before it, and after the revert | 0 | 0 |
+| The tier closed ("Close the tier") | 0 | 4 |
+
+These are the numbers of 2026-12-26. After another change of the registry, count them in `kubernetes/apps/apps/edge/proxy/Caddyfile` of the
+commit that Flux applied; every pod has to show the same two.
+
+No number at all is a failed read. With 0 `kubectl` also reports exit code 1; that is `grep` and no failure. `kubectl exec ds/edge-proxy` is
+not enough: it asks one pod only.
 
 ### Nothing else changed
+
+These reads look the same before the change; that is what they are for. **So they count only after "Live" held.**
 
 | Read | Proves |
 | --- | --- |
 | `just edge-smoke` from the workstation ends `all passed` | Nothing changed for the admin tier |
-| A CI run after the merge is green | Nothing changed for the LAN tier: the runners fetch from `git` through the edge |
-| `just edge-callers-audit` exits 0 | No in-cluster caller lost its path |
-| The firing alerts in Alertmanager, compared with before: no new alert | The proxy is healthy, and nothing on a host depended on the edge for the quorum, etcd or the storage |
+| A CI run that **started after "Live" held** is green | Nothing changed for the LAN tier: the runners fetch from `git` through the edge |
+| The query below, once before the merge and once 15 minutes after "Live": besides the three hosts, no source and no name is new | The edge refuses no device, runner or pod that it served before |
+| The firing alerts in Alertmanager, compared with before, at "Live" and again at the end of the window: no new alert | The proxy is healthy, and nothing on a host depended on the edge for the quorum, etcd or the storage |
+
+```logql
+sum by (request_remote_ip, request_host) (
+  count_over_time({namespace="edge", container="caddy"} | json | msg="handled request" | status="403" | size="0" [15m]))
+```
 
 ### Confirmation, from the edge's access log
 
@@ -272,13 +321,19 @@ kubectl --context admin@ai get --raw "/api/v1/namespaces/monitoring/services/lok
 The query also runs in Grafana, as in step 1. It asks Loki and not `kubectl logs`, which has only what the rotation of the node's log
 files left.
 
+The third column is the TLS version as a number: 772 is TLS 1.3 and 771 is TLS 1.2. "With a TLS version" means that a number is there. A
+request on port 80 has none, and the command prints `-`.
+
 | Row | It has to be |
 | --- | --- |
 | `relay`, `git`, `router`, with a TLS version | Served: the status is the service's own. A 403 can be the service's too; the edge's own refusal has `size` 0 in its line |
 | `edge-canary`, with a TLS version | 200 (a direct-mode host serves every source) |
 | Any other name, with a TLS version | 403. 404 only for a name that the edge does not have, or for the VIP by address |
 | Any name without a TLS version: port 80 | 403, for the three names too. 404 for a name that the edge does not have |
-| No row at all | No host asked the edge in that time. **Write that down; it is no failure.** The query itself is proven as in step 1, with `192.168.0.14` |
+| No row at all | No host asked the edge in that time. **Write that down; it is no failure,** as long as the same query with `192.168.0.14` has rows for `git` in the same window. Without those the log is missing, and "no row" says nothing |
+
+**What a row can show:** a served row looks the same without the change, and so does `edge-canary`. Only a 403 for another name, or on
+port 80, shows the new tier at work. Without such a row the log contradicts nothing and confirms nothing, and "Live" is the proof.
 
 Any other row says that the tier does not do what this page says: roll back. A 403 on a name that step 2 did not judge is a fetch that was
 missed: judge it there. Run the query of step 1 again after a day, a week and a month for the same reason.
@@ -295,18 +350,28 @@ the probe of R0.
 ## Abort and rollback
 
 **Abort before the merge** on any of: no OA3; an unresolved row in step 2; a
-red or skipped runtime fixture; the edge not healthy; a Relay window open.
+red or skipped runtime fixture; the edge, `infrastructure` or `apps` not healthy; a Relay window open.
 
-**Roll back after the merge** when "Live" in step 4 does not come to hold (a proxy pod does not become ready, or
-one has another Caddyfile), when the workstation or dev-worker smoke fails, when the access log has a row that
-step 4 does not allow, or when a host fetch that must work turned out to be cut:
+**Roll back after the merge** when one of these reads shows it:
+
+| Read | Roll back when |
+| --- | --- |
+| "Live" (step 4) | The revision is there and a pod does not show 5 and 5 |
+| "When the revision does not come" (step 3) | A pod does not become ready. Also when the change has not arrived by the end of the window: Flux then goes to the revert at once, and the proxy never gets the change at a time that nobody watches |
+| "Nothing else changed" (step 4) | The edge refuses the workstation, a CI runner or a pod that it served before, or does not answer them |
+| The access log (step 4) | It has a row that the table there does not allow, or a 403 for a fetch of a host that step 2 then finds to be needed now |
 
 1. Revert the merge commit as one commit (the registry, the Caddyfile, the site file and
    `dns-records.json` together), on a branch. Run `python scripts/edge/render.py --check` and
    `python -m unittest scripts.tests.test_edge_render` on it, and `scripts.tests.test_agent_pins` too once the pin table is on `main`.
 2. Merge it. Flux rolls the proxy back. No notice period is required for a rollback, but say so
    where the rollout was announced.
-3. Read back: `just edge-smoke` passes.
+3. Read back, in this order. **The rollback is complete when all three hold:**
+   - the two commands of step 3.5, with the **revert** commit: first its revision is applied, only then `rollout status` counts;
+   - the command of "Live" shows **0 and 0** for every pod;
+   - `just edge-smoke` passes. Alone it proves nothing here: from the workstation it looks the same before and after the revert.
+
+   Step 3 says how long it takes, and what the operator reads when the revert does not arrive.
 
 If the proxy is down and `git.chifor.me` with it, push the revert through a port-forward
 (`docs/runbooks/edge-ingress.md`, "When git.chifor.me is behind the broken proxy"). A DaemonSet
@@ -314,17 +379,24 @@ rollout that stalls on its first pod leaves the other pods serving the old confi
 `kubectl --context admin@ai -n edge rollout undo ds/edge-proxy` is **not** a fix, because Flux
 re-applies `main`; revert in git.
 
-**Once any agent VM exists, the full revert is no longer a rollback.** It would put `.2`-`.4` back
-in the LAN tier with agents behind them. From then on:
+### Close the tier
 
-- to take the agent tier away, **close** it: remove the three `agent_access` flags, set
-  `agent_sources: []`, **keep** the three `trusted_sources.exclude` lines, and render
-  (`python scripts/edge/render.py`). That fails closed: agents and hosts get 403 everywhere, except on a
-  direct-mode host. The generator, the unit tests and the runtime fixture are green in this state, and
-  so is `test_agent_pins` once the pin table is on `main`. The unit tests refuse everything between the
-  whole tier and the closed one, so take all of it away in one commit;
-- to give the hosts the LAN tier back, first stop every agent VM on every host, as S21c's rollback
-  rule already requires for the firewall.
+**Once any agent VM exists, the full revert is no longer a rollback.** It would put `.2`-`.4` back
+in the LAN tier with agents behind them. From then on, to take the agent tier away, **close** it:
+
+1. In one commit, on a branch: remove the three `agent_access` flags, set `agent_sources: []`, **keep** the three
+   `trusted_sources.exclude` lines, and render (`python scripts/edge/render.py`). The generator, the unit tests and the
+   runtime fixture are green in this state, and so is `test_agent_pins` once the pin table is on `main`. The unit tests
+   refuse everything between the whole tier and the closed one, so take all of it away in one commit.
+2. Merge it. That fails closed: agents and hosts get 403 everywhere, except on a direct-mode host.
+3. Read back, in this order. **The tier is closed when all three hold:** the two commands of step 3.5 with **this** commit; the command of
+   "Live" shows **0 and 4** for every pod; `just edge-smoke` passes. From then on the access log has a 403 for each request of
+   `.2`, `.3` and `.4`, for `relay`, `git` and `router` too, except on a direct-mode host.
+
+**Open it again:** revert that commit, merge, and read back in the same way: "Live" shows 5 and 5.
+
+**Give the hosts the LAN tier back:** first stop every agent VM on every host, as S21c's rollback rule already requires for the
+firewall. Only then take the exclusion away too, merge, and read back as for the revert: 0 and 0.
 
 Never apply half of the change the other way round (the tier without the exclusion): the
 generator refuses it with "is inside the LAN tier".
