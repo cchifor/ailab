@@ -468,17 +468,26 @@ else echo "CREATE FAILED: stop; do not run steps 2 and 3"; fi
 #    BEFORE anything is written, so a failed generation leaves the stored token as it was. It needs CREATED=1:
 #    step 1 sets it on the first run; for a rotation, set it by hand only once check 1 of "Reusing an existing
 #    reader account" (below) holds for the account.
-W="put -cas=0"   # the first run: creates the document and refuses to replace one
-# W=patch        # a rotation: replaces the token field only
-set +x; NEW8=
+W="put -cas=0"   # the first run: creates the document; OpenBao refuses it while any version of one exists
+# W=patch        # a document is there (a rotation, a reused or re-created account): replaces the token field only
+set +x; NEW8=; N=
+#    Would OpenBao take the token? Asked BEFORE it is minted: refused afterwards, it stays live with nobody using it.
+#    A deleted document (`bao kv delete`) takes neither: remove it whole first, with every version it kept
+#    (`bao kv metadata delete -mount=af workbricks/release/forge`), then use put -cas=0.
+D=$(bao kv metadata get -mount=af -format=json workbricks/release/forge 2>/dev/null | jq -r '.data
+  | .versions[.current_version | tostring] | if .deletion_time == "" and .destroyed == false then "live" else "deleted" end')
+[ -n "$D" ] || ! bao kv metadata get -mount=af workbricks/release/forge 2>&1 | grep -q '^No value found at ' || D=none
 [ "$CREATED" = 1 ] || { echo "ACCOUNT NOT CONFIRMED (CREATED is not 1): stop"; false; } &&
+case "$W/$D" in "put -cas=0/none" | patch/live) ;;
+  *) echo "NOTHING MINTED: W=$W does not fit the document (${D:-not readable})"; false ;; esac &&
+N="wbrr-$(date -u +%Y%m%d%H%M%S)" &&
 T=$(set -o pipefail; $K -n gitea exec "$GP" -c gitea -- gitea admin user generate-access-token --username "$U" \
-  --token-name "wbrr-$(date -u +%Y%m%d%H%M%S)" --scopes read:repository --raw 2>/dev/null | tr -d '\r\n'); rc=$?
+  --token-name "$N" --scopes read:repository --raw 2>/dev/null | tr -d '\r\n'); rc=$?
 if [ "$rc" -eq 0 ] && printf %s "$T" | grep -Eqx '[0-9a-f]{40}'; then
-  if printf %s "$T" | bao kv $W -mount=af workbricks/release/forge token=- >/dev/null; then NEW8=${T: -8}; echo stored
-  else echo "STORE FAILED: the stored token is unchanged; revoke the new wbrr-* token (step 4's list)"; fi
+  if printf %s "$T" | bao kv $W -mount=af workbricks/release/forge token=- >/dev/null; then NEW8=${T: -8}; N=; echo stored
+  else echo "STORE FAILED: the stored token is unchanged, and $N is live: run step 4, it revokes $N"; fi
 else
-  echo "GENERATE FAILED (rc=$rc): OpenBao untouched"
+  echo "GENERATE FAILED (rc=$rc): OpenBao untouched${N:+; run step 4, it revokes $N if it was made}"
 fi
 unset T
 bao kv get -mount=af -field=token workbricks/release/forge | grep -Eqx '[0-9a-f]{40}' && echo "a token is stored"
@@ -486,12 +495,15 @@ bao kv get -mount=af -field=token workbricks/release/forge | grep -Eqx '[0-9a-f]
 #    rotated (perhaps leaked) token stops working. Gitea lists and deletes a user's tokens only under BASIC
 #    auth by that user or an admin, plus the X-Gitea-OTP header with 2FA (a code lasts about 30 s: run the
 #    block at once). Every credential goes to curl on stdin (-H @-), never in its argv. Without NEW8 (step 3
-#    stored nothing in this shell) the revoke line does nothing.
+#    stored nothing in this shell) no other token is revoked. Run it after STORE FAILED or GENERATE FAILED too:
+#    it then revokes only $N, the token step 3 minted and did not store.
 API=https://git.chifor.me/api/v1; read -rp 'admin login: ' AU; read -rsp 'admin password: ' AP; echo; read -rp 'OTP (empty without 2FA): ' OTP
 hdr() { printf 'Authorization: Basic %s\n' "$(printf '%s:%s' "$AU" "$AP" | base64 -w0)"; [ -z "$OTP" ] || printf 'X-Gitea-OTP: %s\n' "$OTP"; }
-[ "${#NEW8}" -eq 8 ] && hdr | curl -sf -H @- "$API/users/$U/tokens" | jq -r --arg n "$NEW8" '.[] | select(.token_last_eight != $n) | .id' |
-  while read -r id; do hdr | curl -s -o /dev/null -w "revoke $id: %{http_code}\n" -X DELETE -H @- "$API/users/$U/tokens/$id"; done  # 204 each
-hdr | curl -sf -H @- "$API/users/$U/tokens" | jq -r --arg n "$NEW8" '[length, .[0].token_last_eight == $n] | @tsv'  # 1 true
+revoke() { hdr | curl -sf -H @- "$API/users/$U/tokens" | jq -r --arg n "$2" ".[] | select($1) | .id" |
+  while read -r id; do hdr | curl -s -o /dev/null -w "revoke $id: %{http_code}\n" -X DELETE -H @- "$API/users/$U/tokens/$id"; done; }  # 204 each
+[ "${#NEW8}" -eq 8 ] && revoke '.token_last_eight != $n' "$NEW8"
+[ -n "$N" ] && revoke '.name == $n' "$N"
+hdr | curl -sf -H @- "$API/users/$U/tokens" | jq -r --arg n "$NEW8" '[length, .[0].token_last_eight == $n] | @tsv'  # 1 true, once stored
 unset AP OTP
 V=$(bao kv metadata get -mount=af -format=json workbricks/release/forge | jq .data.current_version)
 if [ "${V:-0}" -gt 1 ]; then   # at version 1, V - 1 is 0, which reads the LATEST token
@@ -503,7 +515,7 @@ else echo "NO PREVIOUS TOKEN CHECKED (current version: ${V:-not read}): right af
 Check: `GET /api/v1/repos/cchifor/workbricks` with that token answers 200, `GET /api/v1/repos/cchifor/ailab`
 answers 404, and a `PATCH` of the repository answers 403. To retire it, and only once check 1 below holds for the
 account, delete the collaborator, the user (`gitea admin user delete --username workbricks-release-reader`) and the
-KV document.
+KV document (`bao kv metadata delete -mount=af workbricks/release/forge`; a plain `kv delete` keeps its versions).
 
 **Reusing an existing reader account** (step 1 said CREATE FAILED because the name exists). It may be somebody
 else's account. Until check 1 holds, change nothing on it: no grant, no token, no revoke, no delete.
@@ -517,4 +529,6 @@ else's account. Until check 1 holds, change nothing on it: no grant, no token, n
    owner can't account for (step 4's token list; revoke the rest).
 
 When both hold, set `CREATED=1` by hand in that shell and run steps 2 and 3. If check 1 holds but check 2 does not,
-the owner may delete the account, once they confirm that nothing else uses it, and start at step 1.
+the owner may delete the account, once they confirm that nothing else uses it, and start at step 1. Its tokens go with
+it, but the KV document stays. Either way, if a token is already stored, step 3 needs `W=patch`; with the wrong `W` it
+stops before it mints.

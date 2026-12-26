@@ -13,11 +13,16 @@
    controller-manager's root-ca-cert-publisher (creates and updates; the kind test runs both paths).
 5. The Workbricks provision Job's pod template carries its script's hash, so a script-only change re-creates the Job
    (its kustomize.toolkit.fluxcd.io/force annotation makes Flux delete and re-create it).
+6. The runbook's token steps for the signer's forge user (C6) mint a token only when OpenBao will take it, and revoke
+   one that was minted and not stored.
 """
 from __future__ import annotations
 
 import hashlib
+import os
 import re
+import subprocess
+import tempfile
 import unittest
 from functools import cache
 from pathlib import Path
@@ -29,6 +34,7 @@ APPS = ROOT / "kubernetes/apps"
 GUARDS = APPS / "infrastructure/workbricks-release/admission-guards.yaml"
 UNIT = APPS / "clusters/ai/workbricks-release.yaml"
 ADR = ROOT / "docs/decisions/0051-workbricks-image-signing-and-admission.md"
+RUNBOOK = ROOT / "docs/runbooks/workbricks-cell.md"
 PROVISION = APPS / "infrastructure/security/openbao/workbricks-c1-provision-job.yaml"
 FLUX = "system:serviceaccount:flux-system:kustomize-controller"
 FLUX_LABEL = "kustomize.toolkit.fluxcd.io/name"
@@ -304,6 +310,74 @@ class ProvisionScriptHashTest(unittest.TestCase):
         self.assertNotIn("checksum/provision-script", self.job["metadata"]["annotations"])
         volumes = {v["name"]: v for v in self.job["spec"]["template"]["spec"]["volumes"]}
         self.assertEqual(volumes["script"]["configMap"]["name"], self.configmap["metadata"]["name"])
+
+
+class ForgeReaderTokenTest(unittest.TestCase):
+    """The runbook's own steps 3 and 4 for C6, run in bash against fake kubectl, bao and curl. The fake bao answers as
+    the pinned OpenBao 2.6.2 does: `put -cas=0` writes only when no version of the document exists, a deleted one
+    included, and `patch` only over a live version."""
+
+    FAKES = {
+        "kubectl": """
+            for a; do [ "$p" = --token-name ] && echo "mint $a" >> log && echo "$a" > minted; p=$a; done
+            echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa11112222; exit "${MINT_RC:-0}" """,
+        "bao": """
+            case "$*" in
+            "kv metadata get"*) case $DOC in
+              none) echo "No value found at af/metadata/workbricks/release/forge" >&2; exit 2;;
+              unreadable) echo "Error making API request." >&2; exit 2;; esac
+              [ $DOC = live ] || gone=2026-12-26T10:17:32Z
+              echo '{"data":{"current_version":2,"versions":{"1":{"deletion_time":"","destroyed":false},
+                "2":{"deletion_time":"'$gone'","destroyed":false}}}}';;
+            "kv put"*|"kv patch"*) cat >/dev/null
+              case "$STORE/$DOC/$*" in up/none/"kv put -cas=0 "*|up/live/"kv patch "*) echo store >> log;; *) exit 2;; esac;;
+            esac""",
+        "curl": """
+            cat >/dev/null; for url; do :; done
+            case "$*" in *"-X DELETE"*) echo "revoke ${url##*/}" >> log;;
+            */tokens) echo '[{"id":3,"name":"wbrr-old","token_last_eight":"deadbeef"},
+              {"id":7,"name":"'$(cat minted 2>/dev/null)'","token_last_eight":"11112222"}]';; esac""",
+    }
+
+    def steps(self, w: str, doc: str, created: str = "1", **env: str) -> tuple[list[str], str]:
+        """What steps 3 and 4 did (mint, store, revoke <id>) and what they printed."""
+        section = RUNBOOK.read_text(encoding="utf-8").split("## ADR 0051: the signer's forge user (C6)")[1]
+        block = section.split("```bash\n")[1].split("```")[0]
+        block = block[block.index("# 3. Its token"):]
+        if w == "patch":
+            self.assertEqual(block.count("\n# W=patch "), 1)
+            block = block.replace("\n# W=patch ", "\nW=patch ")
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, body in self.FAKES.items():
+                (Path(tmp) / name).write_text("#!/bin/bash\n" + body + "\n", encoding="utf-8")
+                (Path(tmp) / name).chmod(0o755)
+            r = subprocess.run(["bash", "-c", f"U=workbricks-release-reader; K=kubectl; GP=g; CREATED={created}\n{block}"],
+                               input="admin\npw\n\n", capture_output=True, text=True, cwd=tmp, timeout=60,
+                               env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "DOC": doc, "STORE": "up", **env})
+            log = Path(tmp) / "log"
+            return [re.sub(r"^mint wbrr-\d{14}$", "mint", line)
+                    for line in (log.read_text().splitlines() if log.exists() else [])], r.stdout + r.stderr
+
+    def test_a_token_is_minted_only_when_openbao_will_take_it(self):
+        for w, doc in (("put", "none"), ("patch", "live")):
+            with self.subTest(w=w, doc=doc):
+                did, out = self.steps(w, doc)
+                self.assertEqual(did, ["mint", "store", "revoke 3"], out)
+        for w, doc in (("put", "live"), ("put", "deleted"), ("put", "unreadable"),
+                       ("patch", "none"), ("patch", "deleted"), ("patch", "unreadable")):
+            with self.subTest(w=w, doc=doc):
+                did, out = self.steps(w, doc)
+                self.assertEqual(did, [], out)
+                self.assertIn("NOTHING MINTED", out)
+        self.assertEqual(self.steps("patch", "live", created="0")[0], [])  # an account nobody confirmed
+
+    def test_a_token_that_was_not_stored_is_the_only_one_revoked(self):
+        for env, said in (({"STORE": "down"}, "STORE FAILED"), ({"MINT_RC": "1"}, "GENERATE FAILED")):
+            for w, doc in (("put", "none"), ("patch", "live")):
+                with self.subTest(said=said, w=w):
+                    did, out = self.steps(w, doc, **env)
+                    self.assertEqual(did, ["mint", "revoke 7"], out)
+                    self.assertRegex(out, said + r".*wbrr-\d{14}")
 
 
 if __name__ == "__main__":
