@@ -111,9 +111,17 @@ A=/tmp/api
 mkdir -p "$A" /tmp/shim && cp "$W/curl" /tmp/shim/curl && chmod 755 /tmp/shim/curl
 echo 7 >"$A/version" && : >"$A/annotations"
 echo throwaway-login >/var/run/secrets/kubernetes.io/serviceaccount/token
-job() { # <number> ; what the Job prints goes to /tmp/job.log
+job() { # <number> ; what the Job prints goes to /tmp/job.log, and what all its runs printed to /tmp/jobs.log
+  local end=0
   rm -rf /work/*
-  PATH="/tmp/shim:$PATH" TMPDIR=/work KEY_NUMBER="$1" bash "$W/make-key.sh" >/tmp/job.log 2>&1
+  PATH="/tmp/shim:$PATH" TMPDIR=/work KEY_NUMBER="$1" bash "$W/make-key.sh" >/tmp/job.log 2>&1 || end=$?
+  cat /tmp/job.log >>/tmp/jobs.log
+  return "$end"
+}
+nothing_shown() { # no run printed the login or the key, as gpg writes it or as the Secret holds it, or gave one to curl as an argument
+  grep -qF -e PRIVATE -e throwaway-login -e "$(sed -n 3p "$A/private.asc")" -e "$(base64 -w 0 "$A/private.asc" | head -c 48)" \
+    /tmp/jobs.log "$A/arguments" && fail "a secret is printed or an argument"
+  return 0
 }
 SOMEBODY_ELSE=1 job 1 && fail "a Secret that somebody else changed is overwritten"
 [ ! -e "$A/private.asc" ] || fail "the refused run left a key"
@@ -124,8 +132,8 @@ grep -q "BEGIN PGP PRIVATE KEY BLOCK" "$A/private.asc" || fail "the Secret has n
 cp "$A/private.asc" /tmp/first.asc
 job 1 || fail "the second run fails: $(cat /tmp/job.log)"
 [ "$(cat /tmp/job.log)" = "merge key 1 stays: $KEY" ] && cmp -s "$A/private.asc" /tmp/first.asc || fail "the second run made another key"
-grep -qE "PRIVATE|throwaway-login" /tmp/job.log "$A/arguments" && fail "a secret is printed or an argument"
 job 0 && fail "0 is no number of a key"
+nothing_shown
 ok "1 the Job makes the key once, and shows neither the key nor its login"
 
 # ---- the forge
@@ -407,6 +415,7 @@ KEY="$(cat "$A/fingerprint")"
 [ "$KEY" != "$OLD" ] && grep -qx "merge key 2 made: $KEY" /tmp/job.log || fail "a higher number makes no other key: $(cat /tmp/job.log)"
 job 1 || fail "a number that went down again is an error, every hour: $(cat /tmp/job.log)"
 [ "$(cat "$A/fingerprint")" = "$KEY" ] && grep -q "^merge key 2 stays: $KEY" /tmp/job.log || fail "a lower number changed the Secret: $(cat /tmp/job.log)"
+nothing_shown
 init "$A/private.asc" # in the pod that had the first key
 [ "$(pod_key)" = "$KEY" ] || fail "the init script, run again in the same pod, does not take the new key: $(cat /tmp/init.log)"
 pod "$A/private.asc"

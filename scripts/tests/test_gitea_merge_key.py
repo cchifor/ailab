@@ -60,6 +60,21 @@ class MergeKey(unittest.TestCase):
         self.assertIn({"name": "TMPDIR", "value": "/work"}, container["env"])
         self.assertIn("ttlSecondsAfterFinished", self.objects["Job"]["spec"], "a run that failed would not be repeated")
 
+    def test_the_job_runs_the_forges_own_image_by_digest(self):
+        """The tag is in two places, so an upgrade of the forge has to move both."""
+        self.assertIs(self.values["image"]["rootless"], True)
+        container, = self.job["containers"]
+        self.assertRegex(container["image"],
+                         rf"\Adocker\.gitea\.com/gitea:{re.escape(self.values['image']['tag'])}-rootless@sha256:[0-9a-f]{{64}}\Z")
+
+    def test_renovate_does_not_move_the_jobs_image_alone(self):
+        """It reads this file and not the tag of the HelmRelease."""
+        rules = json.loads((ROOT / "renovate.json").read_text(encoding="utf-8"))["packageRules"]
+        path = (FORGE / "merge-key/merge-key.yaml").relative_to(ROOT).as_posix()
+        rule, = [r for r in rules if path in r.get("matchFileNames", [])]
+        self.assertEqual({k: v for k, v in rule.items() if k != "description"},
+                         {"matchFileNames": [path], "matchPackageNames": ["docker.gitea.com/gitea"], "enabled": False})
+
     def test_the_job_reaches_dns_and_the_api_server_only(self):
         spec = self.objects["CiliumNetworkPolicy"]["spec"]
         self.assertEqual(spec["endpointSelector"]["matchLabels"], {"app.kubernetes.io/name": NAME})

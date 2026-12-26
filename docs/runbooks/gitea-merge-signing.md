@@ -15,7 +15,8 @@ reader is the source of the in-cluster applier (ADR 0052, condition 8).
 ## What is signed
 
 The setting is `MERGES: approved`. Gitea reads it as: the pull request goes to a **protected** branch, and at least one approval
-counts when the forge writes the commit.
+counts when the forge writes the commit. An unknown value means `never`, without an error: after a typing mistake the forge merges
+unsigned. In a list, an unknown word is left out and the other words hold.
 
 | Commit | Signed |
 | --- | --- |
@@ -53,6 +54,11 @@ OpenPGP, Ed25519, for signatures only, no subkey, no expiry (an expired key make
    The Job is repeated about every hour: it asks for the Secret's metadata, sees the number and ends.
 3. When the fingerprint is there, helm-controller upgrades the forge. The new pod takes the key into a home of gpg in memory.
 4. Velero copies neither the Secret (its label) nor that memory (the pod's annotation), and the key is never on the data volume.
+5. The encrypted etcd snapshots of `talos-backup` hold the Secret, as they hold every object of the cluster. They are the lasting
+   copy of the key, and an older snapshot can hold an older key.
+
+Whoever may read Secrets in this namespace may read this key, as with the forge's other Secrets; who that is, is recorded with the
+owner and the operator.
 
 **Why not in OpenBao, and why the owner types nothing.** Among the live objects the key is in one place, that Secret. OpenBao
 would be one more; it needs a policy, a login and a run of its provisioning; and a new cluster could not install the forge before

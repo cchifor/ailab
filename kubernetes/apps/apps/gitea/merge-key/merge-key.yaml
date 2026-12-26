@@ -78,7 +78,9 @@ spec:
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: make-key
-          image: docker.gitea.com/gitea:28.4.0-rootless # the forge's own image: it has gpg and curl
+          # The forge's own image: it has gpg and curl. The digest is the multi-platform index. An upgrade of the forge moves the
+          # tag and the digest here too (docs/runbooks/gitea-upgrade.md), and Renovate leaves this line alone (renovate.json).
+          image: docker.gitea.com/gitea:28.4.0-rootless@sha256:15ab7fadb44981a2b781f40c712cad07066197f395100ea1c6326e14e5bb073a
           command: ["bash", "/scripts/make-key.sh"]
           env:
             # ANOTHER KEY: raise this number, in a pull request (runbook, "Another key"). A lower one changes nothing, so never
