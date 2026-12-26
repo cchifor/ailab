@@ -1,0 +1,12 @@
+# workbricks-release-reader: give the Workbricks image signer's forge user READ on cchifor/workbricks, and nothing
+# else (ADR 0051, C6). The signer checks, before it signs a digest, that the release run, its logs, the merged PR and
+# its reviews are what docs/runbooks/relay-image-signing.md requires; read is enough for all four.
+#   scripts/gitea-owner-op.sh scripts/owner-ops/workbricks-release-reader.ops             # dry run
+#   scripts/gitea-owner-op.sh scripts/owner-ops/workbricks-release-reader.ops --execute
+# The user is created first, restricted, in the Gitea pod (docs/runbooks/workbricks-cell.md, "the signer's forge
+# user"); its read:repository token goes to OpenBao af/workbricks/release/forge, read only through C7.
+# Scope: one repository, permission `read` (the body), as a direct collaborator. No team membership, no write, no
+# other repository; a restricted user sees nothing it is not added to. Collaborators need repository admin, which
+# the routine identities do not hold: an owner operation.
+# scopes: write:repository
+PUT /repos/cchifor/workbricks/collaborators/workbricks-release-reader workbricks-release-reader-collaborator.json 204
