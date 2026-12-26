@@ -151,6 +151,10 @@ EXPECTED_LOCAL_PATHS = frozenset(
         "./kubernetes/apps/specpulse-hosted/identity-dump",
         # 2026-12-26 - one Job that deletes its old restore points, all but the newest two. It goes when it has run.
         "./kubernetes/apps/specpulse-hosted/prune",
+        # 2026-12-25 - the one-shot Jobs that move specpulse.chifor.me from SQLite to PostgreSQL (application issue
+        # #168; docs/runbooks/specpulse-postgresql-cutover.md), after `apps`. Removed when the move is tidied up.
+        # Added deliberately.
+        "./kubernetes/apps/specpulse-move",
     }
 )
 

@@ -425,7 +425,8 @@ data:
     # Storing the same value again is harmless: it re-encrypts the value, sets the token's update time (Settings shows it)
     # and bumps the redaction cache's generation; no run input, hash or skip check reads the secrets table. The command
     # reads the file itself (no owner-only rule applies to this value file), migrates the database first, and prints only
-    # the fingerprint. While work is stopped (`specpulse work stop`) the command writes nothing and exits 3: the stored token
+    # the fingerprint. While writes are refused for now (work is stopped, `specpulse work stop`; or a PostgreSQL database is
+    # not opened, is being reconciled, or was restored or copied) the command writes nothing and exits 3: the stored token
     # is kept and the pod starts. It runs after the `backup` init container, so its migration never precedes the pre-start copy.
     #
     # Environment:
@@ -444,7 +445,7 @@ data:
     status=0
     specpulse secret set github_token --value-file "$SPECPULSE_GITHUB_TOKEN_FROM" --db "$db" || status=$?
     if [ "$status" -eq 3 ]; then
-        echo "github-token: work is stopped; the stored token, if any, is kept"
+        echo "github-token: writes are refused for now; the stored token, if any, is kept"
         exit 0
     fi
     exit "$status"
@@ -550,7 +551,7 @@ spec:
         app.kubernetes.io/name: specpulse
         app.kubernetes.io/instance: specpulse
       annotations:
-        checksum/scripts: dab65fbbdcd3e22e62afd63f1a6a464dbca2463c30997d3de707511de1a18419
+        checksum/scripts: 0f4a986453669210ca9fe7018de5ef2faed8fe7d7daa85f449766ac641d80e9c
         checksum/seats: 7530d247fbd1e1c0e9f26ef805067a36f666b128a88c4bb1255ef8ac237d2b67
         # Before each volume backup: the app-consistent backup in the server container (exits non-zero on failure).
         pre.hook.backup.velero.io/container: specpulse
