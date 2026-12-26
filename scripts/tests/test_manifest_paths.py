@@ -94,6 +94,10 @@ EXPECTED_LOCAL_PATHS = frozenset(
         # restricted, default deny, the VAPs that decide who may run pods or mint tokens there).
         # Added deliberately.
         "./kubernetes/apps/infrastructure/workbricks-release",
+        # 2026-12-26 - ADR 0051: the image signer's credentials (OpenBao CA, SecretStore, two ExternalSecrets),
+        # a unit of their own with wait: false so a not-Ready ExternalSecret never gates workbricks-release.
+        # Added deliberately.
+        "./kubernetes/apps/infrastructure/workbricks-release/credentials",
         # 2026-12-25 - ADR 0052: the in-cluster pull applier (tofu-controller) and, as a unit of its own, its
         # no-op proof. Both ship suspended. Added deliberately.
         "./kubernetes/apps/tofu-controller",

@@ -36,7 +36,10 @@ DIGESTS = {
 # A v0.18 release: the same three, then the Pi worker runtime LAST.
 TAG18 = "v0.18.0"
 PI = "relay/worker-runtime-pi"
+GUEST = "relay/vm-guest"  # the VM-per-agent provider's guest artifact, from v0.30
 DIGESTS18 = {**DIGESTS, PI: "sha256:" + "5" * 64}
+TAG30 = "v0.30.0"
+DIGESTS30 = {**DIGESTS18, GUEST: "sha256:" + "9" * 64}
 # A well-formed tag whose line is never listed, so a new line only touches the dict, the docs row and the positive test.
 UNLISTED = "v0.99.0"
 ACTIVE_DER = bytes(range(91))
@@ -534,17 +537,19 @@ class ReleaseLineTest(unittest.TestCase):
                     "v0.24.0", "v0.24.1", "v0.25.0", "v0.25.1", "v0.26.0", "v0.26.1", "v0.27.0", "v0.27.1", "v0.28.0", "v0.28.1",
                     "v0.29.0", "v0.29.1"):
             self.assertEqual(ris.signed_repos(tag), three + (PI,), tag)
+        for tag in ("v0.30.0", "v0.30.1"):
+            self.assertEqual(ris.signed_repos(tag), three + (PI, GUEST), tag)
 
     def test_unlisted_lines_are_refused(self):
         for tag in ("v0.16.0", UNLISTED, "v1.0.0", "v0.170.0", "v0.190.0", "v0.200.0", "v0.210.0", "v0.220.0", "v0.230.0",
-                    "v0.240.0", "v0.250.0", "v0.260.0", "v0.270.0", "v0.280.0", "v0.290.0"):
+                    "v0.240.0", "v0.250.0", "v0.260.0", "v0.270.0", "v0.280.0", "v0.290.0", "v0.300.0"):
             with self.assertRaises(ris.Refused) as cm:
                 ris.signed_repos(tag)
             self.assertIn("has no signed image set", str(cm.exception), tag)
 
     def test_leading_zeros_are_not_a_listed_line(self):
         for tag in ("v0.017.0", "v00.17.0", "v0.17.01", "v0.018.0", "v0.019.0", "v0.020.0", "v0.021.0", "v0.022.0", "v0.023.0",
-                    "v0.024.0", "v0.025.0", "v0.026.0", "v0.027.0", "v0.028.0", "v0.029.0"):
+                    "v0.024.0", "v0.025.0", "v0.026.0", "v0.027.0", "v0.028.0", "v0.029.0", "v0.030.0"):
             with self.assertRaises(ris.Refused) as cm:
                 ris.signed_repos(tag)
             self.assertIn("is not a release tag", str(cm.exception), tag)
@@ -619,7 +624,7 @@ class HostToDriverTest(unittest.TestCase):
         return plan, captured["request"]
 
     def test_each_line_s_request_is_the_plan_s_images_and_the_driver_accepts_it(self):
-        for tag, digests in ((TAG, DIGESTS), (TAG18, DIGESTS18)):
+        for tag, digests in ((TAG, DIGESTS), (TAG18, DIGESTS18), (TAG30, DIGESTS30)):
             plan, req = self.request_for(tag, digests)
             self.assertEqual(req["images"], plan["images"], tag)
             self.assertEqual([i["repo"] for i in req["images"]], list(digests), tag)
@@ -673,6 +678,26 @@ class PlanV018Test(unittest.TestCase):
                 raise ris.Refused(f"{repo}@{digest} is not in the registry (404)")
             return digest
         self.refused(f"{PI}@", registry=no_pi)
+
+
+class PlanV030Test(unittest.TestCase):
+    """A v0.30 release: v0.18's four, then the VM-per-agent provider's guest artifact LAST."""
+
+    def plan(self, digests):
+        forge = FakeForge(TAG30, DIGESTS30)
+        forge.set_asset(asset_doc(TAG30, digests))
+        return ris.build_plan(forge, TAG30, {k: ris.normalise_pem(v) for k, v in PINNED.items()}, registry_check=registry_ok)
+
+    def test_the_guest_artifact_is_frozen_last(self):
+        self.assertEqual(self.plan(DIGESTS30)["images"], [{"repo": r, "digest": d} for r, d in DIGESTS30.items()])
+        self.assertEqual(self.plan(DIGESTS30)["images"][-1]["repo"], "relay/vm-guest")
+
+    def test_an_asset_without_the_guest_artifact_with_more_or_in_another_order_is_refused(self):
+        more = {**DIGESTS30, "relay/vm-agent": "sha256:" + "7" * 64}
+        for digests in (DIGESTS18, more, dict(reversed(DIGESTS30.items()))):
+            with self.assertRaises(ris.Refused) as cm:
+                self.plan(digests)
+            self.assertIn("in that order", str(cm.exception), list(digests))
 
 
 if __name__ == "__main__":

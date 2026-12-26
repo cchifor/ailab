@@ -29,8 +29,10 @@
 # VERDICT (dev worker, read-only):
 #   platform kubectl -n workbricks-release get jobs -l app.kubernetes.io/name=workbricks-c1-images-test
 #   platform kubectl -n workbricks-release logs job/workbricks-c1-images-test-c1 | grep '^RESULT '
-# Complete = no case failed; Failed = a case was admitted that must be refused, or an answer was
-# inconclusive (backoffLimit 0: a verdict, never retried into a pass). The cell unit is unsuspended
+# Complete = no case failed; Failed = a case was admitted that must be refused, refused for any reason
+# but its own (--check-reasons: the policy rule's exact message, or RBAC's exact text), or an answer was
+# inconclusive (backoffLimit 0: a verdict, never retried into a pass). A rule this registry cannot reach
+# (the case's reference is declared unserved, refused for the missing image) is `skip`, never `pass`. The cell unit is unsuspended
 # only after live_gate.py passes at the intended main revision (all three Complete, their RESULT
 # `inputs` equal to that revision's files) AND the kind run's artifacts show every case passing.
 #
@@ -137,6 +139,7 @@ spec:
             - /cases/live-images.json
             - --runner
             - live
+            - --check-reasons
             - --namespace
             - workbricks-c1
           resources:
@@ -212,6 +215,7 @@ spec:
             - /cases/live-images.json
             - --runner
             - live
+            - --check-reasons
             - --namespace
             - workbricks-c1-data
           resources:
@@ -287,6 +291,7 @@ spec:
             - /cases/live-images.json
             - --runner
             - live
+            - --check-reasons
             - --namespace
             - workbricks-c1-sandbox
           resources:

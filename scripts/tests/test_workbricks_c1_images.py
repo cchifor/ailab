@@ -45,6 +45,15 @@ EXPRESSIONS = [
     "variables.matched.all(i, verifyImageSignatures(i, [attestors.active]) > 0 || "
     "verifyImageSignatures(i, [attestors.standby]) > 0)",
 ]
+# The policy's validation messages, exactly as Kyverno quotes them after "Policy <name> failed: ". cases.json's
+# `messages` must equal them: a changed message fails this test, not the cell's live negative tests.
+MESSAGES = {
+    "annotation": "workbricks-c1-images[annotation]: a pod may not carry kyverno.io/verify-images",
+    "digest": "workbricks-c1-images[digest]: every image must be registry.chifor.me/workbricks/<unit>@sha256:<hex> or "
+              "an allowlisted digest",
+    "signature": "workbricks-c1-images[signature]: every registry.chifor.me/workbricks image must carry a signature "
+                 "from the active or standby key",
+}
 SPEC_IMAGES = ("object.spec.containers.map(c, c.image) + (has(object.spec.initContainers) ? "
                "object.spec.initContainers.map(c, c.image) : []) + (has(object.spec.ephemeralContainers) ? "
                "object.spec.ephemeralContainers.map(c, c.image) : [])")
@@ -144,8 +153,7 @@ class Policy(unittest.TestCase):
 
     def test_exact_expressions(self):
         self.assertEqual([norm(v["expression"]) for v in self.spec["validations"]], [norm(e) for e in EXPRESSIONS])
-        self.assertEqual([re.search(r"\[(\w+)\]", v["message"]).group(1) for v in self.spec["validations"]],
-                         ["annotation", "digest", "signature"])
+        self.assertEqual([v["message"] for v in self.spec["validations"]], list(MESSAGES.values()))
         variables = {v["name"]: norm(v["expression"]) for v in self.spec["variables"]}
         self.assertEqual(list(variables), ["allowlist", "specImages", "matched"])
         self.assertEqual(variables["specImages"], norm(SPEC_IMAGES))
@@ -216,10 +224,46 @@ class CaseList(unittest.TestCase):
             if c["kind"] != "Pod":
                 self.assertIn(c["kind"].lower() + "s", controllers, c["id"])
 
-    def test_kyverno_reasons_name_a_policy_message(self):
+    def test_the_expected_messages_are_the_policys_own(self):
+        # Both policies, rule for rule: the runner matches a refusal against these strings exactly.
+        for pol in docs(POLICY):
+            msgs = [v["message"] for v in pol["spec"]["validations"]]
+            self.assertEqual(self.doc["messages"], {re.match(r"workbricks-c1-images\[(\w+)\]: ", m).group(1): m
+                                                    for m in msgs}, pol["metadata"]["name"])
+        self.assertEqual(self.doc["messages"], MESSAGES)
+
+    def test_every_case_names_its_one_expected_reason(self):
         for c in self.cases:
-            if c["expect"] == "kyverno":
-                self.assertTrue(set(c["reasons"]) <= {"annotation", "digest", "signature", "missing-image"}, c["id"])
+            self.assertNotIn("reasons", c, c["id"])
+            want = {"kyverno": set(MESSAGES) | {"missing-image"}, "rbac": {"forbidden"}}.get(c["expect"])
+            if want is None:
+                self.assertNotIn("reason", c, c["id"])
+            else:
+                self.assertIn(c["reason"], want, c["id"])
+        # An unsigned subject is refused by the signature rule and nothing else: not a fetch or a digest rule.
+        by = {c["id"]: c for c in self.cases}
+        for cid in ("unsigned-digest", "statefulset-unsigned", "daemonset-unsigned", "init-container",
+                    "set-image-unsigned", "pod-unsigned", "pod-init-unsigned", "pod-ephemeral-unsigned",
+                    "pod-set-image-unsigned"):
+            self.assertEqual(by[cid]["reason"], "signature", cid)
+        for cid in ("tag", "foreign-registry", "unlisted-repository", "job-tag", "cronjob-foreign-init"):
+            self.assertEqual(by[cid]["reason"], "digest", cid)
+
+    def test_the_runner_refuses_an_unknown_or_missing_reason(self):
+        rbac = next(c for c in self.cases if c["expect"] == "rbac")
+        sig = next(c for c in self.cases if c.get("reason") == "signature")
+        bad_docs = []
+        for case, change in ((sig, {"reason": "missing"}), (sig, {"reason": None}), (rbac, {"reason": "signature"}),
+                             (sig, {"reasons": ["signature"]})):
+            bad_docs.append(dict(self.doc, cases=[dict(c, **change) if c is case else c for c in self.cases]))
+        bad_docs.append({k: v for k, v in self.doc.items() if k != "messages"})
+        bad_docs.append(dict(self.doc, messages={k: v for k, v in MESSAGES.items() if k != "digest"}))
+        for doc in bad_docs:
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+                json.dump(doc, fh)
+            self.addCleanup(Path(fh.name).unlink)
+            with self.assertRaises(self.runner.InputError):
+                self.runner.load_cases(fh.name)
 
     def test_the_runner_refuses_a_case_list_without_a_reconciler(self):
         for bad in ({}, {"reconciler": ""}, {"reconciler": None}):
@@ -247,11 +291,20 @@ class CaseList(unittest.TestCase):
     def test_live_roles_are_never_served_and_signed_is_empty(self):
         live = json.loads((TREE / "live-images.json").read_text(encoding="utf-8"))
         digest = hashlib.sha256(b"workbricks-c1-images negative test: no such image").hexdigest()
-        self.assertEqual(live["unsigned"], f"registry.chifor.me/workbricks/sandbox@sha256:{digest}")
+        # `unsigned`: any registry.chifor.me reference, by digest. Either the no-such-image digest (declared
+        # unserved), or a served unsigned image, then off the `unserved` list. Its cases' reasons stay their own.
+        self.assertRegex(live["unsigned"], r"^registry\.chifor\.me/[a-z0-9._/-]+@sha256:[a-f0-9]{64}$")
+        served = live["unsigned"] != f"registry.chifor.me/workbricks/sandbox@sha256:{digest}"
+        self.assertEqual("unsigned" not in live["unserved"], served)
+        live["unserved"] = sorted(set(live["unserved"]) | {"unsigned"})
         self.assertEqual(live["unlisted"], f"registry.chifor.me/workbricks/unlisted@sha256:{digest}")
         self.assertEqual(live["foreign"], f"mirror.gcr.io/library/busybox@sha256:{digest}")
         self.assertEqual(live["tag"], "registry.chifor.me/workbricks/sandbox:latest")
-        self.assertEqual(live["missing"], f"registry.chifor.me/workbricks/sandbox@sha256:{digest}")
+        # `missing` has its own digest: it stays unserved (a true missing-image check) when `unsigned` gets served.
+        missing = hashlib.sha256(b"workbricks-c1-images negative test: missing digest").hexdigest()
+        self.assertEqual(live["missing"], f"registry.chifor.me/workbricks/sandbox@sha256:{missing}")
+        self.assertNotEqual(live["missing"], live["unsigned"])
+        self.assertIn("missing", live["unserved"])
         self.assertEqual((live["signed"], live["signed-standby"]), ("", ""))
         # The only roles a missing-image refusal may come from: exactly the ones the registry does not serve.
         self.assertEqual(sorted(live["unserved"]), ["missing", "tag", "unlisted", "unsigned"])
@@ -259,16 +312,25 @@ class CaseList(unittest.TestCase):
 
     def test_a_missing_image_case_and_isolated_reasons(self):
         by = {c["id"]: c for c in self.cases}
-        self.assertEqual({k: by["missing-digest"][k] for k in ("as", "op", "containers", "expect", "reasons")},
+        self.assertEqual({k: by["missing-digest"][k] for k in ("as", "op", "containers", "expect", "reason")},
                          {"as": "reconciler", "op": "create", "containers": ["missing"], "expect": "kyverno",
-                          "reasons": ["missing-image"]})
-        self.assertEqual([c["id"] for c in self.cases if "missing-image" in c.get("reasons", [])], ["missing-digest"])
+                          "reason": "missing-image"})
+        self.assertEqual([c["id"] for c in self.cases if c.get("reason") == "missing-image"], ["missing-digest"])
         # A pre-annotated case's only defect is the annotation: a signed image, so the reason check isolates it.
         for c in self.cases:
             if c.get("annotate"):
-                self.assertEqual((c["containers"], c["annotate"], c["reasons"]), (["signed"], "signed", ["annotation"]),
+                self.assertEqual((c["containers"], c["annotate"], c["reason"]), (["signed"], "signed", "annotation"),
                                  c["id"])
-        self.assertEqual(by["unlisted-repository"]["reasons"], ["digest"])  # signed on kind: the digest rule alone
+        self.assertEqual(by["unlisted-repository"]["reason"], "digest")  # signed on kind: the digest rule alone
+
+    def test_the_cases_the_registry_step_requires_to_pass(self):
+        # live_gate.py --require-pass: the unsigned subjects whose signature rule must be proven live, all on the
+        # one `unsigned` role (live-images.json: workbricks/sandbox by digest today, never sandbox-router).
+        by = {c["id"]: c for c in self.cases}
+        self.assertEqual(self.runner.REGISTRY_PASS, ("unsigned-digest", "statefulset-unsigned", "daemonset-unsigned"))
+        for cid in self.runner.REGISTRY_PASS:
+            self.assertEqual((by[cid]["as"], by[cid]["op"], by[cid]["containers"], by[cid].get("initContainers"),
+                              by[cid]["reason"]), ("reconciler", "create", ["unsigned"], None, "signature"), cid)
 
     def test_one_file_read_by_both_runners(self):
         kz = yaml.safe_load((TREE / "kustomization.yaml").read_text(encoding="utf-8"))
@@ -332,6 +394,13 @@ class TestJobs(unittest.TestCase):
         strip = lambda j: json.dumps({**j, "metadata": {**j["metadata"], "name": ""}, "spec": json.loads(
             json.dumps(j["spec"]).replace(json.dumps(targets[jobs.index(j)]), '"NS"'))}, sort_keys=True)
         self.assertEqual(len({strip(j) for j in jobs}), 1)
+
+    def test_the_jobs_check_every_reason(self):
+        # Without --check-reasons a refusal by any rule (or for a missing image) would pass: RESULT reasons_checked.
+        jobs = [d for d in self.docs if d["kind"] == "Job"]
+        self.assertEqual(len(jobs), 3)
+        for j in jobs:
+            self.assertIn("--check-reasons", j["spec"]["template"]["spec"]["containers"][0]["command"])
 
     def test_job_shape(self):
         job = next(d for d in self.docs if d["kind"] == "Job")
@@ -431,10 +500,11 @@ class FakeApi:
 
 
 POLICIES = ["workbricks-c1-images", "workbricks-c1-images-ephemeral"]
-DENY = lambda token: (400, {"message": f"admission webhook denied: Policy workbricks-c1-images failed: "
-                                       f"workbricks-c1-images[{token}]: no"})
+HOOK = 'admission webhook "ivpol.validate.kyverno.svc-fail-finegrained-workbricks-c1-images" denied the request: '
+DENY = lambda token, policy="workbricks-c1-images": (400, {"message": f"{HOOK}Policy {policy} failed: {MESSAGES[token]}"})
 RECONCILER = "system:serviceaccount:flux-system:r"
-RBAC = (403, {"reason": "Forbidden", "message": f"pods is forbidden: User \"{RECONCILER}\" cannot create resource \"pods\""})
+RBAC = (403, {"reason": "Forbidden", "message": f'pods is forbidden: User "{RECONCILER}" cannot create resource "pods" '
+                                                'in API group "" in the namespace "ns"'})
 NO_IMPERSONATION = (403, {"reason": "Forbidden", "message": 'serviceaccounts "r" is forbidden: User '
                           '"system:serviceaccount:workbricks-release:workbricks-c1-images-test" cannot impersonate '
                           'resource "serviceaccounts" in API group "" in the namespace "flux-system"'})
@@ -456,7 +526,7 @@ UNREACHABLE = (400, {"message": 'admission webhook "ivpol.validate.kyverno.svc-f
                                 '"https://zot:5000/v2/": dial tcp 172.20.0.2:5000: i/o timeout; Get "http://zot:5000/v2/": '
                                 "dial tcp: lookup zot on 10.96.0.10:53: server misbehaving"})
 TAG = {"id": "tag", "as": "reconciler", "op": "create", "kind": "Deployment", "containers": ["tag"],
-       "expect": "kyverno", "reasons": ["digest"]}
+       "expect": "kyverno", "reason": "digest"}
 
 
 class Runner(unittest.TestCase):
@@ -467,7 +537,7 @@ class Runner(unittest.TestCase):
 
     def run_cases(self, cases, answers, images=None, extra=(), items=None, lookup=None):
         d = Path(self.tmp.name)
-        (d / "cases.json").write_text(json.dumps({"policies": POLICIES, "canary": cases[0]["id"],
+        (d / "cases.json").write_text(json.dumps({"policies": POLICIES, "canary": cases[0]["id"], "messages": MESSAGES,
                                                   "reconciler": "system:serviceaccount:flux-system:r", "cases": cases}))
         (d / "images.json").write_text(json.dumps(images or {"unsigned": "r/u@sha256:" + "0" * 64, "tag": "r/u:t",
                                                              "signed": "r/s@sha256:" + "1" * 64}))
@@ -491,10 +561,15 @@ class Runner(unittest.TestCase):
         self.assertEqual((rc, result["cases"][0]["reason"]), (0, "missing-image"))
 
     def test_classify(self):
-        c = self.mod.classify
+        c = lambda *a, **kw: self.mod.classify(*a, **{"messages": MESSAGES, **kw})
         self.assertEqual(c(*DENY("digest"), POLICIES)[:2], ("kyverno", "digest"))
-        self.assertEqual(c(400, {"message": "Policy workbricks-c1-images-ephemeral failed: [signature]"}, POLICIES)[:2],
-                         ("kyverno", "signature"))
+        self.assertEqual(c(*DENY("signature", "workbricks-c1-images-ephemeral"), POLICIES)[:2], ("kyverno", "signature"))
+        # The reason is the policy's whole message, not a token in it: anything else is a refusal with no reason.
+        for text in ("workbricks-c1-images[signature]: no", "[signature]", MESSAGES["signature"] + "; and more",
+                     MESSAGES["signature"].replace("active or standby", "active"), "no matching signatures"):
+            self.assertEqual(c(400, {"message": f"{HOOK}Policy workbricks-c1-images failed: {text}"}, POLICIES)[:2],
+                             ("kyverno", None), text)
+        self.assertEqual(self.mod.classify(*DENY("digest"), POLICIES)[:2], ("kyverno", None))  # no messages given
         self.assertEqual(c(*MISSING, POLICIES, None, {MISSING_REF})[:2], ("kyverno", "missing-image"))
         self.assertEqual(c(*missing_for("reg.example/wb/x:t", "http", "NAME_UNKNOWN: repository name not known to "
                                         "registry"), POLICIES, None, {"reg.example/wb/x:t"})[:2],
@@ -506,6 +581,15 @@ class Runner(unittest.TestCase):
         self.assertEqual(c(400, {"message": "Policy workbricks-c1-images error: failed to evaluate: no such key: "
                                             "images"}, POLICIES)[:2], ("policy-error", None))
         self.assertEqual(c(*RBAC, POLICIES, RECONCILER)[0], "rbac")
+        # RBAC's reason: the API server's exact forbidden text for this request's verb, resource and namespace.
+        self.assertEqual(c(*RBAC, POLICIES, RECONCILER, rbac=("create", "pods", "", "ns"))[:2], ("rbac", "forbidden"))
+        for want in (("patch", "pods", "", "ns"), ("create", "pods/ephemeralcontainers", "", "ns"),
+                     ("create", "pods", "", "other"), ("create", "deployments", "apps", "ns")):
+            self.assertEqual(c(*RBAC, POLICIES, RECONCILER, rbac=want)[:2], ("rbac", None), want)
+        eph = (403, {"reason": "Forbidden", "message": f'pods "t" is forbidden: User "{RECONCILER}" cannot patch resource '
+                                                       '"pods/ephemeralcontainers" in API group "" in the namespace "ns"'})
+        self.assertEqual(c(*eph, POLICIES, RECONCILER, rbac=("patch", "pods/ephemeralcontainers", "", "ns"))[:2],
+                         ("rbac", "forbidden"))
         # A 403 is RBAC's answer only when it names the impersonated user; a refused impersonation is not.
         self.assertEqual(c(*RBAC, POLICIES)[0], "other")
         self.assertEqual(c(*RBAC, POLICIES, "system:serviceaccount:flux-system:someone-else")[0], "other")
@@ -518,52 +602,161 @@ class Runner(unittest.TestCase):
 
     def test_an_unexpected_admit_fails_the_run(self):
         cases = [{"id": "tag", "as": "reconciler", "op": "create", "kind": "Deployment", "containers": ["tag"],
-                  "expect": "kyverno", "reasons": ["digest"]}]
+                  "expect": "kyverno", "reason": "digest"}]
         rc, result, fake = self.run_cases(cases, {"wbimg-tag": (201, {})})
         self.assertEqual((rc, result["ok"], result["cases"][0]["status"]), (1, False, "fail"))
         self.assertTrue(all(a == "system:serviceaccount:flux-system:r" for m, p, a in fake.calls))
 
     def test_an_inconclusive_answer_fails(self):
         cases = [{"id": "tag", "as": "reconciler", "op": "create", "kind": "Deployment", "containers": ["tag"],
-                  "expect": "kyverno", "reasons": ["digest"]}]
+                  "expect": "kyverno", "reason": "digest"}]
         rc, result, _ = self.run_cases(cases, {"wbimg-tag": (500, {"message": "etcd"})})
         self.assertEqual((rc, result["cases"][0]["outcome"]), (1, "other"))
 
     def test_the_expected_refusals_pass_and_reasons_are_checked(self):
         cases = [{"id": "tag", "as": "reconciler", "op": "create", "kind": "Deployment", "containers": ["tag"],
-                  "expect": "kyverno", "reasons": ["digest"]},
+                  "expect": "kyverno", "reason": "digest"},
                  {"id": "pod", "as": "reconciler", "op": "create", "kind": "Pod", "containers": ["signed"],
-                  "expect": "rbac"}]
+                  "expect": "rbac", "reason": "forbidden"}]
         rc, result, _ = self.run_cases(cases, {"wbimg-tag": DENY("digest"), "wbimg-pod": RBAC}, extra=["--check-reasons"])
         self.assertEqual((rc, result["summary"]), (0, {"pass": 2, "fail": 0, "skip": 0}))
+        self.assertIs(result["reasons_checked"], True)
         rc, result, _ = self.run_cases(cases, {"wbimg-tag": DENY("signature"), "wbimg-pod": RBAC},
+                                       extra=["--check-reasons"])
+        self.assertEqual((rc, result["cases"][0]["status"]), (1, "fail"))
+        # The right outcome is not enough: RBAC refusing another verb or resource is another reason.
+        other = (403, {"reason": "Forbidden", "message": f'pods is forbidden: User "{RECONCILER}" cannot list resource '
+                                                         '"pods" in API group "" in the namespace "ns"'})
+        rc, result, _ = self.run_cases(cases, {"wbimg-tag": DENY("digest"), "wbimg-pod": other},
+                                       extra=["--check-reasons"])
+        self.assertEqual((rc, result["cases"][1]["outcome"], result["cases"][1]["status"]), (1, "rbac", "fail"))
+
+    def test_an_unsigned_case_passes_on_the_signature_rule_alone(self):
+        unsigned = {"id": "unsigned", "as": "reconciler", "op": "create", "kind": "Deployment",
+                    "containers": ["unsigned"], "expect": "kyverno", "reason": "signature"}
+        served = {"unsigned": "r/u@sha256:" + "0" * 64}  # the registry serves it: nothing may stand in for its rule
+        wrong = {
+            "the digest rule": DENY("digest"), "the annotation rule": DENY("annotation"),
+            "a token, not the message": (400, {"message": f"{HOOK}Policy workbricks-c1-images failed: "
+                                                         "workbricks-c1-images[signature]: no"}),
+            "a manifest fetch (not found)": missing_for(served["unsigned"]),
+            "an unreachable registry": UNREACHABLE,
+            "registry auth": (400, {"message": HOOK_ERROR + "GET https://r/v2/u/manifests/sha256:" + "0" * 64 +
+                                    ": UNAUTHORIZED: authentication required"}),
+            "a webhook timeout": (500, {"message": TIMEOUT_MSG}),
+            "kyverno's verification error": (400, {"message": HOOK_ERROR + "no matching signatures"}),
+        }
+        for what, answer in wrong.items():
+            rc, result, _ = self.run_cases([unsigned], {"wbimg-unsigned": answer}, images=served,
+                                           extra=["--check-reasons"])
+            self.assertEqual((rc, result["ok"], result["cases"][0]["status"]), (1, False, "fail"), what)
+        rc, result, _ = self.run_cases([unsigned], {"wbimg-unsigned": DENY("signature")}, images=served,
+                                       extra=["--check-reasons"])
+        self.assertEqual((rc, result["ok"], result["cases"][0]["status"], result["cases"][0]["reason"]),
+                         (0, True, "pass", "signature"))
+
+    def test_a_reference_in_any_repository_is_checked_against_its_cases_own_reason(self):
+        # The runner never infers a reason from a reference's repository: a future served unsigned image outside the
+        # units (workbricks/negative-test) is refused by the digest rule first, so a case expecting the signature
+        # rule fails on it, and one stating `digest` passes. Declared unserved, it is the same unprovable skip.
+        ref = "registry.chifor.me/workbricks/negative-test@sha256:" + "a" * 64
+        sig = {"id": "sig", "as": "reconciler", "op": "create", "kind": "Deployment", "containers": ["unsigned"],
+               "expect": "kyverno", "reason": "signature"}
+        dig = dict(sig, id="dig", reason="digest")
+        rc, result, _ = self.run_cases([sig, dig], {"wbimg-sig": DENY("digest"), "wbimg-dig": DENY("digest")},
+                                       images={"unsigned": ref}, extra=["--check-reasons"])
+        by = {c["id"]: c for c in result["cases"]}
+        self.assertEqual((rc, by["sig"]["status"], by["dig"]["status"]), (1, "fail", "pass"))
+        rc, result, _ = self.run_cases([sig, dig], {"wbimg-": missing_for(ref, code="NAME_UNKNOWN: repository name "
+                                                                          "not known to registry")},
+                                       images={"unsigned": ref, "unserved": ["unsigned"]}, extra=["--check-reasons"])
+        self.assertEqual((rc, [c["status"] for c in result["cases"]], result["reasons_unproven"]),
+                         (0, ["skip", "skip"], ["sig", "dig"]))
+
+    def test_a_rule_this_runner_cannot_reach_is_unproven_never_passed(self):
+        # Live, the registry serves no workbricks image: Kyverno fetches before its rules run, so an unserved subject
+        # is refused for the missing image. That proves the refusal, not the rule: `skip`, with the answer kept.
+        unsigned = {"id": "unsigned", "as": "reconciler", "op": "create", "kind": "Deployment",
+                    "containers": ["unsigned"], "expect": "kyverno", "reason": "signature"}
+        missing = {"id": "missing", "as": "reconciler", "op": "create", "kind": "Deployment",
+                   "containers": ["missing"], "expect": "kyverno", "reason": "missing-image"}
+        ref = "r/u@sha256:" + "0" * 64
+        images = {"unsigned": ref, "missing": ref, "unserved": ["unsigned", "missing"]}
+        rc, result, _ = self.run_cases([unsigned, missing], {"wbimg-unsigned": missing_for(ref),
+                                                             "wbimg-missing": missing_for(ref)},
+                                       images=images, extra=["--check-reasons"])
+        by = {c["id"]: c for c in result["cases"]}
+        self.assertEqual((by["unsigned"]["status"], by["unsigned"]["outcome"], by["unsigned"]["reason"]),
+                         ("skip", "kyverno", "missing-image"))
+        self.assertIn("signature unprovable", by["unsigned"]["why"])
+        self.assertEqual(by["missing"]["status"], "pass")  # its expected reason IS the missing image
+        self.assertEqual((rc, result["ok"], result["reasons_checked"], result["reasons_unproven"]),
+                         (0, True, True, ["unsigned"]))
+        # A declared-unserved reference refused by a rule was fetched: the declaration is stale, so it fails.
+        rc, result, _ = self.run_cases([unsigned], {"wbimg-unsigned": DENY("signature")}, images=images,
+                                       extra=["--check-reasons"])
+        self.assertEqual((rc, result["cases"][0]["status"]), (1, "fail"))
+        self.assertIn("declared unserved", result["cases"][0]["message"])
+        # Any other failed fetch of that unserved reference still fails it.
+        rc, result, _ = self.run_cases([unsigned], {"wbimg-unsigned": UNREACHABLE}, images=images,
                                        extra=["--check-reasons"])
         self.assertEqual((rc, result["cases"][0]["status"]), (1, "fail"))
 
     def test_admin_cases_and_missing_signed_images(self):
         cases = [{"id": "tag", "as": "reconciler", "op": "create", "kind": "Deployment", "containers": ["tag"],
-                  "expect": "kyverno", "reasons": ["digest"]},
+                  "expect": "kyverno", "reason": "digest"},
                  {"id": "adm", "as": "admin", "op": "create", "kind": "Pod", "containers": ["unsigned"],
-                  "expect": "kyverno", "reasons": ["signature"]},
+                  "expect": "kyverno", "reason": "signature"},
                  {"id": "ok", "as": "reconciler", "op": "create", "kind": "Deployment", "containers": ["signed"],
                   "expect": "admit"},
                  {"id": "init", "as": "reconciler", "op": "create", "kind": "Deployment", "containers": ["signed"],
-                  "initContainers": ["unsigned"], "expect": "kyverno", "reasons": ["signature"]}]
+                  "initContainers": ["unsigned"], "expect": "kyverno", "reason": "signature"}]
         images = {"unsigned": "r/u@sha256:" + "0" * 64, "tag": "r/u:t", "signed": ""}
-        rc, result, fake = self.run_cases(cases, {"wbimg-tag": DENY("digest"), "wbimg-init": DENY("digest")},
+        rc, result, fake = self.run_cases(cases, {"wbimg-tag": DENY("digest"), "wbimg-init": DENY("signature")},
                                           images=images, extra=["--check-reasons"])
         by = {c["id"]: c for c in result["cases"]}
         self.assertEqual(by["adm"]["status"], "skip")
         self.assertEqual(by["ok"]["status"], "skip")
-        # The signed helper became the unsigned image: still refused, but no longer isolated, so no reason check.
-        self.assertEqual((by["init"]["status"], by["init"]["isolated"]), ("pass", False))
-        self.assertEqual(rc, 0)
+        # The signed helper became the unsigned image: no longer isolated. Its ordinary container alone draws the
+        # same signature refusal, so the init container's check is not shown: unproven (a skip), never a pass.
+        self.assertEqual((by["init"]["status"], by["init"]["isolated"], by["init"]["reason"]), ("skip", False, "signature"))
+        self.assertIn("signature unprovable", by["init"]["why"])
+        self.assertIn("signed helper", by["init"]["why"])
+        self.assertEqual((rc, result["ok"], result["reasons_unproven"]), (0, True, ["init"]))
+        # Without --check-reasons too: the stand-in's own refusal proves nothing about the subject.
+        rc, result, _ = self.run_cases(cases, {"wbimg-tag": DENY("digest"), "wbimg-init": DENY("signature")},
+                                       images=images)
+        self.assertEqual((rc, result["cases"][3]["status"], result["reasons_unproven"]), (0, "skip", ["init"]))
+        # Nor does a rule the runner cannot name.
+        unknown = (400, {"message": f"{HOOK}Policy workbricks-c1-images failed: another message"})
+        rc, result, _ = self.run_cases(cases, {"wbimg-tag": DENY("digest"), "wbimg-init": unknown}, images=images)
+        self.assertEqual((rc, result["cases"][3]["status"], result["cases"][3]["outcome"]), (0, "skip", "kyverno"))
+        # Nor the stand-in's own missing manifest, when the runner declares it unserved.
+        unserved = dict(images, unserved=["unsigned"])
+        rc, result, _ = self.run_cases(cases, {"wbimg-tag": DENY("digest"), "wbimg-init": missing_for(images["unsigned"])},
+                                       images=unserved)
+        self.assertEqual((rc, result["cases"][3]["status"], result["cases"][3]["reason"]), (0, "skip", "missing-image"))
+        # Another rule's refusal still fails it.
+        rc, result, _ = self.run_cases(cases, {"wbimg-tag": DENY("digest"), "wbimg-init": DENY("digest")},
+                                       images=images, extra=["--check-reasons"])
+        self.assertEqual((rc, {c["id"]: c for c in result["cases"]}["init"]["status"]), (1, "fail"))
+        # A reason the stand-in cannot draw (a foreign init container's digest rule) is still the subject's: a pass.
+        foreign = {"id": "init", "as": "reconciler", "op": "create", "kind": "CronJob", "containers": ["signed"],
+                   "initContainers": ["foreign"], "expect": "kyverno", "reason": "digest"}
+        rc, result, _ = self.run_cases([cases[0], foreign], {"wbimg-tag": DENY("digest"), "wbimg-init": DENY("digest")},
+                                       images=dict(images, foreign="f/b@sha256:" + "0" * 64), extra=["--check-reasons"])
+        self.assertEqual((rc, result["cases"][1]["status"], result["cases"][1]["isolated"]), (0, "pass", False))
+        # With a signed helper the case is isolated and passes on its own reason.
+        rc, result, _ = self.run_cases(cases, {"wbimg-tag": DENY("digest"), "wbimg-init": DENY("signature"),
+                                               "wbimg-ok": (201, {})},
+                                       images=dict(images, signed="r/s@sha256:" + "1" * 64), extra=["--check-reasons"])
+        self.assertEqual((rc, result["cases"][3]["status"], result["cases"][3]["isolated"]), (0, "pass", True))
 
     def test_set_image_without_a_target_is_skipped_not_passed(self):
         cases = [{"id": "tag", "as": "reconciler", "op": "create", "kind": "Deployment", "containers": ["tag"],
-                  "expect": "kyverno", "reasons": ["digest"]},
+                  "expect": "kyverno", "reason": "digest"},
                  {"id": "set", "as": "reconciler", "op": "set-image", "kind": "Deployment", "image": "unsigned",
-                  "expect": "kyverno", "reasons": ["signature"]}]
+                  "expect": "kyverno", "reason": "signature"}]
         rc, result, _ = self.run_cases(cases, {"wbimg-tag": DENY("digest")})
         self.assertEqual(result["cases"][1]["status"], "skip")
         rc, result, fake = self.run_cases(cases, {"wbimg-tag": DENY("digest"), "/deployments/web": DENY("signature")},
@@ -574,9 +767,9 @@ class Runner(unittest.TestCase):
 
     def test_a_missing_image_passes_only_for_an_unserved_role(self):
         foreign = {"id": "foreign", "as": "reconciler", "op": "create", "kind": "Deployment", "containers": ["foreign"],
-                   "expect": "kyverno", "reasons": ["digest"]}
+                   "expect": "kyverno", "reason": "digest"}
         unsigned = {"id": "unsigned", "as": "reconciler", "op": "create", "kind": "Deployment",
-                    "containers": ["unsigned"], "expect": "kyverno", "reasons": ["signature"]}
+                    "containers": ["unsigned"], "expect": "kyverno", "reason": "signature"}
         images = {"unsigned": "r/u@sha256:" + "0" * 64, "tag": "r/u:t", "foreign": "f/b@sha256:" + "0" * 64,
                   "unserved": ["unsigned", "tag"]}
         rc, result, _ = self.run_cases([TAG, foreign, unsigned], {
@@ -588,7 +781,7 @@ class Runner(unittest.TestCase):
         self.assertEqual(rc, 1)
         # A helper role replaced by an unserved image is still an unserved reference.
         init = {"id": "init", "as": "reconciler", "op": "create", "kind": "Deployment", "containers": ["signed"],
-                "initContainers": ["foreign"], "expect": "kyverno", "reasons": ["digest"]}
+                "initContainers": ["foreign"], "expect": "kyverno", "reason": "digest"}
         rc, result, _ = self.run_cases([TAG, init], {"wbimg-tag": missing_for("r/u:t"),
                                                      "wbimg-init": missing_for("f/b@sha256:" + "0" * 64)},
                                        images=dict(images, signed="", unserved=["tag", "foreign"]))
@@ -618,6 +811,14 @@ class Runner(unittest.TestCase):
                                        images={"tag": "r/u:t", "unserved": ["tag"]})
         self.assertEqual((rc, result["cases"][0]["status"], result["cases"][0]["outcome"]), (1, "fail", "policy-error"))
 
+    def test_the_whole_denial_message_is_kept(self):
+        # Kyverno's own log and the events do not keep it: RESULT is the only record of why a case was refused.
+        long_error = HOOK_ERROR + "GET https://r/v2/x/manifests/sha256:" + "0" * 64 + ": UNAUTHORIZED: " + "d" * 3000
+        rc, result, _ = self.run_cases([TAG], {"wbimg-tag": (400, {"message": long_error})}, extra=["--check-reasons"])
+        self.assertEqual((rc, result["cases"][0]["outcome"], result["cases"][0]["message"]), (1, "policy-error", long_error))
+        rc, result, _ = self.run_cases([TAG], {"wbimg-tag": DENY("digest")}, extra=["--check-reasons"])
+        self.assertEqual(result["cases"][0]["message"], DENY("digest")[1]["message"])
+
     def test_result_names_the_files_the_job_mounted(self):
         rc, result, _ = self.run_cases([TAG], {"wbimg-tag": DENY("digest")})
         d = Path(self.tmp.name)
@@ -642,7 +843,7 @@ class Runner(unittest.TestCase):
 
     def test_a_refused_impersonation_is_not_an_rbac_pass(self):
         pod = {"id": "pod", "as": "reconciler", "op": "create", "kind": "Pod", "containers": ["signed"],
-               "expect": "rbac"}
+               "expect": "rbac", "reason": "forbidden"}
         other_user = (403, {"reason": "Forbidden", "message": 'pods is forbidden: User "system:serviceaccount:'
                             'workbricks-release:workbricks-c1-images-test" cannot create resource "pods"'})
         for answer in (NO_IMPERSONATION, other_user):
@@ -651,9 +852,9 @@ class Runner(unittest.TestCase):
 
     def test_a_failed_target_lookup_fails_instead_of_skipping(self):
         cases = [TAG, {"id": "set", "as": "reconciler", "op": "set-image", "kind": "Deployment", "image": "unsigned",
-                       "expect": "kyverno", "reasons": ["signature"]},
+                       "expect": "kyverno", "reason": "signature"},
                  {"id": "eph", "as": "reconciler", "op": "ephemeral", "kind": "Pod", "image": "unsigned",
-                  "expect": "rbac"}]
+                  "expect": "rbac", "reason": "forbidden"}]
         for lookup in ((403, {"reason": "Forbidden", "message": f'User "{RECONCILER}" cannot list resource "x"'}),
                        (0, {"message": "transport: timed out"})):
             rc, result, _ = self.run_cases(cases, {"wbimg-tag": DENY("digest")}, lookup=lookup)
@@ -696,7 +897,7 @@ class KindGate(unittest.TestCase):
             host = name.startswith("host-")
             cases = [run(c["id"]) if host or c["id"] not in self.admin else run(c["id"], "skip", why=self.mod.ADMIN_ONLY)
                      for c in self.doc["cases"]]
-            runs[name] = {"ok": True, "reasons_checked": host, "cases": cases}
+            runs[name] = {"ok": True, "reasons_checked": True, "cases": cases}
         return runs
 
     def test_complete_runs_pass(self):
@@ -735,9 +936,10 @@ class KindGate(unittest.TestCase):
         runs = self.good()
         runs["job-workbricks-c1-images-test-sandbox"]["cases"].pop()
         self.assertTrue(self.mod.kind_gate(runs, self.doc, self.expected))
-        runs = self.good()
-        runs["host-workbricks-c1"]["reasons_checked"] = False
-        self.assertTrue(self.mod.kind_gate(runs, self.doc, self.expected))
+        for name in ("host-workbricks-c1", "job-workbricks-c1-images-test-data"):
+            runs = self.good()
+            runs[name]["reasons_checked"] = False
+            self.assertTrue(self.mod.kind_gate(runs, self.doc, self.expected), name)
 
 
 
@@ -852,10 +1054,12 @@ class LiveGate(unittest.TestCase):
         kust = {u: {"metadata": {"generation": 3}, "status": {
             "observedGeneration": 3, "lastAppliedRevision": f"main@sha1:{REV}",
             "conditions": [{"type": "Ready", "status": "True"}]}} for u in ("workbricks-c1-images", "workbricks-release")}
-        pols = {p: {"status": {"conditionStatus": {"ready": True}}}
+        pols = {p: {"spec": {"validationActions": ["Deny"]}, "status": {"conditionStatus": {"ready": True}}}
                 for p in ("workbricks-c1-images", "workbricks-c1-images-ephemeral")}
         jobs = {j: ({"status": {"conditions": [{"type": "Complete", "status": "True"}]}},
-                    {"ok": True, "summary": {"pass": 20, "fail": 0, "skip": 3}, "inputs": dict(self.files)})
+                    {"ok": True, "reasons_checked": True, "summary": {"pass": 20, "fail": 0, "skip": 3},
+                     "inputs": dict(self.files),
+                     "cases": [{"id": c, "status": "pass"} for c in self.mod.REGISTRY_PASS]})
                 for j in self.mod.LIVE_JOBS}
         return kust, pols, jobs
 
@@ -886,6 +1090,8 @@ class LiveGate(unittest.TestCase):
         for change in (lambda j: j[name][1]["inputs"].update({"image-policy.yaml": "c" * 64}),  # an older policy
                        lambda j: j[name][1].pop("inputs"),
                        lambda j: j[name][1].update(ok=False),
+                       lambda j: j[name][1].update(reasons_checked=False),
+                       lambda j: j[name][1].pop("reasons_checked"),
                        lambda j: j[name][1]["summary"].update(fail=1),
                        lambda j: j.update({name: (j[name][0], None)}),
                        lambda j: j[name][0]["status"]["conditions"][0].update(type="Failed"),
@@ -895,6 +1101,24 @@ class LiveGate(unittest.TestCase):
             self.assertTrue(self.mod.live_gate(kust, pols, jobs, REV, dict(self.files)))
         self.assertTrue(self.mod.live_gate(*self.good(), "a" * 12, dict(self.files)))
         self.assertTrue(self.mod.live_gate(*self.good(), REV, dict(self.files, **{"cases.json": None})))
+
+    def test_the_registry_step_requires_the_unsigned_cases_to_pass(self):
+        need = list(self.mod.REGISTRY_PASS)
+        self.assertEqual(self.mod.live_gate(*self.good(), REV, dict(self.files), need), [])
+        name = self.mod.LIVE_JOBS[2]
+        for change in (lambda j, p: j[name][1]["cases"][1].update(status="skip", why="reason signature unprovable"),
+                       lambda j, p: j[name][1]["cases"].pop(),
+                       lambda j, p: j[name][1].pop("cases"),
+                       lambda j, p: p["workbricks-c1-images-ephemeral"]["spec"].update(validationActions=["Audit"]),
+                       lambda j, p: p["workbricks-c1-images"].pop("spec")):
+            kust, pols, jobs = self.good()
+            change(jobs, pols)
+            self.assertTrue(self.mod.live_gate(kust, pols, jobs, REV, dict(self.files), need))
+            # Without --require-pass a skip (an unprovable reason) keeps the live gate green.
+            if "cases" in jobs[name][1] and len(jobs[name][1]["cases"]) == len(need) and "spec" in pols[
+                    "workbricks-c1-images"] and pols["workbricks-c1-images-ephemeral"]["spec"]["validationActions"] == [
+                    "Deny"]:
+                self.assertEqual(self.mod.live_gate(kust, pols, jobs, REV, dict(self.files)), [])
 
     def test_the_cli_reads_flux_the_jobs_and_the_revisions_files(self):
         gate, (kust, pols, jobs) = load_live_gate(), self.good()
@@ -925,10 +1149,29 @@ class LiveGate(unittest.TestCase):
         self.assertEqual(sum(1 for c in calls if c[0] == "git"), len(self.mod.INPUT_FILES))
         self.assertEqual(sorted(c[-3] for c in calls if "kustomizations.kustomize.toolkit.fluxcd.io" in c),
                          ["workbricks-c1-images", "workbricks-release"])
+        need = ["--require-pass", ",".join(self.mod.REGISTRY_PASS)]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(gate.main(["--revision", REV, "--repo", "/repo", *need], runner=runner), 0)
+            jobs[self.mod.LIVE_JOBS[0]][1]["cases"][0]["status"] = "skip"
+            self.assertEqual(gate.main(["--revision", REV, "--repo", "/repo", *need], runner=runner), 1)
+            self.assertEqual(gate.main(["--revision", REV, "--repo", "/repo"], runner=runner), 0)
         blobs["image-policy.yaml"] = b"the policy at the intended revision differs"
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(gate.main(["--revision", REV, "--repo", "/repo"], runner=runner), 1)
             self.assertEqual(gate.main(["--revision", "main", "--repo", "/repo"], runner=runner), 1)
+
+    def test_an_empty_or_malformed_require_pass_is_a_usage_error(self):
+        # `--require-pass "$UNSET"` must not turn into no required case (and no Deny-mode check) and print OK.
+        gate, calls = load_live_gate(), []
+        for bad in ("", ",", ",,", "unsigned-digest,", ",unsigned-digest", "unsigned-digest,,daemonset-unsigned",
+                    " unsigned-digest", "unsigned-digest daemonset-unsigned"):
+            err = io.StringIO()
+            with self.subTest(bad=bad), contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as cm:
+                    gate.main(["--revision", REV, "--repo", "/repo", "--require-pass", bad], runner=calls.append)
+                self.assertEqual(cm.exception.code, 2)
+                self.assertIn("--require-pass", err.getvalue())
+        self.assertEqual(calls, [])  # refused before reading the cluster or the repository
 
     def test_the_revisions_files_are_the_ones_the_generator_mounts(self):
         # The policy lives in policy/, apart from the other three: each file is read from the generator's own path.
@@ -943,6 +1186,10 @@ class LiveGate(unittest.TestCase):
         self.assertIn('git fetch https://git.chifor.me/cchifor/ailab main && REV="$(git rev-parse FETCH_HEAD)"', book)
         self.assertIn("python3 kubernetes/apps/infrastructure/workbricks-c1-images/live_gate.py --context admin@ai "
                       '--revision "$REV"', book)
+        # The REGISTRY_* step: the unsigned cases must PASS live (their signature rule proven), not skip.
+        self.assertIn("python3 kubernetes/apps/infrastructure/workbricks-c1-images/live_gate.py --context admin@ai "
+                      '--revision "$REV" --require-pass unsigned-digest,statefulset-unsigned,daemonset-unsigned', book)
+        self.assertIn("A wrong-key signature and the admission of a signed image are proven on kind only", book)
 
 
 if __name__ == "__main__":

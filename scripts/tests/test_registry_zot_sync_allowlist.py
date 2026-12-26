@@ -18,6 +18,7 @@ Run:
     python3 -m unittest discover -s scripts/tests -p "test_*.py" -v
 """
 import json
+import re
 import unittest
 
 from test_registry_zot_retention import _load_defaults, _render_config
@@ -52,6 +53,17 @@ def _dockerhub_entry(parsed: dict) -> dict:
     raise AssertionError("no mirror.gcr.io sync registry in the rendered config")
 
 
+def parse_config(text: str) -> dict:
+    """The rendered config; a key that one object has twice is an error, where json.loads would keep the last."""
+    def unique(pairs):
+        repeated = sorted({k for k, _ in pairs if [key for key, _ in pairs].count(k) > 1})
+        if repeated:
+            raise ValueError("repeated key in one object of the zot config: %s" % repeated)
+        return dict(pairs)
+
+    return json.loads(text, object_pairs_hook=unique)
+
+
 def repeated_upstreams(parsed: dict) -> list:
     """Upstreams that more than one sync entry (or one entry twice) names, however the URL is written."""
     urls = [u.lower().rstrip("/") for r in parsed["extensions"]["sync"]["registries"] for u in r["urls"]]
@@ -60,7 +72,7 @@ def repeated_upstreams(parsed: dict) -> list:
 
 class RegistryZotSyncAllowlistTest(unittest.TestCase):
     def setUp(self):
-        self.parsed = json.loads(_render_config())
+        self.parsed = parse_config(_render_config())
         self.prefixes = [c["prefix"] for c in _dockerhub_entry(self.parsed)["content"]]
 
     def test_no_catch_all(self):
@@ -74,8 +86,6 @@ class RegistryZotSyncAllowlistTest(unittest.TestCase):
             self.assertRegex(p.split("/", 1)[0], NAMESPACE_RE, f"{p!r}: namespace must be literal")
 
     def test_literal_rule_rejects_a_wildcard_namespace(self):
-        import re
-
         for bad in ("**", "*", "str*/**", "stri?e/**", "[s]trive/**"):
             self.assertIsNone(re.match(NAMESPACE_RE, bad.split("/", 1)[0]), bad)
 
@@ -100,16 +110,15 @@ class RegistryZotSyncAllowlistTest(unittest.TestCase):
         self.assertEqual(regs["https://mcr.microsoft.com"], ["playwright", "playwright/**"])
         # ADR 0050: exactly the agent-sandbox controller, the one registry.k8s.io image the cluster pulls.
         self.assertEqual(regs["https://registry.k8s.io"], ["agent-sandbox/agent-sandbox-controller"])
-        # ADR 0052: exactly the applier's two images and its chart.
-        self.assertEqual(regs["https://ghcr.io"], ["flux-iac/tofu-controller", "flux-iac/tf-runner",
-                                                   "flux-iac/charts/tofu-controller"])
+        # Exactly four: cosign (ADR 0051, the Workbricks image signer), the applier's two images and its chart (ADR 0052).
+        self.assertEqual(regs["https://ghcr.io"], ["sigstore/cosign/cosign", "flux-iac/tofu-controller",
+                                                   "flux-iac/tf-runner", "flux-iac/charts/tofu-controller"])
         self.assertEqual(set(regs), {"https://quay.io", "https://mcr.microsoft.com", "https://registry.k8s.io",
                                      "https://ghcr.io", "https://mirror.gcr.io"})
 
-    def test_each_upstream_has_one_entry(self):
-        # test_other_upstreams_unchanged keys the entries by URL, so a second block for the same upstream replaces the first
-        # there and its prefixes go unseen. Two changes that each add a block (as #2688 and #2693 do for ghcr.io) can merge
-        # into exactly that: keep one block with the prefixes of both.
+    def test_every_upstream_url_is_in_one_entry_only(self):
+        """test_other_upstreams_unchanged keys the entries by URL, so a second block for the same upstream (two PRs
+        each adding an https://ghcr.io entry, say) would be invisible there. One entry per URL, holding every name."""
         self.assertEqual(repeated_upstreams(self.parsed), [])
         registries = self.parsed["extensions"]["sync"]["registries"]
         for again in ("https://ghcr.io", "https://ghcr.io/", "https://GHCR.io"):
@@ -117,11 +126,51 @@ class RegistryZotSyncAllowlistTest(unittest.TestCase):
             self.assertEqual(repeated_upstreams(self.parsed), ["https://ghcr.io"])
             registries.pop()
 
+    def test_a_second_content_key_in_one_entry_is_refused(self):
+        """Two PRs that each fill the one https://ghcr.io entry can also merge into two "content" lines in it. json.loads
+        keeps the last one and says nothing, so the list below would be right whatever the first one holds."""
+        text = _render_config()
+        content, = re.findall(r'^ *"content": \[.*"sigstore/cosign/cosign".*\]$', text, re.M)
+        twice = text.replace(content, '          "content": [{ "prefix": "**" }],\n' + content)
+        self.assertEqual(json.loads(twice), self.parsed)  # what the other tests would have seen
+        with self.assertRaisesRegex(ValueError, "repeated key.*content"):
+            parse_config(twice)
+
     def test_agent_sandbox_is_not_a_local_namespace(self):
         self.assertNotIn("agent-sandbox", LOCAL_NAMESPACES)
 
     def test_flux_iac_is_not_a_local_namespace(self):
         self.assertNotIn("flux-iac", LOCAL_NAMESPACES)
+
+    def test_sigstore_is_not_a_local_namespace(self):
+        self.assertNotIn("sigstore", LOCAL_NAMESPACES)
+
+    def test_the_ghcr_entry_restarts_zot_and_the_runbook_says_so(self):
+        """A sync entry is not reload-safe: the helper classes adding the ghcr.io one as a restart (a registry outage),
+        and the signer's unsuspend condition names the run that accepts it."""
+        import copy, importlib.util, pathlib
+        root = pathlib.Path(__file__).resolve().parents[2]
+        spec = importlib.util.spec_from_file_location(
+            "zot_config_apply_sync", root / "ansible/roles/registry_zot/files/zot-config-apply.py")
+        zca = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(zca)
+        before = copy.deepcopy(self.parsed)
+        regs = before["extensions"]["sync"]["registries"]
+        regs[:] = [r for r in regs if r["urls"] != ["https://ghcr.io"]]
+        mode, paths, _ = zca.classify(before, self.parsed)
+        self.assertEqual(mode, "restart")
+        self.assertTrue(paths and all(p.startswith("extensions.sync") for p in paths), paths)
+        runbook = (root / "docs/runbooks/workbricks-cell.md").read_text()
+        # The restart does not wait for the flag: the next run restarts zot, whether or not it is set.
+        flat = " ".join(runbook.split())
+        self.assertIn("3. A `just registry` run has applied the `ghcr.io` sync entry", flat)
+        self.assertIn("**Once this PR merges, the NEXT `just registry` run restarts zot, whether or not "
+                      "`registry_zot_config_allow_restart` is set**", flat)
+        self.assertIn("about 43 s", flat)
+        lines = (root / "ansible/roles/registry_zot/defaults/main.yml").read_text().splitlines()
+        defaults = " ".join(" ".join(line.lstrip("# ") for line in lines).split())
+        self.assertIn("the NEXT `just registry` run RESTARTS zot, whether or not registry_zot_config_allow_restart is set",
+                      defaults)
 
 
 if __name__ == "__main__":

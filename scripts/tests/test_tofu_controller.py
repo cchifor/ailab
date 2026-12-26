@@ -722,7 +722,7 @@ class Controller(Check):
             self.assertEqual(set(image), {"repository", "tag"})
             used.append(image["repository"])
         self.assertTrue(all(u.startswith(MIRROR) for u in used), used)
-        ghcr, = (r for r in json.loads(_render_config())["extensions"]["sync"]["registries"]
+        ghcr, = (r for r in decoded(_render_config())[0]["extensions"]["sync"]["registries"]
                  if r["urls"] == ["https://ghcr.io"])
         # By exact name. The entry's whole content is pinned in test_registry_zot_sync_allowlist.py.
         self.assertEqual({c["prefix"] for c in ghcr["content"] if c["prefix"].startswith(("flux-iac", "*"))},
