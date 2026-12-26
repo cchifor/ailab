@@ -796,7 +796,8 @@ def load_stage(path=STAGE):
 
 
 def load_inputs(path=INPUTS, facts_path=HOST_FACTS):
-    """inputs.yaml, with the cluster's link networks from host-facts.yaml. Not reported yet is null here."""
+    """inputs.yaml, with the cluster's link networks from host-facts.yaml. Not reported yet is [] there and null here.
+    Their form is checked here, before the reader of the pin table takes the same two lists."""
     import yaml  # not needed by `hash`, which must run on a host with the standard library only
 
     inputs = yaml.safe_load(pathlib.Path(path).read_text(encoding="utf-8"))
@@ -804,7 +805,16 @@ def load_inputs(path=INPUTS, facts_path=HOST_FACTS):
         repeated = sorted(set(inputs) & set(FACT_KEYS))
         if repeated:
             raise FirewallError([f"inputs.yaml: {key} is read from {pathlib.Path(facts_path).name}" for key in repeated])
-        facts = yaml.safe_load(pathlib.Path(facts_path).read_text(encoding="utf-8"))
+        facts, errors = yaml.safe_load(pathlib.Path(facts_path).read_text(encoding="utf-8")), []
+        for key in FACT_KEYS:
+            where = f"{pathlib.Path(facts_path).name}: {key}"
+            if not isinstance(facts[key], list):
+                errors.append(f"{where} must be a list of networks, got {type(facts[key]).__name__}")
+                continue
+            for i, item in enumerate(facts[key]):
+                _network(item, f"{where}[{i}]", errors)
+        if errors:
+            raise FirewallError(errors)
         inputs = {**inputs, **{key: facts[key] or None for key in FACT_KEYS}}
     return inputs
 

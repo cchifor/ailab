@@ -466,6 +466,24 @@ class Inputs(unittest.TestCase):
             with self.assertRaisesRegex(fw.FirewallError, "is read from host-facts.yaml"):
                 fw.load_inputs(inputs, facts)
 
+    def test_a_link_network_of_another_form_is_refused_where_it_is_read(self):
+        """Before anything uses it: the reader of the pin table takes the two lists as they are. Only [] is "not reported"."""
+        with tempfile.TemporaryDirectory() as tmp:
+            inputs, facts = Path(tmp) / "inputs.yaml", Path(tmp) / "host-facts.yaml"
+            inputs.write_text(yaml.safe_dump({"version": 1}), encoding="utf-8")
+
+            def load(**reported):
+                facts.write_text(yaml.safe_dump({**{key: [] for key in fw.FACT_KEYS}, **reported}), encoding="utf-8")
+                return fw.load_inputs(inputs, facts)
+
+            self.assertEqual({key: load()[key] for key in fw.FACT_KEYS}, dict.fromkeys(fw.FACT_KEYS))
+            for key in fw.FACT_KEYS:
+                for value in ({}, "", None, 0, "172.30.1.0/24", {"cidr": "172.30.1.0/24"}, [{"cidr": "172.30.1.0/24"}],
+                              ["nonsense"], ["172.30.1.5/24"], ["172.30.1.0/24", None]):
+                    with self.subTest(key=key, value=value):
+                        with self.assertRaisesRegex(fw.FirewallError, rf"host-facts\.yaml: {key}\b"):
+                            load(**{key: value})
+
     def test_committed_state_passes_check(self):
         code, lines = fw.check(require_complete=False)
         self.assertEqual(code, 0, lines)
@@ -747,8 +765,11 @@ class TofuWithTheCa(unittest.TestCase):
     """tofu.sh, in a scratch tree, with a stand-in `tofu` first on PATH: it records what it was started with."""
 
     CERTIFICATE = "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n"  # the form, not a certificate
+    # Of the environment it records the names of the provider's variables and the value of SSL_CERT_DIR, nothing else.
     STAND_IN = """#!/bin/sh
-{ printf 'arg %s\\n' "$@"; env | sed 's/^/env /'; cat "$SSL_CERT_DIR"/*; } >"$RECORD"
+{ printf 'arg %s\\n' "$@"
+  env | sed -n -e 's/^\\(P[A-Z]*_VE_[A-Z0-9_]*\\)=.*/env \\1/p' -e 's/^SSL_CERT_DIR=/env &/p'
+  cat "$SSL_CERT_DIR"/*; } >"$RECORD"
 exit 7
 """
 
@@ -781,9 +802,12 @@ exit 7
 
     def test_it_trusts_the_reported_ca_and_drops_the_providers_own_variables(self):
         done = self.run_it(self.CERTIFICATE, "plan", "-var=a=b c", PROXMOX_VE_INSECURE="true", PM_VE_INSECURE="1",
-                           PROXMOX_VE_ENDPOINT="https://192.0.2.9:8006/", SSL_CERT_DIR="/somewhere/else")
+                           PROXMOX_VE_ENDPOINT="https://192.0.2.9:8006/", SSL_CERT_DIR="/somewhere/else",
+                           NOT_OF_THIS_MODULE="a-marker")
         self.assertEqual(done.returncode, 7, done.stderr)  # tofu's own status: `plan -detailed-exitcode` uses it
         record = self.record.read_text(encoding="utf-8")
+        # The assertions below print the record when they fail, so it holds no value of the environment but one.
+        self.assertFalse("a-marker" in record, "the stand-in records more of the environment than the test needs")
         self.assertEqual(re.findall(r"(?m)^arg (.*)$", record), [f"-chdir={self.module}", "plan", "-var=a=b c"])
         self.assertNotRegex(record, r"(?m)^env (PROXMOX|PM)_VE_")
         self.assertTrue(record.endswith(self.CERTIFICATE), record)
