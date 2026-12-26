@@ -4027,9 +4027,10 @@ the same claim. If the QNAP itself is lost, Velero's bucket is lost with it, and
 ## PostgreSQL server for the workspace data
 
 `sp-data-pg` (`kubernetes/apps/specpulse-hosted/data/`, Flux Kustomization `specpulse-hosted-data`) is the server that
-the one customer workspace moves to (application issue #168). **Nothing uses it before the move.** The site stays on
-SQLite in the volume `customers`. The server admits the hosted pod on 5432, but that pod's own policy admits no egress to
-it; the switch adds that rule. Nothing waits for this layer: if it is not Ready, the site is not affected.
+holds the data of the one customer workspace since its move (`docs/runbooks/specpulse-hosted-postgresql-cutover.md`,
+application issue #168). `SP_PG_TARGETS` in `app/deployment.yaml` names it. The workspace's old `app.db` is not read any
+more, and the commands below that name that file do not reach its data. No layer waits for this one, but **without this
+server the site does not start**, because its init container `migrate` needs it.
 
 **Not to be confused with `specpulse-pg`** in namespace `specpulse`: that is the private site's server, on talos-cp2, with
 its own dumps and its own runbook. `sp-data-pg` is a copy of it for this site and shares nothing with it.

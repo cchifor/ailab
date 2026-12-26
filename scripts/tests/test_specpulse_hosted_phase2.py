@@ -41,7 +41,7 @@ INSTALL_IMAGE = ("registry.chifor.me/specpulse/specpulse@sha256:"
 WORKSPACE = "specpulse-hosted-workspace"  # a Secret of its own: a value is added to an encrypted file only with its key
 MODE_0440 = 0o440
 KEYS, INSTALL, GOOGLE = "specpulse-hosted-keys", "specpulse-hosted-install", "specpulse-hosted-google"
-# The one value that `web` reads by reference: the id of the workspace that moves to PostgreSQL. No credential, but not written
+# The one value that `web` and `migrate` read by reference: the id of the workspace that moves to PostgreSQL. No credential, but not written
 # out, since the repository's mirror is public.
 WORKSPACE_ID = {"name": "SP_WORKSPACE_A", "valueFrom": {"secretKeyRef": {"name": WORKSPACE, "key": "workspace-a"}}}
 MCP = "specpulse-hosted-metrics-mcp"  # 2026-12-23: the Metrics MCP keyring, the web container only
@@ -51,7 +51,9 @@ EXPECTED_SECRETS = {
     "install": {(KEYS, "policy", "policy"), (KEYS, "clients", "clients"), (KEYS, "provision", "provision"),
                 (INSTALL, "install", "install")},
     "web": {(KEYS, "policy", "policy"), (KEYS, "clients", "clients"), (KEYS, "root", "root"),
-            (MCP, "keyring.json", "keyring.json")},
+            (MCP, "keyring.json", "keyring.json"),
+            ("sp-data-pg-role-app", "password", "pg-password"), ("sp-data-pg-ca", "ca.crt", "pg-ca.crt")},
+    "migrate": {("sp-data-pg-app", "password", "pg-password"), ("sp-data-pg-ca", "ca.crt", "pg-ca.crt")},
     "provision": {(KEYS, "policy", "policy"), (KEYS, "clients", "clients"), (KEYS, "provision", "provision"),
                   (GOOGLE, "google_id", "google_id"), (GOOGLE, "google_secret", "google_secret")},
     "prepare": set(),
@@ -76,7 +78,8 @@ PUBLIC_443 = (("cidr", "0.0.0.0/0", tuple(sorted(PRIVATE_EXCEPT))), ("TCP", 443)
 TO_EDGE = (("ns+pod", EDGE, EDGE_PROXY[1]), ("TCP", 8443))  # cluster-egress.yaml's shape
 EXPECTED_EGRESS = {
     "install": {(DNS, ("UDP", 53)), (DNS, ("TCP", 53)), (IDENTITY_POD, ("TCP", 8080))},
-    "app": {(DNS, ("UDP", 53)), (DNS, ("TCP", 53)), (IDENTITY_POD, ("TCP", 8080)), PUBLIC_443, TO_EDGE},
+    "app": {(DNS, ("UDP", 53)), (DNS, ("TCP", 53)), (IDENTITY_POD, ("TCP", 8080)), PUBLIC_443, TO_EDGE,
+            (("pod", (("cnpg.io/cluster", "sp-data-pg"),)), ("TCP", 5432))},
     "identity": {(DNS, ("UDP", 53)), (DNS, ("TCP", 53)),
                  (("pod", (("cnpg.io/cluster", "sp-identity-pg"),)), ("TCP", 5432)), PUBLIC_443, TO_EDGE},
 }
@@ -199,7 +202,7 @@ def secret_problems(pod_spec):
         if c.get("envFrom"):
             problems.append(f"{c['name']}: envFrom")
         for env in c.get("env", []):
-            if "valueFrom" in env and (c["name"], env) != ("web", WORKSPACE_ID):
+            if "valueFrom" in env and (c["name"] not in ("web", "migrate") or env != WORKSPACE_ID):
                 problems.append(f"{c['name']}: env {env['name']} reads a reference")
         for m in c.get("volumeMounts", []):
             if m["name"] in projected:
@@ -395,7 +398,7 @@ class Phase2(unittest.TestCase):
             {"name": "ROOT", "valueFrom": {"secretKeyRef": {"name": KEYS, "key": "root"}}}))
         self.assertTrue(secret_problems(env))
         ids = mutated(lambda s: s["containers"][1].setdefault("env", []).append(WORKSPACE_ID))
-        self.assertTrue(secret_problems(ids))  # web alone
+        self.assertTrue(secret_problems(ids))  # `web` and `migrate` alone
         plain = mutated(lambda s: s["volumes"].append({"name": "p", "secret": {"secretName": KEYS}}))
         self.assertTrue(secret_problems(plain))
         init = mutated(lambda s: s["initContainers"][0].setdefault("volumeMounts", []).append(
@@ -443,7 +446,7 @@ class Phase2(unittest.TestCase):
         pods = self.pods()
         app = pods["app"].get("initContainers", []) + pods["app"]["containers"]
         containers = pods["install"]["containers"] + app
-        self.assertEqual(len(containers), 4)
+        self.assertEqual(len(containers), 5)
         for c in pods["install"]["containers"]:
             self.assertEqual(c["image"], INSTALL_IMAGE, c["name"])
         for c in app:

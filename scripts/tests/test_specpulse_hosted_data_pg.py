@@ -316,7 +316,7 @@ class DataServer(unittest.TestCase):
         def web(**env):
             objs = copy.deepcopy(self.all)
             box = find(objs, "Deployment", "specpulse-hosted")["spec"]["template"]["spec"]["containers"][0]
-            box["env"] = [*(box.get("env") or []), {"name": "SP_PG_TARGETS", **env}]
+            box["env"] = [*(e for e in box["env"] if e["name"] != "SP_PG_TARGETS"), {"name": "SP_PG_TARGETS", **env}]
             return objs
 
         def pair(realm, name):
