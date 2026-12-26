@@ -2427,8 +2427,9 @@ tool. The present one takes dsh out of its three places, and adds the six paths 
 epoch stops until it is restarted.
 
 The tool knows two files, the one before and the one after the change, and does nothing while another one is live. It
-finds both itself, through git in the forge's pod, so nobody copies the policy or builds a request. Nobody types a token:
-`gitea-owner-op.sh` makes one for the one run and deletes it.
+finds both itself, through git in the forge's pod, so nobody copies the policy or builds a request. It writes only while
+`main` there is still the commit that the operator read. Nobody types a token: `gitea-owner-op.sh` makes one for the one
+run and deletes it.
 
 1. dsh's access to the five repositories ends first: `dsh-collaborator-readout.sql`, `dsh-collaborator-remove.ops` and
    the read-out again (`owner-credentials.md`). Until then the write is refused.
@@ -2439,8 +2440,8 @@ finds both itself, through git in the forge's pod, so nobody copies the policy o
    ```
 
    A path that is not in the output has the owner's approval already.
-3. The same with `--execute`. It ends with `LIVE` and the digest that both reviewers must report. If the answer was lost
-   or the run was cut off, run it again: it reads first, and never writes twice.
+3. The same with `--execute`. It ends with `LIVE`, the digest that both reviewers must report, and the ids of the new
+   commit and file. If the answer was lost or the run was cut off, run it again: it reads first, and never writes twice.
 4. As root on **each** reviewer host. Both must print that digest (`reviewer-policy-edit.py verify` shows it again). A
    running reviewer reads the policy again before every step, so nothing is restarted, and `reviewer_fenced` stays 0 on
    both.

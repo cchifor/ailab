@@ -2,7 +2,7 @@
 
 The tool runs as the operator runs it, with the real gitea-owner-op.sh, against a fake forge: `kubectl` and `curl` on PATH
 are stand-ins, and policy.json lives in a real git repository that the fake PUT commits to. The real policy is private, so
-the tests bring a file of their own and run a copy of the tool that starts from it (its two ids are the only difference).
+the tests bring a file of their own and run a copy of the tool that starts from it (its three ids are the only difference).
 Nothing here can reach the real forge: every run first proves that both names resolve to the stand-ins.
 """
 import hashlib
@@ -44,9 +44,10 @@ def note(line):
         f.write(line + "\n")
 def git(*a, data=None):
     return subprocess.run(["git", "-C", at("policy.git"), *a], input=data, stdout=subprocess.PIPE, check=True).stdout
-def commit(raw, message):
+def commit(raw, message, name="policy.json"):
     blob = git("hash-object", "-w", "--no-filters", "--stdin", data=raw).decode().strip()
-    tree = git("mktree", data=f"100644 blob {blob}\tpolicy.json\n".encode()).decode().strip()
+    rows = [r for r in git("ls-tree", "refs/heads/main").decode().splitlines() if not r.endswith(f"\t{name}")]
+    tree = git("mktree", data="\n".join([*rows, f"100644 blob {blob}\t{name}\n"]).encode()).decode().strip()
     git("update-ref", "refs/heads/main", git("commit-tree", tree, "-p", "refs/heads/main", "-m", message).decode().strip())
 mode = read("mode")
 if me == "kubectl":
@@ -98,6 +99,8 @@ else:
         lost()
     if mode == "changed in between":
         commit(b"{}\n", "somebody else")
+    if mode == "another file in between":
+        commit(b"x", "somebody else", "other.txt")
     if mode == "slow":
         time.sleep(20)
     live = git("rev-parse", "refs/heads/main:policy.json").decode().strip()
@@ -123,12 +126,12 @@ def compact(value):
     return json.dumps(value).encode()  # on purpose not the layout the tool writes
 
 
-def tool_for(raw, blob=None):
-    """The source of the tool that ships, with RAW as the file before the change."""
+def tool_for(raw, commit, blob=None):
+    """The source of the tool that ships, with RAW, which COMMIT holds, as the file before the change."""
     with open(TOOL, encoding="utf-8") as f:
         code = f.read()
     blob = blob or hashlib.sha1(b"blob %d\0" % len(raw) + raw).hexdigest()
-    for name, value in (("BEFORE_BLOB", blob), ("BEFORE_SHA256", hashlib.sha256(raw).hexdigest())):
+    for name, value in (("BEFORE_COMMIT", commit), ("BEFORE_BLOB", blob), ("BEFORE_SHA256", hashlib.sha256(raw).hexdigest())):
         code, n = re.subn(rf'^{name} = "[0-9a-f]+"$', f'{name} = "{value}"', code, flags=re.M)
         assert n == 1, name
     return code
@@ -164,11 +167,14 @@ class ReviewerPolicyEditTest(unittest.TestCase):
     def git(self, *args, data=None):
         return subprocess.run(["git", "-C", self.repo, *args], input=data, stdout=subprocess.PIPE, check=True, env=self.env).stdout
 
-    def commit(self, raw):
-        """One more version of policy.json on `main`."""
+    def commit(self, raw, name="policy.json"):
+        """One more commit on `main`: the file NAME is RAW."""
         blob = self.git("hash-object", "-w", "--no-filters", "--stdin", data=raw).decode().strip()
-        tree = self.git("mktree", data=f"100644 blob {blob}\tpolicy.json\n".encode()).decode().strip()
-        parent = ["-p", "refs/heads/main"] if self.git("for-each-ref") else []
+        parent, rows = [], []
+        if self.git("for-each-ref", "refs/heads/main"):
+            parent = ["-p", "refs/heads/main"]
+            rows = [r for r in self.git("ls-tree", "refs/heads/main").decode().splitlines() if not r.endswith(f"\t{name}")]
+        tree = self.git("mktree", data="\n".join([*rows, f"100644 blob {blob}\t{name}\n"]).encode()).decode().strip()
         self.git("update-ref", "refs/heads/main", self.git("commit-tree", tree, *parent, "-m", "x").decode().strip())
 
     def start_from(self, raw):
@@ -177,14 +183,16 @@ class ReviewerPolicyEditTest(unittest.TestCase):
             self.set(name, "")
         if self.git("for-each-ref"):
             self.git("update-ref", "-d", "refs/heads/main")
+        self.commit(b"the reviewers' notes\n", "README.md")
         self.commit(self.first)
         self.commit(raw)
+        self.start, self.count = self.main(), self.commits()
         root = os.path.join(self.tmp, "repo", "scripts")
         os.makedirs(os.path.join(root, "owner-ops"), exist_ok=True)
         for name in ("gitea-owner-op.sh", os.path.join("owner-ops", "reviewer-policy-put.ops")):
             shutil.copyfile(os.path.join(REPO, "scripts", name), os.path.join(root, name))
         self.tool = os.path.join(root, "reviewer-policy-edit.py")
-        self.write_tool(tool_for(raw))
+        self.write_tool(tool_for(raw, self.start))
 
     def write_tool(self, code):
         with open(self.tool, "w", encoding="utf-8") as f:
@@ -200,6 +208,9 @@ class ReviewerPolicyEditTest(unittest.TestCase):
 
     def live(self):
         return self.git("cat-file", "blob", "refs/heads/main:policy.json")
+
+    def main(self):
+        return self.git("rev-parse", "refs/heads/main").decode().strip()
 
     def commits(self):
         return int(self.git("rev-list", "--count", "refs/heads/main"))
@@ -234,7 +245,9 @@ class ReviewerPolicyEditTest(unittest.TestCase):
         out = self.run_tool("write", "--execute")
         self.assertEqual(json.loads(self.live()), AFTER)
         self.assertEqual(list(json.loads(self.live())), list(policy()), "the order of the keys stays")
-        self.assertEqual(self.commits(), 3, "one commit")
+        self.assertEqual(self.commits(), self.count + 1, "one commit")
+        self.assertIn("README.md", self.git("ls-tree", "--name-only", "refs/heads/main").decode(), "the other files stay")
+        self.assertIn(f"main is now commit {self.main()}", out)
         self.assertEqual(self.calls(), ["MINT", *(f"GET /repos/cchifor/{r}/collaborators/dsh" for r in FIVE),
                                         "PUT /repos/chifor/reviewer-coord/contents/policy.json"])
         self.assertIn(self.git("rev-parse", "refs/heads/main:policy.json").decode().strip(), out)
@@ -247,7 +260,25 @@ class ReviewerPolicyEditTest(unittest.TestCase):
         self.run_tool("write", "--execute")
         for args in (["write"], ["write", "--execute"]):
             self.assertIn("nothing to do", self.run_tool(*args))
-            self.assertEqual((self.calls(), self.commits()), ([], 3))
+            self.assertEqual((self.calls(), self.commits()), ([], self.count + 1))
+
+    def test_another_commit_of_main_is_refused_with_the_same_file(self):
+        self.commit(b"x", "other.txt")
+        for args in (["write", "--execute"], ["undo", "--execute"], ["verify"]):
+            out = self.run_tool(*args, code=2)
+            self.assertIn("differs from", out)
+            self.assertIn("other.txt", out)
+            self.assertEqual((self.calls(), self.live()), ([], self.before))
+        # The same files in a newer commit: main has moved on, so it is not what the operator read.
+        self.start_from(self.before)
+        self.commit(self.before + b" ")
+        self.commit(self.before)
+        self.assertIn("no longer", self.run_tool("write", "--execute", code=2))
+        self.assertEqual((self.calls(), self.live()), ([], self.before))
+
+    def test_another_commit_during_the_write_is_no_success(self):
+        self.set("mode", "another file in between")
+        self.assertIn("other.txt", self.run_tool("write", "--execute", code=4))
 
     def test_another_file_is_refused_by_every_command(self):
         self.commit(self.before + b" ")
@@ -256,7 +287,7 @@ class ReviewerPolicyEditTest(unittest.TestCase):
             self.assertIn("another policy.json is live", out)
             self.assertIn(hashlib.sha256(self.before + b" ").hexdigest(), out, "it names the file, and does not print it")
             self.assertNotIn("epoch", out)
-            self.assertEqual((self.calls(), self.commits()), ([], 3))
+            self.assertEqual((self.calls(), self.commits()), ([], self.count + 1))
         # Somebody changes the file after the write: the undo must not take that change away.
         self.start_from(self.before)
         self.run_tool("write", "--execute")
@@ -275,16 +306,20 @@ class ReviewerPolicyEditTest(unittest.TestCase):
         older = self.git("rev-parse", "refs/heads/main~1:policy.json").decode().strip()
         for blob, why in ((commit, "no file with the blob id"), (older, "is another file")):
             with self.subTest(why):
-                self.write_tool(tool_for(self.before, blob))
+                self.write_tool(tool_for(self.before, commit, blob))
                 self.assertIn(why, self.run_tool("write", "--execute", code=2))
                 self.assertEqual((self.calls(), self.live()), ([], self.before))
+        # And the other way round: a file's id is no commit.
+        self.write_tool(tool_for(self.before, self.git("rev-parse", "refs/heads/main:policy.json").decode().strip()))
+        self.run_tool("write", "--execute", code=2)
+        self.assertEqual((self.calls(), self.live()), ([], self.before))
 
     def test_a_lost_answer_is_settled_by_reading_the_file(self):
         self.set("mode", "lost after")
         self.assertIn("LIVE", self.run_tool("write", "--execute"))
-        self.assertEqual((json.loads(self.live()), self.commits()), (AFTER, 3))
+        self.assertEqual((json.loads(self.live()), self.commits()), (AFTER, self.count + 1))
         self.assertIn("nothing to do", self.run_tool("write", "--execute"))
-        self.assertEqual((self.calls(), self.commits()), ([], 3))
+        self.assertEqual((self.calls(), self.commits()), ([], self.count + 1))
         self.start_from(self.before)
         self.set("mode", "lost before")
         self.assertIn("NOT LIVE", self.run_tool("write", "--execute", code=4))
@@ -348,11 +383,12 @@ class ReviewerPolicyEditTest(unittest.TestCase):
         self.assertEqual((self.calls(), json.loads(self.live())), ([], AFTER))
         self.run_tool("undo", "--execute")
         self.assert_sent(1)
-        self.assertEqual((self.live(), self.commits()), (self.before, 4))
+        self.assertEqual((self.live(), self.commits()), (self.before, self.count + 2))
         self.assertIn("nothing to do", self.run_tool("undo", "--execute"))
-        self.assertEqual((self.calls(), self.commits()), ([], 4))
-        self.run_tool("write", "--execute")  # and the change can go in again
-        self.assertEqual(json.loads(self.live()), AFTER)
+        self.assertEqual((self.calls(), self.commits()), ([], self.count + 2))
+        # main is not the commit of the decision any more: the change goes in again only with a new start in the tool.
+        self.assertIn("no longer", self.run_tool("write", "--execute", code=2))
+        self.assertEqual((self.calls(), self.live()), ([], self.before))
 
     def test_an_undo_with_a_lost_answer(self):
         self.run_tool("write", "--execute")

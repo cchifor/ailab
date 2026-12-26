@@ -5,9 +5,9 @@ The policy is private (`main` of chifor/reviewer-coord). This file holds only th
   - dsh leaves the merge authors (two repositories) and the unattended authors;
   - the paths in OWNER_PATHS need the owner's approval in cchifor/ailab; one that has it already stays as it is.
 It knows two files: `before`, the one the operator read (BEFORE_BLOB), and `after`, the same with the change. It gets the
-first from the forge's git repository, which keeps it, and makes the second itself. While any other file is live it refuses
-to do anything.
-  write    before -> after, in one commit
+first from the forge's git repository, which keeps it, and makes the second itself. While any other file is live, or main
+differs from BEFORE_COMMIT in anything else, it refuses to do anything.
+  write    before -> after, in one commit, only while main is still BEFORE_COMMIT
   undo     after -> before, byte for byte
   verify   say which of the two is live
 `write` and `undo` print every line they add (+) or remove (-). They are a DRY RUN without --execute.
@@ -33,8 +33,9 @@ import tempfile
 from collections import Counter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-# `before`, as the operator read it on 2026-12-26. The first is what `git rev-parse main:policy.json` prints: the id of the
-# FILE. The id of the commit that wrote it looks the same, and is not accepted.
+# `before`, as the operator read it on 2026-12-26: `git rev-parse main`, then `git rev-parse main:policy.json`. The first is the
+# id of the COMMIT, the second that of the FILE. They look the same, and neither is accepted in the other's place.
+BEFORE_COMMIT = "e3a4009e3614a6afbf66158b1b94d515add364dd"
 BEFORE_BLOB = "398c8563b98b218106c7a106939363bf763e08de"
 BEFORE_SHA256 = "6e3fbb61cec95f2d54fce8b476ec5e856e5ac97a4830d658f1a6678d0c1ec4d6"
 OWNER_PATHS = [  # the six of ADR 0052, condition 6, and the role that installs the review bots
@@ -142,21 +143,46 @@ def kubectl(*args):
     return r.stdout
 
 
-def read_forge():
-    """The live file, and the two files this tool knows: (live, {"before": ..., "after": ...})."""
+def forge_git():
+    """git in the forge's own copy of the repository: a function that takes its arguments and returns its output."""
     pods = kubectl("get", "pod", "-l", "app.kubernetes.io/name=gitea,app.kubernetes.io/instance=gitea",
                    "--field-selector=status.phase=Running", "-o", "name").decode().split()
     need(pods, "no running pod of the forge")
 
-    def git(*args):
-        return kubectl("exec", pods[0].split("/")[-1], "-c", "gitea", "--", "git", "-C", REPOSITORY, *args)
-    live = git("cat-file", "blob", "refs/heads/main:policy.json")
+    return lambda *args: kubectl("exec", pods[0].split("/")[-1], "-c", "gitea", "--", "git", "-C", REPOSITORY, *args)
+
+
+def commit_of(git, name):
+    return git("rev-parse", "--verify", f"{name}^{{commit}}").decode().strip()
+
+
+def entries(git, commit):
+    """{name: mode, type and id} of everything at the top of the tree. A directory's id covers all that is in it."""
+    rows = [row.split("\t", 1) for row in git("ls-tree", "-z", commit).decode().split("\0") if row]
+    return {name: meta for meta, name in rows}
+
+
+def known_files(git, live=b""):
+    """The two files this tool knows: {"before": ..., "after": ...}."""
     try:
         before = git("cat-file", "blob", BEFORE_BLOB)
     except Refused as e:
         raise Refused(f"the forge gives no file with the blob id {BEFORE_BLOB}: {e}. Live: {identity(live)}") from e
     need(hashlib.sha256(before).hexdigest() == BEFORE_SHA256, f"{BEFORE_BLOB} is another file: {identity(before)}")
-    return live, {"before": before, "after": changed(before)}
+    return {"before": before, "after": changed(before)}
+
+
+def read_forge():
+    """(the commit main is at, the live file, the two files this tool knows)"""
+    git = forge_git()
+    main = commit_of(git, "refs/heads/main")
+    live = git("cat-file", "blob", f"{main}:policy.json")
+    files = known_files(git, live)
+    then, now = entries(git, commit_of(git, BEFORE_COMMIT)), entries(git, main)
+    need(then.get("policy.json") == f"100644 blob {BEFORE_BLOB}", f"{BEFORE_COMMIT} does not hold {BEFORE_BLOB}")
+    other = sorted(name for name in then.keys() | now.keys() if then.get(name) != now.get(name) and name != "policy.json")
+    need(not other, f"main ({main}) differs from {BEFORE_COMMIT} in more than policy.json: {', '.join(other)}")
+    return main, live, files
 
 
 def name_of(live, files):
@@ -166,12 +192,12 @@ def name_of(live, files):
     raise Refused(f"another policy.json is live, neither the one before nor the one after this change: {identity(live)}")
 
 
-def put(old, new, message, execute):
-    """Run the reviewed operation with a request in a private directory; return its exit code."""
-    body = {"branch": "main", "sha": blob_id(old), "content": base64.b64encode(new).decode(), "message": message}
+def operate(name, body, execute, *variables):
+    """Run the reviewed operation owner-ops/NAME.ops with BODY as its request NAME.json, in a private directory; return the
+    exit code of gitea-owner-op.sh."""
     with tempfile.TemporaryDirectory(prefix="reviewer-policy-") as out:
-        ops = shutil.copy(os.path.join(HERE, "owner-ops", "reviewer-policy-put.ops"), out)
-        with open(os.path.join(out, "reviewer-policy-put.json"), "w", encoding="utf-8", newline="\n") as f:
+        ops = shutil.copy(os.path.join(HERE, "owner-ops", f"{name}.ops"), out)
+        with open(os.path.join(out, f"{name}.json"), "w", encoding="utf-8", newline="\n") as f:
             json.dump(body, f)
         # An interrupt goes to gitea-owner-op.sh, which then deletes its token. This process must wait for that: Python
         # would kill the script. A handler, not SIG_IGN: the script would inherit that and could not catch the signal.
@@ -179,7 +205,8 @@ def put(old, new, message, execute):
         former = [signal.signal(s, lambda *_: None) for s in stops]
         try:
             return subprocess.run([program("bash"), os.path.join(HERE, "gitea-owner-op.sh").replace("\\", "/"),
-                                   ops.replace("\\", "/"), *(["--execute"] if execute else [])],
+                                   ops.replace("\\", "/"), *(f"--var={v}" for v in variables),
+                                   *(["--execute"] if execute else [])],
                                   stdin=subprocess.DEVNULL).returncode
         finally:
             for s, handler in zip(stops, former):
@@ -191,25 +218,31 @@ def say(text):
 
 
 def verify():
-    live, files = read_forge()
+    main, live, files = read_forge()
     name = name_of(live, files)
-    say(f"`{name}` is live: {identity(live)}\nBoth reviewers must report the digest {reader_digest(live)}")
+    say(f"`{name}` is live, main is commit {main}: {identity(live)}\nBoth reviewers must report the digest {reader_digest(live)}")
     return 0 if name == "after" else 3
 
 
 def change(wanted, execute):
-    live, files = read_forge()
+    main, live, files = read_forge()
     if name_of(live, files) == wanted:
-        say(f"`{wanted}` is live already, nothing to do: {identity(live)}")
+        say(f"`{wanted}` is live already, nothing to do: main is commit {main}, {identity(live)}")
         return 0
-    say(f"live: {identity(live)}\nnew:  {identity(files[wanted])}\n" + "\n".join(difference(live, files[wanted])))
-    code = put(live, files[wanted], f"policy: {MESSAGE}" if wanted == "after" else f"policy: undo ({MESSAGE})", execute)
+    # A second write after an undo is a new decision, with a new start in this file.
+    need(wanted == "before" or main == BEFORE_COMMIT, f"main is commit {main}, and no longer {BEFORE_COMMIT}")
+    say(f"live: main is commit {main}, {identity(live)}\nnew:  {identity(files[wanted])}\n"
+        + "\n".join(difference(live, files[wanted])))
+    message = f"policy: {MESSAGE}" if wanted == "after" else f"policy: undo ({MESSAGE})"
+    code = operate("reviewer-policy-put", {"branch": "main", "sha": blob_id(live), "message": message,
+                                           "content": base64.b64encode(files[wanted]).decode()}, execute)
     if not execute:
         need(code == 0, "gitea-owner-op.sh does not take the operation")
         say("Nothing was sent. Again with --execute to do it.")
         return 0
     try:
-        name = name_of(read_forge()[0], files)
+        main, live, _ = read_forge()
+        name = name_of(live, files)
     except (Refused, OSError, ValueError) as e:  # from here on, "nothing was sent" would be wrong
         say(f"NOT KNOWN whether the new file is live: {e}\nRun `verify` before anything else.")
         return 5 if code == 5 else 4
@@ -217,7 +250,8 @@ def change(wanted, execute):
         say("NOT LIVE: the former file is still there. After a lost answer the forge may still be at work: run `verify` in a "
             "minute, then this command again.")
         return 5 if code == 5 else 4
-    say(f"LIVE: `{wanted}`. Both reviewers must report the digest {reader_digest(files[wanted])}")
+    say(f"LIVE: `{wanted}`. Both reviewers must report the digest {reader_digest(files[wanted])}\n"
+        f"main is now commit {main}, and policy.json there is blob {blob_id(live)}")
     return 5 if code == 5 else 0
 
 
