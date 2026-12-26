@@ -26,9 +26,9 @@ the run is refused by the name, before any file is opened. A roll writes no othe
 
 A file is deleted or opened only as the one that was listed: the same inode, size and time, and no second name.
 
-The last line is PRUNE_OK, PRUNE_REFUSED <why> (nothing was deleted by this run) or PRUNE_FAILED <step>. The log has the
-directories' names, sizes and times, and the digests of the two that are kept. A file in one is named for a workspace, so the
-log has its number instead.
+The last line is PRUNE_OK, PRUNE_REFUSED <why> (nothing was deleted by this run, or a file is kept in `.staged` and the line
+says what was deleted before) or PRUNE_FAILED <step>. The log has the directories' names, sizes and times, and the digests of
+the two that are kept. A file in one is named for a workspace, so the log has its number instead.
 """
 import hashlib
 import os
@@ -45,12 +45,17 @@ START = ".pre-roll-"
 NAME = re.compile(r"\.pre-roll-([0-9]{8})-[0-9a-f]{8}(-[0-9]+)?")
 SAVED = "pre-model-accounts-"  # never opened, never deleted
 COPY = re.compile(r"(sp-[0-9a-f]{32}\.db)(-wal|-shm|-journal)?")  # what a roll makes, and what SQLite makes beside it
+STAGE = ".staged"  # in the restore point that is deleted. entries() refuses the name, so a run that finds one stops
 KEEP = 2
 FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
 class Refused(Exception):
     """Found before anything was deleted. The text is safe to print."""
+
+
+class Kept(Exception):
+    """A file that is not the one that was listed was found in the staging directory, and is left there."""
 
 
 class Failed(Exception):
@@ -209,12 +214,21 @@ def opens(root, name, files):
         say(f"opens {name} database-{at} integrity_check=ok")
 
 
+def is_listed(place, name, entry, file):
+    try:
+        return plain(name, os.lstat(entry, dir_fd=place)) == listed(file)
+    except Refused:
+        return False
+
+
 def delete(root, name, files):
     """The files that were listed, one by one, then the directory. Whatever a kill leaves of it is a restore point still, by
-    its name, and an old one: the next run deletes the rest.
+    its name, and an old one. After a kill between two files the next run deletes the rest.
 
-    The limit: a file is compared and then deleted by its name, for Linux has no deletion by inode. Nothing writes in a
-    restore point that was selected. At the worst, a file with a roll's name goes from a restore point that was to go anyway."""
+    Linux has no deletion by inode, so another file could take the name between a comparison and a deletion. So a file is
+    first moved, in one step and without a copy, into a directory of its own, compared there again, and only then deleted. One
+    that is not the listed file stays there. After a kill while that directory exists, the next run refuses by its name,
+    and a person has to look: a file in it was not deleted."""
     if not NAME.fullmatch(name):
         raise Failed("delete: this is not a restore point's name")
     place = os.open(name, FOLDER, dir_fd=root)
@@ -225,7 +239,17 @@ def delete(root, name, files):
         for entry in found:
             if plain(name, os.lstat(entry, dir_fd=place)) != listed(files[entry]):
                 raise Failed(f"delete: {name} holds a file that is not the one that was listed")
-            os.unlink(entry, dir_fd=place)
+            os.mkdir(STAGE, 0o700, dir_fd=place)
+            stage = os.open(STAGE, FOLDER, dir_fd=place)
+            try:
+                os.rename(entry, entry, src_dir_fd=place, dst_dir_fd=stage)
+                if not is_listed(stage, name, entry, files[entry]):
+                    database, rest = COPY.fullmatch(entry).groups(default="")
+                    raise Kept(f"{name} database-{numbers(files)[database]}{rest}")
+                os.unlink(entry, dir_fd=stage)
+            finally:
+                os.close(stage)
+            os.rmdir(STAGE, dir_fd=place)
         os.fsync(place)
     finally:
         os.close(place)
@@ -289,6 +313,9 @@ def prune(data, delete_only, keep_only):
         for name in kept:
             if after[name] != points[name]:
                 raise Failed(f"after: {name} is not what it was before")
+    except Kept as what:
+        raise Refused(f"{what} was not the file that was listed. It is kept in {STAGE} there, and nothing more is deleted. "
+                      f"Restore points deleted before: {deleted}") from None  # fmt: skip
     except Refused as why:
         if step == "before":
             raise

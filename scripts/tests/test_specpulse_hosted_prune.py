@@ -490,7 +490,7 @@ class Script(unittest.TestCase):
             return call
 
         with contextlib.ExitStack() as held:
-            for name in ("open", "lstat", "stat", "unlink", "rmdir"):
+            for name in ("open", "lstat", "stat", "unlink", "rmdir", "rename", "mkdir"):
                 held.enter_context(mock.patch.object(prune.os, name, watched(getattr(os, name))))
             held.enter_context(mock.patch.object(prune.sqlite3, "connect", watched(sqlite3.connect)))
             result = act()
@@ -556,7 +556,7 @@ class Script(unittest.TestCase):
         def then(*args):
             real(*args)
             if args[1] == POINTS[-1]:  # the last one that is opened
-                os.rename(file, self.data / POINTS[1] / SAVED)
+                os.replace(file, self.data / POINTS[1] / SAVED)
 
         with mock.patch.object(prune, "opens", then):
             code, lines = self.untouched(self.run_it)
@@ -604,7 +604,7 @@ class Script(unittest.TestCase):
             def act():
                 now = file.stat()
                 aside = self.data / "workspaces/aside"
-                os.rename(file, aside)
+                os.replace(file, aside)
                 make(aside, now)
             return act
 
@@ -722,7 +722,7 @@ class Script(unittest.TestCase):
                 self.assertTrue((self.data / name / ONE).stat().st_size)
 
     def test_a_kill_after_each_deletion_is_finished_by_the_next_run(self):
-        steps = 3 * 3  # of each of three points two files and the directory
+        steps = 3 * 3  # of each of three points two files and the directory. A file is done when its staging directory is gone
         for at in range(1, steps + 1):
             with self.subTest(at):
                 self.setUp()
@@ -739,12 +739,73 @@ class Script(unittest.TestCase):
                             raise Killed
                     return call
 
-                with mock.patch.object(prune.os, "unlink", then(os.unlink)), mock.patch.object(prune.os, "rmdir", then(os.rmdir)):
+                with mock.patch.object(prune.os, "rmdir", then(os.rmdir)):
                     with self.assertRaises(Killed), contextlib.redirect_stdout(io.StringIO()):
                         prune.main([str(self.data), *self.reviewed()])
                 code, lines = self.run_it()
                 self.assertEqual((code, lines[-1].split()[0]), (0, "PRUNE_OK"), lines[-1])
                 self.assertEqual(self.tree(), kept)
+
+    def test_an_entry_substituted_directly_before_the_move_survives_in_the_staging_directory(self):
+        for at, file, before in ((0, ONE, 0), (1, TWO, 1)):  # the first of all, and one after a whole restore point is gone
+            for what in self.swaps(self.data):
+                with self.subTest(what, at=at):
+                    self.setUp()
+                    self.points()
+                    place, real, seen = self.data / POINTS[at], os.rename, []
+
+                    def then(entry, *args, **kwargs):
+                        if len(self.there()) == 5 - at and entry == file:
+                            self.swaps(place / file)[what]()
+                            seen.append(os.lstat(place / file))
+                        return real(entry, *args, **kwargs)
+
+                    with mock.patch.object(prune.os, "rename", then):
+                        code, lines = self.run_it()
+                    self.assertEqual((code, lines[-1]), (1, f"PRUNE_REFUSED {POINTS[at]} database-{at + 1} was not the file that was listed. "
+                                      f"It is kept in .staged there, and nothing more is deleted. Restore points deleted before: {before}"))  # fmt: skip
+                    now = os.lstat(place / ".staged" / file)
+                    self.assertEqual((now.st_ino, now.st_mtime_ns), (seen[0].st_ino, seen[0].st_mtime_ns))
+                    self.assertEqual(self.there(), sorted(POINTS[at:]))
+                    self.refused(f"{POINTS[at]} holds a name that no roll writes")
+
+    def test_an_entry_substituted_directly_before_the_real_unlink_survives_in_its_place(self):
+        self.points()
+        file, real = self.data / POINTS[0] / ONE, os.unlink
+
+        def then(*args, **kwargs):
+            if not file.exists():
+                file.write_bytes(b"another")
+            return real(*args, **kwargs)
+
+        with mock.patch.object(prune.os, "unlink", then):
+            code, lines = self.run_it()
+        self.assertEqual((code, lines[-1]), (2, f"PRUNE_FAILED delete: OSError {errno.ENOTEMPTY}"))
+        self.assertEqual(file.read_bytes(), b"another")
+        self.assertEqual(self.there(), sorted(POINTS))
+
+    def test_a_kill_while_a_file_is_staged_stops_the_next_run_and_the_moved_file_is_still_there(self):
+        for call in ("mkdir", "rename", "unlink"):
+            for at in range(1, 7):  # two files of each of three points
+                with self.subTest(at, after=call):
+                    self.setUp()
+                    self.points()
+                    before, done, real = self.tree(), [], getattr(os, call)
+
+                    def then(*args, **kwargs):
+                        real(*args, **kwargs)
+                        done.append(args)
+                        if len(done) == at:
+                            raise Killed
+
+                    with mock.patch.object(prune.os, call, then):
+                        with self.assertRaises(Killed), contextlib.redirect_stdout(io.StringIO()):
+                            prune.main([str(self.data), *self.reviewed()])
+                    name, file = POINTS[(at - 1) // 2], (ONE, TWO)[(at - 1) % 2]
+                    left = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in (self.data / name / ".staged").iterdir()}
+                    self.assertEqual(left, {file: before[f"{name}/{file}"]} if call == "rename" else {})
+                    with mock.patch.object(prune.hashlib, "file_digest", side_effect=AssertionError("it read a file")):
+                        self.refused(f"{name} holds a name that no roll writes")
 
     def failing(self, change):
         """The run with something that happens on the volume directly after the last deletion."""
@@ -779,6 +840,8 @@ class Script(unittest.TestCase):
             code, lines = self.run_it()
         self.assertEqual((code, lines[-1]), (2, "PRUNE_FAILED delete: OSError 5"))
         self.assertEqual(self.there(), sorted(POINTS))
+        os.replace(self.data / POINTS[0] / ".staged" / ONE, self.data / POINTS[0] / ONE)  # it was moved, and is not gone
+        (self.data / POINTS[0] / ".staged").rmdir()
         with mock.patch.object(prune.hashlib, "file_digest", side_effect=OSError(5, "x", "sp-" + "a" * 32)):
             self.refused("cannot be read: OSError 5")
 

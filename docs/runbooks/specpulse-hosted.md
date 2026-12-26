@@ -2766,7 +2766,8 @@ What it does, in this order:
 3. It reads the two by content, for their SHA-256 (`keep`): it is what step 5 compares. It opens every database of both, read-only
    and without making a file beside it, and runs `PRAGMA integrity_check`.
 4. It deletes the others, oldest first, one at a time. Before each one it compares the two with step 3 again, by names, inodes,
-   sizes and times, and stops if they have changed.
+   sizes and times, and stops if they have changed. Each file is first moved into a directory `.staged` in its restore point,
+   compared with the list there, and only then deleted. One that is not the listed file stays there, and the run ends.
 5. It lists what is left. That must be exactly the two, with the sizes, times and digests of step 3 (`after`).
 
 ```sh
@@ -2776,9 +2777,9 @@ kubectl --context admin@ai -n specpulse-hosted logs job/prune-r1
 | The last line | What it means | What to do |
 |---|---|---|
 | `PRUNE_OK kept=2 deleted=<n> freed_bytes=<n>` | done: `deleted` is the number of names it was given | merge the pull request that takes the Job out |
-| `PRUNE_REFUSED <why>` | **nothing was deleted by this run** | the line has the reason (below). Correct the cause in a reviewed pull request, with the Job as `prune-r2`. If the names are not the reviewed ones, **stop**: list the volume again and have the new names reviewed first |
+| `PRUNE_REFUSED <why>` | **nothing was deleted by this run**, but for one reason: a file `is kept in .staged`. That line says how many restore points were deleted before | the line has the reason (below). Correct the cause in a reviewed pull request, with the Job as `prune-r2`. If the names are not the reviewed ones, **stop**: list the volume again and have the new names reviewed first. If a file is kept in `.staged`, or a restore point `holds a name that no roll writes`, a person looks at what lies there; nobody deletes it by hand |
 | `PRUNE_FAILED <step>` | `delete`: a deletion ended with an error, or one of the two that stay had changed. Nothing more was deleted. `after`: the two that are left are not what they were, or not alone | take no roll that needs a restore point before it is clear why. The `keep` lines in the log have the digests. If the line names a copy that is never deleted, or a file that is new or not the one that was listed, a person finds out what put it there before `prune-r2`; nobody deletes it |
-| none of these | the Job was cut off: its deadline of three hours, or the node | `prune-r2`, with the names that are still there: it deletes the rest of a half-deleted one and goes on |
+| none of these | the Job was cut off: its deadline of three hours, or the node | cut off between two files, or before the first: `prune-r2`, with the names that are still there, deletes the rest of a half-deleted one and goes on. Cut off while a file was in `.staged`: the next run refuses, for a restore point then `holds a name that no roll writes`. A person looks first: a file in `.staged` was not deleted, and an empty `.staged` means that its file is gone or had not been moved yet |
 
 It refuses if the names are not the reviewed ones; if a restore point to delete holds a database that is not in both of those
 that stay (there is no exception for a workspace that was given up: that is a new reviewed pull request); if there are fewer
