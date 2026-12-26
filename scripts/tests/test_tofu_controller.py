@@ -227,6 +227,22 @@ HOLDERS = ("/kubernetes/", "/kubernetes/apps/", "/kubernetes/apps/clusters/", "/
 THIS_REPOSITORY = re.compile(r"(?i)(^|[/:])cchifor/ailab(\.git)?/*$")
 EVERYONE = ("system:serviceaccounts", "system:authenticated")  # groups that the applier's accounts are in
 KUSTOMIZATIONS = ("kustomization.yaml", "kustomization.yml", "Kustomization")
+#: The patches of clusters/ai/flux-system/kustomization.yaml, whole: kustomize-controller refuses remote bases, and
+#: crd-controller-flux-system loses the ServiceAccounts of three controllers that are not installed. Neither target
+#: is the parent unit or one of the two units; any other patch, or another target, is a review of this file.
+FLUX_SYSTEM_PATCHES = [
+    {"target": {"kind": "Deployment", "name": "kustomize-controller"},
+     "patch": "- op: test\n  path: /spec/template/spec/containers/0/name\n  value: manager\n"
+              "- op: add\n  path: /spec/template/spec/containers/0/args/-\n  value: --no-remote-bases=true\n"},
+    {"target": {"kind": "ClusterRoleBinding", "name": "crd-controller-flux-system"},
+     "patch": "- op: test\n  path: /subjects/6\n"
+              "  value: {kind: ServiceAccount, name: source-watcher, namespace: flux-system}\n"
+              "- op: test\n  path: /subjects/5\n"
+              "  value: {kind: ServiceAccount, name: image-automation-controller, namespace: flux-system}\n"
+              "- op: test\n  path: /subjects/4\n"
+              "  value: {kind: ServiceAccount, name: image-reflector-controller, namespace: flux-system}\n"
+              "- op: remove\n  path: /subjects/6\n- op: remove\n  path: /subjects/5\n- op: remove\n  path: /subjects/4\n"},
+]
 #: The fields of a kustomization that name files or directories with objects or patches in them.
 BUILDS_FROM = ("resources", "bases", "components", "crds", "generators", "transformers", "validators", "configurations",
                "patches", "patchesstrategicmerge", "patchesjson6902", "replacements", "openapi")
@@ -437,9 +453,12 @@ def outside_problems():
                  if CLUSTER + name in files]
     parent = ROOT / CLUSTER / "flux-system"
     system, = load(parent / "kustomization.yaml")
-    problems += closed(CLUSTER + "flux-system/kustomization.yaml", system, ("apiVersion", "kind", "resources"))
+    problems += closed(CLUSTER + "flux-system/kustomization.yaml", system, ("apiVersion", "kind", "resources", "patches"))
     if system["resources"] != ["gotk-components.yaml", "gotk-sync.yaml"]:
         problems.append(CLUSTER + "flux-system/kustomization.yaml: its resources are %s" % system["resources"])
+    # A patch there edits what the parent unit applies, the parent unit itself included: only these two, exactly.
+    if system.get("patches") != FLUX_SYSTEM_PATCHES:
+        problems.append(CLUSTER + "flux-system/kustomization.yaml: its patches are %s" % system.get("patches"))
     sync = load(ROOT / SYNC)
     # Another branch would be another main. An `include` would lay the files of another repository over the ones checked here.
     for kind, free, pinned in (
@@ -1419,8 +1438,13 @@ items:
         r"docs/zz/binding\.yaml: subjects\.name: 'tf-runner' names the applier"),
     "A5: the same, by the parent unit": (
         [("docs/zz/binding.yaml", "", binding()), ("docs/zz/kustomization.yaml", "", ZZ % "binding.yaml"),
-         ("clusters/ai/flux-system/kustomization.yaml", "", "- ../../../../../docs/zz\n")],
+         ("clusters/ai/flux-system/kustomization.yaml", "- gotk-sync.yaml\n", "- gotk-sync.yaml\n- ../../../../../docs/zz\n")],
         r"docs/zz/binding\.yaml: subjects\.name(?s:.*)flux-system/kustomization\.yaml: its resources are .*docs/zz"),
+    "A5b: a patch of the parent unit, by the parent unit's kustomization": (
+        [("clusters/ai/flux-system/kustomization.yaml", "patches:\n", """patches:
+- target: { kind: Kustomization, name: flux-system }
+  patch: '[{ "op": "add", "path": "/spec/suspend", "value": true }]'
+""")], r"flux-system/kustomization\.yaml: its patches are .*'Kustomization'"),
     "A6: cluster-admin for the runner, in escapes": (
         [("clusters/ai/binding.yaml", "", binding(r'"tf\x2drunner"', r'"tofu\u002dcontroller-proof"'))],
         r"ai/binding\.yaml: subjects\.name: 'tf-runner' names the applier"),
