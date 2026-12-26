@@ -1,0 +1,9 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# The rehearsal of the way back from Velero's store: the trial copy of the hosted workspace's volume, restored into a namespace
+# of its own. docs/runbooks/specpulse-hosted-postgresql-cutover.md, "The rehearsal". Applied by the Kustomization
+# `specpulse-hosted-move-restore`; everything here goes with it. specpulse-hosted/ is not touched.
+resources:
+  - namespace.yaml
+  - volume.yaml
+  - restore.yaml

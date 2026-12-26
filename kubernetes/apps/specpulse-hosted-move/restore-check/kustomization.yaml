@@ -1,0 +1,15 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# The check of the restored volume: one Job, applied once the Restore is Completed. There is no Secret in this
+# namespace, and a test keeps it so.
+resources:
+  - check-job.yaml
+configMapGenerator:
+  - name: specpulse-hosted-restore-check
+    namespace: specpulse-hosted-restore
+    files:
+      - restore-check.sh
+images: # the digest of specpulse-hosted/app/deployment.yaml, and a test keeps the two equal
+  - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
+    newName: registry.chifor.me/specpulse/specpulse
+    digest: sha256:586cfeb35be0996349ad933df0e8043f9227c177ca920da7dad7c6b33318a255
