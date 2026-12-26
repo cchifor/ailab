@@ -76,6 +76,14 @@ reference. A
 change to `policy/image-policy.yaml` (keys, allowlist, rules) re-runs the three Jobs once Flux applies it; `live_gate.py`
 is what shows that it has.
 
+**The allowlist's third-party images come through the mirror, by digest.** The cell's data runs RustFS
+(`registry.chifor.me/rustfs/rustfs`, under the docker.io sync allowlist's `rustfs/**`) and CloudNativePG: the database
+(`cloudnative-pg/postgresql`) and the pooler (`cloudnative-pg/pgbouncer`). The two CloudNativePG names are in zot's
+one `ghcr.io` sync entry (`ansible/roles/registry_zot`), which a `just registry` run applies with a zot
+restart (see condition 3 below). The allowlist takes a digest only once that digest answers 200 through the mirror:
+`curl -sSI -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json'
+https://registry.chifor.me/v2/<repository>/manifests/sha256:<hex>`.
+
 **workbricks-release not Ready: check the dependencies and the three Jobs' RESULT first.** `workbricks-release` depends
 on `workbricks-c1-images` (so on `platform-kyverno`) and on `workbricks-c1-operator`, and while one of them is broken Flux
 stops reconciling `workbricks-release`, its admission guards included; a failed Job (a case admitted that must be

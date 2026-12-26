@@ -110,9 +110,11 @@ class RegistryZotSyncAllowlistTest(unittest.TestCase):
         self.assertEqual(regs["https://mcr.microsoft.com"], ["playwright", "playwright/**"])
         # ADR 0050: exactly the agent-sandbox controller, the one registry.k8s.io image the cluster pulls.
         self.assertEqual(regs["https://registry.k8s.io"], ["agent-sandbox/agent-sandbox-controller"])
-        # Exactly four: cosign (ADR 0051, the Workbricks image signer), the applier's two images and its chart (ADR 0052).
+        # Exactly six: cosign (ADR 0051, the Workbricks image signer), the applier's two images and its chart (ADR 0052),
+        # and the Workbricks cell's CloudNativePG database and pooler images (ADR 0051, the cell's allowlist).
         self.assertEqual(regs["https://ghcr.io"], ["sigstore/cosign/cosign", "flux-iac/tofu-controller",
-                                                   "flux-iac/tf-runner", "flux-iac/charts/tofu-controller"])
+                                                   "flux-iac/tf-runner", "flux-iac/charts/tofu-controller",
+                                                   "cloudnative-pg/postgresql", "cloudnative-pg/pgbouncer"])
         self.assertEqual(set(regs), {"https://quay.io", "https://mcr.microsoft.com", "https://registry.k8s.io",
                                      "https://ghcr.io", "https://mirror.gcr.io"})
 
@@ -144,6 +146,9 @@ class RegistryZotSyncAllowlistTest(unittest.TestCase):
 
     def test_sigstore_is_not_a_local_namespace(self):
         self.assertNotIn("sigstore", LOCAL_NAMESPACES)
+
+    def test_cloudnative_pg_is_not_a_local_namespace(self):
+        self.assertNotIn("cloudnative-pg", LOCAL_NAMESPACES)
 
     def test_the_ghcr_entry_restarts_zot_and_the_runbook_says_so(self):
         """A sync entry is not reload-safe: the helper classes adding the ghcr.io one as a restart (a registry outage),
