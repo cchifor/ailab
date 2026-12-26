@@ -4085,9 +4085,8 @@ The offline backup admits the server's instance, the holder, ended dumps and the
 server.**
 That is complete while nothing uses the server. Once the workspace has moved, its `app.db` is gone from `customers`, and
 the capture refuses with `workspace-missing-at-capture`, but only after the site was stopped. So the last set comes before
-the **move**, from a checkout that knows this server, and none after it. The gate of the move's Jobs
-(`docs/runbooks/specpulse-hosted-postgresql-cutover.md`) refuses if there is no uploaded set, or if the newest is older
-than 24 hours before the start of the window. **No Job of the move may be in the namespace while a set is captured.** A
+the **move**, from a checkout that knows this server, and none after it. The first move was made without such a set, by the owner's decision
+(`docs/runbooks/specpulse-hosted-postgresql-cutover.md`, "No offline set for this move"). **No Job of the move may be in the namespace while a set is captured.** A
 dump that is running makes a capture refuse too: start none between 19:55 UTC and the end of that dump. A restore that
 is running does the same.
 
