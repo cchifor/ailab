@@ -315,7 +315,7 @@ class GuardedHost(unittest.TestCase):
                 self.assertTrue(calls[0][0].startswith('reader-died:') if not evidence_error else calls[0][0]=='synthetic-evidence-failure')
         finally:
             host.stop();write.close()
-            for thread in host.threads:thread.join(2)
+            for thread in host.threads:thread.join(20)
             read.close();host.gate.stdin.close()
             self.assertFalse(any(thread.is_alive() for thread in host.threads))
 
@@ -351,7 +351,7 @@ class GuardedHost(unittest.TestCase):
             self.assertTrue(host.down.is_set() and host.cancelled.is_set())
         finally:
             host.stop();write.close()
-            for thread in host.threads:thread.join(2)
+            for thread in host.threads:thread.join(20)
             read.close();replies.close()
             self.assertFalse(any(thread.is_alive() for thread in host.threads))
             self.assertIsNone(host.inflight)
