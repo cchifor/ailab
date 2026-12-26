@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 
 import yaml
@@ -67,6 +68,23 @@ class Names(unittest.TestCase):
         self.assertEqual(DOCUMENT["name"], "script-tests")
         self.assertEqual({key: (job["name"], "strategy" in job) for key, job in DOCUMENT["jobs"].items()},
                          {"tests": ("script unit tests", False)})
+
+    def test_a_merge_does_not_cancel_the_run_of_the_commit_before_it(self):
+        """The forge counts a cancelled run as failed, and a host release needs a green one on exactly its commit."""
+        expression = re.fullmatch(r"script-tests-\$\{\{ (.+) \}\}", DOCUMENT["concurrency"]["group"])[1]
+
+        def group(event, ref, sha):  # `&&` and `||` give one of their two sides there, as `and` and `or` do here
+            github = types.SimpleNamespace(event_name=event, ref=ref, sha=sha)
+            return eval(expression.replace("&&", "and").replace("||", "or"), {"github": github})
+
+        def pull_request(number, sha):
+            return group("pull_request", f"refs/pull/{number}/head", sha)
+
+        self.assertEqual(DOCUMENT[True]["push"], {"branches": ["main"]}, "a push is always one of main")  # `on` is True in YAML 1.1
+        self.assertNotEqual(group("push", "refs/heads/main", "1" * 40), group("push", "refs/heads/main", "2" * 40))
+        self.assertIs(DOCUMENT["concurrency"]["cancel-in-progress"], True)
+        self.assertEqual(pull_request(7, "1" * 40), pull_request(7, "2" * 40), "a new push still cancels the run before it")
+        self.assertNotEqual(pull_request(7, "1" * 40), pull_request(8, "1" * 40))
 
     def test_every_name_in_a_list_is_a_module(self):
         for variable in ("alone", "slow"):

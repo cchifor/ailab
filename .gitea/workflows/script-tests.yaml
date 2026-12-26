@@ -23,8 +23,11 @@ on:
 permissions:
   contents: read
 
+# On main each commit has a group of its own: the next merge must not cancel the run, because the forge writes `failure`
+# for a cancelled run, and relay-agent-host-release publishes only a commit whose script-tests are green.
+# On a pull request a new push still cancels the run before it.
 concurrency:
-  group: script-tests-${{ github.ref }}
+  group: script-tests-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -66,7 +69,7 @@ jobs:
           "$PY" --version
 
           # Side by side: one after the other, in one process, the modules took 31 to 45 minutes in December 2026. A runner
-          # has 8 processors and one job at a time. A module that fails, is killed or has no test is red, and the others
+          # has 6 or 8 processors and one job at a time. A module that fails, is killed or has no test is red, and the others
           # still run (test_script_tests_workflow.py).
           # `alone` run before the others, with nothing beside them: the first two make files in this checkout, which others
           # list and walk through, and the third gives real writes to the disk 1.5 seconds (owner-finalization.test.cjs).
