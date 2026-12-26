@@ -53,7 +53,7 @@ denied.
 
 | Project | Slots | Namespaces | Flux (`flux-system`, get by name) | Defined in |
 |---|---|---|---|---|
-| Trueswarm | `platform-dw2`, `platform-dw4` | `trueswarm`, `trueswarm-admin`, `trueswarm-recovery`, plus `get` on the 5 `trueswarm-executor-*` ValidatingAdmissionPolicies | Kustomizations `trueswarm`, `trueswarm-git-auth`, `trueswarm-admin*`, `trueswarm-platform-*`; GitRepositories `trueswarm`, `trueswarm-admin`; Jobs `trueswarm{,-admin}-git-bootstrap`, `trueswarm-admin-executor-bootstrap` | ailab `kubernetes/apps/clusters/ai/trueswarm{,-admin}-observer.yaml` **and** `cchifor/trueswarm-admin` `deploy/{platform,foundation,recovery-foundation,security}/observer.yaml` (+ `deploy/platform/backup-observer.yaml`) |
+| Trueswarm | `platform-dw2`, `platform-dw4` | `trueswarm`, `trueswarm-admin`, `trueswarm-recovery`, plus `get` on the 5 `trueswarm-executor-*` ValidatingAdmissionPolicies | Kustomizations `trueswarm`, `trueswarm-admin*`, `trueswarm-platform-*`; GitRepository `trueswarm-admin`; Jobs `trueswarm-admin-git-bootstrap`, `trueswarm-admin-executor-bootstrap` | ailab `kubernetes/apps/clusters/ai/trueswarm{,-admin}-observer.yaml` **and** `cchifor/trueswarm-admin` `deploy/{platform,foundation,recovery-foundation,security}/observer.yaml` (+ `deploy/platform/backup-observer.yaml`) |
 
 ```sh
 platform kubectl -n trueswarm-admin get deploy,jobs,clusters.postgresql.cnpg.io,backups.postgresql.cnpg.io
