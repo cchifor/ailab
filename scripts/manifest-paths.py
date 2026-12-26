@@ -35,7 +35,7 @@ then classifies each Kustomization by looking its reference UP in that table:
                is a reviewed entry in `EXPECTED_EXTERNAL_SOURCES`, the closed
                allowlist of externally-sourced objects this step is ALLOWED
                to skip (currently exactly `platform`,
-               `muse-stream`, `trueswarm`, `trueswarm-admin`, `cloudlab`, `envoy-gateway` and
+               `muse-stream`, `trueswarm-admin`, `cloudlab`, `envoy-gateway` and
                `workbricks-c1`). The path is excluded and the exclusion is printed
                to stderr so a CI log makes the gate's real coverage visible.
   * ANYTHING ELSE is a `DiscoveryError` — fail closed. That covers: no
@@ -127,7 +127,7 @@ EXPECTED_EXTERNAL_SOURCES = frozenset(
     {
         ("flux-system", "platform"),
         ("flux-system", "muse-stream"),
-        ("flux-system", "trueswarm"),
+        # (cchifor/trueswarm, GitRepository `trueswarm`, was here until 2026-12-26: no Kustomization read it.)
         ("flux-system", "trueswarm-admin"),
         # cchifor/cloudlab: the `pve` GPU cluster's scrape configs, rules and dashboard, reconciled
         # into THIS cluster's monitoring namespace (clusters/ai/cloudlab.yaml). Its path,

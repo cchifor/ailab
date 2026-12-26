@@ -245,7 +245,7 @@ port-forward, and no write**.
 
 | Where | Object | Grants | Lives in |
 |---|---|---|---|
-| `flux-system` | Roles `trueswarm-observer`, `trueswarm-admin-observer` | `get` by `resourceNames` on the 13 Trueswarm Kustomizations, the 2 GitRepositories and the 3 bootstrap Jobs | ailab `kubernetes/apps/clusters/ai/trueswarm{,-admin}-observer.yaml` |
+| `flux-system` | Roles `trueswarm-observer`, `trueswarm-admin-observer` | `get` by `resourceNames` on the 12 Trueswarm Kustomizations, the GitRepository `trueswarm-admin` and the 2 bootstrap Jobs (the unused `trueswarm` source and its bootstrap went on 2026-12-26) | ailab `kubernetes/apps/clusters/ai/trueswarm{,-admin}-observer.yaml` |
 | `trueswarm` | Roles `trueswarm-observer`, `trueswarm-backup-observer` | rollout, CNPG backups, Jobs, `pods/log` | `trueswarm-admin` repo `deploy/platform/{observer,backup-observer}.yaml` |
 | `trueswarm-recovery` | Role `deployment-observer` | as above, plus certificates and network policies | `trueswarm-admin` repo `deploy/recovery-foundation/observer.yaml` |
 | `trueswarm-admin` | Role `deployment-observer` | as above | `trueswarm-admin` repo `deploy/foundation/observer.yaml` |
