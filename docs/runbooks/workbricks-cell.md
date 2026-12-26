@@ -472,8 +472,10 @@ W="put -cas=0"   # the first run: creates the document; OpenBao refuses it while
 # W=patch        # a document is there (a rotation, a reused or re-created account): replaces the token field only
 set +x
 #    What OpenBao holds now: new (the token last minted in this shell; H is its digest), other (another token, or none),
-#    unclear, or none minted. A write that failed may have been made all the same, so only "other" lets step 4 revoke
-#    the new token.
+#    unclear, or none minted. A write that failed may have been made all the same, or be made a little later, so only
+#    "other" lets step 4 revoke the new token, and only from SAFE_AT on, 120 s after step 3 gave up: OpenBao cancels a
+#    request after 90 s (default_max_request_duration, which our server does not change) and starts no commit for a
+#    cancelled one; 30 s are the margin.
 held() { local s; s=$(bao kv get -mount=af -field=token workbricks/release/forge 2>/dev/null)
   if [ -z "$H" ]; then echo none minted
   elif [[ $s =~ ^[0-9a-f]{40}$ ]]; then [ "$(printf %s "$s" | sha256sum)" = "$H" ] && echo new || echo other
@@ -495,25 +497,28 @@ elif [[ "$W/$D" != "put -cas=0/none" && "$W/$D" != patch/live ]]; then
 elif ! R=$(openssl rand -hex 4); then echo "NOTHING MINTED: no random suffix for its name (openssl)"
 else
   N="wbrr-$(date -u +%Y%m%d%H%M%S)-$R"   # step 4 revokes by this name, so two runs in one second must not share it
+  SAFE_AT=
   T=$(set -o pipefail; $K -n gitea exec "$GP" -c gitea -- gitea admin user generate-access-token --username "$U" \
     --token-name "$N" --scopes read:repository --raw 2>/dev/null | tr -d '\r\n'); rc=$?
   H=$(printf %s "$T" | sha256sum); NEW8=${T: -8}
   if [ "$rc" -ne 0 ] || ! printf %s "$T" | grep -Eqx '[0-9a-f]{40}'; then
-    echo "GENERATE FAILED (rc=$rc): OpenBao untouched; run step 4, it revokes $N if it was made"
+    echo "GENERATE FAILED (rc=$rc): OpenBao untouched; run step 4 in 2 minutes, it revokes $N if it was made"
   elif printf %s "$T" | bao kv $W -mount=af workbricks/release/forge token=- >/dev/null || [ "$(held)" = new ]; then
     N=; echo stored
-  elif [ "$(held)" = other ]; then echo "STORE FAILED: OpenBao does not hold $N, which is live: run step 4, it revokes $N"
+  elif [ "$(held)" = other ]; then
+    echo "STORE FAILED: OpenBao does not hold $N, which is live: run step 4 in 2 minutes, it looks again and revokes $N"
   else echo "STORE UNCLEAR: the write failed and OpenBao does not say what it holds, so $N may be the stored token." \
-    "Revoke nothing by hand: see why (bao status, bao token lookup), then run step 4, which asks again"; fi
+    "Revoke nothing by hand: see why (bao status, bao token lookup), then run step 4 in 2 minutes, which asks again"; fi
+  [ -z "$N" ] || SAFE_AT=$((SECONDS + 120))
 fi
 unset T
 bao kv get -mount=af -field=token workbricks/release/forge | grep -Eqx '[0-9a-f]{40}' && echo "a token is stored"
 # 4. A rotation only, once the new token passes the Check below: revoke every OTHER token of the user, so a
-#    rotated (perhaps leaked) token stops working. Run it after GENERATE FAILED, STORE FAILED or STORE UNCLEAR too: it
-#    asks OpenBao again, then revokes only $N, the token step 3 minted and did not store, and nothing without a clear
-#    answer. Gitea lists and deletes a user's tokens only under BASIC auth by that user or an admin, plus the
-#    X-Gitea-OTP header with 2FA (a code lasts about 30 s: run the block at once). Every credential goes to curl on
-#    stdin (-H @-), never in its argv.
+#    rotated (perhaps leaked) token stops working. Run it 2 minutes after GENERATE FAILED, STORE FAILED or STORE
+#    UNCLEAR too: it asks OpenBao again, then revokes only $N, the token step 3 minted and did not store. Earlier, or
+#    without a clear answer, it revokes nothing. Gitea lists and deletes a user's tokens only under BASIC auth by that
+#    user or an admin, plus the X-Gitea-OTP header with 2FA (a code lasts about 30 s: run the block at once). Every
+#    credential goes to curl on stdin (-H @-), never in its argv.
 API=https://git.chifor.me/api/v1; read -rp 'admin login: ' AU; read -rsp 'admin password: ' AP; echo; read -rp 'OTP (empty without 2FA): ' OTP
 hdr() { printf 'Authorization: Basic %s\n' "$(printf '%s:%s' "$AU" "$AP" | base64 -w0)"; [ -z "$OTP" ] || printf 'X-Gitea-OTP: %s\n' "$OTP"; }
 #    list: the user's tokens where $1 ($n is $2), as jq's $3; prints nothing when the call fails. revoke: revokes those,
@@ -526,7 +531,9 @@ revoke() { list "$1" "$2" '.[].id' | while read -r id; do
     "") echo "LIST FAILED (password? a fresh OTP?), so this may be live: $3. Run step 4 again"; return 1 ;;
     *) echo "STILL LIVE: $3. Run step 4 again"; return 1 ;;
   esac; }
-case "$(held)/$N" in
+if [[ $N == wbrr-* && $SECONDS -lt ${SAFE_AT:=$((SECONDS + 120))} ]]; then S=early; else S=$(held); fi
+case "$S/$N" in
+  early/*) echo "NOTHING REVOKED: the write of $N may still be made. Run step 4 again in $((SAFE_AT - SECONDS)) s" ;;
   new/) revoke '.token_last_eight != $n' "$NEW8" "every other token of $U"
     echo "the stored token is listed: $(list '.token_last_eight == $n' "$NEW8" length)" ;;   # 1
   new/*) echo "NOTHING REVOKED: $N IS STORED after all. Run the Check, then step 4 again"; N= ;;

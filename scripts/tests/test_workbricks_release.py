@@ -36,6 +36,7 @@ GUARDS = APPS / "infrastructure/workbricks-release/admission-guards.yaml"
 UNIT = APPS / "clusters/ai/workbricks-release.yaml"
 ADR = ROOT / "docs/decisions/0051-workbricks-image-signing-and-admission.md"
 RUNBOOK = ROOT / "docs/runbooks/workbricks-cell.md"
+OPENBAO = APPS / "infrastructure/security/openbao/helmrelease.yaml"
 PROVISION = APPS / "infrastructure/security/openbao/workbricks-c1-provision-job.yaml"
 FLUX = "system:serviceaccount:flux-system:kustomize-controller"
 FLUX_LABEL = "kustomize.toolkit.fluxcd.io/name"
@@ -322,6 +323,7 @@ class ForgeReaderTokenTest(unittest.TestCase):
     # MINT_RC=1: Gitea makes the token and its answer is lost.
     # Files the fakes share: tokens (Gitea's list), stored (what OpenBao holds), log (what was done), argv.
     # STORE=down: a write fails; lost: it is made and its answer lost; late: made after the read-back (`mv pending stored`).
+    # LAND=list: a late write is made when step 4 lists the tokens, after its own look at OpenBao.
     # LIST=after: the list fails once a revoke was sent.
     FAKES = {
         "kubectl": """
@@ -350,10 +352,13 @@ class ForgeReaderTokenTest(unittest.TestCase):
             cat >/dev/null; for url; do :; done
             case "$*" in
             *"-X DELETE"*) echo "revoke ${url##*/}" >> log; [ "${REVOKE:-up}" = up ] && sed -i "/^${url##*/} /d" tokens;;
-            */tokens) case ${LIST:-up} in down) exit 22;; after) ! grep -q ^revoke log || exit 22;; esac
+            */tokens) [ "$LAND" != list ] || mv pending stored 2>/dev/null
+              case ${LIST:-up} in down) exit 22;; after) ! grep -q ^revoke log || exit 22;; esac
               jq -Rn '[inputs / " " | {id: .[0] | tonumber, name: .[1], token_last_eight: .[2]}]' tokens;;
             esac""",
     }
+
+    LATER = "SECONDS=$SAFE_AT"  # the wait after a failed step 3 is over (SECONDS: bash's clock of the shell)
 
     @classmethod
     def setUpClass(cls):
@@ -417,7 +422,7 @@ class ForgeReaderTokenTest(unittest.TestCase):
         for env, said in (({"STORE": "down"}, "STORE FAILED"), ({"MINT_RC": "1"}, "GENERATE FAILED")):
             for w, doc in (("put", "none"), ("patch", "live")):
                 with self.subTest(said=said, w=w):
-                    did, out = self.steps(w, doc, **env)
+                    did, out = self.steps(w, doc, 3, self.LATER, 4, **env)
                     self.assertEqual((did, self.live), (["mint", "revoke 7"], ["3"]), out)
                     self.assertRegex(out, f"{said}.*{self.names[0]}")
 
@@ -428,22 +433,45 @@ class ForgeReaderTokenTest(unittest.TestCase):
                 self.assertEqual((did, self.live), (["mint", "store", "revoke 3"], ["7"]), out)
                 self.assertNotIn("STORE FAILED", out)
         # Made only after step 3 looked: step 4 looks again, and leaves the old token until the new one is checked.
-        did, out = self.steps("patch", "live", 3, "mv pending stored", 4, STORE="late")
+        did, out = self.steps("patch", "live", 3, "mv pending stored", self.LATER, 4, STORE="late")
         self.assertEqual((did, self.live), (["mint"], ["3", "7"]), out)
         self.assertIn(f"{self.names[0]} IS STORED", out)
-        did, out = self.steps("patch", "live", 3, "mv pending stored", 4, 4, STORE="late")
+        did, out = self.steps("patch", "live", 3, "mv pending stored", self.LATER, 4, 4, STORE="late")
         self.assertEqual((did, self.live), (["mint", "revoke 3"], ["7"]), out)
+
+    def test_step_4_revokes_nothing_while_a_failed_write_may_still_be_made(self):
+        # The write is made between step 4's look at OpenBao and its revoke. Looking again cannot close that gap, waiting
+        # does: step 4 looks only when OpenBao has given the request up.
+        did, out = self.steps("patch", "live", 3, 4, "mv pending stored", self.LATER, 4, 4, STORE="late", LAND="list")
+        self.assertEqual((did, self.live), (["mint", "revoke 3"], ["7"]), out)
+        self.assertRegex(out, f"(?s)NOTHING REVOKED: .*{self.names[0]} may still .*{self.names[0]} IS STORED.*GONE")
+        # Up to the last seconds of the wait, and from step 4's first run on when step 3 was cut off (Ctrl-C) before it
+        # noted the time.
+        for before in ("SECONDS=$((SAFE_AT - 20))", "SAFE_AT="):
+            with self.subTest(before=before):
+                did, out = self.steps("patch", "live", 3, before, 4, STORE="down")
+                self.assertEqual((did, self.live), (["mint"], ["3", "7"]), out)
+                did, out = self.steps("patch", "live", 3, before, 4, self.LATER, 4, STORE="down")
+                self.assertEqual((did, self.live), (["mint", "revoke 7"], ["3"]), out)
+
+    def test_the_wait_is_longer_than_openbao_lets_a_request_run(self):
+        # OpenBao 2.6.2 cancels a request after 90 s, unless its configuration says otherwise (default_max_request_duration,
+        # or max_request_duration of a listener). Ours does not; whoever sets one looks at the wait in step 3 as well.
+        self.assertNotIn("max_request_duration", OPENBAO.read_text(encoding="utf-8"))
+        _, out = self.steps("patch", "live", 3, 'echo "wait: $((SAFE_AT - SECONDS))."', STORE="down")
+        wait = int(re.search(r"wait: (-?\d+)\.", out).group(1))
+        self.assertTrue(110 <= wait <= 120, out)  # 90 s and a margin of 30 s, less what this test took
 
     def test_nothing_is_revoked_while_openbao_does_not_say_what_it_holds(self):
         for store, then in (("lost", ["mint", "store"]), ("down", ["mint", "revoke 7"])):
             with self.subTest(store=store):
-                did, out = self.steps("patch", "live", STORE=store, READ="down")
+                did, out = self.steps("patch", "live", 3, self.LATER, 4, STORE=store, READ="down")
                 self.assertEqual(self.live, ["3", "7"], out)
                 self.assertRegex(out, f"STORE UNCLEAR.*{self.names[0]}")
                 self.assertIn("NOTHING REVOKED", out)
-                did, out = self.steps("patch", "live", 3, 4, "export READ=up", 4, STORE=store, READ="down")
+                did, out = self.steps("patch", "live", 3, self.LATER, 4, "export READ=up", 4, STORE=store, READ="down")
                 self.assertEqual(did, then, out)
-        did, out = self.steps("patch", "live", MINT_RC="1", READ="down")
+        did, out = self.steps("patch", "live", 3, self.LATER, 4, MINT_RC="1", READ="down")
         self.assertEqual((did, self.live), (["mint"], ["3", "7"]), out)
         self.assertRegex(out, f"NOTHING REVOKED.*{self.names[0]}")
         # A name set by hand in a new shell: nothing there says it is not the stored token's.
@@ -466,11 +494,11 @@ class ForgeReaderTokenTest(unittest.TestCase):
         for env, said, did_first in (({"LIST": "down"}, "LIST FAILED", []), ({"LIST": "after"}, "LIST FAILED", ["revoke 7"]),
                                      ({"REVOKE": "down"}, "STILL LIVE", ["revoke 7"]), ({}, "GONE", ["revoke 7"])):
             with self.subTest(env=env):
-                did, out = self.steps("patch", "live", 3, 4, kept, STORE="down", **env)
+                did, out = self.steps("patch", "live", 3, self.LATER, 4, kept, STORE="down", **env)
                 self.assertEqual(did, ["mint", *did_first], out)
                 self.assertRegex(out, f"{said}.*{self.names[0]}")
                 self.assertIn(f"kept: {'' if said == 'GONE' else self.names[0]}.", out)
-        did, out = self.steps("patch", "live", 3, 4, "export LIST=up", 4, kept, STORE="down", LIST="down")
+        did, out = self.steps("patch", "live", 3, self.LATER, 4, "export LIST=up", 4, kept, STORE="down", LIST="down")
         self.assertEqual((did, self.live), (["mint", "revoke 7"], ["3"]), out)
         self.assertRegex(out, r"(?s)LIST FAILED.*GONE.*kept: \.")
         # The same for the tokens a rotation revokes.
@@ -478,9 +506,9 @@ class ForgeReaderTokenTest(unittest.TestCase):
         self.assertIn("STILL LIVE", self.steps("patch", "live", REVOKE="down")[1])
 
     def test_step_3_again_does_not_lose_the_name_of_a_token_not_stored(self):
-        did, out = self.steps("patch", "live", 3, "export STORE=up", 3, 4, STORE="down")
+        did, out = self.steps("patch", "live", 3, "export STORE=up", 3, self.LATER, 4, STORE="down")
         self.assertEqual((did, self.live), (["mint", "revoke 7"], ["3"]), out)
-        did, out = self.steps("patch", "live", 3, 4, "export STORE=up", 3, STORE="down")
+        did, out = self.steps("patch", "live", 3, self.LATER, 4, "export STORE=up", 3, STORE="down")
         self.assertEqual(did, ["mint", "revoke 7", "mint", "store"], out)
 
 
