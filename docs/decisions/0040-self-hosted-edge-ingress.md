@@ -254,9 +254,9 @@ still inside the LAN tier, or that overlaps the cluster tier or the tunnel's tru
 (`kubernetes/infra/relay-agent-identity/agent-pins.yaml`) is on `main`, by `test_agent_pins` as well.
 
 **What does not change.** The tunnel listener answers as before. The admin tier, the rest of the LAN tier and the
-cluster tier are as before. **What does:** every other tunnel-mode or private host answers the three addresses with
-403, and so does the HTTP redirect (port 80), for every name of the registry, because they left the LAN tier; it
-answered them 308.
+cluster tier are as before. The private and the Access-gated hosts refused the three addresses already. **What does:**
+because the three left the LAN tier, every other tunnel-mode host answers them with 403 where it served them, and so
+does the HTTP redirect (port 80), for every name of the registry, where it answered them 308.
 
 **Costs accepted.**
 - The Proxmox hosts themselves lose the LAN tier: a host and its agent VMs share one address. What the hosts

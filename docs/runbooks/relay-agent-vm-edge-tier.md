@@ -12,8 +12,8 @@ This is stage S20d of the VM-per-agent provider plan (relay repository,
 
 A Relay agent VM sits on a Proxmox SDN VNet with no LAN address. Its host SNATs its traffic, so the
 edge proxy sees an agent on `ai-node1` as `192.168.0.2`, on `ai-node2` as `.3` and on `ai-node3` as
-`.4`. Those three addresses are in the LAN tier today, so an agent VM would be served every
-tunnel-mode host the LAN is served: `sso`, `grafana`, `ntfy`, `vault`, `api`, `chat` and the rest.
+`.4`. Before this change those three addresses were in the LAN tier, so an agent VM would have been served
+every tunnel-mode host the LAN is served: `sso`, `grafana`, `ntfy`, `vault`, `api`, `chat` and the rest.
 The guest is root and runs code we did not write.
 
 Two things are needed, and they are one change:
@@ -91,17 +91,19 @@ is never a maintenance-window bypass.
 ## Open for the first agent VM
 
 - [ ] **Relay and the router limit by the client address, which a host and all its agents share.** Relay
-  counts failed authentications and pending access requests per address
+  counts per address all calls of its agent API, whatever their credential, and on their own the failed
+  authentications, the sign-in and enrolment calls and the pending access requests
   (`RELAY_CLIENT_ADDRESS_HEADER` in `kubernetes/apps/apps/relay/relay.yaml`); the router counts sign-ins,
   server registrations and `/agent/v1/*` calls per address (`ROUTER_AUTH_CLIENT_ADDRESS_HEADER` and
-  `clientAddressHeader` in `kubernetes/apps/apps/llm-router/router.yaml`). For `.2`, `.3` and `.4` that is
-  one budget per host. What it costs: when one guest uses the budget up, the same calls of the host and of
-  every other agent on it are refused (429), on Relay's agent API with a valid credential too, until the
-  time window is over or the pending requests are decided. It gives nobody access.
+  `clientAddressHeader` in `kubernetes/apps/apps/llm-router/router.yaml`). For `.2`, `.3` and `.4` each of
+  these is one budget per host. What it costs: when one guest uses a budget up, the same calls of the host
+  and of every other agent on it are refused (429), on Relay's agent API with a valid credential too, until
+  the time window is over, or the pending requests are decided or expire. It gives nobody access.
   To close it, for the addresses of the agent tier: limit by the credential, or give these addresses a
-  limit that fits a whole host. The proof belongs to the two services: failed attempts up to the limit
-  from one agent-tier address, then a valid credential from the same address is served. This change does
-  not touch either limit and does not make it worse: the hosts have the same address there without it.
+  limit that fits a whole host. The proof belongs to the two services, once for each budget: one caller uses
+  it up from an agent-tier address, then another caller at the same address (with its valid credential, where
+  the call needs one) is served. This change touches none of these limits and does not make it worse: the
+  hosts have the same address there without it.
 
 ## Preconditions
 
@@ -160,7 +162,7 @@ Write one row per name of step 1 into the pull request. A row is closed when its
 the host is no longer in the LAN tier.
 
 What the repository's own host setup (the `pve_nodes` roles in `ansible/site.yml`) configures was
-read for this draft: **no role points a Proxmox host at an edge name.** Package sources are
+read for this change: **no role points a Proxmox host at an edge name.** Package sources are
 `download.proxmox.com` and GitHub; `node_exporter` is scraped, not pushed; the registry is
 `registry.chifor.me`, a DNS-only record to the zot LXC, not an edge host. So every row below must
 come from the hosts, where configuration made by hand or in the UI lives.
