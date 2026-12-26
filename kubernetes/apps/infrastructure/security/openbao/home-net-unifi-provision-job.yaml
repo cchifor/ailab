@@ -177,10 +177,13 @@ data:
       "(15-minute batch token, no default policy)"
     echo "home-net-unifi provisioning complete"
 ---
+# The name's suffix is bumped by a change that must land at its merge (-r2: the guest Wi-Fi policy and the role's
+# second policy). A Job of a new name is a new Job, which runs as soon as Flux applies it; under the old name the
+# change would wait for the finished Job to be reaped, up to a day later, with nobody watching. Flux prunes the old one.
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: openbao-home-net-unifi-provision
+  name: openbao-home-net-unifi-provision-r2
   namespace: openbao
   annotations:
     # WEDGE GUARD -- same rationale as the other provision Jobs (2026-07-28 immutable-Job outage).
