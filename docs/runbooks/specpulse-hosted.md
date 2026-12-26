@@ -2748,15 +2748,22 @@ that the older ones stay, which an entry above still states. It is for `/data` a
 it after the merge, beside the running site: the site never opens a restore point, so it stays up. Do not merge while a roll
 is under way or somebody runs a comparison with a restore point.
 
+**Do not restart or roll the site while `prune-r1` runs.** The Job holds the ReadWriteOnce volume on the node where the site was
+(`talos-cp2`). A site pod that starts on another node waits with a Multi-Attach error until the Job ends, up to three hours.
+
+**Run it outside 01:00Z to 02:00Z**: merge so that it has ended by then. The volume's storage also carries the etcd disks of the
+control plane, and the operator watches the latency of etcd while it runs. It reads about 20 GB: 11 to 30 minutes at the speeds
+of 2026-12-20.
+
 What it does, in this order:
 
-1. It lists every restore point: its name, and of each file the size, the time and the SHA-256. A file is named for a
-   workspace, so the log has `database-1` instead.
+1. It lists every restore point: its name, and of each file the size and the time (`before`). A file is named for a workspace,
+   so the log has `database-1` instead.
 2. It keeps the newest two. The day in the name decides, and between two of one day the time at which the copies were
-   written.
+   written. Only these two are read by content, for their SHA-256 (`keep`): it is what step 5 compares.
 3. It opens every database of the newest one, read-only and without making a file beside it, and runs `PRAGMA integrity_check`.
 4. It deletes the others, oldest first, one at a time.
-5. It lists what is left. That must be exactly the two, with the sizes and digests of the first list.
+5. It lists what is left. That must be exactly the two, with the sizes, times and digests of step 2 (`after`).
 
 ```sh
 kubectl --context admin@ai -n specpulse-hosted logs job/prune-r1
@@ -2766,25 +2773,27 @@ kubectl --context admin@ai -n specpulse-hosted logs job/prune-r1
 |---|---|---|
 | `PRUNE_OK kept=2 deleted=<n> freed_bytes=<n>` | done. With `deleted=0` there was nothing to do | merge the pull request that takes the Job out |
 | `PRUNE_REFUSED <why>` | **nothing was deleted by this run** | the line has the reason (below). Correct the cause in a reviewed pull request, with the Job as `prune-r2` |
-| `PRUNE_FAILED <step>` | `delete`: a deletion ended with an error. `after`: the two that are left are not what they were, or not alone | take no roll that needs a restore point before it is clear why. The first list in the log has the digests |
+| `PRUNE_FAILED <step>` | `delete`: a deletion ended with an error. `after`: the two that are left are not what they were, or not alone | take no roll that needs a restore point before it is clear why. The `keep` lines in the log have the digests |
 | none of these | the Job was cut off: its deadline of three hours, or the node | `prune-r2`: it deletes the rest of a half-deleted one and goes on |
 
 It refuses if there are fewer than two; if the newest does not open, is not whole, is empty or has a log beside it; if one of
-the two holds no database; if the names and the times do not give the same two; if a name that begins with `.pre-roll-` has
-another form; and if a restore point is a link, or holds anything but files `<name>.db` with their `-wal`, `-shm` and
-`-journal`. That is all that a roll makes.
+the two holds no database, or the newest lacks one that the other holds; if the names and the times do not give the same two,
+or two have one time; if a name that begins with `.pre-roll-` has another form; and if a restore point is a link, or holds
+anything but files `<name>.db` with their `-wal`, `-shm` and `-journal`. That is all that a roll makes.
 
 **A copy whose name begins with `pre-model-accounts-` is never selected or touched, wherever it lives.** It was saved by
 itself and is never rotated. Beside the restore points or in another directory the Job does not look at it. Inside a restore
 point it stops the whole run by its name, before any file is opened: `a restore point holds a copy that is never deleted`.
 
 **What it costs:** the way back to a build before the two that are kept is gone, wherever an entry above needs one of the
-deleted restore points for it.
+deleted restore points for it. `/data/.pre-roll-20261223-80bb608e` goes too. It is `BASE` of
+`scripts/specpulse-clone/clone.py`, so a data refresh with that script needs another base first.
 
-**Take it out when it has run.** The pull request from the branch `specpulse-hosted-prune-restore-points-out` removes the Job, its
-Flux file and its tests, and Flux then deletes the Job. Merge it **before the next offline backup and before the next image**: the
-offline backup refuses while the Job's pod is there, an ended one too, and a test keeps the Job on the site's image. Put
-the log on the pull request first: it goes with the Job.
+**Take it out when it has run.** The pull request from the branch `specpulse-hosted-prune-restore-points-out` removes the
+Job, its Flux file and its tests, and Flux then deletes the Job. Merge it **before the next offline backup and before the
+next image**: the offline backup refuses while the Job's pod is there, an ended one too. The Job keeps the image that it was
+merged with, and a test pins it: another image would make the Job run again. Put the log on the pull request first: it goes
+with the Job.
 
 ## The kartra.com workspace: analyses with the standalone's keys
 

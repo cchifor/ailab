@@ -16,9 +16,9 @@ metadata:
     app.kubernetes.io/part-of: specpulse-hosted
 spec:
   backoffLimit: 0 # one try. A run that was cut off is finished by the next one
-  # At most 54.8 GB of restore points (the 60Gi volume at 85 %) are read twice, and one database of about 4 GB a third time:
-  # 113.6 GB. At 31.8 MB/s, the copies of 2026-12-20, that is 60 minutes; at 11.0 MB/s, the slowest step of that day, 172.
-  # The second reading is of two restore points only, so the real run is shorter.
+  # Of the old restore points no content is read. The two that are kept are read twice, and the newest once more by the check:
+  # about 20 GB. At 31.8 MB/s, the copies of 2026-12-20, that is 11 minutes; at 11.0 MB/s, the slowest step of that day, 30.
+  # Three hours would do for 118 GB, more than the 80Gi volume holds.
   activeDeadlineSeconds: 10800
   template:
     metadata:
@@ -47,7 +47,8 @@ spec:
           type: RuntimeDefault
       containers:
         - name: prune
-          # The site's image, for its Python and SQLite.
+          # For its Python and SQLite: the site's image of 2026-12-26. It does not follow the site's: another image would make
+          # the Job run again. The Job is taken out before the site's next image.
           image: registry.chifor.me/specpulse/specpulse@sha256:b437c5eceaacda2c870e4fb78b5edea057e810d38c38ec002a5aa27a6620a04a
           command: ["python", "-I", "/opt/prune/prune.py", "/data"]
           terminationMessagePolicy: FallbackToLogsOnError

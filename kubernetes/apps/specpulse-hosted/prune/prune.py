@@ -7,13 +7,16 @@ The newest is the one with the latest day in its name. Two of one day differ in 
 time decides at which their copies were last written; a reader does not change that. Where the names and those times do not
 choose the same two, nothing is deleted.
 
-A copy whose name begins with `pre-model-accounts-` was saved by itself and is never deleted, wherever it lives. This could meet
-one only inside a restore point: outside of those it looks at names alone, and only at those that begin with `.pre-roll-`. If
+Only the two that are kept are read by content: the digests show that the deletion changed neither, and the newest is opened.
+Of the old ones the size and the time are enough, and the volume's storage is spared the reading.
+
+A copy whose name begins with `pre-model-accounts-` was saved by itself and is never deleted, wherever it lives. This could
+meet one only inside a restore point: outside of those it looks at names alone, and only at those that begin with `.pre-roll-`. If
 a restore point holds one, or anything but `<name>.db` with its -wal, -shm and -journal, the run is refused by the name,
 before any file is opened.
 
 The last line is PRUNE_OK, PRUNE_REFUSED <why> (nothing was deleted by this run) or PRUNE_FAILED <step>. The log has the
-directories' names, sizes, times and digests. A file in one is named for a workspace, so the log has its number instead.
+directories' names, sizes and times, and the digests of the two that are kept. A file in one is named for a workspace, so the log has its number instead.
 """
 import hashlib
 import os
@@ -44,8 +47,8 @@ class Failed(Exception):
 
 class File(NamedTuple):
     size: int
-    sha256: str
     written: int  # nanoseconds
+    sha256: str = ""  # of the two that are kept
 
 
 def say(line):
@@ -92,18 +95,23 @@ def look(root, name):
         os.close(place)
 
 
-def read(root, name):
-    """{file name: File} of one restore point. It holds files alone: a link or a directory in it is refused."""
+def read(root, name, content):
+    """{file name: File} of one restore point, with the digests if `content`. It holds files alone: a link or a directory in
+    it is refused."""
     found = {}
     place = os.open(name, FOLDER, dir_fd=root)
     try:
         for entry in entries(place, name):
-            if not stat.S_ISREG(os.lstat(entry, dir_fd=place).st_mode):
+            now = os.lstat(entry, dir_fd=place)
+            if not stat.S_ISREG(now.st_mode):
                 raise Refused(f"{name} holds something that is no file")
+            if not content:
+                found[entry] = File(now.st_size, now.st_mtime_ns)
+                continue
             with open(os.open(entry, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=place), "rb") as file:
                 digest = hashlib.file_digest(file, "sha256").hexdigest()
                 now = os.fstat(file.fileno())
-            found[entry] = File(now.st_size, digest, now.st_mtime_ns)
+            found[entry] = File(now.st_size, now.st_mtime_ns, digest)
     finally:
         os.close(place)
     return found
@@ -126,7 +134,8 @@ def show(when, name, files):
         database, rest = COPY.fullmatch(entry).groups(default="")
         what = f"database-{number[database]}{rest}"
         written = datetime.fromtimestamp(file.written / 1e9, UTC)
-        say(f"{when} {name} {what} bytes={file.size} written={written:%Y-%m-%dT%H:%M:%SZ} sha256={file.sha256}")
+        digest = f" sha256={file.sha256}" if file.sha256 else ""
+        say(f"{when} {name} {what} bytes={file.size} written={written:%Y-%m-%dT%H:%M:%SZ}{digest}")
 
 
 def in_order(points):
@@ -139,8 +148,12 @@ def in_order(points):
     kept, timed = order[-KEEP:], sorted(whole, key=written)[-KEEP:]
     if not all(written(name) for name in kept):
         raise Refused("one of the newest two holds no database")
-    if kept != timed or len({written(name) for name in whole}) != len(whole):
+    if len({written(name) for name in whole}) != len(whole):
+        raise Refused("the copies of two restore points have one time, so it is not known which is the newer")
+    if kept != timed:
         raise Refused("the names and the times of the copies do not say the same of which are the newest two")
+    if set(databases(points[kept[0]])) - set(databases(points[kept[1]])):  # more is right: a new workspace
+        raise Refused(f"{kept[1]} lacks a database that {kept[0]} holds")
     return order
 
 
@@ -185,7 +198,10 @@ def delete(root, name, files):
 
 
 def prune(data):
-    root = os.open(data, FOLDER)
+    try:
+        root = os.open(data, FOLDER)
+    except OSError as error:
+        raise Refused(f"the volume cannot be opened: {type(error).__name__} {error.errno}") from None
     freed = deleted = 0
     step = "before"
     try:
@@ -195,15 +211,18 @@ def prune(data):
             look(root, name)
         points = {}
         for name in found:
-            points[name] = read(root, name)
+            points[name] = read(root, name, content=False)
             show("before", name, points[name])
         if len(points) < KEEP:
             raise Refused(f"{len(points)} restore points, wanted {KEEP} or more")
         order = in_order(points)
         kept = order[-KEEP:]
-        opens(data, kept[-1], points[kept[-1]])
         for name in kept:
-            say(f"keep {name}")
+            listed, points[name] = points[name], read(root, name, content=True)
+            show("keep", name, points[name])
+            if {entry: file._replace(sha256="") for entry, file in points[name].items()} != listed:
+                raise Refused(f"{name} was written to while it was read")
+        opens(data, kept[-1], points[kept[-1]])
         if len(order) == KEEP:
             say("nothing to delete")
         for name in order[:-KEEP]:
@@ -214,7 +233,7 @@ def prune(data):
             say(f"deleted {name} bytes={size}")
         step = "after" if deleted else step
         left = names(root)
-        after = {name: read(root, name) for name in left if name in kept}
+        after = {name: read(root, name, content=True) for name in left if name in kept}
         for name, files in after.items():
             show("after", name, files)
         if left != sorted(kept):
@@ -226,8 +245,10 @@ def prune(data):
         if step == "before":
             raise
         raise Failed(f"{step}: {why}") from None
-    except OSError as error:  # its text can hold the name of a file, and so a workspace's
-        why = f"{type(error).__name__} {error.errno}"
+    except Failed:
+        raise
+    except Exception as error:  # its text can hold the name of a file, and so a workspace's
+        why = f"{type(error).__name__} {getattr(error, 'errno', '')}".strip()
         if step == "before":
             raise Refused(f"a restore point cannot be read: {why}") from None
         raise Failed(f"{step}: {why}") from None

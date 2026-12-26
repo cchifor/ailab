@@ -4,6 +4,7 @@ Pure Python and PyYAML, no cluster and no docker."""
 import contextlib
 import copy
 import datetime
+import errno
 import hashlib
 import importlib.util
 import io
@@ -22,6 +23,7 @@ import yaml
 REPO = pathlib.Path(__file__).resolve().parents[2]
 PRUNE = REPO / "kubernetes/apps/specpulse-hosted/prune"
 FLUX = REPO / "kubernetes/apps/clusters/ai/specpulse-hosted-prune.yaml"
+IMAGE = "registry.chifor.me/specpulse/specpulse@sha256:b437c5eceaacda2c870e4fb78b5edea057e810d38c38ec002a5aa27a6620a04a"
 APP = REPO / "kubernetes/apps/specpulse-hosted/app/deployment.yaml"
 spec = importlib.util.spec_from_file_location("hosted_prune", PRUNE / "prune.py")
 prune = importlib.util.module_from_spec(spec)
@@ -100,6 +102,7 @@ class Script(unittest.TestCase):
     def test_all_but_the_newest_two_go_oldest_first(self):
         self.points()
         before = self.tree()
+        self.sizes = {name: (self.data / name / ONE).stat().st_size for name in POINTS}
         sizes = {name: sum(f.stat().st_size for f in (self.data / name).iterdir()) for name in POINTS}
         code, lines = self.run_it()
         gone = sum(sizes[name] for name in POINTS[:3])
@@ -108,14 +111,19 @@ class Script(unittest.TestCase):
         self.assertEqual([line.split()[1] for line in lines if line.startswith("deleted ")], POINTS[:3])
         self.assertEqual([line for line in lines if line.startswith("opens ")],
                          [f"opens {POINTS[-1]} database-{n} integrity_check=ok" for n in (1, 2)])  # fmt: skip
-        told = {when: [line.split(" ", 1)[1] for line in lines if line.startswith(when + " ")] for when in ("before", "after")}
+        told = {when: [line.split(" ", 1)[1] for line in lines if line.startswith(when + " ")] for when in ("before", "keep", "after")}
         self.assertEqual(len(told["before"]), 5 * 3)
-        self.assertEqual(sorted(told["after"]), sorted(line for line in told["before"] if line.split()[0] in POINTS[3:]))
+        self.assertNotIn("sha256", "".join(told["before"]))
+        self.assertEqual(sorted(told["after"]), sorted(told["keep"]))
+        self.assertEqual(sorted(line.split(" sha256=")[0] for line in told["keep"]),
+                         sorted(line for line in told["before"] if line.split()[0] in POINTS[3:]))  # fmt: skip
         for name in POINTS:
-            digest = before[f"{name}/{ONE}"]
-            self.assertTrue([line for line in told["before"] if line.startswith(f"{name} database-1 ") and digest in line])
+            size, digest = self.sizes[name], before[f"{name}/{ONE}"]
+            self.assertTrue([line for line in told["before"] if line.startswith(f"{name} database-1 bytes={size} written=")])
+            shown = [line for line in lines if " database-1 " in line and digest in line]
+            self.assertEqual(len(shown), 2 if name in POINTS[3:] else 0)
         first_deletion = next(at for at, line in enumerate(lines) if line.startswith("deleted "))
-        self.assertLess(max(at for at, line in enumerate(lines) if line.startswith(("before ", "opens "))), first_deletion)
+        self.assertLess(max(at for at, line in enumerate(lines) if line.startswith(("before ", "keep ", "opens "))), first_deletion)
 
     def test_a_second_run_and_two_points_change_nothing(self):
         self.points()
@@ -181,7 +189,41 @@ class Script(unittest.TestCase):
         self.refused("do not say the same")
         self.when(POINTS[2], 25)
         self.when(POINTS[4], 49)  # two of one day at one moment: which is the newest?
-        self.refused("do not say the same")
+        self.refused("have one time")
+
+    def test_the_newest_has_to_hold_each_database_of_the_one_before(self):
+        self.points()
+        (self.data / POINTS[4] / TWO).unlink()
+        self.refused(f"{POINTS[4]} lacks a database that {POINTS[3]} holds")
+        self.setUp()
+        self.points()
+        (self.data / POINTS[3] / TWO).unlink()  # a workspace that is new since then
+        self.assertEqual(self.run_it()[0], 0)
+
+    def test_only_the_two_that_are_kept_are_read_by_content(self):
+        self.points()
+        opened, real = [], os.open
+
+        def then(path, flags, *args, **kwargs):
+            if not flags & os.O_DIRECTORY:
+                opened.append(os.readlink(f"/proc/self/fd/{kwargs['dir_fd']}").rsplit("/", 1)[1])
+            return real(path, flags, *args, **kwargs)
+
+        with mock.patch.object(prune.os, "open", then):
+            self.assertEqual(self.run_it()[0], 0)
+        self.assertEqual(sorted(opened), sorted(POINTS[3:] * 4))  # two files each, before and after
+
+    def test_a_kept_one_that_is_written_to_while_it_is_read_is_refused(self):
+        self.points()
+        real, done = prune.hashlib.file_digest, []
+
+        def then(file, how):
+            done or os.utime(file.fileno(), (1, 1))
+            done.append(file)
+            return real(file, how)
+
+        with mock.patch.object(prune.hashlib, "file_digest", then):
+            self.refused("was written to while it was read")
 
     def test_a_reader_does_not_change_which_is_the_newest(self):
         self.points()
@@ -359,6 +401,26 @@ class Script(unittest.TestCase):
         self.assertEqual(self.there(), sorted(POINTS))
         self.assertEqual(len(list((self.data / POINTS[0]).iterdir())), 3)
 
+    def test_a_directory_that_is_not_empty_after_its_deletion_stays(self):
+        """What appears between the last file's deletion and the directory's: the directory may only go empty."""
+        for late in ("late.db", SAVED):
+            with self.subTest(late):
+                self.setUp()
+                self.points()
+                file = self.saved(self.data / "elsewhere", late)
+                before, real = file.read_bytes(), os.unlink
+
+                def then(name, **kwargs):
+                    real(name, **kwargs)
+                    if name == TWO:
+                        os.rename(file, self.data / POINTS[0] / late)
+
+                with mock.patch.object(prune.os, "unlink", then):
+                    code, lines = self.run_it()
+                self.assertEqual((code, lines[-1]), (2, f"PRUNE_FAILED delete: OSError {errno.ENOTEMPTY}"))
+                self.assertEqual((self.data / POINTS[0] / late).read_bytes(), before)
+                self.assertEqual(self.there(), sorted(POINTS))
+
     def test_a_restore_point_that_appears_mid_run_is_not_deleted_and_fails_the_check_after(self):
         """Directly after the first listing: a newer one, one older than all, and one while there is nothing to delete."""
         for count, name, hours in ((5, ".pre-roll-20260104-44444444", 90), (5, ".pre-roll-20251231-55555555", 0),
@@ -442,6 +504,16 @@ class Script(unittest.TestCase):
         with mock.patch.object(prune.hashlib, "file_digest", side_effect=OSError(5, "x", "sp-" + "a" * 32)):
             self.refused("cannot be read: OSError 5")
 
+    def test_an_error_that_nobody_expected_has_a_last_line_too(self):
+        self.points()
+        with mock.patch.object(prune, "opens", side_effect=KeyError("sp-" + "a" * 32)):
+            self.refused("cannot be read: KeyError")
+        with mock.patch.object(prune, "delete", side_effect=KeyError("sp-" + "a" * 32)):
+            code, lines = self.run_it()
+        self.assertEqual((code, lines[-1]), (2, "PRUNE_FAILED delete: KeyError"))
+        self.data = self.data / "missing"
+        self.assertEqual(self.run_it(), (1, [f"PRUNE_REFUSED the volume cannot be opened: FileNotFoundError {errno.ENOENT}"]))
+
     def test_as_the_job_calls_it_and_on_a_volume_that_cannot_be_written(self):
         """The newest is opened where nothing could be made beside it, so no file is made."""
         self.points(2)
@@ -498,7 +570,8 @@ def problems(doc):
     want(live["metadata"]["labels"]["app.kubernetes.io/name"], "specpulse-hosted", "the site's label")
     want(len(pod["containers"]), 1, "containers")
     box = pod["containers"][0]
-    want({box["image"]}, {one["image"] for one in live["spec"]["initContainers"] + live["spec"]["containers"]}, "the site's image")
+    want(box["image"], IMAGE, "another image makes the Job run again. Do not change it with the site's: #2737 takes the Job out "
+                              "before the next image")  # fmt: skip
     want(box["command"], ["python", "-I", "/opt/prune/prune.py", "/data"], "command")
     want({"env", "envFrom", "args"} & set(box), set(), "an environment or arguments")
     want(box["securityContext"], RESTRICTED, "the container's security")
@@ -524,6 +597,7 @@ class Manifest(unittest.TestCase):
             "no force annotation": lambda doc: doc["metadata"].update(annotations={}),
             "a token": lambda doc: pod(doc).update(automountServiceAccountToken=True),
             "another image": lambda doc: pod(doc)["containers"][0].update(image="python:3.13"),
+            "the site's next image": lambda doc: pod(doc)["containers"][0].update(image=IMAGE[:-1] + "b"),
             "a Secret": lambda doc: pod(doc)["volumes"].append({"name": "x", "secret": {"secretName": "y"}}),
             "the registry's volume": lambda doc: pod(doc)["volumes"][1]["persistentVolumeClaim"].update(claimName="control"),
             "root": lambda doc: pod(doc)["containers"][0]["securityContext"].update(runAsUser=0),
