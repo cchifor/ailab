@@ -1,0 +1,122 @@
+# The site decisions of the Relay agent VM applier and its Jobs that are recorded NOWHERE ELSE (VM-per-agent
+# provider, relay issue 1051; docs/runbooks/relay-agent-automation.md, "Inputs").
+#
+# This file is DATA and it is typed once. scripts/relay_agent_site.py reads it, together with
+#   kubernetes/infra/relay-agent-identity/identity.yaml   node, pools, storage ids, the template VMID, the
+#                                                         mirror and the release tag pattern
+#   kubernetes/infra/relay-agent-sdn/vnets.yaml           which hosts are applied, the node's VNet
+#   inventory/hosts.yml                                   the Proxmox hosts (pve_nodes) and the address of the
+#                                                         node: the API endpoint and the /32 the runners may open
+#   kubernetes/infra/relay-agent-identity/host-facts.yaml   what the hosts and the signer reported: the CA of the API
+#                                                         certificates, the cluster's link networks, the release the
+#                                                         image is built from
+#   ansible/roles/relay_agent_vm_build_seed/defaults      the name of the build seed
+#   kubernetes/infra/relay-agent-identity/agent-pins.yaml                       the edge: the one address of the LAN an agent may reach
+#   the Git history                                       the commit the workspaces plan from, and the commit
+#                                                         of the host release the image is built from
+# and WRITES every copy of those values:
+#   kubernetes/apps/relay-agent-iac/site/site-values.yaml whole
+#   kubernetes/apps/relay-agent-release/site-values.yaml  whole: what the in-cluster signer reads
+#   scripts/owner-ops/relay-agent-host-tag-protection.json  the forge's rule over the release tags
+#   kubernetes/apps/relay-agent-jobs/probe-config.yaml    the site values of the Jobs, the copied settings, and the
+#                                                         configuration of relay's operator CLI
+#   kubernetes/apps/relay-agent-iac/{sdn,vm}/terraform-*.yaml   `apply_nodes`, and the hash of each committed spec
+# Nobody edits those by hand: `.gitea/workflows/relay-agent-site-render.yaml` renders them as a fix-up commit
+# on the pull request's branch, and fails on main when one is stale.
+#
+# NO VALUE MAY BE NULL: the generator refuses one (scripts/relay_agent_site.py). The one input of R0 that is still
+# open is not in this file: `relay_artifact` of ansible/relay-agent-vm-image-inputs.yml, the digest of a relay
+# release's guest artifact, by the pull request that names it. A value here is a decision or a public fact with its
+# source; NOTHING HERE IS A SECRET, and nothing may become one.
+#
+# NOT IN THE PINNED PLAN: this file is in the directory the workspaces' source carries, but no module reads
+# it, and a change here does not move `plan_commit` (scripts/relay_agent_site.py, PIN_PATHS).
+version: 1
+
+proxmox:
+  # false: the API certificate of the node is VERIFIED, for the address the endpoint names (https://<ansible_host of
+  # identity.yaml's node>:8006/), under the CA certificate of host-facts.yaml. There is no insecure mode anywhere: the
+  # Jobs' driver has none, and the runners get the CA in kubernetes/apps/relay-agent-iac/pve-ca.yaml. `true` would
+  # hand the Proxmox token to whoever answers at that address.
+  insecure: false
+
+release:
+  # The OpenBao transit key the host-tier releases are signed with: lower-case letters, digits and hyphens, 3 to
+  # 63, starting with a letter. The provision Job makes the key under this name, and the in-cluster signer signs
+  # with it.
+  signing_key: relay-agent-host-release
+
+state_encryption:
+  # Whether the provision Job may still GENERATE the two passphrases that encrypt the OpenTofu states (ADR 0052). true
+  # until they are recoverable, then false FOR GOOD: an encryption key cannot be set anew, and a passphrase generated
+  # after a vault wipe would replace the last copy of the old one. THE OWNER sets it to false, once, by the pull request
+  # that records the two facts nobody else can state: a nightly raft snapshot taken after the first run of the Job is
+  # verified off-site (docs/runbooks/openbao-recovery.md, "Raft snapshot"), and the escrow it is encrypted to was
+  # test-opened (docs/runbooks/owner-escrow.md). While it is true no plan can be approved.
+  may_generate: true
+
+image:
+  # The Ubuntu 24.04 LTS server cloud image, at a DATED release URL (the dated directory never changes).
+  # SOURCE, read on 2026-12-25: https://cloud-images.ubuntu.com/releases/noble/release-20261213/ , the newest dated
+  # release of that day. The hash is the line `*ubuntu-24.04-server-cloudimg-amd64.img` of its SHA256SUMS, whose
+  # detached signature (SHA256SUMS.gpg) verified with the UEC Image Automatic Signing Key,
+  # D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81. Proxmox downloads the file and refuses it when the hash differs.
+  # To move it: the three lines below, by pull request, from the SHA256SUMS of a newer dated directory.
+  url: https://cloud-images.ubuntu.com/releases/noble/release-20261213/ubuntu-24.04-server-cloudimg-amd64.img
+  sha256: ce8aacfc51dca2628edf87901336f21d0443bb9961d8523e727f33d76c2c77e2
+  # Name of the imported file on the image storage; the format is qcow2 and Proxmox wants the name to say so.
+  file_name: ubuntu-24.04-server-cloudimg-amd64-20261213.qcow2
+  # WHICH HOST RELEASE THE IMAGE IS BUILT FROM is `image_release_tag` of host-facts.yaml, recorded by the automation's
+  # pull request.
+
+template:
+  # The one profile of the first version: vCPUs, memory in MiB, root disk in GiB. The figures of
+  # docs/runbooks/relay-agent-vm-proxmox-identity.md (4 vCPU, 8 GiB, 40 GiB).
+  cores: 4
+  memory_mib: 8192
+  root_disk_gb: 40
+  # Proxmox `protection` on the build VM and the template. For a rebuild the automation proposes `false` and, once the
+  # new template exists, `true` (pull request relay-agent/template-protection). A teardown sets it to false for good.
+  protection: true
+
+test_vm:
+  # VMID of the one test VM (R0, R1). Inside vmid.build_band of identity.yaml.
+  vmid: 9200
+  # Its workspace disk in GiB, as an agent VM gets (40 in the `default` profile).
+  workspace_disk_gb: 40
+  # true: the test VM exists. false: the next approved plan destroys it.
+  enabled: true
+
+hub:
+  # The public CA certificates an agent VM trusts for the hub and the Router, a file of this repository. The image role
+  # installs it as /opt/relay/etc/hub-ca.pem, and the guest then trusts these certificates and no others for the hub.
+  # The hub, the Router and git answer an agent VM at the edge with publicly trusted certificates, so it is the
+  # Mozilla list that the relay workers were given for the same path (docs/runbooks/relay-router-connection.md). A
+  # Router policy that pins a CA digest must name this file's.
+  ca_file: kubernetes/apps/relay-researcher/agent/hub-ca/mozilla-ca-bundle.crt
+
+relay:
+  # How relay's own programs see this site: the agent of R2, and relay's operator CLI, which the R1 gate runs. Here is only
+  # what no other file says. scripts/relay_agent_site.py adds the node, the pool, the storage, the template, the size, the
+  # VNet and the egress from their own files.
+  #
+  # `vmid.agent_band` of identity.yaml is cut in two, each part with the VMIDs of its disk holders at the end (relay keeps
+  # a workspace disk on a VM that never starts while no agent has it):
+  #   from the band's lower end                 agent VMs
+  #   from agent_holders_from                   the holders of their workspace disks
+  #   from gate_from                            the VMs of the R1 gate, so that no test takes the VMID of an agent
+  #   from gate_holders_from to the upper end   the holders of the gate's disks
+  agent_holders_from: 9160
+  gate_from: 9180
+  gate_holders_from: 9194
+  # VMIDs of one agent slot. Two: the VM of the next generation can be made while the last one is still being removed.
+  slot_width: 2
+  # The site id that is written into every VM of the gate. No real site has it, and the gate deletes what bears it.
+  gate_site_id: 330f5bde-125b-45f4-a28d-9b47b8e9d254
+runs:
+  # The R0 run. A new value runs the probe again.
+  probe: r0-1
+  # The R1 run and the image of its gate (digest-pinned). NOT PART OF R0: these two literal values mean "no R1 run",
+  # the gate Job is committed suspended with them, and `.invalid` never resolves (RFC 2606).
+  gate: unset
+  gate_image: registry.invalid/relay-vm-provider-cli:unset
