@@ -27,11 +27,13 @@ ITS_GROUPS = {"system:serviceaccounts", "system:serviceaccounts:headlamp", "syst
 HOLD_A_VALUE = {
     "": {"secrets"},
     "aquasecurity.github.io": {"exposedsecretreports"},
+    "cilium.io": {"ciliumclusterwideenvoyconfigs", "ciliumenvoyconfigs"},
     "gateway.envoyproxy.io": {"envoypatchpolicies"},
     "generators.external-secrets.io": {"clustergenerators", "fakes", "generatorstates", "vaultdynamicsecrets", "webhooks"},
     "internal.kro.run": {"graphrevisions"},
     "kro.run": {"resourcegraphdefinitions"},
     "kyverno.io": {"updaterequests"},  # another repository installs Kyverno, so this one is not from a pinned version
+    "trident.qnap.io": {"tridentbackends", "tridenttransactions", "tridentvolumes"},  # read in NetApp's Trident, which QNAP's is made from
     "velero.io": {"downloadrequests"},
 }
 # Kinds in the manifests that Headlamp does not show, on purpose. Any other one has to be in the role.
@@ -135,7 +137,13 @@ def faults(found):
 
 
 # A text that names one of the kinds of value_in(), also where it stands in quotes inside another text.
-NAMES_ONE = re.compile(r"""kind[\\"']*\s*:\s*[\\"']*(BGPPeer|(Cluster)?SecretStore|(Cluster)?Policy|(Namespaced)?GeneratingPolicy|Provider)\b""")
+NAMES_ONE = re.compile(r"""kind[\\"']*\s*:\s*[\\"']*(BGPPeer|(Cluster)?SecretStore|(Cluster)?(External|Push)Secret|(Cluster)?Policy|(Namespaced)?GeneratingPolicy|Provider)\b""")
+# The keys of a Secret that a template of External Secrets may write as they stand. Any other key is filled from the store.
+PLAIN_KEYS = {"username"}
+# A name that says that its value is a credential. Not one that only ends in "secret": in this repository that is the name of a Secret.
+CREDENTIAL = re.compile(r"(pass(word|wd|phrase)?|token|(api|access|private)[_-]?key|(client|initiator|target)[_-]?secret|credentials?|authorization|dsn)$", re.I)
+NO_CREDENTIAL = set()  # names that say so and are none
+FILLED_LATER = re.compile(r"\{\{|^\$[({]|^ENC\[")  # by a template, by kubelet or Flux, by SOPS
 
 
 def inside(value):
@@ -153,20 +161,38 @@ def inside(value):
         yield from inside(one)
 
 
+@functools.lru_cache(maxsize=None)
+def shown_whole():
+    """The API groups of which Headlamp is shown every kind, so also the kinds that take anything: the values of a HelmRelease, the
+    environment of a pod. And Trident's: of the two kinds that it is shown, one takes anything."""
+    return {group for _, rule in rights(list(objects())) if rule and "*" in (rule.get("resources") or [])
+            for group in rule.get("apiGroups") or []} | {"trident.qnap.io"}
+
+
 def value_in(one):
     """Where an object of a kind that Headlamp shows holds a value itself, or nothing."""
     if "unreadable" in one:
         return "a text that names one of these kinds and cannot be read"
     group, kind = str(one.get("apiVersion")).rpartition("/")[0], one.get("kind")
     spec = one["spec"] if isinstance(one.get("spec"), dict) else {}
-    if (group, kind) == ("metallb.io", "BGPPeer") and spec.get("password"):
-        return "spec.password; passwordSecret names a Secret"
+    named = group in shown_whole() and next((key for part in inside(one) for key, text in (*part.items(), (part.get("name"), part.get("value")))
+                                             if isinstance(text, str) and text and CREDENTIAL.search(str(key)) and key not in NO_CREDENTIAL
+                                             and not FILLED_LATER.search(text)), "")
+    if named:
+        return (f"{named} is written as it stands, and Headlamp shows this kind. Take the value from a Secret (secretKeyRef, valuesFrom, "
+                "an existing Secret of the chart). If it is no credential, add the name to NO_CREDENTIAL in this test")
     if group == "external-secrets.io" and kind in ("SecretStore", "ClusterSecretStore"):
         provider = spec.get("provider") or {}
         if set(provider) - {"vault"}:
             return "a provider that is not vault"
         if (provider.get("vault") or {}).get("headers"):
             return "provider.vault.headers"
+    if group == "external-secrets.io" and kind in ("ExternalSecret", "ClusterExternalSecret", "PushSecret", "ClusterPushSecret"):
+        for template in (part["template"] for part in inside(spec) if isinstance(part.get("template"), dict)):
+            texts = [*(template.get("data") or {}).items(), *(("templateFrom", one.get("literal", "{{")) for one in template.get("templateFrom") or [])]
+            for key, text in texts:
+                if key not in PLAIN_KEYS and "{{" not in str(text):
+                    return f"template: {key} is written as it stands"
     if group == "kyverno.io" and kind in ("Policy", "ClusterPolicy") and any(
             {"data", "clone", "cloneList"} & set(part) for rule in spec.get("rules") or [] for part in inside(rule.get("generate"))):
         return "generate with data or a clone"
@@ -180,8 +206,16 @@ def value_in(one):
     return ""
 
 
+def documents(text):
+    """The documents of a file. One that is no YAML, a chart's template, stays a text: inside() says whether it matters."""
+    try:
+        return list(yaml.load_all(text, Loader=LOADER))
+    except yaml.YAMLError:
+        return text
+
+
 def values_in(files):
-    return [f"{name}: {one.get('kind')}: {why}" for name, text in files for one in inside(text) for why in [value_in(one)] if why]
+    return [f"{name}: {one.get('kind')}: {why}" for name, text in files for one in inside(documents(text)) for why in [value_in(one)] if why]
 
 
 def committed():
@@ -222,6 +256,11 @@ class Headlamp(unittest.TestCase):
                 ("headlamp-readonly", rule("", "*", "get")),
                 ("headlamp-readonly", rule("", "*/exec", "get")),
                 ("headlamp-readonly", rule("", "nodes/proxy", "get")),
+                ("headlamp-readonly", rule("cilium.io", "*", "get")),
+                ("headlamp-readonly", rule("cilium.io", "ciliumclusterwideenvoyconfigs", "get")),
+                ("headlamp-readonly", rule("cilium.io", "ciliumenvoyconfigs", "get")),
+                ("headlamp-readonly", rule("trident.qnap.io", "*", "get")),
+                ("headlamp-readonly", rule("trident.qnap.io", "tridentvolumes", "get")),
                 ("headlamp-readonly", rule("velero.io", "*", "get")),
                 ("headlamp-readonly", rule("velero.io", "downloadrequests", "get")),
                 ("headlamp-readonly", rule("generators.external-secrets.io", "*", "get")),
@@ -303,16 +342,18 @@ class Headlamp(unittest.TestCase):
         self.assertEqual({(group, kind) for group, kind in found - LEFT_OUT if not self.shown(group, resource(kind))}, set())
 
     def test_no_object_that_it_shows_holds_a_value(self):
-        """Some kinds that Headlamp shows have a field for a value (value_in above). No object in this repository may use it.
+        """Some kinds that Headlamp shows have a field for a value, or one that takes anything (value_in above). No object of
+        them in this repository may use it for a credential.
 
         Read is what stands in the files under kubernetes/: every document, the items of a List, the values of a HelmRelease,
         and YAML inside a text. NOT SEEN: what a kustomize patch, a component or a substitution of Flux makes of an object
         afterwards; what a chart makes of its other values; objects that another repository, a program or a person makes; an
-        address with a value in it beside a secretRef; a value in what a Kyverno policy changes (mutate, MutatingPolicy) or in
-        its context."""
+        address with a value in it beside a secretRef; a credential under a name that does not say so, also in what a Kyverno
+        policy changes (mutate, MutatingPolicy) or in its context; a value beside a placeholder in one template."""
         files = committed()
-        seen = {(str(one.get("apiVersion")).rpartition("/")[0], str(one.get("kind"))) for _, text in files for one in inside(text)}
-        self.assertLessEqual({("external-secrets.io", "SecretStore"), ("kyverno.io", "ClusterPolicy")}, seen)
+        seen = {(str(one.get("apiVersion")).rpartition("/")[0], str(one.get("kind"))) for _, text in files for one in inside(documents(text))}
+        self.assertLessEqual({("external-secrets.io", "SecretStore"), ("kyverno.io", "ClusterPolicy"), ("helm.toolkit.fluxcd.io", "HelmRelease"),
+                              ("trident.qnap.io", "TridentBackendConfig")}, seen)
         self.assertEqual(values_in(files), [])
 
     def test_a_value_in_an_object_is_found(self):
@@ -323,6 +364,10 @@ class Headlamp(unittest.TestCase):
                  (stores, "ClusterSecretStore", {"provider": {"webhook": {"url": "https://a.example", "headers": {"A": "x"}}}}),
                  (stores, "SecretStore", {"provider": {"vault": {}, "fake": {"data": []}}}),
                  (stores, "SecretStore", {"provider": {"vault": {"server": "https://a.example", "headers": {"A": "x"}}}}),
+                 (stores, "ExternalSecret", {"target": {"template": {"data": {"username": "a", "host": "x"}}}}),
+                 (stores, "ExternalSecret", {"target": {"template": {"templateFrom": [{"literal": "host: x"}]}}}),
+                 (stores, "ClusterExternalSecret", {"externalSecretSpec": {"target": {"template": {"data": {"host": "x"}}}}}),
+                 ("external-secrets.io/v1alpha1", "PushSecret", {"template": {"data": {"host": "x"}}}),
                  (policy, "ClusterPolicy", {"rules": [{"name": "a"}, {"name": "b", "generate": {**generate, "data": {"data": {"A": "x"}}}}]}),
                  (policy, "Policy", {"rules": [{"name": "a", "generate": {**generate, "clone": {"name": "a", "namespace": "b"}}}]}),
                  (policy, "ClusterPolicy", {"rules": [{"name": "a", "generate": {"foreach": [{"list": "a", **generate, "data": {}}]}}]}),
@@ -332,11 +377,14 @@ class Headlamp(unittest.TestCase):
         right = [("metallb.io/v1beta2", "BGPPeer", {"myASN": 1, "passwordSecret": {"name": "a"}}),
                  (stores, "SecretStore", {"provider": {"vault": {"server": "https://a.example"}}}),
                  (stores, "ClusterSecretStore", {"provider": {"vault": {"server": "https://a.example"}}}),
+                 (stores, "ExternalSecret", {"data": [{"secretKey": "a", "remoteRef": {"key": "b"}}]}),
+                 (stores, "ExternalSecret", {"target": {"template": {"data": {"username": "a", "token": "{{ .a }}"},
+                                                                     "templateFrom": [{"configMap": {"name": "a"}}, {"literal": "a: {{ .a }}"}]}}}),
                  (policy, "ClusterPolicy", {"rules": [{"name": "a", "validate": {"message": "no"}}, {"name": "b", "mutate": {}}]}),
                  ("policies.kyverno.io/v1", "ValidatingPolicy", {}), ("audit.k8s.io/v1", "Policy", {"rules": []}),
                  (flux, "Provider", {"type": "generic", "secretRef": {"name": "a"}}),
                  (flux, "Provider", {"type": "gitea", "address": "https://a.example/b/c", "secretRef": {"name": "a"}})]
-        for count, cases in ((1, wrong), (0, right)):
+        for found, cases in ((True, wrong), (False, right)):
             for version, kind, spec in cases:
                 one = {"apiVersion": version, "kind": kind, "metadata": {"name": "one"}, "spec": spec}
                 text, pod = yaml.safe_dump(one), {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "a"}}
@@ -349,9 +397,33 @@ class Headlamp(unittest.TestCase):
                         ("extraObjects", yaml.safe_dump({**release, "spec": {"values": {"sub": {"extraObjects": [one]}}}})),
                         ("extraDeploy, as a text", yaml.safe_dump({**release, "spec": {"values": {"extraDeploy": [text]}}}))):
                     with self.subTest(version=version, kind=kind, spec=spec, where=where):
-                        self.assertEqual(len(values_in([("a.yaml", whole)])), count)
+                        self.assertEqual(bool(values_in([("a.yaml", whole)])), found)
         template = "extraDeploy:\n  - |\n    kind: SecretStore\n    {{ if .Values.a }}\n    spec: {}\n    {{ end }}\n"
         self.assertEqual(len(values_in([("a.yaml", "kind: HelmRelease\n" + template)])), 1, "what cannot be read is no pass")
+
+    def test_a_credential_is_found_by_its_name(self):
+        """In the groups that Headlamp is shown whole, and nowhere else: a rule for every file of this repository is not made here."""
+        release, pods, postgres = "helm.toolkit.fluxcd.io/v2", "apps/v1", "postgresql.cnpg.io/v1"
+        wrong = [(release, "HelmRelease", {"values": {"auth": {"password": "x"}}}),
+                 (postgres, "Cluster", {"externalClusters": [{"connectionParameters": {"host": "a", "password": "x"}}]}),
+                 ("cert-manager.io/v1", "Certificate", {"keystores": {"jks": {"create": True, "password": "x"}}}),
+                 ("monitoring.coreos.com/v1", "Prometheus", {"remoteWrite": [{"bearerToken": "x"}]}),
+                 ("monitoring.coreos.com/v1", "Prometheus", {"remoteWrite": [{"headers": {"Authorization": "x"}}]}),
+                 ("gateway.networking.k8s.io/v1", "HTTPRoute", {"rules": [{"filters": [{"requestHeaderModifier": {"set": [{"name": "Authorization", "value": "x"}]}}]}]}),
+                 (pods, "Deployment", {"template": {"spec": {"containers": [{"env": [{"name": "A_API_KEY", "value": "x"}]}]}}}),
+                 ("trident.qnap.io/v1", "TridentBackendConfig", {"credentials": {"name": "a"}, "chapInitiatorSecret": "x"})]
+        right = [(release, "HelmRelease", {"values": {"auth": {"existingSecret": "a", "password": ""}}}),
+                 (release, "HelmRelease", {"values": {"a": {"password": "${a}"}, "b": {"token": "{{ .a }}"}, "c": {"password": {"name": "a", "key": "password"}}}}),
+                 ("cert-manager.io/v1", "Certificate", {"keystores": {"jks": {"create": True, "passwordSecretRef": {"name": "a", "key": "b"}}}}),
+                 (pods, "Deployment", {"env": [{"name": "A_TOKEN", "valueFrom": {"secretKeyRef": {"name": "a", "key": "token"}}},
+                                               {"name": "B_TOKEN", "value": "$(A_TOKEN)"}, {"name": "NAME_OF_SECRET", "value": "a"}]}),
+                 ("trident.qnap.io/v1", "TridentBackendConfig", {"credentials": {"name": "a"}}),
+                 ("v1", "ConfigMap", {"password": "x"}), ("a.example/v1", "One", {"password": "x"})]
+        for found, cases in ((True, wrong), (False, right)):
+            for version, kind, spec in cases:
+                with self.subTest(version=version, kind=kind, spec=spec):
+                    text = yaml.safe_dump({"apiVersion": version, "kind": kind, "spec": spec})
+                    self.assertEqual(bool(values_in([("a.yaml", text)])), found)
 
     def test_nobody_new_reads_every_secret(self):
         found = {d["metadata"]["name"] for d in self.bindings

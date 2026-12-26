@@ -12,16 +12,21 @@
 # - the OpenTofu applier's own objects: scripts/tests/test_tofu_controller.py lets no file outside the applier name their group;
 # - kinds that can hold a value and not only the name of a Secret. A group that has one is listed by resource: Velero's
 #   DownloadRequest, Trivy's ExposedSecretReport, the generators of External Secrets except Password, Envoy Gateway's
-#   EnvoyPatchPolicy, which takes anything, and Kyverno's UpdateRequest, which may carry the request that it answers;
+#   EnvoyPatchPolicy, Cilium's CiliumEnvoyConfig and CiliumClusterwideEnvoyConfig, and the backends, volumes and transactions
+#   that Trident writes for itself, which take anything, and Kyverno's UpdateRequest, which may carry the request that it answers;
 # - kro's two groups, kro.run and internal.kro.run: their own kinds (ResourceGraphDefinition, GraphRevision) take anything,
 #   and this repository has no object of them. The kinds that a definition makes are in kro.run too, unless it names another
 #   group: each one is a line in this file;
 # - kinds of these operators that nothing makes here;
 # - Trivy's SBOM reports. They are in the cluster, though infrastructure/security/helmrelease.yaml sets
 #   sbomGenerationEnabled to false. They are large, and nothing reads them.
-# LISTED ALL THE SAME, though a field of theirs can hold a value: MetalLB's BGPPeer, the two stores of External Secrets, Kyverno's
-# policies and the Provider of Flux. They stay readable, because no object in this repository may hold a value there:
-# test_no_object_that_it_shows_holds_a_value in the file below.
+# LISTED ALL THE SAME, though a field of theirs can hold a value: MetalLB's BGPPeer, the two stores of External Secrets and what
+# has a template there (ExternalSecret, PushSecret), Kyverno's policies and the Provider of Flux. And the kinds that take anything
+# or an environment: a HelmRelease with its values, workloads and what an operator makes one of, a Certificate, an issuer, a
+# Cluster of Postgres, a route, TridentBackendConfig. They stay readable, because no object in this repository may hold a
+# value there: test_no_object_that_it_shows_holds_a_value in the file below.
+# ConfigMaps are shown in every namespace, so none may hold a value that is secret. The applier's readable plan is one
+# (docs/decisions/0052-in-cluster-pull-applier.md); OpenTofu hides what is marked sensitive there.
 # Held by scripts/tests/test_headlamp_rights.py.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -80,7 +85,6 @@ rules:
       - acme.cert-manager.io
       - agents.x-k8s.io
       - cert-manager.io
-      - cilium.io
       - external-secrets.io
       - gateway.networking.k8s.io
       - metallb.io
@@ -89,10 +93,31 @@ rules:
       - postgresql.cnpg.io
       - snapshot.storage.k8s.io
       - tailscale.com
-      - trident.qnap.io
     resources: ["*"]
     verbs: ["get", "list", "watch"]
   # The estate's operators, by resource: see "Not listed on purpose" above.
+  - apiGroups: ["cilium.io"]
+    resources:
+      - ciliumbgpadvertisements
+      - ciliumbgpclusterconfigs
+      - ciliumbgpnodeconfigoverrides
+      - ciliumbgpnodeconfigs
+      - ciliumbgppeerconfigs
+      - ciliumcidrgroups
+      - ciliumclusterwidenetworkpolicies
+      - ciliumegressgatewaypolicies
+      - ciliumendpoints
+      - ciliumendpointslices
+      - ciliumgatewayclassconfigs
+      - ciliumidentities
+      - ciliuml2announcementpolicies
+      - ciliumloadbalancerippools
+      - ciliumlocalredirectpolicies
+      - ciliumnetworkpolicies
+      - ciliumnodeconfigs
+      - ciliumnodes
+      - ciliumpodippools
+    verbs: ["get", "list", "watch"]
   - apiGroups: ["velero.io"]
     resources:
       - backuprepositories
@@ -134,6 +159,9 @@ rules:
     verbs: ["get", "list", "watch"]
   - apiGroups: ["talos.dev"]
     resources: ["serviceaccounts"] # Talos's own kind: the roles that a namespace asks for
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["trident.qnap.io"]
+    resources: ["tridentbackendconfigs", "tridentorchestrators"] # what this repository and the chart ask of the driver
     verbs: ["get", "list", "watch"]
   - nonResourceURLs: ["*"]
     verbs: ["get"]
