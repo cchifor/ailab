@@ -92,8 +92,8 @@ to read; this was not checked against the 9.2.2 API schema. `tofu plan` is a rea
 
 ## The certificate of the API
 
-The module always verifies the certificate of the Proxmox API: `insecure = false` is written in
-`providers.tf`, and there is no variable for it. The hosts' certificates are signed by the cluster's own
+Every command that goes through `tofu.sh` verifies the certificate of the Proxmox API: `insecure = false` is
+written in `providers.tf`, and there is no variable for it. The hosts' certificates are signed by the cluster's own
 CA. Its certificate is public and is `proxmox_ca_certificate` of
 `kubernetes/infra/relay-agent-identity/host-facts.yaml`: the automation reports it and a person reviews
 the pull request ([relay-agent-automation.md](relay-agent-automation.md), "Host facts").
@@ -108,8 +108,9 @@ the module. Run `plan`, `apply` and `destroy` through it and never with `tofu` a
   WSL distribution: a Windows program may ask the Windows certificate store and not read `SSL_CERT_DIR`.
 - The endpoint is `https://<ansible_host of the node in inventory/hosts.yml>:8006/`. The certificate has to
   name that address; an endpoint that it does not name is refused, and so is `http`.
-- An `x509` error stops the command before the token is sent. It means that the host has another
-  certificate than the one reported, or that something else answers. Find out which; if the hosts' CA was
+- An `x509` error stops the command before the token is sent. The error says which check failed: the date
+  (look at the clock of this machine too), the address, or the signer. An unknown signer means that the
+  hosts' CA is not the one reported, or that something else answers. Find out which; if the hosts' CA was
   renewed, the automation reports the new one.
 
 ## Preconditions
@@ -427,8 +428,8 @@ If a host is unreachable at any point: `pve-firewall stop` from its console. It 
   the LAN as well, so both sets carry the entries. The hosts' own addresses are not among them. A node
   as a storage peer is refused.
 - **No set holds a CIDR twice.** Proxmox refuses the second entry in the middle of the apply. A
-  corosync network that is already a management network is written once, and the compiler refuses
-  every other repetition.
+  corosync network that is already a management network is written once, and so is a migration network
+  that is a corosync network too. The compiler refuses any repetition that is left.
 - **The NAS is admitted on every port, both ways.** A missed port there stops etcd; the peer list is
   the control.
 - **`host.fw` has `enable: 1`.** The plan's enable is cluster-wide with every policy ACCEPT, and
@@ -442,8 +443,8 @@ If a host is unreachable at any point: `pve-firewall stop` from its console. It 
   the proof, before the plan.
 - That provider `~> 0.127` (the repository's pin) behaves as the documentation of 0.125.1 (the version
   the plan records on the estate) describes.
-- That each host's certificate names its LAN address. The first plan is the proof: if it does not, the
-  plan stops before the token is sent.
+- That the certificate of the endpoint's host names its LAN address. The first plan is the proof, for that
+  host only: if it does not, the plan stops before the token is sent.
 - The privileges the operator credential needs.
 - That Proxmox accepts `-dest ::/0`, a group name of 18 characters, and `+dc/` scope in a group rule
   on 9.2.2. The API refuses a rule it cannot parse, so step 2 of Apply is the first proof.

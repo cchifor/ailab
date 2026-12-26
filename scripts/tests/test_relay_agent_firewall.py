@@ -730,8 +730,8 @@ class ModuleFiles(unittest.TestCase):
         self.assertEqual(assigned, {"pve_endpoint", "pve_api_token"})
 
     def test_the_certificate_of_the_api_is_always_verified(self):
-        # The provider sends the operator's token to whoever answers, so the switch is a literal: no variable, no
-        # example and no compiled value can say anything else.
+        # The switch is a literal: no variable, no example and no compiled value can say anything else. What the
+        # environment could say, tofu.sh takes away (TofuWithTheCa).
         found = {}
         for path in sorted(MODULE.glob("*.tf")) + [MODULE / "terraform.tfvars.example"]:
             code = "\n".join(line.split("#", 1)[0] for line in path.read_text(encoding="utf-8").splitlines())
