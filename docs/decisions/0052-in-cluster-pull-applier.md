@@ -45,7 +45,10 @@ terranetes-controller, the Argo CD Terraform controller (needs Argo CD), Terraku
 fetches through the Flux sources the cluster already trusts. If it stops being maintained, the fallback is our own
 Job, not another operator: the modules, the encrypted states and the approval commits carry over.
 
-`scripts/tests/test_tofu_controller.py` pins each condition.
+`scripts/tests/test_tofu_controller.py` pins each condition. It reads files, and Flux applies what it builds from them, so
+the files are a closed set: every file, object and field that Flux applies is listed there. A kustomize or Flux patch,
+values from elsewhere, an annotation that keeps an object out of the cluster, a new kind or a second document fails.
+`manifests.yaml` also builds both units and compares them with what the tests read.
 
 1. **It has no authority outside its two namespaces.**
    - The chart's default RBAC lets the controller create, update and delete Secrets, ConfigMaps and Pods in every
@@ -80,7 +83,9 @@ Job, not another operator: the modules, the encrypted states and the approval co
      a pin is set, the test reads that commit from the repository's history and holds it to the same rule as the working
      tree. While an approval is open the two must be identical.
    - The review bots merge a clean, green pull request by themselves. So an approval pull request carries the
-     `no-automerge` label and a person merges it. That is procedure (the runbook says it); nothing enforces it.
+     `no-automerge` label and a person merges it. That is procedure (the runbook says it), and it fails open: without the
+     label, a bot may merge an approval, an unsuspend or a change of the pin. The proof waits for the rule that closes
+     this (condition 6 below).
 4. **Encrypted state and plan.** OpenTofu's own encryption (`TF_ENCRYPTION`: PBKDF2, AES-GCM, `enforced` for state and
    plan). A provision Job generates the passphrase once, in the cluster, and External Secrets delivers it. Without it no
    runner pod starts.
@@ -123,13 +128,15 @@ Merging this change starts nothing: both Flux units ship suspended. The runbook 
   differ from what was read. For the proof module it cannot. A workspace with real resources must accept this or
   close it, and the approval must be removed once applied, or it also approves the next plan of that commit.
 - **It is a gate against unreviewed change, not against a cluster administrator.** Anyone who may patch the Terraform
-  object can approve with `kubectl`, and Flux only reverts that afterwards.
+  object can approve with `kubectl`, and Flux only reverts that afterwards. One such identity belongs to an agent:
+  `dsh/dsh-k8s-admin` is bound to `cluster-admin` (ADR 0025). Condition 7 below narrows this.
 - **The readable plan is plain text** in a ConfigMap. OpenTofu hides values marked sensitive in the `human` form. The
   `json` form does not, so it is not to be used.
 
 ## Before the first workspace that holds a credential
 
-This change installs none. Each of these is a condition for one:
+This change installs none. Each of these is a condition for one. Conditions 6 and 10 are also preconditions of the proof
+(runbook, steps 3 and 5):
 
 1. The proof has passed on the cluster, and its evidence is recorded in the runbook. The Roles and the admission rule
    ran with the real images against a local API server (runbook, "What has been run"). The network rules have not.
@@ -144,6 +151,34 @@ This change installs none. Each of these is a condition for one:
    set anew. `MAY_GENERATE` is `no`; a nightly raft snapshot taken after the passphrase was generated is verified
    off-site (`docs/runbooks/openbao-recovery.md`, "Raft snapshot"); and the owner has test-opened the escrow which that
    snapshot is encrypted to (`docs/runbooks/owner-escrow.md`).
+6. **An approval, an unsuspend and a change of the pin need the owner.** No path of the applier is in
+   `pr_reviewer_owner_approval_paths_by_repo` (`ansible/roles/pr_reviewer/defaults/main.yml`), so a bot could merge any of
+   them, and the `no-automerge` label fails open. The list needs both Flux units, both manifest trees, the module, and the
+   tests and workflows that hold them. The condition is met when it is **live on both reviewer VMs**, not when it is
+   merged.
+7. **Only Flux may write what decides an apply.** A ValidatingAdmissionPolicy on `terraforms` in the workspace namespace:
+   only `system:serviceaccount:flux-system:kustomize-controller` may create one or change its `approvePlan`, `path`,
+   `sourceRef` or `runnerPodTemplate`, and `approvePlan` must match `^(|plan-main-[0-9a-f]{10})$`. The reason is
+   `dsh-k8s-admin`, the agent identity with `cluster-admin`: today a single `kubectl patch` by an agent approves a plan.
+   The rule does not make that identity harmless. Whoever holds `cluster-admin` can still delete the policy or act as
+   Flux, but no longer by one patch of one field.
+8. **The source is verified.** The pin and the approval come through `main` of the public mirror, which nothing
+   authenticates: whoever can write there can approve, past the forge and its tests. Either `spec.verify` on the
+   workspace's GitRepository, or a read-only source from Gitea. The workspace's source carries the module only. The pin
+   and the approval arrive through the source `flux-system`, so whatever is chosen has to cover that one too.
+9. **The upstream artifacts are verified.** Cosign verifies the three pinned digests against the identity that releases
+   them (runbook, step 2), or `spec.verify` on the chart's OCIRepository does so for the chart. Read, not verified, on
+   2026-12-26: ghcr.io has a signature for both images, whose certificate names
+   `https://github.com/flux-iac/tofu-controller/.github/workflows/release.yaml@refs/tags/v0.17.0`, issued by
+   `https://token.actions.githubusercontent.com`. **It has none for the chart**, and upstream's chart workflow does not
+   sign. With this chart both ways fail, so it needs a proof of its own, such as a comparison with the chart in the
+   sources of that release.
+10. **The provision script has run against a real OpenBao.** A test runs it under the Job's image against a
+    `bao server -dev`, like its siblings' (`scripts/tests/test-relay-image-signing-provision.sh`). It holds the breakglass
+    root token and generates a passphrase that nothing can replace, and so far it has only met a stand-in.
+11. **DNS is not a way out.** A Cilium DNS rule limits the runner's lookups to `*.cluster.local` and the endpoint of its
+    provider. Today the runner may ask CoreDNS for any name, so module code could send what it read to the internet as
+    a series of lookups.
 
 The Relay agent VM drafts were written against one shared controller that watches every namespace. They need: a
 controller release and a workspace namespace per credential (`crds: Skip` after this one), a GitRepository in each
@@ -164,5 +199,5 @@ v0.17.0 removed the `v1alpha1` API, so breaking changes in a minor version do ha
 - The state passphrase is a new GENERATED-ONCE document. Losing it loses the states it encrypted
   (`docs/runbooks/openbao-recovery.md`). For the proof that is one constant output.
 - The script tests now check out the full history: the module at the pin and a closed `MAY_GENERATE` are read from it.
-- Upstream signs its images with cosign. The signatures were **not** verified: the digests were read from the registry
-  over TLS, and nothing else vouches for them.
+- Upstream signs its images with cosign, and not the chart. The signatures were **not** verified: the digests were read
+  from the registry over TLS, and nothing else vouches for them (condition 9 above).

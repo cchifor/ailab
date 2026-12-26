@@ -30,6 +30,15 @@ Record the output of steps 2, 4 and 6 in the pull request of step 7. Put the `no
 of steps 3 and 5 when opening them: the review bots merge a clean, green one by themselves, and these two are a
 person's decision.
 
+**Preconditions of steps 3 and 5** (ADR 0052, conditions 6 and 10). While one of them is open, stop after step 2:
+
+- **Owner approval:** the applier's paths are in `pr_reviewer_owner_approval_paths_by_repo`, **live on both reviewer
+  VMs**. Merged is not enough. Until then a bot can merge the unsuspend, the pin or the approval, and the label alone fails
+  open.
+- **The provision script has passed against a real OpenBao:** a test on `main` runs it under the Job's image against a
+  `bao server -dev`. Step 3 is its first run with the breakglass root token, and it generates a passphrase that nothing
+  can replace. Step 5 changes the script.
+
 **1. Apply the mirror entry (operator).** This restarts zot, and a restart is an outage: read
 `registry-cache.md`, "Reload or restart", and pick a quiet window.
 
@@ -37,7 +46,9 @@ person's decision.
 just registry -e registry_zot_config_allow_restart=true
 ```
 
-**2. Check that the mirror serves all three digests.** Each must answer 200. The first request makes zot fetch.
+**2. Check that the mirror serves all three digests.** Each must answer 200. The first request makes zot fetch. This says
+nothing about who made them: a workspace with a credential also needs their signatures verified (ADR 0052, condition 9,
+which says why the chart cannot pass that yet).
 
 ```bash
 M=https://registry.chifor.me/v2/flux-iac
@@ -48,7 +59,7 @@ curl -sSI -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
   $M/charts/tofu-controller/manifests/sha256:d18189aa9ef11d5134eb9198bbb350856d53e78eb23193e57de96aeab2d8795d
 ```
 
-**3. Turn it on (a reviewed pull request).** In one change:
+**3. Turn it on (a reviewed pull request, once both preconditions hold).** In one change:
 
 - `suspend: false` in `clusters/ai/tofu-controller.yaml` and in `clusters/ai/tofu-controller-proof.yaml`;
 - `ref.commit` in `tofu-controller-proof/source.yaml`: the full id of a commit on `main` that contains the module, for
@@ -99,7 +110,7 @@ type: kubernetes.io/service-account-token
 EOF
 ```
 
-**5. Approve (a reviewed pull request).** In one change:
+**5. Approve (a reviewed pull request, once both preconditions hold).** In one change:
 
 - `approvePlan` in `tofu-controller-proof/terraform.yaml`: exactly that id;
 - `MAY_GENERATE=no` in `tofu-controller-proof/openbao-provision-job.yaml`. It stays `no` from here on: a state that
