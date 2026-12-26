@@ -38,7 +38,7 @@
 # replicaset-controller's pod create); the same label or finalizer patch as admin, a job-controller update that
 # changes bootstrap-controller's image, and a hand-made pod carrying the Job's controller ownerReference are each
 # refused by the [digest] rule (cnpg-controllers.json). The kind node pulls the runnable image from the throwaway zot
-# over plain HTTP (containerd's hosts.toml) and the CloudNativePG image from ghcr.io.
+# over plain HTTP (containerd's hosts.toml); the CloudNativePG image is pulled on the host by digest and loaded.
 # Results: $WBIMG_ARTIFACTS (default: a temp dir, printed), one JSON per run, registry-down.json and
 # summary.json.
 #
@@ -69,6 +69,10 @@ ZOT_IMAGE=ghcr.io/project-zot/zot-linux-amd64:v2.1.24@sha256:9988964dc3f76fed99a
 BAO_IMAGE=quay.io/openbao/openbao:2.6.6@sha256:91f37e006ca5a1ea274b146c5406e2abfb67e5338267ce56c0874285879d9e2d
 # The base of the runnable signed image (sh, sleep): the real controllers' pods must run to Complete and Available.
 BUSYBOX_IMAGE=mirror.gcr.io/library/busybox:1.38.0@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5
+# The CloudNativePG image those pods run as bootstrap-controller: the linux/amd64 manifest of the 1.30.1 index that
+# live-images.json's cnpg-digest names. Pulled on the host by digest and loaded into the node under the tag the policy
+# admits (the pods use imagePullPolicy Never), so the run is reproducible and a re-pushed tag changes nothing.
+CNPG_AMD64=ghcr.io/cloudnative-pg/cloudnative-pg@sha256:b0f9805bd5f98592e7320b5ea624dd10a7a6ef8e477df5650655c94f0b242497
 
 ID="wbimg-${GITHUB_RUN_ID:-$$}-$RANDOM"; CL="$ID"; NET="$ID-net"; ZOT="$ID-zot"; BAO="$ID-bao"
 WORK="$(mktemp -d)"; ART="${WBIMG_ARTIFACTS:-$WORK/artifacts}"; mkdir -p "$ART"
@@ -194,6 +198,10 @@ for node in $("$KIND" get nodes --name "$CL"); do
   printf '[host."http://%s:5000"]\n  capabilities = ["pull", "resolve"]\n' "$ZOT" |
     docker exec -i "$node" cp /dev/stdin "/etc/containerd/certs.d/$ZOT:5000/hosts.toml"
 done
+CNPG_TAG="$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["cnpg"])' "$DIR/live-images.json")"
+docker pull -q "$CNPG_AMD64" >/dev/null || fail "pull $CNPG_AMD64"
+docker tag "$CNPG_AMD64" "$CNPG_TAG"; TAGS+=("$CNPG_TAG")
+"$KIND" load docker-image "$CNPG_TAG" --name "$CL" >/dev/null || fail "load $CNPG_TAG into the node"
 "$HELM" install kyverno "$CHART" --kubeconfig "$KCFG" -n kyverno --create-namespace \
   --set backgroundController.enabled=false --set cleanupController.enabled=false \
   --set reportsController.enabled=false --set admissionController.replicas=1 --wait --timeout 10m >/dev/null
@@ -439,7 +447,7 @@ rec = {"checks": {}}
 
 def pod_spec(command, restart):
     mount = [{"name": "scratch-data", "mountPath": "/controller"}]
-    init = dict(ac.container("bootstrap-controller", images["cnpg"]), volumeMounts=mount,
+    init = dict(ac.container("bootstrap-controller", images["cnpg"]), volumeMounts=mount, imagePullPolicy="Never",
                 command=["/manager", "bootstrap", "/controller/manager"],
                 resources={"requests": {"cpu": "10m", "memory": "32Mi"}, "limits": {"cpu": "200m", "memory": "128Mi"}})
     main = dict(ac.container("c0", runnable), volumeMounts=mount, command=["sh", "-c", command])

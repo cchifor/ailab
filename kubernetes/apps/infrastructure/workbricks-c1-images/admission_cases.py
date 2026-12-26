@@ -613,6 +613,13 @@ def operator_identity(deployment: dict) -> tuple[str | None, str | None]:
                                                        if meta.get("namespace") else None)
 
 
+def cnpg_extra(policies: dict, operator: dict | None) -> list[str]:
+    """The strings on the live policies' cnpgImages other than the live operator's OPERATOR_IMAGE_NAME: an upgrade's
+    old string still admitted (docs/runbooks/workbricks-cell.md: remove it once nothing names it). Not a failure."""
+    image, _ = operator_identity(operator)
+    return sorted({i for p in (policies or {}).values() for i in (cnpg_trust(p)[0] or []) if i != image})
+
+
 def condition(obj: dict, kind: str) -> bool:
     return any(c.get("type") == kind and c.get("status") == "True" for c in obj.get("status", {}).get("conditions", []))
 

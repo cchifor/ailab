@@ -101,6 +101,10 @@ def main(argv: list[str] | None = None, runner=run) -> int:
         return 2
     for p in problems:
         print(f"GATE: {p}")
+    if re.fullmatch(r"[0-9a-f]{40}", args.revision) and not problems:
+        for extra in ac.cnpg_extra(policies, operator):
+            print(f"NOTE: cnpgImages still admits {extra}, not the live OPERATOR_IMAGE_NAME: remove it once nothing in "
+                  "workbricks-c1-data names it (docs/runbooks/workbricks-cell.md)")
     if not problems:
         print(f"OK: workbricks-c1-images verified live at {args.revision}")
     return 1 if problems else 0

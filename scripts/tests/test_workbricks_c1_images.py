@@ -1235,6 +1235,9 @@ class KindHarness(unittest.TestCase):
                      'write("finalizer patch on the Deployment\'s pod as admin", "PATCH", dp,',
                      'cnpg = json.load(open(f"{art}/cnpg-controllers.json"))',
                      'rec["checks"]["real standalone ReplicaSet as admin"]',
+                     'CNPG_AMD64=ghcr.io/cloudnative-pg/cloudnative-pg@sha256:b0f9805bd5f98592e7320b5ea624dd10a7a6ef8e477df5650655c94f0b242497',
+                     '"$KIND" load docker-image "$CNPG_TAG" --name "$CL" >/dev/null',
+                     'volumeMounts=mount, imagePullPolicy="Never",',
                      '--resource=pods,jobs.batch,deployments.apps,replicasets.apps',
                      'need = {"pods", "deployments", "statefulsets", "daemonsets", "jobs", "cronjobs", "replicasets"}'):
             self.assertIn(want, self.kind)
@@ -1364,6 +1367,16 @@ class LiveGate(unittest.TestCase):
                 "[\n  'ghcr.io/cloudnative-pg/cloudnative-pg:1.30.1',\n  'ghcr.io/cloudnative-pg/cloudnative-pg:1.31.0',\n]")
         for image in ("ghcr.io/cloudnative-pg/cloudnative-pg:1.30.1", "ghcr.io/cloudnative-pg/cloudnative-pg:1.31.0"):
             self.assertEqual(self.gate(kust, pols, jobs, REV, dict(self.files), operator=self.operator(image=image)), [])
+
+    def test_a_retired_string_on_cnpg_images_is_noted_not_failed(self):
+        kust, pols, jobs = self.good()
+        for p in pols.values():
+            next(v for v in p["spec"]["variables"] if v["name"] == "cnpgImages")["expression"] = (
+                "['ghcr.io/cloudnative-pg/cloudnative-pg:1.30.1', 'ghcr.io/cloudnative-pg/cloudnative-pg:1.31.0']")
+        op = self.operator(image="ghcr.io/cloudnative-pg/cloudnative-pg:1.31.0")
+        self.assertEqual(self.gate(kust, pols, jobs, REV, dict(self.files), operator=op), [])
+        self.assertEqual(self.mod.cnpg_extra(pols, op), ["ghcr.io/cloudnative-pg/cloudnative-pg:1.30.1"])
+        self.assertEqual(self.mod.cnpg_extra(self.good()[1], self.op), [])
 
     def test_the_registry_step_requires_the_unsigned_cases_to_pass(self):
         need = list(self.mod.REGISTRY_PASS)

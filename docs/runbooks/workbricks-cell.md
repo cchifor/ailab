@@ -96,7 +96,10 @@ operator, then remove the old string; otherwise every pod the new operator makes
 Remove the old string only when nothing in `workbricks-c1-data` names it any more, templates included: no Pod, no
 Deployment (also one scaled to zero), no ReplicaSet (also an old one kept for a rollback) and no Job (also a suspended
 one); `$K -n workbricks-c1-data get pods,deployments,replicasets,jobs -o json | grep -c '<old string>'` must read 0. A
-template that still names it is refused when it next makes a pod (a scale-up, a resume, a rollback). To roll the
+template that still names it is refused when it next makes a pod (a scale-up, a resume, a rollback), and so is
+every later UPDATE of an object that still carries it (the job-controller's job-tracking finalizer removal, so that Job
+never completes; the deployment-controller's update of the Pooler Deployment). `live_gate.py` prints a `NOTE:` for each
+string on `cnpgImages` that is not the live `OPERATOR_IMAGE_NAME`, until it is removed. To roll the
 operator back, first put the old string back on `cnpgImages` (merged, applied, `live_gate.py` green), then roll back.
 
 **workbricks-release not Ready: check the dependencies and the three Jobs' RESULT first.** `workbricks-release` depends
