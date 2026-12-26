@@ -153,8 +153,6 @@ EXPECTED_LOCAL_PATHS = frozenset(
         # docs/runbooks/specpulse-hosted-postgresql-cutover.md). Removed when the move is tidied up.
         "./kubernetes/apps/specpulse-hosted-move",
         "./kubernetes/apps/specpulse-hosted-move/copy",
-        "./kubernetes/apps/specpulse-hosted-move/restore",
-        "./kubernetes/apps/specpulse-hosted-move/restore-check",
         # 2026-12-25 - the nightly dump of its identity database, out of the identity layer so that nothing waits for
         # it. Added deliberately.
         "./kubernetes/apps/specpulse-hosted/identity-dump",

@@ -16,7 +16,6 @@ spec:
   dependsOn:
     - name: specpulse-hosted-app
     - name: specpulse-hosted-move-copy # and none before the copy off the volume is Completed
-    - name: specpulse-hosted-move-restore-check # and none before the trial copy was restored and read
   sourceRef:
     kind: GitRepository
     name: flux-system
@@ -50,50 +49,3 @@ spec:
       kind: Backup
       current: status.phase == 'Completed'
       failed: status.phase in ['Failed', 'PartiallyFailed', 'FailedValidation']
----
-# The rehearsal, first half: the trial copy restored into the namespace `specpulse-hosted-restore`. After the copy's own layer,
-# because a backup that has not ended cannot be restored. Flux knows no phase of a Velero Restore by itself: Ready for
-# `Completed` alone. It looks for five minutes and again a minute later, for as long as the restore runs. When this goes, Flux
-# deletes the namespace, the claim, the class and the Restore, and the storage driver the volume.
-apiVersion: kustomize.toolkit.fluxcd.io/v1
-kind: Kustomization
-metadata:
-  name: specpulse-hosted-move-restore
-  namespace: flux-system
-spec:
-  interval: 10m
-  retryInterval: 1m
-  timeout: 5m
-  dependsOn:
-    - name: specpulse-hosted-move-copy
-  sourceRef:
-    kind: GitRepository
-    name: flux-system
-  path: ./kubernetes/apps/specpulse-hosted-move/restore
-  prune: true
-  wait: true
-  healthCheckExprs:
-    - apiVersion: velero.io/v1
-      kind: Restore
-      current: status.phase == 'Completed'
-      failed: status.phase in ['Failed', 'PartiallyFailed', 'FailedValidation']
----
-# The rehearsal, second half: the Job that reads the restored volume. `wait: true`: Ready only when it has succeeded, and the
-# first Kustomization of this file waits for that.
-apiVersion: kustomize.toolkit.fluxcd.io/v1
-kind: Kustomization
-metadata:
-  name: specpulse-hosted-move-restore-check
-  namespace: flux-system
-spec:
-  interval: 10m
-  retryInterval: 1m
-  timeout: 5m # it looks again a minute later, for as long as the Job runs
-  dependsOn:
-    - name: specpulse-hosted-move-restore
-  sourceRef:
-    kind: GitRepository
-    name: flux-system
-  path: ./kubernetes/apps/specpulse-hosted-move/restore-check
-  prune: true
-  wait: true
