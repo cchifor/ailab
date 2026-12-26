@@ -2170,7 +2170,7 @@ print("restore points in all, MiB", total >> 20)
 PY
 ```
 
-**Delete none of them without the owner's decision.** The operator reported five older ones on `/data`, about 12 GB. The
+**Delete none of them without the owner's decision** (since then there is one: "Delete the old restore points"). The operator reported five older ones on `/data`, about 12 GB. The
 PR lists them by name, as an open point for the owner. The rule above, "Delete the directory once the next roll is
 verified", waits for that decision too. Only a failed copy of this same roll may go (step 5).
 
@@ -2758,6 +2758,71 @@ specpulse: the process did not end within 20 s and was cut after the server had 
   there `2aecf021` refuses a history that names `0038_release_policy`. Never upload a hosted copy there with the old
   image pinned.
 - `scripts/specpulse-clone/` still names `80bb608e`, as the entries above say.
+
+## Delete the old restore points
+
+The restore points `/data/.pre-roll-<label>` ("Updating the image") filled the volume `customers`. **The owner has decided on
+2026-12-26 that all but the newest two go**, once both of those are proven to open. That replaces the earlier decision
+that the older ones stay, which an entry above still states. It is for `/data` alone: those on `/control` stay.
+
+**Nobody types a command for it.** A reviewed Job does it, `prune-r1` in `kubernetes/apps/specpulse-hosted/prune/`. Flux applies
+it after the merge, beside the running site: the site never opens a restore point, so it stays up. Do not merge while a roll
+is under way or somebody runs a comparison with a restore point.
+
+**Do not restart or roll the site while `prune-r1` runs.** The Job holds the ReadWriteOnce volume on the node where the site was
+(`talos-cp2`). A site pod that starts on another node waits with a Multi-Attach error until the Job ends, up to three hours.
+
+**Keep it clear of 02:00Z to 03:00Z**: the daily Velero backup starts at 02:00Z, and on a Sunday the weekly at 03:00Z. Merge
+so that it has ended by then. The volume's storage also carries the etcd disks of the control plane, and the operator watches
+the latency of etcd while it runs. It reads about 24 GB: 13 to 36 minutes at the speeds of 2026-12-20.
+
+What it does, in this order:
+
+1. It lists every restore point: its name, and of each file the size and the time (`before`). A file is named for a workspace,
+   so the log has `database-1` instead.
+2. It keeps the newest two. The day in the name decides, and between two of one day the time at which the copies were
+   written. The log names these two (`will keep`) and the others (`will delete`), with their sizes. **`job.yaml` has the names
+   that were reviewed on the pull request, seven to delete and two to keep. If the names here are not exactly those, or if the
+   Job was given none, it deletes nothing.**
+3. It reads the two by content, for their SHA-256 (`keep`): it is what step 5 compares. It opens every database of both, read-only
+   and without making a file beside it, and runs `PRAGMA integrity_check`.
+4. It deletes the others, oldest first, one at a time. Before each one it compares the two with step 3 again, by names, inodes,
+   sizes and times, and stops if they have changed. Each file is first moved into a directory `.staged` in its restore point,
+   compared with the list there, and only then deleted. One that is not the listed file stays there, and the run ends.
+5. It lists what is left. That must be exactly the two, with the sizes, times and digests of step 3 (`after`).
+
+```sh
+kubectl --context admin@ai -n specpulse-hosted logs job/prune-r1
+```
+
+| The last line | What it means | What to do |
+|---|---|---|
+| `PRUNE_OK kept=2 deleted=<n> freed_bytes=<n>` | done: `deleted` is the number of names it was given | merge the pull request that takes the Job out |
+| `PRUNE_REFUSED <why>` | **nothing was deleted by this run**, but for one reason: a file `is kept in .staged`. That line says how many restore points were deleted before | the line has the reason (below). Correct the cause in a reviewed pull request, with the Job as `prune-r2`. If the names are not the reviewed ones, **stop**: list the volume again and have the new names reviewed first. If a file is kept in `.staged`, or a restore point `holds a name that no roll writes`, a person looks at what lies there; nobody deletes it by hand |
+| `PRUNE_FAILED <step>` | `delete`: a deletion ended with an error, or one of the two that stay had changed. Nothing more was deleted. `after`: the two that are left are not what they were, or not alone | take no roll that needs a restore point before it is clear why. The `keep` lines in the log have the digests. If the line names a copy that is never deleted, or a file that is new or not the one that was listed, a person finds out what put it there before `prune-r2`; nobody deletes it |
+| none of these | the Job was cut off: its deadline of three hours, or the node | cut off between two files, or before the first: `prune-r2`, with the names that are still there, deletes the rest of a half-deleted one and goes on. Cut off while a file was in `.staged`: the next run refuses, for a restore point then `holds a name that no roll writes`. A person looks first: a file in `.staged` was not deleted, and an empty `.staged` means that its file is gone or had not been moved yet |
+
+It refuses if the names are not the reviewed ones; if a restore point to delete holds a database that is not in both of those
+that stay (there is no exception for a workspace that was given up: that is a new reviewed pull request); if there are fewer
+than two; if one of the two does not open, is not whole, is empty, has a log beside it that is not empty, has a log without
+its database or holds no database, or the newest lacks one that the other holds; if the names and the times do not give the
+same two, or two have one time; if a name that begins with `.pre-roll-` has another form; and if a restore point is a link,
+or holds anything but files `sp-<32 hex>.db` with their `-wal`, `-shm` and `-journal`, each with one name only. That is all
+that a roll makes. It deletes a file only if it is still the one that it listed.
+
+**A copy whose name begins with `pre-model-accounts-` is never selected or touched, wherever it lives.** It was saved by
+itself and is never rotated. Beside the restore points or in another directory the Job does not look at it. Inside a restore
+point it stops the whole run by its name, before any file is opened: `a restore point holds a copy that is never deleted`.
+
+**What it costs:** the way back to a build before the two that are kept is gone, wherever an entry above needs one of the
+deleted restore points for it. `/data/.pre-roll-20261223-80bb608e` goes too. It is `BASE` of
+`scripts/specpulse-clone/clone.py`, so a data refresh with that script needs another base first.
+
+**Take it out when it has run.** The pull request from the branch `specpulse-hosted-prune-restore-points-out` removes the
+Job, its Flux file and its tests, and Flux then deletes the Job. Merge it **before the next offline backup and before the
+next image**: the offline backup refuses while the Job's pod is there, an ended one too. The Job keeps the image that it was
+merged with, and a test pins it: another image would make the Job run again. Put the log on the pull request first: it goes
+with the Job.
 
 ## The kartra.com workspace: analyses with the standalone's keys
 
