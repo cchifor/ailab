@@ -26,19 +26,55 @@ HEX8 = "[0-f]" * 8
 PATTERNS = [f"relay-{HEX8}-control", f"relay-{HEX8}-s[0-9][0-9]"]
 INSTALLATION_LABEL = "relay.chifor.me/installation-id"
 # The OpenTofu state is a Secret that its runner and controller write. It is encrypted, and the backup is its only copy.
-KEEPS_STATE = {"tf-runner", "tofu-controller"}
+KEEPS_STATE = {("Role", where, name) for where in ("relay-agent-sdn", "relay-agent-vm") for name in ("tf-runner", "tofu-controller")}
+IN_THE_CLUSTER = ("ClusterRole", "ClusterRoleBinding")  # these kinds have no namespace of their own
+JUDGED = ("Role", "RoleBinding", "ExternalSecret", "Certificate", *IN_THE_CLUSTER)
 
 
 def stays_out(doc):
     """Whether the Secret that External Secrets or cert-manager writes for this object carries Velero's label."""
-    spec = doc["spec"]
-    made = spec["target"].get("template", {}).get("metadata", {}) if doc["kind"] == "ExternalSecret" else spec.get("secretTemplate", {})
-    return made.get("labels", {}).get("velero.io/exclude-from-backup") == "true"
+    spec = doc.get("spec") or {}
+    made = ((spec.get("target") or {}).get("template") or {}).get("metadata") if doc["kind"] == "ExternalSecret" else spec.get("secretTemplate")
+    return ((made or {}).get("labels") or {}).get("velero.io/exclude-from-backup") == "true"
 
 
-def may_create_secrets(rule):
-    return bool({"", "*"} & set(rule.get("apiGroups", ())) and {"secrets", "*"} & set(rule.get("resources", ()))
-                and {"create", "*"} & set(rule["verbs"]))
+def may_write_secrets(rule):
+    """`update` and `patch` too: a key can go into a Secret that is there already."""
+    return bool({"", "*"} & set(rule.get("apiGroups") or ()) and {"secrets", "*"} & set(rule.get("resources") or ())
+                and {"create", "update", "patch", "*"} & set(rule.get("verbs") or ()))
+
+
+def role_may_write_secrets(role):
+    """What is not known is no pass: a role without rules here, or one that Kubernetes fills from other roles."""
+    return role.get("rules") is None or "aggregationRule" in role or any(map(may_write_secrets, role["rules"]))
+
+
+def judge(objects, in_both):
+    """The namespaces where an account may write a Secret, and what is wrong, for pairs of a file and an object in it."""
+    makes, wrong, writes, bindings = set(), [], {}, []
+    for file, doc in objects:
+        kind, name, where = doc["kind"], doc["metadata"]["name"], doc["metadata"].get("namespace")
+        if kind in IN_THE_CLUSTER:
+            where = None
+        elif not where:
+            wrong.append(f"{file}: {kind} {name} has no metadata.namespace")
+            continue
+        if kind in ("ExternalSecret", "Certificate"):
+            if where not in in_both and not stays_out(doc):
+                wrong.append(f"{file}: the Secret of {kind} {where}/{name} has no label that keeps it out")
+        elif kind in ("Role", "ClusterRole"):
+            writes[kind, where, name] = writes.get((kind, where, name), False) or role_may_write_secrets(doc)
+        else:
+            bindings.append((file, name, where, doc["roleRef"]))
+    writes.update(dict.fromkeys(KEEPS_STATE, False))
+    makes.update(where for (kind, where, _), may in writes.items() if kind == "Role" and may)
+    for file, name, where, ref in bindings:  # a ClusterRole gives nothing before it is bound
+        if writes.get((ref["kind"], where if ref["kind"] == "Role" else None, ref["name"]), True):
+            if where:
+                makes.add(where)
+            else:
+                wrong.append(f"{file}: ClusterRoleBinding {name} lets an account write Secrets in every namespace")
+    return makes, wrong
 
 
 def schedules():
@@ -92,38 +128,79 @@ class VeleroRelayEnvironmentExclusion(unittest.TestCase):
 
     def test_a_namespace_where_a_program_makes_keys_is_in_both(self):
         """In the namespaces of the VM provider and its agent, a Secret comes from External Secrets with the label, or from
-        an account that may create one. Such an account makes keys that no label keeps out. The third way is cert-manager,
-        which writes the key of a certificate, with the label that the Certificate gives it."""
-        makes, unlabelled = set(), []
+        an account that may write one. Such an account makes keys that no label keeps out. The third way is cert-manager,
+        which writes the key of a certificate, with the label that the Certificate gives it.
+
+        A binding counts for its namespace, unless its role is in these files and cannot write Secrets. Not seen here: what a
+        chart makes, what a program makes while it runs, what a kustomization changes (patches, `namespace:`), objects inside
+        a `List`, and files outside of kubernetes/apps/relay-agent-*."""
         in_both = set.intersection(*(set(schedules()[name]["template"]["excludedNamespaces"]) for name in ("daily", "weekly")))
-        for path in sorted((K8S / "apps").glob("relay-agent-*/**/*.yaml")):
-            for doc in yaml.safe_load_all(path.read_text(encoding="utf-8")):
-                if not doc or doc.get("kind") not in ("Role", "ClusterRole", "ExternalSecret", "Certificate"):
-                    continue
-                name, where = doc["metadata"]["name"], doc["metadata"].get("namespace")
-                if doc["kind"] in ("ExternalSecret", "Certificate"):
-                    if where not in in_both and not stays_out(doc):
-                        unlabelled.append(f"{where}/{name}")
-                elif name not in KEEPS_STATE and any(map(may_create_secrets, doc["rules"])):
-                    makes.add(where)
-        self.assertEqual(unlabelled, [])
+        makes, wrong = judge([
+            (path.relative_to(ROOT).as_posix(), doc) for path in sorted((K8S / "apps").glob("relay-agent-*/**/*.yaml"))
+            for doc in yaml.safe_load_all(path.read_text(encoding="utf-8")) if doc and doc.get("kind") in JUDGED], in_both)
+        self.assertEqual(wrong, [])
         ours = {"relay-vm-agent"}  # its backup rule is on main before its manifests are
         self.assertEqual(makes, ours if (K8S / "apps/relay-agent-runtime").is_dir() else set())
         self.assertLessEqual(ours, in_both)
 
-    def test_what_lets_an_account_create_a_secret(self):
+    def test_which_objects_let_an_account_write_a_secret_and_where(self):
+        def rules(*verbs):
+            return {"rules": [{"apiGroups": [""], "resources": ["secrets"], "verbs": list(verbs)}]}
+
+        def to(kind, name):
+            return {"roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": kind, "name": name}}
+        reads, writes, state = rules("get"), rules("create"), "relay-agent-vm"
+        everywhere = "f.yaml: ClusterRoleBinding x lets an account write Secrets in every namespace"
+        for what, objects, makes, wrong in (
+                ("a Role that writes", [("Role", "a", "x", writes)], {"a"}, []),
+                ("a Role that reads, and its binding", [("RoleBinding", "a", "x", to("Role", "x")), ("Role", "a", "x", reads)], set(), []),
+                ("one Role in two files", [("Role", "a", "x", writes), ("Role", "a", "x", reads)], {"a"}, []),
+                ("OpenTofu's own Role, and its binding",
+                 [("Role", state, "tf-runner", writes), ("RoleBinding", state, "x", to("Role", "tf-runner"))], set(), []),
+                ("its name in another namespace", [("Role", "a", "tf-runner", writes)], {"a"}, []),
+                ("its name in another namespace, bound", [("RoleBinding", "a", "x", to("Role", "tf-runner"))], {"a"}, []),
+                ("its name with another kind",
+                 [("ClusterRole", None, "tf-runner", writes), ("RoleBinding", state, "x", to("ClusterRole", "tf-runner"))], {state}, []),
+                ("a role that is not in these files", [("RoleBinding", "a", "x", to("ClusterRole", "edit"))], {"a"}, []),
+                ("a Role of another namespace", [("RoleBinding", "a", "x", to("Role", "x")), ("Role", "b", "x", reads)], {"a"}, []),
+                ("a ClusterRole by itself", [("ClusterRole", None, "x", writes)], set(), []),
+                ("a ClusterRole in one namespace", [("RoleBinding", "a", "x", to("ClusterRole", "x")), ("ClusterRole", None, "x", writes)], {"a"}, []),
+                ("a ClusterRole that reads", [("ClusterRole", None, "x", reads), ("RoleBinding", "a", "x", to("ClusterRole", "x")),
+                                              ("ClusterRoleBinding", None, "x", to("ClusterRole", "x"))], set(), []),
+                ("a ClusterRole in every namespace",
+                 [("ClusterRoleBinding", None, "x", to("ClusterRole", "x")), ("ClusterRole", None, "x", writes)], set(), [everywhere]),
+                ("an unknown one in every namespace", [("ClusterRoleBinding", None, "x", to("ClusterRole", "admin"))], set(), [everywhere]),
+                ("a ClusterRole that others fill", [("ClusterRole", None, "x", {"aggregationRule": {}, "rules": []}),
+                                                    ("RoleBinding", "a", "x", to("ClusterRole", "x"))], {"a"}, []),
+                ("a ClusterRole without rules", [("ClusterRole", None, "x", {"aggregationRule": {}}),
+                                                 ("RoleBinding", "a", "x", to("ClusterRole", "x"))], {"a"}, []),
+                ("a Role without rules", [("Role", "a", "x", {})], {"a"}, []),
+                ("a Role with none", [("Role", "a", "x", {"rules": []})], set(), []),
+                ("a Secret without the label", [("ExternalSecret", "a", "x", {}), ("Certificate", "in-both", "x", {})], set(),
+                 ["f.yaml: the Secret of ExternalSecret a/x has no label that keeps it out"]),
+                *((f"{kind} without its namespace", [(kind, None, "x", {**writes, **to("Role", "x")})], set(),
+                   [f"f.yaml: {kind} x has no metadata.namespace"]) for kind in JUDGED if kind not in IN_THE_CLUSTER)):
+            with self.subTest(what):
+                given = [("f.yaml", {"kind": kind, "metadata": {"name": name, **({"namespace": where} if where else {})}, **more})
+                         for kind, where, name, more in objects]
+                self.assertEqual(judge(given, {"in-both"}), (makes, wrong))
+
+    def test_what_lets_an_account_write_a_secret(self):
         for groups, resources, verbs, wanted in (
                 ([""], ["secrets"], ["create"], True), ([""], ["configmaps", "secrets"], ["get", "*"], True), ([""], ["*"], ["create"], True),
-                (["*"], ["*"], ["*"], True), (["apps"], ["*"], ["create"], False), ([""], ["configmaps"], ["create"], False),
-                ([""], ["secrets"], ["get"], False)):
-            self.assertIs(may_create_secrets({"apiGroups": groups, "resources": resources, "verbs": verbs}), wanted, (groups, resources, verbs))
-        self.assertIs(may_create_secrets({"nonResourceURLs": ["*"], "verbs": ["*"]}), False)
+                ([""], ["secrets"], ["update"], True), ([""], ["secrets"], ["patch"], True),
+                (["*"], ["*"], ["*"], True), (["apps"], ["*"], ["create"], False), ([""], ["configmaps"], ["create", "update", "patch"], False),
+                ([""], ["secrets"], ["get", "list", "watch", "delete"], False)):
+            self.assertIs(may_write_secrets({"apiGroups": groups, "resources": resources, "verbs": verbs}), wanted, (groups, resources, verbs))
+        self.assertIs(may_write_secrets({"nonResourceURLs": ["*"], "verbs": ["*"]}), False)
 
     def test_what_keeps_a_written_secret_out(self):
         label, other = {"velero.io/exclude-from-backup": "true"}, {"velero.io/exclude-from-backup": "false"}
         for kind, spec, wanted in (
                 ("Certificate", {"secretName": "x"}, False), ("Certificate", {"secretTemplate": {"annotations": label}}, False),
                 ("Certificate", {"secretTemplate": {"labels": other}}, False), ("Certificate", {"secretTemplate": {"labels": label}}, True),
+                ("ExternalSecret", {}, False), ("ExternalSecret", {"target": None}, False), ("ExternalSecret", {"target": {"template": None}}, False),
+                ("ExternalSecret", {"target": {"template": {"metadata": {"labels": None}}}}, False), ("Certificate", {"secretTemplate": None}, False),
                 ("ExternalSecret", {"target": {"name": "x"}}, False), ("ExternalSecret", {"target": {"template": {"metadata": {"labels": other}}}}, False),
                 ("ExternalSecret", {"target": {"template": {"metadata": {"labels": label}}}}, True)):
             self.assertIs(stays_out({"kind": kind, "metadata": {"labels": label}, "spec": spec}), wanted, (kind, spec))
