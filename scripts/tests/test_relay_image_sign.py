@@ -37,9 +37,13 @@ DIGESTS = {
 TAG18 = "v0.18.0"
 PI = "relay/worker-runtime-pi"
 GUEST = "relay/vm-guest"  # the VM-per-agent provider's guest artifact, from v0.30
+AGENT = "relay/vm-agent"  # the agent of a VM site, and its installer, from v0.31
+INSTALLER = "relay/vm-agent-install"
 DIGESTS18 = {**DIGESTS, PI: "sha256:" + "5" * 64}
 TAG30 = "v0.30.0"
 DIGESTS30 = {**DIGESTS18, GUEST: "sha256:" + "9" * 64}
+TAG31 = "v0.31.0"
+DIGESTS31 = {**DIGESTS18, AGENT: "sha256:" + "6" * 64, INSTALLER: "sha256:" + "7" * 64, GUEST: "sha256:" + "9" * 64}
 # A well-formed tag whose line is never listed, so a new line only touches the dict, the docs row and the positive test.
 UNLISTED = "v0.99.0"
 ACTIVE_DER = bytes(range(91))
@@ -520,6 +524,67 @@ class DriverRequestTest(unittest.TestCase):
         r["images"] = [{"repo": PI, "digest": DIGESTS18[PI]}] + [{"repo": k, "digest": d} for k, d in DIGESTS.items()]
         self.refused(r, "in order")                                 # pi first
 
+    def test_a_v030_request_needs_all_five_with_the_guest_artifact_last(self):
+        r = self.good(); r["version"] = TAG30
+        r["images"] = [{"repo": k, "digest": d} for k, d in DIGESTS30.items()]
+        self.assertEqual([i["repo"] for i in drv.load_request(json.dumps(r))["images"]], [*DIGESTS18, GUEST])
+        r["images"] = [{"repo": k, "digest": d} for k, d in DIGESTS18.items()]
+        self.refused(r, "exactly the signed repositories")
+        r["images"] = [{"repo": k, "digest": DIGESTS30[k]} for k in (GUEST, *DIGESTS18)]
+        self.refused(r, "in order")
+
+    def test_a_v031_request_needs_all_seven_in_order(self):
+        r = self.good(); r["version"] = TAG31
+        r["images"] = [{"repo": k, "digest": d} for k, d in DIGESTS31.items()]
+        self.assertEqual([i["repo"] for i in drv.load_request(json.dumps(r))["images"]], [*DIGESTS18, AGENT, INSTALLER, GUEST])
+        for left_out in (AGENT, INSTALLER, GUEST):
+            r["images"] = [{"repo": k, "digest": d} for k, d in DIGESTS31.items() if k != left_out]
+            self.refused(r, "exactly the signed repositories")
+        r["images"] = [{"repo": k, "digest": d} for k, d in DIGESTS30.items()]     # v0.30's five
+        self.refused(r, "exactly the signed repositories")
+        r["images"] = [{"repo": k, "digest": DIGESTS31[k]} for k in (*DIGESTS18, INSTALLER, AGENT, GUEST)]
+        self.refused(r, "in order")
+
+    def run_driver(self, version, digests):
+        """The driver's whole main() with this request on stdin: its exit code, its result line and every cosign call
+        (stubbed: no image has a signature until `cosign sign` ran for it)."""
+        import io
+        from contextlib import redirect_stdout
+        r = self.good(); r["version"] = version
+        r["images"] = [{"repo": k, "digest": d} for k, d in digests.items()]
+        calls, saved, out = [], (drv.setup, drv.run_cosign, sys.stdin), io.StringIO()
+
+        def cosign(args, docker_config, token=""):
+            ref = args[-1]
+            digest, signed = ref.partition("@")[2], ["sign", ref] in calls
+            calls.append([args[0], ref])
+            ann = dict(a.split("=", 1) for f, a in zip(args, args[1:]) if f == "-a")
+            seen = [{"critical": {"image": {"docker-manifest-digest": digest}}, "optional": ann}]
+            return drv.subprocess.CompletedProcess(args, 0 if args[0] == "sign" or signed else 1, json.dumps(seen), "")
+        drv.setup = lambda req: {"push": "push", "anon": "anon", "keys": "keys"}
+        drv.run_cosign, sys.stdin = cosign, io.StringIO(json.dumps(r))
+        try:
+            with redirect_stdout(out), self.assertRaises(SystemExit) as cm:
+                drv.main()
+        finally:
+            drv.setup, drv.run_cosign, sys.stdin = saved
+        return cm.exception.code, json.loads(out.getvalue()), calls
+
+    def test_a_v030_run_that_is_offered_the_vm_agent_images_signs_nothing(self):
+        def signed(calls):
+            return [ref.partition("/")[2].partition("@")[0] for verb, ref in calls if verb == "sign"]
+        # The same seven are signed under v0.31 and the five under v0.30, so the refusals below are the line's.
+        for version, digests in ((TAG31, DIGESTS31), (TAG30, DIGESTS30)):
+            code, result, calls = self.run_driver(version, digests)
+            self.assertEqual((code, result["ok"], signed(calls)), (0, True, list(digests)), version)
+        both_last = {**DIGESTS30, AGENT: DIGESTS31[AGENT], INSTALLER: DIGESTS31[INSTALLER]}
+        one = [{k: v for k, v in DIGESTS31.items() if k != repo} for repo in (AGENT, INSTALLER)]
+        for version in (TAG30, "v0.30.1"):
+            for digests in (DIGESTS31, both_last, *one):
+                code, result, calls = self.run_driver(version, digests)
+                self.assertEqual((code, calls), (1, []), list(digests))
+                self.assertEqual(result, {"ok": False, "error": f"images must name exactly the signed repositories of {version}'s line, in order"})
+
     def test_driver_and_signer_agree_on_the_repositories(self):
         self.assertEqual(drv.REPOS_BY_LINE, ris.SIGNED_REPOS_BY_LINE)
 
@@ -539,17 +604,19 @@ class ReleaseLineTest(unittest.TestCase):
             self.assertEqual(ris.signed_repos(tag), three + (PI,), tag)
         for tag in ("v0.30.0", "v0.30.1"):
             self.assertEqual(ris.signed_repos(tag), three + (PI, GUEST), tag)
+        for tag in ("v0.31.0", "v0.31.1"):
+            self.assertEqual(ris.signed_repos(tag), three + (PI, AGENT, INSTALLER, GUEST), tag)
 
     def test_unlisted_lines_are_refused(self):
         for tag in ("v0.16.0", UNLISTED, "v1.0.0", "v0.170.0", "v0.190.0", "v0.200.0", "v0.210.0", "v0.220.0", "v0.230.0",
-                    "v0.240.0", "v0.250.0", "v0.260.0", "v0.270.0", "v0.280.0", "v0.290.0", "v0.300.0"):
+                    "v0.240.0", "v0.250.0", "v0.260.0", "v0.270.0", "v0.280.0", "v0.290.0", "v0.300.0", "v0.310.0"):
             with self.assertRaises(ris.Refused) as cm:
                 ris.signed_repos(tag)
             self.assertIn("has no signed image set", str(cm.exception), tag)
 
     def test_leading_zeros_are_not_a_listed_line(self):
         for tag in ("v0.017.0", "v00.17.0", "v0.17.01", "v0.018.0", "v0.019.0", "v0.020.0", "v0.021.0", "v0.022.0", "v0.023.0",
-                    "v0.024.0", "v0.025.0", "v0.026.0", "v0.027.0", "v0.028.0", "v0.029.0", "v0.030.0"):
+                    "v0.024.0", "v0.025.0", "v0.026.0", "v0.027.0", "v0.028.0", "v0.029.0", "v0.030.0", "v0.031.0"):
             with self.assertRaises(ris.Refused) as cm:
                 ris.signed_repos(tag)
             self.assertIn("is not a release tag", str(cm.exception), tag)
@@ -624,7 +691,7 @@ class HostToDriverTest(unittest.TestCase):
         return plan, captured["request"]
 
     def test_each_line_s_request_is_the_plan_s_images_and_the_driver_accepts_it(self):
-        for tag, digests in ((TAG, DIGESTS), (TAG18, DIGESTS18), (TAG30, DIGESTS30)):
+        for tag, digests in ((TAG, DIGESTS), (TAG18, DIGESTS18), (TAG30, DIGESTS30), (TAG31, DIGESTS31)):
             plan, req = self.request_for(tag, digests)
             self.assertEqual(req["images"], plan["images"], tag)
             self.assertEqual([i["repo"] for i in req["images"]], list(digests), tag)
@@ -680,24 +747,101 @@ class PlanV018Test(unittest.TestCase):
         self.refused(f"{PI}@", registry=no_pi)
 
 
-class PlanV030Test(unittest.TestCase):
-    """A v0.30 release: v0.18's four, then the VM-per-agent provider's guest artifact LAST."""
+class LinePlanTest(unittest.TestCase):
+    """What the plan tests of one line share: a release of TAG_ with DIGESTS_, and one thing changed in it."""
+    TAG_, DIGESTS_ = TAG, DIGESTS
 
-    def plan(self, digests):
-        forge = FakeForge(TAG30, DIGESTS30)
-        forge.set_asset(asset_doc(TAG30, digests))
-        return ris.build_plan(forge, TAG30, {k: ris.normalise_pem(v) for k, v in PINNED.items()}, registry_check=registry_ok)
+    def plan(self, digests=None, logged=None, registry=registry_ok):
+        forge = FakeForge(self.TAG_, self.DIGESTS_)
+        forge.set_asset(asset_doc(self.TAG_, digests or self.DIGESTS_))
+        if logged is not None:
+            forge.get_map[f"{ris.API}/repos/{ris.RELAY}/actions/jobs/9002/logs"] = job_log(logged)
+        return ris.build_plan(forge, self.TAG_, {k: ris.normalise_pem(v) for k, v in PINNED.items()}, registry_check=registry)
+
+    def refused(self, fragment, **changed):
+        with self.assertRaises(ris.Refused) as cm:
+            self.plan(**changed)
+        self.assertIn(fragment, str(cm.exception), changed)
+
+    def each_needs_its_own_line_and_digest(self, repos):
+        """Every one of `repos` needs its own IMAGE line in the run, and its digest in the registry."""
+        for repo in repos:
+            others = [f"IMAGE {r} {d}" for r, d in self.DIGESTS_.items() if r != repo]
+            self.refused("not exactly one per signed image", logged=others)
+            self.refused("not exactly one per signed image", logged=[*others, f"IMAGE {repo} sha256:" + "8" * 64])
+            self.refused(f"{repo}@", registry=lambda r, d, gone=repo: "" if r == gone else d)
+            self.refused(f"{repo}@", registry=lambda r, d, other=repo: "sha256:" + "8" * 64 if r == other else d)
+
+
+class PlanV030Test(LinePlanTest):
+    """A v0.30 release: v0.18's four, then the VM-per-agent provider's guest artifact LAST."""
+    TAG_, DIGESTS_ = TAG30, DIGESTS30
 
     def test_the_guest_artifact_is_frozen_last(self):
-        self.assertEqual(self.plan(DIGESTS30)["images"], [{"repo": r, "digest": d} for r, d in DIGESTS30.items()])
-        self.assertEqual(self.plan(DIGESTS30)["images"][-1]["repo"], "relay/vm-guest")
+        images = self.plan()["images"]
+        self.assertEqual(images, [{"repo": r, "digest": d} for r, d in DIGESTS30.items()])
+        self.assertEqual([i["repo"] for i in images], [*DIGESTS18, "relay/vm-guest"])
 
     def test_an_asset_without_the_guest_artifact_with_more_or_in_another_order_is_refused(self):
         more = {**DIGESTS30, "relay/vm-agent": "sha256:" + "7" * 64}
         for digests in (DIGESTS18, more, dict(reversed(DIGESTS30.items()))):
-            with self.assertRaises(ris.Refused) as cm:
-                self.plan(digests)
-            self.assertIn("in that order", str(cm.exception), list(digests))
+            self.refused("in that order", digests=digests)
+
+    def test_the_guest_artifact_needs_its_own_line_in_the_run_and_its_digest_in_the_registry(self):
+        self.each_needs_its_own_line_and_digest([GUEST])
+
+    def test_a_release_that_offers_the_vm_agent_images_is_refused_before_a_token_is_minted(self):
+        """`sign v0.30.0 --execute` of a release that is consistent in itself: its asset, its run and the registry all
+        have v0.31's seven. Only the line's own set refuses it, and nothing after the plan runs."""
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        reached = []
+        names = ("load_pinned_keys", "build_plan", "execute")
+        saved, from_git = {n: getattr(ris, n) for n in names}, ris.Forge.__dict__["from_git_credentials"]
+
+        def run(tag, digests):
+            err = io.StringIO()
+            ris.Forge.from_git_credentials = staticmethod(lambda: FakeForge(tag, digests))
+            ris.load_pinned_keys = lambda: {k: ris.normalise_pem(v) for k, v in PINNED.items()}
+            ris.build_plan = lambda forge, t, pinned: saved["build_plan"](forge, t, pinned, registry_check=registry_ok)
+            ris.execute = lambda plan, pinned: reached.append(plan["tag"]) or {"result": {"ok": True}}
+            try:
+                with redirect_stderr(err), redirect_stdout(io.StringIO()):
+                    return ris.main(["sign", tag, "--execute"]), err.getvalue()
+            finally:
+                ris.Forge.from_git_credentials = from_git
+                for n, v in saved.items():
+                    setattr(ris, n, v)
+        # The same seven pass under v0.31, and the five under v0.30.
+        self.assertEqual((run(TAG31, DIGESTS31), run(TAG30, DIGESTS30), reached), ((0, ""), (0, ""), [TAG31, TAG30]))
+        reached.clear()
+        one = [{k: v for k, v in DIGESTS31.items() if k != repo} for repo in (AGENT, INSTALLER)]
+        for digests in (DIGESTS31, *one):
+            code, err = run(TAG30, digests)
+            self.assertEqual((code, reached), (1, []), list(digests))
+            self.assertIn("REFUSED: signedImages does not list exactly", err)
+
+
+class PlanV031Test(LinePlanTest):
+    """A v0.31 release: v0.18's four, then the VM-per-agent provider's three: the agent of a VM site, its installer, and
+    the guest artifact LAST."""
+    TAG_, DIGESTS_ = TAG31, DIGESTS31
+
+    def test_seven_are_frozen_the_guest_artifact_last(self):
+        images = self.plan()["images"]
+        self.assertEqual(images, [{"repo": r, "digest": d} for r, d in DIGESTS31.items()])
+        self.assertEqual([i["repo"] for i in images], [*DIGESTS18, "relay/vm-agent", "relay/vm-agent-install", "relay/vm-guest"])
+
+    def test_an_asset_with_fewer_with_more_or_in_another_order_is_refused(self):
+        without = [{k: v for k, v in DIGESTS31.items() if k != repo} for repo in (AGENT, INSTALLER, GUEST)]
+        more = {**DIGESTS31, "relay/vm-provider-cli": "sha256:" + "8" * 64}
+        swapped = {k: DIGESTS31[k] for k in (*DIGESTS18, INSTALLER, AGENT, GUEST)}
+        # DIGESTS30: the five that a v0.31 release cut from a tree with v0.30's list would name.
+        for digests in (*without, DIGESTS30, DIGESTS18, more, swapped, dict(reversed(DIGESTS31.items()))):
+            self.refused("in that order", digests=digests)
+
+    def test_each_of_the_three_needs_its_own_line_in_the_run_and_its_digest_in_the_registry(self):
+        self.each_needs_its_own_line_and_digest([AGENT, INSTALLER, GUEST])
 
 
 if __name__ == "__main__":

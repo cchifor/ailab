@@ -3,8 +3,9 @@
 #   * a real `bao server -dev` under the OpenBao Job image, configured by the provision Job's OWN script
 #     (kubernetes/apps/infrastructure/security/openbao/relay-image-signing-provision-job.yaml): the two keys, the
 #     sign-only policy and the token role -- so this proves that policy is enough for real cosign, and no more;
-#   * a throwaway OCI registry holding one small image under every signed repository name (v0.17's three and
-#     v0.18's relay/worker-runtime-pi), and an artifact that is no image under v0.30's relay/vm-guest;
+#   * a throwaway OCI registry holding one small image under every signed repository name (v0.17's three, v0.18's
+#     relay/worker-runtime-pi, v0.31's relay/vm-agent and relay/vm-agent-install), and an artifact that is no image
+#     under v0.30's relay/vm-guest;
 #   * the signer container exactly as scripts/relay-image-sign.py builds it (cosign pinned by digest on the pinned
 #     python base) running scripts/relay-image-sign-driver.py, with the request on stdin.
 # Scenarios:
@@ -17,8 +18,10 @@
 #   5. a request naming another repository, or v0.18's image under a v0.17 version, is refused before any cosign call.
 #   6. a v0.18.0 request signs the four, relay/worker-runtime-pi last; a v0.18.0 request without it, and a line with
 #      no entry (v0.99.0, never listed), are refused.
-#   7. a v0.30.0 request signs the five, relay/vm-guest last: cosign signs and verifies a manifest that is no image.
-#   8. the HOST-side gates of a real --execute, run against this real OpenBao: relay-image-sign.py's own
+#   7. a v0.30.0 request that offers relay/vm-agent and relay/vm-agent-install as well is refused, and nothing is
+#      signed; one with the five signs them, relay/vm-guest last: cosign signs and verifies a manifest that is no image.
+#   8. a v0.31.0 request signs the seven: the four, then relay/vm-agent, relay/vm-agent-install and relay/vm-guest.
+#   9. the HOST-side gates of a real --execute, run against this real OpenBao: relay-image-sign.py's own
 #      mint_signing_token() (mint through the role, lookup-accessor shape: signer policy only, orphan, non-renewable,
 #      <= 15 min) and vault_public_keys() with the MINTED token (both keys, ecdsa-p256, not exportable), then
 #      revoke-self; and a token that fails the shape check is revoked by accessor.
@@ -105,7 +108,8 @@ pem() { bx bao read -format=json "transit/keys/$1" | "$PY" -c 'import json,sys; 
 ACTIVE_PEM="$(pem relay-image-signing)"; STANDBY_PEM="$(pem relay-image-signing-standby)"
 mint() { bx bao write -field=token auth/token/create/relay-image-signer ttl=15m; }
 COMMIT=0123456789abcdef0123456789abcdef01234567
-request() { # <token> <version> [another repo in place of the first | +pi to append v0.18's image | -pi to drop it]
+request() { # <token> <version> [another repo in place of the first | +pi to append v0.18's image | -pi to drop it |
+  # +agents to put v0.31's two before the last]
   TOKEN="$1" VERSION="$2" EXTRA="${3:-}" A="$ACTIVE_PEM" S="$STANDBY_PEM" D="$DIGESTS" C="$COMMIT" R="$REG:5000" \
     REPOS="$(lines "$2")" "$PY" -c '
 import json, os
@@ -115,9 +119,11 @@ if extra == "+pi":
     repos.append("relay/worker-runtime-pi")
 elif extra == "-pi":
     repos.remove("relay/worker-runtime-pi")
+elif extra == "+agents":
+    repos[-1:-1] = ["relay/vm-agent", "relay/vm-agent-install"]
 digests = dict(line.split() for line in os.environ["D"].splitlines())
 images = [{"repo": r, "digest": digests[r]} for r in repos]
-if extra and extra not in ("+pi", "-pi"):
+if extra and extra not in ("+pi", "-pi", "+agents"):
     images[0]["repo"] = extra
 print(json.dumps({"vaultToken": os.environ["TOKEN"], "registry": os.environ["R"], "registryUser": "relay-signer",
                   "registryPassword": "unused-by-the-test-registry", "version": os.environ["VERSION"],
@@ -187,17 +193,31 @@ sign "$(request "$(mint)" v0.99.0)"
 [ "$RC" != 0 ] && [ "$(field 'd["error"]')" = "release line of v0.99.0 has no signed image set" ] || { echo "$OUT"; fail "an unlisted line was accepted"; }
 echo "6: v0.18.0 signs the four, the Pi runtime last; v0.18 without it and the never-listed v0.99 line are refused"
 
-# 7. the v0.30 line: five, the guest artifact last. It is one OCI manifest, but no image.
-nosig vm-guest "an earlier line signed relay/vm-guest"
+# 7. the v0.30 line: five, the guest artifact last. It is one OCI manifest, but no image. v0.31's two are refused there.
+sign "$(request "$(mint)" v0.30.0 +agents)"
+[ "$RC" != 0 ] && [ "$(field 'd["error"]')" = "images must name exactly the signed repositories of v0.30.0's line, in order" ] || { echo "$OUT"; fail "v0.31's two images were accepted under v0.30"; }
+for r in vm-guest vm-agent vm-agent-install; do nosig "$r" "an earlier line or the refused v0.30 request signed relay/$r"; done
 sign "$(request "$(mint)" v0.30.0)"
 [ "$RC" = 0 ] && [ "$(field '[i["repo"] for i in d["images"]][-1]')" = relay/vm-guest ] \
   && [ "$(field '[i["action"] for i in d["images"]]')" = "['signed', 'signed', 'signed', 'signed', 'signed']" ] \
   && [ "$(field 'all(i["activeVerifies"] for i in d["images"])')" = True ] \
   && [ "$(field 'any(i["standbyVerifies"] for i in d["images"])')" = False ] || { echo "$OUT"; cat "$WORK/err" >&2; fail "v0.30.0 did not sign the five"; }
 tags vm-guest | grep -q "\"sha256-${GUEST_DIGEST#sha256:}.sig\"" || fail "no legacy .sig tag in relay/vm-guest"
-echo "7: v0.30.0 signs the five, the guest artifact last; a manifest that is no image signs and verifies"
+for r in vm-agent vm-agent-install; do nosig "$r" "a v0.30 run signed relay/$r"; done
+echo "7: v0.30.0 signs the five, the guest artifact last; a manifest that is no image signs and verifies; with v0.31's two it is refused and signs nothing"
 
-# 8. the host-side gates against this OpenBao, with the script's own functions (only the transport is swapped:
+# 8. the v0.31 line: seven, the agent of a VM site and its installer before the guest artifact
+sign "$(request "$(mint)" v0.31.0)"
+[ "$RC" = 0 ] && [ "$(field '[i["repo"] for i in d["images"]][-3:]')" = "['relay/vm-agent', 'relay/vm-agent-install', 'relay/vm-guest']" ] \
+  && [ "$(field '[i["action"] for i in d["images"]] == ["signed"] * 7')" = True ] \
+  && [ "$(field 'all(i["activeVerifies"] for i in d["images"])')" = True ] \
+  && [ "$(field 'any(i["standbyVerifies"] for i in d["images"])')" = False ] || { echo "$OUT"; cat "$WORK/err" >&2; fail "v0.31.0 did not sign the seven"; }
+for r in vm-agent vm-agent-install; do
+  tags "$r" | grep -q "\"sha256-${DIGEST#sha256:}.sig\"" || fail "no legacy .sig tag in relay/$r"
+done
+echo "8: v0.31.0 signs the seven, the agent of a VM site and its installer before the guest artifact"
+
+# 9. the host-side gates against this OpenBao, with the script's own functions (only the transport is swapped:
 # plain HTTP to the dev server instead of the pinned-IP TLS connection).
 docker run --rm --network "$NET" --mount "type=bind,source=$(HOSTPATH "$REPO_ROOT/scripts"),target=/s,readonly" \
   -e "BAO=http://$BAO:8200" "$SIGNER" python3 -I -c '
@@ -238,5 +258,5 @@ new = set(call("LIST", "auth/token/accessors", "root")["data"]["keys"]) - before
 assert new == set(), f"the rejected token is still live: {sorted(new)}"
 print("host gates OK")
 ' || fail "the host-side gates refused the real role/policy, or kept a rejected token"
-echo "8: host-side mint + shape check + public-key read with the minted token pass on the real OpenBao; a rejected token is revoked"
+echo "9: host-side mint + shape check + public-key read with the minted token pass on the real OpenBao; a rejected token is revoked"
 echo "test-relay-image-sign-e2e: OK (real Transit policy + cosign v2.6.5 + registry: sign, verify, idempotence, annotation binding, denial, per-line repository sets)"
