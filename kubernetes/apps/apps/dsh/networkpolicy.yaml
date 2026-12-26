@@ -91,9 +91,9 @@ spec:
     # What this does NOT give up: the private-range exclusions below. The agent still cannot open a
     # DIRECT connection to the home LAN on 192.168.0.0/16, the Proxmox hosts, the cluster pod/service
     # network, or link-local (169.254.0.0/16 covers cloud-metadata). Those catch a mistake or a
-    # prompt injection pointing INWARD over a raw socket, and they cost nothing. The cluster-admin
-    # binding is gone (ADR 0025), so these exclusions are the BOUNDARY again: do not loosen them.
-    # From 2026-09-18 until ailab#2761 they were none (docs/runbooks/dsh-k8s-admin.md).
+    # prompt injection pointing INWARD over a raw socket, and they cost nothing. They are the
+    # boundary of the pod's direct connections: do not loosen them. The cluster-admin binding that
+    # stood beside them ended with ailab#2761 (ADR 0025, docs/runbooks/dsh-k8s-admin.md).
     #
     # What it honestly does give up: outbound HTTP(S) is now a channel the agent controls. No
     # network rule can distinguish "fetch a docs page" from "POST the workspace somewhere", and the

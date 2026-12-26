@@ -33,13 +33,13 @@ browser ──▶ Cloudflare Access ──▶ cloudflared ──▶ dsh Service 
 `dsh` can reach CoreDNS, SearXNG, the Kubernetes API, and public IPv4 HTTP(S) destinations — the
 last is also its only model path (llm-router's public hostname; see "Models: llm-router").
 Private ranges remain excluded from *direct* web egress. dsh's SSH path is closed (owner
-decision of 2026-12-26). From 2026-09-18 until ailab#2761 those exclusions bound only the pod's direct connections, not
-what the agent could reach: see the next section.
+decision of 2026-12-26). Those exclusions are the boundary of the pod's direct connections. Its access to the Kubernetes API
+from 2026-09-18 until ailab#2761 is the next section.
 
 ### Kubernetes access
 
-> **Ended (owner decision of 2026-12-26).** The binding is gone, and the network exclusions above are the boundary again
-> ([dsh-k8s-admin.md](dsh-k8s-admin.md)). What follows is the record until dsh is retired.
+> **Ended (owner decision of 2026-12-26).** The binding is gone ([dsh-k8s-admin.md](dsh-k8s-admin.md)). What follows is the record
+> until dsh is retired.
 
 The pod's ServiceAccount `dsh-k8s-admin` is bound to the built-in **`cluster-admin`** ClusterRole
 (`k8s-admin.yaml`, ADR 0025), and `kubectl` v1.31.4 is on the agent's PATH, installed by the

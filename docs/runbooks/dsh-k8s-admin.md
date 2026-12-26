@@ -6,10 +6,9 @@
 > SSH", on each host listed there, before these two runbooks are deleted. Everything below, and every other text here that
 > still names the grant, is the record until dsh is retired.
 >
-> **After the merge** the operator also compares every binding to `cluster-admin`, `admin` and `edit` in the cluster with the list
-> in `scripts/tests/test_workbricks_release.py`. That list holds the bindings of this repository's manifests. Any other one belongs
-> to a chart, to another repository or to Kubernetes itself. A difference that none of these explains is looked at before anything
-> else goes on.
+> **After the merge** the operator also compares the bindings in the cluster with what this repository, the other repositories, the
+> charts and Kubernetes itself bring. A difference that none of these explains is looked at before anything else goes on. This step
+> reads the cluster as it is then; it is no record of what was done before (see "Revoke").
 >
 > dsh's access to the repositories, and its entries in the policy of the packaged reviewers, end in a step of its own
 > (ailab#2744). Neither step waits for the other.
