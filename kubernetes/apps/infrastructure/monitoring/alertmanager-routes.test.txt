@@ -58,10 +58,13 @@ ntfy      alertname=VLLMContentProbeMissing severity=warning name=vllm-cloud2
 ntfy      alertname=SpecPulseProvisioningSignalMissing severity=warning namespace=specpulse-hosted name=sp-deferred group=SpecPulse
 ntfy      alertname=DevWorkerDiskCritical severity=critical job=dev-worker-node instance=192.168.0.10:9100 mountpoint=/workspace
 
-# RelayAgentSourceNotChecked is a max by (name) and goes to both: the operators' stream at any hour, the phone from 06:00 to
-# 20:00 UTC, so at 10:00 and not at 03:00. The critical alert beside it rings at both. amtool knows no time: those hours, and
-# that no other route has any, are held by scripts/tests/test-alertmanager-config.py.
+# RelayAgentSourceNotChecked is a max by (name), RelayAgentControllerStopped a min by (namespace). They go to both: the
+# operators' stream at any hour, the phone from 06:00 to 20:00 UTC, so at 10:00 and not at 03:00. The critical alert after them
+# rings at both. amtool knows no time: those hours, and that no other route has any, are held by
+# scripts/tests/test-alertmanager-config.py.
 ntfy-low,ntfy  alertname=RelayAgentSourceNotChecked severity=warning name=relay-agent-source
+ntfy-low,ntfy  alertname=RelayAgentControllerStopped severity=warning namespace=relay-agent-sdn-controller
+ntfy-low,ntfy  alertname=RelayAgentControllerStopped severity=warning namespace=relay-agent-vm-controller
 ntfy           alertname=RelayAgentSourceUnverified severity=critical name=relay-agent-verified
 ntfy-low       alertname=RelayAgentSourceNotReady severity=warning customresource_kind=GitRepository name=relay-agent-verified
 

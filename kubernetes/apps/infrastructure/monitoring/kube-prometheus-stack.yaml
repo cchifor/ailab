@@ -107,10 +107,11 @@ spec:
       #   ntfy      -> topic ailab-alerts, THE PHONE: every critical except DevWorkerDiskFilling, plus the
       #                named warnings below. Repeats every 4h while firing. Plus one info alert,
       #                HostNetworkChange, which is a notice (2026-12-25, the estate operator's order).
-      #                One warning, RelayAgentSourceNotChecked, rings it from 06:00 to 20:00 UTC only.
+      #                Two warnings, RelayAgentSourceNotChecked and RelayAgentControllerStopped, ring it from
+      #                06:00 to 20:00 UTC only.
       #   ntfy-low  -> topic ailab-alerts-low, everything else: the operators' stream, read in their
       #                sweeps (the iOS app cannot mute a topic, so the phone does not subscribe to it).
-      #                Repeats every 24h. RelayAgentSourceNotChecked comes here too, at any hour.
+      #                Repeats every 24h. Those two come here too, at any hour.
       #   "null"    -> the inhibition-only alerts and every other severity=info alert.
       # Nothing is hidden: Alertmanager, Grafana and Prometheus still show all of it.
       # Replayed over the same 7 days: phone 9 messages (1.3/day), low ~62/day.
@@ -177,15 +178,16 @@ spec:
             - receiver: ntfy
               matchers: ['severity = "warning"', 'alertname =~ "VLLMContentProbeMissing|SpecPulseProvisioningSignalMissing|NtfyUpstreamBudgetHigh"']
               repeat_interval: 4h
-            # RelayAgentSourceNotChecked (relay-agent-source-rules.yaml) can wait for the day, so the phone gets it in `daytime`
+            # RelayAgentSourceNotChecked (relay-agent-source-rules.yaml) and RelayAgentControllerStopped
+            # (relay-agent-controller-rules.yaml) can wait for the day, so the phone gets them in `daytime`
             # only. Outside its hours a route still takes the alert and sends nothing, so the operators' stream has a route
             # of its own before it, at any hour, and `continue` hands the alert on. One that began at night and still fires
             # rings once the day begins, within one group_interval.
             - receiver: ntfy-low
-              matchers: ['alertname = "RelayAgentSourceNotChecked"']
+              matchers: ['alertname =~ "RelayAgentSourceNotChecked|RelayAgentControllerStopped"']
               continue: true
             - receiver: ntfy
-              matchers: ['alertname = "RelayAgentSourceNotChecked"']
+              matchers: ['alertname =~ "RelayAgentSourceNotChecked|RelayAgentControllerStopped"']
               repeat_interval: 4h
               active_time_intervals: [daytime]
         # UTC: without a `location` it needs no time zone data in the image. amtool knows no time, so

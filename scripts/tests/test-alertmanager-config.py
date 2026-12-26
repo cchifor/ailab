@@ -11,8 +11,8 @@ Two checks of the config itself are here too, because amtool knows no inhibition
 mute HostNetworkChange, the one info alert that is delivered. Each MUTED case is an edit that check must see. What the
 committed routes and inhibitions make of the labels the alert really carries is
 scripts/tests/test_relay_agent_network_change_alert.py, which comes with the programs that raise it. And
-RelayAgentSourceNotChecked rings the phone by day only, while no other route has hours. Each TIMED case is an edit that
-the second check must see.
+RelayAgentSourceNotChecked and RelayAgentControllerStopped ring the phone by day only, while no other route has hours.
+Each TIMED case is an edit that the second check must see.
 
 Run: python3 scripts/tests/test-alertmanager-config.py
 """
@@ -128,15 +128,12 @@ MUTED = [
     ("the inhibition gone", [(INFO_RULE, "")]),
 ]
 
-# The two routes of RelayAgentSourceNotChecked and the hours of the second, as they must stand. Compared as text, as above.
-DAY_ALERT = "RelayAgentSourceNotChecked"
+# The two routes of the alerts that wait for the day, and the hours of the second, as they must stand. Compared as text, as above.
+DAY_ALERTS = ("RelayAgentSourceNotChecked", "RelayAgentControllerStopped")
+DAY_MATCHER = "              matchers: ['alertname =~ \"" + "|".join(DAY_ALERTS) + "\"']\n"
 DAY_HOURS = "              active_time_intervals: [daytime]\n"
-STREAM_ROUTE = ("            - receiver: ntfy-low\n"
-                f"              matchers: ['alertname = \"{DAY_ALERT}\"']\n"
-                "              continue: true\n")
-DAY_ROUTE = ("            - receiver: ntfy\n"
-             f"              matchers: ['alertname = \"{DAY_ALERT}\"']\n"
-             "              repeat_interval: 4h\n" + DAY_HOURS)
+STREAM_ROUTE = "            - receiver: ntfy-low\n" + DAY_MATCHER + "              continue: true\n"
+DAY_ROUTE = "            - receiver: ntfy\n" + DAY_MATCHER + "              repeat_interval: 4h\n" + DAY_HOURS
 DAYTIME = ("        time_intervals:\n"
            "          - name: daytime\n"
            "            time_intervals:\n"
@@ -154,7 +151,9 @@ TIMED = [
                                                           '                    end_time: "24:00"\n')]),
     ("the operators' stream keeps the alert for itself", [(STREAM_ROUTE, STREAM_ROUTE.replace("true", "false"))]),
     ("the operators' stream has hours too", [after(STREAM_ROUTE, DAY_HOURS)]),
-    ("the alert named by an earlier route as well", [("SignalMissing|Ntfy", f"SignalMissing|{DAY_ALERT}|Ntfy")]),
+    *((f"{alert} named by an earlier route as well", [("SignalMissing|Ntfy", f"SignalMissing|{alert}|Ntfy")]) for alert in DAY_ALERTS),
+    *((f"{what} without the second alert", [(route, route.replace("|" + DAY_ALERTS[1], ""))])
+      for what, route in (("the operators' stream", STREAM_ROUTE), ("the phone's route", DAY_ROUTE))),
     ("the route of the critical alerts given hours", [after(CRITICAL, DAY_HOURS)]),
 ]
 
@@ -178,13 +177,14 @@ def info_inhibition(config):
 def day_only(config):
     """What is wrong with the hours in CONFIG, the lines of a cut config; None when they are as pinned."""
     text = "".join(f"{line}\n" for line in config if line.strip() and not line.strip().startswith("#"))
-    for what, block, end in ((f"the two routes of {DAY_ALERT}", STREAM_ROUTE + DAY_ROUTE, r"(?=    - |\S)"),
+    for what, block, end in ((f"the two routes of {' and '.join(DAY_ALERTS)}", STREAM_ROUTE + DAY_ROUTE, r"(?=    - |\S)"),
                              ("the hours `daytime`", DAYTIME, r"(?=\S)")):
         # `end`: the block stops where the next route or the next top-level key begins, so nothing was added to it.
         if len(re.findall(re.escape(re.sub(r"^ {8}", "", block, flags=re.M)) + end, text)) != 1:
             return f"{what} are not as pinned"
-    if text.count(DAY_ALERT) != 2:
-        return f"{DAY_ALERT} is named {text.count(DAY_ALERT)} times, expected in its two routes only"
+    for alert in DAY_ALERTS:
+        if text.count(alert) != 2:
+            return f"{alert} is named {text.count(alert)} times, expected in its two routes only"
     if text.count("time_interval") != 3:  # the one route's, and two in the block of the hours
         return "another route has hours, or there are other hours"
     return None
