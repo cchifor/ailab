@@ -1,10 +1,10 @@
 # THE KEY THAT SIGNS THE FORGE'S MERGES: a Secret that Git declares empty, and a Job that makes the key in the cluster and
 # fills it once. docs/runbooks/gitea-merge-signing.md has the why, the check and the way back.
 #
-# ONE PLACE. No person and no workstation ever holds the private half. It is not on the forge's data volume, which Velero
-# copies, and Velero skips the Secret by its label. It is not in OpenBao either: that would be a second copy, kept in every
-# snapshot, and the forge would need the vault to start on a new cluster. A lost key is no loss of data: the Job makes the
-# next one, and whoever pins the key pins that one through a reviewed pull request.
+# ONE PLACE AMONG THE LIVE OBJECTS: this Secret. The private half is on no data volume, because the Job and the forge have it in
+# memory only, and Velero skips the Secret by its label. It is not in OpenBao: the forge would need the vault to start on a new
+# cluster. A lost key is no loss of data: the Job makes the next one, and whoever pins the key pins that one through a reviewed
+# pull request. After a restore of the control plane, compare the fingerprint with the pinned one (runbook, "Another key").
 apiVersion: v1
 kind: Secret
 metadata:

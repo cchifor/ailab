@@ -54,11 +54,11 @@ OpenPGP, Ed25519, for signatures only, no subkey, no expiry (an expired key make
 3. When the fingerprint is there, helm-controller upgrades the forge. The new pod takes the key into a home of gpg in memory.
 4. Velero copies neither the Secret (its label) nor that memory (the pod's annotation), and the key is never on the data volume.
 
-**Why not in OpenBao, and why the owner types nothing.** OpenBao would be a second place, and its snapshots a third; it needs a
-policy, a login and a run of its provisioning; and a new cluster could not install the forge before the vault is open. Nothing is
-encrypted with this key, so there is nothing to save: a lost key is replaced by the next one. An act of the owner with
-`scripts/gitea-owner-op.sh` cannot do it at all: Gitea has no API for its own signing key. So the owner handles no key, and there
-is nothing to clean up afterwards.
+**Why not in OpenBao, and why the owner types nothing.** Among the live objects the key is in one place, that Secret. OpenBao
+would be one more; it needs a policy, a login and a run of its provisioning; and a new cluster could not install the forge before
+the vault is open. Nothing is encrypted with this key, so there is nothing to save: a lost key is replaced by the next one. An
+act of the owner with `scripts/gitea-owner-op.sh` cannot do it at all: Gitea has no API for its own signing key. So the owner
+handles no key, and there is nothing to clean up afterwards.
 
 **A key that is missing or broken at the start does not stop the forge.** Gitea signs only when the global Git configuration of its
 own Git home says so. Every start of the pod takes that home away first (`[git] HOME_PATH`) and writes the word there only after
@@ -178,6 +178,8 @@ public half still verifies them. Then one of these, each with one restart:
   `kubernetes/apps/apps/gitea/merge-key/merge-key.yaml`, and the revert comes after Flux has applied that one. Now Flux deletes the
   Secret, and a key that is made later is another one, though it has number 1 again: every reader has to pin it anew.
 
+After a restore of the control plane, "the same key" is not certain until the fingerprint has been compared: the next section.
+
 ## Another key
 
 When the key may not be trusted any more, or to change it: raise `KEY_NUMBER` in
@@ -189,6 +191,11 @@ Job says so in its log and changes nothing.
 
 Every reader that pins the old key refuses the merges from then on, until a reviewed pull request gives it the new public half.
 That is the intent.
+
+**After a restore of the control plane, compare the fingerprint with the pinned one.** When Flux is ready again and the Job has run
+(about an hour): the first line of "The check afterwards" against `gpg --show-keys <file>` of the file that the readers pinned. The
+same 40 characters: nothing to do. An old key: raise `KEY_NUMBER` above the number in the Secret's annotation
+`ailab.io/merge-key-number`. After that, or when the Job has already made a new key by itself, every reader pins the new public half.
 
 **When the Secret is lost**, the running forge goes on with the key it has in memory. Flux declares the Secret again within 10 minutes, and the
 Job fills it when its last run is an hour old and Flux makes it again: up to about 80 minutes in all, and until then "If the key does not

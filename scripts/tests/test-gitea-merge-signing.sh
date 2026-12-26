@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# What the forge signs: an approved merge into a protected branch, and what a rebase writes (docs/runbooks/gitea-merge-signing.md).
+# What the forge signs: what it writes for an approved pull request into a protected branch (docs/runbooks/gitea-merge-signing.md).
 #
 #   bash scripts/tests/test-gitea-merge-signing.sh
 #
@@ -17,13 +17,15 @@
 #      rebase-merge, has a good signature. The key is in memory only, and the public half is served to a login.
 #   4. NOT signed: a fast-forward, a rebase of a branch that is on top of main already (it makes no commit), a merge by force
 #      without an approval, a push, an edit over the API, a page of the wiki, the first commit of a new repository, and an
-#      approved merge into a branch that is not protected. SIGNED, though the branch's rule refuses the merge: one by force
-#      that has one approval.
+#      approved merge into a branch that is not protected. Not signed either, in each commit that it writes: an update by
+#      rebase, a rebase and a rebase-merge, without an approval or into a branch that is not protected, also by an account that
+#      is no member of the repository. SIGNED, though the branch's rule refuses the merge: one by force that has one approval.
 #   5. a push mirror has the same commits, with the same signatures.
-#   9. what a rebase writes is signed too, merged or not: the commits of an approved pull request whose branch is updated by
-#      rebase, and those in the middle of a rebased merge. With the settings of scripts/owner-ops/ailab-merge-styles.json the
-#      forge refuses every rebase and every fast-forward, for an administrator too; an update by merge goes on and is not
-#      signed, and merge and squash are signed as before. The parts after it run with these settings.
+#   9. what a rebase writes for an approved pull request into a protected branch is signed too, merged or not: the commits of a
+#      branch that is updated by rebase, and those in the middle of a rebased merge. With the settings of
+#      scripts/owner-ops/ailab-merge-styles.json the forge refuses every rebase and every fast-forward, for an administrator
+#      too; an update by merge goes on and is not signed, and merge and squash are signed as before. The parts after it run
+#      with these settings.
 #   6. the next starts: the forge's process again, and a new pod, sign with the same key.
 #   7. another key: its merges are signed, and the first public half does not vouch for them. The init script run again in the
 #      same pod takes the new key and drops the old one.
@@ -97,7 +99,7 @@ CURL
 cat >"$WORK/driver.sh" <<'DRIVER'
 set -euo pipefail
 W="$(cd "$(dirname "$0")" && pwd)"
-fail() { echo "FAIL: $*" >&2; tail -n 15 /tmp/forge.log >&2 2>/dev/null || true; exit 1; }
+fail() { echo "FAIL: $*" >&2; tail -n 15 /tmp/init.log /tmp/forge.log >&2 2>/dev/null || true; exit 1; }
 ok() { echo "PASS $*"; }
 
 # ---- 1. the Job
@@ -170,7 +172,11 @@ start() {
   for _ in $(seq 150); do curl -fs "$URL/api/healthz" >/dev/null 2>&1 && return; sleep 0.2; done
   fail "the forge did not start"
 }
-stop() { kill "$FORGE"; wait "$FORGE" 2>/dev/null || true; }
+stop() { # the forge's container ends, and the agent of gpg with it: one that lives on takes the socket of the next one away
+  kill "$FORGE"
+  wait "$FORGE" 2>/dev/null || true
+  gpgconf --kill all 2>/dev/null || true
+}
 call() { # <user, or `token`> <method> <path> [json] ; the answer on stdout, exit 1 on a refusal
   local who=(-u "$1:$PASS")
   if [ "$1" = token ]; then who=(-H "@/tmp/token"); fi
@@ -183,7 +189,7 @@ pod
 gitea migrate >/dev/null 2>&1
 gitea admin user create --admin --username owner --password "$PASS" --email owner@example.invalid --must-change-password=false >/dev/null
 start
-for user in author reviewer; do
+for user in author reviewer outsider; do
   quiet owner POST /admin/users "{\"username\":\"$user\",\"password\":\"$PASS\",\"email\":\"$user@example.invalid\",\"must_change_password\":false}"
 done
 { printf 'Authorization: token '; gitea admin user generate-access-token --username reviewer --token-name merge --scopes write:repository --raw 2>/dev/null; } >/tmp/token
@@ -286,6 +292,49 @@ quiet author POST /repos/owner/estate/wiki/new '{"title":"page","content_base64"
 git fetch -q "http://owner:$PASS@127.0.0.1:3000/owner/estate.wiki.git" main && [ "$(git log -1 --format=%G? FETCH_HEAD)" = N ] || fail "a page of the wiki is signed"
 quiet owner POST /user/repos '{"name":"new","private":true,"auto_init":true,"default_branch":"main"}'
 git fetch -q "http://owner:$PASS@127.0.0.1:3000/owner/new.git" main && [ "$(git log -1 --format=%G? FETCH_HEAD)" = N ] || fail "a new repository begins signed"
+# A rebase writes its commits with another command of git than a merge, so it is asked by itself. Every branch starts below its base.
+rebased_unsigned() { # <base> <tip> ; the rebase put the commits up to TIP on top of BASE, and nothing after BASE has a signature
+  git merge-base --is-ancestor "$1" "$2" && [ "$(git log --format=%G? "$1..FETCH_HEAD" | sort -u)" = N ]
+}
+for way in "main no true" "open yes false"; do # no approval, so merged by force; an approval, and a branch without protection
+  read -r base approved force <<<"$way"
+  for style in update rebase rebase-merge; do
+    git fetch -q origin "$base" && before="$(git rev-parse FETCH_HEAD)" written="$base" tip=FETCH_HEAD
+    if [ "$style" = update ]; then
+      ask "$base" "$approved" "~1" "between-$N"
+      update rebase || fail "the forge updates no branch by rebase ($way): $(cat /tmp/answer)"
+      written="work-$N"
+    else
+      pull "$base" "$approved" "$style" "$force" "~1" "between-$N"
+    fi
+    if [ "$style" = rebase-merge ]; then tip="FETCH_HEAD^2"; fi
+    git fetch -q origin "$written" && rebased_unsigned "$before" "$tip" || fail "$style, approved: $approved, into $base: a commit of the rebase is signed, or nothing was rebased"
+  done
+done
+# an account that is no member, without an approval: it updates its pull request to a repository that it can only read, and merges
+# in its own fork, where no branch is protected
+FORK="http://outsider:$PASS@127.0.0.1:3000/outsider/readable.git"
+quiet owner POST /user/repos '{"name":"readable","private":false}'
+git push -q "http://owner:$PASS@127.0.0.1:3000/owner/readable.git" main
+for _ in $(seq 100); do call owner GET /repos/owner/readable | grep -q '"empty":false' && break; sleep 0.2; done
+quiet owner POST /repos/owner/readable/branch_protections '{"rule_name":"main","required_approvals":1}'
+quiet outsider POST /repos/owner/readable/forks '{}'
+for _ in $(seq 100); do git ls-remote "$FORK" main 2>/dev/null | grep -q main && break; sleep 0.2; done
+for style in update rebase rebase-merge; do
+  where=outsider written=main tip=FETCH_HEAD
+  if [ "$style" = update ]; then where=owner written="theirs-$style"; fi
+  if [ "$style" = rebase-merge ]; then tip="FETCH_HEAD^2"; fi
+  git checkout -q -B "theirs-$style" main~1 && commit "theirs-$style" && git push -q "$FORK" "theirs-$style" 2>/dev/null
+  quiet outsider POST "/repos/$where/readable/pulls" "{\"base\":\"main\",\"head\":\"outsider:theirs-$style\",\"title\":\"theirs\"}"
+  number="$(grep -o '"number":[0-9]*' /tmp/answer | head -1 | cut -d: -f2)"
+  for _ in $(seq 100); do call outsider GET "/repos/$where/readable/pulls/$number" | grep -q '"mergeable":true' && break; sleep 0.2; done
+  if [ "$style" = update ]; then
+    quiet outsider POST "/repos/$where/readable/pulls/$number/update?style=rebase"
+  else
+    quiet outsider POST "/repos/$where/readable/pulls/$number/merge" "{\"Do\":\"$style\"}"
+  fi
+  git fetch -q "$FORK" "$written" && rebased_unsigned main "$tip" || fail "$style, by an account that is no member: a commit of the rebase is signed, or nothing was rebased"
+done
 pull main yes merge
 signed || fail "the next approved merge is not signed"
 quiet owner PATCH /repos/owner/estate/branch_protections/main '{"required_approvals":2,"block_on_rejected_reviews":true}'
@@ -296,7 +345,7 @@ refused 405 || fail "the merge that the rule forbids ends in another way: $(cat 
 merge merge true || fail "the administrator cannot force it: $(cat /tmp/answer)"
 signed || fail "a forced merge with one approval is not signed any more: say so in the runbook"
 quiet owner PATCH /repos/owner/estate/branch_protections/main '{"required_approvals":1,"block_on_rejected_reviews":false}'
-ok "4 a fast-forward, a rebase with nothing to do, a forced merge without an approval, a push, an edit, a wiki page, a new repository and a merge elsewhere are not signed; a forced merge with one approval is"
+ok "4 a fast-forward, a rebase with nothing to do, a forced merge without an approval, a push, an edit, a wiki page, a new repository and a merge elsewhere are not signed, nor what a rebase writes without an approval or without protection, also by an account that is no member; a forced merge with one approval is"
 
 # ---- 9. a rebase, and the settings that forbid it
 ask main yes "~1"
@@ -330,7 +379,7 @@ merge merge || fail "the merge after an update by merge: $(cat /tmp/answer)"
 signed || fail "the merge after an update by merge is not signed"
 pull main yes squash false "~1"
 signed || fail "a squash is not signed"
-ok "9 what a rebase writes is signed, merged or not; with the settings of ailab-merge-styles.json there is no rebase and no fast-forward, and merge and squash are signed as before"
+ok "9 what a rebase writes for an approved pull request into a protected branch is signed, merged or not; with the settings of ailab-merge-styles.json there is no rebase and no fast-forward, and merge and squash are signed as before"
 
 # ---- 6. the next starts
 stop && start
