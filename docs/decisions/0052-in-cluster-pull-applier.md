@@ -153,9 +153,11 @@ This change installs none. Each of these is a condition for one. Conditions 6 an
    snapshot is encrypted to (`docs/runbooks/owner-escrow.md`).
 6. **An approval, an unsuspend and a change of the pin need the owner.** No path of the applier is in
    `pr_reviewer_owner_approval_paths_by_repo` (`ansible/roles/pr_reviewer/defaults/main.yml`), so a bot could merge any of
-   them, and the `no-automerge` label fails open. The list needs both Flux units, both manifest trees, the module, and the
-   tests and workflows that hold them. The condition is met when it is **live on both reviewer VMs**, not when it is
-   merged.
+   them, and the `no-automerge` label fails open. The list needs both Flux units, both manifest trees, the module and the
+   tests that hold them (#2711). The condition is met when it is **live on both reviewer VMs**, not when it is merged.
+   Left out on purpose: the shared CI workflows, which would put the owner into everybody's pull requests. **Open, for
+   the owner:** `kubernetes/apps/clusters/ai/flux-system/`. A change there can alter what Flux applies here, but the entry
+   would gate every change of Flux's own sync, for the whole estate. Recommended, because those files change rarely.
 7. **Only Flux may write what decides an apply.** A ValidatingAdmissionPolicy on `terraforms` in the workspace namespace:
    only `system:serviceaccount:flux-system:kustomize-controller` may create one or change its `approvePlan`, `path`,
    `sourceRef` or `runnerPodTemplate`, and `approvePlan` must match `^(|plan-main-[0-9a-f]{10})$`. The reason is
@@ -163,16 +165,20 @@ This change installs none. Each of these is a condition for one. Conditions 6 an
    The rule does not make that identity harmless. Whoever holds `cluster-admin` can still delete the policy or act as
    Flux, but no longer by one patch of one field.
 8. **The source is verified.** The pin and the approval come through `main` of the public mirror, which nothing
-   authenticates: whoever can write there can approve, past the forge and its tests. Either `spec.verify` on the
-   workspace's GitRepository, or a read-only source from Gitea. The workspace's source carries the module only. The pin
-   and the approval arrive through the source `flux-system`, so whatever is chosen has to cover that one too.
-9. **The upstream artifacts are verified.** Cosign verifies the three pinned digests against the identity that releases
-   them (runbook, step 2), or `spec.verify` on the chart's OCIRepository does so for the chart. Read, not verified, on
-   2026-12-26: ghcr.io has a signature for both images, whose certificate names
-   `https://github.com/flux-iac/tofu-controller/.github/workflows/release.yaml@refs/tags/v0.17.0`, issued by
-   `https://token.actions.githubusercontent.com`. **It has none for the chart**, and upstream's chart workflow does not
-   sign. With this chart both ways fail, so it needs a proof of its own, such as a comparison with the chart in the
-   sources of that release.
+   authenticates: whoever can write there can approve, past the forge and its tests. Two sources
+   have to be covered: the workspace's own, which carries the module, and `flux-system`, through which the pin and the
+   approval arrive. For the first: `spec.verify` on its GitRepository, or a read-only source from Gitea. For the second,
+   one of two, and **the owner chooses when the first credential comes**: `flux-system` itself verifies commit signatures
+   (merges signed by Gitea; a change for the whole cluster), or the Terraform object and its pin move into a unit of
+   their own whose source is verified.
+9. **The upstream artifacts are verified** (runbook, step 2).
+   - **The two images:** cosign verifies the pinned digests against the identity that releases them. Read, not verified,
+     on 2026-12-26: ghcr.io has a signature for both, whose certificate names
+     `https://github.com/flux-iac/tofu-controller/.github/workflows/release.yaml@refs/tags/v0.17.0`, issued by
+     `https://token.actions.githubusercontent.com`.
+   - **The chart has no upstream signature**, and upstream's chart workflow does not sign. So its digest is recorded, and
+     its unpacked files are compared, file by file, with the chart directory in the sources of that tag. Not by building
+     the package again: what `helm package` writes is not the same bytes twice.
 10. **The provision script has run against a real OpenBao.** A test runs it under the Job's image against a
     `bao server -dev`, like its siblings' (`scripts/tests/test-relay-image-signing-provision.sh`). It holds the breakglass
     root token and generates a passphrase that nothing can replace, and so far it has only met a stand-in.
