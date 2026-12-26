@@ -10,7 +10,7 @@
 # would stand failed) and on workbricks-c1-operator (the cell namespaces and the reconciler the Jobs
 # impersonate). Neither depends on this unit. timeout 10m: wait covers the Jobs (activeDeadlineSeconds
 # 600), and a FAILED Job (a case admitted that must be refused) leaves this unit not Ready.
-# The signer's ExternalSecrets, SecretStore and OpenBao-CA Certificate are NOT here: they are
+# The signer's ExternalSecret, SecretStore and OpenBao-CA Certificate are NOT here: they are
 # workbricks-release-credentials (wait: false), because an ExternalSecret stays not Ready until C6 exists
 # and, under this unit's wait, would fail every reconcile's health check.
 apiVersion: kustomize.toolkit.fluxcd.io/v1

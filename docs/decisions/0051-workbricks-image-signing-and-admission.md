@@ -184,7 +184,10 @@ Four ailab PRs, in order: (i) this record, the keys and roles (C1, C2, C7) and t
 `publish_image.py` at a commit it pins and runs it only when the file's sha256 is the pinned one, so no
 signer image is built or published. It signs at most one release per run, so the role's use cap is
 that run's measured count, 13. It stays suspended until P1 is on Workbricks main and (ii) is live
-(`docs/runbooks/workbricks-cell.md`). Its credentials (the OpenBao CA, the SecretStore, the C5 and C6
-ExternalSecrets) are a Flux unit of their own, `workbricks-release-credentials`, with `wait: false`: the
-ExternalSecrets stay not Ready until C6 exists, and under `workbricks-release`'s `wait: true` they would
-fail its every reconcile.
+(`docs/runbooks/workbricks-cell.md`). Its credentials (the OpenBao CA, the SecretStore, the C6
+ExternalSecret) are a Flux unit of their own, `workbricks-release-credentials`, with `wait: false`: the
+ExternalSecret stays not Ready until C6 exists, and under `workbricks-release`'s `wait: true` it would
+fail its every reconcile. C5's ExternalSecret is held until the unsuspend PR: the provision Job already
+keeps C5's KV copy, so shipping it with (iii) would have put `workbricks-ci`'s push password in the
+cluster at merge, against the operator's hold on the registry push credential. A test fails while
+anything in the repository makes that Secret or reads the copy, and the unsuspend PR removes or flips it.

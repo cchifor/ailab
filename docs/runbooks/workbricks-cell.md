@@ -206,7 +206,13 @@ The image signer pushes signatures as the zot user `workbricks-ci`, so its passw
 | SOPS `registry_scoped_push_passwords[workbricks-ci]` (`ansible/secrets/registry.sops.yaml`), zot's htpasswd | the operator; `just registry` applies it |
 | OpenBao `af/estate/registry` field `workbricks_ci_password` (the escrow) | the operator |
 | Actions secret `REGISTRY_PASSWORD` on `cchifor/workbricks` | the operator |
-| OpenBao `af/workbricks/release/registry` field `password`, read by C7 (`workbricks-release-secrets`) | **DERIVED**: the provision Job copies it from `af/estate/registry` (section 7). Never set it by hand: the next run puts the source back |
+| OpenBao `af/workbricks/release/registry` field `password`, readable by C7 (`workbricks-release-secrets`) | **DERIVED**: the provision Job copies it from `af/estate/registry` (section 7). Never set it by hand: the next run puts the source back |
+
+**Nothing in the cluster reads the copy yet.** Its ExternalSecret (`workbricks-release-registry`) is HELD until the
+unsuspend PR, which adds it. The copy already exists, so an ExternalSecret for it would go Ready about a minute after
+it merged and put `workbricks-ci`'s password, write on `workbricks/**`, in the cluster, against the operator's hold
+on the registry push credential. `RegistryCredentialHeld` in `scripts/tests/test_workbricks_image_signer.py` fails
+while anything in the repository makes that Secret or reads the copy; the unsuspend PR removes or flips it.
 
 The copy exists because a KV policy grants a whole secret, and `af/estate/registry` also holds the global
 `ci` password: no role in `workbricks-release` may read it. To rotate: set the new password in SOPS, run
@@ -246,12 +252,13 @@ longer fails the Job. So a release refused for good (an unreviewed merge, say) f
 signed, not on every schedule while it stays among the newest 20. A failed signing attempt, a short time budget or a
 check before the runs (protection, a listing) always fails the Job.
 
-The three rows below are Flux unit `workbricks-release-credentials` (`workbricks-release/credentials/`, `wait: false`),
-not `workbricks-release`: the ExternalSecrets are not Ready until C6 exists, and that unit waits for health.
+The C6 and C7 rows below are Flux unit `workbricks-release-credentials` (`workbricks-release/credentials/`,
+`wait: false`), not `workbricks-release`: the forge ExternalSecret is not Ready until C6 exists, and that unit waits
+for health. C5 is held: its ExternalSecret joins that unit in the unsuspend PR.
 
 | Credential | Where |
 | --- | --- |
-| C5, registry login `workbricks-ci` | ExternalSecret `workbricks-release-registry`, from `af/workbricks/release/registry` `password` (the derived copy above) |
+| C5, registry login `workbricks-ci` | **Held until the unsuspend PR**, which adds ExternalSecret `workbricks-release-registry`, from `af/workbricks/release/registry` `password` (the derived copy above). Until then no Secret by that name exists, and the CronJob's `registry` volume names it |
 | C6, forge reader `workbricks-release-reader` (`read:repository` only, read collaborator on `cchifor/workbricks` only; the signer refuses a credential that can push to or administer that repository) | ExternalSecret `workbricks-release-forge`, from `af/workbricks/release/forge` `token`, which the operator writes |
 | C7, the store's login | SecretStore `workbricks-release-store`, SA `release-secrets`, audience `openbao-workbricks-release-secrets` |
 
@@ -273,7 +280,9 @@ not `workbricks-release`: the ExternalSecrets are not Ready until C6 exists, and
    change is then one restart, which applies both. Then check the pinned digest answers 200 through the mirror:
    `curl -sSI -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json'
    https://registry.chifor.me/v2/sigstore/cosign/cosign/manifests/sha256:3b1a2e2742351ab440255626f079a337e6c263249644800a52f5eaa389a5b730`.
-4. C6 exists, and both ExternalSecrets are `Ready` (unit `workbricks-release-credentials`).
+4. C6 exists and ExternalSecret `workbricks-release-forge` is `Ready` (unit `workbricks-release-credentials`). The
+   unsuspend PR adds ExternalSecret `workbricks-release-registry` to that unit and removes or flips
+   `RegistryCredentialHeld`; after it merges, that ExternalSecret is `Ready` too before the first scheduled Job.
 5. The provision Job has run with `token_num_uses=13`.
 6. `WORKBRICKS_GIT=<clone> bash scripts/tests/test-workbricks-signer-offline.sh` passes for the `PIN` and the cosign
    digest being unsuspended. The policy lets the pod reach DNS, OpenBao, the forge and the registry only, so a cosign

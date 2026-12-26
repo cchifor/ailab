@@ -765,7 +765,6 @@ class Manifests(unittest.TestCase):
         kinds = sorted((d["kind"], d["metadata"]["name"]) for d in self.docs["credentials/secrets.yaml"])
         self.assertEqual(kinds, [("Certificate", "workbricks-release-openbao-ca"),
                                  ("ExternalSecret", "workbricks-release-forge"),
-                                 ("ExternalSecret", "workbricks-release-registry"),
                                  ("SecretStore", "workbricks-release-store")])
         self.assertEqual({d["metadata"]["namespace"] for d in self.docs["credentials/secrets.yaml"]}, {"workbricks-release"})
         self.assertEqual(unit_files(RELEASE / "credentials"), {(RELEASE / "credentials" / "secrets.yaml").resolve()})
@@ -780,6 +779,86 @@ class Manifests(unittest.TestCase):
             signer.pem_der(ours.decode())
             for other in ROOT.glob(f"docs/keys/{name}"):
                 self.assertEqual(other.read_bytes(), ours, other)
+
+
+HELD_SECRET = "workbricks-release-registry"
+HELD_COPY = "workbricks/release/registry"
+PROVISION = ROOT / "kubernetes/apps/infrastructure/security/openbao/workbricks-c1-provision-job.yaml"
+
+
+def repo_files() -> list[Path]:
+    """Every file in the repository: git's index when there is one, else the tree without .git."""
+    try:
+        out = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z"], check=True, capture_output=True).stdout
+        return [ROOT / p for p in out.decode().split("\0") if p]
+    except (OSError, subprocess.CalledProcessError):
+        return [p for p in ROOT.rglob("*") if p.is_file() and ".git" not in p.relative_to(ROOT).parts]
+
+
+def holding(needle: str) -> set[str]:
+    """The files that contain needle, outside docs/ (prose) and scripts/tests/ (tests): what could deploy or run it."""
+    found = set()
+    for path in repo_files():
+        rel = path.relative_to(ROOT).as_posix()
+        if rel.startswith(("docs/", "scripts/tests/")) or not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        if needle in text:
+            found.add(rel)
+    return found
+
+
+class RegistryCredentialHeld(unittest.TestCase):
+    """HELD until the unsuspend PR: merging PR (iii) must not put the zot user workbricks-ci's password (write on
+    workbricks/**) in the cluster, against the operator's hold on the registry push credential. The provision Job
+    already copies it to af/workbricks/release/registry, so any ExternalSecret for that copy would go Ready about a
+    minute after merge. Only the forge ExternalSecret ships, and it waits for C6 (#2685's owner step).
+
+    THE UNSUSPEND PR REMOVES THIS TEST OR FLIPS IT: it adds ExternalSecret workbricks-release-registry, and then
+    requires that one producer and nothing else."""
+
+    def test_nothing_in_the_repo_makes_the_registry_secret(self):
+        cron = RELEASE / "signer-cronjob.yaml"
+        # Only the CronJob names it, once, as the secret of its `registry` volume: a consumer, not a producer.
+        self.assertEqual(holding(HELD_SECRET), {cron.relative_to(ROOT).as_posix()})
+        self.assertEqual(cron.read_text().count(HELD_SECRET), 1)
+        (pod,) = [d["spec"]["jobTemplate"]["spec"]["template"]["spec"] for d in yaml.safe_load_all(cron.read_text()) if d]
+        self.assertEqual([v["name"] for v in pod["volumes"] if v.get("secret", {}).get("secretName") == HELD_SECRET],
+                         ["registry"])
+
+    def test_nothing_in_the_repo_reads_the_registry_copy(self):
+        # The provision Job writes the copy (PR i). Nothing else may name it.
+        self.assertEqual(holding(HELD_COPY), {PROVISION.relative_to(ROOT).as_posix()})
+        # release-secrets may read all of af/workbricks/release/*, so a dataFrom (extract, find) through any store
+        # could reach the copy without naming it: every External Secrets object reads named keys, and the ones
+        # that can use release-secrets' store read the forge token alone.
+        objects = [(path, d) for path in repo_files()
+                   if path.suffix in (".yaml", ".yml") and path.relative_to(ROOT).parts[0] == "kubernetes"
+                   for d in self._docs(path)
+                   if str(d.get("apiVersion", "")).startswith("external-secrets.io/")
+                   and d.get("kind") in ("ExternalSecret", "ClusterExternalSecret", "PushSecret")]
+        self.assertTrue(objects, "no ExternalSecret found: the scan is vacuous")
+        release = []
+        for path, d in objects:
+            spec = d.get("spec") or {}
+            if d["kind"] == "ClusterExternalSecret":
+                spec = spec.get("externalSecretSpec") or {}
+            store = (spec.get("secretStoreRef") or {}).get("name")
+            if store == "workbricks-release-store" or (d.get("metadata") or {}).get("namespace") == "workbricks-release":
+                self.assertEqual(d["kind"], "ExternalSecret", path)
+                self.assertNotIn("dataFrom", spec, path)
+                release.append(sorted((x["remoteRef"]["key"], x["remoteRef"].get("property")) for x in spec["data"]))
+        self.assertEqual(release, [[("workbricks/release/forge", "token")]])
+
+    @staticmethod
+    def _docs(path: Path) -> list[dict]:
+        try:
+            return [d for d in yaml.safe_load_all(path.read_text(encoding="utf-8")) if isinstance(d, dict)]
+        except (yaml.YAMLError, UnicodeDecodeError):
+            return []
 
 
 class _Redirecting(http.server.BaseHTTPRequestHandler):

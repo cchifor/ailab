@@ -5,7 +5,8 @@ kind: Kustomization
 # workbricks-c1-image-signer (security/openbao/workbricks-c1-provision-job.yaml), and only for
 # reviewed main merges. This step holds the guarded namespace, the cell image policy's negative-test
 # Jobs, and the signer CronJob with its egress. The signer's credentials (the OpenBao CA, the SecretStore
-# and the two ExternalSecrets) are credentials/, a unit of their own with wait: false
+# and the forge ExternalSecret; the registry one is held until the unsuspend PR) are credentials/, a unit
+# of their own with wait: false
 # (clusters/ai/workbricks-release-credentials.yaml): this unit waits for health, and an ExternalSecret
 # stays not Ready until C6 exists, so here it would fail every reconcile.
 resources:
