@@ -37,6 +37,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
@@ -466,13 +467,13 @@ class Inputs(unittest.TestCase):
         errors, warnings = fw.validate_inputs(copy.deepcopy(FIXTURE_INPUTS), NODES, FIXTURE_GATEWAYS)
         self.assertEqual((errors, warnings), ([], []))
 
-    def test_refusals(self):
+    def refused_cases(self):
         def with_(key, value):
             inputs = copy.deepcopy(FIXTURE_INPUTS)
             inputs[key] = value
             return inputs
 
-        cases = {
+        return {
             "relay-worker-1 as a VM agent node": with_("vm_agent_node_addresses", ["192.168.0.52"]),
             "a hypervisor as a VM agent node": with_("vm_agent_node_addresses", ["192.168.0.4"]),
             "a network as a VM agent node": with_("vm_agent_node_addresses", ["192.168.0.0/23"]),
@@ -494,16 +495,61 @@ class Inputs(unittest.TestCase):
             "a firewalled NIC with no reason": with_("nics_with_firewall",
                                                      [{"node": "ai-node1", "vmid": 1, "nic": "net0", "explained": ""}]),
             "conntrack for two hosts": with_("conntrack", {"ai-node1": {"count": 1, "max": 2}}),
+            "conntrack that is not a number": with_("conntrack", {n: {"count": "few", "max": 2} for n in NODES}),
+            "a bridge setting that is not 0 or 1": with_("bridge_nf_call_iptables", {n: 2 for n in NODES}),
+            "peers that are a string": with_("storage_peers", "nonsense"),
+            "a corosync network that is a mapping": with_("corosync_link_networks", [{"cidr": "172.30.1.0/24"}]),
+            "a VM agent node that is a mapping": with_("vm_agent_node_addresses", [{"address": "192.168.0.47"}]),
             "an unknown key": with_("extra", 1),
             "a timestamp that is not a string": with_("read_at", 20261225),
             "version 2": with_("version", 2),
         }
-        for name, inputs in cases.items():
+
+    def test_refusals(self):
+        for name, inputs in self.refused_cases().items():
             with self.subTest(case=name):
                 errors, _ = fw.validate_inputs(inputs, NODES, FIXTURE_GATEWAYS)
                 self.assertTrue(errors, f"{name} was accepted")
                 with self.assertRaises(fw.FirewallError):
                     fixture_model(inputs=inputs)
+
+    def check_with(self, inputs, require_complete=False):
+        """check() of INPUTS with the fixture's hosts, on a tree where nothing is generated."""
+        absent = Path("/nonexistent/generated")
+        with mock.patch.object(fw, "load_inputs", return_value=inputs), \
+                mock.patch.object(fw, "committed_hosts", return_value=(NODES, FIXTURE_GATEWAYS)), \
+                mock.patch.object(fw, "TFVARS", absent), mock.patch.object(fw, "FRAGMENT", absent), \
+                mock.patch.object(fw, "HASH_FILE", absent):
+            return fw.check(require_complete)
+
+    def test_check_refuses_a_wrong_value_while_another_is_not_set(self):
+        for name, inputs in self.refused_cases().items():
+            wrong = [key for key in inputs if inputs[key] != FIXTURE_INPUTS.get(key)]
+            if inputs[wrong[0]] is None:
+                continue  # not set is not wrong: the next test
+            inputs = {**inputs, ("read_at" if wrong == ["source"] else "source"): None}
+            with self.subTest(case=name):
+                code, lines = self.check_with(inputs)
+                self.assertEqual(code, 1, lines)
+                self.assertTrue(all(line.startswith("REFUSED: ") for line in lines), lines)
+                self.assertNotIn("source is not set", " ".join(lines), "what is missing is not an error of the value")
+
+    def test_check_passes_what_is_only_not_set_yet(self):
+        for unset in (list(fw.INPUT_KEYS), ["source"], ["storage_peers", "corosync_link_networks"]):
+            inputs = {**copy.deepcopy(FIXTURE_INPUTS), **{key: None for key in unset}}
+            with self.subTest(unset=unset):
+                code, lines = self.check_with(inputs)
+                self.assertEqual(code, 0, lines)
+                self.assertIn("INCOMPLETE", lines[-1])
+                for key in unset:
+                    self.assertIn(key, lines[-1])
+                self.assertEqual(self.check_with(inputs, require_complete=True)[0], 1)
+
+    def test_the_hosts_and_gateways_of_an_incomplete_check_are_the_committed_ones(self):
+        nodes, gateways = fw.committed_hosts()
+        self.assertEqual(sorted(nodes), NODES)
+        rows = yaml.safe_load((ROOT / "kubernetes/infra/relay-agent-sdn/vnets.yaml").read_text(encoding="utf-8"))["hosts"]
+        self.assertEqual(gateways, {node: row["gateway"] for node, row in rows.items() if row["gateway"]})
 
     def test_warnings(self):
         inputs = copy.deepcopy(FIXTURE_INPUTS)

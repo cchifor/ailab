@@ -49,7 +49,8 @@ values are not known yet, and the hash depends on the gateway addresses. The CI 
 ## Values the S21a inventory must supply
 
 Each is a key of `inputs.yaml` with the value `null` today. The compiler refuses to compile while one
-is unset. None is a secret. All commands are read-only, on each host as root
+is unset, and `check` refuses a wrong value as soon as it is filled in, also while others are still
+unset. None is a secret. All commands are read-only, on each host as root
 (`python scripts/node-ssh.py <192.168.0.2|.3|.4> "<cmd>"`).
 
 | Key | Read with | Used for |

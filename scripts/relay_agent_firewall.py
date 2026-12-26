@@ -370,11 +370,12 @@ def unset_inputs(inputs) -> list[str]:
     return [key for key in INPUT_KEYS if inputs.get(key) is None]
 
 
-def validate_inputs(inputs, nodes, gateways) -> tuple[list[str], list[str]]:
-    """(errors, warnings) for a complete inputs.yaml.
+def validate_inputs(inputs, nodes, gateways, *, incomplete=False) -> tuple[list[str], list[str]]:
+    """(errors, warnings) for an inputs.yaml. Every value that is set is checked, whatever else is missing.
 
-    nodes      the Proxmox host names
-    gateways   {node: VNet gateway address}; the agent /24s are derived from them
+    nodes        the Proxmox host names
+    gateways     {node: VNet gateway address}; the agent /24s are derived from them
+    incomplete   a key that is not set is no error here: the caller reports it apart (`unset_inputs`)
     """
     errors: list[str] = []
     warnings: list[str] = []
@@ -384,38 +385,42 @@ def validate_inputs(inputs, nodes, gateways) -> tuple[list[str], list[str]]:
         errors.append(f"version {inputs.get('version')!r}: this compiler knows version 1")
     for key in sorted(set(inputs) - set(INPUT_KEYS) - {"version"}):
         errors.append(f"unknown key {key!r}")
-    for key in unset_inputs(inputs):
-        errors.append(f"{key} is not set")
-    if errors:
-        return errors, warnings
+    unset = unset_inputs(inputs)
+    if not incomplete:
+        errors += [f"{key} is not set" for key in unset]
 
     for key in ("source", "read_at", "pve_firewall_version"):
-        if not isinstance(inputs[key], str) or not inputs[key].strip():
+        if key not in unset and (not isinstance(inputs[key], str) or not inputs[key].strip()):
             errors.append(f"{key} must be a non-empty string")
 
-    if inputs["firewall_backend"] != "iptables":
+    if "firewall_backend" not in unset and inputs["firewall_backend"] != "iptables":
         errors.append(f"firewall_backend is {inputs['firewall_backend']!r}: this stage is written for the iptables "
                       "backend and sets nftables: 0 in each host.fw (plan S21b). If a host already runs the "
                       "nftables backend, applying this would switch it. Stop and take it to the owner")
 
     for key in ("bridge_nf_call_iptables", "conntrack"):
+        if key in unset:
+            continue
         value = inputs[key]
         if not isinstance(value, dict) or set(value) != set(nodes):
             errors.append(f"{key} must have one entry per Proxmox host ({', '.join(nodes)})")
-    if not errors:
+            continue
         for node in nodes:
-            if inputs["bridge_nf_call_iptables"][node] not in (0, 1):
-                errors.append(f"bridge_nf_call_iptables.{node} must be 0 or 1")
-            entry = inputs["conntrack"][node]
-            if (not isinstance(entry, dict) or set(entry) != {"count", "max"}
+            entry = value[node]
+            if key == "bridge_nf_call_iptables":
+                if entry not in (0, 1):
+                    errors.append(f"bridge_nf_call_iptables.{node} must be 0 or 1")
+            elif (not isinstance(entry, dict) or set(entry) != {"count", "max"}
                     or not all(isinstance(entry[k], int) and not isinstance(entry[k], bool) for k in entry)):
                 errors.append(f"conntrack.{node} must be {{count: N, max: N}}")
             elif entry["count"] * 2 >= entry["max"]:
                 warnings.append(f"conntrack on {node} is {entry['count']} of {entry['max']}: at or above half. S21c "
                                 "requires it below half before the enable")
 
-    nics = inputs["nics_with_firewall"]
-    if not isinstance(nics, list):
+    nics = inputs.get("nics_with_firewall")
+    if "nics_with_firewall" in unset:
+        pass
+    elif not isinstance(nics, list):
         errors.append("nics_with_firewall must be a list (empty if no NIC has firewall=1)")
     else:
         for i, nic in enumerate(nics):
@@ -428,25 +433,27 @@ def validate_inputs(inputs, nodes, gateways) -> tuple[list[str], list[str]]:
                                 f"({nic['explained']}). Nothing changes for it now; S21c filters it")
 
     agent_nets = [ipaddress.ip_network(f"{address}/24", strict=False) for address in gateways.values()]
-    link_nets = []
     for key in ("corosync_link_networks", "migration_networks"):
+        if key in unset:
+            continue
         value = inputs[key]
         if not isinstance(value, list) or not value:
             errors.append(f"{key} must be a non-empty list of networks")
             continue
-        if len(set(value)) != len(value):
+        if len(set(map(str, value))) != len(value):
             errors.append(f"{key} lists a network twice")
         for i, item in enumerate(value):
             net = _network(item, f"{key}[{i}]", errors)
             if net is None:
                 continue
-            link_nets.append(net)
             for agent in agent_nets:
                 if net.overlaps(agent):
                     errors.append(f"{key}[{i}] {net} overlaps the agent VNet {agent}")
 
-    peers = inputs["storage_peers"]
-    if not isinstance(peers, list) or not peers:
+    peers = inputs.get("storage_peers")
+    if "storage_peers" in unset:
+        pass
+    elif not isinstance(peers, list) or not peers:
         errors.append("storage_peers must be a non-empty list: the control-plane disks are on the NAS (ADR 0043)")
     else:
         seen = set()
@@ -467,17 +474,19 @@ def validate_inputs(inputs, nodes, gateways) -> tuple[list[str], list[str]]:
                 errors.append(f"storage_peers[{i}]: {peer['address']} is a Kubernetes node "
                               f"({KUBERNETES_NODES[peer['address']]}); a storage peer is admitted on every port")
 
-    agents = inputs["vm_agent_node_addresses"]
-    if not isinstance(agents, list):
+    agents = inputs.get("vm_agent_node_addresses")
+    if "vm_agent_node_addresses" in unset:
+        pass
+    elif not isinstance(agents, list):
         errors.append("vm_agent_node_addresses must be a list (empty until S34 names the nodes)")
     else:
         if len(set(map(str, agents))) != len(agents):
             errors.append("vm_agent_node_addresses lists an address twice")
         for i, address in enumerate(agents):
-            if address in VM_AGENT_EXCLUDED:
+            if isinstance(address, str) and address in VM_AGENT_EXCLUDED:
                 errors.append(f"vm_agent_node_addresses[{i}]: {address} ({KUBERNETES_NODES[address]}) is never a VM "
                               "agent node (plan S21b)")
-            elif address not in KUBERNETES_NODES:
+            elif not isinstance(address, str) or address not in KUBERNETES_NODES:
                 errors.append(f"vm_agent_node_addresses[{i}]: {address!r} is not a Kubernetes node address "
                               f"({', '.join(sorted(KUBERNETES_NODES))})")
         if not agents:
@@ -809,8 +818,22 @@ def compile_committed() -> dict:
     return build_model(load_stage(), load_inputs(), nodes, allows)
 
 
+def committed_hosts() -> tuple[list[str], dict]:
+    """(the Proxmox host names, {node: VNet gateway address}) of the committed files. A gateway that is not decided is
+    left out: this is what the inputs are compared with while they are incomplete."""
+    pins = _agent_pins()
+    try:
+        table = pins.load()
+    except pins.PinTableError as exc:
+        raise FirewallError([f"pin table: {line}" for line in exc.errors]) from exc
+    gateways = {row["node"]: row["address"] for row in table["pins"]
+                if row["kind"] == "vnet-gateway" and row["address"] is not None}
+    return pins.pve_nodes(pins.load_yaml(pins.INVENTORY)), gateways
+
+
 def check(require_complete: bool) -> tuple[int, list[str]]:
-    """(exit code, lines). Incomplete inputs pass unless require_complete, but then nothing may be generated."""
+    """(exit code, lines). Incomplete inputs pass unless require_complete, but then nothing may be generated. A value
+    that is set and wrong is refused in both cases."""
     lines: list[str] = []
     errors = verify_stage(load_stage())
     try:
@@ -830,6 +853,13 @@ def check(require_complete: bool) -> tuple[int, list[str]]:
             names = ", ".join(p.name for p in present)
             return 1, [f"REFUSED: generated/ holds {names} but inputs.yaml is incomplete ({', '.join(unset)}). "
                        "A hash compiled from incomplete inputs must not be committed"]
+        try:
+            errors, warnings = validate_inputs(inputs, *committed_hosts(), incomplete=True)
+        except FirewallError as exc:
+            errors, warnings = exc.errors, []
+        if errors:
+            return 1, [f"REFUSED: {line}" for line in errors]
+        lines += [f"WARNING: {line}" for line in warnings]
         lines.append(f"stage OK (S21b: datacenter enable 0, policies ACCEPT). inputs.yaml is INCOMPLETE: "
                      f"{', '.join(unset)} not set. Nothing is generated and nothing can be planned")
         return (1 if require_complete else 0), lines
