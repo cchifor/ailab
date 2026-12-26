@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import copy
 import functools
+import importlib.util
 import json
 import os
 import pathlib
@@ -861,16 +862,32 @@ APPS_SITE_DATA = [["X-Test-Reply", "clear-site-data"]]
 CLEAR_SITE_DATA = '"cookies", "storage"'
 # Workbricks rule 12: every answer on an App host, of any status and from any component, carries a policy under which
 # worker-src resolves to 'none', or App script could register a root-scoped service worker from a policy-less document
-# of its own origin through a sibling frame. The edge's own answers carry APP_POLICY, and so does an upstream answer
-# without a policy; an upstream's own (the echo's `X-Test-Reply: csp`, OWN_POLICY) arrives as sent.
+# of its own origin through a sibling frame. An answer without a policy gets APP_POLICY, the edge's own answers
+# included; an upstream's own (the echo's `X-Test-Reply: csp` OWN_POLICY, or `weak-csp` WEAK_POLICY, which allows
+# workers) arrives as sent. Either way WORKER_POLICY follows as a field of its own: a browser enforces every field, so
+# it tightens any policy and never loosens one.
 APP_POLICY = "default-src 'none'"
-OWN_POLICY = "default-src 'none'; script-src 'self'; worker-src 'none'"
+WORKER_POLICY = "worker-src 'none'"
+EDGE_POLICIES = (APP_POLICY, WORKER_POLICY)
+
+
+def _echo_constants():
+    """The echo's own policies, from edge_runtime/servers.py (it runs in the backend containers; one definition)."""
+    spec = importlib.util.spec_from_file_location("edge_runtime_servers", SUPPORT / "servers.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.OWN_POLICY, mod.WEAK_POLICY
+
+
+OWN_POLICY, WEAK_POLICY = _echo_constants()
 APPS_OWN_POLICY = [["X-Test-Reply", "csp"]]
+APPS_WEAK_POLICY = [["X-Test-Reply", "weak-csp"]]
 
 
-def policy(res, want=(APP_POLICY,)):
-    """The answer's Content-Security-Policy fields are exactly `want`: the edge's default on an App host's answer that
-    has none, an upstream's own as sent (never replaced, never doubled), none on another host."""
+def policy(res, want=EDGE_POLICIES):
+    """The answer's Content-Security-Policy fields are exactly `want`, in order: on an App host the default (when the
+    answer has none) or the upstream's own as sent (never replaced, never doubled), then worker-src 'none'; none on
+    another host."""
     if res.get("error"):
         return [f"transport error {res['error']}"]
     got = res["headers"].get("content-security-policy", [])
@@ -879,8 +896,8 @@ def policy(res, want=(APP_POLICY,)):
 
 def own_error(res, status):
     """The edge's own answer to a failed request on an App host (its handle_errors): the error's status, with the
-    status as its body, the policy and no Server. Not the echo's: its answers carry X-Test-Seq and a JSON object (the
-    body "502" is JSON too, so not_backend cannot tell)."""
+    status as its body, both policy fields and no Server. Not the echo's: its answers carry X-Test-Seq and a JSON
+    object (the body "502" is JSON too, so not_backend cannot tell)."""
     if res.get("error"):
         return [f"transport error {res['error']}"]
     errs = ([] if res["status"] == status else [f"status {res['status']} != {status}"]) + policy(res)
@@ -937,8 +954,9 @@ def upgraded(res, kept, cookie_seen):
 def suite_sandbox(reg):
     """*.c1.sandbox.chifor.me: any one label goes to the cell's sandbox-router, on its own pair by SNI, for the admin
     tier only on the direct listener, with no cookie either way; nothing else under the zone is served, and the tunnel
-    listener does not know it. Every answer there carries a policy (APP_POLICY or the router's own), the edge's 403s,
-    404s and redirects included (its 502 with the router down: the "fail" stage, apps-502)."""
+    listener does not know it. Every answer there carries a policy (APP_POLICY or the router's own) and worker-src
+    'none', the edge's 403s, 404s and redirects included (its 502 with the router down: the "fail" stage, apps-502;
+    its 503 and 504: availability's "outage" stage, apps-503 and apps-504)."""
     router = reg["hosts"]["sandbox-c1-apps"]["backend"]["url"]
     other = reg["hosts"]["router"]["backend"]["url"]
     T = CLIENT_IP["trusted"]
@@ -947,10 +965,15 @@ def suite_sandbox(reg):
         ("trusted", direct("apps-lan", APPS, headers=SPOOF + CF_SPOOF),
          lambda r: expect(r, 200, router, T, absent=["Cf-Ray", "Forwarded", "Remote-User"],
                           present={"Host": APPS, "X-Forwarded-Host": APPS}) + served(r, "sandbox-c1") + policy(r)),
-        # the router's own policy arrives as sent; its answer without one gets the default, a 5xx of its own included;
-        # router.chifor.me, not an App host, gets none, so the default cannot be the whole edge's
+        # the router's own policy arrives as sent, and so does one that allows workers, each with worker-src 'none'
+        # beside it; its answer without one gets the default, a 5xx of its own included; router.chifor.me, not an App
+        # host, gets none and keeps a weak one as sent, so neither field is the whole edge's
         ("trusted", direct("apps-own-policy", APPS, headers=APPS_OWN_POLICY),
-         lambda r: expect(r, 200, router) + policy(r, [OWN_POLICY])),
+         lambda r: expect(r, 200, router) + policy(r, [OWN_POLICY, WORKER_POLICY])),
+        ("trusted", direct("apps-weak-policy", APPS, headers=APPS_WEAK_POLICY),
+         lambda r: expect(r, 200, router) + policy(r, [WEAK_POLICY, WORKER_POLICY])),
+        ("trusted", direct("apps-weak-policy-control", "router.chifor.me", headers=APPS_WEAK_POLICY),
+         lambda r: expect(r, 200, other) + policy(r, [WEAK_POLICY])),
         ("trusted", direct("apps-upstream-502", APPS, headers=[["X-Test-Reply", "502"]]),
          lambda r: expect(r, 502, router) + policy(r)),
         ("trusted", direct("apps-policy-control", "router.chifor.me"), lambda r: expect(r, 200, other) + policy(r, [])),
@@ -977,11 +1000,16 @@ def suite_sandbox(reg):
         # 404, which also answers the Apps' names until their pair is active, carries the policy
         ("trusted", direct("apps-deep", deep), lambda r: not_backend(r, 404) + served(r, "edge-wildcard") + policy(r)),
         ("trusted", direct("apps-base", "c1.sandbox.chifor.me"), lambda r: not_backend(r, 404) + policy(r)),
-        # the redirect listener's answers on an App host carry it too, its 308 and its 403; another host's 308 does not
+        # the redirect listener's answers on an App host carry it too, its 308 and its 403, and its 404 for every
+        # other name under the apps domain, its base and two labels down, as on :8443; another host's 308 does not
         ("trusted", {"id": "apps-redir", "port": 8081, "host": APPS, "target": "/x"},
          lambda r: expect(r, 308, location=f"https://{APPS}/x") + policy(r)),
         ("untrusted", {"id": "apps-redir-wan", "port": 8081, "host": APPS, "target": "/x"},
          lambda r: not_backend(r, 403) + policy(r)),
+        ("trusted", {"id": "apps-redir-base", "port": 8081, "host": "c1.sandbox.chifor.me", "target": "/x"},
+         lambda r: not_backend(r, 404) + policy(r)),
+        ("trusted", {"id": "apps-redir-deep", "port": 8081, "host": deep, "target": "/x"},
+         lambda r: not_backend(r, 404) + policy(r)),
         ("trusted", {"id": "apps-redir-control", "port": 8081, "host": "router.chifor.me", "target": "/x"},
          lambda r: expect(r, 308, location="https://router.chifor.me/x") + policy(r, [])),
     ]
@@ -1141,6 +1169,12 @@ def availability(fx, reg):
          lambda r: unavailable(r, SP, True, refresh=True)) for n in (503, 504)])
     for code in (503, 504):
         failures += check(f"synthetic error {code} reached the error route", handled_logged(fx.logs(), SP, original=code))
+    # an App host's error route answers every status, not only the 502, with both policy fields (rule 12)
+    failures += run_suite(fx, "apps outage", [
+        ("trusted", direct(f"apps-{n}", APPS, f"/fixture-{n}"), lambda r, n=n: own_error(r, n)) for n in (503, 504)])
+    for code in (503, 504):
+        failures += check(f"an App host's error {code} is logged as answered",
+                          handled_logged(fx.logs(), APPS, status=code, original=code))
     project(APP_KEY, AUTH_KEY)
     failures += run_suite(fx, "offline bypass", [
         ("trusted", direct("admin", SP, headers=BROWSER), planned),
