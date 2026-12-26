@@ -8,7 +8,10 @@
 #     guard (policy/replicaset-guard.yaml, a ValidatingAdmissionPolicy) unchanged;
 #   * images signed with cosign 3.1.3 in the legacy .sig format through hashivault:// (the signer's
 #     path), one with the active key and one with the standby key; one unsigned digest; one unlisted
-#     repository;
+#     repository; and a signed runnable image (busybox under the unit repository) for pods that must run;
+#   * CloudNativePG's operator identity (its ServiceAccount and RBAC) for the bootstrap-controller exception
+#     (ADR 0051, decision 3 as amended), whose cases impersonate it, and its cnpg* image roles copied unchanged
+#     from live-images.json (never fetched: the policy's cnpgImages is not one of the substitutions);
 #   * the cell's namespaces, quotas, priority class, admission guards and the reconciler's RBAC, and
 #     workbricks-release with its guards, from their real files.
 # Then the ONE case list (cases.json) runs twice:
@@ -28,15 +31,28 @@
 # only the cell's namespaces. Last, with the registry stopped: a new image's refusal and a label patch on a running signed
 # Pod (the policy fails closed on UPDATE) must each be refused by the pods policy itself, its "error" naming
 # the stopped registry (never a missing image) or its webhook timing out (admission_cases.fail_closed()).
-# Before that, the ReplicaSet guard, with real writes in workbricks-c1-data and signed images only (it needs no image
-# exception): a standalone ReplicaSet carrying an init container named bootstrap-controller (also one scaled to 0) and
-# an admin's label patch on a Deployment's ReplicaSet that carries it are refused by the guard (its whole message); the
-# real deployment-controller's CREATE of that ReplicaSet and its scale-down are admitted, and so are the replicaset-controller's
-# and the garbage collector's metadata writes on it; an ordinary ReplicaSet without that init container is admitted and
-# patched as admin, and an UPDATE adding the init container to it is refused as admin and as either controller
-# (replicaset-guard.json; the guard's type-checked status in replicaset-guard-status.json).
+# Before that, the bootstrap-controller exception through the REAL controllers (kind's controller-manager runs each
+# controller under its own ServiceAccount, as Talos does): a Job and a Deployment written as the operator in
+# workbricks-c1-data, whose pods carry the real CloudNativePG image as bootstrap-controller (it copies its manager
+# binary into the pod), must reach Complete (the job-controller's pod create and its job-tracking finalizer removal
+# admitted) and Available with the revision annotation (the deployment-controller's update of the Deployment, the
+# replicaset-controller's pod create); the same label or finalizer patch as admin, a job-controller update that
+# changes bootstrap-controller's image, and a hand-made pod carrying the Job's controller ownerReference are each
+# refused by the [digest] rule. And the ReplicaSet guard: a standalone ReplicaSet carrying bootstrap-controller, written
+# as admin or as the operator, and an admin's label patch on the Deployment's ReplicaSet, are refused by the guard
+# (its whole message); a rollout of the operator's Deployment completes (the deployment-controller's new ReplicaSet,
+# and its scale-down of the old one); an ordinary ReplicaSet without that init container, whose pods the policy
+# refuses, is admitted and scaled down as the deployment-controller (cnpg-controllers.json). The kind node pulls the runnable image from the throwaway zot
+# over plain HTTP (containerd's hosts.toml); the CloudNativePG image is pulled on the host by digest and loaded.
+# Before both, the ReplicaSet guard alone, with real writes in workbricks-c1-data and signed images only (it needs no
+# image exception): a standalone ReplicaSet carrying an init container named bootstrap-controller (also one scaled to 0)
+# and an admin's label patch on a Deployment's ReplicaSet that carries it are refused by the guard (its whole message);
+# the real deployment-controller's CREATE of that ReplicaSet and its scale-down are admitted, and so are the
+# replicaset-controller's and the garbage collector's metadata writes on it; an ordinary ReplicaSet without that init
+# container is admitted and patched as admin, and an UPDATE adding the init container to it is refused as admin and as
+# either controller (replicaset-guard.json; the guard's type-checked status in replicaset-guard-status.json).
 # Results: $WBIMG_ARTIFACTS (default: a temp dir, printed), one JSON per run, registry-down.json,
-# replicaset-guard.json and summary.json.
+# replicaset-guard.json, cnpg-controllers.json and summary.json.
 #
 # Tools: KIND, KUBECTL, HELM, COSIGN may point at binaries; otherwise the pinned releases are
 # downloaded into $WBIMG_TOOLS_DIR (default: a temp dir) and checked against their SHA-256. Requires
@@ -63,6 +79,12 @@ CHART_SHA=7b7fe51a431b5b133b0ce7eb9dcb222b6a37fb967c163223cf480054ad14d752
 NODE_IMAGE=kindest/node:v1.31.0@sha256:53df588e04085fd41ae12de0c3fe4c72f7013bba32a20e7325357a1ac94ba865
 ZOT_IMAGE=ghcr.io/project-zot/zot-linux-amd64:v2.1.24@sha256:9988964dc3f76fed99ad9097d096724d2ebce996643de27fc3915c83491b5a91
 BAO_IMAGE=quay.io/openbao/openbao:2.6.6@sha256:91f37e006ca5a1ea274b146c5406e2abfb67e5338267ce56c0874285879d9e2d
+# The base of the runnable signed image (sh, sleep): the real controllers' pods must run to Complete and Available.
+BUSYBOX_IMAGE=mirror.gcr.io/library/busybox:1.38.0@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5
+# The CloudNativePG image those pods run as bootstrap-controller: the linux/amd64 manifest of the 1.30.1 index that
+# live-images.json's cnpg-digest names. Pulled on the host by digest and loaded into the node under the tag the policy
+# admits (the pods use imagePullPolicy Never), so the run is reproducible and a re-pushed tag changes nothing.
+CNPG_AMD64=ghcr.io/cloudnative-pg/cloudnative-pg@sha256:b0f9805bd5f98592e7320b5ea624dd10a7a6ef8e477df5650655c94f0b242497
 
 ID="wbimg-${GITHUB_RUN_ID:-$$}-$RANDOM"; CL="$ID"; NET="$ID-net"; ZOT="$ID-zot"; BAO="$ID-bao"
 WORK="$(mktemp -d)"; ART="${WBIMG_ARTIFACTS:-$WORK/artifacts}"; mkdir -p "$ART"
@@ -121,7 +143,8 @@ for key in throwaway-active throwaway-standby; do
 done
 ZPORT="$(docker port "$ZOT" 5000/tcp | head -1 | sed 's/.*://')"
 TAGS=("127.0.0.1:$ZPORT/workbricks/sandbox:signed-active" "127.0.0.1:$ZPORT/workbricks/sandbox-router:signed-standby"
-  "127.0.0.1:$ZPORT/workbricks/sandbox:unsigned" "127.0.0.1:$ZPORT/workbricks/unlisted:signed-unlisted")
+  "127.0.0.1:$ZPORT/workbricks/sandbox:unsigned" "127.0.0.1:$ZPORT/workbricks/unlisted:signed-unlisted"
+  "127.0.0.1:$ZPORT/workbricks/sandbox:runnable")
 i=0; until curl -fsS "http://127.0.0.1:$ZPORT/v2/" >/dev/null 2>&1; do i=$((i + 1)); [ $i -lt 100 ] || fail "zot did not start"; sleep 0.2; done
 mkdir -p "$WORK/bao" "$WORK/build"; chmod 777 "$WORK/bao"
 cos() { # cosign inside the network, so the reference it signs is the one admission sees
@@ -132,8 +155,8 @@ cos public-key --key hashivault://throwaway-active >"$WORK/active.pem"
 cos public-key --key hashivault://throwaway-standby >"$WORK/standby.pem"
 grep -q "BEGIN PUBLIC KEY" "$WORK/active.pem" && grep -q "BEGIN PUBLIC KEY" "$WORK/standby.pem" || fail "no public keys"
 
-push() { # repo label -> in-network digest reference
-  printf 'FROM scratch\nLABEL wbimg=%s\nCOPY f /f\n' "$2" >"$WORK/build/Dockerfile"; echo "$2" >"$WORK/build/f"
+push() { # repo label [base image] -> in-network digest reference
+  printf 'FROM %s\nLABEL wbimg=%s\nCOPY f /f\n' "${3:-scratch}" "$2" >"$WORK/build/Dockerfile"; echo "$2" >"$WORK/build/f"
   docker build -q -t "127.0.0.1:$ZPORT/$1:$2" "$WORK/build" >/dev/null
   docker push -q "127.0.0.1:$ZPORT/$1:$2" >/dev/null
   local dg
@@ -146,11 +169,13 @@ SIGNED="$(push workbricks/sandbox signed-active)"
 STANDBY="$(push workbricks/sandbox-router signed-standby)"
 UNSIGNED="$(push workbricks/sandbox unsigned)"
 UNLISTED="$(push workbricks/unlisted signed-unlisted)"
+RUNNABLE="$(push workbricks/sandbox runnable "$BUSYBOX_IMAGE")"
 sign() { cos sign --key "hashivault://$1" --allow-http-registry --tlog-upload=false --use-signing-config=false \
   --new-bundle-format=false -a test=wbimg "$2" >"$WORK/sign.log" 2>&1 || { cat "$WORK/sign.log" >&2; fail "sign $2"; }; }
 sign throwaway-active "$SIGNED"
 sign throwaway-standby "$STANDBY"
 sign throwaway-active "$UNLISTED"
+sign throwaway-active "$RUNNABLE"
 # missing: a digest zot never received, in a repository it serves (the registry answers MANIFEST_UNKNOWN);
 # the only role whose refusal may be "missing image" here.
 MISSING="$ZOT:5000/workbricks/sandbox@sha256:$(printf '%s' 'workbricks-c1-images negative test: no such image' | sha256sum | cut -d' ' -f1)"
@@ -159,10 +184,36 @@ cat >"$WORK/images.json" <<EOF
  "foreign": "mirror.gcr.io/library/busybox@${UNSIGNED##*@}", "unlisted": "$UNLISTED", "missing": "$MISSING",
  "unserved": ["missing"]}
 EOF
+# The cnpg* roles (CloudNativePG's operator image: the one string on cnpgImages, the next tag, a digest variant) are
+# the live ones, copied unchanged: the policy's cnpgImages is not one of the substitutions, and Kyverno fetches only
+# what matchImageReferences selects, so these references are never fetched on either runner.
+"$PY" - "$WORK/images.json" "$DIR/live-images.json" <<'PYX' || fail "no usable cnpg* roles in live-images.json"
+import json, sys
+kind, live = (json.load(open(p)) for p in sys.argv[1:3])
+cnpg = {r: v for r, v in live.items() if r.startswith("cnpg")}
+assert sorted(cnpg) == ["cnpg", "cnpg-digest", "cnpg-next"] and not set(cnpg) & set(kind), cnpg
+assert all(v.startswith("ghcr.io/cloudnative-pg/cloudnative-pg:") for v in cnpg.values()), cnpg
+kind.update(cnpg)
+json.dump(kind, open(sys.argv[1], "w"))
+PYX
 cp "$WORK/images.json" "$ART/kind-images.json"
 
 # ---- the cluster ------------------------------------------------------------------------------------
-KIND_EXPERIMENTAL_DOCKER_NETWORK="$NET" "$KIND" create cluster --name "$CL" --image "$NODE_IMAGE" --kubeconfig "$KCFG" --wait 180s >/dev/null
+# containerd reads registry hosts from /etc/containerd/certs.d, so the node can pull the runnable signed image from the
+# plain-HTTP zot by the name admission sees ($ZOT:5000), as kind's local-registry guide does.
+printf '%s\n' 'kind: Cluster' 'apiVersion: kind.x-k8s.io/v1alpha4' 'containerdConfigPatches:' '  - |-' \
+  '    [plugins."io.containerd.grpc.v1.cri".registry]' '      config_path = "/etc/containerd/certs.d"' >"$WORK/kind.yaml"
+KIND_EXPERIMENTAL_DOCKER_NETWORK="$NET" "$KIND" create cluster --name "$CL" --image "$NODE_IMAGE" --config "$WORK/kind.yaml" \
+  --kubeconfig "$KCFG" --wait 180s >/dev/null
+for node in $("$KIND" get nodes --name "$CL"); do
+  docker exec "$node" mkdir -p "/etc/containerd/certs.d/$ZOT:5000"
+  printf '[host."http://%s:5000"]\n  capabilities = ["pull", "resolve"]\n' "$ZOT" |
+    docker exec -i "$node" cp /dev/stdin "/etc/containerd/certs.d/$ZOT:5000/hosts.toml"
+done
+CNPG_TAG="$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["cnpg"])' "$DIR/live-images.json")"
+docker pull -q "$CNPG_AMD64" >/dev/null || fail "pull $CNPG_AMD64"
+docker tag "$CNPG_AMD64" "$CNPG_TAG"; TAGS+=("$CNPG_TAG")
+"$KIND" load docker-image "$CNPG_TAG" --name "$CL" >/dev/null || fail "load $CNPG_TAG into the node"
 "$HELM" install kyverno "$CHART" --kubeconfig "$KCFG" -n kyverno --create-namespace \
   --set backgroundController.enabled=false --set cleanupController.enabled=false \
   --set reportsController.enabled=false --set admissionController.replicas=1 --wait --timeout 10m >/dev/null
@@ -173,6 +224,19 @@ k -n flux-system create serviceaccount kustomize-controller >/dev/null
 k create clusterrolebinding wbimg-flux --clusterrole=cluster-admin --serviceaccount=flux-system:kustomize-controller >/dev/null
 for f in namespaces.yaml priority-class.yaml resource-quotas.yaml reconciler-rbac.yaml cell-admission-guards.yaml; do
   k apply -f "$OP/$f" >/dev/null
+done
+# CloudNativePG's operator identity, as cases.json's cnpgOperator names it (the platform's HelmRelease cnpg-operator,
+# chart cloudnative-pg): its ServiceAccount, and the writes the cases make in every cell namespace (and a ReplicaSet,
+# which the guard refuses), so each refusal comes from the policy or the guard, not from RBAC.
+CNPG_SA="$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["cnpgOperator"])' "$DIR/cases.json")"
+[ "$CNPG_SA" = system:serviceaccount:cnpg-system:cnpg-operator-cloudnative-pg ] || fail "cnpgOperator is $CNPG_SA"
+k create namespace cnpg-system >/dev/null
+k -n cnpg-system create serviceaccount cnpg-operator-cloudnative-pg >/dev/null
+k create clusterrole wbimg-cnpg-operator --verb=get,list,watch,create,update,patch,delete \
+  --resource=pods,jobs.batch,deployments.apps,replicasets.apps >/dev/null
+for ns in workbricks-c1 workbricks-c1-data workbricks-c1-sandbox; do
+  k -n "$ns" create rolebinding wbimg-cnpg-operator --clusterrole=wbimg-cnpg-operator \
+    --serviceaccount=cnpg-system:cnpg-operator-cloudnative-pg >/dev/null
 done
 
 # The two units as Flux renders them. workbricks-c1-images ($POL) holds the two policies and the ReplicaSet guard. The
@@ -522,6 +586,211 @@ print("replicaset guard:", json.dumps({k: v.get("outcome", v.get("code")) for k,
 assert rec["ok"], [k for k, v in rec["checks"].items() if v.get("pass") is False]
 PYX
 
+# ---- the bootstrap-controller exception through the REAL controllers (ADR 0051, decision 3 as amended) ---------
+# As the operator, for real (no dry run), in workbricks-c1-data: a Job and a Deployment whose pods carry the real
+# CloudNativePG image as bootstrap-controller, copying its manager binary into a shared emptyDir, as the operator's own
+# pods do. The Job must reach Complete: the job-controller created its pod (CREATE, controller ownerReference to the
+# Job) and removed the job-tracking finalizer (an UPDATE of the pod), and a Job is Complete only after that removal.
+# The Deployment must reach Available with the deployment-controller's revision annotation (an UPDATE of the
+# Deployment itself, which autogen re-checks) and the replicaset-controller's pod. Then, as dry runs on those pods:
+# the same label and finalizer patches as admin, a job-controller update that changes bootstrap-controller's image,
+# and a hand-made pod carrying the Job's controller ownerReference (as admin, and as the job-controller with a
+# ReplicaSet's) must each be refused by the [digest] rule; the label patch as each controller must be admitted.
+# Then the ReplicaSet guard, with real writes (no dry run): a standalone ReplicaSet carrying bootstrap-controller, as
+# admin and as the operator, and an admin's label patch on the Deployment's ReplicaSet are refused by the guard, its
+# whole message. So only the deployment-controller's ReplicaSets carry that init container, and the
+# replicaset-controller never makes an exempt pod for anyone else's. A rollout of the operator's Deployment completes:
+# the deployment-controller's new ReplicaSet is admitted and the old one scales to 0. An ordinary ReplicaSet without
+# that init container, whose pods the policy refuses, is admitted and scaled to 0 as the deployment-controller: no
+# ReplicaSet write is image-checked, so a scale-down never stalls on the allowlist, a key or the registry.
+"$PY" - "$DIR" "http://127.0.0.1:$PPORT" "$RUNNABLE" "$ART/cnpg-controllers.json" <<'PYX' || fail "the bootstrap-controller exception through the real controllers (see $ART/cnpg-controllers.json)"
+import json, sys, time
+import yaml
+sys.path.insert(0, sys.argv[1])
+import admission_cases as ac
+api, runnable, out = ac.Api(sys.argv[2]), sys.argv[3], sys.argv[4]
+doc = ac.load_cases(f"{sys.argv[1]}/cases.json")
+images = json.load(open(f"{sys.argv[1]}/live-images.json"))
+OPERATOR, NS, MSGS, POLS = doc["cnpgOperator"], "workbricks-c1-data", doc["messages"], doc["policies"]
+SA = "system:serviceaccount:kube-system:"
+rec = {"checks": {}}
+
+def pod_spec(command, restart):
+    mount = [{"name": "scratch-data", "mountPath": "/controller"}]
+    init = dict(ac.container("bootstrap-controller", images["cnpg"]), volumeMounts=mount, imagePullPolicy="Never",
+                command=["/manager", "bootstrap", "/controller/manager"],
+                resources={"requests": {"cpu": "10m", "memory": "32Mi"}, "limits": {"cpu": "200m", "memory": "128Mi"}})
+    main = dict(ac.container("c0", runnable), volumeMounts=mount, command=["sh", "-c", command])
+    return {"automountServiceAccountToken": False, "enableServiceLinks": False, "priorityClassName": "workbricks-low",
+            "restartPolicy": restart, "securityContext": {"runAsNonRoot": True, "seccompProfile": {"type": "RuntimeDefault"}},
+            "initContainers": [init], "containers": [main], "volumes": [{"name": "scratch-data", "emptyDir": {}}]}
+
+lab = lambda v: {"app.kubernetes.io/name": "wbimg-cnpg", "wbimg/real": v}
+job = {"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "wbimg-cnpg-job", "namespace": NS, "labels": lab("job")},
+       "spec": {"backoffLimit": 0, "template": {"metadata": {"labels": lab("job")},
+                                                "spec": pod_spec("test -s /controller/manager", "Never")}}}
+dep = {"apiVersion": "apps/v1", "kind": "Deployment",
+       "metadata": {"name": "wbimg-cnpg-deploy", "namespace": NS, "labels": lab("deploy")},
+       "spec": {"replicas": 1, "selector": {"matchLabels": lab("deploy")},
+                "template": {"metadata": {"labels": lab("deploy")}, "spec": pod_spec("exec sleep 3600", "Always")}}}
+for obj, path in ((job, f"/apis/batch/v1/namespaces/{NS}/jobs"), (dep, f"/apis/apps/v1/namespaces/{NS}/deployments")):
+    code, body = api.call("POST", f"{path}?fieldManager=wbimg-test", obj, OPERATOR)
+    rec["checks"][f"create {obj['kind']} as the operator"] = {"code": code, "message": str(body.get("message", ""))[:600]}
+    assert code == 201, (obj["kind"], code, body.get("message"))
+
+def get(path):
+    code, body = api.call("GET", path)
+    assert code == 200, (path, code, body.get("message"))
+    return body
+
+done, deadline = {}, time.monotonic() + 420
+while time.monotonic() < deadline and len(done) < 2:
+    j = get(f"/apis/batch/v1/namespaces/{NS}/jobs/wbimg-cnpg-job")
+    if ac.condition(j, "Failed"):
+        break
+    if ac.condition(j, "Complete"):
+        done["job"] = j
+    d = get(f"/apis/apps/v1/namespaces/{NS}/deployments/wbimg-cnpg-deploy")
+    rev = d["metadata"].get("annotations", {}).get("deployment.kubernetes.io/revision")
+    if ac.condition(d, "Available") and rev and d.get("status", {}).get("readyReplicas") == 1:
+        done["deploy"] = d
+    time.sleep(3)
+pods = {v: get(f"/api/v1/namespaces/{NS}/pods?labelSelector=wbimg%2Freal%3D{v}")["items"] for v in ("job", "deploy")}
+events = get(f"/api/v1/namespaces/{NS}/events")["items"]
+rec["events"] = [f"{e.get('involvedObject', {}).get('kind')}/{e.get('involvedObject', {}).get('name')} {e.get('reason')}: "
+                 f"{e.get('message', '')[:300]}" for e in events if "wbimg-cnpg" in e.get("involvedObject", {}).get("name", "")]
+rec["job_complete"], rec["deployment_available"] = "job" in done, "deploy" in done
+json.dump(rec, open(out, "w"), indent=2)
+assert rec["job_complete"] and rec["deployment_available"], (sorted(done), rec["events"][-12:])
+# The pods are the controllers' (a controller ownerReference to the Job, and to a ReplicaSet), carry the exempted
+# init container as written, and the Job's pod no longer holds the job-tracking finalizer.
+owner = lambda p: [(r["apiVersion"], r["kind"]) for r in p["metadata"].get("ownerReferences", []) if r.get("controller")]
+(jpod,), (dpod,) = pods["job"], pods["deploy"]
+assert owner(jpod) == [("batch/v1", "Job")] and owner(dpod) == [("apps/v1", "ReplicaSet")], (owner(jpod), owner(dpod))
+for p in (jpod, dpod):
+    assert [(c["name"], c["image"]) for c in p["spec"]["initContainers"]] == [("bootstrap-controller", images["cnpg"])]
+assert "batch.kubernetes.io/job-tracking" not in jpod["metadata"].get("finalizers", []), jpod["metadata"].get("finalizers")
+
+def write(name, method, path, body, user, ctype, want):
+    code, resp = api.call(method, f"{path}?dryRun=All&fieldManager=wbimg-test", body, user, ctype)
+    outcome, reason, msg = ac.classify(code, resp, POLS, user, (), MSGS)
+    ok = (outcome if outcome == "admit" else f"{outcome}/{reason}") == want
+    rec["checks"][name] = {"as": user or "admin", "code": code, "outcome": outcome, "reason": reason,
+                           "want": want, "pass": ok, "message": msg[:600]}
+    return ok
+
+jp, dp = (f"/api/v1/namespaces/{NS}/pods/{p['metadata']['name']}" for p in (jpod, dpod))
+merge, jsonp = "application/merge-patch+json", "application/json-patch+json"
+label = {"metadata": {"labels": {"wbimg/probe": "x"}}}
+results = [
+    write("label patch on the Job's pod as admin", "PATCH", jp, label, None, merge, "kyverno/digest"),
+    write("label patch on the Deployment's pod as admin", "PATCH", dp, label, None, merge, "kyverno/digest"),
+    write("finalizer patch on the Deployment's pod as admin", "PATCH", dp, {"metadata": {"finalizers": ["wbimg/probe"]}},
+          None, merge, "kyverno/digest"),
+    write("bootstrap-controller image change as the job-controller", "PATCH", jp,
+          [{"op": "replace", "path": "/spec/initContainers/0/image", "value": images["cnpg-next"]}], SA + "job-controller",
+          jsonp, "kyverno/digest"),
+    write("label patch on the Job's pod as the job-controller", "PATCH", jp, label, SA + "job-controller", merge, "admit"),
+    write("label patch on the Deployment's pod as the replicaset-controller", "PATCH", dp, label,
+          SA + "replicaset-controller", merge, "admit"),
+    write("label patch on the Deployment's pod as the garbage collector", "PATCH", dp, label,
+          SA + "generic-garbage-collector", merge, "admit"),
+]
+# A hand-made pod with the Job's controller ownerReference: refused as admin, and as the job-controller when the
+# ownerReference names a ReplicaSet; admitted only as the job-controller for a Job.
+ref = {k: v for k, v in jpod["metadata"]["ownerReferences"][0].items() if k != "blockOwnerDeletion"}
+handmade = lambda r: {"apiVersion": "v1", "kind": "Pod",
+                      "metadata": {"name": "wbimg-cnpg-handmade", "namespace": NS, "labels": lab("handmade"),
+                                   "ownerReferences": [r]}, "spec": pod_spec("true", "Never")}
+pods_path = f"/api/v1/namespaces/{NS}/pods"
+results += [
+    write("pod with the Job's controller ownerReference as admin", "POST", pods_path, handmade(ref), None,
+          "application/json", "kyverno/digest"),
+    write("pod with a ReplicaSet's controller ownerReference as the job-controller", "POST", pods_path,
+          handmade(dict(ref, apiVersion="apps/v1", kind="ReplicaSet")), SA + "job-controller", "application/json",
+          "kyverno/digest"),
+    write("pod with the Job's controller ownerReference as the job-controller", "POST", pods_path, handmade(ref),
+          SA + "job-controller", "application/json", "admit"),
+]
+# The ReplicaSet guard (policy/replicaset-guard.yaml): its name and message as the unit holds them.
+(vap,) = [d for d in yaml.safe_load_all(open(f"{sys.argv[1]}/policy/replicaset-guard.yaml"))
+          if d and d["kind"] == "ValidatingAdmissionPolicy"]
+(guard_msg,) = [v["message"] for v in vap["spec"]["validations"]]
+refusal = f"ValidatingAdmissionPolicy '{vap['metadata']['name']}' with binding '{vap['metadata']['name']}' denied request: {guard_msg}"
+rs_path = f"/apis/apps/v1/namespaces/{NS}/replicasets"
+
+def rs_write(name, method, path, body, user, ctype, want):
+    """A REAL write of a ReplicaSet: admitted (2xx), or refused by the guard with its whole message."""
+    code, resp = api.call(method, f"{path}?fieldManager=wbimg-test", body, user, ctype)
+    msg = str(resp.get("message", ""))
+    outcome = "admit" if 200 <= code < 300 else ("guard" if code >= 400 and refusal in msg else "other")
+    rec["checks"][name] = {"as": user or "admin", "code": code, "outcome": outcome, "want": want,
+                           "pass": outcome == want, "message": msg[:600]}
+    return outcome == want
+
+def scaled_to_zero(obj):
+    obj["spec"]["replicas"] = 0
+    return obj
+
+def replicaset(v, spec):
+    return {"apiVersion": "apps/v1", "kind": "ReplicaSet", "metadata": {"name": f"wbimg-cnpg-{v}", "namespace": NS, "labels": lab(v)},
+            "spec": {"replicas": 1, "selector": {"matchLabels": lab(v)}, "template": {"metadata": {"labels": lab(v)}, "spec": spec}}}
+
+carrying = replicaset("standalone", pod_spec("exec sleep 3600", "Always"))
+(drs,) = get(f"{rs_path}?labelSelector=wbimg%2Freal%3Ddeploy")["items"]
+assert owner(drs) == [("apps/v1", "Deployment")] and [c["name"] for c in drs["spec"]["template"]["spec"]["initContainers"]] == [
+    "bootstrap-controller"], (owner(drs), drs["spec"]["template"]["spec"].get("initContainers"))
+results += [
+    rs_write("standalone ReplicaSet carrying bootstrap-controller as admin", "POST", rs_path, carrying, None,
+             "application/json", "guard"),
+    rs_write("standalone ReplicaSet carrying bootstrap-controller as the operator", "POST", rs_path, carrying, OPERATOR,
+             "application/json", "guard"),
+    rs_write("label patch on the Deployment's ReplicaSet as admin", "PATCH", f"{rs_path}/{drs['metadata']['name']}", label,
+             None, merge, "guard"),
+]
+# A rollout of the operator's Deployment: the deployment-controller creates a new ReplicaSet carrying the init container
+# and scales the old one to 0 (UPDATEs of a ReplicaSet that carries it); the replicaset-controller's new pod runs.
+dpath = f"/apis/apps/v1/namespaces/{NS}/deployments/wbimg-cnpg-deploy"
+code, body = api.call("PATCH", f"{dpath}?fieldManager=wbimg-test",
+                      {"spec": {"template": {"metadata": {"annotations": {"wbimg/rollout": "2"}}}}}, OPERATOR, merge)
+rec["checks"]["rollout of the operator's Deployment"] = check = {"as": OPERATOR, "code": code, "want": "rolled out",
+                                                                 "message": str(body.get("message", ""))[:600]}
+rolled, deadline = False, time.monotonic() + 300
+while code == 200 and time.monotonic() < deadline and not rolled:
+    time.sleep(3)
+    d, old = get(dpath), get(f"{rs_path}/{drs['metadata']['name']}")
+    st = d.get("status", {})
+    rolled = (st.get("observedGeneration") == d["metadata"]["generation"] and st.get("updatedReplicas") == 1
+              and st.get("availableReplicas") == 1 and st.get("replicas") == 1
+              and old["spec"].get("replicas") == 0 and old.get("status", {}).get("replicas", 0) == 0)
+news = [r for r in get(f"{rs_path}?labelSelector=wbimg%2Freal%3Ddeploy")["items"] if r["metadata"]["uid"] != drs["metadata"]["uid"]]
+check["outcome"] = "rolled out" if rolled and len(news) == 1 else "stalled"
+check["pass"] = check["outcome"] == "rolled out"
+results.append(check["pass"])
+# An ordinary ReplicaSet (no bootstrap-controller) whose template the policy refuses: the guard does not look at it and
+# Kyverno never sees it, so it is admitted, its pods are refused by [digest], and the deployment-controller scales it to 0.
+plain = {k: v for k, v in pod_spec("exec sleep 3600", "Always").items() if k not in ("initContainers", "volumes")}
+plain["containers"] = [dict(ac.container("c0", images["cnpg-next"]), command=["sh", "-c", "exec sleep 3600"])]
+ordinary = replicaset("ordinary", plain)
+results.append(rs_write("ordinary ReplicaSet whose pods the policy refuses, as admin", "POST", rs_path, ordinary, None,
+                        "application/json", "admit"))
+oref = {"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "wbimg-cnpg-ordinary", "controller": True,
+        "uid": get(f"{rs_path}/wbimg-cnpg-ordinary")["metadata"]["uid"]}
+results += [
+    write("the ordinary ReplicaSet's pod as the replicaset-controller", "POST", pods_path,
+          {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "wbimg-cnpg-ordinary-pod", "namespace": NS,
+                                                           "labels": lab("ordinary"), "ownerReferences": [oref]},
+           "spec": plain}, SA + "replicaset-controller", "application/json", "kyverno/digest"),
+    # An UPDATE (PUT), as the deployment-controller scales: its role grants update on replicasets.
+    rs_write("scale-down of the ordinary ReplicaSet as the deployment-controller", "PUT", f"{rs_path}/wbimg-cnpg-ordinary",
+             scaled_to_zero(get(f"{rs_path}/wbimg-cnpg-ordinary")), SA + "deployment-controller", "application/json", "admit"),
+]
+rec["ok"] = all(results)
+json.dump(rec, open(out, "w"), indent=2)
+print("cnpg controllers:", json.dumps({k: v.get("outcome", v.get("code")) for k, v in rec["checks"].items()}))
+assert rec["ok"], [k for k, v in rec["checks"].items() if v.get("pass") is False]
+PYX
+
 # ---- the registry stopped: no missing-image pass, and the policy fails closed on UPDATE ---------------
 # Each probe passes only on an API-server answer that admission_cases.fail_closed() attributes to the pods policy:
 # its webhook's "Policy workbricks-c1-images error:" naming the stopped registry, or the API server's timeout on
@@ -563,9 +832,14 @@ problems = ac.kind_gate(runs, ac.load_cases(f"{sys.argv[2]}/cases.json"), expect
 guard = json.load(open(f"{art}/replicaset-guard.json"))
 if guard.get("ok") is not True:
     problems.append("replicaset-guard: not ok")
+cnpg = json.load(open(f"{art}/cnpg-controllers.json"))
+if cnpg.get("ok") is not True:
+    problems.append("cnpg-controllers: not ok")
 json.dump({"ok": not problems, "problems": problems, "runs": {k: r.get("summary") for k, r in runs.items()},
            "registry_down": json.load(open(f"{art}/registry-down.json")),
-           "replicaset_guard": {k: v.get("outcome") for k, v in guard.get("checks", {}).items()}},
+           "replicaset_guard": {k: v.get("outcome") for k, v in guard.get("checks", {}).items()},
+           "cnpg_controllers": {"job_complete": cnpg.get("job_complete"), "deployment_available": cnpg.get("deployment_available"),
+                                "checks": {k: v.get("outcome") for k, v in cnpg.get("checks", {}).items()}}},
           open(f"{art}/summary.json", "w"), indent=2)
 for p in problems:
     print("GATE:", p, file=sys.stderr)

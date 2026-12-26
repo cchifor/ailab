@@ -8,6 +8,10 @@
 #       OpenBao transit keys workbricks-c1-image / workbricks-c1-image-standby; or
 #   (b) a digest reference on `allowlist` below, which starts EMPTY. The deploy PR adds the CNPG,
 #       pooler and RustFS digests, pulled through registry.chifor.me (zot).
+#   One per-container exception (ADR 0051, decision 3 as amended): in workbricks-c1-data only, an
+#   initContainer named bootstrap-controller whose image is on `cnpgImages` (CloudNativePG's operator
+#   image, by its exact tag), in a write `cnpgWrite` names by its requester (the operator, or a
+#   controller acting for what the operator wrote). Nothing else of that pod is exempt.
 # So a tag, a foreign registry, another repository under workbricks/, an unsigned digest, a signature
 # by any other key, and a pod pre-annotated kyverno.io/verify-images are all refused.
 #
@@ -25,7 +29,11 @@
 # autogen: the same rules on the pod templates of Deployments, StatefulSets, DaemonSets, Jobs and
 # CronJobs, so a refused image fails the reconciler's apply (Flux reports it) instead of a ReplicaSet
 # that never gets a pod. Pods stay the backstop for everything that creates them (the job, replicaset
-# and statefulset controllers, CNPG, the agent-sandbox controller).
+# and statefulset controllers, CNPG, the agent-sandbox controller). Never on ReplicaSets: Kyverno's
+# own resourceFilters (chart 3.9.1's default, live on the cluster) drop every ReplicaSet request
+# before any policy runs, so a ReplicaSet rule here would be inert. The ReplicaSets the
+# bootstrap-controller exception relies on are checked by the ValidatingAdmissionPolicy in
+# replicaset-guard.yaml instead (ADR 0051, decision 3 as amended).
 #
 # TWO policies, identical but for their name, their resource and autogen: Kyverno 1.19.1 generates the
 # pod-controller rules only for a policy that matches `pods` alone (measured on kind: with
@@ -107,10 +115,48 @@ spec:
     # per image, added by the reviewed deploy PR. EMPTY until then.
     - name: allowlist
       expression: "[]"
+    # ADR 0051, decision 3 (amended 2026-12-26): CloudNativePG's operator image, which the operator puts in every
+    # pod it makes as the initContainer `bootstrap-controller` (it copies the manager binary into the pod). Exact
+    # strings, by tag (R4: the tag and the operator's ServiceAccount are trust roots; follow-up (b) digest-pins
+    # OPERATOR_IMAGE_NAME with the next operator upgrade). A list, so an upgrade adds the new string first and
+    # removes the old one after (docs/runbooks/workbricks-cell.md).
+    - name: cnpgImages
+      expression: "['ghcr.io/cloudnative-pg/cloudnative-pg:1.30.1']"
+    # The writes whose `bootstrap-controller` may carry it, in workbricks-c1-data only, decided by the REQUESTER:
+    #   * the operator's ServiceAccount writing a Pod, Job or Deployment;
+    #   * the job-controller or the replicaset-controller CREATING a Pod with a controller ownerReference to a
+    #     batch/v1 Job or an apps/v1 ReplicaSet (kube-controller-manager runs each controller under its own
+    #     ServiceAccount, so the requester is the controller; the Job or Deployment above it passed this policy
+    #     as the operator's write, and nobody else's write of that init container is admitted). This policy never
+    #     sees a ReplicaSet: replicaset-guard.yaml admits one carrying that init container in workbricks-c1-data
+    #     only from the deployment-controller, which is what makes trusting the replicaset-controller's pods sound;
+    #   * an UPDATE of a Pod, Job or Deployment by the job, replicaset or deployment controller or the garbage
+    #     collector: the job-tracking finalizer's removal (a Job is Complete only after it), the Deployment's
+    #     revision annotation, an ownerReference change.
+    # Per container, never a PolicyException or a matchCondition keyed on the operator: that would also admit the
+    # images the operator copies from Cluster.spec.imageName and the Pooler template. Every other container of
+    # such a write, and this one under any other name or image, is checked as usual.
+    - name: cnpgWrite
+      expression: >-
+        request.namespace == 'workbricks-c1-data' && (
+          (request.userInfo.username == 'system:serviceaccount:cnpg-system:cnpg-operator-cloudnative-pg' &&
+           request.kind.kind in ['Pod', 'Job', 'Deployment']) ||
+          (request.operation == 'CREATE' && request.kind.kind == 'Pod' && has(object.metadata.ownerReferences) &&
+           object.metadata.ownerReferences.exists(r, has(r.controller) && r.controller && (
+             (r.apiVersion == 'batch/v1' && r.kind == 'Job' &&
+              request.userInfo.username == 'system:serviceaccount:kube-system:job-controller') ||
+             (r.apiVersion == 'apps/v1' && r.kind == 'ReplicaSet' &&
+              request.userInfo.username == 'system:serviceaccount:kube-system:replicaset-controller')))) ||
+          (request.operation == 'UPDATE' && request.kind.kind in ['Pod', 'Job', 'Deployment'] &&
+           request.userInfo.username in ['system:serviceaccount:kube-system:job-controller',
+             'system:serviceaccount:kube-system:replicaset-controller',
+             'system:serviceaccount:kube-system:deployment-controller',
+             'system:serviceaccount:kube-system:generic-garbage-collector']))
     - name: specImages
       expression: >-
         object.spec.containers.map(c, c.image) +
-        (has(object.spec.initContainers) ? object.spec.initContainers.map(c, c.image) : []) +
+        (has(object.spec.initContainers) ? object.spec.initContainers.filter(c,
+          !(variables.cnpgWrite && c.name == 'bootstrap-controller' && c.image in variables.cnpgImages)).map(c, c.image) : []) +
         (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers.map(c, c.image) : [])
     - name: matched
       expression: >-
@@ -187,10 +233,48 @@ spec:
     # The same allowlist as workbricks-c1-images above, entry for entry.
     - name: allowlist
       expression: "[]"
+    # ADR 0051, decision 3 (amended 2026-12-26): CloudNativePG's operator image, which the operator puts in every
+    # pod it makes as the initContainer `bootstrap-controller` (it copies the manager binary into the pod). Exact
+    # strings, by tag (R4: the tag and the operator's ServiceAccount are trust roots; follow-up (b) digest-pins
+    # OPERATOR_IMAGE_NAME with the next operator upgrade). A list, so an upgrade adds the new string first and
+    # removes the old one after (docs/runbooks/workbricks-cell.md).
+    - name: cnpgImages
+      expression: "['ghcr.io/cloudnative-pg/cloudnative-pg:1.30.1']"
+    # The writes whose `bootstrap-controller` may carry it, in workbricks-c1-data only, decided by the REQUESTER:
+    #   * the operator's ServiceAccount writing a Pod, Job or Deployment;
+    #   * the job-controller or the replicaset-controller CREATING a Pod with a controller ownerReference to a
+    #     batch/v1 Job or an apps/v1 ReplicaSet (kube-controller-manager runs each controller under its own
+    #     ServiceAccount, so the requester is the controller; the Job or Deployment above it passed this policy
+    #     as the operator's write, and nobody else's write of that init container is admitted). This policy never
+    #     sees a ReplicaSet: replicaset-guard.yaml admits one carrying that init container in workbricks-c1-data
+    #     only from the deployment-controller, which is what makes trusting the replicaset-controller's pods sound;
+    #   * an UPDATE of a Pod, Job or Deployment by the job, replicaset or deployment controller or the garbage
+    #     collector: the job-tracking finalizer's removal (a Job is Complete only after it), the Deployment's
+    #     revision annotation, an ownerReference change.
+    # Per container, never a PolicyException or a matchCondition keyed on the operator: that would also admit the
+    # images the operator copies from Cluster.spec.imageName and the Pooler template. Every other container of
+    # such a write, and this one under any other name or image, is checked as usual.
+    - name: cnpgWrite
+      expression: >-
+        request.namespace == 'workbricks-c1-data' && (
+          (request.userInfo.username == 'system:serviceaccount:cnpg-system:cnpg-operator-cloudnative-pg' &&
+           request.kind.kind in ['Pod', 'Job', 'Deployment']) ||
+          (request.operation == 'CREATE' && request.kind.kind == 'Pod' && has(object.metadata.ownerReferences) &&
+           object.metadata.ownerReferences.exists(r, has(r.controller) && r.controller && (
+             (r.apiVersion == 'batch/v1' && r.kind == 'Job' &&
+              request.userInfo.username == 'system:serviceaccount:kube-system:job-controller') ||
+             (r.apiVersion == 'apps/v1' && r.kind == 'ReplicaSet' &&
+              request.userInfo.username == 'system:serviceaccount:kube-system:replicaset-controller')))) ||
+          (request.operation == 'UPDATE' && request.kind.kind in ['Pod', 'Job', 'Deployment'] &&
+           request.userInfo.username in ['system:serviceaccount:kube-system:job-controller',
+             'system:serviceaccount:kube-system:replicaset-controller',
+             'system:serviceaccount:kube-system:deployment-controller',
+             'system:serviceaccount:kube-system:generic-garbage-collector']))
     - name: specImages
       expression: >-
         object.spec.containers.map(c, c.image) +
-        (has(object.spec.initContainers) ? object.spec.initContainers.map(c, c.image) : []) +
+        (has(object.spec.initContainers) ? object.spec.initContainers.filter(c,
+          !(variables.cnpgWrite && c.name == 'bootstrap-controller' && c.image in variables.cnpgImages)).map(c, c.image) : []) +
         (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers.map(c, c.image) : [])
     - name: matched
       expression: >-
