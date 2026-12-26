@@ -81,6 +81,13 @@ PROBE_LABEL = "edge-smoke"
 # chifor.me cookies. The owner accepted that for the LAN only (Workbricks decision 0073, the standard's accepted
 # risks); this refusal is its guard until a dedicated registrable domain with its public-suffix entry exists.
 COOKIELESS_DOMAINS = {"sandbox.chifor.me"}
+# The policy of every answer on an App host (a host at or under COOKIELESS_DOMAINS, app_host()) that has none of its
+# own, the edge's own answers included. Workbricks rule 12: worker-src resolves to 'none' on every answer there, or App
+# script could register a root-scoped service worker from a policy-less document of its origin through a sibling frame.
+APP_POLICY = "default-src 'none'"
+# The second policy field of every answer there, whatever policy it has: a browser enforces every field, so this
+# holds worker-src at 'none' under an upstream policy that would allow workers, and never loosens one.
+WORKER_POLICY = "worker-src 'none'"
 # A smoke path: an origin-form target with no spaces or quotes.
 SMOKE_PATH_RE = re.compile(r"^/[A-Za-z0-9._~!$&'()*+,;=:@%/?-]*$")
 # Names whose edge is the tunnel and nothing else (plans/2026-12-14-specpulse-hosted-signin.md, D7): their only
@@ -307,6 +314,14 @@ def validate(reg: dict) -> list[str]:
                 if h["exposure"] != "private" or h.get("publish") is not False:
                     errors.append(f"{where}: {host_fqdn} is under {domain}, so it must be private with publish: false "
                                   "(the Apps share chifor.me's registrable domain until they have one of their own)")
+                # the edge's own answers on an App host follow from its site (APP_POLICY on the error route, for every
+                # status): a site of App hosts only, never the catch-all or another zone's
+                if not (host_zone == domain or host_zone.endswith("." + domain)):
+                    errors.append(f"{where}: {host_fqdn} is under {domain}, so its zone must be too (a site of App "
+                                  "hosts only, whose own answers carry APP_POLICY)")
+                if "unavailable_page" in h:
+                    errors.append(f"{where}: {host_fqdn} is under {domain}, so it has no unavailable_page (its site's "
+                                  "error route answers every status with APP_POLICY)")
             if wildcard:
                 wildcards[host_fqdn] = name
                 # A wildcard serves every label in its place, so only the narrowest shape is allowed: the admin tier
@@ -547,6 +562,12 @@ def fqdn(reg: dict, name: str) -> str:
 def is_wildcard(reg: dict, name: str) -> bool:
     """A host whose name is a wildcard (`*` or `*.<labels>`): it serves every single label in that place."""
     return fqdn(reg, name).startswith("*.")
+
+
+def app_host(reg: dict, name: str) -> bool:
+    """A Workbricks App host: its name is at or under the apps domain (COOKIELESS_DOMAINS), whatever its zone."""
+    host = fqdn(reg, name)
+    return any(host == d or host.endswith("." + d) for d in COOKIELESS_DOMAINS)
 
 
 def probe_name(reg: dict, name: str) -> str:
@@ -813,11 +834,23 @@ def _availability(reg, names, listener, profile):
                         bypass = [*bypass, *cluster_tier(reg, profile)]
                     out.append("\t\tnot remote_ip " + " ".join(map(str, bypass)))
                 out.append("\t}")
-    # Caddy moves HTTP errors to debug once a server has error routes, even on fall-through.
-    # Preserve the original status in the filtered access log, without turning debug on.
-    out += ["\thandle_errors 502 503 504 {", "\t\troute {",
-            # Never log raw error text. It can contain a URL, query data or credentials.
-            "\t\t\tmap {err.message} {edge_failure} {",
+    out += ["\thandle_errors 502 503 504 {", "\t\troute {", *_error_log()]
+    for name in opted:
+        key = _ident(name)
+        out.append(f"\t\t\troute @h_{key} {{")
+        if reg["hosts"][name]["exposure"] == "public":
+            out += [f"\t\t\t\troute @marker_{key} {{", f"\t\t\t\t\timport planned_{key}", "\t\t\t\t}"]
+        out += [f"\t\t\t\timport outage_{key}", "\t\t\t}"]
+    out += ["\t\t}", "\t}"]
+    return out
+
+
+def _error_log():
+    """The first handlers of an error route (indent 3). Caddy moves HTTP errors to debug once a server has error
+    routes, even on fall-through: keep the original status, its cause and its target in the filtered access log,
+    without turning debug on."""
+    # Never log raw error text. It can contain a URL, query data or credentials.
+    return ["\t\t\tmap {err.message} {edge_failure} {",
             "\t\t\t\t~(?i)lookup|no.such.host|server.misbehaving dns",
             "\t\t\t\t~(?i)connection.refused refused",
             "\t\t\t\t~(?i)timeout|timed.out|deadline.exceeded timeout",
@@ -829,14 +862,22 @@ def _availability(reg, names, listener, profile):
             "\t\t\tlog_append upstream_error {err.status_code}",
             "\t\t\tlog_append upstream_cause {edge_failure}",
             "\t\t\tlog_append upstream_target {http.reverse_proxy.upstream.hostport}"]
-    for name in opted:
-        key = _ident(name)
-        out.append(f"\t\t\troute @h_{key} {{")
-        if reg["hosts"][name]["exposure"] == "public":
-            out += [f"\t\t\t\troute @marker_{key} {{", f"\t\t\t\t\timport planned_{key}", "\t\t\t\t}"]
-        out += [f"\t\t\t\timport outage_{key}", "\t\t\t}"]
-    out += ["\t\t}", "\t}"]
-    return out
+
+
+def _own_policies(indent, matcher=""):
+    """An answer the edge writes itself on an App host (rule 12): the default policy, set, and WORKER_POLICY added as a
+    second field. Immediate ops, in this order: the set would drop an earlier add."""
+    m = f"{matcher} " if matcher else ""
+    return [f'{indent}header {m}Content-Security-Policy "{APP_POLICY}"',
+            f'{indent}header {m}+Content-Security-Policy "{WORKER_POLICY}"']
+
+
+def _app_errors():
+    """The error route of a site of App hosts, for every status: a failed request (reverse_proxy's 502, 503 or 504)
+    leaves through here, past every header op of the host's route, so this sets both policy fields again (rule 12)
+    and drops Server, answering the error's own status with that status as the body."""
+    return ["\thandle_errors {", "\t\troute {", *_error_log(), "\t\t\theader -Server", *_own_policies("\t\t\t"),
+            '\t\t\trespond "{err.status_code}"', "\t\t}", "\t}"]
 
 
 def _answers(reg):
@@ -890,6 +931,18 @@ def _host_body(reg, name, listener, profile):
     if b.get("strip_cookies"):
         add("\t\t\t\theader -Set-Cookie")
         add("\t\t\t\theader -Clear-Site-Data")
+    # 0c. an App host: every answer leaves with a policy and worker-src 'none' (rule 12). Both deferred, so they cover
+    #     the 403 below and the router's answers: `?` sets the default only on an answer that has none, so the
+    #     router's own policy is kept, and `+` adds WORKER_POLICY beside whichever it has. The add comes first: the
+    #     last deferred op wraps the answer innermost and runs first, so the `?` still sees an answer without a
+    #     policy; and in one block the `?` would make the add conditional too. A failed request skips both: the
+    #     site's error route (_app_errors) sets them there
+    if app_host(reg, name):
+        add("\t\t\t\theader {")
+        add(f'\t\t\t\t\t+Content-Security-Policy "{WORKER_POLICY}"')
+        add("\t\t\t\t\tdefer")
+        add("\t\t\t\t}")
+        add(f'\t\t\t\theader ?Content-Security-Policy "{APP_POLICY}"')
     # 1. who may reach the host at all on this listener: admin surfaces (private hosts, Access-gated
     #    hosts still in the tunnel) the admin tier; other tunnel-mode hosts the LAN tier
     if listener == "direct" and (mode == "private" or (mode == "tunnel" and h["access_gated"])):
@@ -969,8 +1022,13 @@ def _direct_site(reg, address, pair, names, lan, admin, profile):
     `names`."""
     o = [f"{address} {{", f"\ttls {pair[0]} {pair[1]}", "\timport edge_log"]
     cluster = cluster_tier(reg, profile) if any(reg["hosts"][n].get("cluster_access") for n in names) else None
+    apps = [n for n in names if app_host(reg, n)]
+    if apps and apps != names:  # validate() keeps App hosts in zones of their own
+        raise RegistryError(f"the site {address} mixes App hosts {apps} with others: its error route is the Apps'")
     o.extend(_site_matchers(reg, names, lan, admin, cluster))
     o.extend(_availability(reg, names, "direct", profile))
+    if apps:
+        o.extend(_app_errors())
     o.append("\troute {")
     for hdr in STRIP_ALWAYS + STRIP_DIRECT:
         o.append(f"\t\trequest_header -{hdr}")
@@ -979,7 +1037,9 @@ def _direct_site(reg, address, pair, names, lan, admin, profile):
         o.append(f"\t\thandle @h_{_ident(name)} {{")
         o.extend(_host_body(reg, name, "direct", profile))
         o.append("\t\t}")
-    o += ["\t\thandle {", "\t\t\trespond 404", "\t\t}", "\t}", "}", ""]
+    # a name the site does not serve: on the catch-all, also every App host's name until its zone's pair is active, and
+    # every other name at or under the apps domain
+    o += ["\t\thandle {", *_own_policies("\t\t\t"), "\t\t\trespond 404", "\t\t}", "\t}", "}", ""]
     return o
 
 
@@ -1029,6 +1089,10 @@ def render(reg: dict, profile: dict | None = None) -> str:
     w("\t\t\tread_header 10s")
     w("\t\t\tidle 5m")
     w("\t\t}")
+    # Known gap (Workbricks rule 12 and decision 0012): Go answers a head over this cap with its own 431, written before
+    # any handler, so an App host's 431 has no policy, and decision 0012 wants 1 MiB in front of the Apps. A server
+    # option, read before the Host: every :8443 site shares it, and Authelia's buffers are sized to it
+    # (test_authelia_server_buffers.py). Raising it is a follow-up.
     w("\t\tmax_header_size 64KB")
     w("\t}")
     w("\tservers :8080 {")
@@ -1147,7 +1211,12 @@ def render(reg: dict, profile: dict | None = None) -> str:
     w("\timport edge_log")
     o.extend(_peer_matchers(lan, admin))
     w("\t@unknown_host not host " + " ".join(fqdn(reg, n) for n in names))
+    # every name at or under the apps domain (app_host(): its base and any depth, as the :8443 fallbacks cover them;
+    # Caddy's host matcher takes one label per `*`), in any case, with or without the root's dot
+    domains = "|".join(re.escape(d) for d in sorted(COOKIELESS_DOMAINS))
+    w(f"\t@app_hosts vars_regexp {{http.request.host}} `(?i)^(.+\\.)?({domains})\\.?$`")
     w("\troute {")
+    o.extend(_own_policies("\t\t", "@app_hosts"))  # an App host's 404, 403 and 308 carry both too (rule 12)
     w("\t\trespond @unknown_host 404")
     w("\t\trespond @not_lan 403")
     w("\t\tredir https://{host}{uri} 308")
