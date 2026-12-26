@@ -47,9 +47,13 @@ OPENBAO_PORT = 30820
 OPENBAO_IPS = ("192.168.0.41", "192.168.0.42", "192.168.0.43")
 OPENBAO_CA = ROOT / "ansible" / "roles" / "openbao_agent" / "files" / "ailab-root-ca.crt"
 
-# What the check expects the token to be refused (403). The write is a check-and-set create (cas=0) and is only sent
-# once the read has shown that the document exists, so even a token that could write would change nothing.
-WRITE_PROBE = {"options": {"cas": 0}, "data": {"probe": "x"}}
+# What the check expects the token to be refused (403). Neither probe that is not a read can change anything, even
+# where a drifted policy allows it, as test-home-net-unifi-provision.sh shows against a real server: the write's
+# check-and-set version is one no document reaches (KV v2 writes only at the current version, 0 for no document, so
+# cas=0 would create a document removed after the read), and OpenBao answers 400 to a check-and-set mismatch; and
+# the check sends these only with a batch token (check()'s gate), and OpenBao refuses any token creation by a batch
+# token (400).
+WRITE_PROBE = {"options": {"cas": 2 ** 53 - 1}, "data": {"probe": "x"}}
 DENIED = (
     ("GET", "af/data/estate/proxmox", None),
     ("GET", "af/data/estate/wifi", None),
@@ -95,12 +99,21 @@ def mint_jwt(audience: str | None = AUDIENCE) -> str:
     return jwt
 
 
+def _tls_context() -> ssl.SSLContext:
+    """A context that trusts the ailab root CA alone and checks the name. A CA file that is missing or does not load
+    is an UnifiKeyError, so gateway.py goes on to the SOPS seeds; verification is never relaxed instead."""
+    try:
+        return ssl.create_default_context(cafile=str(OPENBAO_CA))
+    except (OSError, ValueError) as e:  # ssl.SSLError is an OSError
+        raise UnifiKeyError(f"the ailab root CA {OPENBAO_CA} does not load: {type(e).__name__}") from None
+
+
 class _PinnedHTTPS(http.client.HTTPSConnection):
-    """An HTTPS connection to one control-plane IP that verifies the certificate for OPENBAO_NAME."""
+    """An HTTPS connection to one control-plane IP that verifies the certificate for OPENBAO_NAME. Building one
+    raises UnifiKeyError if the CA does not load."""
 
     def __init__(self, ip: str):
-        super().__init__(OPENBAO_NAME, OPENBAO_PORT, timeout=30,
-                         context=ssl.create_default_context(cafile=str(OPENBAO_CA)))
+        super().__init__(OPENBAO_NAME, OPENBAO_PORT, timeout=30, context=_tls_context())
         self._ip = ip
 
     def connect(self):
@@ -111,7 +124,7 @@ class _PinnedHTTPS(http.client.HTTPSConnection):
 def openbao_ip() -> str:
     """The first control-plane IP whose NodePort completes a verified TLS handshake."""
     for ip in OPENBAO_IPS:
-        c = _PinnedHTTPS(ip)
+        c = _PinnedHTTPS(ip)  # a CA that does not load is an UnifiKeyError here: no IP could verify without it
         try:
             c.connect()
             return ip
@@ -124,7 +137,8 @@ def openbao_ip() -> str:
 
 
 def request(ip: str, method: str, path: str, token: str | None = None, body=None):
-    """(HTTP status, JSON payload or None) of one OpenBao API call. A transport failure is an UnifiKeyError."""
+    """(HTTP status, JSON payload or None) of one OpenBao API call. A transport failure (the CA, the connection, TLS
+    or the HTTP exchange) is an UnifiKeyError."""
     headers = {"Accept": "application/json"}
     if token:
         headers["X-Vault-Token"] = token
@@ -132,15 +146,17 @@ def request(ip: str, method: str, path: str, token: str | None = None, body=None
     if body is not None:
         data = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
-    c = _PinnedHTTPS(ip)
+    c = None
     try:
+        c = _PinnedHTTPS(ip)
         c.request(method, "/v1/" + path, body=data, headers=headers)
         r = c.getresponse()
         status, raw = r.status, r.read()
-    except OSError as e:
+    except (OSError, http.client.HTTPException) as e:  # IncompleteRead, BadStatusLine, LineTooLong, ...
         raise UnifiKeyError(f"OpenBao {method} {path}: {type(e).__name__}") from None
     finally:
-        c.close()
+        if c is not None:
+            c.close()
     try:
         return status, (json.loads(raw) if raw else None)
     except ValueError:
@@ -159,6 +175,24 @@ def _document(payload):
     return inner if isinstance(inner, dict) else None
 
 
+def _key(document) -> str | None:
+    """The document's api_token, stripped, if it is a string that is not empty once stripped; else None. read_key()
+    and check() both take the key by this rule, so a check that passes means that fetch() works."""
+    value = document.get(FIELD) if isinstance(document, dict) else None
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _shape(document: dict) -> str:
+    """What check() prints about the field: the key's length, or why it is no key. Never the value."""
+    if FIELD not in document:
+        return "absent"
+    key = _key(document)
+    if key is not None:
+        return f"{len(key)} characters"
+    value = document[FIELD]
+    return "empty" if isinstance(value, str) else f"not a string ({type(value).__name__})"
+
+
 def login(ip: str, jwt: str) -> dict:
     """The `auth` block of a kubernetes-auth login as ROLE."""
     status, payload = request(ip, "POST", "auth/kubernetes/login", body={"role": ROLE, "jwt": jwt})
@@ -173,10 +207,10 @@ def read_key(ip: str, token: str) -> str:
     document = _document(payload)
     if status != 200 or document is None:
         raise UnifiKeyError(f"GET {SECRET_PATH} answered {status}: {_errors(payload)}")
-    value = document.get(FIELD)
-    if not isinstance(value, str) or not value.strip():
+    value = _key(document)
+    if value is None:
         raise UnifiKeyError(f"{SECRET_PATH} has no {FIELD}; its fields: {sorted(document)}")
-    return value.strip()
+    return value
 
 
 def fetch() -> str:
@@ -186,8 +220,35 @@ def fetch() -> str:
     return read_key(ip, login(ip, jwt)["client_token"])
 
 
+def _probe(ip: str, token: str, report, out):
+    """check()'s calls with the role's batch token: the read and the refusals; then a login with a token minted for
+    the API server's audience."""
+    status, payload = request(ip, "GET", SECRET_PATH, token=token)
+    document = _document(payload)
+    fields = sorted(document) if document is not None else None
+    report(status == 200 and fields == [FIELD] and _key(document) is not None,
+           f"GET {SECRET_PATH}: {status}, fields {fields}")
+    if document is not None:
+        print(f"     {FIELD}: {_shape(document)}", file=out)
+    for method, path, body in DENIED:
+        if body is WRITE_PROBE and document is None:
+            report(False, f"{method} {path}: not sent, because the document was not readable")
+            continue
+        got, _ = request(ip, method, path, token=token, body=body)
+        report(got == 403, f"{method} {path}: {got} (403 expected)")
+
+    status, payload = request(ip, "POST", "auth/kubernetes/login",
+                              body={"role": ROLE, "jwt": mint_jwt(audience=None)})
+    refused = 400 <= status < 500 and not (isinstance(payload, dict) and payload.get("auth"))
+    report(refused, f"login with a token for the API server's audience: {status} (refused expected)")
+
+
 def check(out=None) -> int:
-    """The post-merge verification of the scoped login, read-only. Prints names, lengths and statuses only."""
+    """The post-merge verification of the scoped login. Prints names, lengths and statuses only. Apart from the
+    login itself, it changes nothing: past the login it sends reads and probes that OpenBao refuses before acting
+    (DENIED), and only with the role's own token; a login that shows another kind of token (not a batch token with
+    POLICY alone, so one that might mint children) ends the check before any further call, and that token, which is
+    not revoked, stays valid until its TTL ends."""
     out = out or sys.stdout
     failed = []
 
@@ -201,33 +262,21 @@ def check(out=None) -> int:
         print(f"OpenBao: {ip}:{OPENBAO_PORT}, certificate verified for {OPENBAO_NAME}", file=out)
         auth = login(ip, mint_jwt())
         meta = auth.get("metadata") if isinstance(auth.get("metadata"), dict) else {}
-        report(auth.get("policies") == [POLICY] and auth.get("token_policies") == [POLICY],
-               f"login: policies {auth.get('policies')}, token_policies {auth.get('token_policies')}")
-        report(auth.get("token_type") == "batch", f"login: token type {auth.get('token_type')}")
+        scoped = auth.get("policies") == [POLICY] and auth.get("token_policies") == [POLICY]
+        batch = auth.get("token_type") == "batch"
+        report(scoped, f"login: policies {auth.get('policies')}, token_policies {auth.get('token_policies')}")
+        report(batch, f"login: token type {auth.get('token_type')}")
         report(auth.get("renewable") is False, f"login: renewable {auth.get('renewable')}")
         lease = auth.get("lease_duration")
         report(isinstance(lease, int) and 0 < lease <= TOKEN_TTL, f"login: lease {lease} s (at most {TOKEN_TTL})")
         identity = f"{meta.get('service_account_name')}@{meta.get('service_account_namespace')}"
         report(identity == f"{SERVICE_ACCOUNT}@{NAMESPACE}", f"login: identity {identity}")
-        token = auth["client_token"]
-
-        status, payload = request(ip, "GET", SECRET_PATH, token=token)
-        document = _document(payload)
-        fields = sorted(document) if document is not None else None
-        report(status == 200 and fields == [FIELD], f"GET {SECRET_PATH}: {status}, fields {fields}")
-        if document is not None and isinstance(document.get(FIELD), str):
-            print(f"     {FIELD}: {len(document[FIELD].strip())} characters", file=out)
-        for method, path, body in DENIED:
-            if body is WRITE_PROBE and document is None:
-                report(False, f"{method} {path}: not sent, because the document was not readable")
-                continue
-            got, _ = request(ip, method, path, token=token, body=body)
-            report(got == 403, f"{method} {path}: {got} (403 expected)")
-
-        status, payload = request(ip, "POST", "auth/kubernetes/login",
-                                  body={"role": ROLE, "jwt": mint_jwt(audience=None)})
-        refused = 400 <= status < 500 and not (isinstance(payload, dict) and payload.get("auth"))
-        report(refused, f"login with a token for the API server's audience: {status} (refused expected)")
+        if scoped and batch:
+            _probe(ip, auth["client_token"], report, out)
+        else:
+            print(f"     the token is not a batch token with {POLICY} alone, and such a token may be able to change "
+                  "things: the check stops here, nothing more is sent. The token this login minted is not revoked "
+                  "(that would be one more call) and stays valid until its TTL ends: tell the owner", file=out)
     except UnifiKeyError as e:
         report(False, str(e))
     print(f"check {'FAILED: ' + str(len(failed)) + ' failure(s)' if failed else 'passed'}", file=out)

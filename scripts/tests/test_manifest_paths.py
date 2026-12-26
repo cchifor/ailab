@@ -62,6 +62,9 @@ EXPECTED_LOCAL_PATHS = frozenset(
         "./kubernetes/apps/apps",
         # Optional session key delivery must not gate the shared apps reconciliation.
         "./kubernetes/apps/apps/llm-router/sessions",
+        # 2026-12-26 - the key that signs the forge's merges, out of `apps`, whose HelmRelease gitea waits for it
+        # (docs/runbooks/gitea-merge-signing.md). Added deliberately.
+        "./kubernetes/apps/apps/gitea/merge-key",
         "./kubernetes/apps/backup",
         "./kubernetes/apps/infrastructure/cert-manager-config",
         "./kubernetes/apps/databases",
@@ -149,9 +152,8 @@ EXPECTED_LOCAL_PATHS = frozenset(
         # 2026-12-25 - the nightly dump of its identity database, out of the identity layer so that nothing waits for
         # it. Added deliberately.
         "./kubernetes/apps/specpulse-hosted/identity-dump",
-        # 2026-12-26 - the key that signs the forge's merges, out of `apps`, whose HelmRelease gitea waits for it
-        # (docs/runbooks/gitea-merge-signing.md). Added deliberately.
-        "./kubernetes/apps/apps/gitea/merge-key",
+        # 2026-12-26 - one Job that deletes its old restore points, all but the newest two. It goes when it has run.
+        "./kubernetes/apps/specpulse-hosted/prune",
     }
 )
 
