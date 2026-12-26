@@ -1,0 +1,130 @@
+"""The step of .gitea/workflows/script-tests.yaml that runs every module of this directory, each in its own process.
+
+    python3 -m unittest scripts.tests.test_script_tests_workflow -v
+
+The step's own text is run here, with bash, in a small checkout with made-up modules. No network, no other program.
+"""
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import yaml
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+WORKFLOW = ROOT / ".gitea/workflows/script-tests.yaml"
+DOCUMENT = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+STEP = next(step["run"] for step in DOCUMENT["jobs"]["tests"]["steps"] if step.get("name") == "Script unit tests")
+CASE = "import os, pathlib, signal, time, unittest\n\n\nclass Case(unittest.TestCase):\n"
+GOOD = CASE + "    def test_one(self):\n        pass\n\n    def test_two(self):\n        pass\n"
+SKIPPED = CASE + "    @classmethod\n    def setUpClass(cls):\n        raise unittest.SkipTest('not here')\n\n    def test_one(self):\n        pass\n"
+NOTED = CASE + """    def test_one(self):
+        with open("order", "a") as order:
+            order.write("begin %s\\n" % pathlib.Path(__file__).stem)
+        with open("order", "a") as order:
+            order.write("end %s\\n" % pathlib.Path(__file__).stem)
+"""
+MEETS = CASE + """    def test_one(self):
+        pathlib.Path(pathlib.Path(__file__).stem).touch()
+        end = time.monotonic() + 60
+        while len(list(pathlib.Path().glob("test_meets_*"))) < 2:
+            self.assertLess(time.monotonic(), end, "no other module runs beside this one")
+            time.sleep(0.01)
+        self.assertEqual(len(pathlib.Path("order").read_text().splitlines()), LINES, "a module of `alone` had not ended")
+"""
+RED = {  # what a module does -> what its log must say of it
+    "fails": (CASE + "    def test_one(self):\n        self.fail('a made-up reason')\n", "a made-up reason"),
+    "cannot_be_imported": ("import there_is_no_such_module\n", "there_is_no_such_module"),
+    "is_killed": (CASE + "    def test_one(self):\n        os.kill(os.getpid(), signal.SIGKILL)\n", "test_one"),
+    "ends_the_process": (CASE + "    def test_one(self):\n        os._exit(0)\n", "test_one"),
+    "has_no_test": ("import unittest\n", "Ran 0 tests"),
+}
+
+
+def named(variable):
+    """The modules that the step names in one of its lists."""
+    return re.search(rf'(?m)^{variable}="([^"]+)"$', STEP)[1].split()
+
+
+class Names(unittest.TestCase):
+    def test_the_check_keeps_its_name(self):
+        """`script-tests / script unit tests`: whoever waits for a check of another name waits for ever."""
+        self.assertEqual(DOCUMENT["name"], "script-tests")
+        self.assertEqual({key: (job["name"], "strategy" in job) for key, job in DOCUMENT["jobs"].items()},
+                         {"tests": ("script unit tests", False)})
+
+    def test_every_name_in_a_list_is_a_module(self):
+        for variable in ("alone", "slow"):
+            for module in named(variable):
+                self.assertTrue((ROOT / f"scripts/tests/{module}.py").is_file(), f"{variable} names {module}")
+
+    def test_a_module_that_makes_files_in_the_checkout_runs_alone(self):
+        """Others list the checkout and walk through it: a file that goes away meanwhile fails them now and then."""
+        makes = re.compile(r"(?:TemporaryDirectory|NamedTemporaryFile|mkdtemp|mkstemp)\([^)]*\bdir=(?:str\()?(?:ROOT|REPO|HERE)\b")
+        found = {path.stem for path in (ROOT / "scripts/tests").glob("test_*.py") if makes.search(path.read_text(encoding="utf-8"))}
+        self.assertEqual(found, set(named("alone")))
+
+
+@unittest.skipIf(os.name == "nt" or not all(map(shutil.which, ("bash", "xargs", "awk"))), "needs bash, xargs and awk")
+class Step(unittest.TestCase):
+    def setUp(self):
+        self.checkout = pathlib.Path(tempfile.mkdtemp(prefix="script-tests-step-"))
+        self.addCleanup(shutil.rmtree, self.checkout, True)
+        (self.checkout / "scripts/tests").mkdir(parents=True)
+        (self.checkout / "bin").mkdir()
+        (self.checkout / "bin/python3").symlink_to(sys.executable)
+        (self.checkout / "tmp").mkdir()
+        for variable, text in (("alone", NOTED), ("slow", GOOD)):
+            for module in named(variable):
+                self.module(module, text)
+
+    def module(self, name, text):
+        (self.checkout / f"scripts/tests/{name}.py").write_text(text, encoding="utf-8")
+
+    def run_step(self):
+        env = {**os.environ, "PATH": f"{self.checkout / 'bin'}{os.pathsep}{os.environ['PATH']}", "TMPDIR": str(self.checkout / "tmp")}
+        done = subprocess.run(["bash", "-c", STEP], cwd=self.checkout, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True, timeout=120)
+        self.assertEqual(list((self.checkout / "tmp").iterdir()), [], "nothing is left behind")
+        return done.returncode, done.stdout
+
+    def test_every_module_runs_once_and_is_counted(self):
+        for number in range(8):
+            self.module(f"test_good_{number}", GOOD)
+        self.module("test_skipped", SKIPPED)
+        code, out = self.run_step()
+        self.assertEqual(code, 0, out)
+        modules = sorted(path.stem for path in (self.checkout / "scripts/tests").glob("test_*.py"))
+        self.assertEqual(sorted(re.findall(r"(?m)^ok (\S+) \d+s$", out)), modules, "one line for each, with its time")
+        tests = len(named("alone")) + 2 * len(named("slow")) + 2 * 8
+        self.assertEqual(out.splitlines()[-1], f"{tests} tests in {len(modules)} of {len(modules)} modules")
+
+    def test_a_module_without_a_good_end_makes_the_step_red_and_the_others_still_run(self):
+        self.module("test_zz_good", GOOD)
+        for name, (text, said) in RED.items():
+            with self.subTest(name):
+                self.module("test_red", text)
+                code, out = self.run_step()
+                self.assertEqual(code, 1, out)
+                self.assertRegex(out, r"(?m)^FAILED test_red \d+s$")
+                self.assertRegex(out, r"(?m)^ok test_zz_good \d+s$")
+                log = out.partition("\n=== FAILED.test_red\n")[2]
+                self.assertIn(said, log)
+                self.assertNotIn("\n=== ", log, "the log of what failed is the last one")
+                self.assertEqual(out.splitlines()[-1], "FAILED: test_red")
+
+    def test_nothing_runs_beside_a_module_that_makes_files_in_the_checkout(self):
+        for number in range(2):
+            self.module(f"test_meets_{number}", MEETS.replace("LINES", str(2 * len(named("alone")))))
+        code, out = self.run_step()
+        self.assertEqual(code, 0, out)
+        self.assertEqual((self.checkout / "order").read_text().splitlines(),
+                         [f"{what} {module}" for module in named("alone") for what in ("begin", "end")])
+
+
+if __name__ == "__main__":
+    unittest.main()

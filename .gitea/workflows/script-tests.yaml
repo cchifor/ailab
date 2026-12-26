@@ -1,4 +1,4 @@
-# The repo's Python script tests: every module under scripts/tests, in ONE process.
+# The repo's Python script tests: every module under scripts/tests, each in a process of its own.
 #
 # Moved here from broker-inventory.yaml on 2026-10-31 (plans/2026-10-31-retire-agentforge-plan.md, PR-0):
 # that workflow was the only one running this suite, and it goes away with AgentForge. Triggers: every
@@ -35,6 +35,8 @@ jobs:
     # Starvation must be loud, not a silent sweep-cancel.
     # Each complete automation flow exercises real lease timers for about five
     # minutes. Keep headroom for the proxy image pull and the remaining suite.
+    # A number to stay under, and no guard: act_runner 0.6.1 ends a job at its own runner.timeout (4h30m,
+    # ansible/roles/gitea_runner/defaults/main.yml), and in December 2026 this job was green after 28 to 48 minutes.
     timeout-minutes: 20
     steps:
       # Full history: test_tofu_controller.py reads the applier's module at the commit it is pinned to (ADR 0052),
@@ -62,7 +64,38 @@ jobs:
             exit 1
           fi
           "$PY" --version
-          "$PY" -m unittest discover -s scripts/tests -p "test_*.py" -v
+
+          # Side by side: one after the other, in one process, the modules took 31 to 45 minutes in December 2026, and
+          # three of them, `slow`, take five each and only wait. A runner has 8 processors and one job at a time.
+          # `alone` make files in this checkout, which others list and walk through: they run before them.
+          # A module that fails, is killed or has no test is red, and the others still run (test_script_tests_workflow.py).
+          alone="test_relay_candidate_journal test_relay_researcher_agent_pin"
+          slow="test_pi_owner_phase_a test_pi_owner_phase_b test_pi_owner_finalization"
+          logs=$(mktemp -d) rest="" red=0 modules=0 ended=0 tests=0
+          for file in $(ls -S scripts/tests/test_*.py); do  # the biggest first, so that none of them is the last to begin
+            module=$(basename "$file" .py) modules=$((modules + 1))
+            case " $alone $slow " in *" $module "*) ;; *) rest="$rest $module" ;; esac
+          done
+          one='end=FAILED
+            "$0" -m unittest discover -s scripts/tests -p "$2.py" -v >"$1/$2" 2>&1 &&
+              grep -qE "^(Ran [1-9]|OK \(skipped=)" "$1/$2" && end=ok
+            mv "$1/$2" "$1/$end.$2"
+            echo "$end $2 ${SECONDS}s"
+            [ "$end" = ok ]'
+          printf '%s\n' $alone | xargs -n 1 -P 1 bash -c "$one" "$PY" "$logs" || red=1
+          printf '%s\n' $slow $rest | xargs -n 1 -P 5 bash -c "$one" "$PY" "$logs" || red=1
+          for log in "$logs"/ok.* "$logs"/test_* "$logs"/FAILED.*; do  # what failed comes last, where a reader looks
+            [ -e "$log" ] || continue
+            printf '\n=== %s\n' "${log##*/}"
+            cat "$log"
+            case "$log" in "$logs"/test_*) ;; *) ended=$((ended + 1)) ;; esac
+            tests=$((tests + $(awk '/^Ran [0-9]+ tests? in /{n = $2} END {print n + 0}' "$log")))
+          done
+          printf '\n%s tests in %s of %s modules\n' "$tests" "$ended" "$modules"
+          [ "$ended" = "$modules" ] || red=1
+          (cd "$logs" && ls | sed -n 's/^FAILED\./FAILED: /p')
+          rm -r "$logs"
+          exit "$red"
 
       # The registry's zot config rendered under the REAL Ansible (ansible-core pinned to the operator's) must be
       # the same JSON as the plain-jinja2 render the unit tests above check (2026-12-01: a macro comparison that
