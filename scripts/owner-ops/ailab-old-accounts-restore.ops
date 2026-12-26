@@ -2,6 +2,9 @@
 # ailab-old-accounts-remove.ops, when something turns out to need it. One account per run, so that nobody restores all nine.
 #   scripts/gitea-owner-op.sh scripts/owner-ops/ailab-old-accounts-restore.ops --var ACCOUNT=<login>            # dry run
 #   the same with --execute
+# ACCOUNT is one of the nine the removal names. Any other name is refused before a token is minted: a typo that is somebody
+# else's login would give them write access.
+# allow: ACCOUNT=conductor-bot,af-reviewer,agentforge-bootstrap-bot,agentforge-reviewer-bot,impl-bot,ops-bot,planner-bot,reviewer-bot,tester-bot
 # Compare the read-out from before the removal first: an account whose entry was 1 (read) or 3 (admin) needs another body.
 # scopes: write:repository
 PUT /repos/cchifor/ailab/collaborators/${ACCOUNT} ailab-old-accounts-restore.json 204
