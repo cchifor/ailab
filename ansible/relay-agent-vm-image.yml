@@ -1,0 +1,22 @@
+---
+# DRAFT (relay VM-per-agent provider plan, stages S17a, S17b and D13). The Relay agent VM image
+# (roles/relay_agent_vm; docs/runbooks/relay-agent-vm-image.md).
+#
+# Explicit, like relay-agent-skill.yml: never imported by site.yml or a fleet converge. The only host it may
+# touch is a throwaway image BUILD machine, which the image build job (plan S18a) puts in the group
+# relay_agent_vm_image of its own inventory. That group is not in inventory/hosts.yml and must never be:
+# the role purges the SSH server, and it refuses a host that is in any other group.
+#
+# The build (scripts/relay-agent-vm-build-guest.sh) hands over ONE value with -e:
+#   relay_agent_vm_release_dir   what `scripts/relay_agent_guest_units.py unpack` made of the relay release that
+#                                ansible/relay-agent-vm-image-inputs.yml pins by its digest
+# The hub's CA is read here from the place where the site records it, in the same checkout.
+- name: Build the Relay agent VM image
+  hosts: relay_agent_vm_image
+  become: true
+  gather_facts: true
+  vars:
+    relay_agent_vm_site: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/../kubernetes/infra/relay-agent-identity/site.yaml') | from_yaml }}"
+    relay_agent_vm_hub_ca_source: "{{ playbook_dir }}/../{{ relay_agent_vm_site.hub.ca_file }}"
+  roles:
+    - role: relay_agent_vm

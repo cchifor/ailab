@@ -1,0 +1,10 @@
+---
+# Playwright's operating-system libraries, so that the browsers an agent fetches at run time (npx playwright
+# install; they land in the user's cache) start without root. The browsers themselves and the playwright npm
+# package are NOT in the image, as on a dev-worker (the manifest's `not_installed.playwright`).
+# The list is vars/main.yml's relay_agent_vm_playwright_packages -- read its UNVERIFIED note.
+- name: Install Playwright's operating-system libraries
+  ansible.builtin.apt:
+    name: "{{ relay_agent_vm_playwright_packages }}"
+    state: present
+    install_recommends: false

@@ -1,0 +1,13 @@
+# Managed by ansible (role: relay_agent_vm). Starts the parity probe when the probe Job of the cluster has
+# delivered a request through the guest agent (kubernetes/apps/relay-agent-jobs, `request_dir`). The Job writes
+# request.json last. A path watch, not a listener: nothing in the guest accepts a connection for this.
+[Unit]
+Description=Watch for a delivered Relay parity-probe request
+After=systemd-tmpfiles-setup.service
+
+[Path]
+PathExists={{ relay_agent_vm_probe_dir }}/request/request.json
+Unit=relay-agent-vm-probe.service
+
+[Install]
+WantedBy=multi-user.target
