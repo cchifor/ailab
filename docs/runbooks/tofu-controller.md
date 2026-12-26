@@ -30,11 +30,16 @@ Record the output of steps 2, 4 and 6 in the pull request of step 7. Put the `no
 of steps 3 and 5 when opening them: the review bots merge a clean, green one by themselves, and these two are a
 person's decision.
 
-**Preconditions of steps 3 and 5** (ADR 0052, conditions 6 and 10). While one of them is open, stop after step 2:
+**Preconditions of steps 3 and 5** (ADR 0052, conditions 6, 7 and 10). None of them is met yet. While one is open, stop after
+step 2. Green tests do not replace them:
 
-- **Owner approval:** the applier's paths are in `pr_reviewer_owner_approval_paths_by_repo`, **live on both reviewer
-  VMs**. Merged is not enough. Until then a bot can merge the unsuspend, the pin or the approval, and the label alone fails
-  open.
+- **Owner approval, an act of the owner:** the six entries of condition 6 are in `policy.json` on `main` of
+  `chifor/reviewer-coord` for `cchifor/ailab`, with the `epoch` unchanged, and both readers report the new digest
+  (`dev-workers.md`, "Protected files and the reviewer policy"). The role variable in this repository (#2711) does not
+  count: the packaged reviewers do not read it. Until then a bot can merge the unsuspend, the pin or the approval, and the
+  label alone fails open.
+- **The admission rule on Terraform objects** (condition 7) is on `main`, in the controller unit. Flux applies that unit and
+  waits for it before the proof unit.
 - **The provision script has passed against a real OpenBao:** a test on `main` runs it under the Job's image against a
   `bao server -dev`. Step 3 is its first run with the breakglass root token, and it generates a passphrase that nothing
   can replace. Step 5 changes the script.
@@ -59,7 +64,7 @@ curl -sSI -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
   $M/charts/tofu-controller/manifests/sha256:d18189aa9ef11d5134eb9198bbb350856d53e78eb23193e57de96aeab2d8795d
 ```
 
-**3. Turn it on (a reviewed pull request, once both preconditions hold).** In one change:
+**3. Turn it on (a reviewed pull request, once all three preconditions hold).** In one change:
 
 - `suspend: false` in `clusters/ai/tofu-controller.yaml` and in `clusters/ai/tofu-controller-proof.yaml`;
 - `ref.commit` in `tofu-controller-proof/source.yaml`: the full id of a commit on `main` that contains the module, for
@@ -110,7 +115,7 @@ type: kubernetes.io/service-account-token
 EOF
 ```
 
-**5. Approve (a reviewed pull request, once both preconditions hold).** In one change:
+**5. Approve (a reviewed pull request, once all three preconditions hold).** In one change:
 
 - `approvePlan` in `tofu-controller-proof/terraform.yaml`: exactly that id;
 - `MAY_GENERATE=no` in `tofu-controller-proof/openbao-provision-job.yaml`. It stays `no` from here on: a state that

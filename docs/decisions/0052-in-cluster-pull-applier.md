@@ -45,10 +45,19 @@ terranetes-controller, the Argo CD Terraform controller (needs Argo CD), Terraku
 fetches through the Flux sources the cluster already trusts. If it stops being maintained, the fallback is our own
 Job, not another operator: the modules, the encrypted states and the approval commits carry over.
 
-`scripts/tests/test_tofu_controller.py` pins each condition. It reads files, and Flux applies what it builds from them, so
-the files are a closed set: every file, object and field that Flux applies is listed there. A kustomize or Flux patch,
-values from elsewhere, an annotation that keeps an object out of the cluster, a new kind or a second document fails.
-`manifests.yaml` also builds both units and compares them with what the tests read.
+`scripts/tests/test_tofu_controller.py` pins each condition.
+
+- **Inside the two units** the files are a closed set, because the tests read files and Flux applies what it builds from
+  them. Every file, object and field that Flux applies is listed there. A kustomize or Flux patch, values from elsewhere, an
+  annotation that keeps an object out of the cluster, a new kind or a second document fails. `manifests.yaml` also builds
+  both units and compares them with what the tests read.
+- **Outside them** the test parses every YAML and JSON file of the repository, whatever its name or directory. None may name
+  the applier, hold a Flux unit over its paths, give a right to a group that its accounts are in, or open the network for
+  its pods.
+- **The tests are a tripwire, not the control.** They run from the pull request's own copy, and they see only what the
+  files here say ("What the tests cannot see", below). **The controls before any unsuspend are conditions 6 and 7 below:**
+  the reviewers' policy, which makes the owner approve these paths, and the admission rule on Terraform objects. Neither is
+  in place yet.
 
 1. **It has no authority outside its two namespaces.**
    - The chart's default RBAC lets the controller create, update and delete Secrets, ConfigMaps and Pods in every
@@ -133,9 +142,30 @@ Merging this change starts nothing: both Flux units ship suspended. The runbook 
 - **The readable plan is plain text** in a ConfigMap. OpenTofu hides values marked sensitive in the `human` form. The
   `json` form does not, so it is not to be used.
 
+## What the tests cannot see
+
+These ways past `test_tofu_controller.py` are known and accepted, because it is not the control. A right that the runner's
+account gets in one of these ways serves module code only, and that is what `main` had at the pin.
+
+- **The tests themselves.** A pull request can change them together with what they hold. Condition 6 covers the file.
+- **What comes from elsewhere.** Flux also applies directories of other repositories (`platform`, `trueswarm-admin` and more),
+  and charts from registries. Any of them can hold an object that names this applier. **Conditions 6 and 7 do not stop that
+  either:** most of these units run as the same Flux account that condition 7 lets through. It would refuse `auto` from
+  there, but not the exact id of a plan. What stands against it is the review in those repositories.
+- **A name that is put together later.** Helm templates and chart values, values kept in an encrypted Secret, Flux's
+  `postBuild`, a kustomize `namePrefix` or `replacements`, a script that a Job runs.
+- **An object that reaches the applier without naming it.** The test knows two: a binding to `system:serviceaccounts` or
+  `system:authenticated`, and a cluster-wide Cilium policy that is not bound to other namespaces. It does not know a Kyverno
+  policy or a webhook that matches everything, a selector on namespaces, or a wildcard in a name.
+- **What an account can do already.** Whoever holds `cluster-admin` needs no file at all (condition 7).
+- **Files that are no YAML.** Outside `kubernetes/` they are not read. Inside, and in three Helm templates of the `helmtest`
+  smoke chart, the names are searched as text, line by line. No kustomization may build from any of these.
+- **A checkout that differs from the commit.** The tests read the checked-out files. A git attribute that converts a file on
+  checkout would show them something else than Flux gets.
+
 ## Before the first workspace that holds a credential
 
-This change installs none. Each of these is a condition for one. Conditions 6 and 10 are also preconditions of the proof
+This change installs none. Each of these is a condition for one. Conditions 6, 7 and 10 are also preconditions of the proof
 (runbook, steps 3 and 5):
 
 1. The proof has passed on the cluster, and its evidence is recorded in the runbook. The Roles and the admission rule
@@ -151,17 +181,31 @@ This change installs none. Each of these is a condition for one. Conditions 6 an
    set anew. `MAY_GENERATE` is `no`; a nightly raft snapshot taken after the passphrase was generated is verified
    off-site (`docs/runbooks/openbao-recovery.md`, "Raft snapshot"); and the owner has test-opened the escrow which that
    snapshot is encrypted to (`docs/runbooks/owner-escrow.md`).
-6. **An approval, an unsuspend and a change of the pin need the owner.** No path of the applier is in
-   `pr_reviewer_owner_approval_paths_by_repo` (`ansible/roles/pr_reviewer/defaults/main.yml`), so a bot could merge any of
-   them, and the `no-automerge` label fails open. The list needs both Flux units, both manifest trees, the module and the
-   tests that hold them (#2711). The condition is met when it is **live on both reviewer VMs**, not when it is merged.
-   Left out on purpose: the shared CI workflows, which would put the owner into everybody's pull requests. **Open, for
-   the owner:** `kubernetes/apps/clusters/ai/flux-system/`. A change there can alter what Flux applies here, but the entry
-   would gate every change of Flux's own sync, for the whole estate. Recommended, because those files change rarely.
-7. **Only Flux may write what decides an apply.** A ValidatingAdmissionPolicy on `terraforms` in the workspace namespace:
-   only `system:serviceaccount:flux-system:kustomize-controller` may create one or change its `approvePlan`, `path`,
-   `sourceRef` or `runnerPodTemplate`, and `approvePlan` must match `^(|plan-main-[0-9a-f]{10})$`. The reason is
-   `dsh-k8s-admin`, the agent identity with `cluster-admin`: today a single `kubectl patch` by an agent approves a plan.
+6. **An approval, an unsuspend and a change of the pin need the owner. NOT met yet.** Until it is, a bot can merge any of
+   them, and the `no-automerge` label fails open.
+   - **Where the rule lives:** the reviewers run in packaged mode (reviewer 0.3.5). They take the paths that need the owner
+     from `owner_approval_paths_by_repo` in `policy.json`, on `main` of `chifor/reviewer-coord`, and read that file again
+     before every merge. The role variable `pr_reviewer_owner_approval_paths_by_repo`, which has the paths since #2711, only
+     feeds the `config.json` of the legacy reviewer. Neither that merge nor a converge of the reviewer VMs changes anything
+     here.
+   - **What meets it is an act of the owner:** these six entries join the ones that `policy.json` has for `cchifor/ailab`, the
+     `epoch` stays the same, and both readers report the new digest (`docs/runbooks/dev-workers.md`, "Protected files and
+     the reviewer policy"):
+
+     ```json
+     "kubernetes/apps/tofu-controller/", "kubernetes/apps/tofu-controller-proof/",
+     "kubernetes/apps/clusters/ai/tofu-controller.yaml", "kubernetes/apps/clusters/ai/tofu-controller-proof.yaml",
+     "kubernetes/infra/tofu-controller-proof/", "scripts/tests/test_tofu_controller.py"
+     ```
+
+   - Left out on purpose: the shared CI workflows, which would put the owner into everybody's pull requests. **Open, for
+     the owner:** `kubernetes/apps/clusters/ai/flux-system/`. A change there can alter what Flux applies here, but the entry
+     would gate every change of Flux's own sync, for the whole estate. Recommended, because those files change rarely.
+7. **Only Flux may write what decides an apply. NOT met yet:** no such rule exists. It holds whoever merges, so it comes
+   before the proof is unsuspended. A ValidatingAdmissionPolicy on `terraforms` in the workspace namespace: only
+   `system:serviceaccount:flux-system:kustomize-controller` may create one or change its `approvePlan`, `path`, `sourceRef`
+   or `runnerPodTemplate`, and `approvePlan` must match `^(|plan-main-[0-9a-f]{10})$`. The reason is `dsh-k8s-admin`, the
+   agent identity with `cluster-admin`: today a single `kubectl patch` by an agent approves a plan.
    The rule does not make that identity harmless. Whoever holds `cluster-admin` can still delete the policy or act as
    Flux, but no longer by one patch of one field.
 8. **The source is verified.** The pin and the approval come through `main` of the public mirror, which nothing
