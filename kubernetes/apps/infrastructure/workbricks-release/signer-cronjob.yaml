@@ -84,6 +84,9 @@ spec:
                 - { name: FORGE_URL, value: "http://gitea-http.gitea.svc.cluster.local:3000" }
                 - { name: FORGE_TOKEN_FILE, value: /secrets/forge/token }
                 - { name: REGISTRY_PASSWORD_FILE, value: /secrets/registry/password }
+                # The registry publish_image.py `sign` signs for (required since Workbricks P1); signer.py refuses a
+                # value other than its own PUBLISH_REGISTRY, the parent of the repositories it checks.
+                - { name: PUBLISH_REGISTRY, value: registry.chifor.me/workbricks }
                 - { name: VAULT_ADDR, value: "https://openbao.openbao.svc:8200" }
                 - { name: VAULT_CACERT, value: /openbao-ca/ca.crt }
                 - { name: VAULT_JWT_FILE, value: /var/run/openbao/token }

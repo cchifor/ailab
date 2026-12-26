@@ -593,6 +593,9 @@ class Signing(unittest.TestCase):
             self.assertEqual(argv[1:7], ["-I", "-c", signer.LAUNCH, "/w/publish_image.py", "sign", f"{repo}@{digest}"])
             self.assertEqual(argv[8:], [SHA, f"run={RUN}", "ref=refs/heads/main"])
             self.assertEqual((env["VAULT_TOKEN"], env["PUBLISH_TRANSIT_KEY"]), ("s.tok", "workbricks-c1-image"))
+            # P1's `sign` exits 2 without PUBLISH_REGISTRY and refuses a repository not directly under it.
+            self.assertEqual(env["PUBLISH_REGISTRY"], "registry.chifor.me/workbricks")
+            self.assertEqual(repo.rpartition("/")[0], env["PUBLISH_REGISTRY"])
         self.assertEqual(vault.calls[-1], ("POST", "auth/token/revoke-self"))
         self.assertEqual(vault.token, "")
 
@@ -775,6 +778,13 @@ class Manifests(unittest.TestCase):
         env = {e["name"]: e["value"] for e in self.pod["containers"][0]["env"]}
         self.assertEqual((env["FORGE_URL"], env["VAULT_ADDR"]),
                          ("http://gitea-http.gitea.svc.cluster.local:3000", "https://openbao.openbao.svc:8200"))
+
+    def test_the_cronjob_names_the_registry_the_signer_signs_for(self):
+        """PUBLISH_REGISTRY (P1's `sign` requires it): the CronJob's value is signer.py's, the parent of every
+        repository it checks; signer.py refuses a run whose environment names another."""
+        env = {e["name"]: e.get("value") for e in self.pod["containers"][0]["env"]}
+        self.assertEqual(env["PUBLISH_REGISTRY"], signer.PUBLISH_REGISTRY)
+        self.assertEqual({r.rpartition("/")[0] for r in signer.REPOSITORIES}, {signer.PUBLISH_REGISTRY})
 
     def test_every_secret_the_signer_mounts_is_one_the_credentials_unit_makes(self):
         """Each secret volume names a Secret the credentials unit produces, and each key the pod reads is one that
@@ -1563,6 +1573,32 @@ class Main(unittest.TestCase):
                         contextlib.redirect_stdout(io.StringIO()) as out:
                     code = signer.main()
                 self.assertEqual((code, json.loads(out.getvalue())["refused"]), (want, refused))
+
+    def test_a_run_whose_publish_registry_is_not_the_signers_fetches_and_signs_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "token").write_text("t")
+            base = {"HOME": tmp, "SIGNER_KEYS": str(RELEASE / "keys"), "FORGE_URL": "http://forge.invalid",
+                    "FORGE_TOKEN_FILE": str(Path(tmp) / "token")}
+            for value in (None, "registry.chifor.me", "registry.chifor.me/workbricks/sandbox", "evil.example/workbricks"):
+                env = base if value is None else {**base, "PUBLISH_REGISTRY": value}
+
+                def drive(forge, report, cosign, key_paths, sign_run, **kw):
+                    try:
+                        sign_run({"run": RUN, "commit": SHA}, [])
+                    except signer.Refused as e:
+                        report["refused"].append({"run": RUN, "why": str(e)})
+
+                def fetched(*a, **kw):
+                    raise AssertionError("the pinned code was fetched")
+                with self.subTest(value=value), unittest.mock.patch.dict(os.environ, env, clear=True), \
+                        unittest.mock.patch.object(signer, "Forge", lambda base, token: None), \
+                        unittest.mock.patch.object(signer, "fetch_pinned", fetched), \
+                        unittest.mock.patch.object(signer, "sign_backlog", drive), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    code = signer.main()
+                (refusal,) = json.loads(out.getvalue())["refused"]
+                self.assertEqual(code, 1)
+                self.assertIn("PUBLISH_REGISTRY is", refusal["why"])
 
 
 if __name__ == "__main__":

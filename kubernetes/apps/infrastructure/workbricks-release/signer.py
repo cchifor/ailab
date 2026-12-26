@@ -52,8 +52,11 @@ WORKBRICKS = "cchifor/workbricks"
 WORKFLOW_PATH = "release.yml@refs/heads/main"
 BUILD_JOB = "build"
 REGISTRY = "registry.chifor.me"
+# The registry publish_image.py signs for (its PUBLISH_REGISTRY, required by P1's `sign`): it refuses a repository
+# that is not directly under it. The CronJob names it too (PUBLISH_REGISTRY in its env); a run refuses a mismatch.
+PUBLISH_REGISTRY = f"{REGISTRY}/workbricks"
 UNITS = ("sandbox", "sandbox-router")
-REPOSITORIES = tuple(f"{REGISTRY}/workbricks/{unit}" for unit in UNITS)
+REPOSITORIES = tuple(f"{PUBLISH_REGISTRY}/{unit}" for unit in UNITS)
 # Review bots by ACCOUNT ID (a re-created account with the same name is not the reviewer), as Relay's signer.
 BOTS = {47: "reviewer-claude", 48: "reviewer-codex"}
 MERGERS = {**BOTS, 3: "chifor"}
@@ -595,7 +598,8 @@ def sign_plan(plan: dict, unsigned: list, vault: Vault, jwt: str, pinned: dict, 
                 reference = f"{repo}@{digest}"
                 p = run(pinned_argv(publish_image, "sign", reference, str(path), plan["commit"], f"run={plan['run']}",
                                     "ref=refs/heads/main"),
-                        env={**env, "VAULT_TOKEN": vault.token, "PUBLISH_TRANSIT_KEY": TRANSIT_KEY},
+                        env={**env, "VAULT_TOKEN": vault.token, "PUBLISH_TRANSIT_KEY": TRANSIT_KEY,
+                             "PUBLISH_REGISTRY": PUBLISH_REGISTRY},
                         capture_output=True, timeout=BUDGET.timeout(SIGN_TIMEOUT))
                 sys.stderr.write(p.stderr.decode("utf-8", "replace"))
                 require(p.returncode == 0 and p.stdout.decode("utf-8", "replace").strip() == reference,
@@ -678,6 +682,9 @@ def main() -> int:
         forge = Forge(e["FORGE_URL"], Path(e["FORGE_TOKEN_FILE"]).read_text(encoding="utf-8").strip())
 
         def sign_run(plan: dict, unsigned: list) -> list:
+            require(e.get("PUBLISH_REGISTRY") == PUBLISH_REGISTRY,
+                    f"PUBLISH_REGISTRY is {e.get('PUBLISH_REGISTRY')!r}, not {PUBLISH_REGISTRY}, the registry whose "
+                    "units this signer checks")
             publish_image = fetch_pinned(forge, home / "workbricks")
             password = Path(e["REGISTRY_PASSWORD_FILE"]).read_text(encoding="utf-8").strip()
             env = {"PATH": f"{Path(cosign).parent}:/usr/local/bin:/usr/bin:/bin", "HOME": str(home), "TMPDIR": str(home),
