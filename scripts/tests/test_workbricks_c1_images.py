@@ -536,6 +536,7 @@ class CaseList(unittest.TestCase):
         # there), and refused by the [digest] rule in the other cell namespaces: as the reconciler's Deployment, an
         # admin's Pod and an ephemeral container. The database's repository by its tag alone, or by another digest, is
         # refused everywhere. The roles are entries of ALLOWLIST, so a removed entry fails here, not in the live Jobs.
+        # The Pod case is the admin's: the reconciler may not create Pods (RBAC refuses it before admission).
         live = json.loads((TREE / "live-images.json").read_text(encoding="utf-8"))
         by = {c["id"]: c for c in self.cases}
         entries = ["allowlisted-database", "allowlisted-pooler", "allowlisted-store"]
