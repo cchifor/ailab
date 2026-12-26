@@ -29,6 +29,7 @@ copied into inputs.yaml or the pin table.
 import ast
 import contextlib
 import copy
+import functools
 import importlib.util
 import io
 import ipaddress
@@ -92,9 +93,14 @@ FIXTURE_INPUTS = {
 }
 
 
+# Read once and parsed once: the tests below compile several hundred models.
+committed_table = functools.lru_cache(maxsize=None)(lambda: pins.load(complete=False))
+ip_network = functools.lru_cache(maxsize=None)(ipaddress.ip_network)
+
+
 def fixture_allows():
     """group_allows() of the REAL pin table for each host, with the fixture gateway addresses filled in."""
-    table = copy.deepcopy(pins.load(complete=False))
+    table = copy.deepcopy(committed_table())
     for row in table["pins"]:
         if row["kind"] == "vnet-gateway":
             row["address"] = FIXTURE_GATEWAYS[row["node"]]
@@ -110,7 +116,7 @@ def in_public_set(entries, address):
     """ipset hash:net semantics: the most specific entry that holds the address decides; nomatch means no."""
     best = None
     for entry in entries:
-        net = ipaddress.ip_network(entry["cidr"])
+        net = ip_network(entry["cidr"])
         if address.version == net.version and address in net and (best is None or net.prefixlen > best[0]):
             best = (net.prefixlen, entry["nomatch"])
     return best is not None and not best[1]
