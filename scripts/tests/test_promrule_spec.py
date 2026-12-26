@@ -163,8 +163,9 @@ class RulesLintScriptRunsPromtoolOverEveryRulesFile(unittest.TestCase):
 def assert_pr_and_main_push_triggers(case: unittest.TestCase, code: str) -> None:
     """`push` is filtered to main, and `pull_request` has NO nested filter: the PR run is the only pre-merge signal
     since 2026-12-21, so a `branches:`/`paths:` under it would silently drop the check from some PRs."""
+    code = "\n".join(ln for ln in code.splitlines() if ln.strip()) + "\n"  # a filter may stand behind an empty line
     case.assertRegex(code, r"(?m)^on:\n(?:  .*\n)*  push:\n    branches: \[main\]\n")
-    case.assertRegex(code, r"(?m)^  pull_request:[ \t]*\n(?! {4})", "pull_request must have no nested filter")
+    case.assertRegex(code, r"(?m)^  pull_request:[ \t]*\n(?! {3})", "pull_request must have no nested filter")
 
 
 class WorkflowTriggers(unittest.TestCase):
@@ -180,9 +181,10 @@ class WorkflowTriggers(unittest.TestCase):
                 assert_pr_and_main_push_triggers(self, code)
 
     def test_the_trigger_check_rejects_a_filtered_pull_request(self) -> None:
-        bad = "on:\n  push:\n    branches: [main]\n  pull_request:\n    branches: [main]\n\njobs:\n"
-        with self.assertRaises(AssertionError):
-            assert_pr_and_main_push_triggers(self, bad)
+        for below in ("    branches: [main]\n", "\n    branches: [main]\n", "   branches: [main]\n"):  # each is valid YAML
+            bad = f"on:\n  push:\n    branches: [main]\n  pull_request:\n{below}\njobs:\n"
+            with self.subTest(below=below), self.assertRaises(AssertionError):
+                assert_pr_and_main_push_triggers(self, bad)
         good = "on:\n  push:\n    branches: [main]\n  pull_request:\n\npermissions:\n"
         assert_pr_and_main_push_triggers(self, good)
 
