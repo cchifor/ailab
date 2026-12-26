@@ -61,6 +61,40 @@ the way:
    from the active or standby key, or a digest on the policy's allowlist. Containers, initContainers and
    ephemeralContainers; `failurePolicy: Fail`; no digest mutation; tlog and SCT ignored (offline).
 
+   **The ReplicaSet guard, staged first (review of #2732).** CloudNativePG puts its own image, by tag, as the
+   initContainer `bootstrap-controller` in every pod it makes in `workbricks-c1-data`, the Pooler's Deployment
+   included, and that image is neither signed nor a digest. The exception that will admit it (#2732) trusts a pod the
+   replicaset-controller creates for a ReplicaSet it controls. That is sound only if a ReplicaSet there that carries
+   `bootstrap-controller` is the deployment-controller's, made for a Deployment that passed the image policy;
+   otherwise anyone allowed to create a ReplicaSet there would get exempt pods from the real controller. Kyverno
+   cannot carry that check: its `resourceFilters` (chart 3.9.1's default `config`, which the platform's HelmRelease
+   does not override; the live ConfigMap `kyverno/kyverno` holds `[ReplicaSet,*,*]` and `[ReplicaSet/?*,*,*]`,
+   confirmed by the operator) drop every ReplicaSet request before any policy runs, though the webhook covers
+   `replicasets`. Measured on kind: with autogen on `replicasets`, a ReplicaSet carrying the init container was
+   admitted in all three cell namespaces. Removing the filter is cluster-wide, a load on every ReplicaSet in the
+   estate, and lives in the platform repository, so it was ruled out. So a native `ValidatingAdmissionPolicy`, which
+   the API server evaluates itself, carries it: `workbricks-c1-data-replicasets` (`policy/replicaset-guard.yaml`, in
+   the policies' unit), scoped by `namespaceSelector` to `workbricks-c1-data`, on `apps/v1` `replicasets` CREATE and
+   UPDATE, `failurePolicy: Fail`, binding `validationActions: [Deny]`. It refuses a ReplicaSet whose pod template has
+   an initContainer named `bootstrap-controller` unless the requester is
+   `system:serviceaccount:kube-system:deployment-controller`, or, on UPDATE, the replicaset-controller or the garbage
+   collector: kube-controller-manager's own usernames (it runs each controller under its ServiceAccount,
+   `--use-service-account-credentials`, as Talos and kind run it). It checks no image and looks at no other
+   ReplicaSet, so a ReplicaSet's scale-down never waits on the registry, the allowlist or a key.
+
+   It ships, and is verified enforcing, BEFORE the exception, in its own change: the operator's ruling on the review
+   of #2732 (a guard and an exception in one Flux apply would enable the exception before anything could show the
+   guard live, and the replicaset-controller does not wait for the cell's unit, suspended or not). On its own it is
+   only a restriction: the image policy still checks every image of every pod. The exception's change merges only
+   after the operator has confirmed the guard enforcing and that `workbricks-c1-data` holds no ReplicaSet carrying
+   `bootstrap-controller` (also none scaled to 0), and its gate admits none that predates the guard's binding
+   (`docs/runbooks/workbricks-cell.md`). The kind run proves the guard with real writes and the real
+   deployment-controller, signed images only (`replicaset-guard.json`): a standalone ReplicaSet carrying the init
+   container, with replicas and scaled to 0, and an admin's label patch on a Deployment's ReplicaSet that carries it
+   are refused with the guard's message; the deployment-controller's CREATE of that ReplicaSet and its scale-down
+   are admitted; an ordinary ReplicaSet is admitted and patched. Like every guard here, cluster-admin can delete it
+   (R4).
+
    **Amendment (2026-12-26, operator's ruling): CloudNativePG's `bootstrap-controller`.** The operator puts its own
    image, by tag (`OPERATOR_IMAGE_NAME`, `ghcr.io/cloudnative-pg/cloudnative-pg:1.30.1`), as the initContainer
    `bootstrap-controller` in every pod it makes: the instance pods, its Jobs and the Pooler's Deployment. That image
@@ -74,7 +108,7 @@ the way:
      an `apps/v1` ReplicaSet (kube-controller-manager runs each controller under its own ServiceAccount, so the
      requester is the controller); and an UPDATE of a Pod, Job or Deployment by the job, replicaset or deployment
      controller or the garbage collector. Trusting the replicaset-controller's pods is sound only because of the
-     ReplicaSet guard below. The UPDATE clause is required: the
+     ReplicaSet guard above. The UPDATE clause is required: the
      job-controller removes the `batch.kubernetes.io/job-tracking` finalizer with an UPDATE of the pod, and a Job is
      Complete only after that, so without it CloudNativePG's initdb and join Jobs would never complete; the
      deployment-controller writes the revision annotation with an UPDATE of the Deployment itself, which the autogen
@@ -96,45 +130,33 @@ the way:
    refused with `[digest]`. `live_gate.py` checks that the live operator's `OPERATOR_IMAGE_NAME` is on both live
    policies' `cnpgImages` and that its ServiceAccount is their requester string.
 
-   **The ReplicaSet guard (review of #2732, the operator's ruling (A)).** The Pod clause trusts a pod the
-   replicaset-controller creates for a ReplicaSet it controls, so a ReplicaSet in `workbricks-c1-data` that carries
-   `bootstrap-controller` must be the deployment-controller's, made for a Deployment that passed the image policy as
-   the operator's write; otherwise anyone allowed to create a ReplicaSet there would get exempt pods from the real
-   controller. Kyverno cannot carry that check: its `resourceFilters` (chart 3.9.1's default `config`, which the
-   platform's HelmRelease does not override; the live ConfigMap `kyverno/kyverno` holds `[ReplicaSet,*,*]` and
-   `[ReplicaSet/?*,*,*]`, confirmed by the operator) drop every ReplicaSet request before any policy runs, though
-   the webhook covers `replicasets`. Measured on kind (run 212723): with autogen on `replicasets`, a ReplicaSet
-   carrying the init container was admitted in all three cell namespaces, as the operator and as admin. Removing
-   the filter is cluster-wide, a load on every ReplicaSet in the estate, and lives in the platform repository, so
-   it was ruled out. So a native `ValidatingAdmissionPolicy`, which the API server evaluates itself, carries it:
-   `workbricks-c1-data-replicasets` (`policy/replicaset-guard.yaml`, in the policies' unit, so one apply ships the
-   exception and its guard), scoped by `namespaceSelector` to `workbricks-c1-data`, on `apps/v1` `replicasets`
-   CREATE and UPDATE, `failurePolicy: Fail`, binding `validationActions: [Deny]`. It refuses a ReplicaSet whose
-   pod template has an initContainer named `bootstrap-controller` unless the requester is
-   `system:serviceaccount:kube-system:deployment-controller`, or, on UPDATE, the replicaset-controller or the
-   garbage collector. These are kube-controller-manager's own usernames: it runs each controller under its
-   ServiceAccount (`--use-service-account-credentials`, as Talos and kind run it). It checks no image and looks at
-   no other ReplicaSet, so the Kyverno autogen is back to Deployments, StatefulSets, DaemonSets, Jobs and CronJobs,
-   and a ReplicaSet's scale-down never waits on the registry, the allowlist or a key. The kind run proves it with
-   the real controllers: a standalone ReplicaSet carrying the init container, written as admin or as the operator,
-   and an admin's label patch on the Deployment's ReplicaSet are refused with the guard's message; a rollout of the
-   operator's Deployment completes (the deployment-controller's new ReplicaSet, and its scale-down of the old one);
-   an ordinary ReplicaSet whose pods the image policy refuses is admitted and scaled to 0 as the
-   deployment-controller. Like every guard here, cluster-admin can delete it (R4).
+   **The guard with the exception.** The Pod clause's trust in the replicaset-controller's pods rests on the
+   ReplicaSet guard above, merged and verified enforcing before this amendment. The Kyverno autogen stays on
+   Deployments, StatefulSets, DaemonSets, Jobs and CronJobs (never `replicasets`, which Kyverno never sees), so no
+   ReplicaSet write is image-checked and a scale-down never waits on the registry, the allowlist or a key. The kind run
+   also proves the two together through the real controllers: a standalone ReplicaSet carrying the init container,
+   written as the operator, is refused by the guard too; a rollout of the operator's Deployment completes (the
+   deployment-controller's new ReplicaSet, and its scale-down of the old one); an ordinary ReplicaSet whose pods the
+   image policy refuses is admitted and scaled to 0 as the deployment-controller.
 
    **Migration precondition (review of #2732, the operator's ruling).** The guard checks ReplicaSet writes from the
    moment it takes effect; it does not re-check a ReplicaSet stored before, and one carrying the init container would
-   get exempt pods from the replicaset-controller without ever meeting it. No admission policy can carry this check,
-   the guard or a Kyverno rule: admission sees writes, never what is already stored, and no status names a time from
-   which a policy took effect (an ImageValidatingPolicy's conditions carry `lastTransitionTime` only, which moves when
-   a status flips, and a ValidatingAdmissionPolicy has no such condition); a Kyverno background scan only reports.
-   So the precondition is on content: `live_gate.py` requires every ReplicaSet in `workbricks-c1-data` (also one
-   scaled to 0) to have exactly one controller ownerReference, an `apps/v1` Deployment there of that name and uid,
-   or the namespace to hold none, and each with replicas above 0 to carry a template the live policy's
-   `[annotation]` and `[digest]` rules still admit, re-evaluated by the gate (one it no longer admits gets no new pod:
-   the image policy refuses the replicaset-controller's pod). The exception may be relied on only once that check
-   passes, and the cell's Flux unit `workbricks-c1` stays suspended until then (it is suspended today). The operator
-   runs it (`--context admin@ai`): a dev worker cannot read `workbricks-c1-data`.
+   get exempt pods from the replicaset-controller without ever meeting it. Suspending the cell's Flux unit does not
+   stop the replicaset-controller, and an ownerReference is no provenance: whoever wrote a ReplicaSet before the guard
+   could have set a real Deployment's name and uid by hand. So the provenance is the guard's own. `live_gate.py` reads
+   the guard's policy and binding and refuses unless both exist, the binding is `validationActions: [Deny]` for that
+   policy with nothing narrowing it, and the policy is `failurePolicy: Fail` with its current generation type-checked
+   and no warnings; and unless every ReplicaSet in `workbricks-c1-data` whose template carries an initContainer named
+   `bootstrap-controller` (also one scaled to 0) was created more than 60 seconds after the later `creationTimestamp`
+   of the two (the API server enforces a new policy once its informer has it), so it met the guard. None on the first
+   run is the expected state; deleting and re-creating the guard moves that time forward, so a ReplicaSet made while
+   it was gone fails. A ReplicaSet without the init container raises no provenance question (its pods get no
+   exception), but each ReplicaSet with replicas above 0 must still carry a template the live policy's `[annotation]`
+   and `[digest]` rules admit, re-evaluated by the gate (one it no longer admits gets no new pod: the image policy
+   refuses the replicaset-controller's pod). This change merges only after the operator has confirmed the guard
+   enforcing and `workbricks-c1-data` free of ReplicaSets carrying the init container, also scaled to 0
+   (`docs/runbooks/workbricks-cell.md`); the cell's Flux unit `workbricks-c1` stays suspended until the gate passes (it
+   is suspended today). The operator runs it (`--context admin@ai`): a dev worker cannot read `workbricks-c1-data`.
 
    **Follow-up (b), with the next CloudNativePG operator upgrade, not before:** pin `OPERATOR_IMAGE_NAME` by digest
    (the platform repository's HelmRelease) and list that digest reference on `cnpgImages`, which closes R4's

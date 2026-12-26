@@ -6,15 +6,18 @@
 
 Reads, with kubectl: the workbricks-c1-images Flux Kustomization (the policies) and the workbricks-release one
 (it ships the Jobs), both ImageValidatingPolicies, the three negative-test Jobs with the RESULT line of each one's
-log, CloudNativePG's operator Deployment (admission_cases.CNPG_OPERATOR), and the ReplicaSets and Deployments of
-workbricks-c1-data (admission_cases.CNPG_DATA; the operator's context can read them, a worker's cannot); with git:
+log, CloudNativePG's operator Deployment (admission_cases.CNPG_OPERATOR), the ReplicaSet guard's
+ValidatingAdmissionPolicy and binding (admission_cases.GUARD), and the ReplicaSets of workbricks-c1-data
+(admission_cases.CNPG_DATA; the operator's context can read them, a worker's cannot); with git:
 the sha256 of the files the Jobs mount (admission_cases.INPUT_FILES, from SOURCES) as they are at --revision.
 admission_cases.live_gate() decides: both Kustomizations Ready with lastAppliedRevision at --revision, both policies
 ready, every Job Complete with an ok RESULT, reasons checked, whose `inputs` equal those hashes; the operator's
 OPERATOR_IMAGE_NAME on both policies' cnpgImages and its ServiceAccount both policies' operator requester (ADR 0051,
 decision 3 as amended);
-every ReplicaSet of workbricks-c1-data controlled by a Deployment there, and each with replicas a template the policy
-still admits (admission_cases.replicaset_gate: the exception may be relied on only once this passes);
+the ReplicaSet guard enforcing (Deny, Fail, type-checked), every ReplicaSet of workbricks-c1-data that carries
+bootstrap-controller created after the guard began to enforce, and each with replicas a template the policy still
+admits (admission_cases.replicaset_gate: the exception may be relied on only once this passes; a missing guard is a
+read failure);
 with --require-pass (the REGISTRY_* step: unsigned-digest,statefulset-unsigned,daemonset-unsigned) each named case
 PASSED in every Job, not skipped, and both policies are in Deny mode; an empty or malformed list ('', ',') is a
 usage error. Prints each problem, or OK. Exit 0 when verified, 1 when not, 2 when a read failed or the arguments
@@ -74,8 +77,9 @@ def collect(runner, context: str, revision: str, repo: str):
                 for f in ac.INPUT_FILES}
     ns, name = ac.CNPG_OPERATOR
     operator = json.loads(runner(k + ["-n", ns, "get", "deployment", name, "-o", "json"]))
-    data = tuple(json.loads(runner(k + ["-n", ac.CNPG_DATA, "get", kind, "-o", "json"])).get("items")
-                 for kind in ("replicasets", "deployments"))
+    guard = tuple(json.loads(runner(k + ["get", f"{kind}.admissionregistration.k8s.io", ac.GUARD, "-o", "json"]))
+                  for kind in ("validatingadmissionpolicies", "validatingadmissionpolicybindings"))
+    data = (json.loads(runner(k + ["-n", ac.CNPG_DATA, "get", "replicasets", "-o", "json"])).get("items"), *guard)
     return kust, policies, jobs, expected, operator, data
 
 

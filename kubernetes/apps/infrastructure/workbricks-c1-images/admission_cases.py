@@ -35,6 +35,7 @@ registry-down verdict, live_gate() the operator's live gate (live_gate.py). Stdl
 from __future__ import annotations
 
 import argparse
+import datetime
 import hashlib
 import json
 import os
@@ -79,8 +80,13 @@ LIVE_UNITS = ("workbricks-c1-images", "workbricks-release")
 # exception (ADR 0051, decision 3 as amended, R4).
 CNPG_OPERATOR = ("cnpg-system", "cnpg-operator-cloudnative-pg")
 # The namespace whose ReplicaSets the bootstrap-controller exception trusts (the replicaset-controller's pods): the live
-# gate reads its ReplicaSets and Deployments (replicaset_gate).
+# gate reads its ReplicaSets (replicaset_gate).
 CNPG_DATA = "workbricks-c1-data"
+# The ReplicaSet guard (policy/replicaset-guard.yaml): its ValidatingAdmissionPolicy and binding share this name. The
+# live gate trusts a ReplicaSet in CNPG_DATA carrying bootstrap-controller only if it was created at least this long
+# after the guard's later creationTimestamp (guard_since).
+GUARD = "workbricks-c1-data-replicasets"
+GUARD_SETTLE_SECONDS = 60
 # How the policies' cnpgWrite names the operator: the requester of its own writes.
 CNPG_REQUESTER = re.compile(r"request\.userInfo\.username == '([^']+)' &&\s*request\.kind\.kind in "
                             r"\['Pod', 'Job', 'Deployment'\]")
@@ -644,39 +650,88 @@ def template_refused(template: dict, policy: dict) -> list[str] | None:
     return refused
 
 
-def replicaset_gate(replicasets: list | None, deployments: list | None, policy: dict | None) -> list[str]:
-    """The ReplicaSets of CNPG_DATA (the items of `kubectl get replicasets`, and of `get deployments`), for the
-    bootstrap-controller exception: what is wrong, [] when CNPG_DATA holds none. The Pod clause trusts the
-    replicaset-controller's pods, so a ReplicaSet there must have been the deployment-controller's write, which the
-    ReplicaSet guard (policy/replicaset-guard.yaml) admits; one stored before the guard took effect never met it (review
-    of #2732), and no admission policy re-checks what is stored or says when it took effect. So every ReplicaSet in
-    CNPG_DATA, also one scaled to 0 (a /scale request does not reach the guard), has exactly one controller
-    ownerReference, an apps/v1 Deployment in CNPG_DATA of that name and uid: the deployment-controller's. And every one
-    with replicas (spec or status) above 0 has a template that `policy` (workbricks-c1-images, the pods policy) still
-    admits (template_refused): one that it refuses has been left a value the policy no longer admits (a cnpgImages
-    string, an allowlist digest), so the replicaset-controller's next pod for it is refused and its pods are not
-    replaced (docs/runbooks/workbricks-cell.md: retire a value only after every ReplicaSet carrying it has scaled
-    to 0)."""
-    if replicasets is None or deployments is None:
-        return [f"{CNPG_DATA}: its ReplicaSets and Deployments were not read"]
-    owners = {(d.get("metadata", {}).get("name"), d.get("metadata", {}).get("uid")) for d in deployments
-              if d.get("metadata", {}).get("namespace") == CNPG_DATA}
+def k8s_time(value) -> datetime.datetime | None:
+    """A metadata.creationTimestamp (RFC 3339, seconds, UTC: '2026-12-26T12:00:00Z') as an aware datetime, else None."""
+    try:
+        return datetime.datetime.strptime(str(value), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return None
+
+
+def guard_since(policy: dict | None, binding: dict | None) -> tuple[datetime.datetime | None, list[str]]:
+    """(the time from which the ReplicaSet guard (policy/replicaset-guard.yaml: GUARD, the ValidatingAdmissionPolicy
+    and its binding, as `kubectl get -o json` returns them) has enforced, what is wrong). It enforces only if both
+    exist, the binding is validationActions [Deny] for that policy with nothing narrowing it (no paramRef, no
+    matchResources rules or selectors), and the policy is failurePolicy Fail with its current generation type-checked
+    and no expression warnings. It has enforced at the earliest GUARD_SETTLE_SECONDS after the later creationTimestamp
+    of the two (the API server enforces a new policy once its informer has it); a re-created guard moves that time
+    forward, so a ReplicaSet made while it was gone predates it."""
     problems = []
+    if not policy or not binding:
+        return None, [f"the ReplicaSet guard {GUARD}: its ValidatingAdmissionPolicy or binding was not read"]
+    pmeta, bmeta = policy.get("metadata") or {}, binding.get("metadata") or {}
+    pspec, bspec = policy.get("spec") or {}, binding.get("spec") or {}
+    if pmeta.get("name") != GUARD or bmeta.get("name") != GUARD:
+        problems.append(f"the ReplicaSet guard: read {pmeta.get('name')!r} and {bmeta.get('name')!r}, not {GUARD!r}")
+    if bspec.get("policyName") != GUARD or bspec.get("validationActions") != ["Deny"]:
+        problems.append(f"the ReplicaSet guard's binding: policyName {bspec.get('policyName')!r}, validationActions "
+                        f"{bspec.get('validationActions')!r}, not {GUARD!r} and ['Deny']")
+    match = bspec.get("matchResources") or {}
+    if bspec.get("paramRef") or match.get("resourceRules") or match.get("excludeResourceRules") or any(
+            (match.get(s) or {}) != {} for s in ("namespaceSelector", "objectSelector")):
+        problems.append("the ReplicaSet guard's binding: narrowed (paramRef or matchResources)")
+    if pspec.get("failurePolicy") != "Fail":
+        problems.append(f"the ReplicaSet guard: failurePolicy {pspec.get('failurePolicy')!r}, not 'Fail'")
+    status = policy.get("status") or {}
+    if status.get("observedGeneration") != pmeta.get("generation") or (status.get("typeChecking") or {}).get(
+            "expressionWarnings"):
+        problems.append("the ReplicaSet guard: its current generation is not type-checked, or has expression warnings")
+    created = [k8s_time(pmeta.get("creationTimestamp")), k8s_time(bmeta.get("creationTimestamp"))]
+    if None in created:
+        return None, problems + ["the ReplicaSet guard: no creationTimestamp on its policy or binding"]
+    return max(created) + datetime.timedelta(seconds=GUARD_SETTLE_SECONDS), problems
+
+
+def carries_bootstrap(template: dict | None) -> bool:
+    """The guard's carriesBootstrap: an initContainer named bootstrap-controller in a pod template."""
+    return any(c.get("name") == "bootstrap-controller"
+               for c in ((template or {}).get("spec") or {}).get("initContainers") or [])
+
+
+def replicaset_gate(replicasets: list | None, guard_policy: dict | None, guard_binding: dict | None,
+                    policy: dict | None) -> list[str]:
+    """The ReplicaSets of CNPG_DATA (the items of `kubectl get replicasets`) and the ReplicaSet guard (its policy and
+    binding), for the bootstrap-controller exception: what is wrong. The Pod clause trusts the replicaset-controller's
+    pods, so a ReplicaSet there that carries bootstrap-controller must have met the guard, which admits it only from
+    the deployment-controller. An ownerReference proves nothing (review of #2732: whoever wrote a ReplicaSet before
+    the guard could set a real Deployment's name and uid), so the provenance is time: the guard enforces (guard_since),
+    and every ReplicaSet carrying the init container, also one scaled to 0 (a /scale request does not reach the guard),
+    was created after it began to (none on the first run: the expected state). A ReplicaSet without it raises no such
+    question (its pods get no exception). And every one with replicas (spec or status) above 0 has a template that
+    `policy` (workbricks-c1-images, the pods policy) still admits (template_refused): one that it refuses has been left a
+    value the policy no longer admits (a cnpgImages string, an allowlist digest), so the replicaset-controller's next
+    pod for it is refused and its pods are not replaced (docs/runbooks/workbricks-cell.md: retire a value only after
+    every ReplicaSet carrying it has scaled to 0)."""
+    since, problems = guard_since(guard_policy, guard_binding)
+    if replicasets is None:
+        return problems + [f"{CNPG_DATA}: its ReplicaSets were not read"]
     for rs in sorted(replicasets, key=lambda r: str(r.get("metadata", {}).get("name"))):
         meta = rs.get("metadata", {})
         name = f"replicaset {CNPG_DATA}/{meta.get('name')}"
         if meta.get("namespace") != CNPG_DATA:
             problems.append(f"{name}: read from namespace {meta.get('namespace')!r}")
             continue
-        ctl = [r for r in meta.get("ownerReferences") or [] if r.get("controller") is True]
-        if not (len(ctl) == 1 and ctl[0].get("apiVersion") == "apps/v1" and ctl[0].get("kind") == "Deployment"
-                and (ctl[0].get("name"), ctl[0].get("uid")) in owners):
-            problems.append(f"{name}: not controlled by a Deployment in {CNPG_DATA} (the exception trusts its pods "
-                            "only then): delete it, or keep the cell suspended")
+        template = (rs.get("spec") or {}).get("template")
+        created = k8s_time(meta.get("creationTimestamp"))
+        if carries_bootstrap(template) and (since is None or created is None or created <= since):
+            problems.append(f"{name}: carries bootstrap-controller and was created {meta.get('creationTimestamp')!r}, "
+                            f"not after the ReplicaSet guard enforced ({since.isoformat() if since else 'unknown'}): it "
+                            "never met the guard, so the exception would trust pods nobody checked; delete it (by hand, "
+                            "reviewed), or keep the cell suspended")
             continue
         replicas = max(int((rs.get("spec") or {}).get("replicas", 1) or 0), int((rs.get("status") or {}).get(
             "replicas") or 0))
-        refused = template_refused((rs.get("spec") or {}).get("template"), policy) if replicas > 0 else []
+        refused = template_refused(template, policy) if replicas > 0 else []
         if refused is None:
             problems.append(f"{name}: not re-evaluated, workbricks-c1-images' allowlist, cnpgImages or [digest] "
                             "pattern is unreadable")
@@ -720,8 +775,9 @@ def live_gate(kustomizations: dict, policies: dict, jobs: dict, revision: str, e
     in every Job (a skip, an unprovable reason, is not enough), and both policies enforce (validationActions Deny).
     `operator`: CloudNativePG's operator Deployment (CNPG_OPERATOR): its OPERATOR_IMAGE_NAME is on each policy's
     cnpgImages and its ServiceAccount is each policy's operator requester (cnpg_trust), so the exception names the
-    operator that runs. `data`: (ReplicaSets, Deployments) of CNPG_DATA, checked by replicaset_gate (ADR 0051,
-    decision 3 as amended: the exception may be relied on only once that check passes)."""
+    operator that runs. `data`: (the ReplicaSets of CNPG_DATA, the ReplicaSet guard's ValidatingAdmissionPolicy, its
+    binding), checked by replicaset_gate (ADR 0051, decision 3 as amended: the exception may be relied on only once
+    that check passes)."""
     problems = []
     if not re.fullmatch(r"[0-9a-f]{40}", revision or ""):
         return [f"revision {revision!r} is not a full commit id"]
@@ -771,8 +827,8 @@ def live_gate(kustomizations: dict, policies: dict, jobs: dict, revision: str, e
         for f in INPUT_FILES:
             if (result.get("inputs") or {}).get(f) != expected.get(f):
                 problems.append(f"{name}: tested {f} sha256 {(result.get('inputs') or {}).get(f)}, not the one at {revision}")
-    replicasets, deployments = data if data is not None else (None, None)
-    return problems + replicaset_gate(replicasets, deployments, policies.get("workbricks-c1-images"))
+    replicasets, guard_policy, guard_binding = data if data is not None else (None, None, None)
+    return problems + replicaset_gate(replicasets, guard_policy, guard_binding, policies.get("workbricks-c1-images"))
 
 if __name__ == "__main__":
     sys.exit(main())

@@ -231,10 +231,15 @@ class Policy(unittest.TestCase):
 
 
 class ReplicaSetGuard(unittest.TestCase):
-    """ADR 0051, decision 3 as amended (the operator's ruling (A)): the image policy trusts the replicaset-controller's
-    pods in workbricks-c1-data, and Kyverno never sees a ReplicaSet (its resourceFilters drop them), so a native
-    ValidatingAdmissionPolicy admits a ReplicaSet carrying bootstrap-controller there only from the deployment-controller
-    (UPDATEs also from the replicaset-controller and the garbage collector). The kind run proves it with the real ones."""
+    """ADR 0051, decision 3 (the ReplicaSet guard, staged first): a ReplicaSet in workbricks-c1-data whose pod template
+    carries an init container named bootstrap-controller only from the deployment-controller (UPDATEs also from the
+    replicaset-controller and the garbage collector). Kyverno never sees a ReplicaSet (its resourceFilters drop them), so
+    a native ValidatingAdmissionPolicy carries it. It lands before the bootstrap-controller exception it exists for; the
+    kind run proves it with the real deployment-controller."""
+
+    DEPLOYMENT_CONTROLLER = "system:serviceaccount:kube-system:deployment-controller"
+    UPDATERS = ["system:serviceaccount:kube-system:replicaset-controller",
+                "system:serviceaccount:kube-system:generic-garbage-collector"]
 
     def setUp(self):
         self.vap, self.binding = docs(GUARD)
@@ -250,6 +255,8 @@ class ReplicaSetGuard(unittest.TestCase):
                                "resources": ["replicasets"]}]})
         self.assertNotIn("matchConditions", spec)
         self.assertNotIn("paramKind", spec)
+        # One of the cell's namespaces (the image policies cover all three by label).
+        self.assertIn("workbricks-c1-data", CELL)
         # The namespace the live gate reads (replicaset_gate) and the one the image policy's exception names.
         self.assertEqual(load_runner().CNPG_DATA, "workbricks-c1-data")
         self.assertTrue(CNPG_WRITE.startswith("request.namespace == 'workbricks-c1-data' && ("))
@@ -264,15 +271,16 @@ class ReplicaSetGuard(unittest.TestCase):
         (rule,) = spec["validations"]
         self.assertEqual(norm(rule["expression"]).replace("[ ", "["),
                          "!variables.carriesBootstrap || "
-                         "variables.user == 'system:serviceaccount:kube-system:deployment-controller' || "
+                         f"variables.user == '{self.DEPLOYMENT_CONTROLLER}' || "
                          "(request.operation == 'UPDATE' && variables.user in ["
-                         "'system:serviceaccount:kube-system:replicaset-controller', "
-                         "'system:serviceaccount:kube-system:generic-garbage-collector'])")
+                         + ", ".join(f"'{u}'" for u in self.UPDATERS) + "])")
         self.assertEqual(rule["message"], "A ReplicaSet in workbricks-c1-data that carries the init container "
                          "bootstrap-controller comes only from the deployment-controller (UPDATEs also from the "
-                         "replicaset-controller and the garbage collector): the image policy trusts the "
-                         "replicaset-controller's pods.")
+                         "replicaset-controller and the garbage collector): ADR 0051, decision 3.")
         self.assertNotIn("reason", rule)
+        # Only kube-controller-manager's own controllers: no human, no operator, no Flux.
+        self.assertEqual(set(re.findall(r"'(system:[^']+)'", rule["expression"])),
+                         {self.DEPLOYMENT_CONTROLLER, *self.UPDATERS})
         # The same init container name the image policy exempts, and the controllers' usernames its cnpgWrite names.
         self.assertIn("c.name == 'bootstrap-controller'", SPEC_IMAGES)
         self.assertTrue(set(re.findall(r"'(system:[^']+)'", rule["expression"])) <= set(CNPG_UPDATERS))
@@ -283,6 +291,7 @@ class ReplicaSetGuard(unittest.TestCase):
         self.assertEqual(self.binding["spec"], {"policyName": "workbricks-c1-data-replicasets", "validationActions": ["Deny"]})
         self.assertEqual(self.vap["metadata"]["labels"], self.binding["metadata"]["labels"])
         self.assertEqual(self.vap["metadata"]["labels"], docs(POLICY)[0]["metadata"]["labels"])
+
 
 
 class CaseList(unittest.TestCase):
@@ -642,7 +651,7 @@ class ReleaseUnit(unittest.TestCase):
         namespace = re.search(r"\['kustomize\.toolkit\.fluxcd\.io/namespace'\] == '([^']+)'", unit).group(1)
         self.assertEqual(shipping, [name])
         self.assertEqual(self.units[name]["metadata"]["namespace"], namespace)
-        # The policies' unit renders the two policies and the ReplicaSet guard, nothing else: one apply ships both.
+        # The policies' unit renders the two policies and the ReplicaSet guard, nothing else.
         policies = (ROOT / self.units["workbricks-c1-images"]["spec"]["path"]).resolve()
         self.assertEqual(rendered_files(policies), {POLICY.resolve(), GUARD.resolve()})
 
@@ -1294,6 +1303,35 @@ class KindHarness(unittest.TestCase):
         self.assertLess(self.kind.index('"$ART/cnpg-controllers.json" <<\'PYX\''), self.kind.index('docker stop "$ZOT"'))
 
     def test_the_replicaset_guard_runs_through_the_real_controllers(self):
+        # Staged first (ADR 0051, decision 3): the guard, applied from the policies' unit as it is, refuses a standalone
+        # ReplicaSet carrying bootstrap-controller (its whole message, real writes, also scaled to 0) and an admin's
+        # patch of the deployment-controller's one, admits the real deployment-controller's CREATE and scale-down, and
+        # leaves an ordinary ReplicaSet alone. Nothing in it needs an image exception: every image there is signed.
+        for want in ('k apply -f "$WORK/replicaset-guard.json" >/dev/null',
+                     '("ValidatingAdmissionPolicy", "workbricks-c1-data-replicasets"),',
+                     '("ValidatingAdmissionPolicyBinding", "workbricks-c1-data-replicasets")], "the policies\' unit holds the '
+                     'guard, nothing else"',
+                     '(vap,) = [d for d in yaml.safe_load_all(open(f"{sys.argv[1]}/policy/replicaset-guard.yaml"))',
+                     'refusal = f"ValidatingAdmissionPolicy \'{vap[\'metadata\'][\'name\']}\' with binding '
+                     '\'{vap[\'metadata\'][\'name\']}\' denied request: {guard_msg}"',
+                     'outcome = "admit" if 200 <= code < 300 else ("guard" if code >= 400 and refusal in msg else "other")',
+                     'rs_write("standalone ReplicaSet carrying bootstrap-controller as admin", "POST", rs_path, carrying(1),',
+                     'rs_write("standalone ReplicaSet carrying bootstrap-controller, scaled to 0, as admin", "POST", rs_path,',
+                     'rs_write("label patch on the Deployment\'s ReplicaSet as admin", "PATCH",',
+                     'rs_write("ordinary ReplicaSet as admin", "POST", rs_path, ordinary, None, "application/json", "admit")',
+                     'rs_write("label patch on the ordinary ReplicaSet as admin", "PATCH",',
+                     'and old["spec"].get("replicas") == 0',
+                     'guard = json.load(open(f"{art}/replicaset-guard.json"))'):
+            self.assertIn(want, self.kind)
+        # Applied with the policies, long before its cases; no write in them is a dry run.
+        self.assertLess(self.kind.index('k apply -f "$WORK/replicaset-guard.json"'), self.kind.index('# ---- run 1:'))
+        section = self.kind[self.kind.index("def rs_write("):self.kind.index("# ---- the bootstrap-controller exception through the REAL controllers")]
+        self.assertIn('api.call(method, f"{path}?fieldManager=wbimg-test", body, user, ctype)', section)
+        self.assertNotIn("dryRun", section)
+        # Before the registry is stopped (the deployment-controller's pods are admitted on signed images).
+        self.assertLess(self.kind.index('"$ART/replicaset-guard.json" <<\'PYX\''), self.kind.index('docker stop "$ZOT"'))
+
+    def test_the_replicaset_guard_holds_against_the_operator_and_through_a_rollout(self):
         # The operator's ruling (A): the guard, applied from the policies' unit as it is, refuses a standalone ReplicaSet
         # carrying bootstrap-controller (its whole message, real writes), admits the deployment-controller's through a
         # rollout, and leaves an ordinary ReplicaSet alone: its scale-down as the deployment-controller is admitted.
@@ -1319,7 +1357,7 @@ class KindHarness(unittest.TestCase):
             self.assertIn(want, self.kind)
         # Applied with the policies, long before the real controllers' section; no write in it is a dry run.
         self.assertLess(self.kind.index('k apply -f "$WORK/replicaset-guard.json"'), self.kind.index('# ---- run 2:'))
-        section = self.kind[self.kind.index("def rs_write("):self.kind.index("# An ordinary ReplicaSet")]
+        section = self.kind[self.kind.rindex("def rs_write("):self.kind.rindex("# An ordinary ReplicaSet")]
         self.assertIn('api.call(method, f"{path}?fieldManager=wbimg-test", body, user, ctype)', section)
         self.assertNotIn("dryRun", section)
 
@@ -1352,7 +1390,8 @@ class LiveGate(unittest.TestCase):
         self.mod = load_runner()
         self.files = {f: hashlib.sha256(f.encode()).hexdigest() for f in self.mod.INPUT_FILES}
         self.op = self.operator()
-        self.data = ([], [])  # workbricks-c1-data's ReplicaSets and Deployments: none (the cell is suspended)
+        # workbricks-c1-data's ReplicaSets: none (the cell is suspended); the ReplicaSet guard, live and enforcing.
+        self.data = ([], *self.guard())
         self.gate = lambda *a, **k: self.mod.live_gate(*a, **dict({"operator": self.op, "data": self.data}, **k))
 
     def operator(self, image="ghcr.io/cloudnative-pg/cloudnative-pg:1.30.1", sa="cnpg-operator-cloudnative-pg",
@@ -1459,49 +1498,119 @@ class LiveGate(unittest.TestCase):
         self.assertEqual(self.mod.cnpg_extra(pols, op), ["ghcr.io/cloudnative-pg/cloudnative-pg:1.30.1"])
         self.assertEqual(self.mod.cnpg_extra(self.good()[1], self.op), [])
 
+    GUARD_AT = "2026-12-26T12:00:00Z"  # the guard's binding and policy were created then (enforcing from 12:01:00Z)
+
     @staticmethod
     def pooler(name="pooler-rw", uid="d-uid", replicas=2, bootstrap="ghcr.io/cloudnative-pg/cloudnative-pg:1.30.1",
-               main="registry.chifor.me/workbricks/sandbox@sha256:" + "a" * 64, owner=True):
-        # A Pooler Deployment in workbricks-c1-data and the ReplicaSet the deployment-controller made for it.
-        dep = {"metadata": {"name": name, "namespace": "workbricks-c1-data", "uid": uid}}
-        rs = {"metadata": {"name": f"{name}-6d4f", "namespace": "workbricks-c1-data", "ownerReferences": [
-                  {"apiVersion": "apps/v1", "kind": "Deployment", "name": name, "uid": uid, "controller": True,
-                   "blockOwnerDeletion": True}] if owner else []},
-              "spec": {"replicas": replicas, "template": {"spec": {
-                  "initContainers": [{"name": "bootstrap-controller", "image": bootstrap}],
-                  "containers": [{"name": "pgbouncer", "image": main}]}}},
-              "status": {"replicas": replicas}}
-        return rs, dep
+               main="registry.chifor.me/workbricks/sandbox@sha256:" + "a" * 64, owner=True,
+               created="2026-12-26T13:00:00Z"):
+        # The ReplicaSet the deployment-controller made for a Pooler Deployment in workbricks-c1-data, after the guard.
+        return {"metadata": {"name": f"{name}-6d4f", "namespace": "workbricks-c1-data", "creationTimestamp": created,
+                             "ownerReferences": [{"apiVersion": "apps/v1", "kind": "Deployment", "name": name, "uid": uid,
+                                                  "controller": True, "blockOwnerDeletion": True}] if owner else []},
+                "spec": {"replicas": replicas, "template": {"spec": {
+                    "initContainers": [{"name": "bootstrap-controller", "image": bootstrap}],
+                    "containers": [{"name": "pgbouncer", "image": main}]}}},
+                "status": {"replicas": replicas}}
 
-    def test_every_replicaset_in_the_data_namespace_is_a_deployments(self):
-        # Review of #2732: a ReplicaSet stored before the ReplicaSet guard took effect never met it, and the
-        # replicaset-controller's pods get the exception. So the gate requires every ReplicaSet in workbricks-c1-data,
-        # also one scaled to 0, to be controlled by a Deployment there (name and uid), or the namespace to hold none.
+    def guard(self, policy_at=None, binding_at=None):
+        # The ReplicaSet guard as `kubectl get -o json` returns it: the repository's objects, created, type-checked.
+        vap, binding = docs(GUARD)
+        vap["metadata"].update(creationTimestamp=policy_at or self.GUARD_AT, generation=1, uid="vap-uid")
+        vap["status"] = {"observedGeneration": 1, "typeChecking": {}}
+        binding["metadata"].update(creationTimestamp=binding_at or self.GUARD_AT, generation=1, uid="vapb-uid")
+        return vap, binding
+
+    def test_a_carrying_replicaset_must_postdate_the_enforcing_guard(self):
+        # Review of #2732 (reviewer-codex 211220, the coordinator's ruling): a ReplicaSet stored before the guard never
+        # met it, and an ownerReference is no provenance. So every ReplicaSet in workbricks-c1-data that carries
+        # bootstrap-controller, also one scaled to 0, must be created after the guard enforced: 60 s after the later of
+        # its policy's and binding's creationTimestamp. None at all (the first run) passes.
+        good = lambda rs: self.gate(*self.good(), REV, dict(self.files), data=([rs], *self.guard()))
         self.assertEqual(self.gate(*self.good(), REV, dict(self.files)), [])  # none
-        rs, dep = self.pooler()
-        self.assertEqual(self.gate(*self.good(), REV, dict(self.files), data=([rs], [dep])), [])
-        refs = lambda r: r["metadata"]["ownerReferences"]
-        changes = [lambda r, d: refs(r).clear(),  # standalone
-                   lambda r, d: refs(r)[0].update(uid="other-uid"),  # a Deployment of that name, not that one
-                   lambda r, d: refs(r)[0].update(name="pooler-ro"),
-                   lambda r, d: refs(r)[0].update(kind="Pooler", apiVersion="postgresql.cnpg.io/v1"),
-                   lambda r, d: refs(r)[0].update(apiVersion="extensions/v1beta1"),
-                   lambda r, d: refs(r)[0].pop("controller"),  # an owner, not the controller
-                   lambda r, d: refs(r).append(dict(refs(r)[0], name="pooler-ro", uid="u2")),  # two controllers
-                   lambda r, d: d["metadata"].update(namespace="workbricks-c1"),  # the Deployment elsewhere
-                   lambda r, d: r["metadata"].update(namespace="workbricks-c1"),
-                   lambda r, d: r["metadata"].pop("ownerReferences")]
-        for i, change in enumerate(changes):
+        self.assertEqual(good(self.pooler()), [])
+        self.assertEqual(good(self.pooler(created="2026-12-26T12:01:01Z")), [])
+        for created in ("2026-12-26T11:59:59Z", self.GUARD_AT, "2026-12-26T12:00:30Z",  # before, or in the settle window
+                        "2026-12-26T12:01:00Z", None, "2026-12-26 13:00:00", "yesterday"):
             for replicas in (2, 0):  # scaled to 0 too: a /scale request does not reach the guard
-                rs, dep = self.pooler(replicas=replicas)
-                change(rs, dep)
-                with self.subTest(change=i, replicas=replicas):
-                    problems = self.gate(*self.good(), REV, dict(self.files), data=([rs], [dep]))
+                rs = self.pooler(replicas=replicas, created=created)
+                if created is None:
+                    rs["metadata"].pop("creationTimestamp")
+                with self.subTest(created=created, replicas=replicas):
+                    problems = good(rs)
                     self.assertEqual(len(problems), 1, problems)
-                    self.assertIn("replicaset workbricks-c1-data/pooler-rw-6d4f: ", problems[0])
+                    self.assertIn("replicaset workbricks-c1-data/pooler-rw-6d4f: carries bootstrap-controller and was "
+                                  "created", problems[0])
+                    self.assertIn("never met the guard", problems[0])
+        # A ReplicaSet without the init container raises no provenance question (its pods get no exception), whenever
+        # and by whoever it was written; its template is still re-evaluated when it has replicas.
+        plain = self.pooler(created="2026-01-01T00:00:00Z", owner=False, replicas=0)
+        plain["spec"]["template"]["spec"].pop("initContainers")
+        self.assertEqual(good(plain), [])
+        plain["spec"]["template"]["spec"]["initContainers"] = [{"name": "bootstrap", "image": "x"}]
+        self.assertEqual(good(plain), [])
         # Not read is not none.
-        for data in (None, (None, []), ([], None)):
+        for data in (None, (None, *self.guard()), ([], None, self.guard()[1]), ([], self.guard()[0], None)):
             self.assertTrue(self.gate(*self.good(), REV, dict(self.files), data=data), data)
+
+    def test_a_forged_but_valid_deployment_owner_reference_does_not_pass(self):
+        # The forged case: a standalone ReplicaSet written before the guard, by someone who set a real Deployment's name
+        # and uid as its controller ownerReference by hand. The old gate (ownership) passed it; this one does not.
+        forged = self.pooler(name="pooler-rw", uid="d-uid", created="2026-12-26T11:00:00Z")
+        self.assertEqual(forged["metadata"]["ownerReferences"][0]["uid"], "d-uid")  # a valid, existing Deployment's
+        problems = self.gate(*self.good(), REV, dict(self.files), data=([forged], *self.guard()))
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("never met the guard", problems[0])
+        # The same object written after the guard enforced passes: only the deployment-controller could have made it.
+        forged["metadata"]["creationTimestamp"] = "2026-12-26T12:05:00Z"
+        self.assertEqual(self.gate(*self.good(), REV, dict(self.files), data=([forged], *self.guard())), [])
+
+    def test_the_reverse_order_a_guard_newer_than_the_replicaset_fails(self):
+        # The guard re-created after the ReplicaSet (deleted and applied again, the policy or the binding alone): the later
+        # creationTimestamp counts, so a ReplicaSet made while either was gone predates it.
+        rs = self.pooler(created="2026-12-26T13:00:00Z")
+        for policy_at, binding_at in (("2026-12-26T14:00:00Z", None), (None, "2026-12-26T14:00:00Z"),
+                                      ("2026-12-26T12:59:30Z", None), ("2026-12-26T14:00:00Z", "2026-12-26T14:00:00Z")):
+            with self.subTest(policy_at=policy_at, binding_at=binding_at):
+                problems = self.gate(*self.good(), REV, dict(self.files), data=([rs], *self.guard(policy_at, binding_at)))
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("never met the guard", problems[0])
+        # And in the right order (the guard first, both 13:00:00Z; the ReplicaSet at 13:01:01Z) it passes.
+        later = self.pooler(created="2026-12-26T13:01:01Z")
+        self.assertEqual(self.gate(*self.good(), REV, dict(self.files),
+                                   data=([later], *self.guard("2026-12-26T13:00:00Z", "2026-12-26T13:00:00Z"))), [])
+
+    def test_the_guard_must_be_enforcing(self):
+        # Its binding Deny for that policy, unnarrowed; the policy Fail, its generation type-checked without warnings.
+        self.assertEqual(self.mod.GUARD, "workbricks-c1-data-replicasets")
+        self.assertEqual(self.mod.GUARD, docs(GUARD)[0]["metadata"]["name"])
+        changes = [lambda v, b: b["spec"].update(validationActions=["Warn"]),
+                   lambda v, b: b["spec"].update(validationActions=["Audit"]),
+                   lambda v, b: b["spec"].update(validationActions=["Deny", "Audit"]),
+                   lambda v, b: b["spec"].update(policyName="something-else"),
+                   lambda v, b: b["spec"].update(paramRef={"name": "x"}),
+                   lambda v, b: b["spec"].update(matchResources={"namespaceSelector": {"matchLabels": {"a": "b"}}}),
+                   lambda v, b: b["spec"].update(matchResources={"objectSelector": {"matchLabels": {"a": "b"}}}),
+                   lambda v, b: b["spec"].update(matchResources={"excludeResourceRules": [{"resources": ["replicasets"]}]}),
+                   lambda v, b: b["metadata"].update(name="other"),
+                   lambda v, b: v["spec"].update(failurePolicy="Ignore"),
+                   lambda v, b: v["spec"].pop("failurePolicy"),
+                   lambda v, b: v["status"].update(observedGeneration=0),
+                   lambda v, b: v.pop("status"),
+                   lambda v, b: v["status"].update(typeChecking={"expressionWarnings": [{"fieldRef": "x", "warning": "y"}]}),
+                   lambda v, b: v["metadata"].pop("creationTimestamp"),
+                   lambda v, b: b["metadata"].update(creationTimestamp="soon")]
+        for i, change in enumerate(changes):
+            vap, binding = self.guard()
+            change(vap, binding)
+            with self.subTest(change=i):
+                problems = self.gate(*self.good(), REV, dict(self.files), data=([], vap, binding))
+                self.assertTrue(problems)
+                self.assertTrue(all("ReplicaSet guard" in p for p in problems), problems)
+        # The API server's defaulted matchResources narrows nothing.
+        vap, binding = self.guard()
+        binding["spec"]["matchResources"] = {"matchPolicy": "Equivalent", "namespaceSelector": {}, "objectSelector": {}}
+        self.assertEqual(self.gate(*self.good(), REV, dict(self.files), data=([self.pooler()], vap, binding)), [])
 
     def test_a_running_replicaset_carrying_a_value_no_longer_admitted_fails(self):
         # The ruling's ordering: retire a cnpgImages string, an allowlist digest or a key only after every ReplicaSet
@@ -1512,9 +1621,9 @@ class LiveGate(unittest.TestCase):
                                 (None, old_digest),  # a retired allowlist digest
                                 (None, "registry.chifor.me/workbricks/sandbox:latest")):
             for replicas, status in ((2, 2), (0, 1), (0, 0)):
-                rs, dep = self.pooler(**{k: v for k, v in (("bootstrap", bootstrap), ("main", main)) if v})
+                rs = self.pooler(**{k: v for k, v in (("bootstrap", bootstrap), ("main", main)) if v})
                 rs["spec"]["replicas"], rs["status"]["replicas"] = replicas, status
-                problems = self.gate(kust, pols, jobs, REV, dict(self.files), data=([rs], [dep]))
+                problems = self.gate(kust, pols, jobs, REV, dict(self.files), data=([rs], *self.guard()))
                 with self.subTest(bootstrap=bootstrap, main=main, replicas=replicas, status=status):
                     if replicas or status:  # spec or status above 0: pods still run or are going away
                         self.assertEqual(len(problems), 1, problems)
@@ -1523,17 +1632,17 @@ class LiveGate(unittest.TestCase):
                     else:  # scaled to 0: no pod, and a scale-up's pods are checked by the pods policy
                         self.assertEqual(problems, [])
         # The allowlist and cnpgImages are the live policy's own: once the digest is on the allowlist it passes.
-        rs, dep = self.pooler(main=old_digest)
+        rs = self.pooler(main=old_digest)
         next(v for v in pols["workbricks-c1-images"]["spec"]["variables"] if v["name"] == "allowlist")[
             "expression"] = f"['{old_digest}']"
-        self.assertEqual(self.gate(kust, pols, jobs, REV, dict(self.files), data=([rs], [dep])), [])
+        self.assertEqual(self.gate(kust, pols, jobs, REV, dict(self.files), data=([rs], *self.guard())), [])
         rs["spec"]["template"]["metadata"] = {"annotations": {"kyverno.io/verify-images": "{}"}}
         self.assertIn("the annotation kyverno.io/verify-images",
-                      self.gate(kust, pols, jobs, REV, dict(self.files), data=([rs], [dep]))[0])
+                      self.gate(kust, pols, jobs, REV, dict(self.files), data=([rs], *self.guard()))[0])
         # An unreadable rule fails closed.
-        rs, dep = self.pooler()
+        rs = self.pooler()
         pols["workbricks-c1-images"]["spec"]["validations"] = []
-        self.assertIn("is unreadable", " ".join(self.gate(kust, pols, jobs, REV, dict(self.files), data=([rs], [dep]))))
+        self.assertIn("is unreadable", " ".join(self.gate(kust, pols, jobs, REV, dict(self.files), data=([rs], *self.guard()))))
 
     def test_the_gate_re_evaluates_the_policys_own_digest_rule(self):
         for pol in docs(POLICY):
@@ -1569,8 +1678,8 @@ class LiveGate(unittest.TestCase):
 
     def test_the_cli_reads_flux_the_jobs_and_the_revisions_files(self):
         gate, (kust, pols, jobs) = load_live_gate(), self.good()
-        rs, dep = self.pooler()
-        data = [[rs], [dep]]
+        rs, guard = self.pooler(), list(self.guard())
+        data = [rs]
         blobs = {f: f.encode() for f in self.mod.INPUT_FILES}
         calls = []
 
@@ -1590,8 +1699,15 @@ class LiveGate(unittest.TestCase):
             if "logs" in argv:
                 return ("CASE {}\nRESULT " + json.dumps(jobs[argv[-1].split("/")[1]][1]) + "\n").encode()
             if argv[3:5] == ["-n", "workbricks-c1-data"]:
-                self.assertIn(argv[5:], (["get", "replicasets", "-o", "json"], ["get", "deployments", "-o", "json"]))
-                return json.dumps({"items": data[argv[6] == "deployments"]}).encode()
+                self.assertEqual(argv[5:], ["get", "replicasets", "-o", "json"])
+                return json.dumps({"items": data}).encode()
+            if argv[4] in ("validatingadmissionpolicies.admissionregistration.k8s.io",
+                           "validatingadmissionpolicybindings.admissionregistration.k8s.io"):
+                self.assertEqual((argv[3], argv[5:]), ("get", ["workbricks-c1-data-replicasets", "-o", "json"]))
+                obj = guard[argv[4].startswith("validatingadmissionpolicybindings")]
+                if obj is None:  # kubectl's NotFound: run() raises ReadError
+                    raise gate.ReadError("Error from server (NotFound)")
+                return json.dumps(obj).encode()
             if "deployment" in argv:
                 self.assertEqual(argv[3:], ["-n", "cnpg-system", "get", "deployment", "cnpg-operator-cloudnative-pg",
                                             "-o", "json"])
@@ -1606,11 +1722,16 @@ class LiveGate(unittest.TestCase):
         self.assertEqual(sorted(c[-3] for c in calls if "kustomizations.kustomize.toolkit.fluxcd.io" in c),
                          ["workbricks-c1-images", "workbricks-release"])
         self.assertEqual(sum(1 for c in calls if "deployment" in c), 1)
-        self.assertEqual(sum(1 for c in calls if "workbricks-c1-data" in c), 2)
-        data[1] = []  # the ReplicaSet's Deployment is gone: the gate fails
+        self.assertEqual(sum(1 for c in calls if "workbricks-c1-data" in c), 1)
+        self.assertEqual(sum(1 for c in calls if "workbricks-c1-data-replicasets" in c), 2)
+        rs["metadata"]["creationTimestamp"] = "2026-12-26T11:00:00Z"  # stored before the guard: the gate fails
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(gate.main(["--revision", REV, "--repo", "/repo"], runner=runner), 1)
-        data[1] = [dep]
+        rs["metadata"]["creationTimestamp"] = "2026-12-26T13:00:00Z"
+        guard[1] = None  # no binding: a read failure, never OK
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(gate.main(["--revision", REV, "--repo", "/repo"], runner=runner), 2)
+        guard[1] = self.guard()[1]
         self.op = self.operator(image="ghcr.io/cloudnative-pg/cloudnative-pg:1.30.2")  # an upgrade not in cnpgImages
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(gate.main(["--revision", REV, "--repo", "/repo"], runner=runner), 1)

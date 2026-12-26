@@ -56,9 +56,9 @@ python3 kubernetes/apps/infrastructure/workbricks-c1-images/live_gate.py --conte
 one (it ships the Jobs) Ready for their current generation with `lastAppliedRevision` at `REV` (a delayed or failed
 reconciliation leaves one at an older revision, and the gate fails), both ImageValidatingPolicies ready, CloudNativePG's
 operator Deployment (`cnpg-system/cnpg-operator-cloudnative-pg`) with its `OPERATOR_IMAGE_NAME` on both policies'
-`cnpgImages` and its ServiceAccount equal to their requester string, every ReplicaSet in `workbricks-c1-data`
-controlled by a Deployment there (each with replicas above 0 with a template the live policy still admits; see the
-ReplicaSet check below), and the three Jobs Complete with a `RESULT` line that is `"ok": true`,
+`cnpgImages` and its ServiceAccount equal to their requester string, the ReplicaSet guard enforcing and every
+ReplicaSet in `workbricks-c1-data` that carries `bootstrap-controller` created after it began to (each with replicas
+above 0 with a template the live policy still admits; see the ReplicaSet check below), and the three Jobs Complete with a `RESULT` line that is `"ok": true`,
 `"reasons_checked": true`, and whose `inputs` (the sha256 of `admission_cases.py`, `cases.json`, `image-policy.yaml` and `live-images.json` as
 the Job mounted them) equal those files at `REV`. So the Jobs tested the policy that revision holds, not an older
 one. Check this AND that the latest `workbricks-c1-images` CI run on main carries the artifact `workbricks-c1-images-kind` whose
@@ -79,6 +79,34 @@ fails (the declaration is stale), and so does a served one refused for a missing
 reference. A
 change to `policy/image-policy.yaml` (keys, allowlist, rules) re-runs the three Jobs once Flux applies it; `live_gate.py`
 is what shows that it has.
+
+**The ReplicaSet guard is verified enforcing before the bootstrap-controller exception (#2732) merges.** The
+ValidatingAdmissionPolicy `workbricks-c1-data-replicasets` (`policy/replicaset-guard.yaml`, in the
+`workbricks-c1-images` unit; ADR 0051, decision 3) admits a ReplicaSet in `workbricks-c1-data` whose template carries an
+init container named `bootstrap-controller` only from the deployment-controller (UPDATEs also from the
+replicaset-controller and the garbage collector); Kyverno never sees a ReplicaSet (its `resourceFilters` drop them).
+It ships alone, ahead of the exception that relies on it. Once Flux has applied it, and before the exception's PR
+merges, the operator confirms all three (read-only, a server dry run):
+
+```bash
+K="kubectl --context admin@ai"
+$K get validatingadmissionpolicybinding workbricks-c1-data-replicasets -o jsonpath='{.spec.policyName} {.spec.validationActions}{"\n"}'   # workbricks-c1-data-replicasets ["Deny"]
+$K get validatingadmissionpolicy workbricks-c1-data-replicasets -o jsonpath='{.metadata.generation} {.status.observedGeneration} {.status.typeChecking}{"\n"}'   # equal generations, no expressionWarnings
+$K -n workbricks-c1-data create --dry-run=server -o name -f - <<'EOF'   # must be refused with the guard's message
+{"apiVersion": "apps/v1", "kind": "ReplicaSet", "metadata": {"name": "guard-probe"}, "spec": {"replicas": 0,
+ "selector": {"matchLabels": {"guard-probe": "x"}}, "template": {"metadata": {"labels": {"guard-probe": "x"}},
+ "spec": {"initContainers": [{"name": "bootstrap-controller", "image": "busybox"}], "containers": [{"name": "c", "image": "busybox"}]}}}}
+EOF
+$K -n workbricks-c1-data get replicasets -o json |
+  jq -r '.items[] | select(any(.spec.template.spec.initContainers[]?; .name == "bootstrap-controller")) | .metadata.name'   # must print nothing
+```
+
+The dry run must fail with "A ReplicaSet in workbricks-c1-data that carries the init container bootstrap-controller
+comes only from the deployment-controller", and the last command must print nothing: no ReplicaSet there carries the
+init container, also none scaled to 0 (one stored before the guard never met it). A ReplicaSet it prints is deleted
+by hand, reviewed, before the exception merges. A dev worker cannot read `workbricks-c1-data`, so the operator runs
+these. Later, a write refused with that message is the guard working: that ReplicaSet was not made by the
+deployment-controller.
 
 **The allowlist's third-party images come through the mirror, by digest.** The cell's data runs RustFS
 (`registry.chifor.me/rustfs/rustfs`, under the docker.io sync allowlist's `rustfs/**`) and CloudNativePG: the database
@@ -107,15 +135,22 @@ operator back, first put the old string back on `cnpgImages` (merged, applied, `
 **The ReplicaSet check: the bootstrap-controller exception may be relied on only once it passes, and the cell's unit
 `workbricks-c1` stays suspended until then** (it is suspended today; ADR 0051, decision 3 as amended). The policies
 trust the replicaset-controller's pods in `workbricks-c1-data` because a ReplicaSet there that carries the init
-container is admitted only as the deployment-controller's write: the ValidatingAdmissionPolicy
-`workbricks-c1-data-replicasets` (`policy/replicaset-guard.yaml`; Kyverno never sees a ReplicaSet, its
-`resourceFilters` drop them). A ReplicaSet stored before the guard took effect never met it, and no admission policy
-re-checks what is stored or says when it took effect, so `live_gate.py` checks what is stored: every ReplicaSet in
-`workbricks-c1-data`, also one scaled to 0 (a `/scale` request does not reach the guard), has exactly one controller
-ownerReference, an `apps/v1` Deployment in `workbricks-c1-data` of that name and uid, or the namespace holds none.
-A ReplicaSet there that fails it is deleted (by hand, reviewed) before the unit is unsuspended. The operator runs this
-check: `live_gate.py --context admin@ai` reads that namespace's ReplicaSets and Deployments, and a dev worker cannot
-read `workbricks-c1-data`. A write refused with "A ReplicaSet in workbricks-c1-data that carries the init container
+container is admitted only as the deployment-controller's write: the ReplicaSet guard above, merged and verified
+enforcing before the exception. A ReplicaSet stored before the guard took effect never met it, and an ownerReference
+proves nothing (whoever wrote it could set a real Deployment's name and uid by hand). So `live_gate.py` takes the
+guard's own word, by time: it reads the guard's ValidatingAdmissionPolicy and binding (a missing one is a read
+failure, exit 2) and requires them enforcing (binding `validationActions: [Deny]` for that policy, not narrowed; policy
+`failurePolicy: Fail`, its current generation type-checked without warnings), and every ReplicaSet in
+`workbricks-c1-data` that carries an init container named `bootstrap-controller`, also one scaled to 0 (a `/scale`
+request does not reach the guard), created more than 60 seconds after the later `creationTimestamp` of the two (the API
+server enforces a new policy once its informer has it). On the first run there is none, which is the expected state:
+**before the exception's PR merges, the operator confirms the guard enforcing and that `workbricks-c1-data` holds no
+ReplicaSet carrying `bootstrap-controller`, also none scaled to 0** (the four commands under "The ReplicaSet guard is
+verified enforcing" above). Re-creating the guard moves that time forward, so a ReplicaSet made while it was gone
+fails. A ReplicaSet that fails it is deleted (by hand, reviewed; a Deployment's is re-created by the
+deployment-controller, under the guard) before the unit is unsuspended. The operator runs this check: `live_gate.py
+--context admin@ai` reads that namespace's ReplicaSets and the guard, and a dev worker cannot read
+`workbricks-c1-data`. A write refused with "A ReplicaSet in workbricks-c1-data that carries the init container
 bootstrap-controller comes only from the deployment-controller" is the guard working: that ReplicaSet was not made
 for the operator's Deployment.
 

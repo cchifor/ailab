@@ -1,9 +1,10 @@
-# ADR 0051, decision 3 as amended (the operator's ruling (A), review round 2 of #2732): who may write a
-# ReplicaSet that carries CloudNativePG's bootstrap-controller in workbricks-c1-data. The image policy
-# (image-policy.yaml) exempts that init container in a Pod the replicaset-controller creates for a
-# ReplicaSet it controls, because such a ReplicaSet is the deployment-controller's, made for a Deployment
-# that passed the image policy as the operator's write. Without this guard anyone allowed to create a
-# ReplicaSet there would get exempt pods from the real controller, with no Deployment at all.
+# ADR 0051, decision 3 (the ReplicaSet guard, staged first): who may write a ReplicaSet that carries an init
+# container named bootstrap-controller (CloudNativePG's) in workbricks-c1-data. It lands, and the operator verifies it
+# is enforcing, BEFORE any image exception for that init container: the planned one (#2732) will exempt it in a Pod the
+# replicaset-controller creates for a ReplicaSet it controls, which is sound only if such a ReplicaSet is the
+# deployment-controller's, made for a Deployment that passed the image policy. Without this guard anyone allowed to
+# create a ReplicaSet there would get exempt pods from the real controller, with no Deployment at all. On its own it
+# is only a restriction: today's image policy still checks every image of every pod.
 #
 # Why not a Kyverno rule: Kyverno's resourceFilters (chart 3.9.1's default config, which the platform's
 # HelmRelease does not override; the live ConfigMap kyverno/kyverno holds [ReplicaSet,*,*] and
@@ -20,9 +21,10 @@
 #
 # The usernames are kube-controller-manager's own: it runs each controller under its ServiceAccount in
 # kube-system (--use-service-account-credentials, as Talos and kind run it), and the kind run proves them
-# with the real controllers. A ReplicaSet stored before this guard took effect never met it: live_gate.py
-# checks every ReplicaSet in workbricks-c1-data. What this does not cover, by design (ADR 0051, R4):
-# cluster-admin can delete this policy, and the controllers named here are part of the control plane.
+# with the real deployment-controller. A ReplicaSet stored before this guard took effect never met it, so the
+# exception's own gate (live_gate.py, with #2732) admits none that predates the binding. What this does not
+# cover, by design (ADR 0051, R4): cluster-admin can delete this policy, and the controllers named here are part
+# of the control plane.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -55,7 +57,7 @@ spec:
         (request.operation == 'UPDATE' && variables.user in [
           'system:serviceaccount:kube-system:replicaset-controller',
           'system:serviceaccount:kube-system:generic-garbage-collector'])
-      message: "A ReplicaSet in workbricks-c1-data that carries the init container bootstrap-controller comes only from the deployment-controller (UPDATEs also from the replicaset-controller and the garbage collector): the image policy trusts the replicaset-controller's pods."
+      message: "A ReplicaSet in workbricks-c1-data that carries the init container bootstrap-controller comes only from the deployment-controller (UPDATEs also from the replicaset-controller and the garbage collector): ADR 0051, decision 3."
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
