@@ -1,0 +1,11 @@
+# The image of specpulse.chifor.me, in ONE place for the whole cutover to PostgreSQL (application issue #168): the site
+# (apps/apps/specpulse) and the Jobs of the move (apps/specpulse-move) both take it from here, so they cannot differ.
+# The history of the earlier pins and the rollback notes stay in apps/apps/specpulse/kustomization.yaml.
+# To update: docs/runbooks/specpulse.md, "Update to a new specpulse release". While a Job of the move is in
+# apps/specpulse-move, a new digest makes Flux run it again: docs/runbooks/specpulse-postgresql-cutover.md, "A pin".
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+images:
+  - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
+    newName: registry.chifor.me/specpulse/specpulse
+    digest: sha256:IMAGE_PIN_PLACEHOLDER

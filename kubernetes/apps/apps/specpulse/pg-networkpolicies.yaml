@@ -2,8 +2,8 @@
 # these policies select the database's pods only, and the application's own policy is in manifests.yaml. That one admits
 # no egress to 5432, so the application cannot connect before the cutover's change adds it.
 #
-# Ingress: 5432 from the application and from the dump, 8000 (the instance manager's status) from the operator, 9187
-# (metrics) from Prometheus. Egress: DNS, and the Kubernetes API in the CiliumNetworkPolicy below. Nothing between
+# Ingress: 5432 from the application, the dump and the Jobs of the move (apps/specpulse-move), 8000 (the instance
+# manager's status) from the operator, 9187 (metrics) from Prometheus. Egress: DNS, and the Kubernetes API in the CiliumNetworkPolicy below. Nothing between
 # instances, because there is one: a second would need 5432 both ways (specpulse-hosted/identity/networkpolicies.yaml).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -25,6 +25,10 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: specpulse-pg-dump
+        # The one-shot Jobs of the move to PostgreSQL. It goes with them, when the move is tidied up.
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: specpulse-move
       ports:
         - { protocol: TCP, port: 5432 }
     - from:

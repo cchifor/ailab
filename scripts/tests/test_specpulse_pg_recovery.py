@@ -1,0 +1,199 @@
+"""The recovery point of specpulse-pg around the move to PostgreSQL: kubernetes/apps/specpulse-move/recovery.
+
+Its script runs the nightly dump once and, to rehearse, restores it into a scratch database and compares. What is kept
+here: the script holds the nightly dump's own script word for word, it refuses every name but a scratch one before it
+asks the server, nothing in it removes a database, and the Jobs and the scratch database that a step of the runbook
+lists are of one fixed form. The script against a real server needs the server's image and is not run here.
+"""
+
+import os
+import pathlib
+import re
+import subprocess
+import tempfile
+import unittest
+
+import yaml
+
+REPO = pathlib.Path(__file__).resolve().parents[2]
+SITE = REPO / "kubernetes/apps/apps/specpulse"
+RECOVERY = REPO / "kubernetes/apps/specpulse-move/recovery"
+SCRIPT = RECOVERY / "pg-recovery.sh"
+FLUX = REPO / "kubernetes/apps/clusters/ai/specpulse-move.yaml"
+JOB = re.compile(r"specpulse-pg-(rehearsal|dump-once)-r([1-9][0-9]*)")
+MODES = {"rehearsal": "rehearse", "dump-once": "dump"}
+BEGIN = "# ---- the nightly dump, word for word: begin"
+END = "# ---- the nightly dump, word for word: end"
+
+
+def load(path):
+    return [doc for doc in yaml.safe_load_all(path.read_text(encoding="utf-8")) if doc]
+
+
+def nightly():
+    """The pod of the nightly dump, as pg-dump-cronjob.yaml has it."""
+    [cron] = [doc for doc in load(SITE / "pg-dump-cronjob.yaml") if doc["kind"] == "CronJob"]
+    return cron["spec"]["jobTemplate"]["spec"]["template"]
+
+
+def listed():
+    """The objects of the step that the repository is at; none while no step lists the directory."""
+    if not (RECOVERY / "kustomization.yaml").exists():
+        return []
+    [found] = load(RECOVERY / "kustomization.yaml")
+    return [doc for name in found["resources"] for doc in load(RECOVERY / name)]
+
+
+class Script(unittest.TestCase):
+    def setUp(self):
+        self.text = SCRIPT.read_text(encoding="utf-8")
+
+    def test_the_nightly_dump_is_in_it_word_for_word(self):
+        [script] = nightly()["spec"]["containers"][0]["args"]
+        self.assertEqual(self.text.count(BEGIN), 1)
+        self.assertEqual(self.text.count(END), 1)
+        between = self.text.split(BEGIN, 1)[1].split("\n", 1)[1].split(END, 1)[0]
+        self.assertEqual(between, script)
+
+    def run_it(self, mode, **environment):
+        with tempfile.TemporaryDirectory() as directory:
+            said = subprocess.run(
+                ["bash", str(SCRIPT), mode], capture_output=True, text=True, timeout=60, check=False,
+                env={"PATH": os.environ["PATH"], "RECOVERY_TERMINATION": f"{directory}/term", **environment})  # fmt: skip
+            told = pathlib.Path(directory, "term")
+            return said.returncode, said.stdout + said.stderr, told.read_text() if told.exists() else ""
+
+    def test_it_refuses_every_name_but_a_scratch_one_before_it_asks_the_server(self):
+        for scratch in ("specpulse", "specpulse_m2", "", "postgres", "specpulse_rehearsal", "specpulse_rehearsal_r",
+                        "specpulse_rehearsal_r1 ", "specpulse_rehearsal_r1; x", "x_specpulse_rehearsal_r1",
+                        'specpulse_rehearsal_r1"', "SPECPULSE_REHEARSAL_R1"):  # fmt: skip
+            code, text, told = self.run_it("rehearse", SCRATCH=scratch)
+            self.assertEqual((code, told), (2, "REHEARSAL_FAILED exit=2\n"), scratch)
+            self.assertIn("FATAL: SCRATCH must be specpulse_rehearsal_r<n>", text, scratch)
+            self.assertEqual(text.splitlines()[-1], "REHEARSAL_FAILED exit=2", scratch)
+            self.assertNotIn("=== specpulse-pg dump", text, scratch)  # the dump's first line: nothing had begun
+
+    def test_it_refuses_a_source_that_is_a_scratch_and_a_scratch_for_a_dump(self):
+        for mode, environment, word in (
+            ("rehearse", {"FROM": "specpulse_rehearsal_r1", "SCRATCH": "specpulse_rehearsal_r2"}, "FROM does not name"),
+            ("rehearse", {"FROM": "a name", "SCRATCH": "specpulse_rehearsal_r2"}, "FROM does not name"),
+            ("dump", {"SCRATCH": "specpulse_rehearsal_r1"}, "SCRATCH is for rehearse alone"),
+            ("drop", {}, "the mode is dump or rehearse"),
+            ("", {}, "the mode is dump or rehearse"),
+        ):  # fmt: skip
+            code, text, _ = self.run_it(mode, **environment)
+            self.assertEqual(code, 2, (mode, environment))
+            self.assertIn(word, text)
+            self.assertNotIn("=== specpulse-pg dump", text)
+
+    def test_nothing_in_it_removes_a_database_and_only_the_scratch_is_written(self):
+        code = "\n".join(line for line in self.text.splitlines() if not line.lstrip().startswith("#"))
+        self.assertNotRegex(code, r"(?i)\bdrop\s|dropdb|--clean\b|--create\b|\btruncate\b|\bdelete\s+from\b|\bupdate\s|\binsert\s")
+        after = code.split("pg_restore --list", 1)[1]  # the nightly dump's own part reads only
+        writes = re.findall(r"^.*\bwriting\b.*$", after, re.M)
+        self.assertEqual(len(writes), 3, writes)  # the function, and its two uses
+        for line in writes[1:]:
+            self.assertIn("writing p", line)
+        self.assertEqual(len(re.findall(r'-d "\$SCRATCH"', after)), 5)  # the wait, two looks, and the two that write
+        self.assertEqual(len(re.findall(r"writing psql[^\n]*-d \"\$SCRATCH\"[^\n]*REVOKE ALL ON DATABASE", after)), 1)
+        self.assertEqual(len(re.findall(r"writing pg_restore [^\n]*\\\n +-d \"\$SCRATCH\" \"\$DUMPED\"", after)), 1)
+        self.assertNotRegex(after, r"default_transaction_read_only=off(?!\" \"\$@\")")
+
+    def test_the_restore_is_one_transaction_and_shows_no_message_of_the_server(self):
+        self.assertIn("pg_restore --no-owner --no-privileges --single-transaction --exit-on-error", self.text)
+        self.assertNotRegex(self.text, r'echo[^\n]*\$ERRORS')
+
+
+class Objects(unittest.TestCase):
+    """The Jobs and the scratch database of the step that the repository is at. Each test passes on none."""
+
+    def jobs(self):
+        return [doc for doc in listed() if doc["kind"] == "Job"]
+
+    def test_only_jobs_and_scratch_databases(self):
+        self.assertLessEqual({doc["kind"] for doc in listed()}, {"Job", "Database"})
+        if listed():
+            [found] = load(RECOVERY / "kustomization.yaml")
+            self.assertEqual(set(found), {"apiVersion", "kind", "resources", "configMapGenerator"})
+            self.assertEqual(found["configMapGenerator"], [
+                {"name": "specpulse-pg-recovery-script", "namespace": "specpulse", "files": ["pg-recovery.sh"]}])  # fmt: skip
+            self.assertTrue(self.jobs())
+
+    def test_a_job_is_the_nightly_dump_with_the_script(self):
+        model = nightly()
+        for job in self.jobs():
+            name = job["metadata"]["name"]
+            found = JOB.fullmatch(name)
+            self.assertTrue(found, name)
+            kind, number = found.groups()
+            self.assertEqual(job["metadata"]["namespace"], "specpulse")
+            self.assertEqual(job["metadata"]["annotations"], {"kustomize.toolkit.fluxcd.io/force": "enabled"})
+            spec = job["spec"]
+            self.assertEqual(spec["backoffLimit"], 0, name)  # one try; a repeat is a new number
+            self.assertNotIn("ttlSecondsAfterFinished", spec)  # Flux would make it again, and it would run again
+            self.assertLessEqual(spec["activeDeadlineSeconds"], 7200)
+            template, pod, box = spec["template"], spec["template"]["spec"], spec["template"]["spec"]["containers"][0]
+            self.assertEqual(template["metadata"], model["metadata"])  # the label that the server admits, and Velero's
+            for key in ("restartPolicy", "automountServiceAccountToken", "enableServiceLinks", "affinity", "securityContext"):
+                self.assertEqual(pod[key], model["spec"][key], key)
+            self.assertEqual(set(pod), {"restartPolicy", "automountServiceAccountToken", "enableServiceLinks", "affinity",
+                                        "securityContext", "containers", "volumes"})  # fmt: skip
+            self.assertEqual(len(pod["containers"]), 1)
+            theirs = model["spec"]["containers"][0]
+            self.assertEqual(box["image"], theirs["image"])
+            self.assertEqual((box["command"], box["args"]),
+                             (["/bin/bash", "/opt/specpulse-pg-recovery/pg-recovery.sh"], [MODES[kind]]))  # fmt: skip
+            self.assertEqual(box["resources"], theirs["resources"])
+            self.assertEqual(box["securityContext"], {**theirs["securityContext"], "readOnlyRootFilesystem": True})
+            own = [entry for entry in box["env"] if entry["name"] in ("FROM", "SCRATCH")]
+            self.assertEqual([entry for entry in box["env"] if entry not in own], theirs["env"])  # read-only, the owner
+            wanted = [{"name": "FROM", "value": "specpulse"}]
+            if kind == "rehearsal":
+                wanted.append({"name": "SCRATCH", "value": f"specpulse_rehearsal_r{number}"})
+            self.assertEqual(own, wanted, name)
+            self.assertNotIn("envFrom", box)
+            self.assertEqual(box["volumeMounts"], [
+                {"name": "dumps", "mountPath": "/dumps"},
+                {"name": "script", "mountPath": "/opt/specpulse-pg-recovery", "readOnly": True},
+                {"name": "tmp", "mountPath": "/tmp"}])  # fmt: skip
+            self.assertEqual(pod["volumes"], [
+                {"name": "dumps", "persistentVolumeClaim": {"claimName": "specpulse-pg-dumps"}},
+                {"name": "script", "configMap": {"name": "specpulse-pg-recovery-script", "defaultMode": 0o444}},
+                {"name": "tmp", "emptyDir": {"sizeLimit": "64Mi"}}])  # fmt: skip
+
+    def test_a_scratch_database_is_never_the_sites_and_goes_with_its_object(self):
+        """`databaseReclaimPolicy: delete` is what takes the scratch away, when its object leaves Git. So the object can
+        name a scratch database only, and only beside the rehearsal of the same number."""
+        numbers = [JOB.fullmatch(job["metadata"]["name"]).group(2) for job in self.jobs()
+                   if JOB.fullmatch(job["metadata"]["name"]).group(1) == "rehearsal"]  # fmt: skip
+        databases = [doc for doc in listed() if doc["kind"] == "Database"]
+        self.assertEqual(len(databases), len(numbers))
+        self.assertLessEqual(len(numbers), 1)
+        for doc, number in zip(databases, numbers):
+            self.assertEqual(doc["apiVersion"], "postgresql.cnpg.io/v1")
+            self.assertEqual((doc["metadata"]["name"], doc["metadata"]["namespace"]),
+                             (f"specpulse-rehearsal-r{number}", "specpulse"))  # fmt: skip
+            self.assertEqual(doc["spec"], {
+                "cluster": {"name": "specpulse-pg"}, "name": f"specpulse_rehearsal_r{number}", "ensure": "present",
+                "owner": "specpulse_owner", "template": "template0", "encoding": "UTF8", "localeProvider": "libc",
+                "localeCollate": "C", "localeCType": "C", "databaseReclaimPolicy": "delete"})  # fmt: skip
+        for path in (*SITE.glob("*.yaml"), *RECOVERY.parent.glob("*.yaml")):  # and nowhere else is one that goes
+            for doc in load(path):
+                if isinstance(doc, dict) and doc.get("kind") == "Database":
+                    self.assertEqual(doc["spec"]["databaseReclaimPolicy"], "retain", path.name)
+
+    def test_flux_applies_them_after_the_site_and_waits_for_none(self):
+        units = {doc["metadata"]["name"]: doc["spec"] for doc in load(FLUX)}
+        self.assertEqual("specpulse-pg-recovery" in units, bool(listed()))
+        if listed():
+            spec = units["specpulse-pg-recovery"]
+            self.assertEqual(spec["path"], "./kubernetes/apps/specpulse-move/recovery")
+            self.assertEqual(spec["dependsOn"], [{"name": "apps"}])
+            self.assertIs(spec["wait"], False)  # a failed or a long Job must not keep the next step from being applied
+            self.assertIs(spec["prune"], True)  # what leaves Git leaves the cluster: the scratch database with its object
+            self.assertNotIn("healthChecks", spec)
+            self.assertNotIn("postBuild", spec)  # it would rewrite the script's variables
+
+
+if __name__ == "__main__":
+    unittest.main()

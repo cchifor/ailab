@@ -150,6 +150,10 @@ EXPECTED_LOCAL_PATHS = frozenset(
         # 2026-12-25 - the nightly dump of its identity database, out of the identity layer so that nothing waits for
         # it. Added deliberately.
         "./kubernetes/apps/specpulse-hosted/identity-dump",
+        # 2026-12-25 - the one-shot Jobs that move specpulse.chifor.me from SQLite to PostgreSQL (application issue
+        # #168; docs/runbooks/specpulse-postgresql-cutover.md), after `apps`. Removed when the move is tidied up.
+        # Added deliberately.
+        "./kubernetes/apps/specpulse-move",
     }
 )
 

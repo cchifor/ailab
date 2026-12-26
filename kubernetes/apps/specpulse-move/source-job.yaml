@@ -1,0 +1,84 @@
+# Looks at the file's side before anything is stopped, beside the running site and with its volume mounted read-only:
+# the time is clear of the cluster's weekly backup, the file is of the image's schema and has an administrator, the
+# volume has room for the move, nothing runs, waits or holds the lease, and the site's own backup has a fresh copy. It
+# prints that copy's name and SHA-256. No Secret, no network, no write, no lock.
+# SOURCE_OK restore_point=.. sha256=.. bytes=..
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: specpulse-source-r1
+  namespace: specpulse
+  annotations:
+    # The repository's guard for every Job that Flux applies: an edited template replaces the Job, and so runs it again.
+    kustomize.toolkit.fluxcd.io/force: "enabled"
+  labels:
+    app.kubernetes.io/name: specpulse-move-files
+    app.kubernetes.io/part-of: specpulse
+spec:
+  backoffLimit: 0 # one try; a repeat is a new Job in a reviewed pull request
+  activeDeadlineSeconds: 900
+  template:
+    metadata:
+      labels:
+        # Not the site's labels: its Service and its NetworkPolicy select by them. This one has no network at all.
+        app.kubernetes.io/name: specpulse-move-files
+        app.kubernetes.io/part-of: specpulse
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      affinity:
+        # The volume is ReadWriteOnce and the site's pod holds it, so this pod has to be on that node.
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: specpulse
+                  app.kubernetes.io/instance: specpulse
+              topologyKey: kubernetes.io/hostname
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: move
+          image: REGISTRY_PLACEHOLDER/specpulse/specpulse # components/specpulse-image pins it, as the site's
+          command: ["bash", "/opt/specpulse-move/move.sh"]
+          args: ["source"]
+          env:
+            - { name: HOME, value: /tmp } # the image's /data/home is not this Job's to write
+            - { name: MOVE_FILE, value: specpulse.db } # the file in /data
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { memory: 1Gi }
+          volumeMounts:
+            - { name: script, mountPath: /opt/specpulse-move, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+            - { name: data, mountPath: /data, readOnly: true }
+      volumes:
+        - name: script
+          configMap:
+            name: specpulse-move-script
+            defaultMode: 292 # 0444
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: data
+          persistentVolumeClaim:
+            claimName: specpulse-data

@@ -14,9 +14,11 @@ resources:
   - pg-cluster.yaml
   - pg-networkpolicies.yaml
   - pg-dump-cronjob.yaml
-images:
+components:
+  # The pinned image, shared with the Jobs of the move to PostgreSQL (apps/specpulse-move): SET THE DIGEST THERE.
+  - ../../../components/specpulse-image
   # The publish workflow (cchifor/specpulse .gitea/workflows/publish.yml, workflow_dispatch from main) pushes
-  # specpulse/specpulse:sha-<40 hex>; the digest of that tag is pinned here.
+  # specpulse/specpulse:sha-<40 hex>; the digest of that tag is what the component pins.
   # Data: the 2026-11 backfill cleared and rebuilt the collected data (five as-of runs, done 2026-11-29), and its
   # pre-clear restore points were deleted the same day with the owner's approval, so no pre-backfill data exists to
   # restore. The older compatibility notes below are historical. See the current rollback instructions by the pin.
@@ -639,9 +641,12 @@ images:
   # Previous image (infrastructure #2672, publish run 211253, main a83fc57da59c9ed266e668275ee8f1fbdc64bb6a,
   # includes #224, #229, #230, schema 0038)
   # sha256:dcf9f832799622719c10ba74f1f14e881a7fd15e53fdca89080192a5887d0e7c
-  - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
-    newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:7f34965a45553a05a6e1abd85aec2b6448d4cfcfa2c3b1ed3d8733862be13efc # publish run 212290, main f79aec47c104ff5a23f45bb67f398d5c4275ee60, includes #225, #228, #231 to #233, #239, schema 0038
+  #
+  # The release of the PostgreSQL move (issue #168): the site stays on SQLite with it until the cutover
+  # (docs/runbooks/specpulse-postgresql-cutover.md). The digest is in components/specpulse-image. No migration.
+  # Previous image (publish run 212290, main f79aec47c104ff5a23f45bb67f398d5c4275ee60,
+  # includes #225, #228, #231 to #233, #239, schema 0038)
+  # sha256:7f34965a45553a05a6e1abd85aec2b6448d4cfcfa2c3b1ed3d8733862be13efc
 patches:
   # The private edge overwrites both forwarded headers. Keep the rendered NetworkPolicy
   # selecting the edge namespace AND edge-proxy labels, so only those pods can reach port 8000.
@@ -828,3 +833,42 @@ patches:
       - op: replace
         path: /spec/template/metadata/annotations/pre.hook.backup.velero.io~1command
         value: '["env","SPECPULSE_DB=/data/specpulse.db","SPECPULSE_BACKUP_DIR=/data/backups","SPECPULSE_BACKUP_KEEP=3","SPECPULSE_BACKUP_LOCK_WAIT=60","sh","/opt/specpulse/scripts/backup.sh"]'
+  # The first init container (the move to PostgreSQL, issue #168). From the end of the move on, the old file is in
+  # /data/before-postgresql/<id>/ and not in its place, and a start on SQLite would make an EMPTY database there and look
+  # healthy. So a pod on SQLite refuses to start while a part of the old file is set aside: whatever brought it here, a
+  # revert or a step of the way back merged too early, the pod waits (Init:CrashLoopBackOff) and starts by itself once
+  # specpulse-back has put the file back. The switch to PostgreSQL takes this away with the SQLite rendering.
+  - target: { kind: Deployment, name: specpulse }
+    patch: |
+      - op: add
+        path: /spec/template/spec/initContainers/0
+        value:
+          name: data-file-in-place
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              for part in /data/before-postgresql/*/specpulse-live.db*; do
+                if [ -e "$part" ]; then
+                  echo "the data file is set aside: $part. Not started: an empty database would be made in its place." >&2
+                  echo "The way on: docs/runbooks/specpulse-postgresql-cutover.md, The ways back" >&2
+                  exit 1
+                fi
+              done
+              echo "no data file is set aside"
+          resources:
+            limits: { cpu: 100m, memory: 32Mi }
+            requests: { cpu: 10m, memory: 16Mi }
+          volumeMounts:
+            - { name: data, mountPath: /data, readOnly: true }
+      # The image (the component has set it already, before the patches) and the restrictions are those of `prepare`.
+      - op: test
+        path: /spec/template/spec/initContainers/1/name
+        value: prepare
+      - op: copy
+        from: /spec/template/spec/initContainers/1/image
+        path: /spec/template/spec/initContainers/0/image
+      - op: copy
+        from: /spec/template/spec/initContainers/1/securityContext
+        path: /spec/template/spec/initContainers/0/securityContext

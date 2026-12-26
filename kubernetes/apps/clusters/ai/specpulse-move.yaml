@@ -1,0 +1,24 @@
+# The move of specpulse.chifor.me from SQLite to PostgreSQL (application issue #168): the one-shot Jobs of
+# apps/specpulse-move. docs/runbooks/specpulse-postgresql-cutover.md. Removed when the move is tidied up.
+#
+# After `apps`, which holds the site: a Job here is made only when `apps` is Ready at the same revision, so the move finds
+# the site at 0 replicas, and the later Jobs find it running as their pull request left it.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: specpulse-move
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 1m
+  timeout: 5m
+  dependsOn:
+    - name: apps
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  path: ./kubernetes/apps/specpulse-move
+  prune: true # a step replaces the Job of the one before
+  # No waiting for the Jobs: a failed or a long one must not keep the next reviewed step, or the way back, from being
+  # applied. The Job's own state and the last line of its log say how it ended. Nothing depends on this Kustomization.
+  wait: false

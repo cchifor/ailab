@@ -15,7 +15,7 @@ Owner decisions (2026-11-26, operator session):
 
 | What | Where |
 |---|---|
-| Manifests | `kubernetes/apps/apps/specpulse/`. `manifests.yaml` is a **verbatim copy** of the specpulse repo's `deploy/manifests/manifests.yaml` (the chart rendered; no Secret, no infrastructure names). Every cluster value is set by `kustomization.yaml`: the image digest, the PVC `storageClassName: qnap-iscsi`, and the seats file. |
+| Manifests | `kubernetes/apps/apps/specpulse/`. `manifests.yaml` is a **verbatim copy** of the specpulse repo's `deploy/manifests/manifests.yaml` (the chart rendered; no Secret, no infrastructure names). Every cluster value is set by `kustomization.yaml`: the image digest (from `kubernetes/components/specpulse-image/`, shared with the Jobs of the move to PostgreSQL), the PVC `storageClassName: qnap-iscsi`, and the seats file. |
 | Secret | `specpulse-secrets.sops.yaml` (SOPS/age): `secret-key` (Fernet; it must stay the same for the life of the database), `session-secret`, `router-key`, and optionally `github-token`. |
 | Router key | `key_f01d078c1542`, route `claude-sub-opus` only, 90 days. It is separate from the controller's key `specpulse`. |
 | Image | `registry.chifor.me/specpulse/specpulse`, pushed by specpulse's `publish.yml` as `sha-<40 hex>` with the scoped push user `specpulse-ci` (`specpulse/**`; docs/runbooks/registry-cache.md). |
@@ -64,7 +64,9 @@ Keep backup retention and any separately saved copies intact.
 2. Resolve the digest from the registry, not from logs (accept every manifest type, so the digest is the one kubelet pulls):
    `curl -sI -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' https://registry.chifor.me/v2/specpulse/specpulse/manifests/sha-<commit> | grep -i docker-content-digest`.
 3. Copy `deploy/manifests/manifests.yaml` from that commit over `kubernetes/apps/apps/specpulse/manifests.yaml`. Set
-   `images[0].digest` in `kustomization.yaml`. Check that the specpulse README lists no new placeholder.
+   `images[0].digest` in `kubernetes/components/specpulse-image/kustomization.yaml` and write its provenance in the
+   site's `kustomization.yaml`. While `kubernetes/apps/specpulse-move` lists Jobs, read "A pin during the move" in
+   `docs/runbooks/specpulse-postgresql-cutover.md` first. Check that the specpulse README lists no new placeholder.
 4. `kubectl kustomize` the directory with a dummy Secret: no `PLACEHOLDER` may remain.
 5. Open the PR. Flux rolls it as a Recreate. The `backup` init container copies the database, then the `migrate` init
    container applies the migrations, and only then does the server start.
@@ -1718,16 +1720,22 @@ a **fresh SQLite connection** to verify each installed file.
 
 `specpulse-pg` is a PostgreSQL server for this site (application issue #168). **Nothing uses it yet.** The site stays on
 SQLite in `/data/specpulse.db`, no manifest of the application names the server, and the application's NetworkPolicy
-admits no connection to it. The cutover is a later change.
+admits no connection to it. The cutover is a later change: `docs/runbooks/specpulse-postgresql-cutover.md`.
 
 With a nightly dump, a loss of the instance loses up to a day of data. That is the same class as today's daily backup of
 the SQLite file.
 
-**To do before the cutover:**
+**The recovery point, as it stands for the cutover:**
 
-- Decide the recovery point. Nightly dumps stand for now. The two ways to lose less are hourly dumps and WAL archiving.
-- Rehearse "If the whole server is lost" (below) once, on the empty instance, and correct the steps marked there.
-  Nothing uses the instance yet, so leave out what concerns the application, and drop the restored database at the end.
+- Nightly dumps, and nothing newer. The way to lose less is WAL archiving with recovery to a point in time:
+  infrastructure issue #2735. Until then a lost server loses everything since the last complete dump.
+- The cutover reads one dump back before the site may write: `docs/runbooks/specpulse-postgresql-cutover.md`, "The
+  restore rehearsal". That restore is on the same server. It proves the path of dump and restore, not the loss of the
+  whole server.
+- **"If the whole server is lost" (below) was never rehearsed.** Its steps marked *(to verify in the rehearsal)* still
+  rest on how the CNPG operator is known to behave. A rehearsal of it deletes the server's `Cluster` object, so it
+  cannot be made on the instance once the site uses it: it needs a second, empty instance, in a reviewed change of its
+  own.
 
 | What | Where |
 |---|---|
