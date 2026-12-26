@@ -18,8 +18,10 @@
 #   4. NOT signed: a fast-forward, a rebase of a branch that is on top of main already (it makes no commit), a merge by force
 #      without an approval, a push, an edit over the API, a page of the wiki, the first commit of a new repository, and an
 #      approved merge into a branch that is not protected. Not signed either, in each commit that it writes: an update by
-#      rebase, a rebase and a rebase-merge, without an approval or into a branch that is not protected, also by an account that
-#      is no member of the repository. SIGNED, though the branch's rule refuses the merge: one by force that has one approval.
+#      rebase, a rebase and a rebase-merge, without an approval or into a branch that is not protected. Nor what an account
+#      without an approval gets that is no member: an update by rebase of its pull request to a repository that it can only
+#      read, and a rebase and a rebase-merge in its own fork. SIGNED, though the branch's rule refuses the merge: one by force
+#      that has one approval.
 #   5. a push mirror has the same commits, with the same signatures.
 #   9. what a rebase writes for an approved pull request into a protected branch is signed too, merged or not: the commits of a
 #      branch that is updated by rebase, and those in the middle of a rebased merge. With the settings of
@@ -66,10 +68,11 @@ cat >"$WORK/curl" <<'CURL'
 set -euo pipefail
 A=/tmp/api
 echo "$*" >>"$A/arguments"
-method=GET body="" out="" login="" metadata=no url="${*: -1}"
+method=GET body="" out="" login="" metadata=no limit="" url="${*: -1}"
 while [ $# -gt 0 ]; do
   case "$1" in
   -X) method="$2"; shift ;;
+  --max-time) limit="$2"; shift ;;
   -o) out="$2"; shift ;;
   --data-binary) body="${2#@}"; shift ;;
   -H)
@@ -82,6 +85,7 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+[ "$limit" = 30 ] || { echo "a call without --max-time 30: an API server that hangs would hold the Job" >&2; exit 22; }
 [ "$login" = "Authorization: Bearer throwaway-login" ] && [ "$metadata" = yes ] || exit 22
 [ "${url%%\?*}" = https://kubernetes.default.svc/api/v1/namespaces/gitea/secrets/gitea-merge-key ] || exit 22
 version="$(cat "$A/version")"
@@ -293,13 +297,15 @@ git fetch -q "http://owner:$PASS@127.0.0.1:3000/owner/estate.wiki.git" main && [
 quiet owner POST /user/repos '{"name":"new","private":true,"auto_init":true,"default_branch":"main"}'
 git fetch -q "http://owner:$PASS@127.0.0.1:3000/owner/new.git" main && [ "$(git log -1 --format=%G? FETCH_HEAD)" = N ] || fail "a new repository begins signed"
 # A rebase writes its commits with another command of git than a merge, so it is asked by itself. Every branch starts below its base.
-rebased_unsigned() { # <base> <tip> ; the rebase put the commits up to TIP on top of BASE, and nothing after BASE has a signature
-  git merge-base --is-ancestor "$1" "$2" && [ "$(git log --format=%G? "$1..FETCH_HEAD" | sort -u)" = N ]
+rebased_unsigned() { # <base> <tip> ; the commits up to TIP are on top of BASE, none is a merge, and nothing after BASE is signed
+  git merge-base --is-ancestor "$1" "$2" && [ -z "$(git rev-list --merges "$1..$2")" ] &&
+    [ "$(git log --format=%G? "$1..FETCH_HEAD" | sort -u)" = N ]
 }
 for way in "main no true" "open yes false"; do # no approval, so merged by force; an approval, and a branch without protection
   read -r base approved force <<<"$way"
   for style in update rebase rebase-merge; do
-    git fetch -q origin "$base" && before="$(git rev-parse FETCH_HEAD)" written="$base" tip=FETCH_HEAD
+    git fetch -q origin "$base" || fail "the base $base cannot be fetched"
+    before="$(git rev-parse FETCH_HEAD)" written="$base" tip=FETCH_HEAD
     if [ "$style" = update ]; then
       ask "$base" "$approved" "~1" "between-$N"
       update rebase || fail "the forge updates no branch by rebase ($way): $(cat /tmp/answer)"
@@ -333,7 +339,7 @@ for style in update rebase rebase-merge; do
   else
     quiet outsider POST "/repos/$where/readable/pulls/$number/merge" "{\"Do\":\"$style\"}"
   fi
-  git fetch -q "$FORK" "$written" && rebased_unsigned main "$tip" || fail "$style, by an account that is no member: a commit of the rebase is signed, or nothing was rebased"
+  git fetch -q "$FORK" "$written" && rebased_unsigned main "$tip" || fail "$style, by the account outsider in $where/readable: a commit of the rebase is signed, or nothing was rebased"
 done
 pull main yes merge
 signed || fail "the next approved merge is not signed"
@@ -345,7 +351,7 @@ refused 405 || fail "the merge that the rule forbids ends in another way: $(cat 
 merge merge true || fail "the administrator cannot force it: $(cat /tmp/answer)"
 signed || fail "a forced merge with one approval is not signed any more: say so in the runbook"
 quiet owner PATCH /repos/owner/estate/branch_protections/main '{"required_approvals":1,"block_on_rejected_reviews":false}'
-ok "4 a fast-forward, a rebase with nothing to do, a forced merge without an approval, a push, an edit, a wiki page, a new repository and a merge elsewhere are not signed, nor what a rebase writes without an approval or without protection, also by an account that is no member; a forced merge with one approval is"
+ok "4 a fast-forward, a rebase with nothing to do, a forced merge without an approval, a push, an edit, a wiki page, a new repository and a merge elsewhere are not signed, nor what a rebase writes without an approval or without protection, nor an update by rebase by an account that can only read the repository, nor its rebases in its own fork; a forced merge with one approval is"
 
 # ---- 9. a rebase, and the settings that forbid it
 ask main yes "~1"
