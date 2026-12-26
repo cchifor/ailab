@@ -23,6 +23,13 @@ request-header limit, 128 KB in total, applies instead, and this test says nothi
 between the buffer and that limit still gets a 431 from Authelia on sso.chifor.me alone. #2705 tracks
 that path.
 
+ONLY THE LISTENERS THAT REACH AUTHELIA. The bound is the largest max_header_size among the listeners
+with a site that asks Authelia (forward_auth, itself or through a snippet) or proxies to its service
+(sso.chifor.me). The apps listener (:8444, the Apps VIP's :443; ADR 0040, amendment 2026-12-26) reads
+heads up to 1 MiB for the Workbricks Apps (decision 0012, the cookie bomb) and has no such site: its
+App hosts are `auth: native`, and the router decides. A site that reached Authelia there would raise
+the bound to 1 MiB + the slack, and this test then fails until the buffers hold it.
+
 The bound is HTTP/1.1's. On h2 (the `direct` listener) Go caps the header list at max_header_size +
 320 and counts 32 bytes per field on top of each name and value, and the edge forwards to Authelia
 over HTTP/1.1, where a field costs 4; so an h2 request reaches Authelia smaller than the h1 bound.
@@ -67,6 +74,10 @@ REDIRECT_ONLY = {"redirect"}
 # A directive that sends the request on to a backend (Authelia is one of them). Matched at the start
 # of a line, so a placeholder such as {http.reverse_proxy.upstream.hostport} does not count.
 PROXYING = re.compile(r"\s*(?:reverse_proxy|forward_auth)(?:\s|$)")
+# A directive that sends the request to Authelia: any forward_auth (whatever its target: fail closed), or a
+# reverse_proxy whose upstream is Authelia's service (sso.chifor.me's backend).
+AUTHELIA_HOST = "authelia.auth.svc.cluster.local"
+TO_AUTHELIA = re.compile(r"\s*(?:forward_auth(?:\s|$)|reverse_proxy\s+(?:https?://)?" + re.escape(AUTHELIA_HOST) + r"[:/\s{])")
 # Caddy parses `max_header_size` with go-humanize's ParseBytes: KB is 1000 bytes and KiB is 1024. Only
 # the units a header cap plausibly uses; any other one fails the test rather than being guessed at.
 UNITS = {"": 1, "b": 1, "k": 1000, "kb": 1000, "ki": 1024, "kib": 1024,
@@ -172,6 +183,38 @@ def proxying_sites(caddyfile_text, site_texts=()):
     return sites
 
 
+def authelia_ports(caddyfile_text, site_texts=()):
+    """{port} of each listener with a site, in the Caddyfile or a site file, that sends requests to
+    Authelia (TO_AUTHELIA), itself or through a snippet it imports."""
+    snippets = {m.group(1): body for head, body in top_level_blocks(caddyfile_text)
+                if (m := re.fullmatch(r"\((\S+)\)", head))}
+
+    def asks(body, known):
+        return any(TO_AUTHELIA.match(line) or ((m := re.fullmatch(r"\s*import (\S+)", line)) and m.group(1) in known)
+                   for line in body)
+
+    authelia = set()
+    while more := {name for name, body in snippets.items() if name not in authelia and asks(body, authelia)}:
+        authelia |= more
+    ports = set()
+    for text in (caddyfile_text, *site_texts):
+        for head, body in top_level_blocks(text):
+            if head == "" or re.fullmatch(r"\(\S+\)", head) or not asks(body, authelia):
+                continue
+            ports |= {port_of(address.strip(), "edge site") for address in head.split(",")}
+    return ports
+
+
+def authelia_caps(caddyfile_text, site_texts=()):
+    """{server name: max_header_size in bytes} for each listener that reaches Authelia (authelia_ports).
+    None at all fails closed: this test would then prove nothing."""
+    ports = authelia_ports(caddyfile_text, site_texts)
+    caps = {name: size for name, (port, size) in edge_listeners(caddyfile_text).items() if port in ports}
+    if not caps:
+        raise ValueError("no capped edge listener reaches Authelia: the buffers would be checked against nothing")
+    return caps
+
+
 def uncapped_proxying_sites(caddyfile_text, site_texts=()):
     """Proxying site addresses on a port whose `servers` block sets no max_header_size, or that has no
     `servers` block: Go's 1 MiB default would apply there, not the cap the buffers are sized for."""
@@ -180,15 +223,15 @@ def uncapped_proxying_sites(caddyfile_text, site_texts=()):
                   if port not in capped)
 
 
-def required_read(caddyfile_text):
+def required_read(caddyfile_text, site_texts=()):
     """The largest head, in bytes, that the edge can send Authelia for a request it accepted."""
-    return max(edge_header_caps(caddyfile_text).values()) + GO_HTTP1_SLACK + EDGE_ADDED_HEADERS
+    return max(authelia_caps(caddyfile_text, site_texts).values()) + GO_HTTP1_SLACK + EDGE_ADDED_HEADERS
 
 
-def problems(config, caddyfile_text):
+def problems(config, caddyfile_text, site_texts=()):
     """Why Authelia's buffers would refuse a request the edge accepts; empty when they do not."""
-    cap = max(edge_header_caps(caddyfile_text).values())
-    need = required_read(caddyfile_text)
+    cap = max(authelia_caps(caddyfile_text, site_texts).values())
+    need = required_read(caddyfile_text, site_texts)
     buffers = (config.get("server") or {}).get("buffers") or {}
     found, sizes = [], {}
     for key in ("read", "write"):
@@ -226,20 +269,59 @@ def with_buffers(config, **buffers):
 class AutheliaBuffers(unittest.TestCase):
     def test_committed_buffers_hold_what_the_edge_passes(self):
         config, caddyfile = committed()
-        self.assertEqual(problems(config, caddyfile), [])
+        self.assertEqual(problems(config, caddyfile, committed_sites()), [])
 
     def test_committed_edge_caps_are_real(self):
-        # Proves the guard above ran against a real, non-default cap on both proxying listeners.
-        caps = edge_header_caps(committed()[1])
-        self.assertEqual(set(caps), {"direct", "tunnel"})
-        for name, cap in caps.items():
+        # Proves the guard above ran against a real, non-default cap on both listeners that reach Authelia.
+        caddyfile, sites = committed()[1], committed_sites()
+        caps = edge_header_caps(caddyfile)
+        self.assertEqual(set(caps), {"direct", "tunnel", "apps"})
+        authelia = authelia_caps(caddyfile, sites)
+        self.assertEqual(set(authelia), {"direct", "tunnel"})
+        for name, cap in authelia.items():
             with self.subTest(server=name):
                 self.assertGreater(cap, AUTHELIA_DEFAULT)
-        self.assertEqual(required_read(committed()[1]), max(caps.values()) + 4096 + 512)
+                self.assertEqual(cap, 64000)  # 64KB: the direct listener's cap did not move with the Apps'
+        self.assertEqual(required_read(caddyfile, sites), max(authelia.values()) + 4096 + 512)
+        self.assertEqual(required_read(caddyfile, sites), required_read(caddyfile))
+
+    def test_the_apps_listener_reaches_no_authelia(self):
+        # :8444 carries the App sites and reads 1 MiB heads; none of its sites asks Authelia or proxies to it, so its
+        # cap does not bind the buffers. The App site is found, so the check saw it.
+        caddyfile, sites = committed()[1], committed_sites()
+        listeners = edge_listeners(caddyfile)
+        self.assertEqual(listeners["apps"], (8444, 1048576))
+        found = proxying_sites(caddyfile, sites)
+        self.assertEqual(found.get("https://*.c1.sandbox.chifor.me:8444"), 8444)
+        self.assertEqual(authelia_ports(caddyfile, sites), {8443, 8080})
+        self.assertNotIn(8444, authelia_ports(caddyfile, sites))
+
+    def test_a_site_that_reaches_authelia_binds_its_listener(self):
+        base = ("{\n\tservers :8443 {\n\t\tname direct\n\t\tmax_header_size 64KB\n\t}\n"
+                "\tservers :8444 {\n\t\tname apps\n\t\tmax_header_size 1MiB\n\t}\n}\n\n"
+                "(authz) {\n\tforward_auth authelia:9091 {\n\t\turi /api/authz/forward-auth\n\t}\n}\n\n"
+                "(gate) {\n\timport authz\n}\n\n"
+                "https://:8443 {\n\timport gate\n\treverse_proxy http://a:80\n}\n\n"
+                "https://:8444 {\n\treverse_proxy http://router:8080\n}\n")
+        self.assertEqual(authelia_caps(base), {"direct": 64000})
+        self.assertEqual(required_read(base), 64000 + 4096 + 512)
+        for site in ("https://x.example:8444 {\n\timport gate\n\treverse_proxy http://b:80\n}\n",
+                     "https://x.example:8444 {\n\tforward_auth other:1 {\n\t\turi /\n\t}\n}\n",
+                     "https://x.example:8444 {\n\treverse_proxy http://authelia.auth.svc.cluster.local:9091 {\n"
+                     "\t\timport upstream\n\t}\n}\n"):
+            with self.subTest(site=site):
+                for text, sites in ((base + "\n" + site, ()), (base, (site,))):
+                    self.assertEqual(authelia_caps(text, sites), {"direct": 64000, "apps": 1048576})
+                    self.assertEqual(required_read(text, sites), 1048576 + 4096 + 512)
+        # a placeholder or another upstream does not count; no listener reaching Authelia fails closed
+        self.assertEqual(authelia_caps(base + "\nhttps://y.example:8444 {\n\treverse_proxy http://authelia-x:9091\n}\n"),
+                         {"direct": 64000})
+        with self.assertRaises(ValueError):
+            authelia_caps(base.replace("\timport gate\n", ""))
 
     def test_fails_below_the_cap_plus_the_slack(self):
         config, caddyfile = committed()
-        cap = max(edge_header_caps(caddyfile).values())
+        cap = max(authelia_caps(caddyfile).values())
         need = required_read(caddyfile)
         no_buffers = copy.deepcopy(config)
         no_buffers["server"].pop("buffers", None)  # the state before 2026-12-25

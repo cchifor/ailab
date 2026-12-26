@@ -24,8 +24,10 @@ rollout phase. While specpulse.ai and auth.specpulse.ai are `publish: false`, a 
 them published (phase 4 ahead of its flip). Each registry zone's certificate pair is mounted where the DaemonSet
 mounts it, and the certificate reloader runs beside Caddy as in the pod (it stages and activates the other zones'
 sites), so SNI selection is real. The Workbricks Apps wildcard *.c1.sandbox.chifor.me gets its own suite (one label,
-the admin tier only, both cookie removals and the Clear-Site-Data one, a policy on every answer, never the tunnel), and
-its pair the same reloader cases, probed by one concrete name under it (render.probe_name). The reloader's own cases
+the admin tier only, both cookie removals and the Clear-Site-Data one, a policy on every answer, heads up to 1 MiB on
+the apps listener :8444, the Apps VIP's :443, and only there, never the tunnel), and its pair the same reloader cases,
+probed by one concrete name under it (render.probe_name). A request goes to the listener its name's LAN record points
+at (listener_port): :8444 for a name under the apps domain, :8443 for every other. The reloader's own cases
 (renewals, broken and missing pairs, a cold start without another zone's Secret, a Caddy restart on the staged copies)
 and log redaction are tested last, after the failure cases that make Caddy write error logs.
 
@@ -353,8 +355,21 @@ class Fixture:
 # cases. Each: (source, request, check). Checks return a list of problems (empty = pass).
 
 
-def direct(id_, host, target="/", sni=None, headers=()):
-    return {"id": id_, "port": 8443, "tls": True, "sni": sni or host, "host": host,
+# The listeners a LAN client reaches through the VIPs: the direct one (the VIP's :443) and the apps one (the Apps VIP's
+# :443, ADR 0040, amendment 2026-12-26). The fixture connects to the proxy's ports, so the port stands in for the VIP.
+DIRECT_PORT, APPS_PORT = 8443, 8444
+
+
+def listener_port(name):
+    """The listener a name's LAN record leads to: APPS_PORT for a name at or under the apps domain, DIRECT_PORT for
+    every other."""
+    name = name.lower().rstrip(".")
+    return APPS_PORT if any(name == d or name.endswith("." + d) for d in render.COOKIELESS_DOMAINS) else DIRECT_PORT
+
+
+def direct(id_, host, target="/", sni=None, headers=(), port=None):
+    """A TLS request to the listener the SNI's name leads to (listener_port), or to `port`."""
+    return {"id": id_, "port": port or listener_port(sni or host), "tls": True, "sni": sni or host, "host": host,
             "target": target, "headers": list(headers)}
 
 
@@ -866,6 +881,17 @@ CLEAR_SITE_DATA = '"cookies", "storage"'
 APP_POLICY = "default-src 'none'"
 OWN_POLICY = "default-src 'none'; script-src 'self'; worker-src 'none'"
 APPS_OWN_POLICY = [["X-Test-Reply", "csp"]]
+# Workbricks decision 0012, the cookie bomb: the apps listener reads request heads up to 1 MiB, so one App's ~700 KiB of
+# domain cookies cannot make the others fail with 431. Go refuses a head past the limit plus 4 KiB before any handler
+# runs. BOMB is past 1 MB plus that slack (so a limit of 1MB, not 1MiB, refuses it) and, with the rest of the head,
+# short of 1 MiB; OVER_BOUND is past 1 MiB plus the slack. PROBE_HEAD is the ~700 KB live probe (the runbook's raw
+# client): 431 on the direct listener, which keeps its 64 KB cap for every other host and Authelia's buffers.
+BOMB, OVER_BOUND, PROBE_HEAD = 1_040_000, 1_060_000, 700_000
+
+
+def cookie_bomb(size):
+    """A Cookie value of `size` bytes: 4 KB cookies joined as a browser joins them."""
+    return "; ".join(f"wb{i}=" + "x" * 4090 for i in range(size // 4090 + 1))[:size]
 
 
 def policy(res, want=(APP_POLICY,)):
@@ -938,7 +964,9 @@ def suite_sandbox(reg):
     """*.c1.sandbox.chifor.me: any one label goes to the cell's sandbox-router, on its own pair by SNI, for the admin
     tier only on the direct listener, with no cookie either way; nothing else under the zone is served, and the tunnel
     listener does not know it. Every answer there carries a policy (APP_POLICY or the router's own), the edge's 403s,
-    404s and redirects included (its 502 with the router down: the "fail" stage, apps-502)."""
+    404s and redirects included (its 502 with the router down: the "fail" stage, apps-502). On the apps listener, a head
+    of up to 1 MiB is read; the direct listener serves no App (its catch-all's 404, with the policy) and keeps its 64 KB
+    cap; the apps listener serves no other host."""
     router = reg["hosts"]["sandbox-c1-apps"]["backend"]["url"]
     other = reg["hosts"]["router"]["backend"]["url"]
     T = CLIENT_IP["trusted"]
@@ -954,6 +982,28 @@ def suite_sandbox(reg):
         ("trusted", direct("apps-upstream-502", APPS, headers=[["X-Test-Reply", "502"]]),
          lambda r: expect(r, 502, router) + policy(r)),
         ("trusted", direct("apps-policy-control", "router.chifor.me"), lambda r: expect(r, 200, other) + policy(r, [])),
+        # the cookie bomb (decision 0012): ~1 MB of cookies reach the edge, none the router; past 1 MiB, Go's own 431
+        ("trusted", direct("apps-cookie-bomb", APPS, headers=[["Cookie", cookie_bomb(BOMB)]]),
+         lambda r: expect(r, 200, router, absent=["Cookie"]) + policy(r)),
+        ("trusted", direct("apps-head-bound", APPS, headers=[["Cookie", cookie_bomb(OVER_BOUND)]]),
+         lambda r: expect(r, 431)),
+        # the live probe from outside the admin tier: read, then refused by the tier with the policy, not a 431
+        ("automation", direct("apps-probe-head", APPS, headers=[["Cookie", cookie_bomb(PROBE_HEAD)]]),
+         lambda r: not_backend(r, 403) + policy(r)),
+        # the direct listener (the VIP .51) serves no App: its catch-all's 404 with the policy, on the base pair; the same
+        # probe gets Go's 431 there, its cap unchanged
+        ("trusted", direct("apps-on-direct", APPS, port=DIRECT_PORT),
+         lambda r: not_backend(r, 404) + served(r, "edge-wildcard") + policy(r)),
+        ("trusted", direct("apps-on-direct-head", APPS, port=DIRECT_PORT,
+                           headers=[["Cookie", cookie_bomb(PROBE_HEAD)]]),
+         lambda r: expect(r, 431)),
+        ("trusted", direct("router-on-direct-head", "router.chifor.me", headers=[["Cookie", cookie_bomb(PROBE_HEAD)]]),
+         lambda r: expect(r, 431)),
+        # the apps listener serves no other host: its catch-all's 404 with the policy, by SNI or by Host
+        ("trusted", direct("router-on-apps", "router.chifor.me", port=APPS_PORT),
+         lambda r: not_backend(r, 404) + served(r, "edge-wildcard") + policy(r)),
+        ("trusted", direct("router-on-apps-by-host", "router.chifor.me", sni=APPS),
+         lambda r: not_backend(r, 404) + served(r, "sandbox-c1") + policy(r)),
         ("trusted", direct("apps-probe", render.probe_name(reg, "sandbox-c1-apps")),
          lambda r: expect(r, 200, router) + served(r, "sandbox-c1")),
         ("trusted", direct("apps-cookies", APPS, headers=APPS_COOKIES), lambda r: cookies_stripped(r, router, APPS)),
@@ -1399,7 +1449,7 @@ def served_fingerprint(sni="router.chifor.me"):
     """The SHA-256 of the certificate the proxy serves for `sni`, lowercase hex as Fixture.fingerprint() writes it
     ("" when no handshake)."""
     r = docker("run", "--rm", *labels(), "--network", f"{P}-trusted", "--entrypoint", "sh", probe_image(), "-c",
-               f"echo | openssl s_client -connect {PROXY_IP['trusted']}:8443 -servername {sni} 2>/dev/null "
+               f"echo | openssl s_client -connect {PROXY_IP['trusted']}:{listener_port(sni)} -servername {sni} 2>/dev/null "
                "| openssl x509 -noout -fingerprint -sha256", check=False)
     out = r.stdout.strip()
     return out.split("=", 1)[1].replace(":", "").lower() if "=" in out else ""
@@ -1442,7 +1492,10 @@ def check_probe(fx):
     path = fx.work / "config" / "reloader" / "probe"
     text = lambda: path.read_text() if path.exists() else ""  # noqa: E731
     failures = []
-    for sni in snis:
+    for entry in snis:
+        sni, _, port = entry.partition(":")  # `<name>:<port>` probes another listener than the direct one
+        if int(port or DIRECT_PORT) != listener_port(sni):
+            failures += check(f"cert-probe probes {sni} on the listener its LAN record leads to", False, entry)
         ok = wait_for(lambda: f'edge_cert_probe_success{{sni="{sni}"}} 1' in text(), 30)
         detail = ""
         if ok:

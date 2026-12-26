@@ -7,6 +7,7 @@ What Caddy then DOES with the rendered config is tested by scripts/tests/edge_ru
 import base64
 import copy
 import hashlib
+import ipaddress
 import json
 import pathlib
 import re
@@ -560,11 +561,13 @@ class Wildcards(unittest.TestCase):
     def test_rendered_site(self):
         reg = committed()
         text, site = render.render(reg), render.render_sites(reg)["site-sandbox-c1.caddy"]
-        # its own :8443 site, by SNI, from the staged pair; one label (Caddy's host matcher and site address)
-        self.assertIn("\nhttps://*.c1.sandbox.chifor.me:8443 {\n\ttls /certs-staged/sandbox-c1.pem "
+        # its own site on the apps listener (:8444, the Apps VIP's :443), by SNI, from the staged pair; one label
+        # (Caddy's host matcher and site address); never on the direct listener (:8443, the VIP's :443)
+        self.assertIn("\nhttps://*.c1.sandbox.chifor.me:8444 {\n\ttls /certs-staged/sandbox-c1.pem "
                       "/certs-staged/sandbox-c1.pem\n", site)
         self.assertIn("\t@h_sandbox_c1_apps host *.c1.sandbox.chifor.me\n", site)
-        self.assertNotIn("https://*.c1.sandbox.chifor.me:8443", text)
+        self.assertNotIn("https://*.c1.sandbox.chifor.me:8443", text + site)
+        self.assertNotIn("https://*.c1.sandbox.chifor.me:8444", text)
         self.assertNotIn("/certs-sandbox-c1", text + site)
         base = [ln for ln in text.splitlines() if ln.startswith(render.BASE_NAMES_MARK)][0]
         self.assertNotIn("sandbox", base)
@@ -691,6 +694,179 @@ class Wildcards(unittest.TestCase):
         src = (ROOT / "scripts/edge/smoke.py").read_text(encoding="utf-8")
         self.assertIn("fqdn = render.probe_name(reg, name)", src)
         self.assertEqual(committed()["hosts"][SANDBOX]["smoke"], {"status_any": [404, 502]})
+
+
+PROXY = ROOT / "kubernetes/apps/apps/edge/proxy"
+APPS_VIP = "192.168.0.53"
+
+
+def manifests(path):
+    return [d for d in yaml.safe_load_all(path.read_text(encoding="utf-8")) if d]
+
+
+def servers_block(text, port):
+    start = text.index(f"\n\tservers :{port} {{\n")
+    return text[start + 1:text.index("\n\t}\n", start) + 4]
+
+
+class AppsListener(unittest.TestCase):
+    """The App hosts' listener of their own (ADR 0040, amendment 2026-12-26): every App zone's site on :8444, the Apps
+    VIP's :443, with 1 MiB request heads (Workbricks decision 0012, the cookie bomb), LAN only; the direct listener
+    :8443 (the VIP's :443, which the WAN forward reaches) keeps its 64 KB cap, its catch-all and its Authelia sites."""
+
+    def setUp(self):
+        self.reg = committed()
+        self.text = render.render(self.reg)
+        self.sites = render.render_sites(self.reg)
+
+    def test_the_apps_server_reads_heads_up_to_one_mib(self):
+        self.assertEqual(servers_block(self.text, 8444), "\n".join([
+            "\tservers :8444 {", "\t\tname apps", "\t\tprotocols h1 h2", "\t\ttimeouts {", "\t\t\tread_header 10s",
+            "\t\t\tidle 5m", "\t\t}", "\t\tmax_header_size 1MiB", "\t}", ""]))
+        direct = servers_block(self.text, 8443)
+        self.assertIn("\t\tname direct\n", direct)
+        self.assertTrue(direct.endswith("\t\tmax_header_size 64KB\n\t}\n"), direct)
+        self.assertEqual(self.text.count("max_header_size 1MiB"), 1)
+
+    def test_app_zones_listen_on_the_apps_port_and_only_they(self):
+        for fname, site in self.sites.items():
+            zone = next(z for z, v in self.reg["zones"].items() if f"site-{v['certificate']}.caddy" == fname)
+            names = [n for n in self.reg["hosts"] if render.zone_of(self.reg, n) == zone]
+            app = all(render.app_host(self.reg, n) for n in names)
+            self.assertEqual(app, any(render.app_host(self.reg, n) for n in names), fname)
+            want = render.APPS_PORT if app else render.DIRECT_PORT
+            self.assertEqual(render.zone_port(self.reg, zone), want, zone)
+            line = next(ln for ln in site.splitlines() if ln.startswith("https://"))
+            self.assertEqual({a.strip().rsplit(":", 1)[1] for a in line[:-2].split(",")}, {str(want)}, fname)
+        self.assertEqual((render.DIRECT_PORT, render.APPS_PORT), (8443, 8444))
+        self.assertIn("https://*.c1.sandbox.chifor.me:8444 {", self.sites["site-sandbox-c1.caddy"])
+        self.assertNotIn(":8444", self.sites["site-specpulse-ai.caddy"])
+
+    def test_the_apps_catch_all_answers_every_other_name_with_the_policy(self):
+        # the :8444 server exists whether or not an App zone's pair is staged: its catch-all, on the base pair, answers
+        # 404 with the policy, and never proxies or asks Authelia
+        start = self.text.index("\nhttps://:8444 {\n")
+        block = self.text[start + 1:self.text.index("\n}\n", start) + 2]
+        self.assertTrue(block.startswith("https://:8444 {\n\ttls /certs/tls.crt /certs/tls.key\n\timport edge_log\n"),
+                        block)
+        self.assertIn(f"\troute {{\n\t\theader -Server\n\t\theader Content-Security-Policy {APP_POLICY}\n"
+                      "\t\trespond 404\n\t}\n", block)
+        for word in ("reverse_proxy", "forward_auth", "edge_authelia", "handle @h_"):
+            self.assertNotIn(word, block)
+        self.assertEqual(self.text.count("\nhttps://:8444 {\n"), 1)
+        # it comes before the import of the staged sites, as the :8443 catch-all does
+        self.assertLess(start, self.text.index(render.SITE_IMPORT))
+
+    def test_a_site_on_the_wrong_listener_is_refused(self):
+        with self.assertRaisesRegex(render.RegistryError, "App hosts listen on :8444"):
+            render._direct_site(self.reg, "https://*.c1.sandbox.chifor.me:8443", ("a", "b"), [SANDBOX], [], [], None)
+        with self.assertRaisesRegex(render.RegistryError, "only App hosts listen on :8444"):
+            render._direct_site(self.reg, "https://router.chifor.me:8444", ("a", "b"), ["router"], [], [], None)
+        with self.assertRaisesRegex(render.RegistryError, "only App hosts listen on :8444"):
+            render._direct_site(self.reg, "https://:8444", ("a", "b"), ["router"], [], [], None)
+
+    def test_the_app_hosts_keep_their_source_tiers(self):
+        # today's trusted_sources on the new listener: the same LAN and admin tiers as every :8443 site
+        site = self.sites["site-sandbox-c1.caddy"]
+        base = self.text[self.text.index("\nhttps://:8443 {\n"):]
+        for matcher in ("\t@not_lan not remote_ip ", "\t@not_admin not remote_ip "):
+            line = next(ln for ln in base.splitlines() if ln.startswith(matcher))
+            self.assertIn("\n" + line + "\n", site)
+        self.assertIn("\t\t\t\trespond @not_admin 403\n", site)
+
+    def test_the_apps_vip(self):
+        self.assertEqual(self.reg["apps_vip"], APPS_VIP)
+        self.assertEqual(self.reg["vip"], "192.168.0.51")
+        reg = raw()
+        del reg["apps_vip"]
+        self.assertIn("registry: missing key 'apps_vip'", render.validate(reg))
+        for bad, fragment in (("192.168.0.51", "apps_vip: must not be the vip"), ("nope", "is not an address"),
+                              ("2001:db8::53", "apps_vip: an IPv4 address")):
+            reg = raw()
+            reg["apps_vip"] = bad
+            errors = render.validate(reg)
+            self.assertTrue(any(fragment in e for e in errors), (bad, errors))
+
+    def test_an_app_host_is_never_pinned_to_the_vip(self):
+        # lan-hosts.json pins its names to the VIP (.51), whose :443 serves no App: an App host is never listed there,
+        # a wildcard or not
+        reg = apps(committed(), name="c1")
+        self.assertEqual(render.validate(reg), [])
+        doc = json.loads(render.render_lan_hosts(reg))
+        self.assertTrue(reg["hosts"]["ex-apps"]["lan_dns"])
+        self.assertNotIn("c1.sandbox.chifor.me", doc["hosts"])
+        self.assertFalse([h for h in doc["hosts"] if h.endswith(".sandbox.chifor.me")])
+
+
+class AppsVipCluster(unittest.TestCase):
+    """The cluster half of the Apps VIP: MetalLB's edge pool holds it and announces it with the VIP, one LoadBalancer
+    Service maps its 443 to the apps listener, and only the LAN tier may connect to that listener."""
+
+    def setUp(self):
+        self.reg = committed()
+
+    def test_the_edge_pool_holds_both_vips_and_announces_them(self):
+        docs = {d["kind"]: d for d in manifests(ROOT / "kubernetes/apps/infrastructure/metallb-config/pool.yaml")}
+        pool = docs["IPAddressPool"]
+        self.assertEqual(pool["metadata"]["name"], "edge")
+        self.assertEqual(pool["spec"]["addresses"], [f"{self.reg['vip']}/32", f"{self.reg['apps_vip']}/32"])
+        self.assertIs(pool["spec"]["autoAssign"], False)
+        # the L2Advertisement names the pool, not addresses: it announces every address in it, the Apps VIP included
+        adv = docs["L2Advertisement"]
+        self.assertEqual(adv["spec"]["ipAddressPools"], ["edge"])
+        self.assertNotIn("ipAddressPoolSelectors", adv["spec"])
+
+    def test_the_apps_service(self):
+        svcs = {d["metadata"]["name"]: d for d in manifests(PROXY / "services.yaml")}
+        apps_svc, main = svcs["edge-proxy-apps"], svcs["edge-proxy"]
+        self.assertEqual(apps_svc["metadata"]["namespace"], "edge")
+        self.assertEqual(apps_svc["metadata"]["annotations"],
+                         {"metallb.io/address-pool": "edge", "metallb.io/loadBalancerIPs": self.reg["apps_vip"]})
+        self.assertEqual(main["metadata"]["annotations"]["metallb.io/loadBalancerIPs"], self.reg["vip"])
+        for svc in (apps_svc, main):
+            spec = svc["spec"]
+            self.assertEqual((spec["type"], spec["loadBalancerClass"], spec["externalTrafficPolicy"],
+                              spec["allocateLoadBalancerNodePorts"]),
+                             ("LoadBalancer", "metallb.io/metallb", "Local", False))
+            self.assertEqual(spec["selector"], {"app.kubernetes.io/name": "edge-proxy"})
+        self.assertEqual([(p["port"], p["targetPort"]) for p in apps_svc["spec"]["ports"]], [(443, "apps"), (80, "redirect")])
+        self.assertEqual([(p["port"], p["targetPort"]) for p in main["spec"]["ports"]], [(443, "direct"), (80, "redirect")])
+        # no other Service takes either address
+        lb = [s["metadata"]["name"] for s in svcs.values() if s["spec"].get("type") == "LoadBalancer"]
+        self.assertEqual(sorted(lb), ["edge-proxy", "edge-proxy-apps"])
+        ds = manifests(PROXY / "daemonset.yaml")[0]
+        caddy = next(c for c in ds["spec"]["template"]["spec"]["containers"] if c["name"] == "caddy")
+        ports = {p["name"]: p["containerPort"] for p in caddy["ports"]}
+        self.assertEqual((ports["direct"], ports["apps"]), (render.DIRECT_PORT, render.APPS_PORT))
+
+    def test_only_the_lan_tier_reaches_the_apps_listener(self):
+        # exactly one ingress rule names 8444: from the LAN tier's ipBlocks (trusted_sources.allow, each without the
+        # excluded sources inside it: the gateway's NAT-loopback address among them), no pod or namespace selector, so
+        # no pod CIDR; the open rule (8443, 8081) does not name it
+        pol = manifests(PROXY / "networkpolicy.yaml")[0]
+        rules = [r for r in pol["spec"]["ingress"] if any(p["port"] == 8444 for p in r["ports"])]
+        self.assertEqual(len(rules), 1, rules)
+        rule = rules[0]
+        self.assertEqual(rule["ports"], [{"protocol": "TCP", "port": 8444}])
+        ts = self.reg["trusted_sources"]
+        excl = [ipaddress.ip_network(c) for c in ts["exclude"]]
+        want = []
+        for c in ts["allow"]:
+            net = ipaddress.ip_network(c)
+            block = {"cidr": c}
+            inside = [str(e) for e in excl if e.subnet_of(net)]
+            if inside:
+                block["except"] = inside
+            want.append({"ipBlock": block})
+        self.assertEqual(rule["from"], want)
+        self.assertIn({"ipBlock": {"cidr": "192.168.0.0/23", "except": want[0]["ipBlock"]["except"]}}, rule["from"])
+        self.assertIn("192.168.0.1/32", want[0]["ipBlock"]["except"])
+        for peer in rule["from"]:
+            self.assertEqual(set(peer), {"ipBlock"})
+            self.assertFalse(ipaddress.ip_network(peer["ipBlock"]["cidr"]).overlaps(ipaddress.ip_network("10.244.0.0/16")))
+        open_rule = [r for r in pol["spec"]["ingress"] if "from" not in r]
+        self.assertEqual(len(open_rule), 1)
+        self.assertEqual(sorted(p["port"] for p in open_rule[0]["ports"]), [8081, 8443])
 
 
 class SpecpulseHosts(unittest.TestCase):
@@ -1003,17 +1179,20 @@ class Certificates(unittest.TestCase):
 
     def test_each_site_file_names_its_hosts_as_the_reloader_reads_them(self):
         # cert-reloader.sh site_names() takes the zone's names from the first `https://... {` line, each written
-        # `https://<name>:8443`, and refuses to stage a pair that does not cover all of them
+        # `https://<name>:<port>` (8443 direct; 8444 apps, for a zone of App hosts), and refuses to stage a pair that
+        # does not cover all of them
         reg = committed()
         for fname, text in render.render_sites(reg, None).items():
             zone = next(z for z, v in reg["zones"].items() if f"site-{v['certificate']}.caddy" == fname)
+            port = 8444 if zone == "sandbox.chifor.me" or zone.endswith(".sandbox.chifor.me") else 8443
             line = next(ln for ln in text.splitlines() if re.match(r"^https://.* \{$", ln))
             got = [a.strip() for a in line[:-2].split(",")]
-            want = [f"https://{render.fqdn(reg, h)}:8443" for h in reg["hosts"] if render.zone_of(reg, h) == zone]
+            want = [f"https://{render.fqdn(reg, h)}:{port}" for h in reg["hosts"] if render.zone_of(reg, h) == zone]
             self.assertEqual(sorted(got), sorted(want), fname)
             for a in got:
-                self.assertRegex(a, r"^https://[^:/ ]+:8443$")
+                self.assertRegex(a, r"^https://[^:/ ]+:844[34]$")
         sh = (ROOT / "kubernetes/apps/apps/edge/proxy/cert-reloader.sh").read_text(encoding="utf-8")
+        self.assertIn("sed -n 's#^https://\\([^:/]*\\):844[34]$#\\1#p'", sh)
         self.assertIn('elif ! names_ok "$WORK/$cert.pem" "$(site_names "$cert")"; then', sh)
         self.assertIn("tls_server_name %s", sh)
         self.assertIn("tls_trust_pool file %s/trust.pem", sh)
@@ -1049,8 +1228,15 @@ class Certificates(unittest.TestCase):
             self.assertEqual(render.main(args + ["--check"]), 0)
 
     def test_every_certificate_is_probed_by_the_names_it_serves(self):
-        snis = self.env("cert-probe")["PROBE_SNIS"].split()
+        entries = self.env("cert-probe")["PROBE_SNIS"].split()
         self.assertNotIn("PROBE_SNI", self.env("cert-probe"))
+        # an App host's name is probed on the apps listener (`<name>:8444`), every other on the direct one (no port)
+        snis = [e.split(":")[0] for e in entries]
+        for e in entries:
+            app = e.split(":")[0].endswith(".sandbox.chifor.me")
+            self.assertEqual(e.endswith(":8444"), app, e)
+            self.assertRegex(e, r"^[a-z0-9.-]+(:8444)?$")
+        self.assertIn("edge-smoke.c1.sandbox.chifor.me:8444", entries)
         # a wildcard host is probed by its one concrete name (edge-smoke.<rest>): a wildcard is no SNI
         hosts = {render.probe_name(self.reg, n) for n in self.reg["hosts"]}
         self.assertEqual(set(snis) - hosts, set(), "a probe name that is not a registry host")
@@ -1803,7 +1989,7 @@ class Rendering(unittest.TestCase):
     def test_cluster_tier_only_on_the_cluster_access_direct_handlers(self):
         sites = {"chifor.me": self.site("https://:8443 {"),
                  "specpulse.ai": self.site("https://specpulse.ai:8443, https://auth.specpulse.ai:8443 {"),
-                 "sandbox.chifor.me": self.site("https://*.c1.sandbox.chifor.me:8443 {")}
+                 "sandbox.chifor.me": self.site("https://*.c1.sandbox.chifor.me:8444 {")}
         for zone in ("chifor.me", "specpulse.ai"):
             direct = sites[zone]
             self.assertIn("@not_lan_or_cluster not remote_ip ", direct)
