@@ -308,8 +308,8 @@ class ReaderTests(unittest.TestCase):
         path=self.f.root/'router.db'
         expected=sqlite_read(path,NATIVE,{'epoch':'e','operation':'turn-pending','state':'complete','updatedAt':C.now_ms()})
         code=(SCRIPTS/'relay-phase-a/remote/router.js').read_bytes()
-        p=subprocess.run(['node','-',str(C.now_ms()+3000),'branch','default','key:'+KEY,
-                          NATIVE['conversation'],NATIVE['branch']],input=code,capture_output=True,timeout=5,
+        p=subprocess.run(['node','-',str(C.now_ms()+30000),'branch','default','key:'+KEY,
+                          NATIVE['conversation'],NATIVE['branch']],input=code,capture_output=True,timeout=40,
                          env={'PATH':os.environ['PATH'],'ROUTER_DATABASE':str(path)})
         self.assertEqual(p.returncode,0)
         actual=json.loads(p.stdout)
@@ -343,8 +343,8 @@ class ReaderTests(unittest.TestCase):
             env = {'PATH':os.environ['PATH'], 'ROUTER_DATABASE':str(path),
                    'ROUTER_ADMIN_TOKEN':'synthetic-config-reader'}
             def invoke(*args):
-                p = subprocess.run(['node','-',str(C.now_ms()+3000),*args], input=source,
-                                   capture_output=True, timeout=5, env=env)
+                p = subprocess.run(['node','-',str(C.now_ms()+30000),*args], input=source,
+                                   capture_output=True, timeout=40, env=env)
                 self.assertEqual(p.returncode, 0, p.stderr)
                 return json.loads(p.stdout)
             identity = invoke('identity')

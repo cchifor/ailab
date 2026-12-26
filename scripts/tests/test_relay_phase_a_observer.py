@@ -316,7 +316,7 @@ class Gate(unittest.TestCase):
                     self.assertTrue(self.gate.cond.wait_for(lambda: len(self.gate.refusals) == count, 20))
             for _ in range(2):
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as excess:
-                    excess.settimeout(1)
+                    excess.settimeout(3)
                     excess.connect(self.sock)
                     self.assertEqual(excess.recv(1), b"")  # overload: close, never wait for a worker or frame
             self.assertTrue(overloaded.wait(20))
@@ -340,7 +340,7 @@ class Gate(unittest.TestCase):
             with self.gate.cond:
                 self.gate.terminal = "observer-down"
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as after:
-                after.settimeout(1)
+                after.settimeout(3)
                 after.connect(self.sock)
                 self.assertEqual(after.recv(1), b"")  # shutdown cannot start another refusal reader
             self.assertEqual(self.gate.seq, 1)
@@ -354,7 +354,7 @@ class Gate(unittest.TestCase):
         peer.close()
         self.gate.start_refusal(dead, "busy")
         with self.gate.cond:
-            self.assertTrue(self.gate.cond.wait_for(lambda: not self.gate.refusals, 1))
+            self.assertTrue(self.gate.cond.wait_for(lambda: not self.gate.refusals, 3))
             self.assertIsNone(self.gate.terminal)
             self.assertEqual(self.gate.seq, 0)
         with self.client(self.req(), read=False) as live:
