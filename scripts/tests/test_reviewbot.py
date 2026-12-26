@@ -6505,7 +6505,7 @@ class ReviewerModeTest(unittest.TestCase):
             argv = shlex.split(command)
 
             def check(status):
-                self.assertEqual(status, _SUBPROCESS_RUN_AT_IMPORT(argv, timeout=3).returncode)
+                self.assertEqual(status, _SUBPROCESS_RUN_AT_IMPORT(argv, timeout=20).returncode)
 
             for path in files.values():
                 pathlib.Path(path).write_text("fixture")

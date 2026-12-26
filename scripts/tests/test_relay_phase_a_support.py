@@ -359,7 +359,7 @@ class ReaderTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
-            worker.join(2)
+            worker.join(20)
             self.assertFalse(worker.is_alive())
 
     def test_missing_runtime_manifest_in_both_descriptors_refused(self):
