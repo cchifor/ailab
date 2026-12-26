@@ -26,6 +26,10 @@
 #
 # The third group is the deadline stop itself, for normal times (docs/runbooks/relay-agent-vm-deadline-stop.md).
 #
+# RelayAgentVmDeadlineStopNotRunning: 300 s without a new run and `for: 5m` are ten minutes from the last run, as its
+# text says. The `for` is there for a boot: the old file is served at once and the timer's first run comes after 2min.
+# A host where no run ever ended is reported after 5m.
+#
 # Prometheus runs in the cluster, so none can fire while the cluster is down. The record is the host's
 # journal, which needs nothing but the host.
 apiVersion: monitoring.coreos.com/v1
@@ -80,8 +84,8 @@ spec:
           expr: |
             relay_agent_vm_deadline_stop_enabled{job="proxmox-node"} == 1
               unless on (job, instance)
-            (time() - relay_agent_vm_deadline_stop_last_run_timestamp_seconds{job="proxmox-node"} < 600)
-          for: 10m
+            (time() - relay_agent_vm_deadline_stop_last_run_timestamp_seconds{job="proxmox-node"} < 300)
+          for: 5m
           labels:
             severity: critical
           annotations:
