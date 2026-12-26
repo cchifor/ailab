@@ -79,7 +79,9 @@ Validation MUST reject:
   covers another host's name (refused, never ordered);
 - a host whose name lies inside a more specific registry zone than its own;
 - a host at or under `sandbox.chifor.me`, whatever its zone, without `strip_cookies: true` (no cookie reaches a server
-  on the Workbricks apps domain, Workbricks decision 0012), or that is not private with `publish: false` (§10).
+  on the Workbricks apps domain, Workbricks decision 0012), or that is not private with `publish: false` (§10), or
+  whose zone is not at or under `sandbox.chifor.me` too, or with an `unavailable_page` (§5.2: its site's error route
+  is the Apps').
 
 A parity test MUST hold every backend equal to the routing it replaced (the frozen 2026-10-27
 cloudflared ingress), except for differences listed in the test with a reason.
@@ -172,6 +174,12 @@ and `cloudflared` in their NetworkPolicy.
   the tunnel path.
 - **On the tunnel listener**, redirect a request whose `Cf-Visitor` scheme is `http` to https before
   authentication or proxying.
+- **On an App host** (at or under `sandbox.chifor.me`), every answer carries a `Content-Security-Policy` under which
+  `worker-src` resolves to `'none'` (Workbricks rule 12). An upstream's own policy passes as sent. An answer without
+  one gets `default-src 'none'`, and so does every answer the edge writes itself: the 403, a reverse_proxy error (the
+  site's error route, for every status), and the redirect listener's 403 and 308. Every `:8443` fallback 404 carries
+  it too. The direct listener reads request heads up to 1 MiB (Workbricks decision 0012, the cookie bomb); Go's own
+  431 beyond that has no policy, and no browser's cookies reach it.
 - **In access logs**, redact credentials (`Authorization`, `Cookie`, `Cf-Access-Jwt-Assertion`,
   `Cf-Access-Client-*`, `Cf-Access-Authenticated-User-Email`) and replace query strings. Also drop `Referer`,
   `Location`, `Cookie` and `Set-Cookie` from access and error logs: OAuth `state`, `code` and `iss` travel in the

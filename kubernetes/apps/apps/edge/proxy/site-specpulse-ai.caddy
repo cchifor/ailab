@@ -192,6 +192,7 @@ https://specpulse.ai:8443, https://auth.specpulse.ai:8443 {
 			}
 		}
 		handle {
+			header Content-Security-Policy "default-src 'none'"
 			respond 404
 		}
 	}

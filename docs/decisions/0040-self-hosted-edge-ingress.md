@@ -230,3 +230,37 @@ decision 0073 (https://git.chifor.me/cchifor/workbricks/pulls/723).
 - **The end.** The exception ends before any WAN exposure. That needs the owner's yes and a dedicated registrable
   domain with its public-suffix entry shipped. 0073 supersedes, in part and until then, Workbricks decision 0012's
   "registrable domain used for nothing else" (standard §10).
+
+## Amendment 2026-12-26: a policy on every answer of an App host, and 1 MiB request heads on the direct listener
+
+**Why.** Workbricks rule 12, as ruled on 2026-12-26: every answer served on an App host carries a policy under which
+`worker-src` resolves to `'none'`. That holds for any status, any content type and any component. A same-origin
+document without a policy lets App script register a root-scoped service worker through a sibling frame. Workbricks
+decision 0012 also has the listener in front of the Apps accept request headers up to 1 MiB, against the cookie bomb.
+The edge broke both rules. Its own answers on `*.c1.sandbox.chifor.me` had no policy: the admin-tier 403, the empty
+502/503/504 that reverse_proxy fails with, the 404 fallbacks, and the redirect listener's 403 and 308. And the direct
+listener refused any head over 64 KB with Go's own 431.
+
+**What.**
+- **The default policy.** An App host is any name at or under `sandbox.chifor.me` (`render.app_host`). Its route
+  starts with a deferred `header ?Content-Security-Policy "default-src 'none'"`. Every answer without a policy gets
+  one, the 403 included. The router's own policy passes as sent.
+- **The error route.** A failed request skips the route's header ops. So a site of App hosts has an error route for
+  every status. It logs the failure as the other error routes do, drops `Server`, sets the policy, and answers with
+  the error's status, which is also the body.
+- **The fallback.** Every `:8443` site's fallback 404 carries the policy. The catch-all's fallback also answers the
+  Apps' names until their pair is active.
+- **The redirect listener** sets the policy on the App hosts' 403 and 308 (`@app_hosts`).
+- **The registry** keeps every App host in a zone at or under the apps domain, so its site holds App hosts only. It
+  also refuses an `unavailable_page` on one. The renderer refuses a site that mixes App hosts with others.
+- **`max_header_size` on `:8443`** is 1 MiB, up from 64 KB. It is a server option that Go applies before it reads the
+  Host, so it holds for every direct site, not only the Apps'. It is Go's default, which the redirect listener already
+  has. The tunnel listener never serves an App host and keeps 64 KB.
+
+**Unchanged.** No host, listener, port, Service, DNS record or tunnel route changes, and neither does who reaches
+what.
+
+**What is left.** Go itself writes a 431 for a head past 1 MiB plus 4 KiB, and a 400 for a malformed request, before
+any handler runs. Neither carries a policy. A browser sends neither for an App: it keeps a registrable domain's
+cookies under the limit (Chromium: 180 of 4 KB), and its requests are well formed. The tunnel listener's 404 for an
+App's name has no policy either. Only cloudflared reaches that listener, and it has no route for an unpublished name.

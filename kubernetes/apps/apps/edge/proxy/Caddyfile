@@ -30,7 +30,7 @@
 			read_header 10s
 			idle 5m
 		}
-		max_header_size 64KB
+		max_header_size 1MiB
 	}
 	servers :8080 {
 		name tunnel
@@ -661,6 +661,7 @@ https://:8443 {
 			}
 		}
 		handle {
+			header Content-Security-Policy "default-src 'none'"
 			respond 404
 		}
 	}
@@ -1176,7 +1177,9 @@ http://:8081 {
 	@not_lan not remote_ip 192.168.0.0/32 192.168.0.2/31 192.168.0.4/30 192.168.0.8/29 192.168.0.16/28 192.168.0.32/29 192.168.0.40/32 192.168.0.44/31 192.168.0.46/32 192.168.0.50/31 192.168.0.53/32 192.168.0.54/31 192.168.0.56/29 192.168.0.64/26 192.168.0.128/25 192.168.1.0/24 192.168.50.0/24 192.168.99.0/24
 	@not_admin not remote_ip 192.168.0.38/32 192.168.0.57/32 192.168.0.58/31 192.168.0.60/30 192.168.0.64/26 192.168.0.128/25 192.168.1.0/24 192.168.50.0/24 192.168.99.0/24
 	@unknown_host not host alertmanager.chifor.me api.chifor.me chat.chifor.me dsh.chifor.me dw1.chifor.me dw2.chifor.me dw3.chifor.me dw4.chifor.me edge-canary.chifor.me git.chifor.me grafana.chifor.me home.chifor.me hubble.chifor.me id.chifor.me k8s.chifor.me muse.chifor.me ntfy.chifor.me openbao.chifor.me pi.chifor.me prometheus.chifor.me proxmox.chifor.me qnap.chifor.me relay.chifor.me router.chifor.me *.c1.sandbox.chifor.me search.chifor.me specpulse.chifor.me specpulse.ai auth.specpulse.ai sso.chifor.me status.chifor.me trueswarm.chifor.me vault.chifor.me
+	@app_hosts host *.c1.sandbox.chifor.me
 	route {
+		header @app_hosts Content-Security-Policy "default-src 'none'"
 		respond @unknown_host 404
 		respond @not_lan 403
 		redir https://{host}{uri} 308

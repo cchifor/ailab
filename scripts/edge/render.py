@@ -81,6 +81,10 @@ PROBE_LABEL = "edge-smoke"
 # chifor.me cookies. The owner accepted that for the LAN only (Workbricks decision 0073, the standard's accepted
 # risks); this refusal is its guard until a dedicated registrable domain with its public-suffix entry exists.
 COOKIELESS_DOMAINS = {"sandbox.chifor.me"}
+# The policy of every answer on an App host (a host at or under COOKIELESS_DOMAINS, app_host()) that has none of its
+# own, the edge's own answers included. Workbricks rule 12: worker-src resolves to 'none' on every answer there, or App
+# script could register a root-scoped service worker from a policy-less document of its origin through a sibling frame.
+APP_POLICY = "default-src 'none'"
 # A smoke path: an origin-form target with no spaces or quotes.
 SMOKE_PATH_RE = re.compile(r"^/[A-Za-z0-9._~!$&'()*+,;=:@%/?-]*$")
 # Names whose edge is the tunnel and nothing else (plans/2026-12-14-specpulse-hosted-signin.md, D7): their only
@@ -307,6 +311,14 @@ def validate(reg: dict) -> list[str]:
                 if h["exposure"] != "private" or h.get("publish") is not False:
                     errors.append(f"{where}: {host_fqdn} is under {domain}, so it must be private with publish: false "
                                   "(the Apps share chifor.me's registrable domain until they have one of their own)")
+                # the edge's own answers on an App host follow from its site (APP_POLICY on the error route, for every
+                # status): a site of App hosts only, never the catch-all or another zone's
+                if not (host_zone == domain or host_zone.endswith("." + domain)):
+                    errors.append(f"{where}: {host_fqdn} is under {domain}, so its zone must be too (a site of App "
+                                  "hosts only, whose own answers carry APP_POLICY)")
+                if "unavailable_page" in h:
+                    errors.append(f"{where}: {host_fqdn} is under {domain}, so it has no unavailable_page (its site's "
+                                  "error route answers every status with APP_POLICY)")
             if wildcard:
                 wildcards[host_fqdn] = name
                 # A wildcard serves every label in its place, so only the narrowest shape is allowed: the admin tier
@@ -547,6 +559,12 @@ def fqdn(reg: dict, name: str) -> str:
 def is_wildcard(reg: dict, name: str) -> bool:
     """A host whose name is a wildcard (`*` or `*.<labels>`): it serves every single label in that place."""
     return fqdn(reg, name).startswith("*.")
+
+
+def app_host(reg: dict, name: str) -> bool:
+    """A Workbricks App host: its name is at or under the apps domain (COOKIELESS_DOMAINS), whatever its zone."""
+    host = fqdn(reg, name)
+    return any(host == d or host.endswith("." + d) for d in COOKIELESS_DOMAINS)
 
 
 def probe_name(reg: dict, name: str) -> str:
@@ -813,11 +831,23 @@ def _availability(reg, names, listener, profile):
                         bypass = [*bypass, *cluster_tier(reg, profile)]
                     out.append("\t\tnot remote_ip " + " ".join(map(str, bypass)))
                 out.append("\t}")
-    # Caddy moves HTTP errors to debug once a server has error routes, even on fall-through.
-    # Preserve the original status in the filtered access log, without turning debug on.
-    out += ["\thandle_errors 502 503 504 {", "\t\troute {",
-            # Never log raw error text. It can contain a URL, query data or credentials.
-            "\t\t\tmap {err.message} {edge_failure} {",
+    out += ["\thandle_errors 502 503 504 {", "\t\troute {", *_error_log()]
+    for name in opted:
+        key = _ident(name)
+        out.append(f"\t\t\troute @h_{key} {{")
+        if reg["hosts"][name]["exposure"] == "public":
+            out += [f"\t\t\t\troute @marker_{key} {{", f"\t\t\t\t\timport planned_{key}", "\t\t\t\t}"]
+        out += [f"\t\t\t\timport outage_{key}", "\t\t\t}"]
+    out += ["\t\t}", "\t}"]
+    return out
+
+
+def _error_log():
+    """The first handlers of an error route (indent 3). Caddy moves HTTP errors to debug once a server has error
+    routes, even on fall-through: keep the original status, its cause and its target in the filtered access log,
+    without turning debug on."""
+    # Never log raw error text. It can contain a URL, query data or credentials.
+    return ["\t\t\tmap {err.message} {edge_failure} {",
             "\t\t\t\t~(?i)lookup|no.such.host|server.misbehaving dns",
             "\t\t\t\t~(?i)connection.refused refused",
             "\t\t\t\t~(?i)timeout|timed.out|deadline.exceeded timeout",
@@ -829,14 +859,15 @@ def _availability(reg, names, listener, profile):
             "\t\t\tlog_append upstream_error {err.status_code}",
             "\t\t\tlog_append upstream_cause {edge_failure}",
             "\t\t\tlog_append upstream_target {http.reverse_proxy.upstream.hostport}"]
-    for name in opted:
-        key = _ident(name)
-        out.append(f"\t\t\troute @h_{key} {{")
-        if reg["hosts"][name]["exposure"] == "public":
-            out += [f"\t\t\t\troute @marker_{key} {{", f"\t\t\t\t\timport planned_{key}", "\t\t\t\t}"]
-        out += [f"\t\t\t\timport outage_{key}", "\t\t\t}"]
-    out += ["\t\t}", "\t}"]
-    return out
+
+
+def _app_errors():
+    """The error route of a site of App hosts, for every status: a failed request (reverse_proxy's 502, 503 or 504)
+    leaves through here, past every header op of the host's route, so this sets the policy again (rule 12) and drops
+    Server, answering the error's own status with that status as the body."""
+    return ["\thandle_errors {", "\t\troute {", *_error_log(), "\t\t\theader -Server",
+            f'\t\t\theader Content-Security-Policy "{APP_POLICY}"', '\t\t\trespond "{err.status_code}"', "\t\t}",
+            "\t}"]
 
 
 def _answers(reg):
@@ -890,6 +921,11 @@ def _host_body(reg, name, listener, profile):
     if b.get("strip_cookies"):
         add("\t\t\t\theader -Set-Cookie")
         add("\t\t\t\theader -Clear-Site-Data")
+    # 0c. an App host: every answer leaves with a policy (rule 12). `?` sets it only on an answer that has none, and is
+    #     deferred, so it covers the 403 below and the router's answers, and the router's own policy is kept. A failed
+    #     request skips it: the site's error route (_app_errors) sets it there
+    if app_host(reg, name):
+        add(f'\t\t\t\theader ?Content-Security-Policy "{APP_POLICY}"')
     # 1. who may reach the host at all on this listener: admin surfaces (private hosts, Access-gated
     #    hosts still in the tunnel) the admin tier; other tunnel-mode hosts the LAN tier
     if listener == "direct" and (mode == "private" or (mode == "tunnel" and h["access_gated"])):
@@ -969,8 +1005,13 @@ def _direct_site(reg, address, pair, names, lan, admin, profile):
     `names`."""
     o = [f"{address} {{", f"\ttls {pair[0]} {pair[1]}", "\timport edge_log"]
     cluster = cluster_tier(reg, profile) if any(reg["hosts"][n].get("cluster_access") for n in names) else None
+    apps = [n for n in names if app_host(reg, n)]
+    if apps and apps != names:  # validate() keeps App hosts in zones of their own
+        raise RegistryError(f"the site {address} mixes App hosts {apps} with others: its error route is the Apps'")
     o.extend(_site_matchers(reg, names, lan, admin, cluster))
     o.extend(_availability(reg, names, "direct", profile))
+    if apps:
+        o.extend(_app_errors())
     o.append("\troute {")
     for hdr in STRIP_ALWAYS + STRIP_DIRECT:
         o.append(f"\t\trequest_header -{hdr}")
@@ -979,7 +1020,9 @@ def _direct_site(reg, address, pair, names, lan, admin, profile):
         o.append(f"\t\thandle @h_{_ident(name)} {{")
         o.extend(_host_body(reg, name, "direct", profile))
         o.append("\t\t}")
-    o += ["\t\thandle {", "\t\t\trespond 404", "\t\t}", "\t}", "}", ""]
+    # a name the site does not serve: on the catch-all, also every App host's name until its zone's pair is active
+    o += ["\t\thandle {", f'\t\t\theader Content-Security-Policy "{APP_POLICY}"', "\t\t\trespond 404", "\t\t}",
+          "\t}", "}", ""]
     return o
 
 
@@ -1029,7 +1072,11 @@ def render(reg: dict, profile: dict | None = None) -> str:
     w("\t\t\tread_header 10s")
     w("\t\t\tidle 5m")
     w("\t\t}")
-    w("\t\tmax_header_size 64KB")
+    # Workbricks decision 0012, the cookie bomb: the listener in front of the Apps reads request heads up to 1 MiB, so
+    # one App's domain cookies (~700 KiB; Chromium keeps at most 180 of 4 KB per registrable domain) cannot make the
+    # others fail with 431, which Go writes before any handler, so without a policy. A server option, read before the
+    # Host: every :8443 site shares it. The tunnel listener never serves an App host and keeps 64KB.
+    w("\t\tmax_header_size 1MiB")
     w("\t}")
     w("\tservers :8080 {")
     w("\t\tname tunnel")
@@ -1147,7 +1194,12 @@ def render(reg: dict, profile: dict | None = None) -> str:
     w("\timport edge_log")
     o.extend(_peer_matchers(lan, admin))
     w("\t@unknown_host not host " + " ".join(fqdn(reg, n) for n in names))
+    apps = [fqdn(reg, n) for n in names if app_host(reg, n)]
+    if apps:
+        w("\t@app_hosts host " + " ".join(apps))
     w("\troute {")
+    if apps:  # an App host's 403 and 308 carry the policy too (rule 12)
+        w(f'\t\theader @app_hosts Content-Security-Policy "{APP_POLICY}"')
     w("\t\trespond @unknown_host 404")
     w("\t\trespond @not_lan 403")
     w("\t\tredir https://{host}{uri} 308")

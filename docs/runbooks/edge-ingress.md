@@ -445,8 +445,22 @@ After the merge:
 Accepted risk (standard §10; the owner, Workbricks decision 0073): the Apps share `chifor.me`'s registrable domain with
 the admin services, so script on an App page could read non-HttpOnly `chifor.me` cookies and set `Domain=chifor.me`
 ones. Hence never published and LAN admin tier only, which the registry enforces for every name under
-`sandbox.chifor.me`, until a dedicated registrable domain with its public-suffix entry exists. Known gap: the direct listener refuses request headers over 64 KB before any cookie is
-dropped, so a browser holding more cookies than that gets 431 here, where the router itself accepts 1 MiB.
+`sandbox.chifor.me`, until a dedicated registrable domain with its public-suffix entry exists.
+
+Every answer on these hosts carries a policy, and the direct listener reads request heads up to 1 MiB (ADR 0040,
+amendment 2026-12-26). To check it on the live edge (VIP 192.168.0.51), look for
+`content-security-policy: default-src 'none'` in each answer:
+- the 403, from a LAN device outside the admin tier:
+  `curl -sS -o /dev/null -D - --resolve app1.c1.sandbox.chifor.me:443:192.168.0.51 https://app1.c1.sandbox.chifor.me/`;
+- the 502, from the admin tier while the router has no ready endpoint: the same command without `-o /dev/null`. The
+  body is `502` and there is no `server:` line;
+- the redirect:
+  `curl -sS -o /dev/null -D - --resolve app1.c1.sandbox.chifor.me:80:192.168.0.51 http://app1.c1.sandbox.chifor.me/x`;
+- a head over 64 KB, from outside the admin tier: the 403, not 431. Write 100 KB of cookies with
+  `python3 -c 'for i in range(25): print("Cookie: wb%d=%s" % (i, "x"*4090))' > /tmp/cookies-100k.hdr`, then send
+  them with `curl --http1.1 -sS -o /dev/null -D - -H @/tmp/cookies-100k.hdr --resolve
+  app1.c1.sandbox.chifor.me:443:192.168.0.51 https://app1.c1.sandbox.chifor.me/`. curl 8.5 sends no more than about
+  128 KB of headers over HTTP/1.1, and 64 KB over HTTP/2.
 
 ## In-cluster callers of the cluster_access hosts (router, relay, the hosted SpecPulse names)
 
