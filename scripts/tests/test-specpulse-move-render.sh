@@ -9,7 +9,12 @@
 #   * the site on SQLite asks first whether its data file is set aside; the one on PostgreSQL names that file nowhere;
 #   * the claim specpulse-data is there (Flux would prune a missing one);
 #   * the site on PostgreSQL names the live server, roles and Secrets, and no synthetic name is left; its roles are
-#     those that the Jobs name; the site on SQLite names no server.
+#     those that the Jobs name; the site on SQLite names no server;
+#   * the recovery Jobs (apps/specpulse-move/recovery), at the steps that have them: the path builds, each Job mounts
+#     the generated ConfigMap with the script byte for byte, and checks the server's certificate as the nightly dump;
+#   * the claim can be mounted by a Job beside the site's pod (it is not ReadWriteOncePod), which the comparison and
+#     the resume need; the copy off the volume is an object of the namespace that Velero watches;
+#   * the site on SQLite does not start on a volume without its data file.
 # Whether the image is a real digest is test_specpulse_move.py's. Requires docker.
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -21,6 +26,10 @@ trap 'rm -rf "$WORK"' EXIT
 render() { docker run --rm -v "$REPO_ROOT:/work:ro" -w /work "$KUSTOMIZE_IMAGE" build "./kubernetes/apps/$1"; }
 render apps/specpulse > "$WORK/site.yaml"
 render specpulse-move > "$WORK/move.yaml"
+: > "$WORK/recovery.yaml" # no step lists the directory: nothing of it is applied
+if [ -e "$REPO_ROOT/kubernetes/apps/specpulse-move/recovery/kustomization.yaml" ]; then
+  render specpulse-move/recovery > "$WORK/recovery.yaml"
+fi
 
 python3 - "$WORK" "$REPO_ROOT/kubernetes/apps/specpulse-move" <<'CHECK'
 import pathlib
@@ -29,8 +38,8 @@ import sys
 import yaml
 
 work, source = map(pathlib.Path, sys.argv[1:])
-site, move = ([doc for doc in yaml.safe_load_all((work / name).read_text(encoding="utf-8")) if doc]
-              for name in ("site.yaml", "move.yaml"))
+site, move, recovery = ([doc for doc in yaml.safe_load_all((work / name).read_text(encoding="utf-8")) if doc]
+                        for name in ("site.yaml", "move.yaml", "recovery.yaml"))
 
 
 def named(docs, kind, name):
@@ -96,7 +105,30 @@ def with_change(change):
     return docs
 
 
-assert authority_problems([*site, *move]) == []
+assert authority_problems([*site, *move, *recovery]) == []
+assert len(authority_problems([*site, *move, *recovery, {
+    "kind": "Job", "metadata": {"name": "x"},
+    "spec": {"template": {"spec": {"containers": [], "volumes": [{"name": "ca", "secret": {"secretName": CA}}]}}}}])) == 1
+
+# The recovery Jobs, where a step has them: the nightly dump's pod with the script, to a server that is checked.
+dump = pod(named(site, "CronJob", "specpulse-pg-dump"))
+wanted = {entry["name"]: entry.get("value") for entry in dump["containers"][0]["env"]}
+assert (wanted["PGSSLMODE"], wanted["PGSSLROOTCERT"]) == ("verify-full", "/run/specpulse-db/ca/ca.crt"), wanted
+assert {doc["kind"] for doc in recovery} <= {"Job", "Database", "ConfigMap"}, {doc["kind"] for doc in recovery}
+for job in (doc for doc in recovery if doc["kind"] == "Job"):
+    [held] = [doc for doc in recovery if doc["kind"] == "ConfigMap"]
+    assert held["data"] == {"pg-recovery.sh": (source / "recovery/pg-recovery.sh").read_text(encoding="utf-8")}
+    maps = [volume["configMap"]["name"] for volume in pod(job)["volumes"] if "configMap" in volume]
+    assert maps == [held["metadata"]["name"]], (job["metadata"]["name"], maps)
+    env = {entry["name"]: entry.get("value") for entry in boxes(job)[0]["env"]}
+    for name in ("PGHOST", "PGSSLMODE", "PGSSLROOTCERT"):
+        assert env[name] == wanted[name], (job["metadata"]["name"], name)
+    assert {"name": "ca", "mountPath": "/run/specpulse-db/ca", "readOnly": True} in boxes(job)[0]["volumeMounts"]
+
+# The copy off the volume is Velero's object only in Velero's namespace: anywhere else nothing would ever make it.
+for doc in move:
+    if doc["kind"] == "Backup":
+        assert doc["metadata"]["namespace"] == "velero", doc["metadata"]
 for change in (  # each of them has to be seen
     lambda docs: pod(named(docs, "Deployment", "specpulse"))["volumes"].append(
         {"name": "x", "projected": {"sources": [{"secret": {"name": CA}}]}}),
@@ -115,6 +147,9 @@ for change in (  # each of them has to be seen
 
 claim = named(site, "PersistentVolumeClaim", "specpulse-data")["spec"]
 assert (claim["resources"]["requests"]["storage"], claim["storageClassName"]) == ("50Gi", "qnap-iscsi"), claim
+# The Jobs that run beside the site's pod (the looks, the comparison, the resume) mount this claim on its node. With
+# ReadWriteOncePod none of them could ever start.
+assert claim["accessModes"] == ["ReadWriteOnce"], claim["accessModes"]
 assert deployment["spec"]["strategy"]["type"] == "Recreate"
 
 text = yaml.safe_dump_all([doc for doc in site if doc["kind"] in ("Deployment", "ConfigMap", "NetworkPolicy")])
@@ -126,6 +161,29 @@ if "postgresql://" not in yaml.safe_dump(deployment):
     assert first["name"] == "data-file-in-place" and "specpulse-live.db" in first["command"][2], first["name"]
     assert pod(deployment)["initContainers"][1]["name"] == "prepare", "the order of the init containers"
     assert first["securityContext"]["runAsUser"] == 10001 and first["securityContext"]["readOnlyRootFilesystem"] is True
+    # What it says of a volume: with the file, without it, with an empty one, with one that is set aside, and with a
+    # copy to restore from, which the next container puts in the file's place.
+    import subprocess
+    import tempfile
+
+    def start(make):
+        with tempfile.TemporaryDirectory() as data:
+            make(pathlib.Path(data))
+            return subprocess.run(["sh", "-c", first["command"][2].replace("/data/", data + "/")],
+                                  capture_output=True, text=True).returncode  # fmt: skip
+
+    def aside(data):
+        (data / "before-postgresql/m1").mkdir(parents=True)
+        (data / "before-postgresql/m1/specpulse-live.db-wal").write_text("x")
+        (data / "specpulse.db").write_text("made anew")
+
+    assert first["command"][2].count("/data/") == first["command"][2].count("/data"), "a path that the test does not move"
+    assert start(lambda data: (data / "specpulse.db").write_text("rows")) == 0, "it refuses the volume with its file"
+    assert start(lambda data: None) == 1, "it starts on an empty volume"
+    assert start(lambda data: (data / "specpulse.db").write_text("")) == 1, "it starts on an empty file"
+    assert start(lambda data: (data / "specpulse.db").mkdir()) == 1, "it starts on something that is no file"
+    assert start(aside) == 1, "it starts while a part of the old file is set aside"
+    assert start(lambda data: (data / "restore.db").write_text("a copy")) == 0, "it refuses a restore"
     print("specpulse move render: OK, the site on SQLite")
     sys.exit()
 

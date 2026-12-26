@@ -8,8 +8,9 @@
 #                             server, and every table of $FROM is compared with its restored copy, by its number of rows
 #                             and by a sum over the text of every row; the sequences by their last value
 #
-# The last line is `<MODE>_OK ..` or `<MODE>_FAILED exit=<n>`. The log holds names of tables, counts and digests, and no
-# value of a row.
+# The last line is `<MODE>_OK ..` or `<MODE>_FAILED exit=<n>`, with `exit=143` when the run was ended: by itself,
+# RECOVERY_ENDS_AFTER seconds after its start, which the Job sets below its deadline so that the pod and its log stay,
+# or by a deletion. The log holds names of tables, counts and digests, and no value of a row.
 #
 # NOTHING HERE REMOVES A DATABASE, and nothing writes to $FROM: every session is read-only by its own setting, but the
 # ones that fill $SCRATCH. $SCRATCH has a name of the rehearsal's own form, specpulse_rehearsal_r<n>: `specpulse`, a
@@ -31,7 +32,42 @@ case "$MODE" in
 esac
 if [ -z "${RECOVERY_INNER:-}" ]; then # the last line, whatever ends the run
   code=0
-  RECOVERY_INNER=1 bash "$0" "$@" || code=$?
+  # The Job's deadline, or a deletion. This shell is the pod's first process, which gets no signal that it does not
+  # catch: without this the run would go on to the kill, with no last line. The run and its dump or restore are ended,
+  # and what the run cleans up at its end is cleaned up.
+  stopped_from_outside() {
+    trap '' TERM INT
+    kill -TERM 0 2> /dev/null || true
+    wait || true
+    echo "${NAME}_FAILED exit=143"; told "${NAME}_FAILED exit=143"
+    exit 143
+  }
+  trap stopped_from_outside TERM INT
+  # The deadline of a Job deletes its pod, and the log goes with it. So the Job tells a time below its deadline
+  # (RECOVERY_ENDS_AFTER, seconds from this start), and the run ends itself then, as on the signal: the pod stays, as
+  # Failed, with its last line.
+  WATCH=""
+  if [[ "${RECOVERY_ENDS_AFTER:-}" =~ ^[1-9][0-9]*$ ]]; then
+    ended_by_itself() {
+      echo "note: this run ended itself $RECOVERY_ENDS_AFTER s after its start, before the deadline of its Job: the pod and this log stay"
+      stopped_from_outside
+    }
+    trap ended_by_itself USR1
+    (
+      sleep "$RECOVERY_ENDS_AFTER" &
+      napping=$!
+      trap 'kill "$napping" 2> /dev/null; exit 0' TERM
+      wait "$napping" && kill -USR1 "$$"
+    ) > /dev/null 2>&1 &
+    WATCH=$!
+  elif [ -n "${RECOVERY_ENDS_AFTER:-}" ]; then
+    echo "FATAL: RECOVERY_ENDS_AFTER must be a whole number of seconds"; echo "${NAME}_FAILED exit=2"; told "${NAME}_FAILED exit=2"
+    exit 2
+  fi
+  RECOVERY_INNER=1 bash "$0" "$@" &
+  wait "$!" || code=$?
+  trap - TERM INT USR1
+  if [ -n "$WATCH" ]; then kill "$WATCH" 2> /dev/null || true; fi
   if [ "$code" -ne 0 ]; then echo "${NAME}_FAILED exit=$code"; told "${NAME}_FAILED exit=$code"; fi
   exit "$code"
 fi

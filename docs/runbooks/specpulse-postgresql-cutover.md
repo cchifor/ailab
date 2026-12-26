@@ -8,8 +8,9 @@ applies after a reviewed pull request, a second try and the way back included. T
 
 The site is down from the merge of MOVE until SWITCH has rolled: an estimate of 60 to 110 minutes. The edge answers its
 503 page meanwhile. At the end of the move the old file leaves its place, so that nothing opens it by accident, and
-waits untouched in `/data/before-postgresql/m1/`. **From SWITCH until RESUME nothing can write to the new
-database**: the server refuses it. So until RESUME the way back loses nothing.
+waits untouched in `/data/before-postgresql/m1/`. **From SWITCH until RESUME the application as released cannot write
+to the new database; whatever else writes is counted.** So until RESUME the way back loses nothing, or it says how
+much and stops: "The write barrier" has what holds and what does not.
 
 ## The pull requests, in order
 
@@ -27,6 +28,24 @@ reviewed when it is needed, never in the window that failed.
 `MOVE_FAILED` at any step, a comparison that says `DIFFERENT`, a move that hangs, the stop rule: none of them is
 repaired in the window. The site goes back to its untouched file, and a second try is a new reviewed pull request in a
 new window.
+
+**Every Job here is made only when `infrastructure` and `apps` are Ready at the merged revision.** The Jobs' own Flux
+object, `specpulse-move`, depends on `apps`, and `apps` waits for the health of every application in it, the site's
+pod and `specpulse-pg` among them, for up to 15 minutes (`kubernetes/apps/clusters/ai/apps.yaml`: `wait: true`,
+`timeout: 15m`). So **before MOVE, before SWITCH and before step 1 of a way back** the operator reads
+
+```sh
+kubectl --context admin@ai -n flux-system get kustomizations.kustomize.toolkit.fluxcd.io infrastructure apps specpulse-move -o custom-columns=NAME:.metadata.name,READY:.status.conditions[0].status,REV:.status.lastAppliedRevision
+```
+
+and merges only when `infrastructure` and `apps` are Ready at the revision of `main` (`READY` is `True`, and `REV`
+names the commit of `main`): a gate line of each of those pull requests, and every gate line is this one command.
+**Merge only when Ready, except BACK AFTER SWITCH, which is also the way on when the pod never becomes Ready (its row
+in "When COMPARE or RESUME fails")**: there the gate line holds what was read, and the step is applied when the wait
+of `apps` has ended. After the merge the step's Job appears when `apps` is Ready at the new revision, not before. A merge
+that arrives while `apps` still waits for an earlier revision is applied only when that wait has ended: **up to 15
+minutes in which nothing of the new step happens**, a way back included. The one exception is step 1 of BACK BEFORE
+SWITCH, whose Jobs do not wait for `apps`: "The ways back".
 
 | # | Name | What it changes | Merged | Next only after |
 |---|---|---|---|---|
@@ -55,14 +74,16 @@ COPY TRIAL and TIDY are in this table for their place in time. They are not in t
 | the copy failed, or it is older than `COPY_MAX_AGE` | nothing: no MOVE, and the window is over. A new copy is a new pull request |
 | no such copy | nothing: no MOVE |
 | `MOVE_OK` | SWITCH |
+| SWITCH is merged, and there is **no `specpulse-compare-r1` at all** | nothing yet. The site's pod is not Ready, so `apps` is not Ready and Flux makes no Job: "When COMPARE or RESUME fails", its first row |
 | `MOVE_FAILED`, whatever the step | BACK BEFORE SWITCH 1, and after `BACK_OK` its step 2. "When MOVE fails" |
-| the move Job hangs, or two hours have passed without `MOVE_OK` | the same, **once the move Job has ended**: it ends itself after 110 minutes. "A move that still runs" |
+| the move Job hangs, or two hours have passed without `MOVE_OK` | the same, **once the move Job has ended**: it ends itself after 108 minutes. "A move that still runs" |
 | `COMPARE_OK` | REHEARSAL |
 | `COMPARE_FAILED` | "When COMPARE or RESUME fails". Not RESUME |
 | `REHEARSAL_OK` | write the line into the pull request of RESUME, then REHEARSAL AWAY |
 | `REHEARSAL_FAILED` | REHEARSAL AWAY, and **no RESUME**: "The restore rehearsal". The owner decides between BACK AFTER SWITCH and a new rehearsal |
 | the scratch database is gone, and the owner's word | RESUME |
 | `RESUME_OK` and `DUMP_ONCE_OK` | nothing: the site works. TIDY days later |
+| `RESUME_OK`, and `DUMP_ONCE_FAILED` or a dump Job that ended without its line | the dump Job with the next number, at once: "The first recovery point". The site works meanwhile |
 | `RESUME_FAILED` | "When COMPARE or RESUME fails" |
 | the owner says no, after SWITCH | REHEARSAL AWAY if the scratch database is there, then BACK AFTER SWITCH 1, and after `BACK_OK` its step 2 |
 | `BACK_FAILED step=loss exit=3` | nothing yet. The log says how many transactions would be lost: the owner decides |
@@ -76,8 +97,9 @@ k logs job/specpulse-move-r1 --tail=60
 ```
 
 The last line is `<MODE>_OK ..` or `<MODE>_FAILED step=<name> exit=<n>`, and the pod keeps it as its termination message
-(`k get pods -l job-name=specpulse-move-r1 -o jsonpath='{..terminated.message}'`). The log holds step names, seconds,
-counts and digests, and no value of the site's data. A Job tries once. If a pod was killed from outside there may be no
+(`k get pods -l job-name=specpulse-move-r1 -o jsonpath='{..terminated.message}'`). The script's own lines hold step
+names, seconds, counts and digests, and no value of the site's data; **only the step lines and the last line are ever
+copied out of a log** ("The ways back", step 1). A Job tries once. If a pod was killed from outside there may be no
 last line: treat that as a failure of the step that began last.
 
 | Job | Good last line | It does |
@@ -92,11 +114,34 @@ last line: treat that as a failure of the step that began last.
 | `specpulse-pg-dump-once-r1` | `DUMP_ONCE_OK dump=<time> sha256=<digest> bytes=<n>` | the nightly dump once, at RESUME: "The first recovery point" |
 | `specpulse-back-r1` | `BACK_OK` | the way back, with the site at 0 replicas: tells what PostgreSQL would lose, puts the old file back to `/data/specpulse.db` after its digest fits, and lifts the stop in it |
 
+**For the window of 27 December 2026 only: the operator's ruling of 2026-12-26.** The day of normal runs after PIN
+cannot be had before 06:00 UTC. For this window, and for no later one, it is replaced by three proofs:
+
+1. PIN is merged by 02:30 UTC, and the site's roll (8 to 10 minutes) has ended before 02:45 UTC, clear of the weekly
+   backup of 03:00;
+2. `PREFLIGHT_OK` and `SOURCE_OK`;
+3. the weekly run of 04:00 UTC has ended normally on the new image: the call at 05:45 UTC reads it.
+
+Where proof 2 comes from is decided by the look at the file, which refuses on a Sunday from 02:00 to 05:00 UTC
+(`SOURCE_FAILED step=window`, "A Sunday" below); `specpulse-preflight-r1` has no such window:
+
+- **PIN merged by 01:30 UTC:** `PREFLIGHT_OK`, and `SOURCE_OK` from `specpulse-source-r1`, both at PIN.
+- **PIN merged between 01:30 and 02:30 UTC:** `PREFLIGHT_OK` at PIN, and `SOURCE_OK` from `specpulse-source-r2` at COPY
+  OFF, which the move waits for anyway. A `SOURCE_FAILED` there means BACK BEFORE SWITCH and no move.
+- **PIN not merged by 02:30 UTC:** no-go for 06:00 UTC. The move then goes with a full day of runs, on Monday or
+  later.
+
+The fallback, 10:00 to 12:00 UTC, goes only on the same three proofs. The window is
+announced as 06:00 to 09:00 UTC: the three hours of "Days before", step 6. The site is down from MOVE until SWITCH has
+rolled, and read-only from SWITCH until RESUME. The rule of the table above, a day of normal runs, stays for every
+later window.
+
 ## Days before
 
 1. Merge PIN. The site rolls as with any release (`docs/runbooks/specpulse.md`, "Update to a new specpulse release").
    Its new first init container, `data-file-in-place`, refuses a start on SQLite while the old file is set aside. That
-   is what keeps a revert, or step 2 of a way back merged too early, from making an empty site.
+   is what keeps a revert after the move has set the file aside, or step 2 of a way back merged before `BACK_OK`, from
+   making an empty site. It makes neither of them safe: "The ways back", step 2, and its last paragraph.
 2. `PREFLIGHT_OK`. Any `check <name>: FAILED` line names what is wrong. The fix is a pull request that also names the
    preflight `-r2`, since a Job runs once. `check tls session: FAILED` says why: no TLS, another CA than the mounted
    one, another host name, or expired. The application itself would say only "no connection, run it again in two
@@ -129,6 +174,24 @@ last line: treat that as a failure of the step that began last.
    the file refuses by itself from 02:00 to 05:00 UTC on a Sunday (its step `window`), and whenever an analysis still
    runs (its step `idle`).
 
+**A Sunday (27 December 2026 is one).** All times UTC.
+
+- **Both looks at the file refuse from 02:00 to 05:00**: `specpulse-source-r1` and `-r2` carry the same
+  `WEEKLY_AFTER: 120`, and a test holds them to one value (the script's own default, 180, would refuse until 06:00).
+  A look that runs in those hours ends with `SOURCE_FAILED step=window`. That is no fault of the file or of the Job:
+  the way on is the same Job with the next number, after 05:00.
+- **The site's own weekly analysis begins at 04:00. No roll of the site is merged between 04:00 and the end of that
+  run, PIN included**: if PIN slips past 03:00 it waits until the run has ended. (PIN merged between 02:00 and 03:00
+  rolls the site in time, and its look refuses by the line above: a new number after 05:00.)
+- **Why: a roll that cuts the run leaves its lease behind.** The restarted site does not clear it, and no waiting ends
+  it: by the product's code a stale lease is taken over, and the run that was cut off closed, only when the next
+  analysis begins. Until then both looks end with `SOURCE_FAILED step=idle` and the line `the lease is held, though
+  stale`, and a failed `-r2` means that the window is over. (MOVE itself stops work and interrupts such a lease, in
+  its step `stop`; but no MOVE is merged without `SOURCE_OK`.)
+- **Gate lines, of PIN and of COPY OFF:** "the Runs page shows Sunday's weekly run ended, and no other run is active",
+  with the time at which it was read. COPY OFF starts only then, not only at T-60. **If the run has not ended by
+  05:45, the window of 06:00 is off and the fallback at 10:00 is taken: the reviewer makes that call at 05:45.**
+
 ### The look at the file
 
 `specpulse-source-r1` runs with PIN, days before, and `specpulse-source-r2` with COPY OFF, in the window. It is the
@@ -138,13 +201,21 @@ read-only, and it has no Secret and no network, so it can change nothing. It end
 
 | Step | It refuses |
 |---|---|
-| `window` | from `WEEKLY_BEFORE` minutes before the time of Velero's weekly backup (`WEEKLY_SCHEDULE`, `0 3 * * 0`: Sundays 03:00 UTC) until `WEEKLY_AFTER` minutes after it. The script's own values are 60 and 180: 02:00 to 06:00 UTC on a Sunday. **`specpulse-source-r2` sets `WEEKLY_AFTER` to 120, so in the window it refuses from 02:00 to 05:00 UTC on a Sunday**. **It reads the clock, not Velero**: no Job of this set may ask the cluster. So the time alone proves nothing: that the weekly backup of the day is `Completed` is a required gate line of MOVE, read by the operator |
+| `window` | from `WEEKLY_BEFORE` minutes before the time of Velero's weekly backup (`WEEKLY_SCHEDULE`, `0 3 * * 0`: Sundays 03:00 UTC) until `WEEKLY_AFTER` minutes after it. The script's own values are 60 and 180. **Both `specpulse-source-r1` and `-r2` set `WEEKLY_AFTER` to 120, so each refuses from 02:00 to 05:00 UTC on a Sunday**. **It reads the clock, not Velero**: no Job of this set may ask the cluster. So the time alone proves nothing: that the weekly backup of the day is `Completed` is a required gate line of MOVE, read by the operator |
 | `file` | no file at `/data/specpulse.db`; a file that is not of the image's schema (0038); no administrator in it; less free room on `/data` than twice the file with its `-wal`. The line `volume: <free> bytes free, <need> needed` has the figures |
 | `idle` | the product's own `specpulse work status`, of the file: the lease is held, an analysis runs, a request for an analysis or a validation waits or has begun, an occurrence of the schedule waits, a backfill is unfinished or failed, or the triggers of the work switch are not intact. The line names kinds and counts, and no value. Quality jobs that wait are told and not refused, as in the product's own `drained` |
 | `restore-point` | no copy of the site's own backup in `/data/backups`, or the newest is older than 26 hours (`RESTORE_POINT_MAX_AGE`). It prints the name of the newest copy, its SHA-256 and its bytes. `-r2` first waits, up to `HOOK_WAIT` seconds, for the copy that the hook of COPY OFF writes, and refuses if it sees no hook end and no copy newer than its own start |
 
 Its limits. It looks at one moment: an analysis that somebody starts after it is not seen, which is why MOVE stops
-work first and waits for the lease. While no connection of the site is open the file has no journal beside it, and
+work first and waits for the lease. **It reads the main file as it stands**, without a lock and without the journal
+beside it, so that nothing changes on a volume that it has read-only. What the site has written into its journal and
+not yet into the file is not seen: `check file` and `check administrator` are answers about the file as it was some
+writes ago. That is enough for what the look is for, days before and at COPY OFF: the right file, of the release's
+schema, with room. **The move does not rely on it.** MOVE reads a file at rest, whole: its `work stop` and `backup`
+open the file with its journal, the load asks the copy for its schema again with the product's own code
+(`step=load`), and the pages are read from that copy as its first administrator, so a copy without one ends the move
+at `step=pages`, before SWITCH, with BACK BEFORE SWITCH and no loss. A file that changes under this read can also make
+it fail: `SOURCE_FAILED step=file` with `DatabaseError` in the log is the same Job again, with the next number. While no connection of the site is open the file has no journal beside it, and
 the product's command cannot open it on a read-only volume: the Job then reads the same status from the main file as
 it stands, which holds all of the data at that moment, and says so in its log. If the hook's copy is the same as the
 newest one, the hook keeps none, and the newest one is named: it holds the same bytes.
@@ -153,20 +224,50 @@ newest one, the hook keeps none, and the newest one is named: it holds the same 
 
 | When | Who | What | Way back |
 |---|---|---|---|
-| T-60 min | operator | Flux `apps` Ready, `specpulse-pg` healthy, no analysis on the page Runs; hold other merges into `kubernetes/apps/**` | none needed |
-| about T-45 min | operator | merges COPY OFF. The site runs on. Plan 15 minutes: the hook, then the volume (46 to 91 seconds in the last three nights). `specpulse-source-r2` runs beside it. **On a Sunday COPY OFF is not merged before 05:00 UTC**: the look refuses until then | none needed |
+| T-60 min | operator | Flux `infrastructure` and `apps` Ready at the revision of `main`, `specpulse-pg` healthy, no analysis on the page Runs (on a Sunday: the weekly run of 04:00 UTC has ended); **the hold and the check of the chain**, below this table | none needed |
+| about T-45 min | operator | merges COPY OFF. The site runs on. Plan 15 minutes: the hook, then the volume (46 to 91 seconds in the last three nights). `specpulse-source-r2` runs beside it. **On a Sunday COPY OFF is not merged before 05:00 UTC**: the look refuses until then; **and not before the Runs page shows the weekly run ended and no other run active** (gate line; not ended by 05:45 UTC: the fallback at 10:00 UTC) | none needed |
 | just before T0 | operator | the gate of COPY OFF and `SOURCE_OK` of `specpulse-source-r2`, whose lines go into the pull request of MOVE, and **the room on the volume**. **On a Sunday MOVE is not merged before the weekly backup of the day is seen `Completed`.** If the copy or the look does not pass: no MOVE, and the window is over | none needed |
-| T0 | operator | merges MOVE | BACK BEFORE SWITCH |
-| to about T+75 | the Job | the move: plan an hour. The dry run on the real data took 26 minutes on a busy machine, the storage here is slower, and `figures` and `pages` come on top | BACK BEFORE SWITCH |
-| `MOVE_OK` | operator | merges SWITCH | BACK AFTER SWITCH |
-| about T+90 | operator | reads "After SWITCH" below, and after `COMPARE_OK` merges REHEARSAL. Plan 30 minutes for it: it is not timed on the real data | BACK AFTER SWITCH |
+| T0 | operator | merges MOVE, with `infrastructure` and `apps` Ready at the revision of `main` (gate line) | BACK BEFORE SWITCH |
+| to about T+75 | the Job | the move: plan an hour. The dry run on the real data took 26 minutes on a busy machine, and the whole Job 19 minutes on a local disk on 2026-12-26 (the figures below this table); the storage here is slower and was not measured | BACK BEFORE SWITCH |
+| `MOVE_OK` | operator | merges SWITCH, with `infrastructure` and `apps` Ready at the revision of `main` (gate line) | BACK AFTER SWITCH |
+| about T+90 | operator | reads "After SWITCH" below, and after `COMPARE_OK` merges REHEARSAL. Plan 30 minutes for it: it took 316 seconds on a local disk, and is not timed on the cluster | BACK AFTER SWITCH |
 | meanwhile | owner | signs in and **looks, without saving anything** | BACK AFTER SWITCH |
 | `REHEARSAL_OK` | operator | writes its line into the pull request of RESUME and merges REHEARSAL AWAY | BACK AFTER SWITCH |
 | the owner's word | operator | merges RESUME, with the word and the line of the rehearsal in the pull request | LATE only, with loss |
 | `RESUME_OK` | operator | reads `DUMP_ONCE_OK` and writes its line on the issue: "The first recovery point" | |
 
-**Stop rule: no `MOVE_OK` two hours after T0 means BACK BEFORE SWITCH.** The Job ends itself after 110 minutes of its
-own time (`activeDeadlineSeconds: 6600`), so at the stop rule it has ended.
+**Measured on 2026-12-26 on a worker's local disk, not on the cluster**: the set's own scripts, PostgreSQL 17.12 with
+TLS, a copy of the file of 4.1 GB (116 tables, 6,585,107 rows, all the same after the load). Counts and seconds only.
+**The cluster's storage is slower and was not measured: these are no promise for the window, and the plans in the table
+stand.**
+
+| Job | Seconds | Of which |
+|---|---|---|
+| `specpulse-move-r1` | 1121 | `copy` 78, `schema` 4, `load` 676, `index` 74, `verify` 184, `figures` 33, `pages` 56; the other steps 1 to 7 each |
+| `specpulse-compare-r1` | 41 | |
+| `specpulse-pg-rehearsal-r1` | 316 | the restore 147, the comparison 46 (127 tables, 6,680,234 rows); the dump is the rest |
+| `specpulse-resume-r1` | 59 | |
+| `specpulse-back-r1`, with an accepted loss | 17 | |
+
+**The hold at T-60: no other merge into `main` until `RESUME_OK` or `BACK_OK`.** Every merge starts the wait of `apps`
+anew, and a merge into a path of this chain can make a prepared pull request conflict, which is a push and a new
+review in the window. The paths, for whoever cannot hold everything: `kubernetes/apps/apps/specpulse/**`,
+`kubernetes/apps/specpulse-move/**`, `kubernetes/apps/clusters/ai/specpulse-move.yaml`,
+`kubernetes/components/specpulse-image/**`, `docs/runbooks/specpulse.md`, this file,
+`.gitea/workflows/specpulse-move.yaml`, `scripts/tests/test_manifest_paths.py` (which other pull requests change
+often), and `scripts/tests/*specpulse*`. **At T-60 the chain is checked for a clean merge onto `main`**: every
+prepared pull request, both ways back included, shows no conflict with its base. A conflict then means no window.
+
+**Stop rule: no `MOVE_OK` two hours after T0 means BACK BEFORE SWITCH.** The script ends itself 108 minutes after its
+start (`MOVE_ENDS_AFTER: 6480`), two minutes below the deadline of its Job (`activeDeadlineSeconds: 6600`, which counts
+from when the Job was made), so at the stop rule it has ended. The pod stays, as Failed, and its last line is
+`MOVE_FAILED step=<name> exit=143`, after a `note:` that it ended itself.
+
+**Every Job of this set ends itself two minutes below its own deadline, for one reason: a deadline that is reached
+deletes the pod, and the log and the last line go with it.** If a pod started more than two minutes after its Job was
+made, the deadline comes first all the same: `k get job` then shows `DeadlineExceeded`, and there is no pod and no log.
+Read that as a Job without a last line: a failure of the step that began last, and for RESUME the row of
+`step=resume`.
 
 `KubeJobFailed` after a failed Job is expected, and so is an alert that the site is down during the window.
 
@@ -177,6 +278,18 @@ does not survive the loss of that volume. So **before** T0, with the site runnin
 Velero's store, as every night, but under a name of its own and for 30 days.
 
 **`COPY_MAX_AGE` is 2 hours.** (The one place that says so.)
+
+**Before COPY OFF is merged** the reviewer reads that Velero is free. It works on one backup at a time, and the look
+at the file waits only `HOOK_WAIT` (1200 seconds) for the hook of this one:
+
+```sh
+kubectl --context admin@ai -n velero get backups.velero.io --sort-by=.metadata.creationTimestamp \
+  -o custom-columns=NAME:.metadata.name,PHASE:.status.phase,START:.status.startTimestamp
+```
+
+No line has the phase `New`, `InProgress` or `Finalizing` (an empty phase is `New`). If one has, COPY OFF waits until
+it is `Completed`: merged too early, `specpulse-source-r2` ends with `SOURCE_FAILED step=restore-point`, the copy is
+still made, and the look needs its next number.
 
 **The gate: no MOVE unless this copy is complete, not older than `COPY_MAX_AGE` at T0, and named by its digest.** The
 operator reads:
@@ -234,6 +347,12 @@ once, and the look at the file with its next number beside it. After it the comm
   BACK uses. The first nightly Velero backup after SWITCH (02:00) takes both off the volume too, for 7 days.
 - **It stays**, whatever follows, BACK included: only its 30 days end it. No nightly or weekly rotation counts it. To
   use it is a restore into a new claim, in a reviewed pull request of its own.
+- **Its file leaves Git long before those 30 days**: `kubernetes/apps/specpulse-move/backup.yaml` goes with step 1 of
+  a way back, or with TIDY, days after the move ("The days after"). While the file is in Git, Flux would make the
+  Backup again once Velero has removed the expired one, and Velero would then copy whatever the site is by then, under
+  this name. If the move is put off after COPY OFF, the pull request that says so takes the file out as well. The
+  column `EXPIRES` of the gate's first command is the date; the Backup itself stays to that date without its file, by
+  its annotation.
 
 ### Room on the volume
 
@@ -281,7 +400,12 @@ After step 2 of a way back the init container and the hook are there again, with
    `scheduler: PgOperationalError`, and a save on a page ends with an error (500): the theme, a setting, a password, a
    review. Both are the refused writes. Anything else that fails is a finding. Agents get their answers, and the last
    use of their key is not noted.
-2. `COMPARE_OK`. This is the first time that pages of the real data are read from PostgreSQL. **Without it do not merge
+2. `COMPARE_OK`. Flux makes its Job only when `apps` is Ready at SWITCH's revision, and that includes the site's
+   pod: **while the pod is not Ready there is no COMPARE Job at all**, not a failed one. A Job with a next number,
+   made later, can start as soon as the site's pod has a node, which is before that pod is up. So it first
+   waits, up to 5 minutes (`SITE_WAIT`), until the site's server has signed in to the database: that is after the
+   pod's `migrate`, which names the rights of the roles again. Its log has `check site: ok`, and only then the other
+   checks. This is the first time that pages of the real data are read from PostgreSQL. **Without it do not merge
    RESUME**; RESUME would make the same comparison and stop as well, and work stays stopped. It asks for the page for
    signing in, which is an error (500, while the pod is Ready) if the site has another `secret-key` than the one its
    stored secrets were made with. Then it compares by digest the data of every page of the menu in its default view:
@@ -316,7 +440,8 @@ the volume there is the copy of before T0. The rehearsal, next, makes the first 
 
 **RESUME is the point of no return, and after it the only way back from a lost server is a dump.** So before RESUME,
 with the site still closed to writes, one dump is made and read back. REHEARSAL adds two objects, applied by a Flux
-Kustomization of their own (`specpulse-pg-recovery`, which waits for nothing):
+Kustomization of their own (`specpulse-pg-recovery`: it comes after `apps` by its `dependsOn`, as the move's Jobs do,
+and has `wait: false`, so Flux does not wait for its Jobs to end):
 
 - the scratch database `specpulse_rehearsal_r1`, as an object of the server's operator (kind `Database`), empty, of
   the server's own encoding, owned by `specpulse_owner`;
@@ -450,9 +575,10 @@ of RESUME, "the scratch database is gone".
 
 ### Live check 3: BACK BEFORE SWITCH and a move Job that still runs
 
-**The rule: BACK BEFORE SWITCH is merged once the move Job has ended**, by its last line or by its deadline, which is
-110 minutes after its start (`kubernetes/apps/specpulse-move/move-job.yaml:15`, `activeDeadlineSeconds: 6600`) and so
-before the stop rule. The script's test kills the move first and takes the way back after it; the two beside each other
+**The rule: BACK BEFORE SWITCH is merged once the move Job has ended**, by its last line or by its own
+end, 108 minutes after its start and two minutes below its deadline
+(`kubernetes/apps/specpulse-move/move-job.yaml:15`, `activeDeadlineSeconds: 6600`), and so before the stop rule. The
+script's test kills the move first and takes the way back after it; the two beside each other
 were never run. Before step 1 of that way back is merged, the reviewer reads:
 
 ```sh
@@ -462,7 +588,8 @@ k get pods -l job-name=specpulse-move-r1 -o jsonpath='{..terminated.message}'
 ```
 
 **Good:** nothing under `ACTIVE`, `1` under `FAILED`, and the last line is `MOVE_FAILED step=<name> exit=<n>`, with
-`exit=143` if the deadline ended it. Then step 1 is merged, and the reviewer reads the way back itself:
+`exit=143` and the note that it ended itself, if it ran into its time. Then step 1 is
+merged, and the reviewer reads the way back itself:
 
 ```sh
 k logs job/specpulse-back-r1 --tail=5
@@ -472,15 +599,17 @@ It ends with `LOSS 0` and `BACK_OK`.
 
 | Another answer | What it means | Way on |
 |---|---|---|
-| `1` under `ACTIVE` | the move runs | wait: it ends at `START` and 110 minutes at the latest. That is the rule |
-| nothing under `ACTIVE`, and no last line | the pod was killed from outside | a failure of the step that began last ("Read a Job"): step 1 may be merged |
+| `1` under `ACTIVE` | the move runs | wait: it ends at `START` and 110 minutes at the latest, by itself two minutes earlier. That is the rule |
+| nothing under `ACTIVE`, and no last line, or no pod | the pod was killed from outside, or the Job's deadline deleted it | a failure of the step that began last ("Read a Job"): step 1 may be merged |
 | `1` under `SUCCEEDED`, `MOVE_OK` | the move is complete | it is not a failure: SWITCH, or, if the owner goes back all the same, BACK BEFORE SWITCH as it is |
-| the owner will not wait, and step 1 is merged while `ACTIVE` is `1` | Flux removes the move Job, and its pod gets SIGTERM and 30 seconds. `specpulse-back-r1` waits up to 120 seconds for the lock that the move holds (`kubernetes/apps/specpulse-move/move.sh:193`) | with the lock it goes on as after any kill. Without it its log has `error: another Job of the move is at work` and `BACK_FAILED`, and it has changed nothing: the same Job with the next number, in a reviewed pull request |
+| the owner will not wait, and step 1 is merged while `ACTIVE` is `1` | Flux removes the move Job, and its pod gets SIGTERM and 30 seconds. `specpulse-back-r1` waits up to 120 seconds for the lock that the move holds (`kubernetes/apps/specpulse-move/move.sh:225`) | with the lock it goes on as after any kill. Without it its log has `error: another Job of the move is at work` and `BACK_FAILED`, and it has changed nothing: the same Job with the next number, in a reviewed pull request |
 | `BACK_FAILED step=loss exit=3` | PostgreSQL holds writes | "The ways back": the owner decides |
 
 ### Live check 4: the times of the rehearsal and of the pages
 
-Neither was timed on the real data. The bounds, and what holds them:
+Neither was timed on the cluster. On a local disk, on 2026-12-26, the rehearsal took 316 seconds, `figures` and `pages`
+in MOVE 33 and 56, COMPARE 41 and RESUME 59 ("The window" has the table): the storage here is slower. The bounds, and
+what holds them:
 
 | What | Its bound | Where |
 |---|---|---|
@@ -503,12 +632,17 @@ done seconds=<n>` and `step pages: done seconds=<n>` of the move, `restored in <
 rehearsal. A Job that failed has no `END`: the second command has the times of its pod. The worker writes the seconds on
 the issue. They are the figures for a second window and for the hosted workspace's move.
 
+**`step schema` over 300 s: the move goes on, it is under its limit of 900 s; the figure is reported to the owner
+before the hosted move, which waits for a look if it is over 300 s.** That step holds one statement that empties every
+table, and how long it takes is a matter of the storage: nobody has measured it on the cluster, and the move itself is
+the first measurement. The line to read is `step schema: done seconds=<n>`, in the same output.
+
 | Over the bound | What is seen | Which gate fails, and the rule |
 |---|---|---|
-| MOVE, in `figures` or `pages` or before | `MOVE_FAILED step=<name> exit=143` at 110 minutes | there is no `MOVE_OK`, so no SWITCH. The one rule: BACK BEFORE SWITCH. Nothing is lost, and the target stays as it is |
-| COMPARE | `COMPARE_FAILED step=<name> exit=143`, `WHY` is `DeadlineExceeded` | there is no `COMPARE_OK`, so no REHEARSAL and no RESUME. "When COMPARE or RESUME fails": the site shows its pages and nothing is urgent. A longer deadline is a pull request with the next number, or BACK AFTER SWITCH |
-| REHEARSAL | `WHY` is `DeadlineExceeded`. The last line is `REHEARSAL_FAILED exit=<n>`, or there is none: this script does not answer the signal itself | the gate line of RESUME, "the restore rehearsal", cannot be filled: no RESUME. "The restore rehearsal": REHEARSAL AWAY is merged in every case. The next rehearsal is a new pull request with `-r2` in its three names and the deadline that the time now seen asks for. The owner decides between waiting for it, with the site closed to writes, and BACK AFTER SWITCH |
-| RESUME, before it lets the writes in | `RESUME_FAILED step=<name> exit=143` | work stays stopped. "When COMPARE or RESUME fails": the next number |
+| MOVE, in `figures` or `pages` or before | `MOVE_FAILED step=<name> exit=143` at 108 minutes, with the note that it ended itself | there is no `MOVE_OK`, so no SWITCH. The one rule: BACK BEFORE SWITCH. Nothing is lost, and the target stays as it is |
+| COMPARE | `COMPARE_FAILED step=<name> exit=143` at 28 minutes, with the note that it ended itself | there is no `COMPARE_OK`, so no REHEARSAL and no RESUME. "When COMPARE or RESUME fails": the site shows its pages and nothing is urgent. A longer deadline is a pull request with the next number, or BACK AFTER SWITCH |
+| REHEARSAL | `REHEARSAL_FAILED exit=143` at 88 minutes, with the note that it ended itself, and no half-made dump is left | the gate line of RESUME, "the restore rehearsal", cannot be filled: no RESUME. "The restore rehearsal": REHEARSAL AWAY is merged in every case. The next rehearsal is a new pull request with `-r2` in its three names and the deadline that the time now seen asks for. The owner decides between waiting for it, with the site closed to writes, and BACK AFTER SWITCH |
+| RESUME, before it lets the writes in | `RESUME_FAILED step=<name> exit=143`, with another step than `resume` | work stays stopped. "When COMPARE or RESUME fails": the next number. At `step=resume` the writes are in: its row there |
 
 ## When MOVE fails
 
@@ -524,7 +658,7 @@ cause afterwards, and for the pull request of the second try:
 |---|---|---|
 | 1. nothing done | `step=preflight` | the lines above it name the check |
 | 2. stopped, no whole copy | `step=stop` or `step=copy` | `not drained` twice: an unfinished backfill holds the work. After BACK, let it end |
-| 3. schema, no rows | `step=schema` or `step=load` | the load is one transaction. Broken off in the middle it leaves no row |
+| 3. schema, no rows | `step=schema` or `step=load` | the load is one transaction. Broken off in the middle it leaves no row. `QueryCanceled` in `the look at the seeds`: the storage was too slow for the emptying; BACK BEFORE SWITCH, and the figure goes to the owner |
 | 4. loaded | `step=post`, `step=index` | the rows are there, not verified |
 | 5. loaded, not equal | `step=verify exit=1`, and the log counts differences | the target is not the copy. Find the cause before any second try |
 | 6. verified, not open | `step=open` | |
@@ -552,8 +686,9 @@ counts as the first write, after which there is no way back. The script refuses 
 
 ### A move that still runs
 
-**BACK BEFORE SWITCH is merged once the move Job has ended.** It ends itself: after 110 minutes of its own time the
-pod gets SIGTERM and 30 seconds, and its last line is `MOVE_FAILED step=<name> exit=143`. That is before the stop rule.
+**BACK BEFORE SWITCH is merged once the move Job has ended.** It ends itself: 108 minutes after its start, two
+minutes below the deadline of its Job, with the last line `MOVE_FAILED step=<name> exit=143`, and its pod stays to be
+read. That is before the stop rule.
 A move that hangs is waited for in the same way. No pull request that only stops the Job is prepared. Live check 3 has
 the read that shows that the Job has ended.
 
@@ -582,18 +717,62 @@ every step, and takes the way back after it:
 
 In no case is a decision lost: BACK is always possible, and it never leaves a file that differs from the one before.
 
+## The write barrier
+
+From the step `open` of the move until RESUME every session of the application's role begins read-only on the server.
+It is the role's own default in this database, `default_transaction_read_only = on`: the move sets it before it opens
+the database, and COMPARE reads it (`check writes: ok (the application may not write, the role's default in the
+database is on)`).
+
+**What it holds: the application as it is released.** Its writing transaction begins with `BEGIN ISOLATION LEVEL READ
+COMMITTED`, without a word about reading or writing, so the server's default decides. The release sets that default
+only ever to `on`, for its own read-only sessions, and never asks for a read-write transaction. This was run, with the
+release's own code and this set's own script against a PostgreSQL 17 server, after that script had moved a file
+there: the three ways in which the release's store writes, `specpulse work resume` as the application, and a save on
+three pages of the running site were each refused by the server (`cannot execute UPDATE in a read-only transaction`).
+The count of transactions that wrote stayed 0, and the site went on answering its pages and the sign-in. The pod
+started: its `migrate` found nothing to do, and its `github-token` container ended well with `writes are refused for
+now`, because work is stopped. After the resume the same saves went through, without a restart.
+
+**What it does not hold.** It is a default and no privilege. A session of the application's role that asks for a
+read-write transaction itself is not refused: no code of the release does that, and a person with the role's password
+could. The owner's role, which the site's `migrate` uses, is not held by it at all. **Whatever writes all the same is
+counted**: the product moves a generation in every transaction that writes, RESUME does not go on over a count that
+its pull request did not accept (`step=unwritten`), and BACK does not go back over one (`LOSS <n>`). So the sentence
+is not "nothing can write". It is: the application as released cannot write, whatever else writes is counted, and
+nothing goes on over it unseen.
+
+**What is seen meanwhile, and expected:** a save on a page ends with an error page (500), and the site's log has
+`scheduler: PgOperationalError` every few seconds. Both end at `RESUME_OK`.
+
 ## When COMPARE or RESUME fails
 
-Work stays stopped, the site shows its pages, and nothing is lost. Nothing here is urgent.
+Work stays stopped, the site shows its pages, and nothing is lost. Nothing here is urgent. **The one exception is a
+resume that ended at `step=resume`**: its row below.
 
 | The last line | What it means | Way on |
 |---|---|---|
-| `COMPARE_FAILED step=writes` | the application may write already | BACK AFTER SWITCH. Find out who gave it the right |
+| **no `specpulse-compare-r1` at all**, minutes after SWITCH | the site's pod is not Ready, so `apps` is not Ready at SWITCH's revision, and Flux makes no Job of this set until it is (the command of the gate lines, in the introduction, shows `apps` with a `READY` that is not `True`) | read the pod's init containers and its events. When it gets Ready the Job is made by itself. If it does not: BACK AFTER SWITCH, whose step 1 is applied only when the wait of `apps` has ended, up to 15 minutes after its merge |
+| `COMPARE_FAILED step=site` | the site's server did not sign in to the database within `SITE_WAIT` seconds: its pod is not up. Nothing else was asked | read the pod's init containers and its events. Once it is Ready: the next number. If it does not come up: BACK AFTER SWITCH |
+| `COMPARE_FAILED step=writes` | the application may write already. The line `check writes` says why: `the role's default in the database is off` is a resume that got as far as letting the writes in (the row of `step=resume` below); `not set` is somebody's hand | after a resume: its row. Else BACK AFTER SWITCH, and find out who gave it the right |
 | `.. step=roles` | a role of the server has other rights than its kind | the fix is a pull request; then COMPARE or RESUME with the next number |
 | `.. step=pages` | a page differs, or could not be read; or the way back was taken | read the lines `PAGES`. A broken connection: the next number. A difference: BACK AFTER SWITCH |
 | `RESUME_FAILED step=status` | the server does not answer, or the database is not open | the next number once it answers |
+| `RESUME_FAILED step=status`, with `work is not stopped, and no resume of this move let the application in` | work goes on in the database and this set never resumed it: the stop was not carried over, or a hand lifted it; or, after a `RESUME_OK`, somebody took the right to write away. Nothing was changed, and nothing was proven | no number of this Job passes over it. Find out who and why; the owner decides between a repair and BACK AFTER SWITCH |
+| `RESUME_FAILED step=status`, with `work was stopped by somebody after a resume` | the Job ran again after a `RESUME_OK`, and found a stop that is not the move's. Nothing was changed | none: it is theirs to resume |
 | `RESUME_FAILED step=unwritten exit=4` | something wrote after the move, which should not be possible. The log says how many transactions. **Every repeat ends the same way** | find out what wrote. Then either BACK AFTER SWITCH, or, since going on loses nothing, the next number of RESUME with `ACCEPT_WRITTEN` and that number: the owner decides |
-| `RESUME_FAILED step=resume` | the step itself broke off, a session of the site did not end, or a new one could not write; the right to write is taken back again | the next number |
+| `RESUME_FAILED step=resume exit=<n>`, with `check writes: ok (the application may not write` as its last check | the step failed in the ordinary way: a session of the site did not end, or work could not be resumed. The script took the right to write back and read that it is gone | the next number |
+| `RESUME_FAILED step=resume exit=143`; or `step=resume` with `work is still stopped, and the application may write`; or a resume Job that ended **with no last line at all** | the Job was ended (its deadline, a deletion, the node) after it let the writes in and before work went on. **The application may write, and work is stopped. Nothing takes that back: from this moment the database counts as written to**, and a save on the site is kept | the next number of RESUME, at once. It finds the state by the server's own record (`an earlier resume let the application write`), asks for no count and accepts none, tells `WRITTEN <n>`, and lets work go on: `RESUME_OK`. Before that it ends the site's older sessions once more: a resume that was ended between the change of the role's default and their end would leave them refusing every save for up to 30 minutes. It lifts only the stop that the move made: work that somebody stopped after a `RESUME_OK` is not resumed by a Job (`RESUME_FAILED step=status`). **BACK from here is a way back with loss**: its `LOSS <n>` counts every save since, and it stops unless that number is accepted. To read the state without changing anything: COMPARE with the next number says `the role's default in the database is off` |
+
+**After RESUME is merged, the prepared BACK AFTER SWITCH does not merge any more.** Its step 1 was written on
+SWITCH's tree, and RESUME changes the same lines of `kubernetes/apps/specpulse-move/kustomization.yaml`: the merge
+conflicts there (tried). So where a row above sends a failed RESUME to BACK AFTER SWITCH (`step=unwritten`,
+`step=pages`, the owner's choice at `step=status`), that way back is **written anew on RESUME's tree and reviewed**, as
+LATE is. What its
+step 1 must hold: the site's manifests of before SWITCH, at 0 replicas; `specpulse-back-r1` in place of
+`resume-job.yaml` and `compare-job.yaml`; the Flux object `specpulse-pg-recovery` and the one-time dump Job out again
+(a dump that ran stays in `/dumps`); `dependsOn: apps` kept. Its step 2 is the prepared one's. Nothing is urgent
+meanwhile: the site shows its pages and refuses every write.
 
 ## The ways back
 
@@ -605,18 +784,65 @@ place. Which one depends only on whether SWITCH was merged:
 | **BACK BEFORE SWITCH** | every point between MOVE and SWITCH: `MOVE_FAILED` at any step, a comparison that differs, the stop rule | the site is on SQLite at 0 replicas already. `specpulse-back-r1` takes the place of the move Job, of the copy's object and of the look at the file | 1 replica |
 | **BACK AFTER SWITCH** | after SWITCH and before RESUME: `COMPARE_FAILED`, a rehearsal that failed, the owner's no | the site on SQLite again, at 0 replicas, and `specpulse-back-r1` in place of the move's Jobs | 1 replica |
 
-1. **Step 1.** Read `LOSS <n>` and `BACK_OK`. Merge it once the move Job has ended ("A move that still runs").
+**Step 1 of BACK BEFORE SWITCH does not wait for `apps`.** In that pull request the Flux object `specpulse-move`
+has no `dependsOn`, and says which way back it is (`specpulse-move/way-back: before-switch`; a test admits the missing
+line in that tree alone, and asks for it in every other). Before SWITCH there is no pod of the site, and that pull
+request changes nothing of the site: there is no order to keep. And the way back to the file must not need
+PostgreSQL or the other applications to be healthy, since that is the case in which MOVE failed because one of them
+is not. Its step 2 keeps the object so. **The `dependsOn` comes back with the tidy pull request**, or with the first
+pull request of a second window, whichever is first. But for those lines of the Flux object the two ways back are the
+same trees, step for step.
+
+**Step 1 of BACK AFTER SWITCH keeps `dependsOn: apps`.** After SWITCH the site's pod runs on PostgreSQL, and the back
+Job is kept away from it only at the moment it is scheduled: without the `dependsOn`, a pod of the still-PostgreSQL
+Deployment that is made again while the Job runs could write after `LOSS` was read, and that loss would be counted
+nowhere. With it the Job is made only when `apps` is Ready at the BACK revision, which is the site at 0 replicas. The
+cost: `apps` must get Ready at that revision (the gate line above), and while `apps` sits in the wait of an earlier
+revision, up to 15 minutes pass before anything of the way back happens.
+
+1. **Step 1.** Before it is merged, **the logs of the Jobs that it takes away are saved**: step 1 takes the move's
+   Jobs out of Git, Flux removes them with their pods, and the logs go with the pods. The operator puts **the step
+   lines and the last line** of `k logs job/specpulse-move-r1`, and after SWITCH of `k logs job/specpulse-compare-r1`
+   and of the rehearsal if it ran, on the issue as a comment, **never the whole log**:
+
+   ```sh
+   k logs job/specpulse-move-r1 | grep -E '^(step [a-z]+: |[A-Z_]+_(OK|FAILED)( |$))'
+   ```
+
+   Those lines are the script's own: steps, seconds and digests, and no value of a row. The rest of the log is not copied anywhere: in
+   the step `pages` the application's own error output goes to the log as it is
+   (`kubernetes/apps/specpulse-move/move.sh:496`), and what it says is not this script's to vouch for. Then read
+   `LOSS <n>` and `BACK_OK`. Merge it once the move Job has ended ("A move that still runs").
 2. **Step 2**, after `BACK_OK`: 1 replica, and nothing else. Its init container `backup` copies the file first, which
-   took 7 minutes at 3.6 GB: count 8 to 10 until the site answers. Merged too early, the pod waits in
-   `data-file-in-place` and starts by itself after `BACK_OK`.
+   took 7 minutes at 3.6 GB: count 8 to 10 until the site answers. **Never before `BACK_OK`. Merged earlier, the pod
+   can keep the back Job from ever running; the way out is a reviewed pull request that sets 0 replicas again.** Why:
+   the early pod waits in `data-file-in-place` (`Init:CrashLoopBackOff`) and holds the claim `specpulse-data`, which
+   is `ReadWriteOnce`, on its node. A back pod that has the volume already goes on, and the site then starts by
+   itself after `BACK_OK`. A back pod that is not yet there cannot come: its anti-affinity keeps it off the node of
+   the site's pod (`back-job.yaml`, `podAntiAffinity` by `kubernetes.io/hostname`), and the claim keeps it off every
+   other node. After SWITCH not even the Job is made: with the site's pod in its guard `apps` never gets Ready, and
+   `specpulse-move` comes after `apps`.
 
 The copy in Velero stays through both, until its 30 days are over. **The target database stays as it is, with its
-rows**: neither way back empties or removes it.
+rows**: neither way back empties or removes it. After a way back the server is not what it was before the move: the
+database `specpulse` holds the whole copy that the move made, the users and the stored secrets with it, the nightly
+dump goes on exporting it, and nothing uses it. It is not cleared before another move either: the next one goes into
+a new database ("A second window after BACK"), and taking the first one away is the owner's act, in a reviewed pull
+request of its own.
 
 **What BACK loses** is the number after `LOSS`: the transactions that wrote to PostgreSQL since it was opened. Before
 RESUME it is 0. With any other number the Job changes nothing and ends with `BACK_FAILED step=loss exit=3`. Then the
-owner decides, and the pull request with the next number carries that very number as `ACCEPT_LOSS`. `LOSS unknown` means
-that the server could not be asked; the value is then `unknown`. If a command made a new file in the old place
+owner decides, and the pull request with the next number carries that very number as `ACCEPT_LOSS`. **The Job never
+says 0 where it cannot know.** The mark that the move writes before it opens the database is not its only witness: a
+mark of a later step, the old file being set aside, and the server's own answer each count as an opening, and then the
+server is asked for the count. `LOSS unknown` means that the database may have been opened and the count could not be
+had: the server did not answer, or it holds no record of the product (an emptied or another database). The value to
+accept is then `unknown`, and waiting for the server is the better way. `LOSS 0: the application was never admitted`
+names what it rests on: no mark of an opening, and the server's answer, or `no answer` with the old file still in its
+place, which only the end of a move changes. `BACK_FAILED step=loss exit=2`: the old file is set aside by another
+move than the one that this Job names (`MOVE_ID`); nothing was changed. **After a restore of the volume from a copy**
+the marks are those of the copy, and the Job's line is no evidence: then the server's count is asked by a Job of its
+own, in a reviewed pull request. If a command made a new file in the old place
 meanwhile, the Job keeps it as `made-anew-<time>.db` and says so.
 
 **A second window after BACK.** The site changes its file, so the next move makes a new copy under a new `MOVE_ID`. The
@@ -647,16 +873,48 @@ requests are those of BACK AFTER SWITCH, written anew for the state after RESUME
 as above. PostgreSQL keeps what was written. After its step 2 the owner lowers the spending limit
 and changes the passwords on the pages.
 
-**The site never starts on SQLite in another way.** A revert brings a pod that waits in `data-file-in-place`: the old
-file is not in its place.
+**The site never starts on SQLite in another way.** A revert of MOVE brings a pod that waits in `data-file-in-place`
+only after the move's last step, `aside`: then the old file is not in its place. **Never revert MOVE while
+`specpulse-move-r1` runs: wait for its last line.** Before `aside` the file is still in its place, so the guard holds
+no pod back: what a revert does then depends on the step the Job is at, and no check of this set covers it. Before
+SWITCH the way back is BACK BEFORE SWITCH, never a revert.
 
 ## A pin during the move
 
-The site and the Jobs share one image, in `kubernetes/components/specpulse-image/`. A new digest changes the Jobs, and
-Flux runs a changed Job again. The script makes that harmless: a move that has ended refuses at once (`step=preflight
-exit=2`), and a second resume, compare or tidy changes nothing. It is noise all the same, and a compare after RESUME
-rightly fails, since the application may write. So **no pin between MOVE and TIDY**; if one cannot wait, the same pull
-request takes the finished Jobs out of `kubernetes/apps/specpulse-move/kustomization.yaml`.
+**The image pin, `move.sh` and `checks.py` are frozen from the merge of MOVE until the Jobs of the move are out of
+Git, and the pull request that takes them out comes before any pin.** That pull request is the last one of "The days
+after", or step 1 of a way back; if a pin cannot wait for it, the pin's own pull request takes the finished Jobs out of
+`kubernetes/apps/specpulse-move/kustomization.yaml` first.
+
+Why: Flux replaces a Job whose template has changed, and a replaced Job runs again
+(`kustomize.toolkit.fluxcd.io/force: enabled`, the repository's guard for every Job that Flux applies). The image is
+in the template of every Job here, shared with the site (`kubernetes/components/specpulse-image/`), and so is the name
+of the generated ConfigMap that holds the two scripts. So the next ordinary pin of the site would run MOVE, COMPARE,
+RESUME or BACK once more.
+
+**What a second run does: nothing.** The script's test runs each Job again after its good end, also after the site
+has written (`scripts/tests/test-specpulse-move.sh`, "a second run of every Job after its good end, and after the site
+wrote"), and the same was run with the release's own code against a server:
+
+| The Job, run again | What it does | Its last line |
+|---|---|---|
+| the move, after `MOVE_OK` | stops at its first look, the mark of its own good end, before it asks the server or the file anything | `MOVE_FAILED step=preflight exit=2` |
+| the comparison | reads only. After RESUME the application may write, and it says so | `COMPARE_OK`, or after RESUME `COMPARE_FAILED step=writes` |
+| the resume, after `RESUME_OK` | reads the work switch and the resume's own mark on the server: `work goes on already: a resume has ended here before`. It ends no session and changes no right, whatever the site has written since | `RESUME_OK` |
+| the resume, after somebody took the right to write away since, or stopped work | changes nothing: neither is this Job's to give back | `RESUME_FAILED step=status` |
+| the way back, not accepted | counts and stops, as the first time | `BACK_FAILED step=loss exit=3` |
+| the way back, after `BACK_OK` | finds the file in its place and work going on. Work that somebody stopped in the file since is left stopped, with a `note:` | `BACK_OK` |
+| the one-time dump | one more dump of the night's kind | `DUMP_ONCE_OK` |
+| the rehearsal | refuses a scratch database that is not empty | `REHEARSAL_FAILED exit=1` |
+
+It is a failed Job, or a line that misleads, in the record of the move all the same, and a move Job that is made again
+while the site's pod is being replaced is kept from the volume by its anti-affinity and by that first look alone. So
+the rule above stands. **Not done: taking the force annotation off these Jobs.** Without it a changed template is not
+run again: it fails the reconcile of the whole of `specpulse-move` ("field is immutable"), and of what depends on it,
+so the next step's Job would not be applied either until the old Job is deleted by hand, which this set forbids. That
+is the outage that the guard was made after (`scripts/pin-image-digests.py`, `--check-job-force-annotations`, which
+the manifests workflow runs for every Job that Flux applies). An exception for one-time Jobs would be a change of that
+guard, with a list of the Jobs that it leaves out, in a pull request of its own, not in the night of a move.
 
 On PostgreSQL there is no copy before `migrate`: a release with a migration waits for a nightly dump that ended with
 `DUMP_OK` after the last work that matters. If it cannot wait for the night, a reviewed pull request sets
@@ -679,12 +937,31 @@ recovery to a point in time, that is the accepted risk, and these are what there
 | the kept SQLite file and its copy, `/data/before-postgresql/m1/` | T0 | **a fallback only until the site wrote again, at RESUME.** After that it is the state before the move, and going back to it loses everything since: LATE, below |
 
 `specpulse-pg-dump-once-r1` is the pod of the nightly dump with the same script, run once: RESUME lists it, so it
-starts when RESUME is merged, beside `specpulse-resume-r1`. It reads only, and the resume ends the application's
-sessions and not this one. Its last line, `DUMP_ONCE_OK dump=<time> sha256=<digest> bytes=<n>`, names the dump and the
+starts when RESUME is merged, beside `specpulse-resume-r1`. **Neither waits for the other.** Flux applies them from two
+directories, the resume does not ask for the dump, and a dump that fails does not stop the site: after `RESUME_OK` the
+site works and writes, whatever the dump says. It reads only, and the resume ends the application's sessions and not
+this one. Its last line, `DUMP_ONCE_OK dump=<time> sha256=<digest> bytes=<n>`, names the dump and the
 digest of the file of `specpulse` in it. **The operator writes that line on the issue.** The dumps leave the cluster as
 every night: Velero's daily backup at 02:00 copies their volume, and the off-site copy follows at 04:00. Until then
-this dump is on one volume of the same storage as the server. `DUMP_ONCE_FAILED`: the same Job with the next number,
-in a pull request; the dump of the rehearsal stands until then.
+this dump is on one volume of the same storage as the server.
+
+**No `DUMP_ONCE_OK` is a stop, and the dump is repeated until there is one.** `DUMP_ONCE_FAILED exit=<n>`, or a dump
+Job that has ended without that line, means: the site writes, and its newest recovery point is still the dump of the
+rehearsal, from before RESUME. Everything written since is on the server's one volume and nowhere else. Then:
+
+1. nothing else of this set is merged, and nobody starts work that would be dear to lose: no analysis is asked for by
+   hand; the schedule's own runs go on;
+2. the same Job with the next number goes in at once, as a reviewed pull request of its own
+   (`specpulse-pg-dump-once-r2`); its log says what the first one lacked (`FATAL: ..`);
+3. the line `DUMP_ONCE_OK dump=<time> sha256=<digest> bytes=<n>` of the one that passed goes on the issue, with the
+   number of its Job. Until it is there the move is not done, and the nightly dump at 23:00 UTC is the backstop.
+
+The nightly dump, the rehearsal and this Job, which are one pod, check the server's certificate before they send the
+owner's password (`PGSSLMODE=verify-full`, with the CA's certificate alone mounted, and the name that the move's
+preflight has checked the certificate for). **The nightly dump's pod changes with SWITCH**, the step from which the
+database holds the site's data, and before the first Job of the window that takes this path: the rehearsal is the
+first proof of it, this Job the second, and the first night's `DUMP_OK` ("The days after", 1) the proof in its own
+schedule. A way back after SWITCH takes that change back with the rest of SWITCH.
 
 To use a dump is "Restore a dump into a new database" in `docs/runbooks/specpulse.md`, and after the loss of the
 server "If the whole server is lost" there. **The second was never rehearsed**: the rehearsal before RESUME restored
@@ -705,7 +982,8 @@ on the same server.
    deleted, since it holds password hashes. The time of the dump, the tables, the rows and every explained difference go
    on the issue as a comment. Nothing is typed into the cluster for this.
 3. **TIDY**, when nobody expects to go back, not before 1 and 2, and within 30 days of the move: then the backup in
-   Velero expires, and Flux would make another of its name as long as its file is here. **Its pull request holds the
+   Velero expires, and Flux would make another of its name as long as its file is here. **TIDY's pull request takes
+   `backup.yaml` out of `kustomization.yaml` and out of Git**; the Backup itself stays to its date. **Its pull request holds the
    record of the rehearsal**, as `REHEARSAL` in the Job: `dump=<time> tables=<n> rows=<n> result=fits record=<number of
    that comment>`. As long as the placeholder is there a test fails, so it cannot be merged. `TIDY_OK`, and its `sha256`
    lines go on the issue. If a digest differs, something used the old file: find out what, and change nothing.

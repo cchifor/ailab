@@ -13,10 +13,14 @@
 #                       Once days earlier, and again in the window, after the backup off the volume and before the move
 #   move.sh move        the whole move, with the site at 0 replicas. Goes on after the last finished step. At its end the
 #                       old file leaves its place, and the application may read the new database and not write it
-#   move.sh compare     after the switch: the pages' data again, against the digests that the move noted. Reads only
-#   move.sh resume      the pages once more, then writes are let in and work goes on. THE POINT OF NO RETURN
+#   move.sh compare     after the switch: waits until the site's server has signed in, then the pages' data again,
+#                       against the digests that the move noted. Reads only
+#   move.sh resume      the pages once more, then writes are let in and work goes on. THE POINT OF NO RETURN. One that
+#                       was ended between those two has let the writes in: the next one finds that and only lets work
+#                       go on
 #   move.sh back        with the site at 0 replicas: the old file goes back to its place, and work goes on there. Says how
-#                       much was written to PostgreSQL, and refuses if that is not what the pull request accepted
+#                       much was written to PostgreSQL, and refuses if that is not what the pull request accepted. Where
+#                       the database may have been opened and the count cannot be had, that is `unknown`, never 0
 #   move.sh tidy        days later: the digests of the old file and of its copy once more. Changes nothing
 #
 # What it prints: step names, seconds, digests, counts, and the product's own lines, which hold no value of a row. The
@@ -55,6 +59,9 @@ WEEKLY_BEFORE="${WEEKLY_BEFORE:-60}"
 WEEKLY_AFTER="${WEEKLY_AFTER:-180}"
 RESTORE_POINT_MAX_AGE="${RESTORE_POINT_MAX_AGE:-93600}" # seconds: the nightly backup's copy, and two hours
 HOOK_WAIT="${HOOK_WAIT:-0}"                             # seconds to wait for the copy of a backup's hook; 0: none is awaited
+SITE_WAIT="${SITE_WAIT:-300}"                           # `compare`: seconds to wait for the site's server to sign in
+STOP_REASON="move to PostgreSQL"                        # what the move's stop of the work says; the rows carry it over
+ENDS_AFTER="${MOVE_ENDS_AFTER:-}"                       # seconds after its start at which the script ends itself; none: never
 export PYTHONUNBUFFERED=1 PG_HOST PG_PORT PG_DATABASE OWNER_ROLE APPLICATION_ROLE OTHER_ROLES
 
 LIVE="$DATA/${MOVE_FILE:-specpulse.db}"
@@ -76,7 +83,8 @@ STEP=start
 say() { printf '%s\n' "$*"; }
 
 end() { # end <exit code> <last line>
-  trap - TERM INT EXIT
+  trap - TERM INT EXIT USR1
+  if [ -n "${WATCH:-}" ]; then kill "$WATCH" 2> /dev/null || true; fi
   say "$2"
   printf '%s\n' "$2" > "$TERMINATION" 2> /dev/null || true
   exit "$1"
@@ -93,10 +101,34 @@ stopped_from_outside() { # the Job's deadline, or a deletion
   trap '' TERM INT
   kill -TERM 0 2> /dev/null || true
   wait || true
+  if [ "$MODE" = resume ] && [ "$STEP" = resume ]; then
+    say "note: the application can perhaps write already, and work is still stopped. The database counts as written to"
+    say "note: from here on. A new number of this Job finds that and lets work go on; the way back counts the loss"
+  fi
   fail 143 "the pod was told to stop"
 }
 trap stopped_from_outside TERM INT
 trap 'fail "$?" "an unexpected end of the script"' EXIT
+
+# The deadline of a Job deletes its pod, and the pod's log and last line go with it. So the Job tells the script a time
+# below its deadline (MOVE_ENDS_AFTER, counted from the script's start), and the script ends itself then, as it would
+# on the signal: the pod stays, as Failed, with the step in its last line. A pod that started later than the difference
+# after its Job was made meets the Job's deadline first: then there is no pod to read, and no line.
+ended_by_itself() {
+  say "note: this run ended itself $ENDS_AFTER s after its start, before the deadline of its Job: the pod and this log stay"
+  stopped_from_outside
+}
+if [ -n "$ENDS_AFTER" ]; then
+  if [[ ! "$ENDS_AFTER" =~ ^[1-9][0-9]*$ ]]; then fail 2 "MOVE_ENDS_AFTER must be a whole number of seconds"; fi
+  trap ended_by_itself USR1
+  (
+    sleep "$ENDS_AFTER" &
+    napping=$!
+    trap 'kill "$napping" 2> /dev/null; exit 0' TERM
+    wait "$napping" && kill -USR1 "$$"
+  ) > /dev/null 2>&1 &
+  WATCH=$!
+fi
 
 # The product's lines hold no value of a row. The traceback of an error that it did not expect could, in the words of the
 # database for example: of that only the kinds of the errors are shown.
@@ -319,7 +351,7 @@ copy_is_current() { # a copy of an earlier try counts only while the live file i
 
 do_stop() {
   if [ -e "$OLD" ]; then say "the old file is set aside: its work was stopped before that"; return; fi
-  must specpulse work stop --db "$LIVE" --reason "move to PostgreSQL"
+  must specpulse work stop --db "$LIVE" --reason "$STOP_REASON"
   local code=0
   run specpulse work drain --db "$LIVE" --timeout 60 || code=$?
   if [ "$code" -eq 1 ]; then
@@ -619,6 +651,10 @@ others_rights() { # that the server's own roles have what their kind says after 
 }
 
 mode_compare() {
+  # Being on the pod's node is not the pod being up: its `migrate` may still run, and names the roles' rights again.
+  STEP=site
+  whole "$SITE_WAIT" SITE_WAIT
+  must checks site --wait "$SITE_WAIT"
   STEP=writes
   must checks writes refused
   others_rights
@@ -647,9 +683,43 @@ mode_resume() {
   state_of_target
   if [ "$STATE" != open ]; then fail 1 "the target is $STATE, not open: there is nothing to resume"; fi
   work_is_stopped --db "$A" "${APPLICATION[@]}"
+  # Only this script's resume sets the role's default to `off`, so that is how an earlier resume is known.
+  local let_in=""
+  let_in="$(checks let-in)" || fail 1 "whether an earlier resume let the application in could not be read"
   if [ "$STOPPED" = no ]; then
-    say "work goes on already"
-    run checks writes allowed || must checks writes allow # work never goes on before this Job let the writes in
+    # Work that goes on is the state after a resume, and only that: this Job run again finds it and changes nothing,
+    # not a right and not a session. Without a resume's mark it is no state of this move: the stop was not carried
+    # over, or a hand lifted it, or somebody took the right to write away since, for a repair. None of that is this
+    # Job's to pass over with RESUME_OK, and none of it is its to change.
+    if [ "$let_in" != yes ]; then
+      fail 1 "work is not stopped, and no resume of this move let the application in. Nothing was changed"
+    fi
+    say "work goes on already: a resume has ended here before. Nothing was changed"
+    end 0 "RESUME_OK"
+  fi
+  # A resume that was ended between its two changes, by a kill, the deadline or a failure after them: the application
+  # may write and work is stopped. From that change on the database counts as written to: neither the pages nor
+  # "nobody wrote yet" can be asked again, and nothing is taken back. This one only lets work go on.
+  if [ "$let_in" = yes ]; then
+    # Only the stop that the move made is lifted. After a resume that ended well the default is `off` as well: work
+    # that somebody stopped since then, for a release or a repair, is theirs to resume, and a Job that Flux runs again
+    # must not do it for them.
+    local by_the_move=""
+    by_the_move="$(specpulse work status --json --db "$A" "${APPLICATION[@]}" < /dev/null 2> /dev/null \
+      | checks stopped --by "$STOP_REASON")" || true
+    if [ "$by_the_move" != yes ]; then
+      fail 1 "work was stopped by somebody after a resume, not by the move. Nothing was changed: it is theirs to resume"
+    fi
+    STEP=resume
+    written
+    say "an earlier resume let the application write, and did not end. This one goes on from there"
+    say "WRITTEN $WRITTEN transactions since the database was opened. They are kept"
+    # Once more, and it changes nothing that is done: the earlier resume may have been ended after the role's default
+    # was set and before the site's older sessions were ended, and those would refuse every save for up to 30 minutes.
+    must checks writes allow
+    must specpulse work resume --db "$A" "${APPLICATION[@]}"
+    work_is_stopped --db "$A" "${APPLICATION[@]}"
+    if [ "$STOPPED" != no ]; then fail 1 "work is still stopped"; fi
     end 0 "RESUME_OK"
   fi
   others_rights
@@ -676,7 +746,9 @@ mode_resume() {
     fail "$code"
   fi
   work_is_stopped --db "$A" "${APPLICATION[@]}"
-  if [ "$STOPPED" != no ]; then fail 1 "work is still stopped"; fi
+  if [ "$STOPPED" != no ]; then
+    fail 1 "work is still stopped, and the application may write: a new number of this Job lets work go on"
+  fi
   end 0 "RESUME_OK"
 }
 
@@ -684,14 +756,44 @@ mode_back() { # with the site at 0 replicas: its pod may start on the file only 
   STEP=loss
   identifier "$MOVE_ID" MOVE_ID
   lock
+  # Whether the database was ever opened for the application. The move's mark of it is written before the opening. It
+  # is not the only witness: a mark of a later step, the file that is set aside and the server itself say it too. Where
+  # one of them does, the count is asked, and a count that cannot be had is `unknown`, never 0.
+  local opened=no one answer=""
+  for one in "$KEPT"/*/specpulse-live.db; do
+    if [ -e "$one" ] && [ "$one" != "$OLD" ]; then
+      fail 2 "the old file is set aside in ${one%/*}, by another move than $MOVE_ID. Nothing was changed"
+    fi
+  done
   if [ -e "$D/open.begun" ]; then
+    opened=yes
+  else
+    for one in open figures pages proof aside; do
+      if marked "$one"; then opened=yes; fi
+    done
+    if [ -e "$OLD" ] || [ -e "$D/move.ok" ]; then opened=yes; fi
+    if [ "$opened" = yes ]; then
+      say "note: the mark of the opening is missing, and a later mark or the file that is set aside shows the opening"
+    else
+      answer="$(checks state)" || answer="no answer"
+      if [ "$answer" = open ]; then
+        opened=yes
+        say "note: no mark of this move shows an opening, and the server says that the database is open"
+      elif [ "$answer" = "no answer" ] && [ ! -e "$LIVE" ]; then
+        # Only the end of a move takes the file from its place, and that is after the opening.
+        opened=yes
+        say "note: no mark of this move is here, the server does not answer, and the file is not in its place"
+      fi
+    fi
+  fi
+  if [ "$opened" = yes ]; then
     written
     say "LOSS $WRITTEN transactions that wrote to PostgreSQL since it was opened. The old file does not have them"
     if [ "$WRITTEN" != 0 ] && [ "$ACCEPT_LOSS" != "$WRITTEN" ]; then
       fail 3 "nothing was changed. To go back all the same: a new number of this Job with ACCEPT_LOSS \"$WRITTEN\""
     fi
   else
-    say "LOSS 0: the application was never admitted to PostgreSQL"
+    say "LOSS 0: the application was never admitted to PostgreSQL (no mark of an opening; the server: $answer)"
   fi
   STEP=file
   local suffix stamp
@@ -706,6 +808,11 @@ mode_back() { # with the site at 0 replicas: its pod may start on the file only 
   fi
   if [ -e "$OLD" ] || [ -e "$OLD-wal" ] || [ -e "$OLD-shm" ]; then
     if [ "$(live_sums)" != "$(noted_live)" ]; then fail 1 "the old file is not what it was at the move"; fi
+    # Nothing of another database may lie beside the file's place: SQLite would play a journal that it finds there into
+    # the file. What was there has been moved away above; this is asked once more, before the file comes.
+    for suffix in -journal -wal -shm; do
+      if [ -e "$LIVE$suffix" ] && [ ! -e "$LIVE" ]; then fail 1 "$LIVE$suffix lies at the file's place, without the file"; fi
+    done
     for suffix in "" -wal -shm; do
       if [ -e "$OLD$suffix" ]; then mv -n -- "$OLD$suffix" "$LIVE$suffix"; fi
     done
@@ -717,6 +824,14 @@ mode_back() { # with the site at 0 replicas: its pod may start on the file only 
   STEP=status
   work_is_stopped --db "$LIVE"
   if [ "$STOPPED" = yes ]; then
+    # Only the stop that the move made is lifted. This Job run again, after the site worked on its file, may find work
+    # that somebody stopped since, for a release or a repair: that is theirs to resume.
+    local by_the_move=""
+    by_the_move="$(specpulse work status --json --db "$LIVE" < /dev/null 2> /dev/null | checks stopped --by "$STOP_REASON")" || true
+    if [ "$by_the_move" != yes ]; then
+      say "note: work is stopped in the file, and not by the move: it is left stopped, and is theirs to resume"
+      end 0 "BACK_OK"
+    fi
     STEP=resume
     must specpulse work resume --db "$LIVE"
     work_is_stopped --db "$LIVE"

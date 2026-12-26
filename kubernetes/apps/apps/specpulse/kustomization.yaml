@@ -847,6 +847,9 @@ patches:
       - op: replace
         path: /spec/template/spec/containers/0/args/2
         value: postgresql://specpulse-pg-rw.specpulse.svc:5432/specpulse?user=specpulse_app
+  # The one patch here that is a merge by the volumes' names, without a `test`: a volume that a later rendering names
+  # otherwise would be added, not replaced. test-specpulse-move-render.sh sees that: it asks for exactly these three
+  # Secrets under these three names, and that the CA's volume has the one item `ca.crt`.
   - target: { kind: Deployment, name: ^specpulse$ }
     patch: |
       apiVersion: apps/v1

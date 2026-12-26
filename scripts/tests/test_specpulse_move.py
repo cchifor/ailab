@@ -149,11 +149,17 @@ def problems(job):
     for entry in box["env"]:
         want(sorted(entry), ["name", "value"], f"the environment's {entry['name']}")
         env[entry["name"]] = entry.get("value")
+    # The Job's deadline deletes the pod, and its last line with it. So the script is told to end itself below the
+    # deadline, by one to five minutes, and the pod stays to be read.
+    ends, deadline = env.pop("MOVE_ENDS_AFTER", None), job["spec"]["activeDeadlineSeconds"]
+    want(isinstance(ends, str) and ends.isdigit() and 60 <= deadline - int(ends) <= 300, True, "MOVE_ENDS_AFTER")
     wanted = {"HOME": "/tmp"} | (ENVIRONMENT if label == DATABASE else {})
     if label == DATABASE:
         want(bool(DATABASE_NAME.fullmatch(env.pop("PG_DATABASE", ""))), True, "PG_DATABASE")
     if mode == "source":
         want(env.pop("MOVE_FILE", None), "specpulse.db", "MOVE_FILE")
+        # Every look at the file refuses the same hours of a Sunday, until 05:00 UTC: the script's own default is longer.
+        want(env.get("WEEKLY_AFTER"), "120", "WEEKLY_AFTER")
         if "WEEKLY_SCHEDULE" in env:
             want(bool(re.fullmatch(r"[0-9]{1,2} [0-9]{1,2} \* \* [0-7*]", str(env.pop("WEEKLY_SCHEDULE")))), True, "WEEKLY_SCHEDULE")
         for knob in SOURCE_KNOBS:
@@ -326,6 +332,11 @@ class Jobs(unittest.TestCase):
             "a password in the environment": lambda job, spec, box: box["env"].append(
                 {"name": "PGPASSWORD", "valueFrom": {"secretKeyRef": {"name": "x", "key": "y"}}}),
             "a knob of the tests": lambda job, spec, box: box["env"].append({"name": "MOVE_LIB", "value": "/tmp"}),
+            "no end of its own before the deadline": lambda job, spec, box: box["env"].remove(
+                next(one for one in box["env"] if one["name"] == "MOVE_ENDS_AFTER")),
+            "an end of its own at the deadline": lambda job, spec, box: next(
+                one for one in box["env"] if one["name"] == "MOVE_ENDS_AFTER").update(
+                    value=str(job["spec"]["activeDeadlineSeconds"])),
             "every key of a Secret": lambda job, spec, box: volume(spec, "script").update(
                 secret={"secretName": "specpulse-pg-ca", "defaultMode": 0o440}),
             "a volume it may not have": lambda job, spec, box: (
@@ -507,6 +518,16 @@ class LiveChecks(unittest.TestCase):
         self.whole = (REPO / "docs/runbooks/specpulse-postgresql-cutover.md").read_text(encoding="utf-8")
         self.section = re.search(r"^## Live checks\b.*?(?=^## )", self.whole, re.S | re.M).group(0)
 
+    def test_the_move_says_the_seconds_of_each_step_and_the_runbook_reads_those_of_schema(self):
+        """The emptying of the tables in `schema` is timed on the cluster by the move itself: its line must be there."""
+        script = (MOVE / "move.sh").read_text(encoding="utf-8")
+        self.assertIn('say "step $1: done seconds=$((SECONDS - began))"', script)
+        steps = re.search(r'for one in ([a-z ]+); do step "\$one"; done', script).group(1).split()
+        self.assertIn("schema", steps)  # run by `step`, so with its seconds
+        self.assertIn("grep -E '^step [a-z]+: done seconds='", self.section)
+        self.assertIn("`step schema: done seconds=<n>`", self.section)
+        self.assertIn("**`step schema` over 300 s: the move goes on, it is under its limit of 900 s;", self.section)
+
     def test_the_four_are_there_each_with_who_and_when(self):
         rows = re.findall(r"^\| ([0-9]) \| (.+) \|$", self.section, re.M)
         self.assertEqual([number for number, _ in rows], ["1", "2", "3", "4"])
@@ -540,7 +561,7 @@ class LiveChecks(unittest.TestCase):
             ("move-job.yaml", 15, "activeDeadlineSeconds: 6600"),
             ("compare-job.yaml", 16, "activeDeadlineSeconds: 1800"),
             ("resume-job.yaml", 17, "activeDeadlineSeconds: 1800"),
-            ("move.sh", 193, "flock -w 120"),
+            ("move.sh", 225, "flock -w 120"),
         ):  # fmt: skip
             self.assertIn(f"`kubernetes/apps/specpulse-move/{name}:{line}`", self.section)
             if name != "move.sh":
@@ -607,7 +628,20 @@ class Around(unittest.TestCase):
         self.assertEqual((unit["metadata"]["name"], unit["metadata"]["namespace"]), ("specpulse-move", "flux-system"))
         spec = unit["spec"]
         self.assertEqual(spec["path"], "./kubernetes/apps/specpulse-move")
-        self.assertEqual(spec["dependsOn"], [{"name": "apps"}])
+        # The Jobs come after the site, in every tree but one: the way back BEFORE the switch, which says itself that it
+        # is that. There no pod of the site exists and the site is not changed, so there is no order to keep, and the way
+        # back to the file may not wait for the health of PostgreSQL and of every other application. After the switch
+        # the order stays: the back Job is made only once the site is at 0 replicas, so nothing writes after its count.
+        listed = yaml.safe_load((MOVE / "kustomization.yaml").read_text(encoding="utf-8"))["resources"]
+        if unit["metadata"].get("annotations", {}).get("specpulse-move/way-back") == "before-switch":
+            self.assertNotIn("dependsOn", spec)
+            self.assertIn("back-job.yaml", listed)  # a way back's tree, and no other
+            for other in ("move-job.yaml", "compare-job.yaml", "resume-job.yaml", "source-job.yaml"):
+                self.assertNotIn(other, listed)
+            self.assertEqual(len(others), 0)  # no recovery Jobs beside it
+        else:
+            self.assertNotIn("annotations", unit["metadata"])
+            self.assertEqual(spec["dependsOn"], [{"name": "apps"}])
         self.assertIs(spec["wait"], False)
         self.assertIs(spec["prune"], True)
         self.assertNotIn("healthChecks", spec)
@@ -680,14 +714,17 @@ class Checks(unittest.TestCase):
 
     def test_a_change_of_the_right_to_write_ends_the_sessions_before_it(self):
         """The site keeps its sessions, and each keeps the setting it began with."""
-        def asked(how, looks, after):
+        def asked(how, looks, after, held="by the change"):
+            held = {"allow": "off", "refuse": "on"}[how] if held == "by the change" else held
             changer, fresh = mock.MagicMock(), mock.MagicMock()
             for conn in (changer, fresh):
                 conn.__enter__.return_value = conn
             looks = iter(looks)
             changer.execute.side_effect = lambda query, *_: mock.MagicMock(**(
                 {"fetchall.return_value": next(looks)} if "pg_terminate" in str(query) else {"fetchone.return_value": ["now"]}))
-            fresh.execute.return_value.fetchone.return_value = [after]
+            fresh.execute.side_effect = lambda query, *_: mock.MagicMock(**{"fetchone.return_value": (
+                [[f"default_transaction_read_only={held}"] if held else None]
+                if "pg_db_role_setting" in str(query) else [after])})  # fmt: skip
             said = io.StringIO()
             with (mock.patch.dict(os.environ, {**ENVIRONMENT, "PG_DATABASE": "specpulse"}), mock.patch.object(checks, "session", side_effect=[changer, fresh]) as made,
                   mock.patch.object(checks.time, "sleep"), self.composed_statements(), redirect_stdout(said)):  # fmt: skip
@@ -711,8 +748,128 @@ class Checks(unittest.TestCase):
             query = next(one for one in sent if "pg_terminate_backend" in one)
             for word in ("datname = current_database()", "usename = current_user", "pid <> pg_backend_pid()", "backend_start <= %s"):
                 self.assertIn(word, query)
+            self.assertIn(f"SET default_transaction_read_only = {after}", sent[0])  # an entry, each time: never RESET
         self.assertFalse(asked("allow", ended, "on")[0])  # a new session may still not write
+        # Refused is both: a new session is read-only, and by the entry that the move made, not by another setting.
+        self.assertFalse(asked("refuse", ended, "on", held=None)[0])
+        self.assertFalse(asked("refuse", ended, "on", held="off")[0])
         self.assertFalse(asked("allow", iter(lambda: [(11, True)], None), "off")[0])  # one that does not end
+
+    def test_the_right_to_write_given_again_ends_the_sessions_that_an_ended_resume_left(self):
+        """A resume that was ended after the role's default was set and before the site's older sessions were ended: the
+        next one makes the same change again, which changes nothing that is done, and ends them before work goes on."""
+        def run(looks):
+            changer, fresh = mock.MagicMock(), mock.MagicMock()
+            for conn in (changer, fresh):
+                conn.__enter__.return_value = conn
+            looks = iter(looks)
+
+            def answer(query, *_):
+                if "pg_terminate" not in str(query):
+                    return mock.MagicMock(**{"fetchone.return_value": ["now"]})
+                found = next(looks)
+                if found is KeyboardInterrupt:
+                    raise KeyboardInterrupt
+                return mock.MagicMock(**{"fetchall.return_value": found})
+
+            changer.execute.side_effect = answer
+            fresh.execute.side_effect = lambda query, *_: mock.MagicMock(**{"fetchone.return_value": (
+                [["default_transaction_read_only=off"]] if "pg_db_role_setting" in str(query) else ["off"])})  # fmt: skip
+            said = io.StringIO()
+            with (mock.patch.dict(os.environ, {**ENVIRONMENT, "PG_DATABASE": "specpulse"}),
+                  mock.patch.object(checks, "session", side_effect=[changer, fresh]),
+                  mock.patch.object(checks.time, "sleep"), self.composed_statements(), redirect_stdout(said)):  # fmt: skip
+                try:
+                    checks.writes("allow")
+                finally:
+                    self.sent = [str(call.args[0]) for call in changer.execute.call_args_list]
+            return said.getvalue()
+
+        with self.assertRaises(KeyboardInterrupt):
+            run([KeyboardInterrupt])  # ended at the first look for the older sessions
+        self.assertIn("SET default_transaction_read_only = off", self.sent[0])  # and the role's default was set by then
+        said = run([[(11, True), (12, True)], [], []])  # the next resume: the site's two sessions from before
+        self.assertIn("SET default_transaction_read_only = off", self.sent[0])
+        self.assertIn("sessions of the application ended: 2", said)
+        self.assertIn("check writes: ok (the application MAY write", said)
+        script = (MOVE / "move.sh").read_text(encoding="utf-8")
+        again = script.split('say "an earlier resume let the application write', 1)[1].split("end 0", 1)[0]
+        self.assertLess(again.index("must checks writes allow"), again.index("must specpulse work resume"))
+
+    def answering(self, answers):
+        """A session whose `execute` answers by the first key that the statement holds."""
+        conn = mock.MagicMock()
+        conn.__enter__.return_value = conn
+        conn.execute.side_effect = lambda query, *_: mock.MagicMock(**{"fetchone.return_value": next(
+            (value() if callable(value) else value) for key, value in answers.items() if key in str(query))})  # fmt: skip
+        return conn
+
+    def said_by(self, call, conn, *arguments):
+        said = io.StringIO()
+        with (mock.patch.dict(os.environ, {**ENVIRONMENT, "PG_DATABASE": "specpulse"}), mock.patch.object(checks.time, "sleep"),
+              mock.patch.object(checks, "session", return_value=conn) as made, redirect_stdout(said)):  # fmt: skip
+            try:
+                call(*arguments)
+            except checks.Failed as error:
+                return f"FAILED: {error}", said.getvalue(), made
+        return "ok", said.getvalue(), made
+
+    def test_the_stop_of_the_move_is_told_from_a_later_one(self):
+        for status, by, word in (({"stopped": True, "reason": "move to PostgreSQL"}, "move to PostgreSQL", "yes"),
+                                 ({"stopped": True, "reason": "a release"}, "move to PostgreSQL", "no"),
+                                 ({"stopped": True}, "move to PostgreSQL", "no"), ({"stopped": True, "reason": "x"}, None, "yes"),
+                                 ({"stopped": False, "reason": "move to PostgreSQL"}, "move to PostgreSQL", "no")):  # fmt: skip
+            said = io.StringIO()
+            with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(status))), redirect_stdout(said):
+                checks.stopped(by)
+            self.assertEqual(said.getvalue(), word + "\n", status)
+        script = (MOVE / "move.sh").read_text(encoding="utf-8")
+        self.assertIn('work stop --db "$LIVE" --reason "$STOP_REASON"', script)  # the same words, from one place
+        self.assertIn('checks stopped --by "$STOP_REASON"', script)
+
+    def test_only_a_resume_is_seen_as_having_let_the_application_in(self):
+        """The role's default is `off` only after this script's resume: no entry, or `on`, is not that."""
+        for entries, word in (([["default_transaction_read_only=off"]], "yes"), ([["default_transaction_read_only=on"]], "no"),
+                              ([["statement_timeout=5", "default_transaction_read_only=off"]], "yes"),
+                              ([["statement_timeout=5"]], "no"), ([None], "no"), (None, "no")):  # fmt: skip
+            result, said, made = self.said_by(checks.let_in, self.answering({"pg_db_role_setting": entries}))
+            self.assertEqual((result, said), ("ok", word + "\n"), entries)
+            self.assertEqual(made.call_args.args[0], "specpulse_app")
+            self.assertEqual(made.call_args.kwargs, {"own": True})  # as the application itself is, and read-only
+
+    def test_what_was_written_is_never_0_where_the_record_is_missing(self):
+        """`written` is asked where the database may have been opened. No table of the product, or no record of the
+        opening: the count is not known, and the script makes `unknown` of that."""
+        for answers, wanted in (
+            ({"to_regclass": [False]}, "FAILED: the database has no record of the product: what was written is not known"),
+            ({"to_regclass": [True], "sp.state": [True, None]}, "FAILED: the record of the opening is gone: the count is not known"),
+            ({"to_regclass": [True], "sp.state": [True, 7]}, "ok"),
+            ({"to_regclass": [True], "sp.state": [False, None]}, "ok"),
+        ):  # fmt: skip
+            result, said, _ = self.said_by(checks.written, self.answering(answers))
+            self.assertEqual(result, wanted)
+            self.assertEqual(said, {"ok": f"{answers.get('sp.state', [0, 0])[1] if answers.get('sp.state', [0])[0] else 0}\n"}.get(result, ""))
+        script = (MOVE / "move.sh").read_text(encoding="utf-8")
+        self.assertIn('case "$code:$WRITTEN" in 0:*[!0-9]* | 0: | [!0]*) WRITTEN=unknown ;; esac', script)
+
+    def test_the_comparison_waits_for_the_sites_server_and_no_longer_than_it_is_told(self):
+        """A session of the site's server: of the application's role, not this Job's, ten seconds old. Seen at once, seen
+        at a later look, or never within the wait."""
+        looks = iter([[0], [0], [2]])
+        result, said, _ = self.said_by(checks.site, self.answering({"pg_stat_activity": lambda: next(looks)}), 300)
+        self.assertEqual(result, "ok")
+        self.assertIn("check site: ok (its server holds 2 sessions", said)
+        clock = iter(range(0, 10_000, 5))
+        with mock.patch.object(checks.time, "monotonic", side_effect=lambda: next(clock)):
+            conn = self.answering({"pg_stat_activity": [0]})
+            result, said, _ = self.said_by(checks.site, conn, 60)
+        self.assertTrue(result.startswith("FAILED: the site's server has not signed in"), result)
+        self.assertIn("check site: FAILED (no session of the site's server in 60 s)", said)
+        self.assertLessEqual(conn.execute.call_count, 14)  # it gives up
+        [query] = {str(call.args[0]) for call in conn.execute.call_args_list}
+        for word in ("usename = current_user", "pid <> pg_backend_pid()", "application_name = 'specpulse'",
+                     "interval '10 seconds'", "datname = current_database()"):  # fmt: skip
+            self.assertIn(word, query)
 
     def test_only_a_target_that_was_never_verified_is_emptied(self):
         for found, dropped in (("waiting", True), ("loaded", True), ("verified", False), ("open", False),
@@ -975,6 +1132,10 @@ class Source(unittest.TestCase):
                     {"name": "HOOK_WAIT", "value": str(other["spec"]["activeDeadlineSeconds"])}),
                 "no affinity": lambda other, box: pod(other).pop("affinity"),
                 "the knob of the tests' clock": lambda other, box: box["env"].append({"name": "MOVE_NOW", "value": "x"}),
+                "other hours of a Sunday than the other look": lambda other, box: next(
+                    one for one in box["env"] if one["name"] == "WEEKLY_AFTER").update(value="180"),
+                "the script's own hours of a Sunday": lambda other, box: box["env"].remove(
+                    next(one for one in box["env"] if one["name"] == "WEEKLY_AFTER")),
             }.items():  # fmt: skip
                 with self.subTest(what):
                     self.assertTrue(broken(change), what)

@@ -26,7 +26,11 @@ spec:
       enableServiceLinks: false
       terminationGracePeriodSeconds: 30
       affinity:
-        # The volume is ReadWriteOnce and the site's pod holds it, so this pod has to be on that node.
+        # The volume is ReadWriteOnce and the site's pod holds it, so this pod has to be on that node. That is the claim
+        # `specpulse-data` as apps/specpulse/manifests.yaml has it (`accessModes: [ReadWriteOnce]`), and
+        # test-specpulse-move-render.sh keeps it so: with ReadWriteOncePod this pod could never start beside the site.
+        # Being on the node is not the site being up. The script first waits, up to SITE_WAIT seconds (300), until the
+        # site's server has signed in to the database, which is after its `migrate`: `check site`.
         podAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
             - labelSelector:
@@ -49,6 +53,8 @@ spec:
           args: ["compare"]
           env:
             - { name: HOME, value: /tmp } # the image's /data/home is not here, or not this Job's to write
+            # The script ends itself two minutes below the Job's deadline, so that the pod and its last line stay.
+            - { name: MOVE_ENDS_AFTER, value: "1680" }
             - { name: MOVE_ID, value: m1 }
             - { name: PG_HOST, value: specpulse-pg-rw.specpulse.svc }
             - { name: PG_PORT, value: "5432" }

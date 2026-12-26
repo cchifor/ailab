@@ -55,6 +55,8 @@ spec:
           args: ["source"]
           env:
             - { name: HOME, value: /tmp } # the image's /data/home is not this Job's to write
+            # The script ends itself two minutes below the Job's deadline, so that the pod and its last line stay.
+            - { name: MOVE_ENDS_AFTER, value: "2280" }
             - { name: MOVE_FILE, value: specpulse.db } # the file in /data
             # Seconds to wait for the hook's copy. Velero gives the hook 600 from its start; the backup begins first.
             - { name: HOOK_WAIT, value: "1200" }

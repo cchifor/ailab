@@ -24,6 +24,14 @@
 #  11. the one way back before the switch: after each command of the move that fails, after a comparison that differs,
 #      and after the deadline or a kill in each step, `back` ends with BACK_OK, the old file is as it was, work goes on,
 #      and the target is as the move left it: nothing empties it.
+#  12. what the reviews of the pull requests asked for: a resume that is ended by SIGTERM or SIGKILL right after it let
+#      the writes in, or between the role's default and the end of the site's older sessions, and the next one, which
+#      finds that, ends those sessions, asks for no count and lets work go on; work that goes on without a resume of
+#      this move, which no resume passes over; a second run that gives no right back and resumes nobody's stop; the
+#      script that ends itself below its Job's deadline; a second run of every
+#      Job after its good end, which changes nothing, also after the site has written; the way back where the mark of
+#      the opening is lost, where the whole directory of the move is lost, where the Job names another move, and where
+#      the count cannot be had: never `LOSS 0`; a journal at the file's place; the comparison that waits for the site.
 # `test-specpulse-move.sh app.db [directory]` runs all of it with the parameters of a hosted workspace, on the script in
 # that directory; without an argument it is the private site and its script, with none of them.
 # The PostgreSQL side of checks.py is not run here: it needs a server.
@@ -75,11 +83,15 @@ case "$key" in
   "work resume") rm "$ST/stopped"; echo resumed; echo worked >> "$db" ;;
   "work status") [ ! -e "$ST/unreadable" ] || { echo "error: the database cannot be used (OperationalError)" >&2; exit 2; }
     rest="$(cat "$ST/work" 2> /dev/null || echo '"lease": null, "running_runs": [], "run_requests": [], "schedule_fires": [], "validation_requests": [], "quality_jobs": {"queued": 0, "running": 0}, "blockers": [], "triggers_intact": true')"
-    if [ -e "$ST/stopped" ]; then echo "{\"stopped\": true, $rest}"; else echo "{\"stopped\": false, $rest}"; exit 1; fi ;;
+    if [ -e "$ST/stopped" ]; then
+      echo "{\"stopped\": true, \"reason\": \"$(cat "$ST/file-reason" 2> /dev/null || echo "move to PostgreSQL")\", $rest}"
+    else echo "{\"stopped\": false, $rest}"; exit 1; fi ;;
   "work status app") [ "$target" != empty ] || refuse
     if [ "$target" != open ]; then echo '{"stopped": false}'; exit 1; fi # as the application does before the load
-    if [ -e "$ST/resumed" ]; then echo '{"stopped": false}'; exit 1; else echo '{"stopped": true}'; fi ;;
-  "work resume app") [ "$target" = open ] && [ "$(cat "$ST/writes")" = allow ] || refuse; touch "$ST/resumed"; echo 1 > "$ST/generation" ;;
+    if [ -e "$ST/resumed" ]; then echo '{"stopped": false}'; exit 1; fi
+    echo "{\"stopped\": true, \"reason\": \"$(cat "$ST/reason" 2> /dev/null || echo "move to PostgreSQL")\"}" ;;
+  "work resume app") [ "$target" = open ] && [ "$(cat "$ST/writes")" = allow ] || refuse; touch "$ST/resumed"
+    echo $(($(cat "$ST/generation") + 1)) > "$ST/generation" ;;
   backup) [ -e "$ST/stopped" ] || refuse; [ ! -e "$to-wal" ] || refuse; cp "$db" "$to"; echo "backed up" ;;
   "migrate plan") [ "$target" = empty ] || refuse; echo planned ;;
   migrate) case "$target" in empty | waiting) echo waiting > "$ST/target" ;; *) refuse ;; esac ;;
@@ -123,10 +135,18 @@ if argv[0] == "state":
     print((st / "target").read_text().strip())
 elif argv[0] == "written":
     print((st / "generation").read_text().strip())
-elif argv[0] == "writes" and argv[1] in ("refused", "allowed"):
-    sys.exit({"refuse": "refused", "allow": "allowed"}[(st / "writes").read_text().strip()] != argv[1])
-elif argv[0] == "writes":
+elif argv[0] == "writes" and argv[1] in ("refused", "allowed"):  # `unset`: the role has no default of its own
+    sys.exit({"refuse": "refused", "allow": "allowed", "unset": "allowed"}[(st / "writes").read_text().strip()] != argv[1])
+elif argv[0] == "let-in":  # only a resume leaves `allow`
+    print("yes" if (st / "writes").read_text().strip() == "allow" else "no")
+elif argv[0] == "site":
+    print("check site: ok")
+elif argv[0] == "writes":  # as the real one: the role's default first, then the end of the site's older sessions
     (st / "writes").write_text(argv[1] + "\n")
+    if hang.exists() and hang.read_text().strip() == "the end of the older sessions":
+        (st / "hanging").touch()
+        time.sleep(60)
+    (st / "old-sessions").unlink(missing_ok=True)
 elif argv[0] == "drop":
     (st / "target").write_text("empty\n")
 elif argv[0] == "pages":
@@ -165,7 +185,7 @@ world() { # a new site with its file, and an empty target
   echo "$OWNER_WORD" > "$ST/run/owner/password"
   echo "$APPLICATION_WORD" > "$ST/run/application/password"
   echo "$KEY_WORD" > "$ST/run/key/secret-key"
-  echo empty > "$ST/target"; echo allow > "$ST/writes"; echo 0 > "$ST/generation"
+  echo empty > "$ST/target"; echo unset > "$ST/writes"; echo 0 > "$ST/generation"
   : > "$ST/argv"; : > "$ST/keys"; : > "$ST/with-key"; : > "$ST/all-logs"
   mkdir -p "$ST/data/.pre-roll-1" && echo untouched > "$ST/data/.pre-roll-1/file"
 }
@@ -636,6 +656,10 @@ for state in empty waiting loaded verified; do # nothing is open yet
   job 1 "RESUME_FAILED step=status exit=1" resume
 done
 echo empty > "$ST/target"
+printf 'checks site\n1\n' > "$ST/fail" # the site's server never signs in: nothing else is asked
+job 1 "COMPARE_FAILED step=site exit=1" compare
+[ "$(tail -n 1 "$ST/argv")" = "checks site --wait 300" ] || no "it asked on: $(tail -n 1 "$ST/argv")"
+job 1 "COMPARE_FAILED step=site exit=2" compare SITE_WAIT=soon
 job 1 "COMPARE_FAILED step=writes exit=1" compare
 echo refuse > "$ST/writes"
 job 1 "COMPARE_FAILED step=roles exit=1" compare
@@ -667,7 +691,7 @@ job 0 RESUME_OK resume
 job 0 RESUME_OK resume
 [ "$(xargs < "$ST/keys")" = "work status app" ] || no "the repeat did more than look"
 [ "$(cat "$ST/writes")" = allow ] || no "the application may not write"
-[ "$(tail -n 1 "$ST/argv")" = "checks writes allowed" ] || no "the repeat ended the sessions of a site that works"
+[ "$(tail -n 1 "$ST/argv")" = "checks let-in" ] || no "the repeat ended the sessions of a site that works"
 
 world "one write between the switch and the resume"
 job 0 "MOVE_OK id=m1 sha256=*" move
@@ -742,6 +766,199 @@ killed move
 echo anew > "$ST/data/$FILE"
 job 1 "MOVE_FAILED step=preflight exit=1" move
 grep -qF "made $ST/data/$FILE anew" "$ST/log" || no "the reason"
+
+# ---- 6a. what the reviews asked for -----------------------------------------------------------------------------------
+
+ended() { # ended <TERM or KILL>: a resume that is ended while it lets work go on, right after it let the writes in
+  echo "work resume app" > "$ST/hang"
+  { start resume; } 2> /dev/null & local running=$! code=0
+  there "$ST/hanging" || no "it never came to let work go on"
+  [ "$(cat "$ST/writes")" = allow ] || no "the writes were not let in before work goes on"
+  if [ "$1" = TERM ]; then pkill -TERM -f "bash $WORK/lib/move.sh resume"; else
+    kill -KILL -- "-$(pgrep -o -f "bash $WORK/lib/move.sh resume")"; fi
+  wait "$running" 2> /dev/null || code=$?
+  [ "$code" -ne 0 ] || no "it ended well"
+  rm -f "$ST/hang" "$ST/hanging"
+  if [ "$1" = TERM ]; then
+    [ "$(tail -n 1 "$ST/log")" = "RESUME_FAILED step=resume exit=143" ] || no "the last line: $(tail -n 1 "$ST/log")"
+    [ "$(cat "$ST/term")" = "RESUME_FAILED step=resume exit=143" ] || no "the termination message"
+    grep -qF "note: the application can perhaps write already" "$ST/log" || no "it does not say that the site can write"
+  fi
+  [ ! -e "$ST/resumed" ] || no "work goes on"
+  [ "$(cat "$ST/writes")" = allow ] || no "the right to write was taken back: nothing takes it back after a kill"
+  ok
+}
+for signal in TERM KILL; do
+  world "a resume ended by SIG$signal right after it let the writes in"
+  job 0 "MOVE_OK id=m1 sha256=*" move
+  job 0 "COMPARE_OK id=m1" compare
+  ended "$signal"
+  echo 3 > "$ST/generation" # three saves on the site, which can write and whose work is stopped
+  job 1 "COMPARE_FAILED step=writes exit=1" compare # the comparison says what is: the application may write
+  job 1 "BACK_FAILED step=loss exit=3" back # and the way back counts them
+  grep -qF "LOSS 3 transactions" "$ST/log" || no "the way back does not count what was written"
+  aside
+  : > "$ST/argv"
+  job 0 RESUME_OK resume # the next number: no count is asked for, and none is accepted in its pull request
+  grep -qF "an earlier resume let the application write" "$ST/log" || no "it does not say what it found"
+  grep -qF "WRITTEN 3 transactions" "$ST/log" || no "it does not tell the count"
+  [ "$(xargs < "$ST/keys")" = "work status app work status app work resume app work status app" ] || no "it ran $(xargs < "$ST/keys")"
+  [ "$(grep '^checks' "$ST/argv" | xargs)" = "checks state checks stopped checks let-in checks stopped --by move to PostgreSQL checks written checks writes allow checks stopped" ] \
+    || no "it asked $(grep '^checks' "$ST/argv" | xargs)"
+  [ -e "$ST/resumed" ] && [ "$(cat "$ST/writes")" = allow ] || no "work does not go on"
+  job 0 RESUME_OK resume
+  [ "$(xargs < "$ST/keys")" = "work status app" ] || no "the repeat did more than look"
+  # Later somebody stops work, for a release. A Job that Flux runs again does not resume it for them.
+  rm "$ST/resumed"; echo "a release with a migration" > "$ST/reason"
+  job 1 "RESUME_FAILED step=status exit=1" resume
+  grep -qF "work was stopped by somebody after a resume, not by the move" "$ST/log" || no "the reason"
+  [ ! -e "$ST/resumed" ] || no "it resumed work that somebody had stopped"
+  [ "$(xargs < "$ST/keys")" = "work status app work status app" ] || no "it ran $(xargs < "$ST/keys")"
+done
+
+world "a resume ended after the role's default was set and before the site's older sessions were ended"
+job 0 "MOVE_OK id=m1 sha256=*" move
+job 0 "COMPARE_OK id=m1" compare
+touch "$ST/old-sessions" # the site's pool: sessions from before, which keep the setting they began with
+echo "the end of the older sessions" > "$ST/hang"
+{ start resume; } 2> /dev/null & running=$!
+there "$ST/hanging" || no "it never came to the end of the older sessions"
+[ "$(cat "$ST/writes")" = allow ] && [ -e "$ST/old-sessions" ] || no "the world is not the one of this case"
+kill -KILL -- "-$(pgrep -o -f "bash $WORK/lib/move.sh resume")"
+if wait "$running" 2> /dev/null; then no "it ended well"; fi
+rm -f "$ST/hang" "$ST/hanging"
+[ ! -e "$ST/resumed" ] || no "work goes on"
+job 0 RESUME_OK resume # the next number ends them, before it lets work go on
+[ ! -e "$ST/old-sessions" ] || no "the site's older sessions are left: they refuse every save for up to 30 minutes"
+[ "$(sed -n '/^checks writes allow$/,$p' "$ST/argv" | grep -c .)" -ge 1 ] && [ -e "$ST/resumed" ] || no "work does not go on"
+[ "$(xargs < "$ST/keys")" = "work status app work status app work resume app work status app" ] || no "it ran $(xargs < "$ST/keys")"
+
+world "work that goes on on PostgreSQL, and no resume of this move let the application in"
+job 0 "MOVE_OK id=m1 sha256=*" move
+job 0 "COMPARE_OK id=m1" compare
+touch "$ST/resumed" # the stop was not carried over, or a hand lifted it
+: > "$ST/argv"
+job 1 "RESUME_FAILED step=status exit=1" resume
+grep -qF "work is not stopped, and no resume of this move let the application in. Nothing was changed" "$ST/log" || no "the reason"
+[ "$(cat "$ST/writes")" = refuse ] || no "it let the application write, without the pages and the count"
+[ "$(grep '^checks' "$ST/argv" | xargs)" = "checks state checks stopped checks let-in" ] || no "it asked $(grep '^checks' "$ST/argv" | xargs)"
+
+world "a resume Job that runs again after somebody took the right to write away"
+job 0 "MOVE_OK id=m1 sha256=*" move
+job 0 "COMPARE_OK id=m1" compare
+job 0 RESUME_OK resume
+echo refuse > "$ST/writes" # for a repair, with work going on
+job 1 "RESUME_FAILED step=status exit=1" resume
+[ "$(cat "$ST/writes")" = refuse ] && [ -e "$ST/resumed" ] || no "the second run gave the right to write back"
+[ "$(xargs < "$ST/keys")" = "work status app" ] || no "it ran $(xargs < "$ST/keys")"
+
+world "the script ends itself before the deadline of its Job"
+echo "db export" > "$ST/hang"
+job 1 "MOVE_FAILED step=* exit=143" move MOVE_ENDS_AFTER=2 # no signal from outside. The step: where 2 s end, the load at most
+grep -qF "note: this run ended itself 2 s after its start, before the deadline of its Job" "$ST/log" || no "it does not say why it ended"
+rm -f "$ST/hang" "$ST/hanging"
+job 1 "MOVE_FAILED step=start exit=2" move MOVE_ENDS_AFTER=soon
+job 0 "MOVE_OK id=m1 sha256=*" move MOVE_ENDS_AFTER=4321
+for _ in $(seq 40); do pgrep -f "sleep 4321" > /dev/null || break; sleep 0.05; done
+if pgrep -f "sleep 4321" > /dev/null; then no "the timer outlives a run that ended well"; fi
+
+world "a resume that cannot read whether an earlier one let the writes in"
+job 0 "MOVE_OK id=m1 sha256=*" move
+printf 'checks let-in\n1\n' > "$ST/fail"
+job 1 "RESUME_FAILED step=status exit=1" resume
+[ ! -e "$ST/resumed" ] && [ "$(cat "$ST/writes")" = refuse ] || no "it went on"
+
+world "a second run of every Job after its good end, and after the site wrote"
+job 0 "MOVE_OK id=m1 sha256=*" move
+job 1 "MOVE_FAILED step=preflight exit=2" move # a changed image or script makes Flux run a Job again
+[ -z "$(xargs < "$ST/keys")" ] || no "the second move ran $(xargs < "$ST/keys")"
+job 0 "COMPARE_OK id=m1" compare
+job 0 RESUME_OK resume
+echo 41 > "$ST/generation" # the site works and writes
+: > "$ST/argv"
+job 1 "MOVE_FAILED step=preflight exit=2" move
+[ -z "$(xargs < "$ST/keys")" ] && ! grep -q '^checks' "$ST/argv" || no "the second move asked or ran something"
+job 0 RESUME_OK resume
+[ "$(xargs < "$ST/keys")" = "work status app" ] || no "the second resume ran $(xargs < "$ST/keys")"
+[ "$(grep '^checks' "$ST/argv" | xargs)" = "checks state checks stopped checks let-in" ] \
+  || no "the second resume asked $(grep '^checks' "$ST/argv" | xargs)"
+job 1 "COMPARE_FAILED step=writes exit=1" compare # it only reads, and says that the application may write
+aside
+[ "$(cat "$ST/generation")" = 41 ] && [ "$(cat "$ST/writes")" = allow ] && [ -e "$ST/resumed" ] || no "a second run changed something"
+job 1 "BACK_FAILED step=loss exit=3" back # a way back that was not accepted changes nothing, however often
+job 1 "BACK_FAILED step=loss exit=3" back
+aside
+job 0 BACK_OK back ACCEPT_LOSS=41
+after="$(sha256sum < "$ST/data/$FILE")"
+job 0 BACK_OK back ACCEPT_LOSS=41 # and its own second run
+[ "$(xargs < "$ST/keys")" = "work status" ] || no "the second way back ran $(xargs < "$ST/keys")"
+[ "$(sha256sum < "$ST/data/$FILE")" = "$after" ] || no "the second way back changed the file"
+touch "$ST/stopped"; echo "a release with a migration" > "$ST/file-reason" # later somebody stops work on the file
+job 0 BACK_OK back ACCEPT_LOSS=41 # the next pin rolls the site, the volume is free, and Flux runs the Job again
+[ -e "$ST/stopped" ] || no "a second way back resumed work that somebody had stopped"
+grep -qF "note: work is stopped in the file, and not by the move" "$ST/log" || no "it does not say that it left the stop"
+[ "$(xargs < "$ST/keys")" = "work status work status" ] || no "it ran $(xargs < "$ST/keys")"
+[ "$(sha256sum < "$ST/data/$FILE")" = "$after" ] || no "it changed the file"
+
+world "the way back, and the mark of the opening is lost"
+job 0 "MOVE_OK id=m1 sha256=*" move
+job 0 RESUME_OK resume
+echo 41 > "$ST/generation"
+rm "$(D)/open.begun"
+job 1 "BACK_FAILED step=loss exit=3" back
+grep -qF "LOSS 41 transactions" "$ST/log" || no "it does not count without the mark"
+grep -qF "the mark of the opening is missing" "$ST/log" || no "it does not say what it found"
+printf 'checks written\n1\n' > "$ST/fail" # .. and the server has no count: never 0
+job 1 "BACK_FAILED step=loss exit=3" back
+grep -qF "LOSS unknown transactions" "$ST/log" || no "a count that cannot be had is not unknown"
+job 1 "BACK_FAILED step=loss exit=3" back ACCEPT_LOSS=0
+aside
+rm "$(D)"/*.done "$(D)/move.ok" # every mark is gone, and the file that is set aside still says it
+job 1 "BACK_FAILED step=loss exit=3" back
+grep -qF "LOSS 41 transactions" "$ST/log" || no "it does not count by the file that is set aside"
+aside
+
+world "the way back, and the Job names another move"
+job 0 "MOVE_OK id=m1 sha256=*" move
+job 0 RESUME_OK resume
+echo 41 > "$ST/generation"
+job 1 "BACK_FAILED step=loss exit=2" back MOVE_ID=m2
+grep -qF "by another move than m2" "$ST/log" || no "the reason"
+if grep -qF "LOSS" "$ST/log"; then no "it speaks of a loss that it cannot know"; fi
+aside
+[ -e "$ST/stopped" ] || no "work goes on in the old file"
+
+world "the way back, and the directory of the move is lost"
+job 0 "MOVE_OK id=m1 sha256=*" move
+job 0 RESUME_OK resume
+echo 41 > "$ST/generation"
+mv "$(D)" "$ST/lost"
+job 1 "BACK_FAILED step=loss exit=3" back # nothing here says that it was opened: the server does
+grep -qF "the server says that the database is open" "$ST/log" || no "the server was not asked"
+grep -qF "LOSS 41 transactions" "$ST/log" || no "it does not count"
+printf 'checks state\n1\n' > "$ST/fail" # the server does not answer either: the file is not in its place, so never 0
+job 1 "BACK_FAILED step=loss exit=3" back
+grep -qF "the server does not answer, and the file is not in its place" "$ST/log" || no "it does not say what it found"
+if grep -qF "LOSS 0" "$ST/log"; then no "it says that nothing is lost"; fi
+[ -e "$ST/stopped" ] && [ ! -e "$ST/data/$FILE" ] || no "it changed something"
+
+world "the way back before any mark, and a server that does not answer"
+before="$(original)"
+printf 'checks target\n1\n' > "$ST/fail"
+job 1 "MOVE_FAILED step=preflight exit=1" move
+printf 'checks state\n1\n' > "$ST/fail"
+job 0 BACK_OK back # the file never left its place, and the site never ran on PostgreSQL
+grep -qF "LOSS 0: the application was never admitted to PostgreSQL (no mark of an opening; the server: no answer)" "$ST/log" || no "the line"
+[ "$(original)" = "$before" ] || no "the old file is another one"
+
+world "the way back, and a journal at the file's place"
+job 0 "MOVE_OK id=m1 sha256=*" move
+echo "an empty database of a command that missed the file" > "$ST/data/$FILE"
+echo "its journal" > "$ST/data/$FILE-journal"
+job 0 BACK_OK back
+[ "$(cat "$(D)"/made-anew-*.db-journal)" = "its journal" ] || no "the journal was not kept out of the way"
+[ ! -e "$ST/data/$FILE-journal" ] || no "a journal of another database lies beside the old file"
+grep -qF "$CANARY" "$ST/data/$FILE" || no "the old file is not in its place"
 
 # ---- 7. a hosted workspace alone -------------------------------------------------------------------------------------
 
