@@ -13,11 +13,17 @@
    controller-manager's root-ca-cert-publisher (creates and updates; the kind test runs both paths).
 5. The Workbricks provision Job's pod template carries its script's hash, so a script-only change re-creates the Job
    (its kustomize.toolkit.fluxcd.io/force annotation makes Flux delete and re-create it).
+6. The runbook's token steps for the signer's forge user (C6) mint a token only when OpenBao will take it, revoke one
+   that was minted and not stored, and never the one OpenBao holds.
 """
 from __future__ import annotations
 
 import hashlib
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 from functools import cache
 from pathlib import Path
@@ -29,6 +35,8 @@ APPS = ROOT / "kubernetes/apps"
 GUARDS = APPS / "infrastructure/workbricks-release/admission-guards.yaml"
 UNIT = APPS / "clusters/ai/workbricks-release.yaml"
 ADR = ROOT / "docs/decisions/0051-workbricks-image-signing-and-admission.md"
+RUNBOOK = ROOT / "docs/runbooks/workbricks-cell.md"
+OPENBAO = APPS / "infrastructure/security/openbao/helmrelease.yaml"
 PROVISION = APPS / "infrastructure/security/openbao/workbricks-c1-provision-job.yaml"
 FLUX = "system:serviceaccount:flux-system:kustomize-controller"
 FLUX_LABEL = "kustomize.toolkit.fluxcd.io/name"
@@ -304,6 +312,204 @@ class ProvisionScriptHashTest(unittest.TestCase):
         self.assertNotIn("checksum/provision-script", self.job["metadata"]["annotations"])
         volumes = {v["name"]: v for v in self.job["spec"]["template"]["spec"]["volumes"]}
         self.assertEqual(volumes["script"]["configMap"]["name"], self.configmap["metadata"]["name"])
+
+
+class ForgeReaderTokenTest(unittest.TestCase):
+    """The runbook's own steps 3 and 4 for C6, run in bash against fake kubectl, bao and curl. The fake bao answers as
+    the pinned OpenBao 2.6.2 does: `put -cas=0` writes only when the document has no version (a deleted one counts, a
+    document with metadata alone does not), and `patch` only over a live version."""
+
+    NEW, OLD = "a" * 32 + "11112222", "b" * 32 + "deadbeef"
+    # MINT_RC=1: Gitea makes the token and its answer is lost.
+    # Files the fakes share: tokens (Gitea's list), stored (what OpenBao holds), log (what was done), argv.
+    # STORE=down: a write fails; lost: it is made and its answer lost; late: made after the read-back (`mv pending stored`).
+    # LAND=list: a late write is made when step 4 lists the tokens, after its own look at OpenBao.
+    # LIST=after: the list fails once a revoke was sent.
+    FAKES = {
+        "kubectl": """
+            for a; do [ "$p" = --token-name ] && n=$a; p=$a; done
+            echo "mint $n" >> log; echo "$((6 + $(grep -c ^mint log))) $n 11112222" >> tokens
+            [ "${MINT_RC:-0}" = 0 ] || exit "$MINT_RC"; echo """ + NEW,
+        "bao": """
+            case "$*" in
+            "kv metadata get"*) v=2; at=; gone=false
+              case $DOC in
+              none) echo "No value found at af/metadata/workbricks/release/forge" >&2; exit 2;;
+              unreadable) echo "Error making API request." >&2; exit 2;;
+              empty) echo '{"data":{"current_version":0,"versions":{}}}'; exit;;
+              deleted) at=2026-12-26T10:17:32Z;;
+              destroyed) gone=true;; esac
+              echo '{"data":{"current_version":2,"versions":{"1":{"deletion_time":"","destroyed":false},
+                "2":{"deletion_time":"'$at'","destroyed":'$gone'}}}}';;
+            "kv get"*) [ "${READ:-up}" = up ] || { echo "Error making API request." >&2; exit 2; }
+              cat stored 2>/dev/null || { echo "No value found at af/data/workbricks/release/forge" >&2; exit 2; };;
+            "kv put"*|"kv patch"*) new=$(cat)
+              case "$DOC/$*" in none/"kv put -cas=0 "*|empty/"kv put -cas=0 "*|live/"kv patch "*) ;; *) exit 2;; esac
+              case $STORE in up|lost) echo "$new" > stored; echo store >> log;; late) echo "$new" > pending;; esac
+              [ $STORE = up ] || { echo "context deadline exceeded" >&2; exit 2; };;
+            esac""",
+        "curl": """
+            cat >/dev/null; for url; do :; done
+            case "$*" in
+            *"-X DELETE"*) echo "revoke ${url##*/}" >> log; [ "${REVOKE:-up}" = up ] && sed -i "/^${url##*/} /d" tokens;;
+            */tokens) [ "$LAND" != list ] || mv pending stored 2>/dev/null
+              case ${LIST:-up} in down) exit 22;; after) ! grep -q ^revoke log || exit 22;; esac
+              jq -Rn '[inputs / " " | {id: .[0] | tonumber, name: .[1], token_last_eight: .[2]}]' tokens;;
+            esac""",
+    }
+
+    LATER = "SECONDS=$SAFE_AT"  # the wait after a failed step 3 is over (SECONDS: bash's clock of the shell)
+
+    @classmethod
+    def setUpClass(cls):
+        missing = [tool for tool in ("bash", "jq", "openssl", "sha256sum") if not shutil.which(tool)]
+        if not shutil.which("base64") or subprocess.run(["base64", "-w0"], input=b"", capture_output=True).returncode:
+            missing.append("GNU base64 (-w0)")
+        if missing:  # a failure, not a skip: a run without these checks must not look like a passed one
+            raise AssertionError(f"the runbook's token steps need these on PATH: {', '.join(missing)}")
+
+    def steps(self, w: str, doc: str, *order: int | str, created: str = "1", **env: str) -> tuple[list[str], str]:
+        """What the steps in `order` (3, 4, or shell to run between them; 3 then 4 unless given), pasted into one shell,
+        did (mint, store, revoke <id>) and what they printed. self.names: the token names minted; self.live: Gitea's
+        token ids at the end."""
+        section = RUNBOOK.read_text(encoding="utf-8").split("## ADR 0051: the signer's forge user (C6)")[1]
+        block = section.split("```bash\n")[1].split("```")[0]
+        three, four = re.fullmatch(r".*?(# 3\. Its token.*?)(# 4\. A rotation.*)", block, re.S).groups()
+        if w == "patch":
+            self.assertEqual(three.count("\n# W=patch "), 1)
+            three = three.replace("\n# W=patch ", "\nW=patch ")
+        order = order or (3, 4)
+        script = "\n".join({3: three, 4: four}.get(step, step) for step in order)
+        with tempfile.TemporaryDirectory() as tmp:
+            at = Path(tmp)
+            for name, body in self.FAKES.items():
+                (at / name).write_text('#!/bin/bash\necho "$*" >> argv' + body + "\n", encoding="utf-8")
+                (at / name).chmod(0o755)
+            (at / "log").touch()
+            (at / "tokens").write_text("3 wbrr-old deadbeef\n")
+            if doc == "live":
+                (at / "stored").write_text(self.OLD + "\n")
+            r = subprocess.run(["bash", "-c", f"U=workbricks-release-reader; K=kubectl; GP=g; CREATED={created}\n{script}"],
+                               input="admin\npw\n\n" * order.count(4), capture_output=True, text=True, cwd=tmp, timeout=60,
+                               env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "DOC": doc, "STORE": "up", **env})
+            log, out = (at / "log").read_text().splitlines(), r.stdout + r.stderr
+            self.names = [line.split(" ", 1)[1] for line in log if line.startswith("mint ")]
+            self.live = [line.split()[0] for line in (at / "tokens").read_text().splitlines()]
+            for token in (self.NEW, self.OLD):  # neither printed nor in a command line
+                self.assertNotIn(token, out + (at / "argv").read_text())
+            return ["mint" if line.startswith("mint ") else line for line in log], out
+
+    def test_a_token_is_minted_only_when_openbao_will_take_it(self):
+        for w, doc in (("put", "none"), ("put", "empty"), ("patch", "live")):
+            with self.subTest(w=w, doc=doc):
+                did, out = self.steps(w, doc)
+                self.assertEqual((did, self.live), (["mint", "store", "revoke 3"], ["7"]), out)
+        for w, doc in (("put", "live"), ("put", "deleted"), ("put", "destroyed"), ("put", "unreadable"),
+                       ("patch", "none"), ("patch", "empty"), ("patch", "deleted"), ("patch", "destroyed"),
+                       ("patch", "unreadable")):
+            with self.subTest(w=w, doc=doc):
+                did, out = self.steps(w, doc)
+                self.assertEqual(did, [], out)
+                self.assertRegex(out, "NOTHING MINTED.*" + {"empty": "none", "unreadable": "not readable"}.get(doc, doc))
+                self.assertNotIn("GENERATE FAILED", out)
+                self.assertIn("NOTHING REVOKED: what OpenBao holds was not minted in this shell", out)
+        did, out = self.steps("patch", "live", created="0")  # an account nobody confirmed
+        self.assertEqual(did, [], out)
+        self.assertIn("ACCOUNT NOT CONFIRMED", out)
+        self.assertNotIn("GENERATE FAILED", out)
+
+    def test_a_token_that_was_not_stored_is_the_only_one_revoked(self):
+        for env, said in (({"STORE": "down"}, "STORE FAILED"), ({"MINT_RC": "1"}, "GENERATE FAILED")):
+            for w, doc in (("put", "none"), ("patch", "live")):
+                with self.subTest(said=said, w=w):
+                    did, out = self.steps(w, doc, 3, self.LATER, 4, **env)
+                    self.assertEqual((did, self.live), (["mint", "revoke 7"], ["3"]), out)
+                    self.assertRegex(out, f"{said}.*{self.names[0]}")
+
+    def test_a_failed_write_that_was_made_all_the_same_does_not_cost_the_stored_token(self):
+        for w, doc in (("put", "none"), ("patch", "live")):
+            with self.subTest(w=w):  # the read-back finds the new token: a rotation like any other
+                did, out = self.steps(w, doc, STORE="lost")
+                self.assertEqual((did, self.live), (["mint", "store", "revoke 3"], ["7"]), out)
+                self.assertNotIn("STORE FAILED", out)
+        # Made only after step 3 looked: step 4 looks again, and leaves the old token until the new one is checked.
+        did, out = self.steps("patch", "live", 3, "mv pending stored", self.LATER, 4, STORE="late")
+        self.assertEqual((did, self.live), (["mint"], ["3", "7"]), out)
+        self.assertIn(f"{self.names[0]} IS STORED", out)
+        did, out = self.steps("patch", "live", 3, "mv pending stored", self.LATER, 4, 4, STORE="late")
+        self.assertEqual((did, self.live), (["mint", "revoke 3"], ["7"]), out)
+
+    def test_step_4_revokes_nothing_while_a_failed_write_may_still_be_made(self):
+        # The write is made between step 4's look at OpenBao and its revoke. Looking again cannot close that gap, waiting
+        # does: step 4 looks only when OpenBao has given the request up.
+        did, out = self.steps("patch", "live", 3, 4, "mv pending stored", self.LATER, 4, 4, STORE="late", LAND="list")
+        self.assertEqual((did, self.live), (["mint", "revoke 3"], ["7"]), out)
+        self.assertRegex(out, f"(?s)NOTHING REVOKED: .*{self.names[0]} may still .*{self.names[0]} IS STORED.*GONE")
+        # Up to the last seconds of the wait, and from step 4's first run on when step 3 was cut off (Ctrl-C) before it
+        # noted the time.
+        for before in ("SECONDS=$((SAFE_AT - 20))", "SAFE_AT="):
+            with self.subTest(before=before):
+                did, out = self.steps("patch", "live", 3, before, 4, STORE="down")
+                self.assertEqual((did, self.live), (["mint"], ["3", "7"]), out)
+                did, out = self.steps("patch", "live", 3, before, 4, self.LATER, 4, STORE="down")
+                self.assertEqual((did, self.live), (["mint", "revoke 7"], ["3"]), out)
+
+    def test_the_wait_is_longer_than_openbao_lets_a_request_run(self):
+        # OpenBao 2.6.2 cancels a request after 90 s, unless its configuration says otherwise (default_max_request_duration,
+        # or max_request_duration of a listener). Ours does not; whoever sets one looks at the wait in step 3 as well.
+        self.assertNotIn("max_request_duration", OPENBAO.read_text(encoding="utf-8"))
+        _, out = self.steps("patch", "live", 3, 'echo "wait: $((SAFE_AT - SECONDS))."', STORE="down")
+        wait = int(re.search(r"wait: (-?\d+)\.", out).group(1))
+        self.assertTrue(110 <= wait <= 120, out)  # 90 s and a margin of 30 s, less what this test took
+
+    def test_nothing_is_revoked_while_openbao_does_not_say_what_it_holds(self):
+        for store, then in (("lost", ["mint", "store"]), ("down", ["mint", "revoke 7"])):
+            with self.subTest(store=store):
+                did, out = self.steps("patch", "live", 3, self.LATER, 4, STORE=store, READ="down")
+                self.assertEqual(self.live, ["3", "7"], out)
+                self.assertRegex(out, f"STORE UNCLEAR.*{self.names[0]}")
+                self.assertIn("NOTHING REVOKED", out)
+                did, out = self.steps("patch", "live", 3, self.LATER, 4, "export READ=up", 4, STORE=store, READ="down")
+                self.assertEqual(did, then, out)
+        did, out = self.steps("patch", "live", 3, self.LATER, 4, MINT_RC="1", READ="down")
+        self.assertEqual((did, self.live), (["mint"], ["3", "7"]), out)
+        self.assertRegex(out, f"NOTHING REVOKED.*{self.names[0]}")
+        # A name set by hand in a new shell: nothing there says it is not the stored token's.
+        did, out = self.steps("patch", "live", "N=wbrr-old", 3, 4)
+        self.assertEqual((did, self.live), ([], ["3"]), out)
+
+    def test_two_runs_in_the_same_second_mint_under_different_names(self):
+        same = "date() { echo 20261226101732; }"
+        did, out = self.steps("patch", "live", same, 3, 3)
+        self.assertEqual(did, ["mint", "store"] * 2, out)
+        for name in self.names:
+            self.assertRegex(name, r"^wbrr-20261226101732-[0-9a-f]{8}$")
+        self.assertEqual(len(set(self.names)), 2, self.names)
+        did, out = self.steps("patch", "live", "openssl() { return 1; }", 3, 4)  # no suffix, no token
+        self.assertEqual(did, [], out)
+        self.assertIn("NOTHING MINTED", out)
+
+    def test_step_4_says_whether_the_token_is_gone_and_keeps_its_name_until_then(self):
+        kept = 'echo "kept: $N."'
+        for env, said, did_first in (({"LIST": "down"}, "LIST FAILED", []), ({"LIST": "after"}, "LIST FAILED", ["revoke 7"]),
+                                     ({"REVOKE": "down"}, "STILL LIVE", ["revoke 7"]), ({}, "GONE", ["revoke 7"])):
+            with self.subTest(env=env):
+                did, out = self.steps("patch", "live", 3, self.LATER, 4, kept, STORE="down", **env)
+                self.assertEqual(did, ["mint", *did_first], out)
+                self.assertRegex(out, f"{said}.*{self.names[0]}")
+                self.assertIn(f"kept: {'' if said == 'GONE' else self.names[0]}.", out)
+        did, out = self.steps("patch", "live", 3, self.LATER, 4, "export LIST=up", 4, kept, STORE="down", LIST="down")
+        self.assertEqual((did, self.live), (["mint", "revoke 7"], ["3"]), out)
+        self.assertRegex(out, r"(?s)LIST FAILED.*GONE.*kept: \.")
+        # The same for the tokens a rotation revokes.
+        self.assertIn("LIST FAILED", self.steps("patch", "live", LIST="down")[1])
+        self.assertIn("STILL LIVE", self.steps("patch", "live", REVOKE="down")[1])
+
+    def test_step_3_again_does_not_lose_the_name_of_a_token_not_stored(self):
+        did, out = self.steps("patch", "live", 3, "export STORE=up", 3, self.LATER, 4, STORE="down")
+        self.assertEqual((did, self.live), (["mint", "revoke 7"], ["3"]), out)
+        did, out = self.steps("patch", "live", 3, self.LATER, 4, "export STORE=up", 3, STORE="down")
+        self.assertEqual(did, ["mint", "revoke 7", "mint", "store"], out)
 
 
 if __name__ == "__main__":
