@@ -9,10 +9,7 @@ kind: Kustomization
 resources:
   - networkpolicies.yaml
   - preflight-job.yaml
-  - source-job.yaml
-  - backup.yaml
-  - move-job.yaml
-  - compare-job.yaml
+  - back-job.yaml
 components:
   - ../../components/specpulse-image
 configMapGenerator:

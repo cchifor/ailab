@@ -1,6 +1,6 @@
 # specpulse-pg: the private site's own PostgreSQL server, ONE CloudNativePG instance (application issue #168).
-# It holds the site's data since the cutover (docs/runbooks/specpulse-postgresql-cutover.md). docs/runbooks/specpulse.md,
-# "PostgreSQL instance".
+# NOTHING USES IT YET: the site stays on SQLite, and its NetworkPolicy (manifests.yaml) admits no egress to it. The
+# cutover is a later change. docs/runbooks/specpulse.md, "PostgreSQL instance".
 #
 # One instance, on the owner's word: no standby and no failover. The way back from a lost volume is the nightly dump
 # (pg-dump-cronjob.yaml). Not a database on infra-pg, so that a restore or a full volume here never touches Gitea.

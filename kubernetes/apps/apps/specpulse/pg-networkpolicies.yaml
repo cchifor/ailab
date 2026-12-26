@@ -1,6 +1,6 @@
 # specpulse-pg's pods, the one that runs initdb included (it has the same label). This namespace has no default deny:
-# these policies select the database's pods only, and the application's own policy, with its egress to 5432, is in
-# manifests.yaml and patched in kustomization.yaml.
+# these policies select the database's pods only, and the application's own policy is in manifests.yaml. That one admits
+# no egress to 5432, so the application cannot connect before the cutover's change adds it.
 #
 # Ingress: 5432 from the application, the dump and the Jobs of the move (apps/specpulse-move), 8000 (the instance
 # manager's status) from the operator, 9187 (metrics) from Prometheus. Egress: DNS, and the Kubernetes API in the CiliumNetworkPolicy below. Nothing between
