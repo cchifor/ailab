@@ -59,7 +59,7 @@ zones:
   chifor.me: { cert_dir: /certs, certificate: edge-wildcard } # *.chifor.me (apps/edge/proxy)
   specpulse.ai: { cert_dir: /certs-specpulse-ai, certificate: specpulse-ai } # its two names (apps/edge/certificates)
   # The Workbricks apps domain, cell c1's *.c1.sandbox.chifor.me only (apps/edge/certificates). Not a Cloudflare zone:
-  # its names live in chifor.me's, and it has no published host. LAN only.
+  # its names live in chifor.me's, and it has no published host. LAN only, on the Apps VIP (apps_vip) and its listener.
   sandbox.chifor.me: { cert_dir: /certs-sandbox-c1, certificate: sandbox-c1 }
 # The direct-mode CNAME target, whatever a host's zone: the name whose A record the gateway's DDNS keeps on the WAN
 # address (a direct host at a zone apex would otherwise be a CNAME to itself).
@@ -69,6 +69,11 @@ edge_default: tunnel
 # Emergency switch: true sends every public host back to the tunnel, whatever its own pin.
 force_tunnel: false
 vip: 192.168.0.51
+# The Apps VIP: the LAN address of every App host (a name under sandbox.chifor.me), on the edge proxy's apps
+# listener (:8444, 1 MiB request heads; ADR 0040, amendment 2026-12-26). LAN only: no gateway port forward targets
+# it (scripts/edge/gateway.py refuses a plan while one exists), and the NetworkPolicy admits the LAN tier alone. A
+# lab static outside the DHCP pool, found free by the controller's client lists and an ARP probe (2026-12-26).
+apps_vip: 192.168.0.53
 tunnel_id: f93d9a6a-5172-43d3-8bef-13460ea7607b
 # Source trust is the TCP peer, never a forwarded header, in tiers (standard 5.3):
 #   LAN   = trusted_sources.allow - trusted_sources.exclude: tunnel-mode hosts on the direct
@@ -99,7 +104,7 @@ admin_sources:
     - 192.168.0.0/27   # .0-.31
     - 192.168.0.32/28  # .32-.47
     - 192.168.0.48/30  # .48-.51
-    - 192.168.0.53/32  # .53, a free lab static (verified free 2026-12-25), excluded before it is allocated
+    - 192.168.0.53/32  # .53, the edge Apps VIP (apps_vip, 2026-12-26): an address the edge answers on, never an admin
     - 192.168.0.54/31  # .54-.55, reserved for cloud2 CI runners (cloud-ci-16/17), excluded before they exist
     - 192.168.0.56/32  # .56, reserved for cloud2 CI runner cloud-ci-18
   include:
@@ -465,7 +470,8 @@ hosts:
   # ---- private, zone sandbox.chifor.me: the Workbricks cell c1's Apps (the router decides what it serves) --------
   # Every <label>.c1.sandbox.chifor.me (cell c1's APPS_DOMAIN; the router serves one label under it) goes straight to
   # the cell's sandbox-router. An interim shortcut until a cell Gateway replaces it (docs/runbooks/workbricks-cell.md):
-  # the admin tier on the LAN only, no Cloudflare record, no tunnel route. auth native: the router itself decides;
+  # the admin tier on the LAN only, through the Apps VIP (apps_vip; the apps listener :8444, 1 MiB heads), no Cloudflare
+  # record, no tunnel route. auth native: the router itself decides;
   # Authelia's session cookie must never reach an App host, and strip_cookies drops every cookie both ways (Workbricks
   # decision 0012). The cell's own default-deny must admit edge/edge-proxy to the router's port 8080.
   # Accepted risk while it lives under chifor.me (the owner, Workbricks decision 0073; docs/standards/edge-ingress.md
@@ -479,7 +485,7 @@ hosts:
     publish: false
     auth: native
     access_gated: false
-    lan_dns: true # the gateway's wildcard CNAME *.c1.sandbox.chifor.me -> edge-vip.lan
+    lan_dns: true # the gateway's wildcard CNAME *.c1.sandbox.chifor.me -> edge-apps-vip.lan (the Apps VIP)
     backend: { url: "http://sandbox-router.workbricks-c1.svc.cluster.local:8080", strip_cookies: true }
     # edge-smoke.c1.sandbox.chifor.me: 404 is the router's answer to a label it does not route, 502 the edge's own
     # while the router does not exist yet (the cell is not deployed). Narrow it to 404 once the cell serves.

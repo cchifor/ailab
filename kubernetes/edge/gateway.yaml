@@ -22,20 +22,22 @@ controller:
   # 6c:63:f8:14:9c:b3, the MAC the switches see at 192.168.1.152 (USW Pro 24 PoE port 22).
   cert_sha256: 6911f85d6446aab15bca2d143339aeb6b4c6957b7619fc657d6bb402c36ebe66
 
-# The LAN the VIP lives on. The reconciler keeps the VIP (hostnames.yaml `vip`) out of the DHCP range,
-# and refuses an apply that would put it back in.
+# The LAN the VIPs live on. The reconciler keeps the VIP and the Apps VIP (hostnames.yaml `vip`, `apps_vip`)
+# out of the DHCP range, and refuses an apply that would put either back in.
 lan:
   network_name: Home
   network_id: c7406446-259e-48df-9f99-06a0d833fe8a # re-IDed by the controller after 2026-10-27 (was 6584469af81ca8458f9a6af1); UniFi now answers UUIDs
   subnet: 192.168.0.1/23
-  dhcp_start: 192.168.0.57 # .2-.56 are lab statics (.51 = the edge VIP, .52 = relay-worker-1, .54-.56 = cloud2 CI runners, owner 2026-12-21; .53 = a free lab static, verified 2026-12-25 after the mxchip lease moved into the pool); was .53 (applied 2026-11-08, plan 1255431b5b8215b942fc)
+  dhcp_start: 192.168.0.57 # .2-.56 are lab statics (.51 = the edge VIP, .52 = relay-worker-1, .53 = the edge Apps VIP from 2026-12-26 (free by the controller's client lists and an ARP probe; before, the mxchip lease moved into the pool), .54-.56 = cloud2 CI runners, owner 2026-12-21); was .53 (applied 2026-11-08, plan 1255431b5b8215b942fc)
   dhcp_stop: 192.168.1.254
 
 # WAN TCP 443 -> the VIP. Created only once the VIP answers (the reconciler checks it), and only while
-# `enabled`; false removes it. The gateway must keep the WAN client's source address (no SNAT) and
-# loop LAN clients back (NAT loopback): verified when the forward is first applied, and recorded on
-# the PR that enabled it. Apply it only while the proxy's metrics are bounded (no per_host): from the
-# WAN, per-host labels would record any Host a scanner sends (docs/runbooks/edge-ingress.md).
+# `enabled`; false removes it. Its target is the registry's `vip`, never the Apps VIP: every plan stops while
+# any forward on the controller, ours or not, enabled or not, targets the Apps VIP (the Apps are LAN only). The
+# gateway must keep the WAN client's source address (no SNAT) and loop LAN clients back (NAT loopback):
+# verified when the forward is first applied, and recorded on the PR that enabled it. Apply it only while the
+# proxy's metrics are bounded (no per_host): from the WAN, per-host labels would record any Host a scanner sends
+# (docs/runbooks/edge-ingress.md).
 port_forward:
   enabled: true # P6 (ADR 0040): gateway.py creates the forward only after the canary gate passes
   name: ailab-edge-https
@@ -45,13 +47,15 @@ port_forward:
   proto: tcp
 
 # Local records on the gateway's resolver, so clients on it reach the proxy directly in every mode: per
-# registry host with `lan_dns: true` a CNAME to vip_name, and vip_name's one A record (the VIP). Not an A
+# registry host with `lan_dns: true` a CNAME to vip_name, and vip_name's one A record (the VIP); for an App host
+# (a name under sandbox.chifor.me) a CNAME to apps_vip_name instead, and its one A record (the Apps VIP). Not an A
 # record per host: the resolver forwards AAAA for such a name upstream, and a dual-stack client then got
 # Cloudflare's IPv6 (2026-10-27). A CNAME to an A-only name under the resolver's own .lan domain answers
 # AAAA with no data (tested on the live UXG).
 local_dns:
   ttl: 60
   vip_name: edge-vip.lan
+  apps_vip_name: edge-apps-vip.lan
 
 # Read-only: the gateway's DDNS must keep these apex records on the WAN address. Reported if missing,
 # never created or edited by the reconciler (its credential lives on the gateway, and the token scope

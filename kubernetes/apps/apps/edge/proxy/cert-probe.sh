@@ -5,6 +5,8 @@
 # reloader agree on old files. This probe asks Caddy itself, over TLS on localhost, every
 # PROBE_INTERVAL seconds (default 60), once per name in PROBE_SNIS (space-separated registry
 # hostnames, one per certificate the listener serves; default PROBE_SNI, else edge-canary.chifor.me).
+# A name is probed on the direct listener (8443), or on the port it carries as `<name>:<port>`: an App
+# host's name on the apps listener (8444). The metrics' sni label is the name alone.
 # A probe succeeds only when the served certificate covers the name it was asked for, so a name
 # answered with another zone's certificate (an SNI selection gone wrong) fails too.
 #
@@ -24,8 +26,11 @@ NL='
 while true; do
 	success=""
 	expiry=""
-	for sni in $SNIS; do
-		pem=$(echo | openssl s_client -connect 127.0.0.1:8443 -servername "$sni" 2>/dev/null | openssl x509 2>/dev/null)
+	for entry in $SNIS; do
+		sni=${entry%%:*}
+		port=8443
+		[ "$sni" = "$entry" ] || port=${entry#*:}
+		pem=$(echo | openssl s_client -connect "127.0.0.1:$port" -servername "$sni" 2>/dev/null | openssl x509 2>/dev/null)
 		ts=""
 		if [ -n "$pem" ] && echo "$pem" | openssl x509 -noout -checkhost "$sni" 2>/dev/null | grep -q " does match "; then
 			end=$(echo "$pem" | openssl x509 -noout -enddate -dateopt iso_8601 2>/dev/null | sed -n 's/^notAfter=//p')

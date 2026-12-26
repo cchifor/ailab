@@ -283,9 +283,12 @@ def load_gateway(path=GATEWAY) -> dict:
     if not isinstance(g, dict) or set(g) != need or g["version"] != 1 or g["vendor"] != "unifi":
         raise GatewayError(f"{path}: expected exactly {sorted(need)} with version 1, vendor unifi")
     ld = g["local_dns"]
-    if not isinstance(ld, dict) or set(ld) != {"ttl", "vip_name"} \
-            or not re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?\.lan", str(ld["vip_name"])):
-        raise GatewayError(f"{path}: local_dns needs exactly ttl and vip_name, a single label under .lan")
+    label = r"[a-z0-9]([a-z0-9-]*[a-z0-9])?\.lan"
+    if not isinstance(ld, dict) or set(ld) != {"ttl", "vip_name", "apps_vip_name"} \
+            or not all(re.fullmatch(label, str(ld[k])) for k in ("vip_name", "apps_vip_name")) \
+            or ld["vip_name"] == ld["apps_vip_name"]:
+        raise GatewayError(f"{path}: local_dns needs exactly ttl, vip_name and apps_vip_name, two distinct single "
+                           "labels under .lan")
     return g
 
 
@@ -327,11 +330,16 @@ def desired_dns(reg, g) -> dict:
     one A record. A name served locally as an A record only still has its AAAA forwarded upstream, so a
     dual-stack client got Cloudflare's IPv6 (seen 2026-10-27); a CNAME to an A-only name under the
     resolver's own .lan domain answers AAAA with no data. Keys lowercase, as every comparison is. A wildcard host's
-    key is its wildcard name (*.c1.sandbox.chifor.me): one CNAME for every label in that place."""
-    vip_name = g["local_dns"]["vip_name"]
-    hosts = {render.fqdn(reg, n).lower(): ("CNAME", vip_name)
-             for n, h in sorted(reg["hosts"].items()) if h["lan_dns"]}
-    return {vip_name: ("A", reg["vip"]), **hosts} if hosts else {}
+    key is its wildcard name (*.c1.sandbox.chifor.me): one CNAME for every label in that place. An App host's CNAME
+    points at apps_vip_name, whose A record is the Apps VIP (the apps listener; ADR 0040, amendment 2026-12-26)."""
+    out = {}
+    for local, addr, apps in ((g["local_dns"]["vip_name"], reg["vip"], False),
+                              (g["local_dns"]["apps_vip_name"], reg["apps_vip"], True)):
+        hosts = {render.fqdn(reg, n).lower(): ("CNAME", local) for n, h in sorted(reg["hosts"].items())
+                 if h["lan_dns"] and render.app_host(reg, n) == apps}
+        if hosts:
+            out.update({local: ("A", addr), **hosts})
+    return out
 
 
 def _dns_change(ops, key, r, fields):
@@ -455,6 +463,17 @@ def make_plan(g, reg, state, inv, only=None, adopt=(), forget=(), skip_vip_check
     lan = g["lan"]
     net = ipaddress.ip_interface(lan["subnet"]).network
     start, stop = ipaddress.ip_address(lan["dhcp_start"]), ipaddress.ip_address(lan["dhcp_stop"])
+    apps_vip = ipaddress.ip_address(reg["apps_vip"])
+    if apps_vip not in net:
+        errors.append(f"the Apps VIP {apps_vip} is not on {net}")
+    if start <= apps_vip <= stop:
+        errors.append(f"the Apps VIP {apps_vip} lies inside the desired DHCP range {start}-{stop}")
+    # The Apps are LAN only (ADR 0040, amendment 2026-12-26): no forward on the controller may target the Apps VIP,
+    # ours or not, enabled or not, whatever this run plans.
+    for f in inv["portforward"]:
+        if str(f.get("fwd", "")).strip() == str(apps_vip):
+            errors.append(f"port forward {f.get('name')} ({f['_id']}) targets the Apps VIP {apps_vip}: the Apps are "
+                          "LAN only; delete it on the controller")
     if vip not in net:
         errors.append(f"vip {vip} is not on {net}")
     if start <= vip <= stop:

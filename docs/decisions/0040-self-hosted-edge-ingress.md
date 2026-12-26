@@ -261,6 +261,49 @@ Path-scoped cookie flood, so rule 12 is not met there yet. Workbricks decision 0
 of the Apps to read 1 MiB. The cap is a server option, read before the Host, so every `:8443` site shares it.
 Authelia's buffers are sized to it, so that Authelia never refuses a head the edge passed
 (`scripts/tests/test_authelia_server_buffers.py`). A follow-up closes the gap. It either gives the App hosts, which
-never call Authelia, a listener of their own at 1 MiB, or sizes Authelia's buffers and memory for 1 MiB. Beyond any
+never call Authelia, a listener of their own at 1 MiB, or sizes Authelia's buffers and memory for 1 MiB. The
+next amendment takes the first. Beyond any
 cap, Go's own 431, and its 400 for a malformed request, have no policy. The tunnel listener's 404 for an App's name
 has none either. Only cloudflared reaches that listener, and it has no route for an unpublished name.
+
+## Amendment 2026-12-26: the Apps VIP, and a listener of their own at 1 MiB
+
+**Why.** It closes the head-limit gap above. Workbricks decision 0012 wants the listener in front of the Apps to read
+request heads up to 1 MiB, so that one App's ~700 KiB of domain cookies cannot make another fail with 431. Go's own
+431 also has no policy (rule 12). The direct listener's cap is a server option shared by every `:8443` site, and
+Authelia's buffers are sized to it. The App hosts never call Authelia (`auth: native`, the router decides), so they
+move to a listener of their own and `:8443` stays as it is.
+
+**Address, not port.** An App's origin is `https://<label>.c1.sandbox.chifor.me`, port 443, and another port would
+change every App's origin. So the Apps get a second VIP on 443: **192.168.0.53**, the registry's `apps_vip`. It is a
+lab static outside the DHCP pool (`.57` up). Before it was taken, the controller (network `Home`, 192.168.0.1/23)
+listed no active or known client on it, no fixed IP, reservation, static DNS record or forward in `.50`–`.56`, and no
+lease. An ARP and a ping from the LAN got no answer while `.51` answered (`docs/network-plan.md`).
+
+**What.**
+- **Cluster.** MetalLB's pool `edge` gains `192.168.0.53/32` (`autoAssign` stays off, the same L2Advertisement). A
+  Service `edge-proxy-apps` (LoadBalancer, `externalTrafficPolicy: Local`) maps 443 to container port 8444 `apps`
+  and 80 to the redirect listener. The NetworkPolicy admits 8444 from the LAN tier's ipBlocks only: the registry's
+  `trusted_sources`, each `allow` range without the excluded sources inside it. No pod CIDR; the cert-probe reaches
+  8444 over the pod's loopback.
+- **Caddy.** `servers :8444 { name apps; protocols h1 h2; read_header 10s; idle 5m; max_header_size 1MiB }`. Every
+  App zone's site is on `:8444`, and no other site; the renderer refuses an App host on `:8443` and any other host on
+  `:8444`. A catch-all `https://:8444`, on the base pair, answers every other name, and the Apps' own until their pair
+  is active, with a 404 and the policy, so the listener exists whatever is staged. The same source tiers: the App
+  hosts stay `respond @not_admin 403`.
+- **LAN DNS.** The gateway's records for an App host are CNAMEs to `edge-apps-vip.lan` (A `192.168.0.53`) instead of
+  `edge-vip.lan`. No public record, as before; `lan-hosts.json` never lists an App host. `smoke.py` sends App hosts
+  to the Apps VIP, and the cert-probe probes `edge-smoke.c1.sandbox.chifor.me` on 8444.
+- **Never from the WAN.** The gateway forwards WAN 443 to `.51` only (9443 and 80 go to Nextcloud). Nothing here adds
+  a forward. `gateway.py` stops every plan while any forward on the controller targets the Apps VIP, ours or not,
+  enabled or not, and a unit test fails if the forward's desired state or its state file names it. MetalLB answers
+  ARP on the LAN segment only, and the NetworkPolicy refuses every source outside the LAN tier.
+
+**Unchanged on `.51`.** `:8443` keeps `max_header_size 64KB` and every host but the Apps. The Authelia invariant
+holds: `test_authelia_server_buffers.py` now bounds the buffers by the listeners whose sites ask Authelia or proxy to
+it, and asserts that `:8444` has none. An App name sent to `.51` gets the catch-all's 404 with the policy, and a
+~700 KB head there still gets Go's 431.
+
+**Remaining.** Past 1 MiB plus Go's 4 KiB slack, Go's own 431 on `:8444` has no policy, nor does its 400 for a
+malformed request. The tunnel listener's 404 for an App's name has none either (only cloudflared reaches it, with no
+route for an unpublished name).

@@ -1,6 +1,12 @@
 # Who may connect to the edge proxy, per listener.
 #   8443 direct, 8081 redirect: anyone. The LAN, the gateway's WAN forward and in-cluster pods;
 #                               the proxy itself decides per host from the TCP peer.
+#   8444 apps: ONLY the LAN tier, the registry's trusted_sources (allow, each without the excluded sources
+#                inside it: the gateway's NAT-loopback address .1, the nodes, relay-worker-1). The Apps VIP
+#                192.168.0.53's :443 (ADR 0040, amendment 2026-12-26). No pod CIDR and no WAN source: no
+#                gateway forward targets that address, and none would get past this rule either. The
+#                cert-probe reaches 8444 over the pod's own loopback, which no NetworkPolicy filters.
+#                scripts/tests/test_edge_render.py holds these blocks to the registry.
 #   8080 tunnel: ONLY the cloudflared pods. Namespace AND pod label, so cloudflared-strive
 #                (label cloudflared-strive) and every other pod are refused. The tunnel listener
 #                trusts CF-Connecting-IP from the pod CIDR, so this rule is that trust's boundary.
@@ -23,6 +29,24 @@ spec:
     - ports:
         - { protocol: TCP, port: 8443 }
         - { protocol: TCP, port: 8081 }
+    - from:
+        - ipBlock:
+            cidr: 192.168.0.0/23 # UniFi network Home
+            except:
+              - 192.168.0.1/32 # the UXG: source address of NAT-loopback traffic
+              - 192.168.0.41/32 # talos-cp1
+              - 192.168.0.42/32 # talos-cp2
+              - 192.168.0.43/32 # talos-cp3
+              - 192.168.0.47/32 # talos-agent-node-1
+              - 192.168.0.48/32 # talos-agent-node-2
+              - 192.168.0.49/32 # talos-agent-node-3
+              - 192.168.0.52/32 # relay-worker-1
+        - ipBlock:
+            cidr: 192.168.50.0/24 # UniFi VLAN Trusted
+        - ipBlock:
+            cidr: 192.168.99.0/24 # UniFi VLAN Mgmt
+      ports:
+        - { protocol: TCP, port: 8444 }
     - from:
         - namespaceSelector:
             matchLabels:

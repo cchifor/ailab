@@ -32,6 +32,15 @@
 		}
 		max_header_size 64KB
 	}
+	servers :8444 {
+		name apps
+		protocols h1 h2
+		timeouts {
+			read_header 10s
+			idle 5m
+		}
+		max_header_size 1MiB
+	}
 	servers :8080 {
 		name tunnel
 		protocols h1
@@ -667,9 +676,20 @@ https://:8443 {
 	}
 }
 
-# The other registry zones' :8443 sites (site-<certificate>.caddy beside this file): cert-reloader.sh writes
-# a zone's pointer here only after validating that zone's pair on its own and staging it. Until then the
-# catch-all site above answers the zone's names, with its own pair and a 404.
+# :8444 apps (the Apps VIP's :443): a name no active App zone's site serves gets a 404 and the policy.
+https://:8444 {
+	tls /certs/tls.crt /certs/tls.key
+	import edge_log
+	route {
+		header -Server
+		header Content-Security-Policy "default-src 'none'"
+		respond 404
+	}
+}
+
+# The other registry zones' sites (site-<certificate>.caddy beside this file; :8443, or :8444 for an App zone):
+# cert-reloader.sh writes a zone's pointer here only after validating that zone's pair on its own and staging
+# it. Until then the catch-all site of its listener answers the zone's names, with its own pair and a 404.
 import /certs-staged/sites/*.caddy
 
 http://:8080 {

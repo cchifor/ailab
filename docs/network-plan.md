@@ -88,7 +88,7 @@ lease cloud-ci-11's static `.50`; the edge work moved it to `.52` and took `.51`
 | `.50` | 🔒 **cloudlab** CI runner VM `cloud-ci-11` (cloud2, third; 2026-10-04, disk on `local-nvme`) | 6111 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
 | `.51` | **Edge ingress VIP** — reserved 2026-10-27 for MetalLB pool `edge`, the `edge-proxy` front door for `*.chifor.me` (ADR 0040; deployed in its P2, and the gateway's WAN 443 forward points here from P3) | — | `kubernetes/apps/infrastructure/metallb-config/`, `kubernetes/edge/hostnames.yaml` |
 | `.52` | Talos relay-worker node `relay-worker-1` (ai-node3; the dedicated Relay worker pool, #1676). Provisioned 2026-11-08 after the DHCP pool start moved to `.53`. Its pod and VM egress is SNATed to this address, so it is in `kubernetes/edge/hostnames.yaml` `trusted_sources.exclude` like every Talos node | 4304 | `kubernetes/infra/agent-nodes/relay-workers.tf` (opt-in, gitignored `relay-workers.tfvars`) |
-| `.53` | **held: NOT free until verified.** It left the DHCP pool on 2026-12-21, but a home device (`mxchip`) still held a lease on it then. It frees when that client renews into the pool. Before anyone allocates it, check the UniFi controller's client list for `.53` and run an ARP/ping sweep. Do NOT use `gateway.py plan --only dhcp`: it checks leases only when it shrinks the pool, so with the pool already at `.57` it reports `no changes` and names no holder. Re-check on or after 2026-12-22; once it is clear, change this row to `free` in its own change. | — | — |
+| `.53` | **Edge Apps VIP** — the Workbricks Apps' address on the LAN (`*.c1.sandbox.chifor.me`, the `edge-proxy` apps listener `:8444`, Service `edge-proxy-apps`; ADR 0040, amendment 2026-12-26). LAN ONLY: no WAN forward targets it, and `gateway.py` stops every plan while one does. Allocated 2026-12-26 after the `.53` hold cleared: on the controller (network `Home`, 192.168.0.1/23), none of 118 active and none of 201 known clients on `.53` (the `mxchip` ESP device now at 192.168.30.133), no fixed IP, reservation, static DNS record or forward in `.50`–`.56`, and `.53` outside the DHCP range with no lease listed; from `192.168.0.9` at 15:36Z, ping 0/3 and arping 0/3 (rc=1) while `.51` answered. The operator arpings it again before the merge | — | `kubernetes/apps/infrastructure/metallb-config/`, `kubernetes/apps/apps/edge/proxy/services.yaml`, `kubernetes/edge/hostnames.yaml` (`apps_vip`) |
 | `.54 / .55 / .56` | **reserved 2026-12-21** for three more 🔒 **cloudlab** CI runner VMs on cloud2 (`cloud-ci-16/17/18` in the CI capacity report, `/workspace/archive/ci-runner-capacity-2026-12-21/report.md` on dev-worker-2). Not provisioned yet. Use them only for those runners, and move each to its VM's row when it is created. CI runners run PR code, so all three are already in `kubernetes/edge/hostnames.yaml` `admin_sources.exclude` (added with this reservation, before the VMs exist), and the edge never treats them as admin sources. | — | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` (when provisioned) |
 | `.57`–`.1.254` | router DHCP pool (see the warning above: it also holds unreserved non-lab devices) | — | UniFi controller (`kubernetes/edge/gateway.yaml` from P3) |
 
@@ -98,7 +98,8 @@ that there was none since 2026-10-04, when the last five — `.7`, `.12`, `.13`,
 cloudlab CI runner VMs `cloud-ci-9..13`; `.29`, `.30` and `.32`–`.35` went to cloud runners on
 2026-09-23, `.5`/`.6` on 2026-09-30, and `.38` to the cloudlab Windows VM `constantin-win-01` on
 2026-09-30. `.52` came from a pool shrink on 2026-11-08 (`relay-worker-1`), and `.53`–`.56` from another on
-2026-12-21 (`.54`–`.56` reserved for cloud2 CI runners, `.53` held until verified free). The next static address
+2026-12-21 (`.54`–`.56` reserved for cloud2 CI runners, `.53` held until verified free, then the edge Apps VIP on
+2026-12-26). The next static address
 needs either a release (a retired guest's row going back to free) or another deliberate shrink of the
 router's DHCP pool — never an address from `.57`+ while the router can still lease it. A Kubernetes
 node's address also goes into `kubernetes/edge/hostnames.yaml` `trusted_sources.exclude` in the same
@@ -119,6 +120,7 @@ edge reconciler (`just edge-gateway-plan`) creates and owns one more forward (it
 | WAN port | Target | Owner |
 |---|---|---|
 | 443/tcp | *(planned, P3)* `192.168.0.51:443` (edge VIP) | ailab edge, `ailab-edge-https` |
+| *(none)* | never `192.168.0.53` (the edge Apps VIP is LAN only; `gateway.py` stops every plan while a forward targets it) | — |
 | 9443 | `192.168.0.160:443` | Nextcloud (`nextcloud`, not ailab) |
 | 80 | `192.168.0.160:80` | Nextcloud (`nextcloud-http`, not ailab) |
 

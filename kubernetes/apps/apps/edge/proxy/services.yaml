@@ -26,6 +26,33 @@ spec:
     - { name: https, port: 443, targetPort: direct, protocol: TCP }
     - { name: http, port: 80, targetPort: redirect, protocol: TCP }
 ---
+# The Apps VIP (192.168.0.53, the registry's apps_vip): the LAN's way to the Workbricks Apps (*.c1.sandbox.chifor.me)
+# on the proxy's apps listener (8444: the App zones' sites only, 1 MiB request heads; ADR 0040, amendment 2026-12-26).
+# The same pool and the same announcement as the VIP (metallb-config/pool.yaml), and the same pods. LAN ONLY: no
+# gateway port forward targets this address (scripts/edge/gateway.py stops every plan while one does), and the
+# NetworkPolicy admits 8444 from the LAN tier's ipBlocks alone. Its :80 is the same redirect listener as the VIP's.
+apiVersion: v1
+kind: Service
+metadata:
+  name: edge-proxy-apps
+  namespace: edge
+  labels:
+    app.kubernetes.io/name: edge-proxy
+    app.kubernetes.io/part-of: edge
+  annotations:
+    metallb.io/address-pool: edge
+    metallb.io/loadBalancerIPs: 192.168.0.53
+spec:
+  type: LoadBalancer
+  loadBalancerClass: metallb.io/metallb
+  externalTrafficPolicy: Local
+  allocateLoadBalancerNodePorts: false
+  selector:
+    app.kubernetes.io/name: edge-proxy
+  ports:
+    - { name: https, port: 443, targetPort: apps, protocol: TCP }
+    - { name: http, port: 80, targetPort: redirect, protocol: TCP }
+---
 # The tunnel listener: cloudflared's only target (apps/edge/cloudflared.yaml, from P5). ClusterIP
 # only; the NetworkPolicy admits nothing but the cloudflared pods on this port, which is what makes
 # trusting CF-Connecting-IP here safe.

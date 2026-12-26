@@ -6,7 +6,8 @@
     python3 scripts/edge/smoke.py --host router --host id
 
 Each host gets an anonymous `GET` over TLS to the VIP with SNI and Host set to its name, like
-`curl --resolve <name>:443:<vip>`, for each outcome its registry `smoke` lists (one, or a list, each
+`curl --resolve <name>:443:<vip>` (an App host, a name under sandbox.chifor.me: the Apps VIP, the registry's
+apps_vip, which its LAN record points at), for each outcome its registry `smoke` lists (one, or a list, each
 for its `path`, default /). A wildcard host is probed by one concrete name under it, edge-smoke in place
 of the `*` (render.probe_name). The certificate must verify against the system trust store and cover
 the name. The answer must match the outcome (status, optional Location fragment). Paths and Locations are
@@ -91,11 +92,13 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--as", dest="role", choices=["trusted", "untrusted"], default="trusted")
     ap.add_argument("--vip", help="address to connect to (default: the registry's vip)")
+    ap.add_argument("--apps-vip", help="address to connect to for an App host (default: the registry's apps_vip)")
     ap.add_argument("--host", action="append", help="only these registry names (repeatable)")
     ap.add_argument("--insecure", action="store_true", help="skip certificate verification")
     args = ap.parse_args(argv)
     reg = render.load()
     vip = args.vip or reg["vip"]
+    apps_vip = args.apps_vip or reg["apps_vip"]
     names = sorted(args.host or reg["hosts"])
     unknown = [n for n in names if n not in reg["hosts"]]
     if unknown:
@@ -110,7 +113,8 @@ def main(argv=None) -> int:
             path = expect.get("path", "/")
             if args.role == "untrusted" and mode != "direct":
                 expect = {"status": 403}
-            ok, detail = check(vip, fqdn, expect, insecure=args.insecure, path=path)
+            ok, detail = check(apps_vip if render.app_host(reg, name) else vip, fqdn, expect, insecure=args.insecure,
+                               path=path)
             failed += not ok
             where = fqdn if path == "/" else f"{fqdn}{shown(path)}"
             print(f"{'ok  ' if ok else 'FAIL'} {where:28s} {mode:8s} {detail}")
@@ -118,7 +122,7 @@ def main(argv=None) -> int:
     ok, detail = check(vip, f"edge-smoke-unknown.{reg['zone']}", {"status": 404}, insecure=args.insecure)
     failed += not ok
     print(f"{'ok  ' if ok else 'FAIL'} {'(unknown host)':28s} {'-':8s} {detail}")
-    print(f"edge smoke via {vip} as {args.role}: {'all passed' if not failed else f'{failed} FAILED'}")
+    print(f"edge smoke via {vip} (Apps: {apps_vip}) as {args.role}: {'all passed' if not failed else f'{failed} FAILED'}")
     return 1 if failed else 0
 
 

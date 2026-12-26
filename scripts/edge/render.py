@@ -9,6 +9,8 @@ The registry (kubernetes/edge/hostnames.yaml) and the standard (docs/standards/e
 define the semantics; this file is their one implementation. The proxy listens on:
 
   :8443  direct  TLS; the VIP's :443 (LAN + the gateway's WAN forward). Client = the TCP peer.
+  :8444  apps    TLS; the Apps VIP's :443 (LAN only, no forward): the App zones' sites, 1 MiB heads.
+                 Client = the TCP peer.
   :8080  tunnel  plain HTTP; only cloudflared reaches it. Client = CF-Connecting-IP.
   :8081  redirect to https, trusted sources only (the VIP's :80).
   :8082  /healthz (503 while /config/drain exists).  :9180 /metrics.
@@ -38,11 +40,11 @@ OUTPUT = ROOT / "kubernetes/apps/apps/edge/proxy/Caddyfile"
 DNS_OUTPUT = ROOT / "kubernetes/edge/dns-records.json"  # consumed by kubernetes/infra/cloudflare/dns.tf
 # consumed by the runner roles (ansible/roles/lan_direct_dns): LAN clients that do not use the gateway resolver
 LAN_HOSTS_OUTPUT = ROOT / "kubernetes/edge/lan-hosts.json"
-# Every registry zone other than the default one has its :8443 site in a file of its own beside the Caddyfile,
-# site-<certificate>.caddy (render_sites), read from the ConfigMap at /etc/caddy. The Caddyfile imports
-# STAGED_DIR/sites/*.caddy, where cert-reloader.sh writes a one-line pointer to a zone's site file only once it has
-# validated that zone's pair ON ITS OWN and staged exactly those bytes at STAGED_DIR/<certificate>.pem. So a zone
-# whose pair is missing, stuck or broken is not served, and never stops the default zone's site from loading or
+# Every registry zone other than the default one has its site (:8443, or :8444 for an App zone) in a file of its own
+# beside the Caddyfile, site-<certificate>.caddy (render_sites), read from the ConfigMap at /etc/caddy. The Caddyfile
+# imports STAGED_DIR/sites/*.caddy, where cert-reloader.sh writes a one-line pointer to a zone's site file only once
+# it has validated that zone's pair ON ITS OWN and staged exactly those bytes at STAGED_DIR/<certificate>.pem. So a
+# zone whose pair is missing, stuck or broken is not served, and never stops the default zone's site from loading or
 # renewing (ADR 0040, amendment 2026-12-14; docs/standards/edge-ingress.md, section 6).
 STAGED_DIR = "/certs-staged"
 BASE_NAMES_MARK = "# base-names: "  # the Caddyfile line cert-reloader.sh base_names() reads
@@ -51,7 +53,7 @@ SITE_IMPORT = f"import {STAGED_DIR}/sites/*.caddy"
 AUTHELIA = "authelia.auth.svc.cluster.local:9091"
 PROM_TEXT = "text/plain; version=0.0.4; charset=utf-8"  # Prometheus text exposition format
 
-TOP_KEYS = {"version", "zone", "zones", "direct_target", "edge_default", "force_tunnel", "vip", "tunnel_id",
+TOP_KEYS = {"version", "zone", "zones", "direct_target", "edge_default", "force_tunnel", "vip", "apps_vip", "tunnel_id",
             "trusted_sources", "admin_sources", "cluster_sources", "tunnel_trusted_proxies", "hosts"}
 HOST_KEYS = {"exposure", "edge", "auth", "authelia_group", "access_gated", "lan_dns", "backend",
              "uri_guard", "routes", "routes_default", "restricted_paths", "smoke", "cluster_access",
@@ -85,6 +87,13 @@ COOKIELESS_DOMAINS = {"sandbox.chifor.me"}
 # own, the edge's own answers included. Workbricks rule 12: worker-src resolves to 'none' on every answer there, or App
 # script could register a root-scoped service worker from a policy-less document of its origin through a sibling frame.
 APP_POLICY = "default-src 'none'"
+# The TLS listeners. DIRECT_PORT is the VIP's :443 (the LAN and the gateway's WAN forward): every zone's site but the
+# Apps', 64 KB request heads, which Authelia's buffers are sized to. APPS_PORT is the Apps VIP's :443 (`apps_vip`, LAN
+# only: no forward targets it, and the NetworkPolicy admits the LAN tier alone): the site of every zone at or under the
+# apps domain, and nothing else, with request heads up to 1 MiB, so one App's cookies cannot make another fail with 431
+# (Workbricks decision 0012). Its hosts never ask Authelia (scripts/tests/test_authelia_server_buffers.py). ADR 0040,
+# amendment 2026-12-26.
+DIRECT_PORT, APPS_PORT = 8443, 8444
 # A smoke path: an origin-form target with no spaces or quotes.
 SMOKE_PATH_RE = re.compile(r"^/[A-Za-z0-9._~!$&'()*+,;=:@%/?-]*$")
 # Names whose edge is the tunnel and nothing else (plans/2026-12-14-specpulse-hosted-signin.md, D7): their only
@@ -220,6 +229,15 @@ def validate(reg: dict) -> list[str]:
     except ValueError:
         errors.append(f"vip: {reg['vip']!r} is not an address")
         vip = None
+    # the Apps VIP: the App hosts' address on the LAN, never the WAN forward's target (scripts/edge/gateway.py)
+    try:
+        apps_vip = ipaddress.ip_address(reg["apps_vip"])
+        if apps_vip.version != 4:
+            errors.append(f"apps_vip: an IPv4 address on the LAN, not {apps_vip}")
+        elif vip and apps_vip == vip:
+            errors.append("apps_vip: must not be the vip (the WAN forward's target; the Apps are LAN only)")
+    except ValueError:
+        errors.append(f"apps_vip: {reg['apps_vip']!r} is not an address")
     ts = reg["trusted_sources"] or {}
     if set(ts) != {"allow", "exclude"}:
         errors.append("trusted_sources: needs exactly allow and exclude")
@@ -567,6 +585,12 @@ def app_host(reg: dict, name: str) -> bool:
     return any(host == d or host.endswith("." + d) for d in COOKIELESS_DOMAINS)
 
 
+def zone_port(reg: dict, zone: str) -> int:
+    """The listener a zone's site is on: APPS_PORT for a zone at or under the apps domain (validate() keeps every App
+    host in such a zone, and nothing else is in one), DIRECT_PORT for every other."""
+    return APPS_PORT if any(zone == d or zone.endswith("." + d) for d in COOKIELESS_DOMAINS) else DIRECT_PORT
+
+
 def probe_name(reg: dict, name: str) -> str:
     """The one concrete name a client sends for the host: its name, or for a wildcard that name with PROBE_LABEL in
     place of the `*` (the smoke and the cert-probe cannot send a wildcard)."""
@@ -694,8 +718,9 @@ def render_lan_hosts(reg: dict) -> str:
         "_generated": "by scripts/edge/render.py from kubernetes/edge/hostnames.yaml; do not edit, run `just edge-render`",
         "vip": reg["vip"],
         # not the wildcard hosts: the runner role writes these into /etc/hosts, which has no wildcards (the gateway
-        # resolver serves their wildcard record itself)
-        "hosts": sorted(fqdn(reg, n) for n, h in reg["hosts"].items() if h["lan_dns"] and not is_wildcard(reg, n)),
+        # resolver serves their wildcard record itself); nor an App host, which the apps VIP serves, not this one
+        "hosts": sorted(fqdn(reg, n) for n, h in reg["hosts"].items()
+                        if h["lan_dns"] and not is_wildcard(reg, n) and not app_host(reg, n)),
         "cluster_hosts": names(lambda h: h.get("cluster_dns")),
         "cluster_access_hosts": names(lambda h: h.get("cluster_access")),
     }
@@ -1001,13 +1026,19 @@ def _site_matchers(reg, names, lan, admin, cluster=None):
 
 
 def _direct_site(reg, address, pair, names, lan, admin, profile):
-    """One :8443 site block: its certificate pair (cert file, key file), the header policy and the handlers of
-    `names`."""
+    """One TLS site block, on the direct listener or, for App hosts, the apps one: its certificate pair (cert file, key
+    file), the header policy and the handlers of `names`."""
     o = [f"{address} {{", f"\ttls {pair[0]} {pair[1]}", "\timport edge_log"]
     cluster = cluster_tier(reg, profile) if any(reg["hosts"][n].get("cluster_access") for n in names) else None
     apps = [n for n in names if app_host(reg, n)]
     if apps and apps != names:  # validate() keeps App hosts in zones of their own
         raise RegistryError(f"the site {address} mixes App hosts {apps} with others: its error route is the Apps'")
+    ports = {int(a.strip().rsplit(":", 1)[1]) for a in address.split(",")}
+    if apps and ports != {APPS_PORT}:
+        raise RegistryError(f"the site {address}: App hosts listen on :{APPS_PORT} only (their 1 MiB heads, LAN only)")
+    if not apps and ports != {DIRECT_PORT}:
+        raise RegistryError(f"the site {address}: only App hosts listen on :{APPS_PORT}; every other site on "
+                            f":{DIRECT_PORT}")
     o.extend(_site_matchers(reg, names, lan, admin, cluster))
     o.extend(_availability(reg, names, "direct", profile))
     if apps:
@@ -1020,7 +1051,7 @@ def _direct_site(reg, address, pair, names, lan, admin, profile):
         o.append(f"\t\thandle @h_{_ident(name)} {{")
         o.extend(_host_body(reg, name, "direct", profile))
         o.append("\t\t}")
-    # a name the site does not serve: on the catch-all, also every App host's name until its zone's pair is active
+    # a name the site does not serve: on the catch-all, also every App host's name (they are served on APPS_PORT)
     o += ["\t\thandle {", f'\t\t\theader Content-Security-Policy "{APP_POLICY}"', "\t\t\trespond 404", "\t\t}",
           "\t}", "}", ""]
     return o
@@ -1072,11 +1103,21 @@ def render(reg: dict, profile: dict | None = None) -> str:
     w("\t\t\tread_header 10s")
     w("\t\t\tidle 5m")
     w("\t\t}")
-    # Known gap (Workbricks rule 12 and decision 0012): Go answers a head over this cap with its own 431, written before
-    # any handler, so an App host's 431 has no policy, and decision 0012 wants 1 MiB in front of the Apps. A server
-    # option, read before the Host: every :8443 site shares it, and Authelia's buffers are sized to it
-    # (test_authelia_server_buffers.py). Raising it is a follow-up.
+    # A server option, read before the Host: every :8443 site shares it, and Authelia's buffers are sized to it
+    # (test_authelia_server_buffers.py). The App hosts are not here: they have the apps listener below.
     w("\t\tmax_header_size 64KB")
+    w("\t}")
+    # The apps listener (APPS_PORT, the Apps VIP's :443): the App zones' sites only. 1 MiB heads (Workbricks decision
+    # 0012): one App's ~700 KiB of domain cookies cannot make the others fail with 431. Go still answers a head past
+    # 1 MiB + 4 KiB with its own 431, before any handler and so without the policy. No site here asks Authelia.
+    w(f"\tservers :{APPS_PORT} {{")
+    w("\t\tname apps")
+    w("\t\tprotocols h1 h2")
+    w("\t\ttimeouts {")
+    w("\t\t\tread_header 10s")
+    w("\t\t\tidle 5m")
+    w("\t\t}")
+    w("\t\tmax_header_size 1MiB")
     w("\t}")
     w("\tservers :8080 {")
     w("\t\tname tunnel")
@@ -1149,11 +1190,26 @@ def render(reg: dict, profile: dict | None = None) -> str:
     w(BASE_NAMES_MARK + " ".join(fqdn(reg, n) for n in base))
     o.extend(_direct_site(reg, "https://:8443", (f"{z['cert_dir']}/tls.crt", f"{z['cert_dir']}/tls.key"),
                           base, lan, admin, profile))
-    # Every other zone's :8443 site (render_sites) names its hosts, so Caddy selects that zone's pair by SNI; routing
-    # and trust follow Host and the TCP peer as before. It is imported only while its pointer exists (STAGED_DIR).
-    w("# The other registry zones' :8443 sites (site-<certificate>.caddy beside this file): cert-reloader.sh writes")
-    w("# a zone's pointer here only after validating that zone's pair on its own and staging it. Until then the")
-    w("# catch-all site above answers the zone's names, with its own pair and a 404.")
+    # Every other zone's site (render_sites; :8443, or :8444 for an App zone) names its hosts, so Caddy selects that
+    # zone's pair by SNI; routing and trust follow Host and the TCP peer as before. It is imported only while its
+    # pointer exists (STAGED_DIR).
+    # :8444 apps: the catch-all of the Apps VIP's listener, on the base pair. The App zones' sites (site files) serve
+    # their names; this answers every other name, and the Apps' own until their pair is active, with a 404 and the
+    # policy. It keeps the listener up whatever is staged (the Service, the cert-probe), and serves no host.
+    w(f"# :{APPS_PORT} apps (the Apps VIP's :443): a name no active App zone's site serves gets a 404 and the policy.")
+    w(f"https://:{APPS_PORT} {{")
+    w(f"\ttls {z['cert_dir']}/tls.crt {z['cert_dir']}/tls.key")
+    w("\timport edge_log")
+    w("\troute {")
+    w("\t\theader -Server")
+    w(f'\t\theader Content-Security-Policy "{APP_POLICY}"')
+    w("\t\trespond 404")
+    w("\t}")
+    w("}")
+    w("")
+    w("# The other registry zones' sites (site-<certificate>.caddy beside this file; :8443, or :8444 for an App zone):")
+    w("# cert-reloader.sh writes a zone's pointer here only after validating that zone's pair on its own and staging")
+    w("# it. Until then the catch-all site of its listener answers the zone's names, with its own pair and a 404.")
     w(SITE_IMPORT)
     w("")
 
@@ -1245,8 +1301,9 @@ def site_file(reg: dict, zone: str) -> str:
 
 
 def render_sites(reg: dict, profile: dict | None = None) -> dict[str, str]:
-    """{file name: text}: the :8443 site of every registry zone other than the default one that has hosts. Each
-    reads the pair cert-reloader.sh staged for it, and is loaded only through its pointer (SITE_IMPORT)."""
+    """{file name: text}: the site of every registry zone other than the default one that has hosts, on its listener
+    (zone_port). Each reads the pair cert-reloader.sh staged for it, and is loaded only through its pointer
+    (SITE_IMPORT)."""
     lan, admin = source_tiers(reg, profile)
     names = sorted(reg["hosts"])
     out = {}
@@ -1256,15 +1313,16 @@ def render_sites(reg: dict, profile: dict | None = None) -> dict[str, str]:
             continue
         cert = reg["zones"][zone]["certificate"]
         pem = f"{STAGED_DIR}/{cert}.pem"
+        port = zone_port(reg, zone)
         o = ["# GENERATED by scripts/edge/render.py from kubernetes/edge/hostnames.yaml. Do not edit:",
              "# change the registry and run `just edge-render`. Semantics: docs/standards/edge-ingress.md.",
-             f"# The :8443 site of zone {zone}. Its pair is the copy of Certificate {cert} that cert-reloader.sh",
+             f"# The :{port} site of zone {zone}. Its pair is the copy of Certificate {cert} that cert-reloader.sh",
              f"# validated on its own and staged at {pem} (the certificate, then its key); the Caddyfile",
              f"# imports this file only through the pointer the reloader writes after that ({SITE_IMPORT})."]
         if profile:
             o.append("# TEST PROFILE: backends, auth and source ranges replaced for the docker fixture.")
         o.append("")
-        o.extend(_direct_site(reg, ", ".join(f"https://{fqdn(reg, n)}:8443" for n in in_zone), (pem, pem),
+        o.extend(_direct_site(reg, ", ".join(f"https://{fqdn(reg, n)}:{port}" for n in in_zone), (pem, pem),
                               in_zone, lan, admin, profile))
         out[site_file(reg, zone)] = "\n".join(o)
     return out

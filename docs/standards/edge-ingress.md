@@ -177,9 +177,14 @@ and `cloudflared` in their NetworkPolicy.
 - **On an App host** (at or under `sandbox.chifor.me`), every answer carries a `Content-Security-Policy` under which
   `worker-src` resolves to `'none'` (Workbricks rule 12). An upstream's own policy passes as sent. An answer without
   one gets `default-src 'none'`, and so does every answer the edge writes itself: the 403, a reverse_proxy error (the
-  site's error route, for every status), and the redirect listener's 403 and 308. Every `:8443` fallback 404 carries
-  it too. Known gap: Go's own 431 for a head over the direct listener's 64 KB cap has no policy (ADR 0040, amendment
-  2026-12-26).
+  site's error route, for every status), and the redirect listener's 403 and 308. Every fallback 404 carries it too.
+  Go's own 431 for a head over a listener's cap has no policy (ADR 0040, amendment 2026-12-26).
+- **App hosts listen on the Apps VIP only** (the registry's `apps_vip`, 192.168.0.53; ADR 0040, amendment 2026-12-26):
+  every App zone's site is on the apps listener `:8444`, which reads request heads up to 1 MiB (Workbricks decision
+  0012), and no other site is. The direct listener `:8443` keeps 64 KB and serves no App (its catch-all's 404). The
+  Apps VIP MUST stay LAN only: no gateway forward targets it (`gateway.py` stops every plan while one does), and the
+  NetworkPolicy admits `8444` from the LAN tier's ipBlocks alone. No site on `:8444` asks Authelia or proxies to it,
+  so Authelia's buffers stay sized to the listeners that do (`scripts/tests/test_authelia_server_buffers.py`).
 - **In access logs**, redact credentials (`Authorization`, `Cookie`, `Cf-Access-Jwt-Assertion`,
   `Cf-Access-Client-*`, `Cf-Access-Authenticated-User-Email`) and replace query strings. Also drop `Referer`,
   `Location`, `Cookie` and `Set-Cookie` from access and error logs: OAuth `state`, `code` and `iss` travel in the
@@ -235,8 +240,8 @@ Authentication never depends on the edge mode.
 
 | Component | Contract |
 |---|---|
-| Edge proxy | Caddy (pinned digest), DaemonSet on the control-plane nodes. Listeners: 8443 TLS, 8081 redirect, 8080 tunnel (ClusterIP only), 8082 health (503 while `/config/drain` exists), 9180 metrics. No HTTP/3, no proxy response timeouts, `stream_close_delay 5m`, `grace_period 90s` |
-| Address | MetalLB L2, `loadBalancerClass: metallb.io/metallb`, pool `edge` = the VIP only (`autoAssign: false`), advertised from control-plane nodes only. `externalTrafficPolicy: Local`, because MetalLB elects the announcing node among nodes with a ready endpoint. The Service names the pool and the IP explicitly |
+| Edge proxy | Caddy (pinned digest), DaemonSet on the control-plane nodes. Listeners: 8443 TLS (the VIP), 8444 TLS (the Apps VIP; App zones only, 1 MiB heads, the LAN tier only), 8081 redirect, 8080 tunnel (ClusterIP only), 8082 health (503 while `/config/drain` exists), 9180 metrics. No HTTP/3, no proxy response timeouts, `stream_close_delay 5m`, `grace_period 90s` |
+| Address | MetalLB L2, `loadBalancerClass: metallb.io/metallb`, pool `edge` = the VIP and the Apps VIP only (`autoAssign: false`), advertised from control-plane nodes only. `externalTrafficPolicy: Local`, because MetalLB elects the announcing node among nodes with a ready endpoint. Each Service (`edge-proxy`, `edge-proxy-apps`) names the pool and its IP explicitly |
 | Certificate | One cert-manager Certificate per registry zone (DNS-01, `letsencrypt-cloudflare`). The base pair is the wildcard `*.chifor.me` (`edge-wildcard`), the catch-all pair for no SNI or an unknown name; the Caddyfile reads it from its mount, which is required. Every other zone's pair (`specpulse-ai` for `specpulse.ai` and `auth.specpulse.ai`, `sandbox-c1` for `*.c1.sandbox.chifor.me`) issues in the Flux layer `edge-certificates`, which nothing depends on. Its mount is optional and only the reloader reads it. Its site is a separate file that Caddy loads only after the reloader has validated that pair alone (it loads, pairs, and covers every name of the site) and staged a copy. No other zone's pair, missing, stuck or broken, can stop the base pair from loading or renewing. A new base pair is loaded only if it also covers every default-zone host (the Caddyfile's generated `# base-names:` line); a valid pair for another domain keeps the working one served. Caddy picks the pair by SNI. The reloader judges each pair alone and reloads only with validated pairs. A probe checks the served certificate for each name. Both alert per certificate or SNI on failure or near expiry |
 | Gateway reconciler | `scripts/edge/gateway.py`. Owns only the objects recorded in `kubernetes/edge/gateway-state.yaml`. Plan/apply bound by hash; aborts on partial reads, collisions and drift |
 | Cloudflare | DNS records from the registry's published hosts (`kubernetes/infra/cloudflare`), one zone id per registry zone that holds one. Access stays only where `access_gated` hosts remain in tunnel mode |
@@ -247,12 +252,12 @@ Authentication never depends on the edge mode.
 Any gateway that fronts this estate MUST provide:
 
 1. A **TCP 443 forward** from the WAN address to the VIP that **preserves the client's source
-   address** (no SNAT on inbound WAN traffic).
+   address** (no SNAT on inbound WAN traffic). **No forward to the Apps VIP**, ever.
 2. **NAT loopback** for LAN clients that resolve the public address.
 3. A **local DNS** resolver able to serve per-host CNAMEs to a local A-only name, answering AAAA for
    them with no data (no upstream IPv6 for a name served locally).
 4. **DDNS** that keeps the apex A record on the WAN address.
-5. A **DHCP pool that excludes the VIP**.
+5. A **DHCP pool that excludes the VIP and the Apps VIP**.
 6. Later (P7): a **WireGuard server** whose clients keep their own source range, so they can be
    trusted.
 
@@ -264,7 +269,7 @@ Another vendor needs another reconciler with the same plan/apply guarantees.
 Order matters. Each step is idempotent:
 
 1. **Gateway DHCP**: `just edge-gateway-plan --only dhcp`, then `just edge-gateway-apply --only dhcp
-   --plan-hash <hash>`. Then confirm the VIP has no lease and answers no ARP.
+   --plan-hash <hash>`. Then confirm the VIP and the Apps VIP have no lease and answer no ARP.
 2. **Flux**: four standalone Kustomizations (`flux get ks` lists each). `metallb` (after
    `infrastructure`) installs MetalLB, and `metallb-config` (after `metallb`) creates the pool and
    advertisement. `edge-certificates` (after `apps` and `cert-manager-config`, `wait: true`) issues the

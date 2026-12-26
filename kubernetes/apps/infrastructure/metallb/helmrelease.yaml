@@ -1,4 +1,5 @@
-# MetalLB in L2 mode, for ONE address: the edge proxy's VIP 192.168.0.51 (ADR 0040).
+# MetalLB in L2 mode, for the edge proxy's two addresses only: the VIP 192.168.0.51 and the Apps VIP
+# 192.168.0.53 (ADR 0040; the pool is metallb-config/pool.yaml).
 #
 # Why MetalLB and not Cilium's L2 announcements: the edge Service needs externalTrafficPolicy: Local
 # to keep client addresses, and Cilium documents its L2 announcements as incompatible with Local
