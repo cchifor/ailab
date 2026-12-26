@@ -250,7 +250,8 @@ class ReplicaSetGuard(unittest.TestCase):
                                "resources": ["replicasets"]}]})
         self.assertNotIn("matchConditions", spec)
         self.assertNotIn("paramKind", spec)
-        # The namespace the image policy's exception names.
+        # The namespace the live gate reads (replicaset_gate) and the one the image policy's exception names.
+        self.assertEqual(load_runner().CNPG_DATA, "workbricks-c1-data")
         self.assertTrue(CNPG_WRITE.startswith("request.namespace == 'workbricks-c1-data' && ("))
 
     def test_exact_expressions(self):
@@ -1351,7 +1352,8 @@ class LiveGate(unittest.TestCase):
         self.mod = load_runner()
         self.files = {f: hashlib.sha256(f.encode()).hexdigest() for f in self.mod.INPUT_FILES}
         self.op = self.operator()
-        self.gate = lambda *a, **k: self.mod.live_gate(*a, **dict({"operator": self.op}, **k))
+        self.data = ([], [])  # workbricks-c1-data's ReplicaSets and Deployments: none (the cell is suspended)
+        self.gate = lambda *a, **k: self.mod.live_gate(*a, **dict({"operator": self.op, "data": self.data}, **k))
 
     def operator(self, image="ghcr.io/cloudnative-pg/cloudnative-pg:1.30.1", sa="cnpg-operator-cloudnative-pg",
                  namespace="cnpg-system"):
@@ -1366,8 +1368,9 @@ class LiveGate(unittest.TestCase):
         kust = {u: {"metadata": {"generation": 3}, "status": {
             "observedGeneration": 3, "lastAppliedRevision": f"main@sha1:{REV}",
             "conditions": [{"type": "Ready", "status": "True"}]}} for u in ("workbricks-c1-images", "workbricks-release")}
-        variables = docs(POLICY)[0]["spec"]["variables"]  # the live policies hold the repository's variables
-        pols = {p: {"spec": {"validationActions": ["Deny"], "variables": json.loads(json.dumps(variables))},
+        spec = docs(POLICY)[0]["spec"]  # the live policies hold the repository's variables and validations
+        pols = {p: {"spec": {"validationActions": ["Deny"], "variables": json.loads(json.dumps(spec["variables"])),
+                             "validations": json.loads(json.dumps(spec["validations"]))},
                     "status": {"conditionStatus": {"ready": True}}}
                 for p in ("workbricks-c1-images", "workbricks-c1-images-ephemeral")}
         jobs = {j: ({"status": {"conditions": [{"type": "Complete", "status": "True"}]}},
@@ -1456,6 +1459,96 @@ class LiveGate(unittest.TestCase):
         self.assertEqual(self.mod.cnpg_extra(pols, op), ["ghcr.io/cloudnative-pg/cloudnative-pg:1.30.1"])
         self.assertEqual(self.mod.cnpg_extra(self.good()[1], self.op), [])
 
+    @staticmethod
+    def pooler(name="pooler-rw", uid="d-uid", replicas=2, bootstrap="ghcr.io/cloudnative-pg/cloudnative-pg:1.30.1",
+               main="registry.chifor.me/workbricks/sandbox@sha256:" + "a" * 64, owner=True):
+        # A Pooler Deployment in workbricks-c1-data and the ReplicaSet the deployment-controller made for it.
+        dep = {"metadata": {"name": name, "namespace": "workbricks-c1-data", "uid": uid}}
+        rs = {"metadata": {"name": f"{name}-6d4f", "namespace": "workbricks-c1-data", "ownerReferences": [
+                  {"apiVersion": "apps/v1", "kind": "Deployment", "name": name, "uid": uid, "controller": True,
+                   "blockOwnerDeletion": True}] if owner else []},
+              "spec": {"replicas": replicas, "template": {"spec": {
+                  "initContainers": [{"name": "bootstrap-controller", "image": bootstrap}],
+                  "containers": [{"name": "pgbouncer", "image": main}]}}},
+              "status": {"replicas": replicas}}
+        return rs, dep
+
+    def test_every_replicaset_in_the_data_namespace_is_a_deployments(self):
+        # Review of #2732: a ReplicaSet stored before the ReplicaSet guard took effect never met it, and the
+        # replicaset-controller's pods get the exception. So the gate requires every ReplicaSet in workbricks-c1-data,
+        # also one scaled to 0, to be controlled by a Deployment there (name and uid), or the namespace to hold none.
+        self.assertEqual(self.gate(*self.good(), REV, dict(self.files)), [])  # none
+        rs, dep = self.pooler()
+        self.assertEqual(self.gate(*self.good(), REV, dict(self.files), data=([rs], [dep])), [])
+        refs = lambda r: r["metadata"]["ownerReferences"]
+        changes = [lambda r, d: refs(r).clear(),  # standalone
+                   lambda r, d: refs(r)[0].update(uid="other-uid"),  # a Deployment of that name, not that one
+                   lambda r, d: refs(r)[0].update(name="pooler-ro"),
+                   lambda r, d: refs(r)[0].update(kind="Pooler", apiVersion="postgresql.cnpg.io/v1"),
+                   lambda r, d: refs(r)[0].update(apiVersion="extensions/v1beta1"),
+                   lambda r, d: refs(r)[0].pop("controller"),  # an owner, not the controller
+                   lambda r, d: refs(r).append(dict(refs(r)[0], name="pooler-ro", uid="u2")),  # two controllers
+                   lambda r, d: d["metadata"].update(namespace="workbricks-c1"),  # the Deployment elsewhere
+                   lambda r, d: r["metadata"].update(namespace="workbricks-c1"),
+                   lambda r, d: r["metadata"].pop("ownerReferences")]
+        for i, change in enumerate(changes):
+            for replicas in (2, 0):  # scaled to 0 too: a /scale request does not reach the guard
+                rs, dep = self.pooler(replicas=replicas)
+                change(rs, dep)
+                with self.subTest(change=i, replicas=replicas):
+                    problems = self.gate(*self.good(), REV, dict(self.files), data=([rs], [dep]))
+                    self.assertEqual(len(problems), 1, problems)
+                    self.assertIn("replicaset workbricks-c1-data/pooler-rw-6d4f: ", problems[0])
+        # Not read is not none.
+        for data in (None, (None, []), ([], None)):
+            self.assertTrue(self.gate(*self.good(), REV, dict(self.files), data=data), data)
+
+    def test_a_running_replicaset_carrying_a_value_no_longer_admitted_fails(self):
+        # The ruling's ordering: retire a cnpgImages string, an allowlist digest or a key only after every ReplicaSet
+        # carrying it has scaled to 0. One with replicas that the live policy refuses gets no new pod.
+        kust, pols, jobs = self.good()
+        old_digest = "registry.chifor.me/library/pgbouncer@sha256:" + "b" * 64
+        for bootstrap, main in (("ghcr.io/cloudnative-pg/cloudnative-pg:1.29.0", None),  # a retired cnpgImages string
+                                (None, old_digest),  # a retired allowlist digest
+                                (None, "registry.chifor.me/workbricks/sandbox:latest")):
+            for replicas, status in ((2, 2), (0, 1), (0, 0)):
+                rs, dep = self.pooler(**{k: v for k, v in (("bootstrap", bootstrap), ("main", main)) if v})
+                rs["spec"]["replicas"], rs["status"]["replicas"] = replicas, status
+                problems = self.gate(kust, pols, jobs, REV, dict(self.files), data=([rs], [dep]))
+                with self.subTest(bootstrap=bootstrap, main=main, replicas=replicas, status=status):
+                    if replicas or status:  # spec or status above 0: pods still run or are going away
+                        self.assertEqual(len(problems), 1, problems)
+                        self.assertIn("no longer admits: no new pod of it is admitted", problems[0])
+                        self.assertIn(bootstrap or main, problems[0])
+                    else:  # scaled to 0: no pod, and a scale-up's pods are checked by the pods policy
+                        self.assertEqual(problems, [])
+        # The allowlist and cnpgImages are the live policy's own: once the digest is on the allowlist it passes.
+        rs, dep = self.pooler(main=old_digest)
+        next(v for v in pols["workbricks-c1-images"]["spec"]["variables"] if v["name"] == "allowlist")[
+            "expression"] = f"['{old_digest}']"
+        self.assertEqual(self.gate(kust, pols, jobs, REV, dict(self.files), data=([rs], [dep])), [])
+        rs["spec"]["template"]["metadata"] = {"annotations": {"kyverno.io/verify-images": "{}"}}
+        self.assertIn("the annotation kyverno.io/verify-images",
+                      self.gate(kust, pols, jobs, REV, dict(self.files), data=([rs], [dep]))[0])
+        # An unreadable rule fails closed.
+        rs, dep = self.pooler()
+        pols["workbricks-c1-images"]["spec"]["validations"] = []
+        self.assertIn("is unreadable", " ".join(self.gate(kust, pols, jobs, REV, dict(self.files), data=([rs], [dep]))))
+
+    def test_the_gate_re_evaluates_the_policys_own_digest_rule(self):
+        for pol in docs(POLICY):
+            self.assertEqual(self.mod.digest_pattern(pol),
+                             r"^registry\.chifor\.me/workbricks/(sandbox|sandbox-router)@sha256:[a-f0-9]{64}$")
+            self.assertEqual(self.mod.cel_strings(self.mod.policy_variables(pol)["allowlist"]), [])
+            ok = {"spec": {"containers": [{"name": "a", "image": "registry.chifor.me/workbricks/sandbox-router@sha256:"
+                                           + "c" * 64}],
+                           "initContainers": [{"name": "bootstrap-controller", "image": CNPG_IMAGES[0]}]}}
+            self.assertEqual(self.mod.template_refused(ok, pol), [])
+            ok["spec"]["initContainers"][0]["name"] = "copy"  # the exception is per container name
+            self.assertEqual(self.mod.template_refused(ok, pol), [CNPG_IMAGES[0]])
+            ok["spec"]["ephemeralContainers"] = [{"name": "d", "image": "mirror.gcr.io/library/busybox:1.38.0"}]
+            self.assertEqual(len(self.mod.template_refused(ok, pol)), 2)
+
     def test_the_registry_step_requires_the_unsigned_cases_to_pass(self):
         need = list(self.mod.REGISTRY_PASS)
         self.assertEqual(self.gate(*self.good(), REV, dict(self.files), need), [])
@@ -1476,6 +1569,8 @@ class LiveGate(unittest.TestCase):
 
     def test_the_cli_reads_flux_the_jobs_and_the_revisions_files(self):
         gate, (kust, pols, jobs) = load_live_gate(), self.good()
+        rs, dep = self.pooler()
+        data = [[rs], [dep]]
         blobs = {f: f.encode() for f in self.mod.INPUT_FILES}
         calls = []
 
@@ -1494,6 +1589,9 @@ class LiveGate(unittest.TestCase):
                 return json.dumps(pols[argv[-3]]).encode()
             if "logs" in argv:
                 return ("CASE {}\nRESULT " + json.dumps(jobs[argv[-1].split("/")[1]][1]) + "\n").encode()
+            if argv[3:5] == ["-n", "workbricks-c1-data"]:
+                self.assertIn(argv[5:], (["get", "replicasets", "-o", "json"], ["get", "deployments", "-o", "json"]))
+                return json.dumps({"items": data[argv[6] == "deployments"]}).encode()
             if "deployment" in argv:
                 self.assertEqual(argv[3:], ["-n", "cnpg-system", "get", "deployment", "cnpg-operator-cloudnative-pg",
                                             "-o", "json"])
@@ -1508,6 +1606,11 @@ class LiveGate(unittest.TestCase):
         self.assertEqual(sorted(c[-3] for c in calls if "kustomizations.kustomize.toolkit.fluxcd.io" in c),
                          ["workbricks-c1-images", "workbricks-release"])
         self.assertEqual(sum(1 for c in calls if "deployment" in c), 1)
+        self.assertEqual(sum(1 for c in calls if "workbricks-c1-data" in c), 2)
+        data[1] = []  # the ReplicaSet's Deployment is gone: the gate fails
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(gate.main(["--revision", REV, "--repo", "/repo"], runner=runner), 1)
+        data[1] = [dep]
         self.op = self.operator(image="ghcr.io/cloudnative-pg/cloudnative-pg:1.30.2")  # an upgrade not in cnpgImages
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(gate.main(["--revision", REV, "--repo", "/repo"], runner=runner), 1)
@@ -1553,6 +1656,10 @@ class LiveGate(unittest.TestCase):
         self.assertIn("python3 kubernetes/apps/infrastructure/workbricks-c1-images/live_gate.py --context admin@ai "
                       '--revision "$REV" --require-pass unsigned-digest,statefulset-unsigned,daemonset-unsigned', book)
         self.assertIn("A wrong-key signature and the admission of a signed image are proven on kind only", book)
+        # The migration precondition and the retirement order (review of #2732, the operator's ruling).
+        self.assertIn("**The ReplicaSet check: the bootstrap-controller exception may be relied on only once it passes, "
+                      "and the cell's unit\n`workbricks-c1` stays suspended until then**", book)
+        self.assertIn("**Retire an admitted value only after every ReplicaSet that carries it has scaled to 0", book)
 
 
 if __name__ == "__main__":

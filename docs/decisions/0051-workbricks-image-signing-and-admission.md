@@ -122,6 +122,20 @@ the way:
    an ordinary ReplicaSet whose pods the image policy refuses is admitted and scaled to 0 as the
    deployment-controller. Like every guard here, cluster-admin can delete it (R4).
 
+   **Migration precondition (review of #2732, the operator's ruling).** The guard checks ReplicaSet writes from the
+   moment it takes effect; it does not re-check a ReplicaSet stored before, and one carrying the init container would
+   get exempt pods from the replicaset-controller without ever meeting it. No admission policy can carry this check,
+   the guard or a Kyverno rule: admission sees writes, never what is already stored, and no status names a time from
+   which a policy took effect (an ImageValidatingPolicy's conditions carry `lastTransitionTime` only, which moves when
+   a status flips, and a ValidatingAdmissionPolicy has no such condition); a Kyverno background scan only reports.
+   So the precondition is on content: `live_gate.py` requires every ReplicaSet in `workbricks-c1-data` (also one
+   scaled to 0) to have exactly one controller ownerReference, an `apps/v1` Deployment there of that name and uid,
+   or the namespace to hold none, and each with replicas above 0 to carry a template the live policy's
+   `[annotation]` and `[digest]` rules still admit, re-evaluated by the gate (one it no longer admits gets no new pod:
+   the image policy refuses the replicaset-controller's pod). The exception may be relied on only once that check
+   passes, and the cell's Flux unit `workbricks-c1` stays suspended until then (it is suspended today). The operator
+   runs it (`--context admin@ai`): a dev worker cannot read `workbricks-c1-data`.
+
    **Follow-up (b), with the next CloudNativePG operator upgrade, not before:** pin `OPERATOR_IMAGE_NAME` by digest
    (the platform repository's HelmRelease) and list that digest reference on `cnpgImages`, which closes R4's
    mutable-tag residual.

@@ -56,7 +56,9 @@ python3 kubernetes/apps/infrastructure/workbricks-c1-images/live_gate.py --conte
 one (it ships the Jobs) Ready for their current generation with `lastAppliedRevision` at `REV` (a delayed or failed
 reconciliation leaves one at an older revision, and the gate fails), both ImageValidatingPolicies ready, CloudNativePG's
 operator Deployment (`cnpg-system/cnpg-operator-cloudnative-pg`) with its `OPERATOR_IMAGE_NAME` on both policies'
-`cnpgImages` and its ServiceAccount equal to their requester string, and the three Jobs Complete with a `RESULT` line that is `"ok": true`,
+`cnpgImages` and its ServiceAccount equal to their requester string, every ReplicaSet in `workbricks-c1-data`
+controlled by a Deployment there (each with replicas above 0 with a template the live policy still admits; see the
+ReplicaSet check below), and the three Jobs Complete with a `RESULT` line that is `"ok": true`,
 `"reasons_checked": true`, and whose `inputs` (the sha256 of `admission_cases.py`, `cases.json`, `image-policy.yaml` and `live-images.json` as
 the Job mounted them) equal those files at `REV`. So the Jobs tested the policy that revision holds, not an older
 one. Check this AND that the latest `workbricks-c1-images` CI run on main carries the artifact `workbricks-c1-images-kind` whose
@@ -101,6 +103,35 @@ every later UPDATE of an object that still carries it (the job-controller's job-
 never completes; the deployment-controller's update of the Pooler Deployment). `live_gate.py` prints a `NOTE:` for each
 string on `cnpgImages` that is not the live `OPERATOR_IMAGE_NAME`, until it is removed. To roll the
 operator back, first put the old string back on `cnpgImages` (merged, applied, `live_gate.py` green), then roll back.
+
+**The ReplicaSet check: the bootstrap-controller exception may be relied on only once it passes, and the cell's unit
+`workbricks-c1` stays suspended until then** (it is suspended today; ADR 0051, decision 3 as amended). The policies
+trust the replicaset-controller's pods in `workbricks-c1-data` because a ReplicaSet there that carries the init
+container is admitted only as the deployment-controller's write: the ValidatingAdmissionPolicy
+`workbricks-c1-data-replicasets` (`policy/replicaset-guard.yaml`; Kyverno never sees a ReplicaSet, its
+`resourceFilters` drop them). A ReplicaSet stored before the guard took effect never met it, and no admission policy
+re-checks what is stored or says when it took effect, so `live_gate.py` checks what is stored: every ReplicaSet in
+`workbricks-c1-data`, also one scaled to 0 (a `/scale` request does not reach the guard), has exactly one controller
+ownerReference, an `apps/v1` Deployment in `workbricks-c1-data` of that name and uid, or the namespace holds none.
+A ReplicaSet there that fails it is deleted (by hand, reviewed) before the unit is unsuspended. The operator runs this
+check: `live_gate.py --context admin@ai` reads that namespace's ReplicaSets and Deployments, and a dev worker cannot
+read `workbricks-c1-data`. A write refused with "A ReplicaSet in workbricks-c1-data that carries the init container
+bootstrap-controller comes only from the deployment-controller" is the guard working: that ReplicaSet was not made
+for the operator's Deployment.
+
+**Retire an admitted value only after every ReplicaSet that carries it has scaled to 0.** No ReplicaSet write is
+image-checked (Kyverno never sees one, and the guard checks no image), so a rollout's scale-down of the OLD
+ReplicaSet never stalls. But the replicaset-controller's pods are: removing a `cnpgImages` string, an allowlist digest
+or a signing key while a ReplicaSet with replicas still carries it (for a key: images signed by that key alone) gets
+its next pod refused (`[digest]`, or `[signature]` for a key), so a pod lost to a node drain or an eviction is not
+replaced. The order: add the new value next to the old one (a second `cnpgImages` string or allowlist digest; for a
+key, the active/standby overlap the attestors already have: sign with the other key first), roll out, wait until
+every ReplicaSet that carries the old value reads 0 in both `spec.replicas` and `status.replicas`
+(`$K -n <namespace> get replicasets -o json`), then remove it. `live_gate.py` fails for a ReplicaSet in
+`workbricks-c1-data` with replicas above 0 whose template the live policy no longer admits: it re-evaluates the
+`[annotation]` and `[digest]` rules from the live policy's own allowlist, `cnpgImages` and pattern. The `[signature]`
+rule needs the registry, so check a key's retirement by hand. Putting the old value back (merged, applied) lets the
+replicaset-controller make the missing pods again.
 
 **workbricks-release not Ready: check the dependencies and the three Jobs' RESULT first.** `workbricks-release` depends
 on `workbricks-c1-images` (so on `platform-kyverno`) and on `workbricks-c1-operator`, and while one of them is broken Flux
@@ -437,7 +468,8 @@ The release-publish workflow writes the release record and opens the deploy PR w
   4 Roles and 4 RoleBindings were admitted; a ResourceQuota Role, a RoleBinding to `admin` and a
   Deployment in `default` were refused. A kind the cell needs later is requested in its
   `operator-requests.md` and added here. Resuming the unit (dropping `suspend: true`) is a reviewed
-  change, made once `deploy/cells/c1` exists in cchifor/workbricks.
+  change, made once `deploy/cells/c1` exists in cchifor/workbricks and `live_gate.py`'s ReplicaSet check passes
+  (above).
 - **What RBAC does not bound.** The unit can run pods as any ServiceAccount in the cell, so its
   reach includes those accounts' bindings (gatekeeper's `system:auth-delegator`,
   `workbricks-c1-envoy-gateway`, the cell's OpenBao roles). Kept minimal by design. Pod specs are

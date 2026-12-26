@@ -6,11 +6,15 @@
 
 Reads, with kubectl: the workbricks-c1-images Flux Kustomization (the policies) and the workbricks-release one
 (it ships the Jobs), both ImageValidatingPolicies, the three negative-test Jobs with the RESULT line of each one's
-log, and CloudNativePG's operator Deployment (admission_cases.CNPG_OPERATOR); with git: the sha256 of the files the
-Jobs mount (admission_cases.INPUT_FILES, from SOURCES) as they are at --revision. admission_cases.live_gate()
-decides: both Kustomizations Ready with lastAppliedRevision at --revision, both policies ready, every Job Complete
-with an ok RESULT, reasons checked, whose `inputs` equal those hashes; the operator's OPERATOR_IMAGE_NAME on both
-policies' cnpgImages and its ServiceAccount both policies' operator requester (ADR 0051, decision 3 as amended);
+log, CloudNativePG's operator Deployment (admission_cases.CNPG_OPERATOR), and the ReplicaSets and Deployments of
+workbricks-c1-data (admission_cases.CNPG_DATA; the operator's context can read them, a worker's cannot); with git:
+the sha256 of the files the Jobs mount (admission_cases.INPUT_FILES, from SOURCES) as they are at --revision.
+admission_cases.live_gate() decides: both Kustomizations Ready with lastAppliedRevision at --revision, both policies
+ready, every Job Complete with an ok RESULT, reasons checked, whose `inputs` equal those hashes; the operator's
+OPERATOR_IMAGE_NAME on both policies' cnpgImages and its ServiceAccount both policies' operator requester (ADR 0051,
+decision 3 as amended);
+every ReplicaSet of workbricks-c1-data controlled by a Deployment there, and each with replicas a template the policy
+still admits (admission_cases.replicaset_gate: the exception may be relied on only once this passes);
 with --require-pass (the REGISTRY_* step: unsigned-digest,statefulset-unsigned,daemonset-unsigned) each named case
 PASSED in every Job, not skipped, and both policies are in Deny mode; an empty or malformed list ('', ',') is a
 usage error. Prints each problem, or OK. Exit 0 when verified, 1 when not, 2 when a read failed or the arguments
@@ -52,8 +56,8 @@ def run(argv: list[str]) -> bytes:
 
 
 def collect(runner, context: str, revision: str, repo: str):
-    """(kustomizations, policies, jobs, expected, operator) for admission_cases.live_gate(); `runner(argv) -> stdout
-    bytes`."""
+    """(kustomizations, policies, jobs, expected, operator, data) for admission_cases.live_gate(); `runner(argv) ->
+    stdout bytes`."""
     k = ["kubectl", "--context", context]
     kust = {u: json.loads(runner(k + ["-n", "flux-system", "get", "kustomizations.kustomize.toolkit.fluxcd.io", u,
                                       "-o", "json"]))
@@ -70,7 +74,9 @@ def collect(runner, context: str, revision: str, repo: str):
                 for f in ac.INPUT_FILES}
     ns, name = ac.CNPG_OPERATOR
     operator = json.loads(runner(k + ["-n", ns, "get", "deployment", name, "-o", "json"]))
-    return kust, policies, jobs, expected, operator
+    data = tuple(json.loads(runner(k + ["-n", ac.CNPG_DATA, "get", kind, "-o", "json"])).get("items")
+                 for kind in ("replicasets", "deployments"))
+    return kust, policies, jobs, expected, operator, data
 
 
 def case_list(value: str) -> list[str]:
@@ -93,9 +99,9 @@ def main(argv: list[str] | None = None, runner=run) -> int:
     problems = [f"revision {args.revision!r} is not a full commit id"]
     try:
         if re.fullmatch(r"[0-9a-f]{40}", args.revision):  # read the cluster and the repository only then
-            kust, policies, jobs, expected, operator = collect(runner, args.context, args.revision, args.repo)
+            kust, policies, jobs, expected, operator, data = collect(runner, args.context, args.revision, args.repo)
             problems = ac.live_gate(kust, policies, jobs, args.revision, expected,
-                                    args.require_pass or [], operator)
+                                    args.require_pass or [], operator, data)
     except (ReadError, ValueError) as err:
         print(f"ERROR {err}", file=sys.stderr)
         return 2

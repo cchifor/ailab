@@ -78,6 +78,9 @@ LIVE_UNITS = ("workbricks-c1-images", "workbricks-release")
 # live gate reads its OPERATOR_IMAGE_NAME and ServiceAccount, the two trust roots of the policies' bootstrap-controller
 # exception (ADR 0051, decision 3 as amended, R4).
 CNPG_OPERATOR = ("cnpg-system", "cnpg-operator-cloudnative-pg")
+# The namespace whose ReplicaSets the bootstrap-controller exception trusts (the replicaset-controller's pods): the live
+# gate reads its ReplicaSets and Deployments (replicaset_gate).
+CNPG_DATA = "workbricks-c1-data"
 # How the policies' cnpgWrite names the operator: the requester of its own writes.
 CNPG_REQUESTER = re.compile(r"request\.userInfo\.username == '([^']+)' &&\s*request\.kind\.kind in "
                             r"\['Pod', 'Job', 'Deployment'\]")
@@ -592,13 +595,96 @@ def fail_closed(code: int, body: dict, policy: str, registry: str) -> str | None
 def cnpg_trust(policy: dict) -> tuple[list[str] | None, str | None]:
     """(cnpgImages, the operator's requester string) as `policy` (an ImageValidatingPolicy object) holds them in its
     variables cnpgImages (a CEL list of single-quoted strings) and cnpgWrite; None for what it does not hold."""
-    variables = {v.get("name"): v.get("expression", "") for v in (policy or {}).get("spec", {}).get("variables") or []}
-    images = None
-    m = re.fullmatch(r"\s*\[\s*((?:'[^'\\]*'\s*,\s*)*'[^'\\]*')\s*,?\s*\]\s*", variables.get("cnpgImages", ""))
-    if m:
-        images = re.findall(r"'([^']*)'", m.group(1))
+    variables = policy_variables(policy)
     found = CNPG_REQUESTER.findall(variables.get("cnpgWrite", ""))
-    return images, (found[0] if len(found) == 1 else None)
+    return cel_strings(variables.get("cnpgImages", "")) or None, (found[0] if len(found) == 1 else None)
+
+
+def policy_variables(policy: dict) -> dict:
+    return {v.get("name"): v.get("expression", "") for v in (policy or {}).get("spec", {}).get("variables") or []}
+
+
+def cel_strings(expression: str) -> list[str] | None:
+    """The strings of a CEL list of single-quoted strings without escapes ("[]" is []); None for anything else."""
+    m = re.fullmatch(r"\s*\[\s*(?:((?:'[^'\\]*'\s*,\s*)*'[^'\\]*')\s*,?\s*)?\]\s*", expression or "")
+    if not m:
+        return None
+    return re.findall(r"'([^']*)'", m.group(1)) if m.group(1) else []
+
+
+def digest_pattern(policy: dict) -> str | None:
+    """The unit pattern of `policy`'s [digest] rule (the one `i.matches('...')` in its validations), CEL-unescaped."""
+    found = [m for v in (policy or {}).get("spec", {}).get("validations") or []
+             for m in re.findall(r"i\.matches\('((?:[^'\\]|\\.)*)'\)", v.get("expression", ""))]
+    return re.sub(r"\\(.)", r"\1", found[0]) if len(found) == 1 else None
+
+
+def template_refused(template: dict, policy: dict) -> list[str] | None:
+    """What `policy`'s [annotation] and [digest] rules refuse in a pod template (a ReplicaSet's spec.template), as in a
+    pod the replicaset-controller creates from it in CNPG_DATA, re-evaluated here from the live policy's own variables
+    and pattern:
+    the kyverno.io/verify-images annotation, and every container, initContainer and ephemeralContainer image that
+    neither matches the unit pattern nor is on `allowlist`, except an initContainer `bootstrap-controller` whose image
+    is on `cnpgImages` (cnpgWrite holds for that write). [] = admitted; None when the policy's allowlist, cnpgImages
+    or pattern is unreadable. The [signature] rule is not re-evaluated: it needs the registry, and it never selects
+    the CloudNativePG image."""
+    variables = policy_variables(policy)
+    allow, cnpg, pattern = cel_strings(variables.get("allowlist", "")), cel_strings(
+        variables.get("cnpgImages", "")), digest_pattern(policy)
+    if allow is None or cnpg is None or pattern is None:
+        return None
+    spec = (template or {}).get("spec") or {}
+    images = [c.get("image") for c in spec.get("containers") or []]
+    images += [c.get("image") for c in spec.get("initContainers") or []
+               if not (c.get("name") == "bootstrap-controller" and c.get("image") in cnpg)]
+    images += [c.get("image") for c in spec.get("ephemeralContainers") or []]
+    refused = sorted({str(i) for i in images if not (isinstance(i, str) and (re.search(pattern, i) or i in allow))})
+    if "kyverno.io/verify-images" in (((template or {}).get("metadata") or {}).get("annotations") or {}):
+        refused.insert(0, "the annotation kyverno.io/verify-images")
+    return refused
+
+
+def replicaset_gate(replicasets: list | None, deployments: list | None, policy: dict | None) -> list[str]:
+    """The ReplicaSets of CNPG_DATA (the items of `kubectl get replicasets`, and of `get deployments`), for the
+    bootstrap-controller exception: what is wrong, [] when CNPG_DATA holds none. The Pod clause trusts the
+    replicaset-controller's pods, so a ReplicaSet there must have been the deployment-controller's write, which the
+    ReplicaSet guard (policy/replicaset-guard.yaml) admits; one stored before the guard took effect never met it (review
+    of #2732), and no admission policy re-checks what is stored or says when it took effect. So every ReplicaSet in
+    CNPG_DATA, also one scaled to 0 (a /scale request does not reach the guard), has exactly one controller
+    ownerReference, an apps/v1 Deployment in CNPG_DATA of that name and uid: the deployment-controller's. And every one
+    with replicas (spec or status) above 0 has a template that `policy` (workbricks-c1-images, the pods policy) still
+    admits (template_refused): one that it refuses has been left a value the policy no longer admits (a cnpgImages
+    string, an allowlist digest), so the replicaset-controller's next pod for it is refused and its pods are not
+    replaced (docs/runbooks/workbricks-cell.md: retire a value only after every ReplicaSet carrying it has scaled
+    to 0)."""
+    if replicasets is None or deployments is None:
+        return [f"{CNPG_DATA}: its ReplicaSets and Deployments were not read"]
+    owners = {(d.get("metadata", {}).get("name"), d.get("metadata", {}).get("uid")) for d in deployments
+              if d.get("metadata", {}).get("namespace") == CNPG_DATA}
+    problems = []
+    for rs in sorted(replicasets, key=lambda r: str(r.get("metadata", {}).get("name"))):
+        meta = rs.get("metadata", {})
+        name = f"replicaset {CNPG_DATA}/{meta.get('name')}"
+        if meta.get("namespace") != CNPG_DATA:
+            problems.append(f"{name}: read from namespace {meta.get('namespace')!r}")
+            continue
+        ctl = [r for r in meta.get("ownerReferences") or [] if r.get("controller") is True]
+        if not (len(ctl) == 1 and ctl[0].get("apiVersion") == "apps/v1" and ctl[0].get("kind") == "Deployment"
+                and (ctl[0].get("name"), ctl[0].get("uid")) in owners):
+            problems.append(f"{name}: not controlled by a Deployment in {CNPG_DATA} (the exception trusts its pods "
+                            "only then): delete it, or keep the cell suspended")
+            continue
+        replicas = max(int((rs.get("spec") or {}).get("replicas", 1) or 0), int((rs.get("status") or {}).get(
+            "replicas") or 0))
+        refused = template_refused((rs.get("spec") or {}).get("template"), policy) if replicas > 0 else []
+        if refused is None:
+            problems.append(f"{name}: not re-evaluated, workbricks-c1-images' allowlist, cnpgImages or [digest] "
+                            "pattern is unreadable")
+        elif refused:
+            problems.append(f"{name}: {replicas} replicas, its template carries {', '.join(refused)}, which "
+                            "workbricks-c1-images no longer admits: no new pod of it is admitted (restore the value "
+                            "until it has scaled to 0)")
+    return problems
 
 
 def operator_identity(deployment: dict) -> tuple[str | None, str | None]:
@@ -624,7 +710,7 @@ def condition(obj: dict, kind: str) -> bool:
 
 
 def live_gate(kustomizations: dict, policies: dict, jobs: dict, revision: str, expected: dict,
-              require_pass=(), operator: dict | None = None) -> list[str]:
+              require_pass=(), operator: dict | None = None, data: tuple | None = None) -> list[str]:
     """The operator's live gate (docs/runbooks/workbricks-cell.md) over what live_gate.py read: what is wrong (empty
     = verified at `revision`, the intended main commit). Each of LIVE_UNITS (name -> Flux Kustomization: the
     policies' unit and the Jobs' unit) is Ready for its current generation with lastAppliedRevision at `revision`;
@@ -634,7 +720,8 @@ def live_gate(kustomizations: dict, policies: dict, jobs: dict, revision: str, e
     in every Job (a skip, an unprovable reason, is not enough), and both policies enforce (validationActions Deny).
     `operator`: CloudNativePG's operator Deployment (CNPG_OPERATOR): its OPERATOR_IMAGE_NAME is on each policy's
     cnpgImages and its ServiceAccount is each policy's operator requester (cnpg_trust), so the exception names the
-    operator that runs."""
+    operator that runs. `data`: (ReplicaSets, Deployments) of CNPG_DATA, checked by replicaset_gate (ADR 0051,
+    decision 3 as amended: the exception may be relied on only once that check passes)."""
     problems = []
     if not re.fullmatch(r"[0-9a-f]{40}", revision or ""):
         return [f"revision {revision!r} is not a full commit id"]
@@ -684,7 +771,8 @@ def live_gate(kustomizations: dict, policies: dict, jobs: dict, revision: str, e
         for f in INPUT_FILES:
             if (result.get("inputs") or {}).get(f) != expected.get(f):
                 problems.append(f"{name}: tested {f} sha256 {(result.get('inputs') or {}).get(f)}, not the one at {revision}")
-    return problems
+    replicasets, deployments = data if data is not None else (None, None)
+    return problems + replicaset_gate(replicasets, deployments, policies.get("workbricks-c1-images"))
 
 if __name__ == "__main__":
     sys.exit(main())
