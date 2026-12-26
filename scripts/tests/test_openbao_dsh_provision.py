@@ -69,9 +69,9 @@ LIVE_BASELINE = (
 )
 
 
-#: `bao read -format=json` of the role as the recorded hand command makes it, captured from an
-#: openbao 2.6.6 dev server. An empty audience is ABSENT from the output.
-LIVE_ROLE = {
+#: The role as the Job creates it: `bao read -format=json`, captured from an openbao 2.6.6 dev server.
+#: An empty audience is ABSENT from the output.
+CREATED_ROLE = {
     "alias_name_source": "serviceaccount_uid",
     "bound_service_account_names": ["dsh-eso"],
     "bound_service_account_namespace_selector": "",
@@ -88,9 +88,13 @@ LIVE_ROLE = {
     "token_type": "default",
 }
 
+#: The live role also shows the old names of two fields: the 2026-09-07 ceremony wrote policies= and ttl=.
+LIVE_ROLE = {**CREATED_ROLE, "policies": ["af-app-dsh"], "ttl": 3600}
 
-def _role_json(**changed):
-    return json.dumps({"request_id": "x", "data": {**LIVE_ROLE, **changed}}, indent=2)
+
+def _role_json(base=LIVE_ROLE, **changed):
+    return json.dumps(
+        {"request_id": "x", "lease_duration": 0, "data": {**base, **changed}, "warnings": None}, indent=2)
 
 
 def _script():
@@ -278,9 +282,7 @@ class GuardBehaviour(unittest.TestCase):
             if policy is not None:
                 (state / "policy").write_text(policy)
             (state / "role").write_text(role or _role_json())
-            if role_after_write is not None:
-                (state / "role-after-write").write_text(role_after_write)
-                fake["FAKE_ROLE_AFTER_WRITE"] = state / "role-after-write"
+            (state / "role-after-write").write_text(role_after_write or _role_json(CREATED_ROLE))
             script = work / "provision.sh"
             script.write_text(_script())
             log = work / "log"
@@ -386,8 +388,10 @@ class GuardBehaviour(unittest.TestCase):
     ROLE_WRITE = "\nwrite auth/kubernetes/role/af-app-dsh "
 
     def test_live_role_is_never_written(self):
-        proc, log = self._run(FAKE_KV_EXISTS=1)
+        """The role as the cluster has it, old names included: left as it is, and nothing is written to it."""
+        proc, log = self._run(role=_role_json(LIVE_ROLE), FAKE_KV_EXISTS=1)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("left as it is", proc.stdout + proc.stderr)
         self.assertNotIn(self.ROLE_WRITE, log)
 
     def test_absent_role_is_created_with_every_field(self):
@@ -413,6 +417,15 @@ class GuardBehaviour(unittest.TestCase):
             "token_bound_cidrs": ["10.0.0.0/8"],
             "token_ttl": 36000,
             "alias_name_source": "serviceaccount_name",
+            "token_max_ttl": 86400,
+            "token_explicit_max_ttl": 86400,
+            "token_period": 3600,
+            "token_num_uses": 1,
+            "token_type": "batch",
+            "token_no_default_policy": True,
+            "token_strictly_bind_ip": True,
+            "policies": ["other"],
+            "ttl": 60,
         }.items():
             with self.subTest(field=field):
                 proc, log = self._run(role=_role_json(**{field: value}))
@@ -422,21 +435,66 @@ class GuardBehaviour(unittest.TestCase):
                 self.assertNotIn(self.ROLE_WRITE, log)
                 self.assertNotIn("kv put", log)
 
-    def test_an_additional_policy_is_refused(self):
-        proc, log = self._run(role=_role_json(token_policies=["default", "af-app-dsh"]))
-        self.assertEqual(proc.returncode, 1)
+    def test_a_policy_list_that_only_resembles_the_reviewed_one_is_refused(self):
+        # Whitespace inside a string is part of the name; a quote or bracket in one ends nothing.
+        for policies in (["default", "af-app-dsh"], ["af-app- dsh"], ["af-app-dsh "], [" af-app-dsh"],
+                         ['af-app-dsh"]'], ["af-app-dsh", ""], []):
+            with self.subTest(policies=policies):
+                proc, log = self._run(role=_role_json(token_policies=policies))
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn('reviewed form in: "token_policies"\n', proc.stderr)
+                self.assertNoPolicyWrite(log)
+
+    def test_a_reviewed_value_inside_another_string_does_not_count(self):
+        proc, log = self._run(role=_role_json(token_ttl=60, note='x","token_ttl":3600,"y":"\\'))
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn('reviewed form in: "token_ttl"\n', proc.stderr)
+        self.assertNoPolicyWrite(log)
+
+    def test_a_missing_field_is_refused(self):
+        role = {k: v for k, v in LIVE_ROLE.items() if k != "token_max_ttl"}
+        proc, log = self._run(role=_role_json(role))
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertNoPolicyWrite(log)
+
+    def test_key_order_layout_and_missing_legacy_keys_do_not_matter(self):
+        ttl_last = dict(sorted(CREATED_ROLE.items(), key=lambda item: item[0] == "token_ttl"))
+        for name, role in {
+            "reversed": json.dumps({"data": dict(reversed(LIVE_ROLE.items()))}, indent=2),
+            "token_ttl last": json.dumps({"data": ttl_last}),
+            "compact": json.dumps({"data": LIVE_ROLE}, separators=(",", ":")),
+            "no legacy keys": _role_json(CREATED_ROLE),
+        }.items():
+            with self.subTest(name=name):
+                proc, log = self._run(role=role, FAKE_KV_EXISTS=1)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertNotIn(self.ROLE_WRITE, log)
+
+    def test_a_field_outside_data_does_not_count(self):
+        role = {k: v for k, v in LIVE_ROLE.items() if k != "token_max_ttl"}
+        doc = json.dumps({"data": role, "auth": {"token_max_ttl": 0}}, indent=2)
+        proc, log = self._run(role=doc)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertNoPolicyWrite(log)
 
     def test_unreadable_role_is_not_an_absent_one(self):
         proc, log = self._run(FAKE_ROLE_READ_FAIL=1)
         self.assertEqual(proc.returncode, 1)
         self.assertIn("cannot read", proc.stderr)
+        self.assertIn("does the auth/kubernetes mount exist?", proc.stderr)
         self.assertNoPolicyWrite(log)
         self.assertNotIn(self.ROLE_WRITE, log)
 
+    def test_a_refused_role_write_stops_the_job(self):
+        proc, log = self._run(FAKE_ROLE_MISSING=1, FAKE_ROLE_WRITE_FAIL=1)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("does the auth/kubernetes mount exist?", proc.stderr)
+        self.assertNoPolicyWrite(log)
+        self.assertNotIn("kv put", log)
+
     def test_role_not_as_written_aborts_before_touching_kv(self):
         proc, log = self._run(
-            FAKE_ROLE_MISSING=1, role_after_write=_role_json(token_policies=[]))
+            FAKE_ROLE_MISSING=1, role_after_write=_role_json(CREATED_ROLE, token_max_ttl=60))
         self.assertEqual(proc.returncode, 1)
         self.assertIn("not as written", proc.stderr)
         self.assertNotIn("kv put", log)
