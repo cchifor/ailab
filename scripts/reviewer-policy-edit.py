@@ -27,6 +27,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -64,7 +65,7 @@ def dsh_leaves(policy):
     grants = policy["merge_authors_by_repo"]
     for repo in ("cchifor/ailab", "cchifor/dsh-team-conductor"):
         need(grants.get(repo) == ["dsh"], f"merge_authors_by_repo[{repo}] is not exactly [dsh]")
-        del grants[repo]  # the global merge_authors apply there, as everywhere
+        del grants[repo]  # this takes a right from dsh and gives nobody one: an entry only adds to the global merge_authors
     need(policy["unattended_authors"] == ["dsh"], "unattended_authors is not exactly [dsh]")
     policy["unattended_authors"] = []  # the reader takes an empty list, as it does for pin_authors
     left = [key for key, value in policy.items() if '"dsh"' in json.dumps(value).lower()]
@@ -194,9 +195,28 @@ def name_of(live, files):
     raise Refused(f"another policy.json is live, neither the one before nor the one after this change: {identity(live)}")
 
 
-def operate(name, body, execute, *variables):
+class Run:
+    """One run of gitea-owner-op.sh: whether it was started to send something, what it printed, and its exit code."""
+    began, printed, code = False, "", None
+
+    def why_not(self):
+        """Why the wanted file is not live. The STOP line names the call whose answer was not the expected one."""
+        call = re.search(r"STOP: \d+/\d+ (\S+) (\S+) -> HTTP (\d+)", self.printed)
+        if call and call[1] == "GET":
+            return (f"No PUT was sent, because a proof did not answer 404: GET {call[2]} answered {call[3]}. 204 means that dsh is "
+                    "still a collaborator there: run owner-ops/dsh-collaborator-remove.ops, then this command again.")
+        if call and call[3].startswith("4"):
+            return f"The forge refused the PUT (HTTP {call[3]}). The STOP line above has its reason."
+        if not call and " minted (scopes " not in self.printed:
+            return "No PUT was sent: gitea-owner-op.sh stopped before its first call. The lines above say why."
+        return ("The answer to the PUT was lost or the run was cut off, and the forge may still be at work: run `verify` in a "
+                "minute, then this command again.")
+
+
+def operate(name, body, execute, *variables, run=None):
     """Run the reviewed operation owner-ops/NAME.ops with BODY as its request NAME.json, in a private directory; return the
-    exit code of gitea-owner-op.sh."""
+    exit code of gitea-owner-op.sh. Its lines go on to our output as they come, and RUN keeps them."""
+    run = run or Run()
     with tempfile.TemporaryDirectory(prefix="reviewer-policy-") as out:
         ops = shutil.copy(os.path.join(HERE, "owner-ops", f"{name}.ops"), out)
         with open(os.path.join(out, f"{name}.json"), "w", encoding="utf-8", newline="\n") as f:
@@ -206,10 +226,20 @@ def operate(name, body, execute, *variables):
         stops = [getattr(signal, n) for n in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, n)]
         former = [signal.signal(s, lambda *_: None) for s in stops]
         try:
-            return subprocess.run([program("bash"), os.path.join(HERE, "gitea-owner-op.sh").replace("\\", "/"),
+            with subprocess.Popen([program("bash"), os.path.join(HERE, "gitea-owner-op.sh").replace("\\", "/"),
                                    ops.replace("\\", "/"), *(f"--var={v}" for v in variables),
                                    *(["--execute"] if execute else [])],
-                                  stdin=subprocess.DEVNULL).returncode
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as script:
+                run.began = execute
+                for line in script.stdout:
+                    run.printed += line.decode(errors="replace")
+                    try:
+                        sys.stdout.buffer.write(line)
+                        sys.stdout.buffer.flush()
+                    except OSError:  # nobody reads our output any more: the script must still delete its token, so go on
+                        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+            run.code = script.returncode
+            return run.code
         finally:
             for s, handler in zip(stops, former):
                 signal.signal(s, handler)
@@ -226,7 +256,7 @@ def verify():
     return 0 if name == "after" else 3
 
 
-def change(wanted, execute):
+def change(wanted, execute, run):
     main, live, files, note = read_forge()
     if name_of(live, files) == wanted:
         say(f"`{wanted}` is live already, nothing to do: main is commit {main}, {identity(live)}{note}")
@@ -237,20 +267,16 @@ def change(wanted, execute):
         + "\n".join(difference(live, files[wanted])) + note)
     message = f"policy: {MESSAGE}" if wanted == "after" else f"policy: undo ({MESSAGE})"
     code = operate("reviewer-policy-put", {"branch": "main", "sha": blob_id(live), "message": message,
-                                           "content": base64.b64encode(files[wanted]).decode()}, execute)
+                                           "content": base64.b64encode(files[wanted]).decode()}, execute, run=run)
     if not execute:
         need(code == 0, "gitea-owner-op.sh does not take the operation")
         say("Nothing was sent. Again with --execute to do it.")
         return 0
-    try:
-        main, live, _, note = read_forge()
-        name = name_of(live, files)
-    except (Refused, OSError, ValueError) as e:  # from here on, "nothing was sent" would be wrong
-        say(f"NOT KNOWN whether the new file is live: {e}\nRun `verify` before anything else.")
-        return 5 if code == 5 else 4
-    if name != wanted:
-        say("NOT LIVE: the former file is still there. After a lost answer the forge may still be at work: run `verify` in a "
-            f"minute, then this command again.{note}")
+    main, live, _, note = read_forge()
+    if live != files[wanted]:
+        there = "the former file is still there" if live in files.values() else (
+            f"another policy.json is live, neither the one before nor the one after this change: {identity(live)}")
+        say(f"NOT LIVE: {there}. {run.why_not()}{note}")
         return 5 if code == 5 else 4
     say(f"LIVE: `{wanted}`. Both reviewers must report the digest {reader_digest(files[wanted])}\n"
         f"main is now commit {main}, and policy.json there is blob {blob_id(live)}{note}")
@@ -264,9 +290,18 @@ def main():
         sub.add_parser(name).add_argument("--execute", action="store_true")
     sub.add_parser("verify")
     args = ap.parse_args()
+    run = Run()
     try:
-        return verify() if args.command == "verify" else change({"write": "after", "undo": "before"}[args.command], args.execute)
-    except (Refused, OSError, ValueError) as e:
+        if args.command == "verify":
+            return verify()
+        return change({"write": "after", "undo": "before"}[args.command], args.execute, run)
+    except (Exception, KeyboardInterrupt) as e:
+        if run.began:  # from here on, "nothing was sent" would be wrong, whatever went wrong
+            print(f"NOT KNOWN whether the new file is live: {str(e) or type(e).__name__}\nRun `verify` before anything else.",
+                  file=sys.stderr)
+            return 5 if run.code == 5 else 4
+        if not isinstance(e, (Refused, OSError, ValueError)):
+            raise
         print(f"refused, nothing was sent: {e}", file=sys.stderr)
         return 2
 

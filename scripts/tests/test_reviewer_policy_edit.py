@@ -30,7 +30,7 @@ SEVEN = [*SIX, "ansible/roles/pr_reviewer/"]
 # The stand-in for both programs. State is files in FAKE: policy.git, token (the live owner token), dsh (the repositories
 # that still have dsh), mode (what goes wrong), calls (one line per call that matters).
 FAKE = r'''#!/usr/bin/env python3
-import base64, json, os, re, subprocess, sys, time
+import base64, json, os, re, signal, subprocess, sys, time
 D, args, me = os.environ["FAKE"], sys.argv[1:], os.path.basename(sys.argv[0])
 at = lambda name: os.path.join(D, name)
 def read(name):
@@ -61,9 +61,14 @@ if me == "kubectl":
         assert args[i + 2] == "/data/git/gitea-repositories/chifor/reviewer-coord.git", args
         if mode == "no read-back" and "PUT" in read("calls"):
             sys.exit("error: the pod does not answer")
+        if mode == "ctrl-c at the read-back" and "PUT" in read("calls"):
+            os.kill(os.getppid(), signal.SIGINT)
+            time.sleep(20)
         sys.stdout.buffer.write(git(*args[i + 3:]))
     elif "generate-access-token" in line:
         note("MINT")
+        if mode == "no mint":
+            sys.exit("error: the pod does not answer")
         put("token", "c0ffee".ljust(40, "0"))
         print(read("token"))
     elif "psql" in line:
@@ -350,7 +355,7 @@ class ReviewerPolicyEditTest(unittest.TestCase):
         self.assertEqual((self.calls(), self.commits()), ([], self.count + 1))
         self.start_from(self.before)
         self.set("mode", "lost before")
-        self.assertIn("NOT LIVE", self.run_tool("write", "--execute", code=4))
+        self.assert_not_live(self.run_tool("write", "--execute", code=4), "the former file", "was lost", "`verify`")
         self.assertEqual(self.live(), self.before)
         self.set("mode", "")
         self.run_tool("write", "--execute")
@@ -366,16 +371,81 @@ class ReviewerPolicyEditTest(unittest.TestCase):
         self.set("mode", "changed in between")
         out = self.run_tool("write", "--execute", code=4)
         self.assertIn("sha does not match", out)
+        # It was read back, so nothing is "not known".
+        self.assert_not_live(out, "another policy.json is live", hashlib.sha256(b"{}\n").hexdigest(), "refused the PUT (HTTP 422)")
+        self.assertNotIn("NOT KNOWN", out)
         self.assertEqual(self.live(), b"{}\n")
         self.assert_sent(1)
+
+    def assert_not_live(self, out, *parts):
+        """The last words are NOT LIVE with PARTS, and none of the words for the other cases."""
+        last = out.split("NOT LIVE: ")[1]
+        for part in parts:
+            self.assertIn(part, last)
+        for words in ("dsh-collaborator-remove.ops", "refused the PUT", "before its first call", "was lost"):
+            self.assertEqual(words in last, any(words in part for part in parts), f"{words}: {last}")
 
     def test_nothing_is_written_while_dsh_is_a_collaborator(self):
         for repo in FIVE:
             with self.subTest(repo):
                 self.set("dsh", repo)
-                self.assertIn("NOT LIVE", self.run_tool("write", "--execute", code=4))
+                self.assert_not_live(self.run_tool("write", "--execute", code=4), "the former file", "No PUT was sent",
+                                     f"GET /repos/cchifor/{repo}/collaborators/dsh answered 204", "dsh-collaborator-remove.ops")
                 self.assert_sent(0)
                 self.assertEqual(self.live(), self.before)
+
+    def test_a_run_that_stops_before_its_first_call_says_so(self):
+        self.set("mode", "no mint")
+        out = self.run_tool("write", "--execute", code=4)
+        self.assert_not_live(out, "the former file", "No PUT was sent", "before its first call")
+        self.assertEqual((self.calls(), self.live()), (["MINT"], self.before))
+
+    # -- from the start of gitea-owner-op.sh on, no error may end in "nothing was sent" ------------------------
+    def test_an_error_after_the_script_has_run_is_not_known(self):
+        driver = os.path.join(self.tmp, "driver.py")
+        with open(driver, "w", encoding="utf-8") as f:
+            f.write("import runpy, sys, tempfile\n"
+                    "clean = tempfile.TemporaryDirectory.cleanup\n"
+                    "def cleanup(self):\n"
+                    "    clean(self)\n"
+                    "    raise OSError('the directory is busy')\n"
+                    "tempfile.TemporaryDirectory.cleanup = cleanup\n"
+                    "sys.argv = sys.argv[1:]\n"
+                    "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+        self.assertIn("nothing was sent", self.run_tool(self.tool, "write", tool=driver, code=2), "true for a dry run")
+        out = self.run_tool(self.tool, "write", "--execute", tool=driver, code=4)
+        self.assertIn("NOT KNOWN whether the new file is live: the directory is busy", out)
+        self.assertIn("`verify`", out)
+        self.assertNotIn("nothing was sent", out)
+        self.assertEqual(json.loads(self.live()), AFTER)
+        self.assert_sent(1)
+        # A token that may still be alive goes before everything else.
+        self.start_from(self.before)
+        self.set("mode", "token stays")
+        self.set("sql", "'owner-op-x'")
+        self.assertIn("NOT KNOWN", self.run_tool(self.tool, "write", "--execute", tool=driver, code=5))
+
+    def test_ctrl_c_during_the_read_back_is_not_known(self):
+        self.set("mode", "ctrl-c at the read-back")
+        out = self.run_tool("write", "--execute", code=4)
+        self.assertIn("NOT KNOWN whether the new file is live: KeyboardInterrupt", out)
+        self.assertIn("`verify`", out)
+        self.assertNotIn("Traceback", out)
+        self.assertEqual(json.loads(self.live()), AFTER)
+        self.set("mode", "")
+        self.assertIn("nothing to do", self.run_tool("write", "--execute"))
+
+    def test_the_owner_token_goes_also_when_nobody_reads_the_output_any_more(self):
+        p = subprocess.Popen([sys.executable, self.tool, "write", "--execute"], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, env=self.env, stdin=subprocess.DEVNULL)
+        self.addCleanup(p.stderr.close)
+        while "EXECUTE: " not in p.stdout.readline():
+            self.assertIsNone(p.poll())
+        p.stdout.close()
+        self.assertEqual((p.stderr.read(), p.wait(timeout=60)), ("", 0))
+        with open(os.path.join(self.fake, "token"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "", "no owner token is left")
+        self.assertEqual((json.loads(self.live()), os.listdir(self.tmpdir)), (AFTER, []))
 
     def test_an_owner_token_that_may_be_alive_is_never_a_success(self):
         self.set("mode", "token stays")
@@ -399,7 +469,7 @@ class ReviewerPolicyEditTest(unittest.TestCase):
         self.assertIn("deleted", out)
         with open(os.path.join(self.fake, "token"), encoding="utf-8") as f:
             self.assertEqual(f.read(), "", "no owner token is left")
-        self.assertIn("NOT LIVE", out)
+        self.assert_not_live(out, "the former file", "was lost or the run was cut off")
         self.assertEqual((self.live(), os.listdir(self.tmpdir)), (self.before, []))
 
     # -- undo and verify -------------------------------------------------------------------------------------

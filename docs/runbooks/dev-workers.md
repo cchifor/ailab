@@ -2423,8 +2423,9 @@ paths, so list any case variant that exists in the tree, or keep such a PR vetoe
 **A decided change of `policy.json`** goes in as one commit that the operator sends with
 `scripts/reviewer-policy-edit.py`. The policy is private, so this repository holds only the change, in the code of that
 tool. The present one takes dsh out of its three places, and adds the six paths of ADR 0052, condition 6, and
-`ansible/roles/pr_reviewer/` to the owner's paths of `cchifor/ailab`. `epoch` and `v` stay: a reviewer that sees another
-epoch stops until it is restarted.
+`ansible/roles/pr_reviewer/` to the owner's paths of `cchifor/ailab`. An entry in `merge_authors_by_repo` only adds to the
+global `merge_authors`, so taking dsh's two entries out takes a right from dsh and gives nobody one. `epoch` and `v` stay: a
+reviewer that sees another epoch stops until it is restarted.
 
 The tool knows two files, the one before and the one after the change, and does nothing while another one is live. It
 finds both itself, through git in the forge's pod, so nobody copies the policy or builds a request. It starts a write only
@@ -2433,7 +2434,8 @@ since. A commit of another file in between does not stop it: the new policy is l
 Nobody types a token: `gitea-owner-op.sh` makes one for the one run and deletes it.
 
 1. dsh's access to the five repositories ends first: `dsh-collaborator-readout.sql`, `dsh-collaborator-remove.ops` and
-   the read-out again (`owner-credentials.md`). Until then the write is refused.
+   the read-out again (`owner-credentials.md`). Until then the tool sends no write: it ends with `NOT LIVE` and names the
+   repository.
 2. Look at it. This sends nothing, and prints every line it would add or remove:
 
    ```bash
@@ -2442,7 +2444,9 @@ Nobody types a token: `gitea-owner-op.sh` makes one for the one run and deletes 
 
    A path that is not in the output has the owner's approval already.
 3. The same with `--execute`. It ends with `LIVE`, the digest that both reviewers must report, and the ids of the new
-   commit and file. If the answer was lost or the run was cut off, run it again: it reads first, and never writes twice.
+   commit and file. After `NOT LIVE` its last lines say why, and what comes next: no write was sent, the forge refused it, or
+   the answer was lost. After `NOT KNOWN` run `reviewer-policy-edit.py verify` first. The same command may always run again:
+   it reads first, and never writes twice.
 4. As root on **each** reviewer host. Both must print that digest (`reviewer-policy-edit.py verify` shows it again). A
    running reviewer reads the policy again before every step, so nothing is restarted, and `reviewer_fenced` stays 0 on
    both.
