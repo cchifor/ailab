@@ -62,7 +62,7 @@ Mount `af` (KV v2), prefix `estate/`, one path per system:
 | `af/estate/cloudlab-win11` | `admin_user`, `admin_password`, `product_key`, `bitlocker_recovery_password`, `bitlocker_recovery_id` | password generated 2026-09-30; `product_key` (the Windows 11 Pro retail key installed on the VM) from the operator's `win.license` file, added the same day for the cloudlab Windows 11 Pro VM `constantin-win-01` (`192.168.0.38`, vmid 6201 on cloud3; `../cloudlab/kubernetes/infra/windows-vm`) — this seed is its ORIGIN, not a copy | **the live Windows account `c4`** (RDP login, local Administrators; the password is set to never expire). `cloudlab/scripts/windows-setup-iso.py` reads it from here at build time into the setup ISO, which is deleted after the install. Rotating = change it in the guest (`Set-LocalUser c4 -Password …`, over the key-only SSH path) AND here, same change — the Job writes only the vault, so a guest-only change leaves this copy stale. `product_key`: no other home in git; the guest holds it installed (`SoftwareLicensingService`). `bitlocker_recovery_*`: the C: RecoveryPassword protector (the VM is sealed to a Proxmox vTPM - a restore without `tpmstate0` or a firmware change asks for it at boot); written by `cloudlab/scripts/windows-bitlocker.py`, which escrows BEFORE enabling protection. A rebuild or protector rotation changes it: re-run that script AND update this seed in the same change, or seed-wins reverts the vault to the dead value |
 | `af/estate/strive-fleet` | `apply_client_secret`, `plan_client_secret` | generated 2026-12-04 (32 random bytes, hex, in memory) for the platform's fleet App upgrade (platform `docs/specs/fleet-app-upgrade`, T09); this seed is their ORIGIN | **their argon2id hashes**, in the platform repo's `deploy/secrets/ailab/strive-gatekeeper/gatekeeper-secrets.enc.yaml` (`stringData.service-registry`, clients `svc-fleet-plan` / `svc-fleet-apply`). Rotating = a new secret here AND a new hash there AND `gatekeeper.serviceRegistry.checksum`, which is a Gatekeeper-rolling change (platform runbook `fleet-app-upgrade.md`, "Rollout, rotation and emergency disablement"). Owner-only on purpose: decision D1 keeps the apply secret off every worker, and the plan secret stays here too because no worker can reach Gatekeeper's `/auth/token` (its IngressRoute does not expose it; the worker grant excludes `strive-gatekeeper`). Consumer: the owner-op host only, injected into `FLEET_PLAN_CLIENT_SECRET` / `FLEET_APPLY_CLIENT_SECRET` of the platform's `scripts/ops/fleet-app-upgrade.py` through the ceremony below or `sops -d` of this seed. Each mint of the apply client fires `GatekeeperFleetApplyTokenMinted` (`strive-edge-rules.yaml`) |
 | `af/estate/unifi` | `api_token` | hand-placed in the vault 2026-09-08 (a UniFi Network API key on the Cloud Key at `192.168.1.152`); seeded from 2026-10-27 so a vault wipe no longer loses it (ADR 0040) | **the UniFi controller itself** (the key is created and revoked in UniFi OS, Settings → Control Plane → Integrations). Read by `scripts/edge/gateway.py` (`just edge-gateway-plan/apply`): `UNIFI_API_KEY`, else this path through the scoped login `home-net-unifi` (policy `home-net-unifi-read`, owner decision 2026-12-26; "The UniFi key from the workstation" below), else `sops -d` of this seed file (offline, when OpenBao or the cluster is down). Never with the breakglass token. A second field added here would reach that login too (a grant is per path): `scripts/tests/test_openbao_home_net_unifi.py` holds this path to `api_token` alone. Rotating = create the new key in UniFi, update this seed, then revoke the old key — the Job writes only the vault |
-| `af/estate/unifi-guest-wifi` | `ssid`, `network`, `vlan`, `passphrase` | written 2026-12-25 by the home-network session when it made the guest SSID `Casa Chifor Guest` (before the scoped login existed); the field names are as that write made them, and `unifi_key.py put-guest-wifi` prints the live names before it writes | **the UniFi controller itself**: the guest WLAN's passphrase lives there, and this is the copy to hand out. NOT seeded (no SOPS file, not in the estate Job's MATRIX): a vault wipe loses the copy, never the controller's value. Kept current by `python scripts/edge/unifi_key.py put-guest-wifi` through the scoped login `home-net-unifi` (policy `home-net-unifi-guest-wifi`, `read` and `update` on this path alone; owner decision 2026-12-26; "The UniFi key from the workstation" below). Never with the breakglass token. Rotating = set the new passphrase on the controller, then `put-guest-wifi` |
+| `af/estate/unifi-guest-wifi` | `ssid`, `network`, `vlan`, `passphrase` | written 2026-12-25 by the home-network session when it made the guest SSID `Casa Chifor Guest` (before the scoped login existed); the field names are as that write made them, and `unifi_key.py put-guest-wifi` prints the live names before it writes | **the UniFi controller itself**: the guest WLAN's passphrase lives there, and this is the copy to hand out. NOT seeded (no SOPS file, not in the estate Job's MATRIX): a vault wipe loses the copy, never the controller's value. Kept current by `python scripts/edge/unifi_key.py put-guest-wifi` through the scoped login `home-net-unifi` (policy `home-net-unifi-guest-wifi`, `read` and `update` on this path alone; owner decision 2026-12-26; "The UniFi key from the workstation" below). Never with the breakglass token. Rotating = set the new passphrase on the controller, then `put-guest-wifi`. After a vault wipe (no snapshot restored) the copy is gone and `put-guest-wifi` cannot create it: the owner re-creates it once with their own login, the four fields with the controller's current passphrase, and `put-guest-wifi` keeps it current from then on |
 | `af/estate/llm-router-sessions` | `session_key` | generated 2026-12-18 inside OpenBao (`sys/tools/random`, 32 bytes as 64 hex digits), never on a disk or in a transcript; this seed is its ESCROW (owner decision 2026-12-18), the first write was the live path ([llm-router-session-key.md](llm-router-session-key.md)) | `af/llm-router/claude-sessions` field `session_key`, projected by ESO into Secret `llm-router/llm-router-sessions` key `session-key` for the router (ailab #2437). The estate Job restores only `af/estate/*`: after a wipe, copy it back to the live path (same page). Rotation must change both and re-encrypt the seed in one change |
 
 **Verified-and-REJECTED candidates (2026-09-10, ADR 0021).** Every `*.sops.yaml` in the repo (57
@@ -82,8 +82,8 @@ split-brain this page exists to prevent:
 > **decrypts nothing**, so it is not a DR artifact and must not be treated as one. Before deleting
 > it, establish whether any *retained* snapshot predates a key change and was encrypted to it.
 
-**Access:** **two** policies grant anything under `estate/*`, each deliberately narrow and each
-on a single-field path:
+**Access:** **three** policies grant anything under `estate/*`, each deliberately narrow and each
+on one path:
 - `af-app-dsh` has `read` on `af/data/estate/litellm` (+ its metadata) and nothing else
   (`dsh-provision-job.yaml`, where that grant is pinned into the BASELINE/DESIRED strings so a
   policy rewrite cannot silently drop it).
@@ -91,12 +91,16 @@ on a single-field path:
   metadata (`home-net-unifi-provision-job.yaml`, pinned the same way; owner decision 2026-12-26).
   Its only login is the workstation's, k8s-auth role `home-net-unifi`: see "The UniFi key from
   the workstation" below.
+- `home-net-unifi-guest-wifi` has `read` and `update` on `af/data/estate/unifi-guest-wifi` (four
+  fields, the guest Wi-Fi passphrase's copy) and nothing else: no create, patch, delete, list or
+  metadata (same Job, pinned the same way; owner decision 2026-12-26). It is the only grant under
+  `estate/*` that writes, and the same login as the line above carries it.
 
 Everything else here is root-tokens-only: no dev-worker AppRole and no ESO SecretStore has a
 grant, and the `cred` helper is denied by design. Widening further is a deliberate decision, not
 a default. Since 2026-09-19 a second ESO SecretStore exists (`litellm-store` in ns `ai`, policy
 `af-app-litellm`, `chatgpt-provision-job.yaml`, ADR 0026), and it reads exactly one NON-estate
-path, `af/litellm/chatgpt` — `estate/*` itself still has only the two readers this paragraph names.
+path, `af/litellm/chatgpt` — `estate/*` itself still has only the three grants this paragraph names.
 
 > *Corrected 2026-09-12 — this paragraph previously read "no policy grants `estate/*` to
 > anything", which had been false since before `dsh-provision-job.yaml` landed. It was quoted
@@ -157,8 +161,10 @@ live KV on every run; a key absent from the seed survives. So:
   seed did not restore, so the two must move together. Merge; to make it converge immediately:
   `kubectl --context admin@ai -n openbao delete job openbao-estate-provision` then reconcile the
   `openbao` Kustomization.
-- **After a wipe**: nothing to do — the Job re-seeds the whole subtree (path class in
-  `openbao-recovery.md`); there are no logins against these paths, so nothing needs re-minting.
+- **After a wipe**: nothing to do for the seeded paths — the Job re-seeds every path in its
+  matrix (path class in `openbao-recovery.md`); there are no logins against these paths, so nothing
+  needs re-minting. The unseeded ones are lost: `estate/unifi-guest-wifi` among them, which comes
+  back only as its table row says.
 
 Editing the seeds safely (never through the terminal): from the **main checkout**, current on main —
 a stale `.sops.yaml` is how the 2026-08-31 plaintext near-miss happened —
@@ -200,8 +206,12 @@ with the breakglass token**. What it holds:
 write, no other path, no `sys/`, not even a lookup of its own token. `home-net-unifi-guest-wifi`
 (owner decision 2026-12-26) is `read` and `update` on `af/data/estate/unifi-guest-wifi`, the copy
 of the guest Wi-Fi passphrase: it rewrites that one document and cannot create it or any other,
-patch, delete, destroy, undelete, list or touch its metadata. Its `read` shows nothing new: the
-UniFi key already reads the same passphrase from the controller. Both policies and the k8s-auth
+patch or list, or call the delete, destroy, undelete or metadata endpoints. What it does not stop:
+each update adds a version and KV v2 keeps only `max_versions` of them (OpenBao's documented
+default of 10, as nothing here sets it),
+so updates push the oldest out; and `read` reaches every version still kept, so earlier guest
+passphrases too, besides the current one the UniFi key reads from the controller anyway. Both
+policies and the k8s-auth
 role `home-net-unifi` are owned by `home-net-unifi-provision-job.yaml` (Flux, daily); nobody writes
 them by hand. A policy change lands when that Job next runs (it re-runs once a day, when the
 finished Job is reaped), so `check` fails until then.
@@ -245,7 +255,8 @@ alone, the check stops there and nothing more is sent: such a token might be abl
 to mint children. Then: `af/estate/unifi` readable with the fields `[api_token]`, the key a string
 that is not empty once stripped, as `fetch()` takes it (its length is shown);
 `af/estate/unifi-guest-wifi` readable (its field names shown, and the field `put-guest-wifi` would
-write; its update is not tried, since that would change it); 403 for `estate/proxmox`,
+write; its update is not tried, since that would change it; a 404 only means the document is gone,
+after a wipe, and is reported as such, since a refused read answers 403); 403 for `estate/proxmox`,
 `estate/wifi`, the metadata of both, a list, a check-and-set write to `estate/unifi` (sent only
 once the read has shown the document exists, so it cannot change it),
 `sys/policy`, `sys/auth`, `sys/mounts`, the role and `lookup-self`. Token creation is not tried:
@@ -263,8 +274,8 @@ reports it, and `gateway.py` goes on to the SOPS estate seeds (the offline fallb
    reconcile of the `openbao` Kustomization), and from then on no token minted for it passes
    TokenReview, the 10-minute ones already minted included. A login token already issued lives on
    until its 15 minutes are up: batch tokens cannot be revoked.
-2. To retire the role and policy too, change the Job's script to delete the role, then the
-   policy, and keep it for a run (the workbricks-c1 retirement shape). Deleting the Job's file
+2. To retire the role and policies too, change the Job's script to delete the role, then both
+   policies, and keep it for a run (the workbricks-c1 retirement shape). Deleting the Job's file
    alone undoes nothing in the vault.
 
 The session still holds the cluster-admin kubeconfig, so the breakglass Secret stays within its

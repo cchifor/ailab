@@ -9,9 +9,13 @@
 #                                      (owner decision 2026-12-26: the session that sets the guest Wi-Fi
 #                                      passphrase on the controller keeps this copy current). `update` without
 #                                      `create` rewrites the document that exists and cannot make one; no
-#                                      `patch`, `delete`, `list` or metadata, so no version is deleted, destroyed
-#                                      or listed. `read` exposes nothing new: the UniFi key already reads the same
-#                                      passphrase from the controller.
+#                                      `patch`, no `list`, and none of the delete, destroy, undelete or metadata
+#                                      endpoints. Two limits it does NOT set: each update adds a version, and KV
+#                                      v2 keeps only max_versions of them (OpenBao's documented default is 10;
+#                                      nothing here sets it),
+#                                      so updates push the oldest out; and `read` reaches every version still
+#                                      kept, so earlier guest passphrases too, not only the one the UniFi key
+#                                      reads from the controller anyway.
 #   * k8s-auth role home-net-unifi     ServiceAccount home-net-unifi of namespace openbao-clients only
 #                                      (openbao-clients.yaml), audience openbao-home-net-unifi only, a 15-minute
 #                                      BATCH token (not renewable, cannot make child tokens), no default policy,
@@ -37,7 +41,8 @@
 # write policies or auth roles). `optional: false` so an absent Secret turns this Job red.
 #
 # OWNERSHIP: git owns both policies and the role whole. A hand change to the role is reverted on the next run; a
-# policy that matches no reviewed form is refused before anything is written. Removing this file does not undo its writes.
+# policy that matches no reviewed form is refused before anything is written. Removing this file does not undo its
+# writes.
 # The fastest cut-off needs no vault write: revert openbao-clients.yaml's ServiceAccount; Flux prunes it, and every
 # token minted for it stops passing TokenReview.
 apiVersion: v1
@@ -116,8 +121,9 @@ data:
     guard "$WIFI_POLICY" "$WIFI_BASELINE" "$WIFI_DESIRED"
 
     # ---- 2. The policies: each on one KV v2 data path ----------------------------------------------
-    # The API key: read. The guest Wi-Fi document: read and update, so a check-and-set rewrite of the
-    # document that exists; no create, patch, delete, list or metadata.
+    # The API key: read. The guest Wi-Fi document: read and update. put-guest-wifi rewrites the document
+    # that exists as a check-and-set; the policy does not require one. No create, patch, delete, list or
+    # metadata.
     bao policy write "$POLICY" - <<'EOF'
     path "af/data/estate/unifi" { capabilities = ["read"] }
     EOF

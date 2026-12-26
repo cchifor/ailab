@@ -173,9 +173,17 @@ def request(ip: str, method: str, path: str, token: str | None = None, body=None
         return status, None
 
 
-def _errors(payload) -> str:
+def _errors(payload, hide=()) -> str:
+    """OpenBao's error text on one bounded line. Each value in `hide` is taken out first, as it came and with its
+    whitespace collapsed, BEFORE _scrub() collapses and cuts the text, so no form or prefix of it is left."""
     errors = payload.get("errors") if isinstance(payload, dict) else None
-    return _scrub("; ".join(map(str, errors))) if isinstance(errors, list) and errors else "no error text"
+    if not (isinstance(errors, list) and errors):
+        return "no error text"
+    text = "; ".join(map(str, errors))
+    for value in hide:
+        for form in {value, " ".join(value.split())} - {""}:
+            text = text.replace(form, "<value>")
+    return _scrub(text)
 
 
 def _document(payload):
@@ -256,8 +264,9 @@ def passphrase_field(document: dict, field: str | None = None) -> str:
     PASSPHRASE_NAMES. Errors name fields, never values."""
     names = sorted(document)
     if field is not None:
-        if field not in document:
-            raise UnifiKeyError(f"{WIFI_PATH} has no field {field!r}, and none is created; its fields: {names}")
+        if field not in document:  # the name given is not repeated: a passphrase put there by mistake stays unshown
+            raise UnifiKeyError(f"{WIFI_PATH} has no field of the name given with --field, and none is created; "
+                                f"its fields: {names}")
         return field
     found = [n for n in names if any(p in n.lower() for p in PASSPHRASE_NAMES)]
     if len(found) != 1:
@@ -266,12 +275,17 @@ def passphrase_field(document: dict, field: str | None = None) -> str:
     return found[0]
 
 
-def _guest_document(ip: str, token: str):
-    """(fields, version) of the guest Wi-Fi document."""
+def _guest_document(ip: str, token: str, hide=()):
+    """(fields, version) of the guest Wi-Fi document. A 403 is what the login gets before the provision Job has
+    given the role home-net-unifi-guest-wifi; a 404, that the document is gone (after a vault wipe)."""
     status, payload = request(ip, "GET", WIFI_PATH, token=token)
     document, version = _document(payload), _version(payload)
     if status != 200 or document is None or version is None:
-        raise UnifiKeyError(f"GET {WIFI_PATH} answered {status}: {_errors(payload)}")
+        hint = {403: " (has the provision Job run since home-net-unifi-guest-wifi merged? Until it has, the login "
+                     "carries home-net-unifi-read alone)",
+                404: " (the document is gone, after a vault wipe: the owner re-creates it once with their own "
+                     "login; this login cannot create it)"}.get(status, "")
+        raise UnifiKeyError(f"GET {WIFI_PATH} answered {status}: {_errors(payload, hide)}{hint}")
     return document, version
 
 
@@ -291,7 +305,7 @@ def put_guest_wifi(passphrase: str | None, field: str | None = None, dry_run: bo
             hidden.append(passphrase)
         ip = openbao_ip()
         token = login(ip, mint_jwt())["client_token"]
-        document, version = _guest_document(ip, token)
+        document, version = _guest_document(ip, token, hidden)
         print(f"{WIFI_PATH}: version {version}, fields {sorted(document)}", file=out)
         name = passphrase_field(document, field)
         if isinstance(document[name], str) and document[name]:
@@ -307,11 +321,14 @@ def put_guest_wifi(passphrase: str | None, field: str | None = None, dry_run: bo
         status, payload = request(ip, "POST", WIFI_PATH, token=token,
                                   body={"options": {"cas": version}, "data": wanted})
         data = payload.get("data") if isinstance(payload, dict) else None
-        if status != 200 or not isinstance(data, dict) or data.get("version") != version + 1:
-            hint = " (has the provision Job run since home-net-unifi-guest-wifi merged?)" if status == 403 else ""
+        if status != 200:  # refused: OpenBao wrote nothing
             raise UnifiKeyError(f"POST {WIFI_PATH} as a check-and-set on version {version} answered {status}: "
-                                f"{_errors(payload)}{hint}; nothing was changed")
-        after, after_version = _guest_document(ip, token)
+                                f"{_errors(payload, hidden)}; nothing was changed")
+        if not isinstance(data, dict) or data.get("version") != version + 1:
+            raise UnifiKeyError(f"POST {WIFI_PATH} as a check-and-set on version {version} answered 200 without "
+                                f"version {version + 1}: whether it wrote is not known; run put-guest-wifi --dry-run "
+                                "to see the document's version")
+        after, after_version = _guest_document(ip, token, hidden)
         others = sorted(n for n in wanted if n != name)
         if after_version != version + 1 or after != wanted:
             raise UnifiKeyError(f"{WIFI_PATH} does not read back as written: version {after_version} (wanted "
@@ -320,18 +337,37 @@ def put_guest_wifi(passphrase: str | None, field: str | None = None, dry_run: bo
         print(f"written: version {after_version}; field {name} holds the new passphrase and the other fields "
               f"{others} are unchanged (compared, not shown)", file=out)
         return "written"
-    except UnifiKeyError as e:
+    except UnifiKeyError as e:  # a second pass over the whole text: login and transport errors included
         text = str(e)
         for value in hidden:
-            text = text.replace(value, "<value>")
+            for form in {value, " ".join(value.split())} - {""}:
+                text = text.replace(form, "<value>")
         raise UnifiKeyError(text) from None
 
 
+def _is_terminal(stdin) -> bool:
+    """Whether to prompt: stdin is a terminal, and on Windows a real console. Windows reports isatty() for any
+    character device, the NUL device included, where getpass would wait on the console for ever."""
+    if not stdin.isatty():
+        return False
+    if os.name != "nt":
+        return True
+    try:
+        handle_fd = stdin.fileno()
+        import ctypes
+        import msvcrt
+        mode = ctypes.c_ulong()
+        return bool(ctypes.windll.kernel32.GetConsoleMode(msvcrt.get_osfhandle(handle_fd), ctypes.byref(mode)))
+    except (OSError, ValueError, AttributeError, ImportError):  # io.UnsupportedOperation is both of the first two
+        return False
+
+
 def read_passphrase(stdin=None) -> str:
-    """The passphrase from a prompt that does not echo when stdin is a terminal, else stdin's one line (its line
-    end taken off). Never argv. Anything else, a second line included, fails put_guest_wifi()'s check."""
+    """The passphrase from a prompt that does not echo when stdin is a terminal (a console, on Windows), else
+    stdin's one line (its line end taken off). Never argv. Anything else, a second line or an empty stdin included,
+    fails put_guest_wifi()'s check."""
     stdin = stdin or sys.stdin
-    if stdin.isatty():
+    if _is_terminal(stdin):
         return getpass.getpass("guest Wi-Fi passphrase (not echoed): ")
     text = stdin.read(1024)
     if text.endswith("\n"):
@@ -351,12 +387,18 @@ def _probe(ip: str, token: str, report, out):
            f"GET {SECRET_PATH}: {status}, fields {fields}")
     if document is not None:
         print(f"     {FIELD}: {_shape(document)}", file=out)
-    # The guest Wi-Fi document: readable, its field NAMES shown. Its update is not tried: that would change it.
+    # The guest Wi-Fi document: readable, its field NAMES shown. Its update is not tried: that would change it. A
+    # 404 is a read the policy allowed (a refused one is 403) of a document that is gone, after a vault wipe: the
+    # login is fine, and the runbook says how the document comes back.
     status, payload = request(ip, "GET", WIFI_PATH, token=token)
     wifi = _document(payload)
-    report(status == 200 and wifi is not None and _version(payload) is not None,
-           f"GET {WIFI_PATH}: {status}, fields {sorted(wifi) if wifi is not None else None}")
-    if wifi is not None:
+    if status == 404:
+        report(True, f"GET {WIFI_PATH}: 404, the document is gone (a refused read would be 403)")
+        print("     the owner re-creates it once with their own login, then put-guest-wifi keeps it current", file=out)
+    else:
+        report(status == 200 and wifi is not None and _version(payload) is not None,
+               f"GET {WIFI_PATH}: {status}, fields {sorted(wifi) if wifi is not None else None}")
+    if wifi is not None and status == 200:
         try:
             print(f"     put-guest-wifi writes field {passphrase_field(wifi)}", file=out)
         except UnifiKeyError as e:
@@ -425,9 +467,21 @@ def check(out=None) -> int:
     return 1 if failed else 0
 
 
+class _QuietParser(argparse.ArgumentParser):
+    """The parser for a put-guest-wifi command line: argparse repeats a bad argument in its error, and a passphrase
+    put on the command line by mistake would be printed. This one says only that the arguments are wrong."""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(2, f"{self.prog}: error: these arguments are not valid; they are not repeated here, since a "
+                     "passphrase may be among them. The passphrase comes from stdin or a prompt, never argv.\n")
+
+
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="The UniFi API key through the scoped OpenBao login home-net-unifi.")
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    argv = sys.argv[1:] if argv is None else list(argv)
+    parser = _QuietParser if "put-guest-wifi" in argv else argparse.ArgumentParser  # wherever it is on the line
+    ap = parser(description="The UniFi API key through the scoped OpenBao login home-net-unifi.")
+    sub = ap.add_subparsers(dest="cmd", required=True, parser_class=parser)
     sub.add_parser("check", help="verify the login and the policy; prints names, lengths and statuses only")
     run = sub.add_parser("run", help="run a command with UNIFI_API_KEY set in its environment")
     run.add_argument("command", nargs=argparse.REMAINDER, help="-- CMD [ARGS...]")

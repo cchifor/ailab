@@ -10,7 +10,7 @@
 #          home-net-unifi-guest-wifi alone, not renewable, for home-net-unifi@openbao-clients, and reads the key;
 #        - another ServiceAccount, another namespace, the API server's audience or another OpenBao role's audience:
 #          refused.
-#   3. least privilege of the login's own token: af/data/estate/unifi only; no metadata, no list, no write (a
+#   3. least privilege of the login's own token. On af/data/estate/unifi: read only; no metadata, no list, no write (a
 #      well-formed check-and-set write too: a malformed one fails on its input before the policy is asked), no
 #      delete, no other estate path, no sys/, no token lookup or creation, no raft snapshot; and the capability
 #      query on token creation that `unifi_key.py check` sends instead of a creation is refused (no default policy).
@@ -19,8 +19,9 @@
 #      metadata read, write or delete.
 #   4. a role changed by hand (another ServiceAccount, a namespace selector, another audience, CIDRs, the default
 #      policy, a service token, 4 hours): cleared by the next run.
-#   5. either policy changed by hand (an extra capability, an extra path): refused before anything is rewritten,
-#      the other policy and the role included.
+#   5. the read policy changed by hand: refused, neither it nor the role rewritten. 5b. the guest policy changed by
+#      hand (an extra capability, an extra path, a glob): refused before the read policy or the role is rewritten
+#      (the read policy carries a comment a rewrite would drop).
 #   No value appears in the Job's output.
 # Requires docker.
 set -euo pipefail
