@@ -321,5 +321,31 @@ class SandboxClusterReaderTest(unittest.TestCase):
         self.assertIn("sandbox-runtime-rbac.yaml", kustomization["resources"])
 
 
+class CellFluxUnitTest(unittest.TestCase):
+    """The cell's own Flux unit (clusters/ai/workbricks-c1.yaml), unsuspended by the c1 unsuspend PR: it applies
+    deploy/cells/c1 of cchifor/workbricks main as the reconciler, whose RBAC is the boundary, so its shape is pinned."""
+
+    def setUp(self):
+        docs = [d for d in yaml.safe_load_all((ROOT / "kubernetes/apps/clusters/ai/workbricks-c1.yaml").read_text()) if d]
+        self.source = next(d for d in docs if d["kind"] == "GitRepository")
+        self.unit = next(d for d in docs if d["kind"] == "Kustomization")
+
+    def test_the_unit_runs_unsuspended_from_the_cells_repository(self):
+        spec = self.unit["spec"]
+        self.assertIs(spec["suspend"], False)
+        self.assertEqual(spec["sourceRef"], {"kind": "GitRepository", "name": self.source["metadata"]["name"]})
+        self.assertEqual((self.source["spec"]["url"], self.source["spec"]["ref"]),
+                         ("ssh://git@gitea-ssh.gitea.svc.cluster.local:2222/cchifor/workbricks.git", {"branch": "main"}))
+        self.assertEqual((spec["path"], spec["prune"], spec["wait"]), ("./deploy/cells/c1", True, True))
+
+    def test_the_unit_applies_as_the_reconciler_and_nothing_wider(self):
+        spec = self.unit["spec"]
+        self.assertEqual((self.unit["metadata"]["namespace"], spec["serviceAccountName"]),
+                         (RECONCILER["namespace"], RECONCILER["name"]))
+        for field in ("targetNamespace", "dependsOn", "decryption", "postBuild", "patches", "components",
+                      "kubeConfig", "namePrefix", "nameSuffix"):
+            self.assertNotIn(field, spec, field)
+
+
 if __name__ == "__main__":
     unittest.main()

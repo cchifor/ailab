@@ -2,9 +2,11 @@
 # cchifor/workbricks, path deploy/cells/c1, branch main (every change reaches main only through
 # reviewed, bot-merged PRs there). The cell deploys additively beside the platform.
 #
-# SUSPENDED until deploy/cells/c1 exists: the first stage 2 deployment PR in cchifor/workbricks
-# creates it, and dev-worker-2 says so in its operator-requests.md. Resuming = drop `suspend: true`
-# here, in a reviewed PR, after checking that the path builds.
+# UNSUSPENDED by the c1 unsuspend PR: deploy/cells/c1 exists on main, and that PR merged only after its
+# preconditions held (the edge's cookie hardening, the cell's separate trust-policy Secret and documents
+# volumes, a signed release image pinned by the deploy PR, the image gate and the operator's own checks;
+# docs/runbooks/workbricks-cell.md). Re-suspend (`suspend: true`, a reviewed PR) to stop the cell's
+# reconciles; nothing is pruned while the unit is suspended.
 #
 # THE BOUNDARY IS RBAC, not review alone. The unit impersonates flux-system/workbricks-c1-reconciler
 # (infrastructure/workbricks-c1-operator/reconciler-rbac.yaml), which is bound ONLY in the three cell
@@ -33,7 +35,7 @@ metadata:
   name: workbricks-c1
   namespace: flux-system
 spec:
-  suspend: true # resume when deploy/cells/c1 exists (see the header)
+  suspend: false # see the header
   interval: 10m
   retryInterval: 1m
   timeout: 10m
