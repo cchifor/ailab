@@ -2741,7 +2741,7 @@ specpulse: the process did not end within 20 s and was cut after the server had 
 ## Delete the old restore points
 
 The restore points `/data/.pre-roll-<label>` ("Updating the image") filled the volume `customers`. **The owner has decided on
-2026-12-26 that all but the newest two go**, once the newest is proven to open. That replaces the earlier decision
+2026-12-26 that all but the newest two go**, once both of those are proven to open. That replaces the earlier decision
 that the older ones stay, which an entry above still states. It is for `/data` alone: those on `/control` stay.
 
 **Nobody types a command for it.** A reviewed Job does it, `prune-r1` in `kubernetes/apps/specpulse-hosted/prune/`. Flux applies
@@ -2753,17 +2753,21 @@ is under way or somebody runs a comparison with a restore point.
 
 **Keep it clear of 02:00Z to 03:00Z**: the daily Velero backup starts at 02:00Z, and on a Sunday the weekly at 03:00Z. Merge
 so that it has ended by then. The volume's storage also carries the etcd disks of the control plane, and the operator watches
-the latency of etcd while it runs. It reads about 20 GB: 11 to 30 minutes at the speeds of 2026-12-20.
+the latency of etcd while it runs. It reads about 24 GB: 13 to 36 minutes at the speeds of 2026-12-20.
 
 What it does, in this order:
 
 1. It lists every restore point: its name, and of each file the size and the time (`before`). A file is named for a workspace,
    so the log has `database-1` instead.
 2. It keeps the newest two. The day in the name decides, and between two of one day the time at which the copies were
-   written. Only these two are read by content, for their SHA-256 (`keep`): it is what step 5 compares.
-3. It opens every database of the newest one, read-only and without making a file beside it, and runs `PRAGMA integrity_check`.
-4. It deletes the others, oldest first, one at a time.
-5. It lists what is left. That must be exactly the two, with the sizes, times and digests of step 2 (`after`).
+   written. The log names these two (`will keep`) and the others (`will delete`), with their sizes. **`job.yaml` has the names
+   that were reviewed on the pull request, seven to delete and two to keep. If the names here are not exactly those, or if the
+   Job was given none, it deletes nothing.**
+3. It reads the two by content, for their SHA-256 (`keep`): it is what step 5 compares. It opens every database of both, read-only
+   and without making a file beside it, and runs `PRAGMA integrity_check`.
+4. It deletes the others, oldest first, one at a time. Before each one it compares the two with step 3 again, by names, inodes,
+   sizes and times, and stops if they have changed.
+5. It lists what is left. That must be exactly the two, with the sizes, times and digests of step 3 (`after`).
 
 ```sh
 kubectl --context admin@ai -n specpulse-hosted logs job/prune-r1
@@ -2771,16 +2775,17 @@ kubectl --context admin@ai -n specpulse-hosted logs job/prune-r1
 
 | The last line | What it means | What to do |
 |---|---|---|
-| `PRUNE_OK kept=2 deleted=<n> freed_bytes=<n>` | done. With `deleted=0` there was nothing to do | merge the pull request that takes the Job out |
-| `PRUNE_REFUSED <why>` | **nothing was deleted by this run** | the line has the reason (below). Correct the cause in a reviewed pull request, with the Job as `prune-r2` |
-| `PRUNE_FAILED <step>` | `delete`: a deletion ended with an error. `after`: the two that are left are not what they were, or not alone | take no roll that needs a restore point before it is clear why. The `keep` lines in the log have the digests. If the line names a copy that is never deleted, or a file that is new or not the one that was listed, a person finds out what put it there before `prune-r2`; nobody deletes it |
-| none of these | the Job was cut off: its deadline of three hours, or the node | `prune-r2`: it deletes the rest of a half-deleted one and goes on |
+| `PRUNE_OK kept=2 deleted=<n> freed_bytes=<n>` | done: `deleted` is the number of names it was given | merge the pull request that takes the Job out |
+| `PRUNE_REFUSED <why>` | **nothing was deleted by this run** | the line has the reason (below). Correct the cause in a reviewed pull request, with the Job as `prune-r2`. If the names are not the reviewed ones, **stop**: list the volume again and have the new names reviewed first |
+| `PRUNE_FAILED <step>` | `delete`: a deletion ended with an error, or one of the two that stay had changed. Nothing more was deleted. `after`: the two that are left are not what they were, or not alone | take no roll that needs a restore point before it is clear why. The `keep` lines in the log have the digests. If the line names a copy that is never deleted, or a file that is new or not the one that was listed, a person finds out what put it there before `prune-r2`; nobody deletes it |
+| none of these | the Job was cut off: its deadline of three hours, or the node | `prune-r2`, with the names that are still there: it deletes the rest of a half-deleted one and goes on |
 
-It refuses if there are fewer than two; if the newest does not open, is not whole, is empty or has a log beside it; if one of
-the two holds no database, or the newest lacks one that the other holds; if the names and the times do not give the same two,
-or two have one time; if a name that begins with `.pre-roll-` has another form; and if a restore point is a link, or holds
-anything but files `sp-<32 hex>.db` with their `-wal`, `-shm` and `-journal`, each with one name only. That is all that a
-roll makes. It deletes a file only if it is still the one that it listed.
+It refuses if the names are not the reviewed ones; if there are fewer than two; if one of the two does not open, is not
+whole, is empty, has a log beside it that is not empty, has a log without its database or holds no database, or the newest
+lacks one that the other holds; if the names and the times do not give the same two, or two have one time; if a name that
+begins with `.pre-roll-` has another form; and if a restore point is a link, or holds anything but files `sp-<32 hex>.db`
+with their `-wal`, `-shm` and `-journal`, each with one name only. That is all that a roll makes. It deletes a file only if
+it is still the one that it listed.
 
 **A copy whose name begins with `pre-model-accounts-` is never selected or touched, wherever it lives.** It was saved by
 itself and is never rotated. Beside the restore points or in another directory the Job does not look at it. Inside a restore

@@ -1,9 +1,9 @@
-# Deletes the old restore points on the volume `customers`, all but the newest two, after the newest was opened and is whole.
+# Deletes the old restore points on the volume `customers`, all but the newest two, after both of those were opened.
 # The site stays up: it never opens a restore point. docs/runbooks/specpulse-hosted.md, "Delete the old restore points".
 #
 # No network: the namespace's default deny holds, and nothing here opens a connection. No Secret and no token.
-# A further try is a new name (prune-r2) in a reviewed pull request. No ttlSecondsAfterFinished: Flux would make a deleted Job
-# again, and the log is what is read.
+# A further try is a new name (prune-r2) in a reviewed pull request, with the names that are on the volume then.
+# No ttlSecondsAfterFinished: Flux would make a deleted Job again, and the log is what is read.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -16,8 +16,8 @@ metadata:
     app.kubernetes.io/part-of: specpulse-hosted
 spec:
   backoffLimit: 0 # one try. A run that was cut off is finished by the next one
-  # Of the old restore points no content is read. The two that are kept are read twice, and the newest once more by the check:
-  # about 20 GB. At 31.8 MB/s, the copies of 2026-12-20, that is 11 minutes; at 11.0 MB/s, the slowest step of that day, 30.
+  # Of the old restore points no content is read. The two that are kept are read twice, and once more by the check: about
+  # 24 GB. At 31.8 MB/s, the copies of 2026-12-20, that is 13 minutes; at 11.0 MB/s, the slowest step of that day, 36.
   # Three hours would do for 118 GB, more than the 80Gi volume holds.
   activeDeadlineSeconds: 10800
   template:
@@ -50,7 +50,23 @@ spec:
           # For its Python and SQLite: the site's image of 2026-12-26. It does not follow the site's: another image would make
           # the Job run again. The Job is taken out before the site's next image.
           image: registry.chifor.me/specpulse/specpulse@sha256:b437c5eceaacda2c870e4fb78b5edea057e810d38c38ec002a5aa27a6620a04a
-          command: ["python", "-I", "/opt/prune/prune.py", "/data"]
+          command:
+            - python
+            - -I
+            - /opt/prune/prune.py
+            - /data
+            # The names that were reviewed on the pull request: to delete, then to keep. Any other set is refused.
+            - >-
+              .pre-roll-20261218-ca70b60e
+              .pre-roll-20261219-cfe62ea9
+              .pre-roll-20261220-73d75774
+              .pre-roll-20261220-16e7e3c0
+              .pre-roll-20261223-80bb608e
+              .pre-roll-20261224-534a11a7
+              .pre-roll-20261224-84756564
+            - >-
+              .pre-roll-20261224-2aecf021
+              .pre-roll-20261225-b437c5ec
           terminationMessagePolicy: FallbackToLogsOnError
           securityContext:
             allowPrivilegeEscalation: false

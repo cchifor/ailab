@@ -7,15 +7,20 @@ The newest is the one with the latest day in its name. Two of one day differ in 
 time decides at which their copies were last written; a reader does not change that. Where the names and those times do not
 choose the same two, nothing is deleted.
 
-Only the two that are kept are read by content: the digests show that the deletion changed neither, and the newest is opened.
-Of the old ones the size and the time are enough, and the volume's storage is spared the reading.
+The rule does not decide alone. job.yaml gives the names that were reviewed: those to delete and the two to keep. If the rule
+does not choose exactly these, or if the names are missing, nothing is deleted. So a further run with the same names deletes
+nothing.
+
+Only the two that are kept are read by content: the digests show that the deletion changed neither, and both are opened
+before anything is deleted. Before each deletion they are compared with that reading once more, by names, inodes, sizes and
+times. Of the old ones the size and the time are enough, and the volume's storage is spared the reading.
 
 A copy whose name begins with `pre-model-accounts-` was saved by itself and is never deleted, wherever it lives. This could
 meet one only inside a restore point: outside of those it looks at names alone, and only at those that begin with
 `.pre-roll-`. If a restore point holds one, or a name that is not exactly `sp-<32 hex>.db` with its -wal, -shm and -journal,
 the run is refused by the name, before any file is opened. A roll writes no other name.
 
-A file is deleted, and the newest opened, only as the one that was listed: the same inode, size and time, and no second name.
+A file is deleted or opened only as the one that was listed: the same inode, size and time, and no second name.
 
 The last line is PRUNE_OK, PRUNE_REFUSED <why> (nothing was deleted by this run) or PRUNE_FAILED <step>. The log has the
 directories' names, sizes and times, and the digests of the two that are kept. A file in one is named for a workspace, so the
@@ -130,6 +135,13 @@ def read(root, name, content):
     return found
 
 
+def unchanged(root, points, kept):
+    """What is kept is still what was read and opened. It costs a stat of each file and reads none."""
+    for name in kept:
+        if read(root, name, content=False) != {entry: listed(file) for entry, file in points[name].items()}:
+            raise Refused(f"{name} is not what it was when it was read")
+
+
 def databases(files):
     return [name for name in files if name.endswith(".db")]
 
@@ -171,11 +183,11 @@ def in_order(points):
 
 
 def opens(root, name, files):
-    """The newest one: every database in it is whole. `immutable`: nothing is locked and no -wal or -shm is made beside the
+    """One that is kept: every database in it is whole. `immutable`: nothing is locked and no -wal or -shm is made beside the
     file, so it needs no room and changes nothing. SQLite would not see what a -wal holds then, so there may be none."""
-    number = numbers(files)
-    for entry in databases(files):
-        at = number[entry]
+    for entry, at in numbers(files).items():
+        if entry not in files:
+            raise Refused(f"{name} database-{at} is missing: there is a log and not its database")
         if any(files[entry + rest].size for rest in ("-wal", "-journal") if entry + rest in files):
             raise Refused(f"{name} database-{at} has a log beside it: it was not closed")
         if not files[entry].size:  # to SQLite an empty file is an empty database, and whole
@@ -195,7 +207,10 @@ def opens(root, name, files):
 
 def delete(root, name, files):
     """The files that were listed, one by one, then the directory. Whatever a kill leaves of it is a restore point still, by
-    its name, and an old one: the next run deletes the rest."""
+    its name, and an old one: the next run deletes the rest.
+
+    The limit: a file is compared and then deleted by its name, for Linux has no deletion by inode. Nothing writes in a
+    restore point that was selected. At the worst, a file with a roll's name goes from a restore point that was to go anyway."""
     if not NAME.fullmatch(name):
         raise Failed("delete: this is not a restore point's name")
     place = os.open(name, FOLDER, dir_fd=root)
@@ -214,7 +229,8 @@ def delete(root, name, files):
     os.fsync(root)
 
 
-def prune(data):
+def prune(data, delete_only, keep_only):
+    """Both are the reviewed names, in any order."""
     try:
         root = os.open(data, FOLDER)
     except OSError as error:
@@ -234,15 +250,22 @@ def prune(data):
             raise Refused(f"{len(points)} restore points, wanted {KEEP} or more")
         order = in_order(points)
         kept = order[-KEEP:]
+        for name in kept + order[:-KEEP]:
+            what, files = "keep" if name in kept else "delete", points[name]
+            say(f"will {what} {name} files={len(files)} bytes={sum(file.size for file in files.values())}")
+        if sorted(delete_only) != sorted(order[:-KEEP]) or sorted(keep_only) != sorted(kept):
+            raise Refused("the names to delete and to keep are not the reviewed names")
         for name in kept:
             first, points[name] = points[name], read(root, name, content=True)
             show("keep", name, points[name])
             if {entry: listed(file) for entry, file in points[name].items()} != first:
                 raise Refused(f"{name} was written to while it was read")
-        opens(data, kept[-1], points[kept[-1]])
+        for name in kept:
+            opens(data, name, points[name])
         if len(order) == KEEP:
             say("nothing to delete")
         for name in order[:-KEEP]:
+            unchanged(root, points, kept)
             step = "delete"
             delete(root, name, points[name])
             size = sum(file.size for file in points[name].values())
@@ -275,9 +298,11 @@ def prune(data):
 
 
 def main(argv):
-    data = argv[0] if argv else "/data"
     try:
-        say(prune(data))
+        if len(argv) != 3:
+            raise Refused("the reviewed names are missing")
+        data, delete_only, keep_only = argv
+        say(prune(data, delete_only.split(), keep_only.split()))
     except Refused as why:
         say(f"PRUNE_REFUSED {why}")
         return 1

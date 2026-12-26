@@ -24,6 +24,10 @@ REPO = pathlib.Path(__file__).resolve().parents[2]
 PRUNE = REPO / "kubernetes/apps/specpulse-hosted/prune"
 FLUX = REPO / "kubernetes/apps/clusters/ai/specpulse-hosted-prune.yaml"
 IMAGE = "registry.chifor.me/specpulse/specpulse@sha256:b437c5eceaacda2c870e4fb78b5edea057e810d38c38ec002a5aa27a6620a04a"
+# The names that were reviewed, from the listing on the pull request, oldest first. job.yaml has the same.
+DELETE = """.pre-roll-20261218-ca70b60e .pre-roll-20261219-cfe62ea9 .pre-roll-20261220-73d75774 .pre-roll-20261220-16e7e3c0
+            .pre-roll-20261223-80bb608e .pre-roll-20261224-534a11a7 .pre-roll-20261224-84756564""".split()
+KEEP = ".pre-roll-20261224-2aecf021 .pre-roll-20261225-b437c5ec".split()
 APP = REPO / "kubernetes/apps/specpulse-hosted/app/deployment.yaml"
 spec = importlib.util.spec_from_file_location("hosted_prune", PRUNE / "prune.py")
 prune = importlib.util.module_from_spec(spec)
@@ -83,21 +87,27 @@ class Script(unittest.TestCase):
     def there(self):
         return sorted(path.name for path in self.data.glob(".pre-roll-*"))
 
-    def run_it(self):
+    def reviewed(self):
+        """What the Job is given: the names, as they are on the volume when the pull request is reviewed."""
+        there = self.there()
+        return [" ".join(name for name in names if name in there) for names in (POINTS[:3], POINTS[3:])]
+
+    def run_it(self, reviewed=None):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            code = prune.main([str(self.data)])
+            code = prune.main([str(self.data), *(self.reviewed() if reviewed is None else reviewed)])
         text = out.getvalue()
         self.assertNotRegex(text, r"sp-[0-9a-f]|row [0-9]")  # no name of a workspace, no row
         self.assertEqual(len(re.findall(r"^PRUNE_", text, re.M)), 1)
         return code, text.splitlines()
 
-    def refused(self, why):
+    def refused(self, why, reviewed=None):
         before = self.tree()
-        code, lines = self.run_it()
+        code, lines = self.run_it(reviewed)
         self.assertEqual(code, 1, lines[-1])
         self.assertTrue(lines[-1].startswith("PRUNE_REFUSED ") and why in lines[-1], lines[-1])
         self.assertEqual(self.tree(), before, "a refusal changed something")
+        return lines
 
     def test_all_but_the_newest_two_go_oldest_first(self):
         self.points()
@@ -110,7 +120,7 @@ class Script(unittest.TestCase):
         self.assertEqual(self.tree(), {path: what for path, what in before.items() if path.split("/")[0] not in POINTS[:3]})
         self.assertEqual([line.split()[1] for line in lines if line.startswith("deleted ")], POINTS[:3])
         self.assertEqual([line for line in lines if line.startswith("opens ")],
-                         [f"opens {POINTS[-1]} database-{n} integrity_check=ok" for n in (1, 2)])  # fmt: skip
+                         [f"opens {name} database-{n} integrity_check=ok" for name in POINTS[3:] for n in (1, 2)])  # fmt: skip
         told = {when: [line.split(" ", 1)[1] for line in lines if line.startswith(when + " ")] for when in ("before", "keep", "after")}
         self.assertEqual(len(told["before"]), 5 * 3)
         self.assertNotIn("sha256", "".join(told["before"]))
@@ -124,6 +134,74 @@ class Script(unittest.TestCase):
             self.assertEqual(len(shown), 2 if name in POINTS[3:] else 0)
         first_deletion = next(at for at, line in enumerate(lines) if line.startswith("deleted "))
         self.assertLess(max(at for at, line in enumerate(lines) if line.startswith(("before ", "keep ", "opens "))), first_deletion)
+
+    def test_the_log_names_what_goes_and_what_stays_before_the_first_unlink(self):
+        self.points()
+        sizes = {name: sum(f.stat().st_size for f in (self.data / name).iterdir()) for name in POINTS}
+        out, seen, real = io.StringIO(), [], os.unlink
+
+        def then(*args, **kwargs):
+            seen.append(out.getvalue())
+            real(*args, **kwargs)
+
+        with mock.patch.object(prune.os, "unlink", then), contextlib.redirect_stdout(out):
+            self.assertEqual(prune.main([str(self.data), *self.reviewed()]), 0)
+        self.assertEqual([line for line in seen[0].splitlines() if line.startswith("will ")],
+                         [f"will keep {name} files=2 bytes={sizes[name]}" for name in POINTS[3:]]
+                         + [f"will delete {name} files=2 bytes={sizes[name]}" for name in POINTS[:3]])  # fmt: skip
+        self.assertEqual(out.getvalue().count("will "), 5)
+
+    def test_other_names_than_the_reviewed_ones_delete_nothing(self):
+        old, kept = POINTS[:3], POINTS[3:]
+        for what, delete, keep in (
+            ("one more on the volume", old[1:], kept), ("one more, kept in the review", old[1:], [old[0], *kept]),
+            ("one fewer on the volume", [*old, ".pre-roll-20260102-99999999"], kept),
+            ("another one to delete", [*old[:2], ".pre-roll-20260102-99999999"], kept),
+            ("another one to keep", old, [kept[0], ".pre-roll-20260103-99999999"]), ("one fewer to keep", old, kept[1:]),
+            ("one of each changed over", [*old[:2], kept[0]], [old[2], kept[1]]), ("the two lists changed over", kept, old),
+            ("a name twice", [*old, old[0]], kept), ("no names", [], []), ("nothing to delete", [], kept),
+            ("a name with a path", [f"./{old[0]}", *old[1:]], kept),
+        ):  # fmt: skip
+            with self.subTest(what):
+                self.setUp()
+                self.points()
+                lines = self.refused("are not the reviewed names", (" ".join(delete), " ".join(keep)))
+                self.assertEqual([line.split()[1:3] for line in lines if line.startswith("will ")],
+                                 [["keep", name] for name in kept] + [["delete", name] for name in old])  # fmt: skip
+
+    def test_a_roll_since_the_review_deletes_nothing(self):
+        self.points()
+        reviewed = self.reviewed()
+        self.point(".pre-roll-20260104-44444444", 90, (ONE, TWO))
+        self.refused("are not the reviewed names", reviewed)
+
+    def test_a_second_run_with_the_same_names_deletes_nothing(self):
+        self.points()
+        reviewed = self.reviewed()
+        self.assertEqual(self.run_it(reviewed)[0], 0)
+        self.refused("are not the reviewed names", reviewed)
+
+    def test_the_order_of_the_reviewed_names_does_not_matter(self):
+        self.points()
+        self.assertEqual(self.run_it((" ".join(POINTS[2::-1]), "  ".join(POINTS[:2:-1]) + "\n"))[0], 0)
+        self.assertEqual(self.there(), sorted(POINTS[3:]))
+
+    def test_without_the_reviewed_names_nothing_is_done(self):
+        self.points()
+        for reviewed in ((), (" ".join(POINTS[:3]),), (*self.reviewed(), "x")):
+            self.assertEqual(self.refused("are missing", reviewed)[:-1], [])
+
+    def test_the_jobs_own_names_on_a_volume_as_it_was_listed(self):
+        [box] = job()["spec"]["template"]["spec"]["containers"]
+        for hours, name in enumerate(DELETE + KEEP):
+            self.point(name, hours)
+            (self.data / name / (ONE + "-wal")).write_bytes(b"")
+            (self.data / name / (ONE + "-shm")).write_bytes(bytes(32768))
+        self.saved(self.data / "backups")
+        code, lines = self.run_it(box["command"][4:])
+        self.assertEqual((code, lines[-1].split()[:3]), (0, ["PRUNE_OK", "kept=2", "deleted=7"]))
+        self.assertEqual([line.split()[1] for line in lines if line.startswith("deleted ")], DELETE)
+        self.assertEqual(self.there(), sorted(KEEP))
 
     def test_a_second_run_and_two_points_change_nothing(self):
         self.points()
@@ -199,6 +277,93 @@ class Script(unittest.TestCase):
         self.points()
         (self.data / POINTS[3] / TWO).unlink()  # a workspace that is new since then
         self.assertEqual(self.run_it()[0], 0)
+
+    def test_the_other_one_that_is_kept_has_to_open_too(self):
+        self.points()
+        file = self.data / POINTS[3] / TWO
+        whole = file.read_bytes()
+        for what, why in ((b"", "database-2 is empty"), (whole[:len(whole) // 2], "database-2"), (b"no database" * 999, "does not open"),
+                          (whole.replace(b"row 9 ", b"row X ", 1), "fails its integrity check")):  # fmt: skip
+            with self.subTest(why):
+                file.write_bytes(what)
+                self.when(POINTS[3], 49)
+                self.refused(why)
+                self.refused(POINTS[3])
+        file.write_bytes(whole)
+        self.when(POINTS[3], 49)
+        self.assertEqual(self.run_it()[0], 0)
+
+    def test_a_log_in_one_that_is_kept_is_judged_without_its_database_too(self):
+        for at in (3, 4):
+            for name, what, why in ((NEW + "-wal", b"x", "a log and not its database"), (NEW + "-journal", b"", "a log and not its database"),
+                                    (NEW + "-shm", b"", "a log and not its database"), (ONE + "-wal", b"x", "has a log beside it"),
+                                    (TWO + "-journal", b"x", "has a log beside it")):  # fmt: skip
+                with self.subTest(name, at=at, size=len(what)):
+                    self.setUp()
+                    self.points()
+                    (self.data / POINTS[at] / name).write_bytes(what)
+                    self.refused(why)
+
+    def changes(self, at):
+        """What can happen to a restore point that is kept while the run goes on."""
+        place = self.data / POINTS[at]
+        return {"a database is gone": (place / TWO).unlink, "it is written to": lambda: (place / TWO).write_bytes(b"other"),
+                "a file is new": lambda: (place / NEW).write_bytes(b"new"),
+                "it is gone": lambda: place.rename(self.data / "workspaces/aside")}  # fmt: skip
+
+    def test_nothing_is_deleted_if_one_that_is_kept_changes_while_they_are_opened(self):
+        for at in (3, 4):
+            for what in self.changes(at):
+                with self.subTest(what, at=at):
+                    self.setUp()
+                    self.points()
+                    real = prune.opens
+
+                    def then(root, name, files):
+                        real(root, name, files)
+                        if name == POINTS[4]:
+                            self.changes(at)[what]()
+
+                    with mock.patch.object(prune, "opens", then):
+                        code, lines = self.run_it()
+                    self.assertEqual((code, lines[-1].split()[0]), (1, "PRUNE_REFUSED"), lines[-1])
+                    self.assertTrue(set(POINTS[:3]) <= set(self.there()))
+
+    def test_no_further_one_is_deleted_if_one_that_is_kept_changes_between_two_deletions(self):
+        for at in (3, 4):
+            for what in self.changes(at):
+                with self.subTest(what, at=at):
+                    self.setUp()
+                    self.points()
+                    real = prune.delete
+
+                    def then(root, name, files):
+                        real(root, name, files)
+                        if name == POINTS[0]:
+                            self.changes(at)[what]()
+
+                    with mock.patch.object(prune, "delete", then):
+                        code, lines = self.run_it()
+                    self.assertEqual((code, lines[-1].split(":")[0]), (2, "PRUNE_FAILED delete"), lines[-1])
+                    self.assertTrue(set(POINTS[1:3]) <= set(self.there()))
+
+    def test_a_swap_directly_before_a_database_is_opened_deletes_nothing(self):
+        """After the comparison, where only the reading before the first deletion can see it."""
+        for what in self.swaps(self.data):
+            with self.subTest(what):
+                self.setUp()
+                self.points()
+                real, done = sqlite3.connect, []
+
+                def then(*args, **kwargs):
+                    done or self.swaps(self.data / POINTS[3] / ONE)[what]()
+                    done.append(args)
+                    return real(*args, **kwargs)
+
+                with mock.patch.object(prune.sqlite3, "connect", then):
+                    code, lines = self.run_it()
+                self.assertEqual((code, lines[-1].split()[0]), (1, "PRUNE_REFUSED"), lines[-1])
+                self.assertEqual(self.there(), sorted(POINTS))
 
     def test_only_the_two_that_are_kept_are_read_by_content(self):
         self.points()
@@ -361,7 +526,8 @@ class Script(unittest.TestCase):
 
         def then(*args):
             real(*args)
-            os.rename(file, self.data / POINTS[1] / SAVED)
+            if args[1] == POINTS[-1]:  # the last one that is opened
+                os.rename(file, self.data / POINTS[1] / SAVED)
 
         with mock.patch.object(prune, "opens", then):
             code, lines = self.untouched(self.run_it)
@@ -434,8 +600,9 @@ class Script(unittest.TestCase):
 
                 def then(*args):
                     real(*args)
-                    self.swaps(file)[what]()
-                    seen.append(os.lstat(file))
+                    if args[1] == POINTS[-1]:
+                        self.swaps(file)[what]()
+                        seen.append(os.lstat(file))
 
                 with mock.patch.object(prune, "opens", then):
                     code, lines = self.run_it()
@@ -451,6 +618,8 @@ class Script(unittest.TestCase):
                 real = prune.opens
 
                 def then(*args):
+                    if args[1] != POINTS[-1]:
+                        return real(*args)
                     self.swaps(self.data / POINTS[-1] / ONE)[what]()
                     with mock.patch.object(prune.sqlite3, "connect", side_effect=AssertionError("it opened the file")):
                         real(*args)
@@ -543,7 +712,7 @@ class Script(unittest.TestCase):
 
                 with mock.patch.object(prune.os, "unlink", then(os.unlink)), mock.patch.object(prune.os, "rmdir", then(os.rmdir)):
                     with self.assertRaises(Killed), contextlib.redirect_stdout(io.StringIO()):
-                        prune.main([str(self.data)])
+                        prune.main([str(self.data), *self.reviewed()])
                 code, lines = self.run_it()
                 self.assertEqual((code, lines[-1].split()[0]), (0, "PRUNE_OK"), lines[-1])
                 self.assertEqual(self.tree(), kept)
@@ -601,8 +770,8 @@ class Script(unittest.TestCase):
             path.chmod(0o500)
             self.addCleanup(path.chmod, 0o700)
         [box] = job()["spec"]["template"]["spec"]["containers"]
-        command = [{"python": sys.executable, "/opt/prune/prune.py": str(PRUNE / "prune.py"), "/data": str(self.data)}.get(word, word)
-                   for word in box["command"]]  # fmt: skip
+        command = [{"python": sys.executable, "/opt/prune/prune.py": str(PRUNE / "prune.py"), "/data": str(self.data),
+                    " ".join(DELETE): "", " ".join(KEEP): " ".join(POINTS[3:])}.get(word, word) for word in box["command"]]  # fmt: skip
         done = subprocess.run(command, capture_output=True, text=True, env={})
         self.assertEqual((done.returncode, done.stderr), (0, ""))
         self.assertEqual(done.stdout.splitlines()[-1], "PRUNE_OK kept=2 deleted=0 freed_bytes=0")
@@ -652,7 +821,7 @@ def problems(doc):
     box = pod["containers"][0]
     want(box["image"], IMAGE, "another image makes the Job run again. Do not change it with the site's: #2737 takes the Job out "
                               "before the next image")  # fmt: skip
-    want(box["command"], ["python", "-I", "/opt/prune/prune.py", "/data"], "command")
+    want(box["command"], ["python", "-I", "/opt/prune/prune.py", "/data", " ".join(DELETE), " ".join(KEEP)], "the reviewed names")
     want({"env", "envFrom", "args"} & set(box), set(), "an environment or arguments")
     want(box["securityContext"], RESTRICTED, "the container's security")
     want(set(box["resources"]), {"requests", "limits"}, "resources")
@@ -678,6 +847,8 @@ class Manifest(unittest.TestCase):
             "a token": lambda doc: pod(doc).update(automountServiceAccountToken=True),
             "another image": lambda doc: pod(doc)["containers"][0].update(image="python:3.13"),
             "the site's next image": lambda doc: pod(doc)["containers"][0].update(image=IMAGE[:-1] + "b"),
+            "another name": lambda doc: pod(doc)["containers"][0]["command"].__setitem__(4, " ".join(DELETE[1:])),
+            "no names": lambda doc: pod(doc)["containers"][0].update(command=pod(doc)["containers"][0]["command"][:4]),
             "a Secret": lambda doc: pod(doc)["volumes"].append({"name": "x", "secret": {"secretName": "y"}}),
             "the registry's volume": lambda doc: pod(doc)["volumes"][1]["persistentVolumeClaim"].update(claimName="control"),
             "root": lambda doc: pod(doc)["containers"][0]["securityContext"].update(runAsUser=0),
