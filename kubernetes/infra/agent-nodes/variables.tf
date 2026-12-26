@@ -71,7 +71,9 @@ variable "relay_worker_talos_version" {
     extension carries it. So relay-worker-1 moves to v1.15.0 alone (scripts/talos-upgrade-node.sh,
     v1.14.2 -> v1.14.9 -> v1.15.0), while the CPs and agent-node-1..3 stay on talos_version.
     Set it to the target only after that node's upgrade has passed its gates, in the same PR that
-    records the upgrade. Until then it is what the node runs, v1.14.2. The two re-converge in the
+    records the upgrade. For the v1.15.0 move that is the lift PR (ailab#2700: after gates 1-6, before
+    gate 7), a bump in code only; staging the image and the tofu apply follow later, from a host with
+    sound memory. Until then it is what the node runs, v1.14.2. The two re-converge in the
     cluster-wide 1.15 move.
   EOT
   type        = string
