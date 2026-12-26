@@ -21,7 +21,7 @@ import json
 import re
 import unittest
 
-from test_registry_zot_retention import _load_defaults, _render_config
+from test_registry_zot_retention import _first_retention_policy, _load_defaults, _render_config
 
 #: Namespaces CI/agents PUSH to registry.chifor.me (checked against the live store 2026-09-26).
 #: None may ever be eligible for docker.io on-demand sync.
@@ -149,6 +149,17 @@ class RegistryZotSyncAllowlistTest(unittest.TestCase):
 
     def test_cloudnative_pg_is_not_a_local_namespace(self):
         self.assertNotIn("cloudnative-pg", LOCAL_NAMESPACES)
+
+    def test_every_ghcr_repository_keeps_its_untagged_manifests(self):
+        """The ghcr.io repositories are pulled by digest alone, so their manifests carry no tag. The first retention
+        policy that matches each must keep untagged manifests and every tag, or GC drops a pinned digest that zot cannot
+        sync again by digest."""
+        policies = self.parsed["storage"]["retention"]["policies"]
+        ghcr, = (r for r in self.parsed["extensions"]["sync"]["registries"] if r["urls"] == ["https://ghcr.io"])
+        for repo in (c["prefix"] for c in ghcr["content"]):
+            policy = _first_retention_policy(policies, repo)
+            self.assertIs(policy["deleteUntagged"], False, repo)
+            self.assertEqual(policy["keepTags"], [{"patterns": [".*"]}], repo)
 
     def test_the_ghcr_entry_restarts_zot_and_the_runbook_says_so(self):
         """A sync entry is not reload-safe: the helper classes adding the ghcr.io one as a restart (a registry outage),

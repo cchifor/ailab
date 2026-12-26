@@ -80,9 +80,13 @@ is what shows that it has.
 (`registry.chifor.me/rustfs/rustfs`, under the docker.io sync allowlist's `rustfs/**`) and CloudNativePG: the database
 (`cloudnative-pg/postgresql`) and the pooler (`cloudnative-pg/pgbouncer`). The two CloudNativePG names are in zot's
 one `ghcr.io` sync entry (`ansible/roles/registry_zot`), which a `just registry` run applies with a zot
-restart (see condition 3 below). The allowlist takes a digest only once that digest answers 200 through the mirror:
-`curl -sSI -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json'
-https://registry.chifor.me/v2/<repository>/manifests/sha256:<hex>`.
+restart (see condition 3 below). The allowlist takes a digest only once that digest answers 200 through the mirror.
+Check it with a GET, which starts zot's on-demand sync of a digest it has never served (a GET is also what refreshes the
+digest's last-pull time): `curl -sS -o /dev/null -w '%{http_code}\n' -H 'Accept: application/vnd.oci.image.index.v1+json,
+application/vnd.oci.image.manifest.v1+json' https://registry.chifor.me/v2/<repository>/manifests/sha256:<hex>`. The
+digest to check and to allowlist is the one the cell's manifest names, the multi-platform index, never a per-platform
+manifest. These repositories fall under the retention catch-all, which keeps untagged manifests, so a digest pulled
+without a tag is not collected.
 
 **workbricks-release not Ready: check the dependencies and the three Jobs' RESULT first.** `workbricks-release` depends
 on `workbricks-c1-images` (so on `platform-kyverno`) and on `workbricks-c1-operator`, and while one of them is broken Flux
