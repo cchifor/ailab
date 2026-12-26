@@ -15,6 +15,7 @@ spec:
   timeout: 5m
   dependsOn:
     - name: specpulse-hosted-app
+    - name: specpulse-hosted-move-copy # and none before the copy off the volume is Completed
   sourceRef:
     kind: GitRepository
     name: flux-system
@@ -23,3 +24,28 @@ spec:
   # No waiting for the Jobs: a failed or a long one must not keep the next reviewed step, or the way back, from being
   # applied. The Job's own state and the last line of its log say how it ended. Nothing depends on this Kustomization.
   wait: false
+---
+# The copy off the volume. Flux knows no phase of a Velero Backup by itself, so the check is here: Ready for `Completed`
+# alone. `PartiallyFailed` is no copy: a volume or the hook has failed. While it is not Ready, the first Kustomization of
+# this file applies nothing. It looks for five minutes and again a minute later, for as long as the backup runs. The way
+# back and the resume take it away, or Flux would make the Backup again when it has expired; the Backup itself stays until then.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: specpulse-hosted-move-copy
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 1m
+  timeout: 5m
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  path: ./kubernetes/apps/specpulse-hosted-move/copy
+  prune: true
+  wait: true
+  healthCheckExprs:
+    - apiVersion: velero.io/v1
+      kind: Backup
+      current: status.phase == 'Completed'
+      failed: status.phase in ['Failed', 'PartiallyFailed', 'FailedValidation']
