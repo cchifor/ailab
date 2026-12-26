@@ -1,0 +1,68 @@
+# The agent VNets of the Relay agent VMs: one Proxmox SDN Simple zone, one VNet and one /24 per Proxmox host.
+# Stage S20b of the VM-per-agent provider plan (relay repository, docs/plans/2026-12-25-vm-provider/plan.md,
+# section A5 "Network and egress"). Runbook: docs/runbooks/relay-agent-sdn.md.
+#
+# This file is data, and the ONE list of agent subnets. Its readers:
+#   - S20b  kubernetes/infra/relay-agent-sdn   reads it with yamldecode(); creates what `apply: true` rows name
+#   - S20c  ansible/relay-agent-host.yml       the ONE interface dnsmasq serves on each host, and its addresses
+#   - S20e  the host outer filter              `python scripts/relay_agent_sdn.py subnets --complete` prints the list
+#   - S20a  kubernetes/infra/relay-agent-identity/agent-pins.yaml    its vnet-gateway rows take their address from `gateway` here
+#   - S19/D12 the provider token's ACL         SDN.Use on /sdn/zones/<zone>/<vnet> (the module prints the paths)
+#
+# THE VALUES ARE ALLOCATED IN docs/network-plan.md, the address registry, in the same pull request ("Relay agent
+# VNets"); scripts/tests/test_relay_agent_network.py fails when the two disagree, or when a /24 overlaps the LAN,
+# a UniFi VLAN, a storage link, a Docker pool, or the pod or service CIDR as this repository records them. Three
+# rows, because the outer table is one file for the three hosts; only ai-node3 gets a VNet in the first version
+# (owner decision D21), so its /24 is the ALLOCATED one and the other two are RESERVED. The number in a zone's or
+# VNet's name is the host's; the third octet of its /24 is the order of allocation (ai-node3 is 10.66.1.0/24).
+#
+# WHAT NO FILE HERE CAN KNOW, the corosync ring networks and every address and route the hosts carry today, is
+# read on the hosts by the owner bootstrap's preflight, which refuses an overlap before any Proxmox token exists.
+#
+# Rules, enforced by scripts/relay_agent_sdn.py and scripts/tests/test_relay_agent_sdn.py (CI: script-tests):
+#   - one row per Proxmox host of inventory/hosts.yml (pve_nodes), and no other key;
+#   - `zone` and `vnet`: `^[a-z][a-z0-9]{0,7}$` (Proxmox allows 8 characters). No two hosts share a zone or a VNet: a zone's `nodes` is the only thing that keeps a VNet off the
+#     other hosts (runbook, "One zone per host");
+#   - `cidr`: an IPv4 /24 inside RFC 1918, written as its network address. It overlaps none of: the plan's
+#     avoid list (DENIED_NETWORKS and S21A_LINK_NETWORKS in scripts/edge/agent_pins.py), or another host's
+#     /24;
+#   - `gateway`: a host address of the /24. The host carries it on the VNet bridge; dnsmasq answers DNS on it;
+#   - `dhcp_start`..`dhcp_end`: inside the /24, in order, and not holding the gateway. One address for every VMID of
+#     kubernetes/infra/relay-agent-identity/identity.yaml: the n-th VMID always has the n-th address. Proxmox does not
+#     read the two values; the host's own DHCP service does (S20c);
+#   - no IPv6 value anywhere. The S20c check fails on an IPv6 range, and plan A5 drops IPv6 on these VNets;
+#   - `apply: true` needs every other value of that row set. `apply` is how "one host first" is written: the
+#     first pull request sets it on ONE host. A row with `apply: false` creates nothing.
+#
+# `relay_agent_sdn.py check` accepts nulls. `check --complete` refuses a null on any row.
+#
+# `apply: true` ON ai-node3 IS NOT SET YET, on purpose. An SDN apply reloads networking on every Proxmox host, so
+# the row is refused (scripts/tests/test_relay_agent_sdn_guard.py) until the SDN guard is `present` on all three
+# hosts and the outer table on ai-node3. One pull request flips those switches in ansible/host_vars and this one.
+version: 1
+
+hosts:
+  ai-node1:
+    apply: false
+    zone: agentz1
+    vnet: agentv1
+    cidr: 10.66.2.0/24
+    gateway: 10.66.2.1
+    dhcp_start: 10.66.2.100
+    dhcp_end: 10.66.2.220
+  ai-node2:
+    apply: false
+    zone: agentz2
+    vnet: agentv2
+    cidr: 10.66.3.0/24
+    gateway: 10.66.3.1
+    dhcp_start: 10.66.3.100
+    dhcp_end: 10.66.3.220
+  ai-node3:
+    apply: false
+    zone: agentz3
+    vnet: agentv3
+    cidr: 10.66.1.0/24
+    gateway: 10.66.1.1
+    dhcp_start: 10.66.1.100
+    dhcp_end: 10.66.1.220

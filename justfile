@@ -72,6 +72,14 @@ nfs-disk-gate *args:
 storage-link-watch *args:
     cd {{ansible_dir}} && ansible-playbook site.yml --tags storage_link_watch {{args}}
 
+# DRAFT, READ-ONLY: the offline checks of the firewall-as-code module (relay VM provider plan S21b). Reads
+# files; no credential, no API, no `tofu init`, no plan (docs/runbooks/relay-agent-vm-firewall.md).
+relay-agent-firewall-check:
+    python scripts/edge/agent_pins.py check
+    python scripts/relay_agent_firewall.py check
+    python -m unittest scripts.tests.test_relay_agent_firewall
+    tofu -chdir=kubernetes/infra/relay-agent-firewall fmt -check -diff
+
 # Ansible: start onboot LXCs whose NFS bind-mount source was late at boot (power-cut race with the QNAP)
 autostart:
     cd {{ansible_dir}} && ansible-playbook site.yml --tags autostart
@@ -328,7 +336,7 @@ edge-smoke *args:
 
 # The renderer's and the reconciler's unit tests, and the docker runtime fixture (the pinned Caddy).
 edge-test:
-    python -m unittest scripts.tests.test_edge_render scripts.tests.test_edge_gateway scripts.tests.test_estate_provision_matrix scripts.tests.test_edge_audit_callers
+    python -m unittest scripts.tests.test_edge_render scripts.tests.test_edge_gateway scripts.tests.test_estate_provision_matrix scripts.tests.test_edge_audit_callers scripts.tests.test_agent_pins
     python scripts/tests/edge_runtime.py
 
 # The home gateway (UniFi) half: kubernetes/edge/gateway.yaml + the lan_dns hosts. `plan` prints the

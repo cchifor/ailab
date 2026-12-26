@@ -170,6 +170,58 @@ qm agent <vmid> network-get-interfaces # what the guest is using right now
 grep -rn ip= ../cloudlab/kubernetes/infra/*/variables.tf ../cloudlab/inventory/hosts.yml
 ```
 
+## Relay agent VNets (Proxmox SDN) — `10.66.1.0/24`, `10.66.2.0/24`, `10.66.3.0/24`
+
+**`10.66.1.0/24` is ALLOCATED to `ai-node3` (2026-12-25); `10.66.2.0/24` and `10.66.3.0/24` are RESERVED. Nothing
+is applied yet.** One Proxmox SDN Simple zone, one VNet and one `/24` per Proxmox host, for the Relay agent VMs
+(relay #1051; `docs/runbooks/relay-agent-sdn.md`). Only `ai-node3` gets its VNet in the first version (owner
+decision D21); the other two are reserved now because the hosts' outer firewall table is one file that names all
+three. The number in a zone's or VNet's name is the host's; the third octet of the `/24` is not.
+Each `/24` exists only on its host: the host is the gateway, serves DHCP and DNS on
+the gateway address (its own service with dnsmasq, on the VNet interface only, never on `vmbr0`; every VMID has
+one fixed address of the range) and rewrites agent traffic
+to its own LAN address on the way out (SNAT). These networks never appear on the LAN, take no LAN
+address and need no change on the UXG or a switch. Agents on a host reach the edge as that host's LAN
+address (`.2`, `.3` or `.4`).
+
+The machine-readable copy is `kubernetes/infra/relay-agent-sdn/vnets.yaml`, and every reader takes the
+values from there. Change both in one pull request; `scripts/tests/test_relay_agent_network.py` fails if
+a row here disagrees with that file, or if that file marks a host `apply` whose row here is not `ALLOCATED`.
+
+| Network | Purpose | Zone / VNet (bridge on the host) | Gateway | DHCP range | State |
+|---|---|---|---|---|---|
+| `10.66.1.0/24` | Relay agent VNet on `ai-node3` | `agentz3` / `agentv3` | `10.66.1.1` | `10.66.1.100`–`10.66.1.220` | ALLOCATED 2026-12-25 for R0, not applied |
+| `10.66.2.0/24` | Relay agent VNet on `ai-node1` | `agentz1` / `agentv1` | `10.66.2.1` | `10.66.2.100`–`10.66.2.220` | reserved, not applied |
+| `10.66.3.0/24` | Relay agent VNet on `ai-node2` | `agentz2` / `agentv2` | `10.66.3.1` | `10.66.3.100`–`10.66.3.220` | reserved, not applied |
+
+**These VMIDs are RESERVED for them, on every node: `9100`–`9199` (agent VMs), `9200`–`9219` (image build and test
+VMs) and `9300` (the template).** Relay's provider gives them out itself and takes a guest it finds there for its
+own, so nothing else may use one: no OpenTofu module, no playbook, nobody in the UI. The UI proposes
+`100`–`3999` once the owner bootstrap has set the cluster's next-id range. The numbers come from
+`kubernetes/infra/relay-agent-identity/identity.yaml`; `scripts/tests/test_relay_agent_identity.py` fails when another
+file of this repository writes one of them as a VMID.
+
+**The check behind the allocation: `10.66.0.0/16` is used nowhere.** Done by the estate operator on 2026-12-25,
+read-only, before the row was written:
+
+| Where | Result |
+|---|---|
+| UniFi, a full controller snapshot of 2026-12-25 | networks: all inside `192.168.0.0/16`; static routes: none; VPN networks: none; Teleport and Site Magic: off. The only `10.x` value is `10.0.0.0/8` in the built-in guest and hotspot deny rules: a match, not an address in use |
+| Both repositories, `ailab` (`main`) and `cloudlab` | no `10.66.` anywhere |
+| All seven Proxmox hosts (`ai-node1`–`3`, `cloud1`–`3`, `pve` at `.185`): live addresses and routes | none, and no SDN configuration under `/etc/pve/sdn` |
+
+What keeps checking it afterwards:
+
+- **In this repository**, by the test above on every change: no overlap with `192.168.0.0/23`, any UniFi
+  VLAN above, the storage links (`10.55.0.0/24`, `10.55.1.0/24`), the Docker pool inside dev-workers and
+  agent VMs (`10.251.0.0/16`), the pod CIDR and the service CIDR (below), or each other. The test reads
+  each of them from the file that owns it.
+- **On the hosts**, by the owner bootstrap's preflight, before any credential for this work exists: the
+  corosync ring networks, and every address, route and SDN object the three hosts carry
+  (`docs/runbooks/relay-agent-bootstrap.md`). Nobody copies those into a file.
+- A new network on the UniFi controller or in the `cloudlab` repository must stay out of `10.66.0.0/16`; this
+  table is where the person who adds one looks.
+
 ## Kubernetes cluster networks (Talos + Cilium)
 
 These are **internal to the cluster** and never appear on the LAN. Both are set at Talos cluster

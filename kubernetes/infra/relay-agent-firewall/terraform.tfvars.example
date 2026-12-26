@@ -1,0 +1,14 @@
+# Copy to terraform.tfvars (gitignored) on the machine the owner named in OA1, and fill in. This file holds
+# the credential and nothing else: every other variable comes from generated/firewall.tfvars.json, which is
+# committed and reviewed. Do not set a firewall variable here: a value in a gitignored file is reviewed by
+# nobody, and the module refuses the dangerous ones anyway (see variables.tf).
+#
+#   cp terraform.tfvars.example terraform.tfvars
+#   tofu -chdir=kubernetes/infra/relay-agent-firewall init
+#   tofu -chdir=kubernetes/infra/relay-agent-firewall plan -var-file=generated/firewall.tfvars.json -out=tfplan
+#
+# The token is the operator identity of OA2 (docs/runbooks/relay-agent-vm-firewall.md, "The credential").
+
+pve_endpoint  = "https://<a Proxmox host>:8006/"
+pve_api_token = "<user>@<realm>!<token id>=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+pve_insecure  = true

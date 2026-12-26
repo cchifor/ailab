@@ -1,0 +1,230 @@
+# The Proxmox identity of the Relay agent VMs: pools, automation users, API tokens, roles, ACL rows, VMID
+# bands, the template VMID, the storage (ids, and the size cap), what the node must have free, and the next-id
+# range. VM-per-agent provider, relay issue 1051.
+#
+# This file is DATA, and the ONE input of the one-time owner bootstrap (scripts/relay-agent-owner-bootstrap.sh,
+# which runs as root@pam on a host and is the only thing that creates what is named here). No OpenTofu module
+# creates a pool, a user, a token, a role or an ACL: that needs Permissions.Modify, which no automation token
+# holds. Its readers:
+#   - the owner bootstrap            `python3 scripts/relay_agent_identity.py plan` prints the resolved JSON
+#   - kubernetes/infra/relay-agent-template and relay-agent-pool
+#                                    read it with yamldecode() and refuse a variable that disagrees with it
+#   - docs/runbooks/relay-agent-vm-proxmox-identity.md
+#
+# A null is "not chosen yet". A choice is recorded by a reviewed pull request that replaces the null: merging
+# this file IS the decision, and nobody types a value of it a second time. What only the cluster knows (which
+# VMIDs are taken, how much memory and thin pool are free, which addresses are live) is not in this file: the
+# owner bootstrap's preflight reads it and refuses. Rules, enforced by scripts/relay_agent_identity.py and
+# scripts/tests/test_relay_agent_identity.py (CI: script-tests):
+#   - `check` accepts nulls; `check --complete` and `plan` refuse any null, and refuse while the node's row of
+#     kubernetes/infra/relay-agent-sdn/vnets.yaml has no zone or VNet (the SDN.Use paths name them);
+#   - a VMID band lies outside 4000-6999 (every existing guest of ailab and cloudlab), the two bands and the
+#     next-id range are pairwise disjoint, and the template VMID is in none of them;
+#   - the template is a member of the build pool, never of the agent pool: the runtime provider tokens hold
+#     VM.Allocate on the agent pool, which is the right to delete a member;
+#   - one token per user, privilege-separated; the bootstrap sets every ACL row for the user AND for its
+#     token (a privilege-separated token holds the intersection of the two);
+#   - every ACL path is one of the forms the validator lists for that token, and its role holds no privilege
+#     outside that form's list. There is no row on /, /vms, /access, or /nodes beyond the rows below;
+#   - `propagate` is false except where the validator allows true: /sdn for the SDN token (zones and VNets are
+#     created below it) and the zone path of the VM token (it reaches the zone's VNet);
+#   - the guest-agent file READ is held on the build pool only; the agent pool has the file write and the audit
+#     (owner decision D22). VM.GuestAgent.Unrestricted is held nowhere;
+#   - VM disks are on a storage of their own with a hard size cap: never local, local-lvm or a network storage.
+#
+# The privilege names are those of the Proxmox VE 9.2.2 schema as recorded in the relay repository,
+# packages/vm-provider-proxmox/README.md ("Privilege note"). The bootstrap preflight still refuses if the
+# host's Administrator role lacks one of them.
+version: 1
+
+# The one node of the first version (releases.md, "Substrate").
+node: ai-node3
+
+pools:
+  # Agent VMs and their holder VMs. The template is never a member.
+  agent: relay-agent-vms
+  # The build VM, the template it becomes, and the R0/R1 test VM. Never the agent pool.
+  build: relay-agent-vms-build
+
+template:
+  # The pool key above that the template is a member of.
+  pool: build
+
+users:
+  relay-iac-vm@pve: "Relay agent VMs: the in-cluster applier's VM work (template and pool workspaces, image and probe Jobs)"
+  relay-iac-sdn@pve: "Relay agent VMs: the in-cluster applier's SDN workspace only"
+  relay-vm-test@pve: "Relay agent VM provider, R1 gate"
+  relay-vm@pve: "Relay agent VM provider (the VM agent, R2)"
+
+# `expire_days`: the lifetime the bootstrap mints the token with, 1 to 366; rotation is a pull request that
+# changes `token_id`, then the bootstrap's rotate step. One year: a rotation is the owner's act on a host, and a
+# token is stopped at once by removing it, so its end date is a backstop and not the control.
+# `openbao`: where the bootstrap writes '<user>!<token id>=<secret>'. KV v2 mount `af`. The two iac paths are
+# readable only by the applier's Kubernetes-auth roles; the two provider paths are not readable by them.
+tokens:
+  iac-vm:
+    user: relay-iac-vm@pve
+    token_id: iac
+    expire_days: 365
+    openbao: { mount: af, path: relay-agent-iac/pve-vm, field: api_token }
+  iac-sdn:
+    user: relay-iac-sdn@pve
+    token_id: iac
+    expire_days: 365
+    openbao: { mount: af, path: relay-agent-iac/pve-sdn, field: api_token }
+  provider-test:
+    user: relay-vm-test@pve
+    token_id: agent
+    expire_days: 365
+    openbao: { mount: af, path: relay-agent-vm/provider-test, field: api_token }
+  provider:
+    user: relay-vm@pve
+    token_id: agent
+    expire_days: 365
+    openbao: { mount: af, path: relay-agent-vm/provider, field: api_token }
+
+# One role per ACL path form, so that no path carries a privilege meant for another.
+roles:
+  # The applier's rights on the build pool, with the file read the image-build and probe Jobs take their
+  # result with (owner decision D22: on this pool only). Build and test VMs hold no secret.
+  RelayIacVmBuildPool:
+    - VM.Allocate
+    - VM.Clone
+    - VM.Audit
+    - VM.PowerMgmt
+    - VM.Config.Options
+    - VM.Config.CPU
+    - VM.Config.Memory
+    - VM.Config.Disk
+    - VM.Config.Network
+    - VM.Config.CDROM
+    - VM.Config.Cloudinit
+    - VM.Config.HWType
+    - VM.GuestAgent.Audit
+    - VM.GuestAgent.FileWrite
+    - VM.GuestAgent.FileRead
+    - Pool.Audit
+  RelayIacVmDisk: [Datastore.AllocateSpace, Datastore.Audit]
+  # AllocateSpace is for the build VM's seed, a snippet: from qemu-server 9.2.11 with libpve-storage-perl 9.1.13 on, a VM
+  # may name a snippet only with it (the hosts have 9.1.15 and 9.1.5, which do not ask). It adds that the token may
+  # also allocate a disk image there, which its VM disk storage gives it already; the volume holds nothing but this
+  # path's images and seeds, and has its own size.
+  RelayIacVmImage: [Datastore.AllocateTemplate, Datastore.AllocateSpace, Datastore.Audit]
+  RelayIacVmNet: [SDN.Use, SDN.Audit]
+  # TO VERIFY on the first plan: the download-url endpoint asks for Sys.AccessNetwork on the node (or
+  # Sys.Modify on /, which is never granted). If the owner refuses any Sys.* on this token, remove this role
+  # and its row, and the host tier downloads the checksum-pinned image instead.
+  RelayIacVmNode: [Sys.AccessNetwork]
+  RelayIacSdn: [SDN.Allocate, SDN.Audit]
+  # The runtime provider tokens: the "Resulting ACL table for S19" of the relay provider README. Of the guest agent:
+  # the file write (the one-time bootstrap) and the audit (`ping`), and no file read (D22). Pool.Audit is needed to
+  # see which VMs are the site's: without it Proxmox leaves the member `pool` out of every entry of
+  # /cluster/resources (pve-manager, PVE/API2/Cluster.pm), and the provider's list of its own VMs is empty.
+  RelayAgentVmPool:
+    - VM.Allocate
+    - VM.Audit
+    - VM.PowerMgmt
+    - VM.Config.Options
+    - VM.Config.CPU
+    - VM.Config.Memory
+    - VM.Config.Disk
+    - VM.GuestAgent.Audit
+    - VM.GuestAgent.FileWrite
+    - Pool.Audit
+  RelayAgentVmTemplate: [VM.Clone, VM.Audit]
+  RelayAgentVmStorage: [Datastore.AllocateSpace, Datastore.Audit]
+  RelayAgentVmBridge: [SDN.Use]
+
+# `path` placeholders, resolved by `plan`: {agent_pool} {build_pool} {template_vmid} {vm_disk_storage}
+# {image_storage} {node}, and {zone} {vnet} from the node's row of kubernetes/infra/relay-agent-sdn/vnets.yaml.
+acl:
+  # The applier's VM token holds NOTHING on the agent pool: neither module creates a guest there (the pool
+  # module refuses a test VM in it), and agent VMs are the provider's.
+  - { token: iac-vm, path: "/pool/{build_pool}", role: RelayIacVmBuildPool, propagate: false }
+  - { token: iac-vm, path: "/storage/{vm_disk_storage}", role: RelayIacVmDisk, propagate: false }
+  - { token: iac-vm, path: "/storage/{image_storage}", role: RelayIacVmImage, propagate: false }
+  - { token: iac-vm, path: "/sdn/zones/{zone}", role: RelayIacVmNet, propagate: true }
+  - { token: iac-vm, path: "/nodes/{node}", role: RelayIacVmNode, propagate: false }
+
+  # The apply (PUT /cluster/sdn) reloads networking on every node, and asks for SDN.Allocate on /sdn alone: its task calls
+  # each node as root (pve-network 1.6.5, PVE/API2/Network/SDN.pm). So there is no row on a node, and never Sys.Modify:
+  # that right would let the token write the network configuration of every host itself.
+  - { token: iac-sdn, path: "/sdn", role: RelayIacSdn, propagate: true }
+
+  - { token: provider-test, path: "/pool/{agent_pool}", role: RelayAgentVmPool, propagate: false }
+  - { token: provider-test, path: "/vms/{template_vmid}", role: RelayAgentVmTemplate, propagate: false }
+  - { token: provider-test, path: "/storage/{vm_disk_storage}", role: RelayAgentVmStorage, propagate: false }
+  - { token: provider-test, path: "/sdn/zones/{zone}/{vnet}", role: RelayAgentVmBridge, propagate: false }
+
+  - { token: provider, path: "/pool/{agent_pool}", role: RelayAgentVmPool, propagate: false }
+  - { token: provider, path: "/vms/{template_vmid}", role: RelayAgentVmTemplate, propagate: false }
+  - { token: provider, path: "/storage/{vm_disk_storage}", role: RelayAgentVmStorage, propagate: false }
+  - { token: provider, path: "/sdn/zones/{zone}/{vnet}", role: RelayAgentVmBridge, propagate: false }
+
+# No VMID of this repository or of the estate's inventory is in the 9000s. Whether one is taken on the cluster is
+# read by the preflight, which refuses a guest of anybody else in a band.
+vmid:
+  # Agent and holder VMs (the provider's ProxmoxScope band).
+  agent_band: { lower: 9100, upper: 9199 }
+  # The R0/R1 test VM of kubernetes/infra/relay-agent-pool (its test_vm_id must be inside this band).
+  build_band: { lower: 9200, upper: 9219 }
+  # The build VM, which becomes the template. Outside both bands and outside next_id.
+  template: 9300
+  # The datacenter next-id range (/cluster/options), so that an id taken in the UI never lands in a band. It also
+  # stays clear of 4000-6999, where this estate's code gives out VMIDs by hand.
+  next_id: { lower: 100, upper: 3999 }
+
+# Owner decision D23: agent disks are on a storage of their own, not on local-lvm. A second Proxmox storage id
+# over the node's thin pool has NO quota, so the cap is made one layer below: `dedicated` is ONE thin volume of
+# fixed size in the node's existing pool, and a volume group of its own is inside it. Everything of this work on
+# the node (VM disks, the cloud image, their metadata) is inside that volume and can never take more. When it is
+# full, writes of agent VMs fail; no other guest and no root file system does. The owner bootstrap makes it
+# after it has read the free space (docs/runbooks/relay-agent-bootstrap.md, "The store"); the alert on its use is
+# in kubernetes/apps/infrastructure/monitoring/relay-agent-store-rules.yaml.
+storage:
+  # VM disks: an lvmthin storage over dedicated.vg/dedicated.pool, on the node only.
+  vm_disk: relay-agent-vm
+  # The cloud image (`import` content) and the build seed (`snippets` content): a directory storage on its own
+  # small volume of the same store, on the node only. So a download cannot fill the host's root file system.
+  image: relay-agent-image
+  dedicated:
+    # Where the store is cut from: the node's existing thin pool.
+    source_vg: pve
+    source_pool: data
+    # THE CAP, in GiB: the fixed size of that one volume.
+    size_gib: 256
+    # Of it, for the image directory. The rest, less the pool's metadata, is the VM disk pool.
+    image_gib: 16
+    # The volume group and the thin pool inside the store. The pool is also the name in the disk metrics.
+    vg: relayagent
+    pool: vmdisks
+
+# What the preflight measures on the node before anything is created there. The size of a guest is not repeated:
+# it is `template` and `test_vm` of site.yaml.
+capacity:
+  # Agent or test VMs running at one time in the first version (releases.md: one agent VM at a time).
+  guests: 1
+  # Memory the host must still have available with those guests at their full size, in MiB.
+  memory_reserve_mib: 4096
+  # The fullest the source pool may be with the WHOLE store in use, in percent. Below the pool's own warning
+  # (85 percent, kubernetes/apps/infrastructure/monitoring/thin-pool-rules.yaml).
+  source_pool_max_percent: 80
+  # The most that ONE disk of the template and of the test VM may do, in MB and in requests per second. The node has one
+  # NVMe, which also carries its other guests, and a disk at full speed is what heats it. A clone takes the limits of the
+  # template's disks over; the workspace disk of an agent VM is made by relay's provider and has none from here.
+  # Chosen, not measured: well below what an NVMe gives, and far above what an installation or a build asks for.
+  disk_limits: { read: 400, write: 200, iops_read: 20000, iops_write: 10000 }
+
+host_pull:
+  # The public read-only mirror the hosts pull from: the Git source Flux reads
+  # (kubernetes/apps/clusters/ai/flux-system/gotk-sync.yaml).
+  mirror_url: https://github.com/cchifor/ailab.git
+  # The only release tags a host accepts: a regular expression anchored with ^ and $, with exactly one group,
+  # the release sequence (a host never applies a tag whose sequence is not higher than the last applied one).
+  # The form ^<prefix>([1-9][0-9]*)$ is the one the forge's tag protection can repeat.
+  tag_pattern: ^relay-agent-host-([1-9][0-9]*)$
+  # What the Proxmox hosts WITHOUT agent VMs get: `guard` or `nothing`. One switch for both of them. The owner allowed `guard`
+  # on 2026-12-26: the pull timer with its packages (git, openssl, ansible-core, python3-yaml) and the guard of a network change,
+  # because an SDN apply reloads the network of every host of the cluster. With `nothing` the bootstrap refuses there, the guard
+  # stays off, and no network plan is offered, because that waits for the guard on every host.
+  other_hosts: guard
