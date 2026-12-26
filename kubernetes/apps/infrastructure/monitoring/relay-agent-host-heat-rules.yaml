@@ -8,7 +8,9 @@
 # other two at their recorded working temperatures.
 #
 # RelayAgentHostApuHot (critical): the 5-minute average of the APU temperature, the higher of the EC's and Tctl's, at
-# 95 C or more. The processor throttles itself at Tctl 100 C. Short 97-98 C peaks under CI do not reach it.
+# 95 C or more. The processor throttles itself at Tctl 100 C. Short 97-98 C peaks under CI do not reach it. An average is
+# four samples or more (two minutes of the 30 s scrape), as in the Jobs: right after a gap in the scrapes one peak would be
+# the whole window. Not more than four, or some missed scrapes would keep a real 95 C quiet.
 #
 # RelayAgentHostCpuFansFull (critical): a CPU fan at 100 % for 5m. One momentary 98 C puts the fans there and the
 # governor holds them for 180 s, so 5m is heat that lasts (ansible/roles/pve_ec_fan/defaults/main.yml).
@@ -39,8 +41,12 @@ spec:
           expr: |
             max by (job, instance) (
               avg_over_time(ec_temp_celsius{job="proxmox-node"}[5m])
+                and count_over_time(ec_temp_celsius{job="proxmox-node"}[5m]) >= 4
               or
-              avg_over_time(node_hwmon_temp_celsius{job="proxmox-node", sensor="temp1"}[5m])
+              (
+                avg_over_time(node_hwmon_temp_celsius{job="proxmox-node", sensor="temp1"}[5m])
+                  and count_over_time(node_hwmon_temp_celsius{job="proxmox-node", sensor="temp1"}[5m]) >= 4
+              )
                 * on (job, instance, chip) group_left ()
                 node_hwmon_chip_names{job="proxmox-node", chip_name="k10temp"}
             ) >= 95
