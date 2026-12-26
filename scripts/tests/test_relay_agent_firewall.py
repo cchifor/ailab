@@ -30,6 +30,7 @@ import copy
 import importlib.util
 import io
 import ipaddress
+import itertools
 import json
 import re
 import sys
@@ -483,10 +484,12 @@ class Inputs(unittest.TestCase):
             "a corosync network with host bits": with_("corosync_link_networks", ["172.30.1.5/24"]),
             "a corosync network over an agent VNet": with_("corosync_link_networks", ["172.31.240.0/20"]),
             "the whole internet as a link": with_("migration_networks", ["0.0.0.0/0"]),
+            "a corosync network with a netmask": with_("corosync_link_networks", ["192.168.0.0/255.255.254.0"]),
             "an IPv6 link": with_("migration_networks", ["fd00::/64"]),
             "no storage peer": with_("storage_peers", []),
             "a storage peer network": with_("storage_peers", [{"address": "172.30.9.0/24", "what": "x"}]),
             "a storage peer in an agent VNet": with_("storage_peers", [{"address": "172.31.241.9", "what": "x"}]),
+            "a Kubernetes node as a storage peer": with_("storage_peers", [{"address": "192.168.0.52", "what": "x"}]),
             "a storage peer with no description": with_("storage_peers", [{"address": "172.30.9.254"}]),
             "a firewalled NIC with no reason": with_("nics_with_firewall",
                                                      [{"node": "ai-node1", "vmid": 1, "nic": "net0", "explained": ""}]),
@@ -568,9 +571,52 @@ class HostSide(unittest.TestCase):
             self.assertIn(peer[len("+dc/"):], self.sets)
 
     def test_cluster_links_and_storage(self):
-        self.assertEqual([e["cidr"] for e in self.sets["cluster-links"]["cidrs"]], ["172.30.1.0/24", "172.30.2.0/24"])
+        entries = self.sets["cluster-links"]["cidrs"]
+        self.assertEqual([e["cidr"] for e in entries if not e["nomatch"]], ["172.30.1.0/24", "172.30.2.0/24"])
+        self.assertEqual({e["cidr"] for e in entries if e["nomatch"]}, {f"{a}/32" for a in fw.KUBERNETES_NODES})
         self.assertEqual([e["cidr"] for e in self.sets["storage-peers"]["cidrs"]], ["172.30.9.254/32"])
         self.assertEqual(self.sets["agent-public-v4"]["cidrs"], fixture_model()["entries"])
+
+    def test_whatever_networks_the_hosts_report(self):
+        """The corosync rings and the migration may use the LAN (as a /23 or a /24), networks of their own, or both.
+        In every mix: Proxmox can write each set, a Kubernetes node reaches the API at most, and the hosts reach
+        each other on every reported network."""
+        reportable = ["192.168.0.0/23", "192.168.0.0/24", "192.168.99.0/24", "172.30.1.0/24", "172.30.2.0/24"]
+        lists = [list(some) for size in (1, 2) for some in itertools.combinations(reportable, size)]
+        allows, seen = fixture_allows(), 0
+        for corosync, migration in itertools.product(lists, lists):
+            inputs = {**FIXTURE_INPUTS, "corosync_link_networks": corosync, "migration_networks": migration}
+            sets = fw.build_model(fw.S21B_STAGE, inputs, NODES, allows)["tfvars"]
+            rules, sets, seen = sets["host_rules"], sets["ipsets"], seen + 1
+
+            def admitted(address):
+                address = ipaddress.ip_address(address)
+                return {(r["source"], r.get("proto"), r.get("dport")) for r in rules if r["type"] == "in"
+                        and in_public_set(sets[r["source"][len("+dc/"):]]["cidrs"], address)}
+
+            with self.subTest(corosync=corosync, migration=migration):
+                for name, value in sets.items():
+                    # Proxmox refuses the second one ("already exists"), and the sets after it are not written.
+                    cidrs = [entry["cidr"] for entry in value["cidrs"]]
+                    self.assertEqual(sorted(cidrs), sorted(set(cidrs)), f"{name} holds a CIDR twice")
+                for address, node in fw.KUBERNETES_NODES.items():
+                    listed = address in inputs["vm_agent_node_addresses"]
+                    self.assertEqual(admitted(address), {("+dc/vm-agent-nodes", "tcp", "8006")} if listed else set(),
+                                     f"{node} ({address})")
+                for net in map(ipaddress.ip_network, corosync + migration):
+                    for host in (net[2], net[3], net[4]):
+                        self.assertLessEqual({("+dc/cluster-links", "tcp", "22"),
+                                              ("+dc/cluster-links", "udp", "5405:5412"),
+                                              ("+dc/cluster-links", "tcp", "60000:60050")}, admitted(host), host)
+                for net in map(ipaddress.ip_network, corosync + list(fw.MANAGEMENT_NETWORKS)):
+                    self.assertIn(("+dc/management", "tcp", "22"), admitted(net[2]), net)
+        self.assertEqual(seen, 225)
+
+    def test_a_set_that_would_hold_a_cidr_twice_is_refused(self):
+        # The one network that no list may leave out quietly: it is a node's own address.
+        inputs = {**FIXTURE_INPUTS, "corosync_link_networks": ["192.168.0.41/32"]}
+        with self.assertRaisesRegex(fw.FirewallError, r"192\.168\.0\.41/32 twice"):
+            fixture_model(inputs=inputs)
 
     def test_names_fit_proxmox(self):
         self.assertLessEqual(len(fw.GROUP), 18)

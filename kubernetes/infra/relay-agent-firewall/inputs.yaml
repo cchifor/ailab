@@ -55,6 +55,6 @@ storage_peers: null
 
 # The Kubernetes node addresses that may run the Relay VM agent (S34 decides which). They are admitted to 8006
 # and to nothing else. [] is accepted now and must be filled before any host input policy becomes DROP (S21d).
-# 192.168.0.52 (relay-worker-1) is refused. Every other Kubernetes node address is a `nomatch` entry of
-# `management`, although it sits inside the /23.
+# 192.168.0.52 (relay-worker-1) is refused. Every Kubernetes node address is a `nomatch` entry of `management`,
+# although it sits inside the /23, and of `cluster-links`, whose networks may be the LAN too.
 vm_agent_node_addresses: null

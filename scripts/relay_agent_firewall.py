@@ -101,8 +101,8 @@ MANAGEMENT_NETWORKS = {
 }
 
 # Every Kubernetes node address (plan "Measured on the estate": .41-.43, .47-.49 and .52). They sit inside the
-# /23, so each is a `nomatch` entry of `management`: a node is admitted for 8006 only, through `vm-agent-nodes`,
-# and only if inputs.yaml lists it.
+# /23, so each is a `nomatch` entry of `management`, and of `cluster-links`, whose networks may be the LAN too: a node
+# is admitted for 8006 only, through `vm-agent-nodes`, and only if inputs.yaml lists it.
 KUBERNETES_NODES = {
     "192.168.0.41": "talos-cp1",
     "192.168.0.42": "talos-cp2",
@@ -354,6 +354,9 @@ def _network(value, where, errors, *, host=False):
     if not host and "/" not in value:
         errors.append(f"{where}: {value} needs a prefix length")
         return None
+    if str(net) != value:
+        errors.append(f"{where}: {value!r} is not a network in canonical form ({net})")
+        return None
     if net.prefixlen < 8:
         errors.append(f"{where}: {value} is wider than a /8; that is not a link network")
         return None
@@ -460,6 +463,9 @@ def validate_inputs(inputs, nodes, gateways) -> tuple[list[str], list[str]]:
             seen.add(peer["address"])
             if any(net.subnet_of(agent) for agent in agent_nets):
                 errors.append(f"storage_peers[{i}]: {peer['address']} is inside an agent VNet")
+            if peer["address"] in KUBERNETES_NODES:
+                errors.append(f"storage_peers[{i}]: {peer['address']} is a Kubernetes node "
+                              f"({KUBERNETES_NODES[peer['address']]}); a storage peer is admitted on every port")
 
     agents = inputs["vm_agent_node_addresses"]
     if not isinstance(agents, list):
@@ -602,6 +608,17 @@ def verify_group(rules, entries) -> list[str]:
     return errors
 
 
+def repeated_cidrs(ipsets) -> list[str]:
+    """Every CIDR that a set holds twice, `nomatch` or not. Proxmox refuses the second one, and the provider writes a
+    set entry by entry: the apply would stop with the set half written."""
+    errors = []
+    for name, value in ipsets.items():
+        cidrs = [_canonical_address(entry["cidr"]) for entry in value["cidrs"]]
+        repeated = sorted({cidr for cidr in cidrs if cidrs.count(cidr) > 1})
+        errors += [f"the set {name} would hold {cidr} twice" for cidr in repeated]
+    return errors
+
+
 def build_model(stage, inputs, nodes, allows_by_node) -> dict:
     """Everything the OpenTofu module is given, plus the hash. Raises FirewallError on any broken rule."""
     errors = verify_stage(stage)
@@ -627,14 +644,18 @@ def build_model(stage, inputs, nodes, allows_by_node) -> dict:
 
     corosync = list(inputs["corosync_link_networks"])
     links = corosync + [n for n in inputs["migration_networks"] if n not in corosync]
+    # A link network may be the LAN, and then the Kubernetes nodes are inside it. So each set that holds a network of
+    # the hosts carries these entries: a node reaches 8006 at most, and through `vm-agent-nodes` only.
+    node_exclusions = [{"cidr": f"{address}/32", "nomatch": True, "comment": f"Kubernetes node {name}"}
+                       for address, name in KUBERNETES_NODES.items()]
     ipsets = {
         MANAGEMENT_SET: {
             "comment": "Who may reach the hosts' UI, API and SSH. S21b; changed by pull request only",
             "cidrs": (
                 [{"cidr": net, "nomatch": False, "comment": why} for net, why in MANAGEMENT_NETWORKS.items()]
-                + [{"cidr": net, "nomatch": False, "comment": "corosync link"} for net in corosync]
-                + [{"cidr": f"{address}/32", "nomatch": True, "comment": f"Kubernetes node {name}"}
-                   for address, name in KUBERNETES_NODES.items()]
+                + [{"cidr": net, "nomatch": False, "comment": "corosync link"} for net in corosync
+                   if net not in MANAGEMENT_NETWORKS]
+                + node_exclusions
             ),
         },
         VM_AGENT_SET: {
@@ -644,8 +665,11 @@ def build_model(stage, inputs, nodes, allows_by_node) -> dict:
         },
         CLUSTER_LINKS_SET: {
             "comment": "Corosync and migration networks between the hosts",
-            "cidrs": [{"cidr": net, "nomatch": False,
-                       "comment": "corosync link" if net in corosync else "migration network"} for net in links],
+            "cidrs": (
+                [{"cidr": net, "nomatch": False,
+                  "comment": "corosync link" if net in corosync else "migration network"} for net in links]
+                + node_exclusions
+            ),
         },
         STORAGE_SET: {
             "comment": "NFS and iSCSI endpoints of the NAS; the control-plane disks are there",
@@ -657,6 +681,9 @@ def build_model(stage, inputs, nodes, allows_by_node) -> dict:
             "cidrs": entries,
         },
     }
+    errors = repeated_cidrs(ipsets)
+    if errors:
+        raise FirewallError(errors)
 
     def host_rule(kind, comment, **fields):
         return {"type": kind, "action": "ACCEPT", **fields, "log": "nolog", "comment": comment}

@@ -395,8 +395,13 @@ If a host is unreachable at any point: `pve-firewall stop` from its console. It 
 - **The group ends in its own drop**, logged. The result does not rest on the VM's `policy_out`.
 - **The internet allow names `+dc/agent-public-v4`**, with the scope, so a set of the same name at
   another level cannot stand in for it. The hash treats the unscoped form as a different rule.
-- **Kubernetes node addresses are `nomatch` entries of `management`.** The plan admits them "for 8006
-  only", and they sit inside the /23, so the /23 alone would admit them to everything.
+- **Kubernetes node addresses are `nomatch` entries of `management` and of `cluster-links`.** The plan
+  admits them "for 8006 only", and they sit inside the /23. The corosync rings and the migration may use
+  the LAN as well, so both sets carry the entries. The hosts' own addresses are not among them. A node
+  as a storage peer is refused.
+- **No set holds a CIDR twice.** Proxmox refuses the second entry in the middle of the apply. A
+  corosync network that is already a management network is written once, and the compiler refuses
+  every other repetition.
 - **The NAS is admitted on every port, both ways.** A missed port there stops etcd; the peer list is
   the control.
 - **`host.fw` has `enable: 1`.** The plan's enable is cluster-wide with every policy ACCEPT, and
