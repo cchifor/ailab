@@ -6,9 +6,10 @@
 #   (a) registry.chifor.me/workbricks/<unit>@sha256:<hex>, <unit> one of the cell's units, with a
 #       cosign signature (legacy .sig tag) that verifies under the active OR the standby public key of
 #       OpenBao transit keys workbricks-c1-image / workbricks-c1-image-standby; or
-#   (b) a digest reference on `allowlist` below, by exact string: the cell's database (CloudNativePG's
-#       PostgreSQL), pooler (CloudNativePG's PgBouncer) and object store (RustFS), third-party images we
-#       pin and review, unsigned by design, pulled through registry.chifor.me (the zot mirror) by digest.
+#   (b) in workbricks-c1-data only, a digest reference on `allowlist` below, by exact string: the cell's
+#       database (CloudNativePG's PostgreSQL), pooler (CloudNativePG's PgBouncer) and object store (RustFS),
+#       third-party images we pin and review, unsigned by design, pulled through registry.chifor.me (the zot
+#       mirror) by digest.
 #   One per-container exception (ADR 0051, decision 3 as amended): in workbricks-c1-data only, an
 #   initContainer named bootstrap-controller whose image is on `cnpgImages` (CloudNativePG's operator
 #   image, by its exact tag), in a write `cnpgWrite` names by its requester (the operator, or a
@@ -112,15 +113,17 @@ spec:
           insecureIgnoreTlog: true
           insecureIgnoreSCT: true
   variables:
-    # Digest references admitted without a signature, compared as whole strings: the cell's database
+    # Digest references admitted without a signature in workbricks-c1-data only (the other cell namespaces run
+    # tenant work, where the [digest] rule refuses them), compared as whole strings: the cell's database
     # (the CloudNativePG Cluster's imageName, whose tag stays because CloudNativePG reads the major
     # version from it), its pooler (CloudNativePG's PgBouncer) and its object store (RustFS).
     # Third-party images we pin and review, unsigned by design, pulled through the registry.chifor.me
     # zot mirror, by digest. None is under registry.chifor.me/workbricks/, so Kyverno never fetches
     # them (matchImageReferences) and the [digest] rule alone decides: the same repository by tag or by
     # another digest is refused. One entry per line, each with its comma (CEL takes a trailing one):
-    # adding an image is one line here, the same line in the ephemeral policy, and one in ALLOWLIST in
-    # scripts/tests/test_workbricks_c1_images.py.
+    # adding an image is one line here, the same line in the ephemeral policy, one in ALLOWLIST in
+    # scripts/tests/test_workbricks_c1_images.py, and an allowlisted-* role in live-images.json, in the
+    # allowlisted-* cases of cases.json and in that test's role pins.
     - name: allowlist
       expression: >-
         [
@@ -182,7 +185,7 @@ spec:
     - expression: >-
         variables.specImages.all(i,
           i.matches('^registry\\.chifor\\.me/workbricks/(sandbox|sandbox-router)@sha256:[a-f0-9]{64}$') ||
-          i in variables.allowlist)
+          (request.namespace == 'workbricks-c1-data' && i in variables.allowlist))
       message: "workbricks-c1-images[digest]: every image must be registry.chifor.me/workbricks/<unit>@sha256:<hex> or an allowlisted digest"
     - expression: >-
         variables.matched.all(i,
@@ -305,7 +308,7 @@ spec:
     - expression: >-
         variables.specImages.all(i,
           i.matches('^registry\\.chifor\\.me/workbricks/(sandbox|sandbox-router)@sha256:[a-f0-9]{64}$') ||
-          i in variables.allowlist)
+          (request.namespace == 'workbricks-c1-data' && i in variables.allowlist))
       message: "workbricks-c1-images[digest]: every image must be registry.chifor.me/workbricks/<unit>@sha256:<hex> or an allowlisted digest"
     - expression: >-
         variables.matched.all(i,

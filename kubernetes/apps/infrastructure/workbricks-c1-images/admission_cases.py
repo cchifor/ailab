@@ -9,7 +9,8 @@ Every request is a server-side DRY RUN (dryRun=All): nothing is ever stored. Two
     --admin (requests without impersonation are cluster-admin) and --check-reasons.
 A case runs `as` the reconciler, the admin (kind only) or CloudNativePG's operator (`cnpgOperator`, impersonated: kind
 only, the Jobs can impersonate the reconciler alone). Its outcome is `expect`, except in a namespace on its `admitIn`
-list, where it is `admit` (the operator's bootstrap-controller is admitted in workbricks-c1-data only); its reason is
+list, where it is `admit` (the operator's bootstrap-controller and the allowlist's entries are admitted in
+workbricks-c1-data only); its reason is
 `reason`, except in a namespace its `reasonIn` maps to another (there the exempt init container leaves a sibling's
 rule as the refusal).
 
