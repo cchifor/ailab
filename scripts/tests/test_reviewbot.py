@@ -2942,14 +2942,17 @@ class AllowlistDefaultsTest(unittest.TestCase):
             encoding="utf-8")
         self.assertEqual(self._strict_yaml(text)["pr_reviewer_pin_authors"], [])
 
-    def test_no_shipped_list_names_an_author_of_one_repository_or_an_unattended_one(self):
-        """dsh was the only author in both, and it is replaced (ADR 0025). The behavioural tests pass their own
-        lists here too, so only this goes red when a later change or a wrong merge puts an author back."""
+    def test_dsh_is_no_merge_author_and_stays_unattended(self):
+        """dsh is replaced (ADR 0025). The list of unattended authors only holds a change back, so dsh leaves it last:
+        when it is retired. The behavioural tests pass their own lists here too, so only this goes red when a later
+        change or a wrong merge puts it back among the merge authors, or takes it out of the other list too early."""
         text = (ROOT / "ansible" / "roles" / "pr_reviewer" / "defaults" / "main.yml").read_text(
             encoding="utf-8")
         shipped = self._strict_yaml(text)
-        self.assertEqual(shipped["pr_reviewer_merge_authors_by_repo"], {})
-        self.assertEqual(shipped["pr_reviewer_unattended_authors"], [])
+        authors = {key: value for key, value in shipped.items() if "_authors" in key}
+        self.assertEqual(authors.pop("pr_reviewer_unattended_authors"), ["dsh"])
+        self.assertLessEqual({"pr_reviewer_merge_authors", "pr_reviewer_merge_authors_by_repo"}, set(authors))
+        self.assertEqual([key for key, value in authors.items() if '"dsh"' in json.dumps(value).lower()], [])
 
     def test_every_live_slot_login_is_a_merge_author(self):
         """dev_worker_gitea_users is held to the live slot list by check-slot-enumerations.py;

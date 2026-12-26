@@ -6,6 +6,10 @@
 > SSH", on each host listed there, before these two runbooks are deleted. Everything below, and every other text here that
 > still names the grant, is the record until dsh is retired.
 >
+> **After the merge** the operator also compares the bindings in the cluster with what this repository, the other repositories, the
+> charts and Kubernetes itself bring. A difference that none of these explains is looked at before anything else goes on. This step
+> reads the cluster as it is then; it is no record of what was done before (see "Revoke").
+>
 > dsh's access to the repositories, and its entries in the policy of the packaged reviewers, end in a step of its own
 > (ailab#2744). Neither step waits for the other.
 
