@@ -22,6 +22,8 @@
 # Every ${NAME} in PATH and in a body file is replaced by --var NAME=VALUE (VALUE matches ^[A-Za-z0-9._-]+$). An
 # unreplaced placeholder, a --var that nothing uses, or a body that is not valid JSON after the substitution is
 # refused (exit 2) before anything else happens. Presets: scripts/owner-ops/*.ops.
+# An optional comment line before the first operation, `# allow: NAME=VALUE[,VALUE...]`, lists the only values --var
+# NAME may have: any other is refused the same way. One line per NAME, and an operation must use ${NAME}.
 #
 # stdin-secret, in place of BODY_FILE (PUT, POST or PATCH; at most ONE such line per ops file): the body is
 # {"data": <the value>}, the shape of Gitea's Actions secret PUTs, and the value comes from the script's STDIN,
@@ -239,6 +241,7 @@ PLACEHOLDER = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 CODES = re.compile(r"[1-5][0-9]{2}(,[1-5][0-9]{2})*")
 BODY_NAME = re.compile(r"[A-Za-z0-9._/-]+")
 SCOPES_LINE = re.compile(r"#\s*scopes:\s*(.*?)\s*")
+ALLOW_LINE = re.compile(r"#\s*allow:\s*(.*?)\s*")
 OPS_NAME = re.compile(r"[A-Za-z0-9._-]+")
 SECRET_BODY = "stdin-secret"  # the body {"data": <value read from stdin>}: never a file
 
@@ -329,6 +332,7 @@ def check_scopes(spec, where):
 
 
 scopes = None
+allowed = {}  # NAME -> the only values --var NAME may have, from the allow lines
 plan = []
 secrets = 0
 for n, line in enumerate(text.split("\n"), 1):
@@ -344,6 +348,20 @@ for n, line in enumerate(text.split("\n"), 1):
             elif plan:
                 err(f"{where}: the scopes line must come before the first operation")
             scopes = check_scopes(m.group(1), where)
+        m = ALLOW_LINE.fullmatch(line)
+        if m:
+            name, _, listed = m.group(1).partition("=")
+            listed = [v.strip() for v in listed.split(",")]
+            if plan:
+                err(f"{where}: the allow line must come before the first operation")
+            elif not VAR_NAME.fullmatch(name) or not all(VAR_VALUE.fullmatch(v) for v in listed):
+                err(f"{where}: want '# allow: NAME=VALUE[,VALUE...]'")
+            elif name in allowed:
+                err(f"{where}: a second allow line for {name}")
+            else:
+                allowed[name] = listed
+                if name in values and values[name] not in listed:
+                    err(f"--var {name}: {values[name]!r} is not one of the values {base} allows ({', '.join(listed)})")
         continue
     fields = line.split()
     if len(fields) != 4:
@@ -406,6 +424,8 @@ if not plan:
 if not errors:
     for n in sorted(set(values) - used):
         err(f"--var {n} is not used by {base}")
+    for n in sorted(set(allowed) - used):
+        err(f"{base}: the allow line for {n} restricts nothing: no operation uses ${{{n}}}")
 prefix = "-".join(["owner-op", opsname] + [values[k] for k in sorted(values)])
 if len(prefix) > 200:
     err(f"the token name {prefix[:40]}... would be longer than 200 characters")
