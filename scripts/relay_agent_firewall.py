@@ -806,6 +806,8 @@ def load_inputs(path=INPUTS, facts_path=HOST_FACTS):
         if repeated:
             raise FirewallError([f"inputs.yaml: {key} is read from {pathlib.Path(facts_path).name}" for key in repeated])
         facts, errors = yaml.safe_load(pathlib.Path(facts_path).read_text(encoding="utf-8")), []
+        if not isinstance(facts, dict) or not set(FACT_KEYS) <= set(facts):
+            raise FirewallError([f"{pathlib.Path(facts_path).name} must be a mapping that holds {', '.join(FACT_KEYS)}"])
         for key in FACT_KEYS:
             where = f"{pathlib.Path(facts_path).name}: {key}"
             if not isinstance(facts[key], list):

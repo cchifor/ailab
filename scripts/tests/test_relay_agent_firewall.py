@@ -483,6 +483,11 @@ class Inputs(unittest.TestCase):
                     with self.subTest(key=key, value=value):
                         with self.assertRaisesRegex(fw.FirewallError, rf"host-facts\.yaml: {key}\b"):
                             load(**{key: value})
+            for text in ("", "version: 1\n", f"version: 1\n{fw.FACT_KEYS[0]}: []\n"):
+                with self.subTest(file=text):
+                    facts.write_text(text, encoding="utf-8")
+                    with self.assertRaisesRegex(fw.FirewallError, r"host-facts\.yaml must be a mapping"):
+                        fw.load_inputs(inputs, facts)
 
     def test_committed_state_passes_check(self):
         code, lines = fw.check(require_complete=False)
