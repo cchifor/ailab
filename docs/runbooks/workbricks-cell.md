@@ -54,15 +54,25 @@ python3 kubernetes/apps/infrastructure/workbricks-c1-images/live_gate.py --conte
 
 `live_gate.py` requires the `workbricks-c1-images` Flux Kustomization (the policies) and the `workbricks-release`
 one (it ships the Jobs) Ready for their current generation with `lastAppliedRevision` at `REV` (a delayed or failed
-reconciliation leaves one at an older revision, and the gate fails), both ImageValidatingPolicies ready, and the three Jobs Complete with a `RESULT` line that is `"ok": true`
-and whose `inputs` (the sha256 of `admission_cases.py`, `cases.json`, `image-policy.yaml` and `live-images.json` as
+reconciliation leaves one at an older revision, and the gate fails), both ImageValidatingPolicies ready, and the three Jobs Complete with a `RESULT` line that is `"ok": true`,
+`"reasons_checked": true`, and whose `inputs` (the sha256 of `admission_cases.py`, `cases.json`, `image-policy.yaml` and `live-images.json` as
 the Job mounted them) equal those files at `REV`. So the Jobs tested the policy that revision holds, not an older
 one. Check this AND that the latest `workbricks-c1-images` CI run on main carries the artifact `workbricks-c1-images-kind` whose
 `summary.json` is `"ok": true` (there, an unsigned image that the registry serves is refused, and a signed one is
 admitted). Until a signed release exists, the live Jobs skip their admit cases: the registry serves no workbricks
-image, so live proves the refusals and the kind run proves the rest. A live refusal "for a missing image" counts only
-for the image roles `live-images.json` lists as `unserved`; any other Kyverno error (registry unreachable, a CEL
-error) fails the Job, and so does a 404 from anything but the registry's manifest lookup of that reference. A
+image, so live proves the refusals and the kind run proves the rest. The Jobs check each denial's REASON
+(`--check-reasons`): a case passes only on its own `reason` in `cases.json`, the policy rule's whole validation
+message (pinned to `policy/image-policy.yaml` by `scripts/tests/test_workbricks_c1_images.py`, so a changed message
+fails CI, not the cell) or RBAC's exact forbidden text. Any other reason fails it. Kyverno fetches every
+`registry.chifor.me/workbricks` image before its rules run, so a case holding a reference that `live-images.json`
+declares `unserved` is refused "for a missing image": that proves the refusal, not the rule, and the case is `skip`
+("unprovable", listed in `RESULT` `reasons_unproven`), never `pass`. So is a refusal case whose signed helper image
+the runner lacks: the helper falls back to the unsigned image, whose container alone draws a signature refusal (or
+its own missing image), so `init-container` and `pod-init-unsigned` prove their init container only with a signed
+helper. A declared-unserved reference refused by a rule
+fails (the declaration is stale), and so does a served one refused for a missing image, any other Kyverno error
+(registry unreachable, auth, a CEL error) and a 404 from anything but the registry's manifest lookup of that
+reference. A
 change to `policy/image-policy.yaml` (keys, allowlist, rules) re-runs the three Jobs once Flux applies it; `live_gate.py`
 is what shows that it has.
 
@@ -73,6 +83,23 @@ leaves the attestors, those writes to running pods are refused (each may wait th
 example a Pod with a finalizer stays Terminating. The pods keep running and their status updates are not matched.
 Recovery is to restore the registry or the signature, never to relax the policy. The kind run measures this
 (`registry-down.json` in its artifact).
+
+**The REGISTRY_* step needs more than the live gate.** The gate above stays green while a reason is unprovable live.
+Setting `REGISTRY_USERNAME`/`REGISTRY_PASSWORD` also requires the signature rule proven live: `unsigned-digest`,
+`statefulset-unsigned` and `daemonset-unsigned` must read `pass`, not `skip`, in all three Jobs, at the current
+policy and test-input revision, with both policies in Deny mode. It must print `OK` and exit 0 (an empty or
+malformed `--require-pass`, such as an unset variable, is a usage error, exit 2):
+
+```bash
+python3 kubernetes/apps/infrastructure/workbricks-c1-images/live_gate.py --context admin@ai --revision "$REV" --require-pass unsigned-digest,statefulset-unsigned,daemonset-unsigned
+```
+
+Today it cannot pass: the three cases are on the `unsigned` role, which `live-images.json` declares `unserved` (the
+registry serves no unsigned `workbricks/sandbox` digest), so they are skipped until the owner decides how one gets
+served. Then set `unsigned` to that digest and drop it from `unserved`. Only a unit repository (`workbricks/sandbox`
+or `sandbox-router`) reaches the signature rule: an image in any other repository is refused by the digest rule
+first, so those cases would fail. A wrong-key signature and the admission of a signed image are proven on kind only
+(the CI artifact above), never live.
 
 ```bash
 printf workbricks-ci | scripts/gitea-owner-op.sh scripts/owner-ops/actions-secret-set.ops \
