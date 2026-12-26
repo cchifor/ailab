@@ -1,0 +1,20 @@
+# dsh-collaborator-remove: dsh's access to the five repositories ends (owner decision 2026-12-26: dsh is replaced and will be
+# retired). It is the first step of the sitting in which policy.json forgets the name (reviewer-policy-put.ops).
+#   scripts/gitea-owner-op.sh scripts/owner-ops/dsh-collaborator-remove.ops             # dry run
+#   scripts/gitea-owner-op.sh scripts/owner-ops/dsh-collaborator-remove.ops --execute
+# Before and after --execute: dsh-collaborator-readout.sql, which says what each must show. Stop when it shows something else.
+# Each DELETE is followed by a GET that must answer 404: Gitea answers a DELETE with 204 also for a name that is no
+# collaborator, so the DELETE alone proves nothing. For the same reason a second run passes and changes nothing.
+# It deletes the direct collaborator entries and nothing else. The account and its tokens stay; they are a later step.
+# To undo: the read-out from before the run has the right of each entry.
+# scopes: write:repository
+DELETE /repos/cchifor/ailab/collaborators/dsh - 204
+GET /repos/cchifor/ailab/collaborators/dsh - 404
+DELETE /repos/cchifor/llm-router/collaborators/dsh - 204
+GET /repos/cchifor/llm-router/collaborators/dsh - 404
+DELETE /repos/cchifor/dsh-team-conductor/collaborators/dsh - 204
+GET /repos/cchifor/dsh-team-conductor/collaborators/dsh - 404
+DELETE /repos/cchifor/cloudlab/collaborators/dsh - 204
+GET /repos/cchifor/cloudlab/collaborators/dsh - 404
+DELETE /repos/cchifor/platform/collaborators/dsh - 204
+GET /repos/cchifor/platform/collaborators/dsh - 404

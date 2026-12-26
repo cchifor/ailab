@@ -1,0 +1,18 @@
+# reviewer-policy-put: write a new policy.json to `main` of the private chifor/reviewer-coord, in one commit. The two review
+# bots read that file before every merge.
+# The request holds the whole policy, so it is not in this repository. scripts/reviewer-policy-edit.py builds it, shows the
+# difference, and puts a copy of this file next to it in OUT. Run that copy:
+#   scripts/gitea-owner-op.sh OUT/reviewer-policy-put.ops             # dry run
+#   scripts/gitea-owner-op.sh OUT/reviewer-policy-put.ops --execute
+# First dsh-collaborator-remove.ops: calls 1 to 5 must answer 404, or nothing is written.
+# Call 6 names the blob id of the file it replaces. The forge writes (200) only when that is the live file, and answers 422
+# otherwise. So a second run changes nothing. After a lost answer (HTTP 000) run it again: 422 with the new blob id as the
+# one the forge has now means that the first run wrote the file.
+# After it: dev-workers.md, "Protected files and the reviewer policy".
+# scopes: write:repository
+GET /repos/cchifor/ailab/collaborators/dsh - 404
+GET /repos/cchifor/llm-router/collaborators/dsh - 404
+GET /repos/cchifor/dsh-team-conductor/collaborators/dsh - 404
+GET /repos/cchifor/cloudlab/collaborators/dsh - 404
+GET /repos/cchifor/platform/collaborators/dsh - 404
+PUT /repos/chifor/reviewer-coord/contents/policy.json reviewer-policy-put.json 200

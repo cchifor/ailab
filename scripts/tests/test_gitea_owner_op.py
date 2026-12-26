@@ -29,6 +29,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -49,10 +50,12 @@ SP_VERIFY_PG = os.path.join(PRESETS, "specpulse-main-require-verify-pg.ops")
 RELEASE_READ = os.path.join(PRESETS, "reviewer-release-read.ops")
 WB_RELEASE_READER = os.path.join(PRESETS, "workbricks-release-reader.ops")
 SECRET_SET = os.path.join(PRESETS, "actions-secret-set.ops")
-POLICY_MERGE = os.path.join(PRESETS, "reviewer-policy-merge.ops")
-POLICY_HEAD = "0123456789abcdef0123456789abcdef01234567"
-POLICY_ARGS = ("--var", "PR=12", "--var", "HEAD=" + POLICY_HEAD)
-POLICY_PATH = "/repos/chifor/reviewer-coord/pulls/12/merge"
+POLICY_PUT = os.path.join(PRESETS, "reviewer-policy-put.ops")
+POLICY_FILE = "/repos/chifor/reviewer-coord/contents/policy.json"
+DSH_REMOVE = os.path.join(PRESETS, "dsh-collaborator-remove.ops")
+DSH_READOUT = os.path.join(PRESETS, "dsh-collaborator-readout.sql")
+DSH_REPOS = ("ailab", "llm-router", "dsh-team-conductor", "cloudlab", "platform")
+DSH_PATHS = [f"/repos/cchifor/{repo}/collaborators/dsh" for repo in DSH_REPOS]
 SECRET_ARGS = ("--var", "REPO=workbricks", "--var", "SECRET=REGISTRY_PASSWORD")
 SECRET_PATH = "/repos/cchifor/workbricks/actions/secrets/REGISTRY_PASSWORD"
 # A FAKE value, never a real one. It holds what could break an encoding: quotes, a backslash, JSON's and HTML's
@@ -277,13 +280,7 @@ RESPOND_PY = STATE_HELPERS + textwrap.dedent("""\
         reply(400, {"message": bad})
     if auth != "owner":
         reply(401, {"message": "invalid token"})
-    key = f"{method} {path}"
-    answer = SC.get("responses", {}).get(key, [404, {"message": "not here"}])
-    if isinstance(answer[0], list):  # one answer per call, in order; the last one repeats
-        n = ST.setdefault("answered", {}).get(key, 0)
-        ST["answered"][key] = n + 1
-        answer = answer[min(n, len(answer) - 1)]
-    code, obj = answer
+    code, obj = SC.get("responses", {}).get(f"{method} {path}", [404, {"message": "not here"}])
     if obj == "ECHO_TOKEN":
         obj = SC.get("echo_prefix", "") + json.dumps({"message": "rejected header: Authorization: token " + tok})
     if obj == "BIG":  # an error body far over the script's 1 MiB bound for a response held in memory
@@ -598,11 +595,11 @@ class GiteaOwnerOpTest(unittest.TestCase):
             # One secret, its value from stdin: 201 creates it, 204 replaces it (Gitea 28 CreateOrUpdateSecret).
             (SECRET_SET, list(SECRET_ARGS), "owner-op-actions-secret-set-workbricks-REGISTRY_PASSWORD",
              [f"1. PUT {SECRET_PATH}  body {{data}} from stdin-secret  expect 201,204"]),
-            # One pull request of the bots' policy at one commit: not merged before, merged after, never by force.
-            (POLICY_MERGE, list(POLICY_ARGS), f"owner-op-reviewer-policy-merge-{POLICY_HEAD}-12",
-             [f"1. GET {POLICY_PATH}  no body  expect 404",
-              f"2. POST {POLICY_PATH}  body reviewer-policy-merge.json {{Do, head_commit_id}}  expect 200",
-              f"3. GET {POLICY_PATH}  no body  expect 204"]),
+            # dsh's five entries, each deleted and then proved gone. No --var: it can name nobody else.
+            (DSH_REMOVE, [], "owner-op-dsh-collaborator-remove",
+             [f"{n}. {call}" for n, call in enumerate(
+                 (c for path in DSH_PATHS for c in (f"DELETE {path}  no body  expect 204",
+                                                    f"GET {path}  no body  expect 404")), 1)]),
         )
         for ops, args, name, lines in cases:
             with self.subTest(ops=os.path.basename(ops)):
@@ -631,7 +628,7 @@ class GiteaOwnerOpTest(unittest.TestCase):
                      "workbricks-release-reader.ops", "workbricks-release-reader-collaborator.json",
                      "specpulse-main-require-verify-pg.ops", "specpulse-main-require-verify-pg.json",
                      "required-contexts-specpulse.txt", "actions-secret-set.ops",
-                     "reviewer-policy-merge.ops", "reviewer-policy-merge.json"):
+                     "reviewer-policy-put.ops", "dsh-collaborator-remove.ops", "dsh-collaborator-readout.sql"):
             with open(os.path.join(PRESETS, name), "rb") as f:
                 self.assertNotIn(b"\r", f.read(), name)
         # One call, the value from stdin only: the path takes the repository and the secret's NAME, never its value.
@@ -693,50 +690,112 @@ class GiteaOwnerOpTest(unittest.TestCase):
         with open(TEMPLATE, encoding="utf-8") as f:
             self.assertIn(".gitea/branch-protection.json", f.read(), "point at where the protection is recorded")
 
-    # -- the merge of the review bots' policy ----------------------------------------------------------------
-    def policy_merge(self, **responses):
-        """Run the preset against a forge that answers the merge check first 404, then 204."""
-        answers = {"check": [[404, ""], [204, ""]], "merge": [200, ""]}
-        answers.update(responses)
-        self.scenario(responses={f"GET {POLICY_PATH}": answers["check"], f"POST {POLICY_PATH}": answers["merge"]})
-        return self.run_script(POLICY_MERGE, *POLICY_ARGS)
+    # -- dsh leaves, and the new policy.json -----------------------------------------------------------------
+    def policy_put(self, gates=None, put=(200, {"content": {}})):
+        """Run the preset the way scripts/reviewer-policy-edit.py leaves it: a copy with the request next to it."""
+        body = {"branch": "main", "sha": "a" * 40, "content": "e30K", "message": "policy: dsh leaves"}
+        with open(POLICY_PUT, encoding="utf-8", newline="") as f:
+            ops = self.ops_file(f.read(), "reviewer-policy-put.ops", {"reviewer-policy-put.json": json.dumps(body)})
+        self.scenario(responses={**{f"GET {path}": [404, ""] for path in DSH_PATHS}, **(gates or {}),
+                                 f"PUT {POLICY_FILE}": list(put)})
+        return body, self.run_script(ops)
 
-    def test_the_policy_merge_pins_the_commit_and_checks_before_and_after(self):
-        r = self.policy_merge()
+    def test_the_policy_put_sends_the_request_after_the_five_proofs(self):
+        body, r = self.policy_put()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        calls = self.owner_calls()
-        self.assertEqual([(m, p) for m, p, _ in calls],
-                         [("GET", POLICY_PATH), ("POST", POLICY_PATH), ("GET", POLICY_PATH)])
-        # The whole body: a force_merge, or a missing head_commit_id, must fail this test.
-        self.assertEqual(json.loads(calls[1][2]), {"Do": "merge", "head_commit_id": POLICY_HEAD})
+        self.assertEqual([(m, p) for m, p, _ in self.owner_calls()],
+                         [("GET", path) for path in DSH_PATHS] + [("PUT", POLICY_FILE)])
+        self.assertEqual(json.loads(self.owner_calls()[-1][2]), body)
         self.assertEqual(self.deletes(), [self.mints()[0][0]])
         self.assert_no_token_in_argv_or_output(r)
 
-    def test_the_policy_merge_stops_when_it_is_merged_already(self):
-        r = self.policy_merge(check=[204, ""])
-        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
-        self.assertEqual([m for m, _, _ in self.owner_calls()], ["GET"], "no merge is asked for")
-        self.assertEqual(self.deletes(), [self.mints()[0][0]])
+    def test_the_policy_put_writes_nothing_while_dsh_is_a_collaborator(self):
+        for path in DSH_PATHS:
+            with self.subTest(path):
+                for f in ("argv.curl", "argv.kubectl", "events"):
+                    open(os.path.join(self.dir, f), "w").close()
+                _, r = self.policy_put(gates={f"GET {path}": [204, ""]})
+                self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+                self.assertEqual([m for m, _, _ in self.owner_calls() if m != "GET"], [])
+                self.assertEqual(self.owner_calls()[-1][1], path)
 
-    def test_the_policy_merge_stops_when_the_forge_refuses_the_commit(self):
-        r = self.policy_merge(merge=[409, {"message": "head out of date"}])
+    def test_the_policy_put_shows_the_blob_that_is_live_when_it_is_another_one(self):
+        why = f"sha does not match [given: {'a' * 40}, expected: {'b' * 40}]"
+        _, r = self.policy_put(put=(422, {"message": why}))
         self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
-        self.assertEqual([m for m, _, _ in self.owner_calls()], ["GET", "POST"], "one try, never a second or a forced one")
-        self.assertIn("HTTP 409, expected 200", r.stdout + r.stderr)
-        self.assertEqual(self.deletes(), [self.mints()[0][0]])
+        self.assertEqual([m for m, _, _ in self.owner_calls()].count("PUT"), 1, "one try")
+        self.assertIn("HTTP 422, expected 200", r.stdout + r.stderr)
+        self.assertIn("b" * 40, r.stdout + r.stderr)
 
-    def test_the_policy_merge_fails_when_the_forge_does_not_show_it_as_merged(self):
-        r = self.policy_merge(check=[404, ""])
+    def test_the_policy_put_does_not_run_from_the_repository(self):
+        # The request is private and is not here: without it nothing is minted.
+        self.assert_nothing_called(self.run_script(POLICY_PUT))
+        self.assertFalse(os.path.exists(os.path.join(PRESETS, "reviewer-policy-put.json")))
+
+    def test_dsh_removal_passes_twice_and_stops_when_an_entry_is_still_there(self):
+        gone = {**{f"DELETE {path}": [204, ""] for path in DSH_PATHS}, **{f"GET {path}": [404, ""] for path in DSH_PATHS}}
+        for run in ("first", "second"):  # the forge answers both the same way
+            with self.subTest(run):
+                self.scenario(responses=gone)
+                r = self.run_script(DSH_REMOVE)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for f in ("argv.curl", "argv.kubectl", "events"):
+            open(os.path.join(self.dir, f), "w").close()
+        self.scenario(responses={**gone, f"GET {DSH_PATHS[1]}": [204, ""]})
+        r = self.run_script(DSH_REMOVE)
         self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
-        self.assertIn("HTTP 404, expected 204", r.stdout + r.stderr)
+        self.assertEqual([(m, p) for m, p, _ in self.owner_calls()],
+                         [(m, path) for path in DSH_PATHS[:2] for m in ("DELETE", "GET")])
 
-    def test_the_policy_merge_needs_both_values_and_names_one_repository(self):
-        for args in (("--var", "PR=12"), ("--var", "HEAD=" + POLICY_HEAD)):
-            with self.subTest(args=args):
-                self.assert_nothing_called(self.run_script(POLICY_MERGE, *args))
-        with open(POLICY_MERGE, encoding="utf-8") as f:
-            paths = [l.split()[1] for l in f.read().splitlines() if l and not l.startswith("#")]
-        self.assertEqual(set(paths), {"/repos/chifor/reviewer-coord/pulls/${PR}/merge"})
+    def test_dsh_readout_shows_the_five_entries_before_and_none_after(self):
+        with open(DSH_READOUT, encoding="utf-8") as f:
+            sql = f.read()
+        code = "\n".join(l for l in sql.splitlines() if not l.startswith("--"))
+        self.assertNotRegex(code.lower(), r"\b(insert|update|delete|alter|drop|create|grant|truncate)\b")
+        # The shipped query itself, on the columns of Gitea's tables it reads (SQLite has no concat before 3.44).
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.create_function("concat", -1, lambda *a: "".join("" if x is None else str(x) for x in a))
+        db.executescript("""
+            create table "user" (id, lower_name, is_admin);
+            create table repository (id, owner_id, lower_name);
+            create table collaboration (repo_id, user_id, mode);
+            create table access (repo_id, user_id, mode);
+            create table team_user (uid, team_id);
+            create table issue (id, is_pull, is_closed);
+            create table review (issue_id, reviewer_id, type, official, dismissed);
+            insert into "user" values (1, 'cchifor', 0), (2, 'renovate-bot', 0);
+            insert into repository values (10, 1, 'ailab'), (11, 1, 'llm-router'), (12, 1, 'dsh-team-conductor'),
+              (13, 1, 'cloudlab'), (14, 1, 'platform'), (15, 9, 'notes');
+            insert into collaboration values (10, 2, 2);
+            insert into access values (10, 2, 2);
+            insert into issue values (20, 1, 0), (21, 1, 1);""")
+
+        def readout():
+            rows = [row for s in code.split(";") if s.strip() for row in db.execute(s).fetchall()]
+            return ({name: text for kind, name, text in rows if kind == "entry"},
+                    [text for kind, _, text in rows if kind == "account"])
+
+        self.assertEqual(readout(), ({}, ["NO SUCH ACCOUNT: this proves nothing"]))
+        modes = {10: 2, 11: 2, 12: 3, 13: 1, 14: 1}
+        db.execute("""insert into "user" values (9, 'dsh', 0)""")
+        for table in ("collaboration", "access"):
+            db.executemany(f"insert into {table} values (?, 9, ?)", modes.items())
+        db.execute("insert into access values (15, 9, 4)")  # its own repository is no access to somebody else's
+        # One approval counts: official, not dismissed, on an open pull request.
+        db.executemany("insert into review values (?, 9, ?, ?, ?)",
+                       [(20, 1, 1, 0), (20, 1, 0, 0), (20, 1, 1, 1), (20, 3, 1, 0), (21, 1, 1, 0)])
+        entries, account = readout()
+        before = re.search(r"Before, exactly:\n--\s+(.*?)\.\n", sql).group(1)
+        self.assertEqual(entries, {n: f"mode {m}" for n, m in (e.split() for e in before.split(", "))},
+                         "the query shows what the header says it must show")
+        self.assertEqual(set(entries), {f"cchifor/{repo}" for repo in DSH_REPOS}, "the removal names the same five")
+        self.assertEqual(account, ["id 9, entries 5, teams 0, access 5, own_repositories 1, approvals_open 1, site_admin 0"])
+        db.execute("delete from collaboration where user_id = 9")
+        db.execute("delete from access where user_id = 9 and repo_id = 10")
+        db.execute("insert into team_user values (9, 7)")
+        self.assertEqual(readout(), ({}, ["id 9, entries 0, teams 1, access 4, own_repositories 1, approvals_open 1, "
+                                          "site_admin 0"]), "what a team or Gitea's own table still gives shows")
 
     def test_path_rule_is_gitea_api_sh_s(self):
         with open(os.path.join(REPO, "scripts", "gitea-api.sh"), encoding="utf-8") as f:
