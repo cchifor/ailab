@@ -43,8 +43,10 @@ MEETS = CASE + """    def test_one(self):
         self.assertEqual(len(pathlib.Path("order").read_text().splitlines()), LINES, "a module of `alone` had not ended")
 """
 KILLS_ITS_SHELL = CASE + """    def test_one(self):
-        above = pathlib.Path("/proc/%d/stat" % os.getppid()).read_text()  # of `timeout`, which the shell started
-        os.kill(int(above.rpartition(")")[2].split()[1]), signal.SIGKILL)
+        above = os.getppid()  # `timeout`; the shell started the process that started it
+        for _ in range(2):
+            above = int(pathlib.Path("/proc/%d/stat" % above).read_text().rpartition(")")[2].split()[1])
+        os.kill(above, signal.SIGKILL)
 """
 WAITS = CASE + """    def test_one(self):
         end = time.monotonic() + 60
@@ -53,12 +55,12 @@ WAITS = CASE + """    def test_one(self):
             time.sleep(0.01)
 """
 INNER = CASE + "    def test_one(self):\n        os.write(2, b'\\nRan 9 tests in 0.001s\\n\\nOK\\n')\n"
-HANGS = CASE.replace("signal, ", "signal, subprocess, ") + """    def test_one(self):
-        child = subprocess.Popen(["sleep", "100"])
+LEAVES = CASE.replace("signal, ", "signal, subprocess, ") + """    def test_one(self):
+        child = subprocess.Popen(["sh", "-c", "trap '' TERM; exec sleep 100"])
         pathlib.Path("begun").write_text("%d %d" % (os.getpid(), child.pid))
         pathlib.Path("begun").rename("running")
-        time.sleep(100)
 """
+HANGS = LEAVES + "        time.sleep(100)\n"
 RED = {  # what a module does -> what its log must say of it
     "fails": (CASE + "    def test_one(self):\n        self.fail('a made-up reason')\n", "a made-up reason"),
     "cannot_be_imported": ("import there_is_no_such_module\n", "there_is_no_such_module"),
@@ -144,7 +146,7 @@ class Step(unittest.TestCase):
         return {**os.environ, "PATH": f"{self.checkout / 'bin'}{os.pathsep}{os.environ['PATH']}", "TMPDIR": str(self.checkout / "tmp")}
 
     def assert_ended(self):
-        """The module HANGS and the program it started: neither runs any more, within ten seconds."""
+        """The module LEAVES or HANGS and the program it started: neither runs any more, within ten seconds."""
         pids = (self.checkout / "running").read_text().split()
         end = time.monotonic() + 10
         while left := [pid for pid in pids if runs(pid)]:
@@ -170,11 +172,13 @@ class Step(unittest.TestCase):
             self.module(f"test_good_{number}", GOOD)
         self.module("test_skipped", SKIPPED)
         self.module("test_inner", INNER.replace("os.write(2, b", "print("))  # in the log it comes after the module's own end
+        self.module("test_leaves", LEAVES)
         code, out = self.run_step()
         self.assertEqual(code, 0, out)
+        self.assert_ended()
         modules = sorted(path.stem for path in (self.checkout / "scripts/tests").glob("test_*.py"))
         self.assertEqual(sorted(re.findall(r"(?m)^ok (\S+) \d+s$", out)), modules, "one line for each, with its time")
-        tests = len(named("alone")) + 2 * len(named("slow")) + 2 * 8 + 1  # and not the nine that `test_inner` prints
+        tests = len(named("alone")) + 2 * len(named("slow")) + 2 * 8 + 2  # and not the nine that `test_inner` prints
         self.assertEqual(out.splitlines()[-1], f"{tests} tests in {len(modules)} modules")
 
     def test_a_module_without_a_good_end_makes_the_step_red(self):
@@ -213,7 +217,7 @@ class Step(unittest.TestCase):
 
     def test_a_cancelled_run_leaves_no_module_behind(self):
         """The runner gives the step a terminal and kills only its shell. The system then hangs up on what belongs to it."""
-        self.module("test_hangs", HANGS)
+        self.module("test_hangs", HANGS.replace("trap '' TERM; ", ""))  # a child that ignores it goes on here
         shell, terminal = pty.fork()
         if not shell:
             try:
