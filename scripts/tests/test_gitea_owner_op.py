@@ -89,7 +89,8 @@ REVIEWER_PROTECTION = {
 # The same rule for a repository on repository template v2, whose template-owned CI reports `CI / check
 # (pull_request)` (cchifor/home, 2026-12-20). Only the status context differs.
 REVIEWER_PROTECTION_CHECK = dict(REVIEWER_PROTECTION, status_check_contexts=["CI / check (pull_request)"])
-# cchifor/ailab `main` (owner decisions 2026-12-26): who may merge, on which checks, and who may push. Nothing else of the rule.
+# cchifor/ailab `main`: who may merge, on which checks, who may push (owner decisions 2026-12-26), and whose approval counts.
+# Nothing else of the rule. Gitea ignores a key it does not know, so the names are held here: the last one has no `s`.
 AILAB_MERGE_RULE = {
     "enable_merge_whitelist": True,
     "merge_whitelist_usernames": ["reviewer-claude", "reviewer-codex", "chifor"],
@@ -103,6 +104,8 @@ AILAB_MERGE_RULE = {
     "enable_push": True,
     "enable_push_whitelist": True,
     "push_whitelist_usernames": ["chifor"],
+    "enable_approvals_whitelist": True,
+    "approvals_whitelist_username": ["reviewer-claude", "reviewer-codex", "chifor"],
 }
 # The status that the agent-VM automation (relay#1051) posts about its own change. A copy of CHECK_CONTEXT in
 # scripts/relay_agent_forge.py; the test below compares the two as soon as that file is here.
@@ -842,7 +845,7 @@ class GiteaOwnerOpTest(unittest.TestCase):
             op = re.search(r"^PATH_RE = r'(.*)'$", f.read(), re.M).group(1)
         self.assertEqual(op, api)
 
-    def test_ailab_merge_rule_changes_seven_fields_and_its_rollback_is_the_inverse(self):
+    def test_ailab_merge_rule_changes_nine_fields_and_its_rollback_is_the_inverse(self):
         def raw(name):
             with open(os.path.join(PRESETS, name), "rb") as f:
                 data = f.read()
@@ -851,18 +854,23 @@ class GiteaOwnerOpTest(unittest.TestCase):
         for name in ("ailab-main-merge-rule.ops", "ailab-main-merge-rule-rollback.ops"):
             raw(name)
         body = json.loads(raw("ailab-main-merge-rule.json"))
-        # Exactly these fields: teams, deploy keys, force push, approvals, protected_file_patterns and the admin override are
-        # not sent, so Gitea leaves them alone. `is`: the JSON boolean, not 1.
+        # Exactly these fields: teams, deploy keys, force push, the number of approvals, protected_file_patterns and the admin
+        # override are not sent, so Gitea leaves them alone. `is`: the JSON boolean, not 1.
         self.assertEqual(body, AILAB_MERGE_RULE)
         self.assertEqual(list(body), list(AILAB_MERGE_RULE))
         self.assertIs(body["enable_merge_whitelist"], True)
         self.assertIs(body["enable_status_check"], True)
+        self.assertIs(body["enable_approvals_whitelist"], True)
         self.assertIn("chifor", body["merge_whitelist_usernames"], "without the owner, nobody could use the override")
+        self.assertEqual(body["approvals_whitelist_username"], body["merge_whitelist_usernames"],
+                         "the accounts that merge are the ones whose approval counts")
         back = json.loads(raw("ailab-main-merge-rule-rollback.json"))
         self.assertEqual(list(back), list(body), "the inverse touches the same fields, and no other")
         self.assertIs(back["enable_merge_whitelist"], False)
         self.assertIs(back["enable_status_check"], False)
-        self.assertEqual((back["merge_whitelist_usernames"], back["status_check_contexts"]), ([], []))
+        self.assertIs(back["enable_approvals_whitelist"], False)
+        self.assertEqual((back["merge_whitelist_usernames"], back["status_check_contexts"], back["approvals_whitelist_username"]),
+                         ([], [], []))
         # Only the owner pushes to main, and the way back is what was there on 2026-12-26. The two switches go along, both `true`:
         # Gitea ignores enable_push_whitelist without enable_push, and `false` in either would also reset the deploy keys'
         # field, and in the second open main to every writer.
@@ -900,9 +908,13 @@ class GiteaOwnerOpTest(unittest.TestCase):
     def test_ailab_rule_does_not_count_the_status_a_job_posts_about_itself(self):
         # Gitea starts no workflow for a pull request of a job's own token, so such a job records its own checks as a status. If
         # the rule matched that name, the job would vouch for its own change. Gitea's glob has no separator here: `*` takes a
-        # slash and a space too, as fnmatch does.
+        # slash and a space too, as fnmatch does. In `{a,b}` and with a backslash they differ, so this stays the only pattern.
+        # Tried on a Gitea 28.4.0 with this rule and these names (2026-12-26), the three named checks green: the runner-scripts
+        # check pending or failed: merge refused; skipped: merged. The (push) status or the job's own failed: merged, not counted.
+        contexts = AILAB_MERGE_RULE["status_check_contexts"]
+        self.assertEqual([c for c in contexts if re.search(r"[*?\[\]{}\\]", c)], ["* (pull_request)"])
         def matched_by(context):
-            return [p for p in AILAB_MERGE_RULE["status_check_contexts"] if fnmatch.fnmatchcase(context, p)]
+            return [p for p in contexts if fnmatch.fnmatchcase(context, p)]
         self.assertEqual(matched_by(JOBS_OWN_STATUS), [])
         self.assertEqual(matched_by("script-tests / script unit tests (push)"), [])
         self.assertEqual(matched_by("runner-scripts / runner-scripts (pull_request)"), ["* (pull_request)"])
@@ -923,7 +935,7 @@ class GiteaOwnerOpTest(unittest.TestCase):
             self.assertRegex(s, r"\Aselect ")
             self.assertNotRegex(s, r"(?i)\b(insert|update|delete|merge|into|alter|drop|create|truncate|grant|call|do|copy)\b")
         # Gitea's writer turns a NULL list into null and an emptied one into []. Printed as they are, the runbook's
-        # "six lines and no other" would fail after a correct act, and so would the rollback's comparison.
+        # "eight lines and no other" would fail after a correct act, and so would the rollback's comparison.
         self.assertIn("case when e.value in ('null', '[]') then '' else e.value end", statements[0])
         # The override is the owner's alone only while neither review bot is a repository admin.
         self.assertIn("in ('reviewer-claude', 'reviewer-codex') or a.mode >= 3 or u.is_admin", statements[1])

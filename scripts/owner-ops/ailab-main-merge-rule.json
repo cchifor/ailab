@@ -16,5 +16,11 @@
   "enable_push_whitelist": true,
   "push_whitelist_usernames": [
     "chifor"
+  ],
+  "enable_approvals_whitelist": true,
+  "approvals_whitelist_username": [
+    "reviewer-claude",
+    "reviewer-codex",
+    "chifor"
   ]
 }
