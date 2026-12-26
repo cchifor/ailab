@@ -1,0 +1,7 @@
+# ailab-old-accounts-restore: gives ONE account its write access to cchifor/ailab back, after
+# ailab-old-accounts-remove.ops, when something turns out to need it. One account per run, so that nobody restores all nine.
+#   scripts/gitea-owner-op.sh scripts/owner-ops/ailab-old-accounts-restore.ops --var ACCOUNT=<login>            # dry run
+#   the same with --execute
+# Compare the read-out from before the removal first: an account whose entry was 1 (read) or 3 (admin) needs another body.
+# scopes: write:repository
+PUT /repos/cchifor/ailab/collaborators/${ACCOUNT} ailab-old-accounts-restore.json 204

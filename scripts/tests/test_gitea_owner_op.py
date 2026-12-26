@@ -605,6 +605,28 @@ class GiteaOwnerOpTest(unittest.TestCase):
         self.assertEqual(self.read("argv.kubectl"), [])
         self.assertEqual(self.read("argv.curl"), [])
 
+    def test_old_accounts_removal_names_nine_accounts_and_proves_each(self):
+        # Gitea answers a DELETE with 204 for a name that is no collaborator too, so each one is followed by a GET that must
+        # answer 404. The names stand in the file, not in --var: a wrong or repeated one would pass without a sign.
+        nine = ["conductor-bot", "af-reviewer", "agentforge-bootstrap-bot", "agentforge-reviewer-bot", "impl-bot", "ops-bot",
+                "planner-bot", "reviewer-bot", "tester-bot"]
+        def raw(name):
+            with open(os.path.join(PRESETS, name), "rb") as f:
+                data = f.read()
+            self.assertNotIn(b"\r", data, name)
+            return data.decode("utf-8")
+        calls = [l for l in raw("ailab-old-accounts-remove.ops").splitlines() if l and not l.startswith("#")]
+        path = "/repos/cchifor/ailab/collaborators/"
+        self.assertEqual(calls, [l for n in nine for l in (f"DELETE {path}{n} - 204", f"GET {path}{n} - 404")])
+        sql = raw("ailab-old-accounts-readout.sql")
+        listed = sql[sql.index("(values "):sql.index("tm as (")]
+        self.assertEqual(re.findall(r"\('([a-z0-9-]+)'\)", listed), nine, "the read-out proves the same nine")
+        code = "\n".join(l for l in sql.splitlines() if not l.startswith("--"))
+        self.assertNotRegex(code.lower(), r"\b(insert|update|delete|alter|drop|create|grant|truncate)\b")
+        restore = [l for l in raw("ailab-old-accounts-restore.ops").splitlines() if l and not l.startswith("#")]
+        self.assertEqual(restore, [f"PUT {path}${{ACCOUNT}} ailab-old-accounts-restore.json 204"])
+        self.assertEqual(json.loads(raw("ailab-old-accounts-restore.json")), {"permission": "write"})
+
     def test_shipped_preset_files_are_lf_and_hold_the_recorded_settings(self):
         for name in ("renovate-onboard.ops", "renovate-onboard-collaborator.json",
                      "repository-template-settings.ops", "repository-template-settings.json",
