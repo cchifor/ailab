@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""The UniFi controller API key, read with a scoped OpenBao login (owner decision 2026-12-26).
+
+    python3 scripts/edge/unifi_key.py check            # prove the login: names, lengths and HTTP statuses only
+    python3 scripts/edge/unifi_key.py run -- CMD ...   # run CMD with UNIFI_API_KEY in its environment
+
+fetch(), which scripts/edge/gateway.py calls:
+  1. mints a 10-minute token for the ServiceAccount openbao-clients/home-net-unifi with the audience
+     openbao-home-net-unifi (`kubectl --context admin@ai create token`; the token arrives on kubectl's stdout);
+  2. logs in to OpenBao's kubernetes auth method as role home-net-unifi over the LAN NodePort, with TLS verified
+     against the ailab root CA for openbao.lan.chifor.me (that name is not in the LAN DNS, so each control-plane IP
+     is tried in turn, as scripts/relay-image-sign.py does);
+  3. reads af/data/estate/unifi and keeps its one field, api_token.
+The login gives a 15-minute batch token whose only policy is home-net-unifi-read, `read` on that one path
+(kubernetes/apps/infrastructure/security/openbao/home-net-unifi-provision-job.yaml). Neither token nor the key is
+printed, written to a file or put on a command line; errors carry statuses and OpenBao's error text only. This
+replaces the workstation's use of the breakglass token for the UniFi key (docs/runbooks/openbao-estate-credentials.md,
+"The UniFi key from the workstation").
+"""
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+import os
+import pathlib
+import re
+import socket
+import ssl
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+KUBE_CONTEXT = "admin@ai"
+NAMESPACE = "openbao-clients"
+SERVICE_ACCOUNT = "home-net-unifi"
+AUDIENCE = "openbao-home-net-unifi"
+ROLE = "home-net-unifi"
+POLICY = "home-net-unifi-read"
+SECRET_PATH = "af/data/estate/unifi"
+FIELD = "api_token"
+JWT_DURATION = "10m"  # the TokenRequest API's minimum
+TOKEN_TTL = 900  # seconds: the role's token_ttl and token_max_ttl
+# The LAN NodePort (openbao-lan.yaml).
+OPENBAO_NAME = "openbao.lan.chifor.me"
+OPENBAO_PORT = 30820
+OPENBAO_IPS = ("192.168.0.41", "192.168.0.42", "192.168.0.43")
+OPENBAO_CA = ROOT / "ansible" / "roles" / "openbao_agent" / "files" / "ailab-root-ca.crt"
+
+# What the check expects the token to be refused (403). Neither probe that is not a read can change anything, even
+# where a drifted policy allows it, as test-home-net-unifi-provision.sh shows against a real server: the write's
+# check-and-set version is one no document reaches (KV v2 writes only at the current version, 0 for no document, so
+# cas=0 would create a document removed after the read), and OpenBao answers 400 to a check-and-set mismatch; and
+# the check sends these only with a batch token (check()'s gate), and OpenBao refuses any token creation by a batch
+# token (400).
+WRITE_PROBE = {"options": {"cas": 2 ** 53 - 1}, "data": {"probe": "x"}}
+DENIED = (
+    ("GET", "af/data/estate/proxmox", None),
+    ("GET", "af/data/estate/wifi", None),
+    ("GET", "af/metadata/estate/unifi", None),
+    ("LIST", "af/metadata/estate", None),
+    ("POST", SECRET_PATH, WRITE_PROBE),
+    ("GET", "sys/policy", None),
+    ("GET", "sys/auth", None),
+    ("GET", "sys/mounts", None),
+    ("GET", f"auth/kubernetes/role/{ROLE}", None),
+    ("GET", "auth/token/lookup-self", None),
+    ("POST", "auth/token/create", {}),
+)
+
+_JWT = re.compile(r"eyJ[\w-]*\.[\w-]*\.[\w-]*")
+
+
+class UnifiKeyError(Exception):
+    pass
+
+
+def _scrub(text: str) -> str:
+    """Error text from kubectl or OpenBao on one bounded line, with anything shaped like a JWT taken out."""
+    return " ".join(_JWT.sub("<jwt>", text).split())[:300]
+
+
+def mint_jwt(audience: str | None = AUDIENCE) -> str:
+    """A 10-minute ServiceAccount token from kubectl's stdout, for `audience` (None: the API server's own)."""
+    argv = ["kubectl", "--context", KUBE_CONTEXT, "-n", NAMESPACE, "create", "token", SERVICE_ACCOUNT,
+            f"--duration={JWT_DURATION}"]
+    if audience:
+        argv.append(f"--audience={audience}")
+    try:
+        p = subprocess.run(argv, capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise UnifiKeyError(f"kubectl create token: {type(e).__name__}") from None
+    if p.returncode != 0:
+        raise UnifiKeyError(f"kubectl create token exited {p.returncode}: "
+                            f"{_scrub(p.stderr.decode(errors='replace'))}")
+    jwt = p.stdout.decode(errors="replace").strip()
+    if not re.fullmatch(r"eyJ[\w-]*\.[\w-]+\.[\w-]+", jwt):
+        raise UnifiKeyError("kubectl create token returned no JWT")
+    return jwt
+
+
+def _tls_context() -> ssl.SSLContext:
+    """A context that trusts the ailab root CA alone and checks the name. A CA file that is missing or does not load
+    is an UnifiKeyError, so gateway.py goes on to the SOPS seeds; verification is never relaxed instead."""
+    try:
+        return ssl.create_default_context(cafile=str(OPENBAO_CA))
+    except (OSError, ValueError) as e:  # ssl.SSLError is an OSError
+        raise UnifiKeyError(f"the ailab root CA {OPENBAO_CA} does not load: {type(e).__name__}") from None
+
+
+class _PinnedHTTPS(http.client.HTTPSConnection):
+    """An HTTPS connection to one control-plane IP that verifies the certificate for OPENBAO_NAME. Building one
+    raises UnifiKeyError if the CA does not load."""
+
+    def __init__(self, ip: str):
+        super().__init__(OPENBAO_NAME, OPENBAO_PORT, timeout=30, context=_tls_context())
+        self._ip = ip
+
+    def connect(self):
+        self.sock = self._context.wrap_socket(socket.create_connection((self._ip, OPENBAO_PORT), 10),
+                                              server_hostname=OPENBAO_NAME)
+
+
+def openbao_ip() -> str:
+    """The first control-plane IP whose NodePort completes a verified TLS handshake."""
+    for ip in OPENBAO_IPS:
+        c = _PinnedHTTPS(ip)  # a CA that does not load is an UnifiKeyError here: no IP could verify without it
+        try:
+            c.connect()
+            return ip
+        except OSError:  # ssl.SSLError included: a certificate that does not verify is no answer
+            continue
+        finally:
+            c.close()
+    raise UnifiKeyError(f"no control-plane IP answers OpenBao's LAN NodePort {OPENBAO_PORT} with a verified "
+                        "certificate")
+
+
+def request(ip: str, method: str, path: str, token: str | None = None, body=None):
+    """(HTTP status, JSON payload or None) of one OpenBao API call. A transport failure (the CA, the connection, TLS
+    or the HTTP exchange) is an UnifiKeyError."""
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["X-Vault-Token"] = token
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    c = None
+    try:
+        c = _PinnedHTTPS(ip)
+        c.request(method, "/v1/" + path, body=data, headers=headers)
+        r = c.getresponse()
+        status, raw = r.status, r.read()
+    except (OSError, http.client.HTTPException) as e:  # IncompleteRead, BadStatusLine, LineTooLong, ...
+        raise UnifiKeyError(f"OpenBao {method} {path}: {type(e).__name__}") from None
+    finally:
+        if c is not None:
+            c.close()
+    try:
+        return status, (json.loads(raw) if raw else None)
+    except ValueError:
+        return status, None
+
+
+def _errors(payload) -> str:
+    errors = payload.get("errors") if isinstance(payload, dict) else None
+    return _scrub("; ".join(map(str, errors))) if isinstance(errors, list) and errors else "no error text"
+
+
+def _document(payload):
+    """The KV v2 document's fields, or None."""
+    outer = payload.get("data") if isinstance(payload, dict) else None
+    inner = outer.get("data") if isinstance(outer, dict) else None
+    return inner if isinstance(inner, dict) else None
+
+
+def _key(document) -> str | None:
+    """The document's api_token, stripped, if it is a string that is not empty once stripped; else None. read_key()
+    and check() both take the key by this rule, so a check that passes means that fetch() works."""
+    value = document.get(FIELD) if isinstance(document, dict) else None
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _shape(document: dict) -> str:
+    """What check() prints about the field: the key's length, or why it is no key. Never the value."""
+    if FIELD not in document:
+        return "absent"
+    key = _key(document)
+    if key is not None:
+        return f"{len(key)} characters"
+    value = document[FIELD]
+    return "empty" if isinstance(value, str) else f"not a string ({type(value).__name__})"
+
+
+def login(ip: str, jwt: str) -> dict:
+    """The `auth` block of a kubernetes-auth login as ROLE."""
+    status, payload = request(ip, "POST", "auth/kubernetes/login", body={"role": ROLE, "jwt": jwt})
+    auth = payload.get("auth") if isinstance(payload, dict) else None
+    if status != 200 or not isinstance(auth, dict) or not auth.get("client_token"):
+        raise UnifiKeyError(f"login as role {ROLE} answered {status}: {_errors(payload)}")
+    return auth
+
+
+def read_key(ip: str, token: str) -> str:
+    status, payload = request(ip, "GET", SECRET_PATH, token=token)
+    document = _document(payload)
+    if status != 200 or document is None:
+        raise UnifiKeyError(f"GET {SECRET_PATH} answered {status}: {_errors(payload)}")
+    value = _key(document)
+    if value is None:
+        raise UnifiKeyError(f"{SECRET_PATH} has no {FIELD}; its fields: {sorted(document)}")
+    return value
+
+
+def fetch() -> str:
+    """The UniFi API key. Every failure is an UnifiKeyError whose text holds no credential."""
+    jwt = mint_jwt()
+    ip = openbao_ip()
+    return read_key(ip, login(ip, jwt)["client_token"])
+
+
+def _probe(ip: str, token: str, report, out):
+    """check()'s calls with the role's batch token: the read and the refusals; then a login with a token minted for
+    the API server's audience."""
+    status, payload = request(ip, "GET", SECRET_PATH, token=token)
+    document = _document(payload)
+    fields = sorted(document) if document is not None else None
+    report(status == 200 and fields == [FIELD] and _key(document) is not None,
+           f"GET {SECRET_PATH}: {status}, fields {fields}")
+    if document is not None:
+        print(f"     {FIELD}: {_shape(document)}", file=out)
+    for method, path, body in DENIED:
+        if body is WRITE_PROBE and document is None:
+            report(False, f"{method} {path}: not sent, because the document was not readable")
+            continue
+        got, _ = request(ip, method, path, token=token, body=body)
+        report(got == 403, f"{method} {path}: {got} (403 expected)")
+
+    status, payload = request(ip, "POST", "auth/kubernetes/login",
+                              body={"role": ROLE, "jwt": mint_jwt(audience=None)})
+    refused = 400 <= status < 500 and not (isinstance(payload, dict) and payload.get("auth"))
+    report(refused, f"login with a token for the API server's audience: {status} (refused expected)")
+
+
+def check(out=None) -> int:
+    """The post-merge verification of the scoped login. Prints names, lengths and statuses only. Apart from the
+    login itself, it changes nothing: past the login it sends reads and probes that OpenBao refuses before acting
+    (DENIED), and only with the role's own token; a login that shows another kind of token (not a batch token with
+    POLICY alone, so one that might mint children) ends the check before any further call, and that token, which is
+    not revoked, stays valid until its TTL ends."""
+    out = out or sys.stdout
+    failed = []
+
+    def report(ok: bool, what: str):
+        print(f"{'ok  ' if ok else 'FAIL'} {what}", file=out)
+        if not ok:
+            failed.append(what)
+
+    try:
+        ip = openbao_ip()
+        print(f"OpenBao: {ip}:{OPENBAO_PORT}, certificate verified for {OPENBAO_NAME}", file=out)
+        auth = login(ip, mint_jwt())
+        meta = auth.get("metadata") if isinstance(auth.get("metadata"), dict) else {}
+        scoped = auth.get("policies") == [POLICY] and auth.get("token_policies") == [POLICY]
+        batch = auth.get("token_type") == "batch"
+        report(scoped, f"login: policies {auth.get('policies')}, token_policies {auth.get('token_policies')}")
+        report(batch, f"login: token type {auth.get('token_type')}")
+        report(auth.get("renewable") is False, f"login: renewable {auth.get('renewable')}")
+        lease = auth.get("lease_duration")
+        report(isinstance(lease, int) and 0 < lease <= TOKEN_TTL, f"login: lease {lease} s (at most {TOKEN_TTL})")
+        identity = f"{meta.get('service_account_name')}@{meta.get('service_account_namespace')}"
+        report(identity == f"{SERVICE_ACCOUNT}@{NAMESPACE}", f"login: identity {identity}")
+        if scoped and batch:
+            _probe(ip, auth["client_token"], report, out)
+        else:
+            print(f"     the token is not a batch token with {POLICY} alone, and such a token may be able to change "
+                  "things: the check stops here, nothing more is sent. The token this login minted is not revoked "
+                  "(that would be one more call) and stays valid until its TTL ends: tell the owner", file=out)
+    except UnifiKeyError as e:
+        report(False, str(e))
+    print(f"check {'FAILED: ' + str(len(failed)) + ' failure(s)' if failed else 'passed'}", file=out)
+    return 1 if failed else 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="The UniFi API key through the scoped OpenBao login home-net-unifi.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("check", help="verify the login and the policy; prints names, lengths and statuses only")
+    run = sub.add_parser("run", help="run a command with UNIFI_API_KEY set in its environment")
+    run.add_argument("command", nargs=argparse.REMAINDER, help="-- CMD [ARGS...]")
+    args = ap.parse_args(argv)
+    if args.cmd == "check":
+        return check()
+    command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    if not command:
+        ap.error("run needs a command: run -- CMD [ARGS...]")
+    try:
+        key = fetch()
+    except UnifiKeyError as e:
+        print(f"unifi_key: {e}", file=sys.stderr)
+        return 1
+    return subprocess.run(command, env=dict(os.environ, UNIFI_API_KEY=key)).returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())

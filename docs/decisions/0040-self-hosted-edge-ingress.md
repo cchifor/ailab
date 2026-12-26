@@ -268,3 +268,42 @@ does the HTTP redirect (port 80), for every name of the registry, where it answe
   limit by it, so a host and its agents share one budget there. That is an open item for the first agent VM (the
   runbook, "Open for the first agent VM").
 - A direct-mode host serves every source, the agent tier included; that is what direct means.
+
+## Amendment 2026-12-26: a policy on every answer of an App host
+
+**Why.** Workbricks rule 12, as ruled on 2026-12-26: every answer served on an App host carries a policy under which
+`worker-src` resolves to `'none'`. That holds for any status, any content type and any component. A same-origin
+document without a policy lets App script register a root-scoped service worker through a sibling frame. The edge's
+own answers on `*.c1.sandbox.chifor.me` had no policy: the admin-tier 403, the empty 502/503/504 that reverse_proxy
+fails with, the 404 fallbacks, and the redirect listener's 403 and 308.
+
+**What.**
+- **Two policy fields.** An App host is any name at or under `sandbox.chifor.me` (`render.app_host`). Its route
+  starts with two deferred ops. The first adds `worker-src 'none'` as a field of its own to every answer
+  (`header +Content-Security-Policy`). The second sets `default-src 'none'` on an answer without a policy
+  (`header ?Content-Security-Policy`). Both cover the 403 too. The router's own policy passes unchanged, with
+  `worker-src 'none'` beside it. A browser enforces every policy field, so the second field holds `worker-src` at
+  `'none'` under any policy the router sends, `script-src 'self'` for one, and never loosens one. The add comes first
+  in the route because the last deferred op runs first: the `?` must see the answer before the add gives it a field.
+- **The error route.** A failed request skips the route's header ops. So a site of App hosts has an error route for
+  every status. It logs the failure as the other error routes do, drops `Server`, sets both fields, and answers
+  with the error's status, which is also the body.
+- **The fallback.** Every `:8443` site's fallback 404 carries both fields. The catch-all's fallback also answers the
+  Apps' names until their pair is active, and every other name under `sandbox.chifor.me`.
+- **The redirect listener** sets both fields on its 404, 403 and 308 for every name at or under `sandbox.chifor.me`,
+  its base and any depth (`@app_hosts`, a regexp built from the apps domain).
+- **The registry** keeps every App host in a zone at or under the apps domain, so its site holds App hosts only. It
+  also refuses an `unavailable_page` on one. The renderer refuses a site that mixes App hosts with others.
+
+**Unchanged.** No host, listener, port, Service, DNS record or tunnel route changes, and neither does who reaches
+what.
+
+**Known gap: the head limit.** The direct listener keeps `max_header_size 64KB`. Go answers a head over it with its
+own 431, written before any handler runs, so on an App host that 431 has no policy. An App can reach it with a
+Path-scoped cookie flood, so rule 12 is not met there yet. Workbricks decision 0012 also wants the listener in front
+of the Apps to read 1 MiB. The cap is a server option, read before the Host, so every `:8443` site shares it.
+Authelia's buffers are sized to it, so that Authelia never refuses a head the edge passed
+(`scripts/tests/test_authelia_server_buffers.py`). A follow-up closes the gap. It either gives the App hosts, which
+never call Authelia, a listener of their own at 1 MiB, or sizes Authelia's buffers and memory for 1 MiB. Beyond any
+cap, Go's own 431, and its 400 for a malformed request, have no policy. The tunnel listener's 404 for an App's name
+has none either. Only cloudflared reaches that listener, and it has no route for an unpublished name.
