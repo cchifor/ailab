@@ -8,7 +8,8 @@
 #     guard (policy/replicaset-guard.yaml, a ValidatingAdmissionPolicy) unchanged;
 #   * images signed with cosign 3.1.3 in the legacy .sig format through hashivault:// (the signer's
 #     path), one with the active key and one with the standby key; one unsigned digest; one unlisted
-#     repository; and a signed runnable image (busybox under the unit repository) for pods that must run;
+#     repository; the allowlist's references, the live ones (never fetched: no registry needed); and a
+#     signed runnable image (busybox under the unit repository) for pods that must run;
 #   * CloudNativePG's operator identity (its ServiceAccount and RBAC) for the bootstrap-controller exception
 #     (ADR 0051, decision 3 as amended), whose cases impersonate it, and its cnpg* image roles copied unchanged
 #     from live-images.json (never fetched: the policy's cnpgImages is not one of the substitutions);
@@ -194,6 +195,19 @@ cnpg = {r: v for r, v in live.items() if r.startswith("cnpg")}
 assert sorted(cnpg) == ["cnpg", "cnpg-digest", "cnpg-next"] and not set(cnpg) & set(kind), cnpg
 assert all(v.startswith("ghcr.io/cloudnative-pg/cloudnative-pg:") for v in cnpg.values()), cnpg
 kind.update(cnpg)
+json.dump(kind, open(sys.argv[1], "w"))
+PYX
+# The allowlist's roles (allowlisted-*) are the live ones, copied unchanged from live-images.json: the policy's
+# allowlist is not one of the substitutions, and Kyverno fetches only what matchImageReferences selects
+# ($ZOT:5000/workbricks/* here, registry.chifor.me/workbricks/* live), so on both runners these references are
+# never fetched, the [digest] rule alone decides them, and an admitted dry run pulls nothing. No registry needed.
+"$PY" - "$WORK/images.json" "$DIR/live-images.json" "$ZOT" <<'PYX' || fail "no usable allowlisted-* roles in live-images.json"
+import json, sys
+kind, live = (json.load(open(p)) for p in sys.argv[1:3])
+allow = {r: v for r, v in live.items() if r.startswith("allowlisted")}
+assert allow and not set(allow) & set(kind) and not set(allow) & set(live["unserved"]), allow
+assert not any(v.startswith(("registry.chifor.me/workbricks/", f"{sys.argv[3]}:5000/workbricks/")) for v in allow.values()), allow
+kind.update(allow)
 json.dump(kind, open(sys.argv[1], "w"))
 PYX
 cp "$WORK/images.json" "$ART/kind-images.json"

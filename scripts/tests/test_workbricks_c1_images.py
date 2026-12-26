@@ -55,6 +55,15 @@ MESSAGES = {
     "signature": "workbricks-c1-images[signature]: every registry.chifor.me/workbricks image must carry a signature "
                  "from the active or standby key",
 }
+# The policy's allowlist, entry for entry and in order, in both policies: the cell's database (the CloudNativePG
+# Cluster's imageName: the tag stays, CloudNativePG reads the major version from it), pooler and object store.
+# Third-party images we pin and review, unsigned by design, through the registry.chifor.me mirror by digest.
+# Adding an image is one line here and the same line in each policy's allowlist.
+ALLOWLIST = (
+    "registry.chifor.me/cloudnative-pg/postgresql:17.11@sha256:70664ebcfa1100361b5bdc28bbf06fdbe08db2dc4ad7bd14de33c5e05fe8ea8e",
+    "registry.chifor.me/cloudnative-pg/pgbouncer@sha256:9bce905b0be1ce9c0de8c694ef0cfb8d3707f7dbfb4b51213fc867b5d66b87c3",
+    "registry.chifor.me/rustfs/rustfs@sha256:9ca9559533b537d10482fe923288b676ad08f92a7069d9a17327fbae3cab688b",
+)
 SPEC_IMAGES = ("object.spec.containers.map(c, c.image) + (has(object.spec.initContainers) ? "
                "object.spec.initContainers.filter(c, !(variables.cnpgWrite && c.name == 'bootstrap-controller' && "
                "c.image in variables.cnpgImages)).map(c, c.image) : []) + (has(object.spec.ephemeralContainers) ? "
@@ -212,9 +221,18 @@ class Policy(unittest.TestCase):
         self.assertTrue(live["cnpg-digest"].startswith(CNPG_IMAGES[0] + "@sha256:"))
         self.assertFalse({"cnpg", "cnpg-next", "cnpg-digest"} & set(live["unserved"]))
 
-    def test_the_allowlist_starts_empty(self):
-        allow = next(v for v in self.spec["variables"] if v["name"] == "allowlist")
-        self.assertEqual(allow["expression"], "[]")
+    def test_the_allowlist_is_exactly_the_cells_pinned_third_party_digests(self):
+        # A CEL list of single-quoted strings, one per line, each with its comma: whitespace aside, exactly ALLOWLIST.
+        for pol in docs(POLICY):
+            allow = next(v for v in pol["spec"]["variables"] if v["name"] == "allowlist")
+            self.assertEqual(re.sub(r"\s+", "", allow["expression"]), "[" + "".join(f"'{e}'," for e in ALLOWLIST) + "]",
+                             pol["metadata"]["name"])
+        self.assertEqual(len(set(ALLOWLIST)), len(ALLOWLIST))
+        for e in ALLOWLIST:
+            # Through the mirror, by digest, and outside matchImageReferences' workbricks/*: Kyverno never fetches an
+            # entry, so the [digest] rule alone admits it (under workbricks/ it would still need a signature).
+            self.assertRegex(e, r"^registry\.chifor\.me/[a-z0-9._/-]+(:[A-Za-z0-9_.-]+)?@sha256:[a-f0-9]{64}$")
+            self.assertFalse(e.startswith("registry.chifor.me/workbricks/"), e)
 
     def test_both_keys_pinned_offline(self):
         attestors = self.spec["attestors"]
@@ -370,7 +388,8 @@ class CaseList(unittest.TestCase):
                     "set-image-unsigned", "pod-unsigned", "pod-init-unsigned", "pod-ephemeral-unsigned",
                     "pod-set-image-unsigned"):
             self.assertEqual(by[cid]["reason"], "signature", cid)
-        for cid in ("tag", "foreign-registry", "unlisted-repository", "job-tag", "cronjob-foreign-init"):
+        for cid in ("tag", "foreign-registry", "unlisted-repository", "job-tag", "cronjob-foreign-init",
+                    "allowlisted-repository-tag", "allowlisted-repository-other-digest"):
             self.assertEqual(by[cid]["reason"], "digest", cid)
 
     def test_the_runner_refuses_an_unknown_or_missing_reason(self):
@@ -509,6 +528,51 @@ class CaseList(unittest.TestCase):
         # The only roles a missing-image refusal may come from: exactly the ones the registry does not serve.
         self.assertEqual(sorted(live["unserved"]), ["missing", "tag", "unlisted", "unsigned"])
         self.runner.load_images(str(TREE / "live-images.json"))
+
+    def test_the_allowlist_admits_its_entries_and_nothing_else_of_their_repositories(self):
+        # As the reconciler: the entries are admitted (the CloudNativePG Cluster's pods and the cell's deployments
+        # carry them); the database's repository by its tag alone, or by another digest, is refused by the [digest]
+        # rule. The roles are entries of ALLOWLIST, so a removed entry fails here, not in the live Jobs.
+        live = json.loads((TREE / "live-images.json").read_text(encoding="utf-8"))
+        by = {c["id"]: c for c in self.cases}
+        self.assertEqual({k: by["allowlisted-digests"][k] for k in ("as", "op", "kind", "containers", "expect")},
+                         {"as": "reconciler", "op": "create", "kind": "Deployment", "expect": "admit",
+                          "containers": ["allowlisted-database", "allowlisted-pooler", "allowlisted-store"]})
+        self.assertEqual([live[r] for r in by["allowlisted-digests"]["containers"]], list(ALLOWLIST))
+        database, digest = live["allowlisted-database"].split("@")
+        nosuch = hashlib.sha256(b"workbricks-c1-images negative test: no such image").hexdigest()
+        self.assertEqual(live["allowlisted-tag"], database)
+        self.assertEqual(live["allowlisted-other-digest"], f"{database}@sha256:{nosuch}")
+        self.assertNotEqual(digest, f"sha256:{nosuch}")
+        for cid, role in (("allowlisted-repository-tag", "allowlisted-tag"),
+                          ("allowlisted-repository-other-digest", "allowlisted-other-digest")):
+            self.assertEqual({k: by[cid][k] for k in ("as", "op", "kind", "containers", "expect", "reason")},
+                             {"as": "reconciler", "op": "create", "kind": "Deployment", "containers": [role],
+                              "expect": "kyverno", "reason": "digest"}, cid)
+            self.assertNotIn(live[role], ALLOWLIST)
+        # Never fetched by Kyverno (outside workbricks/*), so never `unserved`: a rule decides each, on every runner.
+        allow = [r for r in live if r.startswith("allowlisted")]
+        self.assertEqual(sorted(allow), sorted(["allowlisted-database", "allowlisted-pooler", "allowlisted-store",
+                                                "allowlisted-tag", "allowlisted-other-digest"]))
+        self.assertFalse(set(allow) & set(live["unserved"]))
+        self.assertFalse([r for r in allow if live[r].startswith("registry.chifor.me/workbricks/")])
+
+    def test_every_role_a_case_names_is_declared_by_both_runners(self):
+        # live-images.json, and the kind harness's own images.json: its heredoc plus the allowlisted-* and cnpg* roles
+        # it copies from live-images.json. A role neither declares would be a skip, which the kind gate fails.
+        live = json.loads((TREE / "live-images.json").read_text(encoding="utf-8"))
+        kind = KIND_TEST.read_text(encoding="utf-8")
+        heredoc = kind[kind.index('cat >"$WORK/images.json" <<EOF'):]
+        heredoc = heredoc[:heredoc.index("\nEOF\n")]
+        for want in ('"$PY" - "$WORK/images.json" "$DIR/live-images.json" "$ZOT" <<\'PYX\'',
+                     'allow = {r: v for r, v in live.items() if r.startswith("allowlisted")}', "kind.update(allow)",
+                     'cnpg = {r: v for r, v in live.items() if r.startswith("cnpg")}', "kind.update(cnpg)"):
+            self.assertIn(want, kind[kind.index("\nEOF\n"):kind.index('cp "$WORK/images.json" "$ART/kind-images.json"')])
+        kind_roles = set(re.findall(r'"([a-z-]+)": ', heredoc)) | {r for r in live if r.startswith(("allowlisted", "cnpg"))}
+        for c in self.cases:
+            for role in self.runner.case_roles(c):
+                self.assertIn(role, live, c["id"])
+                self.assertIn(role, kind_roles, c["id"])
 
     def test_a_missing_image_case_and_isolated_reasons(self):
         by = {c["id"]: c for c in self.cases}
@@ -1664,7 +1728,7 @@ class LiveGate(unittest.TestCase):
         for pol in docs(POLICY):
             self.assertEqual(self.mod.digest_pattern(pol),
                              r"^registry\.chifor\.me/workbricks/(sandbox|sandbox-router)@sha256:[a-f0-9]{64}$")
-            self.assertEqual(self.mod.cel_strings(self.mod.policy_variables(pol)["allowlist"]), [])
+            self.assertEqual(self.mod.cel_strings(self.mod.policy_variables(pol)["allowlist"]), list(ALLOWLIST))
             ok = {"spec": {"containers": [{"name": "a", "image": "registry.chifor.me/workbricks/sandbox-router@sha256:"
                                            + "c" * 64}],
                            "initContainers": [{"name": "bootstrap-controller", "image": CNPG_IMAGES[0]}]}}

@@ -10,7 +10,7 @@ kind: Kustomization
 # This file sits one level down so the tests' configMapGenerator, one level up, can read image-policy.yaml
 # under kustomize's default load restrictor (a generator reads files only in or below its own directory).
 resources:
-  - image-policy.yaml # the two ImageValidatingPolicies (pods + autogen, ephemeral containers): signed unit digests or the (empty) allowlist
+  - image-policy.yaml # the two ImageValidatingPolicies (pods + autogen, ephemeral containers): signed unit digests or the allowlist (the cell's database, pooler and object store digests)
   - replicaset-guard.yaml # a ValidatingAdmissionPolicy: in workbricks-c1-data, a ReplicaSet carrying bootstrap-controller only from
     # the deployment-controller (Kyverno never sees ReplicaSets). Decides no negative-test verdict (the reconciler
     # writes no ReplicaSets), so it does not feed the tests' configMapGenerator; the kind run tests it.

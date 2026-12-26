@@ -6,8 +6,9 @@
 #   (a) registry.chifor.me/workbricks/<unit>@sha256:<hex>, <unit> one of the cell's units, with a
 #       cosign signature (legacy .sig tag) that verifies under the active OR the standby public key of
 #       OpenBao transit keys workbricks-c1-image / workbricks-c1-image-standby; or
-#   (b) a digest reference on `allowlist` below, which starts EMPTY. The deploy PR adds the CNPG,
-#       pooler and RustFS digests, pulled through registry.chifor.me (zot).
+#   (b) a digest reference on `allowlist` below, by exact string: the cell's database (CloudNativePG's
+#       PostgreSQL), pooler (CloudNativePG's PgBouncer) and object store (RustFS), third-party images we
+#       pin and review, unsigned by design, pulled through registry.chifor.me (the zot mirror) by digest.
 #   One per-container exception (ADR 0051, decision 3 as amended): in workbricks-c1-data only, an
 #   initContainer named bootstrap-controller whose image is on `cnpgImages` (CloudNativePG's operator
 #   image, by its exact tag), in a write `cnpgWrite` names by its requester (the operator, or a
@@ -111,10 +112,22 @@ spec:
           insecureIgnoreTlog: true
           insecureIgnoreSCT: true
   variables:
-    # Digest references admitted without a signature: full `<repository>@sha256:<hex>` strings, one
-    # per image, added by the reviewed deploy PR. EMPTY until then.
+    # Digest references admitted without a signature, compared as whole strings: the cell's database
+    # (the CloudNativePG Cluster's imageName, whose tag stays because CloudNativePG reads the major
+    # version from it), its pooler (CloudNativePG's PgBouncer) and its object store (RustFS).
+    # Third-party images we pin and review, unsigned by design, pulled through the registry.chifor.me
+    # zot mirror, by digest. None is under registry.chifor.me/workbricks/, so Kyverno never fetches
+    # them (matchImageReferences) and the [digest] rule alone decides: the same repository by tag or by
+    # another digest is refused. One entry per line, each with its comma (CEL takes a trailing one):
+    # adding an image is one line here, the same line in the ephemeral policy, and one in ALLOWLIST in
+    # scripts/tests/test_workbricks_c1_images.py.
     - name: allowlist
-      expression: "[]"
+      expression: >-
+        [
+          'registry.chifor.me/cloudnative-pg/postgresql:17.11@sha256:70664ebcfa1100361b5bdc28bbf06fdbe08db2dc4ad7bd14de33c5e05fe8ea8e',
+          'registry.chifor.me/cloudnative-pg/pgbouncer@sha256:9bce905b0be1ce9c0de8c694ef0cfb8d3707f7dbfb4b51213fc867b5d66b87c3',
+          'registry.chifor.me/rustfs/rustfs@sha256:9ca9559533b537d10482fe923288b676ad08f92a7069d9a17327fbae3cab688b',
+        ]
     # ADR 0051, decision 3 (amended 2026-12-26): CloudNativePG's operator image, which the operator puts in every
     # pod it makes as the initContainer `bootstrap-controller` (it copies the manager binary into the pod). Exact
     # strings, by tag (R4: the tag and the operator's ServiceAccount are trust roots; follow-up (b) digest-pins
@@ -232,7 +245,12 @@ spec:
   variables:
     # The same allowlist as workbricks-c1-images above, entry for entry.
     - name: allowlist
-      expression: "[]"
+      expression: >-
+        [
+          'registry.chifor.me/cloudnative-pg/postgresql:17.11@sha256:70664ebcfa1100361b5bdc28bbf06fdbe08db2dc4ad7bd14de33c5e05fe8ea8e',
+          'registry.chifor.me/cloudnative-pg/pgbouncer@sha256:9bce905b0be1ce9c0de8c694ef0cfb8d3707f7dbfb4b51213fc867b5d66b87c3',
+          'registry.chifor.me/rustfs/rustfs@sha256:9ca9559533b537d10482fe923288b676ad08f92a7069d9a17327fbae3cab688b',
+        ]
     # ADR 0051, decision 3 (amended 2026-12-26): CloudNativePG's operator image, which the operator puts in every
     # pod it makes as the initContainer `bootstrap-controller` (it copies the manager binary into the pod). Exact
     # strings, by tag (R4: the tag and the operator's ServiceAccount are trust roots; follow-up (b) digest-pins
