@@ -5,10 +5,11 @@
 #
 #   cp terraform.tfvars.example terraform.tfvars
 #   tofu -chdir=kubernetes/infra/relay-agent-firewall init
-#   tofu -chdir=kubernetes/infra/relay-agent-firewall plan -var-file=generated/firewall.tfvars.json -out=tfplan
+#   bash kubernetes/infra/relay-agent-firewall/tofu.sh plan -var-file=generated/firewall.tfvars.json -out=tfplan
 #
-# The token is the operator identity of OA2 (docs/runbooks/relay-agent-vm-firewall.md, "The credential").
+# The token is the operator identity of OA2 (docs/runbooks/relay-agent-vm-firewall.md, "The credential"). The
+# endpoint is the host's LAN address in inventory/hosts.yml: the certificate of the API names it, and it is
+# always verified (the same page, "The certificate of the API").
 
-pve_endpoint  = "https://<a Proxmox host>:8006/"
+pve_endpoint  = "https://<the LAN address of a Proxmox host>:8006/"
 pve_api_token = "<user>@<realm>!<token id>=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
-pve_insecure  = true

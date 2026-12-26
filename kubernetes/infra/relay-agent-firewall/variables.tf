@@ -10,7 +10,7 @@
 # ---- the credential --------------------------------------------------------------------------------------------
 
 variable "pve_endpoint" {
-  description = "Proxmox API endpoint, for example https://<host>:8006/. Owner or operator supplies it (OA1 decides where the apply runs)."
+  description = "Proxmox API endpoint: https://<the LAN address of a Proxmox host>:8006/, the address its certificate names. Owner or operator supplies it (OA1 decides where the apply runs)."
   type        = string
 }
 
@@ -18,11 +18,6 @@ variable "pve_api_token" {
   description = "The operator identity that applies the SDN and firewall modules (OA2): '<user>@<realm>!<id>=<secret>'. Never the Relay VM agent's token; never given to CI."
   type        = string
   sensitive   = true
-}
-
-variable "pve_insecure" {
-  description = "Skip TLS verification of the Proxmox API (the hosts use a self-signed certificate)."
-  type        = bool
 }
 
 # ---- the stage switches (stage.json) ---------------------------------------------------------------------------

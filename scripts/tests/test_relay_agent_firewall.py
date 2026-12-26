@@ -16,8 +16,10 @@ needed. Pinned here, from the plan's S21b success measure:
     changes what is filtered, and an error when a section cannot be read;
   * the inputs: every value null as committed, so nothing is generated; a complete set compiles; relay-worker-1,
     a non-node address, the nftables backend and an unset value are refused;
-  * the module: its variables are the keys the compiler writes, nothing enables the firewall in HCL, and the
-    runbook names every input and the safety steps.
+  * the hosts' side, over every mix of networks the hosts may report: no set holds a CIDR twice, a Kubernetes
+    node reaches 8006 at most, and the hosts reach each other;
+  * the module: its variables are the keys the compiler writes, nothing enables the firewall in HCL, the
+    certificate of the API is always verified, and the runbook names every input and the safety steps.
 
 The gateway and link addresses below are TEST FIXTURES. They are not estate allocations and must never be
 copied into inputs.yaml or the pin table.
@@ -32,7 +34,10 @@ import io
 import ipaddress
 import itertools
 import json
+import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -548,8 +553,8 @@ class Inputs(unittest.TestCase):
     def test_the_hosts_and_gateways_of_an_incomplete_check_are_the_committed_ones(self):
         nodes, gateways = fw.committed_hosts()
         self.assertEqual(sorted(nodes), NODES)
-        rows = yaml.safe_load((ROOT / "kubernetes/infra/relay-agent-sdn/vnets.yaml").read_text(encoding="utf-8"))["hosts"]
-        self.assertEqual(gateways, {node: row["gateway"] for node, row in rows.items() if row["gateway"]})
+        vnets = yaml.safe_load((ROOT / "kubernetes/infra/relay-agent-sdn/vnets.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(gateways, {node: row["gateway"] for node, row in vnets["hosts"].items() if row["gateway"]})
 
     def test_warnings(self):
         inputs = copy.deepcopy(FIXTURE_INPUTS)
@@ -677,7 +682,7 @@ class ModuleFiles(unittest.TestCase):
 
     def test_variables_are_what_the_compiler_writes(self):
         declared = set(re.findall(r'^variable "([a-z0-9_]+)"', self.variables, re.M))
-        credential = {"pve_endpoint", "pve_api_token", "pve_insecure"}
+        credential = {"pve_endpoint", "pve_api_token"}
         self.assertEqual(declared - credential - {"allow_datacenter_enable"}, set(fixture_model()["tfvars"]))
         self.assertLessEqual(credential, declared)
 
@@ -694,7 +699,19 @@ class ModuleFiles(unittest.TestCase):
         self.assertIn("nf_conntrack_allow_invalid = var.host_options.nf_conntrack_allow_invalid", self.main)
         example = (MODULE / "terraform.tfvars.example").read_text(encoding="utf-8")
         assigned = set(re.findall(r"^([a-z_]+)\s*=", example, re.M))
-        self.assertEqual(assigned, {"pve_endpoint", "pve_api_token", "pve_insecure"})
+        self.assertEqual(assigned, {"pve_endpoint", "pve_api_token"})
+
+    def test_the_certificate_of_the_api_is_always_verified(self):
+        # The provider sends the operator's token to whoever answers, so the switch is a literal: no variable, no
+        # example and no compiled value can say anything else.
+        found = {}
+        for path in sorted(MODULE.glob("*.tf")) + [MODULE / "terraform.tfvars.example"]:
+            code = "\n".join(line.split("#", 1)[0] for line in path.read_text(encoding="utf-8").splitlines())
+            for line in code.splitlines():
+                if "insecure" in line:
+                    found.setdefault(path.name, []).append(line.split())
+        self.assertEqual(found, {"providers.tf": [["insecure", "=", "false"]]})
+        self.assertNotIn("insecure", json.dumps(fixture_model()["tfvars"]))
 
     def test_resources(self):
         kinds = re.findall(r'^resource "([a-z_]+)" "([a-z_]+)"', self.main, re.M)
@@ -715,9 +732,84 @@ class ModuleFiles(unittest.TestCase):
         self.assertIn("bpg/proxmox", (MODULE / "versions.tf").read_text(encoding="utf-8"))
 
 
+@unittest.skipUnless(sys.platform == "linux" and shutil.which("bash"), "tofu.sh runs on Linux only")
+class TofuWithTheCa(unittest.TestCase):
+    """tofu.sh, in a scratch tree, with a stand-in `tofu` first on PATH: it records what it was started with."""
+
+    CERTIFICATE = "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n"  # the form, not a certificate
+    STAND_IN = """#!/bin/sh
+{ printf 'arg %s\\n' "$@"; env | sed 's/^/env /'; cat "$SSL_CERT_DIR"/*; } >"$RECORD"
+exit 7
+"""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "tree"
+        self.module = self.root / MODULE.relative_to(ROOT)
+        self.record = Path(tmp.name) / "record"
+        for path in (MODULE / "tofu.sh", ROOT / "scripts/relay_agent_host_facts.py"):
+            copy_of = self.root / path.relative_to(ROOT)
+            copy_of.parent.mkdir(parents=True, exist_ok=True)
+            copy_of.write_bytes(path.read_bytes())
+        self.bin = Path(tmp.name) / "bin"
+        self.bin.mkdir()
+        (self.bin / "tofu").write_text(self.STAND_IN, encoding="utf-8")
+        (self.bin / "tofu").chmod(0o755)
+
+    def run_it(self, certificate, *args, **environment):
+        facts = _load("host_facts_for_firewall_test", ROOT / "scripts/relay_agent_host_facts.py")
+        path = self.root / facts.FILE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("version: 1\n" if certificate is None else facts.text({
+            "captured_at": "", "proxmox_ca_certificate": certificate, "corosync_link_networks": [],
+            "migration_networks": [], "image_release_tag": ""}), encoding="utf-8")
+        env = {**os.environ, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "RECORD": str(self.record),
+               **environment}
+        return subprocess.run(["bash", str(self.module / "tofu.sh"), *args], env=env, capture_output=True, text=True,
+                              timeout=60)
+
+    def test_it_trusts_the_reported_ca_and_drops_the_providers_own_variables(self):
+        done = self.run_it(self.CERTIFICATE, "plan", "-var=a=b c", PROXMOX_VE_INSECURE="true", PM_VE_INSECURE="1",
+                           PROXMOX_VE_ENDPOINT="https://192.0.2.9:8006/", SSL_CERT_DIR="/somewhere/else")
+        self.assertEqual(done.returncode, 7, done.stderr)  # tofu's own status: `plan -detailed-exitcode` uses it
+        record = self.record.read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"(?m)^arg (.*)$", record), [f"-chdir={self.module}", "plan", "-var=a=b c"])
+        self.assertNotRegex(record, r"(?m)^env (PROXMOX|PM)_VE_")
+        self.assertTrue(record.endswith(self.CERTIFICATE), record)
+        trust = re.search(r"(?m)^env SSL_CERT_DIR=(.*)$", record).group(1)
+        self.assertFalse(Path(trust).exists(), "the directory of the run is gone after it")
+
+    def test_without_a_reported_ca_nothing_is_run(self):
+        done = self.run_it("", "plan")
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("proxmox_ca_certificate is not reported yet", done.stderr)
+        self.assertFalse(self.record.exists(), "tofu was started")
+
+    def test_a_file_that_is_no_set_of_host_facts_stops_it(self):
+        done = self.run_it(None, "plan")
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("Nothing was run", done.stderr)
+        self.assertFalse(self.record.exists(), "tofu was started")
+
+
 class Runbook(unittest.TestCase):
     def setUp(self):
         self.text = RUNBOOK.read_text(encoding="utf-8")
+
+    def test_every_command_that_calls_the_api_verifies_it(self):
+        calls = re.findall(r"(?m)^.*\btofu(?:\.sh)? (?:-\S+ )*(?:plan|apply|destroy)\b.*$", self.text)
+        commands = [line for line in calls if "-var-file=" in line or "tfplan" in line]
+        self.assertGreaterEqual(len(commands), 4, calls)
+        through = re.compile(r"\bbash (\./|kubernetes/infra/relay-agent-firewall/)tofu\.sh (plan|apply|destroy)\b")
+        for line in commands:
+            with self.subTest(line=line):
+                self.assertRegex(line, through)
+        preconditions = self.text[self.text.index("\n## Preconditions"):]
+        preconditions = preconditions[:preconditions.index("\n## ", 5)]
+        self.assertIn("`proxmox_ca_certificate`", preconditions)
+        self.assertIn("## The certificate of the API", self.text)
+        self.assertNotIn("insecure = true", self.text)
 
     def test_names_every_input(self):
         for key in fw.INPUT_KEYS:

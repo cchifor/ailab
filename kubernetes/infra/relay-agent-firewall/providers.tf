@@ -2,9 +2,12 @@
 # it, or approves the mint. It is never given to CI, to Relay or to a dev-worker, and it is not the Relay VM
 # agent's token. It is NOT `tofu@pve!tofu` unless the owner says so in OA2.
 #
+# The certificate of the API is verified, and no variable decides it: the token goes to whoever answers at the
+# endpoint. tofu.sh gives the provider the CA of ../relay-agent-identity/host-facts.yaml.
+#
 # No ssh{} block, unlike the VM modules: every resource here is an API call. Nothing is uploaded to a host.
 provider "proxmox" {
   endpoint  = var.pve_endpoint
   api_token = var.pve_api_token
-  insecure  = var.pve_insecure
+  insecure  = false
 }

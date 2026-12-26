@@ -38,6 +38,7 @@ those (S18b). It does not write the forward rules for agent traffic: the host ou
 | The switches: `enable` 0, the policies, the host options | `kubernetes/infra/relay-agent-firewall/stage.json` |
 | What the inventory supplies | `kubernetes/infra/relay-agent-firewall/inputs.yaml` |
 | The estate allows | `kubernetes/infra/relay-agent-identity/agent-pins.yaml`, read through `scripts/edge/agent_pins.py` (S20a) |
+| OpenTofu with the CA of the API, for `plan`, `apply` and `destroy` | `kubernetes/infra/relay-agent-firewall/tofu.sh` |
 | The compiler, the checks, the hash | `scripts/relay_agent_firewall.py` |
 | The CI test (workflow `script-tests`) | `scripts/tests/test_relay_agent_firewall.py` |
 | What the compiler writes, committed | `kubernetes/infra/relay-agent-firewall/generated/` |
@@ -89,6 +90,28 @@ options. From general knowledge that is `Sys.Modify` on `/` and on `/nodes/<node
 to read; this was not checked against the 9.2.2 API schema. `tofu plan` is a read and fails with a
 403 if the read privilege is missing, which is the safe way to find out.
 
+## The certificate of the API
+
+The module always verifies the certificate of the Proxmox API: `insecure = false` is written in
+`providers.tf`, and there is no variable for it. The hosts' certificates are signed by the cluster's own
+CA. Its certificate is public and is `proxmox_ca_certificate` of
+`kubernetes/infra/relay-agent-identity/host-facts.yaml`: the automation reports it and a person reviews
+the pull request ([relay-agent-automation.md](relay-agent-automation.md), "Host facts").
+
+The applying machine trusts that CA for one command at a time, and nobody installs or copies a
+certificate: `tofu.sh` writes the reviewed CA into a directory of the run and names it in `SSL_CERT_DIR`,
+as the runners of the sibling modules do. It refuses to run while the CA is not reported, and it removes
+the provider's own environment variables (`PROXMOX_VE_*`, `PM_VE_*`), which could say something else than
+the module. Run `plan`, `apply` and `destroy` through it and never with `tofu` alone.
+
+- It runs on **Linux** with `bash`, `tofu`, and `python3` with PyYAML. On a Windows machine that is its
+  WSL distribution: a Windows program may ask the Windows certificate store and not read `SSL_CERT_DIR`.
+- The endpoint is `https://<ansible_host of the node in inventory/hosts.yml>:8006/`. The certificate names
+  that address; another name for the same host does not match.
+- An `x509` error stops the command before the token is sent. It means that the host has another
+  certificate than the one reported, or that something else answers. Find out which; if the hosts' CA was
+  renewed, the automation reports the new one.
+
 ## Preconditions
 
 Stop if any one does not hold.
@@ -100,17 +123,20 @@ Stop if any one does not hold.
    committed in the pull request with CI (`script-tests`) green.
 4. The pull request is merged. The plan of step 3 below was attached to it and reviewed.
 5. OA1 is answered and the credential of OA2 exists.
-6. `firewall_backend` is `iptables` on all three hosts.
-7. **No agent VM exists.** Both pools are empty or absent:
+6. `proxmox_ca_certificate` of `kubernetes/infra/relay-agent-identity/host-facts.yaml` is reported:
+   `python scripts/relay_agent_host_facts.py check` does not name it as not reported yet. It is empty
+   today, and without it `tofu.sh` runs nothing.
+7. `firewall_backend` is `iptables` on all three hosts.
+8. **No agent VM exists.** Both pools are empty or absent:
    `pvesh get /pools/relay-agent-vms --output-format json` and the same for `relay-agent-vms-build`.
    The dead-man timer below is armed only while that holds (plan A5).
-8. Nothing else has written the firewall configuration since the inventory:
+9. Nothing else has written the firewall configuration since the inventory:
    `ls -la /etc/pve/firewall/` is empty and no `/etc/pve/nodes/*/host.fw` exists. If either exists,
    stop: import it first, do not overwrite it.
-9. The operator has an SSH session open on each of the three hosts before step 2, and keeps it open
-   to the end. The owner is told the apply is starting. This stage is not one of the OA4 windows,
-   because nothing is enabled, but it writes to `/etc/pve` on a cluster whose control-plane disks are
-   on the NAS.
+10. The operator has an SSH session open on each of the three hosts before step 2, and keeps it open
+    to the end. The owner is told the apply is starting. This stage is not one of the OA4 windows,
+    because nothing is enabled, but it writes to `/etc/pve` on a cluster whose control-plane disks are
+    on the NAS.
 
 ## Before the pull request merges
 
@@ -129,7 +155,7 @@ the IPv6 drop; the edge VIP on tcp/443; port 53 to each VNet gateway, then a dro
 anything else; the eleven hard-deny networks; ports 25, 465, 587 and 853; the internet through `agent-public-v4`; the
 default drop. Commit `generated/` in the same pull request as `inputs.yaml`.
 
-On the applying machine, with the credential (a read; nothing is changed):
+On the applying machine, in its Linux shell and with the credential (a read; nothing is changed):
 
 ```bash
 cd kubernetes/infra/relay-agent-firewall
@@ -139,7 +165,7 @@ tofu init -lockfile=readonly                      # every later time: fails if t
 tofu version    > s21b-plan.txt                   # the OpenTofu version and the provider version in use
 tofu providers >> s21b-plan.txt                   # the constraint and the provider the lock resolved
 tofu validate
-tofu plan -var-file=generated/firewall.tfvars.json -var allow_datacenter_enable=false -out=tfplan
+bash ./tofu.sh plan -var-file=generated/firewall.tfvars.json -var allow_datacenter_enable=false -out=tfplan
 tofu show -no-color tfplan >> s21b-plan.txt       # attach to the pull request
 ```
 
@@ -236,7 +262,7 @@ Only the plan that was attached to the pull request, made from the merged commit
 moved since, make the plan again and compare it with the attached one first.
 
 ```bash
-tofu -chdir=kubernetes/infra/relay-agent-firewall apply tfplan
+bash kubernetes/infra/relay-agent-firewall/tofu.sh apply tfplan
 ```
 
 Read-back: `Apply complete! Resources: 11 added, 0 changed, 0 destroyed.` If it fails part way, go to
@@ -287,7 +313,7 @@ not armed against a hash that has not matched once here.
 Then the drift check, which proves the provider reads back what it wrote:
 
 ```bash
-tofu -chdir=kubernetes/infra/relay-agent-firewall plan -var-file=generated/firewall.tfvars.json \
+bash kubernetes/infra/relay-agent-firewall/tofu.sh plan -var-file=generated/firewall.tfvars.json \
   -var allow_datacenter_enable=false
 #   No changes.
 ```
@@ -336,7 +362,7 @@ a pull request. To remove it:
 1. No agent VM exists and no template names the group. After S18b a template carries
    `relay-agent-egress`; from then on this rollback is not available, and a change is a pull request.
 2. Arm the timers as in step 1 of Apply.
-3. `tofu -chdir=kubernetes/infra/relay-agent-firewall destroy -var-file=generated/firewall.tfvars.json -var allow_datacenter_enable=false`
+3. `bash kubernetes/infra/relay-agent-firewall/tofu.sh destroy -var-file=generated/firewall.tfvars.json -var allow_datacenter_enable=false`
 4. Read-back on one host: `pve-firewall status` reads `disabled/running`;
    `cat /etc/pve/firewall/cluster.fw` has no `[group relay-agent-egress]`, no IP set and no rule, and
    `enable` is absent or 0. Then that the node firewalls are gone too, and that nothing was left in
@@ -416,6 +442,8 @@ If a host is unreachable at any point: `pve-firewall stop` from its console. It 
   the proof, before the plan.
 - That provider `~> 0.127` (the repository's pin) behaves as the documentation of 0.125.1 (the version
   the plan records on the estate) describes.
+- That each host's certificate names its LAN address. The first plan is the proof: if it does not, the
+  plan stops before the token is sent.
 - The privileges the operator credential needs.
 - That Proxmox accepts `-dest ::/0`, a group name of 18 characters, and `+dc/` scope in a group rule
   on 9.2.2. The API refuses a rule it cannot parse, so step 2 of Apply is the first proof.
