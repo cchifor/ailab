@@ -3,7 +3,8 @@
 # egress to it. The move and the switch are later changes.
 #
 # A copy of apps/specpulse/pg-cluster.yaml, which has the reasons in full: change both. Different here: the names, the
-# database, which is named by its role, and the node. Not a database on sp-identity-pg: that one holds every sign-in, on 10Gi.
+# database, which is named by its role, and the lean below. Not a database on sp-identity-pg: that one holds
+# every sign-in, on 10Gi.
 #
 # One instance: no standby and no failover. The way back from a lost volume is the nightly dump (pg-dump-cronjob.yaml).
 apiVersion: postgresql.cnpg.io/v1
@@ -37,11 +38,16 @@ spec:
     requests: { cpu: 250m, memory: 2Gi }
     limits: { memory: 2Gi } # req=lim on memory; it also bounds the page cache
   affinity:
-    # On talos-cp1: talos-cp2 already has the private site, its server, this site and a sign-in instance. This namespace's
-    # pods fit on the three control planes only. A firm pin, by hostname as node-fstrim's: while cp1 is down or drained
-    # the server waits for it. For a long outage change the name here; the volume can follow to another node.
-    nodeSelector:
-      kubernetes.io/hostname: talos-cp1
+    # A lean away from talos-cp2, which already has the private site, its server, this site and a sign-in instance. NOT a
+    # pin, as no CNPG cluster here has one: with one instance, a pin makes every drain of that node (a Talos upgrade, a
+    # reboot) an outage for as long as the node is away. Without one, a drain moves the pod to another node, and its
+    # qnap-iscsi volume follows. So nothing `required` here, and no nodeSelector: a test holds that.
+    nodeAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 50
+          preference:
+            matchExpressions:
+              - { key: kubernetes.io/hostname, operator: NotIn, values: [talos-cp2] }
   postgresql:
     parameters:
       shared_buffers: 512MB # a quarter of the memory; the default is 128MB

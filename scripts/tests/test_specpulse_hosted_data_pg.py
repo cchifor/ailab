@@ -32,6 +32,8 @@ SERVER_INGRESS = [
     (((("kubernetes.io/metadata.name", "monitoring"),), PROMETHEUS), 9187),
 ]
 RESTORE = "pg-restore-job.yaml"
+LEAN = {"nodeAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [{"weight": 50, "preference": {
+    "matchExpressions": [{"key": "kubernetes.io/hostname", "operator": "NotIn", "values": ["talos-cp2"]}]}}]}}
 MONITORING = base.REPO / "kubernetes/apps/infrastructure/monitoring"
 # What makes the dump READABLE: the file goes from pg_dump to the volume as it is.
 READABLE_DUMP = 'pg_dump -Fc -d "$db" -f "$STAGE/$db.dump" < /dev/null'
@@ -114,13 +116,28 @@ class DataServer(unittest.TestCase):
         want = copy.deepcopy(find(base.load(PRIVATE / "pg-cluster.yaml"), "Cluster", "specpulse-pg")["spec"])
         want["bootstrap"]["initdb"]["database"] = "workspace_a"
         want["managed"]["roles"][0]["passwordSecret"]["name"] = "sp-data-pg-role-app"
-        want["affinity"] = {"nodeSelector": {"kubernetes.io/hostname": "talos-cp1"}}  # cp2 has the private one
+        want["affinity"] = LEAN
         got = find(self.objs, "Cluster", "sp-data-pg")["spec"]
         self.assertEqual(got, want)
         self.assertEqual(got["resources"]["requests"]["memory"], got["resources"]["limits"]["memory"])
         self.assertEqual((got["instances"], got["storage"]), (1, {"size": "40Gi", "storageClass": "qnap-iscsi"}))
         self.assertEqual([got["bootstrap"]["initdb"][k] for k in ("encoding", "localeCollate", "localeCType")],
                          ["UTF8", "C", "C"])
+
+    def test_no_node_is_required_so_a_drain_moves_the_server(self):
+        """One instance: tied to a node, it would be down for as long as that node is. Its volume can follow it."""
+        def firm(value):
+            """Every field, at any depth, that can keep the pod off a node or tie it to one."""
+            if isinstance(value, list):
+                return [k for v in value for k in firm(v)]
+            if not isinstance(value, dict):
+                return []
+            return [k for k, v in value.items() if k in ("nodeSelector", "tolerations", "podAntiAffinityType")
+                    or k.startswith("required")] + firm(list(value.values()))
+
+        affinity = find(self.objs, "Cluster", "sp-data-pg")["spec"]["affinity"]
+        self.assertEqual(firm(affinity), [])
+        self.assertEqual(affinity, LEAN)
 
     def test_the_one_application_role_has_no_right_and_a_limit_and_a_password_made_in_the_cluster(self):
         spec = find(self.objs, "Cluster", "sp-data-pg")["spec"]

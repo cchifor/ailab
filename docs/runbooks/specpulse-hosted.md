@@ -3947,7 +3947,7 @@ its own dumps and its own runbook. `sp-data-pg` is a copy of it for this site an
 
 | What | Where |
 |---|---|
-| Server | `Cluster` `sp-data-pg`: **one** instance, no standby, 40Gi on `qnap-iscsi`, 2Gi memory. Never raise `instances` alone. Pinned to **talos-cp1**: while that node is down or drained, the server waits for it. |
+| Server | `Cluster` `sp-data-pg`: **one** instance, no standby, 40Gi on `qnap-iscsi`, 2Gi memory. Never raise `instances` alone. It prefers a node other than talos-cp2 and is tied to none: a drain moves it, and its volume follows. The database is down until it has started again. |
 | Database | `workspace_a`, UTF8, collation and character type C. Which workspace that is, is not in Git. |
 | Owner's role | `specpulse_owner`, for migrations and the dump. Its password is in the operator's Secret `sp-data-pg-app`, which in spite of its name is **not** the application's. |
 | Application's role | `specpulse_app`, 80 connections at most. Its password is in `sp-data-pg-role-app`, made once by external-secrets. No right on any table until the application's migration gives it. |
