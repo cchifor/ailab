@@ -647,9 +647,6 @@ components:
   # Previous image (publish run 212290, main f79aec47c104ff5a23f45bb67f398d5c4275ee60,
   # includes #225, #228, #231 to #233, #239, schema 0038)
   # sha256:7f34965a45553a05a6e1abd85aec2b6448d4cfcfa2c3b1ed3d8733862be13efc
-replicas: # the site stands still while the Job of apps/specpulse-move copies its data. The switch takes this away.
-  - name: specpulse
-    count: 0
 patches:
   # The private edge overwrites both forwarded headers. Keep the rendered NetworkPolicy
   # selecting the edge namespace AND edge-proxy labels, so only those pods can reach port 8000.
