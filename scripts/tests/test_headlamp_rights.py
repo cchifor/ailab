@@ -135,7 +135,7 @@ def faults(found):
 
 
 # A text that names one of the kinds of value_in(), also where it stands in quotes inside another text.
-NAMES_ONE = re.compile(r"""kind[\\"']*:\s*[\\"']*(BGPPeer|(Cluster)?SecretStore|(Cluster)?Policy|(Namespaced)?GeneratingPolicy|Provider)\b""")
+NAMES_ONE = re.compile(r"""kind[\\"']*\s*:\s*[\\"']*(BGPPeer|(Cluster)?SecretStore|(Cluster)?Policy|(Namespaced)?GeneratingPolicy|Provider)\b""")
 
 
 def inside(value):
@@ -161,15 +161,22 @@ def value_in(one):
     spec = one["spec"] if isinstance(one.get("spec"), dict) else {}
     if (group, kind) == ("metallb.io", "BGPPeer") and spec.get("password"):
         return "spec.password; passwordSecret names a Secret"
-    if group == "external-secrets.io" and kind in ("SecretStore", "ClusterSecretStore") and set(spec.get("provider") or {}) - {"vault"}:
-        return "a provider that is not vault"
+    if group == "external-secrets.io" and kind in ("SecretStore", "ClusterSecretStore"):
+        provider = spec.get("provider") or {}
+        if set(provider) - {"vault"}:
+            return "a provider that is not vault"
+        if (provider.get("vault") or {}).get("headers"):
+            return "provider.vault.headers"
     if group == "kyverno.io" and kind in ("Policy", "ClusterPolicy") and any(
             {"data", "clone", "cloneList"} & set(part) for rule in spec.get("rules") or [] for part in inside(rule.get("generate"))):
         return "generate with data or a clone"
     if group == "policies.kyverno.io" and kind in ("GeneratingPolicy", "NamespacedGeneratingPolicy"):
         return "a policy that generates: its expressions can hold what it writes"
-    if (group, kind) == ("notification.toolkit.fluxcd.io", "Provider") and spec.get("address") and not spec.get("secretRef"):
-        return "spec.address without a secretRef"
+    if (group, kind) == ("notification.toolkit.fluxcd.io", "Provider"):
+        if spec.get("proxy"):
+            return "spec.proxy; proxySecretRef names a Secret"
+        if spec.get("address") and not spec.get("secretRef"):
+            return "spec.address without a secretRef"
     return ""
 
 
@@ -301,7 +308,8 @@ class Headlamp(unittest.TestCase):
         Read is what stands in the files under kubernetes/: every document, the items of a List, the values of a HelmRelease,
         and YAML inside a text. NOT SEEN: what a kustomize patch, a component or a substitution of Flux makes of an object
         afterwards; what a chart makes of its other values; objects that another repository, a program or a person makes; an
-        address with a value in it beside a secretRef."""
+        address with a value in it beside a secretRef; a value in what a Kyverno policy changes (mutate, MutatingPolicy) or in
+        its context."""
         files = committed()
         seen = {(str(one.get("apiVersion")).rpartition("/")[0], str(one.get("kind"))) for _, text in files for one in inside(text)}
         self.assertLessEqual({("external-secrets.io", "SecretStore"), ("kyverno.io", "ClusterPolicy")}, seen)
@@ -314,11 +322,13 @@ class Headlamp(unittest.TestCase):
                  (stores, "SecretStore", {"provider": {"fake": {"data": [{"key": "a", "value": "x"}]}}}),
                  (stores, "ClusterSecretStore", {"provider": {"webhook": {"url": "https://a.example", "headers": {"A": "x"}}}}),
                  (stores, "SecretStore", {"provider": {"vault": {}, "fake": {"data": []}}}),
+                 (stores, "SecretStore", {"provider": {"vault": {"server": "https://a.example", "headers": {"A": "x"}}}}),
                  (policy, "ClusterPolicy", {"rules": [{"name": "a"}, {"name": "b", "generate": {**generate, "data": {"data": {"A": "x"}}}}]}),
                  (policy, "Policy", {"rules": [{"name": "a", "generate": {**generate, "clone": {"name": "a", "namespace": "b"}}}]}),
                  (policy, "ClusterPolicy", {"rules": [{"name": "a", "generate": {"foreach": [{"list": "a", **generate, "data": {}}]}}]}),
                  ("policies.kyverno.io/v1", "GeneratingPolicy", {}), ("policies.kyverno.io/v1", "NamespacedGeneratingPolicy", {}),
-                 (flux, "Provider", {"type": "generic", "address": "https://a.example/x"})]
+                 (flux, "Provider", {"type": "generic", "address": "https://a.example/x"}),
+                 (flux, "Provider", {"type": "generic", "secretRef": {"name": "a"}, "proxy": "http://a.example:3128"})]
         right = [("metallb.io/v1beta2", "BGPPeer", {"myASN": 1, "passwordSecret": {"name": "a"}}),
                  (stores, "SecretStore", {"provider": {"vault": {"server": "https://a.example"}}}),
                  (stores, "ClusterSecretStore", {"provider": {"vault": {"server": "https://a.example"}}}),
@@ -333,6 +343,8 @@ class Headlamp(unittest.TestCase):
                 release = {"apiVersion": "helm.toolkit.fluxcd.io/v2", "kind": "HelmRelease", "spec": {"values": {}}}
                 for where, whole in (
                         ("a file", text), ("the second document", f"{yaml.safe_dump(pod)}---\n{text}"), ("JSON", json.dumps(one)),
+                        ("a blank before the colon", text.replace("kind:", "kind :")),
+                        ("JSON with that blank", json.dumps(one, separators=(", ", " : "))),
                         ("a List", yaml.safe_dump({"apiVersion": "v1", "kind": "List", "items": [pod, one]})),
                         ("extraObjects", yaml.safe_dump({**release, "spec": {"values": {"sub": {"extraObjects": [one]}}}})),
                         ("extraDeploy, as a text", yaml.safe_dump({**release, "spec": {"values": {"extraDeploy": [text]}}}))):
