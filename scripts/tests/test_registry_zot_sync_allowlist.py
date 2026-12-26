@@ -21,7 +21,7 @@ import json
 import re
 import unittest
 
-from test_registry_zot_retention import _load_defaults, _render_config
+from test_registry_zot_retention import _first_retention_policy, _load_defaults, _render_config
 
 #: Namespaces CI/agents PUSH to registry.chifor.me (checked against the live store 2026-09-26).
 #: None may ever be eligible for docker.io on-demand sync.
@@ -110,9 +110,11 @@ class RegistryZotSyncAllowlistTest(unittest.TestCase):
         self.assertEqual(regs["https://mcr.microsoft.com"], ["playwright", "playwright/**"])
         # ADR 0050: exactly the agent-sandbox controller, the one registry.k8s.io image the cluster pulls.
         self.assertEqual(regs["https://registry.k8s.io"], ["agent-sandbox/agent-sandbox-controller"])
-        # Exactly four: cosign (ADR 0051, the Workbricks image signer), the applier's two images and its chart (ADR 0052).
+        # Exactly six: cosign (ADR 0051, the Workbricks image signer), the applier's two images and its chart (ADR 0052),
+        # and the Workbricks cell's CloudNativePG database and pooler images (ADR 0051, the cell's allowlist).
         self.assertEqual(regs["https://ghcr.io"], ["sigstore/cosign/cosign", "flux-iac/tofu-controller",
-                                                   "flux-iac/tf-runner", "flux-iac/charts/tofu-controller"])
+                                                   "flux-iac/tf-runner", "flux-iac/charts/tofu-controller",
+                                                   "cloudnative-pg/postgresql", "cloudnative-pg/pgbouncer"])
         self.assertEqual(set(regs), {"https://quay.io", "https://mcr.microsoft.com", "https://registry.k8s.io",
                                      "https://ghcr.io", "https://mirror.gcr.io"})
 
@@ -144,6 +146,20 @@ class RegistryZotSyncAllowlistTest(unittest.TestCase):
 
     def test_sigstore_is_not_a_local_namespace(self):
         self.assertNotIn("sigstore", LOCAL_NAMESPACES)
+
+    def test_cloudnative_pg_is_not_a_local_namespace(self):
+        self.assertNotIn("cloudnative-pg", LOCAL_NAMESPACES)
+
+    def test_every_ghcr_repository_keeps_its_untagged_manifests(self):
+        """The ghcr.io repositories are pulled by digest alone, so their manifests carry no tag. The first retention
+        policy that matches each must keep untagged manifests and every tag, or GC drops a pinned digest that zot cannot
+        sync again by digest."""
+        policies = self.parsed["storage"]["retention"]["policies"]
+        ghcr, = (r for r in self.parsed["extensions"]["sync"]["registries"] if r["urls"] == ["https://ghcr.io"])
+        for repo in (c["prefix"] for c in ghcr["content"]):
+            policy = _first_retention_policy(policies, repo)
+            self.assertIs(policy["deleteUntagged"], False, repo)
+            self.assertEqual(policy["keepTags"], [{"patterns": [".*"]}], repo)
 
     def test_the_ghcr_entry_restarts_zot_and_the_runbook_says_so(self):
         """A sync entry is not reload-safe: the helper classes adding the ghcr.io one as a restart (a registry outage),

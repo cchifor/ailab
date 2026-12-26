@@ -30,11 +30,19 @@ spec:
   storageClassName: qnap-iscsi
   resources:
     requests:
-      # /data: one workspace directory per customer; web only. 60Gi since 2026-12-23 (40Gi from the evening of
+      # /data: one workspace directory per customer; web only. 80Gi since 2026-12-26: 49.9 of 58.9 GiB were used
+      # (85%), and the move of the one workspace to PostgreSQL keeps a checked copy of the 3.93 GB file on this volume
+      # beside the old file; a refresh's `check` (formula below) must still fit afterwards.
+      # The sizing: about 78.5 GiB of filesystem (an estimate from the overhead at 60Gi: write the measured figure here
+      # once the resize is done), so about 28.6 GiB free, and about 24.9 GiB after the copy of 3.66 GiB, against a
+      # `check` of 20.3 GiB. That is about 4.6 GiB of margin: one more restore point of a roll fits, a second does
+      # not, and the 4 x of the formula uses it up once the source is about 1.15 GiB larger. Grow again (100Gi)
+      # before the source reaches 5.0 GiB or before a second restore point is kept, whichever comes first.
+      # Before that 60Gi since 2026-12-23 (40Gi from the evening of
       # 2026-12-20, 30Gi from 17:05Z that day, 20Gi before), for the kartra.com refreshes from the standalone. A refresh's
       # `check` needs 4 x the source + the base + 2 GiB free: about 20.3 GiB at the 3.85 GiB source of 12-23, with a
       # 2.9 GiB base. At 40Gi, 15.1 GiB were free after the 12-23 restore point, and about 20.4 GiB after the 12-20
       # stage's cleanup: no margin, and no restore point is deleted for it. 60Gi leaves about 20 GiB more.
       # qnap-iscsi has allowVolumeExpansion, and it grows online (this claim at 17:05Z and 22:22Z on 12-20, specpulse-data
       # at 20:01Z). A PVC never shrinks: never lower this value.
-      storage: 60Gi
+      storage: 80Gi
