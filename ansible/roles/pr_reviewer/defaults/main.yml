@@ -428,6 +428,15 @@ pr_reviewer_owner_approval_paths_by_repo:
     - scripts/fleet-converge-daily.sh
     - scripts/fleet-converge-bootstrap.sh
     - scripts/tests/test_reviewbot.py
+    # The key that signs the forge's merges, and what it signs (docs/runbooks/gitea-merge-signing.md): a change here decides what
+    # that signature is worth to a reader, another key makes every reader pin it anew, and both restart the forge. As with
+    # every entry of this repository, the reviewers that run take the list from policy.json of chifor/reviewer-coord (ADR 0052,
+    # condition 6), so the same lines go there.
+    - kubernetes/apps/apps/gitea/gitea.yaml
+    - kubernetes/apps/apps/gitea/merge-key/
+    - kubernetes/apps/clusters/ai/gitea-merge-key.yaml
+    - scripts/owner-ops/ailab-merge-styles.json
+    - scripts/owner-ops/ailab-merge-styles.ops
     # The in-cluster applier (tofu-controller, #2693). For it, MERGING IS THE ACT: it plans and applies what main says,
     # so a merged approval, unsuspend or pin change runs without another gate. Listed: the controller, its proof
     # workspace, the Flux files that start both, the plan's own code, and the test that holds the rules. An entry is a
