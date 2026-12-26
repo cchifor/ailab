@@ -10,6 +10,8 @@ docs/runbooks/relay-kubernetes-environment.md, I1.
 inst8 is the first 8 lowercase hex digits of the installation id (Relay clusterNames). Among the characters a
 namespace may contain ([a-z0-9-]), the range [0-f] matches exactly 0-9 and a-f. fnmatch has the same semantics
 as gobwas/glob for '?'-free patterns made of literals and single ranges.
+
+The hub's VM site (relay issue 1051) has the same keys in a namespace with a fixed name, which the schedules name too.
 """
 from fnmatch import fnmatchcase
 import json
@@ -23,6 +25,20 @@ K8S = ROOT / "kubernetes"
 HEX8 = "[0-f]" * 8
 PATTERNS = [f"relay-{HEX8}-control", f"relay-{HEX8}-s[0-9][0-9]"]
 INSTALLATION_LABEL = "relay.chifor.me/installation-id"
+# The OpenTofu state is a Secret that its runner and controller write. It is encrypted, and the backup is its only copy.
+KEEPS_STATE = {"tf-runner", "tofu-controller"}
+
+
+def stays_out(doc):
+    """Whether the Secret that External Secrets or cert-manager writes for this object carries Velero's label."""
+    spec = doc["spec"]
+    made = spec["target"].get("template", {}).get("metadata", {}) if doc["kind"] == "ExternalSecret" else spec.get("secretTemplate", {})
+    return made.get("labels", {}).get("velero.io/exclude-from-backup") == "true"
+
+
+def may_create_secrets(rule):
+    return bool({"", "*"} & set(rule.get("apiGroups", ())) and {"secrets", "*"} & set(rule.get("resources", ()))
+                and {"create", "*"} & set(rule["verbs"]))
 
 
 def schedules():
@@ -73,6 +89,44 @@ class VeleroRelayEnvironmentExclusion(unittest.TestCase):
         for name, schedule in s.items():
             for pattern in PATTERNS:
                 self.assertIn(pattern, schedule["template"]["excludedNamespaces"], name)
+
+    def test_a_namespace_where_a_program_makes_keys_is_in_both(self):
+        """In the namespaces of the VM provider and its agent, a Secret comes from External Secrets with the label, or from
+        an account that may create one. Such an account makes keys that no label keeps out. The third way is cert-manager,
+        which writes the key of a certificate, with the label that the Certificate gives it."""
+        makes, unlabelled = set(), []
+        in_both = set.intersection(*(set(schedules()[name]["template"]["excludedNamespaces"]) for name in ("daily", "weekly")))
+        for path in sorted((K8S / "apps").glob("relay-agent-*/**/*.yaml")):
+            for doc in yaml.safe_load_all(path.read_text(encoding="utf-8")):
+                if not doc or doc.get("kind") not in ("Role", "ClusterRole", "ExternalSecret", "Certificate"):
+                    continue
+                name, where = doc["metadata"]["name"], doc["metadata"].get("namespace")
+                if doc["kind"] in ("ExternalSecret", "Certificate"):
+                    if where not in in_both and not stays_out(doc):
+                        unlabelled.append(f"{where}/{name}")
+                elif name not in KEEPS_STATE and any(map(may_create_secrets, doc["rules"])):
+                    makes.add(where)
+        self.assertEqual(unlabelled, [])
+        ours = {"relay-vm-agent"}  # its backup rule is on main before its manifests are
+        self.assertEqual(makes, ours if (K8S / "apps/relay-agent-runtime").is_dir() else set())
+        self.assertLessEqual(ours, in_both)
+
+    def test_what_lets_an_account_create_a_secret(self):
+        for groups, resources, verbs, wanted in (
+                ([""], ["secrets"], ["create"], True), ([""], ["configmaps", "secrets"], ["get", "*"], True), ([""], ["*"], ["create"], True),
+                (["*"], ["*"], ["*"], True), (["apps"], ["*"], ["create"], False), ([""], ["configmaps"], ["create"], False),
+                ([""], ["secrets"], ["get"], False)):
+            self.assertIs(may_create_secrets({"apiGroups": groups, "resources": resources, "verbs": verbs}), wanted, (groups, resources, verbs))
+        self.assertIs(may_create_secrets({"nonResourceURLs": ["*"], "verbs": ["*"]}), False)
+
+    def test_what_keeps_a_written_secret_out(self):
+        label, other = {"velero.io/exclude-from-backup": "true"}, {"velero.io/exclude-from-backup": "false"}
+        for kind, spec, wanted in (
+                ("Certificate", {"secretName": "x"}, False), ("Certificate", {"secretTemplate": {"annotations": label}}, False),
+                ("Certificate", {"secretTemplate": {"labels": other}}, False), ("Certificate", {"secretTemplate": {"labels": label}}, True),
+                ("ExternalSecret", {"target": {"name": "x"}}, False), ("ExternalSecret", {"target": {"template": {"metadata": {"labels": other}}}}, False),
+                ("ExternalSecret", {"target": {"template": {"metadata": {"labels": label}}}}, True)):
+            self.assertIs(stays_out({"kind": kind, "metadata": {"labels": label}, "spec": spec}), wanted, (kind, spec))
 
     def test_patterns_fit_velero_namespace_validation(self):
         # Velero validates each entry as a namespace name with [, ], ? and * replaced: 63 characters at most.
