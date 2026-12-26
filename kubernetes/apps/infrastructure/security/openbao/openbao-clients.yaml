@@ -1,0 +1,33 @@
+# openbao-clients holds ONLY ServiceAccounts that an operator tool outside the cluster mints a short TokenRequest for,
+# to log in to OpenBao through the kubernetes auth method. Nothing runs here: no Pod, no SecretStore, no ExternalSecret,
+# no Role or RoleBinding, and nothing elsewhere may name this namespace (a ClusterSecretStore could otherwise have ESO
+# mint tokens for these accounts); scripts/tests/test_openbao_home_net_unifi.py enforces that across kubernetes/. PSA
+# restricted is belt-and-braces for a namespace that must never gain a pod, the platform-access shape (ADR 0028). Each
+# ServiceAccount here is the bound identity of exactly one k8s-auth role, owned by a provision Job in this directory,
+# and carries no Kubernetes RBAC at all.
+#
+# Who can mint: any principal with `create serviceaccounts/token` here, that is cluster-admin (the workstation's
+# admin@ai). Each mint is a TokenRequest that the kube-apiserver audit log records.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: openbao-clients
+  labels:
+    app.kubernetes.io/name: openbao-clients
+    app.kubernetes.io/part-of: edge
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+# The workstation's UniFi key reader (role home-net-unifi, home-net-unifi-provision-job.yaml): it logs in with a
+# 10-minute token for the audience openbao-home-net-unifi and reads af/data/estate/unifi only. Removing this
+# ServiceAccount (a revert; Flux prunes it) cuts the login off at once: no token minted for it passes TokenReview.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: home-net-unifi
+  namespace: openbao-clients
+  labels:
+    app.kubernetes.io/name: home-net-unifi
+    app.kubernetes.io/part-of: edge
+automountServiceAccountToken: false
