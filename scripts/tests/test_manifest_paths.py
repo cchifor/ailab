@@ -152,6 +152,7 @@ EXPECTED_LOCAL_PATHS = frozenset(
         # 2026-12-26 - the one-shot Jobs that move the hosted workspace to PostgreSQL (application issue #168;
         # docs/runbooks/specpulse-hosted-postgresql-cutover.md). Removed when the move is tidied up.
         "./kubernetes/apps/specpulse-hosted-move",
+        "./kubernetes/apps/specpulse-hosted-move/copy",
         # 2026-12-25 - the nightly dump of its identity database, out of the identity layer so that nothing waits for
         # it. Added deliberately.
         "./kubernetes/apps/specpulse-hosted/identity-dump",
