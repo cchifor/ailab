@@ -299,7 +299,7 @@ images:
   # #177 fixes save confirmations for MCP and page permissions. #175 adds schema checks before
   # a staged restore. Both the new image and #173 use 0034, the same chart and the same keyring.
   # Before rollback to #173, confirm no staged restore, active lease, calls or pending jobs,
-  # and verify backup capacity. Keep the 35Gi PVC. Re-pin #173 through GitOps with Recreate.
+  # and verify backup capacity. Keep the 50Gi PVC. Re-pin #173 through GitOps with Recreate.
   # Do not use #173 for a staged restore. See docs/runbooks/specpulse.md for recovery.
   # Previous #173 (publish 205292, main c89ec2615683a58ac5f8936b8f1ee6b5cecb9b10, includes #171-#174, schema 0034)
   # sha256:a6fa832108e0e5c5cdad6915c86f6dd4291cb665edad762754d99e4599922571
@@ -309,7 +309,7 @@ images:
   # Prefer a forward fix. Never serve schema 0034 with any image older than #173. These images
   # cannot enforce viewer ownership. #169 also predates the Quality fix in #171. Block access,
   # set SPECPULSE_MCP_DISABLED to "1", stop writers and schedulers, check queues and backup space,
-  # and preserve the current state. Keep the 35Gi PVC. Follow docs/runbooks/specpulse.md
+  # and preserve the current state. Keep the 50Gi PVC. Follow docs/runbooks/specpulse.md
   # for isolated recovery from the verified pre-upgrade 0033 copy and key epoch rotation.
   # Previous #169 (publish 204742, main b6c0db62f1342163dc1b2f9c169e845f4dbdffef, schema 0033)
   # sha256:8efb824af49eaab5b0e58e70afe958bbaa5e4ac8b216112dedde1b376f98ee53
@@ -339,7 +339,7 @@ images:
   #   sqlite3 -readonly "$snapshot" 'PRAGMA integrity_check;'   # expect ok
   #   sqlite3 -readonly "$snapshot" '.sha3sum --schema --sha3-256'   # all tables and schema
   # Require "ok" from both integrity checks and matching hashes. Verify room for the next backup.
-  # Absence of a hold marker alone is insufficient. Keep the 35Gi PVC and 600s backup hook.
+  # Absence of a hold marker alone is insufficient. Keep the 50Gi PVC and 600s backup hook.
   # Previous #160 (publish 202559, main bdac4e7e8e83df8a342a8baad80dc661e7a1da8e, schema 0032)
   # sha256:772a212d95ef603fa3feb59dc4163d340ae4155e89bd11b7390a09405de9d97b
   #
@@ -350,7 +350,7 @@ images:
   # After backup, migration and v4 refresh, #158 served health and login (200) on 0032
   # and recalculated v3. Re-upgrade refreshed v4 and retained settings and results.
   # For rollback check idle queues and backup space. Restore only the digest below.
-  # Keep the 35Gi PVC, new table and prior publications. On #158, history clear refuses
+  # Keep the 50Gi PVC, new table and prior publications. On #158, history clear refuses
   # to proceed because quality_defaults is unclassified. Use #160 for that operation.
   # Rollback digest for #158 (main 5c92f028, publish run 202051, schema 0031)
   # sha256:de762dcc9612ca3418e18a43190a1f469d72720b7031f348780e499bce450712
@@ -359,13 +359,13 @@ images:
   # Existing tables and columns are unchanged. The #155 server started on a synthetic 0031 database,
   # passed health and login checks and refreshed the old Quality profile in the rollback rehearsal.
   # Before rollback verify space for the startup backup and wait for the run lease and queues to clear.
-  # Restore only the #155 digest below. Keep the 35Gi PVC and the extra tables.
+  # Restore only the #155 digest below. Keep the 50Gi PVC and the extra tables.
   # Avoid history clearing on the older image. Preserve snapshots for re-upgrade.
   # sha256:16e7e3c084fd3a9c42321992655a01599fd9b3a7a2c197763afb119c91abfcd7 (main 1abd7ac5, publish run 200209)
   #
   # Quality matrix and percentage scores (#155). Schema 0030 and the worker are unchanged.
   # Before rollback verify space for the startup backup and wait for the lease and queues
-  # to clear. Restore only the #154 image pin below. Keep the 35Gi PVC request.
+  # to clear. Restore only the #154 image pin below. Keep the 50Gi PVC request.
   # sha256:6d07f0db96587a8481fed1717eddafdac7a73d49f2aa7066ad889ca7b123a778 (main 4eaa93a9, publish run 200149)
   #
   # Hosted provision worker and Keycloak 26.8.2's kc-admin-api scope (#154), unchanged schema 0030. Hosted code
@@ -623,9 +623,25 @@ images:
   # Previous image (infrastructure #2666, publish run 210798, main 993cb0d51f796d959115a949234378bdf308e666,
   # includes #192, #199 to #203, #223, schema 0038)
   # sha256:b437c5eceaacda2c870e4fb78b5edea057e810d38c38ec002a5aa27a6620a04a
+  #
+  # This release (main f79aec47, image digest prefix 7f34965a) adds application #239 (Delivery overview: each
+  # summary card has at most two short lines, the rest is in its information tip. Completion over time opens on
+  # one combined line, and a reader's choice of lines is kept in the browser. Iterations > Combined results: the
+  # Developers column names everyone whose commits changed a file that a change of the row cites, where it named
+  # only people with credit. Credit and trends are calculated as before), #232 and #233 (the store, the run lease,
+  # the scheduler and the worker tell a lost database from a refused one; the PostgreSQL storage behind a preview
+  # flag that this site must not set), #225 and #228 (the PostgreSQL baseline and the translation of statements;
+  # the site keeps SQLite) and #231 (the asset build only).
+  # The figures are computed when the page is read: nothing is stored, no analysis starts, no model is called.
+  # No migration: the schema stays at 0038_release_policy. No new supported setting and no new Secret key. One new
+  # package, psycopg[binary] 3.3.11, imported only when a PostgreSQL target is opened. manifests.yaml is unchanged.
+  # Checks and rollback: docs/runbooks/specpulse.md.
+  # Previous image (infrastructure #2672, publish run 211253, main a83fc57da59c9ed266e668275ee8f1fbdc64bb6a,
+  # includes #224, #229, #230, schema 0038)
+  # sha256:dcf9f832799622719c10ba74f1f14e881a7fd15e53fdca89080192a5887d0e7c
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:dcf9f832799622719c10ba74f1f14e881a7fd15e53fdca89080192a5887d0e7c # publish run 211253, main a83fc57da59c9ed266e668275ee8f1fbdc64bb6a, includes #224, #229, #230, schema 0038
+    digest: sha256:7f34965a45553a05a6e1abd85aec2b6448d4cfcfa2c3b1ed3d8733862be13efc # publish run 212290, main f79aec47c104ff5a23f45bb67f398d5c4275ee60, includes #225, #228, #231 to #233, #239, schema 0038
 patches:
   # The private edge overwrites both forwarded headers. Keep the rendered NetworkPolicy
   # selecting the edge namespace AND edge-proxy labels, so only those pods can reach port 8000.
@@ -694,16 +710,18 @@ patches:
                   requests:
                     memory: 1Gi
   # Block storage for the SQLite database: Trident iSCSI, ReadWriteOnce, Retain, honours fsGroup.
-  # Size 35Gi (owner decision 2026-12-20). Leave room for another checked startup or
+  # Size 50Gi since 2026-12-26: 19.6 GiB used and a 7-day peak of 29.9 GiB (87%) from the copies in /data/backups,
+  # and the move to PostgreSQL needs twice the database with its -wal free (8.28 GB for 4.14 GB). A PVC only grows.
+  # Before that 35Gi (owner decision 2026-12-20). Leave room for another checked startup or
   # rollback backup after rotating the retained copies: five until 2026-12-24, three since then (the
-  # retention patch below). Keep this size when reverting an image.
+  # retention patch below). Keep the current size when reverting an image.
   # Before the #154 rollout the DB occupied 3.051 GiB, clones 0.601 GiB and /data/backups
   # 16.141 GiB (14.064 GiB in five rotating copies plus 2.077 GiB in other files).
   # With 3.649 GiB free, one startup copy fits. Rotating out the oldest 2.341 GiB
   # leaves about 2.94 GiB free, 0.111 GiB short of a second copy for rollback.
-  # At 35Gi, allow roughly 30 GiB for seven DB-sized files after filesystem overhead,
-  # clones and other files. At about 4.3 GiB per DB even that space runs out. Recheck
-  # at 3.75 GiB or earlier if other usage grows (docs/runbooks/specpulse.md).
+  # 35Gi gave roughly 30 GiB for seven DB-sized files after filesystem overhead,
+  # clones and other files, and at about 4.3 GiB per DB even that space ran out. At 50Gi
+  # recheck when the DB reaches 5.3 GiB, or earlier if other usage grows (docs/runbooks/specpulse.md).
   # At the previous expansion to 25Gi (2026-12-18), the next checked backup exceeded
   # the remaining free space. Expanding before rollout preserved the existing copies.
   # The database grew to 2.08 GiB with only 1.81 GiB free. Retention worked as configured: five rotating
@@ -721,7 +739,7 @@ patches:
         value: qnap-iscsi
       - op: replace
         path: /spec/resources/requests/storage
-        value: 35Gi
+        value: 50Gi
   # The Router seat: the public origin (pods reach it over the NetworkPolicy's 443 egress; it resolves to Cloudflare
   # public addresses, outside the policy's private-range exclusions). [router] is the Messages seat on claude-sub-opus;
   # [router-chat] (specpulse ADR 0012) is the Chat Completions seat on pool-codex, PROVISIONED for the astra profile

@@ -76,6 +76,18 @@ reference. A
 change to `policy/image-policy.yaml` (keys, allowlist, rules) re-runs the three Jobs once Flux applies it; `live_gate.py`
 is what shows that it has.
 
+**The allowlist's third-party images come through the mirror, by digest.** The cell's data runs RustFS
+(`registry.chifor.me/rustfs/rustfs`, under the docker.io sync allowlist's `rustfs/**`) and CloudNativePG: the database
+(`cloudnative-pg/postgresql`) and the pooler (`cloudnative-pg/pgbouncer`). The two CloudNativePG names are in zot's
+one `ghcr.io` sync entry (`ansible/roles/registry_zot`), which a `just registry` run applies with a zot
+restart (see condition 3 below). The allowlist takes a digest only once that digest answers 200 through the mirror.
+Check it with a GET, which starts zot's on-demand sync of a digest it has never served (a GET is also what refreshes the
+digest's last-pull time): `curl -sS -o /dev/null -w '%{http_code}\n' -H 'Accept: application/vnd.oci.image.index.v1+json,
+application/vnd.oci.image.manifest.v1+json' https://registry.chifor.me/v2/<repository>/manifests/sha256:<hex>`. The
+digest to check and to allowlist is the one the cell's manifest names, the multi-platform index, never a per-platform
+manifest. These repositories fall under the retention catch-all, which keeps untagged manifests, so a digest pulled
+without a tag is not collected.
+
 **workbricks-release not Ready: check the dependencies and the three Jobs' RESULT first.** `workbricks-release` depends
 on `workbricks-c1-images` (so on `platform-kyverno`) and on `workbricks-c1-operator`, and while one of them is broken Flux
 stops reconciling `workbricks-release`, its admission guards included; a failed Job (a case admitted that must be
@@ -309,8 +321,8 @@ hold. Re-suspend it (`suspend: true`, a reviewed change) if one stops holding:**
    does not decide that restart. It only turns a reload the same run cannot prove (`blocked`: a detached watch, a
    broken live config; or an htpasswd change it cannot prove) into that same restart instead of failing the play. So
    give the operator's 10-minute notice before ANY `just registry` run after #2688, and run it as ADR 0050 did, `just
-   registry -e registry_zot_config_allow_restart=true` (after #2693's recipe change: today's `registry` recipe takes
-   no arguments): pulls and pushes fail for about 43 s while zot rebuilds its metaDB. That first run is probably the
+   registry -e registry_zot_config_allow_restart=true` (the `registry` recipe passes its arguments on since
+   #2693): pulls and pushes fail for about 43 s while zot rebuilds its metaDB. That first run is probably the
    one for #2710 (relay/vm-guest), not one for this unit: whichever change it is for, it restarts zot and applies
    this entry too. The operator plans ONE run, with notice, after the owner's answer, and every registry change
    merged by then (#2685's `accessControl`, a reload on its own, and #2710's) goes in it: one restart applies them
@@ -443,3 +455,83 @@ The release-publish workflow writes the release record and opens the deploy PR w
   `workbricks-c1-operator` from git leaves the namespaces (prune disabled) and removing
   `envoy-gateway-crds-upstream` leaves the CRDs (`kustomize.toolkit.fluxcd.io/prune: disabled`). That unit
   runs as `envoy-gateway-crds-applier`, which may only write CustomResourceDefinitions.
+
+## ADR 0051: the signer's forge user (C6), an owner operation
+
+The image signer reads `cchifor/workbricks` (release runs, their logs, the merged PR and its reviews) as
+its own Gitea user, `workbricks-release-reader`: restricted, `read` on that one repository, a token with
+`read:repository` only, kept in OpenBao `af/workbricks/release/forge` field `token` (read only through C7).
+Gitea answers the branch-protection API to repository admins only, so this user cannot read the `main`
+rule; the signer checks what `GET /repos/cchifor/workbricks/branches/main` says of it instead. Steps, run once by
+the owner (steps 3 and 4 again to rotate):
+
+```bash
+K="kubectl --context admin@ai"; U=workbricks-release-reader
+GP=$($K -n gitea get pod -l app.kubernetes.io/name=gitea,app.kubernetes.io/instance=gitea \
+  --field-selector=status.phase=Running -o name | head -1); GP=${GP#pod/}
+# 1. The user. --random-password PRINTS the password: discard stdout, read only the exit status. The
+#    account never logs in by password. Check the flags against the running version first:
+$K -n gitea exec "$GP" -c gitea -- gitea admin user create --help | grep -E -- '--(restricted|random-password|must-change-password)'
+#    A failed create STOPS here: steps 2 and 3 run only after this one created the user (CREATED=1). An existing
+#    account of that name is never reused blindly: see "Reusing an existing reader account" below.
+CREATED=0
+if $K -n gitea exec "$GP" -c gitea -- gitea admin user create --username "$U" --email "$U@noreply.git.chifor.me" \
+  --random-password --must-change-password=false --restricted >/dev/null; then CREATED=1; echo created
+else echo "CREATE FAILED: stop; do not run steps 2 and 3"; fi
+# 2. Read on cchifor/workbricks, nothing else (dry run first, then --execute). Only after step 1 created the user.
+[ "$CREATED" = 1 ] && scripts/gitea-owner-op.sh scripts/owner-ops/workbricks-release-reader.ops
+[ "$CREATED" = 1 ] && scripts/gitea-owner-op.sh scripts/owner-ops/workbricks-release-reader.ops --execute
+# 3. Its token, straight into OpenBao (an admin `bao` login): never printed, never in a file, and checked
+#    BEFORE anything is written, so a failed generation leaves the stored token as it was. It needs CREATED=1:
+#    step 1 sets it on the first run; for a rotation, set it by hand only once check 1 of "Reusing an existing
+#    reader account" (below) holds for the account.
+W="put -cas=0"   # the first run: creates the document and refuses to replace one
+# W=patch        # a rotation: replaces the token field only
+set +x; NEW8=
+[ "$CREATED" = 1 ] || { echo "ACCOUNT NOT CONFIRMED (CREATED is not 1): stop"; false; } &&
+T=$(set -o pipefail; $K -n gitea exec "$GP" -c gitea -- gitea admin user generate-access-token --username "$U" \
+  --token-name "wbrr-$(date -u +%Y%m%d%H%M%S)" --scopes read:repository --raw 2>/dev/null | tr -d '\r\n'); rc=$?
+if [ "$rc" -eq 0 ] && printf %s "$T" | grep -Eqx '[0-9a-f]{40}'; then
+  if printf %s "$T" | bao kv $W -mount=af workbricks/release/forge token=- >/dev/null; then NEW8=${T: -8}; echo stored
+  else echo "STORE FAILED: the stored token is unchanged; revoke the new wbrr-* token (step 4's list)"; fi
+else
+  echo "GENERATE FAILED (rc=$rc): OpenBao untouched"
+fi
+unset T
+bao kv get -mount=af -field=token workbricks/release/forge | grep -Eqx '[0-9a-f]{40}' && echo "a token is stored"
+# 4. A rotation only, once the new token passes the Check below: revoke every OTHER token of the user, so a
+#    rotated (perhaps leaked) token stops working. Gitea lists and deletes a user's tokens only under BASIC
+#    auth by that user or an admin, plus the X-Gitea-OTP header with 2FA (a code lasts about 30 s: run the
+#    block at once). Every credential goes to curl on stdin (-H @-), never in its argv. Without NEW8 (step 3
+#    stored nothing in this shell) the revoke line does nothing.
+API=https://git.chifor.me/api/v1; read -rp 'admin login: ' AU; read -rsp 'admin password: ' AP; echo; read -rp 'OTP (empty without 2FA): ' OTP
+hdr() { printf 'Authorization: Basic %s\n' "$(printf '%s:%s' "$AU" "$AP" | base64 -w0)"; [ -z "$OTP" ] || printf 'X-Gitea-OTP: %s\n' "$OTP"; }
+[ "${#NEW8}" -eq 8 ] && hdr | curl -sf -H @- "$API/users/$U/tokens" | jq -r --arg n "$NEW8" '.[] | select(.token_last_eight != $n) | .id' |
+  while read -r id; do hdr | curl -s -o /dev/null -w "revoke $id: %{http_code}\n" -X DELETE -H @- "$API/users/$U/tokens/$id"; done  # 204 each
+hdr | curl -sf -H @- "$API/users/$U/tokens" | jq -r --arg n "$NEW8" '[length, .[0].token_last_eight == $n] | @tsv'  # 1 true
+unset AP OTP
+V=$(bao kv metadata get -mount=af -format=json workbricks/release/forge | jq .data.current_version)
+if [ "${V:-0}" -gt 1 ]; then   # at version 1, V - 1 is 0, which reads the LATEST token
+  bao kv get -mount=af -version=$((V - 1)) -field=token workbricks/release/forge | sed '1s/^/Authorization: token /' |
+    curl -s -o /dev/null -w 'previous token: %{http_code}\n' -H @- "$API/repos/cchifor/workbricks"   # 401
+else echo "NO PREVIOUS TOKEN CHECKED (current version: ${V:-not read}): right after a first run, wrong after a rotation"; fi
+```
+
+Check: `GET /api/v1/repos/cchifor/workbricks` with that token answers 200, `GET /api/v1/repos/cchifor/ailab`
+answers 404, and a `PATCH` of the repository answers 403. To retire it, and only once check 1 below holds for the
+account, delete the collaborator, the user (`gitea admin user delete --username workbricks-release-reader`) and the
+KV document.
+
+**Reusing an existing reader account** (step 1 said CREATE FAILED because the name exists). It may be somebody
+else's account. Until check 1 holds, change nothing on it: no grant, no token, no revoke, no delete.
+
+1. **Whose it is.** The owner confirms, from the instance's audit or their own record, that this operation created
+   it as its reader. If nobody can confirm that, or it is somebody else's, stop and leave it as it is: escalate the
+   name conflict to the owner, or pick another reader name in a reviewed change (`U` above and the preset name it).
+2. **Its state**, checked as an admin after check 1: it is restricted and not an admin (`gitea admin user list` and
+   the admin UI); its sign-in is not disabled (Gitea would refuse its token too); it has no repository access but
+   `read` on `cchifor/workbricks` and no team (`GET /users/{u}/repos`, the org's teams); and it holds no token the
+   owner can't account for (step 4's token list; revoke the rest).
+
+When both hold, set `CREATED=1` by hand in that shell and run steps 2 and 3. If check 1 holds but check 2 does not,
+the owner may delete the account, once they confirm that nothing else uses it, and start at step 1.

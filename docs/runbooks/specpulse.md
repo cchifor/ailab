@@ -20,22 +20,40 @@ Owner decisions (2026-11-26, operator session):
 | Router key | `key_f01d078c1542`, route `claude-sub-opus` only, 90 days. It is separate from the controller's key `specpulse`. |
 | Image | `registry.chifor.me/specpulse/specpulse`, pushed by specpulse's `publish.yml` as `sha-<40 hex>` with the scoped push user `specpulse-ci` (`specpulse/**`; docs/runbooks/registry-cache.md). |
 | Edge | The `specpulse` entry in `kubernetes/edge/hostnames.yaml` (`exposure: private`, `auth: native`). The Caddy route admits the admin tier only. During Recreate or chart maintenance, admitted clients get the temporary HTML or JSON 503. The hosted maintenance switch has no effect here. |
-| Data | PVC `specpulse-data`, 35Gi, `qnap-iscsi` (RWO, Retain). It holds the database, clones and `/data/backups`. Velero file-system backup runs daily; the pod's pre-backup hook writes an app-consistent copy first. |
+| Data | PVC `specpulse-data`, 50Gi, `qnap-iscsi` (RWO, Retain). It holds the database, clones and `/data/backups`. Velero file-system backup runs daily; the pod's pre-backup hook writes an app-consistent copy first. |
+
+## The data volume grows to 50Gi (2026-12-26)
+
+The claim `specpulse-data` grows from 35Gi to 50Gi before the move to PostgreSQL, which needs twice the database
+with its `-wal` free (8.28 GB for 4.14 GB). The volume held 19.6 GiB, with a 7-day peak of 29.9 GiB (87%) from
+the copies in `/data/backups`. A claim never shrinks. Trident grows the volume online.
+
+### After the merge
+
+Read these; nothing is done by hand, and no pod is restarted for it.
+
+- The PVC's `status.capacity` shows 50Gi (`kubectl -n specpulse get pvc specpulse-data -o yaml`).
+- `kubelet_volume_stats_capacity_bytes{namespace="specpulse",persistentvolumeclaim="specpulse-data"}` agrees.
+- A `FileSystemResizePending` condition is no failure at first: the filesystem normally grows online within
+  minutes, with the pod running, as it did on 2026-12-20. One that is still there after that is not waited out
+  until a roll: read the logs of the `trident-node` pod on the node that has the volume.
 
 ## Update to a new specpulse release
 
 Before replacing the pod, check `kubectl -n specpulse get pvc specpulse-data` and
 `kubectl -n specpulse exec deploy/specpulse -c specpulse -- df -h /data`. After an expansion, wait
 for the bound capacity and filesystem to grow. Allow space for a full checked copy before pruning
-and another after rotation for rollback. When reverting an image pin, keep the 35Gi request.
+and another after rotation for rollback. When reverting an image pin, keep the 50Gi request.
 Kubernetes cannot shrink this volume.
 
-Check capacity again when the database reaches 3.75 GiB or other usage increases. Since
+Check capacity again when the database reaches 5.3 GiB (an estimate: the 3.75 GiB set for 35Gi, in the same
+proportion) or other usage increases. Since
 2026-12-24 the backups keep three rotating copies, not five (owner decision; the retention patch in
 `kustomization.yaml` sets `SPECPULSE_BACKUP_KEEP=3` for the init container, the server container
 and the Velero hook). Velero's daily pre-backup hook (about 02:13Z) also makes a rotating copy, so
-expect three copies at any time. At 35Gi with the observed overhead, roughly 30 GiB is available for
-the database, three retained copies, the separately saved copies and one copy in progress. Use actual
+expect three copies at any time. At 50Gi, roughly 43 GiB is available for the database, three retained
+copies, the separately saved copies and one copy in progress. That is an estimate in the proportion of the
+roughly 30 GiB that 35Gi gave with the observed overhead; it is not measured at 50Gi. Use actual
 free bytes and file sizes for the decision. Verify that the next copy fits before pruning and that
 free bytes plus any space reclaimed by that rotation exceed twice the database size for a
 subsequent rollback. Count the oldest rotating copy only when three copies are already retained.
@@ -50,6 +68,211 @@ Keep backup retention and any separately saved copies intact.
 4. `kubectl kustomize` the directory with a dummy Secret: no `PLACEHOLDER` may remain.
 5. Open the PR. Flux rolls it as a Recreate. The `backup` init container copies the database, then the `migrate` init
    container applies the migrations, and only then does the server start.
+
+### Deploy the shorter overview cards and the developers of every change (application #239, with #225, #228 and #231 to #233)
+
+Roll this only after the release of the next section is live. The image
+(specpulse main `f79aec47`, digest prefix `7f34965a`) is that release plus
+these changes, and the pin replaces that release's digest.
+
+- #239 changes three things that a reader sees:
+  - **Delivery overview**: each summary card has at most two short lines under
+    its figure. The rest of the text is in the card's information tip. A
+    narrow card shows the first line only.
+  - **Completion over time** opens on "All feature sets", one combined line.
+    A reader's choice of lines is kept in the browser, for each workspace and
+    user name. A link that names its lines wins over the kept choice.
+  - **Iterations > Combined results**: the Developers column names everyone
+    whose commits changed a file that a change of the row cites, those with
+    credit first. Until now it named only people with credit, and an
+    iteration with a new judgement method gives almost none. A row without
+    such a commit says "No matching commit". Credit, the trends and
+    **Contributors** are calculated as before. The number of commits without a
+    matching change goes down, because more changes are matched. An agent that
+    reads the figures (Metrics MCP) gets the same new count, and the
+    definitions of `linked` and `unlinked` are version 2.
+- #232 and #233 (dev-worker-4) prepare the move to PostgreSQL (#168): the
+  store can open a server behind a preview flag that is not supported and that
+  this site does not set, and a run, the scheduler and the logs tell a lost
+  database from a refused one. They change the code of the run lease, the
+  heartbeat, the scheduler and the worker on SQLite too. A secret that a
+  process has read stays redacted in its log lines until the process ends.
+- #225 and #228 (dev-worker-4) add the PostgreSQL baseline and the module that
+  translates statements. The site keeps SQLite.
+- #231 changes the build only.
+
+Nothing is stored and nothing is calculated ahead: the figures are computed
+when the page is read. The release starts no analysis and calls no model.
+
+No migration: the schema stays at `0038_release_policy`. There is no new
+supported setting and no new Secret key. The image has one new package,
+`psycopg[binary]` 3.3.11, which is imported only when a PostgreSQL target is
+opened. That storage is behind `SPECPULSE_PG_PREVIEW`, which must stay unset
+on this site. The chart did not change, so `manifests.yaml` is unchanged: only
+the `digest` line and its comment change.
+
+Hold the merge with a `WIP: ` title. **Before the merge**, follow steps 1 to 6
+of the section about the migrations' own init container as they stand: the
+capacity checks, the idle checks, the ten minutes' notice, the restore point
+with its name and SHA-256 noted in the pull request, the read-only check, and
+the repeat of steps 1 and 2 immediately before the merge. The first line of
+the read-only check must be `0038_release_policy`. "Keep the restore point" of
+that section holds here too.
+
+**Before the merge, note what Iterations counts now.** The check is read-only
+and prints counts, never a name:
+
+```sh
+kubectl --context admin@ai -n specpulse exec -i deploy/specpulse -c specpulse -- python - <<'PY'
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from specpulse.config import load_settings
+from specpulse.store import connect_read_only
+from specpulse.web import period, reporting
+
+db = connect_read_only("/data/specpulse.db")
+settings = load_settings(db)
+today = datetime.now(ZoneInfo(settings.operational.timezone)).date()
+for name, query in (("latest iteration", {}), ("all iterations", {"show": "all"})):
+    choice = period.choose_period(db, settings, query, today)
+    data = reporting.report(db, settings, choice, query, lambda text: text, names_visible=True)
+    print(name, "| sets", len(data.groups), "| with a developer", sum(bool(g.authors) for g in data.groups),
+          "| commits", data.commits, "| without a matching change", data.selection["unlinked"])
+db.close()
+PY
+```
+
+It prints one line for the latest iteration and one for all iterations: the
+feature sets with a change, how many of them name a developer, the commits and
+how many of those have no matching change. The lines change only when an
+analysis ends. Run the count once more in the repeat of steps 1 and 2
+immediately before the merge, when no analysis runs, and note that output. It
+is the one to compare with.
+
+**While the pod starts**, use the four commands of the section about the
+migrations' own init container. The four init containers are the same, each
+with the pinned digest. The log of `migrate` is one line:
+
+```text
+database is up to date
+```
+
+Any `applied:` line is wrong in this roll: this release has no migration.
+
+**After startup** run the read-only check of that section again. The first
+line is still `0038_release_policy`, and the three values of each table's line
+are the noted ones. Ask the switch as in the section of #197: the first line
+must be `not stopped`, and `triggers: intact` must follow. Then verify
+readiness, the pinned image and the sign-in page.
+
+Then run the count of this section again and compare it with the noted lines,
+before the next analysis ends:
+
+Compare each line with the noted line of the same name:
+
+- `sets` and `commits` equal the noted values: this release changes no change
+  and no commit.
+- `with a developer` is higher than noted in at least one line and lower than
+  noted in none. That proves the new rule for the Developers column on this
+  site's data.
+- `without a matching change` is not higher than noted in either line.
+
+If `with a developer` equals the noted value in both lines, the roll is not
+proven for that rule: tell the owner of #239 with the two outputs, which hold counts only.
+Any other difference from the three points goes to the owner of #239 too.
+
+The author of #239 then checks the pages from outside as the viewer account:
+the cards of **Delivery overview**, the combined line that **Completion over
+time** opens with, a kept choice of lines on a later visit, and the Developers
+column of **Iterations**.
+
+**Check the run lease and the scheduler** (#232 and #233, by dev-worker-4).
+What differs on SQLite shows only when a write to the database fails:
+
+- a run whose failure or end cannot be recorded, because the database was
+  locked for longer than 5 seconds, keeps its lease. The next run can start
+  once the lease has had no heartbeat for 120 seconds, and marks that run
+  `failed:abandoned`;
+- a lease that cannot be given back is logged and does not fail the run;
+- a heartbeat that could not write is tried again after 5 seconds, where it
+  was 30. A database that is only busy is tried again on the same connection,
+  and nothing is logged. Any other database error is logged once
+  (`run lease: the heartbeat failed (<type>); it is tried again`) and tried
+  again on a new connection, where the heartbeat used to end silently.
+
+After the start, `/healthz` answers 200 with `{"status":"ok"}`, one Metrics MCP
+call answers, and **Runs** does not say "The scheduler of this server has
+stopped." No line in the log says that the scheduler has started.
+
+Ten minutes after the start, look for lines of trouble. First ask for the
+restart count, with the second command of the section about typed JSON readers.
+It must print `0`: `kubectl logs` shows the running container only. Then:
+
+```sh
+logs=$(kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse --timestamps) && printf '%s\n' "$logs" | awk '
+  NR == 1 {from = $1}
+  /scheduler: stopped:/ {print $1, "scheduler stopped"; t++}
+  /ChildRunFailed/ {print $1, "analysis child failed"; t++}
+  /the run lease was not given back/ {print $1, "lease not given back"; t++}
+  /could not be recorded/ {print $1, "end or failure not recorded"; t++}
+  /the heartbeat failed \(/ {type = $0; sub(/.*the heartbeat failed \(/, "", type); sub(/\).*/, "", type); gsub(/[^A-Za-z0-9_.]/, "", type); print $1, "heartbeat failed", type; t++}
+  /the heartbeat works again/ {print $1, "heartbeat back"; w++}
+  END {print "trouble", t + 0, "heartbeat back", w + 0, "lines", NR, "from", from}'
+```
+
+It prints one line for each event, in the order of the log: the time, what
+happened and, for a heartbeat, the type of the error. It prints nothing else
+of the log. The last line has the totals. `trouble 0 heartbeat back 0` is the
+result to expect, and `from` is the time of the first line that was read. When
+the log cannot be read it prints kubectl's error and no totals: that is no
+result, so ask again.
+
+- `heartbeat failed <type>` with a later `heartbeat back` is an error other
+  than a busy database, from which the heartbeat recovered on a new
+  connection. The run goes on and nothing is to be done at once, but tell the
+  owner of #232 and #233 the type.
+- `heartbeat failed <type>` without a later `heartbeat back` goes to them at
+  once, and so do `scheduler stopped`, `lease not given back` and
+  `end or failure not recorded`.
+- One `analysis child failed` means that one analysis ended with an error, as
+  **Runs** then shows. Look at that run: it is trouble of this release only
+  when it repeats.
+
+Start no analysis for this check: it would cost money. Run both commands once
+more after the next scheduled analysis has ended (Sundays, 04:00 UTC). The time
+after `from` must then be before that analysis started. When it is later, or
+the restart count is not `0`, the log does not cover the analysis: that is no
+result, so look at the analysis on **Runs** instead.
+While it runs, **Runs** shows it as running, also when it takes longer than two
+minutes.
+
+Count what the pod's log holds, with the two commands of the section about
+typed JSON readers. The first prints `StatementError 0 status 500 0`, the
+second `0`.
+
+**For an application rollback when the pod runs**, repeat the idle and capacity
+checks and revert only this pin's change to `kustomization.yaml`. This section
+stays, with its rollback notes. The previous digest is
+`sha256:dcf9f832799622719c10ba74f1f14e881a7fd15e53fdca89080192a5887d0e7c`.
+`manifests.yaml` stays: it did not change.
+
+- Both images are at 0038. The previous image's `migrate` prints
+  `database is up to date`.
+- A stopped database needs no resume before this rollback: both images have
+  the `specpulse work` commands.
+- This release stores no new value, key or file. dev-worker-4 tried the old
+  code, the new code and the old code again on one SQLite database: each start
+  answered `/healthz` with 200. A rollback during an analysis was not tried.
+  The idle check comes first for that reason. A lease that is left behind goes
+  stale after 120 seconds, and the next run takes it over.
+- The choice of chart lines stays in the browsers. The previous image does not
+  read it.
+
+**Database recovery needs no order here.** Both images accept a backup taken
+on 0038, the restore point of this roll included.
+
+Keep the PVC at the size it has, the keyring and the saved policy.
 
 ### Deploy Predictability for every measured iteration (application #229, with #224 and #230)
 
@@ -250,7 +473,7 @@ this pin adds above the entry. Reverting this pin's change to
 **Database recovery needs no order here.** Both images accept a backup taken
 on 0038, the restore point of this roll included.
 
-Keep the 35Gi PVC, the keyring and the saved policy.
+Keep the 50Gi PVC, the keyring and the saved policy.
 
 ### Deploy typed JSON readers, JSON edited in Python and checkpoints without triggers (application #199 to #202, with #192, #203 and #223)
 
@@ -419,7 +642,7 @@ this pin adds above the entry. Reverting this pin's change to
 **Database recovery needs no order here.** Both images accept a backup taken
 on 0038, the restore point of this roll included.
 
-Keep the 35Gi PVC, the keyring and the saved policy.
+Keep the 50Gi PVC, the keyring and the saved policy.
 
 ### Deploy the server's stop deadline, typed SQL helpers and the half-coverage rule of Security (application #207, #196 and #222)
 
@@ -629,7 +852,7 @@ this pin adds above the entry. Reverting this pin's change to
 **Database recovery needs no order here.** Both images accept a backup taken
 on 0038, the restore point of this roll included.
 
-Keep the 35Gi PVC, the keyring and the saved policy.
+Keep the 50Gi PVC, the keyring and the saved policy.
 
 ### Deploy the release policy's copy and Security from scan reports (application #208 and #219)
 
@@ -822,7 +1045,7 @@ to `kustomization.yaml` does exactly that. The previous digest is
   `error: table release_policy_file is not classified for the history clear`.
   It works again when this release or a later one is pinned.
 
-Keep 0038, the 35Gi PVC, the keyring and the saved policy.
+Keep 0038, the 50Gi PVC, the keyring and the saved policy.
 
 **Database recovery is separate, as for the earlier migrations.** Before it
 takes a staged `/data/restore.db`, an image compares the copy's migration
@@ -1013,7 +1236,7 @@ nothing, and this release stores nothing that it cannot read.
 - Either image restores a backup taken on 0037. A restore disables Metrics MCP
   and revokes its keys ("Metrics MCP" below).
 
-Keep 0037, the 35Gi PVC, the keyring and the saved policy.
+Keep 0037, the 50Gi PVC, the keyring and the saved policy.
 
 ### Deploy the switch that stops new work (application #197, with #206)
 
@@ -1110,7 +1333,7 @@ previous digest is
 init script's command never answers 3, and the script then ends as it did
 before. That image starts and runs on a database that is already at 0037: its
 `migrate()` applies only its own unapplied files, and it never reads
-`work_state`. Keep 0037, the 35Gi PVC, the keyring and the saved policy.
+`work_state`. Keep 0037, the 50Gi PVC, the keyring and the saved policy.
 
 **Database recovery is separate, as for the first roll.** Before it takes a
 staged `/data/restore.db`, an image compares the copy's migration history with
@@ -1192,7 +1415,7 @@ that this release added above the entry (from "This release adds application
 Both images hold the same migration files, so either starts on the database
 and either restores a backup taken on 0036. Leave the retention patch in
 place: `SPECPULSE_BACKUP_KEEP=3` is no part of the application release and
-stays on a re-pin. Keep 0036, the 35Gi PVC, the keyring and the saved policy.
+stays on a re-pin. Keep 0036, the 50Gi PVC, the keyring and the saved policy.
 
 ### Deploy the first roll of the PostgreSQL preparation (application #181, #184, #186 to #188, #190, #194)
 
@@ -1251,7 +1474,7 @@ the `digest` line, including its provenance comment, for
 That image starts and runs on a database that is already at 0036: its `migrate()`
 applies only its own unapplied files, it writes the two rebuilt tables by column
 name, and the stored `id` stands where SQLite's own row number stood. Keep 0036,
-the 35Gi PVC, the keyring and the saved policy.
+the 50Gi PVC, the keyring and the saved policy.
 
 **Database recovery is separate, and the previous image cannot do it.** Running on
 the live database and restoring a backup are two things: before it takes a staged
@@ -1314,7 +1537,7 @@ including its provenance comment, for `REGISTRY_PLACEHOLDER/specpulse/specpulse`
 from infrastructure #2633 (`2b50d0048e60bf22185f83f345fd5cf79eb0e3f0`).
 The previous digest is `sha256:ce5a2bfc512033e59e5301e49b649392728f11ec156096c2014916061db4b5a6`.
 That image supports the same MCP access schema. It can run with the additive
-index in place. Keep 0035, the 35Gi PVC, keyring and saved policy. Verify
+index in place. Keep 0035, the 50Gi PVC, keyring and saved policy. Verify
 readiness, access and key history again before resuming normal traffic.
 
 **Database recovery is separate.** The previous image refuses a staged 0035
@@ -1337,7 +1560,7 @@ no staged `/data/restore.db`, active run lease, pending request, job or unsettle
 call. In GitOps restore only the `images[0].digest` line from infrastructure
 PR #2631 (`d8b6d4d3ffa5bebe5adf141432a94990d4ed51fa`). Its value is
 `sha256:a9cfe5c957c26834272aba180482d47820617976bf2fbfb04d602d50dd73faf1`.
-Keep schema 0034, the 35Gi volume, keyring and saved access policy. Recreate
+Keep schema 0034, the 50Gi volume, keyring and saved access policy. Recreate
 stops the only scheduler before the backup. Check readiness and compare the
 effective policy and key history with the startup backup.
 
@@ -1377,7 +1600,7 @@ kubectl --context admin@ai -n specpulse exec deploy/specpulse -c specpulse -- \
 Verify the `allow-all` audit event, the incremented revision and the full permissions list.
 All other policy fields and the key count must be unchanged. The command refuses a stale
 revision, a different selection or any previous issuance. Use Settings for subsequent changes.
-An image rollback to #177 retains the saved policy, the 35Gi PVC, schema 0034 and keyring.
+An image rollback to #177 retains the saved policy, the 50Gi PVC, schema 0034 and keyring.
 The older UI uses password confirmation and file downloads. Reverting an image does not
 revoke keys or undo a separately authorized change to the saved policy.
 
@@ -1422,7 +1645,7 @@ in place. Never downgrade to bypass a restore check. Use a verified workspace co
 the current restore procedure.
 
 For an application rollback without a restore, confirm that `/data/restore.db` is absent.
-Check the run lease, calls, queues and backup capacity as for an upgrade. Retain the 35Gi
+Check the run lease, calls, queues and backup capacity as for an upgrade. Retain the 50Gi
 volume, schema 0034, chart, keyring and saved policy. Re-pin the #173 image via GitOps
 using `sha256:a6fa832108e0e5c5cdad6915c86f6dd4291cb665edad762754d99e4599922571`.
 The infrastructure commit for PR #2628 is `efca547ee68f39a7625f1fe423bb36ad0a68df42`.
@@ -1440,7 +1663,7 @@ withdrawn verification evidence as current.
 
 If rollback is unavoidable, block access, use the emergency shutdown above and stop all
 writers and schedulers. Confirm the lease, calls and queues are clear. Preserve the current state
-separately. Check backup space and keep the 35Gi PVC. Verify the pre-upgrade 0033 copy
+separately. Check backup space and keep the 50Gi PVC. Verify the pre-upgrade 0033 copy
 offline, including its migration history and MCP schema. The #173 startup script does
 not include the full staged schema checks. For an isolated recovery, pair the verified
 pre-upgrade copy with the #169 image and rendered chart pinned in this repository at
