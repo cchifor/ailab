@@ -1,0 +1,25 @@
+# The copy that survives a lost volume (application issue #168): `specpulse-data`, the one claim of the site's pod, in
+# Velero's store. It is made BEFORE the move, while the site runs: Velero reads the volumes of running pods, and it first
+# runs the pod's own pre-backup hook, which puts a checked copy of the database into /data/backups. No move without this
+# backup and its one PodVolumeBackup Completed: docs/runbooks/specpulse-postgresql-cutover.md, "The copy off the volume".
+# No schedule made it, so no rotation counts it; only its own time to live ends it.
+# A Backup runs once. Another one is another name (`-r2`), in a reviewed pull request.
+apiVersion: velero.io/v1
+kind: Backup
+metadata:
+  name: specpulse-before-postgresql-m1
+  namespace: velero
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled # it stays when this file goes, after TIDY and after a way back
+spec:
+  includedNamespaces: [specpulse]
+  includedResources: [pods, persistentvolumeclaims, persistentvolumes]
+  labelSelector:
+    matchLabels:
+      app.kubernetes.io/name: specpulse
+      app.kubernetes.io/instance: specpulse
+  resourcePolicy: { kind: configmap, name: velero-volume-policy } # the daily's: no emptyDir, so one volume is left
+  defaultVolumesToFsBackup: true # file-system backup, as in every schedule here
+  snapshotVolumes: false # never a snapshot on this storage: backup/velero/helmrelease.yaml says why
+  storageLocation: default
+  ttl: 720h0m0s # 30 days
