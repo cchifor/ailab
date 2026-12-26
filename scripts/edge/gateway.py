@@ -37,7 +37,6 @@ Guarantees (docs/standards/edge-ingress.md section 6, plans/2026-10-27-edge-ingr
 from __future__ import annotations
 
 import argparse
-import base64
 import copy
 import hashlib
 import http.client
@@ -55,6 +54,7 @@ import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import render  # noqa: E402
+import unifi_key  # noqa: E402
 import yaml  # noqa: E402  (render.py already requires PyYAML)
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -246,25 +246,18 @@ def fingerprint(url: str) -> str:
 
 
 def api_key() -> str:
-    """UNIFI_API_KEY, else the OpenBao operator ceremony (af/estate/unifi, field api_token), else the
-    SOPS estate seeds (offline: works with OpenBao or the cluster down). Never printed."""
+    """UNIFI_API_KEY, else the scoped OpenBao login (unifi_key.py: role home-net-unifi, which reads
+    af/estate/unifi field api_token and nothing else), else the SOPS estate seeds (offline: works with
+    OpenBao or the cluster down). Never printed. The breakglass token is not used (owner decision
+    2026-12-26)."""
     key = os.environ.get("UNIFI_API_KEY", "").strip()
     if key:
         return key
     try:
-        enc = subprocess.run(["kubectl", "--context", "admin@ai", "-n", "openbao", "get", "secret",
-                              "openbao-breakglass-token", "-o", "jsonpath={.data.root_token}"],
-                             capture_output=True, check=True, timeout=30).stdout
-        token = base64.b64decode(enc)
-        out = subprocess.run(
-            ["kubectl", "--context", "admin@ai", "-n", "openbao", "exec", "-i", "openbao-0", "-c", "openbao", "--",
-             "sh", "-c", 'read -r T; BAO_TOKEN="$T" BAO_TLS_SERVER_NAME=openbao.openbao.svc '
-                         'bao kv get -mount=af -field=api_token estate/unifi'],
-            input=token + b"\n", capture_output=True, check=True, timeout=60).stdout.decode().strip()
-        if out:
-            return out
-    except (subprocess.SubprocessError, OSError, ValueError):
-        pass
+        return unifi_key.fetch()
+    except unifi_key.UnifiKeyError as e:
+        print(f"note: the scoped OpenBao login gave no UniFi key ({e}); trying the SOPS estate seeds",
+              file=sys.stderr)
     seeds = ROOT / "kubernetes/apps/infrastructure/security/openbao/estate-seeds.sops.yaml"
     try:
         doc = yaml.safe_load(subprocess.run(["sops", "-d", str(seeds)], capture_output=True, check=True,
@@ -274,8 +267,9 @@ def api_key() -> str:
             return val.strip()
     except (subprocess.SubprocessError, OSError, KeyError, ValueError, TypeError):
         pass
-    raise GatewayError("no UniFi API key: set UNIFI_API_KEY, or reach OpenBao (kubectl admin@ai), "
-                       "or decrypt the estate seeds with sops")
+    raise GatewayError("no UniFi API key: set UNIFI_API_KEY, or log in as home-net-unifi (kubectl admin@ai and "
+                       "the OpenBao LAN NodePort; `python scripts/edge/unifi_key.py check`), or decrypt the "
+                       "estate seeds with sops")
 
 
 # --------------------------------------------------------------------------------------------
