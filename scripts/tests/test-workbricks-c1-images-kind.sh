@@ -213,7 +213,7 @@ CNPG_SA="$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["cnpgOp
 k create namespace cnpg-system >/dev/null
 k -n cnpg-system create serviceaccount cnpg-operator-cloudnative-pg >/dev/null
 k create clusterrole wbimg-cnpg-operator --verb=get,list,watch,create,update,patch,delete \
-  --resource=pods,jobs.batch,deployments.apps >/dev/null
+  --resource=pods,jobs.batch,deployments.apps,replicasets.apps >/dev/null
 for ns in workbricks-c1 workbricks-c1-data workbricks-c1-sandbox; do
   k -n "$ns" create rolebinding wbimg-cnpg-operator --clusterrole=wbimg-cnpg-operator \
     --serviceaccount=cnpg-system:cnpg-operator-cloudnative-pg >/dev/null
@@ -295,7 +295,7 @@ import json, sys
 hooks = [h for w in json.load(open(sys.argv[1]))["items"] for h in w.get("webhooks", [])]
 mine = [h for h in hooks if h["name"].endswith("-workbricks-c1-images")]
 res = {r for h in mine for rule in h.get("rules", []) for r in rule["resources"]}
-need = {"pods", "deployments", "statefulsets", "daemonsets", "jobs", "cronjobs"}
+need = {"pods", "deployments", "statefulsets", "daemonsets", "jobs", "cronjobs", "replicasets"}
 assert need <= res, sorted(res)
 eph = [h for h in hooks if h["name"].endswith("-workbricks-c1-images-ephemeral")]
 assert {r for h in eph for rule in h.get("rules", []) for r in rule["resources"]} == {"pods/ephemeralcontainers"}
@@ -424,6 +424,8 @@ done
 # the same label and finalizer patches as admin, a job-controller update that changes bootstrap-controller's image,
 # and a hand-made pod carrying the Job's controller ownerReference (as admin, and as the job-controller with a
 # ReplicaSet's) must each be refused by the [digest] rule; the label patch as each controller must be admitted.
+# And a real standalone ReplicaSet as admin (no dry run) is refused by [digest]: only the deployment-controller's
+# ReplicaSets carry that init container, so the replicaset-controller never makes an exempt pod for anyone else's.
 "$PY" - "$DIR" "http://127.0.0.1:$PPORT" "$RUNNABLE" "$ART/cnpg-controllers.json" <<'PYX' || fail "the bootstrap-controller exception through the real controllers (see $ART/cnpg-controllers.json)"
 import json, sys, time
 sys.path.insert(0, sys.argv[1])
@@ -531,6 +533,15 @@ results += [
     write("pod with the Job's controller ownerReference as the job-controller", "POST", pods_path, handmade(ref),
           SA + "job-controller", "application/json", "admit"),
 ]
+rs = {"apiVersion": "apps/v1", "kind": "ReplicaSet",
+      "metadata": {"name": "wbimg-cnpg-standalone", "namespace": NS, "labels": lab("standalone")},
+      "spec": {"replicas": 1, "selector": {"matchLabels": lab("standalone")},
+               "template": {"metadata": {"labels": lab("standalone")}, "spec": pod_spec("exec sleep 3600", "Always")}}}
+code, resp = api.call("POST", f"/apis/apps/v1/namespaces/{NS}/replicasets?fieldManager=wbimg-test", rs)
+outcome, reason, msg = ac.classify(code, resp, POLS, None, (), MSGS)
+rec["checks"]["real standalone ReplicaSet as admin"] = {"as": "admin", "code": code, "outcome": outcome,
+                                                         "reason": reason, "want": "kyverno/digest", "message": msg[:600]}
+results.append(f"{outcome}/{reason}" == "kyverno/digest")
 rec["ok"] = all(results)
 json.dump(rec, open(out, "w"), indent=2)
 print("cnpg controllers:", json.dumps({k: v.get("outcome", v.get("code")) for k, v in rec["checks"].items()}))

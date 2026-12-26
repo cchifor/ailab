@@ -29,7 +29,11 @@
 # autogen: the same rules on the pod templates of Deployments, StatefulSets, DaemonSets, Jobs and
 # CronJobs, so a refused image fails the reconciler's apply (Flux reports it) instead of a ReplicaSet
 # that never gets a pod. Pods stay the backstop for everything that creates them (the job, replicaset
-# and statefulset controllers, CNPG, the agent-sandbox controller).
+# and statefulset controllers, CNPG, the agent-sandbox controller). And on ReplicaSets: the
+# bootstrap-controller exception trusts the replicaset-controller's pods, so a ReplicaSet must itself
+# pass, which only the deployment-controller's do for that init container (ADR 0051, decision 3 as
+# amended). So the deployment-controller's ReplicaSet writes fail closed while the registry is down,
+# as pod writes do.
 #
 # TWO policies, identical but for their name, their resource and autogen: Kyverno 1.19.1 generates the
 # pod-controller rules only for a policy that matches `pods` alone (measured on kind: with
@@ -67,7 +71,7 @@ spec:
       enabled: false
   autogen:
     podControllers:
-      controllers: [deployments, statefulsets, daemonsets, jobs, cronjobs]
+      controllers: [deployments, statefulsets, daemonsets, jobs, cronjobs, replicasets]
   matchConstraints:
     namespaceSelector:
       matchLabels:
@@ -124,9 +128,13 @@ spec:
     #     batch/v1 Job or an apps/v1 ReplicaSet (kube-controller-manager runs each controller under its own
     #     ServiceAccount, so the requester is the controller; the Job or Deployment above it passed this policy
     #     as the operator's write, and nobody else's write of that init container is admitted);
-    #   * an UPDATE of a Pod, Job or Deployment by the job, replicaset or deployment controller or the garbage
-    #     collector: the job-tracking finalizer's removal (a Job is Complete only after it), the Deployment's
-    #     revision annotation, an ownerReference change.
+    #   * the deployment-controller writing a ReplicaSet (its create, its replicas and revision annotations): it
+    #     makes ReplicaSets only for Deployments, and a Deployment carrying this init container passed as the
+    #     operator's write. A ReplicaSet anyone else writes is refused, so the replicaset-controller's pods above
+    #     come only from those. (No ownerReference check here: autogen reads object.metadata as the template's.)
+    #   * an UPDATE of a Pod, Job, Deployment or ReplicaSet by the job, replicaset or deployment controller or the
+    #     garbage collector: the job-tracking finalizer's removal (a Job is Complete only after it), the
+    #     Deployment's revision annotation, an ownerReference change.
     # Per container, never a PolicyException or a matchCondition keyed on the operator: that would also admit the
     # images the operator copies from Cluster.spec.imageName and the Pooler template. Every other container of
     # such a write, and this one under any other name or image, is checked as usual.
@@ -141,7 +149,9 @@ spec:
               request.userInfo.username == 'system:serviceaccount:kube-system:job-controller') ||
              (r.apiVersion == 'apps/v1' && r.kind == 'ReplicaSet' &&
               request.userInfo.username == 'system:serviceaccount:kube-system:replicaset-controller')))) ||
-          (request.operation == 'UPDATE' && request.kind.kind in ['Pod', 'Job', 'Deployment'] &&
+          (request.kind.kind == 'ReplicaSet' &&
+           request.userInfo.username == 'system:serviceaccount:kube-system:deployment-controller') ||
+          (request.operation == 'UPDATE' && request.kind.kind in ['Pod', 'Job', 'Deployment', 'ReplicaSet'] &&
            request.userInfo.username in ['system:serviceaccount:kube-system:job-controller',
              'system:serviceaccount:kube-system:replicaset-controller',
              'system:serviceaccount:kube-system:deployment-controller',
@@ -240,9 +250,13 @@ spec:
     #     batch/v1 Job or an apps/v1 ReplicaSet (kube-controller-manager runs each controller under its own
     #     ServiceAccount, so the requester is the controller; the Job or Deployment above it passed this policy
     #     as the operator's write, and nobody else's write of that init container is admitted);
-    #   * an UPDATE of a Pod, Job or Deployment by the job, replicaset or deployment controller or the garbage
-    #     collector: the job-tracking finalizer's removal (a Job is Complete only after it), the Deployment's
-    #     revision annotation, an ownerReference change.
+    #   * the deployment-controller writing a ReplicaSet (its create, its replicas and revision annotations): it
+    #     makes ReplicaSets only for Deployments, and a Deployment carrying this init container passed as the
+    #     operator's write. A ReplicaSet anyone else writes is refused, so the replicaset-controller's pods above
+    #     come only from those. (No ownerReference check here: autogen reads object.metadata as the template's.)
+    #   * an UPDATE of a Pod, Job, Deployment or ReplicaSet by the job, replicaset or deployment controller or the
+    #     garbage collector: the job-tracking finalizer's removal (a Job is Complete only after it), the
+    #     Deployment's revision annotation, an ownerReference change.
     # Per container, never a PolicyException or a matchCondition keyed on the operator: that would also admit the
     # images the operator copies from Cluster.spec.imageName and the Pooler template. Every other container of
     # such a write, and this one under any other name or image, is checked as usual.
@@ -257,7 +271,9 @@ spec:
               request.userInfo.username == 'system:serviceaccount:kube-system:job-controller') ||
              (r.apiVersion == 'apps/v1' && r.kind == 'ReplicaSet' &&
               request.userInfo.username == 'system:serviceaccount:kube-system:replicaset-controller')))) ||
-          (request.operation == 'UPDATE' && request.kind.kind in ['Pod', 'Job', 'Deployment'] &&
+          (request.kind.kind == 'ReplicaSet' &&
+           request.userInfo.username == 'system:serviceaccount:kube-system:deployment-controller') ||
+          (request.operation == 'UPDATE' && request.kind.kind in ['Pod', 'Job', 'Deployment', 'ReplicaSet'] &&
            request.userInfo.username in ['system:serviceaccount:kube-system:job-controller',
              'system:serviceaccount:kube-system:replicaset-controller',
              'system:serviceaccount:kube-system:deployment-controller',

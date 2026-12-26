@@ -76,7 +76,9 @@ CNPG_WRITE = ("request.namespace == 'workbricks-c1-data' && ("
               "request.userInfo.username == 'system:serviceaccount:kube-system:job-controller') || "
               "(r.apiVersion == 'apps/v1' && r.kind == 'ReplicaSet' && "
               "request.userInfo.username == 'system:serviceaccount:kube-system:replicaset-controller')))) || "
-              "(request.operation == 'UPDATE' && request.kind.kind in ['Pod', 'Job', 'Deployment'] && "
+              "(request.kind.kind == 'ReplicaSet' && "
+              "request.userInfo.username == 'system:serviceaccount:kube-system:deployment-controller') || "
+              "(request.operation == 'UPDATE' && request.kind.kind in ['Pod', 'Job', 'Deployment', 'ReplicaSet'] && "
               "request.userInfo.username in [" + ", ".join(f"'{u}'" for u in CNPG_UPDATERS) + "]))")
 MATCHED = ("images.containers + (has(images.initContainers) ? images.initContainers : []) + "
            "(has(images.ephemeralContainers) ? images.ephemeralContainers : [])")
@@ -155,8 +157,11 @@ class Policy(unittest.TestCase):
         self.assertNotIn("matchConditions", self.spec)
 
     def test_autogen_covers_every_workload_kind_the_reconciler_writes(self):
+        # Plus replicasets, which the reconciler does not write: the bootstrap-controller exception trusts the
+        # replicaset-controller's pods, so a ReplicaSet must pass itself (only the deployment-controller's do).
         controllers = self.spec["autogen"]["podControllers"]["controllers"]
-        self.assertEqual(controllers, ["deployments", "statefulsets", "daemonsets", "jobs", "cronjobs"])
+        self.assertEqual(controllers, ["deployments", "statefulsets", "daemonsets", "jobs", "cronjobs", "replicasets"])
+        controllers = controllers[:-1]
         writable = set()
         for d in docs(RECONCILER_RBAC):
             if d["kind"] == "ClusterRole":
@@ -348,6 +353,9 @@ class CaseList(unittest.TestCase):
                                                        "kyverno", "digest", None),
             "cnpg-operator-foreign-init": ("cnpg-operator", "Pod", ["signed"], None, ["cnpg", "foreign"],
                                            ["bootstrap-controller", "i1"], "kyverno", "digest", None),
+            # A ReplicaSet carrying it is refused from anyone but the deployment-controller (kind runs a real one too).
+            "cnpg-operator-replicaset": ("cnpg-operator", "ReplicaSet", ["signed"], None, *init, "kyverno", "digest", None),
+            "cnpg-admin-replicaset": ("admin", "ReplicaSet", ["signed"], None, *init, "kyverno", "digest", None),
             "cnpg-reconciler-job": ("reconciler", "Job", ["signed"], None, *init, "kyverno", "digest", None),
             "cnpg-reconciler-deployment": ("reconciler", "Deployment", ["signed"], None, *init, "kyverno", "digest", None),
             "cnpg-admin-pod": ("admin", "Pod", ["signed"], None, *init, "kyverno", "digest", None),
@@ -1225,7 +1233,10 @@ class KindHarness(unittest.TestCase):
                      'write("bootstrap-controller image change as the job-controller", "PATCH", jp,',
                      'write("label patch on the Job\'s pod as admin", "PATCH", jp, label, None, merge, "kyverno/digest")',
                      'write("finalizer patch on the Deployment\'s pod as admin", "PATCH", dp,',
-                     'cnpg = json.load(open(f"{art}/cnpg-controllers.json"))'):
+                     'cnpg = json.load(open(f"{art}/cnpg-controllers.json"))',
+                     'rec["checks"]["real standalone ReplicaSet as admin"]',
+                     '--resource=pods,jobs.batch,deployments.apps,replicasets.apps',
+                     'need = {"pods", "deployments", "statefulsets", "daemonsets", "jobs", "cronjobs", "replicasets"}'):
             self.assertIn(want, self.kind)
         # Before the registry is stopped: the real pods pull the runnable image from it.
         self.assertLess(self.kind.index('"$ART/cnpg-controllers.json" <<\'PYX\''), self.kind.index('docker stop "$ZOT"'))

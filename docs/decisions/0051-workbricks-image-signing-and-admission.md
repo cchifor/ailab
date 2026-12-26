@@ -72,12 +72,20 @@ the way:
      (`system:serviceaccount:cnpg-system:cnpg-operator-cloudnative-pg`) writing a Pod, Job or Deployment; the
      job-controller or replicaset-controller CREATING a Pod with a controller ownerReference to a `batch/v1` Job or
      an `apps/v1` ReplicaSet (kube-controller-manager runs each controller under its own ServiceAccount, so the
-     requester is the controller); and an UPDATE of a Pod, Job or Deployment by the job, replicaset or deployment
-     controller or the garbage collector. The UPDATE clause is required: the job-controller removes the
-     `batch.kubernetes.io/job-tracking` finalizer with an UPDATE of the pod, and a Job is Complete only after that,
-     so without it CloudNativePG's initdb and join Jobs would never complete; the deployment-controller writes the
-     revision annotation with an UPDATE of the Deployment itself, which the autogen rule re-checks; the garbage
-     collector changes ownerReferences;
+     requester is the controller); the deployment-controller writing a ReplicaSet (its create, its replicas and
+     revision annotations); and an UPDATE of a Pod, Job, Deployment or ReplicaSet by the job, replicaset or
+     deployment controller or the garbage collector. ReplicaSets are checked too (autogen `replicasets`, which the
+     reconciler does not write): the Pod clause trusts the replicaset-controller's pods, so a ReplicaSet anyone but
+     the deployment-controller writes with that init container is refused, and the replicaset-controller makes
+     exempt pods only for the ReplicaSets of Deployments that passed as the operator's write (review of #2732; a
+     standalone ReplicaSet would otherwise have been enough). Autogen reads `object.metadata` as the template's, so
+     the ReplicaSet clause names the requester only; the deployment-controller makes ReplicaSets only for
+     Deployments. As a side effect every ReplicaSet the deployment-controller writes in the cell is image-checked,
+     and fails closed while the registry is down, as pod writes do (R5). The UPDATE clause is required: the
+     job-controller removes the `batch.kubernetes.io/job-tracking` finalizer with an UPDATE of the pod, and a Job is
+     Complete only after that, so without it CloudNativePG's initdb and join Jobs would never complete; the
+     deployment-controller writes the revision annotation with an UPDATE of the Deployment itself, which the autogen
+     rule re-checks; the garbage collector changes ownerReferences;
    - `specImages` drops an initContainer only when `cnpgWrite` holds, its name is `bootstrap-controller` and its
      image is on `cnpgImages`. Every other container of such a write, and this one under any other name or image, is
      checked as before, so none of these requesters can bring in another image.
@@ -91,8 +99,8 @@ the way:
    `bootstrap-controller` makes every such write refused, whatever it changes. The kind run proves it through the
    real controllers (`scripts/tests/test-workbricks-c1-images-kind.sh`, `cnpg-controllers.json`): a Job and a
    Deployment written as the operator reach Complete and Available; the same label or finalizer patch as admin, a
-   job-controller update that changes the image, and a hand-made pod carrying the Job's ownerReference are each
-   refused with `[digest]`. `live_gate.py` checks that the live operator's `OPERATOR_IMAGE_NAME` is on both live
+   job-controller update that changes the image, a hand-made pod carrying the Job's ownerReference and a real
+   standalone ReplicaSet written as admin are each refused with `[digest]`. `live_gate.py` checks that the live operator's `OPERATOR_IMAGE_NAME` is on both live
    policies' `cnpgImages` and that its ServiceAccount is their requester string.
 
    **Follow-up (b), with the next CloudNativePG operator upgrade, not before:** pin `OPERATOR_IMAGE_NAME` by digest
@@ -211,7 +219,7 @@ gate: the cell unit takes none.
     `bootstrap-controller` with the exact string on `cnpgImages` in what
     `system:serviceaccount:cnpg-system:cnpg-operator-cloudnative-pg` writes (Pods, Jobs, Deployments) in
     `workbricks-c1-data`, and in what the job, replicaset and deployment controllers and the garbage collector do for
-    it. So whoever can act as that ServiceAccount (the platform repository's `platform-cnpg-operator` unit and
+    it (the deployment-controller's ReplicaSets included). So whoever can act as that ServiceAccount (the platform repository's `platform-cnpg-operator` unit and
     whoever can change it, the `cnpg-system` namespace's writers) can run that image there, and whoever can push to
     `ghcr.io/cloudnative-pg/cloudnative-pg` can replace what the tag `1.30.1` names: the residual is a mutable tag.
     Closed by follow-up (b), a digest-pinned `OPERATOR_IMAGE_NAME`, with the next operator upgrade.
