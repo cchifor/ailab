@@ -29,7 +29,7 @@ spec = importlib.util.spec_from_file_location("hosted_prune", PRUNE / "prune.py"
 prune = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(prune)
 
-ONE, TWO = ("sp-" + letter * 32 + ".db" for letter in "ab")  # made up: the names of a copy's files
+ONE, TWO, NEW = ("sp-" + letter * 32 + ".db" for letter in "abc")  # made up: the names of a copy's files
 # Oldest first. Two pairs of one day, and there the order of the names is not the order in time.
 POINTS = [".pre-roll-20260101-ffffffff", ".pre-roll-20260101-11111111", ".pre-roll-20260102-22222222",
           ".pre-roll-20260103-eeeeeeee", ".pre-roll-20260103-33333333-2"]  # fmt: skip
@@ -88,7 +88,7 @@ class Script(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             code = prune.main([str(self.data)])
         text = out.getvalue()
-        self.assertNotRegex(text, r"sp-[ab]|row [0-9]")  # no name of a workspace, no row
+        self.assertNotRegex(text, r"sp-[0-9a-f]|row [0-9]")  # no name of a workspace, no row
         self.assertEqual(len(re.findall(r"^PRUNE_", text, re.M)), 1)
         return code, text.splitlines()
 
@@ -261,20 +261,22 @@ class Script(unittest.TestCase):
         self.refused("is a link or a file")
         link.unlink()
         for made in (lambda path: path.symlink_to(outside / ONE), lambda path: path.symlink_to(outside), pathlib.Path.mkdir):
-            inside = self.data / POINTS[0] / "x.db"
+            inside = self.data / POINTS[0] / NEW
             made(inside)
             self.refused("holds something that is no file")
             inside.rmdir() if inside.is_dir() and not inside.is_symlink() else inside.unlink()
-        # One that is put there after the look: the link goes, and what it points to stays.
-        inside.symlink_to(outside / ONE)
         root = os.open(self.data, os.O_RDONLY)
         self.addCleanup(os.close, root)
-        prune.delete(root, POINTS[0], {ONE, TWO, "x.db"})
+        files = prune.read(root, POINTS[0], content=False)
+        inside.symlink_to(outside / ONE)  # one that takes a listed file's place
+        with self.assertRaises(prune.Refused):
+            prune.delete(root, POINTS[0], {**files, NEW: files[ONE]})
+        self.assertTrue(inside.is_symlink())
         self.assertEqual((outside / ONE).read_text(), "outside")
         (self.data / POINTS[1]).rename(outside / "moved")
         (self.data / POINTS[1]).symlink_to(outside / "moved")
         with self.assertRaises(OSError):
-            prune.delete(root, POINTS[1], {ONE, TWO})
+            prune.delete(root, POINTS[1], {})
         self.assertEqual(len(list((outside / "moved").iterdir())), 2)
 
     def saved(self, place, name=SAVED):
@@ -378,14 +380,92 @@ class Script(unittest.TestCase):
         self.assertEqual(self.there(), sorted(POINTS[3:]))
 
     def test_anything_but_a_database_and_its_logs_is_refused_before_a_file_is_opened(self):
-        for name in ("manifest.json", ".db", "sp-a.db.bak", "sp-a.db-wal2", "sp-a.sqlite", "sp-a.db\n", "notes"):
+        stem = ONE.removesuffix(".db")
+        for name in ("manifest.json", ".db", "sp-a.db", "sp-login.db", "identity.db", "app.db", "notes", stem, stem + "a.db", stem[:-1] + ".db",
+                     stem.upper() + ".db", stem[:-1] + "g.db", stem[:-1] + "\N{FULLWIDTH DIGIT ONE}.db", NEW + ".bak", NEW + "-wal2",
+                     NEW + "\n", " " + NEW, NEW + "-WAL"):  # fmt: skip
             for at in (0, -1):
                 with self.subTest(name, at=at):
                     self.setUp()
                     self.points()
                     (self.data / POINTS[at] / name).write_text("x")
                     with mock.patch.object(prune.hashlib, "file_digest", side_effect=AssertionError("it read a file")):
-                        self.refused("no copy of a database")
+                        self.refused("holds a name that no roll writes")
+
+    def test_a_name_that_looks_like_pre_model_accounts_is_refused_and_nothing_is_deleted(self):
+        for name in ("." + SAVED, " " + SAVED, "x-" + SAVED, SAVED.replace("-", "_"), SAVED.replace("-", "\N{EN DASH}"),
+                     SAVED.replace("o", "\N{CYRILLIC SMALL LETTER O}", 1), SAVED.replace("s", "\N{LATIN SMALL LETTER LONG S}", 1)):  # fmt: skip
+            for at in (0, -1):
+                with self.subTest(ascii(name), at=at):
+                    self.setUp()
+                    self.points()
+                    self.saved(self.data / POINTS[at], name)
+                    with mock.patch.object(prune.hashlib, "file_digest", side_effect=AssertionError("it read a file")):
+                        self.refused("holds a name that no roll writes")
+
+    def swaps(self, file):
+        """Each way to put something else in the place of `file`, with its size and time where it can have them."""
+        def moved(make):
+            def act():
+                now = file.stat()
+                aside = self.data / "workspaces/aside"
+                os.rename(file, aside)
+                make(aside, now)
+            return act
+
+        def copy(aside, now):
+            file.write_bytes(aside.read_bytes())
+            os.utime(file, ns=(now.st_mtime_ns, now.st_mtime_ns))
+
+        def another(aside, now):
+            file.write_bytes(b"another")
+
+        return {"a copy with its size and time": moved(copy), "another file": moved(another),
+                "a link": moved(lambda aside, now: file.symlink_to(aside)),
+                "a second name": lambda: os.link(file, self.data / "workspaces/aside"),
+                "a write": lambda: os.utime(file, (1, 1))}  # fmt: skip
+
+    def test_a_file_swapped_for_another_of_the_same_name_before_its_deletion_is_not_deleted(self):
+        for what in self.swaps(self.data):
+            with self.subTest(what):
+                self.setUp()
+                self.points()
+                file, real, seen = self.data / POINTS[1] / ONE, prune.opens, []
+
+                def then(*args):
+                    real(*args)
+                    self.swaps(file)[what]()
+                    seen.append(os.lstat(file))
+
+                with mock.patch.object(prune, "opens", then):
+                    code, lines = self.run_it()
+                self.assertEqual((code, lines[-1].split(" holds ")[0]), (2, f"PRUNE_FAILED delete: {POINTS[1]}"))
+                self.assertEqual((os.lstat(file).st_ino, os.lstat(file).st_mtime_ns), (seen[0].st_ino, seen[0].st_mtime_ns))
+                self.assertEqual(self.there(), sorted(POINTS[1:]))  # the older one had gone before
+
+    def test_the_newest_is_not_opened_if_its_file_was_swapped_after_the_reading(self):
+        for what in self.swaps(self.data):
+            with self.subTest(what):
+                self.setUp()
+                self.points()
+                real = prune.opens
+
+                def then(*args):
+                    self.swaps(self.data / POINTS[-1] / ONE)[what]()
+                    with mock.patch.object(prune.sqlite3, "connect", side_effect=AssertionError("it opened the file")):
+                        real(*args)
+
+                with mock.patch.object(prune, "opens", then):
+                    code, lines = self.run_it()
+                self.assertEqual((code, lines[-1].split(".pre")[0]), (1, "PRUNE_REFUSED "))
+                self.assertEqual(self.there(), sorted(POINTS))
+
+    def test_a_file_with_a_second_name_is_refused(self):
+        for at in (0, -1):
+            self.setUp()
+            self.points()
+            os.link(self.data / POINTS[at] / ONE, self.data / "workspaces/second")
+            self.refused("has a second name")
 
     def test_a_file_that_appears_in_an_old_restore_point_mid_run_is_not_deleted(self):
         self.points()
@@ -393,7 +473,7 @@ class Script(unittest.TestCase):
 
         def then(*args):
             real(*args)
-            (self.data / POINTS[0] / "new.db").write_text("new")
+            (self.data / POINTS[0] / NEW).write_text("new")
 
         with mock.patch.object(prune, "opens", then):
             code, lines = self.run_it()
@@ -403,7 +483,7 @@ class Script(unittest.TestCase):
 
     def test_a_directory_that_is_not_empty_after_its_deletion_stays(self):
         """What appears between the last file's deletion and the directory's: the directory may only go empty."""
-        for late in ("late.db", SAVED):
+        for late in (NEW, SAVED):
             with self.subTest(late):
                 self.setUp()
                 self.points()

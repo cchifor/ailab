@@ -11,12 +11,15 @@ Only the two that are kept are read by content: the digests show that the deleti
 Of the old ones the size and the time are enough, and the volume's storage is spared the reading.
 
 A copy whose name begins with `pre-model-accounts-` was saved by itself and is never deleted, wherever it lives. This could
-meet one only inside a restore point: outside of those it looks at names alone, and only at those that begin with `.pre-roll-`. If
-a restore point holds one, or anything but `<name>.db` with its -wal, -shm and -journal, the run is refused by the name,
-before any file is opened.
+meet one only inside a restore point: outside of those it looks at names alone, and only at those that begin with
+`.pre-roll-`. If a restore point holds one, or a name that is not exactly `sp-<32 hex>.db` with its -wal, -shm and -journal,
+the run is refused by the name, before any file is opened. A roll writes no other name.
+
+A file is deleted, and the newest opened, only as the one that was listed: the same inode, size and time, and no second name.
 
 The last line is PRUNE_OK, PRUNE_REFUSED <why> (nothing was deleted by this run) or PRUNE_FAILED <step>. The log has the
-directories' names, sizes and times, and the digests of the two that are kept. A file in one is named for a workspace, so the log has its number instead.
+directories' names, sizes and times, and the digests of the two that are kept. A file in one is named for a workspace, so the
+log has its number instead.
 """
 import hashlib
 import os
@@ -32,7 +35,7 @@ from typing import NamedTuple
 START = ".pre-roll-"
 NAME = re.compile(r"\.pre-roll-([0-9]{8})-[0-9a-f]{8}(-[0-9]+)?")
 SAVED = "pre-model-accounts-"  # never opened, never deleted
-COPY = re.compile(r"(.+\.db)(-wal|-shm|-journal)?")  # what a roll makes, and what SQLite makes beside it
+COPY = re.compile(r"(sp-[0-9a-f]{32}\.db)(-wal|-shm|-journal)?")  # what a roll makes, and what SQLite makes beside it
 KEEP = 2
 FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
@@ -48,6 +51,7 @@ class Failed(Exception):
 class File(NamedTuple):
     size: int
     written: int  # nanoseconds
+    inode: tuple  # with its device
     sha256: str = ""  # of the two that are kept
 
 
@@ -83,7 +87,7 @@ def entries(place, name):
     if any(entry.lower().startswith(SAVED) for entry in found):
         raise Refused(f"a restore point holds a copy that is never deleted: {name}")
     if not all(COPY.fullmatch(entry) for entry in found):
-        raise Refused(f"{name} holds something that is no copy of a database")
+        raise Refused(f"{name} holds a name that no roll writes")
     return found
 
 
@@ -95,23 +99,32 @@ def look(root, name):
         os.close(place)
 
 
+def plain(name, now):
+    """The File that `now` describes, which a stat of a file in `name` returned. A link, a directory or a file with a second
+    name is refused."""
+    if not stat.S_ISREG(now.st_mode):
+        raise Refused(f"{name} holds something that is no file")
+    if now.st_nlink != 1:
+        raise Refused(f"{name} holds a file that has a second name")
+    return File(now.st_size, now.st_mtime_ns, (now.st_dev, now.st_ino))
+
+
+def listed(file):
+    return file._replace(sha256="")
+
+
 def read(root, name, content):
-    """{file name: File} of one restore point, with the digests if `content`. It holds files alone: a link or a directory in
-    it is refused."""
+    """{file name: File} of one restore point, with the digests if `content`."""
     found = {}
     place = os.open(name, FOLDER, dir_fd=root)
     try:
         for entry in entries(place, name):
-            now = os.lstat(entry, dir_fd=place)
-            if not stat.S_ISREG(now.st_mode):
-                raise Refused(f"{name} holds something that is no file")
+            found[entry] = plain(name, os.lstat(entry, dir_fd=place))
             if not content:
-                found[entry] = File(now.st_size, now.st_mtime_ns)
                 continue
             with open(os.open(entry, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=place), "rb") as file:
                 digest = hashlib.file_digest(file, "sha256").hexdigest()
-                now = os.fstat(file.fileno())
-            found[entry] = File(now.st_size, now.st_mtime_ns, digest)
+                found[entry] = plain(name, os.fstat(file.fileno()))._replace(sha256=digest)
     finally:
         os.close(place)
     return found
@@ -167,9 +180,11 @@ def opens(root, name, files):
             raise Refused(f"{name} database-{at} has a log beside it: it was not closed")
         if not files[entry].size:  # to SQLite an empty file is an empty database, and whole
             raise Refused(f"{name} database-{at} is empty")
-        where = Path(root, name, entry).absolute().as_uri()
+        path = Path(root, name, entry).absolute()
+        if plain(name, os.lstat(path)) != listed(files[entry]):  # SQLite opens by the path, and would follow a link
+            raise Refused(f"{name} database-{at} is not the file that was read")
         try:
-            with closing(sqlite3.connect(f"{where}?mode=ro&immutable=1", uri=True)) as conn:
+            with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)) as conn:
                 answer = conn.execute("PRAGMA integrity_check").fetchall()
         except sqlite3.Error as error:
             raise Refused(f"{name} database-{at} does not open ({type(error).__name__})") from None
@@ -189,7 +204,9 @@ def delete(root, name, files):
         if set(found) - set(files):
             raise Failed(f"delete: {name} holds a file that was not there before")
         for entry in found:
-            os.unlink(entry, dir_fd=place)  # a link itself, never what it points to; a directory is an error
+            if plain(name, os.lstat(entry, dir_fd=place)) != listed(files[entry]):
+                raise Failed(f"delete: {name} holds a file that is not the one that was listed")
+            os.unlink(entry, dir_fd=place)
         os.fsync(place)
     finally:
         os.close(place)
@@ -218,9 +235,9 @@ def prune(data):
         order = in_order(points)
         kept = order[-KEEP:]
         for name in kept:
-            listed, points[name] = points[name], read(root, name, content=True)
+            first, points[name] = points[name], read(root, name, content=True)
             show("keep", name, points[name])
-            if {entry: file._replace(sha256="") for entry, file in points[name].items()} != listed:
+            if {entry: listed(file) for entry, file in points[name].items()} != first:
                 raise Refused(f"{name} was written to while it was read")
         opens(data, kept[-1], points[kept[-1]])
         if len(order) == KEEP:

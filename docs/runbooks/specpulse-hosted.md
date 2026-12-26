@@ -2751,9 +2751,9 @@ is under way or somebody runs a comparison with a restore point.
 **Do not restart or roll the site while `prune-r1` runs.** The Job holds the ReadWriteOnce volume on the node where the site was
 (`talos-cp2`). A site pod that starts on another node waits with a Multi-Attach error until the Job ends, up to three hours.
 
-**Run it outside 01:00Z to 02:00Z**: merge so that it has ended by then. The volume's storage also carries the etcd disks of the
-control plane, and the operator watches the latency of etcd while it runs. It reads about 20 GB: 11 to 30 minutes at the speeds
-of 2026-12-20.
+**Keep it clear of 02:00Z to 03:00Z**: the daily Velero backup starts at 02:00Z, and on a Sunday the weekly at 03:00Z. Merge
+so that it has ended by then. The volume's storage also carries the etcd disks of the control plane, and the operator watches
+the latency of etcd while it runs. It reads about 20 GB: 11 to 30 minutes at the speeds of 2026-12-20.
 
 What it does, in this order:
 
@@ -2773,13 +2773,14 @@ kubectl --context admin@ai -n specpulse-hosted logs job/prune-r1
 |---|---|---|
 | `PRUNE_OK kept=2 deleted=<n> freed_bytes=<n>` | done. With `deleted=0` there was nothing to do | merge the pull request that takes the Job out |
 | `PRUNE_REFUSED <why>` | **nothing was deleted by this run** | the line has the reason (below). Correct the cause in a reviewed pull request, with the Job as `prune-r2` |
-| `PRUNE_FAILED <step>` | `delete`: a deletion ended with an error. `after`: the two that are left are not what they were, or not alone | take no roll that needs a restore point before it is clear why. The `keep` lines in the log have the digests |
+| `PRUNE_FAILED <step>` | `delete`: a deletion ended with an error. `after`: the two that are left are not what they were, or not alone | take no roll that needs a restore point before it is clear why. The `keep` lines in the log have the digests. If the line names a copy that is never deleted, or a file that is new or not the one that was listed, a person finds out what put it there before `prune-r2`; nobody deletes it |
 | none of these | the Job was cut off: its deadline of three hours, or the node | `prune-r2`: it deletes the rest of a half-deleted one and goes on |
 
 It refuses if there are fewer than two; if the newest does not open, is not whole, is empty or has a log beside it; if one of
 the two holds no database, or the newest lacks one that the other holds; if the names and the times do not give the same two,
 or two have one time; if a name that begins with `.pre-roll-` has another form; and if a restore point is a link, or holds
-anything but files `<name>.db` with their `-wal`, `-shm` and `-journal`. That is all that a roll makes.
+anything but files `sp-<32 hex>.db` with their `-wal`, `-shm` and `-journal`, each with one name only. That is all that a
+roll makes. It deletes a file only if it is still the one that it listed.
 
 **A copy whose name begins with `pre-model-accounts-` is never selected or touched, wherever it lives.** It was saved by
 itself and is never rotated. Beside the restore points or in another directory the Job does not look at it. Inside a restore
