@@ -76,8 +76,9 @@ jobs:
           # list and walk through, and the third gives real writes to the disk 1.5 seconds (owner-finalization.test.cjs).
           # `slow` begin first of the others: ten and five minutes, nearly all of it waiting for real lease timers.
           # A module without an end is red after 1500 seconds, and its log ends with the test that waited; the time limits
-          # inside phase A add up to 1140. `timeout` gives the module a process group of its own and ends all of it, also what
-          # a test started. --pdeathsig ends it too when a cancelled run takes its shell away.
+          # inside phase A add up to 1140. `timeout` gives the module a process group of its own and sends SIGTERM to all of it,
+          # also to what a test started. It does not reach a program in a group or session of its own, and one that ignores
+          # SIGTERM goes on. --pdeathsig makes `timeout` do the same when a cancelled run takes its shell away.
           alone="test_relay_candidate_journal test_relay_researcher_agent_pin test_pi_owner_finalization"
           slow="test_pi_owner_phase_a test_pi_owner_phase_b"
           files=$(ls -S scripts/tests/test_*.py)  # the biggest first, so that none of them is the last to begin
@@ -86,16 +87,18 @@ jobs:
             module=$(basename "$file" .py) modules=$((modules + 1))
             case " $alone $slow " in *" $module "*) ;; *) rest="$rest $module" ;; esac
           done
-          # `python -m unittest discover`, which also writes down how many tests it ran when it comes to its end. The log cannot
-          # say that: a test can print the good end of an inner run and then end the process.
+          # `python -m unittest discover`, which also writes down how many tests it ran when it comes to a good end. The log and
+          # the exit code cannot say that: a test can print the good end of an inner run, and end the process with 0.
           run='import os, sys, unittest
           module, end = sys.argv[1:]
           sys.path[0] = os.getcwd()  # as with -m
           args = ["unittest", "discover", "-s", "scripts/tests", "-p", module + ".py", "-v"]
           result = unittest.main(None, argv=args, exit=False).result
-          with open(end, "x") as file:
-              file.write(str(result.testsRun))
-          sys.exit(not (result.wasSuccessful() and (result.testsRun or result.skipped)))'
+          good = result.wasSuccessful() and (result.testsRun or result.skipped)
+          if good:
+              with open(end, "x") as file:
+                  file.write(str(result.testsRun))
+          sys.exit(not good)'
           one='end=FAILED
             setpriv --pdeathsig TERM timeout -k 30 1500 "$0" -c "$2" "$3" "$1/tests.$3" >"$1/$3" 2>&1 && [ -s "$1/tests.$3" ] && end=ok
             mv "$1/$3" "$1/$end.$3"

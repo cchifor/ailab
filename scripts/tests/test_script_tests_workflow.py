@@ -65,6 +65,8 @@ RED = {  # what a module does -> what its log must say of it
     "is_killed": (CASE + "    def test_one(self):\n        os.kill(os.getpid(), signal.SIGKILL)\n", "test_one"),
     "ends_the_process": (CASE + "    def test_one(self):\n        os._exit(0)\n", "test_one"),
     "ends_the_process_after_a_good_inner_run": (INNER + "        os._exit(0)\n", "Ran 9 tests in 0.001s\n\nOK\n"),
+    "fails_and_then_ends_with_0": (CASE.replace("signal, ", "signal, atexit, ") + "    def test_one(self):\n"
+                                   "        atexit.register(os._exit, 0)\n        self.fail('a made-up reason')\n", "a made-up reason"),
     "has_no_test": ("import unittest\n", "Ran 0 tests"),
 }
 
@@ -111,8 +113,8 @@ class Names(unittest.TestCase):
                 self.assertTrue((ROOT / f"scripts/tests/{module}.py").is_file(), f"{variable} names {module}")
 
     def test_no_module_is_where_the_step_does_not_look(self):
-        """`unittest discover` also goes into the packages below this directory, and the step lists only the directory."""
-        self.assertEqual([path for path in (ROOT / "scripts/tests").glob("*/**/test*.py") if (path.parent / "__init__.py").exists()], [])
+        """The step lists only this directory. `unittest discover` also goes into a package below it, once for each module."""
+        self.assertEqual(list((ROOT / "scripts/tests").glob("*/__init__.py")), [])
 
     def test_a_module_that_makes_files_in_the_checkout_runs_alone(self):
         """Others list the checkout and walk through it: a file that goes away meanwhile fails them now and then."""
@@ -167,7 +169,7 @@ class Step(unittest.TestCase):
         for number in range(8):
             self.module(f"test_good_{number}", GOOD)
         self.module("test_skipped", SKIPPED)
-        self.module("test_inner", INNER)
+        self.module("test_inner", INNER.replace("os.write(2, b", "print("))  # in the log it comes after the module's own end
         code, out = self.run_step()
         self.assertEqual(code, 0, out)
         modules = sorted(path.stem for path in (self.checkout / "scripts/tests").glob("test_*.py"))
