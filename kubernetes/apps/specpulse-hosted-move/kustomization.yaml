@@ -14,6 +14,7 @@ resources:
   - preflight-job.yaml
   - move-job.yaml
   - compare-job.yaml
+  - resume-job.yaml
 configMapGenerator:
   - name: specpulse-move-script
     namespace: specpulse-hosted
