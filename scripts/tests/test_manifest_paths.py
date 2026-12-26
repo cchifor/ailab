@@ -154,6 +154,7 @@ EXPECTED_LOCAL_PATHS = frozenset(
         # #168; docs/runbooks/specpulse-postgresql-cutover.md), after `apps`. Removed when the move is tidied up.
         # Added deliberately.
         "./kubernetes/apps/specpulse-move",
+        "./kubernetes/apps/specpulse-move/recovery",
     }
 )
 
