@@ -75,8 +75,11 @@ Keep backup retention and any separately saved copies intact.
    site's `kustomization.yaml`. While `kubernetes/apps/specpulse-move` lists Jobs, read "A pin during the move" in
    `docs/runbooks/specpulse-postgresql-cutover.md` first. Check that the specpulse README lists no new placeholder.
 4. `kubectl kustomize` the directory with a dummy Secret: no `PLACEHOLDER` may remain.
-5. Open the PR. Flux rolls it as a Recreate. The `backup` init container copies the database, then the `migrate` init
-   container applies the migrations, and only then does the server start.
+5. Open the PR. Flux rolls it as a Recreate. The `migrate` init container applies the migrations, and only then does
+   the server start. **On PostgreSQL no copy is made before `migrate`**: the `backup` init container went with the
+   SQLite file, and the newest copy is the nightly dump, up to a day old. So a pin whose release carries a schema
+   migration is merged only after a dump that ended with `DUMP_OK` after the last work that matters, and that was
+   checked: "Run a dump by hand, before a release that carries a migration", below.
 
 ### Deploy the shorter overview cards and the developers of every change (application #239, with #225, #228 and #231 to #233)
 
@@ -1295,6 +1298,12 @@ kubectl --context admin@ai -n specpulse exec deploy/specpulse -c specpulse -- sp
   --db 'postgresql://specpulse-pg-rw.specpulse.svc:5432/specpulse?user=specpulse_app' \
   --db-password-file /run/specpulse-db/application/password
 ```
+
+**During the cutover to PostgreSQL this is different.** From SWITCH until `RESUME_OK` the first line is
+`stopped since <time>: move to PostgreSQL`, the pages say that work is stopped, and that is expected: the site was
+started on PostgreSQL with work stopped on purpose, and the server refuses the application's writes. Work is resumed
+by the Job of RESUME alone, after the owner's word, and never by the command of this section:
+`docs/runbooks/specpulse-postgresql-cutover.md` applies until `RESUME_OK`, not the ordinary procedure here.
 
 Its first line must be `not stopped`, and it must print `triggers: intact`. It
 ends with `not drained` and exit status 1: that is the ordinary state of a site
