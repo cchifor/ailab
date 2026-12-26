@@ -667,16 +667,6 @@ class Wildcards(unittest.TestCase):
         self.assertEqual(full.count("\thandle_errors {\n"), 1)
         self.assertEqual(full.count("@app_hosts"), 2)
 
-    def test_the_direct_listener_reads_heads_up_to_1_mib(self):
-        # Workbricks decision 0012, the cookie bomb: one App's domain cookies (~700 KiB) cannot make the others fail
-        # with 431. Go reads the limit per listener, before any Host: every :8443 site shares it; the tunnel, which
-        # never serves an App host, keeps 64KB; the redirect listener has Go's default, 1 MiB
-        text = render.render(committed())
-        servers = dict(re.findall(r"\n\tservers (:\d+) \{\n(.*?)\n\t\}", text, re.S))
-        self.assertIn("\t\tmax_header_size 1MiB", servers[":8443"].split("\n"))
-        self.assertIn("\t\tmax_header_size 64KB", servers[":8080"].split("\n"))
-        self.assertNotIn("max_header_size", servers[":8081"])
-
     def test_app_hosts_have_sites_of_their_own(self):
         # the edge's answers on an App host follow from its site (the error route for every status), so an App host
         # needs a zone at or under the apps domain: never in a site beside other hosts, the catch-all included

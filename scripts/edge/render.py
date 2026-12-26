@@ -1072,11 +1072,11 @@ def render(reg: dict, profile: dict | None = None) -> str:
     w("\t\t\tread_header 10s")
     w("\t\t\tidle 5m")
     w("\t\t}")
-    # Workbricks decision 0012, the cookie bomb: the listener in front of the Apps reads request heads up to 1 MiB, so
-    # one App's domain cookies (~700 KiB; Chromium keeps at most 180 of 4 KB per registrable domain) cannot make the
-    # others fail with 431, which Go writes before any handler, so without a policy. A server option, read before the
-    # Host: every :8443 site shares it. The tunnel listener never serves an App host and keeps 64KB.
-    w("\t\tmax_header_size 1MiB")
+    # Known gap (Workbricks rule 12 and decision 0012): Go answers a head over this cap with its own 431, written before
+    # any handler, so an App host's 431 has no policy, and decision 0012 wants 1 MiB in front of the Apps. A server
+    # option, read before the Host: every :8443 site shares it, and Authelia's buffers are sized to it
+    # (test_authelia_server_buffers.py). Raising it is a follow-up.
+    w("\t\tmax_header_size 64KB")
     w("\t}")
     w("\tservers :8080 {")
     w("\t\tname tunnel")

@@ -24,10 +24,10 @@ rollout phase. While specpulse.ai and auth.specpulse.ai are `publish: false`, a 
 them published (phase 4 ahead of its flip). Each registry zone's certificate pair is mounted where the DaemonSet
 mounts it, and the certificate reloader runs beside Caddy as in the pod (it stages and activates the other zones'
 sites), so SNI selection is real. The Workbricks Apps wildcard *.c1.sandbox.chifor.me gets its own suite (one label,
-the admin tier only, both cookie removals and the Clear-Site-Data one, a policy on every answer, heads up to 1 MiB,
-never the tunnel), and its pair the same reloader cases, probed by one concrete name under it (render.probe_name). The
-reloader's own cases (renewals, broken and missing pairs, a cold start without another zone's Secret, a Caddy restart
-on the staged copies) and log redaction are tested last, after the failure cases that make Caddy write error logs.
+the admin tier only, both cookie removals and the Clear-Site-Data one, a policy on every answer, never the tunnel), and
+its pair the same reloader cases, probed by one concrete name under it (render.probe_name). The reloader's own cases
+(renewals, broken and missing pairs, a cold start without another zone's Secret, a Caddy restart on the staged copies)
+and log redaction are tested last, after the failure cases that make Caddy write error logs.
 
 NOT covered here, by construction: Kubernetes NetworkPolicy (docker networks do not apply it).
 scripts/edge/netpol-check.sh exercises the tunnel listener's policy in the cluster.
@@ -866,16 +866,6 @@ CLEAR_SITE_DATA = '"cookies", "storage"'
 APP_POLICY = "default-src 'none'"
 OWN_POLICY = "default-src 'none'; script-src 'self'; worker-src 'none'"
 APPS_OWN_POLICY = [["X-Test-Reply", "csp"]]
-# Workbricks decision 0012, the cookie bomb: the listener in front of the Apps reads request heads up to 1 MiB, so one
-# App's ~700 KiB of domain cookies cannot make the others fail with 431. Go refuses a head past the limit plus 4 KiB
-# before any handler runs. BOMB is past 1 MB plus that slack (so a limit of 1MB, not 1MiB, refuses it) and, with the
-# rest of the head, short of 1 MiB; OVER_BOUND is past 1 MiB plus the slack.
-BOMB, OVER_BOUND = 1_040_000, 1_060_000
-
-
-def cookie_bomb(size):
-    """A Cookie value of `size` bytes: 4 KB cookies joined as a browser joins them."""
-    return "; ".join(f"wb{i}=" + "x" * 4090 for i in range(size // 4090 + 1))[:size]
 
 
 def policy(res, want=(APP_POLICY,)):
@@ -948,8 +938,7 @@ def suite_sandbox(reg):
     """*.c1.sandbox.chifor.me: any one label goes to the cell's sandbox-router, on its own pair by SNI, for the admin
     tier only on the direct listener, with no cookie either way; nothing else under the zone is served, and the tunnel
     listener does not know it. Every answer there carries a policy (APP_POLICY or the router's own), the edge's 403s,
-    404s and redirects included (its 502 with the router down: the "fail" stage, apps-502), and a head of up to 1 MiB
-    is read."""
+    404s and redirects included (its 502 with the router down: the "fail" stage, apps-502)."""
     router = reg["hosts"]["sandbox-c1-apps"]["backend"]["url"]
     other = reg["hosts"]["router"]["backend"]["url"]
     T = CLIENT_IP["trusted"]
@@ -965,11 +954,6 @@ def suite_sandbox(reg):
         ("trusted", direct("apps-upstream-502", APPS, headers=[["X-Test-Reply", "502"]]),
          lambda r: expect(r, 502, router) + policy(r)),
         ("trusted", direct("apps-policy-control", "router.chifor.me"), lambda r: expect(r, 200, other) + policy(r, [])),
-        # the cookie bomb (decision 0012): ~1 MB of cookies reach the edge, none the router; past 1 MiB, Go's own 431
-        ("trusted", direct("apps-cookie-bomb", APPS, headers=[["Cookie", cookie_bomb(BOMB)]]),
-         lambda r: expect(r, 200, router, absent=["Cookie"]) + policy(r)),
-        ("trusted", direct("apps-head-bound", APPS, headers=[["Cookie", cookie_bomb(OVER_BOUND)]]),
-         lambda r: expect(r, 431)),
         ("trusted", direct("apps-probe", render.probe_name(reg, "sandbox-c1-apps")),
          lambda r: expect(r, 200, router) + served(r, "sandbox-c1")),
         ("trusted", direct("apps-cookies", APPS, headers=APPS_COOKIES), lambda r: cookies_stripped(r, router, APPS)),

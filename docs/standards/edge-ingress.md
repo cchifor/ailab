@@ -178,8 +178,8 @@ and `cloudflared` in their NetworkPolicy.
   `worker-src` resolves to `'none'` (Workbricks rule 12). An upstream's own policy passes as sent. An answer without
   one gets `default-src 'none'`, and so does every answer the edge writes itself: the 403, a reverse_proxy error (the
   site's error route, for every status), and the redirect listener's 403 and 308. Every `:8443` fallback 404 carries
-  it too. The direct listener reads request heads up to 1 MiB (Workbricks decision 0012, the cookie bomb); Go's own
-  431 beyond that has no policy, and no browser's cookies reach it.
+  it too. Known gap: Go's own 431 for a head over the direct listener's 64 KB cap has no policy (ADR 0040, amendment
+  2026-12-26).
 - **In access logs**, redact credentials (`Authorization`, `Cookie`, `Cf-Access-Jwt-Assertion`,
   `Cf-Access-Client-*`, `Cf-Access-Authenticated-User-Email`) and replace query strings. Also drop `Referer`,
   `Location`, `Cookie` and `Set-Cookie` from access and error logs: OAuth `state`, `code` and `iss` travel in the

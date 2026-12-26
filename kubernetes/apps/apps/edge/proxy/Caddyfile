@@ -30,7 +30,7 @@
 			read_header 10s
 			idle 5m
 		}
-		max_header_size 1MiB
+		max_header_size 64KB
 	}
 	servers :8080 {
 		name tunnel
