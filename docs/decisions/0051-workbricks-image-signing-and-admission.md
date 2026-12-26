@@ -61,6 +61,9 @@ the way:
    from the active or standby key, or a digest on the policy's allowlist. Containers, initContainers and
    ephemeralContainers; `failurePolicy: Fail`; no digest mutation; tlog and SCT ignored (offline).
 
+   **Amendment (2026-12-26):** the allowlist is admitted in `workbricks-c1-data` only; the other cell namespaces take
+   signed images alone (ailab#2753).
+
    **The ReplicaSet guard, staged first (review of #2732).** CloudNativePG puts its own image, by tag, as the
    initContainer `bootstrap-controller` in every pod it makes in `workbricks-c1-data`, the Pooler's Deployment
    included, and that image is neither signed nor a digest. The exception that will admit it (#2732) trusts a pod the

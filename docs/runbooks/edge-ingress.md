@@ -22,7 +22,8 @@ delivers; until then the step does not exist yet.
 ## Credentials
 
 - **UniFi API key**: `UNIFI_API_KEY`, else the scoped OpenBao login `home-net-unifi`, which reads path
-  `af/estate/unifi`, field `api_token`, and nothing else (`scripts/edge/unifi_key.py`;
+  `af/estate/unifi`, field `api_token`; its one other grant is the guest Wi-Fi passphrase's copy,
+  `af/estate/unifi-guest-wifi`, read and update (`scripts/edge/unifi_key.py`;
   `docs/runbooks/openbao-estate-credentials.md`, "The UniFi key from the workstation"; never the breakglass
   token). Offline, `sops -d` the estate seeds (from P3). Never print it.
 - **Cloudflare token**: as for the module (`kubernetes/infra/cloudflare/README.md`).
@@ -445,8 +446,24 @@ After the merge:
 Accepted risk (standard §10; the owner, Workbricks decision 0073): the Apps share `chifor.me`'s registrable domain with
 the admin services, so script on an App page could read non-HttpOnly `chifor.me` cookies and set `Domain=chifor.me`
 ones. Hence never published and LAN admin tier only, which the registry enforces for every name under
-`sandbox.chifor.me`, until a dedicated registrable domain with its public-suffix entry exists. Known gap: the direct listener refuses request headers over 64 KB before any cookie is
-dropped, so a browser holding more cookies than that gets 431 here, where the router itself accepts 1 MiB.
+`sandbox.chifor.me`, until a dedicated registrable domain with its public-suffix entry exists.
+
+Every answer on these hosts carries a policy and `worker-src 'none'` (ADR 0040, amendment 2026-12-26). To check it on
+the live edge (VIP 192.168.0.51), look for two lines in each answer below, `content-security-policy: default-src
+'none'` and then `content-security-policy: worker-src 'none'` (a router answer: its own policy, then the second one):
+- the 403, from a LAN device outside the admin tier:
+  `curl -sS -o /dev/null -D - --resolve app1.c1.sandbox.chifor.me:443:192.168.0.51 https://app1.c1.sandbox.chifor.me/`;
+- the 502, from the admin tier while the router has no ready endpoint: the same command without `-o /dev/null`. The
+  body is `502` and there is no `server:` line;
+- the redirect:
+  `curl -sS -o /dev/null -D - --resolve app1.c1.sandbox.chifor.me:80:192.168.0.51 http://app1.c1.sandbox.chifor.me/x`;
+- the redirect listener's 404 for a name no host serves, the base and two labels down:
+  `curl -sS -o /dev/null -D - --resolve c1.sandbox.chifor.me:80:192.168.0.51 http://c1.sandbox.chifor.me/x`, and the
+  same for `a.b.c1.sandbox.chifor.me`.
+
+Known gap: the direct listener refuses request heads over 64 KB with Go's own 431, before any cookie is dropped and
+with no policy. A browser holding more cookies than that gets the 431 here, where the router itself accepts 1 MiB. A
+follow-up raises the limit for the App hosts.
 
 ## In-cluster callers of the cluster_access hosts (router, relay, the hosted SpecPulse names)
 

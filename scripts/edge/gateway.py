@@ -247,9 +247,9 @@ def fingerprint(url: str) -> str:
 
 def api_key() -> str:
     """UNIFI_API_KEY, else the scoped OpenBao login (unifi_key.py: role home-net-unifi, which reads
-    af/estate/unifi field api_token and nothing else), else the SOPS estate seeds (offline: works with
-    OpenBao or the cluster down). Never printed. The breakglass token is not used (owner decision
-    2026-12-26)."""
+    af/estate/unifi field api_token; its one other grant is the guest Wi-Fi passphrase's copy), else the SOPS
+    estate seeds (offline: works with OpenBao or the cluster down). Never printed. The breakglass token is not
+    used (owner decision 2026-12-26)."""
     key = os.environ.get("UNIFI_API_KEY", "").strip()
     if key:
         return key
