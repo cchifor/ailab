@@ -900,61 +900,79 @@ def kustomize_image() -> str:
 
 
 def _manifests(text: str) -> list[dict]:
-    return [d for d in yaml.safe_load_all(text) if isinstance(d, dict)]
+    return _inlined(yaml.safe_load_all(text))
+
+
+def _inlined(docs) -> list[dict]:
+    """The objects of docs as kustomize reads them: a kind ending in List stands for its items, nested ones too."""
+    out = []
+    for d in docs:
+        if isinstance(d, dict) and str(d.get("kind", "")).endswith("List") and isinstance(d.get("items"), list):
+            out += _inlined(d["items"])
+        elif isinstance(d, dict):
+            out.append(d)
+    return out
 
 
 def _has_kustomization(directory: Path) -> bool:
     return any((directory / n).is_file() for n in manifest_paths._KUSTOMIZATION_FILENAMES)
 
 
-def _flux_generated(directory: Path, raw: list[Path], built: list[Path]) -> None:
-    """What Flux's generated kustomization for a directory without one holds: each manifest file, walking down, except
-    that a subdirectory with its own kustomization file is one resource, built with its transforms."""
+def _flux_generated(directory: Path, found: list[Path]) -> None:
+    """The resources of the kustomization Flux generates for a directory without one: each manifest file, walking
+    down, except that a subdirectory with its own kustomization file is one resource, built with its transforms."""
     for entry in sorted(directory.iterdir()):
         if entry.is_dir() and _has_kustomization(entry):
-            built.append(entry)
+            found.append(entry)
         elif entry.is_dir():
-            _flux_generated(entry, raw, built)
+            _flux_generated(entry, found)
         elif entry.suffix in (".yaml", ".yml", ".json"):
-            raw.append(entry)
+            found.append(entry)
 
 
 def build_units(root: Path, paths: list[str]) -> dict[str, list[dict]]:
-    """Each path's render. A directory with a kustomization file is built as scripts/manifest-lint.sh builds it (its
-    pinned image, the tree mounted read-only), all in one container; one without is rendered as Flux renders it."""
+    """Each path's render, all in one container of scripts/manifest-lint.sh's pinned image, the tree mounted read-only.
+    A directory with a kustomization file is built as manifest-lint.sh builds it; one without is built as Flux builds
+    it, from the kustomization Flux generates for it, so kustomize turns a List into its items there too."""
     root = root.resolve()
-    parts, built = {}, []
+    targets = []
     for p in paths:
         target = (root / p).resolve()
         if not target.is_relative_to(root) or not target.is_dir():
             raise AssertionError(f"unit path {p} is not a directory of this tree")
-        raw, dirs = [], []
         if _has_kustomization(target):
-            dirs.append(target)
+            targets.append(target.relative_to(root).as_posix() or ".")
         else:
-            _flux_generated(target, raw, dirs)
-        rels = [d.relative_to(root).as_posix() or "." for d in dirs]
-        built += [r for r in rels if r not in built]
-        parts[p] = ([d for f in raw for d in _manifests(f.read_text()) if "apiVersion" in d and "kind" in d], rels)
-    out = build_dirs(root, built) if built else {}
-    return {p: docs + [d for r in rels for d in out[r]] for p, (docs, rels) in parts.items()}
+            found = []
+            _flux_generated(target, found)
+            targets.append([f.relative_to(root).as_posix() for f in found])
+    return dict(zip(paths, build_dirs(root, targets), strict=True))
 
 
-def build_dirs(root: Path, built: list[str]) -> dict[str, list[dict]]:
-    out = {}
+def build_dirs(root: Path, targets: list) -> list[list[dict]]:
+    """kustomize build of each target: a directory of the tree, or a list of the tree's paths, the resources of a
+    generated kustomization, built without kustomize's load restriction as Flux builds every unit."""
     if not shutil.which("docker"):
         raise AssertionError("docker is required: the held check scans the units as kustomize renders them")
     with tempfile.TemporaryDirectory() as tmp:
+        args = []
+        for i, t in enumerate(targets, 1):
+            if isinstance(t, list):
+                Path(tmp, f"gen{i}").mkdir()
+                Path(tmp, f"gen{i}", "kustomization.yaml").write_text(yaml.safe_dump({
+                    "apiVersion": "kustomize.config.k8s.io/v1beta1", "kind": "Kustomization",
+                    "resources": [f"../../work/{r}" for r in t]}))
+                t = f"/out/gen{i}"
+            args.append(t)
         r = subprocess.run(
             ["docker", "run", "--rm", "--network", "none", "--user", f"{os.getuid()}:{os.getgid()}",
              "-v", f"{root}:/work:ro", "-v", f"{tmp}:/out", "-w", "/work", "--entrypoint", "sh",
-             kustomize_image(), "-c", 'set -e; i=0; for p; do i=$((i+1)); kustomize build "$p" >"/out/$i.yaml"; done',
-             "sh", *built], capture_output=True, text=True, timeout=900)
+             kustomize_image(), "-c", 'set -e; i=0; for p; do i=$((i+1)); f=; case "$p" in /out/*) '
+             'f=--load-restrictor=LoadRestrictionsNone;; esac; kustomize build $f "$p" >"/out/$i.yaml"; done',
+             "sh", *args], capture_output=True, text=True, timeout=900)
         if r.returncode:
             raise AssertionError(f"kustomize build failed ({r.returncode}): {r.stderr[-3000:]}")
-        for i, p in enumerate(built, 1):
-            out[p] = _manifests(Path(tmp, f"{i}.yaml").read_text())
-    return out
+        return [_manifests(Path(tmp, f"{i}.yaml").read_text()) for i in range(1, len(targets) + 1)]
 
 
 def _unit_key(path: str) -> str:
@@ -1168,7 +1186,7 @@ class RegistryCredentialHeld(unittest.TestCase):
     @staticmethod
     def _docs(path: Path) -> list[dict]:
         try:
-            return [d for d in yaml.safe_load_all(path.read_text(encoding="utf-8")) if isinstance(d, dict)]
+            return _inlined(yaml.safe_load_all(path.read_text(encoding="utf-8")))
         except (yaml.YAMLError, UnicodeDecodeError):
             return []
 
@@ -1270,7 +1288,9 @@ class HeldCheckCases(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             held = Path(tmp, "held")
             (held / "sub").mkdir(parents=True)
-            (held / "plain.yaml").write_text(yaml.safe_dump(self.es(target={"name": "plain"})))
+            plain = self.es(target={"name": "plain"})
+            plain["metadata"]["name"] = "plain"
+            (held / "plain.yaml").write_text(yaml.safe_dump(plain))
             (held / "sub" / "es.yaml").write_text(yaml.safe_dump_all([
                 {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "src"}, "data": {"part": "registry"}},
                 self.es(data=[{"secretKey": "p", "remoteRef": {"key": "workbricks/release/forge"}}])]))
@@ -1283,6 +1303,35 @@ class HeldCheckCases(unittest.TestCase):
             rendered = build_units(Path(tmp), ["held"])
         self.assertEqual(sorted(d["kind"] for d in rendered["held"]), ["ConfigMap", "ExternalSecret", "ExternalSecret"])
         self.assertEqual(held_readers(rendered), [("held", ("ExternalSecret", "workbricks-release", "x"))])
+
+    @staticmethod
+    def _listed(*docs) -> tuple[dict, list[dict]]:
+        """docs in the one file of a unit path without a kustomization file: its render, and the file check's read."""
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "held").mkdir()
+            Path(tmp, "held", "listed.yaml").write_text(yaml.safe_dump_all(docs))
+            return build_units(Path(tmp), ["held"]), RegistryCredentialHeld._docs(Path(tmp, "held", "listed.yaml"))
+
+    def test_a_list_wrapped_reader_in_a_flux_generated_unit_is_seen(self):
+        """Flux builds a unit path without a kustomization file with kustomize, which applies a List's items."""
+        reader = self.es(dataFrom=[{"find": {"path": "workbricks/release", "name": {"regexp": ".*"}}}])
+        rendered, docs = self._listed({"apiVersion": "v1", "kind": "List", "items": [reader]})
+        self.assertEqual(held_readers(rendered), [("held", _ident(reader))])
+        self.assertEqual(docs, [reader])
+
+    def test_a_list_wrapped_second_release_store_in_a_flux_generated_unit_is_seen(self):
+        """Any kind ending in List, nested too: kustomize inlines the items of each until none is left."""
+        store = {"apiVersion": "external-secrets.io/v1", "kind": "SecretStore",
+                 "metadata": {"name": "second", "namespace": "workbricks-release"},
+                 "spec": {"provider": {"vault": {"server": "http://openbao.openbao.svc:8200", "path": "af",
+                                                 "auth": {"kubernetes": {"mountPath": "kubernetes",
+                                                                         "role": RELEASE_ROLE}}}}}}
+        rendered, docs = self._listed({"apiVersion": "v1", "kind": "List", "items": [
+            {"apiVersion": "external-secrets.io/v1", "kind": "SecretStoreList", "items": [store]}]})
+        self.assertEqual(release_stores(rendered), [("held", _ident(store))])
+        self.assertEqual(docs, [store])
+
+
 class _Redirecting(http.server.BaseHTTPRequestHandler):
     seen = []
 
