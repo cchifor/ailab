@@ -341,6 +341,13 @@ class CaseList(unittest.TestCase):
                                            ["bootstrap-controller"], "kyverno", "digest", None),
             "cnpg-operator-digest": ("cnpg-operator", "Pod", ["signed"], None, ["cnpg-digest"], ["bootstrap-controller"],
                                      "kyverno", "digest", None),
+            # An eligible write still checks every sibling: an unsigned main container ([signature] in -data, where
+            # the exempt init container passes; [digest] elsewhere, where it does not), a foreign second init.
+            "cnpg-operator-unsigned-main": ("cnpg-operator", "Pod", ["unsigned"], None, *init, "kyverno", "digest", None),
+            "cnpg-operator-deployment-unsigned-main": ("cnpg-operator", "Deployment", ["unsigned"], None, *init,
+                                                       "kyverno", "digest", None),
+            "cnpg-operator-foreign-init": ("cnpg-operator", "Pod", ["signed"], None, ["cnpg", "foreign"],
+                                           ["bootstrap-controller", "i1"], "kyverno", "digest", None),
             "cnpg-reconciler-job": ("reconciler", "Job", ["signed"], None, *init, "kyverno", "digest", None),
             "cnpg-reconciler-deployment": ("reconciler", "Deployment", ["signed"], None, *init, "kyverno", "digest", None),
             "cnpg-admin-pod": ("admin", "Pod", ["signed"], None, *init, "kyverno", "digest", None),
@@ -354,6 +361,13 @@ class CaseList(unittest.TestCase):
         self.assertEqual(sorted(c["id"] for c in self.cases if cnpg(c) or c["as"] == "cnpg-operator"), sorted(want))
         self.assertEqual(sorted(c["id"] for c in self.cases if "admitIn" in c),
                          ["cnpg-operator-deployment", "cnpg-operator-job", "cnpg-operator-pod"])
+        self.assertEqual({c["id"]: c["reasonIn"] for c in self.cases if "reasonIn" in c},
+                         {"cnpg-operator-unsigned-main": {"workbricks-c1-data": "signature"},
+                          "cnpg-operator-deployment-unsigned-main": {"workbricks-c1-data": "signature"}})
+        self.assertEqual([self.runner.expected_reason(by["cnpg-operator-unsigned-main"], ns) for ns in CELL],
+                         ["digest", "signature", "digest"])
+        self.assertEqual([self.runner.expected_reason(by["cnpg-operator-pod"], ns) for ns in CELL],
+                         ["digest", None, "digest"])
         # Every operator case names its identity the way the policies do, and runs on kind only.
         self.assertEqual(self.doc["cnpgOperator"], CNPG_OPERATOR_SA)
         self.assertEqual(self.runner.KIND_ONLY["cnpg-operator"], "as=cnpg-operator runs on the kind cluster only")
@@ -365,7 +379,9 @@ class CaseList(unittest.TestCase):
                     for case, change in ((op, {"initContainerNames": ["a", "b"]}), (op, {"initContainerNames": ["c0"]}),
                                          (op, {"initContainerNames": ["Bad_Name"]}), (op, {"admitIn": []}),
                                          (op, {"admitIn": "workbricks-c1-data"}), (rbac, {"admitIn": ["ns"]}),
-                                         (op, {"as": "operator"}))]
+                                         (op, {"as": "operator"}), (rbac, {"reasonIn": {"ns": "digest"}}),
+                                         (op, {"reasonIn": {"ns": "nope"}}), (op, {"reasonIn": {}}),
+                                         (op, {"reasonIn": {"workbricks-c1-data": "signature"}}))]
         bad_docs.append({k: v for k, v in self.doc.items() if k != "cnpgOperator"})
         for doc in bad_docs:
             with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
@@ -742,6 +758,12 @@ class Runner(unittest.TestCase):
         rc, result, _ = go([other], {"wbimg-op": DENY("digest")}, ("--admin",))
         self.assertEqual((rc, result["cases"][1]["status"], result["cases"][1]["expect"]), (0, "pass", "kyverno"))
         rc, result, _ = go([other], {"wbimg-op": (201, {})}, ("--admin",))
+        self.assertEqual((rc, result["cases"][1]["status"]), (1, "fail"))
+        # reasonIn: in its namespace the case's reason is that one, and its plain `reason` fails there.
+        sib = dict(other, reasonIn={"ns": "signature"})
+        rc, result, _ = go([sib], {"wbimg-op": DENY("signature")}, ("--admin",))
+        self.assertEqual((rc, result["cases"][1]["status"]), (0, "pass"))
+        rc, result, _ = go([sib], {"wbimg-op": DENY("digest")}, ("--admin",))
         self.assertEqual((rc, result["cases"][1]["status"]), (1, "fail"))
         rc, result, fake = go([case], {"wbimg-op": (201, {})})
         self.assertEqual((rc, result["cases"][1]["status"], result["cases"][1]["why"]),

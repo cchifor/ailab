@@ -92,8 +92,12 @@ without a tag is not collected.
 
 **Upgrading the CloudNativePG operator (the platform repository's `cnpg-operator` HelmRelease):** first add the new
 `OPERATOR_IMAGE_NAME` string to `cnpgImages` in both policies (`policy/image-policy.yaml`) and merge it, then upgrade the
-operator, then remove the old string once no pod in `workbricks-c1-data` carries it; otherwise every pod the new
-operator makes there is refused with `[digest]`.
+operator, then remove the old string; otherwise every pod the new operator makes there is refused with `[digest]`.
+Remove the old string only when nothing in `workbricks-c1-data` names it any more, templates included: no Pod, no
+Deployment (also one scaled to zero), no ReplicaSet (also an old one kept for a rollback) and no Job (also a suspended
+one); `$K -n workbricks-c1-data get pods,deployments,replicasets,jobs -o json | grep -c '<old string>'` must read 0. A
+template that still names it is refused when it next makes a pod (a scale-up, a resume, a rollback). To roll the
+operator back, first put the old string back on `cnpgImages` (merged, applied, `live_gate.py` green), then roll back.
 
 **workbricks-release not Ready: check the dependencies and the three Jobs' RESULT first.** `workbricks-release` depends
 on `workbricks-c1-images` (so on `platform-kyverno`) and on `workbricks-c1-operator`, and while one of them is broken Flux

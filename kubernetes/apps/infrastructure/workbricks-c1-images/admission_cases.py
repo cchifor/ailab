@@ -9,7 +9,9 @@ Every request is a server-side DRY RUN (dryRun=All): nothing is ever stored. Two
     --admin (requests without impersonation are cluster-admin) and --check-reasons.
 A case runs `as` the reconciler, the admin (kind only) or CloudNativePG's operator (`cnpgOperator`, impersonated: kind
 only, the Jobs can impersonate the reconciler alone). Its outcome is `expect`, except in a namespace on its `admitIn`
-list, where it is `admit` (the operator's bootstrap-controller is admitted in workbricks-c1-data only).
+list, where it is `admit` (the operator's bootstrap-controller is admitted in workbricks-c1-data only); its reason is
+`reason`, except in a namespace its `reasonIn` maps to another (there the exempt init container leaves a sibling's
+rule as the refusal).
 
 Outcomes: `admit` (2xx); `kyverno` (refused by one of the case list's `policies`: "Policy <name> failed: <text>",
 reason the token whose WHOLE validation message (cases.json `messages`, pinned to the policy by
@@ -127,6 +129,11 @@ def load_cases(path: str) -> dict:
         names = container_names(c, "containers") + container_names(c, "initContainers")
         if len(set(names)) != len(names):
             raise InputError(f"cases.json: case {cid}: two containers share a name")
+        reason_in = c.get("reasonIn")
+        if reason_in is not None and (c["expect"] != "kyverno" or not isinstance(reason_in, dict) or not reason_in
+                                      or not all(isinstance(n, str) and n and r in REASONS for n, r in reason_in.items())
+                                      or set(reason_in) & set(c.get("admitIn") or [])):
+            raise InputError(f"cases.json: case {cid}: reasonIn maps namespaces to reasons of a case that expects kyverno")
         admit_in = c.get("admitIn")
         if admit_in is not None and (c["expect"] != "kyverno" or not isinstance(admit_in, list) or not admit_in
                                      or not all(isinstance(n, str) and n for n in admit_in)):
@@ -249,6 +256,14 @@ def container_names(case: dict, roles: str) -> list[str]:
 def expected(case: dict, namespace: str) -> str:
     """The case's outcome in `namespace`: `admit` there if it is on the case's admitIn list, else its `expect`."""
     return "admit" if namespace in (case.get("admitIn") or []) else case["expect"]
+
+
+def expected_reason(case: dict, namespace: str) -> str | None:
+    """The case's one reason in `namespace`: none where it is admitted, its reasonIn entry for the namespace if any,
+    else its `reason`."""
+    if expected(case, namespace) == "admit":
+        return None
+    return (case.get("reasonIn") or {}).get(namespace, case.get("reason"))
 
 
 def pod_template(case: dict, refs: dict, restart: str) -> dict:
@@ -468,7 +483,7 @@ def main(argv: list[str] | None = None) -> int:
     results = []
     for case in doc["cases"]:
         want = expected(case, args.namespace)
-        reason_want = None if want == "admit" else case.get("reason")
+        reason_want = expected_reason(case, args.namespace)
         rec = {"id": case["id"], "as": case["as"], "op": case["op"], "kind": case["kind"], "expect": want}
         if case["as"] in KIND_ONLY and not args.admin:
             rec.update(status="skip", why=KIND_ONLY[case["as"]])
