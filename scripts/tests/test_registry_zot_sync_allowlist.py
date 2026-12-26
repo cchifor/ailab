@@ -52,6 +52,12 @@ def _dockerhub_entry(parsed: dict) -> dict:
     raise AssertionError("no mirror.gcr.io sync registry in the rendered config")
 
 
+def repeated_upstreams(parsed: dict) -> list:
+    """Upstreams that more than one sync entry (or one entry twice) names, however the URL is written."""
+    urls = [u.lower().rstrip("/") for r in parsed["extensions"]["sync"]["registries"] for u in r["urls"]]
+    return sorted({u for u in urls if urls.count(u) > 1})
+
+
 class RegistryZotSyncAllowlistTest(unittest.TestCase):
     def setUp(self):
         self.parsed = json.loads(_render_config())
@@ -99,6 +105,17 @@ class RegistryZotSyncAllowlistTest(unittest.TestCase):
                                                    "flux-iac/charts/tofu-controller"])
         self.assertEqual(set(regs), {"https://quay.io", "https://mcr.microsoft.com", "https://registry.k8s.io",
                                      "https://ghcr.io", "https://mirror.gcr.io"})
+
+    def test_each_upstream_has_one_entry(self):
+        # test_other_upstreams_unchanged keys the entries by URL, so a second block for the same upstream replaces the first
+        # there and its prefixes go unseen. Two changes that each add a block (as #2688 and #2693 do for ghcr.io) can merge
+        # into exactly that: keep one block with the prefixes of both.
+        self.assertEqual(repeated_upstreams(self.parsed), [])
+        registries = self.parsed["extensions"]["sync"]["registries"]
+        for again in ("https://ghcr.io", "https://ghcr.io/", "https://GHCR.io"):
+            registries.append({"urls": [again], "content": [{"prefix": "**"}]})
+            self.assertEqual(repeated_upstreams(self.parsed), ["https://ghcr.io"])
+            registries.pop()
 
     def test_agent_sandbox_is_not_a_local_namespace(self):
         self.assertNotIn("agent-sandbox", LOCAL_NAMESPACES)
