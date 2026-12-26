@@ -3,7 +3,8 @@
 # runs the pod's own pre-backup hook, which puts a checked copy of the database into /data/backups. No move without this
 # backup and its one PodVolumeBackup Completed: docs/runbooks/specpulse-postgresql-cutover.md, "The copy off the volume".
 # No schedule made it, so no rotation counts it; only its own time to live ends it.
-# A Backup runs once. Another one is another name (`-r2`), in a reviewed pull request.
+# A Backup runs once. Another one is another name, that of the next move (`specpulse-before-postgresql-m2`), in a
+# reviewed pull request.
 apiVersion: velero.io/v1
 kind: Backup
 metadata:
