@@ -22,7 +22,8 @@
 # the Jobs (not just zero failures). An unlabelled namespace must admit an unsigned image (the refusals
 # come from the policy's scope, not a broken cluster). workbricks-release's guards must refuse a
 # hand-made Pod, Job and TokenRequest for the test Jobs' ServiceAccount (it can impersonate the
-# reconciler), and the same Jobs from Flux labelled as another unit's. Each Kyverno webhook must select
+# reconciler), and the same Jobs from Flux labelled as another unit's; and a ConfigMap (the signer's code) from
+# anyone but Flux, while the root-ca-cert-publisher still re-creates kube-root-ca.crt. Each Kyverno webhook must select
 # only the cell's namespaces. Last, with the registry stopped: a new image's refusal and a label patch on a running signed
 # Pod (the policy fails closed on UPDATE) must each be refused by the pods policy itself, its "error" naming
 # the stopped registry (never a missing image) or its webhook timing out (admission_cases.fail_closed()).
@@ -280,7 +281,8 @@ k create namespace wbimg-plain >/dev/null
 k -n wbimg-plain run plain --image="$UNSIGNED" --restart=Never --dry-run=server -o name >/dev/null || fail "unlabelled namespace refused an unsigned image"
 
 # ---- run 1: the real Jobs, in-cluster, as the reconciler ---------------------------------------------
-k apply -f "$WORK/unit-rest.json" >/dev/null
+# As Flux: the negative tests' ConfigMap lives in workbricks-release, whose guards admit ConfigMaps only from Flux.
+kflux apply -f "$WORK/unit-rest.json" >/dev/null || fail "workbricks-release refused the negative tests' objects from Flux"
 kflux apply -f "$WORK/unit-jobs.json" >/dev/null || fail "workbricks-release refused the test Jobs from Flux"
 if out="$(kflux create --dry-run=server -o name -f "$WORK/job-other-unit.json" 2>&1)"; then
   fail "workbricks-release admitted a Flux-written Job labelled as another unit's"
@@ -317,6 +319,23 @@ if out="$(k -n workbricks-release create token workbricks-c1-images-test 2>&1)";
 fi
 [[ "$out" == *"Tokens for workbricks-release ServiceAccounts come only from a kubelet"* ]] ||
   fail "a TokenRequest for workbricks-c1-images-test was refused, but not by the guard: $out"
+# ConfigMaps hold the signer's code: only Flux writes them (the unit's own, applied above as Flux), and the
+# controller-manager's root-ca-cert-publisher kube-root-ca.crt, which it re-creates after a delete. The operator's
+# create, and its update of kube-root-ca.crt, are refused by the named guard.
+if out="$(k -n workbricks-release create configmap wbimg-manual --from-literal=signer.py=x --dry-run=server -o name 2>&1)"; then
+  fail "workbricks-release admitted a ConfigMap from someone other than Flux"
+fi
+[[ "$out" == *"ConfigMaps in workbricks-release come only from Flux"* ]] ||
+  fail "a hand-made ConfigMap was refused, but not by the guard: $out"
+k -n workbricks-release delete configmap kube-root-ca.crt >/dev/null || fail "no kube-root-ca.crt in workbricks-release to delete"
+i=0; until k -n workbricks-release get configmap kube-root-ca.crt -o name >/dev/null 2>&1; do
+  i=$((i + 1)); [ $i -lt 60 ] || fail "the root-ca-cert-publisher did not re-create kube-root-ca.crt under the ConfigMap guard"; sleep 1
+done
+if out="$(k -n workbricks-release label configmap kube-root-ca.crt wbimg/probe=x --dry-run=server 2>&1)"; then
+  fail "workbricks-release admitted the operator's update of kube-root-ca.crt"
+fi
+[[ "$out" == *"ConfigMaps in workbricks-release come only from Flux"* ]] ||
+  fail "the operator's update of kube-root-ca.crt was refused, but not by the guard: $out"
 rc=0
 for j in workbricks-c1-images-test-c1 workbricks-c1-images-test-data workbricks-c1-images-test-sandbox; do
   i=0

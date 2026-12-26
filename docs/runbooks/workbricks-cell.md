@@ -24,7 +24,7 @@ DNS and GitOps change, is requested by the Workbricks team in their `operator-re
 | OR-11 | VAPs `workbricks-c1-{gateway-attachment,service-exposure,no-sa-token-secrets,scrape-scope,secret-store-scope,operator-owned}`: the paths other controllers would carry outside the cell | `infrastructure/workbricks-c1-operator/cell-admission-guards.yaml` |
 | OR-12 | zot push user `workbricks-ci` (`workbricks/**`, no delete); Actions secrets on `cchifor/workbricks` | `ansible/roles/registry_zot/defaults/main.yml`, `docs/runbooks/registry-cache.md` |
 | ADR 0051 | Image signing, vault side: transit keys `workbricks-c1-image` and `-standby` (the Job logs both public keys), k8s-auth roles `workbricks-c1-image-signer` (SA `workbricks-image-signer`, audience `openbao-workbricks-image-signer`) and `workbricks-release-secrets` (KV `af/workbricks/release/*`) | `infrastructure/security/openbao/workbricks-c1-provision-job.yaml` |
-| ADR 0051 | Namespace `workbricks-release` for the image signer Job: PSA `restricted`, default deny, no `workbricks/cell` label; VAPs `workbricks-release-{workloads,tokens,no-sa-token-secrets,secret-stores}` decide who may run pods, mint tokens or define secret stores there. **Cluster-wide:** `workbricks-release-secret-stores` also lets only Flux create a ClusterSecretStore or ClusterGenerator anywhere in the cluster (none existed when it merged); a future one from helm-controller, an operator or an impersonating Kustomization is refused until the policy says otherwise | `infrastructure/workbricks-release/`, `clusters/ai/workbricks-release.yaml` |
+| ADR 0051 | Namespace `workbricks-release` for the image signer Job: PSA `restricted`, default deny, no `workbricks/cell` label; VAPs `workbricks-release-{workloads,tokens,no-sa-token-secrets,secret-stores,configmaps}` decide who may run pods, mint tokens, define secret stores or write ConfigMaps (the signer's code) there. **Cluster-wide:** `workbricks-release-secret-stores` also lets only Flux create a ClusterSecretStore or ClusterGenerator anywhere in the cluster (none existed when it merged); a future one from helm-controller, an operator or an impersonating Kustomization is refused until the policy says otherwise | `infrastructure/workbricks-release/`, `clusters/ai/workbricks-release.yaml` |
 | ADR 0051 | Image admission: Kyverno `ImageValidatingPolicy` `workbricks-c1-images` (and `-ephemeral`, the same checks on the `pods/ephemeralcontainers` subresource) on every `workbricks/cell=c1` namespace: every container, init and ephemeral image (Pods, and the pod templates of Deployments, StatefulSets, DaemonSets, Jobs and CronJobs) is `registry.chifor.me/workbricks/{sandbox,sandbox-router}@sha256:` signed by the active or standby key (legacy `.sig`, offline), or a digest on the policy's allowlist (empty until the deploy PR). Its negative tests: one dry-run Job per cell namespace in `workbricks-release`, shipped by the `workbricks-release` Flux unit (its guards admit a Flux-written Job only from that unit; it depends on `workbricks-c1-images`, so the policies are in place first), as the reconciler (SA `workbricks-c1-images-test` holds one grant, impersonating it; **that is the reconciler's full write power in the cell**: only the runner's `dryRun=All` keeps the tests from storing anything, and `workbricks-release`'s guards decide who may run as the SA or mint its token), over the case list `cases.json` that CI's kind run (`.gitea/workflows/workbricks-c1-images.yaml`) also runs. Public keys: `docs/keys/workbricks-c1-image{,-standby}.pub` | `infrastructure/workbricks-c1-images/` (the policies in `policy/`), `clusters/ai/workbricks-c1-images.yaml`, `clusters/ai/workbricks-release.yaml` |
 | OR-13 | Cilium socket LB pinned off | `kubernetes/infra/bootstrap/cilium-values.yaml` |
 | interim | `*.c1.sandbox.chifor.me` reaches `sandbox-router` (`workbricks-c1`, 8080) through the edge proxy: the LAN admin tier only, no public record, cookies dropped both ways, until a cell Gateway replaces it. The cell's default-deny must admit `edge/edge-proxy` (`app.kubernetes.io/name: edge-proxy`) to the router's 8080 | `kubernetes/edge/hostnames.yaml` `sandbox-c1-apps`, `docs/runbooks/edge-ingress.md` § Workbricks Apps |
@@ -299,6 +299,24 @@ for health. C5 is held: its ExternalSecret joins that unit in the unsuspend PR.
    finds that release signed (`"skipped"`, its verifies pass) and exits 0. Condition 6 covers cosign's part of this
    (sign, attest and the verifies with every other packet dropped); this one adds the signer's own forge, registry
    and vault calls and the policy's real destinations. The unsuspend PR records both JSON lines.
+8. The signer reads the forge over an authenticated, encrypted channel: TLS to the forge (`FORGE_URL` on https,
+   verified against the ailab CA), or Cilium's WireGuard encryption of pod traffic. Today it reads runs, job logs,
+   PRs, reviews and main's branch protection from `http://gitea-http.gitea.svc.cluster.local:3000` in plain HTTP,
+   with the C6 token in the request. Pod traffic between nodes crosses the LAN unencrypted, so L2 access to the
+   nodes' segment (`192.168.0.0/23`, one L2 segment, `docs/network-plan.md`) is enough for a man in the middle: it
+   could present an unreviewed run as reviewed, and the signer would sign it (ADR 0051, R7).
+9. ConfigMaps in `workbricks-release` come only from Flux (VAP `workbricks-release-configmaps`; `kube-root-ca.crt`
+   also from the controller-manager's root-ca-cert-publisher): the signer's code and pinned keys are a ConfigMap,
+   so whoever writes one there chooses what runs with the signing token. Check it is live: this must be refused
+   with "ConfigMaps in workbricks-release come only from Flux":
+   `$K -n workbricks-release create configmap probe --from-literal=x=y --dry-run=server` (ADR 0051, R4).
+10. The live signature refusal is proven: at the intended main revision, `live_gate.py --require-pass
+    unsigned-digest,statefulset-unsigned,daemonset-unsigned` (the flag comes with ailab#2708) prints `OK`, so
+    the live Jobs saw Kyverno refuse an unsigned Deployment, StatefulSet and DaemonSet for its signature. #2685's
+    reader-token mint (C6) waits for this, as `REGISTRY_*` do. The operator sets the Workbricks repository
+    variable `WORKBRICKS_RELEASE_PUSH=on` only after (i) the owner approves `REGISTRY_*`, (ii) the repository-level
+    `workbricks-ci` Actions pair (`REGISTRY_USERNAME`, `REGISTRY_PASSWORD`) is set, and (iii) this refusal has
+    passed (ADR 0051, R8).
 
 ```bash
 $K -n workbricks-release get cronjob,jobs,externalsecret,secretstore

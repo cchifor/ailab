@@ -38,7 +38,9 @@ the way:
      `kustomize.toolkit.fluxcd.io/name: workbricks-release`, which stops a misdirected apply from another
      Kustomization and nothing more (any Flux source can set the label, R4); tokens for its ServiceAccounts only from a
      kubelet for a Pod, or from External Secrets for `release-secrets` with C7's audience; its
-     SecretStores, ExternalSecrets and PushSecrets only from Flux; every ClusterSecretStore and
+     SecretStores, ExternalSecrets and PushSecrets only from Flux; its ConfigMaps (the signer's code and
+     pinned keys among them) only from Flux, and `kube-root-ca.crt` also from the controller-manager's
+     root-ca-cert-publisher; every ClusterSecretStore and
      ClusterGenerator in the cluster only from Flux (none exists today; either can ask External Secrets
      for a token of a ServiceAccount here on more provider paths than a policy can list), and none
      names one of its ServiceAccounts on the three paths that hand the token to an endpoint the store
@@ -132,10 +134,12 @@ gate: the cell unit takes none.
   controllers and Kyverno's own ServiceAccounts; the platform's Kyverno HelmRelease (a namespace
   exclusion or the webhook set to `Ignore`); the signer image. And Flux, named in full because the guards
   trust its identity:
-  - **`system:serviceaccount:flux-system:kustomize-controller`.** The workload and secret-store guards
-    admit it (`admission-guards.yaml`, variables `flux` and `fromFlux`), and every Flux Kustomization
+  - **`system:serviceaccount:flux-system:kustomize-controller`.** The workload, secret-store and ConfigMap
+    guards admit it (`admission-guards.yaml`, variables `flux` and `fromFlux`, and the `configmaps`
+    policy), and every Flux Kustomization
     without `spec.serviceAccountName` applies as it. So each such Kustomization's source can ship a Job
-    into `workbricks-release` that runs as `workbricks-image-signer`, or a ClusterSecretStore. In this
+    into `workbricks-release` that runs as `workbricks-image-signer`, a ClusterSecretStore, or a ConfigMap
+    that replaces the signer's code. In this
     repository (checked on main at 22ce7330; `scripts/tests/test_workbricks_release.py` reads every
     manifest under `kubernetes/apps` and pins this list exactly) those are every unit sourced from ailab
     itself (GitRepository `flux-system/flux-system`, the GitHub mirror), and these, all on `clusters/ai`,
@@ -167,10 +171,28 @@ gate: the cell unit takes none.
     HelmRelease's chart renders, and what the trees of other repositories bind, are not in it.
   - **`nodes/proxy`.** The kubelet's own exec, attach and port-forward never reach API admission, so the
     no-exec rule does not bind a holder of `nodes/proxy`.
+  - **ConfigMap writers in `workbricks-release`.** The signer's code and pinned keys are a ConfigMap, so
+    a writer there chooses what runs with the signing token. VAP `workbricks-release-configmaps` admits
+    creates and updates only from Flux (the kustomize-controller identity above) and, for
+    `kube-root-ca.crt` alone, the controller-manager's root-ca-cert-publisher, both already roots here.
+    A guard, not a trust-root line, because it is a policy of the same shape as the others, checked the
+    same way on kind. Deletes are not matched: a deleted ConfigMap stops the next pod, it changes nothing
+    that signs.
 - **R5, availability.** If Kyverno or the registry is down, cell pods fail closed.
 - **R6, signature overwrite.** Workbricks' CI (`workbricks-ci`) can overwrite a `.sig` with garbage:
   denial of service only (admission refuses the image). It has no delete, and the global `ci` user only
   reads `workbricks/**` (PR iv).
+- **R7, the forge channel.** The signer reads runs, job logs, PRs, reviews and branch protection from the
+  in-cluster forge over plain HTTP (`gitea-http:3000`), and pod traffic between nodes crosses the LAN
+  unencrypted. L2 access to the nodes' segment (`192.168.0.0/23`) is enough for a man in the middle to
+  present an unreviewed run as reviewed, or to read the C6 token. Closed before the unsuspend by TLS to
+  the forge or Cilium's WireGuard encryption (`docs/runbooks/workbricks-cell.md`, condition 8).
+- **R8, credentials before proof.** CI's push credential (`REGISTRY_*`) and the forge reader's token (C6)
+  are acceptable only once admission is seen refusing unsigned images. Both wait for the live signature
+  refusal (`live_gate.py --require-pass unsigned-digest,statefulset-unsigned,daemonset-unsigned`), and the
+  operator turns Workbricks' publishing on (repository variable `WORKBRICKS_RELEASE_PUSH=on`) only after
+  the owner approves `REGISTRY_*`, the repository-level `workbricks-ci` Actions pair is set and that
+  refusal has passed (condition 10).
 
 ## Delivery
 
