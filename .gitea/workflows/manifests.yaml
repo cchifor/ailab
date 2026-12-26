@@ -245,6 +245,17 @@ jobs:
           python3 -m unittest scripts.tests.test_sp_identity_dump_key
           bash scripts/tests/test-sp-identity-dump-provision.sh
 
+      # The workstation's scoped UniFi key reader (docs/runbooks/openbao-estate-credentials.md, "The UniFi key from the
+      # workstation"): the policy, role, namespace and client checks, then the provision script under its Job image
+      # against a real `bao server -dev` (create, re-run, least privilege of the login's own token, a login through a
+      # stand-in TokenReview that only the right ServiceAccount, namespace and audience pass, drift cleared or refused).
+      - name: home-net UniFi key reader - OpenBao provision under its Job image
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest scripts.tests.test_openbao_home_net_unifi
+          bash scripts/tests/test-home-net-unifi-provision.sh
+
       # The Relay worker budget ledger's activation (docs/runbooks/relay-worker-budget-authority.md):
       # its OpenBao provision script under the Job's image against a real `bao server -dev` (two
       # policies + two k8s-auth roles, NO KV document, operator documents untouched, least privilege,
