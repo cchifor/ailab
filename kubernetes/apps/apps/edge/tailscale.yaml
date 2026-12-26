@@ -3,7 +3,7 @@
 # No public surface. See docs/runbooks/internet-exposure.md.
 #
 # PENDING: create the SOPS secret `operator-oauth` (ns tailscale; keys client_id/client_secret)
-# from a Tailscale OAuth client. Verify the chart version + Connector CRD schema on apply.
+# from a Tailscale OAuth client. On a chart upgrade, verify the Connector CRD schema.
 apiVersion: source.toolkit.fluxcd.io/v1
 kind: HelmRepository
 metadata:
@@ -23,7 +23,9 @@ spec:
   chart:
     spec:
       chart: tailscale-operator
-      version: ">=1.74.0" # pin to the current release on apply
+      # Pinned to the release that is installed (deployed 2026-12-15). The range ">=1.74.0" that was here
+      # installed every new upstream chart release, as cluster-admin, with no pull request. Upgrade by a PR.
+      version: "1.106.6"
       sourceRef:
         kind: HelmRepository
         name: tailscale

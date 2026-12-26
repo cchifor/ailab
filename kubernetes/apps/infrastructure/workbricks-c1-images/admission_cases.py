@@ -4,9 +4,14 @@
 Every request is a server-side DRY RUN (dryRun=All): nothing is ever stored. Two runners use this file:
   * the negative-test Jobs (negative-tests.yaml): in-cluster, as ServiceAccount
     workbricks-release/workbricks-c1-images-test, which may only impersonate
-    flux-system/workbricks-c1-reconciler; `as: admin` cases are skipped there;
+    flux-system/workbricks-c1-reconciler; `as: admin` and `as: cnpg-operator` cases are skipped there;
   * scripts/tests/test-workbricks-c1-images-kind.sh: through `kubectl proxy` on a kind cluster, with
     --admin (requests without impersonation are cluster-admin) and --check-reasons.
+A case runs `as` the reconciler, the admin (kind only) or CloudNativePG's operator (`cnpgOperator`, impersonated: kind
+only, the Jobs can impersonate the reconciler alone). Its outcome is `expect`, except in a namespace on its `admitIn`
+list, where it is `admit` (the operator's bootstrap-controller is admitted in workbricks-c1-data only); its reason is
+`reason`, except in a namespace its `reasonIn` maps to another (there the exempt init container leaves a sibling's
+rule as the refusal).
 
 Outcomes: `admit` (2xx); `kyverno` (refused by one of the case list's `policies`: "Policy <name> failed: <text>",
 reason the token whose WHOLE validation message (cases.json `messages`, pinned to the policy by
@@ -30,6 +35,7 @@ registry-down verdict, live_gate() the operator's live gate (live_gate.py). Stdl
 from __future__ import annotations
 
 import argparse
+import datetime
 import hashlib
 import json
 import os
@@ -69,7 +75,26 @@ LIVE_JOBS = tuple(f"workbricks-c1-images-test-{j}" for j in ("c1", "data", "sand
 # The Flux Kustomizations the live gate needs at the intended revision: the policies' unit, and the unit that
 # ships the Jobs (workbricks-release's guards admit a Flux-written Job there only from that unit).
 LIVE_UNITS = ("workbricks-c1-images", "workbricks-release")
+# CloudNativePG's operator Deployment (the platform repository's HelmRelease cnpg-operator, chart cloudnative-pg): the
+# live gate reads its OPERATOR_IMAGE_NAME and ServiceAccount, the two trust roots of the policies' bootstrap-controller
+# exception (ADR 0051, decision 3 as amended, R4).
+CNPG_OPERATOR = ("cnpg-system", "cnpg-operator-cloudnative-pg")
+# The namespace whose ReplicaSets the bootstrap-controller exception trusts (the replicaset-controller's pods): the live
+# gate reads its ReplicaSets (replicaset_gate).
+CNPG_DATA = "workbricks-c1-data"
+# The ReplicaSet guard (policy/replicaset-guard.yaml): its ValidatingAdmissionPolicy and binding share this name. The
+# live gate trusts a ReplicaSet in CNPG_DATA carrying bootstrap-controller only if it was created at least this long
+# after the guard's later creationTimestamp (guard_since).
+GUARD = "workbricks-c1-data-replicasets"
+GUARD_SETTLE_SECONDS = 60
+# How the policies' cnpgWrite names the operator: the requester of its own writes.
+CNPG_REQUESTER = re.compile(r"request\.userInfo\.username == '([^']+)' &&\s*request\.kind\.kind in "
+                            r"\['Pod', 'Job', 'Deployment'\]")
 ADMIN_ONLY = "as=admin runs on the kind cluster only"
+CNPG_ONLY = "as=cnpg-operator runs on the kind cluster only"
+# The identities only the kind host runner (--admin) has: why the in-cluster Jobs skip their cases.
+KIND_ONLY = {"admin": ADMIN_ONLY, "cnpg-operator": CNPG_ONLY}
+AS = ("reconciler",) + tuple(KIND_ONLY)
 
 
 class InputError(Exception):
@@ -84,13 +109,16 @@ def load_cases(path: str) -> dict:
         raise InputError("cases.json: no cases")
     if not isinstance(doc.get("reconciler"), str) or not doc["reconciler"]:
         raise InputError("cases.json: reconciler names no user")
+    if any(c.get("as") == "cnpg-operator" for c in cases) and (
+            not isinstance(doc.get("cnpgOperator"), str) or not doc["cnpgOperator"]):
+        raise InputError("cases.json: an as=cnpg-operator case, and cnpgOperator names no user")
     seen = set()
     for c in cases:
         cid = c.get("id")
         if not cid or cid in seen:
             raise InputError(f"cases.json: missing or duplicate id {cid!r}")
         seen.add(cid)
-        if c.get("as") not in ("reconciler", "admin") or c.get("op") not in OPS or c.get("expect") not in EXPECTS:
+        if c.get("as") not in AS or c.get("op") not in OPS or c.get("expect") not in EXPECTS:
             raise InputError(f"cases.json: case {cid}: bad as/op/expect")
         if c.get("kind") not in KIND_PATHS:
             raise InputError(f"cases.json: case {cid}: unknown kind {c.get('kind')!r}")
@@ -100,6 +128,25 @@ def load_cases(path: str) -> dict:
             raise InputError(f"cases.json: case {cid}: {c['op']} needs an image role")
         if c["op"] == "ephemeral" and c["kind"] != "Pod":
             raise InputError(f"cases.json: case {cid}: ephemeral containers exist only on Pods")
+        for field, roles in (("containerNames", "containers"), ("initContainerNames", "initContainers")):
+            names = c.get(field)
+            if names is not None and (c["op"] != "create" or not isinstance(names, list)
+                                      or len(names) != len(c.get(roles) or [])
+                                      or not all(isinstance(n, str) and re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?", n)
+                                                 for n in names)):
+                raise InputError(f"cases.json: case {cid}: {field} must name each of its {roles}")
+        names = container_names(c, "containers") + container_names(c, "initContainers")
+        if len(set(names)) != len(names):
+            raise InputError(f"cases.json: case {cid}: two containers share a name")
+        reason_in = c.get("reasonIn")
+        if reason_in is not None and (c["expect"] != "kyverno" or not isinstance(reason_in, dict) or not reason_in
+                                      or not all(isinstance(n, str) and n and r in REASONS for n, r in reason_in.items())
+                                      or set(reason_in) & set(c.get("admitIn") or [])):
+            raise InputError(f"cases.json: case {cid}: reasonIn maps namespaces to reasons of a case that expects kyverno")
+        admit_in = c.get("admitIn")
+        if admit_in is not None and (c["expect"] != "kyverno" or not isinstance(admit_in, list) or not admit_in
+                                     or not all(isinstance(n, str) and n for n in admit_in)):
+            raise InputError(f"cases.json: case {cid}: admitIn lists namespaces of a case that expects kyverno")
         want = {"kyverno": REASONS, "rbac": ("forbidden",)}.get(c["expect"], (None,))
         if "reasons" in c or c.get("reason") not in want:
             raise InputError(f"cases.json: case {cid}: its one `reason` must be one of {want}")
@@ -208,6 +255,26 @@ def container(name: str, image: str) -> dict:
     }
 
 
+def container_names(case: dict, roles: str) -> list[str]:
+    """The names of the case's `roles` ("containers" or "initContainers"): its containerNames or initContainerNames,
+    else c0, c1, ... and i0, i1, ..."""
+    field = {"containers": "containerNames", "initContainers": "initContainerNames"}[roles]
+    return case.get(field) or [f"{roles[0]}{i}" for i in range(len(case.get(roles) or []))]
+
+
+def expected(case: dict, namespace: str) -> str:
+    """The case's outcome in `namespace`: `admit` there if it is on the case's admitIn list, else its `expect`."""
+    return "admit" if namespace in (case.get("admitIn") or []) else case["expect"]
+
+
+def expected_reason(case: dict, namespace: str) -> str | None:
+    """The case's one reason in `namespace`: none where it is admitted, its reasonIn entry for the namespace if any,
+    else its `reason`."""
+    if expected(case, namespace) == "admit":
+        return None
+    return (case.get("reasonIn") or {}).get(namespace, case.get("reason"))
+
+
 def pod_template(case: dict, refs: dict, restart: str) -> dict:
     meta = {"labels": {"app.kubernetes.io/name": "wbimg-case", "wbimg/case": case["id"]}}
     if case.get("annotate"):
@@ -218,10 +285,11 @@ def pod_template(case: dict, refs: dict, restart: str) -> dict:
         "priorityClassName": "workbricks-low",
         "restartPolicy": restart,
         "securityContext": {"runAsNonRoot": True, "seccompProfile": {"type": "RuntimeDefault"}},
-        "containers": [container(f"c{i}", refs[r]) for i, r in enumerate(case["containers"])],
+        "containers": [container(n, refs[r]) for n, r in zip(container_names(case, "containers"), case["containers"])],
     }
     if case.get("initContainers"):
-        spec["initContainers"] = [container(f"i{i}", refs[r]) for i, r in enumerate(case["initContainers"])]
+        spec["initContainers"] = [container(n, refs[r]) for n, r in
+                                  zip(container_names(case, "initContainers"), case["initContainers"])]
     return {"metadata": meta, "spec": spec}
 
 
@@ -401,6 +469,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR {err}", file=sys.stderr)
         return 2
     policies, reconciler, unserved = doc["policies"], doc["reconciler"], unserved_refs(images)
+    users = {"reconciler": reconciler, "admin": None, "cnpg-operator": doc.get("cnpgOperator")}
     messages = doc["messages"]
     by_id = {c["id"]: c for c in doc["cases"]}
 
@@ -422,15 +491,17 @@ def main(argv: list[str] | None = None) -> int:
 
     results = []
     for case in doc["cases"]:
-        rec = {"id": case["id"], "as": case["as"], "op": case["op"], "kind": case["kind"], "expect": case["expect"]}
-        if case["as"] == "admin" and not args.admin:
-            rec.update(status="skip", why=ADMIN_ONLY)
+        want = expected(case, args.namespace)
+        reason_want = expected_reason(case, args.namespace)
+        rec = {"id": case["id"], "as": case["as"], "op": case["op"], "kind": case["kind"], "expect": want}
+        if case["as"] in KIND_ONLY and not args.admin:
+            rec.update(status="skip", why=KIND_ONLY[case["as"]])
         else:
-            refs, skip, isolated = resolve(case, images)
+            refs, skip, isolated = resolve(dict(case, expect=want), images)
             if skip:
                 rec.update(status="skip", why=skip)
             else:
-                as_user = reconciler if case["as"] == "reconciler" else None
+                as_user = users[case["as"]]
                 try:
                     out = run_case(api, case, refs, args.namespace, as_user)
                 except Inconclusive as err:
@@ -442,22 +513,22 @@ def main(argv: list[str] | None = None) -> int:
                     declared = set(refs.values()) & unserved
                     outcome, reason, msg = classify(out[0], out[1], policies, as_user, declared, messages,
                                                     rbac_expect(case, args.namespace))
-                    ok, status = outcome == case["expect"], None
+                    ok, status = outcome == want, None
                     if ok and reason == "missing-image":
                         # Only an image the registry is known not to serve may be refused by its absence.
                         ok = bool(declared)
-                    if ok and args.check_reasons and reason != case.get("reason"):
+                    if ok and args.check_reasons and reason != reason_want:
                         ok = False
-                        if reason == "missing-image" and case["reason"] in RULE_REASONS:
+                        if reason == "missing-image" and reason_want in RULE_REASONS:
                             status = "skip"  # Kyverno never reached the rule: the refusal is proven, the rule is not
-                            rec["why"] = (f"reason {case['reason']} unprovable on this runner: refused for the missing "
+                            rec["why"] = (f"reason {reason_want} unprovable on this runner: refused for the missing "
                                           f"image of a declared-unserved reference")
                     elif ok and args.check_reasons and outcome == "kyverno" and declared and reason != "missing-image":
                         ok = False  # a rule ran, so Kyverno fetched it: the `unserved` declaration is stale
                         msg = f"a declared unserved reference was evaluated by a rule (stale `unserved`): {msg}"
                     if ok and not isolated and outcome == "kyverno" and reason in stand_in_reasons(images, declared):
                         ok, status = False, "skip"  # the stand-in alone draws it: the subject's check is not shown
-                        rec["why"] = (f"reason {case.get('reason')} unprovable on this runner: a signed helper fell "
+                        rec["why"] = (f"reason {reason_want} unprovable on this runner: a signed helper fell "
                                       f"back to the unsigned image, which alone is refused this way ({reason}); "
                                       f"needs a signed helper image")
                     rec.update(status=status or ("pass" if ok else "fail"), outcome=outcome, reason=reason,
@@ -481,10 +552,10 @@ def kind_gate(runs: dict[str, dict], doc: dict, expected: list[str]) -> list[str
     """The kind harness's verdict over its runs (`job-*` in-cluster, `host-*` from the host), keyed by name:
     what is wrong (empty = every required case ran and passed). Not just each run's `ok` (zero failures): every
     case of the list ran, isolated to its subject, with its reason checked (every run: the Jobs and the host runs
-    pass --check-reasons); the host runs (--admin) skipped nothing; the in-cluster Jobs skipped only the admin-only
-    cases (so no reason is unprovable on kind)."""
+    pass --check-reasons); the host runs (--admin) skipped nothing; the in-cluster Jobs skipped only the kind-only
+    cases (as=admin, as=cnpg-operator; so no reason is unprovable on kind)."""
     problems, ids = [], [c["id"] for c in doc["cases"]]
-    admin = {c["id"] for c in doc["cases"] if c["as"] == "admin"}
+    kind_only = {c["id"]: KIND_ONLY[c["as"]] for c in doc["cases"] if c["as"] in KIND_ONLY}
     if sorted(runs) != sorted(expected):
         problems.append(f"runs: {sorted(runs)} is not {sorted(expected)}")
     for name, run in sorted(runs.items()):
@@ -497,7 +568,7 @@ def kind_gate(runs: dict[str, dict], doc: dict, expected: list[str]) -> list[str
             problems.append(f"{name}: reasons not checked")
         for c in run.get("cases", []):
             if c.get("status") == "skip":
-                if host or c.get("id") not in admin or c.get("why") != ADMIN_ONLY:
+                if host or c.get("id") not in kind_only or c.get("why") != kind_only[c.get("id")]:
                     problems.append(f"{name}: {c.get('id')} skipped ({c.get('why')})")
             elif c.get("status") != "pass":
                 problems.append(f"{name}: {c.get('id')} {c.get('status')}")
@@ -527,19 +598,186 @@ def fail_closed(code: int, body: dict, policy: str, registry: str) -> str | None
     return None
 
 
+def cnpg_trust(policy: dict) -> tuple[list[str] | None, str | None]:
+    """(cnpgImages, the operator's requester string) as `policy` (an ImageValidatingPolicy object) holds them in its
+    variables cnpgImages (a CEL list of single-quoted strings) and cnpgWrite; None for what it does not hold."""
+    variables = policy_variables(policy)
+    found = CNPG_REQUESTER.findall(variables.get("cnpgWrite", ""))
+    return cel_strings(variables.get("cnpgImages", "")) or None, (found[0] if len(found) == 1 else None)
+
+
+def policy_variables(policy: dict) -> dict:
+    return {v.get("name"): v.get("expression", "") for v in (policy or {}).get("spec", {}).get("variables") or []}
+
+
+def cel_strings(expression: str) -> list[str] | None:
+    """The strings of a CEL list of single-quoted strings without escapes ("[]" is []); None for anything else."""
+    m = re.fullmatch(r"\s*\[\s*(?:((?:'[^'\\]*'\s*,\s*)*'[^'\\]*')\s*,?\s*)?\]\s*", expression or "")
+    if not m:
+        return None
+    return re.findall(r"'([^']*)'", m.group(1)) if m.group(1) else []
+
+
+def digest_pattern(policy: dict) -> str | None:
+    """The unit pattern of `policy`'s [digest] rule (the one `i.matches('...')` in its validations), CEL-unescaped."""
+    found = [m for v in (policy or {}).get("spec", {}).get("validations") or []
+             for m in re.findall(r"i\.matches\('((?:[^'\\]|\\.)*)'\)", v.get("expression", ""))]
+    return re.sub(r"\\(.)", r"\1", found[0]) if len(found) == 1 else None
+
+
+def template_refused(template: dict, policy: dict) -> list[str] | None:
+    """What `policy`'s [annotation] and [digest] rules refuse in a pod template (a ReplicaSet's spec.template), as in a
+    pod the replicaset-controller creates from it in CNPG_DATA, re-evaluated here from the live policy's own variables
+    and pattern:
+    the kyverno.io/verify-images annotation, and every container, initContainer and ephemeralContainer image that
+    neither matches the unit pattern nor is on `allowlist`, except an initContainer `bootstrap-controller` whose image
+    is on `cnpgImages` (cnpgWrite holds for that write). [] = admitted; None when the policy's allowlist, cnpgImages
+    or pattern is unreadable. The [signature] rule is not re-evaluated: it needs the registry, and it never selects
+    the CloudNativePG image."""
+    variables = policy_variables(policy)
+    allow, cnpg, pattern = cel_strings(variables.get("allowlist", "")), cel_strings(
+        variables.get("cnpgImages", "")), digest_pattern(policy)
+    if allow is None or cnpg is None or pattern is None:
+        return None
+    spec = (template or {}).get("spec") or {}
+    images = [c.get("image") for c in spec.get("containers") or []]
+    images += [c.get("image") for c in spec.get("initContainers") or []
+               if not (c.get("name") == "bootstrap-controller" and c.get("image") in cnpg)]
+    images += [c.get("image") for c in spec.get("ephemeralContainers") or []]
+    refused = sorted({str(i) for i in images if not (isinstance(i, str) and (re.search(pattern, i) or i in allow))})
+    if "kyverno.io/verify-images" in (((template or {}).get("metadata") or {}).get("annotations") or {}):
+        refused.insert(0, "the annotation kyverno.io/verify-images")
+    return refused
+
+
+def k8s_time(value) -> datetime.datetime | None:
+    """A metadata.creationTimestamp (RFC 3339, seconds, UTC: '2026-12-26T12:00:00Z') as an aware datetime, else None."""
+    try:
+        return datetime.datetime.strptime(str(value), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return None
+
+
+def guard_since(policy: dict | None, binding: dict | None) -> tuple[datetime.datetime | None, list[str]]:
+    """(the time from which the ReplicaSet guard (policy/replicaset-guard.yaml: GUARD, the ValidatingAdmissionPolicy
+    and its binding, as `kubectl get -o json` returns them) has enforced, what is wrong). It enforces only if both
+    exist, the binding is validationActions [Deny] for that policy with nothing narrowing it (no paramRef, no
+    matchResources rules or selectors), and the policy is failurePolicy Fail with its current generation type-checked
+    and no expression warnings. It has enforced at the earliest GUARD_SETTLE_SECONDS after the later creationTimestamp
+    of the two (the API server enforces a new policy once its informer has it); a re-created guard moves that time
+    forward, so a ReplicaSet made while it was gone predates it."""
+    problems = []
+    if not policy or not binding:
+        return None, [f"the ReplicaSet guard {GUARD}: its ValidatingAdmissionPolicy or binding was not read"]
+    pmeta, bmeta = policy.get("metadata") or {}, binding.get("metadata") or {}
+    pspec, bspec = policy.get("spec") or {}, binding.get("spec") or {}
+    if pmeta.get("name") != GUARD or bmeta.get("name") != GUARD:
+        problems.append(f"the ReplicaSet guard: read {pmeta.get('name')!r} and {bmeta.get('name')!r}, not {GUARD!r}")
+    if bspec.get("policyName") != GUARD or bspec.get("validationActions") != ["Deny"]:
+        problems.append(f"the ReplicaSet guard's binding: policyName {bspec.get('policyName')!r}, validationActions "
+                        f"{bspec.get('validationActions')!r}, not {GUARD!r} and ['Deny']")
+    match = bspec.get("matchResources") or {}
+    if bspec.get("paramRef") or match.get("resourceRules") or match.get("excludeResourceRules") or any(
+            (match.get(s) or {}) != {} for s in ("namespaceSelector", "objectSelector")):
+        problems.append("the ReplicaSet guard's binding: narrowed (paramRef or matchResources)")
+    if pspec.get("failurePolicy") != "Fail":
+        problems.append(f"the ReplicaSet guard: failurePolicy {pspec.get('failurePolicy')!r}, not 'Fail'")
+    status = policy.get("status") or {}
+    if status.get("observedGeneration") != pmeta.get("generation") or (status.get("typeChecking") or {}).get(
+            "expressionWarnings"):
+        problems.append("the ReplicaSet guard: its current generation is not type-checked, or has expression warnings")
+    created = [k8s_time(pmeta.get("creationTimestamp")), k8s_time(bmeta.get("creationTimestamp"))]
+    if None in created:
+        return None, problems + ["the ReplicaSet guard: no creationTimestamp on its policy or binding"]
+    return max(created) + datetime.timedelta(seconds=GUARD_SETTLE_SECONDS), problems
+
+
+def carries_bootstrap(template: dict | None) -> bool:
+    """The guard's carriesBootstrap: an initContainer named bootstrap-controller in a pod template."""
+    return any(c.get("name") == "bootstrap-controller"
+               for c in ((template or {}).get("spec") or {}).get("initContainers") or [])
+
+
+def replicaset_gate(replicasets: list | None, guard_policy: dict | None, guard_binding: dict | None,
+                    policy: dict | None) -> list[str]:
+    """The ReplicaSets of CNPG_DATA (the items of `kubectl get replicasets`) and the ReplicaSet guard (its policy and
+    binding), for the bootstrap-controller exception: what is wrong. The Pod clause trusts the replicaset-controller's
+    pods, so a ReplicaSet there that carries bootstrap-controller must have met the guard, which admits it only from
+    the deployment-controller. An ownerReference proves nothing (review of #2732: whoever wrote a ReplicaSet before
+    the guard could set a real Deployment's name and uid), so the provenance is time: the guard enforces (guard_since),
+    and every ReplicaSet carrying the init container, also one scaled to 0 (a /scale request does not reach the guard),
+    was created after it began to (none on the first run: the expected state). A ReplicaSet without it raises no such
+    question (its pods get no exception). And every one with replicas (spec or status) above 0 has a template that
+    `policy` (workbricks-c1-images, the pods policy) still admits (template_refused): one that it refuses has been left a
+    value the policy no longer admits (a cnpgImages string, an allowlist digest), so the replicaset-controller's next
+    pod for it is refused and its pods are not replaced (docs/runbooks/workbricks-cell.md: retire a value only after
+    every ReplicaSet carrying it has scaled to 0)."""
+    since, problems = guard_since(guard_policy, guard_binding)
+    if replicasets is None:
+        return problems + [f"{CNPG_DATA}: its ReplicaSets were not read"]
+    for rs in sorted(replicasets, key=lambda r: str(r.get("metadata", {}).get("name"))):
+        meta = rs.get("metadata", {})
+        name = f"replicaset {CNPG_DATA}/{meta.get('name')}"
+        if meta.get("namespace") != CNPG_DATA:
+            problems.append(f"{name}: read from namespace {meta.get('namespace')!r}")
+            continue
+        template = (rs.get("spec") or {}).get("template")
+        created = k8s_time(meta.get("creationTimestamp"))
+        if carries_bootstrap(template) and (since is None or created is None or created <= since):
+            problems.append(f"{name}: carries bootstrap-controller and was created {meta.get('creationTimestamp')!r}, "
+                            f"not after the ReplicaSet guard enforced ({since.isoformat() if since else 'unknown'}): it "
+                            "never met the guard, so the exception would trust pods nobody checked; delete it (by hand, "
+                            "reviewed), or keep the cell suspended")
+            continue
+        replicas = max(int((rs.get("spec") or {}).get("replicas", 1) or 0), int((rs.get("status") or {}).get(
+            "replicas") or 0))
+        refused = template_refused(template, policy) if replicas > 0 else []
+        if refused is None:
+            problems.append(f"{name}: not re-evaluated, workbricks-c1-images' allowlist, cnpgImages or [digest] "
+                            "pattern is unreadable")
+        elif refused:
+            problems.append(f"{name}: {replicas} replicas, its template carries {', '.join(refused)}, which "
+                            "workbricks-c1-images no longer admits: no new pod of it is admitted (restore the value "
+                            "until it has scaled to 0)")
+    return problems
+
+
+def operator_identity(deployment: dict) -> tuple[str | None, str | None]:
+    """(OPERATOR_IMAGE_NAME, the requester string of its ServiceAccount) of CloudNativePG's operator Deployment:
+    the value of that env var on its one container that sets it, and system:serviceaccount:<namespace>:<name>."""
+    meta, pod = (deployment or {}).get("metadata", {}), (deployment or {}).get("spec", {}).get("template", {}).get("spec", {})
+    values = [e.get("value") for c in pod.get("containers") or [] for e in c.get("env") or []
+              if e.get("name") == "OPERATOR_IMAGE_NAME"]
+    sa = pod.get("serviceAccountName") or "default"
+    return (values[0] if len(values) == 1 else None), (f"system:serviceaccount:{meta.get('namespace')}:{sa}"
+                                                       if meta.get("namespace") else None)
+
+
+def cnpg_extra(policies: dict, operator: dict | None) -> list[str]:
+    """The strings on the live policies' cnpgImages other than the live operator's OPERATOR_IMAGE_NAME: an upgrade's
+    old string still admitted (docs/runbooks/workbricks-cell.md: remove it once nothing names it). Not a failure."""
+    image, _ = operator_identity(operator)
+    return sorted({i for p in (policies or {}).values() for i in (cnpg_trust(p)[0] or []) if i != image})
+
+
 def condition(obj: dict, kind: str) -> bool:
     return any(c.get("type") == kind and c.get("status") == "True" for c in obj.get("status", {}).get("conditions", []))
 
 
 def live_gate(kustomizations: dict, policies: dict, jobs: dict, revision: str, expected: dict,
-              require_pass=()) -> list[str]:
+              require_pass=(), operator: dict | None = None, data: tuple | None = None) -> list[str]:
     """The operator's live gate (docs/runbooks/workbricks-cell.md) over what live_gate.py read: what is wrong (empty
     = verified at `revision`, the intended main commit). Each of LIVE_UNITS (name -> Flux Kustomization: the
     policies' unit and the Jobs' unit) is Ready for its current generation with lastAppliedRevision at `revision`;
     both policies (name -> object) are ready; each of LIVE_JOBS (name -> (Job, its RESULT or None)) is Complete with
     an ok RESULT, reasons checked, whose `inputs` equal `expected` (file -> sha256 at `revision`), so the Jobs tested
     the files that revision holds. `require_pass` (the REGISTRY_* step: REGISTRY_PASS): each of these cases PASSED
-    in every Job (a skip, an unprovable reason, is not enough), and both policies enforce (validationActions Deny)."""
+    in every Job (a skip, an unprovable reason, is not enough), and both policies enforce (validationActions Deny).
+    `operator`: CloudNativePG's operator Deployment (CNPG_OPERATOR): its OPERATOR_IMAGE_NAME is on each policy's
+    cnpgImages and its ServiceAccount is each policy's operator requester (cnpg_trust), so the exception names the
+    operator that runs. `data`: (the ReplicaSets of CNPG_DATA, the ReplicaSet guard's ValidatingAdmissionPolicy, its
+    binding), checked by replicaset_gate (ADR 0051, decision 3 as amended: the exception may be relied on only once
+    that check passes)."""
     problems = []
     if not re.fullmatch(r"[0-9a-f]{40}", revision or ""):
         return [f"revision {revision!r} is not a full commit id"]
@@ -564,6 +802,12 @@ def live_gate(kustomizations: dict, policies: dict, jobs: dict, revision: str, e
         actions = (policies.get(name) or {}).get("spec", {}).get("validationActions")
         if require_pass and actions != ["Deny"]:
             problems.append(f"policy {name}: validationActions {actions!r} is not [Deny]")
+        image, requester = operator_identity(operator)
+        images, want = cnpg_trust(policies.get(name))
+        if not image or image not in (images or []):
+            problems.append(f"policy {name}: the operator's OPERATOR_IMAGE_NAME {image!r} is not on cnpgImages {images!r}")
+        if not requester or requester != want:
+            problems.append(f"policy {name}: the operator's ServiceAccount {requester!r} is not its requester {want!r}")
     if sorted(jobs) != sorted(LIVE_JOBS):
         problems.append(f"jobs: {sorted(jobs)} is not {sorted(LIVE_JOBS)}")
     for name, (job, result) in sorted(jobs.items()):
@@ -583,7 +827,8 @@ def live_gate(kustomizations: dict, policies: dict, jobs: dict, revision: str, e
         for f in INPUT_FILES:
             if (result.get("inputs") or {}).get(f) != expected.get(f):
                 problems.append(f"{name}: tested {f} sha256 {(result.get('inputs') or {}).get(f)}, not the one at {revision}")
-    return problems
+    replicasets, guard_policy, guard_binding = data if data is not None else (None, None, None)
+    return problems + replicaset_gate(replicasets, guard_policy, guard_binding, policies.get("workbricks-c1-images"))
 
 if __name__ == "__main__":
     sys.exit(main())
