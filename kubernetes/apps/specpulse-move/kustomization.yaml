@@ -12,6 +12,7 @@ resources:
   - source-job.yaml
   - backup.yaml
   - move-job.yaml
+  - compare-job.yaml
 components:
   - ../../components/specpulse-image
 configMapGenerator:

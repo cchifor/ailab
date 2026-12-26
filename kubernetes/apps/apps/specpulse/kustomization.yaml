@@ -2,14 +2,14 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 # specpulse (cchifor/specpulse): a private web app at specpulse.chifor.me with its own login (owner decision
 # 2026-11-26: GitOps on ailab, private, native auth, a new Router key on claude-sub-opus, start empty, deploy from main).
-# manifests.yaml is a VERBATIM copy of the specpulse repo's deploy/manifests/manifests.yaml (the chart rendered; it holds
+# manifests.yaml is a VERBATIM copy of the specpulse repo's deploy/manifests/postgresql/manifests.yaml (the chart rendered; it holds
 # no Secret and names no infrastructure). Every cluster-specific value is set HERE, by the image override and the
 # patches below, so an update is: copy the file again, pin the new digest. docs/runbooks/specpulse.md.
 resources:
   - manifests.yaml
   - specpulse-secrets.sops.yaml # SOPS: Fernet key, session secret, Router key (claude-sub-opus), optional GitHub token
   - metrics-mcp.sops.yaml # Only the web container can read the agent credential keyring.
-  # The PostgreSQL instance (application issue #168). Nothing uses it yet: docs/runbooks/specpulse.md, "PostgreSQL instance".
+  # The PostgreSQL instance, which holds the site's data (issue #168): docs/runbooks/specpulse.md, "PostgreSQL instance".
   - pg-role-app.yaml # external-secrets makes the password of the managed role specpulse_app; no SOPS file
   - pg-cluster.yaml
   - pg-networkpolicies.yaml
@@ -647,9 +647,6 @@ components:
   # Previous image (publish run 212290, main f79aec47c104ff5a23f45bb67f398d5c4275ee60,
   # includes #225, #228, #231 to #233, #239, schema 0038)
   # sha256:7f34965a45553a05a6e1abd85aec2b6448d4cfcfa2c3b1ed3d8733862be13efc
-replicas: # the site stands still while the Job of apps/specpulse-move copies its data. The switch takes this away.
-  - name: specpulse
-    count: 0
 patches:
   # The private edge overwrites both forwarded headers. Keep the rendered NetworkPolicy
   # selecting the edge namespace AND edge-proxy labels, so only those pods can reach port 8000.
@@ -791,87 +788,81 @@ patches:
       - op: add
         path: /spec/progressDeadlineSeconds
         value: 1800
-  # The Velero pre-backup hook's timeout. The chart renders 120s, which no longer covers the checked copy. On
-  # 2026-12-19 the 2.5 GB database copied in 12 s (02:05:36 -> 02:05:48Z), but `PRAGMA integrity_check` of the copy ran
-  # until 02:09:52Z, about 4.3 minutes in all. Velero gave up at 02:07:36Z ("timed out after 2m0s"), so velero-daily
-  # ended PartiallyFailed and VeleroBackupStale fired (the hook's on-error: Continue still counts as an error). 600s is
-  # about twice the observed time. The check scales with the database size, so revisit at roughly 5 GB. This changes a
-  # pod-template annotation, so applying it restarts the pod (Recreate).
-  - target: { kind: Deployment, name: specpulse }
-    patch: |
-      - op: replace
-        path: /spec/template/metadata/annotations/pre.hook.backup.velero.io~1timeout
-        value: "600s"
-  # Backup retention: the three newest rotating copies, not the chart's five (owner decision 2026-12-24: "keep the most
-  # recent 3 copies"). Three places run backup.sh, and all three must agree: the `backup` init container at each start,
-  # the server container (a hand-run backup), and the Velero pre-backup hook, which runs daily at about 02:13Z.
-  # Each run makes one more rotating copy. At five copies of a 4.14 GB database the 35Gi volume failed the pre-roll
-  # capacity rule (docs/runbooks/specpulse.md) on every roll: the next copy would have left about 6.9 GB free, under
-  # the 8.3 GB that twice the database needs. With three copies, each copy rotates out the oldest. The copies deleted
-  # by hand on the owner's decisions of 2026-12-24 were specpulse-20261223T070737Z, T105916Z and T131955Z.
-  # pre-model-accounts-0027-20261218.db is a separately saved copy that backup.sh never rotates, and it stays.
-  # JSON patches, not a strategic merge: a strategic merge that names the `backup` init container moves it ahead of
-  # `prepare`, which changes the start order. Each `test` op names the entry that its `replace` changes. If a chart or
-  # patch change moves one, the build fails, so a later patch cannot change another variable unnoticed.
-  - target: { kind: Deployment, name: specpulse }
+  # The database (issue #168). The rendering names a synthetic server, roles and Secrets; the real ones are these. Each
+  # `test` names what the `replace` after it changes, so a rendering of another form fails the build.
+  # The certificate of the server is checked against `ca.crt` of specpulse-pg-ca. That Secret also holds the CA's
+  # PRIVATE KEY: the rendering mounts `ca.crt` alone, and test-specpulse-move-render.sh keeps it so.
+  # The roles streaming_replica and cnpg_metrics_exporter are the server operator's own. `migrate` has to be told of every
+  # role that may replicate or read statistics. Kind `server` gives nothing; `connect` lets the metrics exporter connect
+  # to the database, which it would skip in silence, and gives nothing else. apps/specpulse-move has the same list. The dump signs in as the owner, so there is no role of kind `dump`.
+  - target: { kind: NetworkPolicy, name: ^specpulse$ }
     patch: |
       - op: test
-        path: /spec/template/spec/initContainers/1/name
-        value: backup
-      - op: test
-        path: /spec/template/spec/initContainers/1/env/2/name
-        value: SPECPULSE_BACKUP_KEEP
-      - op: replace
-        path: /spec/template/spec/initContainers/1/env/2/value
-        value: "3"
-      - op: test
-        path: /spec/template/spec/containers/0/name
-        value: specpulse
-      - op: test
-        path: /spec/template/spec/containers/0/env/10/name
-        value: SPECPULSE_BACKUP_KEEP
-      - op: replace
-        path: /spec/template/spec/containers/0/env/10/value
-        value: "3"
-      - op: replace
-        path: /spec/template/metadata/annotations/pre.hook.backup.velero.io~1command
-        value: '["env","SPECPULSE_DB=/data/specpulse.db","SPECPULSE_BACKUP_DIR=/data/backups","SPECPULSE_BACKUP_KEEP=3","SPECPULSE_BACKUP_LOCK_WAIT=60","sh","/opt/specpulse/scripts/backup.sh"]'
-  # The first init container (the move to PostgreSQL, issue #168). From the end of the move on, the old file is in
-  # /data/before-postgresql/<id>/ and not in its place, and a start on SQLite would make an EMPTY database there and look
-  # healthy. So a pod on SQLite refuses to start while a part of the old file is set aside: whatever brought it here, a
-  # revert or a step of the way back merged too early, the pod waits (Init:CrashLoopBackOff) and starts by itself once
-  # specpulse-back has put the file back. The switch to PostgreSQL takes this away with the SQLite rendering.
-  - target: { kind: Deployment, name: specpulse }
-    patch: |
-      - op: add
-        path: /spec/template/spec/initContainers/0
+        path: /spec/egress/2/to/0/podSelector/matchLabels
         value:
-          name: data-file-in-place
-          imagePullPolicy: IfNotPresent
-          command:
-            - sh
-            - -c
-            - |
-              for part in /data/before-postgresql/*/specpulse-live.db*; do
-                if [ -e "$part" ]; then
-                  echo "the data file is set aside: $part. Not started: an empty database would be made in its place." >&2
-                  echo "The way on: docs/runbooks/specpulse-postgresql-cutover.md, The ways back" >&2
-                  exit 1
-                fi
-              done
-              echo "no data file is set aside"
-          resources:
-            limits: { cpu: 100m, memory: 32Mi }
-            requests: { cpu: 10m, memory: 16Mi }
-          volumeMounts:
-            - { name: data, mountPath: /data, readOnly: true }
-      # The image (the component has set it already, before the patches) and the restrictions are those of `prepare`.
+          app.kubernetes.io/name: postgresql
+      - op: replace
+        path: /spec/egress/2/to/0/podSelector/matchLabels
+        value:
+          cnpg.io/cluster: specpulse-pg
+  - target: { kind: Deployment, name: ^specpulse$ }
+    patch: |
       - op: test
-        path: /spec/template/spec/initContainers/1/name
-        value: prepare
-      - op: copy
-        from: /spec/template/spec/initContainers/1/image
-        path: /spec/template/spec/initContainers/0/image
-      - op: copy
-        from: /spec/template/spec/initContainers/1/securityContext
-        path: /spec/template/spec/initContainers/0/securityContext
+        path: /spec/template/spec/initContainers/1/args
+        value:
+          - migrate
+          - --db
+          - postgresql://POSTGRESQL_HOST_PLACEHOLDER:5432/specpulse?user=specpulse_owner
+          - --db-password-file
+          - /run/specpulse-db/owner/password
+          - --access
+          - specpulse_app=application
+          - --access
+          - specpulse_dump=dump
+      - op: replace
+        path: /spec/template/spec/initContainers/1/args
+        value:
+          - migrate
+          - --db
+          - postgresql://specpulse-pg-rw.specpulse.svc:5432/specpulse?user=specpulse_owner
+          - --db-password-file
+          - /run/specpulse-db/owner/password
+          - --access
+          - specpulse_app=application
+          - --access
+          - streaming_replica=server
+          - --access
+          - cnpg_metrics_exporter=connect
+      - op: test
+        path: /spec/template/spec/initContainers/2/env/0
+        value:
+          name: SPECPULSE_DB
+          value: postgresql://POSTGRESQL_HOST_PLACEHOLDER:5432/specpulse?user=specpulse_app
+      - op: replace
+        path: /spec/template/spec/initContainers/2/env/0/value
+        value: postgresql://specpulse-pg-rw.specpulse.svc:5432/specpulse?user=specpulse_app
+      - op: test
+        path: /spec/template/spec/containers/0/args/2
+        value: postgresql://POSTGRESQL_HOST_PLACEHOLDER:5432/specpulse?user=specpulse_app
+      - op: replace
+        path: /spec/template/spec/containers/0/args/2
+        value: postgresql://specpulse-pg-rw.specpulse.svc:5432/specpulse?user=specpulse_app
+  - target: { kind: Deployment, name: ^specpulse$ }
+    patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: specpulse
+      spec:
+        template:
+          spec:
+            volumes:
+              - name: db-application
+                secret:
+                  secretName: specpulse-pg-role-app
+              - name: db-owner
+                secret:
+                  secretName: specpulse-pg-app # the owner, in spite of the name (docs/runbooks/specpulse.md)
+              - name: db-ca
+                secret:
+                  secretName: specpulse-pg-ca
