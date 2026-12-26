@@ -72,7 +72,7 @@ jobs:
           # list and walk through, and the third gives real writes to the disk 1.5 seconds (owner-finalization.test.cjs).
           # `slow` begin first of the others: ten and five minutes, nearly all of it waiting for real lease timers.
           # A module without an end is red after 1500 seconds, and its log ends with the test that waited; the time limits
-          # inside phase A add up to 1140. --foreground leaves it where the end of a cancelled step reaches it.
+          # inside phase A add up to 1140. --foreground keeps it in the process group of the step.
           alone="test_relay_candidate_journal test_relay_researcher_agent_pin test_pi_owner_finalization"
           slow="test_pi_owner_phase_a test_pi_owner_phase_b"
           logs=$(mktemp -d) rest="" red=0 modules=0 tests=0
