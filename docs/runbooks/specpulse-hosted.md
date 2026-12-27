@@ -17,15 +17,16 @@ workspace data").
 The retirement commit (below) is merged by hand AFTER the Job has succeeded AND the pre-retirement checks pass.
 
 Secrets (never printed, never regenerated; names only): `specpulse-hosted-install` (`install`, identity layer),
-`specpulse-hosted-keys` (`policy`, `clients`, `root`, `provision`, install layer), `specpulse-hosted-google`
-(`google_id`, `google_secret`, app layer). All three are prune-disabled. Replacing `root` breaks encrypted data and
+`specpulse-hosted-keys` (`policy`, `clients`, `root`, `provision`, install layer), `specpulse-hosted-workspace`
+(`workspace-a`, install layer, which is no credential: the id of the workspace that moves to PostgreSQL),
+`specpulse-hosted-google` (`google_id`, `google_secret`, app layer). All four are prune-disabled. Replacing `root` breaks encrypted data and
 sessions; replacing `clients` changes derived client secrets and realm ownership markers: rotation is its own reviewed
 runbook.
 
 `specpulse-hosted-metrics-mcp` (`keyring.json`, app layer, prune-disabled; 2026-12-23) is the Metrics MCP keyring,
 projected into the `web` container only, at `/run/secrets/keyring.json` (`SPECPULSE_MCP_KEYS_FILE`). It is this deployment's own: never a copy of the standalone's
 `specpulse-metrics-mcp`. It was generated in a throwaway in-memory pod and encrypted there, so no plaintext copy exists
-outside the cluster. It is NOT in the backup records (`scripts/specpulse_backup` records the three Secrets above
+outside the cluster. It is NOT in the backup records (`scripts/specpulse_backup` records the three with keys above
 only), as SpecPulse `docs/mcp.md` requires ("keep the MCP root keys separate from database
 backups"). Its `overrides` is empty. Its one epoch was created at 20:43Z, after that evening's clone refresh had
 installed the copied workspace (#2639 run). That refresh copied no MCP keys, step-up attempts, audit rows or
@@ -4084,10 +4085,11 @@ The offline backup admits the server's instance, the holder, ended dumps and the
 server.**
 That is complete while nothing uses the server. Once the workspace has moved, its `app.db` is gone from `customers`, and
 the capture refuses with `workspace-missing-at-capture`, but only after the site was stopped. So the last set comes before
-the **move**, from a checkout that knows this server, and none after it. The move's Jobs, which are not written yet, must
-refuse to start if there is no set, or if the newest is older than 24 hours before the start of the window. A dump that is
-running makes a capture refuse too: start none between 19:55 UTC and the end of that dump. A restore that is running
-does the same.
+the **move**, from a checkout that knows this server, and none after it. The gate of the move's Jobs
+(`docs/runbooks/specpulse-hosted-postgresql-cutover.md`) refuses if there is no uploaded set, or if the newest is older
+than 24 hours before the start of the window. **No Job of the move may be in the namespace while a set is captured.** A
+dump that is running makes a capture refuse too: start none between 19:55 UTC and the end of that dump. A restore that
+is running does the same.
 
 ### Restore a dump of the data server
 
@@ -4122,7 +4124,9 @@ not on the cluster.
    the restore, or the one that ends it. Judge the restore by the Job and its log, not by the layer.
 4. The load brings no rights, and the application refuses the new database until its own two steps have run as the owner
    (`migrate` with the application's role, and the write gate's reset). **They are not written for this site yet. They
-   come with the switch, as reviewed Jobs too.**
+   come with the switch, as reviewed Jobs too.** The right to connect is not among them: `migrate` never gives it to a
+   database that names its workspace, and the dump of a moved workspace does. The Job gives it itself, as the owner
+   and before the load, to the roles in `CONNECT_ROLES`; its log has the line `CONNECT on <new>: <roles>`.
 5. Check that the dumps' volume has room for two databases a night (step 8 in `docs/runbooks/specpulse.md`, whose
    commands only read).
 6. By a commit, set the new name in the application's `SP_PG_TARGETS`, and start the application.
