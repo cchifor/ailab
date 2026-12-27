@@ -97,7 +97,9 @@ not copied. The workstation copy is renamed `terraform.tfstate.moved-to-dev-work
 `STATE-MOVED-TO-DEV-WORKER-4.txt` note), so a plan on the workstation starts from no state and would try to create
 every VM. Never rename it back: it predates the 2026-12-27 applies, so a plan from it would create operator-1,
 dev-worker-7 and dev-worker-8 again. `just dev-workers-plan` and `just dev-workers-apply` refuse to run without a
-state they can confirm, or next to a `terraform.tfstate.moved-to-*` file (`scripts/require-tofu-state.sh`). The same
+state they can confirm (valid JSON with a non-empty top-level `resources` list). They also refuse in a directory
+that holds a `terraform.tfstate.moved-to-*` file or a `STATE-MOVED-TO-*` note, so neither a copy back nor a rename
+back passes (`scripts/require-tofu-state.sh`). The same
 holds for `kubernetes/infra/runners` and cloudlab's `kubernetes/infra/ci-runners`, which have no such recipe in
 this repo. The 2026-12-27 runs used OpenTofu 1.12.2 in Docker on dev-worker-4, from a wrapper that is not in this repo,
 with the connection variables on the command line and bpg/proxmox 0.127.0 from the lock committed with
@@ -108,8 +110,8 @@ dev-worker-7/8 (#2803). The recipes therefore do not run there as they stand. Th
 - dev-worker-4's copy is the only one to plan and apply from.
 - operator-1's copy is a backup. Re-sync it after every apply, and check that its serial and sha256 match.
 At the handover (after the operator session moves to operator-1), operator-1's copy becomes the one to use.
-dev-worker-4's copy is then renamed `terraform.tfstate.moved-to-operator-1-<date>`, as the workstation's was, and
-the handover is recorded here. An apply from the copy that does not count makes the two copies diverge, and a later
+dev-worker-4's copy is then renamed `terraform.tfstate.moved-to-operator-1-<date>`, with a
+`STATE-MOVED-TO-OPERATOR-1.txt` note beside it, as the workstation's was, and the handover is recorded here. An apply from the copy that does not count makes the two copies diverge, and a later
 apply from the stale one would create or destroy VMs again. Both copies live on VMs that this same state manages.
 An apply that replaces dev-worker-4 or operator-1 takes that VM's copy with it, so bring the other copy up to date
 first.
