@@ -40,7 +40,10 @@ ALSO, FOR MONITORING ONLY (2026-12-27): each scan publishes the org runners' Git
 job queue as ci_rerun_watchdog_runner_* / *_queued_* gauges (observe_runner_status), because this is
 the one service holding a token that may list org runners. The stale-runner alerts in
 kubernetes/apps/infrastructure/monitoring/ci-runners-gitea-rules.yaml read them. No rerun gate reads
-them, and a failure there never aborts a scan.
+them, a failure there never aborts a scan, and they are read after the rerun stages (scan()), so their
+two paged GETs never delay a rerun decision. Only ORG runners are listed: a repo-scoped or
+instance-level runner is invisible here, so a job that only such a runner can take counts as
+unschedulable.
 """
 import http.client
 import json
@@ -739,7 +742,7 @@ METRIC_HELP = {
     "runner_oldest_running_job_seconds": ("gauge", "How long the runner's oldest in-progress job has been running (0 when it runs none)."),
     "runner_eligible_queued_jobs": ("gauge", "Queued org jobs whose runs-on labels the runner carries, so Gitea could hand it them."),
     "queued_jobs": ("gauge", "Org jobs waiting for a runner (Gitea status queued)."),
-    "unschedulable_queued_jobs": ("gauge", "Queued org jobs that no online, enabled runner carries the labels for."),
+    "unschedulable_queued_jobs": ("gauge", "Queued org jobs that no online, enabled ORG runner carries the labels for. Repo-scoped and instance-level runners are not in the org list, so a job only such a runner can take counts here."),
     "oldest_queued_job_seconds": ("gauge", "Age of the oldest queued org job since it was created (0 when none). A job that first waited on `needs:` counts from creation, so this overstates its wait for a runner."),
     "runners_observed_timestamp_seconds": ("gauge", "Unix time of the last complete runner and job observation."),
     "runner_observe_errors_total": ("counter", "Runner-status observations that failed, by stage. The scan itself goes on."),
@@ -1031,6 +1034,7 @@ class Scan:
         self.budget = None
         self.skip_keys = set()
         self.halted = False  # the kill switch appeared mid-scan: no further submissions
+        self.runners = None  # the org runner list, once read; scan() observes it after the rerun path
 
     def skip(self, repo, run, reason, gate=""):
         self.metrics.inc("skipped_total", {"repo": repo, "reason": reason})
@@ -1218,7 +1222,7 @@ class Scan:
     def run(self):
         api, state, cfg, now, metrics = self.api, self.state, self.cfg, self.now, self.metrics
         state.load()
-        runners = api.runners(cfg.gitea_org)
+        runners = self.runners = api.runners(cfg.gitea_org)
         cloud = {r["id"]: r["name"] for r in runners
                  if isinstance(r, dict) and isinstance(r.get("id"), int)
                  and isinstance(r.get("name"), str) and cfg.cloud_re.match(r["name"])}
@@ -1232,7 +1236,6 @@ class Scan:
                     e["outcome"] = "unresolved_acked"
         state.save()  # the lost_at stamps must land even if a later stage fails
         self.summary["cloud_runners"] = sorted(cloud.values())
-        observe_runner_status(api, cfg, metrics, runners, now)  # monitoring only; never raises
 
         listed = set(cfg.repos)
         # Archived repos are read-only and run no Actions, so they are never "unlisted" (the AgentForge
@@ -1329,8 +1332,9 @@ def scan(api, store, cfg, now=None, metrics=None):
     init_metrics(metrics, cfg)
     metrics.inc("scans_total")
     state = State(store)
+    sc = Scan(api, state, cfg, now, metrics, summary)
     try:
-        Scan(api, state, cfg, now, metrics, summary).run()
+        sc.run()
     except ApiError as e:
         metrics.inc("errors_total", {"stage": e.stage})
         summary["errors"].append("%s: %s" % (e.stage, e))
@@ -1341,6 +1345,12 @@ def scan(api, store, cfg, now=None, metrics=None):
         summary["errors"].append("scan: %s: %s" % (type(e).__name__, e))
         log.error("scan crashed: %s", traceback.format_exc())
         return summary
+    finally:
+        # The runner-status gauges, AFTER the rerun path, so their two paged GETs never delay a rerun
+        # decision, and whatever happened to it: an aborted rerun stage still observes the runners it
+        # listed (the observation never raises). Only a failed runner list leaves nothing to observe.
+        if sc.runners is not None:
+            observe_runner_status(api, cfg, metrics, sc.runners, now)
     summary["ok"] = True
     metrics.set("last_scan_timestamp_seconds", now)
     return summary

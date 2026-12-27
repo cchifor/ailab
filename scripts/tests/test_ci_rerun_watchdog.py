@@ -1462,6 +1462,29 @@ class RunnerStatusFailure(Base):
         self.assertEqual(sum(self.metrics.get("errors_total", {"stage": s}) for s in app.KNOWN_STAGES), 0)
         self.assertNotIn("\nci_rerun_watchdog_runners_observed_timestamp_seconds ", self.metrics.render())
 
+    def test_the_observation_comes_after_the_rerun_path(self):
+        """Its two paged GETs must never delay a rerun decision (review of #2800)."""
+        self.candidate_pr_run()
+        self.scan()
+        calls = [(m, p) for m, p, _ in self.gitea.calls]
+        post = next(i for i, (m, _) in enumerate(calls) if m == "POST")
+        jobs = [i for i, (m, p) in enumerate(calls) if re.fullmatch(r"/orgs/[^/]+/actions/jobs", p)]
+        self.assertEqual(len(jobs), 2)  # queued, then in_progress
+        self.assertLess(post, min(jobs))
+
+    def test_an_aborted_rerun_stage_still_observes(self):
+        self.gitea.fail[("GET", r"^/orgs/[^/]+/repos$", None)] = 502
+        summary = self.scan()
+        self.assertFalse(summary["ok"])
+        self.assertEqual(self.metrics.get("errors_total", {"stage": "org_repos"}), 1)
+        self.assertEqual(self.metrics.get("runners_observed_timestamp_seconds"), NOW)
+
+    def test_a_failed_runner_list_observes_nothing(self):
+        self.gitea.fail[("GET", r"/actions/runners$", None)] = 502
+        self.assertFalse(self.scan()["ok"])
+        self.assertFalse(any(re.fullmatch(r"/orgs/[^/]+/actions/jobs", p) for _, p, _ in self.gitea.calls))
+        self.assertNotIn("\nci_rerun_watchdog_runners_observed_timestamp_seconds ", self.metrics.render())
+
     def test_a_failure_after_a_success_keeps_the_last_values(self):
         self.scan()
         self.gitea.fail[("GET", r"^/orgs/[^/]+/actions/jobs$", None)] = 502
