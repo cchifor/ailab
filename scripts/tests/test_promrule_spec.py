@@ -163,8 +163,10 @@ class RulesLintScriptRunsPromtoolOverEveryRulesFile(unittest.TestCase):
 def assert_pr_and_main_push_triggers(case: unittest.TestCase, code: str) -> None:
     """`push` is filtered to main, and `pull_request` has NO nested filter: the PR run is the only pre-merge signal
     since 2026-12-21, so a `branches:`/`paths:` under it would silently drop the check from some PRs."""
+    # A filter may stand behind an empty line or a comment.
+    code = "\n".join(ln for ln in code.splitlines() if ln.strip() and not ln.lstrip().startswith("#")) + "\n"
     case.assertRegex(code, r"(?m)^on:\n(?:  .*\n)*  push:\n    branches: \[main\]\n")
-    case.assertRegex(code, r"(?m)^  pull_request:[ \t]*\n(?! {4})", "pull_request must have no nested filter")
+    case.assertRegex(code, r"(?m)^  pull_request:[ \t]*\n(?! {3})", "pull_request must have no nested filter")
 
 
 class WorkflowTriggers(unittest.TestCase):
@@ -175,16 +177,16 @@ class WorkflowTriggers(unittest.TestCase):
             with self.subTest(workflow=name):
                 path = RULES_LINT_WORKFLOW.parent / name
                 self.assertTrue(path.is_file(), f"{path} missing")
-                text = path.read_text(encoding="utf-8")
-                code = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
-                assert_pr_and_main_push_triggers(self, code)
+                assert_pr_and_main_push_triggers(self, path.read_text(encoding="utf-8"))
 
     def test_the_trigger_check_rejects_a_filtered_pull_request(self) -> None:
-        bad = "on:\n  push:\n    branches: [main]\n  pull_request:\n    branches: [main]\n\njobs:\n"
-        with self.assertRaises(AssertionError):
-            assert_pr_and_main_push_triggers(self, bad)
-        good = "on:\n  push:\n    branches: [main]\n  pull_request:\n\npermissions:\n"
-        assert_pr_and_main_push_triggers(self, good)
+        for below in ("    branches: [main]\n", "\n    branches: [main]\n", "   branches: [main]\n",  # each is valid YAML
+                      "  # a note\n    paths: [x]\n", "# a note\n\n    # another\n    paths: [x]\n"):
+            bad = f"on:\n  push:\n    branches: [main]\n  pull_request:\n{below}\njobs:\n"
+            with self.subTest(below=below), self.assertRaises(AssertionError):
+                assert_pr_and_main_push_triggers(self, bad)
+        for good in ("\n", "    # a note\n\n"):
+            assert_pr_and_main_push_triggers(self, f"on:\n  push:\n    branches: [main]\n  pull_request:\n{good}permissions:\n")
 
 
 if __name__ == "__main__":
