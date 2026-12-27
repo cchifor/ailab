@@ -50,6 +50,38 @@ tests:
         exp_alerts: []
 
   - interval: 1m
+    name: a watchdog pod roll does not reset a pending clock (review of #2800)
+    input_series:
+      - series: 'up{job="ci-runner-node", instance="192.168.0.14:9100", nodename="ci-runner-1"}'
+        values: 1+0x40
+      # The old pod's series end with a staleness marker at 9m; the new pod (another IP) first observes
+      # at 11m. Read plainly, the gauges and the gate would be empty at 9m and 10m, and the alert would
+      # restart its 15 minutes at 11m and fire only at 26m.
+      - series: 'ci_rerun_watchdog_runner_online{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-1", runner_id="9"}'
+        values: 0+0x8 stale
+      - series: 'ci_rerun_watchdog_runners_observed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8080"}'
+        values: 0+60x8 stale
+      - series: 'ci_rerun_watchdog_runner_online{job="ci-rerun-watchdog", instance="10.244.0.11:8080", runner="ci-runner-1", runner_id="9"}'
+        values: _x11 0+0x29
+      - series: 'ci_rerun_watchdog_runners_observed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.11:8080"}'
+        values: _x11 660+60x29
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: CIRunnerOfflineInGitea
+        exp_alerts:
+          - exp_labels:
+              job: ci-runner-node
+              instance: 192.168.0.14:9100
+              nodename: ci-runner-1
+              severity: warning
+            exp_annotations:
+              summary: CI runner ci-runner-1 is up but offline in Gitea
+              description: 'The VM ci-runner-1 (192.168.0.14:9100) answers on :9100, but Gitea has not heard from its act_runner for over 15 minutes, so it takes no job. Check `systemctl status gitea-act-runner` and `journalctl -u gitea-act-runner -n 50` on the VM; docs/runbooks/ci-runners.md.'
+      - eval_time: 20m
+        alertname: CIRunnerStatusStale
+        exp_alerts: []
+
+  - interval: 1m
     name: a frozen observation gates the per-runner alerts off and raises CIRunnerStatusStale
     input_series:
       - series: 'up{job="ci-runner-node", instance="192.168.0.14:9100", nodename="ci-runner-1"}'
@@ -232,8 +264,10 @@ tests:
         values: 0+0x1500
       - series: 'ci_rerun_watchdog_runner_online{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="cloud-ci-19", runner_id="104"}'
         values: 0+0x1500
+      # A Gitea blip at 10h: no observation for 11 minutes. It closes the 5-minute gate but not the
+      # 30-minute one the 24h rule uses, so the pending clock is not reset (review of #2800).
       - series: 'ci_rerun_watchdog_runners_observed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8080"}'
-        values: 0+60x1500
+        values: 0+60x600 36000+0x10 36720+60x888
     alert_rule_test:
       - eval_time: 1200m
         alertname: CIRunnerOrphanRegistration
@@ -310,8 +344,8 @@ tests:
           - exp_labels:
               severity: warning
             exp_annotations:
-              summary: 1 queued CI job(s) have no online runner with their labels
-              description: 'For 30 minutes, queued org jobs have asked for a label set that no online, unpaused runner carries, so they will wait forever. Find them in Gitea (Org, Actions, status queued) and compare their runs-on with the labels of the runners: a wrong label in a workflow, or the only runners that carry it offline or paused.'
+              summary: 1 queued CI job(s) have no online org runner with their labels
+              description: 'For 30 minutes, queued org jobs have asked for a label set that no online, unpaused org runner carries, so they will wait forever. Find them in Gitea (Org, Actions, status queued) and compare their runs-on with the labels of the runners: a wrong label in a workflow, or the only runners that carry it offline or paused. Only org runners are compared: a job meant for a repo-scoped or instance-level runner counts here too.'
 
   - interval: 1m
     name: a watchdog that scans but never publishes the observation fires CIRunnerStatusMissing

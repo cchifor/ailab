@@ -16,9 +16,15 @@
 # because the runner name, the VM name and the hostname are the same string (docs/runbooks/ci-runners.md,
 # "Naming"); CIRunnerTargetNameMismatch and CIRunnerTargetUnnamed guard it.
 #
-# FRESHNESS GATE: every rule that reads the watchdog's gauges is ANDed with "observed in the last 5 min".
-# The gauges keep their last value while the pod is alive but its Gitea reads fail, and a frozen value
-# must neither raise these alerts nor clear them; CIRunnerStatusStale says the data is old instead.
+# FRESHNESS GATE: every rule that reads the watchdog's gauges is ANDed with the age of its last runner
+# observation (ci_runner:gitea_status_age_seconds). The gauges keep their last value while the pod is
+# alive but its Gitea reads fail, and a frozen value must neither raise these alerts nor clear them;
+# CIRunnerStatusStale says the data is old instead. Two bounds, because one evaluation where the gate is
+# empty restarts an alert's `for:` clock: under 5 minutes for the alerts that fire within 30 minutes, and
+# under 30 minutes for the slow ones (paused 2h, duplicate 1h, orphan 24h), so a Gitea blip of a few
+# minutes does not reset a day-long clock. A watchdog pod roll leaves no gap at all: the inputs are read
+# through last_over_time(...[5m]), and the age through last_over_time(...[30m]), which bridge the
+# minute between the old pod's staleness markers and the new pod's first observation (review of #2800).
 #
 # CLOUD RUNNERS POWERED OFF (ADR 0032): cloud-power can power the cloudlab cluster off, on its Auto OFF
 # schedule or on request, and PAUSES the cloud-ci runners (disabled) before it does. That schedule is
@@ -59,16 +65,16 @@ spec:
         - record: ci_runner:gitea_online:max
           expr: >-
             max by (nodename) (
-              label_replace(ci_rerun_watchdog_runner_online, "nodename", "$1", "runner", "(.+)")
+              label_replace(last_over_time(ci_rerun_watchdog_runner_online[5m]), "nodename", "$1", "runner", "(.+)")
             )
         # 1 when some registration with this name is online and not paused, i.e. Gitea may hand it a job.
         - record: ci_runner:gitea_schedulable:max
           expr: >-
             max by (nodename) (
               label_replace(
-                max by (runner, runner_id) (ci_rerun_watchdog_runner_online)
+                max by (runner, runner_id) (last_over_time(ci_rerun_watchdog_runner_online[5m]))
                   * on (runner, runner_id)
-                (1 - max by (runner, runner_id) (ci_rerun_watchdog_runner_disabled)),
+                (1 - max by (runner, runner_id) (last_over_time(ci_rerun_watchdog_runner_disabled[5m]))),
                 "nodename", "$1", "runner", "(.+)"
               )
             )
@@ -83,6 +89,10 @@ spec:
               label_replace(vector(1), "nodename", "cloud-ci-9", "", ""),
               "reason", "retiring (owner 2026-12-27), out since 2026-11-17 with bad RAM on cloud2", "", ""
             )
+        # Seconds since the watchdog last completed a runner observation: the freshness gate (see the
+        # header). Absent when it has published none for 30 minutes, which closes every gate.
+        - record: ci_runner:gitea_status_age_seconds
+          expr: time() - max(last_over_time(ci_rerun_watchdog_runners_observed_timestamp_seconds[30m]))
 
         # ---- per runner ----
         # The VM answers but Gitea has not heard from its act_runner for a minute or more: the daemon is
@@ -98,7 +108,7 @@ spec:
             )
             unless on (instance) (gitea_runner_cleanup_drain_pending == 1)
             unless on (instance) (gitea_runner_buildkit_runner_held == 1)
-            and on () (time() - max(ci_rerun_watchdog_runners_observed_timestamp_seconds) < 300)
+            and on () (ci_runner:gitea_status_age_seconds < 300)
           for: 15m
           labels: { severity: warning }
           annotations:
@@ -114,7 +124,7 @@ spec:
           expr: >-
             up{job=~"ci-runner-node|ci-runner-cloud", nodename!=""} == 1
               unless on (nodename) ci_runner:gitea_online:max
-              and on () (time() - max(ci_rerun_watchdog_runners_observed_timestamp_seconds) < 300)
+              and on () (ci_runner:gitea_status_age_seconds < 300)
           for: 30m
           labels: { severity: warning }
           annotations:
@@ -134,7 +144,7 @@ spec:
             ci_runner:gitea_online:max == 1
               unless on (nodename) up{job=~"ci-runner-node|ci-runner-cloud"}
               unless on (nodename) ci_runner:quarantined
-              and on () (time() - max(ci_rerun_watchdog_runners_observed_timestamp_seconds) < 300)
+              and on () (ci_runner:gitea_status_age_seconds < 300)
           for: 30m
           labels: { severity: warning }
           annotations:
@@ -151,12 +161,12 @@ spec:
         - alert: CIRunnerIdleWhileJobsQueued
           expr: >-
             (
-              max by (runner, runner_id) (ci_rerun_watchdog_runner_eligible_queued_jobs) > 0
-                and on (runner, runner_id) max by (runner, runner_id) (ci_rerun_watchdog_runner_online) == 1
-                and on (runner, runner_id) max by (runner, runner_id) (ci_rerun_watchdog_runner_disabled) == 0
-                and on (runner, runner_id) max by (runner, runner_id) (ci_rerun_watchdog_runner_running_jobs) == 0
+              max by (runner, runner_id) (last_over_time(ci_rerun_watchdog_runner_eligible_queued_jobs[5m])) > 0
+                and on (runner, runner_id) max by (runner, runner_id) (last_over_time(ci_rerun_watchdog_runner_online[5m])) == 1
+                and on (runner, runner_id) max by (runner, runner_id) (last_over_time(ci_rerun_watchdog_runner_disabled[5m])) == 0
+                and on (runner, runner_id) max by (runner, runner_id) (last_over_time(ci_rerun_watchdog_runner_running_jobs[5m])) == 0
             )
-            and on () (time() - max(ci_rerun_watchdog_runners_observed_timestamp_seconds) < 300)
+            and on () (ci_runner:gitea_status_age_seconds < 300)
           for: 15m
           labels: { severity: warning }
           annotations:
@@ -172,8 +182,8 @@ spec:
         # CIRunnerDrainStuck.
         - alert: CIRunnerJobStuck
           expr: >-
-            max by (runner, runner_id) (ci_rerun_watchdog_runner_oldest_running_job_seconds) > 17100
-              and on () (time() - max(ci_rerun_watchdog_runners_observed_timestamp_seconds) < 300)
+            max by (runner, runner_id) (last_over_time(ci_rerun_watchdog_runner_oldest_running_job_seconds[5m])) > 17100
+              and on () (ci_runner:gitea_status_age_seconds < 300)
           for: 5m
           labels: { severity: warning }
           annotations:
@@ -190,11 +200,11 @@ spec:
         - alert: CIRunnerPausedWhileJobsQueued
           expr: >-
             (
-              max by (runner, runner_id) (ci_rerun_watchdog_runner_disabled) == 1
-                and on (runner, runner_id) max by (runner, runner_id) (ci_rerun_watchdog_runner_eligible_queued_jobs) > 0
+              max by (runner, runner_id) (last_over_time(ci_rerun_watchdog_runner_disabled[5m])) == 1
+                and on (runner, runner_id) max by (runner, runner_id) (last_over_time(ci_rerun_watchdog_runner_eligible_queued_jobs[5m])) > 0
             )
             and on (runner) label_replace(up{job=~"ci-runner-node|ci-runner-cloud"} == 1, "runner", "$1", "nodename", "(.+)")
-            and on () (time() - max(ci_rerun_watchdog_runners_observed_timestamp_seconds) < 300)
+            and on () (ci_runner:gitea_status_age_seconds < 1800)
           for: 2h
           labels: { severity: warning }
           annotations:
@@ -210,8 +220,8 @@ spec:
         # keys on the id. Delete the offline row.
         - alert: CIRunnerDuplicateRegistration
           expr: >-
-            count by (runner) (max by (runner, runner_id) (ci_rerun_watchdog_runner_online)) > 1
-              and on () (time() - max(ci_rerun_watchdog_runners_observed_timestamp_seconds) < 300)
+            count by (runner) (max by (runner, runner_id) (last_over_time(ci_rerun_watchdog_runner_online[5m]))) > 1
+              and on () (ci_runner:gitea_status_age_seconds < 1800)
           for: 1h
           labels: { severity: warning }
           annotations:
@@ -228,7 +238,7 @@ spec:
             ci_runner:gitea_online:max == 0
               unless on (nodename) up{job=~"ci-runner-node|ci-runner-cloud"}
               unless on (nodename) ci_runner:quarantined
-              and on () (time() - max(ci_rerun_watchdog_runners_observed_timestamp_seconds) < 300)
+              and on () (ci_runner:gitea_status_age_seconds < 1800)
           for: 24h
           labels: { severity: warning }
           annotations:
@@ -245,7 +255,7 @@ spec:
           expr: >-
             ci_runner:quarantined
               and on (nodename) (ci_runner:gitea_online:max == 1)
-              and on () (time() - max(ci_rerun_watchdog_runners_observed_timestamp_seconds) < 300)
+              and on () (ci_runner:gitea_status_age_seconds < 300)
           for: 5m
           labels: { severity: warning }
           annotations:
@@ -258,28 +268,31 @@ spec:
         # ---- the pool ----
         # Queued jobs that no online, enabled runner carries every label for: a label nobody has (a typo,
         # a GitHub-hosted label like ubuntu-latest), or every runner that has it offline or paused
-        # (workbricks-push lives only on ci-runner-3/-6).
+        # (workbricks-push lives only on ci-runner-3/-6). Only ORG runners are compared (the watchdog lists
+        # no other kind): a job that only a repo-scoped or instance-level runner can take counts too. The
+        # description says so; such a job is a false positive, to be silenced naming its runner.
         - alert: CIJobsQueuedNoRunnerCanTake
           expr: >-
-            max(ci_rerun_watchdog_unschedulable_queued_jobs) > 0
-              and on () (time() - max(ci_rerun_watchdog_runners_observed_timestamp_seconds) < 300)
+            max(last_over_time(ci_rerun_watchdog_unschedulable_queued_jobs[5m])) > 0
+              and on () (ci_runner:gitea_status_age_seconds < 300)
           for: 30m
           labels: { severity: warning }
           annotations:
-            summary: "{{ $value }} queued CI job(s) have no online runner with their labels"
+            summary: "{{ $value }} queued CI job(s) have no online org runner with their labels"
             description: >-
-              For 30 minutes, queued org jobs have asked for a label set that no online, unpaused runner
+              For 30 minutes, queued org jobs have asked for a label set that no online, unpaused org runner
               carries, so they will wait forever. Find them in Gitea (Org, Actions, status queued) and
               compare their runs-on with the labels of the runners: a wrong label in a workflow, or the only
-              runners that carry it offline or paused.
+              runners that carry it offline or paused. Only org runners are compared: a job meant for a
+              repo-scoped or instance-level runner counts here too.
 
         # CI is down: jobs wait and not one runner is online and unpaused. The 24/7 ci-runner pool keeps
         # this silent at night. Pages (critical).
         - alert: CIRunnerPoolDown
           expr: >-
-            max(ci_rerun_watchdog_queued_jobs) > 0
+            max(last_over_time(ci_rerun_watchdog_queued_jobs[5m])) > 0
               and on () (sum(ci_runner:gitea_schedulable:max) or on () vector(0)) == 0
-              and on () (time() - max(ci_rerun_watchdog_runners_observed_timestamp_seconds) < 300)
+              and on () (ci_runner:gitea_status_age_seconds < 300)
           for: 10m
           labels: { severity: critical }
           annotations:
@@ -292,9 +305,11 @@ spec:
         # ---- the input itself ----
         # The watchdog runs but has not completed a runner observation for 10 minutes: Gitea's org runner
         # or jobs API fails for it (runner_observe_errors_total{stage}, ci_rerun_watchdog_errors_total
-        # {stage="runners"}). Every rule above is gated off meanwhile, so this is a blind spot, not noise.
+        # {stage="runners"}). Every rule above is gated off meanwhile (the slow ones after 30 minutes), so
+        # this is a blind spot, not noise. It reads 2 hours back, so a watchdog that stopped exporting the
+        # gauge still shows here; past that, CIRunnerStatusMissing or CIRerunWatchdogMissing take over.
         - alert: CIRunnerStatusStale
-          expr: time() - max(ci_rerun_watchdog_runners_observed_timestamp_seconds) > 600
+          expr: time() - max(last_over_time(ci_rerun_watchdog_runners_observed_timestamp_seconds[2h])) > 600
           for: 5m
           labels: { severity: warning }
           annotations:
