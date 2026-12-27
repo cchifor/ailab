@@ -3,6 +3,9 @@
 # before this backup is Completed: docs/runbooks/specpulse-hosted-postgresql-cutover.md, "The copy off the volume".
 # The pod's other claim, `control`, is not in it. The registry holds members and sign-in tickets and never leaves its volume.
 # The claim's label ailab.io/velero-skip keeps it out, by the policy below, and a test keeps both.
+# The selector below finds the site's pod, and the volume's data is taken through that pod. The claims and their volumes do
+# not carry the label. Whether Velero writes them into the backup beside the pod is not relied on: no restore of this set
+# makes a claim or a volume from the backup, and the rehearsal restores the pod alone, into a claim of its own.
 # The daily and weekly schedules leave this namespace out, because a file copied while the site writes it can be torn. So the
 # hook below first makes a checked copy with SQLite's own backup, beside the file. That copy is the one to restore; the move
 # removes it from the volume when it needs the room.
