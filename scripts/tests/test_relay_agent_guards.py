@@ -1,8 +1,9 @@
 """The admission guards of the Relay agent VM applier (kubernetes/apps/relay-agent-guards).
 
-Offline, in five parts:
+Offline, in six parts:
   Guards      the policies fail closed, deny, and see every namespace, Flux unit, workload and account of the four trees;
   Order       no namespace, credential store or token role of this work comes before the guards;
+  Measured    a change of a file that the measurement reads starts it;
   Source      everything of this work but its source is read from a commit with the forge's signature (ADR 0052, condition 8);
   Elsewhere   no manifest of the rest of the repository names one of these namespaces, builds from these trees or takes
               the name of one of these units; none runs as an account the guards trust, names our documents in OpenBao or,
@@ -17,7 +18,9 @@ the expressions is measured with scripts/relay_agent_guards_measure.py; a file c
 Run: python -m unittest scripts.tests.test_relay_agent_guards
 """
 import base64
+import contextlib
 import functools
+import io
 import os
 import posixpath
 import re
@@ -347,6 +350,62 @@ class Order(unittest.TestCase):
         self.assertEqual(open_to_others({"kubernetes/apps/relay-agent-guards/a-new-file.yaml", CLUSTER + "relay-agent-guards.yaml",
                                          "scripts/relay_agent_guards.py", "scripts/relay_agent_guards_measure.py",
                                          "scripts/relay_agent_built.py", "scripts/tests/test_relay_agent_guards.py"}), [])
+
+
+class Measured(unittest.TestCase):
+    """What starts .gitea/workflows/relay-agent-guards.yaml, which runs the measurement."""
+
+    WORKFLOW = ".gitea/workflows/relay-agent-guards.yaml"
+
+    class Server:
+        """In the place of the API server: it says yes to everything, so the measurement goes through to its end."""
+        def __init__(self, *_):
+            pass
+
+        def call(self, method, *_, **__):
+            return 201 if method == "POST" else 200, {"metadata": {"uid": "x"}}
+
+        def stop(self):
+            pass
+
+    def setUp(self):
+        doc = yaml.safe_load(read(self.WORKFLOW))
+        events = doc.get("on", doc.get(True))  # YAML 1.1 reads `on` as a boolean
+        self.paths = events["pull_request"]["paths"]
+        self.assertEqual(self.paths, events["push"]["paths"])
+
+    def starts(self, rel):
+        """As the forge reads a path filter: `*` ends at a slash, `**` does not."""
+        return any(re.fullmatch(re.escape(pattern).replace(r"\*\*", ".*").replace(r"\*", "[^/]*"), rel) for pattern in self.paths)
+
+    def test_a_star_ends_at_a_slash(self):
+        self.assertTrue(self.starts("kubernetes/apps/relay-agent-iac/sdn/source.yaml"))
+        self.assertFalse(self.starts("kubernetes/apps/apps/x/bootstrap.yaml"))
+
+    def test_every_file_that_the_measurement_reads_starts_it(self):
+        """All but the ExternalSecrets elsewhere: a new one must not hold up its application (the workflow's first lines)."""
+        import relay_agent_guards_measure as measure
+        others, found, read_text = measure.of_others(), set(), Path.read_text
+
+        def reading(path, *args, **kwargs):
+            if path.is_relative_to(REPO):
+                found.add(path.relative_to(REPO).as_posix())
+            return read_text(path, *args, **kwargs)
+
+        with mock.patch.object(measure, "of_others", lambda: others), mock.patch.object(measure, "Server", self.Server), \
+                mock.patch.object(measure, "every", functools.cache(measure.every)), mock.patch.object(measure.time, "sleep"), \
+                mock.patch.object(sys, "argv", ["measure", "--bin", "."]), mock.patch.object(Path, "read_text", reading), \
+                contextlib.redirect_stdout(io.StringIO()) as said:
+            measure.main()
+        self.assertIn("RESULT ", said.getvalue(), "it went through to its end")
+        self.assertLess({guards.GUARDS, guards.ESTATE, measure.GOTK, f"{CLUSTER}tofu-controller.yaml"}, found)
+        found |= {Path(module.__file__).relative_to(REPO).as_posix() for module in (measure, measure.guards, measure.guards.source)}
+        self.assertEqual([rel for rel in sorted({*found, self.WORKFLOW}) if not self.starts(rel)], [])
+
+    def test_the_external_secrets_of_other_applications_are_named(self):
+        """Those of one day, by their files. None is asked for here that comes later, moves or goes."""
+        there = [rel for rel in self.paths if (REPO / rel).is_file() and re.search(r"(?m)^apiVersion: external-secrets\.io/", read(rel))]
+        self.assertTrue(there)
 
 
 class Source(unittest.TestCase):

@@ -219,6 +219,7 @@ NAME_IT = {
     ".gitea/workflows/relay-agent-site-render.yaml": "runs when the controller changes that the second applier copies",
     ".gitea/workflows/relay-agent-offline-check.yaml": "the same",
     ".gitea/workflows/relay-agent-path-of-merges.yaml": "the same",
+    ".gitea/workflows/relay-agent-guards.yaml": "runs when one of the two units changes: it measures them against the guards",
 }
 #: THE SECOND APPLIER, a reviewed change of its own: the Relay agent's (docs/runbooks/relay-agent-applier.md). It has its
 #: own controllers, namespaces, accounts and workspaces, and scripts/tests/test_relay_agent_iac_manifests.py holds them. So
