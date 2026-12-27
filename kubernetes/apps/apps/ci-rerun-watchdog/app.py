@@ -35,6 +35,12 @@ service never claims "exactly one successful rerun".
 
 Stdlib only, one file, no image build: the cloud-power shape (python:3.14-slim + this file from a
 hash-rolled ConfigMap). Import is side-effect free; everything network-facing starts in main().
+
+ALSO, FOR MONITORING ONLY (2026-12-27): each scan publishes the org runners' Gitea status and the org
+job queue as ci_rerun_watchdog_runner_* / *_queued_* gauges (observe_runner_status), because this is
+the one service holding a token that may list org runners. The stale-runner alerts in
+kubernetes/apps/infrastructure/monitoring/ci-runners-gitea-rules.yaml read them. No rerun gate reads
+them, and a failure there never aborts a scan.
 """
 import http.client
 import json
@@ -295,6 +301,11 @@ class GiteaApi:
 
     def org_repos(self, org):
         return self._paged("org_repos", "/orgs/%s/repos" % org, None)
+
+    def org_jobs(self, org, status):
+        """Every org job in one Gitea status: `queued` (ready, waiting for a runner) or
+        `in_progress`. Read for the runner-status gauges only, never for a rerun decision."""
+        return self._paged("org_jobs", "/orgs/%s/actions/jobs" % org, "jobs", {"status": status})
 
     def failed_runs(self, repo, cutoff):
         """Failed runs, newest first, read until a whole page ended before `cutoff`."""
@@ -621,6 +632,92 @@ def observe_runners(state, runners, now):
         seen[key] = entry
 
 
+# --- runner status for monitoring -----------------------------------------------------------
+# The watchdog already reads the org runner list every scan with the only token on the estate that
+# may (org-owner read). These gauges publish that list, and the org's queued and in-progress jobs,
+# for the alerts in kubernetes/apps/infrastructure/monitoring/ci-runners-gitea-rules.yaml: a runner
+# offline in Gitea while its VM is up, idle while a job it could take waits, paused, or holding one
+# job far past the job timeout. Observation only: nothing here feeds a rerun decision, and a failure
+# here never aborts the scan (it counts in runner_observe_errors_total and the observed timestamp
+# goes stale, which ci-runners-gitea-rules.yaml alerts on).
+OBSERVE_STAGES = ("org_jobs", "observe")
+RUNNER_GAUGES = ("runner_online", "runner_disabled", "runner_running_jobs",
+                 "runner_oldest_running_job_seconds", "runner_eligible_queued_jobs")
+
+
+def _runner_labels(runner):
+    """A runner's label names. Gitea returns label objects ({id, name, type}); a plain string is
+    accepted too."""
+    out = set()
+    for item in runner.get("labels") or []:
+        name = item.get("name") if isinstance(item, dict) else item
+        if isinstance(name, str) and name:
+            out.add(name)
+    return out
+
+
+def _job_labels(job):
+    return {x for x in (job.get("labels") or []) if isinstance(x, str) and x}
+
+
+def runner_status_series(runners, queued, running, now):
+    """The gauges as {name: [(labels, value), ...]}, for Metrics.replace.
+
+    online mirrors observe_runners: any status but `offline` is online. A job is eligible for a
+    runner when the runner carries every one of its runs-on labels, which is how Gitea matches
+    them. A queued job is unschedulable when no runner that is online and not paused carries its
+    labels."""
+    runners = [r for r in runners if isinstance(r, dict) and isinstance(r.get("id"), int)
+               and isinstance(r.get("name"), str) and r["name"]]
+    by_runner = {}
+    for j in running:
+        if not isinstance(j, dict) or not isinstance(j.get("runner_id"), int) or j["runner_id"] <= 0:
+            continue
+        started = parse_ts(j.get("started_at"))
+        age = max(0.0, now - started) if started is not None else 0.0
+        count, oldest = by_runner.get(j["runner_id"], (0, 0.0))
+        by_runner[j["runner_id"]] = (count + 1, max(oldest, age))
+    queued_labels = [_job_labels(j) for j in queued if isinstance(j, dict)]
+    out = {name: [] for name in RUNNER_GAUGES}
+    schedulable = []
+    for r in runners:
+        labels = {"runner": r["name"], "runner_id": str(r["id"])}
+        online = str(r.get("status", "")).lower() != "offline"
+        disabled = r.get("disabled") is True
+        have = _runner_labels(r)
+        count, oldest = by_runner.get(r["id"], (0, 0.0))
+        out["runner_online"].append((labels, 1 if online else 0))
+        out["runner_disabled"].append((labels, 1 if disabled else 0))
+        out["runner_running_jobs"].append((labels, count))
+        out["runner_oldest_running_job_seconds"].append((labels, round(oldest, 1)))
+        out["runner_eligible_queued_jobs"].append((labels, sum(1 for want in queued_labels if want <= have)))
+        if online and not disabled:
+            schedulable.append(have)
+    created = [parse_ts(j.get("created_at")) for j in queued if isinstance(j, dict)]
+    created = [c for c in created if c is not None]
+    out["queued_jobs"] = [({}, len(queued_labels))]
+    out["unschedulable_queued_jobs"] = [({}, sum(1 for want in queued_labels
+                                                 if not any(want <= have for have in schedulable)))]
+    out["oldest_queued_job_seconds"] = [({}, round(max(0.0, now - min(created)), 1) if created else 0)]
+    out["runners_observed_timestamp_seconds"] = [({}, now)]
+    return out
+
+
+def observe_runner_status(api, cfg, metrics, runners, now):
+    """Publish runner_status_series for this scan. Never raises: a failure is counted and logged,
+    and the previous values stay (their timestamp gauge stops moving, which is what alerts)."""
+    try:
+        queued = api.org_jobs(cfg.gitea_org, "queued")
+        running = api.org_jobs(cfg.gitea_org, "in_progress")
+        metrics.replace(runner_status_series(runners, queued, running, now))
+    except ApiError as e:
+        metrics.inc("runner_observe_errors_total", {"stage": e.stage})
+        log.warning("runner status not observed stage=%s error=%s", e.stage, e)
+    except Exception as e:  # noqa: BLE001 - monitoring must never take the rerun path down
+        metrics.inc("runner_observe_errors_total", {"stage": "observe"})
+        log.warning("runner status not observed: %s: %s", type(e).__name__, e)
+
+
 # --- metrics --------------------------------------------------------------------------------
 METRIC_HELP = {
     "reruns_total": ("counter", "Rerun decisions taken, by repo and mode (live|dry_run)."),
@@ -635,6 +732,17 @@ METRIC_HELP = {
     "reruns_last_24h": ("gauge", "Submissions in the last 24h by mode: live POSTs (retries included), dry_run reservations - what the day cap counts."),
     "unlisted_repos": ("gauge", "Org repos with Actions that are not in REPOS."),
     "scans_total": ("counter", "Scans attempted."),
+    # Runner status for monitoring (observe_runner_status). The rerun gates never read these.
+    "runner_online": ("gauge", "1 when Gitea reports the org runner online (it polled within the last minute), by runner name and id."),
+    "runner_disabled": ("gauge", "1 when the org runner is paused in Gitea (disabled: it is handed no new job)."),
+    "runner_running_jobs": ("gauge", "Org jobs in progress on the runner."),
+    "runner_oldest_running_job_seconds": ("gauge", "How long the runner's oldest in-progress job has been running (0 when it runs none)."),
+    "runner_eligible_queued_jobs": ("gauge", "Queued org jobs whose runs-on labels the runner carries, so Gitea could hand it them."),
+    "queued_jobs": ("gauge", "Org jobs waiting for a runner (Gitea status queued)."),
+    "unschedulable_queued_jobs": ("gauge", "Queued org jobs that no online, enabled runner carries the labels for."),
+    "oldest_queued_job_seconds": ("gauge", "Age of the oldest queued org job since it was created (0 when none). A job that first waited on `needs:` counts from creation, so this overstates its wait for a runner."),
+    "runners_observed_timestamp_seconds": ("gauge", "Unix time of the last complete runner and job observation."),
+    "runner_observe_errors_total": ("counter", "Runner-status observations that failed, by stage. The scan itself goes on."),
 }
 PREFIX = "ci_rerun_watchdog_"
 
@@ -665,6 +773,19 @@ class Metrics:
         with self._lock:
             for k in [k for k in self._values if k[0] == name]:
                 del self._values[k]
+
+    def replace(self, series):
+        """Swap every series of each named metric for the given ones, under one lock, so a scrape
+        never sees a metric half rebuilt: a series missing from one scrape is a stale marker in
+        Prometheus and would restart every `for:` clock that reads it.
+        `series` maps a name to a list of (labels, value)."""
+        with self._lock:
+            for name in series:
+                for k in [k for k in self._values if k[0] == name]:
+                    del self._values[k]
+            for name, items in series.items():
+                for labels, value in items:
+                    self._values[self._key(name, labels)] = value
 
     def touch(self, name, labels=None):
         """Publish a 0 for a series that has not happened yet, so Prometheus's first sample is
@@ -706,6 +827,8 @@ def init_metrics(metrics, cfg):
         metrics.touch("errors_total", {"stage": stage})
     for name in ("collateral_cancel_total", "unresolved", "scans_total", "unlisted_repos"):
         metrics.touch(name)
+    for stage in OBSERVE_STAGES:
+        metrics.touch("runner_observe_errors_total", {"stage": stage})
     for repo in cfg.repos:
         for mode in ("live", "dry_run"):
             metrics.touch("reruns_total", {"repo": repo, "mode": mode})
@@ -1109,6 +1232,7 @@ class Scan:
                     e["outcome"] = "unresolved_acked"
         state.save()  # the lost_at stamps must land even if a later stage fails
         self.summary["cloud_runners"] = sorted(cloud.values())
+        observe_runner_status(api, cfg, metrics, runners, now)  # monitoring only; never raises
 
         listed = set(cfg.repos)
         # Archived repos are read-only and run no Actions, so they are never "unlisted" (the AgentForge
