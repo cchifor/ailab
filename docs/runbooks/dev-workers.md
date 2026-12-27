@@ -2564,6 +2564,10 @@ For the next change, a reviewed pull request puts the new start and the new chan
 opens the pull request, merges exactly the commit that was reviewed, and can take the act back. Without `--execute` it
 shows the difference and every call, and sends nothing.
 
+**The tool does not check the owner's yes.** Before every line with `--execute`, the undo included, the operator reads the
+owner's approval of this act on the forge and names in the step where it stands. Without it the operator stops. The act can
+be taken back: `undo-open` and `undo-merge` put back the exact bytes from before.
+
 1. Take the ids, each with its full 40 characters. `reviewer-policy-edit.py verify` prints the first two. The third is the
    commit on `main` of `cchifor/ailab` with the reviewed list and files.
 
@@ -2571,16 +2575,16 @@ shows the difference and every call, and sends nothing.
    IDS="--main ${MAIN:?} --policy ${POLICY:?} --cut ${CUT:?}"
    ```
 
-2. Look at it, then the same line with `--execute`. The token is the one for `relay_agent_final_cut.py compare`; its account
-   reads both repositories. The output names every path that the list begins to protect. It ends with `READY` and the
-   commit to review:
+2. Look at it. Read the owner's approval and name where it stands. Then the same line with `--execute`. The token is the one
+   for `relay_agent_final_cut.py compare`; its account reads both repositories. The output names every path that the list
+   begins to protect. It ends with `READY` and the commit to review:
 
    ```bash
    printf '%s\n' "$FORGE_TOKEN" | python3 scripts/reviewer-list-complete.py open $IDS
    ```
 
-3. After the review of that commit, the same way, first without `--execute`. It ends with `MERGED`, the ids of the new
-   commit and file, and the digest:
+3. After the review of that commit, the same way: first without `--execute`, then the owner's approval, then with it. It ends
+   with `MERGED`, the ids of the new commit and file, and the digest:
 
    ```bash
    printf '%s\n' "$FORGE_TOKEN" | python3 scripts/reviewer-list-complete.py merge $IDS --head "${HEAD_COMMIT:?}"
@@ -2597,8 +2601,8 @@ delete that branch on the forge. Exit 5 means the same as above, for a token who
 
 If an answer was lost or a run was cut off, run the same line again: it reads first. **To undo**, set `MAIN` and `POLICY`
 anew, to the two ids that the merge printed. It is a second pull request, which puts back the exact bytes from before. Each
-line first as it stands, then the same with `--execute`. The first one then ends with `READY` and the commit for
-`HEAD_COMMIT`:
+line first as it stands, then the owner's approval of the undo, then the same with `--execute`. The first one then ends with
+`READY` and the commit for `HEAD_COMMIT`:
 
 ```bash
 printf '%s\n' "$FORGE_TOKEN" | python3 scripts/reviewer-list-complete.py undo-open --main "${MAIN:?}" --policy "${POLICY:?}"
