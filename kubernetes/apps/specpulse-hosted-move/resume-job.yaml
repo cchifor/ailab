@@ -15,6 +15,12 @@ metadata:
 spec:
   backoffLimit: 0 # one try; a repeat is a new Job in a reviewed pull request
   activeDeadlineSeconds: 1800
+  # Flux makes this Job as soon as this file is merged, whatever the Jobs before it said: nothing in the tree orders
+  # them, and the Jobs' layer waits for none of them. What keeps an early resume from harm is the script. Before its
+  # first change it refuses a database that is not opened, a move without its MOVE_OK or with the old file not set
+  # aside, pages that differ from the move's, and a write since the move (`mode_resume` in move.sh). The order of the
+  # merges is the operator's, by the gate lines of the runbook. (Here and not in the header: the runbook names the
+  # line of the deadline above.)
   template:
     metadata:
       labels:
