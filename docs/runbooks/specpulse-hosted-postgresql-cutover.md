@@ -40,7 +40,9 @@ fails", its first row): it sets 0 replicas, and it is applied when that wait has
    `customers` claim grows to 80Gi"). There is no window before that. "Room on the volume" has the figures. A test
    fails on a smaller claim, and the preflight refuses without the bytes.
 2. The private site's move is done and verified. This move repeats what that one has shown.
-3. `sp-data-pg` is healthy and has had its nightly dump and its copy in Velero for some nights.
+3. `sp-data-pg` is healthy, and its nightly dump (20:00 UTC) has run once and was read as good, with its copy in
+   Velero and off site in the night before the window. A window before that first dump is the operator's decision,
+   written into the pull request of GATE.
 4. The workspace has a user with the role `admin`. The preflight looks, since the pages are compared as that user.
 5. **The workspace's id is in a Secret of its own, `specpulse-hosted-workspace`, under the key `workspace-a`**, and in
    no file of this set in plain: the repository's mirror is public. The value is the name of the workspace's directory in
@@ -82,8 +84,8 @@ requests, in order" and "When MOVE fails"), and it holds here for the same reaso
 
 | # | Name | What it changes | Merged | Next only after |
 |---|---|---|---|---|
-| 1 | PIN | the image; the site stays on SQLite. The network rules and `specpulse-hosted-preflight-r1` | days before | `PREFLIGHT_OK`, live check 1, a day of normal use |
-| 2 | COPY TRIAL | takes the preflight away; a Velero backup of the volume `customers`, to measure it; kept 72 hours | days before | the backup passes, and its times are known |
+| 1 | PIN | the image; the site stays on SQLite. The network rules and `specpulse-hosted-preflight-r1` | the day before, or earlier | `PREFLIGHT_OK`, live check 1, some hours of normal use |
+| 2 | COPY TRIAL | takes the preflight away; a Velero backup of the volume `customers`, to measure it; kept 72 hours | after `PREFLIGHT_OK` | the backup passes, and its times are known |
 | 2a | REHEARSAL | the trial copy restored into the namespace `specpulse-hosted-restore`, and `specpulse-hosted-restore-check-r1`, which reads it | at once after the trial | `RESTORE_OK`; its last line is kept |
 | 2b | REHEARSAL AWAY | that namespace, its volume and the restore go, whether it passed or not | at once after it | the volume is gone: "The rehearsal" |
 | 2c | TRIAL AWAY | the trial's file goes; else Flux makes the backup again when it has expired | within 72 h of the trial | the layer `specpulse-hosted-move-copy` is gone |
@@ -422,7 +424,7 @@ RESUME and the site's `migrate` name the pair and refuse another database. The i
 - This server and this site meet the mark for the first time in the window: live check 2, in "Live checks".
 - `MOVE_FAILED step=tenant`: the database has another mark. Nothing was loaded and the mark is as it was. Find out whose
   database it is before anything else is merged. The site has not changed: BACK BEFORE SWITCH.
-- `.._FAILED step=start exit=2`, "TENANT is not ..": the value in the Secret is not an id. The preflight says it days before.
+- `.._FAILED step=start exit=2`, "TENANT is not ..": the value in the Secret is not an id. The preflight says it before the window.
 - **`migrate` gives no role the right to connect to a marked database.** The move makes the schema first, so the
   roles have it. A dump that is restored into a new database gets it from the restore's own Job
   (`CONNECT_ROLES` in `kubernetes/apps/specpulse-hosted/data/pg-restore-job.yaml`). A role that is added later needs that
