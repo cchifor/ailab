@@ -31,11 +31,12 @@ spec:
         resources: [terraforms]
   variables:
     # The same spec as before, or the same but suspended (as kubernetes/apps/relay-agent-guards/guards.yaml has it for a unit).
+    # All lines begin in the same column: kustomize writes a folded text with an indented line back with other line ends.
     - name: same
       expression: >-
         request.operation == 'UPDATE' &&
         object.spec.all(k, (k in oldObject.spec && object.spec[k] == oldObject.spec[k]) ||
-          (k == 'suspend' && object.spec[k] == true)) &&
+        (k == 'suspend' && object.spec[k] == true)) &&
         oldObject.spec.all(k, k in object.spec || (k == 'suspend' && oldObject.spec[k] == false))
   validations:
     - expression: "request.userInfo.username == 'system:serviceaccount:flux-system:kustomize-controller' || variables.same"
