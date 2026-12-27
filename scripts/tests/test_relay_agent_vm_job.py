@@ -2005,11 +2005,11 @@ job.COMMANDS["probe"], job.load_config = runs, lambda path, command: {{}}
 sys.exit(job.main(["probe", "--config", "-"]))
 """
 
-    def ends(self, body):
+    def ends(self, body, code=1):
         """The driver with this for its command, which is ended by the signal: what it printed."""
         done = subprocess.run([sys.executable, "-B", "-c", self.PROGRAM.format(body=body), str(SCRIPT.parent)],
                               capture_output=True, text=True, timeout=60)
-        self.assertEqual((done.returncode, done.stderr), (1, ""), done.stdout)
+        self.assertEqual((done.returncode, done.stderr), (code, ""), done.stdout)
         return [json.loads(line) for line in done.stdout.splitlines()]
 
     def test_the_end_of_a_pod_is_not_lost_when_it_arrives_while_an_object_is_taken_away(self):
@@ -2031,6 +2031,25 @@ sys.exit(job.main(["probe", "--config", "-"]))
         time.sleep(0.3)
         job.emit("off")
         raise"""), [{"event": "off"}, {"event": "failed", "code": "terminated"}])
+
+    def test_the_end_that_is_handled_is_not_raised_again_before_the_timer_is_stopped(self):
+        """The timer's signal comes exactly there: after the block that handles the end, and before the timer is stopped. The clean-up
+        goes well, or it fails, or it is refused."""
+        for again, event, code, exits in (("raise", "failed", "terminated", 1), ("raise job.Failure('x')", "failed", "x", 1),
+                                          ("raise job.Refusal('x')", "refused", "x", 2)):
+            with self.subTest(again):
+                self.assertEqual(self.ends(f"""
+    set_timer = signal.setitimer
+    def late(which, seconds):
+        if not seconds:
+            os.kill(os.getpid(), signal.SIGALRM)
+            time.sleep(0.01)
+        set_timer(which, seconds)
+    signal.setitimer = late
+    try:
+        end()
+    except job.Terminated:
+        {again}""", exits), [{"event": event, "code": code}])
 
 
 class OuterProof(JobCase):
