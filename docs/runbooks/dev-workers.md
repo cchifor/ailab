@@ -54,6 +54,28 @@ rollbacks live there). No dev-worker runs on ai-node3 any more.
 > `systemctl mask` is not available for these units (they live in `/etc/systemd/system`);
 > `disable --now` plus the disabled daily converge is the quiesce.
 
+## The operator VM (`operator-1`)
+
+The VM the operator session runs on instead of the owner's workstation (2026-12-27, owner decision):
+`operator-1`, vmid 4210 on ai-node2, `192.168.0.13` (user `c4`). The same tofu module and base image
+as the dev workers (`role = "operator"` in `dev_worker_nodes`, tag `operator`), but **not a dev-worker
+slot**:
+
+- `scripts/check-slot-enumerations.py` counts only `dev-worker-N` keys, so it is outside the slot
+  lists (OpenBao dev-worker roles, platform access, helmtest, per-slot Gitea logins).
+- Inventory group `operators`, not `dev_workers`. The `dev_worker` role refuses any hostname that is
+  not `dev-worker-N`, and none of the fleet features belong on this VM: no shared LAN web-terminal
+  password, no public `dwN.chifor.me` tunnel, no platform observer, no helmtest namespace, no
+  dev-worker OpenBao policy. SSH only, with keys.
+- Its guest configuration (agents, Docker for small tool containers, kubectl/talosctl/tofu/sops, the
+  OpenBao agent with its own identity) is a separate change; until it lands nothing converges it.
+- Sizing: 6 vCPU with a CPU weight of 400 (PVE default 100), 16 GiB ceiling with a 12 GiB floor,
+  60+128 GiB. On a host at the 80% balloon target the floor is what the VM really gets.
+- `scripts/oom-protect-guests.sh` does not list vmid 4210, on purpose: it keeps the default score, so
+  a host OOM takes a runner or a dev worker before it.
+- Apply it alone: `tofu -chdir=kubernetes/infra/dev-workers apply -target='proxmox_virtual_environment_vm.dev_worker["operator-1"]'`,
+  never from the owner's workstation (its RAM is faulty).
+
 ## Pre-flight gate (clear BEFORE `tofu apply`)
 
 **On-demand heavyweight LLMs (the prerequisite for the 2nd worker per node).** The 2nd worker per
