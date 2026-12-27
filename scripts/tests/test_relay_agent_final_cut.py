@@ -231,6 +231,48 @@ class Check(unittest.TestCase):
 
 
 class Make(unittest.TestCase):
+    def test_it_holds_every_file_below_the_new_entries_and_nothing_of_the_old_ones(self):
+        head = "pr_reviewer_owner_approval_paths_by_repo:\n  cchifor/ailab:\n"
+        named = ("scripts/relay_agent_host_run.py", "scripts/tests/relay-agent-host-run/")  # the list itself may be empty
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(cut, "ROOT", pathlib.Path(tmp)), mock.patch.object(cut, "NAMED_BEFORE", named):
+            def commit(files):
+                for name, text in files.items():
+                    path = pathlib.Path(tmp) / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(text, encoding="utf-8", newline="\n")
+                cut.git("add", "--all")
+                cut.git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "x")
+                return cut.git("rev-parse", "HEAD").strip()
+
+            cut.git("init", "-q")
+            before = commit({gate.OWNER_ONLY: head + "    - old/\n", "old/a": "1"})
+            after = commit({gate.OWNER_ONLY: head + "    - old/\n    # why\n    - new/\n    - one.py\n    - docs/keys/relay-agent-x.pub\n",
+                            "new/a/b.yaml": "2", "one.py": "3", "old/b": "4", "tests/relay-agent-x.yaml": "5"})
+            made = cut.make("HEAD", before)
+            self.assertEqual((made["commit"], sorted(made["files"]), made["others"]), (after, ["new/a/b.yaml", "one.py"], ["tests/relay-agent-x.yaml"]))
+            self.assertEqual(made["entries"], ["docs/keys/relay-agent-x.pub", "new/", "one.py"])
+            self.assertEqual(made["files"]["one.py"], "100644 " + cut.git("rev-parse", "HEAD:one.py").strip())
+            commit({gate.OWNER_ONLY: head + "    - old/\n    - gone.py\n"})
+            with self.assertRaisesRegex(gate.Problem, "gone.py"):
+                cut.make("HEAD", before)
+            # Those that are named before they exist are said, and none beside them passes: not by a prefix, not by a likeness.
+            rows = "".join(f"    - {entry}\n" for entry in named)
+            commit({gate.OWNER_ONLY: head + "    - old/\n    - one.py\n" + rows})
+            said = io.StringIO()
+            with contextlib.redirect_stderr(said):
+                self.assertEqual(sorted(cut.make("HEAD", before)["files"]), ["one.py"])
+            self.assertEqual(said.getvalue().splitlines(), [f"named before they exist: {entry}" for entry in named])
+            for entry in ("scripts/relay_agent_host_runs.py", "scripts/relay_agent_host_run", "scripts/tests/relay-agent-host-run/x", "scripts/"):
+                commit({gate.OWNER_ONLY: head + "    - old/\n    - one.py\n" + rows + f"    - {entry}\n"})
+                with self.assertRaisesRegex(gate.Problem, "name nothing at [0-9a-f]{40}: " + re.escape(entry) + "$"):
+                    cut.make("HEAD", before)
+            # A place that must stay empty is listed because it is, and a file that appears there is not lost.
+            commit({gate.OWNER_ONLY: head + f"    - old/\n    - one.py\n    - ansible/library/\n    - ansible.cfg\n    - {gate.DSH}\n"})
+            self.assertEqual(sorted(cut.make("HEAD", before)["files"]), ["one.py"])
+            commit({"ansible/library/x.py": "6"})
+            self.assertEqual(sorted(cut.make("HEAD", before)["files"]), ["ansible/library/x.py", "one.py"])
+
+
     def test_what_is_named_before_it_exists_ends_with_its_files(self):
         """Whoever brings one of the files takes its name out of NAMED_BEFORE in the same pull request. From then on `make` refuses
         a typing error in its entry again."""

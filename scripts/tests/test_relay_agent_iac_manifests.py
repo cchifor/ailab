@@ -1182,6 +1182,24 @@ class WhoMayApprove(unittest.TestCase):
                          "defaults/main.yml: without it a pull request of a bot that approves a plan is merged with no person")
         self.assertIn("chifor", self.reviewer["pr_reviewer_owner_approvers_by_repo"]["cchifor/ailab"])
 
+    def test_every_file_a_host_reads_as_root_is_owner_only(self):
+        """The play a Proxmox host runs on itself, the roles it takes, and every file they name outside of themselves."""
+        play = REPO / "ansible/relay-agent-host.yml"
+        roles = set(re.findall(r"import_role:\n\s+name: (\w+)", play.read_text(encoding="utf-8")))
+        self.assertIn("relay_agent_outer_filter", roles)
+        files = [path for role in roles for path in (REPO / "ansible/roles" / role).rglob("*")
+                 if path.is_file() and not {"tests", "__pycache__"} & set(path.parts)]
+        named = set()
+        for path in (play, *files):
+            for up, rel in re.findall(r"playbook_dir(?: \}\}| ~ ')/(\.\./)?([\w./-]+)", path.read_text(encoding="utf-8")):
+                named.add(rel if up else f"ansible/{rel}")
+        named -= {"ansible/none", "ansible/roles"}  # a path that is not there on purpose, and the directory above the roles
+        self.assertLess({"kubernetes/edge/lan-hosts.json", "scripts/relay_agent_firewall.py", "ansible/relay-agent-vm-image-inputs.yml"}, named)
+        self.assertEqual([name for name in sorted(named) if not (REPO / name).exists()],
+                         ["kubernetes/infra/relay-agent-firewall/generated/relay-agent-egress.sha256"], "generated in R3")
+        paths = sorted(named | {path.relative_to(REPO).as_posix() for path in (play, *files)})
+        self.assertEqual(self.uncovered(self.reviewer, [f"{p}/" if (REPO / p).is_dir() else p for p in paths]), [])
+
     def test_the_checks_that_main_requires_are_owner_only(self):
         """A check is the last thing before a merge, and its file says what it checks. Each one runs for every pull request, and
         on `reopened` too: that event starts it on a pull request of the automation."""
@@ -1237,6 +1255,21 @@ class WhoMayApprove(unittest.TestCase):
                    for rel in re.findall(r"role_path \}\}/((?:\.\./)+[\w./-]+)", path.read_text(encoding="utf-8"))}
         self.assertLessEqual({"ansible/roles/dev_worker/files/tool-manifest.json", "scripts/tools-parity.py"}, outside)
         self.assertEqual(self.uncovered(self.reviewer, sorted(outside)), [])
+
+    def test_a_new_file_that_ansible_loads_by_its_place_needs_the_owner(self):
+        """No play names it, so nobody who reads the play sees it, and it runs as root on a Proxmox host. The host refuses it
+        too, in every spelling (scripts/tests/test_relay_agent_host_pull.py measures the places with the real Ansible)."""
+        directories = ("action_plugins", "become_plugins", "cache_plugins", "callback_plugins", "cliconf_plugins", "collections",
+                       "connection_plugins", "doc_fragments", "filter_plugins", "httpapi_plugins", "inventory_plugins", "library",
+                       "lookup_plugins", "module_utils", "netconf_plugins", "shell_plugins", "strategy_plugins",
+                       "terminal_plugins", "test_plugins", "vars_plugins")
+        hosts = yaml.safe_load((REPO / "kubernetes/infra/relay-agent-sdn/vnets.yaml").read_text(encoding="utf-8"))["hosts"]
+        places = ["ansible.cfg", "inventory/group_vars/pve_nodes.yml", "inventory/x.yml", "ansible/group_vars/all/x.yml",
+                  "ansible/group_vars/pve_nodes.yml", "ansible/group_vars/pve_nodes/x.yml",
+                  *(f"ansible/{name}/x.py" for name in directories), *(f"ansible/host_vars/{host}/x.yml" for host in hosts)]
+        self.assertEqual(self.uncovered(self.reviewer, places), [])
+        for place in places:
+            self.assertTrue(final_cut.stays_empty(place), place)
 
     def test_the_rule_can_fail(self):
         def listing(*entries):

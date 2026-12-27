@@ -888,6 +888,48 @@ class Role(unittest.TestCase):
         justfile = (ROOT / "justfile").read_text(encoding="utf-8")
         self.assertNotRegex(justfile, r"(?m)^relay-agent-vm-deadline-stop\b")
         self.assertNotIn("--tags relay_agent_vm_deadline_stop", justfile)
+        host_play = (ROOT / "ansible/relay-agent-host.yml").read_text(encoding="utf-8")
+        self.assertIn("name: relay_agent_vm_deadline_stop\n", host_play)
+
+    def test_the_runbook_and_the_role_name_the_host_tier_as_the_way_in(self):
+        runbook = RUNBOOK.read_text(encoding="utf-8")
+        role = "\n".join(p.read_text(encoding="utf-8") for p in sorted(ROLE.rglob("*"))
+                         if p.suffix in (".yml", ".j2", ".py"))
+        for text in (runbook, role):
+            self.assertIn("ansible/relay-agent-host.yml", text)
+            self.assertNotIn("site.yml", text)
+            self.assertIsNone(re.search(r"\bjust relay-agent|ansible-playbook", text))
+        # The play sets the role's switch as a fact, so only the host tier's variable works in host_vars: every
+        # setting the page shows is that one, and every host has its line.
+        self.assertIsNone(re.search(r"(?m)^\s*relay_agent_vm_deadline_stop_enabled:", runbook))
+        self.assertEqual(1, len(re.findall(r"(?m)^\s*relay_agent_host_deadline_stop_enabled: ", runbook)))
+        play = (ROOT / "ansible/relay-agent-host.yml").read_text(encoding="utf-8")
+        self.assertIn('relay_agent_vm_deadline_stop_enabled: "{{ relay_agent_host_want.deadline_stop }}"', play)
+        for node in ("ai-node1", "ai-node2", "ai-node3"):
+            host_vars = yaml.safe_load((ROOT / f"ansible/host_vars/{node}.yml").read_text(encoding="utf-8"))
+            self.assertIn("relay_agent_host_deadline_stop_enabled", host_vars, node)
+            self.assertNotIn("relay_agent_vm_deadline_stop_enabled", host_vars, node)
+
+    def test_the_network_brings_the_timer_and_the_watch_over_its_table(self):
+        """One line of host_vars switches the outer table on, and nobody can leave the timer or the guard out."""
+        play = yaml.safe_load((ROOT / "ansible/relay-agent-host.yml").read_text(encoding="utf-8"))[0]
+        check = next(t for t in play["pre_tasks"] if t["name"] == "Check what this host wants")["ansible.builtin.assert"]["that"]
+        rule = [line for line in check if "deadline_stop" in line]
+        self.assertEqual(1, len(rule))
+        for node in ("ai-node1", "ai-node2", "ai-node3"):
+            text = yaml.safe_load((ROOT / f"ansible/host_vars/{node}.yml").read_text(encoding="utf-8"))["relay_agent_host_deadline_stop_enabled"]
+            for state, on in (("off", False), ("present", True), ("absent", False)):
+                said = self.env.from_string(text).render(relay_agent_host_outer_filter_state=state)
+                self.assertEqual(str(on), said, (node, state))
+                want = {"outer_filter": state, "deadline_stop": on}
+                self.assertTrue(self.env.compile_expression(rule[0])(relay_agent_host_want=want))
+                # Switched off beside a table that is there: refused.
+                want["deadline_stop"] = False
+                self.assertEqual(state != "present", self.env.compile_expression(rule[0])(relay_agent_host_want=want))
+        for state, mode in (("off", "off"), ("staged", "off"), ("present", "armed"), ("absent", "off")):
+            guard_of = role_defaults(relay_agent_outer_filter_state=state)
+            self.assertEqual({"pve_firewall": "off", "vm_firewall": "off", "outer_table": mode, "cluster_fw": "off"}, guard_of[GUARD])
+            self.assertIs(mode != "off", guard_of[GUARD + "_on"])
 
     def test_the_alerts_of_the_deadline_stop_read_what_it_writes(self):
         groups = {g["name"]: g["rules"] for g in yaml.safe_load(GUARD_RULES.read_text(encoding="utf-8"))["spec"]["groups"]}
@@ -1736,6 +1778,39 @@ class GuardRole(unittest.TestCase):
         names = [t["name"] for t in tasks]
         self.assertLess(names.index(block["name"]),
                         names.index("Enabled -- the deadline-stop script, its unit and timer"))
+
+    def test_a_converge_that_loads_the_table_arms_nothing_and_the_next_one_does(self):
+        """A release that loads or changes the outer table converges twice. In the first one the table is on trial: its unit
+        is not enabled at boot, on purpose. A role that asks for the unit there refuses, the release ends red, the dead-man
+        timer takes the table out, and no release can ever load it."""
+        tasks = yaml.safe_load(self.tasks)
+        guard = [t for t in tasks if t["name"].startswith("Guard on")][0]
+        armed = [t for t in guard["block"] if t["name"].startswith("Armed")][0]
+        read = [t for t in armed["block"] if t["name"] == "Check the outer table against its pinned hash"][0]
+        install = [t for t in tasks if t["name"].startswith("Enabled")][0]
+        name = "relay_agent_vm_deadline_stop_table_on_trial"
+
+        def converge(**facts):
+            """(the arguments of the check, whether the script, the unit, the timer and the mark are installed)"""
+            known = dict(self.defaults, relay_agent_vm_deadline_stop_enabled=True, **self.PINS)
+            known[name] = self.env.from_string(self.defaults[name]).render(**facts) == "True"
+            argv = self.env.compile_expression(read["ansible.builtin.command"]["argv"].strip()[2:-2])(**known)
+            conditions = install["when"] if isinstance(install["when"], list) else [install["when"]]
+            return argv, all(self.env.compile_expression(line)(**known) for line in conditions)
+        tool = "/usr/local/sbin/relay-agent-outer-filter"
+        self.assertEqual(([tool, "check", "--sha256", OUTER_SHA], False), converge(relay_agent_outer_filter_needs_load=True))
+        for facts in ({"relay_agent_outer_filter_needs_load": False}, {}):
+            self.assertEqual(([tool, "check", "--require-enabled", "--sha256", OUTER_SHA], True), converge(**facts))
+        # The fact is the one the role of the table sets, and the play runs that role first.
+        outer = (ROOT / "ansible/roles/relay_agent_outer_filter/tasks/main.yml").read_text(encoding="utf-8")
+        self.assertIn("\n        relay_agent_outer_filter_needs_load: >-\n", outer)
+        play = (ROOT / "ansible/relay-agent-host.yml").read_text(encoding="utf-8")
+        self.assertLess(play.index("name: relay_agent_outer_filter\n"), play.index("name: relay_agent_vm_deadline_stop\n"))
+        # A timer that runs already is not stopped for the trial: with the table on trial it reads the table as bad, so a VM
+        # that starts then is stopped.
+        stops = [t for t in tasks if t["name"].startswith("Disabled")][0]
+        self.assertFalse(self.env.compile_expression(stops["when"])(relay_agent_vm_deadline_stop_enabled=True))
+        self.assertIn('"check", "--require-enabled", "--sha256"', SCRIPT.read_text(encoding="utf-8"))
 
     def test_the_runbook_has_the_guard_section(self):
         text = RUNBOOK.read_text(encoding="utf-8")

@@ -867,6 +867,14 @@ class Guard(Host):
         self.sdn.write_text(NEW_SDN, encoding="utf-8")
         self.assertEqual(0, self.guard("watch")[0])
 
+    def test_the_reading_is_the_outer_filters_own(self):
+        # Two host tools compare the host's rules around two changes. What one leaves out, the other leaves out.
+        tools = [load(GUARD), load(ROOT / "ansible/roles/relay_agent_outer_filter/files/relay-agent-outer-filter.py")]
+        self.assertEqual(tools[0].FIREWALL_CHAIN.pattern, tools[1].FIREWALL_CHAIN.pattern)
+        for rule in (FWBR_RULE, SNAT_RULE):
+            self.assertFalse(tools[0].FIREWALL_CHAIN.search(rule), "Proxmox's SDN rules are never left out")
+
+
 @unittest.skipUnless(POSIX, "needs a POSIX system with bash and python3")
 class Window(Host):
     """The watch in this process, on a clock that moves only when something takes time."""
@@ -1219,6 +1227,85 @@ class Role(unittest.TestCase):
         for needle in ("relay-agent-sdn-guard.py", "relay-agent-sdn-guard.path", "snapshot", "--write-metric",
                        "/usr/sbin/ifreload"):
             self.assertIn(needle, self.tasks)
+
+    def test_the_outer_table_requirement_comes_from_the_hosts_vnet_row(self):
+        self.assertIs(False, self.defaults["relay_agent_sdn_guard_require_outer_table"])
+        self.assertIn("'require_outer_table': relay_agent_sdn_guard_require_outer_table | bool", self.tasks)
+        self.assertIn("'vnet': relay_agent_sdn_guard_vnet", self.tasks)
+        self.assertIn("relay_agent_vnet_dns_interface", self.defaults["relay_agent_sdn_guard_vnet"])
+        play = (ROOT / "ansible/relay-agent-host.yml").read_text(encoding="utf-8")
+        self.assertIn('relay_agent_sdn_guard_require_outer_table: "{{ relay_agent_host_sdn_row.apply | default(false) '
+                      '| bool }}"', play)
+        self.assertIn("relay_agent_host_want.outer_filter != 'off' and relay_agent_host_want.sdn_guard != 'off'", play)
+
+    def test_the_edges_names_come_from_the_edges_files(self):
+        """The expressions of the playbook, on the committed files: the one served is an agent's, the one refused is not."""
+        import jinja2
+        import jinja2.nativetypes
+        self.assertEqual({}, self.defaults["relay_agent_sdn_guard_edge"])
+        self.assertIn("'edge': relay_agent_sdn_guard_edge,", self.tasks)
+        (play,) = yaml.safe_load((ROOT / "ansible/relay-agent-host.yml").read_text(encoding="utf-8"))
+        facts = [t["ansible.builtin.set_fact"] for t in play["pre_tasks"] if "ansible.builtin.set_fact" in t]
+        env = jinja2.nativetypes.NativeEnvironment()
+        env.filters.update(from_json=json.loads, from_yaml=yaml.safe_load, bool=bool)
+        env.tests["match"] = lambda text, pattern: re.match(pattern, text) is not None
+        env.globals["lookup"] = lambda kind, path: Path(path).read_text(encoding="utf-8")
+        known = {"playbook_dir": str(ROOT / "ansible")}
+        for key in ("relay_agent_host_edge_lan", "relay_agent_host_edge_agent"):
+            (value,) = [fact[key] for fact in facts if key in fact]
+            known[key] = env.from_string(value).render(**known)
+        (value,) = [fact["relay_agent_sdn_guard_edge"] for fact in facts if "relay_agent_sdn_guard_edge" in fact]
+        self.assertEqual({}, env.from_string(value).render(relay_agent_host_sdn_row={"apply": False}, **known))
+        edge = env.from_string(value).render(relay_agent_host_sdn_row={"apply": True}, **known)
+        registry = yaml.safe_load((ROOT / "kubernetes/edge/hostnames.yaml").read_text(encoding="utf-8"))
+        self.assertEqual((registry["vip"], "relay.chifor.me"), (edge["address"], edge["served"]))
+        row = registry["hosts"][edge["refused"].split(".")[0]]
+        self.assertFalse(row.get("agent_access"), row)
+        self.assertNotEqual("direct", row.get("edge"), row)
+
+    def test_every_host_has_the_guard_and_the_applied_host_the_outer_table_before_any_vnet_is_applied(self):
+        """An SDN apply reloads networking on EVERY Proxmox host. Once any row of vnets.yaml is marked `apply`,
+        every host of pve_nodes must have the guard switched on (with its health inputs), and
+        each marked host the outer filter as well. Until then every switch may stay off."""
+        vnets = yaml.safe_load((ROOT / "kubernetes/infra/relay-agent-sdn/vnets.yaml").read_text(encoding="utf-8"))
+        inventory = yaml.safe_load((ROOT / "inventory/hosts.yml").read_text(encoding="utf-8"))
+
+        def group(node, name):
+            if not isinstance(node, dict):
+                return None
+            if name in node and isinstance(node[name], dict) and "hosts" in node[name]:
+                return node[name]
+            for child in node.values():
+                found = group(child, name)
+                if found:
+                    return found
+            return None
+
+        hosts = sorted(group(inventory, "pve_nodes")["hosts"])
+        self.assertEqual(hosts, sorted(vnets["hosts"]), "vnets.yaml has one row per Proxmox host")
+        marked = sorted(name for name, row in vnets["hosts"].items() if row["apply"])
+        for host in hosts:
+            path = ROOT / "ansible/host_vars" / f"{host}.yml"
+            self.assertTrue(path.is_file(), path)
+            values = yaml.safe_load(path.read_text(encoding="utf-8"))
+            with self.subTest(host=host):
+                # Present on every host, so that the switch CAN be flipped there by a reviewed commit.
+                for key in ("relay_agent_host_sdn_guard_state", "relay_agent_host_outer_filter_state",
+                            "relay_agent_host_notice_minutes",
+                            "relay_agent_host_pull_health_control_plane_vmid",
+                            "relay_agent_host_pull_health_storage_paths"):
+                    self.assertIn(key, values, f"{host}: {key} is not in its host_vars")
+                self.assertIn(values["relay_agent_host_sdn_guard_state"], ("off", "present", "absent"))
+                self.assertGreaterEqual(values["relay_agent_host_notice_minutes"], 10)
+                if not marked:
+                    continue
+                self.assertEqual("present", values["relay_agent_host_sdn_guard_state"],
+                                 f"vnets.yaml marks {marked} apply: the SDN reload reaches {host} too")
+                self.assertIsNotNone(values["relay_agent_host_pull_health_storage_paths"])
+                self.assertIsNotNone(values["relay_agent_host_pull_health_control_plane_vmid"])
+                if host in marked:
+                    self.assertEqual("present", values["relay_agent_host_outer_filter_state"],
+                                     f"{host} gets an agent VNet: the outer table is loaded first")
 
     def test_the_units(self):
         path = (ROLE / "templates/relay-agent-sdn-guard.path.j2").read_text(encoding="utf-8")

@@ -713,6 +713,69 @@ class Service(unittest.TestCase):
         self.assertEqual(["everything is there"], said[4:])
 
 
+class HostPlay(unittest.TestCase):
+    """ansible/relay-agent-host.yml gives the role this host's own row and the estate's VMIDs, and nobody types them."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.play = yaml.safe_load((ROOT / "ansible/relay-agent-host.yml").read_text(encoding="utf-8"))[0]
+
+    def test_the_facts_are_this_hosts_row_and_the_vmids_of_the_identity_file(self):
+        facts = [task["ansible.builtin.set_fact"] for task in self.play["pre_tasks"]
+                 if "relay_agent_vnet_dns_interface" in task.get("ansible.builtin.set_fact", {})]
+        self.assertEqual(1, len(facts))
+        identity = yaml.safe_load((ROOT / "kubernetes/infra/relay-agent-identity/identity.yaml").read_text(encoding="utf-8"))
+        env = jinja2.Environment(undefined=jinja2.StrictUndefined)
+        env.filters["unique"] = lambda values: list(dict.fromkeys(values))
+        for node, row in yaml.safe_load(relay_agent_sdn.VNETS.read_text(encoding="utf-8"))["hosts"].items():
+            got = {key: env.from_string(value).render(relay_agent_host_sdn_row=row, relay_agent_host_identity=identity)
+                   for key, value in facts[0].items()}
+            self.assertEqual({
+                "relay_agent_vnet_dns_interface": row["vnet"], "relay_agent_vnet_dns_cidr": row["cidr"],
+                "relay_agent_vnet_dns_gateway": row["gateway"],
+                "relay_agent_vnet_dns_range": str([row["dhcp_start"], row["dhcp_end"]]),
+                "relay_agent_vnet_dns_vmids": str(relay_agent_outer_filter.agent_vmids(identity))}, got, node)
+
+    def set_by_the_play(self):
+        """The names of the role's variables that the play sets, whatever a file of the inventory says."""
+        return {name for task in self.play["pre_tasks"] for name in task.get("ansible.builtin.set_fact", {})
+                if name.startswith("relay_agent_vnet_dns_")}
+
+    def typed(self, text):
+        """Those of them that a text sets."""
+        return sorted(name for name in self.set_by_the_play() if re.search(rf"(?m)^[^#\n]*\b{name}\b", text))
+
+    def test_no_shared_file_and_no_host_vars_set_them(self):
+        self.assertEqual({f"relay_agent_vnet_dns_{name}" for name in
+                          ("state", "vnets", "interface", "cidr", "gateway", "range", "vmids")}, self.set_by_the_play())
+        files = [*(ROOT / "ansible/group_vars").glob("*.yml"), *(ROOT / "ansible/host_vars").glob("*.yml"), agent_pins.INVENTORY]
+        self.assertGreater(len(files), 4)
+        for path in files:
+            self.assertEqual([], self.typed(path.read_text(encoding="utf-8")), path.name)
+
+    def test_what_the_runbook_tells_the_owner_to_set_may_be_set(self):
+        shown = re.search(r"(?m)^ *# (relay_agent_vnet_dns_\w+: \S+)", RUNBOOK.read_text(encoding="utf-8"))[1]
+        self.assertEqual("relay_agent_vnet_dns_unattended_mode: host-policy", shown)
+        self.assertEqual([], self.typed(f"---\n{shown}\n"))
+        for name in sorted(self.set_by_the_play()):
+            self.assertEqual([name], self.typed(f"---\n{shown}\n{name}: x\n"), name)
+
+    def test_another_way_of_updates_and_another_version_give_a_notice_first(self):
+        """The wrapper compares these inputs with those of the last applied release."""
+        inputs = next(task["ansible.builtin.set_fact"]["relay_agent_host_network_inputs"] for task in self.play["pre_tasks"]
+                      if "relay_agent_host_network_inputs" in task.get("ansible.builtin.set_fact", {}))
+        for name in ("unattended_mode", "version"):
+            self.assertEqual(f"{{{{ relay_agent_vnet_dns_{name} | default('') }}}}", inputs[f"dns_{name}"])
+
+    def test_no_dhcp_without_the_outer_table(self):
+        checked = next(t for t in self.play["pre_tasks"] if t["name"] == "Check what this host wants")
+        self.assertIn("relay_agent_host_want.vnet_dns != 'present' or relay_agent_host_want.outer_filter == 'present'",
+                      checked["ansible.builtin.assert"]["that"])
+        order = [task["ansible.builtin.import_role"]["name"] for task in self.play["tasks"] if "ansible.builtin.import_role" in task]
+        self.assertLess(order.index("relay_agent_outer_filter"), order.index("relay_agent_vnet_dns"))
+        self.assertLess(order.index("relay_agent_sdn_guard"), order.index("relay_agent_vnet_dns"))
+
+
 # What apt 3.0.4 of Debian 13 answers to `apt-get install --simulate -y --no-install-recommends`, without its lists of names. The
 # host has t-lib 1.0 and t-other 1.0, and where a version is asked for also dnsmasq-base 2.91-1+deb13u1.
 APT = {
@@ -1255,6 +1318,8 @@ class Role(unittest.TestCase):
         justfile = (ROOT / "justfile").read_text(encoding="utf-8")
         self.assertNotRegex(justfile, r"(?m)^relay-agent-vnet-dns\b[^\n]*:")
         self.assertNotIn("--tags relay_agent_vnet_dns", justfile)
+        host_play = (ROOT / "ansible/relay-agent-host.yml").read_text(encoding="utf-8")
+        self.assertIn("name: relay_agent_vnet_dns\n", host_play)
 
     def test_the_runbook_has_the_sections_an_apply_needs(self):
         text = RUNBOOK.read_text(encoding="utf-8")

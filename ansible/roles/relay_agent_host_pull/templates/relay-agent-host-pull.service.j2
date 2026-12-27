@@ -1,0 +1,25 @@
+# Managed by ansible (role: relay_agent_host_pull). docs/runbooks/relay-agent-host-pull.md (ailab).
+#
+# This host converges itself: fetch the newest SIGNED release tag of ailab from the public mirror, verify it
+# against /etc/relay-agent-host/release.pub, and run ansible/relay-agent-host.yml with a local connection.
+# Nothing reaches into this host, and no credential of it exists anywhere else.
+#
+# No sandboxing on purpose: the run installs packages, loads an nftables table and writes units. It is root on
+# the hypervisor by design, and what it runs is only what the pinned key signed.
+[Unit]
+Description=Converge this Proxmox host from a signed release tag (relay-agent host tier)
+Documentation=https://git.chifor.me/cchifor/ailab/src/branch/main/docs/runbooks/relay-agent-host-pull.md
+Wants=network-online.target
+After=network-online.target pve-cluster.service
+ConditionPathExists=/etc/relay-agent-host/release.pub
+
+[Service]
+Type=oneshot
+ExecStart={{ relay_agent_host_pull_tool_path }} run
+User=root
+Nice=10
+# A network change is two converges and a health check under a ten-minute dead-man timer.
+TimeoutStartSec=3600
+SyslogIdentifier=relay-agent-host-pull
+StandardOutput=journal
+StandardError=journal

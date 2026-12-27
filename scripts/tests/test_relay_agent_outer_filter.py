@@ -573,6 +573,11 @@ class Verify(unittest.TestCase):
             self.refused(TEXT.replace(rof.CT_RULE, other), "only the agent VMs' firewall bridges get a zone")
             self.refused(TEXT.replace(rof.CT_RULE, f"{rof.CT_RULE}\n\t\t{other}"), "only the agent VMs' firewall bridges")
 
+    def test_proxmox_writes_neither_because_snat_is_off_in_the_sdn_module(self):
+        guard = (ROOT / "kubernetes/infra/relay-agent-sdn/guard.tf").read_text(encoding="utf-8")
+        self.assertRegex(guard, r"(?m)^    snat          = false$")
+        self.assertIn("snat = local.fixed.snat", (ROOT / "kubernetes/infra/relay-agent-sdn/main.tf").read_text(encoding="utf-8"))
+
     def test_a_rate_limit_never_shares_a_rule_with_a_verdict(self):
         for prefix in (rof.DROP_PREFIX, rof.REGISTRY_PREFIX):
             log = f'log prefix "{prefix}" level info\n\t\t'
@@ -2297,6 +2302,14 @@ class RuleSets(unittest.TestCase):
         self.assertIn("(9100-9101, 9300)", text)
         self.assertIn("/var/lib/relay-agent-bootstrap/before/", text)
 
+    def test_the_bootstrap_records_what_the_document_says_it_records(self):
+        bootstrap = (ROOT / "scripts/relay-agent-owner-bootstrap.sh").read_text(encoding="utf-8")
+        text = rof.render_files(MODEL)[rof.RULE_SETS]
+        for name in ("nft-ruleset.txt", "iptables-save.txt", "ip6tables-save.txt", "forwarding.txt", "address.json", "route.json"):
+            self.assertIn(f"`{name}`", text)
+            self.assertIn(f"$dir/{name}", bootstrap)
+
+
 class Role(unittest.TestCase):
     PREFIX = "relay_agent_outer_filter_"
 
@@ -2350,6 +2363,24 @@ class Role(unittest.TestCase):
                           "generated/relay-agent-outer.sha256", "relay-agent-outer-filter-watch.service",
                           "relay-agent-outer-filter-watch.timer", "relay-agent-outer-filter.py",
                           "relay-agent-outer-filter.service"], sources)
+
+    def test_no_vm_may_ask_for_a_drill_unless_the_hosts_own_vars_say_so(self):
+        self.assertEqual("", self.defaults["relay_agent_outer_filter_drill_vmid"])
+        play = (ROOT / "ansible/relay-agent-host.yml").read_text(encoding="utf-8")
+        self.assertIn('outer_drill: "{{ relay_agent_host_outer_drill | default(false) | bool }}"', play)
+        self.assertIn("{{ relay_agent_host_test_vmid if relay_agent_host_want.outer_drill else '' }}", play)
+        self.assertIn("not (relay_agent_host_want.outer_drill | bool) or relay_agent_host_want.outer_filter == 'present'", play)
+        # The run is the one R0 has, from the same file, and typed nowhere else.
+        self.assertEqual("", self.defaults["relay_agent_outer_filter_drill_run"])
+        self.assertIn("| from_yaml).runs.probe }}", play)
+        self.assertEqual(2, play.count("""_run: "{{ relay_agent_host_drill_run if relay_agent_host_want.outer_drill else '' }}\""""))
+        probe = yaml.safe_load((ROOT / "kubernetes/infra/relay-agent-identity/site.yaml").read_text(encoding="utf-8"))["runs"]["probe"]
+        self.assertRegex(probe, f"^{tool.DRILL_RUN}$")
+        # It is a change of the host's network, with its notice.
+        self.assertIn('outer_drill: "{{ relay_agent_host_want.outer_drill }}"', play.split("relay_agent_host_network_inputs:")[1])
+        for node in ("ai-node1", "ai-node2", "ai-node3"):
+            values = yaml.safe_load((ROOT / f"ansible/host_vars/{node}.yml").read_text(encoding="utf-8"))
+            self.assertIsNone(self.drill_problem(node, values), node)
 
     @staticmethod
     def drill_problem(node, values):
@@ -2639,6 +2670,8 @@ class Role(unittest.TestCase):
         justfile = (ROOT / "justfile").read_text(encoding="utf-8")
         self.assertNotRegex(justfile, r"(?m)^relay-agent-outer-filter\b[^\n]*:")
         self.assertNotIn("--tags relay_agent_outer_filter", justfile)
+        host_play = (ROOT / "ansible/relay-agent-host.yml").read_text(encoding="utf-8")
+        self.assertIn("name: relay_agent_outer_filter\n", host_play)
 
     def test_the_runbook_has_the_sections_an_apply_needs(self):
         text = RUNBOOK.read_text(encoding="utf-8")
