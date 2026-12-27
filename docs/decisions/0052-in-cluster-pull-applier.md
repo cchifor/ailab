@@ -76,8 +76,10 @@ Job, not another operator: the modules, the encrypted states and the approval co
    - Here `watchAllNamespaces: false`, `allowCrossNamespaceRefs: false` and `rbac.create: false`. Three hand-written
      Roles replace the chart's three ClusterRoles, and there is no ClusterRole or ClusterRoleBinding.
    - **The controller and the module code live in different namespaces**, `tofu-controller` and
-     `tofu-controller-proof`. The controller may approve a plan (it may patch the Terraform object); the runner, which
-     runs module code, must not. In one namespace a Role cannot keep them apart: `create` on Secrets cannot be tied to a
+     `tofu-controller-proof`. The controller's Role lets it patch the Terraform object, for its finalizer; the runner, which
+     runs module code, must not. (The rule of condition 7 below refuses the controller a change of the spec, so it cannot
+     approve a plan either. The two namespaces stay as the second line.)
+     In one namespace a Role cannot keep them apart: `create` on Secrets cannot be tied to a
      name, and whoever has it can have Kubernetes write a token for any ServiceAccount of that namespace into a Secret.
      The chart has no value for the watched namespace, so the HelmRelease patches `RUNTIME_NAMESPACE`.
    - **The runner writes one workspace, by name:** `update` on its state Secret, `delete` on its plan, `get` and

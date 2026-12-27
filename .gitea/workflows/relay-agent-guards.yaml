@@ -1,4 +1,4 @@
-# DRAFT (relay VM-per-agent provider, relay issue 1051). This workflow has never run on the forge.
+# Relay VM-per-agent provider, relay issue 1051.
 #
 # Asks a real Kubernetes API server whether the admission guards of the Relay agent VM applier admit the committed trees
 # and refuse what they are there for (scripts/relay_agent_guards_measure.py lists the cases). A unit test can read the

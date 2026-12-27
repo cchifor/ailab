@@ -130,6 +130,9 @@ EOF
 - `MAY_GENERATE=no` in `tofu-controller-proof/openbao-provision-job.yaml`. It stays `no` from here on: a state that
   counts now exists under this passphrase. The tests refuse any later `yes`.
 
+**Never move the pin and approve its plan in the same change.** The id of a plan is known from the pin alone, so the controller would
+plan and apply in one pass, and nobody would have read that plan. The admission rule does not ask whether a plan waits.
+
 **6. Check the apply.** Run the first and the third command of step 4 again. `pending` is `null`, `applied` is the id,
 `revision` names the pin and `outputs` is `["proof"]`. The state has `serial` 2, still encrypted and not readable.
 
@@ -193,6 +196,10 @@ the kubelet's place, and the source artifact and the passphrase Secret were made
 - A certificate rotation was forced: the controller creates a new mTLS Secret and deletes the old one. It never updates one.
 - As the runner, every other write was refused: token Secrets, other names, the passphrase, the Terraform object, pods.
 
+That run had one admission rule, `admission.yaml`. `approval.yaml` came later. On 2026-12-27 the same controller image ran against
+such an API server with that rule in it: it wrote its finalizer and its status, and none of its writes was refused. It made no
+plan there.
+
 **Not proven yet:** the network policies, the chart and images through zot, delivery of the passphrase by OpenBao and
-External Secrets, the source through Flux, and the approval by commit. The first run of the steps above is the proof of
-those.
+External Secrets, the source through Flux, the approval by commit, and the real controller on the cluster under the rule of
+`approval.yaml`, with a plan and an apply. The first run of the steps above is the proof of those.
