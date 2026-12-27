@@ -130,6 +130,16 @@ EOF
 - `MAY_GENERATE=no` in `tofu-controller-proof/openbao-provision-job.yaml`. It stays `no` from here on: a state that
   counts now exists under this passphrase. The tests refuse any later `yes`.
 
+**Why both together:** the apply makes the first state that counts. Up to there `yes` is right, because the only state is the empty one
+of step 4 and a passphrase that is lost may be made anew. From there on `no` is right. A `no` that came earlier would be for good as
+well, and a vault that loses the document before the apply would leave the proof without a passphrase.
+
+**If the vault loses the document between step 3 and this step,** do not approve. The next run of the Job, at most a day later, makes a
+new passphrase, and External Secrets brings it within the hour. The empty state of step 4 is still encrypted with the old one, so the
+next plan says "decryption failed". This once the state may go, and only while the commands of step 4 say `applied` `null` and `serial`
+1: the operator deletes the Secrets `tfstate-default-noop-proof` and `tfplan-default-noop-proof`, the next plan makes them anew, and step
+4 begins again. This case has not been tried.
+
 **That change brings these two values and nothing else, and nothing else changes while the approval stands:** not the pin, and no other
 field of the object's spec, `path`, `destroy`, `vars` or `runnerPodTemplate` for example. The id of a plan is known from the pin alone,
 so the controller would plan such a change and apply it in one pass, and nobody would have read that plan. The admission rule does not
@@ -138,8 +148,9 @@ ask for this, so the reviewer does. Such a change waits until step 7 is merged. 
 **6. Check the apply.** Run the first and the third command of step 4 again. `pending` is `null`, `applied` is the id,
 `revision` names the pin and `outputs` is `["proof"]`. The state has `serial` 2, still encrypted and not readable.
 
-**7. Close the approval (a reviewed pull request).** Set `approvePlan` back to `""`, and only that: do not revert the
-commit of step 5, which would open the passphrase's generation again (the tests refuse it). The id stays the same while
+**7. Close the approval (a reviewed pull request, on the day of step 5).** Set `approvePlan` back to `""`, and only that: do not revert the
+commit of step 5, which would open the passphrase's generation again (the tests refuse it). The next reviewed change of that day may
+carry this line. If it is late, the line goes alone, the same evening. The id stays the same while
 the pin does, so an approval left in place would approve the next plan too. The object then reports `Ready=True` with
 reason `TerraformPlannedNoChanges`: that is the no-op plan. The later hourly checks report `NoDrift`.
 
@@ -153,7 +164,7 @@ reason `TerraformPlannedNoChanges`: that is the no-op plan. The later hourly che
 | Timeout fetching the artifact | The `allow-tofu-controller-artifacts` policy in `flux-system` |
 | No runner pod, Secret not found | External Secrets has not delivered the passphrase: check the provision Job, then the ExternalSecret |
 | GitRepository not Ready | The pin is unset, or not a commit of `main` |
-| "decryption failed" | The passphrase changed. Restore the old value (`openbao-recovery.md`). Never delete the state to get past it |
+| "decryption failed" | The passphrase changed. Restore the old value (`openbao-recovery.md`). Never delete the state to get past it; the one exception is before the first apply (step 5) |
 
 ## Stop it
 
