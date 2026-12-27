@@ -32,6 +32,36 @@ def reject_duplicate_keys(pairs):
     return dict(pairs)
 
 
+def _path_matches(path, pattern):
+    """A matchFileNames glob against a repo path (Renovate uses minimatch; full_match is the closest stdlib)."""
+    pure = pathlib.PurePosixPath(path)
+    if hasattr(pure, 'full_match'):
+        return pure.full_match(pattern)
+    return fnmatch.fnmatch(path, pattern)  # older Pythons: '*' also crosses '/', which only widens the match
+
+
+def _name_matches(package, pattern):
+    """A matchPackageNames entry: '/regex/', a glob, or an exact name."""
+    if len(pattern) > 1 and pattern.startswith('/') and pattern.endswith('/'):
+        return re.search(pattern[1:-1], package) is not None
+    if any(c in pattern for c in '*?['):
+        return fnmatch.fnmatchcase(package, pattern)
+    return package == pattern
+
+
+def could_apply(rule, path, package=None):
+    """Whether a packageRule can apply to `path` (and `package`, when given), judged by its file and package
+    matchers only. Any other matcher (managers, update types, ...) can only narrow a rule, so a rule kept here
+    is one that might apply."""
+    files = rule.get('matchFileNames')
+    if files and not any(_path_matches(path, f) for f in files):
+        return False
+    names = rule.get('matchPackageNames')
+    if package is not None and names and not any(_name_matches(package, n) for n in names):
+        return False
+    return True
+
+
 class GlobalConfigTest(unittest.TestCase):
     def test_single_host_rules_key(self):
         # A JS object literal keeps only the LAST of two equal keys, so a second `hostRules:` would
@@ -154,8 +184,10 @@ class RepoConfigTest(unittest.TestCase):
             rule = rules[holds[0]]
             self.assertEqual(set(rule), {'description', 'matchFileNames', 'matchPackageNames', 'enabled'}, path)
             self.assertIs(rule['enabled'], False, path)
-            # Later packageRules win: none after the hold may turn updates back on.
-            self.assertEqual([r for r in rules[holds[0] + 1:] if r.get('enabled') is True], [], path)
+            self.assertTrue(could_apply(rule, path, package), path)
+            # Later packageRules win: no later rule that can apply to this file and package may turn updates back on.
+            self.assertEqual([r.get('description', '')[:80] for r in rules[holds[0] + 1:]
+                              if r.get('enabled') is True and could_apply(r, path, package)], [], path)
 
     def test_vendored_agent_sandbox_tree_is_never_edited(self):
         # ADR 0050 (Upgrades) moves an agent-sandbox release only by re-vendoring its manifest and updating the sha256
@@ -167,12 +199,34 @@ class RepoConfigTest(unittest.TestCase):
         self.assertEqual(len(holds), 1)
         rule = rules[holds[0]]
         self.assertEqual(rule, {'description': rule['description'], 'matchFileNames': [tree], 'enabled': False})
-        self.assertEqual([r for r in rules[holds[0] + 1:] if r.get('enabled') is True], [])
         # The pattern covers the vendored manifest whose image line Renovate edited.
         directory = REPO / tree[:-len('/**')]
         manifests = sorted(p.name for p in directory.glob('sandbox-v*.yaml'))
         self.assertEqual(len(manifests), 1, manifests)
         self.assertIn('/agent-sandbox-controller:v', (directory / manifests[0]).read_text(encoding='utf-8'))
+        # Every file of the tree is held, and later packageRules win: no later rule that can apply to one of them
+        # (any package) may turn updates back on.
+        files = sorted(p.relative_to(REPO).as_posix() for p in directory.iterdir() if p.is_file())
+        self.assertIn(directory.relative_to(REPO).as_posix() + '/' + manifests[0], files)
+        for path in files:
+            self.assertTrue(could_apply(rule, path), path)
+            self.assertEqual([r.get('description', '')[:80] for r in rules[holds[0] + 1:]
+                              if r.get('enabled') is True and could_apply(r, path)], [], path)
+
+    def test_could_apply_reads_file_and_package_matchers(self):
+        # The precedence checks above are only as good as this filter: it must keep a rule that names the path or
+        # the package by glob, regex or exact name, and drop one scoped elsewhere.
+        path = 'kubernetes/apps/infrastructure/agent-sandbox/sandbox-v1.0.7.yaml'
+        package = 'mirror.gcr.io/library/python'
+        self.assertTrue(could_apply({'enabled': True}, path, package))
+        self.assertTrue(could_apply({'matchFileNames': ['kubernetes/apps/infrastructure/**']}, path))
+        self.assertTrue(could_apply({'matchFileNames': [path], 'matchPackageNames': ['/^mirror\\.gcr\\.io\\//']},
+                                    path, package))
+        self.assertTrue(could_apply({'matchPackageNames': ['mirror.gcr.io/**']}, path, package))
+        self.assertTrue(could_apply({'matchPackageNames': [package]}, path, package))
+        self.assertFalse(could_apply({'matchFileNames': ['kubernetes/apps/apps/relay/**']}, path))
+        self.assertFalse(could_apply({'matchPackageNames': ['docker.io/library/node']}, path, package))
+        self.assertFalse(could_apply({'matchPackageNames': ['/^ghcr\\.io\\//']}, path, package))
 
 
 class ProxmoxProviderGroupTest(unittest.TestCase):
