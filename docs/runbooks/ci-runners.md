@@ -12,6 +12,70 @@ See ADR 0013. IaC: `kubernetes/infra/runners/` (VMs) + `ansible/roles/github_run
 | Registration | Ephemeral, GitHub App auth → `ephem-<host>-<epoch>-<8hex>`, one job per cycle |
 | Toolchain | Docker CE + Compose v2.31.0 + Buildx, uv, k6, Node 20, plus the system packages jobs expect (`github_runner_ci_job_packages`: Playwright's browser libraries for jobs that run Playwright on the host, build-essential, postgresql-client, ffmpeg, …) |
 
+## Naming, pools and monitoring
+
+*(2026-12-27. The rest of this runbook predates it in places; where they differ, this section wins.)*
+
+**Two pools, two names.** Every Gitea Actions runner of the estate belongs to one of them:
+
+| | `ci-runner` pool | `cloud-ci` pool |
+|---|---|---|
+| Members | `ci-runner-N`, 24/7 | `cloud-ci-N`, opportunistic: offline at night by design (ADR 0032) |
+| Where | ai-node1..3 (this cluster) | cloud1..3 (the cloudlab cluster) |
+| VMs (OpenTofu) | `kubernetes/infra/runners/` (`tofu -chdir=kubernetes/infra/runners plan/apply`) | `../cloudlab/kubernetes/infra/ci-runners/` (cloudlab `just ci-runners-plan/apply`) |
+| Configure + register (Ansible) | `just runners` (base toolchain), then `just gitea-runners` | `just cloud-ci` (`just cloud-runners` is its old name, kept as an alias) |
+| Inventory group | `github_runners` + `gitea_runners` | `cloud_gitea_runners` |
+| Prometheus scrape job | `ci-runner-node` (`ci-runners-node.yaml`) | `ci-runner-cloud` (`ci-runners-cloud.yaml`) |
+| Alerts | `CIRunner*` (`ci-runners-rules.yaml`) | `CloudCIRunner*` (`ci-runners-cloud-rules.yaml`, gated on the cloud host being up) |
+| Both pools | Gitea-side status: `ci-runners-gitea-rules.yaml`. Dashboards: "AI Lab Fleet", row "CI Runners", and "CI Runners" (every runner, its Gitea status, the queue) | |
+| vmid | 4100 + N | 6100 + N |
+
+**One name per runner, everywhere.** A runner's name is `<pool>-<N>` and it is the same string as:
+the Proxmox VM name, the guest hostname, the Ansible inventory host, the Gitea runner name
+(`gitea_runner_name` defaults to `inventory_hostname`), the `hostname:` of its address in the scrape
+Endpoints (copied into the Prometheus label `nodename`), and so the Grafana legend and every alert.
+The alert rules join Gitea's view to the VM's on that name, so a mismatch is not cosmetic:
+`CIRunnerTargetNameMismatch` fires when a host reports another name than its Endpoints entry declares,
+`CIRunnerTargetUnnamed` when an address has no `hostname:`. A number is never reused: `ci-runner-7` and
+`-8` are retired, `ci-runner-10` and `cloud-ci-9` are being retired (owner, 2026-12-27), and a rebuilt
+runner keeps its name (a Gitea rename means a new registration).
+
+**`cloud-ci`, not "cloud runners".** The pool and its members are `cloud-ci`. The recipe that configures
+them is `just cloud-ci` / `just ping-cloud-ci`; the old `cloud-runners` names remain as aliases. These
+keep their names on purpose, because renaming them buys nothing and costs state or history:
+cloudlab's module directory `kubernetes/infra/ci-runners` and its `ci-runners-*` recipes (the module's
+local state lives in that directory, and on cloudlab these are its only runners), the tofu `for_each`
+keys (a key change is a destroy and re-create of the VM), the Gitea registrations (a rename is a new
+runner id, which breaks the rerun watchdog's loss correlation), the inventory group `cloud_gitea_runners`
+and the playbook `ansible/cloud-runners.yml` (internal; the recipe is the entry point), and the
+Prometheus job `ci-runner-cloud` (a new job name splits every series' history).
+
+**Adding a runner** (either pool), in one change where the repo allows:
+1. Allocate the address in `docs/network-plan.md`; add the VM to its tofu map under its name; apply.
+2. Add it to the inventory group under the same name; converge (`just gitea-runners` or `just cloud-ci -l <name>`).
+3. Add its address with `hostname: <name>` to `ci-runners-node.yaml` or `ci-runners-cloud.yaml`. Skipping
+   this leaves a runner that takes jobs with no node alerts and no panel: `CIRunnerUnmonitored` fires
+   after 30 minutes.
+
+**Taking a runner out.** Retire: destroy the VM, remove its address, and delete its Gitea registration
+(otherwise `CIRunnerOrphanRegistration`). Quarantine (out for now, coming back): stop the VM with
+`started = false`, remove the address, keep the registration, and add the runner with its reason to
+`ci_runner:quarantined` in `ci-runners-gitea-rules.yaml`. Today: **`cloud-ci-9`**, out since 2026-11-17
+with bad RAM on cloud2 (ailab#1824, cloudlab#69) and now being retired; its entry goes in the change that
+deletes its Gitea registration. `CIRunnerQuarantinedOnline` fires if a quarantined runner polls Gitea again.
+
+**Stale-runner alerts** (`ci-runners-gitea-rules.yaml`, from Gitea's view, published by ci-rerun-watchdog,
+the one service whose token may list org runners): `CIRunnerOfflineInGitea` (VM up, daemon not polling),
+`CIRunnerNotRegisteredInGitea`, `CIRunnerUnmonitored`, `CIRunnerIdleWhileJobsQueued` (polls but takes
+no work), `CIRunnerJobStuck` (one job past the 4h30m cap), `CIRunnerPausedWhileJobsQueued`,
+`CIRunnerDuplicateRegistration`, `CIRunnerOrphanRegistration`, `CIRunnerQuarantinedOnline`,
+`CIJobsQueuedNoRunnerCanTake`, `CIRunnerPoolDown` (critical: jobs wait and no runner is online), and
+`CIRunnerStatusStale` / `CIRunnerStatusMissing` for the input itself. None fires on a planned OFF of the
+cloud pool, and none reads a clock: they key on what is up, so they stay right whether or not
+cloud-power's Auto OFF is enabled (it has been disabled since 2026-12-21). The file's header says why,
+rule by rule. A cloudlab host under ADR 0032's 30 GiB MemAvailable floor is `CloudHostMemoryUnderFloor`
+(`ci-runners-cloud-rules.yaml`).
+
 ## 1. Create the GitHub App (one-time)
 1. GitHub → Settings → Developer settings → **GitHub Apps → New GitHub App**. Name it (e.g.
    `ailab-ci-runners`). Webhook: **uncheck Active**. Permissions → **Repository**:
