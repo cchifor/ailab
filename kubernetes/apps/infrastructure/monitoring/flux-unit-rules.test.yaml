@@ -139,6 +139,26 @@ tests:
         eval_time: 44m
         exp_samples: []
 
+  # kube-state-metrics restarts at minute 20 and is back at 22: the alert comes at 52 and not at 30. Accepted, see the rule.
+  - name: a gap in the series before the alert fires begins the 30 minutes again
+    interval: 1m
+    input_series:
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="databases",namespace="monitoring",instance="10.244.0.1:8080",ready="False"}
+        values: 1x19 stale
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="databases",namespace="monitoring",instance="10.244.0.2:8080",ready="False"}
+        values: _x22 1x40
+    promql_expr_test:
+      - expr: ALERTS{alertname="FluxUnitNotReady"}
+        eval_time: 51m
+        exp_samples:
+          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="pending",severity="warning",customresource_kind="Kustomization",exported_namespace="flux-system",name="databases"}
+            value: 1
+      - expr: ALERTS{alertname="FluxUnitNotReady"}
+        eval_time: 52m
+        exp_samples:
+          - labels: ALERTS{alertname="FluxUnitNotReady",alertstate="firing",severity="warning",customresource_kind="Kustomization",exported_namespace="flux-system",name="databases"}
+            value: 1
+
   # kube-state-metrics restarts at minute 35 and is back at 38. The unit gets Ready at 50.
   - name: a gap in the series does not end a firing alert, and Ready ends it ten minutes later
     interval: 1m
