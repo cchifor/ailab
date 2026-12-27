@@ -739,6 +739,15 @@ every evening.
 unit); `gitea_runner` runs unmodified with `gitea_runner_cleanup_peer_services: "none"` (the sentinel
 for "no co-located runner" — an empty string falls back to the GitHub unit).
 
+**A role change reaches this pool only through `just cloud-runners`.** `just gitea-runners` converges
+the on-prem pool alone, so a change to `roles/gitea_runner` is half deployed until the cloud converge
+runs as well (a runner asleep at that converge needs `just cloud-runners -l cloud-ci-N` later). On
+2026-12-26, cloud-ci-1..15 still ran the `gitea-runner-cleanup.sh` of 2026-12-14, without the drain
+under pressure of 2026-12-21 (Troubleshooting): with back-to-back jobs and no gap, cloud-ci-8 reached
+98% and cloud-ci-5 93%, while the on-prem pool drained and swept. To see what a runner runs, compare
+`sha256sum /usr/local/bin/gitea-runner-cleanup.sh` on it with
+`ansible/roles/gitea_runner/files/gitea-runner-cleanup.sh` at main.
+
 **The Homepage OFF button drains at the forge first (ADR 0032 amendment 2026-09-28).** Confirming
 OFF on home.chifor.me pauses every enabled `cloud-ci-*` runner in Gitea (`disabled: true` — it
 finishes its current job and gets no new one), waits until no cloud runner has a job in flight, and

@@ -1,0 +1,43 @@
+# What the Jobs of the move may reach. The namespace has no default deny, so each kind of Job has a policy of its own.
+# The server's side is in apps/apps/specpulse/pg-networkpolicies.yaml: it admits the label `specpulse-move` to 5432.
+#
+# The Jobs that talk to the database: DNS and the server's pods. No ingress.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: specpulse-move
+  namespace: specpulse
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: specpulse-move
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - to:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: specpulse-pg
+      ports:
+        - { protocol: TCP, port: 5432 }
+---
+# The Job that only reads the volume (the tidying): nothing at all.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: specpulse-move-files
+  namespace: specpulse
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: specpulse-move-files
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress: []

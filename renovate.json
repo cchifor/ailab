@@ -169,6 +169,12 @@
       "enabled": false
     },
     {
+      "description": "Never update the image of the Job that makes the forge's merge key (kubernetes/apps/apps/gitea/merge-key/merge-key.yaml), neither tag nor digest. It is the forge's own image, and Renovate does not track the tag of the gitea HelmRelease, so its PR would move the Job alone: a new tag fails scripts/tests/test_gitea_merge_key.py, and a new digest under the same tag would pass and run another build than the forge. Move it by hand in the PR that upgrades Gitea (docs/runbooks/gitea-upgrade.md). Pinned by scripts/tests/test_gitea_merge_key.py.",
+      "matchFileNames": ["kubernetes/apps/apps/gitea/merge-key/merge-key.yaml"],
+      "matchPackageNames": ["docker.gitea.com/gitea"],
+      "enabled": false
+    },
+    {
       "description": "Never update the S2S Phase 4 probe Job's python image (kubernetes/apps/infrastructure/s2s-phase4-probe/job.yaml), neither its tag nor its digest. It is a qualification probe, digest-pinned so that its weekly TTL re-run keeps the interpreter it was validated under, and its comment says every re-pin is deliberate. Without this rule each routine python bump for the other workloads reached it: the 3.14-slim digest refresh #1176 (opened 2026-10-09, flagged by reviewer-claude, merged 2026-10-10), the 3.15 bump #1298 (2026-10-13, probe hunk reverted by hand before merge) and #1354 (2026-10-17, the probe alone: manifests CI red and both reviewers blocking). Scoped to this one file, so every other mirror.gcr.io/library/python reference keeps its normal updates. scripts/s2s/test_phase4_job.py pins this rule (test_renovate_never_repins_the_image) next to the 3.14-slim tag (test_job_shape). A re-pin is a hand edit that re-runs those tests under the new image in the same PR.",
       "matchFileNames": ["kubernetes/apps/infrastructure/s2s-phase4-probe/job.yaml"],
       "matchPackageNames": ["mirror.gcr.io/library/python"],

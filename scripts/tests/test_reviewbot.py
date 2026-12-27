@@ -2942,6 +2942,18 @@ class AllowlistDefaultsTest(unittest.TestCase):
             encoding="utf-8")
         self.assertEqual(self._strict_yaml(text)["pr_reviewer_pin_authors"], [])
 
+    def test_dsh_is_no_merge_author_and_stays_unattended(self):
+        """dsh is replaced (ADR 0025). The list of unattended authors only holds a change back, so dsh leaves it last:
+        when it is retired. The behavioural tests pass their own lists here too, so only this goes red when a later
+        change or a wrong merge puts it back among the merge authors, or takes it out of the other list too early."""
+        text = (ROOT / "ansible" / "roles" / "pr_reviewer" / "defaults" / "main.yml").read_text(
+            encoding="utf-8")
+        shipped = self._strict_yaml(text)
+        authors = {key: value for key, value in shipped.items() if "_authors" in key}
+        self.assertEqual(authors.pop("pr_reviewer_unattended_authors"), ["dsh"])
+        self.assertLessEqual({"pr_reviewer_merge_authors", "pr_reviewer_merge_authors_by_repo"}, set(authors))
+        self.assertEqual([key for key, value in authors.items() if '"dsh"' in json.dumps(value).lower()], [])
+
     def test_every_live_slot_login_is_a_merge_author(self):
         """dev_worker_gitea_users is held to the live slot list by check-slot-enumerations.py;
         this holds the merge allowlist to IT, so a new slot cannot go live with PRs that never
@@ -9007,6 +9019,18 @@ class OwnerApprovalPathsTest(unittest.TestCase):
         self.assertEqual([], self._ungated_applier_files(ROOT))
         self.assertEqual([], self._applier_entries_that_name_nothing(ROOT))
 
+    def test_the_key_that_signs_the_forges_merges_is_owner_only(self):
+        ailab = self._use_the_shipped_ailab_list()
+        paths = ("kubernetes/apps/apps/gitea/gitea.yaml", "kubernetes/apps/apps/gitea/merge-key/",
+                 "kubernetes/apps/clusters/ai/gitea-merge-key.yaml", "scripts/owner-ops/ailab-merge-styles.json",
+                 "scripts/owner-ops/ailab-merge-styles.ops")
+        self.assertEqual([], [p for p in paths if p not in ailab])
+        files = [p for p in paths if not p.endswith("/")] + [
+            f.relative_to(ROOT).as_posix() for f in (ROOT / "kubernetes/apps/apps/gitea/merge-key").iterdir()]
+        self.assertEqual([], [p for p in files if not (ROOT / p).is_file()])
+        self.diff = b"".join(self._section(p) for p in (*sorted(files), "kubernetes/apps/apps/gitea/namespace.yaml"))
+        self.assertEqual(sorted(files), sorted(self.m.owner_approval_paths("o/r", 7, self.head)))
+
     def test_an_applier_file_no_entry_covers_is_found_anywhere_but_in_docs(self):
         self._use_the_shipped_ailab_list()
         ungated = [".gitea/workflows/tofu-controller.yaml", "ansible/roles/tofu_controller/tasks/main.yml",
@@ -9216,8 +9240,8 @@ class MergeAuthorTransitionTest(unittest.TestCase):
     Eligibility keys on the PR AUTHOR, which never changes: a PR the shared dev-worker-bot opened
     stays dev-worker-bot's after its slot is cut over and dev-worker-N-bot pushes to it. So the
     legacy login stays listed until no open PR is authored by it, and only the retirement case
-    below drops it. merge_authors_by_repo is ADDITIVE in this bot (o/r carries an override, as
-    cchifor/ailab does): an override never hides a global author."""
+    below drops it. merge_authors_by_repo is ADDITIVE in this bot (o/r carries an override): an
+    override never hides a global author."""
 
     SLOT_BOTS = ["dev-worker-1-bot", "dev-worker-2-bot", "dev-worker-3-bot", "dev-worker-4-bot"]
 

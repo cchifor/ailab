@@ -2,21 +2,23 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 # specpulse (cchifor/specpulse): a private web app at specpulse.chifor.me with its own login (owner decision
 # 2026-11-26: GitOps on ailab, private, native auth, a new Router key on claude-sub-opus, start empty, deploy from main).
-# manifests.yaml is a VERBATIM copy of the specpulse repo's deploy/manifests/manifests.yaml (the chart rendered; it holds
+# manifests.yaml is a VERBATIM copy of the specpulse repo's deploy/manifests/postgresql/manifests.yaml (the chart rendered; it holds
 # no Secret and names no infrastructure). Every cluster-specific value is set HERE, by the image override and the
 # patches below, so an update is: copy the file again, pin the new digest. docs/runbooks/specpulse.md.
 resources:
   - manifests.yaml
   - specpulse-secrets.sops.yaml # SOPS: Fernet key, session secret, Router key (claude-sub-opus), optional GitHub token
   - metrics-mcp.sops.yaml # Only the web container can read the agent credential keyring.
-  # The PostgreSQL instance (application issue #168). Nothing uses it yet: docs/runbooks/specpulse.md, "PostgreSQL instance".
+  # The PostgreSQL instance, which holds the site's data (issue #168): docs/runbooks/specpulse.md, "PostgreSQL instance".
   - pg-role-app.yaml # external-secrets makes the password of the managed role specpulse_app; no SOPS file
   - pg-cluster.yaml
   - pg-networkpolicies.yaml
   - pg-dump-cronjob.yaml
-images:
+components:
+  # The pinned image, shared with the Jobs of the move to PostgreSQL (apps/specpulse-move): SET THE DIGEST THERE.
+  - ../../../components/specpulse-image
   # The publish workflow (cchifor/specpulse .gitea/workflows/publish.yml, workflow_dispatch from main) pushes
-  # specpulse/specpulse:sha-<40 hex>; the digest of that tag is pinned here.
+  # specpulse/specpulse:sha-<40 hex>; the digest of that tag is what the component pins.
   # Data: the 2026-11 backfill cleared and rebuilt the collected data (five as-of runs, done 2026-11-29), and its
   # pre-clear restore points were deleted the same day with the owner's approval, so no pre-backfill data exists to
   # restore. The older compatibility notes below are historical. See the current rollback instructions by the pin.
@@ -299,7 +301,7 @@ images:
   # #177 fixes save confirmations for MCP and page permissions. #175 adds schema checks before
   # a staged restore. Both the new image and #173 use 0034, the same chart and the same keyring.
   # Before rollback to #173, confirm no staged restore, active lease, calls or pending jobs,
-  # and verify backup capacity. Keep the 35Gi PVC. Re-pin #173 through GitOps with Recreate.
+  # and verify backup capacity. Keep the 50Gi PVC. Re-pin #173 through GitOps with Recreate.
   # Do not use #173 for a staged restore. See docs/runbooks/specpulse.md for recovery.
   # Previous #173 (publish 205292, main c89ec2615683a58ac5f8936b8f1ee6b5cecb9b10, includes #171-#174, schema 0034)
   # sha256:a6fa832108e0e5c5cdad6915c86f6dd4291cb665edad762754d99e4599922571
@@ -309,7 +311,7 @@ images:
   # Prefer a forward fix. Never serve schema 0034 with any image older than #173. These images
   # cannot enforce viewer ownership. #169 also predates the Quality fix in #171. Block access,
   # set SPECPULSE_MCP_DISABLED to "1", stop writers and schedulers, check queues and backup space,
-  # and preserve the current state. Keep the 35Gi PVC. Follow docs/runbooks/specpulse.md
+  # and preserve the current state. Keep the 50Gi PVC. Follow docs/runbooks/specpulse.md
   # for isolated recovery from the verified pre-upgrade 0033 copy and key epoch rotation.
   # Previous #169 (publish 204742, main b6c0db62f1342163dc1b2f9c169e845f4dbdffef, schema 0033)
   # sha256:8efb824af49eaab5b0e58e70afe958bbaa5e4ac8b216112dedde1b376f98ee53
@@ -339,7 +341,7 @@ images:
   #   sqlite3 -readonly "$snapshot" 'PRAGMA integrity_check;'   # expect ok
   #   sqlite3 -readonly "$snapshot" '.sha3sum --schema --sha3-256'   # all tables and schema
   # Require "ok" from both integrity checks and matching hashes. Verify room for the next backup.
-  # Absence of a hold marker alone is insufficient. Keep the 35Gi PVC and 600s backup hook.
+  # Absence of a hold marker alone is insufficient. Keep the 50Gi PVC and 600s backup hook.
   # Previous #160 (publish 202559, main bdac4e7e8e83df8a342a8baad80dc661e7a1da8e, schema 0032)
   # sha256:772a212d95ef603fa3feb59dc4163d340ae4155e89bd11b7390a09405de9d97b
   #
@@ -350,7 +352,7 @@ images:
   # After backup, migration and v4 refresh, #158 served health and login (200) on 0032
   # and recalculated v3. Re-upgrade refreshed v4 and retained settings and results.
   # For rollback check idle queues and backup space. Restore only the digest below.
-  # Keep the 35Gi PVC, new table and prior publications. On #158, history clear refuses
+  # Keep the 50Gi PVC, new table and prior publications. On #158, history clear refuses
   # to proceed because quality_defaults is unclassified. Use #160 for that operation.
   # Rollback digest for #158 (main 5c92f028, publish run 202051, schema 0031)
   # sha256:de762dcc9612ca3418e18a43190a1f469d72720b7031f348780e499bce450712
@@ -359,13 +361,13 @@ images:
   # Existing tables and columns are unchanged. The #155 server started on a synthetic 0031 database,
   # passed health and login checks and refreshed the old Quality profile in the rollback rehearsal.
   # Before rollback verify space for the startup backup and wait for the run lease and queues to clear.
-  # Restore only the #155 digest below. Keep the 35Gi PVC and the extra tables.
+  # Restore only the #155 digest below. Keep the 50Gi PVC and the extra tables.
   # Avoid history clearing on the older image. Preserve snapshots for re-upgrade.
   # sha256:16e7e3c084fd3a9c42321992655a01599fd9b3a7a2c197763afb119c91abfcd7 (main 1abd7ac5, publish run 200209)
   #
   # Quality matrix and percentage scores (#155). Schema 0030 and the worker are unchanged.
   # Before rollback verify space for the startup backup and wait for the lease and queues
-  # to clear. Restore only the #154 image pin below. Keep the 35Gi PVC request.
+  # to clear. Restore only the #154 image pin below. Keep the 50Gi PVC request.
   # sha256:6d07f0db96587a8481fed1717eddafdac7a73d49f2aa7066ad889ca7b123a778 (main 4eaa93a9, publish run 200149)
   #
   # Hosted provision worker and Keycloak 26.8.2's kc-admin-api scope (#154), unchanged schema 0030. Hosted code
@@ -639,9 +641,12 @@ images:
   # Previous image (infrastructure #2672, publish run 211253, main a83fc57da59c9ed266e668275ee8f1fbdc64bb6a,
   # includes #224, #229, #230, schema 0038)
   # sha256:dcf9f832799622719c10ba74f1f14e881a7fd15e53fdca89080192a5887d0e7c
-  - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
-    newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:7f34965a45553a05a6e1abd85aec2b6448d4cfcfa2c3b1ed3d8733862be13efc # publish run 212290, main f79aec47c104ff5a23f45bb67f398d5c4275ee60, includes #225, #228, #231 to #233, #239, schema 0038
+  #
+  # The release of the PostgreSQL move (issue #168): the site stays on SQLite with it until the cutover
+  # (docs/runbooks/specpulse-postgresql-cutover.md). The digest is in components/specpulse-image. No migration.
+  # Previous image (publish run 212290, main f79aec47c104ff5a23f45bb67f398d5c4275ee60,
+  # includes #225, #228, #231 to #233, #239, schema 0038)
+  # sha256:7f34965a45553a05a6e1abd85aec2b6448d4cfcfa2c3b1ed3d8733862be13efc
 patches:
   # The private edge overwrites both forwarded headers. Keep the rendered NetworkPolicy
   # selecting the edge namespace AND edge-proxy labels, so only those pods can reach port 8000.
@@ -710,16 +715,18 @@ patches:
                   requests:
                     memory: 1Gi
   # Block storage for the SQLite database: Trident iSCSI, ReadWriteOnce, Retain, honours fsGroup.
-  # Size 35Gi (owner decision 2026-12-20). Leave room for another checked startup or
+  # Size 50Gi since 2026-12-26: 19.6 GiB used and a 7-day peak of 29.9 GiB (87%) from the copies in /data/backups,
+  # and the move to PostgreSQL needs twice the database with its -wal free (8.28 GB for 4.14 GB). A PVC only grows.
+  # Before that 35Gi (owner decision 2026-12-20). Leave room for another checked startup or
   # rollback backup after rotating the retained copies: five until 2026-12-24, three since then (the
-  # retention patch below). Keep this size when reverting an image.
+  # retention patch below). Keep the current size when reverting an image.
   # Before the #154 rollout the DB occupied 3.051 GiB, clones 0.601 GiB and /data/backups
   # 16.141 GiB (14.064 GiB in five rotating copies plus 2.077 GiB in other files).
   # With 3.649 GiB free, one startup copy fits. Rotating out the oldest 2.341 GiB
   # leaves about 2.94 GiB free, 0.111 GiB short of a second copy for rollback.
-  # At 35Gi, allow roughly 30 GiB for seven DB-sized files after filesystem overhead,
-  # clones and other files. At about 4.3 GiB per DB even that space runs out. Recheck
-  # at 3.75 GiB or earlier if other usage grows (docs/runbooks/specpulse.md).
+  # 35Gi gave roughly 30 GiB for seven DB-sized files after filesystem overhead,
+  # clones and other files, and at about 4.3 GiB per DB even that space ran out. At 50Gi
+  # recheck when the DB reaches 5.3 GiB, or earlier if other usage grows (docs/runbooks/specpulse.md).
   # At the previous expansion to 25Gi (2026-12-18), the next checked backup exceeded
   # the remaining free space. Expanding before rollout preserved the existing copies.
   # The database grew to 2.08 GiB with only 1.81 GiB free. Retention worked as configured: five rotating
@@ -737,7 +744,7 @@ patches:
         value: qnap-iscsi
       - op: replace
         path: /spec/resources/requests/storage
-        value: 35Gi
+        value: 50Gi
   # The Router seat: the public origin (pods reach it over the NetworkPolicy's 443 egress; it resolves to Cloudflare
   # public addresses, outside the policy's private-range exclusions). [router] is the Messages seat on claude-sub-opus;
   # [router-chat] (specpulse ADR 0012) is the Chat Completions seat on pool-codex, PROVISIONED for the astra profile
@@ -781,48 +788,84 @@ patches:
       - op: add
         path: /spec/progressDeadlineSeconds
         value: 1800
-  # The Velero pre-backup hook's timeout. The chart renders 120s, which no longer covers the checked copy. On
-  # 2026-12-19 the 2.5 GB database copied in 12 s (02:05:36 -> 02:05:48Z), but `PRAGMA integrity_check` of the copy ran
-  # until 02:09:52Z, about 4.3 minutes in all. Velero gave up at 02:07:36Z ("timed out after 2m0s"), so velero-daily
-  # ended PartiallyFailed and VeleroBackupStale fired (the hook's on-error: Continue still counts as an error). 600s is
-  # about twice the observed time. The check scales with the database size, so revisit at roughly 5 GB. This changes a
-  # pod-template annotation, so applying it restarts the pod (Recreate).
-  - target: { kind: Deployment, name: specpulse }
-    patch: |
-      - op: replace
-        path: /spec/template/metadata/annotations/pre.hook.backup.velero.io~1timeout
-        value: "600s"
-  # Backup retention: the three newest rotating copies, not the chart's five (owner decision 2026-12-24: "keep the most
-  # recent 3 copies"). Three places run backup.sh, and all three must agree: the `backup` init container at each start,
-  # the server container (a hand-run backup), and the Velero pre-backup hook, which runs daily at about 02:13Z.
-  # Each run makes one more rotating copy. At five copies of a 4.14 GB database the 35Gi volume failed the pre-roll
-  # capacity rule (docs/runbooks/specpulse.md) on every roll: the next copy would have left about 6.9 GB free, under
-  # the 8.3 GB that twice the database needs. With three copies, each copy rotates out the oldest. The copies deleted
-  # by hand on the owner's decisions of 2026-12-24 were specpulse-20261223T070737Z, T105916Z and T131955Z.
-  # pre-model-accounts-0027-20261218.db is a separately saved copy that backup.sh never rotates, and it stays.
-  # JSON patches, not a strategic merge: a strategic merge that names the `backup` init container moves it ahead of
-  # `prepare`, which changes the start order. Each `test` op names the entry that its `replace` changes. If a chart or
-  # patch change moves one, the build fails, so a later patch cannot change another variable unnoticed.
-  - target: { kind: Deployment, name: specpulse }
+  # The database (issue #168). The rendering names a synthetic server, roles and Secrets; the real ones are these. Each
+  # `test` names what the `replace` after it changes, so a rendering of another form fails the build.
+  # The certificate of the server is checked against `ca.crt` of specpulse-pg-ca. That Secret also holds the CA's
+  # PRIVATE KEY: the rendering mounts `ca.crt` alone, and test-specpulse-move-render.sh keeps it so.
+  # The roles streaming_replica and cnpg_metrics_exporter are the server operator's own. `migrate` has to be told of every
+  # role that may replicate or read statistics. Kind `server` gives nothing; `connect` lets the metrics exporter connect
+  # to the database, which it would skip in silence, and gives nothing else. apps/specpulse-move has the same list. The dump signs in as the owner, so there is no role of kind `dump`.
+  - target: { kind: NetworkPolicy, name: ^specpulse$ }
     patch: |
       - op: test
-        path: /spec/template/spec/initContainers/1/name
-        value: backup
-      - op: test
-        path: /spec/template/spec/initContainers/1/env/2/name
-        value: SPECPULSE_BACKUP_KEEP
+        path: /spec/egress/2/to/0/podSelector/matchLabels
+        value:
+          app.kubernetes.io/name: postgresql
       - op: replace
-        path: /spec/template/spec/initContainers/1/env/2/value
-        value: "3"
+        path: /spec/egress/2/to/0/podSelector/matchLabels
+        value:
+          cnpg.io/cluster: specpulse-pg
+  - target: { kind: Deployment, name: ^specpulse$ }
+    patch: |
       - op: test
-        path: /spec/template/spec/containers/0/name
-        value: specpulse
+        path: /spec/template/spec/initContainers/1/args
+        value:
+          - migrate
+          - --db
+          - postgresql://POSTGRESQL_HOST_PLACEHOLDER:5432/specpulse?user=specpulse_owner
+          - --db-password-file
+          - /run/specpulse-db/owner/password
+          - --access
+          - specpulse_app=application
+          - --access
+          - specpulse_dump=dump
+      - op: replace
+        path: /spec/template/spec/initContainers/1/args
+        value:
+          - migrate
+          - --db
+          - postgresql://specpulse-pg-rw.specpulse.svc:5432/specpulse?user=specpulse_owner
+          - --db-password-file
+          - /run/specpulse-db/owner/password
+          - --access
+          - specpulse_app=application
+          - --access
+          - streaming_replica=server
+          - --access
+          - cnpg_metrics_exporter=connect
       - op: test
-        path: /spec/template/spec/containers/0/env/10/name
-        value: SPECPULSE_BACKUP_KEEP
+        path: /spec/template/spec/initContainers/2/env/0
+        value:
+          name: SPECPULSE_DB
+          value: postgresql://POSTGRESQL_HOST_PLACEHOLDER:5432/specpulse?user=specpulse_app
       - op: replace
-        path: /spec/template/spec/containers/0/env/10/value
-        value: "3"
+        path: /spec/template/spec/initContainers/2/env/0/value
+        value: postgresql://specpulse-pg-rw.specpulse.svc:5432/specpulse?user=specpulse_app
+      - op: test
+        path: /spec/template/spec/containers/0/args/2
+        value: postgresql://POSTGRESQL_HOST_PLACEHOLDER:5432/specpulse?user=specpulse_app
       - op: replace
-        path: /spec/template/metadata/annotations/pre.hook.backup.velero.io~1command
-        value: '["env","SPECPULSE_DB=/data/specpulse.db","SPECPULSE_BACKUP_DIR=/data/backups","SPECPULSE_BACKUP_KEEP=3","SPECPULSE_BACKUP_LOCK_WAIT=60","sh","/opt/specpulse/scripts/backup.sh"]'
+        path: /spec/template/spec/containers/0/args/2
+        value: postgresql://specpulse-pg-rw.specpulse.svc:5432/specpulse?user=specpulse_app
+  # The one patch here that is a merge by the volumes' names, without a `test`: a volume that a later rendering names
+  # otherwise would be added, not replaced. test-specpulse-move-render.sh sees that: it asks for exactly these three
+  # Secrets under these three names, and that the CA's volume has the one item `ca.crt`.
+  - target: { kind: Deployment, name: ^specpulse$ }
+    patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: specpulse
+      spec:
+        template:
+          spec:
+            volumes:
+              - name: db-application
+                secret:
+                  secretName: specpulse-pg-role-app
+              - name: db-owner
+                secret:
+                  secretName: specpulse-pg-app # the owner, in spite of the name (docs/runbooks/specpulse.md)
+              - name: db-ca
+                secret:
+                  secretName: specpulse-pg-ca

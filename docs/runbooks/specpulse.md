@@ -13,29 +13,54 @@ Owner decisions (2026-11-26, operator session):
 
 ## Where things are
 
+**The data is in PostgreSQL since the cutover** (`docs/runbooks/specpulse-postgresql-cutover.md`). The sections on older
+releases below keep their commands with `/data/specpulse.db` as a record: that file is not there any more, and a command
+that makes a missing file would make an empty one. For the site's database a command in the site's container takes
+
+    --db 'postgresql://specpulse-pg-rw.specpulse.svc:5432/specpulse?user=specpulse_app' \
+    --db-password-file /run/specpulse-db/application/password
+
 | What | Where |
 |---|---|
-| Manifests | `kubernetes/apps/apps/specpulse/`. `manifests.yaml` is a **verbatim copy** of the specpulse repo's `deploy/manifests/manifests.yaml` (the chart rendered; no Secret, no infrastructure names). Every cluster value is set by `kustomization.yaml`: the image digest, the PVC `storageClassName: qnap-iscsi`, and the seats file. |
+| Manifests | `kubernetes/apps/apps/specpulse/`. `manifests.yaml` is a **verbatim copy** of the specpulse repo's `deploy/manifests/postgresql/manifests.yaml` (the chart rendered; no Secret, no infrastructure names). Every cluster value is set by `kustomization.yaml`: the image digest (from `kubernetes/components/specpulse-image/`, shared with the Jobs of the move to PostgreSQL), the PVC `storageClassName: qnap-iscsi`, and the seats file. |
 | Secret | `specpulse-secrets.sops.yaml` (SOPS/age): `secret-key` (Fernet; it must stay the same for the life of the database), `session-secret`, `router-key`, and optionally `github-token`. |
 | Router key | `key_f01d078c1542`, route `claude-sub-opus` only, 90 days. It is separate from the controller's key `specpulse`. |
 | Image | `registry.chifor.me/specpulse/specpulse`, pushed by specpulse's `publish.yml` as `sha-<40 hex>` with the scoped push user `specpulse-ci` (`specpulse/**`; docs/runbooks/registry-cache.md). |
 | Edge | The `specpulse` entry in `kubernetes/edge/hostnames.yaml` (`exposure: private`, `auth: native`). The Caddy route admits the admin tier only. During Recreate or chart maintenance, admitted clients get the temporary HTML or JSON 503. The hosted maintenance switch has no effect here. |
-| Data | PVC `specpulse-data`, 35Gi, `qnap-iscsi` (RWO, Retain). It holds the database, clones and `/data/backups`. Velero file-system backup runs daily; the pod's pre-backup hook writes an app-consistent copy first. |
+| Data | PVC `specpulse-data`, 50Gi, `qnap-iscsi` (RWO, Retain). It holds the database, clones and `/data/backups`. Velero file-system backup runs daily; the pod's pre-backup hook writes an app-consistent copy first. |
+
+## The data volume grows to 50Gi (2026-12-26)
+
+The claim `specpulse-data` grows from 35Gi to 50Gi before the move to PostgreSQL, which needs twice the database
+with its `-wal` free (8.28 GB for 4.14 GB). The volume held 19.6 GiB, with a 7-day peak of 29.9 GiB (87%) from
+the copies in `/data/backups`. A claim never shrinks. Trident grows the volume online.
+
+### After the merge
+
+Read these; nothing is done by hand, and no pod is restarted for it.
+
+- The PVC's `status.capacity` shows 50Gi (`kubectl -n specpulse get pvc specpulse-data -o yaml`).
+- `kubelet_volume_stats_capacity_bytes{namespace="specpulse",persistentvolumeclaim="specpulse-data"}` agrees.
+- A `FileSystemResizePending` condition is no failure at first: the filesystem normally grows online within
+  minutes, with the pod running, as it did on 2026-12-20. One that is still there after that is not waited out
+  until a roll: read the logs of the `trident-node` pod on the node that has the volume.
 
 ## Update to a new specpulse release
 
 Before replacing the pod, check `kubectl -n specpulse get pvc specpulse-data` and
 `kubectl -n specpulse exec deploy/specpulse -c specpulse -- df -h /data`. After an expansion, wait
 for the bound capacity and filesystem to grow. Allow space for a full checked copy before pruning
-and another after rotation for rollback. When reverting an image pin, keep the 35Gi request.
+and another after rotation for rollback. When reverting an image pin, keep the 50Gi request.
 Kubernetes cannot shrink this volume.
 
-Check capacity again when the database reaches 3.75 GiB or other usage increases. Since
+Check capacity again when the database reaches 5.3 GiB (an estimate: the 3.75 GiB set for 35Gi, in the same
+proportion) or other usage increases. Since
 2026-12-24 the backups keep three rotating copies, not five (owner decision; the retention patch in
 `kustomization.yaml` sets `SPECPULSE_BACKUP_KEEP=3` for the init container, the server container
 and the Velero hook). Velero's daily pre-backup hook (about 02:13Z) also makes a rotating copy, so
-expect three copies at any time. At 35Gi with the observed overhead, roughly 30 GiB is available for
-the database, three retained copies, the separately saved copies and one copy in progress. Use actual
+expect three copies at any time. At 50Gi, roughly 43 GiB is available for the database, three retained
+copies, the separately saved copies and one copy in progress. That is an estimate in the proportion of the
+roughly 30 GiB that 35Gi gave with the observed overhead; it is not measured at 50Gi. Use actual
 free bytes and file sizes for the decision. Verify that the next copy fits before pruning and that
 free bytes plus any space reclaimed by that rotation exceed twice the database size for a
 subsequent rollback. Count the oldest rotating copy only when three copies are already retained.
@@ -45,11 +70,16 @@ Keep backup retention and any separately saved copies intact.
 1. specpulse merges to `main`. Run `publish.yml` (workflow_dispatch on `main`) and note the run and the commit.
 2. Resolve the digest from the registry, not from logs (accept every manifest type, so the digest is the one kubelet pulls):
    `curl -sI -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' https://registry.chifor.me/v2/specpulse/specpulse/manifests/sha-<commit> | grep -i docker-content-digest`.
-3. Copy `deploy/manifests/manifests.yaml` from that commit over `kubernetes/apps/apps/specpulse/manifests.yaml`. Set
-   `images[0].digest` in `kustomization.yaml`. Check that the specpulse README lists no new placeholder.
+3. Copy `deploy/manifests/postgresql/manifests.yaml` from that commit over `kubernetes/apps/apps/specpulse/manifests.yaml`. Set
+   `images[0].digest` in `kubernetes/components/specpulse-image/kustomization.yaml` and write its provenance in the
+   site's `kustomization.yaml`. While `kubernetes/apps/specpulse-move` lists Jobs, read "A pin during the move" in
+   `docs/runbooks/specpulse-postgresql-cutover.md` first. Check that the specpulse README lists no new placeholder.
 4. `kubectl kustomize` the directory with a dummy Secret: no `PLACEHOLDER` may remain.
-5. Open the PR. Flux rolls it as a Recreate. The `backup` init container copies the database, then the `migrate` init
-   container applies the migrations, and only then does the server start.
+5. Open the PR. Flux rolls it as a Recreate. The `migrate` init container applies the migrations, and only then does
+   the server start. **On PostgreSQL no copy is made before `migrate`**: the `backup` init container went with the
+   SQLite file, and the newest copy is the nightly dump, up to a day old. So a pin whose release carries a schema
+   migration is merged only after a dump that ended with `DUMP_OK` after the last work that matters, and that was
+   checked: "Run a dump by hand, before a release that carries a migration", below.
 
 ### Deploy the shorter overview cards and the developers of every change (application #239, with #225, #228 and #231 to #233)
 
@@ -254,7 +284,7 @@ stays, with its rollback notes. The previous digest is
 **Database recovery needs no order here.** Both images accept a backup taken
 on 0038, the restore point of this roll included.
 
-Keep the 35Gi PVC, the keyring and the saved policy.
+Keep the PVC at the size it has, the keyring and the saved policy.
 
 ### Deploy Predictability for every measured iteration (application #229, with #224 and #230)
 
@@ -455,7 +485,7 @@ this pin adds above the entry. Reverting this pin's change to
 **Database recovery needs no order here.** Both images accept a backup taken
 on 0038, the restore point of this roll included.
 
-Keep the 35Gi PVC, the keyring and the saved policy.
+Keep the 50Gi PVC, the keyring and the saved policy.
 
 ### Deploy typed JSON readers, JSON edited in Python and checkpoints without triggers (application #199 to #202, with #192, #203 and #223)
 
@@ -624,7 +654,7 @@ this pin adds above the entry. Reverting this pin's change to
 **Database recovery needs no order here.** Both images accept a backup taken
 on 0038, the restore point of this roll included.
 
-Keep the 35Gi PVC, the keyring and the saved policy.
+Keep the 50Gi PVC, the keyring and the saved policy.
 
 ### Deploy the server's stop deadline, typed SQL helpers and the half-coverage rule of Security (application #207, #196 and #222)
 
@@ -834,7 +864,7 @@ this pin adds above the entry. Reverting this pin's change to
 **Database recovery needs no order here.** Both images accept a backup taken
 on 0038, the restore point of this roll included.
 
-Keep the 35Gi PVC, the keyring and the saved policy.
+Keep the 50Gi PVC, the keyring and the saved policy.
 
 ### Deploy the release policy's copy and Security from scan reports (application #208 and #219)
 
@@ -1027,7 +1057,7 @@ to `kustomization.yaml` does exactly that. The previous digest is
   `error: table release_policy_file is not classified for the history clear`.
   It works again when this release or a later one is pinned.
 
-Keep 0038, the 35Gi PVC, the keyring and the saved policy.
+Keep 0038, the 50Gi PVC, the keyring and the saved policy.
 
 **Database recovery is separate, as for the earlier migrations.** Before it
 takes a staged `/data/restore.db`, an image compares the copy's migration
@@ -1218,7 +1248,7 @@ nothing, and this release stores nothing that it cannot read.
 - Either image restores a backup taken on 0037. A restore disables Metrics MCP
   and revokes its keys ("Metrics MCP" below).
 
-Keep 0037, the 35Gi PVC, the keyring and the saved policy.
+Keep 0037, the 50Gi PVC, the keyring and the saved policy.
 
 ### Deploy the switch that stops new work (application #197, with #206)
 
@@ -1264,8 +1294,16 @@ prints the newest name in `schema_migrations` and one line each for
 After startup ask the switch as well:
 
 ```sh
-kubectl --context admin@ai -n specpulse exec deploy/specpulse -c specpulse -- specpulse work status --db /data/specpulse.db
+kubectl --context admin@ai -n specpulse exec deploy/specpulse -c specpulse -- specpulse work status \
+  --db 'postgresql://specpulse-pg-rw.specpulse.svc:5432/specpulse?user=specpulse_app' \
+  --db-password-file /run/specpulse-db/application/password
 ```
+
+**During the cutover to PostgreSQL this is different.** From SWITCH until `RESUME_OK` the first line is
+`stopped since <time>: move to PostgreSQL`, the pages say that work is stopped, and that is expected: the site was
+started on PostgreSQL with work stopped on purpose, and the server refuses the application's writes. Work is resumed
+by the Job of RESUME alone, after the owner's word, and never by the command of this section:
+`docs/runbooks/specpulse-postgresql-cutover.md` applies until `RESUME_OK`, not the ordinary procedure here.
 
 Its first line must be `not stopped`, and it must print `triggers: intact`. It
 ends with `not drained` and exit status 1: that is the ordinary state of a site
@@ -1276,9 +1314,8 @@ verify readiness, the pinned image and the sign-in page, and open the dashboard
 and **Runs**: no page may say that work is stopped.
 
 From Git Bash on Windows, a path given directly to `kubectl exec` is rewritten
-on the way (MSYS), such as `--db /data/specpulse.db`, and `work status` then
-answers "the database does not exist" with exit 2; wrapped, as
-`-- sh -c 'specpulse work status --db /data/specpulse.db'`, it arrives unchanged.
+on the way (MSYS), such as the password file's, and `work status` then finds no
+such file; wrapped, as `-- sh -c '<the command>'`, it arrives unchanged.
 
 **A token changed while work is stopped is not stored.** While work is stopped,
 `specpulse secret set` writes nothing and exits 3. In the application that
@@ -1302,7 +1339,9 @@ resume, in a running pod, so do it **before the pull request that restores the
 digest is merged**, not after. If `work status` says `stopped`:
 
 ```sh
-kubectl --context admin@ai -n specpulse exec deploy/specpulse -c specpulse -- specpulse work resume --db /data/specpulse.db
+kubectl --context admin@ai -n specpulse exec deploy/specpulse -c specpulse -- specpulse work resume \
+  --db 'postgresql://specpulse-pg-rw.specpulse.svc:5432/specpulse?user=specpulse_app' \
+  --db-password-file /run/specpulse-db/application/password
 ```
 
 Then run `work status` again, the command above, and go on only when its first
@@ -1315,7 +1354,7 @@ previous digest is
 init script's command never answers 3, and the script then ends as it did
 before. That image starts and runs on a database that is already at 0037: its
 `migrate()` applies only its own unapplied files, and it never reads
-`work_state`. Keep 0037, the 35Gi PVC, the keyring and the saved policy.
+`work_state`. Keep 0037, the 50Gi PVC, the keyring and the saved policy.
 
 **Database recovery is separate, as for the first roll.** Before it takes a
 staged `/data/restore.db`, an image compares the copy's migration history with
@@ -1397,7 +1436,7 @@ that this release added above the entry (from "This release adds application
 Both images hold the same migration files, so either starts on the database
 and either restores a backup taken on 0036. Leave the retention patch in
 place: `SPECPULSE_BACKUP_KEEP=3` is no part of the application release and
-stays on a re-pin. Keep 0036, the 35Gi PVC, the keyring and the saved policy.
+stays on a re-pin. Keep 0036, the 50Gi PVC, the keyring and the saved policy.
 
 ### Deploy the first roll of the PostgreSQL preparation (application #181, #184, #186 to #188, #190, #194)
 
@@ -1456,7 +1495,7 @@ the `digest` line, including its provenance comment, for
 That image starts and runs on a database that is already at 0036: its `migrate()`
 applies only its own unapplied files, it writes the two rebuilt tables by column
 name, and the stored `id` stands where SQLite's own row number stood. Keep 0036,
-the 35Gi PVC, the keyring and the saved policy.
+the 50Gi PVC, the keyring and the saved policy.
 
 **Database recovery is separate, and the previous image cannot do it.** Running on
 the live database and restoring a backup are two things: before it takes a staged
@@ -1519,7 +1558,7 @@ including its provenance comment, for `REGISTRY_PLACEHOLDER/specpulse/specpulse`
 from infrastructure #2633 (`2b50d0048e60bf22185f83f345fd5cf79eb0e3f0`).
 The previous digest is `sha256:ce5a2bfc512033e59e5301e49b649392728f11ec156096c2014916061db4b5a6`.
 That image supports the same MCP access schema. It can run with the additive
-index in place. Keep 0035, the 35Gi PVC, keyring and saved policy. Verify
+index in place. Keep 0035, the 50Gi PVC, keyring and saved policy. Verify
 readiness, access and key history again before resuming normal traffic.
 
 **Database recovery is separate.** The previous image refuses a staged 0035
@@ -1542,7 +1581,7 @@ no staged `/data/restore.db`, active run lease, pending request, job or unsettle
 call. In GitOps restore only the `images[0].digest` line from infrastructure
 PR #2631 (`d8b6d4d3ffa5bebe5adf141432a94990d4ed51fa`). Its value is
 `sha256:a9cfe5c957c26834272aba180482d47820617976bf2fbfb04d602d50dd73faf1`.
-Keep schema 0034, the 35Gi volume, keyring and saved access policy. Recreate
+Keep schema 0034, the 50Gi volume, keyring and saved access policy. Recreate
 stops the only scheduler before the backup. Check readiness and compare the
 effective policy and key history with the startup backup.
 
@@ -1576,13 +1615,15 @@ with the observed revision. This command never issues a key.
 
 ```sh
 kubectl --context admin@ai -n specpulse exec deploy/specpulse -c specpulse -- \
-  specpulse mcp allow-all --db /data/specpulse.db --expected-revision "$revision"
+  specpulse mcp allow-all --expected-revision "$revision" \
+  --db 'postgresql://specpulse-pg-rw.specpulse.svc:5432/specpulse?user=specpulse_app' \
+  --db-password-file /run/specpulse-db/application/password
 ```
 
 Verify the `allow-all` audit event, the incremented revision and the full permissions list.
 All other policy fields and the key count must be unchanged. The command refuses a stale
 revision, a different selection or any previous issuance. Use Settings for subsequent changes.
-An image rollback to #177 retains the saved policy, the 35Gi PVC, schema 0034 and keyring.
+An image rollback to #177 retains the saved policy, the 50Gi PVC, schema 0034 and keyring.
 The older UI uses password confirmation and file downloads. Reverting an image does not
 revoke keys or undo a separately authorized change to the saved policy.
 
@@ -1627,7 +1668,7 @@ in place. Never downgrade to bypass a restore check. Use a verified workspace co
 the current restore procedure.
 
 For an application rollback without a restore, confirm that `/data/restore.db` is absent.
-Check the run lease, calls, queues and backup capacity as for an upgrade. Retain the 35Gi
+Check the run lease, calls, queues and backup capacity as for an upgrade. Retain the 50Gi
 volume, schema 0034, chart, keyring and saved policy. Re-pin the #173 image via GitOps
 using `sha256:a6fa832108e0e5c5cdad6915c86f6dd4291cb665edad762754d99e4599922571`.
 The infrastructure commit for PR #2628 is `efca547ee68f39a7625f1fe423bb36ad0a68df42`.
@@ -1645,7 +1686,7 @@ withdrawn verification evidence as current.
 
 If rollback is unavoidable, block access, use the emergency shutdown above and stop all
 writers and schedulers. Confirm the lease, calls and queues are clear. Preserve the current state
-separately. Check backup space and keep the 35Gi PVC. Verify the pre-upgrade 0033 copy
+separately. Check backup space and keep the 50Gi PVC. Verify the pre-upgrade 0033 copy
 offline, including its migration history and MCP schema. The #173 startup script does
 not include the full staged schema checks. For an isolated recovery, pair the verified
 pre-upgrade copy with the #169 image and rendered chart pinned in this repository at
@@ -1698,18 +1739,29 @@ a **fresh SQLite connection** to verify each installed file.
 
 ## PostgreSQL instance
 
-`specpulse-pg` is a PostgreSQL server for this site (application issue #168). **Nothing uses it yet.** The site stays on
-SQLite in `/data/specpulse.db`, no manifest of the application names the server, and the application's NetworkPolicy
-admits no connection to it. The cutover is a later change.
+`specpulse-pg` is the PostgreSQL server that holds this site's data (application issue #168) since the cutover
+(`docs/runbooks/specpulse-postgresql-cutover.md`). The old file `/data/specpulse.db` is not read any more. **A start on
+that file shows old data that looks healthy**: go back only by the cutover runbook.
 
 With a nightly dump, a loss of the instance loses up to a day of data. That is the same class as today's daily backup of
 the SQLite file.
 
-**To do before the cutover:**
+**After a way back from the cutover the site is on its file again, and the server is not empty.** Its database
+`specpulse` holds the copy that the move made, the users and the stored secrets included, and the nightly dump exports
+it every night. Nothing uses it and nothing clears it: another move goes into a new database, and taking the first one
+away is the owner's act, in a reviewed pull request (`docs/runbooks/specpulse-postgresql-cutover.md`, "The ways back").
 
-- Decide the recovery point. Nightly dumps stand for now. The two ways to lose less are hourly dumps and WAL archiving.
-- Rehearse "If the whole server is lost" (below) once, on the empty instance, and correct the steps marked there.
-  Nothing uses the instance yet, so leave out what concerns the application, and drop the restored database at the end.
+**The recovery point, as it stands for the cutover:**
+
+- Nightly dumps, and nothing newer. The way to lose less is WAL archiving with recovery to a point in time:
+  infrastructure issue #2735. Until then a lost server loses everything since the last complete dump.
+- The cutover reads one dump back before the site may write: `docs/runbooks/specpulse-postgresql-cutover.md`, "The
+  restore rehearsal". That restore is on the same server. It proves the path of dump and restore, not the loss of the
+  whole server.
+- **"If the whole server is lost" (below) was never rehearsed.** Its steps marked *(to verify in the rehearsal)* still
+  rest on how the CNPG operator is known to behave. A rehearsal of it deletes the server's `Cluster` object, so it
+  cannot be made on the instance once the site uses it: it needs a second, empty instance, in a reviewed change of its
+  own.
 
 | What | Where |
 |---|---|
@@ -1958,6 +2010,11 @@ CNPG operator makes a database (`bootstrap.initdb`) only for a new `Cluster` obj
 never deletes it, and there is no second instance to copy from. So the object is deleted by hand and Flux makes it again.
 Every deletion here is the cluster operator's own act, with the owner's word.
 
+**While the site's move to PostgreSQL is under way, from the merge of MOVE until `RESUME_OK`, nothing of this section
+is done before `BACK_OK`.** The way back needs what these steps take away: with the `Cluster` go the Secrets that the
+back Job mounts, and a suspended `apps` keeps the site from going to 0 replicas. A new, empty server also has no record
+to count a loss from. `docs/runbooks/specpulse-postgresql-cutover.md`, "The ways back".
+
 Steps marked *(to verify in the rehearsal)* rest on how the CNPG operator is known to behave, and were not tried here.
 
 1. **Suspend the dump, before anything else**, and leave the dumps alone. Another field manager than kubectl's own,
@@ -2183,7 +2240,7 @@ the ids of the two runs whose rows count as `current` (`none` when there is no s
 
 ## First admin (the owner)
 The password is read from stdin, never from the command line:
-`kubectl --context admin@ai -n specpulse exec -i deploy/specpulse -c specpulse -- specpulse user add --db /data/specpulse.db <name> --role admin < <password-file>`.
+`kubectl --context admin@ai -n specpulse exec -i deploy/specpulse -c specpulse -- specpulse user add --db 'postgresql://specpulse-pg-rw.specpulse.svc:5432/specpulse?user=specpulse_app' --db-password-file /run/specpulse-db/application/password <name> --role admin < <password-file>`.
 
 ## GitHub token (for the private repositories it analyses)
 The token is a **fine-grained** token whose **resource owner is the organization that owns the analysed repositories**
@@ -2201,7 +2258,8 @@ Those can write to every repository the account reaches, including the GitHub mi
 3. **Take effect.** The `github-token` init container sets it (`specpulse secret set github_token`) on every start, so
    the Secret stays the source of truth. To switch the live app WITHOUT a restart (a long analysis is running), pipe
    the same value into the running container: `specpulse secret set github_token --value-file <tmp> --db
-   /data/specpulse.db`, with the temp file under `/tmp`, removed at once. Otherwise roll the pod
+   'postgresql://specpulse-pg-rw.specpulse.svc:5432/specpulse?user=specpulse_app' --db-password-file
+   /run/specpulse-db/application/password`, with the temp file under `/tmp`, removed at once. Otherwise roll the pod
    (`kubectl -n specpulse rollout restart deploy/specpulse`).
 4. **Before revoking:**
    - Confirm that the hosted kartra.com workspace (specpulse.ai) is outside its Sunday 06:00 UTC schedule, has no run

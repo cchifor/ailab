@@ -23,12 +23,15 @@ before the script starts. The environment also breaks the real tools (no kubecon
 anything still reached one. The script is NEVER run against the live forge. (One test runs the REAL curl, without
 the script, against a local HTTP server on 127.0.0.1 only, to prove the stdin-secret config line round-trips.)
 """
+import hashlib
 import http.server
 import threading
 import json
 import os
 import re
+import secrets
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -47,6 +50,11 @@ REVIEWER_CHECK = os.path.join(PRESETS, "reviewer-onboard-check.ops")
 WB_OUTDATED = os.path.join(PRESETS, "workbricks-main-allow-outdated.ops")
 SP_VERIFY_PG = os.path.join(PRESETS, "specpulse-main-require-verify-pg.ops")
 RELEASE_READ = os.path.join(PRESETS, "reviewer-release-read.ops")
+OLD_REMOVE = os.path.join(PRESETS, "ailab-old-accounts-remove.ops")
+OLD_RESTORE = os.path.join(PRESETS, "ailab-old-accounts-restore.ops")
+OLD_READOUT = os.path.join(PRESETS, "ailab-old-accounts-readout.sql")
+OLD_NINE = ("conductor-bot", "af-reviewer", "agentforge-bootstrap-bot", "agentforge-reviewer-bot", "impl-bot", "ops-bot",
+            "planner-bot", "reviewer-bot", "tester-bot")
 WB_RELEASE_READER = os.path.join(PRESETS, "workbricks-release-reader.ops")
 SECRET_SET = os.path.join(PRESETS, "actions-secret-set.ops")
 SECRET_ARGS = ("--var", "REPO=workbricks", "--var", "SECRET=REGISTRY_PASSWORD")
@@ -55,6 +63,10 @@ SECRET_PATH = "/repos/cchifor/workbricks/actions/secrets/REGISTRY_PASSWORD"
 # specials, non-ASCII, a tab, an inner newline, shell syntax, printf directives and trailing spaces.
 FAKE_SECRET = 'fake-secret-value-for-tests "q" back\\slash <&> \u00fcn\u00ef\ttab\nline 2 $(id) `id` %s 100%  '
 LEAK = "fake-secret"  # in every encoding of FAKE_SECRET, and in what a cut before the scrub would leave behind
+# Part of every token this process's fakes mint. Other tests may run at the same time, and their fakes hold a token in the
+# environment by design: the scan of all processes must not take it for this run's. Digits only, so that it holds no "ee".
+MARK = f"{secrets.randbelow(10 ** 16):016d}"
+FIRST_TOKEN = f"c0ffee01{MARK}".ljust(40, "e")  # the first one the fake kubectl mints
 # The bots-only `main` rule, as read from the live protected_branch rows of cchifor/workbricks-apps and cchifor/relay on
 # 2026-11-25 (identical but for relay's status context): reviewer-claude=47, reviewer-codex=48, chifor=3.
 REVIEWER_PROTECTION = {
@@ -192,6 +204,7 @@ STATE_HELPERS = textwrap.dedent("""\
                 # not this fake itself: respond.py gets the token header in its environment by design (FAKE_HEADERS)
                 if not pid.isdigit() or pid == str(os.getpid()):
                     continue
+                program = "?"
                 for what in ("cmdline", "environ"):
                     try:
                         with open(f"/proc/{pid}/{what}", "rb") as f:
@@ -199,8 +212,12 @@ STATE_HELPERS = textwrap.dedent("""\
                     except OSError:
                         continue
                     procs += 1
-                    if any(n in data for n in needles):
-                        event(f"LEAK {tool} proc {pid} {what}")
+                    rows = [r.decode("utf-8", "replace") for r in data.split(bytes(1))]
+                    if what == "cmdline":
+                        program = " ".join(" ".join(rows).split())[:200]
+                    if any(n in data for n in needles):  # say where: the variables' names, and the program
+                        names = [r.split("=")[0] for r in rows if any(n.decode("utf-8") in r for n in needles)]
+                        event(f"LEAK {tool} proc {pid} {what}: {','.join(names) if what == 'environ' else 'argv'} of {program}")
         event(f"SCAN {tool} files={files} work={'yes' if work else 'no'} procs={procs}")
     """)
 
@@ -312,7 +329,7 @@ KUBE_PY = STATE_HELPERS + textwrap.dedent("""\
         if SC.get("mint_fail"):
             print("Command error: boom", file=sys.stderr)
             sys.exit(1)
-        tok = ("c0ffee%02d" % (len(ST["minted"]) + 1)).ljust(40, "e")
+        tok = ("c0ffee%02d" % (len(ST["minted"]) + 1) + SC["mark"]).ljust(40, "e")
         ST["minted"][name] = tok
         save()
         # stall_mint: the token IS created in the pod, then the exec stream stalls, before or after the value
@@ -392,7 +409,7 @@ class GiteaOwnerOpTest(unittest.TestCase):
 
     # -- scenario, ops files and run -------------------------------------------------------------------------
     def scenario(self, **kw):
-        sc = {"responses": dict(RENOVATE_OK)}
+        sc = {"responses": dict(RENOVATE_OK), "mark": MARK}
         sc.update(kw)
         with open(os.path.join(self.dir, "scenario.json"), "w", encoding="utf-8") as f:
             json.dump(sc, f)
@@ -605,9 +622,154 @@ class GiteaOwnerOpTest(unittest.TestCase):
         self.assertEqual(self.read("argv.kubectl"), [])
         self.assertEqual(self.read("argv.curl"), [])
 
+    def planned(self, r):
+        """The calls a dry run printed, without their numbers."""
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assert_nothing_called(r, code=0)
+        return [m.group(1) for l in r.stdout.splitlines() for m in [re.match(r"\[[^]]*\]\s+\d+\. (.*)$", l)] if m]
+
+    def test_old_accounts_removal_plans_a_delete_and_a_proof_for_each_of_the_nine(self):
+        # Gitea answers a DELETE with 204 for a name that is no collaborator too, so each one is followed by a GET that must
+        # answer 404. The names stand in the file, not in --var: a wrong or repeated one would pass without a sign.
+        r = self.run_script(OLD_REMOVE, execute=False)
+        path = "/repos/cchifor/ailab/collaborators/"
+        self.assertEqual(self.planned(r), [l for n in OLD_NINE for l in (f"DELETE {path}{n}  no body  expect 204",
+                                                                        f"GET {path}{n}  no body  expect 404")])
+        self.assertIn("18 call(s)", r.stdout)
+        self.assertIn("owner-op-ailab-old-accounts-remove-<utc>-<random>, scopes write:repository\n", r.stdout)
+
+    def test_old_accounts_removal_is_the_file_that_ran(self):
+        # The file is the record of the run on 2026-12-26 at 12:05Z, so it must stay the bytes that ran, comments included.
+        with open(OLD_REMOVE, "rb") as f:
+            self.assertEqual(hashlib.sha256(f.read()).hexdigest(),
+                             "68c423516d65409bf46a6914fc1784938284d30e749e7f5169b10cf9cc9d8952")
+
+    def test_old_accounts_restore_takes_one_of_the_nine_and_no_other_name(self):
+        for n in OLD_NINE:
+            with self.subTest(n):
+                r = self.run_script(OLD_RESTORE, "--var", f"ACCOUNT={n}", execute=False)
+                self.assertEqual(self.planned(r), [f"PUT /repos/cchifor/ailab/collaborators/{n}  body "
+                                                   "ailab-old-accounts-restore.json {permission}  expect 204"])
+        with open(os.path.join(PRESETS, "ailab-old-accounts-restore.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"permission": "write"})
+        # Real accounts of the forge, a near miss and another case: with --execute, and still no token and no PUT.
+        for n in ("renovate-bot", "agentforge-ci-bot", "reviewer-claude", "ops-bot2", "Ops-Bot"):
+            with self.subTest(n):
+                r = self.run_script(OLD_RESTORE, "--var", f"ACCOUNT={n}")
+                self.assert_nothing_called(r)
+                self.assertIn(f"--var ACCOUNT: '{n}' is not one of the values ailab-old-accounts-restore.ops allows", r.stderr)
+
+    def test_old_accounts_readout_says_what_is_left_and_when_it_found_no_repository(self):
+        with open(OLD_READOUT, encoding="utf-8") as f:
+            sql = f.read()
+        code = "\n".join(l for l in sql.splitlines() if not l.startswith("--"))
+        self.assertNotRegex(code.lower(), r"\b(insert|update|delete|alter|drop|create|grant|truncate)\b")
+        # The shipped query itself, on the columns of Gitea's tables it reads. SQLite knows neither PostgreSQL's date
+        # functions nor (before 3.44) concat; the rest of the query means the same in both.
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.create_function("concat", -1, lambda *a: "".join("" if x is None else str(x) for x in a))
+        db.create_function("to_timestamp", 1, lambda s: s)
+        db.create_function("to_char", 2, lambda s, _: None if s is None else time.strftime("%Y-%m-%d", time.gmtime(s)))
+        db.executescript("""
+            create table "user" (id, lower_name, is_admin default 0, is_active default 1, prohibit_login default 0);
+            create table repository (id, owner_id, lower_name);
+            create table collaboration (repo_id, user_id, mode);
+            create table access (repo_id, user_id, mode);
+            create table team (id, org_id, lower_name, includes_all_repositories);
+            create table team_user (org_id, team_id, uid);
+            create table team_repo (team_id, repo_id);
+            create table team_unit (team_id, type, access_mode);
+            create table access_token (uid, created_unix, updated_unix);
+            create table commit_status (creator_id, repo_id, created_unix);
+            create table issue (id, repo_id, is_pull, is_closed);
+            create table review (issue_id, reviewer_id, type, official, dismissed);
+            insert into "user" (id, lower_name) values (1, 'cchifor'), (2, 'somebody'), (3, 'renovate-bot');
+            insert into repository values (50, 1, 'ailab'), (51, 1, 'other');
+            insert into collaboration values (50, 3, 2);
+            insert into issue values (900, 50, 1, 0), (901, 50, 1, 1), (902, 51, 1, 0);
+            -- Teams: one covers the repository by name, the owners, one covers every repository, one covers another.
+            insert into team values (70, 1, 'crew', 0), (71, 1, 'owners', 1), (72, 1, 'all', 1), (73, 1, 'elsewhere', 0);
+            insert into team_repo values (70, 50), (73, 51);
+            insert into team_unit values (70, 1, 2), (70, 3, 2), (72, 1, 1), (72, 3, 2), (73, 1, 2), (73, 3, 2);""")
+        ids = {n: 10 + i for i, n in enumerate(OLD_NINE)}
+        for n, uid in ids.items():
+            if n == "tester-bot":  # an account that is gone altogether
+                continue
+            db.execute('insert into "user" (id, lower_name) values (?, ?)', (uid, n))
+            for table in ("collaboration", "access"):
+                db.execute(f"insert into {table} values (50, ?, 2)", (uid,))
+        teams = {"planner-bot": (70, 2, 2), "reviewer-bot": (71, 4, 4), "conductor-bot": (72, 1, 2), "af-reviewer": (73, 0, 0)}
+        for n, (team, _, _) in teams.items():
+            db.execute("insert into team_user values (1, ?, ?)", (team, ids[n]))
+        day = 1791547200  # 2026-10-09 12:00Z; a token that was never used has the same time twice
+        db.executemany("insert into access_token values (?, ?, ?)",
+                       [(ids["ops-bot"], day, day), (ids["impl-bot"], day - 864000, day), (ids["impl-bot"], day, day)])
+        db.executemany("insert into commit_status values (?, ?, ?)", [(ids["impl-bot"], 50, day), (ids["ops-bot"], 51, day)])
+        last = {"ops-bot": "tokens 1, token_last_used never, status_last never",
+                "impl-bot": "tokens 2, token_last_used 2026-10-09, status_last 2026-10-09"}
+        # An approval counts while it is official and not dismissed, on an open pull request of this repository.
+        db.executemany("insert into review values (?, ?, ?, ?, ?)",
+                       [(900, ids["ops-bot"], 1, 1, 0), (900, ids["ops-bot"], 1, 0, 0), (900, ids["ops-bot"], 1, 1, 1),
+                        (900, ids["ops-bot"], 3, 1, 0), (901, ids["ops-bot"], 1, 1, 0), (902, ids["ops-bot"], 1, 1, 0)])
+
+        def readout():
+            rows = [tuple(row) for s in code.split(";") if s.strip() for row in db.execute(s)]
+            return ([row[1:] for row in rows if row[0] == "collaborator"],
+                    {row[1]: row[2] for row in rows if row[0] == "account"})
+
+        collaborators, accounts = readout()
+        self.assertEqual(set(accounts), set(OLD_NINE), "the read-out proves the same nine")
+        self.assertEqual(dict(collaborators), {n: "mode 2" for n in OLD_NINE[:-1]} | {"renovate-bot": "mode 2"})
+        for n in OLD_NINE[:-1]:
+            _, code_mode, pulls_mode = teams.get(n, (None, 0, 0))
+            self.assertIn(f"entry 2, team_code {code_mode}, team_pulls {pulls_mode}, access 2, "
+                          f"approvals_open {int(n == 'ops-bot')}, ", accounts[n], n)
+            self.assertTrue(accounts[n].endswith(
+                last.get(n, "tokens 0, token_last_used never, status_last never")), (n, accounts[n]))
+        self.assertEqual(accounts["tester-bot"], "NO SUCH ACCOUNT")
+        # Afterwards. What a team gives stays, and shows. Gitea's own table is read as well: a row left there is access,
+        # whatever the entry says.
+        db.execute("delete from collaboration where user_id >= 10")
+        db.execute("delete from access where user_id <> ?", (ids["impl-bot"],))
+        collaborators, accounts = readout()
+        self.assertEqual(collaborators, [("renovate-bot", "mode 2")])
+        for n in OLD_NINE[:-1]:
+            _, code_mode, pulls_mode = teams.get(n, (None, 0, 0))
+            self.assertIn(f"entry 0, team_code {code_mode}, team_pulls {pulls_mode}, access {2 * (n == 'impl-bot')}, ",
+                          accounts[n], n)
+        # Another name, or another database: no zero that reads like a proof.
+        db.execute("update repository set lower_name = 'ailab-renamed' where id = 50")
+        collaborators, accounts = readout()
+        self.assertEqual(collaborators, [])
+        self.assertEqual(accounts, {n: "REPOSITORY NOT FOUND: this proves nothing" for n in OLD_NINE})
+
+    def test_the_ailab_merge_styles_allow_no_rebase_and_change_nothing_else(self):
+        # The forge signs what a rebase writes, merged or not (docs/runbooks/gitea-merge-signing.md). What the pinned Gitea
+        # does with this body: scripts/tests/test-gitea-merge-signing.sh.
+        ops = os.path.join(PRESETS, "ailab-merge-styles.ops")
+        body = {"allow_rebase": False, "allow_rebase_explicit": False, "allow_fast_forward_only_merge": False,
+                "allow_rebase_update": False, "allow_merge_update": True, "default_update_style": "merge"}
+        with open(ops[:-len("ops")] + "json", "rb") as f:
+            raw = f.read()
+        self.assertNotIn(b"\r", raw)
+        self.assertEqual(json.loads(raw), body)
+        self.assertTrue(all(isinstance(v, (bool, str)) for v in json.loads(raw).values()), "JSON booleans, not 0 and 1")
+        with open(ops, "rb") as f:
+            self.assertNotIn(b"\r", f.read())
+        r = self.run_script(ops, execute=False)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("owner-op-ailab-merge-styles-<utc>-<random>, scopes write:repository\n", r.stdout)
+        plan = [m.group(1) for l in r.stdout.splitlines() for m in [re.match(r"\[[^]]*\]\s+(\d+\. .*)$", l)] if m]
+        self.assertEqual(plan, ["1. PATCH /repos/cchifor/ailab  body ailab-merge-styles.json {" + ", ".join(body)
+                                + "}  expect 200"])
+        self.assertEqual(self.read("argv.kubectl") + self.read("argv.curl"), [])
+
     def test_shipped_preset_files_are_lf_and_hold_the_recorded_settings(self):
         for name in ("renovate-onboard.ops", "renovate-onboard-collaborator.json",
                      "repository-template-settings.ops", "repository-template-settings.json",
+                     "ailab-old-accounts-remove.ops", "ailab-old-accounts-readout.sql",
+                     "ailab-old-accounts-restore.ops", "ailab-old-accounts-restore.json",
                      "reviewer-onboard.ops", "reviewer-onboard-collaborator.json",
                      "reviewer-onboard-protection.json", "reviewer-onboard-check.ops",
                      "reviewer-onboard-protection-check.json", "required-contexts-home.txt",
@@ -1146,7 +1308,7 @@ class GiteaOwnerOpTest(unittest.TestCase):
     def test_an_inherited_export_attribute_never_carries_the_secret_or_the_token(self):
         # A plain assignment keeps an export attribute the caller's environment gave a name, and allexport (from an
         # inherited SHELLOPTS) exports every assignment: either would hand the value to every child process.
-        token = "c0ffee01".ljust(40, "e")  # the first token the fake kubectl mints
+        token = FIRST_TOKEN
         names = ("TOKEN", "SECRET", "SECRET_LEN", "SECRET_CFG", "RESP_BODY", "RESP_CODE", "resp")
         for label, extra, needles in (("exported names", {n: "" for n in names}, (LEAK, token)),
                                       ("allexport", {"SHELLOPTS": "allexport"}, (LEAK,))):
@@ -1159,10 +1321,29 @@ class GiteaOwnerOpTest(unittest.TestCase):
                 self.assert_secret_nowhere(r)
                 self.assert_no_token_in_argv_or_output(r)
 
+    @unittest.skipUnless(os.path.isdir("/proc"), "needs /proc")
+    def test_the_scan_finds_this_runs_token_in_any_process_and_takes_no_other_for_it(self):
+        # The fakes of test_gitea_owner_merge.py hold a fake token in their environment too, and may run at the same time.
+        for title, token, found in (("another run's", "c0ffee01".ljust(40, "e"), False), ("this run's", FIRST_TOKEN, True)):
+            with self.subTest(title):
+                self.tearDown()
+                self.setUp()
+                self.secret_scenario(needles=(LEAK, FIRST_TOKEN))
+                other = subprocess.Popen(["sleep", "300"], env={**os.environ, "FAKE_HEADERS": f"Authorization: token {token}"})
+                try:
+                    r = self.run_script(SECRET_SET, *SECRET_ARGS, stdin=self.secret_input())
+                finally:
+                    other.kill()
+                    other.wait()
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual({e for e in self.events() if e.startswith("LEAK ")},
+                                 {f"LEAK {tool} proc {other.pid} environ: FAKE_HEADERS of sleep 300" for tool in ("kubectl", "curl")}
+                                 if found else set())
+
     def test_the_token_is_scrubbed_before_the_value_and_before_the_cut(self):
         # (1) A value inside the token (here "ee") must not break the token's match; (2) a token across byte 300
         # must not leave its first characters behind. On the plain path too (renovate-onboard, no stdin-secret).
-        token_start = "c0ff"  # the fake tokens are c0ffee01eee...: no other output holds this
+        token_start = "c0ff"  # every fake token starts with c0ffee: no other output holds this
         echo = {"PUT /repos/cchifor/relay/collaborators/renovate-bot": [400, "ECHO_TOKEN"]}
         cases = (
             ("value inside the token", SECRET_SET, SECRET_ARGS, {f"PUT {SECRET_PATH}": [400, "ECHO_TOKEN"]}, "",
@@ -1334,6 +1515,21 @@ class GiteaOwnerOpTest(unittest.TestCase):
             ("too few fields", ok_scopes + "GET /repos/cchifor/x 200\n", {}, [], "got 3 field(s)"),
             ("trailing comment", ok_scopes + "GET /repos/cchifor/x - 200 # why\n", {}, [], "got 6 field(s)"),
             ("no operations", ok_scopes, {}, [], "no operations"),
+            # an allow line: the only values a --var may have
+            ("value not allowed", ok_scopes + "# allow: X=a,b\nGET /repos/cchifor/${X} - 200\n", {}, ["--var", "X=c"],
+             "--var X: 'c' is not one of the values t.ops allows (a, b)"),
+            ("allowed value missing", ok_scopes + "# allow: X=a,b\nGET /repos/cchifor/${X} - 200\n", {}, [],
+             "${X} has no --var X=VALUE"),
+            ("allow line for another name", ok_scopes + "# allow: Y=a,b\nGET /repos/cchifor/${X} - 200\n", {},
+             ["--var", "X=c"], "the allow line for Y restricts nothing: no operation uses ${Y}"),
+            ("allow line after an operation", ok_scopes + "GET /repos/cchifor/${X} - 200\n# allow: X=a\n", {},
+             ["--var", "X=a"], "the allow line must come before the first operation"),
+            ("two allow lines for one name", ok_scopes + "# allow: X=a\n# allow: X=c\nGET /repos/cchifor/${X} - 200\n", {},
+             ["--var", "X=a"], "a second allow line for X"),
+            ("empty allow line", ok_scopes + "# allow:\nGET /repos/cchifor/${X} - 200\n", {}, ["--var", "X=a"],
+             "want '# allow: NAME=VALUE[,VALUE...]'"),
+            ("allow line without values", ok_scopes + "# allow: X=\nGET /repos/cchifor/${X} - 200\n", {}, ["--var", "X=a"],
+             "want '# allow: NAME=VALUE[,VALUE...]'"),
             # stdin holds ONE value, so ONE stdin-secret line, and only on a call that sends a body
             ("two stdin-secret lines", ok_scopes + "PUT /repos/cchifor/x/actions/secrets/A stdin-secret 201,204\n"
              "PUT /repos/cchifor/x/actions/secrets/B stdin-secret 201,204\n", {}, [],
