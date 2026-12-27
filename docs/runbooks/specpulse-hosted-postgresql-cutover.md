@@ -111,12 +111,12 @@ and the way out:
   its init container refuses it (`migrate` with `--tenant` in `kubernetes/apps/specpulse-hosted/app/deployment.yaml`,
   as SWITCH has it; seen in a run on a made-up workspace, 2026-12-26). On one that is loaded it may start, and it
   cannot write: the product refuses a database that is not opened, and from the opening until RESUME the application's
-  role is read-only (`move.sh:450-458`). The old file is not opened. The comparison refuses without `MOVE_OK`
-  (`move.sh:647`). If the move has not begun, its Job is not made while the site's pod is not Ready. If it runs, wait
+  role is read-only (`move.sh:450-460`). The old file is not opened. The comparison refuses without `MOVE_OK`
+  (`move.sh:649`). If the move has not begun, its Job is not made while the site's pod is not Ready. If it runs, wait
   for its last line: after `MOVE_OK` go on with "After SWITCH", and the comparison, if it has failed already, runs
   again under the next number. In every other case BACK AFTER SWITCH.
 - **RESUME before `COMPARE_OK`:** the Job itself compares the pages and asks whether anybody wrote, and refuses before it lets
-  the writes in (`move.sh:732-745`). Before `MOVE_OK` it refuses too (`move.sh:647` and `691`). **Not stopped: RESUME
+  the writes in (`move.sh:734-747`). Before `MOVE_OK` it refuses too (`move.sh:649` and `693`). **Not stopped: RESUME
   without the owner's word.** If all fits, the application writes, and from then on no way back is without loss.
 - **MAINTENANCE OFF before `RESUME_OK`** lets everybody in. While the site is at 0 replicas they get an error. After SWITCH
   they see their pages, and every save ends with an error (500): the role is still read-only. Nothing is lost. The way
@@ -139,7 +139,8 @@ operator checks each before its step:
    beside the file, by which the site tells a moved workspace from a new one, and with `--tenant` it opens no loaded
    database without the option. The directory is there earlier too (the copy off the volume and the Jobs' lock are
    kept in it), which changes nothing while `app.db` is in its place. An image without this option fails the move at
-   its step `open` (`MOVE_FAILED step=open`), with the old file untouched: BACK BEFORE SWITCH.
+   its step `open` (`MOVE_FAILED step=open exit=2`), with the old file in its place and work stopped in it: BACK BEFORE
+   SWITCH, which lifts the stop.
 3. **One operator runs the cutover, and nobody changes a grant on the target from the merge of MOVE until
    `MOVE_OK`**: no `GRANT` or `REVOKE`, no change of a role or of the server's `Database` and role objects, by hand or
    by a pull request. The product's `db open` reads the rights once and does not hold them to its commit.
@@ -254,7 +255,7 @@ k logs job/specpulse-hosted-move-r1 | grep -E '^(step [a-z]+: |[A-Z_]+_(OK|FAILE
 
 Those lines are the script's own: steps, seconds and digests, no value of a row and no id of the workspace. The rest
 is not copied anywhere: in the step `pages` the application's own error output goes to the log as it is
-(`kubernetes/apps/specpulse-hosted-move/move.sh:504`), and what it says is not the script's to vouch for.
+(`kubernetes/apps/specpulse-hosted-move/move.sh:506`), and what it says is not the script's to vouch for.
 
 **Every Job of this set that runs the script ends itself two minutes below its own deadline** (`MOVE_ENDS_AFTER`), as
 the private site's Jobs do and for the same reason: a deadline that is reached deletes the pod, and the log and the last
@@ -651,10 +652,12 @@ deadline of 30 minutes there is no pod and no last line, and the way back is the
 pod that has the volume already goes on. No init container holds this site's pod back, as one does at the private
 site: the site starts, and once the old file was set aside it refuses the workspace, because the application makes no
 file beside `before-postgresql/`; it opens it after `BACK_OK`. While the old file is still in its place (a move that
-failed before its last step) the site opens that file, in which work is stopped until the Job has lifted the stop. Before RESUME nothing is lost (`LOSS 0`). After it the
-Job refuses with `BACK_FAILED step=loss exit=3` until a pull request names the number as `ACCEPT_LOSS`: the owner
-decides. **Step 3** empties the maintenance page again: a new commit, never a revert. The site is not back for its
-customers before it. **The target database stays as the move left it**: neither way back empties or removes it.
+failed before its last step) the site opens that file, in which work is stopped until the Job has lifted the stop.
+Before RESUME nothing is lost (`LOSS 0`). After it the Job refuses with `BACK_FAILED step=loss exit=3` until a pull
+request names the number as `ACCEPT_LOSS`: the owner decides. **Step 3** empties the maintenance page again: a new
+commit, never a revert, and only after `BACK_OK` and one signed-in page of the workspace. The Flux objects are Ready
+and `/healthz` answers after a failed way back too, so neither says that the site can be opened. The site is not back
+for its customers before it. **The target database stays as the move left it**: neither way back empties or removes it.
 
 **A second window after BACK** needs a new `MOVE_ID` (`m2`), a new empty database (a `Database` object
 `workspace_a_m2` in `specpulse-hosted/data`) with the generation 2, and the backup under `-m2`. The private runbook, "The ways back" ("A second window
@@ -681,10 +684,11 @@ The pull request is prepared, and **never merged unless the server is lost, and 
 step 1 with the Job `specpulse-hosted-back-r2` and `ACCEPT_LOSS` `unknown`. Its description says on which state it merges and
 which step 2 follows.
 
-- **`unknown` accepts only a count that cannot be had** (`kubernetes/apps/specpulse-hosted-move/move.sh:799`). If the
-  server answers after all, 0 goes on, and any other number stops the Job again.
+- **`unknown` accepts only a count that cannot be had** (`kubernetes/apps/specpulse-hosted-move/move.sh:801`). If the
+  server answers after all, 0 goes on, and any other number stops the Job again. The question is asked once, with 15
+  seconds to connect: a server that is up and refuses that one session reads as `unknown` too.
 - **Before RESUME it gives up no write of the site.** The move makes the application's role read-only before it opens the
-  database (`move.sh:450-458`), and only RESUME ends that (`move.sh:749`). It is a default and no privilege: a write by
+  database (`move.sh:450-460`), and only RESUME ends that (`move.sh:751`). It is a default and no privilege: a write by
   something else would not be seen, and that is what is accepted.
 - **Nobody deletes the server's `Cluster` before `BACK_OK`.** The Job mounts the Secrets `sp-data-pg-app` and
   `sp-data-pg-ca`, and does not start without them.
