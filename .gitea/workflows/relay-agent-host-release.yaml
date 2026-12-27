@@ -1,0 +1,173 @@
+# DRAFT (relay VM-per-agent provider, relay issue 1051, host tier). This workflow has never run.
+#
+# THE RELEASE of the Proxmox host tier. The owner creates a release tag on main; the signer IN THE CLUSTER signs
+# it (scripts/relay_agent_host_signer.py); this workflow fetches that signature, verifies it and pushes it as the
+# tag `<release tag>.sig`. Each Proxmox host then pulls, verifies and converges itself
+# (ansible/roles/relay_agent_host_pull). Runbook: docs/runbooks/relay-agent-automation.md, "The release signature".
+#
+# IT HOLDS NO SECRET AND CANNOT SIGN. This forge lets a workflow on ANY branch read every repository secret, so
+# no credential that signs may be one.
+#
+# WHAT A SIGNATURE SAYS: "a release tag on the verified main". NOT "tested": the signer has no login at the forge. Whether the
+# tests of the commit passed is asked before the owner makes the tag, on the forge's own runs
+# (scripts/relay-agent-host-tag-check.py). This job looks for itself whether the tests of the push passed, and publishes
+# nothing when they did not. The signer does not wait for it. This job also proves that the forge's rule over the release tags
+# is IN FORCE. The hosts rely on none of this: they check the pattern, the mirror's main, the sequence and the signature
+# themselves.
+#
+# WHO MAY START IT. A pushed release tag. Creating one is restricted to the owner by the protected-tag rule of
+# scripts/owner-ops/relay-agent-host-tag-protection.ops. The third step PROVES the rule on every release: it tries to
+# push a tag the rule covers, and fails the release when the forge takes it. The canary's sequence is above the
+# highest one a release may carry, so it is a release for nobody even then.
+# The pattern is DATA (identity.yaml, host_pull.tag_pattern). The trigger below repeats its prefix, so that no other tag of
+# this repository takes a runner (a test compares the two), and the first step refuses a tag that is not a release.
+#
+# FAIL CLOSED: one job, no `needs:`, no matrix, no `continue-on-error`, no `|| true`, a timeout. Every step
+# runs or the job fails; no step is conditional. A failed run is repeated by re-running it: every step can be.
+name: relay-agent-host-release
+
+on:
+  push:
+    tags:
+      - "relay-agent-host-*"
+      - "!**.sig"
+
+permissions:
+  contents: write   # the one write: pushing the signature tag
+
+concurrency:
+  group: relay-agent-host-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: publish the signature of the host-tier release tag
+    runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
+    timeout-minutes: 45
+    env:
+      # Event data reaches the scripts as environment variables only, never by interpolation into a script.
+      TAG: ${{ github.ref_name }}
+      REPOSITORY: ${{ github.repository }}
+      API_URL: ${{ github.api_url }}
+      IDENTITY: kubernetes/infra/relay-agent-identity/identity.yaml
+      PUBLIC_KEY: docs/keys/relay-agent-host-release.pub
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: The tag is a release tag, on main
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v python3 >/dev/null 2>&1 || { echo "no python3 on the runner"; exit 1; }
+          command -v openssl >/dev/null 2>&1 || { echo "no openssl on the runner: a signature could not be checked"; exit 1; }
+          python3 scripts/relay_agent_identity.py check
+          PATTERN="$(python3 -c '
+          import sys, yaml
+          pattern = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))["host_pull"]["tag_pattern"]
+          if pattern is None:
+              sys.exit("host_pull.tag_pattern is not decided: no tag is a host-tier release yet")
+          print(pattern)
+          ' "${IDENTITY}")"
+          case "${TAG}" in *.sig) echo "a signature tag is never signed"; exit 1 ;; esac
+          COMMIT="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+          TREE="$(git rev-parse --verify "refs/tags/${TAG}^{tree}")"
+          mkdir -p "${RUNNER_TEMP}/release"
+          # Refuses a tag that does not match the pattern, and builds the bytes a host rebuilds and verifies.
+          python3 scripts/relay_agent_host_release.py manifest --tag "${TAG}" --commit "${COMMIT}" --tree "${TREE}" \
+            --pattern "${PATTERN}" >"${RUNNER_TEMP}/release/manifest.json"
+          cat "${RUNNER_TEMP}/release/manifest.json"
+          # main as the forge has it now, not as a ref of this checkout.
+          git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+          if ! git merge-base --is-ancestor "${COMMIT}" refs/remotes/origin/main; then
+            echo "commit ${COMMIT} of tag ${TAG} is not on main: not a release"
+            exit 1
+          fi
+          printf '%s\n' "${COMMIT}" >"${RUNNER_TEMP}/release/commit"
+          # The trusted key is main's, also for a tag on an older commit of main.
+          if ! git show "refs/remotes/origin/main:${PUBLIC_KEY}" >"${RUNNER_TEMP}/release/key.pub"; then
+            echo "${PUBLIC_KEY} is not on main yet: merge the pull request that adds it, then re-run this job"
+            exit 1
+          fi
+
+      # The VM image is built from a host release, from the relay release that release's commit pins. A release whose commit
+      # pins none has no image. It is published only for the hosts alone: before the first release with one, and only when
+      # nothing in it can build or start a VM (what_can_run of the script). Any other is refused, and its number left alone.
+      - name: The release names the relay release the VM image is built from, or has no image and starts no VM
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/relay_agent_guest_units.py named --commit "$(cat "${RUNNER_TEMP}/release/commit")" --tag "${TAG}"
+
+      - name: The forge refuses a release tag that the owner did not create
+        shell: bash
+        run: |
+          set -euo pipefail
+          COMMIT="$(cat "${RUNNER_TEMP}/release/commit")"
+          CANARY="$(printf '%s' "${TAG}" | sed -E 's/[1-9][0-9]*$/9999999999/')"
+          # A dry run first: a push that fails for another reason (no write access, no network) proves nothing.
+          git push --dry-run origin "${COMMIT}:refs/tags/${CANARY}"
+          if git push origin "${COMMIT}:refs/tags/${CANARY}" 2>"${RUNNER_TEMP}/release/canary"; then
+            git push origin ":refs/tags/${CANARY}"
+            echo "THE PROTECTED-TAG RULE IS NOT IN FORCE: this job could create a release tag. Nothing is published."
+            exit 1
+          fi
+          cat "${RUNNER_TEMP}/release/canary"
+          if ! grep -qi 'protected' "${RUNNER_TEMP}/release/canary"; then
+            echo "The push was refused for a reason other than the protected-tag rule: the rule is not proved."
+            exit 1
+          fi
+
+      - name: The script tests and the pins of the agent VM image passed for that commit
+        shell: bash
+        env:
+          FORGE_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          COMMIT="$(cat "${RUNNER_TEMP}/release/commit")"
+          # Tag the commit main's push run tested (a merge commit): a commit with no run of its own is refused.
+          # And that the pins of the agent VM image in it are those of a relay release: the hosts build from them.
+          for PREFIX in "script-tests / " "relay-agent-guest-units / "; do
+            printf '%s\n' "$FORGE_TOKEN" | python3 scripts/relay-agent-host-sign.py status-check \
+              --api "${API_URL}" --repo "${REPOSITORY}" --sha "${COMMIT}" --context-prefix "${PREFIX}"
+          done
+
+      - name: Fetch the cluster's signature, verify it, and push the signature tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK="${RUNNER_TEMP}/release"
+          SIG_TAG="${TAG}.sig"
+          COMMIT="$(cat "${WORK}/commit")"
+          if git ls-remote --exit-code --tags origin "refs/tags/${SIG_TAG}" >/dev/null; then
+            # A signature tag is written once. One that exists must verify, and is never replaced.
+            git fetch --no-tags origin "+refs/tags/${SIG_TAG}:refs/tags/${SIG_TAG}"
+            # The message does not show what kind of tag it is: for one that is not annotated git gives the message of the
+            # commit. The hosts refuse that one, so a green run here would hide a release that stands still.
+            if [ "$(git cat-file -t "refs/tags/${SIG_TAG}")" != tag ] ||
+               [ "$(git rev-parse --verify --quiet "refs/tags/${SIG_TAG}^{commit}")" != "${COMMIT}" ]; then
+              echo "${SIG_TAG} (object $(git rev-parse "refs/tags/${SIG_TAG}")) is there and is not an annotated tag on commit ${COMMIT}. This job replaces no signature tag."
+              echo "Unless ${TAG} was moved since it was signed, the operator deletes it with: git push origin :refs/tags/${SIG_TAG}"
+              echo "and re-runs this run, which then pushes the right one: docs/runbooks/relay-agent-automation.md, act 46."
+              exit 1
+            fi
+            git for-each-ref --format='%(contents)' "refs/tags/${SIG_TAG}" >"${WORK}/tag-message"
+            python3 scripts/relay-agent-host-sign.py verify --manifest "${WORK}/manifest.json" \
+              --message "${WORK}/tag-message" --public-key "${WORK}/key.pub"
+            echo "${SIG_TAG} exists and verifies: nothing to publish"
+            exit 0
+          fi
+          # The mirror is seconds behind the forge and the signer runs every five minutes. A refused tag ends the
+          # wait at once, with the signer's reason.
+          python3 scripts/relay_agent_report.py signature --tag "${TAG}" --wait 1500 --out "${WORK}/message"
+          git config user.name "relay-agent-host-release"
+          git config user.email "relay-agent-host-release@noreply.invalid"
+          git tag -a --cleanup=verbatim -F "${WORK}/message" "${SIG_TAG}" "${COMMIT}"
+          # What a host will read: the message of the tag OBJECT, checked under the key on main.
+          git for-each-ref --format='%(contents)' "refs/tags/${SIG_TAG}" >"${WORK}/tag-message"
+          python3 scripts/relay-agent-host-sign.py verify --manifest "${WORK}/manifest.json" \
+            --message "${WORK}/tag-message" --public-key "${WORK}/key.pub"
+          # No force: a signature tag is written once.
+          git push origin "refs/tags/${SIG_TAG}"
+          echo "pushed ${SIG_TAG}; the hosts pick it up from the mirror at their next timer run"

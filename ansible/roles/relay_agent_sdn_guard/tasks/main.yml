@@ -1,0 +1,216 @@
+---
+# DRAFT (relay VM-per-agent provider, relay issue 1051, host tier). The local guard of an SDN apply
+# (defaults/main.yml has the why; docs/runbooks/relay-agent-host-pull.md, "The SDN guard").
+- name: Check the SDN guard settings
+  ansible.builtin.assert:
+    that:
+      - relay_agent_sdn_guard_state in ['off', 'present', 'absent']
+      - relay_agent_sdn_guard_deadman_path is match('^/[A-Za-z0-9/._-]+/relay-agent-sdn-deadman[.]sh$')
+      - relay_agent_sdn_guard_tool_path is match('^/[A-Za-z0-9/._-]+$')
+      - relay_agent_sdn_guard_health_tool is match('^/[A-Za-z0-9/._-]+$')
+      - relay_agent_sdn_guard_vnet is match('^([a-z][a-z0-9]{0,7})?$')
+      - relay_agent_sdn_guard_require_outer_table | bool in [true, false]
+      # A host that gets an agent VNet asks the edge first.
+      - (relay_agent_sdn_guard_edge | length > 0) == (relay_agent_sdn_guard_require_outer_table | bool)
+      - relay_agent_sdn_guard_interval_s | int >= 1
+      - relay_agent_sdn_guard_interval_s | int <= 60
+      - relay_agent_sdn_guard_settle_s | int >= 0
+      - relay_agent_sdn_guard_settle_s | int <= 120
+      - relay_agent_sdn_guard_green_rounds | int >= 1
+      - relay_agent_sdn_guard_green_rounds | int <= 10
+      - relay_agent_sdn_guard_window_s | int >= 30
+      - relay_agent_sdn_guard_window_s | int <= 540
+      # The window is seconds, and a reading takes some of them too. A healthy host has to get its good readings into it.
+      - >-
+        relay_agent_sdn_guard_window_s | int
+        >= (relay_agent_sdn_guard_green_rounds | int) * ((relay_agent_sdn_guard_interval_s | int) + 30)
+    fail_msg: >-
+      relay_agent_sdn_guard: need a state of off, present or absent, absolute paths (the dead-man script keeps
+      its file name), an SDN VNet id or nothing, and a window of 30 to 540 seconds that holds the green rounds,
+      each with its interval and 30 seconds for the reading itself
+    quiet: true
+  tags: [relay_agent_sdn_guard]
+
+- name: Present -- install the dead-man script, the guard and its units
+  when: relay_agent_sdn_guard_state == 'present'
+  tags: [relay_agent_sdn_guard]
+  block:
+    - name: Read whether ifreload and the health tool are on the host
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - /usr/sbin/ifreload
+        - "{{ relay_agent_sdn_guard_health_tool }}"
+      register: relay_agent_sdn_guard_needs
+
+    - name: Require ifupdown2 and the pull wrapper
+      ansible.builtin.assert:
+        that:
+          - relay_agent_sdn_guard_needs.results | selectattr('stat.exists') | list | length == 2
+        fail_msg: >-
+          /usr/sbin/ifreload (ifupdown2) or {{ relay_agent_sdn_guard_health_tool }} is missing on
+          {{ inventory_hostname }}: the guard restores with the first and reads the host's health with the second
+        quiet: true
+      when: not ansible_check_mode
+
+    - name: Install the dead-man script of this release
+      ansible.builtin.copy:
+        src: "{{ relay_agent_sdn_guard_deadman_source }}"
+        dest: "{{ relay_agent_sdn_guard_deadman_path }}"
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Install the guard
+      ansible.builtin.copy:
+        src: relay-agent-sdn-guard.py
+        dest: "{{ relay_agent_sdn_guard_tool_path }}"
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Ensure the guard's configuration directory exists
+      ansible.builtin.file:
+        path: /etc/relay-agent-sdn-guard
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Install the guard's configuration
+      ansible.builtin.copy:
+        content: |
+          {{ {'deadman': relay_agent_sdn_guard_deadman_path,
+              'health': relay_agent_sdn_guard_health_tool,
+              'vnet': relay_agent_sdn_guard_vnet,
+              'require_outer_table': relay_agent_sdn_guard_require_outer_table | bool,
+              'edge': relay_agent_sdn_guard_edge,
+              'window_s': relay_agent_sdn_guard_window_s | int,
+              'interval_s': relay_agent_sdn_guard_interval_s | int,
+              'settle_s': relay_agent_sdn_guard_settle_s | int,
+              'green_rounds': relay_agent_sdn_guard_green_rounds | int} | to_nice_json }}
+        dest: /etc/relay-agent-sdn-guard/config.json
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Install the path unit, the service and the timer
+      ansible.builtin.template:
+        src: "{{ item }}.j2"
+        dest: "/etc/systemd/system/{{ item }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop:
+        - relay-agent-sdn-guard.path
+        - relay-agent-sdn-guard.service
+        - relay-agent-sdn-guard.timer
+      register: relay_agent_sdn_guard_units
+
+    - name: Reload systemd so the units are known  # noqa: no-handler
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: relay_agent_sdn_guard_units is changed
+
+    - name: Enable and start the path unit
+      ansible.builtin.systemd:
+        name: relay-agent-sdn-guard.path
+        enabled: true
+        state: started
+      when: not ansible_check_mode
+
+    # Exit status 0 = a copy exists and is current. 3 = not now (red health, a staged interfaces.new, files that a watch has to
+    # judge, or no copies for the dead-man script): the guard then reports not ready, and the in-cluster precheck shows it.
+    - name: Take the first last-known-good copy, if the host is healthy
+      ansible.builtin.command:
+        argv: ["{{ relay_agent_sdn_guard_tool_path }}", snapshot]
+      register: relay_agent_sdn_guard_snapshot
+      changed_when: "'last-known-good saved' in relay_agent_sdn_guard_snapshot.stdout"
+      failed_when: relay_agent_sdn_guard_snapshot.rc not in [0, 3]
+      when: not ansible_check_mode
+
+    # After the first copy: on a host that is up for longer than ten minutes it starts the service at once.
+    - name: Enable and start the timer
+      ansible.builtin.systemd:
+        name: relay-agent-sdn-guard.timer
+        enabled: true
+        state: started
+      when: not ansible_check_mode
+
+    - name: Export relay_agent_sdn_guard_ready
+      ansible.builtin.command:
+        argv: ["{{ relay_agent_sdn_guard_tool_path }}", status, --write-metric]
+      register: relay_agent_sdn_guard_status
+      changed_when: false
+      failed_when: relay_agent_sdn_guard_status.rc not in [0, 3]
+      when: not ansible_check_mode
+
+    - name: Say whether the guard is ready
+      ansible.builtin.debug:
+        msg: "{{ relay_agent_sdn_guard_status.stdout_lines | default([]) }}"
+      when: not ansible_check_mode
+
+- name: Absent -- remove the guard
+  when: relay_agent_sdn_guard_state == 'absent'
+  tags: [relay_agent_sdn_guard]
+  block:
+    - name: Look for the units that start the watch
+      ansible.builtin.stat:
+        path: "/etc/systemd/system/{{ item }}"
+      loop:
+        - relay-agent-sdn-guard.path
+        - relay-agent-sdn-guard.timer
+      register: relay_agent_sdn_guard_starters
+
+    - name: Disable and stop them
+      ansible.builtin.systemd:
+        name: "{{ item.item }}"
+        enabled: false
+        state: stopped
+      loop: "{{ relay_agent_sdn_guard_starters.results | selectattr('stat.exists') | list }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    # A watch that is running needs all that is removed below: without it every reading is red, and there is nothing to restore
+    # with. So does an operator's own dead-man timer. Neither is stopped here: that could end a restore between the files and the
+    # reload. This waits as long as systemd lets a watch run. After that the task fails, and nothing of the guard was removed; the two
+    # units above stay off. (The pull wrapper ends a playbook after 1800 s of its own. Then nothing was removed either.)
+    - name: Wait until no watch and no restore is running
+      ansible.builtin.command:  # noqa: command-instead-of-module
+        argv: [systemctl, show, --property=ActiveState, --value, "{{ item }}"]
+      loop:
+        - relay-agent-sdn-guard.service
+        - relay-agent-sdn-deadman.timer
+        - relay-agent-sdn-deadman.service
+      register: relay_agent_sdn_guard_running
+      changed_when: false
+      until: relay_agent_sdn_guard_running.stdout in ['inactive', 'failed']
+      retries: "{{ (relay_agent_sdn_guard_run_limit_s | int) // 10 + 1 }}"
+      delay: 10
+      when: not ansible_check_mode
+
+    # Of the dead-man script's directory the three copies only: an interfaces.new.removed-<time> in it is somebody's edit. The
+    # last-known-good goes before them: while it is there, a `status` that is still running writes a missing copy again. The metric
+    # goes last: the owner bootstrap's teardown sees by it that a removal was cut off.
+    - name: Remove the units, the guard, its configuration, its state and its metric
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/systemd/system/relay-agent-sdn-guard.path
+        - /etc/systemd/system/relay-agent-sdn-guard.service
+        - /etc/systemd/system/relay-agent-sdn-guard.timer
+        - "{{ relay_agent_sdn_guard_tool_path }}"
+        - "{{ relay_agent_sdn_guard_deadman_path }}"
+        - /etc/relay-agent-sdn-guard
+        - /var/lib/relay-agent-sdn-guard
+        - /var/lib/relay-agent-sdn-deadman/interfaces.saved
+        - /var/lib/relay-agent-sdn-deadman/sdn.saved
+        - /var/lib/relay-agent-sdn-deadman/sdn.state
+        - /var/lib/prometheus/node-exporter/relay_agent_sdn_guard.prom
+      register: relay_agent_sdn_guard_removed
+
+    - name: Reload systemd after removing the units  # noqa: no-handler
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: relay_agent_sdn_guard_removed is changed

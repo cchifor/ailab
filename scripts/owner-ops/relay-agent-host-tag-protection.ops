@@ -1,0 +1,27 @@
+# relay-agent-host-tag-protection: only the OWNER may create a host-tier release tag on cchifor/ailab.
+# Relay VM-per-agent provider (relay issue 1051), host tier. Runbook: docs/runbooks/relay-agent-automation.md.
+#   scripts/gitea-owner-op.sh scripts/owner-ops/relay-agent-host-tag-protection.ops             # dry run
+#   scripts/gitea-owner-op.sh scripts/owner-ops/relay-agent-host-tag-protection.ops --execute
+# A release tag is what the in-cluster signer signs (scripts/relay_agent_host_signer.py); a Proxmox host then
+# applies the tagged commit as root. So creating one is an owner act, and this rule is what makes the forge
+# refuse it to everybody else (bots and collaborators with write access included).
+#
+# THE PATTERN IS NOT TYPED: `name_pattern` of the JSON is GENERATED from host_pull.tag_pattern of
+# kubernetes/infra/relay-agent-identity/identity.yaml (scripts/relay_agent_site.py), which must have the form
+# ^<prefix>([1-9][0-9]*)$. While it is not decided the JSON holds a placeholder, and gitea-owner-op.sh refuses to
+# run. No --var is given.
+#
+# The rule is a REGULAR EXPRESSION (Gitea reads a name_pattern between slashes as one), anchored at both ends,
+# so that it covers `<prefix><sequence>` and NOT the signature tag `<prefix><sequence>.sig`: the release
+# workflow pushes that one with its job token, and it needs no protection, because a host verifies the
+# signature in it against the key pinned on the host. A forged or deleted signature tag stops a release; it
+# cannot start one.
+#
+# NOT PROVED: this was written from Gitea's API documentation (POST /repos/{owner}/{repo}/tag_protections,
+# added in Gitea 1.23) and has not been called. On the first --execute, read the rule back:
+#   scripts/gitea-api.sh GET /repos/cchifor/ailab/tag_protections
+# The proof that it works is not a person's: every run of .gitea/workflows/relay-agent-host-release.yaml tries to
+# create a covered tag with its job token and publishes nothing unless the forge refuses it. The POST answers
+# 201; running it twice makes a second rule with the same pattern, so read before repeating it.
+# scopes: write:repository
+POST /repos/cchifor/ailab/tag_protections relay-agent-host-tag-protection.json 201

@@ -1,0 +1,347 @@
+---
+# DRAFT (relay VM-per-agent provider plan, stages S35 and D14). The independent deadline stop for Relay agent VMs
+# and, with one of its four conditions on, the filter-layer guard
+# (defaults/main.yml has the why; docs/runbooks/relay-agent-vm-deadline-stop.md has the operator steps).
+# Applied by ansible/relay-agent-host.yml only, which each host runs on itself from a signed release tag
+# (docs/runbooks/relay-agent-host-pull.md). That play runs the role on every converge, switched off too: it then
+# removes what an earlier converge installed, the metrics file included.
+- name: Check the deadline-stop settings
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vm_deadline_stop_pools is iterable
+      - relay_agent_vm_deadline_stop_pools is not string
+      - relay_agent_vm_deadline_stop_pools | length >= 1
+      - relay_agent_vm_deadline_stop_pools | reject('match', '^[A-Za-z0-9][A-Za-z0-9._-]*$') | list | length == 0
+      - relay_agent_vm_deadline_stop_grace_s | int >= 0
+      - relay_agent_vm_deadline_stop_grace_s | int <= 86400
+      - relay_agent_vm_deadline_stop_interval_s | int >= 10
+      - relay_agent_vm_deadline_stop_stop_timeout_s | int >= 1
+      - relay_agent_vm_deadline_stop_stop_timeout_s | int <= 600
+      - relay_agent_vm_deadline_stop_textfile_dir is match('^/[A-Za-z0-9/._-]+$')
+      - relay_agent_vm_deadline_stop_overrule_shutdown is boolean
+      - relay_agent_vm_deadline_stop_dry_run is boolean
+      - relay_agent_vm_deadline_stop_ip_deny is boolean
+    fail_msg: >-
+      relay_agent_vm_deadline_stop_pools={{ relay_agent_vm_deadline_stop_pools | to_json }},
+      relay_agent_vm_deadline_stop_grace_s={{ relay_agent_vm_deadline_stop_grace_s | to_json }},
+      relay_agent_vm_deadline_stop_interval_s={{ relay_agent_vm_deadline_stop_interval_s | to_json }},
+      relay_agent_vm_deadline_stop_stop_timeout_s={{ relay_agent_vm_deadline_stop_stop_timeout_s | to_json }},
+      relay_agent_vm_deadline_stop_textfile_dir={{ relay_agent_vm_deadline_stop_textfile_dir | to_json }},
+      relay_agent_vm_deadline_stop_overrule_shutdown={{ relay_agent_vm_deadline_stop_overrule_shutdown | to_json }},
+      relay_agent_vm_deadline_stop_dry_run={{ relay_agent_vm_deadline_stop_dry_run | to_json }},
+      relay_agent_vm_deadline_stop_ip_deny={{ relay_agent_vm_deadline_stop_ip_deny | to_json }}:
+      need at least one plain pool id, a grace of 0 to 86400 s, an interval of 10 s or more, a stop timeout of
+      1 to 600 s, an absolute directory, and true or false without quotes for the last three
+    quiet: true
+  when: relay_agent_vm_deadline_stop_enabled | bool
+  tags: [relay_agent_vm_deadline_stop]
+
+# ---- The filter-layer guard (delta stage D14; defaults/main.yml has the switches) ----------------------------
+- name: Check the guard settings
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vm_deadline_stop_guard.values() | difference(['off', 'report', 'armed']) | length == 0
+      - relay_agent_vm_deadline_stop_guard_pools is iterable
+      - relay_agent_vm_deadline_stop_guard_pools is not string
+      - relay_agent_vm_deadline_stop_guard_pools | length >= 1
+      - relay_agent_vm_deadline_stop_guard_pools | difference(relay_agent_vm_deadline_stop_pools) | length == 0
+      - relay_agent_vm_deadline_stop_guard_pools | unique | length == relay_agent_vm_deadline_stop_guard_pools | length
+      - relay_agent_vm_deadline_stop_guard_min_gap_s | int >= 0
+      - relay_agent_vm_deadline_stop_guard_min_gap_s | int < relay_agent_vm_deadline_stop_interval_s | int
+      - relay_agent_vm_deadline_stop_guard_max_gap_s | int >= 2 * (relay_agent_vm_deadline_stop_interval_s | int)
+      - relay_agent_vm_deadline_stop_guard_max_gap_s | int <= 3600
+    fail_msg: >-
+      relay_agent_vm_deadline_stop_guard={{ relay_agent_vm_deadline_stop_guard | to_json }},
+      relay_agent_vm_deadline_stop_guard_pools={{ relay_agent_vm_deadline_stop_guard_pools | to_json }},
+      relay_agent_vm_deadline_stop_guard_min_gap_s={{ relay_agent_vm_deadline_stop_guard_min_gap_s | to_json }},
+      relay_agent_vm_deadline_stop_guard_max_gap_s={{ relay_agent_vm_deadline_stop_guard_max_gap_s | to_json }}:
+      each condition of the guard is off, report or armed; every guard pool is one of relay_agent_vm_deadline_stop_pools, once;
+      the minimum gap is below the timer's interval and the maximum gap is at least twice the interval and at
+      most 3600 s
+    quiet: true
+  when: relay_agent_vm_deadline_stop_enabled | bool
+  tags: [relay_agent_vm_deadline_stop]
+
+- name: Guard on -- the pinned hashes, the hash script and the checks before arming
+  when:
+    - relay_agent_vm_deadline_stop_enabled | bool
+    - relay_agent_vm_deadline_stop_guard_on | bool
+  tags: [relay_agent_vm_deadline_stop]
+  block:
+    # On the machine that runs Ansible. The hash of the group does not exist before S21b is rendered (R3).
+    - name: Check that the pinned hash of each condition that is on, and the hash script, are in the repository
+      ansible.builtin.assert:
+        that:
+          - relay_agent_vm_deadline_stop_guard.outer_table == 'off' or relay_agent_vm_deadline_stop_guard_outer_sha256_file is file
+          - relay_agent_vm_deadline_stop_guard.cluster_fw == 'off' or relay_agent_vm_deadline_stop_guard_egress_sha256_file is file
+          - relay_agent_vm_deadline_stop_guard.cluster_fw == 'off' or relay_agent_vm_deadline_stop_guard_hash_script is file
+        fail_msg: >-
+          The guard pins the hash of the outer table
+          ({{ relay_agent_vm_deadline_stop_guard_outer_sha256_file }}, rendered by
+          scripts/relay_agent_outer_filter.py) and of the firewall group
+          ({{ relay_agent_vm_deadline_stop_guard_egress_sha256_file }}, rendered by
+          scripts/relay_agent_firewall.py). One that a condition needs, or {{ relay_agent_vm_deadline_stop_guard_hash_script }},
+          is missing. Render and commit it first; the condition stays off until then.
+        quiet: true
+
+    - name: Read the pinned hash of the outer table
+      ansible.builtin.set_fact:
+        relay_agent_vm_deadline_stop_guard_outer_sha256: >-
+          {{ lookup('ansible.builtin.file', relay_agent_vm_deadline_stop_guard_outer_sha256_file).split() | first | default('') }}
+      when: relay_agent_vm_deadline_stop_guard.outer_table != 'off'
+
+    - name: Read the pinned hash of the firewall group
+      ansible.builtin.set_fact:
+        relay_agent_vm_deadline_stop_guard_egress_sha256: >-
+          {{ lookup('ansible.builtin.file', relay_agent_vm_deadline_stop_guard_egress_sha256_file).split() | first | default('') }}
+      when: relay_agent_vm_deadline_stop_guard.cluster_fw != 'off'
+
+    - name: Check that each pinned hash is a sha256
+      ansible.builtin.assert:
+        that:
+          - >-
+            relay_agent_vm_deadline_stop_guard.outer_table == 'off'
+            or relay_agent_vm_deadline_stop_guard_outer_sha256 is match('^[0-9a-f]{64}$')
+          - >-
+            relay_agent_vm_deadline_stop_guard.cluster_fw == 'off'
+            or relay_agent_vm_deadline_stop_guard_egress_sha256 is match('^[0-9a-f]{64}$')
+        fail_msg: A pinned hash file does not start with 64 lower-case hex digits. Render it again; never edit it.
+        quiet: true
+
+    # S20e installs it (`staged` or `present`). Without it every reading of the outer table is bad.
+    - name: Look for the outer filter's check on the host
+      ansible.builtin.stat:
+        path: /usr/local/sbin/relay-agent-outer-filter
+      register: relay_agent_vm_deadline_stop_outer_tool
+      when: relay_agent_vm_deadline_stop_guard.outer_table != 'off'
+
+    - name: Refuse the guard on a host without the outer filter's check
+      ansible.builtin.assert:
+        that:
+          - relay_agent_vm_deadline_stop_outer_tool.stat.exists
+          - relay_agent_vm_deadline_stop_outer_tool.stat.executable
+        fail_msg: >-
+          /usr/local/sbin/relay-agent-outer-filter is not on {{ inventory_hostname }}. The guard reads the outer
+          table with it. Converge relay_agent_outer_filter (S20e) on this host first.
+        quiet: true
+      when: relay_agent_vm_deadline_stop_guard.outer_table != 'off'
+
+    - name: Ensure the guard's library directory exists
+      ansible.builtin.file:
+        path: /usr/local/lib/relay-agent-vm-deadline-stop
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      when: relay_agent_vm_deadline_stop_guard.cluster_fw != 'off'
+
+    # Not executable: the guard runs it with `/usr/bin/python3 -I`. Only its `hash` command is used on a host.
+    - name: Install the script that hashes the group and the IP set in cluster.fw
+      ansible.builtin.copy:
+        src: "{{ relay_agent_vm_deadline_stop_guard_hash_script }}"
+        dest: /usr/local/lib/relay-agent-vm-deadline-stop/relay_agent_firewall.py
+        owner: root
+        group: root
+        mode: "0644"
+      register: relay_agent_vm_deadline_stop_hash_script
+      when: relay_agent_vm_deadline_stop_guard.cluster_fw != 'off'
+
+    # Arming on a host where a layer is off would stop every agent VM of the guard pools after the second run.
+    # So each host-level reading that is armed is taken here first, read-only, and the role stops if one is bad. The
+    # per-VM reading is not taken here: run `report` first and read the journal (the runbook). Skipped in check
+    # mode when the hash script is not on the host yet.
+    - name: Armed -- read the host-level conditions before the timer may act on them
+      when:
+        - "'armed' in relay_agent_vm_deadline_stop_guard.values()"
+        - not (ansible_check_mode and relay_agent_vm_deadline_stop_hash_script is changed)
+      block:
+        - name: Read the Proxmox firewall status
+          ansible.builtin.command:
+            argv: [/usr/sbin/pve-firewall, status]
+          register: relay_agent_vm_deadline_stop_pre_firewall
+          changed_when: false
+          failed_when: false
+          check_mode: false
+          when: relay_agent_vm_deadline_stop_guard.pve_firewall == 'armed'
+
+        # A table on trial is not enabled at boot yet. The converge that arms the timer asks for that too.
+        - name: Check the outer table against its pinned hash
+          ansible.builtin.command:
+            argv: >-
+              {{ ['/usr/local/sbin/relay-agent-outer-filter', 'check']
+                 + ([] if (relay_agent_vm_deadline_stop_table_on_trial | bool) else ['--require-enabled'])
+                 + ['--sha256', relay_agent_vm_deadline_stop_guard_outer_sha256] }}
+          register: relay_agent_vm_deadline_stop_pre_outer
+          changed_when: false
+          failed_when: false
+          check_mode: false
+          when: relay_agent_vm_deadline_stop_guard.outer_table == 'armed'
+
+        - name: Hash the group and the IP set in cluster.fw against the pinned hash
+          ansible.builtin.command:
+            argv:
+              - /usr/bin/python3
+              - -I
+              - /usr/local/lib/relay-agent-vm-deadline-stop/relay_agent_firewall.py
+              - hash
+              - --cluster-fw
+              - /etc/pve/firewall/cluster.fw
+              - --expect
+              - "{{ relay_agent_vm_deadline_stop_guard_egress_sha256 }}"
+          register: relay_agent_vm_deadline_stop_pre_egress
+          changed_when: false
+          failed_when: false
+          check_mode: false
+          when: relay_agent_vm_deadline_stop_guard.cluster_fw == 'armed'
+
+        - name: Refuse to arm the guard while a host-level condition is bad
+          ansible.builtin.assert:
+            that:
+              - relay_agent_vm_deadline_stop_guard.pve_firewall != 'armed' or relay_agent_vm_deadline_stop_pre_firewall.rc == 0
+              - >-
+                relay_agent_vm_deadline_stop_guard.pve_firewall != 'armed'
+                or (relay_agent_vm_deadline_stop_pre_firewall.stdout | trim) is match('^Status: enabled/running( [(]pending changes[)])?$')
+              - relay_agent_vm_deadline_stop_guard.outer_table != 'armed' or relay_agent_vm_deadline_stop_pre_outer.rc == 0
+              - relay_agent_vm_deadline_stop_guard.cluster_fw != 'armed' or relay_agent_vm_deadline_stop_pre_egress.rc == 0
+            fail_msg: >-
+              NOT ARMED on {{ inventory_hostname }}: a filter layer does not read as the guard requires, and an
+              armed guard would stop every running VM of
+              {{ relay_agent_vm_deadline_stop_guard_pools | join(', ') }} after its second run.
+              pve-firewall status (rc {{ relay_agent_vm_deadline_stop_pre_firewall.rc | default('not read') }}):
+              {{ relay_agent_vm_deadline_stop_pre_firewall.stdout | default('') | trim }}.
+              Outer table check rc {{ relay_agent_vm_deadline_stop_pre_outer.rc | default('not read') }}:
+              {{ relay_agent_vm_deadline_stop_pre_outer.stdout_lines | default([]) | select('match', '^(FAIL|UNREADABLE)') | join(' | ') }}.
+              cluster.fw hash rc {{ relay_agent_vm_deadline_stop_pre_egress.rc | default('not read') }}:
+              {{ relay_agent_vm_deadline_stop_pre_egress.stdout | default('') | trim }}
+              {{ relay_agent_vm_deadline_stop_pre_egress.stderr | default('') | trim }}.
+              pve_firewall is armed only after S21c (the Proxmox firewall enabled).
+            quiet: true
+
+# With the guard off a reading from an earlier arming must not be the "previous reading" of a later one.
+- name: Guard off -- remove the hash script and the stored reading
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop:
+    - {path: /usr/local/lib/relay-agent-vm-deadline-stop, unused: "{{ relay_agent_vm_deadline_stop_guard.cluster_fw == 'off' }}"}
+    - {path: /var/lib/relay-agent-vm-deadline-stop/guard-state.json, unused: "{{ not (relay_agent_vm_deadline_stop_guard_on | bool) }}"}
+  loop_control:
+    label: "{{ item.path }}"
+  when:
+    - relay_agent_vm_deadline_stop_enabled | bool
+    - item.unused | bool
+  tags: [relay_agent_vm_deadline_stop]
+
+# Not while the outer table is on trial (defaults/main.yml): what runs on this host then goes on as it is.
+- name: Enabled -- the deadline-stop script, its unit and timer
+  when:
+    - relay_agent_vm_deadline_stop_enabled | bool
+    - not (relay_agent_vm_deadline_stop_table_on_trial | bool)
+  tags: [relay_agent_vm_deadline_stop]
+  block:
+    # The script's shebang. Ansible itself runs on the host's python3, so this only states the path.
+    - name: Check that /usr/bin/python3 is there
+      ansible.builtin.stat:
+        path: /usr/bin/python3
+      register: relay_agent_vm_deadline_stop_python
+      failed_when: not relay_agent_vm_deadline_stop_python.stat.exists
+
+    - name: Install the deadline-stop script
+      ansible.builtin.copy:
+        src: relay-agent-vm-deadline-stop.py
+        dest: /usr/local/sbin/relay-agent-vm-deadline-stop
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Ensure node_exporter's textfile directory exists
+      ansible.builtin.file:
+        path: "{{ relay_agent_vm_deadline_stop_textfile_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    # Written by the role, not the script: a host whose timer never ran still says the stop should be there.
+    - name: Mark the deadline stop as enabled for the alerts
+      ansible.builtin.copy:
+        dest: "{{ relay_agent_vm_deadline_stop_textfile_dir }}/relay_agent_vm_deadline_stop_enabled.prom"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # HELP relay_agent_vm_deadline_stop_enabled 1 while the relay_agent_vm_deadline_stop role is on for this host.
+          # TYPE relay_agent_vm_deadline_stop_enabled gauge
+          relay_agent_vm_deadline_stop_enabled 1
+
+    - name: Install the deadline-stop unit and timer
+      ansible.builtin.template:
+        src: "{{ item }}.j2"
+        dest: "/etc/systemd/system/{{ item }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop:
+        - relay-agent-vm-deadline-stop.service
+        - relay-agent-vm-deadline-stop.timer
+      register: relay_agent_vm_deadline_stop_units
+
+    # A unit file that --check did not write cannot be enabled in check mode either. A changed service takes
+    # effect at its next run (daemon_reload). A changed timer is restarted, or `started` would leave the old
+    # schedule running.
+    - name: Enable and start the deadline-stop timer (restarted when its unit changed)
+      ansible.builtin.systemd:
+        name: relay-agent-vm-deadline-stop.timer
+        enabled: true
+        state: "{{ 'restarted' if (relay_agent_vm_deadline_stop_timer_changed | bool) else 'started' }}"
+        daemon_reload: true
+      vars:
+        relay_agent_vm_deadline_stop_timer_changed: >-
+          {{ relay_agent_vm_deadline_stop_units.results
+             | selectattr('item', 'equalto', 'relay-agent-vm-deadline-stop.timer')
+             | selectattr('changed') | list | length > 0 }}
+      when: not (ansible_check_mode and relay_agent_vm_deadline_stop_units is changed)
+
+- name: Disabled -- remove the deadline-stop script, units and metrics
+  when: not (relay_agent_vm_deadline_stop_enabled | bool)
+  tags: [relay_agent_vm_deadline_stop]
+  block:
+    - name: Look for an installed deadline-stop timer
+      ansible.builtin.stat:
+        path: /etc/systemd/system/relay-agent-vm-deadline-stop.timer
+      register: relay_agent_vm_deadline_stop_timer_unit
+
+    - name: Stop the timer and a running check
+      ansible.builtin.systemd:
+        name: "{{ item.name }}"
+        state: stopped
+        enabled: "{{ item.enabled | default(omit) }}"
+      loop:
+        - { name: relay-agent-vm-deadline-stop.timer, enabled: false }
+        - { name: relay-agent-vm-deadline-stop.service }
+      loop_control:
+        label: "{{ item.name }}"
+      register: relay_agent_vm_deadline_stop_halt
+      failed_when:
+        - relay_agent_vm_deadline_stop_halt is failed
+        - "'Could not find the requested service' not in (relay_agent_vm_deadline_stop_halt.msg | default(''))"
+      when: relay_agent_vm_deadline_stop_timer_unit.stat.exists
+
+    - name: Remove the metrics files, the script and the units
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ relay_agent_vm_deadline_stop_textfile_dir }}/relay_agent_vm_deadline_stop.prom"
+        - "{{ relay_agent_vm_deadline_stop_textfile_dir }}/relay_agent_vm_deadline_stop_enabled.prom"
+        - /usr/local/sbin/relay-agent-vm-deadline-stop
+        - /etc/systemd/system/relay-agent-vm-deadline-stop.timer
+        - /etc/systemd/system/relay-agent-vm-deadline-stop.service
+        - /usr/local/lib/relay-agent-vm-deadline-stop
+        - /var/lib/relay-agent-vm-deadline-stop
+      register: relay_agent_vm_deadline_stop_removed
+
+    - name: Reload systemd after removing the units  # noqa: no-handler
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: relay_agent_vm_deadline_stop_removed is changed

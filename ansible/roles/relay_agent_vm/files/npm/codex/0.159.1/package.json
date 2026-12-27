@@ -1,0 +1,7 @@
+{
+  "name": "relay-agent-vm-codex",
+  "private": true,
+  "dependencies": {
+    "@openai/codex": "0.159.1"
+  }
+}

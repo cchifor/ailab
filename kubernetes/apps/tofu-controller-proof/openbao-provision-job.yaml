@@ -144,7 +144,8 @@ spec:
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: provision
-          image: quay.io/openbao/openbao:2.6.6 # the sibling provision Jobs' pin
+          # The version of the sibling provision Jobs, with its digest, as in ../relay-agent-iac/openbao-provision-job.yaml.
+          image: quay.io/openbao/openbao:2.6.6@sha256:91f37e006ca5a1ea274b146c5406e2abfb67e5338267ce56c0874285879d9e2d
           command: ["/bin/sh", "/scripts/provision.sh"]
           env:
             - { name: BAO_ADDR, value: "https://openbao-0.openbao-internal.openbao.svc.cluster.local:8200" }

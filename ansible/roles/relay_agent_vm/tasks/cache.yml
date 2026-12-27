@@ -1,0 +1,43 @@
+---
+# The cache path, and the cache disk (plan A4, D13). Docker's data-root is below the cache path in every image
+# (tasks/docker.yml). What differs is relay_agent_vm_cache_disk (defaults/main.yml):
+#   false  the first version: no cache disk. The path is a directory of the root disk, and no mount unit is
+#          left in the image, so nothing at boot waits for a disk that is not there;
+#   true   the template's scsi2, cloned and destroyed with the instance, mounted there by label.
+# The unit is installed and enabled; nothing is mounted on the build machine and nothing is ever formatted,
+# here or in the guest. In /etc/systemd/system, with the role's other units and drop-ins;
+# /usr/lib/systemd/system holds the relay repository's units.
+- name: The cache path (the cache disk's mount point; Docker's data-root is below it)
+  ansible.builtin.file:
+    path: "{{ relay_agent_vm_cache_mount }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: The cache disk's mount unit (by label)
+  ansible.builtin.template:
+    src: cache.mount.j2
+    dest: "/etc/systemd/system/{{ relay_agent_vm_cache_mount_unit }}"
+    owner: root
+    group: root
+    mode: "0644"
+  when: relay_agent_vm_cache_disk | bool
+
+# `systemctl enable` only writes the .wants/ link (see tasks/docker.yml).
+- name: Enable the cache disk's mount for the guest's boot (not mounted on the build machine)
+  ansible.builtin.command: # noqa: command-instead-of-module
+    argv: [systemctl, enable, "{{ relay_agent_vm_cache_mount_unit }}"]
+    creates: "/etc/systemd/system/multi-user.target.wants/{{ relay_agent_vm_cache_mount_unit }}"
+  when: relay_agent_vm_cache_disk | bool
+
+# The link first, then the unit: an image without a cache disk must not carry a mount unit that would wait at
+# every boot for a labelled device and then fail.
+- name: No cache disk -- no mount unit and no link to one
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "/etc/systemd/system/multi-user.target.wants/{{ relay_agent_vm_cache_mount_unit }}"
+    - "/etc/systemd/system/{{ relay_agent_vm_cache_mount_unit }}"
+  when: not (relay_agent_vm_cache_disk | bool)

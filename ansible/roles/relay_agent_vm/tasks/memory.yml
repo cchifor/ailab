@@ -1,0 +1,56 @@
+---
+# Plan A4 and D13: "zram swap sized at half of memory and no disk swap"; `virtio_balloon` kept.
+#   * the swap device is systemd-zram-generator's (installed by tasks/packages.yml with the other operating-
+#     system packages): at each boot it makes /dev/zram0 from the one file below and turns it on. Nothing is
+#     started here, and the build machine gets no swap from this role;
+#   * disk swap: the role adds none and removes none. The image check fails on an fstab swap line, a swap unit
+#     or a swap file (vars/main.yml, relay_agent_vm_absent_paths);
+#   * virtio_balloon: the role loads and configures nothing. On these hosts the balloon floor is the VM's real
+#     size, so an image whose kernel had no balloon driver would hold its maximum. Asserted, here and in the
+#     image check, together with zram.
+#
+# A real build only: the package is named after the running kernel, and in a container that is the runner's.
+- name: Kernel packages the image's kernel needs for zram (defaults/main.yml says which and why)
+  ansible.builtin.apt:
+    name: "{{ relay_agent_vm_kernel_extra_packages }}"
+    state: present
+  when:
+    - relay_agent_vm_kernel_checks | bool
+    - relay_agent_vm_kernel_extra_packages | length > 0
+
+- name: Configure zram swap at half of memory (zram-generator's configuration)
+  ansible.builtin.template:
+    src: zram-generator.conf.j2
+    dest: /etc/systemd/zram-generator.conf
+    owner: root
+    group: root
+    mode: "0644"
+
+# A real build only: a container has the runner's kernel and no modules of its own. modinfo answers for a
+# module that is built into the kernel as well as for one on disk.
+- name: Ask the build machine's kernel for the modules the guest needs
+  ansible.builtin.command:
+    argv: [modinfo, --field, name, "{{ item }}"]
+  register: relay_agent_vm_kernel_module_probe
+  changed_when: false
+  failed_when: false
+  loop: "{{ relay_agent_vm_kernel_modules }}"
+  when:
+    - relay_agent_vm_kernel_checks | bool
+    - not ansible_check_mode
+
+- name: Stop when the image's kernel lacks one of them
+  ansible.builtin.assert:
+    that:
+      - item.rc == 0
+    fail_msg: >-
+      The kernel {{ ansible_facts['kernel'] }} has no module {{ item.item }} (modinfo exit {{ item.rc | default('?') }}).
+      Without zram the guest has no swap at all; without virtio_balloon it holds its memory maximum. Name the
+      Ubuntu package that carries the module in relay_agent_vm_kernel_extra_packages (defaults/main.yml).
+    quiet: true
+  loop: "{{ relay_agent_vm_kernel_module_probe.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item | default('') }}"
+  when:
+    - relay_agent_vm_kernel_checks | bool
+    - not ansible_check_mode

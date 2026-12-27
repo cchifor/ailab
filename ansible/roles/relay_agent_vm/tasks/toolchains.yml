@@ -1,0 +1,105 @@
+---
+# Python and Go from apt, Rust shared under /opt/rust through rustup, as on a dev-worker (its
+# tasks/toolchains.yml; the manifest's toolchains.yml tools). The PATH is set by harness.yml's profile.d file
+# and by the harness units' drop-in.
+- name: Install the Python and Go toolchains
+  ansible.builtin.apt:
+    name: "{{ relay_agent_vm_toolchain_packages }}"
+    state: present
+
+- name: Ensure /opt/rust
+  ansible.builtin.file:
+    path: /opt/rust
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+# The manifest's `rust` is a script from the network and the word `stable`, which is another toolchain after each Rust
+# release. An image is one fixed release instead (files/rust-toolchain.json): rustup's installer, the release's own list
+# and each part of rustup's default profile, fetched here, each compared with its sha256. The installer then sees these
+# files as its server and asks no other. tasks/manifest.yml has put the version into relay_agent_vm_tools.
+#
+# The mark is written last, so a release without one is an interrupted install and is installed again from nothing.
+- name: Is this Rust release installed (its mark)
+  ansible.builtin.stat:
+    path: "/opt/rust/rustup/toolchains/{{ relay_agent_vm_rust.toolchain }}-x86_64-unknown-linux-gnu/.installed"
+  register: relay_agent_vm_rust_there
+
+- name: Install Rust (network only when the release is missing)
+  when:
+    - not relay_agent_vm_rust_there.stat.exists
+    - not ansible_check_mode
+  block:
+    - name: Clear a Rust install that has no mark
+      ansible.builtin.file:
+        path: "/opt/rust/{{ item }}"
+        state: absent
+      loop: [rustup, cargo]
+
+    - name: The directories of the Rust files, as on their server
+      ansible.builtin.file:
+        path: "{{ relay_agent_vm_rust_files }}/{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop: "{{ relay_agent_vm_rust.files | map('dirname') | unique | list }}"
+
+    - name: Download rustup's installer and the parts of the Rust release, sha256 checked
+      ansible.builtin.get_url:
+        url: "{{ relay_agent_vm_rust.source }}{{ item.key }}"
+        dest: "{{ relay_agent_vm_rust_files }}/{{ item.key }}"
+        checksum: "sha256:{{ item.value }}"
+        timeout: 60
+        owner: root
+        group: root
+        mode: "0755"
+      loop: "{{ relay_agent_vm_rust.files | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+
+    # rustup asks its server for this file beside the release's list. The digest in it is the one just compared.
+    - name: The digest of the release's list, where rustup reads it
+      ansible.builtin.copy:
+        dest: "{{ relay_agent_vm_rust_files }}/{{ relay_agent_vm_rust_list }}.sha256"
+        content: "{{ relay_agent_vm_rust.files[relay_agent_vm_rust_list] }}  {{ relay_agent_vm_rust_list | basename }}\n"
+        owner: root
+        group: root
+        mode: "0644"
+      vars:
+        relay_agent_vm_rust_list: "dist/channel-rust-{{ relay_agent_vm_rust.toolchain }}.toml"
+
+    - name: Install the Rust toolchain to /opt/rust (shared), from those files alone
+      ansible.builtin.command:
+        argv:
+          - timeout
+          - "900"
+          - "{{ relay_agent_vm_rust_files }}/rustup/archive/{{ relay_agent_vm_rust.rustup }}/x86_64-unknown-linux-gnu/rustup-init"
+          - -y
+          - --no-modify-path
+          - --default-toolchain
+          - "{{ relay_agent_vm_rust.toolchain }}"
+      environment:
+        RUSTUP_HOME: /opt/rust/rustup
+        CARGO_HOME: /opt/rust/cargo
+        RUSTUP_DIST_SERVER: "file://{{ relay_agent_vm_rust_files }}"
+      changed_when: true
+
+    - name: Make /opt/rust readable and traversable for every user
+      ansible.builtin.command: chmod -R go+rX /opt/rust
+      changed_when: true
+
+    - name: Mark the installed Rust release
+      ansible.builtin.copy:
+        content: "{{ relay_agent_vm_rust.toolchain }}\n"
+        dest: "/opt/rust/rustup/toolchains/{{ relay_agent_vm_rust.toolchain }}-x86_64-unknown-linux-gnu/.installed"
+        owner: root
+        group: root
+        mode: "0644"
+
+# On every run: one that ended before this left the installer and the parts of the release in the image.
+- name: Drop the Rust files
+  ansible.builtin.file:
+    path: "{{ relay_agent_vm_rust_files }}"
+    state: absent

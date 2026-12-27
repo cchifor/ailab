@@ -1,0 +1,18 @@
+# The namespace of the host-tier release signer and of the read-only report (kustomization.yaml has the
+# picture). Its own namespace, not one of the applier's: the runners of relay-agent-vm may write every
+# ConfigMap of theirs, and must not be able to rewrite what a release signature or an approval request says.
+#
+# ONE OBJECT HERE IS STATE: relay-agent-host-signatures (results.yaml) is the signer's memory, the only record of the highest
+# signed sequence and of the commit each tag was signed for. Without it a tag that was signed and then moved is signed
+# again. So Flux never prunes the namespace; the last stage of the teardown changes the word below
+# (docs/runbooks/relay-agent-applier.md, "Teardown").
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: relay-agent-release
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled
+  labels:
+    app.kubernetes.io/part-of: relay-agent-release
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted

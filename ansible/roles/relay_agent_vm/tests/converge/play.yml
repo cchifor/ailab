@@ -1,0 +1,10 @@
+---
+# The whole role against the test container itself (connection: local), as the image build would apply it to a
+# build machine. Run by ../converge.sh inside the container.
+- name: Converge the Relay agent VM image role
+  hosts: localhost
+  connection: local
+  become: false
+  gather_facts: true
+  roles:
+    - role: relay_agent_vm
