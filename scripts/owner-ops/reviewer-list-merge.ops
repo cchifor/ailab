@@ -1,0 +1,8 @@
+# reviewer-list-merge: merge pull request INDEX of chifor/reviewer-coord with a merge commit.
+# NOT BEFORE THE OWNER'S YES.
+# Do not run this file by hand: scripts/reviewer-list-complete.py does, for `merge` and for `undo-merge`. It compares main and
+# the pull request first. The request names the reviewed head (head_commit_id), and the forge refuses another one. It does
+# not name the commit of main, because the forge has no such condition: the tool reads it just before, and again after.
+# The whole procedure: dev-workers.md, "Protected files and the reviewer policy".
+# scopes: write:repository
+POST /repos/chifor/reviewer-coord/pulls/${INDEX}/merge reviewer-list-merge.json 200

@@ -13,8 +13,10 @@ carries the MANIFEST: every file below the new entries, as the final reviewed cu
 in chifor/reviewer-coord, where only the owner merges. It is a
 file of its own because the reviewers refuse a policy with a member they do not know.
 
-`make`   reads git alone. The entries are those of the list at <commit> that the list at <list before> has not: the older
-         ones were protected all the time, and they change every day.
+`make`   reads git alone. The entries are the paths of the list at <commit> that the list at <list before> has not. For the
+         owner's act, scripts/reviewer-list-complete.py asks for the same against the list that is LIVE. So the manifest
+         covers every path that the act begins to protect. The other paths need the owner's approval already, and they
+         change every day.
 `compare`  refuses BY NAME a file that is missing, changed or ADDED below an entry, and any other file that is new and has our
          name in its path. The forge's tree gives every path with its mode and its git blob id, so nothing is downloaded.
          It also refuses while the merge rule of main is not what the owner decided (scripts/relay_agent_merge_rule.py).
@@ -108,9 +110,10 @@ def listed_at(ref):
     return set(gate.paths_of(git("show", f"{ref}:{gate.OWNER_ONLY}")))
 
 
-def make(commit, before):
+def make(commit, protected):
+    """The manifest of the list at COMMIT. Its entries are the paths of that list without those in PROTECTED."""
     commit = git("rev-parse", "--verify", f"{commit}^{{commit}}").strip()
-    entries = sorted(listed_at(commit) - listed_at(before))
+    entries = sorted(listed_at(commit) - set(protected))
     tree = {}
     for row in git("ls-tree", "-r", "-z", commit).split("\0"):
         if row:
@@ -576,7 +579,7 @@ def main(argv=None, stdin=None, opener=None, ask=kubectl):
     args = parser.parse_args(argv)
     try:
         if args.verb == "make":
-            print(json.dumps(make(args.commit, args.before), indent=1, sort_keys=True))
+            print(json.dumps(make(args.commit, listed_at(args.before)), indent=1, sort_keys=True))
             return 0
         if args.verb == "compare":
             token = (sys.stdin if stdin is None else stdin).readline().strip()
