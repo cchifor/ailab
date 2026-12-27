@@ -159,7 +159,9 @@ class DevWorkerFstrim(unittest.TestCase):
         self.vars = worker_vars()
 
     def test_the_workers_are_found(self):
-        self.assertEqual(["dev-worker-1", "dev-worker-2", "dev-worker-3", "dev-worker-4"], sorted(self.vars))
+        # dev-worker-7/8 (2026-12-27) have no host_vars slot yet, so the role default keeps their trim off.
+        self.assertEqual(["dev-worker-1", "dev-worker-2", "dev-worker-3", "dev-worker-4", "dev-worker-7",
+                          "dev-worker-8"], sorted(self.vars))
 
     def test_off_in_the_role_and_the_group(self):
         # Per worker, on or off, is host_vars' business: the kill switch is dev_worker_fstrim_enabled: false in one

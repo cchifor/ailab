@@ -2922,11 +2922,12 @@ class AllowlistDefaultsTest(unittest.TestCase):
                     self._parse_repos(text + tail, key)
 
     # The merge-author allowlist, same contract (ailab plan 2026-10-11-worker-identities, Phase 3).
-    # dev-worker-bot STAYS next to the four slot bots: eligibility keys on the PR author, so its
+    # dev-worker-bot STAYS next to the slot bots (1-4, and 7/8 since 2026-12-27): eligibility keys on the PR author, so its
     # open PRs need it until none is left (Phase 5 removes it, and then this list changes on purpose).
     EXPECTED_MERGE_AUTHORS = ["chifor", "renovate-bot", "dev-worker-bot",
                               "workstation-bot", "dev-worker-1-bot", "dev-worker-2-bot",
-                              "dev-worker-3-bot", "dev-worker-4-bot"]
+                              "dev-worker-3-bot", "dev-worker-4-bot", "dev-worker-7-bot",
+                              "dev-worker-8-bot"]
 
     def test_the_shipped_merge_authors(self):
         text = (ROOT / "ansible" / "roles" / "pr_reviewer" / "defaults" / "main.yml").read_text(
@@ -9243,7 +9244,8 @@ class MergeAuthorTransitionTest(unittest.TestCase):
     below drops it. merge_authors_by_repo is ADDITIVE in this bot (o/r carries an override): an
     override never hides a global author."""
 
-    SLOT_BOTS = ["dev-worker-1-bot", "dev-worker-2-bot", "dev-worker-3-bot", "dev-worker-4-bot"]
+    SLOT_BOTS = ["dev-worker-1-bot", "dev-worker-2-bot", "dev-worker-3-bot", "dev-worker-4-bot",
+                 "dev-worker-7-bot", "dev-worker-8-bot"]
 
     @classmethod
     def setUpClass(cls):
