@@ -80,6 +80,7 @@ approval = _load_script("relay_agent_approval")
 sys.path.insert(0, str(REPO / "scripts"))
 sys.path.insert(0, str(Path(__file__).parent))
 import relay_agent_final_cut as final_cut  # noqa: E402
+import relay_agent_site as site  # noqa: E402
 import relay_agent_unset as unset  # noqa: E402
 
 
@@ -295,6 +296,20 @@ class Controller(unittest.TestCase):
                  for ns, docs in self.docs.items()}
         self.assertEqual(texts[SDN_NS], texts[VM_NS])
 
+    def test_the_controller_never_shares_a_namespace_with_module_code(self):
+        """Whoever may create Secrets in a namespace can have a token made for every ServiceAccount of it (ADR 0052)."""
+        for namespace, docs in self.docs.items():
+            own = site.controller_namespace(namespace)
+            (release,) = of_kind(docs, "HelmRelease")
+            self.assertEqual(release["metadata"]["namespace"], own)
+            self.assertEqual({d["metadata"]["namespace"] for d in docs if d["kind"] not in (
+                "ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding")}, {own, namespace, "flux-system"})
+            (rename,) = [op for patch in release["spec"]["postRenderers"][0]["kustomize"]["patches"]
+                         for op in yaml.safe_load(patch["patch"]) if op["op"] == "replace"]
+            self.assertEqual(rename["value"], {"name": "RUNTIME_NAMESPACE", "value": namespace}, "what it watches")
+            for role in (d for d in of_kind(docs, "Role") if d["metadata"]["namespace"] == own):
+                self.assertNotIn("secrets", [r for rule in role["rules"] for r in rule["resources"]])
+
     def test_a_runner_writes_the_state_the_plan_and_the_lock_of_its_workspaces_and_nothing_else(self):
         for namespace, docs in self.docs.items():
             names = [n for n, w in WORKSPACES.items() if w[0] == namespace]
@@ -325,6 +340,14 @@ class Controller(unittest.TestCase):
                       re.findall(r"'(secrets|configmaps|leases)': \[([^\]]*)\]", runner)}
             self.assertEqual(listed, wanted)
 
+    def test_a_document_the_generator_cannot_place_is_refused(self):
+        for doc in ({"kind": "Role", "metadata": {"name": "x", "namespace": "kube-system"}},
+                    {"kind": "ValidatingAdmissionPolicy", "metadata": {"name": "of-everybody"}},
+                    {"kind": "Role", "metadata": {"name": "x", "namespace": "tofu-controller"},
+                     "rules": [{"resourceNames": ["noop-proof"]}]}):
+            with self.assertRaises(site.Problem):
+                site.controller_text([doc], SDN_NS)
+
     def test_this_change_brings_no_controller_of_its_own(self):
         for path in APPS.rglob("*.yaml"):
             if REVIEWED_CONTROLLER in path.parents or "charts" in path.parts:
@@ -332,6 +355,102 @@ class Controller(unittest.TestCase):
             text = path.read_text(encoding="utf-8", errors="replace")
             if "tofu-controller-chart" in text:
                 self.assertIn(path, CONTROLLERS.values(), path)
+
+    @unittest.skipUnless(REVIEWED_CONTROLLER.is_dir(), "kubernetes/apps/tofu-controller arrives with the change this one depends on")
+    def test_the_instances_are_what_the_generator_makes_of_the_reviewed_controller(self):
+        for namespace, path in CONTROLLERS.items():
+            documents = load(REVIEWED_CONTROLLER / name for name in site.CONTROLLER_FILES)
+            self.assertEqual(site.controller_text(documents, namespace), path.read_text(encoding="utf-8"))
+
+    def test_chart_and_images_are_pinned_and_come_from_the_mirror(self):
+        for namespace, docs in self.docs.items():
+            (chart,), (release,) = of_kind(docs, "OCIRepository"), of_kind(docs, "HelmRelease")
+            self.assertEqual({d["metadata"]["namespace"] for d in (chart, release)}, {site.controller_namespace(namespace)})
+            self.assertRegex(chart["spec"]["ref"]["digest"], r"^sha256:[0-9a-f]{64}$")
+            self.assertEqual(release["spec"]["chartRef"]["name"], chart["metadata"]["name"])
+            self.assertNotIn("namespace", release["spec"]["chartRef"])
+            for phase in ("install", "upgrade"):
+                self.assertEqual(release["spec"][phase]["crds"], "Skip", "one unit owns the CRDs: tofu-controller")
+            values = release["spec"]["values"]
+            registry = re.fullmatch(r"oci://(registry\.[a-z.]+)/flux-iac/charts/tofu-controller", chart["spec"]["url"]).group(1)
+            for image in (values["image"], values["runner"]["image"]):
+                self.assertTrue(image["repository"].startswith(f"{registry}/flux-iac/"), image)
+            tags = [image["tag"] for image in (values["image"], values["runner"]["image"])]
+            self.assertEqual(len(set(tags)), 2)
+            for tag in tags:
+                self.assertRegex(tag, r"^v\d+\.\d+\.\d+@sha256:[0-9a-f]{64}$")
+
+    def test_nothing_starts_a_controller_that_the_emergency_stop_scaled_to_0(self):
+        """relay-agent-applier.md, "The emergency stop": only a Helm upgrade brings the replica back. Drift detection would do it as
+        well, and a chart that no digest names can bring an upgrade that nobody merged."""
+        def faults(docs):
+            (chart,), (release,) = of_kind(docs, "OCIRepository"), of_kind(docs, "HelmRelease")
+            ref, spec = release["spec"].get("chartRef") or {}, release["spec"]
+            return [name for name, wrong in {
+                "drift detection": (spec.get("driftDetection") or {}).get("mode", "disabled") != "disabled",
+                "the chart": "chart" in spec or (ref.get("kind"), ref.get("name")) != ("OCIRepository", chart["metadata"]["name"])
+                             or ref.get("namespace", release["metadata"]["namespace"]) != chart["metadata"]["namespace"],
+                "the digest": not re.fullmatch(r"sha256:[0-9a-f]{64}", str((chart["spec"].get("ref") or {}).get("digest"))),
+            }.items() if wrong]
+
+        changes = {
+            "drift detection": [lambda c, r, mode=mode: r["spec"].update(driftDetection={"mode": mode}) for mode in ("enabled", "warn")],
+            "the digest": [lambda c, r: c["spec"]["ref"].pop("digest"), lambda c, r: c["spec"].update(ref={"semver": ">=0.17.0"})],
+            "the chart": [lambda c, r: r["spec"]["chartRef"].update(name="another"),
+                          lambda c, r: r["spec"].update(chart={"spec": {"chart": "tofu-controller", "version": "0.17.0"}})],
+        }
+        runbook = (REPO / "docs/runbooks/relay-agent-applier.md").read_text(encoding="utf-8")
+        for namespace, docs in self.docs.items():
+            self.assertEqual(faults(docs), [], namespace)
+            for fault, ways in changes.items():
+                for number, change in enumerate(ways):
+                    with self.subTest(namespace, fault=fault, way=number):
+                        other = json.loads(json.dumps(docs))
+                        change(*of_kind(other, "OCIRepository"), *of_kind(other, "HelmRelease"))
+                        self.assertEqual(faults(other), [fault])
+            # The runbook names the objects, and the intervals after which the replicas are read again.
+            for doc in of_kind(docs, "OCIRepository") + of_kind(docs, "HelmRelease"):
+                self.assertIn(f"{doc['kind'].lower()}/{doc['metadata']['name']}", runbook)
+            self.assertIn(f"`{site.controller_namespace(namespace)}`", runbook)
+            self.assertEqual(of_kind(docs, "HelmRelease")[0]["spec"]["interval"], "1h", "the runbook says one hour")
+            self.assertEqual(of_kind(docs, "OCIRepository")[0]["spec"]["interval"], "12h", "the runbook says 13 hours")
+
+    def test_a_stopped_controller_has_an_alert_and_it_reads_these_two(self):
+        """The expression runs in promtool (relay-agent-controller-rules.test.yaml). Here: the names in it are those of the tree, and
+        what it says can be read on the phone and found in the runbook. The rule comes with the alerts of the verified source."""
+        section = (REPO / "docs/runbooks/relay-agent-applier.md").read_text(encoding="utf-8").split("\n### The emergency stop\n")[1].split("\n## ")[0]
+        self.assertIn("`RelayAgentControllerStopped`", section)
+        self.assertIn("13 hours after the stop", section)
+        monitoring = REPO / "kubernetes/apps/infrastructure/monitoring"
+        if not (monitoring / "relay-agent-controller-rules.yaml").exists():
+            self.skipTest("relay-agent-controller-rules.yaml is not in this tree yet")
+        (group,) = docs_of(monitoring / "relay-agent-controller-rules.yaml")[0]["spec"]["groups"]
+        rules = {rule["alert"]: rule for rule in group["rules"]}
+        self.assertEqual({name: rule["labels"] for name, rule in rules.items()}, {"RelayAgentControllerStopped": {"severity": "warning"}})
+        rule = rules["RelayAgentControllerStopped"]
+        # By namespace alone: each has one Deployment while the branch planner is off (test_values_that_decide_the_trust_boundary).
+        selectors = [re.findall(r'(\w+)(=~|!=|=)"([^"]*)"', labels)
+                     for labels in re.findall(r"kube_deployment_spec_replicas\{([^}]*)\}", rule["expr"])]
+        controllers = {site.controller_namespace(namespace) for namespace in self.docs}
+        (both,) = [value for ((_, how, value),) in selectors if how == "=~"]
+        for namespace in controllers | {"tofu-controller", SDN_NS, VM_NS}:
+            self.assertEqual(bool(re.fullmatch(both, namespace)), namespace in controllers, namespace)
+        # One by one as well: only a selector that names its namespace says which controller nothing is known of.
+        self.assertEqual(sorted(selectors), sorted([[("namespace", "=~", both)], *([("namespace", "=", ns)] for ns in controllers)]))
+        # The unit that says whether the applier is switched on is the one that brings both controllers.
+        (unit,) = docs_of(REPO / "kubernetes/apps/clusters/ai/relay-agent-iac.yaml")
+        self.assertEqual(unit["spec"]["path"], "./" + IAC.relative_to(REPO).as_posix())
+        self.assertLessEqual({path.name for path in CONTROLLERS.values()}, set(docs_of(IAC / "kustomization.yaml")[0]["resources"]))
+        self.assertEqual(set(re.findall(r'[^_]name="([^"]+)"', rule["expr"])), {unit["metadata"]["name"]})
+
+        resources = docs_of(monitoring / "kustomization.yaml")[0]["resources"]
+        self.assertEqual([r for r in resources if r.startswith("relay-agent-controller")], ["relay-agent-controller-rules.yaml"])
+        fixtures = yaml.safe_load((monitoring / "relay-agent-controller-rules.test.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(fixtures["rule_files"], ["relay-agent-controller-rules.yaml"])
+        self.assertEqual({test["alertname"] for case in fixtures["tests"] for test in case["alert_rule_test"] if test["exp_alerts"]}, set(rules))
+        for namespace in controllers:  # the phone shows 240 bytes of the summary (ntfy.yaml)
+            self.assertLessEqual(len(rule["annotations"]["summary"].replace("{{ $labels.namespace }}", namespace).encode()), 240)
+        self.assertIn('docs/runbooks/relay-agent-applier.md "The emergency stop"', rule["annotations"]["description"])
 
     def test_values_that_decide_the_trust_boundary(self):
         for docs in self.docs.values():
@@ -782,6 +901,60 @@ class Namespaces(unittest.TestCase):
         self.assertLessEqual(prune, {"disabled", "enabled"} if gone else {"disabled"})
         for name, doc in namespaces.items():
             self.assertEqual(doc["metadata"]["labels"]["pod-security.kubernetes.io/enforce"], "restricted", name)
+
+    def test_every_job_placed_beside_the_runners_meets_the_restricted_standard(self):
+        """The namespace enforces it, so a pod that does not is refused by the API server and its Job never runs."""
+        def pods(node):
+            if isinstance(node, dict):
+                if isinstance(node.get("containers"), list):
+                    yield node
+                for value in node.values():
+                    yield from pods(value)
+            elif isinstance(node, list):
+                for value in node:
+                    yield from pods(value)
+
+        found = 0
+        for path in sorted((APPS / "relay-agent-jobs").rglob("*.yaml")):
+            for doc in docs_of(path):
+                if doc.get("kind") not in ("Job", "CronJob", "Pod", "Deployment"):
+                    continue
+                if doc["metadata"].get("namespace") != VM_NS:
+                    continue
+                for pod in pods(doc):
+                    found += 1
+                    label = f"{path.name}: {doc['metadata']['name']}"
+                    level = pod.get("securityContext") or {}
+                    for field in ("hostNetwork", "hostPID", "hostIPC"):
+                        self.assertFalse(pod.get(field), label)
+                    for volume in pod.get("volumes") or []:
+                        self.assertTrue(set(volume) - {"name"} <= {"configMap", "csi", "downwardAPI", "emptyDir", "ephemeral",
+                                                                   "persistentVolumeClaim", "projected", "secret"}, label)
+                    for container in pod["containers"] + (pod.get("initContainers") or []):
+                        own = container.get("securityContext") or {}
+                        self.assertIs(own.get("allowPrivilegeEscalation"), False, label)
+                        self.assertEqual(own.get("capabilities", {}).get("drop"), ["ALL"], label)
+                        self.assertIs(own.get("runAsNonRoot", level.get("runAsNonRoot")), True, label)
+                        self.assertNotEqual(own.get("runAsUser", level.get("runAsUser")), 0, label)
+                        self.assertEqual((own.get("seccompProfile") or level.get("seccompProfile") or {}).get("type"),
+                                         "RuntimeDefault", label)
+                        self.assertFalse(any("hostPort" in port for port in container.get("ports") or []), label)
+        self.assertGreaterEqual(found, 3)
+
+    def test_every_identity_of_the_applier_ends_at_its_own_namespace(self):
+        for namespace in (SDN_NS, VM_NS):
+            here = [d for d in self.docs if d["metadata"].get("namespace") == namespace]
+            roles = {d["metadata"]["name"]: d for d in of_kind(here, "Role")}
+            self.assertEqual(sorted(roles), ["tf-runner", "tofu-controller"])
+            self.assertIn("tf-runner", [d["metadata"]["name"] for d in of_kind(here, "ServiceAccount")])
+            for binding in of_kind(here, "RoleBinding"):
+                name = binding["metadata"]["name"]
+                self.assertEqual(binding["roleRef"], {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": name})
+                home = site.controller_namespace(namespace) if name == "tofu-controller" else namespace
+                self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": name, "namespace": home}])
+            for role in roles.values():
+                for rule in role["rules"]:
+                    self.assertNotIn("*", rule["resources"] + rule["verbs"] + rule["apiGroups"])
 
     def test_default_deny_and_the_runner_allowance(self):
         for namespace in (SDN_NS, VM_NS):
@@ -1277,6 +1450,12 @@ class WhoMayApprove(unittest.TestCase):
         for place in places:
             self.assertTrue(final_cut.stays_empty(place), place)
 
+    def test_an_approval_pull_request_carries_the_hold_the_bots_obey(self):
+        import relay_agent_plan_review as review
+
+        bot = (REPO / "ansible/roles/pr_reviewer/files/reviewbot.py").read_text(encoding="utf-8")
+        self.assertIn(review.HOLD, bot, "the label the review bots never merge")
+
     def test_the_rule_can_fail(self):
         def listing(*entries):
             return {"pr_reviewer_owner_approval_paths_by_repo": {"cchifor/ailab": list(entries)}}
@@ -1364,6 +1543,29 @@ class Teardown(unittest.TestCase):
             if f"stage {stage}:" in title:
                 blocks[index] = title + "\n" + re.sub(r"(?m)^  # ", "  ", body)
         return head + "".join(blocks)
+
+    def test_the_second_stage_is_right_once_it_is_uncommented(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / site.IAC
+            shutil.copytree(IAC, root)
+            unset.iac(root)
+            path = root / "teardown" / "vm" / "kustomization.yaml"
+            path.write_bytes(self.uncomment(path.read_text(encoding="utf-8"), 2).encode("utf-8"))
+            self.overlays["vm"] = docs_of(path)[0]
+            self.check_order(["relay-agent-pool", "relay-agent-template"])
+            for name in self.ORDER:  # the tools that edit an overlay by line find each stage once
+                approval._rewrite_overlay(root, name, "", "")
+            state = approval.state(root, teardown=True)
+            docs = [d for d in approval.render(root, teardown=True) if d["kind"] == "Terraform"]
+            self.assertEqual([d["metadata"]["name"] for d in docs if d["spec"].get("destroy")],
+                             ["relay-agent-sdn", "relay-agent-template", "relay-agent-pool"])
+            texts = {rel: (Path(tmp) / rel).read_text(encoding="utf-8")
+                     for rel in (*site.TERRAFORM_FILES.values(), *site.TEARDOWNS.values())}
+            written = site.spec_annotations(Path(tmp), texts)
+            hashes = {patch["target"]["name"]: op["value"] for rel in site.TEARDOWNS.values()
+                      for patch in yaml.safe_load(written[rel])["patches"]
+                      for op in yaml.safe_load(patch["patch"]) if op["path"].endswith("~1spec-sha256")}
+            self.assertEqual(hashes, {name: state[name]["sha256"] for name in self.ORDER})
 
     def test_destroy_goes_one_workspace_at_a_time_in_reverse_order(self):
         self.assertEqual(self.ORDER, CHAIN[::-1])

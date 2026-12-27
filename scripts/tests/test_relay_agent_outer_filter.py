@@ -2310,6 +2310,37 @@ class RuleSets(unittest.TestCase):
             self.assertIn(f"$dir/{name}", bootstrap)
 
 
+class Workflows(unittest.TestCase):
+    def test_a_change_to_any_input_starts_the_check_and_the_render(self):
+        for name in ("relay-agent-outer-filter", "relay-agent-site-render"):
+            doc = yaml.safe_load((ROOT / f".gitea/workflows/{name}.yaml").read_text(encoding="utf-8"))
+            for event in ("pull_request", "push"):
+                paths = doc[True][event]["paths"]  # YAML 1.1 reads the key `on` as true
+                for needed in ("kubernetes/infra/relay-agent-sdn/vnets.yaml", "kubernetes/infra/relay-agent-identity/agent-pins.yaml",
+                               "kubernetes/infra/relay-agent-identity/identity.yaml", "inventory/hosts.yml",
+                               "ansible/host_vars/ai-node*.yml", "ansible/roles/storage_router/**",
+                               "scripts/relay_agent_identity.py"):
+                    self.assertTrue(needed in paths or any(fnmatch.fnmatch(needed, path) for path in paths), (needed, name, event))
+
+    @unittest.skipUnless(importlib.util.find_spec("fcntl"), "bash and a POSIX system")
+    def test_the_lint_step_leaves_no_file_in_the_runners_checkout(self):
+        doc = yaml.safe_load((ROOT / ".gitea/workflows/relay-agent-outer-filter.yaml").read_text(encoding="utf-8"))
+        step = doc["jobs"]["relay-agent-outer-filter"]["steps"][-1]["run"]
+        with tempfile.TemporaryDirectory() as scratch:
+            checkout, stand_ins = Path(scratch, "checkout"), Path(scratch, "bin")
+            (checkout / "ansible").mkdir(parents=True)
+            stand_ins.mkdir()
+            # `python3 -m venv DIR` makes DIR with the programs of the step, and each of them only succeeds.
+            (stand_ins / "python3").write_text(
+                '#!/bin/sh\nmkdir -p "$3/bin"\nfor name in pip yamllint ansible-playbook ansible-lint; do\n'
+                '  printf "#!/bin/sh\\n" >"$3/bin/$name"\n  chmod 755 "$3/bin/$name"\ndone\n', encoding="utf-8")
+            (stand_ins / "python3").chmod(0o755)
+            done = subprocess.run(["bash", "-c", step], cwd=checkout, text=True, capture_output=True, check=False,
+                                  env={"PATH": f"{stand_ins}:/usr/bin:/bin"})
+            self.assertEqual(0, done.returncode, done.stderr)
+            self.assertEqual(["ansible"], sorted(path.name for path in checkout.iterdir()))
+
+
 class Role(unittest.TestCase):
     PREFIX = "relay_agent_outer_filter_"
 

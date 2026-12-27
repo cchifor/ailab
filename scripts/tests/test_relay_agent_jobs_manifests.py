@@ -21,6 +21,7 @@ import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "kubernetes/apps/relay-agent-jobs"), str(pathlib.Path(__file__).parent)]
+import relay_agent_site as site_generator  # noqa: E402
 import relay_agent_vm_job as job  # noqa: E402
 import relay_guest_release  # noqa: E402
 from test_relay_agent_release_manifests import KUSTOMIZE, NO_KUSTOMIZE, kustomized, scratch  # noqa: E402
@@ -195,6 +196,31 @@ class NoLiteralAddressOrVmid(unittest.TestCase):
                 self.assertEqual(IPV4.findall(text), [])
                 self.assertEqual(IPV6.findall(text), [])
                 self.assertNotIn("0.0.0.0", text)
+
+    def test_no_vmid_in_any_manifest(self):
+        def walk(value, path=""):
+            if isinstance(value, dict):
+                for key, item in value.items():
+                    yield from walk(item, f"{path}.{key}")
+            elif isinstance(value, list):
+                for index, item in enumerate(value):
+                    yield from walk(item, f"{path}[{index}]")
+            else:
+                yield path, value
+
+        for path, value in walk(JOBS):
+            with self.subTest(path):
+                if path.endswith(".FOREIGN_VMID"):  # generated: a VM of the reviewers' module (relay_agent_site.py)
+                    self.assertEqual(value, site_generator.foreign_guest(ROOT, documents(IDENTITY)[0]["node"])["FOREIGN_VMID"])
+                elif re.search(r"vmid", path, re.I):
+                    self.assertIsNone(value, "a VMID is the owner's decision: null here, or read at run time")
+        for name, spec, _, _ in pods():
+            for container in spec["initContainers"] + spec["containers"]:
+                words = list(container.get("command", [])) + list(container.get("args", []))
+                words += [str(e.get("value", "")) for e in container.get("env", [])]
+                for word in words:
+                    with self.subTest(job=name, container=container["name"]):
+                        self.assertIsNone(re.search(r"(?<![0-9a-zA-Z.])[1-9][0-9]{2,8}(?![0-9a-zA-Z.])", word), word)
 
     def test_the_site_values_the_applier_owns_are_not_copied(self):
         for key in ("origin", "pve_endpoint", "node", "node_name", "pool", "build_pool_id", "template_vmid",
@@ -773,6 +799,14 @@ class Unset(unittest.TestCase):
         else:
             self.assertRegex(SITE["gate_image"], r"@sha256:[0-9a-f]{64}$")
 
+    def test_set_values_are_set_together(self):
+        if SITE["pve_api_cidr"]:  # the decision that opens the API
+            self.assertTrue(SITE["probe_run"], "a probe without the name of its run")
+            self.assertRegex(SITE["pve_api_cidr"], r"/32$")
+            # The certificate arrives later, by its own pull request: without it the driver refuses every run.
+            facts = site_generator.host_facts.committed(ROOT)
+            self.assertEqual(CONFIG["pve-ca.crt"], facts["proxmox_ca_certificate"])
+
     def test_there_is_no_null(self):
         nulls = {name: job._nulls(json.loads(text)) for name, text in {**CONFIG, **GATE_CONFIG}.items() if name.endswith(".json")}
         self.assertEqual(nulls, {name: [] for name in ("jobs.json", "probe-r0.json", "probe-network.json", "cli.json")})
@@ -802,6 +836,20 @@ class Unset(unittest.TestCase):
         nodes = group(inventory["all"], "pve_nodes")["hosts"]
         self.assertEqual(JOBS["notice"]["guard_hosts_expected"], len(nodes))
         self.assertGreaterEqual(JOBS["notice"]["notice_minutes"], 10)
+
+    def test_the_site_values_are_the_generators_and_agree_with_the_appliers(self):
+        """No value is typed twice: the block and the five copied settings are what the generator writes from
+        their one source (scripts/relay_agent_site.py; its own test holds the rest)."""
+        wanted, problems = site_generator.generated(ROOT, None)
+        self.assertEqual(problems, [])
+        self.assertEqual((TREE / "probe-config.yaml").read_text(encoding="utf-8"),
+                         wanted[site_generator.PROBE_CONFIG], "stale: python3 scripts/relay_agent_site.py render")
+        if APPLIER_SITE.exists():
+            applier = [d for d in documents(APPLIER_SITE) if d.get("kind") == "ConfigMap"][0]["data"]
+            self.assertEqual(SITE["pve_api_cidr"], applier["pve_api_cidr"])
+        text = (TREE / "probe-config.yaml").read_text(encoding="utf-8")
+        block = text[text.index(site_generator.BEGIN):text.index(site_generator.END)]
+        self.assertEqual(sorted(re.findall(r"(?m)^  ([a-z_]+):", block)), sorted(SITE), "every site value is generated")
 
     def test_the_proofs_pool_and_nodes_are_the_identitys(self):
         identity = yaml.safe_load(IDENTITY.read_text(encoding="utf-8"))

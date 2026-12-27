@@ -26,6 +26,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
+import relay_agent_site as site  # noqa: E402
 
 ROLE = ROOT / "ansible/roles/relay_agent_vm_build_seed"
 TEMPLATE = ROLE / "templates/user-data.yaml.j2"
@@ -178,6 +179,28 @@ class Role(unittest.TestCase):
         for task in self.tasks[1:]:
             self.assertIn("relay_agent_vm_build_seed_state", str(task.get("when")), task["name"])
             self.assertNotIn("== 'off'", str(task.get("when")))
+
+    def test_every_release_has_a_file_of_its_own_and_the_template_workspace_names_the_same_one(self):
+        """A build VM reads the seed when it starts. A later release must not have replaced it by then."""
+        write = next(task for task in self.flat() if task["name"] == "Write the build VM's user-data")
+        dest = write["ansible.builtin.template"]["dest"]
+
+        def written(tag):
+            return jinja2.Environment(undefined=jinja2.StrictUndefined).from_string(dest).render(
+                **{**self.defaults, "relay_agent_vm_build_seed_storage_path": "/store", "relay_agent_vm_build_seed_release": tag})
+
+        names = [written(f"relay-agent-host-{number}") for number in (1, 2)]
+        self.assertEqual(names, [f"/store/snippets/relay-agent-vm-build-user-data-relay-agent-host-{n}.yaml" for n in (1, 2)])
+        for name, tag in zip(names, ("relay-agent-host-1", "relay-agent-host-2")):
+            self.assertEqual(name, "/store/snippets/" + site._seed_file_name(ROOT, "no-such-node", None, tag, []))
+        playbook = (ROOT / "ansible/relay-agent-host.yml").read_text(encoding="utf-8")
+        self.assertIn("""relay_agent_vm_build_seed_release: "{{ (relay_agent_host_release | default({})).tag | default('') }}\"""", playbook)
+        self.assertEqual("", self.defaults["relay_agent_vm_build_seed_release"], "no tag, no seed")
+        commit = next(task for task in self.flat() if task["name"] == "Check the commit of the verified release")
+        self.assertTrue(any("relay_agent_vm_build_seed_release is match" in line for line in commit["ansible.builtin.assert"]["that"]))
+        # `absent` takes the files of every release away, and nothing beside them.
+        find = next(task for task in self.flat() if task["name"] == "Find the user-data of every release")["ansible.builtin.find"]
+        self.assertEqual(find["patterns"], "{{ relay_agent_vm_build_seed_snippet_prefix }}-*.yaml")
 
     def test_the_file_is_flushed_to_the_disk_by_the_role_itself(self):
         """The pull wrapper records the release when the play is over, and it knows nothing of the image storage's file system."""

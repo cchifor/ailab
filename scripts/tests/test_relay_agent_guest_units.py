@@ -747,5 +747,132 @@ class BuildWrapper(unittest.TestCase):
         self.assertEqual(done.stdout.splitlines()[-1], "ALL PASSED")
 
 
+@unittest.skipUnless(os.name == "posix" and shutil.which("git"), "needs git and a stand-in docker")
+class Workflow(Served):
+    """The step of a pull request, which writes the block, and the step of main, which only compares. Run as they stand: the
+    registry on the loopback and a stand-in docker. (That everything written becomes one commit: test_relay_agent_ci_workflows.)"""
+
+    def setUp(self):
+        super().setUp()
+        job = yaml.safe_load(RENDER.read_text(encoding="utf-8"))["jobs"]["relay-agent-site-render"]
+        (self.step,) = [s["run"] for s in job["steps"] if "guest_units.py fetch" in s.get("run", "")]
+        (self.main,) = [s["run"] for s in yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["relay-agent-guest-units"]["steps"] if "run" in s]
+        self.head = self.tmp / "clone"
+        shutil.copytree(ROOT / "scripts", self.root / "scripts", dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
+        script = self.root / "scripts/relay_agent_guest_units.py"
+        text = script.read_text(encoding="utf-8")
+        self.assertEqual(text.count('REGISTRY = "https://registry.chifor.me"'), 1)
+        script.write_text(text.replace("https://registry.chifor.me", self.address), encoding="utf-8")
+        # Not the modules' own tests again, but the fact that they are run on the tree that is pushed.
+        for module in re.findall(r"relay_agent_[a-z_]+", re.search(r"for module in (.*); do", self.step).group(1)):
+            (self.root / f"scripts/tests/test_{module}.py").write_text(
+                "import os, pathlib, unittest\nclass T(unittest.TestCase):\n def test(self):\n"
+                f"  self.assertNotIn('commit: null', pathlib.Path('{tool.INPUTS}').read_text())\n"
+                f"  pathlib.Path(os.environ['RAN'], '{module}').touch()\n", encoding="utf-8")
+        (self.root / "scripts/tests/__init__.py").touch()
+        (self.root / "scripts/__init__.py").touch()
+        self.git(self.root, "init", "-q", "-b", "main")
+        self.git(self.root, "commit", "-q", "--allow-empty", "-m", "main")
+        self.git(self.root, "checkout", "-q", "-b", "topic")
+        self.git(self.root, "add", "-A")
+        self.git(self.root, "commit", "-q", "-m", "the digest")
+        self.bare = self.tmp / "forge.git"
+        self.git(self.tmp, "clone", "-q", "--bare", str(self.root), str(self.bare))
+        self.git(self.tmp, "clone", "-q", "-b", "topic", str(self.bare), str(self.head))
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "docker").write_text(DOCKER, encoding="utf-8")
+        (bin_dir / "docker").chmod(0o755)
+        (self.tmp / "ran").mkdir()
+        self.env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, "GIT_CONFIG_GLOBAL": os.devnull,
+                    "GIT_CONFIG_NOSYSTEM": "1", "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "STUB_LOG": str(self.tmp / "calls"),
+                    "STUB_DIGEST": self.digest, "STUB_SIGNED_BY": "relay-image-signing.pub", "RAN": str(self.tmp / "ran"),
+                    "PYTHONDONTWRITEBYTECODE": "1", "EVENT_NAME": "pull_request", "RELEASE_INPUTS": job["env"]["RELEASE_INPUTS"]}
+
+    def git(self, where, *args):
+        env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        return subprocess.run(["git", "-C", str(where), "-c", "user.name=t", "-c", "user.email=t@invalid", "-c", "commit.gpgsign=false",
+                               *args], capture_output=True, text=True, check=True, env=env).stdout.strip()
+
+    def run_step(self, step=None, **env):
+        done = subprocess.run(["bash", "-c", step or self.step], cwd=self.head, env={**self.env, **env}, capture_output=True, text=True, check=False)
+        return done.returncode, done.stdout + done.stderr
+
+    def changed(self):
+        return self.git(self.head, "diff", "--name-only").split()
+
+    def test_a_new_digest_brings_the_block_into_the_tree(self):
+        code, said = self.run_step(self.main)
+        self.assertEqual(code, 1, "main refuses a block that is not the release's")
+        self.assertEqual(self.changed(), [])
+        code, said = self.run_step()
+        self.assertEqual(code, 0, said)
+        self.assertEqual(self.changed(), [tool.INPUTS, tool.JOBS])
+        self.assertIn(f"  commit: {made.COMMIT}", (self.head / tool.INPUTS).read_text(encoding="utf-8"))
+        self.assertEqual(sorted(p.name for p in (self.tmp / "ran").iterdir()),
+                         ["relay_agent_guest_units", "relay_agent_jobs_manifests", "relay_agent_vm_build_seed", "relay_agent_vm_image"])
+        # The next run finds it current, and so does main.
+        self.assertIn("is current", self.run_step()[1])
+        self.assertEqual(self.run_step(self.main)[0], 0)
+
+    def test_an_artifact_nobody_signed_stops_the_job_whether_the_block_is_current_or_not(self):
+        code, said = self.run_step(STUB_SIGNED_BY="nobody")
+        self.assertEqual((code, self.changed()), (1, []), said)
+        self.assertIn("no signature of relay/vm-guest@", said)
+        self.assertEqual(self.run_step()[0], 0)
+        for step in (self.step, self.main):
+            self.assertEqual(self.run_step(step, STUB_SIGNED_BY="nobody")[0], 1)
+
+    def test_a_pull_request_that_changes_nothing_of_the_release_asks_no_registry(self):
+        self.git(self.head, "update-ref", "refs/remotes/origin/main", "HEAD")
+        code, said = self.run_step()
+        self.assertEqual((code, self.server.asked, self.changed()), (0, [], []), said)
+
+    def test_a_registry_that_does_not_have_it_stops_the_job(self):
+        self.server.answers = {}
+        for step in (self.step, self.main):
+            code, said = self.run_step(step)
+            self.assertEqual(code, 1, said)
+            self.assertIn("HTTP 404", said)
+
+    def test_nothing_pinned_is_nothing_fetched_and_nothing_verified(self):
+        inputs = self.head / tool.INPUTS
+        inputs.write_text(re.sub(r"(?m)^  relay_artifact: .*$", "  relay_artifact: null", inputs.read_text(encoding="utf-8")), encoding="utf-8")
+        for step in (self.step, self.main):
+            code, said = self.run_step(step)
+            self.assertEqual(code, 0, said)
+            self.assertEqual((self.server.asked, (self.tmp / "calls").exists()), ([], False))
+
+
+class WorkflowFile(unittest.TestCase):
+    def setUp(self):
+        self.text = WORKFLOW.read_text(encoding="utf-8")
+        self.doc = yaml.safe_load(self.text)
+        self.triggers = self.doc.get("on", self.doc.get(True))
+
+    def test_when_it_runs(self):
+        # On main always: the release gate waits for this job's success on the commit it publishes. Never on a pull request:
+        # there the render job verifies the release, before it writes the block.
+        self.assertEqual(self.triggers, {"push": {"branches": ["main"]}})
+        # And for each commit to its end: the next merge must not cancel the run of the commit before it.
+        self.assertEqual(self.doc["concurrency"]["group"], "relay-agent-guest-units-${{ github.sha }}")
+
+    def test_it_fails_closed_and_reads_no_secret(self):
+        code = "\n".join(line for line in self.text.splitlines() if not line.lstrip().startswith("#"))
+        for word in ("secrets.", "continue-on-error", "|| true", "needs:", "matrix", "--force"):
+            self.assertNotIn(word, code)
+        self.assertEqual(self.doc["permissions"], {"contents": "read"}, "it writes nothing")
+        self.assertEqual(list(self.doc["jobs"]), ["relay-agent-guest-units"])
+        job = self.doc["jobs"]["relay-agent-guest-units"]
+        self.assertIn("timeout-minutes", job)
+        for step in job["steps"]:
+            self.assertNotIn("${{", step.get("run", ""))  # event data comes as environment variables
+        run = job["steps"][-1]["run"]
+        self.assertTrue(run.startswith("set -euo pipefail\n"))
+        # The signature is judged before anything is written, and before the file is called current.
+        self.assertLess(run.index("units.py fetch"), run.index("units.py signature"))
+        self.assertLess(run.index("units.py signature"), run.index("units.py check"))
+
+
 if __name__ == "__main__":
     unittest.main()

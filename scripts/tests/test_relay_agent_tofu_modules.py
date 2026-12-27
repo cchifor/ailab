@@ -698,6 +698,81 @@ class DiskLimits(unittest.TestCase):
                                      "local.disk_limits.iops_read iops_write = local.disk_limits.iops_write".split())
 
 
+class Workflows(unittest.TestCase):
+    def setUp(self):
+        self.lock_text = read(WORKFLOWS / "relay-agent-site-render.yaml")  # it writes everything that is generated
+        self.sdn_text = read(WORKFLOWS / "relay-agent-sdn.yaml")
+        self.lock = yaml.safe_load(self.lock_text)
+        self.sdn = yaml.safe_load(self.sdn_text)
+
+    @staticmethod
+    def active(text):
+        return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+
+    def test_they_parse_and_have_one_job_each(self):
+        for doc in (self.lock, self.sdn):
+            self.assertEqual(len(doc["jobs"]), 1)
+            job = next(iter(doc["jobs"].values()))
+            self.assertIn("timeout-minutes", job)
+            self.assertTrue(job["steps"])
+
+    def test_no_secret_is_read(self):
+        for text in (self.lock_text, self.sdn_text):
+            body = self.active(text)
+            self.assertNotIn("secrets.", body)
+            self.assertNotRegex(body, r"\$\{\{\s*secrets\b")
+            for word in ("PROXMOX", "PVE_", "BAO_", "VAULT_", "TF_VAR_", "api_token"):
+                self.assertNotIn(word, body)
+            for word in ("continue-on-error", "|| true", "needs:", "matrix:"):
+                self.assertNotIn(word, body)
+            self.assertNotRegex(body, r"\btofu\b[^\n]*\b(plan|apply|destroy|import)\b")
+
+    def test_event_data_never_reaches_a_script_by_interpolation(self):
+        for doc in (self.lock, self.sdn):
+            for step in next(iter(doc["jobs"].values()))["steps"]:
+                self.assertNotIn("${{", step.get("run", ""), step.get("name"))
+
+    def test_the_lock_job_covers_the_four_modules(self):
+        job = self.lock["jobs"]["relay-agent-site-render"]
+        modules = [m.relative_to(ROOT).as_posix() for m in LOCKED]
+        self.assertEqual(job["env"]["MODULES"].split(), modules)
+        # `on` is read by YAML 1.1 as the boolean true.
+        triggers = self.lock.get("on", self.lock.get(True))
+        for event in ("pull_request", "push"):
+            self.assertIn("kubernetes/infra/relay-agent-*/**", triggers[event]["paths"])
+        self.assertEqual(triggers["push"]["branches"], ["main"])
+        generate = next(s for s in job["steps"] if s.get("name", "").startswith("The provider lock files"))["run"]
+        for needle in ('tofu -chdir="${module}" init -backend=false -input=false\n',
+                       'tofu -chdir="${module}" providers lock -platform=linux_amd64\n',
+                       'tofu -chdir="${module}" init -backend=false -input=false -lockfile=readonly\n'):
+            self.assertIn(needle, generate)
+        self.assertNotRegex(generate, r"(?m)\btofu( -chdir=\S+)? providers\s*$", "it wants the backend that -backend=false leaves out")
+        self.assertNotIn("-upgrade", self.active(self.lock_text))
+        # A stale lock file on main fails there: that job validates all four with the committed file and changes none.
+        self.assertEqual(triggers["push"]["branches"], self.sdn.get("on", self.sdn.get(True))["push"]["branches"])
+        self.assertEqual(self.active(self.sdn_text).count("init -backend=false -input=false -lockfile=readonly"), 3, "two modules in a loop")
+
+    def test_the_validate_job_covers_the_two_vm_modules_against_the_lock_file(self):
+        self.assertEqual(self.sdn["permissions"], {"contents": "read"})
+        job = self.sdn["jobs"]["relay-agent-sdn"]
+        step = next(s for s in job["steps"] if s.get("name", "").startswith("Template and pool modules - tofu"))["run"]
+        self.assertIn("for module in kubernetes/infra/relay-agent-template kubernetes/infra/relay-agent-pool; do", step)
+        for needle in ('tofu -chdir="${module}" fmt -check -diff\n',
+                       'tofu -chdir="${module}" init -backend=false -input=false -lockfile=readonly\n',
+                       'tofu -chdir="${module}" validate\n'):
+            self.assertIn(needle, step)
+        self.assertIn("python3 scripts/relay_agent_identity.py check\n", self.sdn_text)
+        self.assertEqual(job["steps"][job["steps"].index(next(s for s in job["steps"] if s.get("run") == step)) + 1]["run"],
+                         "set -euo pipefail\npython3 scripts/tests/relay_agent_template_plan.py\n")
+        triggers = self.sdn.get("on", self.sdn.get(True))
+        for event in ("pull_request", "push"):
+            for path in ("kubernetes/infra/relay-agent-template/**", "kubernetes/infra/relay-agent-pool/**",
+                         "kubernetes/infra/relay-agent-identity/**", "scripts/relay_agent_identity.py",
+                         "ansible/relay-agent-vm-image-inputs.yml", "scripts/relay_agent_guest_units.py",
+                         "scripts/tests/relay_agent_template_plan.py"):
+                self.assertIn(path, triggers[event]["paths"], event)
+
+
 class PlanWithAMock(unittest.TestCase):
     """relay_agent_template_plan.py plans whole modules with the provider, so only its workflow runs those cases. Here: what
     it gives to OpenTofu, and its cases of the guards, which need no provider."""

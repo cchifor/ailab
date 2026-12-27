@@ -386,6 +386,12 @@ class Verification(Scratch):
         self.commit("the repository pins no key")
         self.refused()
 
+    def test_the_key_is_the_one_the_workflow_verifies_with_and_the_bootstrap_pins(self):
+        self.assertEqual("docs/keys/relay-agent-host-release.pub", pull.KEY_IN_REPOSITORY)
+        for path in (".gitea/workflows/relay-agent-host-release.yaml", "scripts/relay-agent-owner-bootstrap.sh",
+                     "scripts/relay_agent_plan_review.py"):
+            self.assertIn(pull.KEY_IN_REPOSITORY, (ROOT / path).read_text(encoding="utf-8"), path)
+
     def test_a_release_that_fails_to_verify_changes_nothing_on_a_host_that_runs_one(self):
         self.release("test-host-v1", self.first)
         self.assertEqual(0, self.run_pull(), self.out.getvalue())

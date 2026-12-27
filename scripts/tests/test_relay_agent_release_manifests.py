@@ -138,6 +138,34 @@ class Pods(unittest.TestCase):
 
 
 class Access(unittest.TestCase):
+    def test_each_writer_may_write_its_one_result_and_the_signer_reads_the_one_source(self):
+        roles = {(r["metadata"]["namespace"], r["metadata"]["name"]): r["rules"] for r in of_kind("Role")}
+        rule = {"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get", "update", "patch"]}
+        group, plural = signer.SOURCES.partition(".")[2], signer.SOURCES.partition(".")[0]
+        self.assertEqual(roles, {
+            (NAMESPACE, "relay-agent-host-signer"): [{**rule, "resourceNames": ["relay-agent-host-signatures"]}],
+            (NAMESPACE, "relay-agent-approval-report"): [{**rule, "resourceNames": ["relay-agent-approval-report"]}],
+            ("flux-system", "relay-agent-host-signer-source"): [
+                {"apiGroups": [group], "resources": [plural], "resourceNames": ["relay-agent-verified"], "verbs": ["get"]}]})
+        self.assertEqual({b["roleRef"]["kind"] for b in of_kind("RoleBinding")}, {"Role"})
+        subjects = {(b["metadata"]["namespace"], b["roleRef"]["name"]): [(s["namespace"], s["name"]) for s in b["subjects"]]
+                    for b in of_kind("RoleBinding")}
+        self.assertEqual(subjects, {
+            (NAMESPACE, "relay-agent-host-signer"): [(NAMESPACE, "relay-agent-host-signer")],
+            (NAMESPACE, "relay-agent-approval-report"): [("relay-agent-vm", "relay-agent-change-notice")],
+            ("flux-system", "relay-agent-host-signer-source"): [(NAMESPACE, "relay-agent-host-signer")]})
+        self.assertEqual(of_kind("ClusterRole") + of_kind("ClusterRoleBinding"), [])
+        jobs = documents(ROOT / "kubernetes/apps/relay-agent-jobs/rbac.yaml")
+        self.assertIn(("relay-agent-vm", "relay-agent-change-notice"),
+                      [(d["metadata"]["namespace"], d["metadata"]["name"]) for d in jobs if d["kind"] == "ServiceAccount"])
+        config = [d for d in documents(ROOT / "kubernetes/apps/relay-agent-jobs/probe-config.yaml")
+                  if d["metadata"]["name"] == "relay-agent-jobs-config"][0]
+        notice = json.loads(config["data"]["jobs.json"])["notice"]
+        self.assertEqual((notice["report_namespace"], notice["report_configmap"]), (NAMESPACE, "relay-agent-approval-report"))
+        for doc in (named("ConfigMap", "relay-agent-host-signatures"), named("ConfigMap", "relay-agent-approval-report")):
+            self.assertEqual(doc["metadata"]["annotations"]["kustomize.toolkit.fluxcd.io/ssa"], "IfNotPresent")
+            self.assertNotIn("data", doc)
+
     def test_the_signers_memory_is_not_pruned(self):
         """The one record of the highest signed sequence, and of the commit that each tag was signed for. Its namespace says the
         same word as those of the applier, until stage 4 of the teardown (test_relay_agent_guards.py, Admission)."""

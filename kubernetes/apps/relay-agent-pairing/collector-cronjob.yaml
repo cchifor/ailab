@@ -1,0 +1,65 @@
+# scripts/relay_agent_pairing_collector.py, every five minutes. It reads one ConfigMap and writes one.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: relay-agent-pairing-collector
+  namespace: relay-agent-release
+  labels:
+    app.kubernetes.io/name: relay-agent-pairing-collector
+    app.kubernetes.io/part-of: relay-agent-pairing
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 120
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 120
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: relay-agent-pairing-collector
+            app.kubernetes.io/part-of: relay-agent-pairing
+        spec:
+          serviceAccountName: relay-agent-pairing-collector
+          automountServiceAccountToken: true
+          restartPolicy: Never
+          enableServiceLinks: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: collect
+              image: mirror.gcr.io/library/python:3.14-slim@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170
+              imagePullPolicy: IfNotPresent
+              command: [python3, -u, -B, /scripts/relay_agent_pairing_collector.py]
+              env:
+                # Replaced from the Role in rbac.yaml by kustomization.yaml. An empty one is refused.
+                - { name: REQUEST_NAMESPACE, value: "" }
+                - { name: RESULT_NAMESPACE, value: relay-agent-release }
+                - { name: RESULT_CONFIGMAP, value: relay-agent-pairing-report }
+              volumeMounts:
+                - { name: scripts, mountPath: /scripts, readOnly: true }
+              resources:
+                requests: { cpu: 5m, memory: 32Mi }
+                limits: { cpu: 200m, memory: 128Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                privileged: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+                seccompProfile:
+                  type: RuntimeDefault
+          volumes:
+            - name: scripts
+              configMap:
+                name: relay-agent-pairing-scripts
+                defaultMode: 0555
