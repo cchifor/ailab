@@ -24,8 +24,10 @@
 #
 # TWO JOBS. Each event starts one of them, and the forge skips the other:
 #
-#   relay-agent-site-render   ON A PULL REQUEST. It can only read: it has no write right and is given no token, and its clone
-#     keeps none. When a generated file is stale it ends red and prints ONE patch with everything. Whoever holds the branch
+#   relay-agent-site-render   ON A PULL REQUEST. It can only read. What holds it to that is the right: the forge gives the token of
+#     the job what `permissions` names, and every other scope is none. The runner hands every step such a token by itself
+#     (ACTIONS_RUNTIME_TOKEN); this job passes none on, and its clone keeps none.
+#     When a generated file is stale it ends red and prints ONE patch with everything. Whoever holds the branch
 #     applies it and pushes (docs/runbooks/relay-agent-automation.md, "What is generated, and is never typed"), so the copies
 #     are reviewed in the same diff as their source, the checks of that push start by themselves, and no head changes under an
 #     approval;
@@ -59,6 +61,9 @@
 # (`permissions` of main's job). If it may not, the job fails and says which call was refused. And that the runner reaches
 # registry.opentofu.org and github.com (the provider), the estate's registry, and that its Docker can pull the pinned
 # cosign image (scripts/relay-image-sign.py): the last two are asked only when a relay release is pinned.
+# READ AND NOT TRIED: that the forge refuses a write with the token of the pull request's job. Gitea 28.4.0 keeps `permissions`
+# with the job (services/actions/run.go, permission_parser.go) and asks for it at every call (models/actions/token_permissions.go,
+# models/perm/access/repo_permission.go).
 name: relay-agent-site-render
 
 on:
@@ -280,10 +285,13 @@ jobs:
           # Fails (and so does the job) when a source is malformed; it writes nothing then.
           python3 scripts/relay_agent_site.py render
           # A file that is not tracked yet counts as a difference: a first lock file, a first table, a site file that this branch
-          # deletes or does not have. No other is taken.
-          mapfile -t FILES < <(python3 scripts/relay_agent_site.py files)
-          mapfile -t FIRST < <(git ls-files --others --exclude-standard -- "${FILES[@]}" \
-            'kubernetes/infra/relay-agent-*/.terraform.lock.hcl' ansible/roles/relay_agent_outer_filter/files/generated)
+          # deletes or does not have. No other is taken. Each list comes by a file: a failure inside `< <(...)` would not be seen.
+          python3 scripts/relay_agent_site.py files >"${RUNNER_TEMP}/files"
+          test -s "${RUNNER_TEMP}/files"
+          mapfile -t FILES <"${RUNNER_TEMP}/files"
+          git ls-files --others --exclude-standard -- "${FILES[@]}" 'kubernetes/infra/relay-agent-*/.terraform.lock.hcl' \
+            ansible/roles/relay_agent_outer_filter/files/generated >"${RUNNER_TEMP}/first"
+          mapfile -t FIRST <"${RUNNER_TEMP}/first"
           [ "${#FIRST[@]}" -eq 0 ] || git add --intent-to-add -- "${FIRST[@]}"
           if git diff --quiet; then
             echo "Every generated file is current."
@@ -338,10 +346,13 @@ jobs:
           python3 scripts/relay_agent_site.py check || CHECK=$?
           # Fails (and so does the job) when a source is malformed; it writes nothing then.
           python3 scripts/relay_agent_site.py render
-          # What the generator writes. One of them that is not tracked yet counts as a difference, too.
-          mapfile -t FILES < <(python3 scripts/relay_agent_site.py files)
-          FIRST=()
-          [ "${#FILES[@]}" -eq 0 ] || mapfile -t FIRST < <(git ls-files --others --exclude-standard -- "${FILES[@]}")
+          # What the generator writes. One of them that is not tracked yet counts as a difference, too. Each list comes by a file: a
+          # failure inside `< <(...)` would not be seen, and the open pull request would be closed as if main were current.
+          python3 scripts/relay_agent_site.py files >"${RUNNER_TEMP}/files"
+          test -s "${RUNNER_TEMP}/files"
+          mapfile -t FILES <"${RUNNER_TEMP}/files"
+          git ls-files --others --exclude-standard -- "${FILES[@]}" >"${RUNNER_TEMP}/first"
+          mapfile -t FIRST <"${RUNNER_TEMP}/first"
           [ "${#FIRST[@]}" -eq 0 ] || git add --intent-to-add -- "${FIRST[@]}"
           if git diff --quiet; then
             printf '%s\n' "$FORGE_TOKEN" | python3 scripts/relay_agent_forge.py withdraw --api "${API_URL}" \
@@ -350,7 +361,7 @@ jobs:
             exit "${CHECK}"
           fi
           git --no-pager diff --stat
-          # Only what the generator writes may leave this job. Without its list every changed file counts as another one.
+          # Only what the generator writes may leave this job.
           OTHERS="$(git diff --name-only -- . "${FILES[@]/#/:(exclude)}")"
           if [ -n "${OTHERS}" ]; then
             echo "This run changed what the generator does not write, and nothing is pushed: ${OTHERS}"
@@ -369,7 +380,8 @@ jobs:
             echo "A standing approval holds the pin: nothing is proposed until it is cleared."
             exit "${CHECK}"
           fi
-          mapfile -t CHANGED < <(git diff --name-only)
+          git diff --name-only >"${RUNNER_TEMP}/changed"
+          mapfile -t CHANGED <"${RUNNER_TEMP}/changed"
           {
             echo "Generated by \`scripts/relay_agent_site.py render\` on main at \`$(git rev-parse HEAD)\`."
             echo

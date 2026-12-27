@@ -3016,8 +3016,9 @@ class Gate(GateCase):
         wrong = {"volumes_wait_seconds": "60", "deadline_seconds": 2.5, "proof_argv": [], "proof_env": {"small": "x"},
                  "network__result_dir": "result", "network__request_dir": "", "network__deadline_seconds": 0,
                  "network__poll_seconds": True, "network__only": ["workspace.write"], "network": [], "r0_wait_seconds": -1}
-        for key, value in {**{f"gate__{key}": value for key, value in wrong.items()}, "probe__configmap": "No Name"}.items():
-            with self.subTest(key):
+        for key, value in (*((f"gate__{key}", value) for key, value in wrong.items()), *(("gate__deadline_seconds", value) for value in (0, -5, True)),
+                           ("probe__configmap", "No Name")):
+            with self.subTest(key, value=value):
                 code, events = self.gate(config=self.config(**{key: value}))
                 self.assertEqual((code, events[-1]), (2, {"event": "refused", "code": "config_invalid", "path": key.replace("__", ".")}))
                 self.assertEqual((self.fake.calls, self.data(R1_MAP)), ([], {}))

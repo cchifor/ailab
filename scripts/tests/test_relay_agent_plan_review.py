@@ -1229,6 +1229,7 @@ class ForgeHelper(Case):
             self.assertEqual(code, 0, out)
             self.assertIn(want, out)
         self.assertEqual(len(self.forge.pulls), 1)
+        self.assertEqual([path for _, path in self.forge.calls if "/labels" in path], [], "it is to have none, so none is asked for")
         self.assertEqual(self.git("show", "origin/relay-agent/site-values:file"), "two")
         self.assertEqual(self.main("withdraw", "--branch", "relay-agent/site-values", "--reason", "done")[0], 0)
         self.assertEqual((self.forge.open_branches(), self.forge.comments), ([], ["done"]))

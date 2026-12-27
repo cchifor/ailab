@@ -132,8 +132,9 @@ class Workflows(unittest.TestCase):
             self.assertIn(f"scripts/tests/{name}.py", paths)
 
     def test_no_job_that_a_pull_request_can_start_may_write(self):
-        """Its label, its branch and its head can change while the job runs, so it changes nothing. Every workflow of this work; the
-        read right stays in the clones of the others, and the repository can be read by anybody anyway."""
+        """Its label, its branch and its head can change while the job runs, so it changes nothing. Every workflow of this work. What holds
+        a job to that is the right: the forge gives its token what `permissions` names and nothing else, and the runner hands every step
+        such a token. That the forge does so was read in its sources (the header of relay-agent-site-render.yaml) and is not tried here."""
         reading = []
         for path in (*sorted(WORKFLOWS.glob("relay-agent-*.y*ml")), WORKFLOWS / "manifests.yaml"):
             doc = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -179,6 +180,7 @@ case "$1 $2" in
   "scripts/relay_agent_guest_units.py render") echo block >>{inputs} ;;
   "scripts/relay_agent_site.py check") grep -q new {values} ;;
   "scripts/relay_agent_site.py render") echo new >{values} ;;
+  "scripts/relay_agent_site.py files") echo {values} ;;
 esac
 """
         tofu = """#!/bin/sh
@@ -372,9 +374,9 @@ case "$2 $3" in " "*) exit 0 ;; esac
 case "$1 $2" in
   "scripts/relay_agent_site.py check") if [ -e "$TMPDIR/rendered" ]; then exit 0; fi; exit "$WANT_SITE" ;;
   "scripts/relay_agent_site.py render") : >"$TMPDIR/rendered"
-    case "$STALE" in "") ;; missing) echo new >missing ;; *) echo new >generated ;; esac
+    case "$STALE" in "" | "no list" | "empty list") ;; missing) echo new >missing ;; *) echo new >generated ;; esac
     [ "$STALE" != another ] || echo new >reviewed ;;
-  "scripts/relay_agent_site.py files") [ "$STALE" != unnamed ] || exit 1; echo generated; echo missing ;;
+  "scripts/relay_agent_site.py files") case "$STALE" in unnamed | "no list") exit 1 ;; "empty list") exit 0 ;; esac; echo generated; echo missing ;;
   "scripts/relay_agent_approval.py check") exit "$WANT_APPROVAL" ;;
   "scripts/relay_agent_forge.py propose" | "scripts/relay_agent_forge.py withdraw") cat >"$TMPDIR/token" ;;
 esac
@@ -385,8 +387,11 @@ esac
                 (main, "", 0, 0, 0, "withdraw"), (main, "1", 0, 0, 0, "propose"), (main, "1", 1, 0, 1, "propose"),
                 # A standing approval holds the pin: a pull request that would move it is open since before, and is closed.
                 (main, "1", 0, 1, 0, "withdraw"), (main, "1", 1, 1, 1, "withdraw"),
-                # Another file changed, or the generator does not name its own: nothing leaves the job.
-                (main, "another", 0, 0, 1, None), (main, "unnamed", 0, 0, 1, None),
+                # Another file changed: nothing leaves the job.
+                (main, "another", 0, 0, 1, None),
+                # The generator does not name its own files, whether one of them is stale or none: that is a fault, and no "main is current".
+                (main, "unnamed", 0, 0, 1, None), (render, "unnamed", 1, 0, 1, None),
+                *((job, stale, 0, 0, 1, None) for job in (main, render) for stale in ("no list", "empty list")),
                 # A file of the generator that the commit does not have: git shows it as untracked, and not as a difference.
                 (main, "missing", 1, 0, 1, "propose"), (render, "missing", 1, 0, 1, "patch"),
                 (render, "", 0, 0, 0, None), (render, "", 1, 0, 1, None), (render, "1", 1, 0, 1, "patch"), (render, "1", 1, 1, 1, None)):
@@ -433,9 +438,8 @@ esac
                     self.assertEqual((tmp / "token").read_text(encoding="ascii"), "CANARYtoken\n")
                 for line in ("----- BEGIN PATCH -----", "----- END PATCH -----", "+new"):
                     self.assertEqual(done.stdout.splitlines().count(line), wanted == "patch", done.stdout)
-                others = {"another": "nothing is pushed: reviewed\n", "unnamed": "nothing is pushed: generated\n"}.get(stale)
-                self.assertEqual("changed what the generator does not write" in done.stdout, others is not None, done.stdout)
-                self.assertIn(others or "", done.stdout)
+                self.assertEqual("changed what the generator does not write, and nothing is pushed: reviewed\n" in done.stdout,
+                                 stale == "another", done.stdout)
 
     def test_what_is_skipped_without_kustomize_runs_in_a_required_check(self):
         """script-tests and the path of merges have none, and a skip is green there. `manifests` runs each of these tests with the image
