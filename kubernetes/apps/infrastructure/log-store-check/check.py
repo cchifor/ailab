@@ -25,12 +25,12 @@ WHAT THE ATTESTATION SAYS: at that time the reviewed policy was seen in force, a
 was refused. Nothing more. Any failed step, any exception, a pod that does not run, all end in the same thing: no new
 time, and the last one expires 30 minutes after it was written. Nothing here writes any other value.
 
-NO ATTESTATION IS NOT A FAILURE. While the reviewed policy has its interim rule for the reviewer machines (loki-lan), a
-round can pass every step, and it does not attest. It then sets outside_writers to 1 and leaves the attestation alone.
+NO ATTESTATION IS NOT A FAILURE. With a rule for writers outside the cluster in the reviewed policy, a round can pass every
+step, and it does not attest. It then sets outside_writers to 1 and leaves the attestation alone.
 
 THE MOVE TO THE GATEWAY: every round also counts the lines of the last 10 minutes, by their own time, that carry a host
-and not the label only the gateway sets (old_door_lines). It is a number for the person who decides about removing
-loki-lan, not a step; when it cannot be counted, it is absent and not 0.
+and not the label only the gateway sets (old_door_lines). It is a number for a person, not a step. When it
+cannot be counted, it is absent and not 0.
 
 Standard library only (stock python image).
 """

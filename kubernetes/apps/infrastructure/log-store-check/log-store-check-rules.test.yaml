@@ -7,14 +7,14 @@ evaluation_interval: 1m
 
 tests:
   - interval: 1m
-    name: good rounds, the interim rule still there - nothing fires
+    name: good rounds - nothing fires
     input_series:
       - series: 'log_store_check_last_success_timestamp_seconds{job="log-store-check"}'
         values: "0+60x60"
       - series: 'log_store_check_foreign_write_accepted{job="log-store-check"}'
         values: "0x60"
       - series: 'log_store_check_outside_writers{job="log-store-check"}'
-        values: "1x60"
+        values: "0x60"
       - series: 'hubble_drop_total{reason="POLICY_DENIED", protocol="TCP", source="log-store-check/log-store-check-abc", destination="monitoring/loki-0"}'
         values: "0+1x60"
       - series: 'hubble_drop_total{reason="POLICY_DENIED", protocol="TCP", source="x/y", destination="edge/edge-proxy-1"}'

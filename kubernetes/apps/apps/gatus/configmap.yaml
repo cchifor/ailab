@@ -605,7 +605,7 @@ data:
       # is no line while every enrollment waits out its 30 s, and none if Alloy stops shipping.
       #
       # VERIFIED 2026-12-15 against Gatus v5.38.0 (the image deployment.yaml pins, run locally):
-      # - live Loki (through loki-lan) answered this exact query string with
+      # - live Loki answered this exact query string with
       #   {"status":"success","data":{"resultType":"vector","result":[],...}}: all four conditions pass;
       # - a namespace-wide `>= 0` query returned a 1-element vector: only the len() condition failed
       #   (len 1). A malformed query got HTTP 400: all four failed;

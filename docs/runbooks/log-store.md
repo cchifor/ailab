@@ -1,13 +1,12 @@
 # Runbook: the log store (Loki): who writes, who reads, and the attestation
 
-Loki runs as one pod, `monitoring/loki-0`. Four parts belong to it:
+Loki runs as one pod, `monitoring/loki-0`. Three parts belong to it:
 
 | Part | Where |
 |---|---|
 | The policy: who may write and who may read, by method and path | `kubernetes/apps/infrastructure/monitoring/loki-networkpolicy.yaml` |
 | The check: every 5 minutes, is the reviewed policy in force? | `kubernetes/apps/infrastructure/log-store-check/` (Flux Kustomization `log-store-check`) |
 | The gateway: takes the journals of the reviewer machines, with a credential | `kubernetes/apps/infrastructure/loki-push-gateway/` (Flux Kustomization `loki-push-gateway`) |
-| The interim Service for a machine that has not moved to the gateway yet, push only | `kubernetes/apps/infrastructure/monitoring/loki-lan.yaml` |
 
 **Context for every command:** `kubectl --context admin@ai`, repo root as CWD.
 
@@ -38,9 +37,8 @@ The condition `Valid` says that Cilium accepted the policy, not that it is in fo
 
 Never write a time into `closed_at` by hand. If a round fails, the time is simply not renewed and runs out by itself.
 
-**While the policy still has its interim rule** (`fromEntities`, for the reviewer machines), good rounds do not write the
-time: `log_store_check_outside_writers` is 1, and there is no `closed_at` yet. That is the expected state until `loki-lan`
-is removed.
+With a `fromEntities` rule for the push in the reviewed policy, good rounds do not write the time:
+`log_store_check_outside_writers` is then 1.
 
 ## The check fails
 
@@ -118,38 +116,18 @@ ssh c4@192.168.0.24 'sudo journalctl -u alloy -n 20 --no-pager'
 
 In Grafana: `count_over_time({host="reviewer-1", job="host-journal"}[5m])`.
 
-### Move the machines to the gateway (once, after the merge)
+### A machine that does not send yet
 
-A machine keeps its present address until a converge has asked the gateway and got 401, and has asked the vault and can read
-the machine's password (role `journal_ship`). Otherwise the shipper stays as it is, the converge says so in one line and
-goes on with the rest of the machine; the next converge asks again.
+A converge moves it, from `ansible/`: `ansible-playbook reviewers.yml --limit reviewer-1 -t logs,openbao`. Both tags in one
+run: `logs` makes the directory and the configuration, `openbao` renders the password, and the run ends with a restart of
+Alloy. A host that sends somewhere else is moved only if the gateway answers 401 and the vault gives its password (role
+`journal_ship`); otherwise the shipper stays as it is, the converge says so in one line and goes on with the rest of the
+machine. If a run failed between the two tags, the configuration is new and Alloy was not restarted: run both tags again,
+then `ssh c4@192.168.0.24 'sudo systemctl restart alloy'`.
 
-1. Merge. Do this step before the next daily converge. A daily converge that runs while the gateway or the password is not
-   there yet leaves the shipper as it is and says so. Wait for the Jobs, the Secret and the pods:
-   ```bash
-   kubectl --context admin@ai -n openbao delete job openbao-devworker-provision --ignore-not-found   # so that the new grant is written now
-   flux --context admin@ai reconcile kustomization openbao --with-source
-   kubectl --context admin@ai -n openbao wait --for=condition=complete job/openbao-loki-push-provision job/openbao-devworker-provision --timeout=10m
-   kubectl --context admin@ai -n loki-push wait --for=condition=Ready externalsecret/loki-push-users --timeout=10m
-   kubectl --context admin@ai -n loki-push rollout status deploy/loki-push-gateway
-   ```
-   The Gatus endpoint `Loki push gateway` is green, and `log_store_check_step_ok{step="outside_door"}` is 1.
-2. The first machine, from `ansible/`: `ansible-playbook reviewers.yml --limit reviewer-1 -t logs,openbao`. Both tags in
-   one run: `logs` makes the directory and the configuration, `openbao` renders the password, and the run ends with a
-   restart of Alloy. The run must not print "the log shipper is left as it is".
-3. See it arrive: the gateway's log has status 204 with `"user_id":"reviewer-1"` (command under "Check"). If a run failed
-   between the two tags, the configuration is new and Alloy was not restarted: run both tags again, then
-   `ssh c4@192.168.0.24 'sudo systemctl restart alloy'`.
-4. The second machine, the same way. A daily converge after step 1 moves both; steps 3 and 4 are then only the look.
-5. `log_store_check_old_door_lines` goes to 0. It is the number of lines of the last 10 minutes that carry a host and not
-   the gateway's `via`; it is absent when the check could not count them. It is 0 also when a machine sends nothing at all,
-   so look for both names in the gateway's log too.
-
-Removing `loki-lan` is a change of its own. It needs this number at 0 for 60 minutes, with both machines in the gateway's log:
-
-```
-max_over_time(log_store_check_old_door_lines[60m]) == 0 and count_over_time(log_store_check_old_door_lines[60m]) > 50
-```
+`log_store_check_old_door_lines` is the number of lines of the last 10 minutes that carry a host and not the gateway's
+`via`. It is 0 when no such line came (also when a machine sends nothing at all: look for both names in the gateway's log),
+and absent when the check could not count them.
 
 ### Change a password
 
@@ -177,7 +155,11 @@ line, one entry) and the name rule of `config.alloy`; its AppRole needs `af/data
 
 ## Take the gateway away again
 
-`loki-lan` is still there. The machines go first:
+First put `loki-lan` back: revert the commit that removed it, and wait for `log_store_check_outside_writers` = 1. The
+machines stay on the gateway. No time is written from then on, and the last one runs out within 30 minutes; to end it at
+once, empty `closed_at` (see "Take the policy away again").
+
+To take the gateway away as well, the machines go first:
 
 1. From a checkout of the revert commit, before it is merged, in `ansible/`: `ansible-playbook reviewers.yml --limit reviewer-1 -t logs,openbao`,
    see its lines arrive, then `reviewer-2`. Merge on the same day: the daily converge from `main` would move them back.
@@ -195,10 +177,11 @@ kubectl --context admin@ai -n monitoring logs -l app.kubernetes.io/name=alloy --
 
 **How.**
 
-1. Empty `closed_at` first, with the check stopped so that it writes no new time. The platform's failure reader then stops
-   relying on the store within about two minutes, not only when the last time has run out. If there is no `closed_at`
-   (the interim rule is there), nothing has to be emptied.
-2. Take the gateway away (above), then revert the commit that added the policy. Flux removes the policy, and every caller
+1. Put `loki-lan` back first, while the check still runs: its number `log_store_check_outside_writers` shows that the rule is
+   there ("Take the gateway away again", the first paragraph).
+2. Empty `closed_at`, with the check stopped so that it writes no new time. The platform's failure reader then stops relying
+   on the store within about two minutes, not only when the last time has run out.
+3. Take the gateway away (above), then revert the commit that added the policy. Flux removes the policy, and every caller
    works as before. A stopped check leaves its namespace, its rights and the ConfigMap behind; the operator's commands
    remove them after the merge.
 

@@ -16,7 +16,7 @@ Apps, LAN only).
 
 Out of scope, and unchanged by this standard:
 - `registry.chifor.me`: a DNS-only A record to the zot LXC.
-- The `*-lan` NodePorts (`openbao-lan`, `litellm-lan`, `prometheus-lan`, `loki-lan`).
+- The `*-lan` NodePorts (`openbao-lan`, `litellm-lan`, `prometheus-lan`).
 - `trueswarm-admin.chifor.me`: its own tunnel and Access app.
 - `strive.place`: its own Cloudflare account and connector.
 

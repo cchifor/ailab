@@ -66,31 +66,6 @@
       ]
     },
     {
-      "fromEntities": [
-        "world",
-        "remote-node",
-        "host"
-      ],
-      "toPorts": [
-        {
-          "ports": [
-            {
-              "port": "3100",
-              "protocol": "TCP"
-            }
-          ],
-          "rules": {
-            "http": [
-              {
-                "method": "POST",
-                "path": "/loki/api/v1/push"
-              }
-            ]
-          }
-        }
-      ]
-    },
-    {
       "fromEndpoints": [
         {
           "matchLabels": {

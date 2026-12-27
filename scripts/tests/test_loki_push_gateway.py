@@ -74,16 +74,18 @@ class Shape(unittest.TestCase):
         self.vars = yaml.safe_load((ANSIBLE / "group_vars/reviewers.yml").read_text(encoding="utf-8"))
         self.ship = yaml.safe_load((ANSIBLE / "roles/journal_ship/defaults/main.yml").read_text(encoding="utf-8"))
 
-    def test_the_node_ports_are_the_gateway_and_the_interim_one(self):
+    def test_the_interim_service_is_gone(self):
+        self.assertFalse((INFRA / "monitoring/loki-lan.yaml").exists())
         ports = [(d["metadata"]["namespace"], d["metadata"]["name"], p["nodePort"])
                  for f in (ROOT / "kubernetes").rglob("*.yaml") if "nodePort:" in f.read_text(encoding="utf-8")
                  for d in docs(f) if d["kind"] == "Service" for p in d["spec"].get("ports", []) if "nodePort" in p]
-        self.assertEqual([(ns, name) for ns, name, p in ports if p == 30310], [("monitoring", "loki-lan")])
+        self.assertNotIn(30310, [p for _, _, p in ports])
         self.assertEqual([(ns, name) for ns, name, p in ports if p == 30311], [("loki-push", "loki-push-lan")])
 
-    def test_the_gateway_is_a_writer_the_policy_names(self):
+    def test_only_the_collector_and_the_gateway_may_write(self):
         rules = one(INFRA / "monitoring/loki-networkpolicy.yaml", "CiliumNetworkPolicy")["spec"]["ingress"]
-        writers = [r["fromEndpoints"][0]["matchLabels"] for r in rules if "fromEndpoints" in r for e in r["toPorts"]
+        self.assertFalse([r for r in rules if set(r) != {"fromEndpoints", "toPorts"}])
+        writers = [r["fromEndpoints"][0]["matchLabels"] for r in rules for e in r["toPorts"]
                    for h in e.get("rules", {}).get("http", []) if h["method"] == "POST"]
         self.assertEqual([w["k8s:io.kubernetes.pod.namespace"] for w in writers], ["monitoring", "loki-push"])
         gateway = writers[1]

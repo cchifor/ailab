@@ -118,9 +118,9 @@ class PolicyShape(unittest.TestCase):
                     for h in entry["rules"]["http"]:
                         self.assertEqual(set(h), {"method", "path"})
 
-    def test_only_the_collector_the_gateway_and_the_interim_rule_may_write(self):
+    def test_only_the_collector_and_the_gateway_may_write(self):
         writers = [r for r in self.rules if check.admits_push(r)]
-        self.assertEqual([allowed(r, "POST", PUSH) for r in writers], [True, True, True])
+        self.assertEqual([allowed(r, "POST", PUSH) for r in writers], [True, True])
         self.assertEqual(writers[0]["fromEndpoints"], [{"matchLabels": {
             "k8s:io.kubernetes.pod.namespace": "monitoring",
             "k8s:io.cilium.k8s.policy.serviceaccount": "alloy",
@@ -129,8 +129,7 @@ class PolicyShape(unittest.TestCase):
             "k8s:io.kubernetes.pod.namespace": "loki-push",
             "k8s:io.cilium.k8s.policy.serviceaccount": "loki-push-gateway",
             "app.kubernetes.io/name": "loki-push-gateway"}}])
-        self.assertEqual(writers[2]["fromEntities"], ["world", "remote-node", "host"])
-        self.assertTrue(check.outside_writers(self.doc["spec"]))  # so nothing is attested while the interim rule is there
+        self.assertFalse(check.outside_writers(self.doc["spec"]))
         for writer in writers:  # writing does not include reading
             self.assertFalse(allowed(writer, "GET", "/loki/api/v1/query?query=x"))
             self.assertFalse(allowed(writer, "POST", "/loki/api/v1/delete"))
@@ -241,8 +240,7 @@ class TreeShape(unittest.TestCase):
         self.assertGreaterEqual(1800 // int(env["INTERVAL_SECONDS"]), 5)
 
 
-CLOSED = {"endpointSelector": policy()["spec"]["endpointSelector"],
-          "ingress": [r for r in policy()["spec"]["ingress"] if "fromEntities" not in r]}
+CLOSED = policy()["spec"]
 CA = ROOT / "ansible/roles/openbao_agent/files/ailab-root-ca.crt"  # any certificate: the fake door speaks plain HTTP
 
 

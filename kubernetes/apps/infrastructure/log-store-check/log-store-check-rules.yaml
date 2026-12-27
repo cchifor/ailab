@@ -4,8 +4,8 @@
 # Routing by severity (kube-prometheus-stack.yaml): the critical reaches the owner's phone, the warnings go to the
 # operators' topic. The metrics are check.py's; job="log-store-check" is pinned by servicemonitor.yaml.
 #
-# outside_writers 1 (the policy still has its interim rule, nothing is attested) is a known state of the roll-out: the
-# platform says `source_open` for as long as it lasts.
+# outside_writers 1 (a rule for writers outside the cluster in the reviewed policy) comes only with a reviewed change:
+# nothing is attested then, and the platform says `source_open`.
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
