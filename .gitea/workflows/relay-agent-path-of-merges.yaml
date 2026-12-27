@@ -8,7 +8,8 @@
 # IT TAKES MINUTES, so it is not a part of `script-tests`, which has 20 for everything, and not of the offline check. It
 # runs only when a file of this work changes. The jobs share out the tests and run at once, each along the whole path. The
 # program deals the tests out by the time that each takes, so that the five jobs have about the same to do: half an hour.
-# A job may take 90 minutes, and one test 20: a runner with other work beside this is slower.
+# A job may take 90 minutes, and one test 20: a runner with other work beside this is slower. That is longer than
+# scripts/gitea-owner-merge.sh waits by itself, 120 polls of 30 seconds: a merge of this work takes OWNER_MERGE_MAX_POLLS=200.
 #
 # NO SECRET IS READ and nothing is reached: no `secrets` context below. The tests run without a proxy that answers.
 name: relay-agent-path-of-merges

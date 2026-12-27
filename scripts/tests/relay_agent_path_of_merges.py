@@ -562,16 +562,16 @@ def suite(root):
 
 
 # What the long tests take along the whole path on a runner, four at once, all runs of a test together, in seconds. Only the
-# sharing hangs on it: a wrong number makes one part longer, and no test is lost.
+# sharing hangs on it: a wrong number makes one part longer, and no test is lost. Measured on 27 December 2026, in three parts.
 SECONDS = {
-    "test_relay_agent_plan_review": 7464,
     "test_relay_agent_owner_bootstrap": 5789,
-    "test-relay-agent-owner-bootstrap.sh": 2864,
+    "test-relay-agent-owner-bootstrap.sh": 5268,
+    "test_relay_agent_vm_job": 5076,
+    "test_relay_agent_plan_review": 4128,
+    "test_relay_agent_host_pull": 3019,
     "test_relay_agent_site": 2109,
-    "test_relay_agent_host_pull": 2019,
     "test_relay_agent_guest_units": 1976,
     "test_relay_agent_host_run": 1903,
-    "test_relay_agent_vm_job": 1860,
     "test_relay_agent_sdn_guard": 1534,
     "test_relay_agent_iac_manifests": 831,
     "test_relay_agent_iac_provision": 677,

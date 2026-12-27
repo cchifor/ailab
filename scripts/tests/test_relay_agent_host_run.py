@@ -1259,11 +1259,15 @@ class RemotePart(Base):
 
     def start_with_a_full_log(self):
         """What the host runs locks its log, and /dev/full is one file for the whole machine: two copies of these tests at the same time
-        would refuse each other. So `flock` is a stand-in here."""
+        would refuse each other. So `flock` is a stand-in here, and it leaves a mark (`the_stand_in_was_asked`)."""
         (self.dir / "bin").mkdir(exist_ok=True)
-        (self.dir / "bin/flock").write_text("#!/bin/sh\nexit 0\n")
+        (self.dir / "bin/flock").write_text(f"#!/bin/sh\n: >'{self.dir}/asked'\n")
         (self.dir / "bin/flock").chmod(0o755)
+        (self.dir / "asked").unlink(missing_ok=True)
         return self.start("/dev/full", PATH=f"{self.dir}/bin:{os.environ['PATH']}")
+
+    def the_stand_in_was_asked(self):
+        self.assertTrue((self.dir / "asked").exists(), "another `flock` than the stand-in took a lock on the machine's /dev/full")
 
     def test_a_log_that_takes_nothing_is_said_and_changes_no_exit_code(self):
         """As when the packages filled the disk that the log is on."""
@@ -1275,6 +1279,7 @@ class RemotePart(Base):
                 self.assertIn("ran: host in ", out)
                 self.assertIn("the log /dev/full is not complete", err)
                 self.assertEqual([], list(self.home.glob("relay-agent-bootstrap.*")))
+                self.the_stand_in_was_asked()
 
     def test_a_log_with_a_hole_says_so_in_its_last_line(self):
         """The disk was full in between, and has room again at the end."""
@@ -1361,6 +1366,7 @@ class RemotePart(Base):
         (self.home / "hold").unlink()
         child.wait(60)
         self.assertTrue((self.home / "rest").exists(), "it went on to its end")
+        self.the_stand_in_was_asked()
 
 
 HOSTS_KEY, CLUSTERS_LOGIN = "the key that logs in to a host", "a login to the cluster"
