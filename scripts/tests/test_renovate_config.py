@@ -33,17 +33,30 @@ def reject_duplicate_keys(pairs):
 
 
 def _path_matches(path, pattern):
-    """A matchFileNames glob against a repo path (Renovate uses minimatch; full_match is the closest stdlib)."""
+    """Whether a matchFileNames entry might match a repo path. Renovate uses minimatch; where this cannot model
+    it, the answer is True (a negation `!...`, or a brace set `{a,b}`), so could_apply() never drops a rule that
+    might apply."""
+    if pattern.startswith('!') or '{' in pattern:
+        return True
     pure = pathlib.PurePosixPath(path)
-    if hasattr(pure, 'full_match'):
+    if hasattr(pure, 'full_match'):  # Python 3.13+: '**' matches zero or more segments, as in minimatch
         return pure.full_match(pattern)
-    return fnmatch.fnmatch(path, pattern)  # older Pythons: '*' also crosses '/', which only widens the match
+    # Older Pythons: fnmatch's '*' also crosses '/', which widens the match; '/**/' needs a directory there, so
+    # the zero-directory form is tried too.
+    return fnmatch.fnmatchcase(path, pattern) or fnmatch.fnmatchcase(path, pattern.replace('/**/', '/'))
 
 
 def _name_matches(package, pattern):
-    """A matchPackageNames entry: '/regex/', a glob, or an exact name."""
-    if len(pattern) > 1 and pattern.startswith('/') and pattern.endswith('/'):
-        return re.search(pattern[1:-1], package) is not None
+    """Whether a matchPackageNames entry might match a package: '/regex/' (with an `i` flag or none), a glob, or
+    an exact name. A negation (`!name`, `!/regex/`) or a regex with any other flag is answered True, so
+    could_apply() never drops a rule that might apply."""
+    if pattern.startswith('!'):
+        return True
+    regex = re.fullmatch(r'/(.+)/([a-z]*)', pattern)
+    if regex:
+        if regex.group(2) not in ('', 'i'):
+            return True
+        return re.search(regex.group(1), package, re.IGNORECASE if regex.group(2) else 0) is not None
     if any(c in pattern for c in '*?['):
         return fnmatch.fnmatchcase(package, pattern)
     return package == pattern
@@ -51,8 +64,8 @@ def _name_matches(package, pattern):
 
 def could_apply(rule, path, package=None):
     """Whether a packageRule can apply to `path` (and `package`, when given), judged by its file and package
-    matchers only. Any other matcher (managers, update types, ...) can only narrow a rule, so a rule kept here
-    is one that might apply."""
+    matchers only. Any other matcher (managers, update types, ...) can only narrow a rule, and a pattern this
+    cannot model counts as a match, so a rule dropped here is one that cannot apply."""
     files = rule.get('matchFileNames')
     if files and not any(_path_matches(path, f) for f in files):
         return False
@@ -206,7 +219,7 @@ class RepoConfigTest(unittest.TestCase):
         self.assertIn('/agent-sandbox-controller:v', (directory / manifests[0]).read_text(encoding='utf-8'))
         # Every file of the tree is held, and later packageRules win: no later rule that can apply to one of them
         # (any package) may turn updates back on.
-        files = sorted(p.relative_to(REPO).as_posix() for p in directory.iterdir() if p.is_file())
+        files = sorted(p.relative_to(REPO).as_posix() for p in directory.rglob('*') if p.is_file())
         self.assertIn(directory.relative_to(REPO).as_posix() + '/' + manifests[0], files)
         for path in files:
             self.assertTrue(could_apply(rule, path), path)
@@ -227,6 +240,17 @@ class RepoConfigTest(unittest.TestCase):
         self.assertFalse(could_apply({'matchFileNames': ['kubernetes/apps/apps/relay/**']}, path))
         self.assertFalse(could_apply({'matchPackageNames': ['docker.io/library/node']}, path, package))
         self.assertFalse(could_apply({'matchPackageNames': ['/^ghcr\\.io\\//']}, path, package))
+        # What it cannot model counts as a match: negations, brace sets, regexes with flags other than `i`.
+        self.assertTrue(could_apply({'matchPackageNames': ['!docker.io/library/node']}, path, package))
+        self.assertTrue(could_apply({'matchPackageNames': ['!/^ghcr\\.io\\//']}, path, package))
+        self.assertTrue(could_apply({'matchPackageNames': ['/^MIRROR\\.GCR/i']}, path, package))
+        self.assertTrue(could_apply({'matchPackageNames': ['/^ghcr/m']}, path, package))
+        self.assertTrue(could_apply({'matchFileNames': ['!kubernetes/apps/apps/relay/**']}, path))
+        self.assertTrue(could_apply({'matchFileNames': ['kubernetes/apps/{apps,infrastructure}/**']}, path))
+        # '/**/' also matches zero directories, as in minimatch.
+        self.assertTrue(could_apply({'matchFileNames': ['kubernetes/**/agent-sandbox/sandbox-v1.0.7.yaml']},
+                                    'kubernetes/agent-sandbox/sandbox-v1.0.7.yaml'))
+        self.assertFalse(could_apply({'matchPackageNames': ['/^ghcr/i']}, path, package))
 
 
 class ProxmoxProviderGroupTest(unittest.TestCase):
