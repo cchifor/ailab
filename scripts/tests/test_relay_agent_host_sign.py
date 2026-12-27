@@ -426,6 +426,12 @@ class WorkflowTest(unittest.TestCase):
             if "run" in step:
                 self.assertTrue(step["run"].startswith("set -euo pipefail\n"), step.get("name"))
 
+    def test_the_clone_has_every_tag(self):
+        """Whether an earlier release had an image is read from the tags of this clone (`images_before` of
+        relay_agent_guest_units.py). A shallow clone has only the one tag of the run."""
+        found = [step.get("with") for step in self.job["steps"] if step.get("uses", "").startswith("actions/checkout@")]
+        self.assertEqual(found, [{"fetch-depth": 0}])
+
     def test_every_check_comes_before_the_push_of_the_signature(self):
         push = self.code.index('git push origin "refs/tags/${SIG_TAG}"')
         order = [self.code.index("relay_agent_host_release.py manifest"), self.code.index("merge-base --is-ancestor"),
@@ -466,18 +472,20 @@ class WorkflowTest(unittest.TestCase):
             (tmp / "temp/release").mkdir(parents=True)
             text = re.sub(r"(?m)^  relay_artifact: .*$", "  relay_artifact: null", (ROOT / inputs).read_text(encoding="utf-8"))
             commits = []
-            for body in (text, text.replace("  relay_artifact: null", "  relay_artifact: sha256:" + "c" * 64)):
+            for number, body in enumerate((text, text.replace("  relay_artifact: null", "  relay_artifact: sha256:" + "c" * 64)), 1):
                 (tmp / "work" / inputs).write_text(body, encoding="utf-8")
-                for args in (("init", "-q"), ("add", "-A"), ("commit", "-q", "-m", "x"), ("rev-parse", "HEAD")):
+                for args in (("init", "-q"), ("add", "-A"), ("commit", "-q", "-m", "x"), ("tag", f"relay-agent-host-{number}"),
+                             ("rev-parse", "HEAD")):
                     done = subprocess.run(["git", "-C", str(tmp / "work"), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
                                            "-c", "commit.gpgsign=false", *args], capture_output=True, text=True, timeout=60)
                     self.assertEqual(done.returncode, 0, done.stderr)
                 commits.append(done.stdout.strip())
-            for commit, code, needle in zip(commits, (1, 0), ("site.yaml cannot be read at commit", "names the guest artifact sha256:ccc")):
+            for number, commit, code, needle in ((1, commits[0], 1, "site.yaml cannot be read at commit"),
+                                                 (2, commits[1], 0, "names the guest artifact sha256:ccc")):
                 (tmp / "temp/release/commit").write_text(commit + "\n", encoding="ascii")
                 done = subprocess.run(["bash", "-c", step], cwd=tmp / "work", capture_output=True, text=True, timeout=60,
                                       env={"PATH": __import__("os").environ["PATH"], "HOME": str(tmp), "RUNNER_TEMP": str(tmp / "temp"),
-                                           "TAG": "relay-agent-host-1"})
+                                           "TAG": f"relay-agent-host-{number}"})
                 self.assertEqual(done.returncode, code, done.stdout + done.stderr)
                 self.assertIn(needle, done.stdout + done.stderr)
 

@@ -11,7 +11,7 @@ the build VM does; nobody has to. It needs no credential.
     python3 scripts/relay_agent_guest_units.py render    --artifact DIR       write what follows from the digest
     python3 scripts/relay_agent_guest_units.py show      --artifact DIR       what is in it, for a review
     python3 scripts/relay_agent_guest_units.py unpack    --from FILE --into DIR   its files, for the image role
-    python3 scripts/relay_agent_guest_units.py named     --commit ID      that commit pins a release; exit 1 when not
+    python3 scripts/relay_agent_guest_units.py named     --commit ID --tag TAG    the release tag on that commit may be published
 
 THE RULE IT HOLDS: one value is decided, by a reviewed pull request: `relay_agent_vm_build.relay_artifact` of
 ansible/relay-agent-vm-image-inputs.yml, the digest of the release's guest artifact. It is in the release's receipt
@@ -453,14 +453,25 @@ def images_before(root, commit, tag):
     signature counts too: it still names its commit when the release tag beside it was deleted or moved. A new prefix in
     `tag_pattern` is not looked at, because the hosts keep the pattern that the owner bootstrap wrote on them. The answer
     rests on the tags of this clone: a release whose tag and signature tag are both gone is not seen. Only the owner can
-    delete a release tag, and the runbook leaves tags alone."""
-    pattern = re.compile(str((committed(root, commit, IDENTITY).get("host_pull") or {}).get("tag_pattern")))
+    delete a release tag, and the runbook leaves tags alone. Each release is named once, by its own tag where that says it."""
+    text = (committed(root, commit, IDENTITY).get("host_pull") or {}).get("tag_pattern")
+    try:
+        pattern = re.compile(text) if isinstance(text, str) else None
+    except re.error:
+        pattern = None
+    if pattern is None or pattern.groups != 1:
+        raise Problem(f"host_pull.tag_pattern of {IDENTITY} at commit {commit} is no regular expression with exactly one group, "
+                      "the number of the release")
     releases = [(int(match[1]), name) for name in git(root, "tag", "--list").stdout.decode("utf-8").split()
                 for match in [pattern.fullmatch(name.removesuffix(".sig"))] if match]
     own = next((number for number, name in releases if name == tag), None)
     if own is None:
         raise Problem(f"{tag} is no release tag of this clone")
-    return [name for number, name in sorted(releases) if number < own and named(root, f"refs/tags/{name}") is not None]
+    had = {}
+    for number, name in sorted(releases):  # the signature's name sorts behind the release's
+        if number < own and number not in had and named(root, f"refs/tags/{name}") is not None:
+            had[number] = name
+    return list(had.values())
 
 
 def pinned(root):
@@ -730,6 +741,12 @@ def main(argv=None, root=ROOT):
     try:
         if args.command == "named":
             digest = named(root, args.commit)
+            on, asked = (git(root, "rev-parse", "--verify", "--quiet", f"{name}^{{commit}}").stdout.decode("utf-8").strip()
+                         for name in (f"refs/tags/{args.tag}", args.commit))
+            if not on:
+                raise Problem(f"{args.tag} is no release tag of this clone")
+            if on != asked:
+                raise Problem(f"{args.tag} is on commit {on}, not on {asked}")
             if digest is None:
                 against = what_can_run(root, args.commit)
                 against += [f"{name} had an image" for name in images_before(root, args.commit, args.tag)]
