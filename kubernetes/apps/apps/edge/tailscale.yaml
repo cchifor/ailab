@@ -31,8 +31,10 @@ spec:
         name: tailscale
         namespace: flux-system
   # The operator reads the cluster's admission policies and changes none. It would write some for a ProxyGroupPolicy, and this
-  # estate has none. Only the verbs of the chart's rule change; each `test` fails the release, and nothing is changed, when a new
-  # chart has another rule in that place (scripts/tests/test_tailscale_operator.py).
+  # estate has none. Only the verbs of the chart's rule change. Each `test` fails the release, and nothing is changed, when a new
+  # chart has another rule in that place. Two things it does not see: a role with another name (the patch finds nothing then, and
+  # is left out without an error), and one more rule with these verbs. For both the role of every new chart is read before the
+  # version moves: scripts/tests/test_tailscale_operator.py names the version that was read, and is red with any other.
   postRenderers:
     - kustomize:
         patches:

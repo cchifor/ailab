@@ -8,8 +8,9 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 RELEASE = ROOT / "kubernetes/apps/apps/edge/tailscale.yaml"
-# The chart whose ClusterRole was read. A new chart may have another rule in the place that the patch names: read
-# cmd/k8s-operator/deploy/chart/templates/operator-rbac.yaml at its tag, correct the place, and write the version here.
+# The chart whose ClusterRole was read. A new chart may have another rule in the place that the patch names, another name for
+# the role, or one more rule on admission policies. Only the first of the three fails the release. So read
+# cmd/k8s-operator/deploy/chart/templates/operator-rbac.yaml at its tag, correct the patch, and write the version here.
 READ = "1.106.6"
 
 
