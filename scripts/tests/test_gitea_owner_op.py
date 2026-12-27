@@ -27,7 +27,6 @@ import hashlib
 import http.server
 import threading
 import json
-import fnmatch
 import os
 import re
 import shutil
@@ -907,14 +906,17 @@ class GiteaOwnerOpTest(unittest.TestCase):
 
     def test_ailab_rule_does_not_count_the_status_a_job_posts_about_itself(self):
         # Gitea starts no workflow for a pull request of a job's own token, so such a job records its own checks as a status. If
-        # the rule matched that name, the job would vouch for its own change. Gitea's glob has no separator here: `*` takes a
-        # slash and a space too, as fnmatch does. In `{a,b}` and with a backslash they differ, so this stays the only pattern.
+        # the rule matched that name, the job would vouch for its own change. Gitea 28.4.0 compiles every entry as a glob and names
+        # no separator (services/pull/commit_status.go:37), so `*` takes any text, a slash and a space too
+        # (modules/glob/glob.go:102-104, 162). An entry of the one form that is allowed here, one `*` in front of a plain end,
+        # therefore matches exactly the names with that end, and this test needs no matcher of its own.
         # Tried on a Gitea 28.4.0 with this rule and these names (2026-12-26), the three named checks green: the runner-scripts
         # check pending or failed: merge refused; skipped: merged. The (push) status or the job's own failed: merged, not counted.
         contexts = AILAB_MERGE_RULE["status_check_contexts"]
-        self.assertEqual([c for c in contexts if re.search(r"[*?\[\]{}\\]", c)], ["* (pull_request)"])
+        for entry in contexts:
+            self.assertRegex(entry, r"\A\*?[^*?\[\]{}\\!]+\Z", "a plain name, or one `*` in front of a plain end")
         def matched_by(context):
-            return [p for p in contexts if fnmatch.fnmatchcase(context, p)]
+            return [e for e in contexts if (context.endswith(e[1:]) if e.startswith("*") else context == e)]
         self.assertEqual(matched_by(JOBS_OWN_STATUS), [])
         self.assertEqual(matched_by("script-tests / script unit tests (push)"), [])
         self.assertEqual(matched_by("runner-scripts / runner-scripts (pull_request)"), ["* (pull_request)"])
