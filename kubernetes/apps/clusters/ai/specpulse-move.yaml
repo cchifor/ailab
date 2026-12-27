@@ -22,25 +22,3 @@ spec:
   # No waiting for the Jobs: a failed or a long one must not keep the next reviewed step, or the way back, from being
   # applied. The Job's own state and the last line of its log say how it ended. Nothing depends on this Kustomization.
   wait: false
----
-# The recovery point of specpulse-pg around the move: the restore rehearsal before RESUME, and the first dump at RESUME
-# (apps/specpulse-move/recovery). It is here only while a step of the runbook lists something there. When it goes, Flux
-# removes what it applied: the Job, and the object of the scratch database, whose database the server's operator then
-# removes. No waiting, as above.
-apiVersion: kustomize.toolkit.fluxcd.io/v1
-kind: Kustomization
-metadata:
-  name: specpulse-pg-recovery
-  namespace: flux-system
-spec:
-  interval: 10m
-  retryInterval: 1m
-  timeout: 5m
-  dependsOn:
-    - name: apps
-  sourceRef:
-    kind: GitRepository
-    name: flux-system
-  path: ./kubernetes/apps/specpulse-move/recovery
-  prune: true
-  wait: false
