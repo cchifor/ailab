@@ -95,8 +95,11 @@ The module's state is on dev-worker-4, in `~/vm-apply-20261227/ailab/kubernetes/
 Copies taken before and after each 2026-12-27 apply are in `~/vm-apply-20261227/state-backup/`. The state was moved there,
 not copied. The workstation copy is renamed `terraform.tfstate.moved-to-dev-worker-4-20261227` (read-only, next to a
 `STATE-MOVED-TO-DEV-WORKER-4.txt` note), so a plan on the workstation starts from no state and would try to create
-every VM. The same holds for `kubernetes/infra/runners` and cloudlab's `kubernetes/infra/ci-runners`. The
-2026-12-27 runs used OpenTofu 1.12.2 in Docker on dev-worker-4, with bpg/proxmox 0.127.0 from the lock committed
+every VM. `just dev-workers-plan` and `just dev-workers-apply` refuse to run in that case
+(`scripts/require-tofu-state.sh`). The same holds for `kubernetes/infra/runners` and cloudlab's
+`kubernetes/infra/ci-runners`, which have no such recipe in this repo. A second copy of the three states and
+`state-backup/` has been on operator-1 since 2026-12-27 13:18Z, in `~/tofu-state-20261227/` (same paths, sha256
+checked on both sides). It becomes their home after the operator session moves there. The 2026-12-27 runs used OpenTofu 1.12.2 in Docker on dev-worker-4, with bpg/proxmox 0.127.0 from the lock committed
 with dev-worker-7/8 (#2803).
 
 A whole-module plan with `-refresh=false` shows these known lines. None of them changes a VM:

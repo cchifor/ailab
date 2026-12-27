@@ -119,9 +119,13 @@ ping-cloud-ci:
 alias ping-cloud-runners := ping-cloud-ci
 
 # OpenTofu: plan/apply ONLY the dev-worker VMs (separate state from runners + Talos).
+# The guard refuses when this checkout has no state: since 2026-12-27 it lives on dev-worker-4
+# (docs/runbooks/dev-workers.md, "State and known plan lines").
 dev-workers-plan:
+    bash scripts/require-tofu-state.sh kubernetes/infra/dev-workers
     tofu -chdir=kubernetes/infra/dev-workers plan
 dev-workers-apply:
+    bash scripts/require-tofu-state.sh kubernetes/infra/dev-workers
     tofu -chdir=kubernetes/infra/dev-workers apply
 
 # Ansible: provision/refresh the interactive dev-worker VMs (Claude Code + Codex).
