@@ -91,9 +91,9 @@ data:
         "etcd_members_expected": 3
       },
       "relay": {
-        "probe_commit": "",
-        "probe_path": "",
-        "probe_sha256": ""
+        "probe_commit": "7ac12a18709fd359801b62cd7c80c24575e5bb97",
+        "probe_path": "/opt/relay/guest/fleet-parity-probe.mjs",
+        "probe_sha256": "ab40f76b43ac315117f167b6825d1d9c8213293296e0993649bd6eb935f906b4"
       },
       "build": {
         "token_file": "/run/relay-agent-token/pve-vm",

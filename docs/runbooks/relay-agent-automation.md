@@ -58,7 +58,7 @@ secret has a default.
 | `kubernetes/components/relay-vm-site-approvals/approvals.json` | R2: the VM sites the hub accepts. Empty in the draft; each entry is a proposal of the automation that the owner merged | `scripts/relay_agent_pairing.py` |
 | `inventory/hosts.yml` | The Proxmox hosts and their addresses, which exist already | the readers above |
 
-One value may still be null for R0. **The relay release** (`relay_artifact` of the image inputs, the digest
+One value of R0 comes from outside. **The relay release** (`relay_artifact` of the image inputs, the digest
 of the release's guest artifact) is supplied by the maintainers of the relay repository, by the pull
 request that names it. Everything else R0 needs is recorded. Later releases have open values of their own: the
 image of the R1 gate's CLI ([Open](#open)), the approver of a VM site ([Pairing a site by a
