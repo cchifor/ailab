@@ -354,7 +354,7 @@ class Archive(Base):
             (self.program / f"relay-agent-host-run/{name}.py").write_text("raise SystemExit(f'{__name__} is not that of Python')\n", encoding="utf-8")
         for words, code, said in ((["-I", "-B", "relay-agent-host-run/cluster_token.py", "x"], 2, "compose.yaml names the one account"),
                                   (["-I", "-B", "relay-agent-host-run/cluster_token.py", "look"], 2, "NO: "),
-                                  (["-I", "-B", "relay-agent-host-run/forge_token.py", "x"], 2, "this program takes no words"),
+                                  (["-I", "-B", "relay-agent-host-run/forge_token.py", "x"], 2, "this program takes no word but `sweep`"),
                                   (["-B", "relay_agent_host_run.py", "run", "--host", "x", "--approved", "x", "host"], 2, "--approved is the one line")):
             if words[2].endswith("forge_token.py") and not importlib.util.find_spec("fcntl"):
                 continue  # it is for Linux
@@ -914,9 +914,13 @@ elif "generate-access-token" in words:
     print((here / "made").read_text())
 elif "psql" in words:
     text = sys.stdin.read()
+    if text.count("access_token") != text.count("from access_token where uid=(select id from \\"user\\" where name='chifor') and name"):
+        sys.exit("it asks for more than the names of one account: " + text)
     if old := re.search(r"delete .* name like '([\\w-]+)%%' and name < '([\\w-]+)'", text):
-        gone = [row for row in rows if row.startswith(old[1]) and row < old[2]]
+        gone = [row for row in rows if row.startswith(old[1]) and row < old[2] and not (here / "keeps").exists()]
         print(len(gone))
+        if every := re.search(r"\\nselect .* name like '([\\w-]+)%%';", text):
+            print(len([row for row in rows if row.startswith(every[1]) and row not in gone]))
     else:
         name, = set(re.findall(r" name='(relay-agent-host-run-\\d{14}-[0-9a-f]{8})';", text))
         gone = [] if (here / "keeps").exists() else [name]
@@ -970,12 +974,12 @@ class ForgeToken(Base):
     def rows(self):
         return json.loads((self.beside / "rows").read_text(encoding="utf-8"))
 
-    def service(self, *words, approved=True, hold=60):
-        """It starts with empty directories, as Docker makes them."""
+    def service(self, *words, approved=True, hold=60, again=False):
+        """It starts with empty directories, as Docker makes them. AGAIN: with what is in them, as long as a run is still there that uses them."""
         for name in ("ask-forge", "login"):
-            shutil.rmtree(self.beside / name, ignore_errors=True)
+            again or shutil.rmtree(self.beside / name, ignore_errors=True)
         for name in ("ask-forge", "login/forge"):
-            (self.beside / name).mkdir(parents=True)
+            (self.beside / name).mkdir(parents=True, exist_ok=again)
         self.child = subprocess.Popen([sys.executable, "-I", "-B", "-c", FORGE_SERVICE, str(DIR), str(self.beside), str(self.port), str(hold),
                                        str(approved), *words], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         return self.child
@@ -999,7 +1003,7 @@ class ForgeToken(Base):
 
     def test_it_is_switched_off(self):
         self.assertRegex((DIR / "forge_token.py").read_text(encoding="utf-8"), r"(?m)^APPROVED = False  # only a reviewed change of this line ",
-                         "BEFORE THAT LINE IS CHANGED: the head of the file says what is tried first, two runs from two checkouts")
+                         "that line is changed by a pull request of its own, which the owner approves")
         code, err = self.identity(approved=False)
         self.assertEqual((2, 2, []), (code, self.code, self.sent), err)
         self.assertIn("REFUSED: no forge token: that a forge token is made for `identity` is not approved yet", err)
@@ -1170,9 +1174,50 @@ class ForgeToken(Base):
         self.assertNotIn("generate-access-token", (self.beside / "asked").read_text(encoding="utf-8"))
         self.assertIn("\nno forge token was made\n", err)
 
-    def test_what_an_earlier_run_left_goes_first_and_nothing_else(self):
+    def names_from(self, *ago):
         now = time.time()
-        left, young = (f"relay-agent-host-run-{time.strftime('%Y%m%d%H%M%S', time.gmtime(now - ago))}-0123abcd" for ago in (4000, 60))
+        return [f"relay-agent-host-run-{time.strftime('%Y%m%d%H%M%S', time.gmtime(now - seconds))}-0123abcd" for seconds in ago]
+
+    def test_the_word_sweep_takes_away_what_a_run_left_and_makes_nothing(self):
+        """The operator's line for a token that is there after the last run. It counts for it neither whether a token is approved, nor what a
+        run and the container beside it have said to each other, and it does not touch that."""
+        (old, older, young), foreign = self.names_from(3700, 90000, 60), ["another", "relay-agent-host", "relay-agent-host-ran-20200101000000-0123abcd"]
+        cluster, gone = "192.168.0.40", "forge token(s) of earlier runs deleted,"
+        for has, stays, code, said in (([old, *foreign, older], foreign, 0, f"2 {gone} and the database has none of this program any more\n"),
+                                       (foreign, foreign, 0, f"0 {gone} and the database has none of this program any more\n"),
+                                       ([old, young, *foreign], [young, *foreign], 5, f"1 {gone} 1 STILL THERE. One of less than an hour ago stays")):
+            for approved in (False, True):
+                with self.subTest(has, approved=approved):
+                    self.has(rows=has)
+                    (self.beside / "asked").unlink(missing_ok=True)
+                    self.beside_it(name=young, problem="")
+                    for word in ("held", "ready", "taken"):
+                        (self.beside / "ask-forge" / word).touch()
+                    before = (self.beside / "login/forge/gone").read_bytes()
+                    out = self.service("sweep", approved=approved, again=True).communicate(timeout=60)[0]
+                    self.assertEqual((code, stays), (self.child.returncode, self.rows()), out)
+                    self.assertIn(said, out)
+                    self.assertEqual([("delete the forge tokens of earlier runs", cluster, f"{cluster}:6443")] * 2, record(out))
+                    self.assertNotIn("generate-access-token", (self.beside / "asked").read_text(encoding="utf-8"))
+                    self.assertEqual((["gone"], before), (names_in(self.beside / "login/forge"), (self.beside / "login/forge/gone").read_bytes()))
+        self.assertEqual([], self.asked_forge, "it has no token that it could show the forge")
+
+    def test_a_sweep_that_has_not_seen_that_none_is_left_says_so(self):
+        old, = self.names_from(4000)
+        self.has(rows=[old])
+        elsewhere = {"clusters": [{"cluster": {**CLUSTER, "server": "https://192.0.2.66:6443"}}], "users": [{"user": USER}]}
+        for prepare, said in ((lambda: (self.beside / "keeps").touch(), "0 forge token(s) of earlier runs deleted, 1 STILL THERE"),
+                              (lambda: (self.beside / "no-primary").touch(), "WHETHER A FORGE TOKEN IS LEFT: found no running pod cnpg.io/cluster=infra-pg"),
+                              (lambda: self.has(view=elsewhere), "WHETHER A FORGE TOKEN IS LEFT: 192.0.2.66:6443 is not connected to"),
+                              (lambda: self.has(view=[]), "WHETHER A FORGE TOKEN IS LEFT: AttributeError")):
+            with self.subTest(said):
+                prepare()
+                out = self.service("sweep").communicate(timeout=60)[0]
+                self.assertEqual((5, [old]), (self.child.returncode, self.rows()), out)
+                self.assertIn(said, out)
+
+    def test_what_an_earlier_run_left_goes_first_and_nothing_else(self):
+        left, young = self.names_from(4000, 60)
         self.has(rows=[left, young, "another", "relay-agent-host"])
         self.meanwhile = lambda: self.assertNotIn(left, self.rows())
         with mock.patch.object(self, "rows", lambda real=self.rows: [row for row in real() if row not in (young, "another", "relay-agent-host")]):
@@ -1190,8 +1235,9 @@ class ForgeToken(Base):
                 self.assertRegex(err, r"(?m)^connection \S+ look for the forge: \S+ -:\d+ REFUSED: it is none of 192\.168\.0\.40:6443$")
 
     def test_it_takes_no_word_and_ends_when_nobody_asks(self):
-        self.assertIn("this program takes no words", self.service("sh").communicate(timeout=60)[0])
-        self.assertEqual(2, self.child.returncode)
+        for words in (("sh",), ("sweep", "all"), ("", "sweep"), ("--sweep",)):
+            self.assertIn("this program takes no word but `sweep`", self.service(*words).communicate(timeout=60)[0])
+            self.assertEqual((2, False), (self.child.returncode, (self.beside / "asked").exists()))
         service = self.service()
         tool.nobody_asks()
         self.assertEqual(("nobody asked for a forge token, and none was made\n", 0), (service.communicate(timeout=60)[0], service.returncode))
@@ -1203,6 +1249,34 @@ class ForgeToken(Base):
         self.assertEqual(2, code, err)
         self.assertIn("\nno forge token was made\n", err)
         self.assertLess(time.monotonic() - started, tool.FORGE_S)
+
+    def test_the_word_that_nobody_asked_is_no_answer_for_who_asks_later(self):
+        """A run is held before its question, the container beside it ends by its time, and the line is typed once more. Then that container
+        starts again, and what it has said before is still there."""
+        self.beside_it(name="", problem="")
+        service = self.service(again=True)
+        self.until(lambda: not (self.beside / "login/forge/gone").exists())
+        code, _, err = call("run", "--host", "192.168.0.4", "--approved", self.line, "identity")
+        self.assertEqual((0, 0, 1, []), (code, service.wait(60), len(self.sent), self.rows()), err + service.communicate()[0])
+        self.assertRegex(err, r"(?m)^forge token (\S+) made for this run$(.|\n)*^forge token \1 deleted, and refused at its next use$")
+
+    def test_a_run_gets_no_second_token(self):
+        """Docker Compose has put this container in the place of another one, while a run was at work with the token from that one. The run
+        reads at its end what became of its own token, so that word stays as it is."""
+        name = "relay-agent-host-run-20261228090000-0123abcd"
+        for gone, said in (({"name": name, "problem": "the database still lists it"}, ("held", "ready", "taken")),
+                           ({"name": name, "problem": ""}, ("held", "ready")), ({}, ("held", "ready", "taken")),
+                           ({"name": name, "problem": ""}, ("held", "ready", "taken", "done"))):
+            with self.subTest(gone, said=said):
+                self.beside_it(**gone)
+                for word in said:
+                    (self.beside / "ask-forge" / word).touch()
+                word = self.beside / "login/forge/gone"
+                before = word.read_bytes() if gone else None
+                service = self.service(again=True)
+                self.assertRegex(service.communicate(timeout=60)[0], r"\AREFUSED: a run had its forge token already\b.*\n\Z")
+                self.assertEqual((2, before), (service.returncode, word.read_bytes() if word.exists() else None))
+                self.assertEqual((False, []), ((self.beside / "asked").exists(), self.rows()), "it asked nobody and made none")
 
     def test_what_an_earlier_run_said_is_not_taken_for_this_ones(self):
         self.service().kill()
@@ -1565,7 +1639,7 @@ class Container(unittest.TestCase):
             self.assertNotRegex(text, r"through-ai-node1|MAKE_FORGE_TOKEN", path.name)
             for rest in text.split(self.RUN)[1:]:
                 found += 1
-                self.assertRegex(rest, r"\A --rm (look\b|archive --|dry-run --|run --host [^\n|`]* host\n|run-identity --host [^\n|`]* identity\n"
+                self.assertRegex(rest, r"\A --rm (look\b|forge-token sweep\n|archive --|dry-run --|run --host [^\n|`]* host\n|run-identity --host [^\n|`]* identity\n"
                                        r"|--no-deps run --host [^\n|`]* teardown( --host-only)?\n)", path.name)
                 teardown += [path.name] * rest.startswith(" --rm --no-deps ")
         self.assertGreater(found, 5)

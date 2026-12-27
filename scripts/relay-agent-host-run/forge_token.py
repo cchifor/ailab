@@ -4,14 +4,16 @@
 IT IS SWITCHED OFF until that is approved: APPROVED below, and only a reviewed change of that line switches it on. Until then it answers
 that, and connects to nothing.
 
-BEFORE THAT LINE IS CHANGED: two `run-identity` at the same time from TWO CHECKOUTS are tried, with stand-ins in the place of what connects,
-and the container `forge-token` of the first one is still the same one afterwards. The second run is refused by its program, but Docker
-Compose looks at the containers beside it before that. For another checkout, or another AILAB_MAIN, the paths of the mounts are others,
-and Compose may put a container of its own in the place of this one: then this one deletes the token while the first run is at work. When
-that is what happens, it is closed first. Until it was tried, all runs of a day are started from one checkout.
-    The same trial looks at one thing more: this program ends by its time while a run is held before its question, the line is typed once
-more, and it is seen whether the old `gone` is still in /answer when this program has started again. If it is, removing it at the start of
-main() closes that.
+A RUN GETS ONE TOKEN AND NO SECOND ONE. When `run-identity` is typed a second time while one is at work, its program refuses it, but Docker
+Compose looks at the containers beside it before that. From the same checkout it leaves this one as it is. For another checkout, or another
+AILAB_MAIN, the paths of the mounts are others, and Compose puts a container of its own in the place of this one: tried on 2026-12-27, with
+stand-ins in the place of what connects. Then this one deletes its token while the first run is at work. The one in its place finds what was
+said before, and makes none. So all runs of a day are started from one checkout.
+    What is in the two directories stays as long as a container uses them. When this program has ended by its time while a run was held before
+its question, and starts again beside that run, its own word that nobody asked is still there. It takes that away first.
+
+WITH THE WORD `sweep` IT ONLY TAKES AWAY what a run left behind, for whoever finds a token of this program after the last run. It makes none,
+so APPROVED does not count for it. It has no part in a run that is at work, and that run's token is too young for it.
 
 It is the program of the service `forge-token` of compose.yaml in this directory, and `run-identity` starts it. Relay VM-per-agent
 provider, relay issue 1051. Runbook: docs/runbooks/relay-agent-bootstrap.md, "From another machine".
@@ -41,12 +43,13 @@ Then ONE CONNECTION TO THE FORGE, git.chifor.me, port 443: the next use of the t
 behind a redirect somebody else could answer 401, and would have the token.
 
 It never prints the token. Each connection is printed before it is made. Exit: 0 also when nobody asked; 2 for every refusal; 5 when the
-token is not proven gone; 143 when it was stopped and the token is gone.
+token is not proven gone, and when `sweep` has not seen that none is left; 143 when it was stopped and the token is gone.
 """
 import contextlib
 import datetime
 import fcntl
 import http.client
+import json
 import pathlib
 import re
 import secrets
@@ -103,13 +106,19 @@ class Token:
         return self.kubectl(step, "exec", "--stdin", primary, "--namespace=databases", "--container=postgres", "--", "psql", "-U", "postgres",
                             "-d", "gitea", "-tAq", "-v", "ON_ERROR_STOP=1", "-f", "-", said=text.encode()).split()
 
+    def sweep(self):
+        """What earlier runs left: the names of this program with a time more than an hour ago. -> how many it deleted, and how many of all
+        its names the database has after that."""
+        before = f"{PREFIX}{datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=1):%Y%m%d%H%M%S}"
+        gone, left = self.sql("delete the forge tokens of earlier runs",
+                              f"with gone as (delete from access_token where uid={MINE} and name like '{PREFIX}%' and name < '{before}' returning 1) "
+                              f"select count(*) from gone;\nselect count(*) from access_token where uid={MINE} and name like '{PREFIX}%';\n")
+        return int(gone), int(left)
+
     def make(self):
         """-> how many of earlier runs it deleted first."""
         forge = self.pod("look for the forge", "gitea", "app.kubernetes.io/name=gitea,app.kubernetes.io/instance=gitea")
-        before = f"{PREFIX}{datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=1):%Y%m%d%H%M%S}"
-        left, = self.sql("delete the forge tokens of earlier runs",
-                         f"with gone as (delete from access_token where uid={MINE} and name like '{PREFIX}%' and name < '{before}' returning 1) "
-                         "select count(*) from gone;\n")
+        swept, _ = self.sweep()
         self.tried = True
         print(f"now it makes the forge token {self.name}", flush=True)  # who ends this program in the next line leaves its name here
         try:
@@ -120,7 +129,7 @@ class Token:
         if not re.fullmatch(r"[0-9a-f]{40}", found):
             raise places.Refused("the forge made no token")  # and not what it said instead
         self.value = found
-        return int(left)
+        return swept
 
     def status(self):
         """The HTTP status that a use of the token gets, or None when the forge did not answer, or not in HTTP."""
@@ -171,10 +180,35 @@ def hold(stopped):
         time.sleep(0.2)
 
 
+def sweep():
+    """The word `sweep`. It says what it deleted and what is left, and ends with 0 only when the database has none of these names any more."""
+    token = Token(places.Places((places.CLUSTER,), lambda entry: print(places.line(entry), flush=True)))
+    try:
+        if (server := cluster.server_of_the_kubeconfig()) != places.CLUSTER:
+            token.known.connection("look for the forge", *server)  # refuses it, and writes that down
+        gone, left = token.sweep()
+    except (places.Refused, *cluster.FAULTS) as error:
+        said = error if isinstance(error, places.Refused) else type(error).__name__
+        print(f"IT IS NOT KNOWN WHETHER A FORGE TOKEN IS LEFT: {said}", file=sys.stderr)
+        return 5
+    print(f"{gone} forge token(s) of earlier runs deleted, " + (
+        f"{left} STILL THERE. One of less than an hour ago stays, because its run may be at work. Type the same line again when it is older"
+        if left else "and the database has none of this program any more"), flush=True)
+    return 5 if left else 0
+
+
 def main(words):
+    if words == ["sweep"]:
+        return sweep()
     if words:
-        print("REFUSED: this program takes no words", file=sys.stderr)
+        print("REFUSED: this program takes no word but `sweep`", file=sys.stderr)
         return 2
+    gone = cluster.ANSWER / "gone"
+    if (cluster.ASK / "taken").exists() or gone.exists() and json.loads(gone.read_text(encoding="utf-8"))["name"]:
+        print("REFUSED: a run had its forge token already, from a container before this one. It gets no second one, and none was made. "
+              "When that run is over, the same line typed again works", file=sys.stderr)
+        return 2
+    gone.unlink(missing_ok=True)  # that nobody had asked. Who asks now would take it for the answer
     entries, stopped = [], []
 
     def say(entry):
