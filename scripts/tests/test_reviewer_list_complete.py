@@ -585,6 +585,36 @@ class ReviewerListCompleteTest(unittest.TestCase):
         self.save()
         both("changed: one.py")
 
+    def test_a_cut_that_is_not_on_the_line_of_main_is_refused(self):
+        # The comparison looks for the commit of --cut on main's own line on the forge. The tip of the merged branch has the same list
+        # and the same files as main, but main was never at it. The other one was never merged.
+        self.ailab("checkout", "-q", "-b", "not-merged")
+        self.list([*self.listed, "one.py", "new/", "newer.py"])
+        self.write(self.root, "newer.py", "3")
+        cuts = {"on a branch that was merged": self.ailab("rev-parse", "work").decode().strip(), "never merged": self.save()}
+        self.ailab("checkout", "-q", "main")
+        self.assertEqual(self.ailab("diff", "--name-only", "work", "main"), b"")
+
+        def refused(command, there, **ids):
+            out = self.tool(command, "--execute", code=2, **ids)
+            self.assertRegex(out, r"refused, nothing was sent: Problem: the commit that is looked for is not on main of cchifor/ailab\b")
+            self.nothing_happened(there)
+        there = self.references()
+        for title, cut in cuts.items():
+            with self.subTest(title, command="open"):
+                refused("open", there, cut=cut)
+        # `merge` with the cut that `open` had, when main of the forge does not have it on its line any more.
+        head = self.open()
+        there = self.references()
+        for title, commit in (("on a branch that was merged", self.merged_into_another_line()), ("never merged", self.before)):
+            with self.subTest(title, command="merge"):
+                self.ailab("update-ref", "refs/heads/main", commit)
+                refused("merge", there, head=head)
+
+    def merged_into_another_line(self):
+        """A merge commit with the tree of the cut. The cut is its second parent, and so not on main's own line."""
+        return self.ailab("commit-tree", f"{self.cut}^{{tree}}", "-p", self.before, "-p", self.cut, "-m", "x").decode().strip()
+
     def test_a_path_that_only_the_live_list_has_is_named_and_stays(self):
         self.list([path for path in self.listed if path != ".gitea/workflows/"] + ["one.py", "new/"])
         self.save()
