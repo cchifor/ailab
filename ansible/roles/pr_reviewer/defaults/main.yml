@@ -41,6 +41,12 @@ pr_reviewer_bots:
   codex: { login: reviewer-codex, user_id: 48 }
 # Enable per host only after its AppRole can read af/data/reviewers/<inventory_hostname>.
 pr_reviewer_packaged_secrets_from_openbao: false
+# Files this host's vault agent renders for something other than the reviewer. One entry per file:
+#   kv_prefix  the document is always the host's own, af/<kv_prefix>/<inventory_hostname>
+#   field, dest, owner (the one local user that reads the file)
+# The host's AppRole needs read on the document. While the vault does not give the field, tasks/openbao.yml leaves the file
+# out of the agent's configuration, says so and goes on: the reviewer does not wait for it.
+pr_reviewer_extra_secret_files: []
 # Packaged only. systemd projects these into the service's private credentials directory.
 pr_reviewer_credential_files:
   gitea_pat: /run/reviewer-secrets/gitea_pat

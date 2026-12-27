@@ -1,0 +1,15 @@
+# The CA of the gateway's certificate, so that the check verifies who it talks to: a throwaway leaf from ailab-ca, the
+# trick apps/edge/openbao-ca-cert.yaml explains. Only ca.crt is mounted.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: log-store-check-ca
+  namespace: log-store-check
+spec:
+  secretName: log-store-check-ca
+  duration: 8760h
+  renewBefore: 720h
+  commonName: loki-push-ca-ref
+  dnsNames: ["loki-push-ca-ref.log-store-check.svc"]
+  privateKey: { algorithm: ECDSA, size: 256 }
+  issuerRef: { name: ailab-ca, kind: ClusterIssuer, group: cert-manager.io }

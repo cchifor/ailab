@@ -39,6 +39,8 @@ spec:
           env:
             - { name: LOKI_URL, value: "http://loki.monitoring.svc.cluster.local:3100" }
             - { name: LOKI_GRPC, value: "loki.monitoring.svc.cluster.local:9095" }
+            - { name: DOOR_URL, value: "https://loki-push-gateway.loki-push.svc.cluster.local:8443" }
+            - { name: DOOR_CA_FILE, value: "/ca/ca.crt" }
             - { name: INTERVAL_SECONDS, value: "300" }
             # The collector reads the log file, batches and pushes: seconds in practice. Loki restarts take 1-2 min.
             - { name: COLLECTOR_WAIT_SECONDS, value: "120" }
@@ -72,9 +74,14 @@ spec:
             capabilities: { drop: ["ALL"] }
           volumeMounts:
             - { name: app, mountPath: /app, readOnly: true }
+            - { name: ca, mountPath: /ca, readOnly: true }
       volumes:
         - name: app
           configMap: { name: log-store-check-app }
+        - name: ca # the chain only, not the leaf's key (ca.yaml)
+          secret:
+            secretName: log-store-check-ca
+            items: [{ key: ca.crt, path: ca.crt }]
 ---
 apiVersion: v1
 kind: Service

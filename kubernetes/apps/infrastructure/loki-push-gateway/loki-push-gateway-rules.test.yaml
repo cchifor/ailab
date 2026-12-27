@@ -1,0 +1,29 @@
+# `promtool test rules` fixtures for loki-push-gateway-rules.yaml (run by scripts/rules-lint.sh).
+rule_files:
+  - loki-push-gateway-rules.yaml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    name: drops of the gateway fire once per reason; another shipper's drops do not
+    input_series:
+      - series: 'loki_write_dropped_bytes_total{job="loki-push-gateway",pod="a",reason="ingester_error"}'
+        values: "0x4 512x40"
+      - series: 'loki_write_dropped_bytes_total{job="loki-push-gateway",pod="b",reason="rate_limited"}'
+        values: "0x45"
+      - series: 'loki_write_dropped_bytes_total{job="reviewer-alloy",instance="x",reason="rate_limited"}'
+        values: "0+9x45"
+    alert_rule_test:
+      - { eval_time: 10m, alertname: LogGatewayDropping, exp_alerts: [] }
+      - eval_time: 25m
+        alertname: LogGatewayDropping
+        exp_alerts:
+          - exp_labels: { severity: warning, reason: ingester_error }
+            exp_annotations:
+              summary: "The log gateway dropped lines it had already accepted (ingester_error)"
+              description: >-
+                loki-push/loki-push-gateway took lines from a reviewer machine and gave up handing them to
+                Loki, reason `ingester_error`. The sender counts them as delivered, so they are lost from the
+                store; the machine's own journal still has them. Is Loki up, and does its policy still admit the
+                gateway? docs/runbooks/log-store.md, "The gateway".

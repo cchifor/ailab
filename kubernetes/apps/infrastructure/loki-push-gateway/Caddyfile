@@ -1,0 +1,63 @@
+# The front of the gateway for the reviewer machines' journals. It checks a name and a password and passes on ONE request,
+# POST /loki/api/v1/push; every other request is 404. Behind it, on localhost, Alloy (config.alloy) decides the labels.
+# The users file is rendered by External Secrets (secrets.yaml): one line per sender, name and bcrypt hash.
+# scripts/tests/test_loki_push_gateway.py runs this file with the pinned Caddy, Alloy and Loki.
+{
+	admin localhost:2019
+	auto_https off
+	grace_period 10s
+	# Caddy's own log (a failed upstream logs the request it was serving) and the access log below carry no credential.
+	log default {
+		format filter {
+			wrap json
+			fields {
+				request>headers>Authorization delete
+			}
+		}
+	}
+	servers {
+		protocols h1 h2
+		timeouts {
+			read_header 10s
+			read_body 30s
+			idle 5m
+		}
+	}
+}
+
+# No host name: an unknown Host would otherwise get Caddy's empty 200 instead of the 404 or 401 below.
+:8443 {
+	tls /certs/tls.crt /certs/tls.key
+	log {
+		output stdout
+		format filter {
+			wrap json
+			fields {
+				request>headers>Authorization delete
+			}
+		}
+	}
+	@push {
+		method POST
+		path_regexp ^/loki/api/v1/push$
+	}
+	route {
+		handle @push {
+			basic_auth bcrypt loki-push {
+				import /auth/users
+			}
+			request_body {
+				max_size 8MB
+			}
+			reverse_proxy 127.0.0.1:3500 {
+				# Alloy takes this header as the tenant, and config.alloy makes it the `host` label. It is SET here, so
+				# what a sender put there is gone: each sender writes under the name of its own credential.
+				header_up X-Scope-OrgID {http.auth.user.id}
+				header_up -Authorization
+			}
+		}
+		handle {
+			respond 404
+		}
+	}
+}

@@ -44,9 +44,17 @@ discovery.relabel "journal" {
 loki.write "lan" {
   endpoint {
     url = "{{ journal_ship_loki_url }}"
+
+    // The gateway's answer 401 is final for Alloy: it drops the batch (alert ReviewerLogsDropped). No answer, or no
+    // password file yet (just after a boot), is tried again for some minutes.
+    basic_auth {
+      username      = "{{ inventory_hostname }}"
+      password_file = "{{ journal_ship_loki_password_file }}"
+    }
+
+    tls_config {
+      ca_file = "{{ journal_ship_loki_ca_file }}"
+    }
   }
-  // No basic_auth: this Loki runs auth_enabled=false behind a LAN-only NodePort. The exposure
-  // trade-off is argued in kubernetes/apps/infrastructure/monitoring/loki-lan.yaml; if that ever
-  // changes, this is the one line that needs credentials.
   external_labels = {}
 }

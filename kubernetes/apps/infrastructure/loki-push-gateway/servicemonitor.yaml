@@ -1,0 +1,18 @@
+# Alloy's own metrics: loki_write_dropped_bytes_total is what LogGatewayDropping reads.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: loki-push-gateway
+  namespace: loki-push
+  labels:
+    release: kube-prometheus-stack
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: loki-push-gateway
+  endpoints:
+    - port: metrics
+      interval: 60s
+      relabelings:
+        - targetLabel: job
+          replacement: loki-push-gateway

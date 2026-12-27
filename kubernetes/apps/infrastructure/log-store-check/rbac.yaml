@@ -1,5 +1,6 @@
-# What the check may do in the cluster, and nothing else: read the policies that decide who reaches the Loki pod,
-# read that one pod's labels, and write one time into one ConfigMap. No Secret, no exec, no other write.
+# What the check may do in the cluster: read the policies that decide who reaches the Loki pod, read that one pod's
+# labels, and write one time into one ConfigMap (attestation.yaml). What it reads of the gateway is in
+# ../loki-push-gateway/rbac.yaml. No Secret, no exec, no other write.
 apiVersion: v1
 kind: ServiceAccount
 metadata:

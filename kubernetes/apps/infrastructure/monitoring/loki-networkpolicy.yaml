@@ -1,6 +1,6 @@
 # Who may write to Loki and who may read it. The policy admits the callers named below, each with the requests it makes:
-# the collector and, for now, the reviewer machines push; Grafana, Gatus, Homepage, the platform's failure reader and
-# log-store-check read; Loki reaches its own gRPC and memberlist ports. Another pod needs a rule of its own here.
+# the collector, the gateway and, for now, the reviewer machines push; Grafana, Gatus, Homepage, the platform's failure
+# reader and log-store-check read; Loki reaches its own gRPC and memberlist ports. Another pod needs a rule of its own here.
 #
 # WHY A CiliumNetworkPolicy AND NOT THE NetworkPolicy tempo.yaml USES: Tempo takes writes and queries on
 # different ports, Loki takes both on 3100. Only the method and the path tell them apart, and a
@@ -40,8 +40,21 @@ spec:
           rules:
             http:
               - { method: "POST", path: "/loki/api/v1/push" }
-    # INTERIM, until the gateway replaces loki-lan.yaml: the journals of the two reviewer machines. Push only.
-    # While this rule exists log-store-check does not write the attestation.
+    # The gateway for the journals of the reviewer machines (../loki-push-gateway): it checks a credential and sets the
+    # labels before it pushes.
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: loki-push
+            k8s:io.cilium.k8s.policy.serviceaccount: loki-push-gateway
+            app.kubernetes.io/name: loki-push-gateway
+      toPorts:
+        - ports:
+            - { port: "3100", protocol: TCP }
+          rules:
+            http:
+              - { method: "POST", path: "/loki/api/v1/push" }
+    # INTERIM, until loki-lan.yaml is removed: the journals of a reviewer machine that has not moved to the gateway yet.
+    # Push only. While this rule exists log-store-check does not write the attestation.
     - fromEntities: [world, remote-node, host]
       toPorts:
         - ports:

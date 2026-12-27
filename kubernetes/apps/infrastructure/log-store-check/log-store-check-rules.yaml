@@ -17,16 +17,17 @@ spec:
   groups:
     - name: log-store-check
       rules:
-        # The one finding that is a fact and not a doubt: the store took a line from a pod that is not the
-        # collector. No `for`: one accepted push is enough, and a round comes only every 5 minutes.
+        # The one finding that is a fact and not a doubt: a line was taken that had to be refused, at the store or at
+        # the gateway. No `for`: one accepted push is enough, and a round comes only every 5 minutes.
         - alert: LogStoreForeignWriteAccepted
           expr: log_store_check_foreign_write_accepted == 1
           labels: { severity: critical }
           annotations:
-            summary: "The log store accepted a line from a pod that is not the collector"
+            summary: "The log store accepted a test line that had to be refused"
             description: >-
-              log-store-check pushed a test line to Loki and it was taken, so the policy
-              monitoring/loki-networkpolicy.yaml is missing, changed or not enforced. The attestation is no longer
+              A test line of log-store-check was taken. log_store_check_step_ok says where: foreign_write is Loki
+              itself (the policy monitoring/loki-networkpolicy.yaml is missing, changed or not enforced), outside_door
+              is the gateway for the reviewer machines' journals (loki-push-gateway). The attestation is no longer
               renewed and runs out within 30 minutes; failure records then say that they are incomplete.
               docs/runbooks/log-store.md, "The check fails".
         # last_success is set only when EVERY step held, attesting included. 30 minutes is also how long an

@@ -57,3 +57,8 @@ pr_reviewer_chunk_review_profiles:
     llm_fallback_model: luna
     llm_effort: medium
     llm_models: [astra, luna]
+
+# The password each reviewer machine sends its journal with (roles/journal_ship). It is not a reviewer credential, but
+# the host has one vault agent and this role owns that agent's configuration. `alloy` is the user of the log shipper.
+pr_reviewer_extra_secret_files:
+  - { kv_prefix: loki-push, field: password, dest: /run/journal-ship/loki-password, owner: alloy }

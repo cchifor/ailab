@@ -1,0 +1,17 @@
+# The gateway's certificate, from the CA every LAN service of the estate uses (openbao-lan has the same shape).
+# The senders pin ailab-ca (journal_ship_loki_ca_file). 90 days, renewed 30 days early; reloader.sh loads the new one.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: loki-push-gateway
+  namespace: loki-push
+spec:
+  secretName: loki-push-gateway-tls
+  duration: 2160h
+  renewBefore: 720h
+  dnsNames:
+    - loki.lan.chifor.me # the senders: /etc/hosts pins it to the three nodes (roles/journal_ship)
+    - loki-push-gateway.loki-push.svc.cluster.local # log-store-check and Gatus
+  privateKey: { algorithm: ECDSA, size: 256, rotationPolicy: Always }
+  usages: [server auth, digital signature]
+  issuerRef: { name: ailab-ca, kind: ClusterIssuer, group: cert-manager.io }

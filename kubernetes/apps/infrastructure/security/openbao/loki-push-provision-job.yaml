@@ -1,0 +1,252 @@
+# The OpenBao side of the log senders' passwords (infrastructure/loki-push-gateway), in the shape of
+# strive-pg-harness-provision-job.yaml, whose header explains the choices this file only repeats:
+#   * policy `af-app-loki-push`   read on the documents below, nothing else.
+#   * k8s auth role `af-app-loki-push`   bound to ServiceAccount loki-push-eso in ns loki-push. Written whole.
+#   * KV `af/loki-push/<host>`   one per reviewer machine that sends its journal, field `password`: 48 hex
+#                                characters, created ONCE and never written again. Read by External Secrets (which
+#                                renders its hash for the gateway) and by that one machine's own AppRole
+#                                (devworker-provision-job.yaml). To rotate one: docs/runbooks/log-store.md.
+#
+# A WIPE LOSES THE VALUES and this Job then generates new ones. Both sides read the same document, so they converge on
+# the new value without anybody's help (openbao-recovery.md, GENERATED-ONCE).
+# REMOVING THIS FILE FROM GIT DOES NOT UNDO ITS WRITES: policy, role and documents stay until an operator deletes them.
+# AUTH: the breakglass token, as in the sibling Jobs (the provisioner token cannot write policies or auth roles).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openbao-loki-push-provision-script
+  namespace: openbao
+  labels:
+    app.kubernetes.io/name: openbao-loki-push-provision
+    app.kubernetes.io/component: bootstrap
+    app.kubernetes.io/part-of: loki-push-gateway
+data:
+  provision.sh: |
+    #!/bin/sh
+    # Idempotent and fail-closed: `set -eu`, no blanket `|| true`. NEVER echo credential material.
+    # A POLICY is not a credential, so the previous policy IS printed before it is replaced -- that
+    # log line is the audit trail and the recovery source if this Job ever writes the wrong thing.
+    set -eu
+
+    APP_POLICY=af-app-loki-push
+    ROLE=auth/kubernetes/role/af-app-loki-push
+    KV_PATHS="loki-push/reviewer-1 loki-push/reviewer-2"
+    ESO_SA=loki-push-eso
+    ESO_NS=loki-push
+
+    bao token lookup >/dev/null || {
+      echo "openbao unreachable/sealed or the breakglass token was rejected; aborting" >&2
+      exit 1
+    }
+
+    # ---- 1. Drift guard, BEFORE replacing anything -------------------------------------------
+    # Whole-document comparison, comments and whitespace removed. On ANY change of the policy: edit the heredoc,
+    # set APP_DESIRED to its normalised form, and APP_BASELINE to the outgoing APP_DESIRED (what the vault holds now).
+    # After the merge delete the finished Job: a ConfigMap edit alone re-runs it only when its 24-hour TTL is over.
+    normalise() {
+      sed -e 's/^[[:space:]]*#.*$//' | tr -d '[:space:]'
+    }
+    APP_BASELINE='path"af/data/loki-push/reviewer-1"{capabilities=["read"]}path"af/data/loki-push/reviewer-2"{capabilities=["read"]}'
+    APP_DESIRED='path"af/data/loki-push/reviewer-1"{capabilities=["read"]}path"af/data/loki-push/reviewer-2"{capabilities=["read"]}'
+
+    # An unreadable policy must NOT look like an absent one: absence is established from the
+    # policy LIST, and once the policy is known to exist the read must succeed or the Job stops.
+    POLICY_LIST="$(bao policy list -format=json)" || {
+      echo "cannot list policies; aborting rather than writing blind" >&2
+      exit 1
+    }
+    if echo "$POLICY_LIST" | grep -q "\"${APP_POLICY}\""; then
+      prev="$(bao policy read "$APP_POLICY")" || {
+        echo "policy $APP_POLICY exists but could not be read; aborting rather than writing blind" >&2
+        exit 1
+      }
+      echo "--- existing policy $APP_POLICY (replaced below; kept here as the audit trail) ---"
+      echo "$prev"
+      echo "--- end existing policy ---"
+      prev_norm="$(printf '%s\n' "$prev" | normalise)"
+      if [ "$prev_norm" != "$APP_BASELINE" ] && [ "$prev_norm" != "$APP_DESIRED" ]; then
+        echo "REFUSING: policy $APP_POLICY does not match the reviewed baseline or the desired" >&2
+        echo "document. Something changed it outside git. Reconcile loki-push-provision-job.yaml" >&2
+        echo "with the policy printed above before letting this Job run again." >&2
+        exit 1
+      fi
+      echo "policy $APP_POLICY matches a reviewed form; safe to replace"
+    else
+      echo "policy $APP_POLICY absent (fresh vault, or first run); creating it"
+    fi
+
+    # ---- 2. The policy ------------------------------------------------------------------------
+    # `read` on the DATA endpoint only: ESO's `data[].remoteRef` reads KV-v2 data and never
+    # enumerates or fetches metadata.
+    bao policy write "$APP_POLICY" - <<'EOF'
+    path "af/data/loki-push/reviewer-1" { capabilities = ["read"] }
+    path "af/data/loki-push/reviewer-2" { capabilities = ["read"] }
+    EOF
+    written="$(bao policy read "$APP_POLICY" | normalise)" || {
+      echo "policy $APP_POLICY could not be read back after writing; aborting" >&2
+      exit 1
+    }
+    [ "$written" = "$APP_DESIRED" ] || {
+      echo "policy $APP_POLICY is not the desired document after writing; aborting" >&2
+      exit 1
+    }
+    echo "policy $APP_POLICY written and verified"
+
+    # ---- 3. The auth role, WRITTEN and OWNED WHOLE --------------------------------------------
+    # An update keeps every field it does not name, so each setting that decides WHO may log in is written, the
+    # empty ones included, and then read back.
+    bao write "$ROLE" \
+      bound_service_account_names="$ESO_SA" \
+      bound_service_account_namespaces="$ESO_NS" \
+      bound_service_account_namespace_selector="" \
+      audience="" \
+      token_bound_cidrs="" \
+      token_policies="$APP_POLICY" \
+      token_ttl=1h \
+      alias_name_source=serviceaccount_uid
+    # Read back the three settings that decide WHO logs in and WHAT they may read -- each an EXACT
+    # LIST-ELEMENT MATCH, not a substring. Each field prints a bracketed, space-separated list on ONE
+    # line with no trailing newline, so it is unwrapped into lines before an anchored match.
+    role_field_has() {
+      bao read -field="$1" "$ROLE" | tr -d '[]' | tr ' ' '\n' | grep -qx "$2"
+    }
+    role_field_has token_policies "$APP_POLICY" || {
+      echo "$ROLE does not carry policy $APP_POLICY after writing; aborting" >&2
+      exit 1
+    }
+    role_field_has bound_service_account_names "$ESO_SA" || {
+      echo "$ROLE is not bound to ServiceAccount $ESO_SA after writing; aborting" >&2
+      exit 1
+    }
+    role_field_has bound_service_account_namespaces "$ESO_NS" || {
+      echo "$ROLE is not bound to namespace $ESO_NS after writing; aborting" >&2
+      exit 1
+    }
+    sel="$(bao read -field=bound_service_account_namespace_selector "$ROLE")" || {
+      echo "cannot read back $ROLE's namespace selector; aborting" >&2
+      exit 1
+    }
+    [ -z "$sel" ] || {
+      echo "$ROLE still carries a namespace selector after writing; aborting" >&2
+      exit 1
+    }
+    echo "$ROLE written: $ESO_SA@$ESO_NS carries $APP_POLICY"
+
+    # ---- 4. Create each KV document, ONCE, with a generated password ---------------------------
+    # -cas=0 writes only when no version history exists; once a document exists every later run
+    # skips it. A SOFT-DELETED current version is not an absent one, and `bao kv get` does not
+    # distinguish them by exit code (a `kv delete`d path returns exit 0 with "data": null), so
+    # readability is decided on the DATA, not the exit code. One document that needs the operator
+    # does not stop the others: the Job fails at the end, after every path was tried.
+    kv_current_readable() {
+      out="$(bao kv get -mount=af -format=json "$1" 2>/dev/null)" || return 1
+      case "$out" in
+        *'"data": null'*) return 1 ;;
+      esac
+      return 0
+    }
+
+    create_once() {
+      KV_PATH="$1"
+      if kv_current_readable "$KV_PATH"; then
+        echo "af/$KV_PATH already exists; its value is operator-owned and left untouched"
+        return 0
+      fi
+      # 24 random bytes as 48 lowercase hex characters. Handed to the CLI on STDIN (`password=-`),
+      # never on a command line or in a log. The put's output is captured so a failure can be
+      # reported; nothing the CLI prints on a KV write echoes the value.
+      pw="$(od -An -tx1 -N24 /dev/urandom | tr -d ' \n')"
+      case "$pw" in
+        ????????????????????????????????????????????????) ;;
+        *) echo "could not generate a 48-character password from /dev/urandom; aborting" >&2; exit 1 ;;
+      esac
+      if put_out="$(printf '%s' "$pw" | bao kv put -cas=0 -mount=af "$KV_PATH" password=- 2>&1)"; then
+        echo "af/$KV_PATH created with a generated password (48 hex characters)"
+      elif kv_current_readable "$KV_PATH"; then
+        echo "af/$KV_PATH created concurrently; leaving it alone"
+      else
+        echo "af/$KV_PATH is neither readable nor creatable (soft-deleted or destroyed?); operator action needed" >&2
+        echo "bao kv put said: $put_out" >&2
+        return 1
+      fi
+      pw=
+    }
+    failed=0
+    for kv in $KV_PATHS; do
+      create_once "$kv" || failed=1
+    done
+    [ "$failed" = 0 ] || exit 1
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: openbao-loki-push-provision
+  namespace: openbao
+  annotations:
+    # WEDGE GUARD -- same rationale as the other provision Jobs (2026-07-28 immutable-Job outage).
+    kustomize.toolkit.fluxcd.io/force: "enabled"
+  labels:
+    app.kubernetes.io/name: openbao-loki-push-provision
+    app.kubernetes.io/component: bootstrap
+    app.kubernetes.io/part-of: loki-push-gateway
+spec:
+  backoffLimit: 6
+  # Reaped after a day, which is also how this re-runs: Flux re-applies the reaped Job, so a policy
+  # change in git converges within a day without anyone running `bao` by hand. For a ConfigMap-only
+  # change, delete the finished Job and reconcile openbao after merge; force alone does not re-run it.
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: openbao-loki-push-provision
+        app.kubernetes.io/component: bootstrap
+        app.kubernetes.io/part-of: loki-push-gateway
+    spec:
+      restartPolicy: OnFailure
+      enableServiceLinks: false
+      automountServiceAccountToken: false # talks only to the OpenBao API, never to kube-apiserver
+      securityContext:
+        # uid 100 / gid 1000 is the `openbao` user baked into the image, NUMERIC because a NAMED
+        # image user cannot satisfy runAsNonRoot.
+        runAsNonRoot: true
+        runAsUser: 100
+        runAsGroup: 1000
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: provision
+          # Official OpenBao image (bao CLI + busybox sh), the same pin as the sibling provision
+          # Jobs: the server's MINOR (renovate.json holds the CLI to 2.6.x).
+          image: quay.io/openbao/openbao:2.6.6
+          command: ["/bin/sh", "/scripts/provision.sh"]
+          env:
+            # The headless per-pod name, not the `openbao` Service: a pod that is up but sealed
+            # fails with a real error rather than a DNS miss.
+            - { name: BAO_ADDR, value: "https://openbao-0.openbao-internal.openbao.svc.cluster.local:8200" }
+            - { name: BAO_CACERT, value: "/tls/ca.crt" }
+            - name: BAO_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: openbao-breakglass-token
+                  key: root_token # the live Secret carries no `token` key
+                  optional: false
+          volumeMounts:
+            - { name: tls, mountPath: /tls, readOnly: true }
+            - { name: script, mountPath: /scripts, readOnly: true }
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { cpu: 250m, memory: 128Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+            readOnlyRootFilesystem: true
+            seccompProfile: { type: RuntimeDefault }
+      volumes:
+        - name: tls
+          secret:
+            secretName: openbao-tls
+            items:
+              - { key: ca.crt, path: ca.crt }
+        - name: script
+          configMap:
+            name: openbao-loki-push-provision-script
+            defaultMode: 0555

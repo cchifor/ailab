@@ -294,7 +294,7 @@ tests:
                 are probably not reaching Loki and the dashboard's Reviewer Errors panel is blind
                 — while still rendering an empty, healthy-looking panel. Check `systemctl status
                 alloy` on the host. If the Loki endpoint moved, the URL is journal_ship_loki_url
-                in roles/journal_ship (pinned to one node IP by design).
+                in roles/journal_ship.
       - eval_time: 5m
         alertname: ReviewerLogShippingDown
         exp_alerts: []
@@ -321,7 +321,8 @@ tests:
                 Alloy on 192.168.0.24:12345 dropped log bytes in the last hour, reason
                 `rate_limited`. The Reviewer Errors panel is now incomplete without looking
                 incomplete. rate_limited / queue_is_full point at Loki ingestion limits;
-                line_too_long and ingester_error point at the payload.
+                line_too_long and ingester_error point at the payload, or at a credential the
+                gateway refuses (`journalctl -u alloy | grep 401`; docs/runbooks/log-store.md).
 
   # --------------------------------------------------------- queue backlog
   - interval: 1m
