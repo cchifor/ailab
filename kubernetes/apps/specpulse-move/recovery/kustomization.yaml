@@ -1,0 +1,14 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# The recovery point of specpulse-pg around the move to PostgreSQL (application issue #168): the restore rehearsal before
+# RESUME, and the first dump at RESUME. docs/runbooks/specpulse-postgresql-cutover.md, "The restore rehearsal" and "The
+# first recovery point". Reconciled by clusters/ai/specpulse-move.yaml, after `apps`, only while a step lists something
+# here. Not with the Jobs of the move: these run in the server's own image, as the nightly dump.
+resources:
+  - scratch-database.yaml
+  - rehearsal-job.yaml
+configMapGenerator:
+  - name: specpulse-pg-recovery-script
+    namespace: specpulse
+    files:
+      - pg-recovery.sh
