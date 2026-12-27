@@ -11,7 +11,7 @@ spec:
   # reviewed commit, and set it back to "" once applied: the id is the same for every plan of one pin, so an
   # approval left in place would also approve a later plan. Never `auto` and never a shortened id: the controller
   # accepts any prefix (scripts/tests/test_tofu_controller.py refuses both).
-  approvePlan: ""
+  approvePlan: "plan-main-3ed833b689"
   # THE DURABLE STOP, by a reviewed commit: with `true` the controller neither plans nor applies this object. A stop by
   # hand comes first and does not last (runbook, "Stop it"). Written out, so Flux owns the field.
   suspend: false
