@@ -42,7 +42,7 @@ RUNBOOK = REPO / "docs/runbooks/specpulse-hosted-postgresql-cutover.md"
 MAINTENANCE = REPO / "kubernetes/apps/apps/edge/proxy/maintenance.yaml"
 IMAGE_NAME = "REGISTRY_PLACEHOLDER/specpulse/specpulse"
 POLICY = REPO / "kubernetes/apps/backup/velero/volume-policy.yaml"
-KEYS = REPO / "kubernetes/apps/specpulse-hosted/install/specpulse-hosted-keys.sops.yaml"
+KEYS = REPO / "kubernetes/apps/specpulse-hosted/install/specpulse-hosted-workspace.sops.yaml"  # the id alone
 WORKSPACE = {"secretKeyRef": {"name": "specpulse-hosted-workspace", "key": "workspace-a"}}  # the id, which is in no file here
 TIME = r"([0-9]{8}T[0-9]{6}Z|WINDOW_START_PLACEHOLDER)"
 
@@ -1103,7 +1103,7 @@ class Placeholders(unittest.TestCase):
         """The key is there, encrypted, and as long as an id is: a line end after it would name another directory."""
         [secret] = load(KEYS)
         value = re.match(r"ENC\[AES256_GCM,data:([A-Za-z0-9+/=]+),", secret["stringData"].get("workspace-a", ""))
-        self.assertTrue(value, "`workspace-a` is not in specpulse-hosted-keys yet: the runbook, `What must be true first`")
+        self.assertTrue(value, "`workspace-a` is not in specpulse-hosted-workspace: the runbook, `What must be true first`")
         self.assertEqual(len(base64.b64decode(value[1])), len("sp-") + 32)
 
     def test_the_window_is_set(self):

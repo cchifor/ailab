@@ -17,16 +17,16 @@ workspace data").
 The retirement commit (below) is merged by hand AFTER the Job has succeeded AND the pre-retirement checks pass.
 
 Secrets (never printed, never regenerated; names only): `specpulse-hosted-install` (`install`, identity layer),
-`specpulse-hosted-keys` (`policy`, `clients`, `root`, `provision`, install layer; and `workspace-a`, which is no
-credential: the id of the workspace that moves to PostgreSQL), `specpulse-hosted-google`
-(`google_id`, `google_secret`, app layer). All three are prune-disabled. Replacing `root` breaks encrypted data and
+`specpulse-hosted-keys` (`policy`, `clients`, `root`, `provision`, install layer), `specpulse-hosted-workspace`
+(`workspace-a`, install layer, which is no credential: the id of the workspace that moves to PostgreSQL),
+`specpulse-hosted-google` (`google_id`, `google_secret`, app layer). All four are prune-disabled. Replacing `root` breaks encrypted data and
 sessions; replacing `clients` changes derived client secrets and realm ownership markers: rotation is its own reviewed
 runbook.
 
 `specpulse-hosted-metrics-mcp` (`keyring.json`, app layer, prune-disabled; 2026-12-23) is the Metrics MCP keyring,
 projected into the `web` container only, at `/run/secrets/keyring.json` (`SPECPULSE_MCP_KEYS_FILE`). It is this deployment's own: never a copy of the standalone's
 `specpulse-metrics-mcp`. It was generated in a throwaway in-memory pod and encrypted there, so no plaintext copy exists
-outside the cluster. It is NOT in the backup records (`scripts/specpulse_backup` records the three Secrets above
+outside the cluster. It is NOT in the backup records (`scripts/specpulse_backup` records the three with keys above
 only), as SpecPulse `docs/mcp.md` requires ("keep the MCP root keys separate from database
 backups"). Its `overrides` is empty. Its one epoch was created at 20:43Z, after that evening's clone refresh had
 installed the copied workspace (#2639 run). That refresh copied no MCP keys, step-up attempts, audit rows or

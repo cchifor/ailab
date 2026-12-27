@@ -38,11 +38,12 @@ IMAGE = ("registry.chifor.me/specpulse/specpulse@sha256:"
          "586cfeb35be0996349ad933df0e8043f9227c177ca920da7dad7c6b33318a255")
 INSTALL_IMAGE = ("registry.chifor.me/specpulse/specpulse@sha256:"
                  "1a3ff73e93835d299431b24d44b477b6fb86c03f1c5d3b5831a4651bbe94b542")
+WORKSPACE = "specpulse-hosted-workspace"  # a Secret of its own: a value is added to an encrypted file only with its key
 MODE_0440 = 0o440
 KEYS, INSTALL, GOOGLE = "specpulse-hosted-keys", "specpulse-hosted-install", "specpulse-hosted-google"
 # The one value that `web` reads by reference: the id of the workspace that moves to PostgreSQL. No credential, but not written
 # out, since the repository's mirror is public.
-WORKSPACE_ID = {"name": "SP_WORKSPACE_A", "valueFrom": {"secretKeyRef": {"name": KEYS, "key": "workspace-a"}}}
+WORKSPACE_ID = {"name": "SP_WORKSPACE_A", "valueFrom": {"secretKeyRef": {"name": WORKSPACE, "key": "workspace-a"}}}
 MCP = "specpulse-hosted-metrics-mcp"  # 2026-12-23: the Metrics MCP keyring, the web container only
 # Exact Secret -> container mappings (Secret, key, file under /run/secrets), as the stack
 # (compose.hosted.yaml at cchifor/specpulse 00da4143) gives each role.
@@ -431,9 +432,10 @@ class Phase2(unittest.TestCase):
     def test_secret_ownership_and_prune_protection(self):
         names = {layer: [d["metadata"]["name"] for d in objs if d["kind"] == "Secret"]
                  for layer, objs in self.by_layer.items()}
-        self.assertEqual(names, {"identity": [INSTALL], "identity-dump": [], "data": [], "install": [KEYS],
+        self.assertEqual(names, {"identity": [INSTALL], "identity-dump": [], "data": [],
+                                 "install": [KEYS, WORKSPACE],
                                  "app": [GOOGLE, MCP]})
-        for name in (INSTALL, KEYS, GOOGLE, MCP):
+        for name in (INSTALL, KEYS, WORKSPACE, GOOGLE, MCP):
             self.assertEqual(self.find("Secret", name)["metadata"]["annotations"][base.PRUNE], "disabled", name)
 
     # --- the pod -----------------------------------------------------------------------------------------------

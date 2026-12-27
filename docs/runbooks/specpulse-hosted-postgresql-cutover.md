@@ -42,10 +42,13 @@ fails", its first row): it sets 0 replicas, and it is applied when that wait has
 2. The private site's move is done and verified. This move repeats what that one has shown.
 3. `sp-data-pg` is healthy and has had its nightly dump and its copy in Velero for some nights.
 4. The workspace has a user with the role `admin`. The preflight looks, since the pages are compared as that user.
-5. **The workspace's id is in the Secret `specpulse-hosted-keys`, under the new key `workspace-a`**, and in no file of this
-   set: the repository's mirror is public. The value is the name of the workspace's directory in `/data/workspaces`, the
-   `REALM` of `scripts/specpulse-clone/run.sh`. Whoever holds the SOPS key adds it to
-   `specpulse-hosted/install/specpulse-hosted-keys.sops.yaml` in PIN itself, with no line end after it. A test fails
+5. **The workspace's id is in a Secret of its own, `specpulse-hosted-workspace`, under the key `workspace-a`**, and in
+   no file of this set in plain: the repository's mirror is public. The value is the name of the workspace's directory in
+   `/data/workspaces`, the `REALM` of `scripts/specpulse-clone/run.sh`. PIN itself brings it, in
+   `specpulse-hosted/install/specpulse-hosted-workspace.sops.yaml`, with no line end after it. It is a file of its own
+   because a value is added to an encrypted file only with the private key, and a new file is encrypted to the
+   repository's recipient without it. So nobody read it back when it was made: **the preflight is its proof.** It is
+   no key and never changes, and the offline set does not record it. A test fails
    while it is missing or has another length. The Jobs mount that one directory by it, the site and the backup's hook
    read it as `SP_WORKSPACE_A`, and the preflight refuses if there is no `app.db` in it. The database is marked with it, too
    ("The mark of the database"). **A value of the right length that names no directory leaves one behind.** The kubelet
