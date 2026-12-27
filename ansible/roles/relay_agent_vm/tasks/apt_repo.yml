@@ -1,0 +1,27 @@
+---
+# One manifest apt repository: its key and its deb822 source. Imported (static, so a tag on the importing file
+# reaches these tasks) with
+#   relay_agent_vm_repo:         the repository's name in the manifest's apt_repos
+#   relay_agent_vm_repo_version: what {version} in its URL stands for ('' when it has none)
+#
+# The key is a file of this role (files/apt-keys/<name>.asc; vars/main.yml has its fingerprint) and is not fetched from
+# the repository's host: the signature is what vouches for the packages, so who signs is decided by a pull request. A
+# repository that changes its key stops the build until its new key is here (docs/runbooks/relay-agent-vm-image.md).
+- name: "Add the apt signing key of {{ relay_agent_vm_repo }}"
+  ansible.builtin.copy:
+    src: "apt-keys/{{ relay_agent_vm_repo }}.asc"
+    dest: "{{ relay_agent_vm_apt_keyrings[relay_agent_vm_repo] }}"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: "Add the apt repository {{ relay_agent_vm_repo }}"
+  ansible.builtin.deb822_repository:
+    name: "{{ relay_agent_vm_repo }}"
+    types: [deb]
+    uris: "{{ relay_agent_vm_manifest.apt_repos[relay_agent_vm_repo].uri | replace('{version}', relay_agent_vm_repo_version) }}"
+    suites: "{{ relay_agent_vm_manifest.apt_repos[relay_agent_vm_repo].suites }}"
+    components: "{{ relay_agent_vm_manifest.apt_repos[relay_agent_vm_repo].components or omit }}"
+    architectures: [amd64]
+    signed_by: "{{ relay_agent_vm_apt_keyrings[relay_agent_vm_repo] }}"
+    enabled: true

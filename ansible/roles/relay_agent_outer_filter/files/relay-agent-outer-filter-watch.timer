@@ -1,0 +1,11 @@
+# Managed by ansible (role: relay_agent_outer_filter). docs/runbooks/relay-agent-outer-filter.md (ailab), "The watch".
+[Unit]
+Description=Read the Relay agent outer filter every 30 s
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=30s
+AccuracySec=2s
+
+[Install]
+WantedBy=timers.target

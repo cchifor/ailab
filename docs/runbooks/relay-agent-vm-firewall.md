@@ -164,8 +164,7 @@ On the applying machine, in its Linux shell and with the credential (a read; not
 ```bash
 cd kubernetes/infra/relay-agent-firewall
 cp terraform.tfvars.example terraform.tfvars      # then fill in the endpoint and the token
-tofu init                                         # the first time: it writes .terraform.lock.hcl. COMMIT IT
-tofu init -lockfile=readonly                      # every later time: fails if the lock would change
+tofu init -lockfile=readonly                      # fails if the committed lock file would change
 tofu version    > s21b-plan.txt                   # the OpenTofu version and the provider version in use
 tofu providers >> s21b-plan.txt                   # the constraint and the provider the lock resolved
 tofu validate
@@ -173,12 +172,12 @@ bash ./tofu.sh plan -var-file=generated/firewall.tfvars.json -var allow_datacent
 tofu show -no-color tfplan >> s21b-plan.txt       # attach to the pull request
 ```
 
-`.terraform.lock.hcl` is not in the draft: making it needs the registry. This module pins
-`~> 0.127`, the same constraint as `kubernetes/infra/relay-agent-sdn`, which the same operator
+`.terraform.lock.hcl` is committed beside the module. It is for the constraint `~> 0.127`, the same as in
+`kubernetes/infra/relay-agent-sdn`, which the same operator
 identity applies; a test holds the two equal. CI validates this module in the `relay-agent-sdn`
 workflow (`scripts/relay_agent_firewall.py check`, then `tofu fmt -check`,
-`tofu init -backend=false -lockfile=readonly` and `tofu validate`), and **that job fails until both
-modules' lock files are committed**. State in the pull request which provider version the lock
+`tofu init -backend=false -lockfile=readonly` and `tofu validate`), and that job fails for a module without
+its lock file. State in the pull request which provider version the lock
 resolved; `s21b-plan.txt` begins with it. `just relay-agent-firewall-check` runs the offline part
 locally.
 

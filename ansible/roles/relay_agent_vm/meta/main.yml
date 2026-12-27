@@ -1,0 +1,14 @@
+---
+galaxy_info:
+  role_name: relay_agent_vm
+  # author and license: ansible-lint's schema[meta] requires both and it is not skippable. The role is not
+  # published; the values are placeholders for the owner to change (the repository has no LICENSE file).
+  author: ailab
+  license: proprietary
+  description: The Relay agent VM image (Ubuntu 24.04), a subset of dev_worker plus the Relay guest units
+  min_ansible_version: "2.15"
+  platforms:
+    - name: Ubuntu
+      versions:
+        - noble
+dependencies: []

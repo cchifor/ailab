@@ -1,0 +1,62 @@
+# The namespaces of the applier: TWO PAIRS, one per Proxmox token (ADR 0052).
+#   relay-agent-sdn, relay-agent-vm                        what the controllers watch: the Terraform objects, the runner
+#                                                          pods that execute module code, state, plan, passphrase, token.
+#   relay-agent-sdn-controller, relay-agent-vm-controller  one tofu-controller each. Its ServiceAccount can approve a
+#                                                          plan, so it never shares a namespace with module code: whoever
+#                                                          may create Secrets in a namespace could have a token made for
+#                                                          every ServiceAccount of it. No Secret of the applier is here.
+# T-sdn (SDN.Allocate and SDN.Audit on /sdn) is rendered into relay-agent-sdn only, T-vm (the build pool) into
+# relay-agent-vm only, and each runner's and each controller's Role ends at its own pair.
+#
+# WHAT A RUNNER CAN READ. A Role cannot narrow a LIST by name, so module code reads every Secret of its own workspace
+# namespace: in both, what it is handed anyway. The provider's TEST token, which has rights in the agent pool that T-vm has
+# not, is therefore in a namespace of its own (kubernetes/apps/relay-agent-jobs/gate-namespace.yaml). Never bring a Secret
+# of something else into these two.
+#
+# prune: disabled ON PURPOSE on the first two. They hold the OpenTofu state (Secrets tfstate-default-*,
+# encrypted client-side). Removing the Flux Kustomization, or this file, must never delete the state of
+# resources that still exist on Proxmox: a state Secret is deleted only after its workspace reports
+# destroyed (runbook, "Teardown"), and the namespaces go last: a commit that changes the two values below to
+# `enabled`, and then the commit that removes the Flux file, which deletes them and the state. The admission rules over who
+# creates what in the two (relay-agent-sdn-creates, relay-agent-vm-creates) take these values: scripts/relay_agent_site.py.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: relay-agent-sdn
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled
+  labels:
+    app.kubernetes.io/part-of: relay-agent-iac
+    # As in the controller's own namespace: both pods meet `restricted` as upstream builds them, and so does every
+    # Job of kubernetes/apps/relay-agent-jobs (scripts/tests/test_relay_agent_iac_manifests.py checks each pod).
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: relay-agent-vm
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled
+  labels:
+    app.kubernetes.io/part-of: relay-agent-iac
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: relay-agent-sdn-controller
+  labels:
+    app.kubernetes.io/part-of: relay-agent-iac
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: relay-agent-vm-controller
+  labels:
+    app.kubernetes.io/part-of: relay-agent-iac
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted

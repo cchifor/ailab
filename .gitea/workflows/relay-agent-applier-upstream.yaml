@@ -1,0 +1,63 @@
+# DRAFT (relay VM-per-agent provider, relay issue 1051). This workflow has never run.
+#
+# ADR 0052, condition 9: the applier's two images and its chart are what upstream released. Its green run on the pull
+# request that switches the applier on is what shows it (docs/runbooks/relay-agent-applier.md, "Conditions").
+#
+# scripts/relay_agent_applier_upstream.py takes the version and the three digests from
+# kubernetes/apps/tofu-controller/helmrelease.yaml. It asks the estate's mirror for each of them, which also makes the mirror
+# fetch them, verifies the images' signatures, and compares the chart, which has none, with upstream's sources. Nobody
+# types a digest or a command for it.
+#
+# THE MIRROR SERVES NONE OF THEM until its registry was restarted with the new allowlist, which is an outage and stays an act
+# of the operator (docs/runbooks/tofu-controller.md, step 1). While the applier's unit is suspended this job then says NOT
+# VERIFIED and ends well. A pull request with `suspend: false` in that unit fails until all three are served and verified.
+#
+# NO SECRET IS READ. No `secrets` context appears below. The mirror, ghcr.io and codeload.github.com let anyone read, and
+# nothing that is read is run: the one container is the estate's pinned cosign.
+#
+# ONE job, no `needs:`, no matrix, no `continue-on-error`, no `|| true`, and a timeout.
+#
+# UNPROVED until the first run: that a runner reaches those three, and that cosign in a container reaches ghcr.io and
+# Sigstore's trust root.
+name: relay-agent-applier-upstream
+
+on:
+  pull_request:
+    paths:
+      - "kubernetes/apps/tofu-controller/helmrelease.yaml"
+      - "kubernetes/apps/clusters/ai/tofu-controller.yaml"
+      - "scripts/relay_agent_applier_upstream.py"
+      - "scripts/relay_agent_guest_units.py"
+      - "scripts/relay-image-sign.py"
+      - ".gitea/workflows/relay-agent-applier-upstream.yaml"
+  push:
+    branches: [main]
+    paths:
+      - "kubernetes/apps/tofu-controller/helmrelease.yaml"
+      - "kubernetes/apps/clusters/ai/tofu-controller.yaml"
+      - "scripts/relay_agent_applier_upstream.py"
+      - "scripts/relay_agent_guest_units.py"
+      - "scripts/relay-image-sign.py"
+      - ".gitea/workflows/relay-agent-applier-upstream.yaml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: relay-agent-applier-upstream-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  relay-agent-applier-upstream:
+    name: relay-agent-applier-upstream
+    runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: The images are signed by upstream's release, and the chart is what its sources have
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -c 'import yaml'
+          python3 scripts/relay_agent_applier_upstream.py verify

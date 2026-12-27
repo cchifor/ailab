@@ -1,0 +1,118 @@
+---
+# DRAFT (relay VM-per-agent provider plan, stage S35). Nothing here has run on a host.
+#
+# The independent deadline stop for Relay agent VMs: a timer on the Proxmox host that stops a VM of the agent
+# pools once the deadline in its marker, plus a grace, has passed (files/relay-agent-vm-deadline-stop.py has the
+# how). It is the third of the plan's three lifetime layers. The first is the Relay VM agent's own stop, which
+# needs the agent to run and a valid Proxmox token; this one needs neither, and no network.
+# docs/runbooks/relay-agent-vm-deadline-stop.md.
+#
+# OFF in the role. A host has it from the change that gives it the agent network: `relay_agent_host_deadline_stop_enabled` in
+# its host_vars follows the switch of the outer table, and ansible/relay-agent-host.yml refuses a host with the
+# table and without the timer. That play sets the variable below, so a host_vars line with the name below has no
+# effect. Off = the timer, the unit, the script and the metrics file are removed.
+relay_agent_vm_deadline_stop_enabled: false
+
+# The pools it reads: the agent pool and the build pool, by the names the owner bootstrap created them with
+# (`pools` in kubernetes/infra/relay-agent-identity/identity.yaml; never repeated here). The build pool holds the
+# build VM, the gate's test VM and the template. The template is skipped, and a VM without a marker is reported
+# and never stopped.
+relay_agent_vm_deadline_stop_pools: "{{ [relay_agent_vm_deadline_stop_identity.pools.agent, relay_agent_vm_deadline_stop_identity.pools.build] }}"
+relay_agent_vm_deadline_stop_identity: >-
+  {{ lookup('ansible.builtin.file', playbook_dir ~ '/../kubernetes/infra/relay-agent-identity/identity.yaml') | from_yaml }}
+
+# Seconds after the marker's deadline before the host stops the VM. The agent stops the VM itself, by force: at the first
+# of its sweeps past the deadline, one every 30 seconds, and it asks again at each one after that. The third is over
+# before two minutes are, and then it reports the VM as overdue. So the host stays out of its way, and a small clock
+# difference is covered. The operator sets it with the owner (the runbook, "Decisions").
+relay_agent_vm_deadline_stop_grace_s: 120
+
+# How often the timer runs. On a healthy host a VM is stopped at most this long, and one stop, after deadline + grace (the
+# runbook, "Decisions to record first", has what comes on top on one that is not).
+relay_agent_vm_deadline_stop_interval_s: 60
+
+# `qm stop --timeout`: how long one stop may take before the run counts it as failed and moves on.
+relay_agent_vm_deadline_stop_stop_timeout_s: 60
+
+# Pass `--overrule-shutdown 1` to `qm stop`, so a `qm shutdown` that still holds the VM is ended instead of
+# queued behind. Unproved on the estate's PVE version (the runbook, "What is not proved"); if `qm` refuses the option the script
+# tries the plain form once.
+relay_agent_vm_deadline_stop_overrule_shutdown: true
+
+# true = report what it would stop and stop nothing. For a host whose pools already hold VMs with a deadline.
+relay_agent_vm_deadline_stop_dry_run: false
+
+# true = the unit runs with IPAddressDeny=any, so the kernel refuses it every IP packet. It is the proof that the
+# stop needs no network, and the setting the R1 gate's deadline step runs with. Off by default because it is unproved
+# that `pvesh` and `qm` work under it on the estate (the runbook, "The proof").
+relay_agent_vm_deadline_stop_ip_deny: false
+
+# node_exporter's textfile directory (the Debian package reads it by default; see pve_base).
+relay_agent_vm_deadline_stop_textfile_dir: /var/lib/prometheus/node-exporter
+
+# ---- The filter-layer guard (relay VM-per-agent provider plan, delta stage D14, section A5) -------------------
+#
+# The same timer also stops every running VM of the guard pools when a filter layer is off on two consecutive
+# readings. One bad reading stops nothing. docs/runbooks/relay-agent-vm-deadline-stop.md, "The filter-layer guard".
+#
+# ONE SWITCH PER CONDITION, because the first version has one filter layer, the outer table, and the other three
+# conditions are bad by design in it: the datacenter firewall is off.
+#
+#   off     no reading is taken.
+#   report  the reading is written to the journal and the metrics; nothing is stopped for it.
+#   armed   two consecutive bad readings stop the guard pools' running VMs. The role refuses to arm a host-level
+#           condition on a host where it is bad at converge time.
+#
+# The outer table (S20e) is missing, or differs from its rendered file. Armed on every host that has the table, by the
+# same line of host_vars, so the network and its watch are one change.
+relay_agent_vm_deadline_stop_guard_outer_table: "{{ 'armed' if relay_agent_outer_filter_state | default('off') == 'present' else 'off' }}"
+# Whether this converge has just loaded or changed the outer table. A release that does so converges twice
+# (relay_agent_host_pull): in the first one the table is on trial and its unit is, on purpose, not enabled at boot. The role
+# then checks the table without asking for that, and leaves the deadline stop as it is: none on a first load, where no VM can
+# be on the agent network either, and the running one on a later change. That one reads a table on trial as bad, so a VM that
+# starts too early is stopped. The second converge asks for everything, installs and arms. The role
+# relay_agent_outer_filter, which the play runs first, sets the fact. Nobody sets this variable.
+relay_agent_vm_deadline_stop_table_on_trial: "{{ relay_agent_outer_filter_needs_load | default(false) | bool }}"
+# `pve-firewall status` is not enabled/running. Not before the Proxmox firewall is enabled (S21c, R3).
+relay_agent_vm_deadline_stop_guard_pve_firewall: "off"
+# A running pool VM has a NIC without firewall=1, or its VM-level firewall is off. Not before S21c either: until then
+# neither filters anything. The build VM has them only at the end of its build, so this one needs the guard pools
+# narrowed to the agent pool first.
+relay_agent_vm_deadline_stop_guard_vm_firewall: "off"
+# The relay-agent-egress group and the agent-public-v4 set in cluster.fw do not hash to what S21b commits. Not before
+# that file is rendered (R3).
+relay_agent_vm_deadline_stop_guard_cluster_fw: "off"
+
+# The four as one, for the tasks and the unit. Nobody sets these two.
+relay_agent_vm_deadline_stop_guard:
+  pve_firewall: "{{ relay_agent_vm_deadline_stop_guard_pve_firewall }}"
+  vm_firewall: "{{ relay_agent_vm_deadline_stop_guard_vm_firewall }}"
+  outer_table: "{{ relay_agent_vm_deadline_stop_guard_outer_table }}"
+  cluster_fw: "{{ relay_agent_vm_deadline_stop_guard_cluster_fw }}"
+relay_agent_vm_deadline_stop_guard_on: "{{ relay_agent_vm_deadline_stop_guard.values() | reject('equalto', 'off') | list | length > 0 }}"
+
+# The pools whose running VMs the guard checks and stops: every VM on the agent VNet, the agents' and those of the
+# build pool (the build VM and the test VM). None of them may run without the table. The fail-closed rows of S25a
+# (R3) take the two Proxmox layers from a test VM on purpose; the pull request that adds them leaves the build pool
+# out here. Every name must also be in relay_agent_vm_deadline_stop_pools.
+relay_agent_vm_deadline_stop_guard_pools: "{{ relay_agent_vm_deadline_stop_pools }}"
+
+# Two readings count as consecutive when they are at least the first number of seconds apart, and at most the second
+# number passed between the end of the one run and the beginning of the next. The minimum keeps a run started by hand,
+# or a timer restarted by a converge, from being the second reading a few seconds after the first: a `pve-firewall`
+# restart in an unattended upgrade must not stop every agent. The maximum keeps a reading from before a long gap (the
+# timer was stopped) from counting; stops that hang for minutes are no gap. The role requires minimum < interval and
+# 2 x interval <= maximum.
+relay_agent_vm_deadline_stop_guard_min_gap_s: 20
+relay_agent_vm_deadline_stop_guard_max_gap_s: 300
+
+# Where the two pinned hashes are read from on the machine that runs Ansible: the files S20e and S21b render
+# and commit. They are never typed into host_vars, so a change to the table or to the group is a change to the
+# pin in the same pull request. The second does not exist before R3; the role refuses a condition that is on without
+# its file.
+relay_agent_vm_deadline_stop_guard_outer_sha256_file: "{{ playbook_dir }}/roles/relay_agent_outer_filter/files/generated/relay-agent-outer.sha256"
+relay_agent_vm_deadline_stop_guard_egress_sha256_file: "{{ playbook_dir }}/../kubernetes/infra/relay-agent-firewall/generated/relay-agent-egress.sha256"
+
+# S21b's script. Its `hash` command (standard library only) is what reads cluster.fw on the host; the role
+# copies it there so the guard and the reviewer compute the hash with the same code.
+relay_agent_vm_deadline_stop_guard_hash_script: "{{ playbook_dir }}/../scripts/relay_agent_firewall.py"

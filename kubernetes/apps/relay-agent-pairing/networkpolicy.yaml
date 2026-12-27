@@ -1,0 +1,19 @@
+# The namespace denies everything by default (../relay-agent-release/networkpolicy.yaml). The collector opens the Kubernetes
+# API and nothing else: no DNS (it dials the address Kubernetes gives every pod), no OpenBao, no forge, no hub.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: relay-agent-pairing-collector
+  namespace: relay-agent-release
+  labels:
+    app.kubernetes.io/part-of: relay-agent-pairing
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: relay-agent-pairing-collector
+  egress:
+    - toEntities: [kube-apiserver]
+      toPorts:
+        - ports:
+            - { port: "443", protocol: TCP }
+            - { port: "6443", protocol: TCP }

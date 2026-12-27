@@ -287,7 +287,8 @@ class ProxmoxProviderGroupTest(unittest.TestCase):
                           if re.search(r'source\s*=\s*"bpg/proxmox"', (REPO / f).read_text(encoding='utf-8'))})
         self.assertEqual(modules, ['kubernetes/infra', 'kubernetes/infra/agent-nodes', 'kubernetes/infra/dev-workers',
                                    'kubernetes/infra/registry-lxc', 'kubernetes/infra/relay-agent-firewall',
-                                   'kubernetes/infra/reviewers',
+                                   'kubernetes/infra/relay-agent-pool', 'kubernetes/infra/relay-agent-sdn',
+                                   'kubernetes/infra/relay-agent-template', 'kubernetes/infra/reviewers',
                                    'kubernetes/infra/runners', 'tofu'])
         # No ignorePaths glob may hide a module's files from Renovate (matched like Renovate's minimatch globs).
         for module in modules:

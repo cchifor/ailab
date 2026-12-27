@@ -3,7 +3,9 @@
 Every collaborator is a fake: an in-memory Lease store with resourceVersion conflicts, recording docker/kubectl, and
 scripted proxy/Runner processes on a controllable clock. Linux (symlinks); run in docker python:3.13.
 """
+import contextlib
 import hashlib
+import io
 import json
 import os
 import subprocess
@@ -514,6 +516,47 @@ class CallLifecycle(unittest.TestCase):
         self.assertEqual(self.m.call(["me"]), 7)
         self.assertEqual(self.events.count("revoke"), 1)  # only the orphan clear
         self.assertNotIn("sso", self.events)
+
+    def test_the_trial_check_reads_from_a_7_whether_the_admin_is_left(self):
+        """relay_agent_trial_check.py goes on after some of them and ends after the others. It knows them by the words of this call."""
+        import relay_agent_trial_check as trial  # it needs PyYAML, and the rest of this file does not
+
+        def held(holder, seconds):
+            return {"metadata": {"name": ros.LEASE, "resourceVersion": "99",
+                                 "annotations": {"chifor.me/expires-at": str(int(self.w.clock.now() + seconds))}},
+                    "spec": {"holderIdentity": holder}}
+
+        def steal(args, **kw):
+            self.w.lease = held("session-successor", 9999)
+
+        def lose_the_api(args, **kw):
+            self.w.lease_get_error_after = self.w.lease_gets
+        orig_release = ros.lease_release
+
+        def not_ours(o, holder):
+            return False
+
+        def fails(o, holder):
+            raise RuntimeError("apiserver unreachable")
+        nothing = lambda args, **kw: None  # noqa: E731
+        for what, lease, during, release, left, revokes in (
+                ("another holds the Lease from the start: nothing granted", held("session-other", 3600), nothing, orig_release, False, 0),
+                ("a successor holds it at the cleanup", None, steal, orig_release, True, 1),
+                ("nobody can say who holds it at the cleanup", None, lose_the_api, orig_release, True, 1),
+                ("taken back, and the Lease was not ours to release", None, nothing, not_ours, False, 2),
+                ("taken back, and the release failed", None, nothing, fails, False, 2)):
+            with self.subTest(what):
+                self.setUp()
+                self.w.lease = lease
+                with mock.patch.object(self.m.subprocess, "run", lambda args, **kw: during(args, **kw) or mock.Mock(
+                        returncode=0, stdout=b"ok", stderr=b"")), mock.patch.object(ros, "lease_release", release), \
+                        contextlib.redirect_stderr(io.StringIO()) as err:
+                    code = self.m.call(["list-fleets"])
+                said = err.getvalue()
+                self.assertEqual((code, self.events.count("revoke")), (7, revokes), said)
+                self.assertEqual(trial.authority_left(code, said), left, said)
+                if revokes:  # killed after the grant, the same call ends with another code and with no more than its first line
+                    self.assertTrue(trial.authority_left(-9, said.splitlines()[0]), said)
 
     def test_timed_out_container_is_removed_before_the_revoke(self):
         import subprocess as sp

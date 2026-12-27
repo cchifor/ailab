@@ -1,0 +1,137 @@
+# The read-only report: scripts/relay_agent_host_signer.py `serve`. The files of the two ConfigMaps in
+# results.yaml, and of the one in ../relay-agent-pairing/results.yaml, over TLS, to the LAN. It is how the forge's workflows learn what the cluster decided WITHOUT a
+# credential in either direction: the cluster holds none of the forge's, the forge none of the cluster's.
+#
+#   /v1/signatures.json   the message of every signature tag, by release tag
+#   /v1/public-key.pem    the public half of the release key
+#   /v1/refused.json      the release tags the signer refused, and why
+#   /v1/approvals.json    the plans that wait for approval, their text, and the change-notice record
+#   /v1/site-approval-request.json   what a VM site asks to be approved with; HTTP 503 while pairing by a commit is off
+#
+# WHY IT MAY BE READ BY THE WHOLE LAN: every byte is public by nature (results.yaml). WHAT MAKES IT
+# TRUSTWORTHY: the certificate. A client verifies it against the committed CA
+# (ansible/roles/openbao_agent/files/ailab-root-ca.crt) for the name in the Certificate below, whatever address it
+# dialled (scripts/relay_agent_report.py). A signature is verified again under the committed public key, and a
+# plan is only shown to the person who approves; nothing is approved by a report.
+#
+# The pod has no ServiceAccount token, no egress, and mounts the three ConfigMaps read only.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: relay-agent-report
+  namespace: relay-agent-release
+  labels:
+    app.kubernetes.io/part-of: relay-agent-release
+spec:
+  secretName: relay-agent-report-tls
+  secretTemplate:  # the private key stays out of the backups; cert-manager makes a new one
+    labels:
+      velero.io/exclude-from-backup: "true"
+  duration: 2160h
+  renewBefore: 720h
+  commonName: relay-agent-report.relay-agent-release.svc
+  # The first name is the one scripts/relay_agent_report.py verifies.
+  dnsNames: [relay-agent-report.relay-agent-release.svc]
+  privateKey: { algorithm: ECDSA, size: 256, rotationPolicy: Always }
+  usages: [server auth, digital signature]
+  issuerRef: { name: ailab-ca, kind: ClusterIssuer, group: cert-manager.io }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: relay-agent-report
+  namespace: relay-agent-release
+  labels:
+    app.kubernetes.io/name: relay-agent-report
+    app.kubernetes.io/part-of: relay-agent-release
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: relay-agent-report }
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: relay-agent-report
+        app.kubernetes.io/part-of: relay-agent-release
+    spec:
+      serviceAccountName: relay-agent-report
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: serve
+          image: mirror.gcr.io/library/python:3.14-slim@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170
+          imagePullPolicy: IfNotPresent
+          command: [python3, -u, -B, /scripts/relay_agent_host_signer.py, serve]
+          env:
+            - { name: REPORT_DIR, value: /reports }
+            - { name: TLS_CERT_FILE, value: /tls/tls.crt }
+            - { name: TLS_KEY_FILE, value: /tls/tls.key }
+          ports:
+            - { name: https, containerPort: 8443, protocol: TCP }
+          readinessProbe:
+            tcpSocket: { port: https }
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket: { port: https }
+            periodSeconds: 30
+            failureThreshold: 4
+          volumeMounts:
+            - { name: scripts, mountPath: /scripts, readOnly: true }
+            - { name: tls, mountPath: /tls, readOnly: true }
+            - { name: signatures, mountPath: /reports/signatures, readOnly: true }
+            - { name: approvals, mountPath: /reports/approvals, readOnly: true }
+            - { name: pairing, mountPath: /reports/pairing, readOnly: true }
+          resources:
+            requests: { cpu: 5m, memory: 32Mi }
+            limits: { cpu: 200m, memory: 128Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+            seccompProfile:
+              type: RuntimeDefault
+      volumes:
+        - name: scripts
+          configMap:
+            name: relay-agent-release-scripts
+            defaultMode: 0555
+        - name: tls
+          secret:
+            secretName: relay-agent-report-tls
+            defaultMode: 0440
+        - name: signatures
+          configMap: { name: relay-agent-host-signatures }
+        - name: approvals
+          configMap: { name: relay-agent-approval-report }
+        # Of another unit, which ships suspended: the report serves the rest without it.
+        - name: pairing
+          configMap: { name: relay-agent-pairing-report, optional: true }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: relay-agent-report-lan
+  namespace: relay-agent-release
+  labels:
+    app.kubernetes.io/name: relay-agent-report
+    app.kubernetes.io/part-of: relay-agent-release
+spec:
+  type: NodePort
+  selector:
+    app.kubernetes.io/name: relay-agent-report
+  ports:
+    # The port the runners dial. This line is its one home: scripts/relay_agent_report.py reads it.
+    - name: https
+      port: 8443
+      targetPort: https
+      nodePort: 30830
+      protocol: TCP

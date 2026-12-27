@@ -1,0 +1,126 @@
+# WORKSPACE UNIT 2 of 2: the template and pool workspaces and their source, in namespace relay-agent-vm. Reconciled by
+# clusters/ai/relay-agent-iac-vm.yaml, which waits for the SDN unit. Inside this unit the order is in the objects:
+# relay-agent-template -> relay-agent-pool (dependsOn). ../sdn/kustomization.yaml says what the replacements are.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: relay-agent-vm
+resources:
+  - ../source
+  - terraform-template.yaml
+  - terraform-pool.yaml
+replacements:
+  - source: { kind: ConfigMap, name: relay-agent-iac-site, fieldPath: data.pve_endpoint }
+    targets:
+      - select: { kind: Terraform, name: relay-agent-template }
+        fieldPaths:
+          - spec.vars.[name=pve_endpoint].value
+      - select: { kind: Terraform, name: relay-agent-pool }
+        fieldPaths:
+          - spec.vars.[name=pve_endpoint].value
+  - source: { kind: ConfigMap, name: relay-agent-iac-site, fieldPath: data.pve_insecure }
+    targets:
+      - select: { kind: Terraform, name: relay-agent-template }
+        fieldPaths:
+          - spec.vars.[name=pve_insecure].value
+      - select: { kind: Terraform, name: relay-agent-pool }
+        fieldPaths:
+          - spec.vars.[name=pve_insecure].value
+  - source: { kind: ConfigMap, name: relay-agent-iac-site, fieldPath: data.node_name }
+    targets:
+      - select: { kind: Terraform, name: relay-agent-template }
+        fieldPaths:
+          - spec.vars.[name=node_name].value
+      - select: { kind: Terraform, name: relay-agent-pool }
+        fieldPaths:
+          - spec.vars.[name=node_name].value
+  - source: { kind: ConfigMap, name: relay-agent-iac-site, fieldPath: data.build_pool_id }
+    targets:
+      - select: { kind: Terraform, name: relay-agent-template }
+        fieldPaths:
+          - spec.vars.[name=build_pool_id].value
+      - select: { kind: Terraform, name: relay-agent-pool }
+        fieldPaths:
+          - spec.vars.[name=pool_id].value
+  - source: { kind: ConfigMap, name: relay-agent-iac-site, fieldPath: data.vm_datastore_id }
+    targets:
+      - select: { kind: Terraform, name: relay-agent-template }
+        fieldPaths:
+          - spec.vars.[name=vm_datastore_id].value
+      - select: { kind: Terraform, name: relay-agent-pool }
+        fieldPaths:
+          - spec.vars.[name=vm_datastore_id].value
+  - source: { kind: ConfigMap, name: relay-agent-iac-site, fieldPath: data.image_datastore_id }
+    targets:
+      - select: { kind: Terraform, name: relay-agent-template }
+        fieldPaths:
+          - spec.vars.[name=image_datastore_id].value
+  - source: { kind: ConfigMap, name: relay-agent-iac-site, fieldPath: data.template_vmid }
+    targets:
+      - select: { kind: Terraform, name: relay-agent-template }
+        fieldPaths:
+          - spec.vars.[name=template_vmid].value
+  - source: { kind: ConfigMap, name: relay-agent-iac-site, fieldPath: data.test_vm_id }
+    targets:
+      - select: { kind: Terraform, name: relay-agent-pool }
+        fieldPaths:
+          - spec.vars.[name=test_vm_id].value
+  - source: { kind: ConfigMap, name: relay-agent-iac-site, fieldPath: data.image_url }
+    targets:
+      - select: { kind: Terraform, name: relay-agent-template }
+        fieldPaths:
+          - spec.vars.[name=image_url].value
+  - source: { kind: ConfigMap, name: relay-agent-iac-site, fieldPath: data.image_sha256 }
+    targets:
+      - select: { kind: Terraform, name: relay-agent-template }
+        fieldPaths:
+          - spec.vars.[name=image_sha256].value
+  - source: { kind: ConfigMap, name: relay-agent-iac-site, fieldPath: data.image_file_name }
+    targets:
+      - select: { kind: Terraform, name: relay-agent-template }
+        fieldPaths:
+          - spec.vars.[name=image_file_name].value
+  - source: { kind: ConfigMap, name: relay-agent-iac-site, fieldPath: data.source_commit }
+    targets:
+      - select: { kind: Terraform, name: relay-agent-template }
+        fieldPaths:
+          - spec.vars.[name=source_commit].value
+  - source: { kind: ConfigMap, name: relay-agent-iac-site, fieldPath: data.seed_file_name }
+    targets:
+      - select: { kind: Terraform, name: relay-agent-template }
+        fieldPaths:
+          - spec.vars.[name=seed_file_name].value
+  - source: { kind: ConfigMap, name: relay-agent-iac-site, fieldPath: data.seed_version }
+    targets:
+      - select: { kind: Terraform, name: relay-agent-template }
+        fieldPaths:
+          - spec.vars.[name=seed_version].value
+  - source: { kind: ConfigMap, name: relay-agent-iac-site, fieldPath: data.cores }
+    targets:
+      - select: { kind: Terraform, name: relay-agent-template }
+        fieldPaths:
+          - spec.vars.[name=cores].value
+  - source: { kind: ConfigMap, name: relay-agent-iac-site, fieldPath: data.memory_mib }
+    targets:
+      - select: { kind: Terraform, name: relay-agent-template }
+        fieldPaths:
+          - spec.vars.[name=memory_mib].value
+  - source: { kind: ConfigMap, name: relay-agent-iac-site, fieldPath: data.root_disk_gb }
+    targets:
+      - select: { kind: Terraform, name: relay-agent-template }
+        fieldPaths:
+          - spec.vars.[name=root_disk_gb].value
+  - source: { kind: ConfigMap, name: relay-agent-iac-site, fieldPath: data.workspace_disk_gb }
+    targets:
+      - select: { kind: Terraform, name: relay-agent-pool }
+        fieldPaths:
+          - spec.vars.[name=workspace_disk_gb].value
+  - source: { kind: ConfigMap, name: relay-agent-iac-site, fieldPath: data.protection }
+    targets:
+      - select: { kind: Terraform, name: relay-agent-template }
+        fieldPaths:
+          - spec.vars.[name=protection].value
+  - source: { kind: ConfigMap, name: relay-agent-iac-site, fieldPath: data.test_vm_enabled }
+    targets:
+      - select: { kind: Terraform, name: relay-agent-pool }
+        fieldPaths:
+          - spec.vars.[name=test_vm_enabled].value

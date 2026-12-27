@@ -1,0 +1,17 @@
+# scripts/relay_agent_host_run.py against a real sshd, in one container that has no network. The keys are made for the run.
+#
+#   docker compose -f scripts/tests/relay-agent-host-run/compose.yaml run --rm --build test
+#
+# The build needs the network once, for the packages. Nothing of the estate is read or reached.
+name: relay-agent-host-run-test
+services:
+  test:
+    build: .
+    init: true
+    cpus: 1
+    mem_limit: 1g
+    network_mode: none
+    environment: { RELAY_AGENT_HOST_RUN_REQUIRE_SSHD: "1", PYTHONDONTWRITEBYTECODE: "1" }
+    volumes: [{ type: bind, source: ../../.., target: /repo, read_only: true }]
+    working_dir: /repo
+    command: [python3, -m, unittest, scripts.tests.test_relay_agent_host_run, -v]

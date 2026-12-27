@@ -1,0 +1,13 @@
+#!/bin/sh
+# Managed by ansible (role: relay_agent_vm). The dev_worker tool manifest check for an agent VM: the manifest
+# and checker this image was built from, minus the manifest tools an agent VM does not take
+# (ansible/roles/relay_agent_vm/vars/main.yml in the ailab repository gives the reason for each).
+#   tools-parity --check     one line per tool, then "tools-parity: N tools checked, M failed"
+#   tools-parity --list      the manifest's tool names
+# Run it as the relay user: the manifest's probes look in that user's ~/.npm-global.
+exec /usr/bin/python3 /usr/local/lib/relay-agent-vm/tools-parity.py \
+  --manifest /usr/local/lib/relay-agent-vm/tool-manifest.json \
+{% for name in relay_agent_vm_tools_skipped | sort %}
+  --skip {{ name | quote }} \
+{% endfor %}
+  "$@"

@@ -1,0 +1,22 @@
+# relay-agent-host-tag-protection-rollback: take the rule away that relay-agent-host-tag-protection.ops made.
+# Relay VM-per-agent provider (relay issue 1051). Runbook: docs/runbooks/relay-agent-automation.md, act 9.
+#   scripts/gitea-owner-op.sh scripts/owner-ops/relay-agent-host-tag-protection-rollback.ops --var ID=<id of the rule>
+#   scripts/gitea-owner-op.sh scripts/owner-ops/relay-agent-host-tag-protection-rollback.ops --var ID=<id of the rule> --execute
+# FIRST STOP THE RELEASES. Without the rule everybody who may write to cchifor/ailab, both review bots included, can create
+# a release tag, and the hosts apply a signed release as root. So before this, one of these two is true and was looked at:
+#   - no host takes releases any more (`relay-agent-owner-bootstrap.sh teardown`, and `teardown --host-only` on the other
+#     hosts);
+#   - the CronJob relay-agent-host-signer has `suspend: true` in its own spec, by a commit that Flux has applied
+#     (kubernetes/apps/relay-agent-release/host-signer-cronjob.yaml), and no Job of it is active. Read both in the cluster.
+# To suspend the unit relay-agent-release is no stop: Flux then only stops applying, and the CronJob goes on every five
+# minutes. That unit may be suspended after one of the two, and not in place of it.
+# ID names the rule, and a wrong one would remove another rule of this repository. Read it on the database first, as
+# owner-credentials.md describes, and put the line into the approval whose name_pattern is that of relay-agent-host-tag-protection.json:
+#   SELECT t.id, t.name_pattern FROM protected_tag t JOIN repository r ON r.id = t.repo_id
+#   WHERE r.owner_name = 'cchifor' AND r.name = 'ailab';
+# The calls: the rule exists (200), delete it (204), it is gone (404). To undo: relay-agent-host-tag-protection.ops.
+# NOT PROVED: written from Gitea's API documentation, like the file it reverses.
+# scopes: write:repository
+GET /repos/cchifor/ailab/tag_protections/${ID} - 200
+DELETE /repos/cchifor/ailab/tag_protections/${ID} - 204
+GET /repos/cchifor/ailab/tag_protections/${ID} - 404

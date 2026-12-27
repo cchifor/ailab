@@ -30,7 +30,7 @@ Record the output of steps 2, 4 and 6 in the pull request of step 7. Put the `no
 of steps 3 and 5 when opening them: the review bots merge a clean, green one by themselves, and these two are a
 person's decision.
 
-**Preconditions of steps 3 and 5** (ADR 0052, conditions 6, 7 and 10). None of them is met yet. While one is open, stop after
+**Preconditions of steps 3 and 5** (ADR 0052, conditions 6, 7 and 10). The first two are not met yet. While one is open, stop after
 step 2. Green tests do not replace them:
 
 - **Owner approval, an act of the owner:** the six entries of condition 6 are in `policy.json` on `main` of
@@ -41,7 +41,7 @@ step 2. Green tests do not replace them:
 - **The admission rule on Terraform objects** (condition 7) is on `main`, in the controller unit. Flux applies that unit and
   waits for it before the proof unit.
 - **The provision script has passed against a real OpenBao:** a test on `main` runs it under the Job's image against a
-  `bao server -dev`. Step 3 is its first run with the breakglass root token, and it generates a passphrase that nothing
+  `bao server -dev` (`scripts/tests/test-openbao-relay-agent-iac-provision.sh`, a step of `manifests.yaml`). Step 3 is its first run with the breakglass root token, and it generates a passphrase that nothing
   can replace. Step 5 changes the script.
 
 **1. Apply the mirror entry (operator).** This restarts zot, and a restart is an outage: read
@@ -51,9 +51,10 @@ step 2. Green tests do not replace them:
 just registry -e registry_zot_config_allow_restart=true
 ```
 
-**2. Check that the mirror serves all three digests.** Each must answer 200. The first request makes zot fetch. This says
-nothing about who made them: a workspace with a credential also needs their signatures verified (ADR 0052, condition 9,
-which says why the chart cannot pass that yet).
+**2. Check that the mirror serves all three digests.** `.gitea/workflows/relay-agent-applier-upstream.yaml` does it on the pull
+request of step 3, and fails while one is missing. It also verifies who made them (ADR 0052, condition 9): both images by
+their signature, and the chart, which has none, by its files. By hand, before that pull request: each must answer 200, and
+the first request makes zot fetch.
 
 ```bash
 M=https://registry.chifor.me/v2/flux-iac
