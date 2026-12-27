@@ -23,6 +23,7 @@ Run:
 
     python3 -m unittest discover -s scripts/tests -p "test_*.py" -v
 """
+import json
 import os
 import pathlib
 import re
@@ -44,6 +45,10 @@ MANIFEST = (
     / "dsh-provision-job.yaml"
 )
 
+#: The SecretStore that logs in with the role, and its ServiceAccount.
+ESO_MANIFEST = ROOT / "kubernetes" / "apps" / "apps" / "dsh" / "openbao-eso.yaml"
+DSH_KUSTOMIZATION = ESO_MANIFEST.parent / "kustomization.yaml"
+
 #: Grants that must survive any rewrite. dsh-litellm is the live model
 #: credential; losing it is the delayed outage described above.
 REQUIRED_GRANTS = {"af/data/estate/litellm", "af/metadata/estate/litellm"}
@@ -62,6 +67,34 @@ LIVE_BASELINE = (
     'path "af/data/estate/litellm" { capabilities = ["read"] }\n'
     'path "af/metadata/estate/litellm" { capabilities = ["read", "list"] }\n'
 )
+
+
+#: The role as the Job creates it: `bao read -format=json`, captured from an openbao 2.6.6 dev server.
+#: An empty audience is ABSENT from the output.
+CREATED_ROLE = {
+    "alias_name_source": "serviceaccount_uid",
+    "bound_service_account_names": ["dsh-eso"],
+    "bound_service_account_namespace_selector": "",
+    "bound_service_account_namespaces": ["dsh"],
+    "token_bound_cidrs": [],
+    "token_explicit_max_ttl": 0,
+    "token_max_ttl": 0,
+    "token_no_default_policy": False,
+    "token_num_uses": 0,
+    "token_period": 0,
+    "token_policies": ["af-app-dsh"],
+    "token_strictly_bind_ip": False,
+    "token_ttl": 3600,
+    "token_type": "default",
+}
+
+#: The live role also shows the old names of two fields: the 2026-09-07 ceremony wrote policies= and ttl=.
+LIVE_ROLE = {**CREATED_ROLE, "policies": ["af-app-dsh"], "ttl": 3600}
+
+
+def _role_json(base=LIVE_ROLE, **changed):
+    return json.dumps(
+        {"request_id": "x", "lease_duration": 0, "data": {**base, **changed}, "warnings": None}, indent=2)
 
 
 def _script():
@@ -155,12 +188,56 @@ class ProvisionScript(unittest.TestCase):
         self.assertNotIn("kv patch", code)
         self.assertIn("-cas=0", code)
 
-    def test_auth_role_is_asserted_not_written(self):
-        # A role bound to the right ServiceAccount but carrying the wrong
-        # policies authenticates fine and then reads nothing.
-        code = _code(self.script)
-        self.assertNotIn("bao write auth/kubernetes/role", code)
-        self.assertIn("token_policies", code)
+    def test_no_secret_on_a_command_line(self):
+        self.assertNotIn("BAO_TOKEN", _code(self.script))
+        self.assertNotIn("-token", _code(self.script))
+
+
+class RoleMatchesSecretStore(unittest.TestCase):
+    """The role the Job writes is the one ESO logs in with, both parsed."""
+
+    def setUp(self):
+        docs = [d for d in yaml.safe_load_all(ESO_MANIFEST.read_text()) if d]
+        self.store = next(d for d in docs if d["kind"] == "SecretStore")
+        self.accounts = {d["metadata"]["name"] for d in docs if d["kind"] == "ServiceAccount"}
+        self.login = self.store["spec"]["provider"]["vault"]["auth"]["kubernetes"]
+        code = _code(_script())
+        shell = dict(re.findall(r"^([A-Z_]+)=(\S+)$", code, re.M))
+        call = re.search(r'bao write "\$ROLE" ((?:.*\\\n)+.*)', code).group(1)
+        self.path = shell["ROLE"]
+        self.policy = shell["POLICY"]
+        self.fields = {}
+        for name, value in re.findall(r"(\w+)=(\S*)", call):
+            value = value.strip('"')
+            self.fields[name] = shell[value[1:]] if value.startswith("$") else value
+
+    def test_role_name_and_mount(self):
+        self.assertEqual(self.path, f"auth/{self.login['mountPath']}/role/{self.login['role']}")
+
+    def test_service_account(self):
+        name = self.login["serviceAccountRef"]["name"]
+        self.assertEqual(self.fields["bound_service_account_names"], name)
+        self.assertIn(name, self.accounts)
+
+    def test_namespace(self):
+        # A SecretStore uses a ServiceAccount of its own namespace, which the dsh kustomization sets.
+        namespace = yaml.safe_load(DSH_KUSTOMIZATION.read_text())["namespace"]
+        self.assertEqual(self.fields["bound_service_account_namespaces"], namespace)
+
+    def test_audience(self):
+        # A role with an audience refuses every token that does not carry it.
+        audiences = self.login["serviceAccountRef"].get("audiences") or [""]
+        self.assertIn(self.fields["audience"], audiences)
+
+    def test_policy_and_every_field(self):
+        self.assertEqual(self.fields["token_policies"], self.policy)
+        self.assertEqual(
+            {k: v for k, v in self.fields.items() if k not in (
+                "bound_service_account_names", "bound_service_account_namespaces", "audience",
+                "token_policies")},
+            {"bound_service_account_namespace_selector": "", "token_bound_cidrs": "",
+             "token_ttl": "1h", "alias_name_source": "serviceaccount_uid"},
+        )
 
 
 class JobShape(unittest.TestCase):
@@ -172,7 +249,9 @@ class JobShape(unittest.TestCase):
     def test_breakglass_secret_is_not_optional(self):
         env = self.job["spec"]["template"]["spec"]["containers"][0]["env"]
         tok = [e for e in env if e["name"] == "BAO_TOKEN"][0]
-        self.assertIs(tok["valueFrom"]["secretKeyRef"]["optional"], False)
+        ref = tok["valueFrom"]["secretKeyRef"]
+        self.assertEqual((ref["name"], ref["key"]), ("openbao-breakglass-token", "root_token"))
+        self.assertIs(ref["optional"], False)
 
     def test_force_annotation_present(self):
         # A Job's spec.template is immutable; without this a script edit fails
@@ -192,7 +271,7 @@ class GuardBehaviour(unittest.TestCase):
     replaces the live document.
     """
 
-    def _run(self, policy=LIVE_BASELINE, **fake):
+    def _run(self, policy=LIVE_BASELINE, role=None, role_after_write=None, **fake):
         sh = shutil.which("sh")
         if sh is None:
             self.skipTest("no /bin/sh")
@@ -202,6 +281,8 @@ class GuardBehaviour(unittest.TestCase):
             state.mkdir()
             if policy is not None:
                 (state / "policy").write_text(policy)
+            (state / "role").write_text(role or _role_json())
+            (state / "role-after-write").write_text(role_after_write or _role_json(CREATED_ROLE))
             script = work / "provision.sh"
             script.write_text(_script())
             log = work / "log"
@@ -303,9 +384,119 @@ class GuardBehaviour(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertNoPolicyWrite(log)
 
-    def test_role_missing_the_policy_aborts_before_touching_kv(self):
-        proc, log = self._run(FAKE_ROLE_POLICIES="something-else")
+    # --- the auth role ------------------------------------------------------
+    ROLE_WRITE = "\nwrite auth/kubernetes/role/af-app-dsh "
+
+    def test_live_role_is_never_written(self):
+        """The role as the cluster has it, old names included: left as it is, and nothing is written to it."""
+        proc, log = self._run(role=_role_json(LIVE_ROLE), FAKE_KV_EXISTS=1)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("left as it is", proc.stdout + proc.stderr)
+        self.assertNotIn(self.ROLE_WRITE, log)
+
+    def test_absent_role_is_created_with_every_field(self):
+        proc, log = self._run(FAKE_ROLE_MISSING=1)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(
+            self.ROLE_WRITE + "bound_service_account_names=dsh-eso bound_service_account_namespaces=dsh "
+            "bound_service_account_namespace_selector= audience= token_bound_cidrs= "
+            "token_policies=af-app-dsh token_ttl=1h alias_name_source=serviceaccount_uid\n", log)
+        # The role comes first, then the policy and the document.
+        self.assertLess(log.index(self.ROLE_WRITE), log.index("policy write"))
+        self.assertLess(log.index("policy write"), log.index("kv put"))
+
+    def test_a_role_that_differs_is_refused_before_any_write(self):
+        # `af-app-dsh-ro` authenticates fine and then reads nothing this Job grants; the others
+        # change who may log in or for how long.
+        for field, value in {
+            "token_policies": ["af-app-dsh-ro"],
+            "bound_service_account_names": ["dsh-eso", "other"],
+            "bound_service_account_namespaces": ["*"],
+            "bound_service_account_namespace_selector": '{"matchLabels":{"a":"b"}}',
+            "audience": "vault",
+            "token_bound_cidrs": ["10.0.0.0/8"],
+            "token_ttl": 36000,
+            "alias_name_source": "serviceaccount_name",
+            "token_max_ttl": 86400,
+            "token_explicit_max_ttl": 86400,
+            "token_period": 3600,
+            "token_num_uses": 1,
+            "token_type": "batch",
+            "token_no_default_policy": True,
+            "token_strictly_bind_ip": True,
+            "policies": ["other"],
+            "ttl": 60,
+        }.items():
+            with self.subTest(field=field):
+                proc, log = self._run(role=_role_json(**{field: value}))
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertRegex(proc.stderr, rf'differs from the reviewed form in: "{field}"\n')
+                self.assertNoPolicyWrite(log)
+                self.assertNotIn(self.ROLE_WRITE, log)
+                self.assertNotIn("kv put", log)
+
+    def test_a_policy_list_that_only_resembles_the_reviewed_one_is_refused(self):
+        # Whitespace inside a string is part of the name; a quote or bracket in one ends nothing.
+        for policies in (["default", "af-app-dsh"], ["af-app- dsh"], ["af-app-dsh "], [" af-app-dsh"],
+                         ['af-app-dsh"]'], ["af-app-dsh", ""], []):
+            with self.subTest(policies=policies):
+                proc, log = self._run(role=_role_json(token_policies=policies))
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn('reviewed form in: "token_policies"\n', proc.stderr)
+                self.assertNoPolicyWrite(log)
+
+    def test_a_reviewed_value_inside_another_string_does_not_count(self):
+        proc, log = self._run(role=_role_json(token_ttl=60, note='x","token_ttl":3600,"y":"\\'))
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn('reviewed form in: "token_ttl"\n', proc.stderr)
+        self.assertNoPolicyWrite(log)
+
+    def test_a_missing_field_is_refused(self):
+        role = {k: v for k, v in LIVE_ROLE.items() if k != "token_max_ttl"}
+        proc, log = self._run(role=_role_json(role))
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertNoPolicyWrite(log)
+
+    def test_key_order_layout_and_missing_legacy_keys_do_not_matter(self):
+        ttl_last = dict(sorted(CREATED_ROLE.items(), key=lambda item: item[0] == "token_ttl"))
+        for name, role in {
+            "reversed": json.dumps({"data": dict(reversed(LIVE_ROLE.items()))}, indent=2),
+            "token_ttl last": json.dumps({"data": ttl_last}),
+            "compact": json.dumps({"data": LIVE_ROLE}, separators=(",", ":")),
+            "no legacy keys": _role_json(CREATED_ROLE),
+        }.items():
+            with self.subTest(name=name):
+                proc, log = self._run(role=role, FAKE_KV_EXISTS=1)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertNotIn(self.ROLE_WRITE, log)
+
+    def test_a_field_outside_data_does_not_count(self):
+        role = {k: v for k, v in LIVE_ROLE.items() if k != "token_max_ttl"}
+        doc = json.dumps({"data": role, "auth": {"token_max_ttl": 0}}, indent=2)
+        proc, log = self._run(role=doc)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertNoPolicyWrite(log)
+
+    def test_unreadable_role_is_not_an_absent_one(self):
+        proc, log = self._run(FAKE_ROLE_READ_FAIL=1)
         self.assertEqual(proc.returncode, 1)
+        self.assertIn("cannot read", proc.stderr)
+        self.assertIn("does the auth/kubernetes mount exist?", proc.stderr)
+        self.assertNoPolicyWrite(log)
+        self.assertNotIn(self.ROLE_WRITE, log)
+
+    def test_a_refused_role_write_stops_the_job(self):
+        proc, log = self._run(FAKE_ROLE_MISSING=1, FAKE_ROLE_WRITE_FAIL=1)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("does the auth/kubernetes mount exist?", proc.stderr)
+        self.assertNoPolicyWrite(log)
+        self.assertNotIn("kv put", log)
+
+    def test_role_not_as_written_aborts_before_touching_kv(self):
+        proc, log = self._run(
+            FAKE_ROLE_MISSING=1, role_after_write=_role_json(CREATED_ROLE, token_max_ttl=60))
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("not as written", proc.stderr)
         self.assertNotIn("kv put", log)
 
     def test_soft_deleted_kv_path_fails_loudly(self):
@@ -320,18 +511,6 @@ class GuardBehaviour(unittest.TestCase):
         # What must not happen is reporting success.
         self.assertIn("kv put", log)
         self.assertNotIn("created", proc.stdout)
-
-    def test_role_carrying_only_a_similarly_named_policy_aborts(self):
-        # `af-app-dsh-ro` authenticates fine and then reads nothing this Job
-        # grants. A substring match -- and `grep -w`, since `-` is not a word
-        # constituent -- both accept it.
-        proc, log = self._run(FAKE_ROLE_POLICIES="af-app-dsh-ro")
-        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-        self.assertNotIn("kv put", log)
-
-    def test_role_carrying_the_policy_among_others_proceeds(self):
-        proc, log = self._run(FAKE_ROLE_POLICIES="default af-app-dsh", FAKE_KV_EXISTS=1)
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
     def test_undeletable_kv_path_fails_loudly(self):
         # Version history but no readable version: -cas=0 can never succeed

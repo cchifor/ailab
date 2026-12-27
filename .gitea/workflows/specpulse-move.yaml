@@ -1,0 +1,109 @@
+# The move of specpulse.chifor.me from SQLite to PostgreSQL (docs/runbooks/specpulse-postgresql-cutover.md): what proves
+# its script and its rendered objects, and takes minutes.
+#
+# WHY A WORKFLOW OF ITS OWN: the script's test against stubs runs every step of the move with every command failing
+# once, a SIGTERM and a SIGKILL in each, and both ways on. That is several minutes for each of its two forms on an idle
+# runner and many more on a busy one. In manifests.yaml every pull request of this repository would wait for it. Here
+# only a pull request that touches the move does, and manifests.yaml stays as it is.
+#
+# The Jobs' contract (scripts/tests/test_specpulse_move.py) runs here as well, so that this workflow's answer on the
+# move is whole. script-tests.yaml runs every module under scripts/tests on every pull request, that one included.
+#
+# ONE STEP, FOUR COMMANDS, EACH RUN WHATEVER THE OTHERS DID: a failure of one must not hide what the others say. The
+# step counts the failures and ends with 1 if there was any, after the last command.
+#
+# FAIL CLOSED, as manifests.yaml: ONE job, no `needs:`, no matrix, no aggregator, no `continue-on-error`, no `if:`, no
+# `|| true`; a missing Python or a missing tool of the script's test is a failure, not a skip. Removed with the Jobs of
+# the move.
+name: specpulse-move
+
+on:
+  pull_request:
+    paths:
+      # the script of the move and its checks, the Jobs and their network rules
+      - "kubernetes/apps/specpulse-move/**"
+      # the site that the render test builds beside the Jobs, and the one image of both
+      - "kubernetes/apps/apps/specpulse/**"
+      - "kubernetes/components/specpulse-image/**"
+      - "scripts/tests/test_specpulse_move.py"
+      - "scripts/tests/test-specpulse-move.sh"
+      - "scripts/tests/test-specpulse-move-render.sh"
+      # the render test takes its pinned kustomize image from there
+      - "scripts/manifest-lint.sh"
+      - ".gitea/workflows/specpulse-move.yaml"
+  push:
+    branches: [main]
+    paths:
+      - "kubernetes/apps/specpulse-move/**"
+      - "kubernetes/apps/apps/specpulse/**"
+      - "kubernetes/components/specpulse-image/**"
+      - "scripts/tests/test_specpulse_move.py"
+      - "scripts/tests/test-specpulse-move.sh"
+      - "scripts/tests/test-specpulse-move-render.sh"
+      - "scripts/manifest-lint.sh"
+      - ".gitea/workflows/specpulse-move.yaml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: specpulse-move-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  move:
+    name: script against stubs + rendered site and Jobs
+    # There are no hosted runners on this forge: every runner carries `self-hosted-hv`.
+    runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
+    # Each form of the script's test took 6 minutes beside other work and 9 on half a CPU. The runners are often busier.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      # 1. The Jobs' contract, and the judgement of checks.py on facts: standard library and PyYAML, as script-tests.yaml.
+      # 2. The script against a stub of the application's commands: every step failing once, repeat, reset, refusals,
+      #    the signals, and no secret in an argument or a log.
+      # 3. The same with the script's optional parameters, which a hosted workspace sets.
+      # 4. What only the rendered objects show, under manifest-lint's pinned kustomize: one image for the site and the
+      #    Jobs, the script as the Jobs mount it, no way to the CA's private key.
+      - name: The contract, the script against stubs in both forms, the rendered site and Jobs
+        shell: bash
+        run: |
+          set -uo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            PY=python3
+          elif command -v python >/dev/null 2>&1; then
+            PY=python
+          else
+            echo "no python3/python on the runner: failing closed rather than skipping the tests"
+            exit 1
+          fi
+          for tool in pkill pgrep setsid flock sha256sum; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "no $tool on the runner, and the script's test needs it: failing closed"
+              exit 1
+            fi
+          done
+          failed=()
+          one() { # one <name> <command..>: runs it whatever the others did
+            local name="$1" began=$SECONDS
+            shift
+            echo "::group::$name"
+            if "$@"; then
+              echo "::endgroup::"
+              echo "PASSED: $name ($((SECONDS - began)) s)"
+            else
+              echo "::endgroup::"
+              echo "FAILED: $name ($((SECONDS - began)) s)"
+              failed+=("$name")
+            fi
+          }
+          one "the contract" "$PY" -m unittest -v scripts/tests/test_specpulse_move.py
+          one "the script against stubs, the private site" bash scripts/tests/test-specpulse-move.sh
+          one "the script against stubs, a hosted workspace" bash scripts/tests/test-specpulse-move.sh app.db
+          one "the rendered site and Jobs" bash scripts/tests/test-specpulse-move-render.sh
+          if [ "${#failed[@]}" -gt 0 ]; then
+            printf 'failed: %s\n' "${failed[@]}"
+            exit 1
+          fi
+          echo "all four passed"

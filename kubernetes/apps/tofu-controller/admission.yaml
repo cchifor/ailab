@@ -1,0 +1,51 @@
+# What RBAC cannot say about the runner's `create` (rbac.yaml): under which names, and of which type.
+#   1. Nobody creates a kubernetes.io/service-account-token Secret in the workspace namespace. The control plane fills
+#      such a Secret with a token that never expires, so `create` on Secrets would otherwise be `log in as any
+#      ServiceAccount of this namespace, for ever`: the runner itself, and the one that reads the passphrase from OpenBao.
+#      The controller's ServiceAccount is out of reach either way: it lives in another namespace.
+#   2. The runner creates its own state, plan and lock, and nothing else.
+# CREATE only: a Secret's type is immutable and an object is never renamed. An error denies (failurePolicy: Fail).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: tofu-controller-proof-creates
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: tofu-controller-proof
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: [CREATE]
+        resources: [secrets, configmaps]
+      - apiGroups: [coordination.k8s.io]
+        apiVersions: ["*"]
+        operations: [CREATE]
+        resources: [leases]
+  validations:
+    - expression: >-
+        request.resource.resource != 'secrets' || !has(object.type) ||
+        object.type != 'kubernetes.io/service-account-token'
+      message: "No ServiceAccount token Secrets in tofu-controller-proof; pods use projected tokens."
+    - expression: |-
+        request.userInfo.username != 'system:serviceaccount:tofu-controller-proof:tf-runner' ||
+        object.metadata.name in {
+          'secrets': ['tfstate-default-noop-proof', 'tfplan-default-noop-proof'],
+          'configmaps': ['tfplan-default-noop-proof'],
+          'leases': ['lock-tfstate-default-noop-proof']
+        }[request.resource.resource]
+      message: "The runner creates only the state, the plan and the lock of its own workspace."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: tofu-controller-proof-creates
+  labels:
+    app.kubernetes.io/part-of: tofu-controller
+spec:
+  policyName: tofu-controller-proof-creates
+  validationActions: [Deny]

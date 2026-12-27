@@ -1,0 +1,178 @@
+# Provisions the OpenBao side of the applier's state encryption (ADR 0052), the way the other
+# `openbao-*-provision` Jobs own theirs (security/openbao/kustomization.yaml):
+#   * policy `af-app-tofu-controller-state`: read on af/data/tofu-controller/state-encryption, nothing else;
+#   * k8s-auth role of the same name: ServiceAccount tofu-controller-state-eso in ns tofu-controller-proof, only;
+#   * KV `af/tofu-controller/state-encryption`, field `passphrase`: 64 hex characters from /dev/urandom, created
+#     ONCE and never written again, and only while MAY_GENERATE is `yes`. After a wipe it comes back from a raft
+#     snapshot or from the rendered Secret, never from here (docs/runbooks/openbao-recovery.md, GENERATED-ONCE).
+# It creates no provider credential, no token and no user.
+#
+# It lives in this unit and not in security/openbao/ so that merging the applier writes nothing to the vault: the
+# unit is suspended until a reviewed change turns it on. Like its siblings it needs the breakglass reference to
+# write policies and roles, and removing this file does not undo its writes (runbook, "Remove it").
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openbao-tofu-controller-provision-script
+  namespace: openbao
+  labels:
+    app.kubernetes.io/name: openbao-tofu-controller-provision
+    app.kubernetes.io/component: bootstrap
+    app.kubernetes.io/part-of: tofu-controller
+data:
+  provision.sh: |
+    #!/bin/sh
+    # Idempotent, fail-closed. Never prints or passes the passphrase on a command line.
+    set -eu
+    name=af-app-tofu-controller-state
+    role="auth/kubernetes/role/$name"
+    doc=tofu-controller/state-encryption
+    # `yes` only until the first apply: the change that approves it sets `no`, for good. The tests refuse an approval
+    # without it and, from the git history, any later `yes`. A state exists under this passphrase from then on. If the
+    # document is missing then, the vault was wiped, and a new passphrase would replace the last copy of the old one in
+    # the cluster at the next ExternalSecret refresh.
+    MAY_GENERATE=yes
+    bao token lookup >/dev/null
+
+    # Drift guard: a policy changed outside git stops the Job before anything is written. On a policy change here,
+    # set BASELINE to the outgoing DESIRED (strive-pg-harness-provision-job.yaml has the rule).
+    normalise() {
+      sed -e 's/^[[:space:]]*#.*$//' | tr -d '[:space:]'
+    }
+    BASELINE='path"af/data/tofu-controller/state-encryption"{capabilities=["read"]}'
+    DESIRED='path"af/data/tofu-controller/state-encryption"{capabilities=["read"]}'
+    policies="$(bao policy list -format=json)"
+    if printf '%s\n' "$policies" | grep -q "\"$name\""; then
+      previous="$(bao policy read "$name")"
+      previous_norm="$(printf '%s\n' "$previous" | normalise)"
+      if [ "$previous_norm" != "$BASELINE" ] && [ "$previous_norm" != "$DESIRED" ]; then
+        echo "REFUSING: policy $name differs from the reviewed form. Reconcile the drift before retrying." >&2
+        exit 1
+      fi
+    fi
+    bao policy write "$name" - <<'EOF'
+    path "af/data/tofu-controller/state-encryption" { capabilities = ["read"] }
+    EOF
+    written="$(bao policy read "$name")"
+    [ "$(printf '%s\n' "$written" | normalise)" = "$DESIRED" ] || {
+      echo "policy $name failed verification" >&2
+      exit 1
+    }
+
+    # Updates keep omitted fields, so every field that decides who may log in is written, the empty ones too.
+    bao write "$role" \
+      bound_service_account_names=tofu-controller-state-eso \
+      bound_service_account_namespaces=tofu-controller-proof \
+      bound_service_account_namespace_selector="" \
+      audience="" \
+      token_bound_cidrs="" \
+      token_policies="$name" \
+      token_ttl=1h \
+      alias_name_source=serviceaccount_uid
+    verify_field() {
+      actual="$(bao read -field="$1" "$role")"
+      [ "$actual" = "$2" ] || {
+        echo "$role failed verification of $1" >&2
+        exit 1
+      }
+    }
+    verify_field token_policies "[$name]"
+    verify_field bound_service_account_names "[tofu-controller-state-eso]"
+    verify_field bound_service_account_namespaces "[tofu-controller-proof]"
+    verify_field bound_service_account_namespace_selector ""
+
+    # The passphrase, once. `bao kv get` answers exit 0 with "data": null for a deleted version, so readability is
+    # decided on the data. A deleted document is an operator matter: a new passphrase cannot open the old states.
+    readable() {
+      out="$(bao kv get -mount=af -format=json "$doc" 2>/dev/null)" || return 1
+      case "$out" in
+        *'"data": null'*) return 1 ;;
+      esac
+    }
+    if readable; then
+      echo "af/$doc exists and is left untouched"
+    elif [ "$MAY_GENERATE" != yes ]; then
+      echo "REFUSING: af/$doc is missing and generation is closed. Restore the old passphrase (openbao-recovery.md)." >&2
+      exit 1
+    else
+      value="$(od -An -v -tx1 -N32 /dev/urandom | tr -d ' \n')"
+      [ "${#value}" -eq 64 ] || {
+        echo "could not generate 64 hex characters" >&2
+        exit 1
+      }
+      # -cas=0 writes only where no version ever existed. The value goes in on stdin.
+      if printf '%s' "$value" | bao kv put -cas=0 -mount=af "$doc" passphrase=- >/dev/null 2>&1; then
+        echo "af/$doc created with a generated passphrase"
+      elif readable; then
+        echo "af/$doc was created concurrently and is left untouched"
+      else
+        echo "af/$doc is neither readable nor creatable (deleted?): operator action needed" >&2
+        exit 1
+      fi
+    fi
+    echo "verified $name for tofu-controller-proof/tofu-controller-state-eso"
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: openbao-tofu-controller-provision
+  namespace: openbao
+  annotations:
+    # WEDGE GUARD: a Job's template is immutable, so Flux must replace it.
+    kustomize.toolkit.fluxcd.io/force: "enabled"
+  labels:
+    app.kubernetes.io/name: openbao-tofu-controller-provision
+    app.kubernetes.io/component: bootstrap
+    app.kubernetes.io/part-of: tofu-controller
+spec:
+  backoffLimit: 6
+  ttlSecondsAfterFinished: 86400 # reaped daily, then re-applied by Flux: that is how it re-runs
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: openbao-tofu-controller-provision
+        app.kubernetes.io/component: bootstrap
+        app.kubernetes.io/part-of: tofu-controller
+    spec:
+      restartPolicy: OnFailure
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 100 # the image's `openbao` user, numeric for runAsNonRoot
+        runAsGroup: 1000
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: provision
+          image: quay.io/openbao/openbao:2.6.6 # the sibling provision Jobs' pin
+          command: ["/bin/sh", "/scripts/provision.sh"]
+          env:
+            - { name: BAO_ADDR, value: "https://openbao-0.openbao-internal.openbao.svc.cluster.local:8200" }
+            - { name: BAO_CACERT, value: "/tls/ca.crt" }
+            - name: BAO_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: openbao-breakglass-token
+                  key: root_token
+                  optional: false
+          volumeMounts:
+            - { name: tls, mountPath: /tls, readOnly: true }
+            - { name: script, mountPath: /scripts, readOnly: true }
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { cpu: 250m, memory: 128Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+            readOnlyRootFilesystem: true
+            seccompProfile: { type: RuntimeDefault }
+      volumes:
+        - name: tls
+          secret:
+            secretName: openbao-tls
+            items:
+              - { key: ca.crt, path: ca.crt }
+        - name: script
+          configMap:
+            name: openbao-tofu-controller-provision-script
+            defaultMode: 0555

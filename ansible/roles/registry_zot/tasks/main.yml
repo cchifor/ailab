@@ -25,6 +25,25 @@
     quiet: true
   loop: "{{ registry_zot_sync_dockerhub_prefixes }}"
 
+# zot authorizes a repository by its LONGEST matching accessControl pattern only (by string length; a tie is
+# picked at random). A pattern under a `<prefix>/**` one, exact or a glob (`<prefix>/*`), is used only when it is
+# LONGER than that pattern; otherwise its grants vanish or flap at runtime. Checked over every pattern the template
+# renders, before it renders, so an inventory override fails here (scripts/tests/test-registry-zot-ansible-render.sh).
+- name: Every accessControl pattern is longer than each `<prefix>/**` pattern covering it
+  ansible.builtin.assert:
+    that: >-
+      registry_zot_acl_patterns | reject('equalto', item) | select('match', item[:-2] | regex_escape)
+      | map('length') | select('le', item | length) | list | length == 0
+    fail_msg: >-
+      An accessControl pattern under {{ item }} is not longer than it ({{ item | length }} characters):
+      zot uses only the longest matching pattern, so that entry's grants would never apply or would flap.
+    quiet: true
+  loop: "{{ registry_zot_acl_patterns | select('search', '/[*][*]$') | unique | list }}"
+  vars:
+    registry_zot_acl_patterns: >-
+      {{ (registry_zot_scoped_push_users | map(attribute='repositories') | flatten)
+         + registry_zot_ci_no_delete_repositories + registry_zot_ci_read_only_repositories }}
+
 - name: Install packages (certbot DNS-01, htpasswd, ufw)
   ansible.builtin.apt:
     name:

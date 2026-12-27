@@ -98,6 +98,10 @@ EXPECTED_LOCAL_PATHS = frozenset(
         # a unit of their own with wait: false so a not-Ready ExternalSecret never gates workbricks-release.
         # Added deliberately.
         "./kubernetes/apps/infrastructure/workbricks-release/credentials",
+        # 2026-12-25 - ADR 0052: the in-cluster pull applier (tofu-controller) and, as a unit of its own, its
+        # no-op proof. Both ship suspended. Added deliberately.
+        "./kubernetes/apps/tofu-controller",
+        "./kubernetes/apps/tofu-controller-proof",
         # 2026-12-25 - ADR 0051: the cell's two ImageValidatingPolicies (signed unit digests or an
         # allowlist), after platform-kyverno. Their negative-test Jobs (the directory above it) ship
         # from the workbricks-release path, whose guards admit only that unit's Jobs. Added deliberately.
@@ -116,7 +120,6 @@ EXPECTED_LOCAL_PATHS = frozenset(
         "./kubernetes/apps/platform-bootstrap",
         "./kubernetes/apps/muse-stream-bootstrap",
         "./kubernetes/apps/cloudlab-bootstrap",
-        "./kubernetes/apps/trueswarm-bootstrap",
         "./kubernetes/apps/trueswarm-admin-bootstrap",
         "./kubernetes/apps/trueswarm-admin-executor-bootstrap",
         # 2026-10-04 — ADR 0035: the per-worker Trueswarm e2e token sync (ns openbao) + its Secret Roles.
@@ -149,6 +152,11 @@ EXPECTED_LOCAL_PATHS = frozenset(
         # 2026-12-25 - the PostgreSQL server for its workspace data, with its nightly dump: a layer of its own, which
         # nothing waits for. Added deliberately.
         "./kubernetes/apps/specpulse-hosted/data",
+        # 2026-12-25 - the one-shot Jobs that move specpulse.chifor.me from SQLite to PostgreSQL (application issue
+        # #168; docs/runbooks/specpulse-postgresql-cutover.md), after `apps`. Removed when the move is tidied up.
+        # Added deliberately.
+        "./kubernetes/apps/specpulse-move",
+        "./kubernetes/apps/specpulse-move/recovery",
     }
 )
 
@@ -352,12 +360,12 @@ class DiscoverPathsAgainstRealRepo(unittest.TestCase):
         sources = mp.declared_git_repositories()
         self.assertEqual(
             set(sources),
-            {("flux-system", "flux-system"), ("flux-system", "platform"), ("flux-system", "muse-stream"), ("flux-system", "trueswarm"), ("flux-system", "trueswarm-admin"), ("flux-system", "cloudlab"), ("flux-system", "envoy-gateway"), ("flux-system", "workbricks-c1")},
+            {("flux-system", "flux-system"), ("flux-system", "platform"), ("flux-system", "muse-stream"), ("flux-system", "trueswarm-admin"), ("flux-system", "cloudlab"), ("flux-system", "envoy-gateway"), ("flux-system", "workbricks-c1")},
         )
         self.assertTrue(mp.is_this_repo(sources[("flux-system", "flux-system")]))
         self.assertFalse(mp.is_this_repo(sources[("flux-system", "platform")]))
         self.assertFalse(mp.is_this_repo(sources[("flux-system", "muse-stream")]))
-        self.assertFalse(mp.is_this_repo(sources[("flux-system", "trueswarm")]))
+        self.assertFalse(mp.is_this_repo(sources[("flux-system", "trueswarm-admin")]))
         # cloudlab shares a PATH with a directory in this repo (./kubernetes/apps/infrastructure/
         # monitoring); only the resolved url says it is not this repo.
         self.assertEqual(sources[("flux-system", "cloudlab")],

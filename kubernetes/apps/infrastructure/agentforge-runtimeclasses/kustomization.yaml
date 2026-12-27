@@ -4,8 +4,5 @@ kind: Kustomization
 # Kustomization (clusters/ai/agentforge-runtimeclasses.yaml) rather than a line in
 # infrastructure/kustomization.yaml — that shared aggregator index is concurrently edited by the P2
 # operators work (infrastructure/{security,autoscaling}), so this stays out of its way.
-# relay-gvisor-hold.yaml: the admission hold on the tofu-managed relay-gvisor class (ailab#2700). Lifting
-# it is a reviewed PR that deletes the file and this entry; the unit's prune then removes the policy.
 resources:
   - runtimeclasses.yaml
-  - relay-gvisor-hold.yaml

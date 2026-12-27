@@ -14,8 +14,8 @@
 #                                  0026 -- and widens it to the litellm document. The AppRole itself
 #                                  (role-id/secret-id, token_ttl 60s) stays the operator ceremony in
 #                                  docs/runbooks/dsh.md.
-#   * k8s auth role `af-app-litellm` bound to ServiceAccount litellm-eso in ns ai. WRITTEN, not
-#                                  asserted as the dsh Job does with its role: no ceremony ever
+#   * k8s auth role `af-app-litellm` bound to ServiceAccount litellm-eso in ns ai. WRITTEN on every
+#                                  run (the dsh Job writes its role only when absent): no ceremony ever
 #                                  created this one, every setting it needs is in this file, and
 #                                  rewriting the same values is idempotent.
 #   * KV `af/litellm/chatgpt`      created ONCE with every key the ESO template references, EMPTY,

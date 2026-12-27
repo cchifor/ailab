@@ -1074,6 +1074,26 @@ and continue at step 1 above (the revert must be in Git before Keycloak is scale
 completes, steps 4 and 5 apply: the app returns to 1 replica by a commit and `sp-login` must exist before any check). If a real realm exists,
 stop: that is a recovery decision for the owner, not a reset.
 
+## The `customers` claim grows to 80Gi (2026-12-26)
+
+The claim grows from 60Gi to 80Gi before the move of the one workspace to PostgreSQL. 49.9 of 58.9 GiB were used
+(85%). The move keeps a checked copy of the 3.93 GB workspace file on this volume, beside the old file, and a
+refresh's `check` must still fit afterwards (`pvc.yaml`). A claim never shrinks. Trident grows the volume online.
+
+### After the merge
+
+Read these; nothing is done by hand, and no pod is restarted for it. **The move does not start until the first two
+hold**: the claim grows to make room for it, and on the old size the move's copy leaves a refresh's `check` no room.
+
+- The PVC's `status.capacity` shows 80Gi (`kubectl -n specpulse-hosted get pvc customers -o yaml`).
+- `kubelet_volume_stats_capacity_bytes{namespace="specpulse-hosted",persistentvolumeclaim="customers"}` has grown
+  from the 58.9 GiB of the 60Gi claim to about 78.5 GiB. It is the size of the filesystem, so it never equals 80Gi;
+  78.5 is an estimate from the overhead at 60Gi, and `pvc.yaml` takes the measured figure once it is known.
+- While a `FileSystemResizePending` condition stands, both still show the old size. The filesystem normally grows
+  online within minutes, with the pod running. A condition that is still there after that is not waited out: a
+  scale to 0 only unmounts the volume, and nothing finishes the resize until the next pod mounts the claim. Read
+  the claim's events and the logs of the `trident-node` pod on the node that has the volume.
+
 ## Updating the image
 
 The hosted app and the standalone specpulse.chifor.me (`docs/runbooks/specpulse.md`) run the same
@@ -1375,7 +1395,8 @@ specpulse.chifor.me to specpulse.ai"): moved from `16e7e3c0` (specpulse `1abd7ac
 - **Going back to `16e7e3c0`** needs EVERY workspace restored from the restore point, because the migrations run on
   each one's next open. Today that is one workspace, kartra.com.
 - **`customers` grows from 40Gi to 60Gi** in the same PR, for the refresh's free-space check (`pvc.yaml`). A rollback
-  does not undo it: a claim never shrinks, so `pvc.yaml` stays at 60Gi in any re-pin PR.
+  does not undo it: a claim never shrinks, so `pvc.yaml` stays at its current size in any re-pin PR and is
+  never lowered (80Gi since 2026-12-26: "The `customers` claim grows to 80Gi").
 
 2026-12-24: moves from `80bb608e` (specpulse `682200b2`, publish run 206621) to `534a11a7` (specpulse `f3175eb3`, #181,
 #184, #186 to #188, #190, #194, #195 and #198, publish run 208102). That is the standalone's build once its second
@@ -2151,7 +2172,7 @@ print("restore points in all, MiB", total >> 20)
 PY
 ```
 
-**Delete none of them without the owner's decision.** The operator reported five older ones on `/data`, about 12 GB. The
+**Delete none of them without the owner's decision** (since then there is one: "Delete the old restore points"). The operator reported five older ones on `/data`, about 12 GB. The
 PR lists them by name, as an open point for the owner. The rule above, "Delete the directory once the next roll is
 verified", waits for that decision too. Only a failed copy of this same roll may go (step 5).
 
@@ -2739,6 +2760,60 @@ specpulse: the process did not end within 20 s and was cut after the server had 
   there `2aecf021` refuses a history that names `0038_release_policy`. Never upload a hosted copy there with the old
   image pinned.
 - `scripts/specpulse-clone/` still names `80bb608e`, as the entries above say.
+
+## Delete the old restore points
+
+**All but the newest two are deleted**, by the owner's decision of 2026-12-26. That replaces the earlier decision that the
+older ones stay, which an entry above still states. It is for `/data` alone: the restore points under `/control` stay. A
+one-shot Job, `prune-r1`, did it beside the running site, after it had proven that both of those open. The pull request that
+took the Job out has its log, with the names and sizes of all, and the SHA-256 of the two before and after. Its last line
+was:
+
+```text
+PRUNE_OK kept=2 deleted=7 freed_bytes=20551213056
+```
+
+That is 7 restore points and 20551213056 bytes.
+
+The way back to a build before those two is gone, wherever an entry above needs one of the deleted restore points for it.
+`/data/.pre-roll-20261223-80bb608e` went too: it was `BASE` of `scripts/specpulse-clone/clone.py`, so a data refresh with
+that script needs another base first.
+
+What the Job did not prove or prevent:
+
+- It moved each file into a directory of its own and compared it there before the deletion, so another file that took the name
+  was not deleted. A file that somebody wrote to in place, after that last comparison, would still have been deleted. Nothing
+  that runs on the volume writes in a restore point.
+- It compared the device of a file as well as its inode, size and time, but no test covered the device by itself.
+- Nothing but the time of the merge was there to keep it clear of 02:00 to 03:00 UTC. It had no schedule and did not look at
+  the clock.
+
+**A copy whose name begins with `pre-model-accounts-` is never selected or touched, wherever it lives.** It was saved by
+itself and is never rotated.
+
+To do it again, take these back from this commit, which has the guard for that copy, and from no earlier one: the Job
+(`kubernetes/apps/specpulse-hosted/prune/`), the Flux file that applies it
+(`kubernetes/apps/clusters/ai/specpulse-hosted-prune.yaml`: without it Flux makes no Job), its tests
+(`scripts/tests/test_specpulse_hosted_prune.py`) and its entry in `scripts/tests/test_manifest_paths.py`. The Job then
+needs the names of that day's restore points, and a new number:
+
+```text
+5dc4db5d0482fda15d26d0189656a99ce01554a4
+```
+
+Give the Job a name that was not used yet and the site's image of then, in a reviewed pull request. List the volume first and
+give the Job those names, to delete and to keep: with other names it deletes nothing. Merge it so that the Job is clear of
+02:00 to 03:00 UTC, and of the other backups with a fixed time. Do not restart or roll the site while it runs. Nobody deletes
+a restore point of an earlier roll by hand.
+
+| UTC | What runs then |
+|---|---|
+| 22:30 | the dump of the hosted site's identity database (`sp-identity-pg-dump`) |
+| 23:00 | the dump of the private site's database (`specpulse-pg-dump`) |
+| 23:30, Sunday | the check that the newest hosted dump opens (`sp-identity-pg-open`) |
+| 01:30 | the Velero schedule `specpulse-identity`, which copies the hosted dumps |
+| 02:00 | Velero's daily |
+| 03:00, Sunday | Velero's weekly |
 
 ## The kartra.com workspace: analyses with the standalone's keys
 
@@ -3553,7 +3628,13 @@ marked *(to verify in the rehearsal)*. They rest on how the CNPG operator, Veler
 Alerts:
 
 - `SpecpulseIdentityPgDumpMissing`: the dump's CronJob has not existed for 30 minutes. The other alerts need it, so they
-  are silent then. Look at `flux --context admin@ai get kustomizations specpulse-hosted-identity-dump`.
+  are silent then. Look at `flux --context admin@ai get kustomizations specpulse-hosted-identity-dump`, or without the
+  flux CLI, for Ready, the applied revision, `suspended=` (empty or `false` is right) and the last message or error:
+
+  ```sh
+  kubectl --context admin@ai -n flux-system get kustomization specpulse-hosted-identity-dump \
+    -o jsonpath='{.status.conditions[?(@.type=="Ready")].status} {.status.lastAppliedRevision} suspended={.spec.suspend}{"\n"}{.status.conditions[?(@.type=="Ready")].message}{"\n"}'
+  ```
 - `SpecpulseIdentityPgDumpStale`: no dump has succeeded for 26 hours.
 - `SpecpulseIdentityPgDumpFailed`: the newest scheduled dump failed. A failed dump by hand raises only `KubeJobFailed`.
 - `SpecpulseIdentityPgDrillStale`: no restore drill has passed for 8 days.
@@ -3862,15 +3943,18 @@ before anything is deleted, and stay there until the restored database has its n
    ```sh
    kubectl --context admin@ai -n flux-system patch kustomization specpulse-hosted-identity --type=merge \
      -p '{"spec":{"suspend":false}}' --field-manager=specpulse-runbook
-   flux --context admin@ai get kustomizations specpulse-hosted-identity
+   kubectl --context admin@ai -n flux-system get kustomization specpulse-hosted-identity \
+     -o jsonpath='{.status.conditions[?(@.type=="Ready")].status} {.status.lastAppliedRevision} suspended={.spec.suspend}{"\n"}{.status.conditions[?(@.type=="Ready")].message}{"\n"}'
+   # with the flux CLI, the same: flux --context admin@ai get kustomizations specpulse-hosted-identity
    K wait --for=condition=Ready clusters.postgresql.cnpg.io/sp-identity-pg --timeout=20m
    K get deploy identity -o jsonpath='{.spec.replicas}{"\n"}'
    K get cronjob sp-identity-pg-dump -o jsonpath='{.spec.suspend}{"\n"}'
    ```
 
-   The second command must come to `Ready True` on the current revision of `main`, not suspended: repeat it until it
-   does, and tell the operator that merges may go on. Flux makes the object within 10 minutes. `NotFound` from the third
-   command means not yet: repeat it. The last two must print `0` and `true`.
+   The second command must come to `True`, the current revision of `main` and `suspended=false` (the flux CLI shows them
+   as `READY`, `REVISION` and `SUSPENDED`): repeat it until it does, and tell the operator that merges may go on.
+   Flux makes the object within 10 minutes. `NotFound` from the third command means not yet: repeat it. The last two must
+   print `0` and `true`.
 
 6. Restore: "Restore an identity dump", steps 1 and 4 to 9, with the dump and the list from step 2. The `identity` that
    is swapped out is the empty one, so the owner's word for dropping it is not needed. The dump by hand works while the

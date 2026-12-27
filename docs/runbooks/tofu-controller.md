@@ -1,0 +1,184 @@
+# Runbook: tofu-controller, the in-cluster pull applier
+
+Decision and limits: [ADR 0052](../decisions/0052-in-cluster-pull-applier.md). `$K` is `kubectl --context admin@ai`.
+
+| Piece | Where |
+|---|---|
+| Controller (ns `tofu-controller`), both namespaces, Roles, admission rule, network policies | `kubernetes/apps/tofu-controller/`, Flux unit `tofu-controller` |
+| No-op proof | `kubernetes/apps/tofu-controller-proof/`, Flux unit `tofu-controller-proof` |
+| Proof module | `kubernetes/infra/tofu-controller-proof/` |
+| Terraform object, source, runner pods | ns `tofu-controller-proof`, the one namespace the controller watches |
+| State and plan | Secrets `tfstate-default-noop-proof` and `tfplan-default-noop-proof`, ns `tofu-controller-proof`, encrypted |
+| Readable plan | ConfigMap `tfplan-default-noop-proof`, ns `tofu-controller-proof`, plain text |
+| Passphrase | `af/tofu-controller/state-encryption`, field `passphrase`, generated once, never read by a person |
+
+## OpenBao: what is created, and by what
+
+Provision Job `openbao/openbao-tofu-controller-provision` (`kubernetes/apps/tofu-controller-proof/openbao-provision-job.yaml`),
+with the breakglass token, like its siblings. It runs only once the proof unit is unsuspended (step 3), so the
+operator's act is that merge. There is nothing to type.
+
+- Policy `af-app-tofu-controller-state`: `path "af/data/tofu-controller/state-encryption" { capabilities = ["read"] }`
+- Role `auth/kubernetes/role/af-app-tofu-controller-state`: ServiceAccount `tofu-controller-state-eso`, namespace
+  `tofu-controller-proof`, that policy, `token_ttl=1h`, `alias_name_source=serviceaccount_uid`, no selector, no audience
+- Document `af/tofu-controller/state-encryption`, with a generated `passphrase`, only while the Job's script says
+  `MAY_GENERATE=yes` (step 5 closes that)
+
+## The no-op proof
+
+Record the output of steps 2, 4 and 6 in the pull request of step 7. Put the `no-automerge` label on the pull requests
+of steps 3 and 5 when opening them: the review bots merge a clean, green one by themselves, and these two are a
+person's decision.
+
+**Preconditions of steps 3 and 5** (ADR 0052, conditions 6, 7 and 10). None of them is met yet. While one is open, stop after
+step 2. Green tests do not replace them:
+
+- **Owner approval, an act of the owner:** the six entries of condition 6 are in `policy.json` on `main` of
+  `chifor/reviewer-coord` for `cchifor/ailab`, with the `epoch` unchanged, and both readers report the new digest
+  (`dev-workers.md`, "Protected files and the reviewer policy"). The role variable in this repository (#2711) does not
+  count: the packaged reviewers do not read it. Until then a bot can merge the unsuspend, the pin or the approval, and the
+  label alone fails open.
+- **The admission rule on Terraform objects** (condition 7) is on `main`, in the controller unit. Flux applies that unit and
+  waits for it before the proof unit.
+- **The provision script has passed against a real OpenBao:** a test on `main` runs it under the Job's image against a
+  `bao server -dev`. Step 3 is its first run with the breakglass root token, and it generates a passphrase that nothing
+  can replace. Step 5 changes the script.
+
+**1. Apply the mirror entry (operator).** This restarts zot, and a restart is an outage: read
+`registry-cache.md`, "Reload or restart", and pick a quiet window.
+
+```bash
+just registry -e registry_zot_config_allow_restart=true
+```
+
+**2. Check that the mirror serves all three digests.** Each must answer 200. The first request makes zot fetch. This says
+nothing about who made them: a workspace with a credential also needs their signatures verified (ADR 0052, condition 9,
+which says why the chart cannot pass that yet).
+
+```bash
+M=https://registry.chifor.me/v2/flux-iac
+INDEX='Accept: application/vnd.oci.image.index.v1+json'
+curl -sSI -H "$INDEX" $M/tofu-controller/manifests/sha256:0bda307fe93e9707d66224be44fbcc0e050c6c4533f449390b9ad81ed2201331
+curl -sSI -H "$INDEX" $M/tf-runner/manifests/sha256:f355a568c4f803ee4276122f8b661382d058d7dc5cded285fd4616f824295516
+curl -sSI -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+  $M/charts/tofu-controller/manifests/sha256:d18189aa9ef11d5134eb9198bbb350856d53e78eb23193e57de96aeab2d8795d
+```
+
+**3. Turn it on (a reviewed pull request, once all three preconditions hold).** In one change:
+
+- `suspend: false` in `clusters/ai/tofu-controller.yaml` and in `clusters/ai/tofu-controller-proof.yaml`;
+- `ref.commit` in `tofu-controller-proof/source.yaml`: the full id of a commit on `main` that contains the module, for
+  example the merge commit of the pull request that added it. The script tests read the module at that commit and refuse
+  one that is anything but the no-op module.
+
+**4. Read the plan.** Nothing has been applied yet:
+
+```bash
+$K -n tofu-controller-proof get terraform noop-proof -o json | jq '.status |
+  {pending: .plan.pending, applied: .plan.lastApplied, revision: .lastAppliedRevision, outputs: .availableOutputs}'
+$K -n tofu-controller-proof get configmap tfplan-default-noop-proof -o jsonpath='{.data.tfplan}'
+$K -n tofu-controller-proof get secret tfstate-default-noop-proof -o jsonpath='{.data.tfstate}' | base64 -d | gunzip \
+  | jq '{serial, encrypted: has("encrypted_data"), readable: has("outputs")}'
+```
+
+- `pending` must be `plan-main-` and the first ten characters of the pin. `applied`, `revision` and `outputs` must be
+  `null`: that is what says that nothing was applied.
+- The plan must be exactly the output `proof` and "without changing any real infrastructure".
+- **The state Secret exists already, and that is right.** OpenTofu's Kubernetes backend writes an empty state when `init`
+  opens a new workspace, before any plan. Expect `serial` 1, `encrypted` `true`, `readable` `false`. A higher serial means
+  that something wrote the state after that.
+
+Anything else: stop, do not approve.
+
+Check the authority too. The first two must answer `yes`, the others `no`:
+
+```bash
+C=system:serviceaccount:tofu-controller:tofu-controller; R=system:serviceaccount:tofu-controller-proof:tf-runner
+$K auth can-i list secrets -n tofu-controller-proof --as=$C
+$K auth can-i list secrets -n tofu-controller-proof --as=$R
+$K auth can-i list secrets -n tofu-controller --as=$R
+$K auth can-i list secrets -n openbao --as=$C
+$K auth can-i create pods -n default --as=$C
+$K auth can-i patch terraforms.infra.contrib.fluxcd.io -n tofu-controller-proof --as=$R
+$K auth can-i update secret/tofu-controller-state-encryption -n tofu-controller-proof --as=$R
+```
+
+And the admission rule. This must be refused with "No ServiceAccount token Secrets"; with `--dry-run=server` nothing is
+created either way:
+
+```bash
+$K -n tofu-controller-proof create --dry-run=server -f - <<'EOF'
+apiVersion: v1
+kind: Secret
+metadata: { name: probe, annotations: { kubernetes.io/service-account.name: tf-runner } }
+type: kubernetes.io/service-account-token
+EOF
+```
+
+**5. Approve (a reviewed pull request, once all three preconditions hold).** In one change:
+
+- `approvePlan` in `tofu-controller-proof/terraform.yaml`: exactly that id;
+- `MAY_GENERATE=no` in `tofu-controller-proof/openbao-provision-job.yaml`. It stays `no` from here on: a state that
+  counts now exists under this passphrase. The tests refuse any later `yes`.
+
+**6. Check the apply.** Run the first and the third command of step 4 again. `pending` is `null`, `applied` is the id,
+`revision` names the pin and `outputs` is `["proof"]`. The state has `serial` 2, still encrypted and not readable.
+
+**7. Close the approval (a reviewed pull request).** Set `approvePlan` back to `""`, and only that: do not revert the
+commit of step 5, which would open the passphrase's generation again (the tests refuse it). The id stays the same while
+the pin does, so an approval left in place would approve the next plan too. The object then reports `Ready=True` with
+reason `TerraformPlannedNoChanges`: that is the no-op plan. The later hourly checks report `NoDrift`.
+
+## When it does not work
+
+| Symptom | Meaning |
+|---|---|
+| `Ready=Unknown`, `TerraformPlannedWithChanges` | Normal: it waits for step 5 |
+| `forbidden` in the controller's log | A verb is missing from `rbac.yaml`. Nothing was applied. Add that verb; never turn the chart's RBAC on |
+| Timeout fetching the artifact | The `allow-tofu-controller-artifacts` policy in `flux-system` |
+| No runner pod, Secret not found | External Secrets has not delivered the passphrase: check the provision Job, then the ExternalSecret |
+| GitRepository not Ready | The pin is unset, or not a commit of `main` |
+| "decryption failed" | The passphrase changed. Restore the old value (`openbao-recovery.md`). Never delete the state to get past it |
+
+## Stop it
+
+1. **Now, by hand:** `$K -n tofu-controller scale deploy tofu-controller --replicas=0`. The controller starts nothing new,
+   and gives a run that has begun up to four minutes to end. To cut that run off as well, delete the runner pod
+   (`$K -n tofu-controller-proof delete pod -l app.kubernetes.io/name=tf-runner`); an apply that is cut off can leave the
+   state behind what it changed. This stop does not last: the next Helm upgrade starts the controller again.
+2. **For good, by a reviewed pull request:** `suspend: true` on the Terraform object
+   (`tofu-controller-proof/terraform.yaml`). The controller then neither plans nor applies it, whatever its replicas and
+   whatever `approvePlan` says. Once Flux has applied that, scale back to 1. The same field set by hand does not last
+   either: Flux puts it back within ten minutes.
+
+`suspend: true` on the two **Flux units** is not a stop. It only keeps Flux from applying their manifests; the controller
+runs on and plans every hour.
+
+## Remove it
+
+One reviewed change per step, with neither unit suspended (Flux does not clean up after a suspended one). The order
+matters: to delete a Terraform object the controller starts a runner pod, and that pod needs the encryption Secret. If
+everything goes at once, the object hangs on its finalizer.
+
+1. Remove `terraform.yaml` from `kubernetes/apps/tofu-controller-proof/`, and wait until
+   `$K -n tofu-controller-proof get terraform` is empty.
+2. Remove the proof unit and the rest of its tree.
+3. Remove the controller unit and its tree. The CRD and the namespace `tofu-controller-proof` stay, with the state Secret,
+   its lock and the last readable plan; delete them by hand.
+4. In OpenBao, once no state Secret is left: delete the role, the policy, and the document with its metadata.
+
+## What has been run
+
+On 2026-12-25, on a workstation: the two real images by the digests pinned here, the chart rendered with these values, and
+these namespaces, Roles, admission rule and Terraform object, against a kube-apiserver v1.35.9 of its own. A script took
+the kubelet's place, and the source artifact and the passphrase Secret were made by hand.
+
+- Steps 4 to 7 went as written above: pending with an empty state of serial 1, applied with serial 2, then
+  `TerraformPlannedNoChanges`.
+- The audit log has no refused call of either ServiceAccount, and it shows every verb the Roles grant the runner in use.
+- A certificate rotation was forced: the controller creates a new mTLS Secret and deletes the old one. It never updates one.
+- As the runner, every other write was refused: token Secrets, other names, the passphrase, the Terraform object, pods.
+
+**Not proven yet:** the network policies, the chart and images through zot, delivery of the passphrase by OpenBao and
+External Secrets, the source through Flux, and the approval by commit. The first run of the steps above is the proof of
+those.

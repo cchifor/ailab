@@ -2,6 +2,10 @@
 # `just` docs: https://github.com/casey/just  |  run `just` to list recipes.
 
 set shell := ["bash", "-uc"]
+# Arguments also reach a recipe's shell as "$@", each one whole. Only `registry` reads them that way; {{args}} pastes them
+# into the command line, where the shell splits and expands them again. The setting, and not the [positional-arguments]
+# attribute: a just older than 1.29 (Ubuntu 24.04 has 1.21) refuses the whole file over an unknown attribute.
+set positional-arguments
 
 ansible_dir := "ansible"
 tofu_dir    := "tofu"
@@ -159,9 +163,12 @@ registry-apply:
 # Ansible: provision/refresh the Zot registry (registry.chifor.me). Create the LXC first
 # (just registry-apply) + the registry SOPS secret. Dedicated playbook (not site.yml).
 # See kubernetes/infra/registry/README.md.
-registry:
+# Extra args pass through: `just registry -e registry_zot_config_allow_restart=true` (docs/runbooks/registry-cache.md,
+# "Reload or restart"). ansible-playbook gets each one exactly as your shell gave it to just. It then splits the value of
+# `-e key=value` at spaces itself: give a value with spaces as JSON, -e '{"key": "a b"}'.
+registry *ARGS:
     cd {{ansible_dir}} && SOPS_AGE_KEY_FILE=../kubernetes/infra/_out/age.agekey \
-      ansible-playbook registry.yml
+      ansible-playbook registry.yml "$@"
 
 # Ansible: connectivity check for the registry LXC
 ping-registry:

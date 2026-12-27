@@ -62,6 +62,16 @@ jobs:
           set -euo pipefail
           bash scripts/manifest-lint.sh
 
+      # The in-cluster pull applier (ADR 0052). Its checks read the files, and Flux applies what kustomize builds from
+      # them: here the two are compared object by object, with manifest-lint's pinned image, and nothing is skipped. All
+      # other checks of scripts/tests/test_tofu_controller.py need no kustomize and are run by script-tests.yaml.
+      - name: tofu-controller units build to what their tests read
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd scripts/tests
+          TOFU_CONTROLLER_KUSTOMIZE=docker python3 -B -m unittest -v test_tofu_controller.Built
+
       - name: v0.6.0 activation requires reviewed nonsecret evidence
         run: python3 scripts/tests/test_relay_v060_activation_gate.py
 
@@ -234,6 +244,17 @@ jobs:
           set -euo pipefail
           python3 -m unittest scripts.tests.test_sp_identity_dump_key
           bash scripts/tests/test-sp-identity-dump-provision.sh
+
+      # The workstation's scoped UniFi key reader (docs/runbooks/openbao-estate-credentials.md, "The UniFi key from the
+      # workstation"): the policy, role, namespace and client checks, then the provision script under its Job image
+      # against a real `bao server -dev` (create, re-run, least privilege of the login's own token, a login through a
+      # stand-in TokenReview that only the right ServiceAccount, namespace and audience pass, drift cleared or refused).
+      - name: home-net UniFi key reader - OpenBao provision under its Job image
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest scripts.tests.test_openbao_home_net_unifi
+          bash scripts/tests/test-home-net-unifi-provision.sh
 
       # The Relay worker budget ledger's activation (docs/runbooks/relay-worker-budget-authority.md):
       # its OpenBao provision script under the Job's image against a real `bao server -dev` (two
