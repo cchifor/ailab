@@ -32,8 +32,8 @@
 #      Release PRs normally merge through the review bots; this script is the fallback when they have not.
 #    While contexts are pending or missing it waits, still without a credential, re-running the whole gate
 #    on every poll (OWNER_MERGE_MAX_POLLS x OWNER_MERGE_POLL_SECONDS, default 120 x 30 s).
-#    - a PR that a workflow opened with its own token (author gitea-actions), or whose head commit a workflow pushed (the
-#      generated files of relay-agent-site-render), has no check at all: Gitea starts no workflow for that token. With
+#    - a PR that a workflow opened with its own token (author gitea-actions), or whose head commit a workflow made (the
+#      author is the automation's, below), has no check at all: Gitea starts no workflow for that token. With
 #      --execute the script starts them itself, once: it closes and reopens the PR as workstation-bot, whose events do
 #      start them at the same head, and then waits for the real results. It posts no status: anybody who may write can
 #      post any name, so a posted one proves nothing. A dry run only says so.
@@ -267,7 +267,7 @@ import datetime, fnmatch, json, re, sys
 
 BOTS = ("reviewer-claude", "reviewer-codex")
 ACTIONS_USER = "gitea-actions"  # whose events Gitea ignores: the user of every workflow's own token
-# The author of a commit that a workflow makes (scripts/relay_agent_forge.py, relay-agent-site-render.yaml). Anybody can
+# The author of a commit that a workflow makes (scripts/relay_agent_forge.py). Anybody can
 # write this name into a commit: all it does here is that the real checks are started.
 AUTOMATION = "relay-agent-automation@noreply.invalid"
 REVIEW_MINUTES = 20  # relay-agent-plan-review starts every 15 minutes

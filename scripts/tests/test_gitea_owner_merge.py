@@ -754,8 +754,8 @@ class GiteaOwnerMergeTest(unittest.TestCase):
         self.assertIn("would close and reopen the PR as workstation-bot", r.stdout)
         self.assert_nothing_but_reads()
 
-    def test_the_checks_of_the_generated_files_on_a_persons_pull_request_are_started(self):
-        """relay-agent-site-render pushes them as one commit with the job's token, and that push starts nothing either."""
+    def test_the_checks_of_a_workflows_commit_on_a_persons_pull_request_are_started(self):
+        """A push with a job's token starts nothing, whoever opened the pull request."""
         self.workflow_scenario(pr=dict(self.WORKFLOW_PR, user={"login": "workstation-bot"}), statuses=[[]],
                                head_author="relay-agent-automation@noreply.invalid")
         r = self.run_script("platform", "7", HEAD, polls="6")

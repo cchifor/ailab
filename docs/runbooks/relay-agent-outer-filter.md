@@ -263,7 +263,7 @@ Record each in the pull request. None is a secret, and this stage has no credent
 | --- | --- | --- | --- |
 | The three `/24`s, gateways and VNet ids | `vnets.yaml`, allocated in `docs/network-plan.md` | Decided | `ai-node3`: `10.66.1.0/24`, `agentv3` (allocated); `ai-node1` and `ai-node2`: `10.66.2.0/24` and `10.66.3.0/24`, `agentv1` and `agentv2` (reserved) |
 | The VMIDs whose firewall bridges the table names | `identity.yaml`, `vmid` | Decided | 9100-9219 and 9300 |
-| The rendered files | `files/generated/`, from `scripts/relay_agent_outer_filter.py render`, run by `.gitea/workflows/relay-agent-site-render.yaml` and pushed as a fix-up commit on the pull request's branch | CI; the reviewer reads the diff | rendered |
+| The rendered files | `files/generated/`, from `scripts/relay_agent_outer_filter.py render`, run by `.gitea/workflows/relay-agent-site-render.yaml`, which prints them as a patch for the pull request's branch | CI; whoever holds the branch applies the patch; the reviewer reads the diff | rendered |
 | The host's switch | `relay_agent_host_outer_filter_state` in `ansible/host_vars/<host>.yml`: `off`, `present`, `absent` | Operator proposes, owner merges | `off` |
 | `relay_agent_outer_filter_state` | The role's own state (`off`, `staged`, `present`, `absent`). The play sets it from the host's switch; nobody sets it in `host_vars` | The play | `off` |
 | `relay_agent_outer_filter_vnets` | Taken from `relay_agent_vnet_dns_vnets` unless set, which the play sets when this host's bridge exists | The play | `[]` |
@@ -359,11 +359,12 @@ is unfiltered.
 
 ## Before the pull request merges
 
-The render is CI's: the pull request that completes `vnets.yaml` gets a fix-up commit with
-`files/generated/` from `.gitea/workflows/relay-agent-site-render.yaml`
-(`scripts/relay_agent_outer_filter.py render`), with the modules' lock files in the same commit. Nobody
-runs the renderer on a workstation. On a pull request from a fork that job pushes nothing and fails while
-the render is missing or stale; on `main` `.gitea/workflows/relay-agent-outer-filter.yaml` fails then.
+The render is CI's: on the pull request that completes `vnets.yaml`,
+`.gitea/workflows/relay-agent-site-render.yaml` runs `scripts/relay_agent_outer_filter.py render`. While the
+render is missing or stale the job fails and prints a patch with `files/generated/` and the modules' lock files,
+which whoever holds the branch applies
+([how](relay-agent-automation.md#what-is-generated-and-is-never-typed)). Nobody
+runs the renderer on a workstation. On `main` `.gitea/workflows/relay-agent-outer-filter.yaml` fails then.
 `scripts/relay_agent_outer_filter.py check` fails the pull request while the committed files and
 the inputs disagree, so a stale or hand-edited render cannot merge. The workflow has never run
 ([Open](#open), item 13).
@@ -890,9 +891,9 @@ Each of these is an assumption of the draft. The step that settles it is named.
     ([relay-agent-host-pull.md](relay-agent-host-pull.md), "What an SDN apply may change, and what it
     may not").
 13. **The render workflow has never run.** `.gitea/workflows/relay-agent-site-render.yaml`
-    renders the table and pushes it, with everything else that is generated, as one fix-up commit on the
-    pull request's branch. Unconfirmed on this forge: that the job token may push to the branch. The push
-    starts no other check: a person's next push, or closing and reopening the pull request, does.
+    renders the table on a pull request and prints it, with everything else that is generated, as one patch.
+    Unconfirmed on this forge: that the patch comes out of the job's log as it went in. The next run of the
+    job says so: it renders again and compares.
 14. **Closed: the counters are read.** That a refused attempt was refused by this table, and not by a route that was
     missing, is in the counters, and the Jobs read them before and after the network rows ([The watch](#the-watch)). The
     log lines in the journal of `ai-node3` are still read by nobody.

@@ -105,24 +105,27 @@ python3 scripts/relay_agent_site.py render    # write them
 python3 scripts/relay_agent_site.py show      # print the values and where each comes from
 ```
 
-Nobody has to run `render`. `.gitea/workflows/relay-agent-site-render.yaml` does, as **one** fix-up commit
-on the pull request's branch, so the copies are reviewed in the same diff as their source; a stale
-file on a pull request from a fork, on one that is held (`no-automerge`), or on `main`, fails it.
-**For a held one, whoever holds it takes the label off, pushes once, and sets the label again as soon as the
-job is green**: the job then writes every generated file, in one commit. Without the label the bots may merge
-it, so that is not left for later. `plan_commit` is the one value that
-cannot be in the commit it names, so after a merge that changes a module or `identity.yaml` the same
-workflow opens **one** pull request, from the branch `relay-agent/site-values`, that moves it.
+Nobody has to run `render`. On a pull request the job `relay-agent-site-render` of
+`.gitea/workflows/relay-agent-site-render.yaml` does. **When a generated file is stale the job ends red on purpose, and
+the patch is in its log:** one patch with all of them. Whoever holds the branch saves the log, applies the patch at the top of
+the branch, commits and pushes, so the copies are reviewed in the same diff as their source:
 
-The same job, in the same commit, writes the provider lock files of the modules, the outer-filter table
+```bash
+sed -nE 's/^[0-9-]+T[0-9:.]+Z //; /^----- BEGIN PATCH/,/^----- END PATCH/{//!p}' job.log | git apply --index
+```
+
+The job can only read, and pushes nothing. So no head changes under an approval, a held pull request keeps its label, and
+the checks start by themselves with that push. The patch also has the provider lock files of the modules, the outer-filter table
 with its hash (`scripts/relay_agent_outer_filter.py`; the packet-filter rules of each host before and after
 are in `ansible/roles/relay_agent_outer_filter/files/generated/rule-sets.md`, so the reviewer reads them in
 the pull request), and what follows from the pinned relay release (`scripts/relay_agent_guest_units.py`).
-It is one job because two jobs that push to one branch refuse each other. **A fix-up commit starts no other
-workflow**: a person's next push, or closing and reopening the pull request, starts the other checks on the
-new head. `scripts/gitea-owner-merge.sh ... --execute` does the second by itself, once, when such a commit is the
-head. The release public key comes in a pull request of its own
-(`.gitea/workflows/relay-agent-plan-review.yaml`).
+
+`plan_commit` is the one value that cannot be in the commit it names. So after a merge that changes a module or
+`identity.yaml` the second job of that workflow, `relay-agent-site-values`, opens **one** pull request that moves it, from the
+branch `relay-agent/site-values`. That job runs on `main` only and pushes to no other branch, and only what the generator writes
+goes into its commit. A stale file on `main` fails it. **A pull request that a workflow opens starts no other workflow**: closing and
+reopening it does. `scripts/gitea-owner-merge.sh ... --execute` does that by itself, once. The release public key comes
+in a pull request of its own (`.gitea/workflows/relay-agent-plan-review.yaml`).
 
 ## From scratch: the order
 
@@ -544,7 +547,7 @@ password and deleting the owner's own data stay the owner's.
 | --- | --- | --- | --- | --- | --- |
 | 1 | Record the VMID bands, the pools, the storage ids with the size cap, and the release tag pattern | Owner merges; operator proposes | A pull request to `identity.yaml` | field: `kubernetes/infra/relay-agent-identity/identity.yaml` `agent_band` | A decision. What this file says is what the bootstrap grants |
 | 2 | Record the VNet of each host and which host is applied | Owner merges; operator proposes | A pull request to `vnets.yaml`, with the subnet's row in the address registry | field: `kubernetes/infra/relay-agent-sdn/vnets.yaml` `apply` | A decision: an address range is allocated, and an SDN apply reloads networking on every host |
-| 3 | Record the image input: the digest of a relay release's guest artifact. CI verifies its signature and adds the release and its hashes | Owner merges; operator proposes | A pull request to the image inputs file | field: `ansible/relay-agent-vm-image-inputs.yml` `relay_artifact` | A decision: which code every agent runs |
+| 3 | Record the image input: the digest of a relay release's guest artifact. CI verifies its signature and prints the release and its hashes as a patch for the same pull request | Owner merges; operator proposes | A pull request to the image inputs file | field: `ansible/relay-agent-vm-image-inputs.yml` `relay_artifact` | A decision: which code every agent runs |
 | 4 | Record the site values that are recorded nowhere else: the cloud image and its hash, the VM profile | Owner merges; operator proposes | A pull request to `site.yaml` | field: `kubernetes/infra/relay-agent-identity/site.yaml` `file_name` | A decision |
 | 5 | Merge the pull request that records the hosts' public facts: the CA certificate of the Proxmox cluster and its link networks | Owner | Merge `relay-agent/host-facts`, after comparing the certificate's fingerprint with the one the bootstrap printed | field: `kubernetes/infra/relay-agent-identity/host-facts.yaml` `proxmox_ca_certificate` | It is the root of trust for every API call. Nobody copies it; accepting it is a decision |
 | 6 | Switch the host roles on, with the health inputs: the SDN guard on all three hosts (for the two others it is part of what the owner approves with the bootstrap: this act, and the run of `host` there in act 12; the one switch for them is `host_pull.other_hosts` in `identity.yaml`), the rest on `ai-node3` | Owner merges; operator proposes | A pull request to the hosts' `host_vars`, together with `apply: true` | field: `ansible/host_vars/ai-node3.yml` `relay_agent_host_outer_filter_state` | A decision to change a host's network |

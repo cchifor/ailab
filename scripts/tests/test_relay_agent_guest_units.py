@@ -750,7 +750,7 @@ class BuildWrapper(unittest.TestCase):
 @unittest.skipUnless(os.name == "posix" and shutil.which("git"), "needs git and a stand-in docker")
 class Workflow(Served):
     """The step of a pull request, which writes the block, and the step of main, which only compares. Run as they stand: the
-    registry on the loopback and a stand-in docker. (That everything written becomes one commit: test_relay_agent_ci_workflows.)"""
+    registry on the loopback and a stand-in docker. (That everything written comes as one patch: test_relay_agent_ci_workflows.)"""
 
     def setUp(self):
         super().setUp()

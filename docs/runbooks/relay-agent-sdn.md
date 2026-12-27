@@ -264,8 +264,8 @@ the constraint `~> 0.127`. The `relay-agent-sdn` workflow runs
 `tofu init -backend=false -lockfile=readonly` and `tofu validate`, and fails for a module without its lock
 file. That is intended: with no lock, CI would validate the attribute names against the newest
 provider the constraint admits, not the one the controller applies with. When a pull request changes a
-module, `.gitea/workflows/relay-agent-site-render.yaml` makes the lock file again and commits a difference
-to the pull request's branch.
+module, `.gitea/workflows/relay-agent-site-render.yaml` makes the lock file again and prints a difference as a
+patch for the pull request's branch.
 
 `tofu validate` is the proof of the `snat`, DHCP and isolation attribute names against the locked
 provider. The plan itself is made by the controller after the merge, with T-sdn. Read it, as
@@ -439,7 +439,7 @@ so everything under [If a timer fired](#if-a-timer-fired) applies.
 ## CI
 
 - `script-tests` runs `scripts/tests/test_relay_agent_sdn.py` on every pull request.
-- `relay-agent-site-render` writes each module's lock file to the pull request's branch.
+- `relay-agent-site-render` makes each module's lock file on a pull request, and prints a patch when one is missing or stale.
 - `relay-agent-sdn` runs `tofu fmt -check`, `tofu init -backend=false -lockfile=readonly`,
   `tofu validate` and the dead-man behaviour test, and the same three `tofu` commands plus
   `scripts/relay_agent_firewall.py check` for the sibling module `kubernetes/infra/relay-agent-firewall`

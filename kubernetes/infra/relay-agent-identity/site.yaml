@@ -21,8 +21,8 @@
 #   kubernetes/apps/relay-agent-jobs/probe-config.yaml    the site values of the Jobs, the copied settings, and the
 #                                                         configuration of relay's operator CLI
 #   kubernetes/apps/relay-agent-iac/{sdn,vm}/terraform-*.yaml   `apply_nodes`, and the hash of each committed spec
-# Nobody edits those by hand: `.gitea/workflows/relay-agent-site-render.yaml` renders them as a fix-up commit
-# on the pull request's branch, and fails on main when one is stale.
+# Nobody edits those by hand: `.gitea/workflows/relay-agent-site-render.yaml` renders them, fails on a pull request and on
+# main when one is stale, and prints the patch for the pull request's branch.
 #
 # NO VALUE MAY BE NULL: the generator refuses one (scripts/relay_agent_site.py). The one input of R0 that is still
 # open is not in this file: `relay_artifact` of ansible/relay-agent-vm-image-inputs.yml, the digest of a relay

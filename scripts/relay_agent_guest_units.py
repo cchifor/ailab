@@ -97,7 +97,7 @@ PROBE = "/opt/relay/guest/fleet-parity-probe.mjs"
 # The version of a harness program: npm would take a range or a tag as well, and an image is built from neither.
 EXACT = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
-BY_CI = ("CI writes this on the pull request that changes relay_artifact "
+BY_CI = ("CI renders this on the pull request that changes relay_artifact and prints the patch "
          "(.gitea/workflows/relay-agent-site-render.yaml): do not edit it by hand")
 
 # ---- where a release may put something, and what a guest does not come up without ----

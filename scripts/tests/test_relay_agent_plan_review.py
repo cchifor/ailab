@@ -431,6 +431,8 @@ class PlanReview(Case):
                 self.forge = FakeForge()
                 code, out = self.run_main(bad, key=KEY, facts=FACTS)
                 self.assertEqual(self.forge.open_branches(), [review.FACTS_BRANCH, review.KEY_BRANCH], out)
+                self.assertEqual([[row["name"] for row in pull["labels"]] for pull in self.forge.pulls.values()], [[review.HOLD]] * 2,
+                                 "later steps trust both, so a person merges them")
                 self.assertEqual(code, 1, "what waits for approval is still not known, and the run says so")
         # Both stay open and unchanged, and one that main has is closed, also while the report is missing.
         path = self.root / review.KEY_FILE

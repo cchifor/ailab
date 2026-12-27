@@ -1,15 +1,15 @@
 """The CI workflows that replace a hand step of the Relay agent VM automation (relay issue 1051):
 
   .gitea/workflows/relay-agent-offline-check.yaml          runs scripts/relay-agent-offline-check.sh, tofu required
-  .gitea/workflows/relay-agent-site-render.yaml            writes everything generated as one fix-up commit, and moves the pin
+  .gitea/workflows/relay-agent-site-render.yaml            prints one patch of everything generated, and on main moves the pin
   .gitea/workflows/relay-agent-plan-review.yaml            shows every waiting plan as a pull request
   .gitea/workflows/relay-agent-applier-upstream.yaml       verifies the applier's images and chart (ADR 0052, condition 9)
   .gitea/workflows/relay-agent-path-of-merges.yaml         runs every test after every merge of the path
 
 (relay-agent-host-release.yaml: scripts/tests/test_relay_agent_host_sign.py.) What is held: none reads a secret,
 plans, applies or holds a credential of the estate; none can pass by skipping; event data never reaches a script
-by interpolation; a render is pushed only to a branch of this repository, never forced, and fails anywhere else;
-nothing merges. Read from the files; the steps of the render job are also run, against a repository made here.
+by interpolation; no job that a pull request can start may write; nothing merges. Read from the files; the steps of the
+render's two jobs are also run, against a repository made here.
 """
 import ast
 import os
@@ -31,6 +31,9 @@ import relay_agent_path_of_merges as path_of_merges  # noqa: E402
 WORKFLOWS = ROOT / ".gitea/workflows"
 NAMES = ("relay-agent-offline-check", "relay-agent-site-render", "relay-agent-plan-review", "relay-agent-applier-upstream")
 PATH_OF_MERGES = "relay-agent-path-of-merges"
+# The one workflow with a job for each of its two events: the one of a pull request may only read.
+ONLY_ON = "${{{{ github.event_name == '{}' }}}}"
+BY_EVENT = {"relay-agent-site-render": ONLY_ON.format("pull_request"), "relay-agent-site-values": ONLY_ON.format("push")}
 
 
 def active(text):
@@ -62,10 +65,11 @@ class Workflows(unittest.TestCase):
         for name in (*NAMES, PATH_OF_MERGES):
             body = active(self.text[name])
             jobs = self.doc[name]["jobs"]
-            self.assertEqual(list(jobs), [name] if name != PATH_OF_MERGES else [f"{name}-{part}" for part in range(1, len(jobs) + 1)])
-            for job in jobs.values():
+            self.assertEqual(list(jobs), {PATH_OF_MERGES: [f"{name}-{part}" for part in range(1, len(jobs) + 1)],
+                                          "relay-agent-site-render": list(BY_EVENT)}.get(name, [name]))
+            for key, job in jobs.items():
                 self.assertIsInstance(job["timeout-minutes"], int)
-                self.assertNotIn("if", job)
+                self.assertEqual(job.get("if"), BY_EVENT.get(key))
                 for step in job["steps"]:
                     self.assertNotIn("if", step, step.get("name"))
                     self.assertNotIn("${{", step.get("run", ""), "event data never reaches a script by interpolation")
@@ -115,25 +119,40 @@ class Workflows(unittest.TestCase):
         for name in path_of_merges.NEIGHBOURS:
             self.assertIn(f"scripts/tests/{name}.py", paths)
 
-    def test_one_job_alone_pushes_to_the_branch_of_a_pull_request(self):
-        """Two jobs that push to one branch refuse each other, and a fix-up commit starts no other job."""
-        pushing = [path.name for path in sorted(WORKFLOWS.glob("relay-agent-*.yaml"))
-                   if re.search(r"git push .*HEAD_REF", active(path.read_text(encoding="utf-8")))]
-        self.assertEqual(pushing, ["relay-agent-site-render.yaml"])
-        # The merge of the owner knows such a commit by its author, and starts the checks that the push did not start.
-        name, address = forge.AUTHOR
-        self.assertIn(f'git config user.name "{name}"\n', self.text["relay-agent-site-render"])
-        self.assertIn(f'git config user.email "{address}"\n', self.text["relay-agent-site-render"])
-        self.assertIn(f'\nAUTOMATION = "{address}"\n', (ROOT / "scripts/gitea-owner-merge.sh").read_text(encoding="utf-8"))
+    def test_no_job_that_a_pull_request_can_start_may_write(self):
+        """Its label, its branch and its head can change while the job runs, so it changes nothing. Every workflow of this work; the
+        read right stays in the clones of the others, and the repository can be read by anybody anyway."""
+        reading = []
+        for path in (*sorted(WORKFLOWS.glob("relay-agent-*.y*ml")), WORKFLOWS / "manifests.yaml"):
+            doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+            events = set(doc.get("on", doc.get(True)))
+            self.assertLessEqual(events, {"pull_request", "push", "schedule", "workflow_dispatch"}, path.name)
+            for name, job in doc["jobs"].items():
+                if "pull_request" not in events or job.get("if") == ONLY_ON.format("push"):
+                    continue
+                with self.subTest(job=name):
+                    self.assertEqual(job.get("permissions", doc.get("permissions")), {"contents": "read"})
+                    self.assertNotRegex(yaml.safe_dump([doc.get("env"), job]), r"github\.token|GITHUB_TOKEN|GITEA_TOKEN|\bsecrets\b *[.\[)]")
+                    reading.append(name)
+        self.assertLessEqual({"relay-agent-site-render", "relay-agent-sdn", "relay-agent-guards", "manifests"}, set(reading))
+        # The render runs what the branch brings, for as long as it likes: its clone keeps no token at all.
+        doc = self.doc["relay-agent-site-render"]
+        self.assertEqual(doc["jobs"]["relay-agent-site-render"]["steps"][0]["with"],
+                         {"ref": "${{ github.event.pull_request.head.sha }}", "fetch-depth": 0, "persist-credentials": False})
+        self.assertEqual(set(doc["jobs"]["relay-agent-site-render"]["env"]), {"MODULES", "RELEASE_INPUTS"})
+        # Main's job has one branch, and only the forge tool pushes: it takes no other name than relay-agent/<name>. A run that is
+        # cut off between its push and its pull request leaves a branch that nobody knows of.
+        self.assertEqual(doc["jobs"]["relay-agent-site-values"]["env"]["BRANCH"], "relay-agent/site-values")
+        self.assertNotIn("git push", active(self.text["relay-agent-site-render"]))
+        self.assertEqual(doc["concurrency"]["cancel-in-progress"], ONLY_ON.format("pull_request"))
+        # The merge of the owner knows a commit of the forge tool by its author, and starts the checks that its push did not start.
+        self.assertIn(f'\nAUTOMATION = "{forge.AUTHOR[1]}"\n', (ROOT / "scripts/gitea-owner-merge.sh").read_text(encoding="utf-8"))
 
     @unittest.skipUnless(shutil.which("bash") and shutil.which("git") and os.name != "nt", "bash and git, not on Windows")
-    def test_everything_generated_becomes_one_fix_up_commit(self):
+    def test_everything_generated_comes_as_one_patch_that_applies(self):
         """Every step of the render job, one after the other, as the runner does it. `python3` and `tofu` are stand-ins: a
         render writes the file it writes in reality, once."""
         job = self.doc["relay-agent-site-render"]["jobs"]["relay-agent-site-render"]
-        self.assertEqual(job["steps"][0]["with"], {"ref": "${{ github.event.pull_request.head.sha || github.sha }}", "fetch-depth": 0})
-        self.assertEqual(job["env"]["HEAD_REPOSITORY"], "${{ github.event.pull_request.head.repo.full_name }}")
-        self.assertEqual(job["env"]["BASE_REPOSITORY"], "${{ github.repository }}")
         inputs, table = "ansible/relay-agent-vm-image-inputs.yml", "ansible/roles/relay_agent_outer_filter/files/generated/table.nft"
         values = "kubernetes/apps/relay-agent-iac/site/site-values.yaml"
         modules = job["env"]["MODULES"].split()
@@ -155,14 +174,11 @@ echo "tofu $*" >>"$CALLS"
 case "$*" in *" init -backend=false -input=false") echo lock >"${1#-chdir=}/.terraform.lock.hcl"; mkdir -p "${1#-chdir=}/.terraform" ;; esac
 """
         everything = {*locks, inputs, table, values}
-        # event, head repository, what the pull request changes -> (the job's end, what the one commit holds)
-        self.assertEqual(job["env"]["HELD"], "${{ contains(github.event.pull_request.labels.*.name, 'no-automerge') }}")
-        for event, head, change, wanted in (
-                ("pull_request", "o/r", [f"{modules[0]}/main.tf", inputs], (0, everything)),
-                ("pull_request", "o/r", ["inventory/hosts.yml"], (0, {table, values})),
-                ("pull_request", "fork/r", [f"{modules[0]}/main.tf", inputs], (1, None)),
-                ("push", "", [inputs], (1, None))):
-            with self.subTest(event=event, head=head, change=change), tempfile.TemporaryDirectory() as tmp:
+        page = (ROOT / "docs/runbooks/relay-agent-automation.md").read_text(encoding="utf-8")
+        (command,) = re.findall(r"(?m)^sed -nE .* job\.log \| git apply --index$", page)
+        # what the pull request changes -> what the patch holds
+        for change, wanted in (([f"{modules[0]}/main.tf", inputs], everything), (["inventory/hosts.yml"], {table, values})):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:
                 tmp = Path(tmp)
 
                 def git(*args, at="work"):
@@ -196,33 +212,42 @@ case "$*" in *" init -backend=false -input=false") echo lock >"${1#-chdir=}/.ter
                     (tmp / "bin" / name).chmod(0o755)
                 env = {**{key: value for key, value in job["env"].items() if "${{" not in str(value)},
                        "PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "HOME": str(tmp), "TMPDIR": str(tmp / "tmp"),
-                       "CALLS": str(tmp / "calls"), "RUNNER_TEMP": str(tmp), "EVENT_NAME": event, "FORGE_TOKEN": "CANARYtoken",
-                       "HEAD_REF": "topic" if event == "pull_request" else "", "HEAD_REPOSITORY": head, "BASE_REPOSITORY": "o/r",
-                       "HELD": "false", "API_URL": "https://forge.invalid/api/v1"}
+                       "CALLS": str(tmp / "calls"), "RUNNER_TEMP": str(tmp)}
+
+                def run(where):
+                    """All steps in the clone WHERE until one fails, as the runner does it: (its end, what it said)."""
+                    said = ""
+                    for step in job["steps"]:
+                        if "run" in step:
+                            done = subprocess.run(["bash", "-c", step["run"]], cwd=where, env=env, capture_output=True, text=True, timeout=60)
+                            said += done.stdout + done.stderr
+                            if done.returncode:
+                                return done.returncode, said
+                    return 0, said
+
                 where = subprocess.run(["bash", "-c", "command -v python3 tofu"], env=env, capture_output=True, text=True, timeout=30)
                 self.assertEqual(where.stdout.split(), [str(tmp / "bin/python3"), str(tmp / "bin/tofu")], "the stand-ins must be first")
-                before, code, said = git("rev-parse", "topic", at="origin"), 0, ""
-                for step in job["steps"]:
-                    if "run" in step and code == 0:
-                        done = subprocess.run(["bash", "-c", step["run"]], cwd=tmp / "work", env=env, capture_output=True, text=True, timeout=60)
-                        code, said = done.returncode, said + done.stdout + done.stderr
-                after = git("rev-parse", "topic", at="origin")
-                self.assertEqual(code, wanted[0], said)
-                if wanted[1] is None:
-                    self.assertEqual(after, before, "nothing is pushed")
-                else:
-                    self.assertEqual(git("rev-parse", "topic~1", at="origin"), before, "one commit, on top of the branch")
-                    self.assertEqual(set(git("diff", "--name-only", before, after, at="origin").split()), wanted[1])
+                before = git("for-each-ref", at="origin")
+                code, said = run(tmp / "work")
+                self.assertEqual((code, git("for-each-ref", at="origin")), (1, before), said)
                 calls = (tmp / "calls").read_text(encoding="utf-8")
-                self.assertEqual("tofu " in calls, wanted[1] == everything or head == "fork/r", calls)
-                if event == "push":
-                    self.assertNotIn("guest_units", calls)
-                    self.assertNotIn("outer_filter.py render", calls)
-                elif inputs in change:
+                self.assertEqual("tofu " in calls, wanted == everything, calls)
+                if inputs in change:
                     order = [calls.index(f"guest_units.py {verb}") for verb in ("fetch", "signature", "check", "render", "show")]
                     self.assertEqual(order, sorted(order), "the signature is judged before anything is written")
                     self.assertIn("-m unittest scripts.tests.test_relay_agent_vm_image", calls)
                 self.assertEqual(list((tmp / "tmp").iterdir()), [], "nothing of the release stays behind")
+                # What the page tells whoever holds the branch, with the log as the forge gives it: a time before each line.
+                git("clone", "-q", "-b", "topic", str(tmp / "origin"), "../held")
+                (tmp / "held/job.log").write_text("".join(f"2026-12-27T13:20:00.{number:07}Z {line}\n" for number, line in
+                                                          enumerate(said.splitlines())), encoding="utf-8")
+                done = subprocess.run(["bash", "-c", command], cwd=tmp / "held", env=env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual(set(git("diff", "--cached", "--name-only", at="held").split()), wanted)
+                git("commit", "-q", "-m", "everything generated", at="held")
+                code, said = run(tmp / "held")
+                self.assertEqual(code, 0, said)
+                self.assertIn("Every generated file is current.\n", said)
 
     def test_every_source_and_every_generated_file_starts_the_site_render(self):
         import fnmatch
@@ -240,14 +265,22 @@ case "$*" in *" init -backend=false -input=false") echo lock >"${1#-chdir=}/.ter
                     guest_units.SIGNER, *guest_units.PUBLIC_KEYS, "scripts/relay_agent_outer_filter.py",
                     "ansible/roles/relay_agent_outer_filter/files/generated/rule-sets.md"):
             self.assertTrue(any(fnmatch.fnmatch(rel, pattern) for pattern in paths), rel)
+        # What main's job may push is what the generator says it writes.
+        done = subprocess.run([sys.executable, "-B", str(ROOT / "scripts/relay_agent_site.py"), "files"], capture_output=True, text=True, timeout=60)
+        self.assertEqual((done.returncode, done.stdout.split()), (0, list(site.GENERATED)), done.stderr)
+        # The forge cuts a line of a log at 64 KiB, and a patch that is cut does not apply.
+        for path in (*(ROOT / rel for rel in (*site.GENERATED, guest_units.INPUTS)),
+                     *(ROOT / "ansible/roles/relay_agent_outer_filter/files/generated").iterdir()):
+            self.assertLess(max(map(len, path.read_bytes().splitlines()), default=0), 60 * 1024, path.name)
 
     def test_the_two_that_open_pull_requests_can_do_no_more_than_that(self):
-        for name in ("relay-agent-site-render", "relay-agent-plan-review"):
-            self.assertEqual(self.doc[name]["permissions"], {"contents": "write", "pull-requests": "write"})
+        for name, job in (("relay-agent-site-render", "relay-agent-site-values"), ("relay-agent-plan-review", "relay-agent-plan-review")):
+            job = self.doc[name]["jobs"][job]
+            self.assertEqual(job.get("permissions", self.doc[name]["permissions"]), {"contents": "write", "pull-requests": "write"})
             body = active(self.text[name])
             for word in ("--force", "+HEAD", "git merge", "/merge", "refs/heads/main\"", "set -x"):
                 self.assertNotIn(word, body, f"{name}: {word}")
-            step = self.doc[name]["jobs"][name]["steps"][-1]
+            step = job["steps"][-1]
             self.assertEqual(step["env"], {"FORGE_TOKEN": "${{ github.token }}"}, "the job's own token")
             for line in step["run"].splitlines():
                 if "$FORGE_TOKEN" in line:
@@ -284,7 +317,7 @@ case "$*" in *" init -backend=false -input=false") echo lock >"${1#-chdir=}/.ter
         self.assertEqual(by_tag, [])
 
     def test_the_same_opentofu_comes_from_the_same_action_everywhere(self):
-        """What relay-agent-site-render.yaml writes is validated in relay-agent-sdn.yaml. The first names the action by commit
+        """What relay-agent-site-render.yaml renders is validated in relay-agent-sdn.yaml. The first names the action by commit
         (above), so all do."""
         found = {}
         for path in sorted(WORKFLOWS.glob("relay-agent-*.y*ml")):
@@ -307,44 +340,43 @@ case "$*" in *" init -backend=false -input=false") echo lock >"${1#-chdir=}/.ter
     def test_whoever_proposes_has_the_whole_history(self):
         """`still_stands` (scripts/relay_agent_forge.py) asks for the merge base of the proposal and main. A shallow clone does
         not have it, and the proposal then gets a new head, without checks and reviews, after each move of main."""
-        proposing = [path for path in sorted(WORKFLOWS.glob("relay-agent-*.yaml"))
-                     if (yaml.safe_load(path.read_text(encoding="utf-8")).get("permissions") or {}).get("pull-requests") == "write"]
-        self.assertLessEqual({f"{name}.yaml" for name in ("relay-agent-site-render", "relay-agent-plan-review")}, {p.name for p in proposing})
-        for path in proposing:
-            for job in yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"].values():
-                self.assertEqual([step["with"].get("fetch-depth") for step in job["steps"] if "actions/checkout" in step.get("uses", "")],
-                                 [0], path.name)
+        proposing = {}
+        for path in sorted(WORKFLOWS.glob("relay-agent-*.yaml")):
+            doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+            proposing |= {name: job for name, job in doc["jobs"].items()
+                          if (job.get("permissions", doc.get("permissions")) or {}).get("pull-requests") == "write"}
+        self.assertLessEqual({"relay-agent-site-values", "relay-agent-plan-review"}, set(proposing))
+        for name, job in proposing.items():
+            self.assertEqual([step["with"].get("fetch-depth") for step in job["steps"] if "actions/checkout" in step.get("uses", "")],
+                             [0], name)
 
     @unittest.skipUnless(shutil.which("bash") and shutil.which("git") and os.name != "nt", "bash and git, not on Windows")
-    def test_the_site_render_step(self):
-        """The step itself. `python3` is a stand-in that answers for the generator, the checks and the forge tool."""
-        name = "relay-agent-site-render"
-        script = self.doc[name]["jobs"][name]["steps"][-1]["run"]
+    def test_the_last_step_of_the_render_and_the_step_of_main(self):
+        """The steps themselves. `python3` is a stand-in that answers for the generator, the checks and the forge tool."""
+        jobs = self.doc["relay-agent-site-render"]["jobs"]
         stub = """#!/bin/sh
 echo "$*" >>"$CALLS"
 case "$2 $3" in " "*) exit 0 ;; esac
 case "$1 $2" in
   "scripts/relay_agent_site.py check") if [ -e "$TMPDIR/rendered" ]; then exit 0; fi; exit "$WANT_SITE" ;;
-  "scripts/relay_agent_site.py render") : >"$TMPDIR/rendered"; [ -z "$STALE" ] || echo new >generated ;;
+  "scripts/relay_agent_site.py render") : >"$TMPDIR/rendered"; [ -z "$STALE" ] || echo new >generated
+    [ "$STALE" != another ] || echo new >reviewed ;;
+  "scripts/relay_agent_site.py files") [ "$STALE" != unnamed ] || exit 1; echo generated ;;
   "scripts/relay_agent_approval.py check") exit "$WANT_APPROVAL" ;;
   "scripts/relay_agent_forge.py propose" | "scripts/relay_agent_forge.py withdraw") cat >"$TMPDIR/token" ;;
 esac
 """
-        # event, head repository, pin or file stale, `check` before the render, `approval check`, held -> exit, what happens
-        for event, head, stale, site, approval, held, code, wanted in (
-                ("push", "", "", 0, 0, "false", 0, "withdraw"), ("push", "", "1", 0, 0, "false", 0, "propose"),
-                ("push", "", "1", 1, 0, "false", 1, "propose"),
+        render, main = "relay-agent-site-render", "relay-agent-site-values"
+        # job, pin or file stale, `check` before the render, `approval check` -> exit, what happens
+        for job, stale, site, approval, code, wanted in (
+                (main, "", 0, 0, 0, "withdraw"), (main, "1", 0, 0, 0, "propose"), (main, "1", 1, 0, 1, "propose"),
                 # A standing approval holds the pin: a pull request that would move it is open since before, and is closed.
-                ("push", "", "1", 0, 1, "false", 0, "withdraw"), ("push", "", "1", 1, 1, "false", 1, "withdraw"),
-                ("pull_request", "o/r", "", 0, 0, "false", 0, None), ("pull_request", "o/r", "1", 1, 0, "false", 0, "pushed"),
-                ("pull_request", "o/r", "1", 1, 1, "false", 1, None), ("pull_request", "fork/r", "1", 1, 0, "false", 1, None),
-                ("pull_request", "o/r", "", 1, 0, "false", 1, None),
-                # A held pull request keeps its head: current it passes, stale it fails. An empty value counts as held.
-                ("pull_request", "o/r", "", 0, 0, "true", 0, None), ("pull_request", "o/r", "1", 1, 0, "true", 1, None),
-                ("pull_request", "o/r", "1", 1, 0, "", 1, None)):
-            with self.subTest(event=event, head=head, stale=stale, site=site, approval=approval, held=held), \
-                    tempfile.TemporaryDirectory() as tmp:
-                tmp = Path(tmp)
+                (main, "1", 0, 1, 0, "withdraw"), (main, "1", 1, 1, 1, "withdraw"),
+                # Another file changed, or the generator does not name its own: nothing leaves the job.
+                (main, "another", 0, 0, 1, None), (main, "unnamed", 0, 0, 1, None),
+                (render, "", 0, 0, 0, None), (render, "", 1, 0, 1, None), (render, "1", 1, 0, 1, "patch"), (render, "1", 1, 1, 1, None)):
+            with self.subTest(job=job, stale=stale, site=site, approval=approval), tempfile.TemporaryDirectory() as tmp:
+                tmp, script = Path(tmp), jobs[job]["steps"][-1]["run"]
 
                 def git(*args, at="work"):
                     done = subprocess.run(["git", "-C", str(tmp / at), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
@@ -356,7 +388,8 @@ esac
                     (tmp / directory).mkdir()
                 git("init", "-q", "--bare", at="origin")
                 git("init", "-q", "-b", "main")
-                (tmp / "work/generated").write_text("old\n", encoding="ascii")
+                for file in ("generated", "reviewed"):
+                    (tmp / "work" / file).write_text("old\n", encoding="ascii")
                 git("add", "-A")
                 git("commit", "-q", "-m", "x")
                 git("remote", "add", "origin", str(tmp / "origin"))
@@ -364,10 +397,11 @@ esac
                 (tmp / "bin/python3").write_text(stub, encoding="ascii")
                 (tmp / "bin/python3").chmod(0o755)
                 env = {"PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "HOME": str(tmp), "TMPDIR": str(tmp), "CALLS": str(tmp / "calls"),
-                       "WANT_SITE": str(site), "WANT_APPROVAL": str(approval), "STALE": stale, "EVENT_NAME": event,
-                       "HEAD_REF": "topic" if event == "pull_request" else "", "HEAD_REPOSITORY": head, "BASE_REPOSITORY": "o/r",
-                       "HELD": held, "API_URL": "https://forge.invalid/api/v1", "BRANCH": "relay-agent/site-values", "RUNNER_TEMP": str(tmp),
-                       "FORGE_TOKEN": "CANARYtoken"}
+                       "WANT_SITE": str(site), "WANT_APPROVAL": str(approval), "STALE": stale, "RUNNER_TEMP": str(tmp)}
+                if job == main:  # the other one gets none of it, and `set -u` would say so
+                    env |= {"REPOSITORY": "o/r", "API_URL": "https://forge.invalid/api/v1", "BRANCH": "relay-agent/site-values",
+                            "FORGE_TOKEN": "CANARYtoken"}
+                before = git("for-each-ref", at="origin")
                 where = subprocess.run(["bash", "-c", "command -v python3"], env=env, capture_output=True, text=True, timeout=30)
                 self.assertEqual(where.stdout.strip(), str(tmp / "bin/python3"), "the stand-in must be first on PATH")
                 done = subprocess.run(["bash", "-c", script], cwd=tmp / "work", env=env, capture_output=True, text=True, timeout=60)
@@ -376,18 +410,15 @@ esac
                 self.assertNotIn("CANARYtoken", calls + done.stdout + done.stderr, "never an argument, never printed")
                 for verb in ("propose", "withdraw"):
                     self.assertEqual(f"relay_agent_forge.py {verb}" in calls, wanted == verb, calls)
-                moved = git("rev-parse", "topic", at="origin") != git("rev-parse", "main", at="origin")
-                self.assertEqual(moved, wanted == "pushed")
+                self.assertEqual(git("for-each-ref", at="origin"), before, "the steps push nothing themselves")
                 if wanted == "propose":
                     self.assertRegex(calls, r"propose .* generated\n", "exactly the changed file")
                     self.assertEqual((tmp / "token").read_text(encoding="ascii"), "CANARYtoken\n")
-                # The way for a held one goes through this job: commands by hand leave out what the steps before this one write.
-                way = ["takes the label off and pushes once", "The label goes on again as soon as this job is green"]
-                self.assertEqual([words for words in way if words in done.stdout], way if stale and held != "false" else [], done.stdout)
-                self.assertNotIn(".py render", done.stdout)
-        page = " ".join((ROOT / "docs/runbooks/relay-agent-automation.md").read_text(encoding="utf-8").split())
-        self.assertIn("a stale file on a pull request from a fork, on one that is held (`no-automerge`), or on `main`, fails it. "
-                      "**For a held one, whoever holds it takes the label off, pushes once, and sets the label again", page)
+                for line in ("----- BEGIN PATCH -----", "----- END PATCH -----", "+new"):
+                    self.assertEqual(done.stdout.splitlines().count(line), wanted == "patch", done.stdout)
+                others = {"another": "nothing is pushed: reviewed\n", "unnamed": "nothing is pushed: generated\n"}.get(stale)
+                self.assertEqual("changed what the generator does not write" in done.stdout, others is not None, done.stdout)
+                self.assertIn(others or "", done.stdout)
 
     def test_what_is_skipped_without_kustomize_runs_in_a_required_check(self):
         """script-tests and the path of merges have none, and a skip is green there. `manifests` runs each of these tests with the image
@@ -435,7 +466,7 @@ esac
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         code, _ = module.check()
-        self.assertEqual(code, 0, "run python3 scripts/relay_agent_outer_filter.py render (CI does, as a fix-up commit)")
+        self.assertEqual(code, 0, "run python3 scripts/relay_agent_outer_filter.py render (CI does, and prints the patch)")
 
 
 if __name__ == "__main__":
