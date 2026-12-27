@@ -239,7 +239,7 @@ SECOND_PIN = ("kubernetes/apps/relay-agent-iac/source/kustomization.yaml",)
 OURS = re.compile(
     r"tofu-controller-proof|noop-proof|serviceaccounts?:tofu-controller\b|kubernetes/apps/tofu-controller"
     # its first namespace inside a longer text: an option of a command, a comparison, a line of YAML or JSON, a name in DNS
-    r"|(?:-n|--namespace)[\s=,'\"]*tofu-controller(?![\w-])|(?i:namespace)['\"]?\s*(?:[=!]=|:)\s*['\"]?tofu-controller(?![\w-])"
+    r"|(?:-n|--namespace)[\s=,'\"]*tofu-controller(?![\w-])|(?i:namespace)['\"]?\s*(?:[=!]?=|:)\s*['\"]?tofu-controller(?![\w-])"
     r"|(?i:namespace)\s+in\s*\[[^]]*['\"]tofu-controller['\"]|\.tofu-controller\.svc")
 #: ... but for one list, which protects them: the rule over Flux units names the three that come before the verified source, so
 #: that only a commit changes one of them, and only to its own tree (kubernetes/apps/relay-agent-guards, `ours` and `verified`).
@@ -468,6 +468,8 @@ def document_problems(name, raw):
                 if not (at.startswith((".data.", ".stringData.", ".sops.")) if kind == "Secret"
                         else name.startswith("ansible/secrets/") and not kind):
                     problem("an encrypted value outside the data of a Secret")
+        elif isinstance(value, list) and any(a in ("-n", "--namespace") and b == NS for a, b in zip(value, value[1:])):
+            problem("%r names the applier from outside its units" % NS)  # an option and its value, one item each
         elif isinstance(value, dict) and not name.startswith(CLUSTER + "flux-system/") and rewrites(name, value):
             for why in rewrites(name, value):
                 problem(why)
@@ -1772,11 +1774,16 @@ class OneDocument(unittest.TestCase):
         for text in ("kubectl -n tofu-controller get secrets", "kubectl --namespace=tofu-controller get secrets", "kubectl --namespace 'tofu-controller' get a",
                      "object.metadata.namespace == 'tofu-controller'", "request.namespace != 'tofu-controller'",
                      "object.metadata.namespace in ['a', 'tofu-controller']", "metadata: { namespace: tofu-controller }", '{"targetNamespace": "tofu-controller"}',
+                     "NAMESPACE=tofu-controller", 'f(namespace="tofu-controller")', "get secrets --field-selector metadata.namespace=tofu-controller",
                      "http://tofu-controller.tofu-controller.svc:8080", "a.tofu-controller.svc.cluster.local"):
             with self.subTest(text):
                 self.assertIn("names the applier", self.problems("a: %s" % json.dumps(text), name))
                 self.assertEqual(len(raw_problems(SECOND[-1], text.encode())), 1)
         self.assertEqual(len(raw_problems(SECOND[-1], b'kubectl(["--namespace", "tofu-controller", "get", "secrets"])')), 1)
+        for text, reason in (("args: [-n, tofu-controller, get, secrets]", "args: 'tofu-controller' names the applier"), ("args:\n- get\n- --namespace\n- "
+                             "tofu-controller", "names the applier"), ("args: [-n, relay-agent-vm-controller, get, tofu-controller]", "^$")):
+            with self.subTest(text):
+                self.assertRegex(self.problems(text, name), reason)
         for text in ("kubectl -n relay-agent-vm-controller get deployment tofu-controller", "--namespace=tofu-controller-of-another", "namespace: relay-agent-vm",
                      "object.metadata.namespace == 'relay-agent-vm-controller' && object.metadata.name == 'tofu-controller'",
                      "object.metadata.namespace in ['a'] && object.metadata.name in ['tofu-controller']",

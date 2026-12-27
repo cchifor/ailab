@@ -123,7 +123,8 @@ the pull request), and what follows from the pinned relay release (`scripts/rela
 `plan_commit` is the one value that cannot be in the commit it names. So after a merge that changes a module or
 `identity.yaml` the second job of that workflow, `relay-agent-site-values`, opens **one** pull request that moves it, from the
 branch `relay-agent/site-values`. It carries the label `no-automerge`, which the review bots never merge, and the operator merges it
-with the label on. If the label cannot be set, the pull request is closed and the run ends red; another run of that job opens it again.
+with the label on. When the forge refuses a step that is needed to bring it up to date, any but the status of the commit, the job closes
+the pull request and ends red; a rerun of that job opens it again.
 The job runs on `main` only and pushes to no other branch, and only what the generator writes
 goes into its commit. A stale file on `main` fails it. **A pull request that a workflow opens starts no other workflow**: closing and
 reopening it does. `scripts/gitea-owner-merge.sh ... --execute` does that by itself, once. The release public key comes

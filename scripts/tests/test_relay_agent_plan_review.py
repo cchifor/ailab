@@ -1294,6 +1294,32 @@ class ForgeHelper(Case):
                 code, pulls, out = propose("four")
                 self.assertEqual((code, pulls), (1, []), out)
                 self.assertIn(said, out)
+        # One that has its label needs none: it stays as it is when the labels cannot be read, and is brought up to date.
+        self.forge = FakeForge()
+        self.assertEqual(propose("five")[:2], (0, [[review.HOLD]]))
+        head = self.git("ls-remote", "origin", f"refs/heads/{branch}")
+        self.forge.calls, self.forge.refuse = [], lambda method, path, body: "/labels" in path
+        code, pulls, out = propose("five")
+        self.assertEqual((code, pulls, list(self.forge.pulls)), (0, [[review.HOLD]], [1]), out)
+        self.assertEqual(self.git("ls-remote", "origin", f"refs/heads/{branch}"), head)
+        code, pulls, out = propose("six")
+        self.assertEqual((code, pulls, list(self.forge.pulls)), (0, [[review.HOLD]], [1]), out)
+        self.assertEqual([path for _, path in self.forge.calls if "/labels" in path], [])
+        # A step that is needed closes it, and another run opens it again.
+        self.forge.refuse = lambda method, path, body: method == "PATCH" and "title" in body
+        code, pulls, out = propose("seven")
+        self.assertEqual((code, pulls), (1, []), out)
+        self.forge.refuse = lambda method, path, body: False
+        code, pulls, out = propose("seven")
+        self.assertEqual((code, pulls), (0, [[review.HOLD]]), out)
+
+        def after(method, path):  # somebody takes the label off when the open ones were read for the first time
+            if path.startswith("/pulls?") and path.endswith("&page=2"):
+                self.forge.pulls[2]["labels"], self.forge.after = [], lambda method, path: None
+
+        self.forge.after = after
+        code, pulls, out = propose("eight")
+        self.assertEqual((code, pulls), (0, [[review.HOLD]]), out)
         self.forge = FakeForge()
         self.forge.deaf = True
         code, pulls, out = propose("five")
