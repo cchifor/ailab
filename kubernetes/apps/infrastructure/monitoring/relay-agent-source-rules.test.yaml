@@ -1,0 +1,262 @@
+# `promtool test rules` fixtures for relay-agent-source-rules.yaml. Run by scripts/rules-lint.sh on every PR.
+# `rule_files` is the extracted spec name (rules-lint.sh hands promtool each PrometheusRule's `spec:` body under the
+# manifest's basename). The series are what kube-state-metrics makes of the two Flux objects; one sample per 30 s.
+rule_files:
+  - relay-agent-source-rules.yaml
+
+evaluation_interval: 30s
+
+# The first four cases are the estate before the applier is switched on: nobody may be paged then.
+tests:
+  - interval: 30s
+    name: no series at all (nothing of the applier is there, or kube-state-metrics restarts)
+    input_series: []
+    alert_rule_test:
+      - { eval_time: 0m, alertname: RelayAgentSourceUnverified, exp_alerts: [] }
+      - { eval_time: 0m, alertname: RelayAgentSourceNotReady, exp_alerts: [] }
+      - { eval_time: 0m, alertname: RelayAgentSourceNotChecked, exp_alerts: [] }
+      - { eval_time: 3h, alertname: RelayAgentSourceUnverified, exp_alerts: [] }
+      - { eval_time: 3h, alertname: RelayAgentSourceNotReady, exp_alerts: [] }
+      - { eval_time: 3h, alertname: RelayAgentSourceNotChecked, exp_alerts: [] }
+
+  - interval: 30s
+    name: the source, its unit and the guards' unit are there and suspended, none was ever reconciled
+    input_series:
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-source", suspended="true"}'
+        values: "1x400"
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-guards", suspended="true"}'
+        values: "1x400"
+      - series: 'gotk_resource_info{customresource_kind="GitRepository", exported_namespace="flux-system", name="relay-agent-verified", suspended="true"}'
+        values: "1x400"
+    alert_rule_test:
+      - { eval_time: 0m, alertname: RelayAgentSourceUnverified, exp_alerts: [] }
+      - { eval_time: 0m, alertname: RelayAgentSourceNotReady, exp_alerts: [] }
+      - { eval_time: 0m, alertname: RelayAgentSourceNotChecked, exp_alerts: [] }
+      - { eval_time: 3h, alertname: RelayAgentSourceUnverified, exp_alerts: [] }
+      - { eval_time: 3h, alertname: RelayAgentSourceNotReady, exp_alerts: [] }
+      - { eval_time: 3h, alertname: RelayAgentSourceNotChecked, exp_alerts: [] }
+
+  - interval: 30s
+    name: before the source and its unit are in the cluster, beside another source that is broken
+    input_series:
+      - series: 'gotk_resource_info{customresource_kind="GitRepository", exported_namespace="flux-system", name="platform", ready="False"}'
+        values: "1x300"
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="apps", ready="False", suspended="false"}'
+        values: "1x300"
+    alert_rule_test:
+      - { eval_time: 2h, alertname: RelayAgentSourceUnverified, exp_alerts: [] }
+      - { eval_time: 2h, alertname: RelayAgentSourceNotReady, exp_alerts: [] }
+      - { eval_time: 2h, alertname: RelayAgentSourceNotChecked, exp_alerts: [] }
+
+  - interval: 30s
+    name: switched off as it ships, beside another source that is broken and has no check
+    input_series:
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-source", suspended="true"}'
+        values: "1x300"
+      - series: 'gotk_resource_info{customresource_kind="GitRepository", exported_namespace="flux-system", name="platform", ready="False"}'
+        values: "1x300"
+    alert_rule_test:
+      - { eval_time: 2h, alertname: RelayAgentSourceUnverified, exp_alerts: [] }
+      - { eval_time: 2h, alertname: RelayAgentSourceNotReady, exp_alerts: [] }
+      - { eval_time: 2h, alertname: RelayAgentSourceNotChecked, exp_alerts: [] }
+
+  - interval: 30s
+    name: signed merges, one after another
+    input_series:
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-source", suspended="false", ready="True"}'
+        values: "1x300"
+      - series: 'gotk_resource_info{customresource_kind="GitRepository", exported_namespace="flux-system", name="relay-agent-verified", suspended="false", ready="True", verified="True", revision="main@sha1:a"}'
+        values: "1x150 stale"
+      - series: 'gotk_resource_info{customresource_kind="GitRepository", exported_namespace="flux-system", name="relay-agent-verified", suspended="false", ready="True", verified="True", revision="main@sha1:b"}'
+        values: "_x150 1x150"
+    alert_rule_test:
+      - { eval_time: 2h, alertname: RelayAgentSourceUnverified, exp_alerts: [] }
+      - { eval_time: 2h, alertname: RelayAgentSourceNotReady, exp_alerts: [] }
+      - { eval_time: 2h, alertname: RelayAgentSourceNotChecked, exp_alerts: [] }
+
+  - interval: 30s
+    name: one commit without the signature, replaced by a signed merge after a minute
+    input_series:
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-source", suspended="false", ready="True"}'
+        values: "1x120"
+      - series: 'gotk_resource_info{customresource_kind="GitRepository", exported_namespace="flux-system", name="relay-agent-verified", suspended="false", ready="True", verified="True", revision="main@sha1:a"}'
+        values: "1x19 stale"
+      - series: 'gotk_resource_info{customresource_kind="GitRepository", exported_namespace="flux-system", name="relay-agent-verified", suspended="false", ready="False", verified="False", revision="main@sha1:a"}'
+        values: "_x20 1x1 stale"
+      - series: 'gotk_resource_info{customresource_kind="GitRepository", exported_namespace="flux-system", name="relay-agent-verified", suspended="false", ready="True", verified="True", revision="main@sha1:c"}'
+        values: "_x22 1x90"
+    alert_rule_test:
+      - { eval_time: 9m, alertname: RelayAgentSourceUnverified, exp_alerts: [] }
+      - eval_time: 10m
+        alertname: RelayAgentSourceUnverified
+        exp_alerts: &unverified
+          - exp_labels: { severity: critical, name: relay-agent-verified }
+            exp_annotations:
+              summary: "Tell the operator now, also at night: the code mirror had a commit that our forge did not sign, or the key to check it is missing. If none of us made it, it is urgent. The Relay agent VMs take no change meanwhile."
+              description: "source-controller refused main of the public mirror for the Relay agent VM applier: a commit had no good signature of the forge's key, or the Secret with the key is missing. The applier stays at the last verified commit until the next good one. Look first which commit it was and why: the condition SourceVerified of GitRepository flux-system/relay-agent-verified says it, or the log of source-controller when the commit is gone already. Then compare main of the forge with main of the mirror: a commit that the forge never had was written to the mirror by somebody else. Runbook: docs/runbooks/relay-agent-applier.md \"When the source stops\"."
+      - { eval_time: 20m, alertname: RelayAgentSourceUnverified, exp_alerts: *unverified }
+      - { eval_time: 30m, alertname: RelayAgentSourceUnverified, exp_alerts: [] }
+      - { eval_time: 50m, alertname: RelayAgentSourceNotReady, exp_alerts: [] }
+
+  - interval: 30s
+    name: the mirror cannot be reached, and the guards are refused
+    input_series:
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-source", suspended="false", ready="True"}'
+        values: "1x300"
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-guards", suspended="false", ready="False"}'
+        values: "1x300"
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-iac-sdn", suspended="false", ready="False"}'
+        values: "1x300"
+      - series: 'gotk_resource_info{customresource_kind="GitRepository", exported_namespace="flux-system", name="relay-agent-verified", suspended="false", ready="False", verified="True", revision="main@sha1:a"}'
+        values: "1x300"
+    alert_rule_test:
+      - { eval_time: 59m30s, alertname: RelayAgentSourceNotReady, exp_alerts: [] }
+      - eval_time: 1h
+        alertname: RelayAgentSourceNotReady
+        exp_alerts:
+          - &source_not_ready
+            exp_labels: { severity: warning, customresource_kind: GitRepository, name: relay-agent-verified }
+            exp_annotations:
+              summary: "GitRepository relay-agent-verified is not Ready, or suspended, for an hour"
+              description: "GitRepository flux-system/relay-agent-verified belongs to the verified source of the Relay agent VM applier and has not been Ready, or was suspended, for 1h. The applier stays at the last commit it has. A mirror that cannot be reached, an object that an admission rule refuses, or a source that somebody suspended looks like this; its Ready condition or its spec.suspend says which. Runbook: docs/runbooks/relay-agent-applier.md \"When the source stops\"."
+          - exp_labels: { severity: warning, customresource_kind: Kustomization, name: relay-agent-guards }
+            exp_annotations:
+              summary: "Kustomization relay-agent-guards is not Ready, or suspended, for an hour"
+              description: "Kustomization flux-system/relay-agent-guards belongs to the verified source of the Relay agent VM applier and has not been Ready, or was suspended, for 1h. The applier stays at the last commit it has. A mirror that cannot be reached, an object that an admission rule refuses, or a source that somebody suspended looks like this; its Ready condition or its spec.suspend says which. Runbook: docs/runbooks/relay-agent-applier.md \"When the source stops\"."
+      - { eval_time: 90m, alertname: RelayAgentSourceUnverified, exp_alerts: [] }
+
+  # The old source goes on Ready and verified, so only its unit says that the change never arrived.
+  - interval: 30s
+    name: a change of the source is refused, so its unit is not Ready
+    input_series:
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-source", suspended="false", ready="False"}'
+        values: "1x300"
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-guards", suspended="false", ready="True"}'
+        values: "1x300"
+      - series: 'gotk_resource_info{customresource_kind="GitRepository", exported_namespace="flux-system", name="relay-agent-verified", suspended="false", ready="True", verified="True", revision="main@sha1:a"}'
+        values: "1x300"
+    alert_rule_test:
+      - { eval_time: 59m30s, alertname: RelayAgentSourceNotReady, exp_alerts: [] }
+      - eval_time: 1h
+        alertname: RelayAgentSourceNotReady
+        exp_alerts:
+          - exp_labels: { severity: warning, customresource_kind: Kustomization, name: relay-agent-source }
+            exp_annotations:
+              summary: "Kustomization relay-agent-source is not Ready, or suspended, for an hour"
+              description: "Kustomization flux-system/relay-agent-source belongs to the verified source of the Relay agent VM applier and has not been Ready, or was suspended, for 1h. The applier stays at the last commit it has. A mirror that cannot be reached, an object that an admission rule refuses, or a source that somebody suspended looks like this; its Ready condition or its spec.suspend says which. Runbook: docs/runbooks/relay-agent-applier.md \"When the source stops\"."
+
+  - interval: 30s
+    name: the source is suspended while its unit is on, and keeps the conditions it had
+    input_series:
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-source", suspended="false", ready="True"}'
+        values: "1x300"
+      - series: 'gotk_resource_info{customresource_kind="GitRepository", exported_namespace="flux-system", name="relay-agent-verified", suspended="true", ready="True", verified="True", revision="main@sha1:a"}'
+        values: "1x300"
+    alert_rule_test:
+      - { eval_time: 59m30s, alertname: RelayAgentSourceNotReady, exp_alerts: [] }
+      - { eval_time: 1h, alertname: RelayAgentSourceNotReady, exp_alerts: [*source_not_ready] }
+      - { eval_time: 90m, alertname: RelayAgentSourceUnverified, exp_alerts: [] }
+      - { eval_time: 90m, alertname: RelayAgentSourceNotChecked, exp_alerts: [] }
+
+  - interval: 30s
+    name: the source has no check any more
+    input_series:
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-source", suspended="false", ready="True"}'
+        values: "1x120"
+      - series: 'gotk_resource_info{customresource_kind="GitRepository", exported_namespace="flux-system", name="relay-agent-verified", suspended="false", ready="True", revision="main@sha1:a"}'
+        values: "1x120"
+    alert_rule_test:
+      - { eval_time: 29m30s, alertname: RelayAgentSourceNotChecked, exp_alerts: [] }
+      - eval_time: 30m
+        alertname: RelayAgentSourceNotChecked
+        exp_alerts: &not_checked
+          - exp_labels: { severity: warning, name: relay-agent-source }
+            exp_annotations:
+              summary: "No hurry, and nothing to do at night. By day, tell the operator: the check on the code for the Relay agent VMs has said nothing for 30 minutes. Until it does again, this check has nothing to report."
+              description: "The unit relay-agent-source is on, and for 30m no series of GitRepository flux-system/relay-agent-verified says whether its commit is verified: the object is gone, it has no check, or kube-state-metrics lost the label `verified`. Read the object first: if it is gone, the Ready condition of the unit says why; if it has no spec.verify, revert the merge that took it out; if both are there, look for the label in kube-prometheus-stack.yaml and in the metric itself. Runbook: docs/runbooks/relay-agent-applier.md \"When the source stops\"."
+
+  # The alerts are about one source by name. Another one with a check of its own neither raises them nor quiets them.
+  - interval: 30s
+    name: another source is refused, and this one is verified
+    input_series:
+      - series: 'gotk_resource_info{customresource_kind="GitRepository", exported_namespace="flux-system", name="platform", suspended="false", ready="False", verified="False", revision="main@sha1:p"}'
+        values: "1x300"
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-source", suspended="false", ready="True"}'
+        values: "1x300"
+      - series: 'gotk_resource_info{customresource_kind="GitRepository", exported_namespace="flux-system", name="relay-agent-verified", suspended="false", ready="True", verified="True", revision="main@sha1:a"}'
+        values: "1x300"
+    alert_rule_test:
+      - { eval_time: 0m, alertname: RelayAgentSourceUnverified, exp_alerts: [] }
+      - { eval_time: 2h, alertname: RelayAgentSourceUnverified, exp_alerts: [] }
+      - { eval_time: 2h, alertname: RelayAgentSourceNotReady, exp_alerts: [] }
+      - { eval_time: 2h, alertname: RelayAgentSourceNotChecked, exp_alerts: [] }
+
+  - interval: 30s
+    name: another source is verified, and this one has no check any more
+    input_series:
+      - series: 'gotk_resource_info{customresource_kind="GitRepository", exported_namespace="flux-system", name="platform", suspended="false", ready="True", verified="True", revision="main@sha1:p"}'
+        values: "1x120"
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-source", suspended="false", ready="True"}'
+        values: "1x120"
+      - series: 'gotk_resource_info{customresource_kind="GitRepository", exported_namespace="flux-system", name="relay-agent-verified", suspended="false", ready="True", revision="main@sha1:a"}'
+        values: "1x120"
+    alert_rule_test:
+      - { eval_time: 30m, alertname: RelayAgentSourceUnverified, exp_alerts: [] }
+      - { eval_time: 30m, alertname: RelayAgentSourceNotChecked, exp_alerts: *not_checked }
+
+  # The hour after the source is switched on, at 10m. The limits count from there: 30m is 40m here, and 1h is 1h10m.
+  - interval: 30s
+    name: switched on, the source has no status at first, and then its first commit is verified
+    input_series:
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-guards", suspended="true"}'
+        values: "1x200"
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-source", suspended="true"}'
+        values: "1x19 stale"
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-source", suspended="false"}'
+        values: "_x20 1x1 stale"
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-source", suspended="false", ready="Unknown"}'
+        values: "_x22 1x3 stale"
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-source", suspended="false", ready="True", revision="main@sha1:a"}'
+        values: "_x26 1x174"
+      - series: 'gotk_resource_info{customresource_kind="GitRepository", exported_namespace="flux-system", name="relay-agent-verified"}'
+        values: "_x21 1 stale"
+      - series: 'gotk_resource_info{customresource_kind="GitRepository", exported_namespace="flux-system", name="relay-agent-verified", ready="Unknown"}'
+        values: "_x22 1 stale"
+      - series: 'gotk_resource_info{customresource_kind="GitRepository", exported_namespace="flux-system", name="relay-agent-verified", ready="True", verified="True", revision="main@sha1:a"}'
+        values: "_x23 1x177"
+    alert_rule_test:
+      - { eval_time: 10m30s, alertname: RelayAgentSourceUnverified, exp_alerts: [] }
+      - { eval_time: 11m, alertname: RelayAgentSourceUnverified, exp_alerts: [] }
+      - { eval_time: 40m, alertname: RelayAgentSourceUnverified, exp_alerts: [] }
+      - { eval_time: 1h10m, alertname: RelayAgentSourceUnverified, exp_alerts: [] }
+      - { eval_time: 10m, alertname: RelayAgentSourceNotReady, exp_alerts: [] }
+      - { eval_time: 40m, alertname: RelayAgentSourceNotReady, exp_alerts: [] }
+      - { eval_time: 1h10m, alertname: RelayAgentSourceNotReady, exp_alerts: [] }
+      - { eval_time: 10m, alertname: RelayAgentSourceNotChecked, exp_alerts: [] }
+      - { eval_time: 40m, alertname: RelayAgentSourceNotChecked, exp_alerts: [] }
+      - { eval_time: 1h10m, alertname: RelayAgentSourceNotChecked, exp_alerts: [] }
+
+  # Not expected on that day: Flux writes the key before the source. If the key is missing all the same, it rings at once and on
+  # purpose, because a refusal has no `for`. It ends 15 minutes after the last one.
+  - interval: 30s
+    name: switched on, and the source is read once before its key is there
+    input_series:
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-source", suspended="true"}'
+        values: "1x19 stale"
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-source", suspended="false", ready="Unknown"}'
+        values: "_x20 1x4 stale"
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-source", suspended="false", ready="True", revision="main@sha1:a"}'
+        values: "_x25 1x175"
+      - series: 'gotk_resource_info{customresource_kind="GitRepository", exported_namespace="flux-system", name="relay-agent-verified", ready="False", verified="False"}'
+        values: "_x21 1 stale"
+      - series: 'gotk_resource_info{customresource_kind="GitRepository", exported_namespace="flux-system", name="relay-agent-verified", ready="True", verified="True", revision="main@sha1:a"}'
+        values: "_x22 1x178"
+    alert_rule_test:
+      - { eval_time: 10m, alertname: RelayAgentSourceUnverified, exp_alerts: [] }
+      - { eval_time: 10m30s, alertname: RelayAgentSourceUnverified, exp_alerts: *unverified }
+      - { eval_time: 25m, alertname: RelayAgentSourceUnverified, exp_alerts: *unverified }
+      - { eval_time: 26m, alertname: RelayAgentSourceUnverified, exp_alerts: [] }
+      - { eval_time: 1h10m, alertname: RelayAgentSourceUnverified, exp_alerts: [] }
+      - { eval_time: 1h10m, alertname: RelayAgentSourceNotReady, exp_alerts: [] }
+      - { eval_time: 40m, alertname: RelayAgentSourceNotChecked, exp_alerts: [] }
+      - { eval_time: 1h10m, alertname: RelayAgentSourceNotChecked, exp_alerts: [] }

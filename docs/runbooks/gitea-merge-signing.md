@@ -44,6 +44,16 @@ branch was kept, or whether the commit is the newest one. One key serves the who
 Who may approve and merge into a branch is the rule of that branch, and a reader that needs more than "it comes from this forge"
 checks it itself. The limits of these rules are recorded with the owner and the operator.
 
+## Before anything pins this key
+
+The forge can sign before these two are settled, because nothing reads the signature yet. The first reader comes after them. Each
+is a condition of the step that it names: that step does not begin until the answer is recorded with the owner and the operator.
+
+| Condition of | To be settled before it |
+| --- | --- |
+| **The step that pins the public half** (ADR 0052, condition 8) | What the reader needs besides a good signature. The signature says that this forge wrote the commit, for an approved pull request into a protected branch. It does not say that the commit is on `main` of `cchifor/ailab`. Either the forge's own rules make sure of that, or the reader checks it |
+| **The step that completes the reviewers' list** (ADR 0052, condition 6) | Which paths belong to this key. The five lines name the files of the key and its settings. What the cluster runs is put together from more files than these. Each of those that has a say in the settings joins the list, or a recorded decision says why not |
+
 ## The key
 
 OpenPGP, Ed25519, for signatures only, no subkey, no expiry (an expired key makes every merge on the forge fail).
@@ -132,6 +142,7 @@ git ls-remote https://github.com/cchifor/ailab.git refs/heads/main
 | What you see | What it is |
 | --- | --- |
 | HelmRelease `gitea` says `ValuesError` | The key is not made yet. The next section |
+| The same, and the Job's log says `merge key <number> stays` | The Secret has the annotations of a key, but no `fingerprint` in its data: it was edited by hand, or restored in part. The Job looks at the number only, so waiting does not help. Raise `KEY_NUMBER` above that number: "Another key" |
 | `merge key: NOT READY` in the init container's log | The forge runs, and its merges are unsigned. The line above it says why |
 | `verified` is `false` with `gpg.error.not_signed_commit` | That commit was a push, a merge without a counted approval, a fast-forward, or it is older than the key |
 
@@ -161,7 +172,7 @@ migration, so its steps 2 and 4 (database, volumes) are left out:
 
 ### The public half, for a reader
 
-The forge serves it to anybody with a login, exactly as a file wants it:
+First "Before anything pins this key", above. The forge serves the public half to anybody with a login, exactly as a file wants it:
 
 ```bash
 bash scripts/gitea-api.sh GET /repos/cchifor/ailab/signing-key.gpg | sed 1d > <file>

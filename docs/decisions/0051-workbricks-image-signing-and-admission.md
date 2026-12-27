@@ -266,16 +266,13 @@ gate: the cell unit takes none.
 
     On `clusters/ai` only `envoy-gateway-crds-upstream` and `workbricks-c1` apply as a ServiceAccount of
     their own. The label check stops an accident only: any of these sources can write the label.
-  - **Whoever can change a Flux object.** Headlamp's ServiceAccount may `patch` every Kustomization,
-    HelmRelease and source (ClusterRole `headlamp-flux-safeops`, `apps/headlamp/rbac-flux.yaml`, ADR 0015),
-    so anyone past its Cloudflare Access can point a Kustomization or a GitRepository anywhere, or clear
-    a serviceAccountName. Flux aggregates its write verbs into the built-in `admin` and `edit` roles
+  - **Whoever can change a Flux object.** Headlamp's ServiceAccount is not one of them: it only reads
+    (ADR 0015, since 2026-12-26). Flux aggregates its write verbs into the built-in `admin` and `edit` roles
     (ClusterRole `flux-edit-flux-system`, `gotk-components.yaml`), and kustomize-controller runs without
     `--default-service-account`. So a subject bound to `cluster-admin`, `admin` or `edit`, in any
     namespace, is a trust root too: a Kustomization it creates there without a serviceAccountName
-    applies as kustomize-controller. In this repository that is ClusterRoleBinding `dsh-k8s-admin`
-    (`cluster-admin` for ServiceAccount `dsh/dsh-k8s-admin`, `apps/dsh/k8s-admin.yaml`), besides Flux's
-    own controllers. The test inventories the RBAC in this repository's manifests only: what a
+    applies as kustomize-controller. In this repository that is nobody besides Flux's own controllers
+    (dsh's binding is gone, ADR 0025). The test inventories the RBAC in this repository's manifests only: what a
     HelmRelease's chart renders, and what the trees of other repositories bind, are not in it.
   - **CloudNativePG's operator: its image tag and its ServiceAccount** (decision 3's amendment). The policies admit
     `bootstrap-controller` with the exact string on `cnpgImages` in what

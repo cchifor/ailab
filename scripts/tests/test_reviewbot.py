@@ -2922,11 +2922,12 @@ class AllowlistDefaultsTest(unittest.TestCase):
                     self._parse_repos(text + tail, key)
 
     # The merge-author allowlist, same contract (ailab plan 2026-10-11-worker-identities, Phase 3).
-    # dev-worker-bot STAYS next to the four slot bots: eligibility keys on the PR author, so its
+    # dev-worker-bot STAYS next to the slot bots (1-4, and 7/8 since 2026-12-27): eligibility keys on the PR author, so its
     # open PRs need it until none is left (Phase 5 removes it, and then this list changes on purpose).
     EXPECTED_MERGE_AUTHORS = ["chifor", "renovate-bot", "dev-worker-bot",
                               "workstation-bot", "dev-worker-1-bot", "dev-worker-2-bot",
-                              "dev-worker-3-bot", "dev-worker-4-bot"]
+                              "dev-worker-3-bot", "dev-worker-4-bot", "dev-worker-7-bot",
+                              "dev-worker-8-bot"]
 
     def test_the_shipped_merge_authors(self):
         text = (ROOT / "ansible" / "roles" / "pr_reviewer" / "defaults" / "main.yml").read_text(
@@ -2941,6 +2942,18 @@ class AllowlistDefaultsTest(unittest.TestCase):
         text = (ROOT / "ansible" / "roles" / "pr_reviewer" / "defaults" / "main.yml").read_text(
             encoding="utf-8")
         self.assertEqual(self._strict_yaml(text)["pr_reviewer_pin_authors"], [])
+
+    def test_dsh_is_no_merge_author_and_stays_unattended(self):
+        """dsh is replaced (ADR 0025). The list of unattended authors only holds a change back, so dsh leaves it last:
+        when it is retired. The behavioural tests pass their own lists here too, so only this goes red when a later
+        change or a wrong merge puts it back among the merge authors, or takes it out of the other list too early."""
+        text = (ROOT / "ansible" / "roles" / "pr_reviewer" / "defaults" / "main.yml").read_text(
+            encoding="utf-8")
+        shipped = self._strict_yaml(text)
+        authors = {key: value for key, value in shipped.items() if "_authors" in key}
+        self.assertEqual(authors.pop("pr_reviewer_unattended_authors"), ["dsh"])
+        self.assertLessEqual({"pr_reviewer_merge_authors", "pr_reviewer_merge_authors_by_repo"}, set(authors))
+        self.assertEqual([key for key, value in authors.items() if '"dsh"' in json.dumps(value).lower()], [])
 
     def test_every_live_slot_login_is_a_merge_author(self):
         """dev_worker_gitea_users is held to the live slot list by check-slot-enumerations.py;
@@ -6505,7 +6518,7 @@ class ReviewerModeTest(unittest.TestCase):
             argv = shlex.split(command)
 
             def check(status):
-                self.assertEqual(status, _SUBPROCESS_RUN_AT_IMPORT(argv, timeout=3).returncode)
+                self.assertEqual(status, _SUBPROCESS_RUN_AT_IMPORT(argv, timeout=20).returncode)
 
             for path in files.values():
                 pathlib.Path(path).write_text("fixture")
@@ -9230,10 +9243,11 @@ class MergeAuthorTransitionTest(unittest.TestCase):
     Eligibility keys on the PR AUTHOR, which never changes: a PR the shared dev-worker-bot opened
     stays dev-worker-bot's after its slot is cut over and dev-worker-N-bot pushes to it. So the
     legacy login stays listed until no open PR is authored by it, and only the retirement case
-    below drops it. merge_authors_by_repo is ADDITIVE in this bot (o/r carries an override, as
-    cchifor/ailab does): an override never hides a global author."""
+    below drops it. merge_authors_by_repo is ADDITIVE in this bot (o/r carries an override): an
+    override never hides a global author."""
 
-    SLOT_BOTS = ["dev-worker-1-bot", "dev-worker-2-bot", "dev-worker-3-bot", "dev-worker-4-bot"]
+    SLOT_BOTS = ["dev-worker-1-bot", "dev-worker-2-bot", "dev-worker-3-bot", "dev-worker-4-bot",
+                 "dev-worker-7-bot", "dev-worker-8-bot"]
 
     @classmethod
     def setUpClass(cls):

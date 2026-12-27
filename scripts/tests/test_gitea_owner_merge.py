@@ -51,6 +51,13 @@ GATE = "CI / ci-gate (pull_request)"
 RELAY_CTX = "Verify / verify (pull_request)"  # scripts/owner-ops/required-contexts-relay.txt
 PUBLISH = "Publish Relay release / release (pull_request)"  # scripts/owner-ops/release-contexts-relay.txt
 RELEASE = "release/v0.26"
+# scripts/owner-ops/required-contexts-ailab.txt: three named checks, and a pattern over every pull-request check
+REQUIRED_AILAB = [
+    "manifests / kustomize build + kubeconform (pull_request)",
+    "rules-lint / promtool check rules (pull_request)",
+    "script-tests / script unit tests (pull_request)",
+    "* (pull_request)",
+]
 RUN_URL = "/cchifor/platform/actions/runs/71276/jobs/471671"
 # the W8 fleet-pin hold (scripts/fleet_pin_hold.py): states, and a PR that moves one worker pin
 ARMED = {"record": "ailab#2191", "state": "armed", "frozen_main": None, "fleet_pin_pr": None, "allow": []}
@@ -587,9 +594,10 @@ class GiteaOwnerMergeTest(unittest.TestCase):
         d = os.path.join(REPO, "scripts", "owner-ops")
         # workbricks: GET /branches/main on 2026-11-27 (enable_status_check, one required context).
         # home: the rule scripts/owner-ops/reviewer-onboard-check.ops applies (2026-12-20).
+        # ailab: the rule scripts/owner-ops/ailab-main-merge-rule.ops applies (owner decision 2026-12-26).
         # relay: GET /branches/main and /branches/release/v0.26 on 2026-12-21 (the same one context; the file covers both).
         # release-contexts-relay: the release workflow's context as relay#1010's head reported it on 2026-12-21.
-        expected = {"required-contexts-platform": REQUIRED_PLATFORM, "required-contexts-ailab": [],
+        expected = {"required-contexts-platform": REQUIRED_PLATFORM, "required-contexts-ailab": REQUIRED_AILAB,
                     "required-contexts-workbricks": ["CI / verify (pull_request)"],
                     "required-contexts-home": ["CI / check (pull_request)"], "required-contexts-relay": [RELAY_CTX],
                     "release-contexts-relay": [PUBLISH]}
@@ -1154,9 +1162,41 @@ class GiteaOwnerMergeTest(unittest.TestCase):
         self.assertEqual(r.returncode, 6, r.stdout + r.stderr)
         self.assert_nothing_but_reads()
 
+    @staticmethod
+    def ailab_statuses(**overrides):
+        """A green cchifor/ailab head: the three checks every pull request runs. OVERRIDES: workflow name -> state, or
+        None for a check that never reported."""
+        states = {c: "success" for c in REQUIRED_AILAB[:3]}
+        for c in states:
+            states[c] = overrides.pop(c.split(" / ")[0].replace("-", "_"), states[c])
+        states.update({f"{w.replace('_', '-')} / {w.replace('_', '-')} (pull_request)": s for w, s in overrides.items()})
+        return [status(c, s, 100 + i) for i, (c, s) in enumerate(states.items()) if s is not None]
+
+    def test_ailab_needs_its_three_checks_and_every_other_pull_request_check_green(self):
+        rule = {"name": "main", "protected": True, "enable_status_check": True,
+                "status_check_contexts": list(REQUIRED_AILAB)}
+        for label, statuses, code in (
+                ("green", self.ailab_statuses(), 0),
+                ("a path-filtered check that ran and passed", self.ailab_statuses(runner_scripts="success"), 0),
+                ("a path-filtered check that Gitea reports as skipped", self.ailab_statuses(runner_scripts="skipped"), 0),
+                ("a path-filtered check still running", self.ailab_statuses(runner_scripts="pending"), 6),
+                ("a path-filtered check that failed", self.ailab_statuses(runner_scripts="failure"), 3),
+                ("a named check that never reported", self.ailab_statuses(script_tests=None), 6),
+                ("a named check that failed", self.ailab_statuses(manifests="failure"), 3),
+                # a pull request that a job opened: Gitea starts no workflow for it, and the job's own status is no substitute
+                ("only the status a job posted about itself",
+                 [status("relay-agent-automation / checks run before this commit was proposed", "success", 100)], 6)):
+            with self.subTest(label):
+                self.fresh()
+                self.scenario(repo="ailab", branch=rule, statuses=[statuses])
+                r = self.run_script("ailab", "7", HEAD, execute=False)
+                self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+                self.assertIn("protection: main requires 4 context(s), all in the contexts file", r.stdout)
+                self.assert_nothing_but_reads()
+
     def test_hold_is_not_read_for_other_repositories(self):
         self.scenario(repo="ailab", branch={"name": "main", "enable_status_check": False},
-                      holds=[ACTIVE])
+                      statuses=[self.ailab_statuses()], holds=[ACTIVE])
         r = self.run_script("ailab", "7", HEAD, execute=False)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.hold_reads(), [])
@@ -1289,12 +1329,13 @@ class GiteaOwnerMergeTest(unittest.TestCase):
 
     def test_main_base_is_unchanged(self):
         # a PR into main needs no prepare/ head ref and no release context
-        for repo, contexts in (("relay", (RELAY_CTX,)), ("ailab", ())):
+        for repo, contexts, statuses in (("relay", (RELAY_CTX,), [status(RELAY_CTX, "success", 101)]),
+                                         ("ailab", (), self.ailab_statuses())):
             self.fresh()
             self.relay_scenario(repo=repo, base="main", main_contexts=contexts,
                                 pr={"number": 7, "state": "open", "merged": False, "draft": False, "title": "feat: x",
                                     "head": {"sha": HEAD, "ref": "feat/x"}, "base": {"ref": "main"}},
-                                statuses=[[status(RELAY_CTX, "success", 101)]])
+                                statuses=[statuses])
             r = self.run_script(repo, "7", HEAD, execute=False)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertIn("(base main)", r.stdout)

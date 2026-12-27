@@ -3125,13 +3125,18 @@ def main(argv=None):
     sys.unraisablehook = swallowed
     try:
         return COMMANDS[args.command](load_config(args.config, args.command))
+    # Each block below first ignores the timer's signal: the end of the pod is handled there, also when what came to it is a failure
+    # of the clean-up. Behind the block, before the timer is stopped, the signal would raise the end again where nothing takes it.
     except Refusal as refusal:
+        signal.signal(signal.SIGALRM, signal.SIG_IGN)
         emit("refused", code=refusal.code, **refusal.detail)
         return 2
     except Failure as failure:
+        signal.signal(signal.SIGALRM, signal.SIG_IGN)
         emit("failed", code=failure.code, **failure.detail)
         return 1
     except Terminated as ended:
+        signal.signal(signal.SIGALRM, signal.SIG_IGN)
         emit("failed", code=ended.code)
         return 1
     finally:

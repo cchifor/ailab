@@ -105,7 +105,8 @@ done
 [ -n "$PY" ] || stop 2 "no working python3 or python"
 py() { "$PY" "$@" | tr -d '\r'; } # Windows Python ends lines with CRLF
 
-# Bounded: a stalled API server or exec stream ends at the deadline (exit 124, or 137 after the -k grace).
+# Bounded: a stalled API server or exec stream ends at the deadline (exit 124, or 137 after the -k grace; 143 from BusyBox,
+# whose timeout ends with the status of the program that it stopped).
 # coreutils timeout signals the child's whole process group, and the child does not inherit the trap's ignored
 # TERM (timeout installs its own handler before it forks), so this holds inside the revocation trap too.
 KUBE_TIMEOUT=${OWNER_OP_KUBECTL_TIMEOUT:-60}
@@ -609,7 +610,7 @@ TOKEN=$(kube -n gitea exec "$GITEA_POD" -c gitea -- gitea admin user generate-ac
   --token-name "$NAME" --scopes "$SCOPES" --raw 2>/dev/null)
 rc=$?
 TOKEN=${TOKEN//[$'\r\n']/}
-if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ] || [ "$rc" -eq 143 ]; then
   [[ "$TOKEN" =~ ^[0-9a-f]{40}$ ]] || TOKEN="" # a value that did arrive whole still gets the 401 probe
   MINT_UNCERTAIN=1
   stop 4 "owner token $NAME: the mint timed out after ${KUBE_TIMEOUT}s; whether it was created is unknown"

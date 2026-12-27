@@ -1,0 +1,27 @@
+# The differences between this directory's move.sh and checks.py and those of apps/specpulse-move, each one on purpose.
+# All but two of move.sh are the mark that a hosted database carries (application issue #168): the site opens none
+# without it, and the private site's database has none. One is the wait for a session of the site's server, which the
+# hosted service does not hold between its looks; one is the old file that `db open` is told, beside which the product
+# makes the directory of a moved workspace, which the private site has no use for. They stay for good. A fix that is needed inside one window changes one copy, and
+# the same pull request lists it here, a line for each changed place, or test_specpulse_hosted_move.py fails and prints it:
+#
+#   <file> <sha256 of the lines that differ> <why, and when the other copy follows>
+#
+# A line that fits no difference fails too. When the other copy has followed, the line goes.
+move.sh 1d873fa41c78e33e72cf4d50b5c3a6a58d2ac849f4e186f28e739782c713bac9 TENANT is given to the script
+move.sh e921f97a8662a320e9c4adf0baa67622521fbbef43bc9783618c8ee00d1e9575 TENANT is given to the checks
+move.sh 101cb8df88f031b4f4226a52dfa7ae5205fb7d96b775460371dac0309a1c15e7 the owner's commands name the workspace
+move.sh 3be04b178527fd346443ddb3ba4cbff232f094e1bc85111f1ec6fbb1cd60ee97 an empty database has no mark to compare
+move.sh 5b84a32920827ecd156c6023050ad3c29a521e020fbbcaa8a7eefe47dd251b5e the step of the mark is reset with the others
+move.sh a0167ffa1faa38536fdcd80aef15a85bd1f3dd6790f919b3fed96bf4d99e1a6e the schema is made before the mark
+move.sh d1e3bd83213ff9eb92ce81b4c2e4c366a357a01d024b82ce6f3cca434fd2228d the step `tenant`
+move.sh ffdf74c6d17f9b4602be6226931c3e4384f560c5e5972417fef2374374f5c09b the step `tenant` in its place
+move.sh c5b744a7b223f0a5e77827ff5d298be292ed6fc19e8dab7eeb258ec5b8138f42 the form of TENANT is asked before anything
+move.sh 6cc241446b8e78af1ed21e029223f29bde2f8f9e5336de3a3088fc601291a643 `db open` is told the old file: with a workspace's mark the product opens no loaded database without it
+move.sh 8f3780369c6dd04fd043fde62a9531efdce7c80f55cca7250d4a77412dcd7280 `compare` does not wait for a session of the site's server: the hosted service holds none
+checks.py 054fa88ea38955ff8b73458a0b7ff936ca66d020e876a558267e00f7e99b682f the command `mark`, in the text or the list
+checks.py 0538133e15f247224f8eba915dc46f63e7cf02e30d888b7aa5eacacbdcce5d32 the command `mark`, in the text or the list
+checks.py 443e4d4edb89841acad3b0d033951fcf1a2c816250547da226871bdd7a9587ce the command `mark`
+checks.py 8e55ac7c7f39102bd9ee55cbfff2a18e5c777b1f8e6b77f7a617fa487b51562b the pages are read as the site names the database
+checks.py d7bef004ebe8082e995af1441a858c4dcee0e6291955b37e2c60779388fb6cb7 the command `mark`, in the text or the list
+checks.py bc7ab2708e8b33139c15f7d5e686a8983ee8bf4ef486bac3fc3f007604442e61 the command `mark`, in the text or the list

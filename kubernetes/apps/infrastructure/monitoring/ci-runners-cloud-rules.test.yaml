@@ -1,7 +1,7 @@
 # `promtool test rules` fixtures for ci-runners-cloud-rules.yaml (run by scripts/rules-lint.sh).
 #
 # The point of every case here is the HOST GATE: each alert must fire when the runner is sick and its
-# cloudlab host is up, stay silent when the whole host is off (the nightly state), and stay silent
+# cloudlab host is up, stay silent when the whole host is off (a planned OFF), and stay silent
 # when there is no target series at all (the Endpoints ship empty until the VMs exist).
 # `rule_files` is the extracted spec name, per rules-lint.sh.
 rule_files:
@@ -41,9 +41,9 @@ tests:
                 node_exporter on cloud-ci-1 (192.168.0.32:9100) has been unscrapeable for
                 >10m while its cloudlab host cloud1 answers. The runner VM did not come
                 up after the host booted (onboot), or crashed. Check `qm status <vmid>` on the host and
-                the org runners API. A powered-off cluster does NOT fire this — that is the nightly state.
+                the org runners API. A powered-off cluster does NOT fire this: that is a planned OFF (cloud-power, when Auto OFF is enabled, or on request).
 
-  # ---------------------------------------- the nightly state: host AND runner down -> silent
+  # ---------------------------------------- a planned OFF: host AND runner down -> silent
   - interval: 1m
     name: a powered-off cloud host takes its runner down without firing
     input_series:
@@ -201,7 +201,7 @@ tests:
                 written its beacon or the node_exporter textfile collector is off. Check
                 `systemctl status gitea-runner-cleanup.timer` and --collector.textfile.directory.
 
-  # ---------------------------------------- CloudlabAsleep: off for the night, then the 15m wake window
+  # ---------------------------------------- CloudlabAsleep: a planned OFF, then the 15m wake window
   # up: minutes 0-19 on, 20-60 off, 61+ on. Boot time: a day before t=0, then 3660s (minute 61).
   - interval: 1m
     name: CloudlabAsleep fires while every host is off and for 15m after boot, then clears
@@ -565,3 +565,27 @@ tests:
       - eval_time: 70m
         alertname: CloudCIRunnerLeakedBuildxBuilders
         exp_alerts: []
+  - interval: 1m
+    name: a host under the 30 GiB floor for 30 minutes fires; one peak under it, or a host above it, does not
+    input_series:
+      - series: 'node_memory_MemAvailable_bytes{job="cloud-node", instance="192.168.0.21:9100", nodename="cloud2"}'
+        values: "26843545600+0x60"
+      - series: 'node_memory_MemAvailable_bytes{job="cloud-node", instance="192.168.0.20:9100", nodename="cloud1"}'
+        values: "42949672960+0x60"
+      - series: 'node_memory_MemAvailable_bytes{job="cloud-node", instance="192.168.0.22:9100", nodename="cloud3"}'
+        values: "42949672960+0x9 21474836480 42949672960+0x50"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: CloudHostMemoryUnderFloor
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: CloudHostMemoryUnderFloor
+        exp_alerts:
+          - exp_labels:
+              job: cloud-node
+              instance: 192.168.0.21:9100
+              nodename: cloud2
+              severity: warning
+            exp_annotations:
+              summary: cloudlab host cloud2 has 25GiB available, under the 30 GiB floor
+              description: 'cloud2 has stayed under 30 GiB MemAvailable for 30 minutes, the floor ADR 0032 sets for a host that carries cloud-ci runners. Look for a guest running above its declared size (a memory change pending until its next start: `qm pending <vmid>` on the host), a new guest, or the serving load on cloud1. Restart the guest with the pending change in a job gap, or take a runner out (`started = false` in cloudlab runner_nodes) until the host is back above it.'

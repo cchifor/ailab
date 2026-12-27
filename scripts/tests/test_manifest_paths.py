@@ -164,11 +164,20 @@ EXPECTED_LOCAL_PATHS = frozenset(
         # 2026-12-14 - hosted SpecPulse, phase 2: the install Job (after identity) and the app (after install).
         "./kubernetes/apps/specpulse-hosted/install",
         "./kubernetes/apps/specpulse-hosted/app",
+        # 2026-12-26 - the one-shot Jobs that move the hosted workspace to PostgreSQL (application issue #168;
+        # docs/runbooks/specpulse-hosted-postgresql-cutover.md). Removed when the move is tidied up.
+        "./kubernetes/apps/specpulse-hosted-move",
         # 2026-12-25 - the nightly dump of its identity database, out of the identity layer so that nothing waits for
         # it. Added deliberately.
         "./kubernetes/apps/specpulse-hosted/identity-dump",
-        # 2026-12-26 - one Job that deletes its old restore points, all but the newest two. It goes when it has run.
-        "./kubernetes/apps/specpulse-hosted/prune",
+        # 2026-12-25 - the PostgreSQL server for its workspace data, with its nightly dump: a layer of its own, which
+        # nothing waits for. Added deliberately.
+        "./kubernetes/apps/specpulse-hosted/data",
+        # 2026-12-25 - the one-shot Jobs that move specpulse.chifor.me from SQLite to PostgreSQL (application issue
+        # #168; docs/runbooks/specpulse-postgresql-cutover.md), after `apps`. Removed when the move is tidied up.
+        # Added deliberately.
+        "./kubernetes/apps/specpulse-move",
+        "./kubernetes/apps/specpulse-move/recovery",
     }
 )
 

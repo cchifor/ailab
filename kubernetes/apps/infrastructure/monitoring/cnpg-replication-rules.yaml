@@ -102,13 +102,27 @@ spec:
         # Whole-cluster impact view: the primary has no streaming peer at all. Guarded TWICE — on
         # in_recovery==0 so it evaluates only on the primary, and on the cluster actually having more
         # than one instance, so a deliberately single-instance cluster never trips it.
+        #
+        # The instances are counted per CLUSTER, not per namespace (2026-12-27). The first form counted
+        # `by (namespace)`, which is the same thing only while a namespace holds one cluster. It paged
+        # for sp-data-pg from the day that server was made: one instance by design, in the namespace
+        # of sp-identity-pg, whose two instances made the count 3. Its test had fed sp-data-pg alone,
+        # so it passed. No series here carries the cluster's name, so it is cut from the pod's, which
+        # CNPG always writes as <cluster>-<serial>; `max without` takes the helper label off again, so
+        # the alert has the labels it always had.
         - alert: CNPGClusterHasNoStreamingReplica
           expr: |
-            (
-              cnpg_pg_replication_streaming_replicas == 0
-              and on (namespace, pod) cnpg_pg_replication_in_recovery == 0
+            max without (cnpg_cluster) (
+              (
+                label_replace(cnpg_pg_replication_streaming_replicas == 0, "cnpg_cluster", "$1", "pod", "(.+)-[0-9]+")
+                and on (namespace, pod) cnpg_pg_replication_in_recovery == 0
+              )
+              and on (namespace, cnpg_cluster) (
+                count by (namespace, cnpg_cluster) (
+                  label_replace(cnpg_pg_replication_in_recovery, "cnpg_cluster", "$1", "pod", "(.+)-[0-9]+")
+                ) > 1
+              )
             )
-            and on (namespace) (count by (namespace) (cnpg_pg_replication_in_recovery) > 1)
           for: 30m
           labels:
             severity: critical
@@ -131,8 +145,8 @@ spec:
       rules:
         - alert: CNPGVolumeNearlyFull
           expr: >-
-            kubelet_volume_stats_used_bytes{persistentvolumeclaim=~"(infra-pg|sp-identity-pg|specpulse-pg|strive-pg|trueswarm-pg|trueswarm-platform-pg|trueswarm-admin-pg)-[0-9]+(-wal)?"}
-              / kubelet_volume_stats_capacity_bytes{persistentvolumeclaim=~"(infra-pg|sp-identity-pg|specpulse-pg|strive-pg|trueswarm-pg|trueswarm-platform-pg|trueswarm-admin-pg)-[0-9]+(-wal)?"}
+            kubelet_volume_stats_used_bytes{persistentvolumeclaim=~"(infra-pg|sp-identity-pg|sp-data-pg|specpulse-pg|strive-pg|trueswarm-pg|trueswarm-platform-pg|trueswarm-admin-pg)-[0-9]+(-wal)?"}
+              / kubelet_volume_stats_capacity_bytes{persistentvolumeclaim=~"(infra-pg|sp-identity-pg|sp-data-pg|specpulse-pg|strive-pg|trueswarm-pg|trueswarm-platform-pg|trueswarm-admin-pg)-[0-9]+(-wal)?"}
               > 0.85
           for: 10m
           labels:

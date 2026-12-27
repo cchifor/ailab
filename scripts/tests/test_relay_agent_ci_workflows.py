@@ -110,9 +110,21 @@ class Workflows(unittest.TestCase):
         jobs = self.doc[PATH_OF_MERGES]["jobs"].values()
         self.assertEqual(self.doc[PATH_OF_MERGES]["permissions"], {"contents": "read"})
         for number, job in enumerate(jobs, 1):
-            self.assertLessEqual(job["timeout-minutes"], 20)
+            self.assertEqual(job["timeout-minutes"], 90)
             self.assertTrue(job["steps"][-1]["run"].endswith(
                 f"\npython3 scripts/tests/relay_agent_path_of_merges.py --part {number}/{len(jobs)}\n"))
+        # Each test is in one part, also one that has no measured time, and the parts are as even as the longest test lets them be.
+        every, measured = path_of_merges.suite(ROOT), path_of_merges.SECONDS
+        self.assertLessEqual(set(measured), set(every), "a test that got another name needs its time under that name")
+        gone = "test_relay_agent_sdn_guard"
+        for names, seconds in ((every, measured), ({*every, "test_relay_agent_a_new_one"}, measured), (set(measured), measured),
+                               (set(every) - {gone}, {name: took for name, took in measured.items() if name != gone})):
+            shares = [path_of_merges.share(names, seconds, number, len(jobs)) for number in range(1, len(jobs) + 1)]
+            self.assertEqual(sorted(names), sorted(name for share in shares for name in share))
+            loads = [sum(seconds.get(name, path_of_merges.OTHER) for name in share) for share in shares]
+            self.assertLessEqual(max(loads), max(1.1 * sum(loads) / len(loads), max(seconds.values())),
+                                 f"{loads}: measure SECONDS again, or change the number of parts in the workflow")
+            self.assertLess(max(loads) / 4, 90 * 60 / 2, "four tests at once: half of the limit is the room for a slow runner")
         paths = self.triggers(PATH_OF_MERGES)["pull_request"]["paths"]
         self.assertLessEqual(set(self.triggers("relay-agent-offline-check")["pull_request"]["paths"]), set(paths))
         self.assertIn("scripts/tests/relay_*.py", paths)

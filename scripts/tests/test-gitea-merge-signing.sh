@@ -9,6 +9,8 @@
 # whether the forge still signs, and still the same things, before the upgrade is merged. Every key in it is made in the
 # container and dies with it.
 #
+#   0. before the container, with the registry: the digest that the Job's image is pinned to is the one of the forge's tag. The
+#      container then runs by that digest, so by the image of the Job and of the forge.
 #   1. the Job: a key is made once, a second run changes nothing, a higher number makes another key, a lower one changes
 #      nothing and is no error, a Secret that somebody else changed meanwhile is not overwritten, and neither the key nor the
 #      login is printed or an argument.
@@ -465,9 +467,20 @@ if [ "${1:-}" = "--prepare" ]; then
   echo "$IMAGE"
   exit 0
 fi
+
+# The Job names this image by digest too, and nothing else asks for that digest before the cluster does. It has to be the one that
+# the registry gives for the tag now. Red also when upstream published the tag again: then the Job's digest has to move.
+digest="$(sed -n 's|^ *image: docker\.gitea\.com/gitea:[^@ ]*@\(sha256:[0-9a-f]*\)$|\1|p' "$ROOT/kubernetes/apps/apps/gitea/merge-key/merge-key.yaml")"
+docker pull --quiet "$IMAGE" >/dev/null
+pulled="$(docker image inspect --format '{{join .RepoDigests " "}}' "$IMAGE")"
+case " $pulled " in
+*" docker.gitea.com/gitea@${digest:-none} "*) echo "PASS 0 the Job's digest is the one of $IMAGE" ;;
+*) echo "FAIL: the Job's image names ${digest:-no digest}, and $IMAGE is $pulled" >&2; exit 1 ;;
+esac
+
 chmod -R a+rX "$WORK"
 memory="uid=1000,gid=1000,mode=2777"
 docker run --rm --network none --user 1000:1000 --memory 2g --tmpfs /data:uid=1000,gid=1000,mode=2770,exec \
   --tmpfs "/merge-key:$memory" --tmpfs "/merge-key-home:$memory" --tmpfs "/work:$memory" \
   --tmpfs "/var/run/secrets/kubernetes.io/serviceaccount:$memory" \
-  -v "$WORK:/w:ro" --entrypoint bash "$IMAGE" /w/driver.sh
+  -v "$WORK:/w:ro" --entrypoint bash "$IMAGE@$digest" /w/driver.sh

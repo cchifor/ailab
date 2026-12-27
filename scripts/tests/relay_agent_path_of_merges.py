@@ -542,7 +542,7 @@ ENVIRONMENT = {"KUBECONFIG": "/nonexistent/relay-agent-path/kubeconfig", "PYTHON
                **dict.fromkeys(("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"),
                                "http://127.0.0.1:9"), **dict.fromkeys(("NO_PROXY", "no_proxy"), "localhost,127.0.0.1,::1")}
 CREDENTIALS = re.compile(r"(BAO|VAULT|PROXMOX_VE|PVE|TF_VAR)_.*|TF_ENCRYPTION|(GITEA|FORGE)_TOKEN")
-TIMEOUT = 600
+TIMEOUT = 1200  # of one test: the longest takes over 7 minutes beside three others, and a busy runner is slower
 
 
 def suite(root):
@@ -561,9 +561,38 @@ def suite(root):
     return out
 
 
-def share(names, sizes, part, parts):
-    """The names of one part. A long file is most often a long run, so the parts take turns from the longest file on."""
-    return set(sorted(names, key=lambda name: (-sizes.get(name, 0), name))[part - 1::parts])
+# What the long tests take along the whole path on a runner, four at once, all runs of a test together, in seconds. Only the
+# sharing hangs on it: a wrong number makes one part longer, and no test is lost. Measured on 27 December 2026, in three parts.
+SECONDS = {
+    "test_relay_agent_owner_bootstrap": 5789,
+    "test-relay-agent-owner-bootstrap.sh": 5268,
+    "test_relay_agent_vm_job": 5076,
+    "test_relay_agent_plan_review": 4128,
+    "test_relay_agent_host_pull": 3019,
+    "test_relay_agent_site": 2109,
+    "test_relay_agent_guest_units": 1976,
+    "test_relay_agent_host_run": 1903,
+    "test_relay_agent_sdn_guard": 1534,
+    "test_relay_agent_iac_manifests": 831,
+    "test_relay_agent_iac_provision": 677,
+    "test-relay-agent-iac-provision.sh": 660,
+    "test_relay_agent_pairing": 631,
+    "test_relay_agent_guards": 381,
+    "test_relay_agent_vm_image": 330,
+    "test_relay_agent_network_change_alert": 230,
+}
+OTHER = 100  # a test that is not named above: a short one, or a new one
+
+
+def share(names, seconds, part, parts):
+    """The names of one part. The longest test goes first, and each to the part that has the least to do so far."""
+    mine, loads = set(), [0] * parts
+    for name in sorted(names, key=lambda name: (-seconds.get(name, OTHER), name)):
+        least = loads.index(min(loads))
+        loads[least] += seconds.get(name, OTHER)
+        if least == part - 1:
+            mine.add(name)
+    return mine
 
 
 # Tests of other parts of this repository that read a file the path changes: script-tests runs them too. With names, only
@@ -753,8 +782,7 @@ def main(argv=None):
             return 0
         # The path adds and removes no test, so the tests of the last commit are those of every one.
         every = {name: arguments for name, arguments in suite(estate.root).items() if re.search(args.only, name)}
-        sizes = {path.stem if path.suffix == ".py" else path.name: path.stat().st_size for path in (ROOT / "scripts/tests").glob("test*")}
-        mine = share(every, sizes, part, parts)
+        mine = share(every, SECONDS, part, parts)
         tests, spent = Tests(estate, directory, args.jobs, {name: every[name] for name in every if name in mine}), {}
         for number, futures in enumerate(tests.along([commit for _, commit in steps])):
             title, ran = steps[number][0], [done for done in (future.result() for future in futures.values()) if done]
