@@ -1835,8 +1835,10 @@ def main() -> int:
                 print(fx.logs()[-4000:])
                 print(f"the certificate reloader said:\n{fx.reloader_log()}")
         finally:  # whatever became of the logs: nothing of this run stays behind
-            fx.down()
-            shutil.rmtree(work, ignore_errors=True)
+            try:
+                fx.down()
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
     print(f"edge runtime fixture: {'FAILED ' + str(len(failures)) if failures else 'all passed'}")
     return 1 if failures else 0
 
