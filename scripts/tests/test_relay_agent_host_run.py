@@ -1605,6 +1605,61 @@ class Container(unittest.TestCase):
                 self.assertRegex(done.stderr, r"\A.+\nREFUSED: the container could not be made ready, for the reason above\. Nothing was sent to a host\n\Z")
                 self.assertFalse((tmp / "home/started").exists())
 
+    def test_a_program_without_its_places_is_a_refusal(self):
+        """Python's own end for it is 1, and that is the bootstrap script's word for a difference."""
+        for title, text in (("not there", None), ("empty", ""), ("cut off", "def look_up("), ("fails", "raise RuntimeError('CANARY')")):
+            with self.subTest(title), tempfile.TemporaryDirectory() as tmp:
+                program = program_in(pathlib.Path(tmp) / "program")
+                (program / "relay-agent-host-run/places.py").unlink()
+                if text is not None:
+                    (program / "relay-agent-host-run/places.py").write_text(text, encoding="utf-8")
+                done = subprocess.run([sys.executable, "-B", str(program / "relay_agent_host_run.py"), "archive", "--commit", "0" * 40],
+                                      capture_output=True, text=True, timeout=60)
+                self.assertEqual((2, ""), (done.returncode, done.stdout), done.stderr)
+                self.assertRegex(done.stderr, r"\AREFUSED: places\.py beside this program cannot be used: \w+\. Nothing was sent to a host\n\Z")
+
+    @unittest.skipUnless(sys.platform == "linux", "enter.sh is for the container")
+    def test_one_run_after_the_other_starts_with_python_itself(self):
+        """What the file has for `archive` and for `dry-run`, the entry and the variables, twice and from one checkout, each time in a new
+        container. Only what the network gives is not real: main is in a directory, no name is looked up, and a stand-in is there for ssh."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp, lines = pathlib.Path(tmp), set()
+            repo, _ = make_repository(tmp / "checkout")
+            for name, was, now in (("relay_agent_host_run.py", f'MAIN = "{tool.MAIN}"', f'MAIN = "{repo}"'),
+                                   ("relay_agent_host_run.py", '"protocol.https.allow=always"', '"protocol.file.allow=always"'),
+                                   ("relay-agent-host-run/places.py", "return socket.getaddrinfo(name, port, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]",
+                                    'return "192.0.2.1"')):
+                text = (repo / "scripts" / name).read_text(encoding="utf-8")
+                self.assertEqual(1, text.count(was), was)
+                (repo / "scripts" / name).write_text(text.replace(was, now), encoding="utf-8")
+            git(repo, "commit", "-q", "-a", "-m", "two")
+            commit = git(repo, "rev-parse", "HEAD")
+            (tmp / "login").mkdir()
+            (tmp / "login/id_ed25519").write_text("CANARY of a key\n")
+            (tmp / "bin").mkdir()
+            (tmp / "bin/ssh").write_text(f'#!/bin/sh\ncat >/dev/null\necho "$*" >>"{tmp}/ssh"\n')
+            (tmp / "bin/ssh").chmod(0o755)
+            enter = (DIR / "enter.sh").read_text(encoding="utf-8").replace(" /checkout/", f" {tmp}/checkout/").replace(" /login/", f" {tmp}/login/")
+            (tmp / "enter.sh").write_text(enter)
+            for turn in (1, 2):
+                for name in ("archive", "dry-run"):
+                    with self.subTest(turn=turn, name=name):
+                        service, home = self.compose["services"][name], tmp / f"home-{turn}-{name}"
+                        home.mkdir()
+                        self.assertEqual(["sh", "/checkout/scripts/relay-agent-host-run/enter.sh"], service["entrypoint"][:2])
+                        words = ["--commit", commit] if name == "archive" else ["--host", "192.168.0.4", "--approved", min(lines, default=""), "host"]
+                        done = subprocess.run(["sh", str(tmp / "enter.sh"), *service["entrypoint"][2:], *words], capture_output=True, text=True, timeout=120,
+                                              env={**service["environment"], "PATH": f"{tmp}/bin:{os.environ['PATH']}", "HOME": str(home)})
+                        self.assertEqual(0, done.returncode, done.stderr)
+                        self.assertRegex(done.stderr, r"(?m)^connection \S+ read main: github\.com 192\.0\.2\.1:443$")
+                        if name == "archive":
+                            lines.add(done.stdout.strip())
+                        self.assertNotIn("CANARY", done.stdout + done.stderr)
+            self.assertEqual(1, len(lines), "the same commit is the same archive")
+            self.assertRegex(min(lines), tool.LINE_RE)
+            self.assertEqual(2, len((tmp / "ssh").read_text().splitlines()), "one connection for each dry run")
+            self.assertEqual("", git(repo, "status", "--porcelain", "--ignored"), "nothing was written to the checkout, which is lent read-only")
+
 
 class WhereTheRealSshdRuns(unittest.TestCase):
     """The class below deletes in root's home and in /etc. It has to be asked for, and to find its places free."""

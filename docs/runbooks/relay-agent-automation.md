@@ -194,7 +194,7 @@ back and revokes its token. No token is shown, stored in a file or passed as an 
 
 1. A pull request switches the host roles on: the SDN guard on all three hosts, the rest on
    `ai-node3`, and `apply: true` for `ai-node3` in `vnets.yaml`.
-2. The owner creates a release tag on that commit of `main`. The cluster signs it and the release
+2. The owner creates a release tag on that commit of `main`, or on a later merge commit. The cluster signs it and the release
    workflow publishes the signature ([The release signature](#the-release-signature)). A commit on which
    `relay_artifact` is still null gives a **release without an image**, for the hosts alone. It is published only when
    nothing in the commit can build or start a VM (both workspace units suspended, no approval, no release of an image
@@ -636,7 +636,7 @@ After each merge that moves the plan commit, the automation offers `relay-agent/
 | 6 | The rule for the release tags | 9 | `.gitea/workflows/relay-agent-host-release.yaml`, which publishes nothing without it. To take the rule away again while a host takes releases, the signer is stopped first, by `suspend: true` in the `spec` of `kubernetes/apps/relay-agent-release/host-signer-cronjob.yaml` ([how to stop it](#which-main-the-signer-means)) |
 | 7 | `the release key, and no passphrase any more`: `may_generate`. It closes the approval of the no-op proof too | 10, 26, 44 | The hosts' pull timers: step 8 pins this key. Every approval: `scripts/relay_agent_approval.py` `check` refuses one while `may_generate` is true |
 | 8 | The owner bootstrap on the hosts, between two merges of `open_until`: `the logins of the bootstrap are open`, then `the logins of the bootstrap are closed` | 11, 12, 13 | The pull timers, and the ExternalSecrets of the four tokens |
-| 9 | The first release tag, for the hosts alone, on the commit of step 5: `relay_artifact` is still null there | 14 | The pull timer of each host. A fault of a host shows now, and not when a plan waits |
+| 9 | The first release tag, for the hosts alone, on the commit of step 5 or on a later merge commit of `main` before step 13: `relay_artifact` is still null there. The newest merge that changes what a host release carries has to be in it | 14 | The pull timer of each host. A fault of a host shows now, and not when a plan waits |
 | 10 | The edge tier | 19, 35 | The first VM on the agent network: it asks the edge for the hub |
 | 11 | The relay release is signed | 36 | The check of step 13's pull request, which verifies that signature |
 | 12 | The image of the gate | 38 | `runs.gate_image` |
