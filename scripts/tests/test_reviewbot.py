@@ -8944,6 +8944,7 @@ class OwnerApprovalPathsTest(unittest.TestCase):
         for path, held in (("ansible/roles/pr_reviewer/tasks/main.yml", True),
                            ("ansible/roles/pr_reviewer/files/reviewbot.py", True),
                            ("kubernetes/apps/apps/relay/relay.yaml", True),
+                           ("kubernetes/apps/apps/relay/kustomization.yaml", True),
                            ("scripts/fleet-converge-daily.sh", True),
                            ("kubernetes/apps/tofu-controller/helmrelease.yaml", True),
                            ("kubernetes/apps/tofu-controller-proof/terraform.yaml", True),
@@ -8951,7 +8952,8 @@ class OwnerApprovalPathsTest(unittest.TestCase):
                            ("kubernetes/apps/clusters/ai/tofu-controller-proof.yaml", True),
                            ("kubernetes/infra/tofu-controller-proof/main.tf", True),
                            ("scripts/tests/test_tofu_controller.py", True),
-                           ("kubernetes/apps/clusters/ai/tofu-controller-x.yaml", False),
+                           ("kubernetes/apps/clusters/ai/a-new-unit.yaml", True),  # every Flux unit of the cluster
+                           ("kubernetes/apps/clusters/ai-two/a-new-unit.yaml", False),
                            ("kubernetes/apps/tofu-controller-extra/x.yaml", False),
                            ("docs/runbooks/tofu-controller.md", False),
                            ("ansible/roles/pr_reviewer_extra/tasks/main.yml", False),
@@ -9022,11 +9024,11 @@ class OwnerApprovalPathsTest(unittest.TestCase):
     def test_an_applier_file_no_entry_covers_is_found_anywhere_but_in_docs(self):
         self._use_the_shipped_ailab_list()
         ungated = [".gitea/workflows/tofu-controller.yaml", "ansible/roles/tofu_controller/tasks/main.yml",
-                   "kubernetes/apps/clusters/ai/tofu-controller-x.yaml", "kubernetes/infra/tofu-controller-x/main.tf",
-                   "scripts/tests/test_tofu_controller_x.py"]
+                   "kubernetes/infra/tofu-controller-x/main.tf", "scripts/tests/test_tofu_controller_x.py"]
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            for path in (*ungated, "kubernetes/apps/tofu-controller/rbac.yaml", "docs/runbooks/tofu-controller.md"):
+            for path in (*ungated, "kubernetes/apps/tofu-controller/rbac.yaml", "kubernetes/apps/clusters/ai/tofu-controller-x.yaml",
+                         "docs/runbooks/tofu-controller.md"):
                 (root / path).parent.mkdir(parents=True, exist_ok=True)
                 (root / path).write_text("", encoding="utf-8")
             self.assertEqual(ungated, self._ungated_applier_files(root))
