@@ -239,19 +239,28 @@ with cloud-ci-10/11 at 24 GiB. So memory is its only limit. Sizes follow the 202
 2. **cloud-ci-10 and cloud-ci-11 go from 24 to 12 GiB** at their next start. `reboot_after_update = false`,
    so each shrink waits for that VM's next start, at a drained power cycle. dev-worker-2 measured 74
    workbricks `verify` runs (2026-12-26): whole-VM peak p50 5.7 GiB, max 8.8. A shrink has taken effect
-   when `qm pending <vmid>` on cloud2 no longer lists `new memory: 12288`. Read on 2026-12-27, both 6110
-   and 6111 still list it: both VMs have run since 2026-12-22.
+   when `qm pending <vmid>` on cloud2 no longer lists `new memory: 12288`. **Both took effect on
+   2026-12-27**, at a drained restart (runner paused at the forge, `qm shutdown` once the current job
+   ended, then `qm start`):
+   - cloud-ci-10 (6110): idle 09:55:23Z, runner active again 09:56:22Z;
+   - cloud-ci-11 (6111): idle 10:01:11Z, runner active again 10:02:00Z;
+   - after each, `qm config` gives memory 12288 and balloon 10240, and `qm pending` shows
+     `cur memory: 12288` with no `new` line;
+   - cloud2's `free -g` after both: total 125, used 57, available 68 GiB, above the 30 GiB gate.
 3. **Disks are 300 GB.** A workbricks run writes ~71 GB and grows used space by up to 44 GiB. The 200 GB
    cloud disks peak at 91-94 %, at the runner cleanup's 92 % line. The module gained a per-runner
    `rootfs_gb`. 16/17 were built at 200 GB and their disks were grown online to 300 GB. Their root
    filesystems grow at the next boot (cloud-init's growpart). On 2026-12-27 at 08:24Z each was still
    193 GB, 67 % and 72 % used. Until that boot they have the same room as every other cloud runner on a
    200 GB disk, which the cleanup's 92 % line already covers, so they stay in service meanwhile. After
-   the boot, `df -BG /` on each shows about 295 GB.
+   the boot, `df -BG /` on each shows about 295 GB. **16/17: evening, pending.** Their drained restart
+   comes in a quiet hour on the evening of 2026-12-27, not during the day's release jobs. Until it is
+   done and `df` reads about 295 GB, the extra 100 GB is disk space only, not filesystem room.
 4. **cloud-ci-18 (.56) is created stopped.** It starts (`started = true`, then scan, register, scrape
    target) only after BOTH shrinks of point 2 have taken effect, cloud-ci-10's and cloud-ci-11's (no
    `new memory` line in `qm pending 6110` or `qm pending 6111`). The low is then ~47 GiB:
-   58.9 - 2 x 12 (16/17) + 2 x 12 (the shrinks) - 12 (18).
+   58.9 - 2 x 12 (16/17) + 2 x 12 (the shrinks) - 12 (18). That condition holds since 2026-12-27
+   10:02Z (point 2). Starting 18 is a separate cloudlab step; this change does not start it.
 5. **cloud-ci-9 stays quarantined.** Its undo condition is still a clean memtest of cloud2. The bad cell
    found on 2026-11-19 is retired at every boot, but no clean re-test has been recorded since.
 6. **More vCPU per runner was not chosen.** At capacity 1, a job is held inside the same 10 GiB cgroup, so
