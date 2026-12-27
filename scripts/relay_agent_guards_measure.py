@@ -1027,7 +1027,7 @@ def first_applier(m):
     m.patch("a person clears the approval", DECIDES, doc, {"spec": {"approvePlan": ""}}, OWNER)
     for field in ("destroy", "force"):
         m.patch(f"a person sets {field} while the approval stands", DECIDES, doc, {"spec": {field: True}}, OWNER)
-    # The stop by hand: anybody stops it, whatever stands in it, and a commit alone starts it again.
+    # The stop by hand: anybody stops it, whatever stands in it, and Flux alone starts it again.
     m.patch("a person stops it and changes something else with that", DECIDES, doc, {"spec": {"suspend": True, "interval": "2h"}}, OWNER)
     m.patch("a person stops it while the approval stands", None, doc, {"spec": {"suspend": True}}, OWNER)
     m.patch("the controller writes while it is stopped", None, doc, {**note("a.b/c"), "status": {"plan": {"pending": plan}}}, controller)
