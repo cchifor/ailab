@@ -129,6 +129,7 @@ EXPECTED_LOCAL_PATHS = frozenset(
         # unit's own path when a teardown names it.
         "./kubernetes/apps/relay-agent-guards",  # who may run and write what in the namespaces of the five below
         "./kubernetes/apps/relay-agent-iac",
+        "./kubernetes/apps/relay-agent-release",
         "./kubernetes/apps/relay-agent-source",  # the verified source of the six above and of the guards
         "./kubernetes/apps/platform-bootstrap",
         "./kubernetes/apps/muse-stream-bootstrap",

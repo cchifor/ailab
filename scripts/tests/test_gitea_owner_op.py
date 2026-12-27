@@ -43,6 +43,8 @@ import unittest
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SCRIPT = os.path.join(REPO, "scripts", "gitea-owner-op.sh")
 PRESETS = os.path.join(REPO, "scripts", "owner-ops")
+HOST_TAG = os.path.join(PRESETS, "relay-agent-host-tag.ops")
+HOST_TAG_RULE_BACK = os.path.join(PRESETS, "relay-agent-host-tag-protection-rollback.ops")
 RENOVATE = os.path.join(PRESETS, "renovate-onboard.ops")
 TEMPLATE = os.path.join(PRESETS, "repository-template-settings.ops")
 REVIEWER = os.path.join(PRESETS, "reviewer-onboard.ops")
@@ -290,7 +292,13 @@ RESPOND_PY = STATE_HELPERS + textwrap.dedent("""\
         reply(400, {"message": bad})
     if auth != "owner":
         reply(401, {"message": "invalid token"})
-    code, obj = SC.get("responses", {}).get(f"{method} {path}", [404, {"message": "not here"}])
+    key = f"{method} {path}"
+    answer = SC.get("responses", {}).get(key, [404, {"message": "not here"}])
+    if isinstance(answer[0], list):  # one answer per call, in order; the last one repeats
+        n = ST.setdefault("answered", {}).get(key, 0)
+        ST["answered"][key] = n + 1
+        answer = answer[min(n, len(answer) - 1)]
+    code, obj = answer
     if obj == "ECHO_TOKEN":
         obj = SC.get("echo_prefix", "") + json.dumps({"message": "rejected header: Authorization: token " + tok})
     if obj == "BIG":  # an error body far over the script's 1 MiB bound for a response held in memory
@@ -1444,6 +1452,64 @@ class GiteaOwnerOpTest(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    # -- the host tier's release tag, and the way back from its rule -------------------------------------------
+    TAG_PATH = "/repos/cchifor/ailab/tags/relay-agent-host-3"
+    TAG_COMMIT = "89abcdef0123456789abcdef0123456789abcdef"
+
+    def host_tag(self, before=(404, ""), create=(201, ""), after=(200, "")):
+        self.scenario(responses={f"GET {self.TAG_PATH}": [list(before), list(after)],
+                                 "POST /repos/cchifor/ailab/tags": list(create)})
+        return self.run_script(HOST_TAG, "--var", "N=3", "--var", "COMMIT=" + self.TAG_COMMIT)
+
+    def test_the_host_tag_is_created_once_on_the_named_commit(self):
+        r = self.host_tag()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        calls = self.owner_calls()
+        self.assertEqual([(m, p) for m, p, _ in calls],
+                         [("GET", self.TAG_PATH), ("POST", "/repos/cchifor/ailab/tags"), ("GET", self.TAG_PATH)])
+        self.assertEqual(json.loads(calls[1][2]), {"tag_name": "relay-agent-host-3", "target": self.TAG_COMMIT})
+        self.assertEqual([s for _, s in self.mints()], ["write:repository"])
+        self.assertEqual(self.deletes(), [self.mints()[0][0]])
+        self.assert_no_token_in_argv_or_output(r)
+
+    def test_the_host_tag_stops_where_the_forge_answers_otherwise(self):
+        for label, answers, methods in (("exists already", {"before": (200, "")}, ["GET"]),
+                                        ("refused", {"create": (422, {"message": "no"})}, ["GET", "POST"]),
+                                        ("not there afterwards", {"after": (404, "")}, ["GET", "POST", "GET"])):
+            with self.subTest(label):
+                self.tearDown()
+                self.setUp()
+                r = self.host_tag(**answers)
+                self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+                self.assertEqual([m for m, _, _ in self.owner_calls()], methods)
+                self.assertEqual(self.deletes(), [self.mints()[0][0]])
+
+    def test_the_host_tag_dry_run_calls_nothing_and_needs_both_values(self):
+        r = self.run_script(HOST_TAG, "--var", "N=3", "--var", "COMMIT=" + self.TAG_COMMIT, execute=False)
+        self.assertIn(f"1. GET {self.TAG_PATH}  no body  expect 404", r.stdout)
+        self.assertIn("body relay-agent-host-tag.json {tag_name, target}  expect 201", r.stdout)
+        self.assertIn(self.TAG_COMMIT, r.stdout, "the owner sees the commit")
+        self.assert_nothing_called(r, code=0)
+        for args in (("--var", "N=3"), ("--var", "COMMIT=" + self.TAG_COMMIT)):
+            with self.subTest(args=args):
+                self.assert_nothing_called(self.run_script(HOST_TAG, *args))
+
+    def test_the_tag_rule_is_taken_away_by_its_id_and_checked(self):
+        path = "/repos/cchifor/ailab/tag_protections/7"
+        for label, answers, code, methods in (
+                ("there", [[200, ""], [404, ""]], 0, ["GET", "DELETE", "GET"]),
+                ("no such rule", [[404, ""]], 4, ["GET"]),
+                ("still there", [[200, ""]], 4, ["GET", "DELETE", "GET"])):
+            with self.subTest(label):
+                self.tearDown()
+                self.setUp()
+                self.scenario(responses={f"GET {path}": answers, f"DELETE {path}": [204, ""]})
+                r = self.run_script(HOST_TAG_RULE_BACK, "--var", "ID=7")
+                self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+                self.assertEqual([(m, p) for m, p, _ in self.owner_calls()], [(m, path) for m in methods])
+        r = self.run_script(HOST_TAG_RULE_BACK, "--var", "ID=7", execute=False)
+        self.assertIn(f"2. DELETE {path}  no body  expect 204", r.stdout)
 
     # -- bad input: exit 2 before any kubectl or curl call --------------------------------------------------
     def test_bad_input_exits_2_before_any_call(self):

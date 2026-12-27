@@ -440,6 +440,55 @@ class FakeRouterKnobs(FakeRouter):
         return out
 
 
+class FakeFleets:
+    """The hub's answers to the two reads of the fleets, with what they must not print beside what they may."""
+
+    def __init__(self, fleets, options, status=200):
+        self.answers, self.status, self.calls = {"/api/fleets": fleets, "/api/fleets/options": options}, status, []
+
+    def api(self, method, path, payload=None):
+        self.calls.append((method, path, payload))
+        return self.status, self.answers[path]
+
+
+class Fleets(unittest.TestCase):
+    AGENT = {"id": "a1", "name": "one", "state": "ready", "workerId": "w1", "observedAt": 5, "actions": ["fleet.stop"],
+             "principalId": "SECRETIVE", "generation": 2}
+    FLEET = {"id": "f1", "name": "trial", "state": "active", "installationId": "s1", "blockers": [], "agents": [AGENT],
+             "operationId": "SECRETIVE"}
+    OPTIONS = {"installations": [{"id": "s1", "name": "site", "available": 1, "capacity": 2, "templates": [
+        {"id": "t1", "name": "vm", "egress": "SECRETIVE", "instructionsDigest": "SECRETIVE"}]}], "buses": [{"name": "SECRETIVE"}]}
+
+    def test_each_is_one_read_and_prints_the_listed_fields(self):
+        for op, path, key in (("list-fleets", "/api/fleets", "fleets"),
+                              ("fleet-options", "/api/fleets/options", "installations")):
+            with self.subTest(op):
+                hub = FakeFleets([self.FLEET], self.OPTIONS)
+                rc, out, _ = run_main([op], hub)
+                self.assertEqual((rc, hub.calls), (0, [("GET", path, None)]))
+                self.assertNotIn("SECRETIVE", out)
+                self.assertEqual(json.loads(out)[key][0]["id"], {"fleets": "f1", "installations": "s1"}[key])
+        self.assertEqual(rac.list_fleets(FakeFleets([self.FLEET], None))[0]["agents"][0]["state"], "ready")
+        self.assertEqual(rac.fleet_options(FakeFleets(None, self.OPTIONS))[0]["templates"], [{"id": "t1", "name": "vm"}])
+
+    def test_an_answer_of_another_shape_is_no_empty_list(self):
+        for op, fleets, options in (("list-fleets", None, None), ("list-fleets", [{"id": "f1"}], None), ("list-fleets", {}, None),
+                                    ("list-fleets", [{"agents": ["x"]}], None), ("fleet-options", None, {}),
+                                    ("fleet-options", None, {"installations": [{"id": "s1"}]})):
+            with self.subTest(op, fleets=fleets, options=options):
+                self.assertEqual(run_main([op], FakeFleets(fleets, options))[0], 2)
+        # An answer with an error status is refused for its status alone: its body is of the right shape here.
+        for op in ("list-fleets", "fleet-options"):
+            with self.subTest(op, status=403):
+                self.assertEqual(run_main([op], FakeFleets([self.FLEET], self.OPTIONS, status=403))[:2], (2, ""))
+
+    def test_neither_takes_an_argument(self):
+        for op in ("list-fleets", "fleet-options"):
+            with mock.patch.object(sys, "argv", ["relay-admin-call.py", "--username", "u@x", op, "more"]), \
+                    mock.patch.object(sys, "stderr", io.StringIO()), self.assertRaises(SystemExit):
+                rac.main()
+
+
 def run_main(argv, client):
     out, err = io.StringIO(), io.StringIO()
     with mock.patch.object(sys, "argv", ["relay-admin-call.py", "--username", "u@x", *argv]), \

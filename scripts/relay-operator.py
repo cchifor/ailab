@@ -15,7 +15,7 @@
                                      # a reviewed list of delete-host items, one `call` each, stop at the first
                                      # surprise, one JSON line per item in NEW_FILE
 
-`call` OPs are relay-admin-call.py's allowlist (me, list-installations, get-installation ID,
+`call` OPs are relay-admin-call.py's allowlist (me, list-installations, get-installation ID, list-fleets, fleet-options,
 enrollment-token ID [--ttl S], list-agent-keys [--match TEXT], revoke-agent-key ID --expect-name NAME
 [--expect-host HOST], get-holder-observation CONNECTOR, retire-holder-observation CONNECTOR
 --holder --journal --observed-at --reason --operation-id, revoke-launch-profile ID REVISION --expect-name,

@@ -1,0 +1,101 @@
+# The signer of the host-tier releases: scripts/relay_agent_host_signer.py `sign`, every five minutes.
+# What it signs, what it refuses and what it cannot see: the head of that file.
+#
+# ITS LOGIN IS THIS SERVICEACCOUNT. OpenBao's Kubernetes-auth role relay-agent-host-signer is bound to it, in
+# this namespace, and carries one policy: sign with the release key, read its public half. No token is stored
+# anywhere, nothing has to be renewed, and no workflow of the forge can sign.
+#
+# WHILE A SITE VALUE IS UNDECIDED (site-values.yaml) the run ends with exit 2 before it logs in anywhere. So it does while
+# GitRepository relay-agent-verified is not ready with a checked commit of main: nothing is signed then.
+#
+# TO STOP IT: `suspend: true` in `spec` below, by a commit that Flux has applied, and no Job of it still running. To suspend
+# the Flux unit relay-agent-release stops nothing: Flux then only leaves this CronJob as it is, and it goes on.
+#
+# UNPROVED: that this image holds git and python3 beside kubectl. Its published Dockerfile installs `git` and
+# `py3-pip` (which needs python3); a missing program fails the run, and nothing is signed.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: relay-agent-host-signer
+  namespace: relay-agent-release
+  labels:
+    app.kubernetes.io/name: relay-agent-host-signer
+    app.kubernetes.io/part-of: relay-agent-release
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 120
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 1200
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: relay-agent-host-signer
+            app.kubernetes.io/part-of: relay-agent-release
+        spec:
+          serviceAccountName: relay-agent-host-signer
+          automountServiceAccountToken: true
+          restartPolicy: Never
+          enableServiceLinks: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: sign
+              image: docker.io/alpine/k8s:1.34.13@sha256:4011c68d73de6803987509ad1ab9520124a27e31484e3f0e45f95a74ecac7a45
+              imagePullPolicy: IfNotPresent
+              command: [python3, -u, -B, /scripts/relay_agent_host_signer.py, sign]
+              env:
+                # Replaced from site-values.yaml by kustomization.yaml. An empty one is refused.
+                - { name: SIGNING_KEY_NAME, value: "" }
+                - { name: RELEASE_TAG_PATTERN, value: "" }
+                - { name: RELEASE_MIRROR_URL, value: "" }
+                - { name: OPENBAO_ADDR, value: "https://openbao.openbao.svc:8200" }
+                - { name: OPENBAO_CA, value: /tls/ca.crt }
+                - { name: OPENBAO_ROLE, value: relay-agent-host-signer }
+                - { name: SERVICEACCOUNT_TOKEN_FILE, value: /var/run/secrets/kubernetes.io/serviceaccount/token }
+                - { name: RESULT_NAMESPACE, value: relay-agent-release }
+                - { name: RESULT_CONFIGMAP, value: relay-agent-host-signatures }
+                # Which commit of main counts: the one that source-controller has checked (relay-agent-source/source.yaml).
+                - { name: SOURCE_NAMESPACE, value: flux-system }
+                - { name: SOURCE_NAME, value: relay-agent-verified }
+                # Made by the script. The root of the volume belongs to root, and git stops in a repository of another owner.
+                - { name: WORK_DIR, value: /work/mirror }
+              volumeMounts:
+                - { name: scripts, mountPath: /scripts, readOnly: true }
+                - { name: tls, mountPath: /tls, readOnly: true }
+                - { name: work, mountPath: /work }
+              resources:
+                requests: { cpu: 20m, memory: 64Mi }
+                limits: { cpu: 500m, memory: 384Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                privileged: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+                seccompProfile:
+                  type: RuntimeDefault
+          volumes:
+            - name: scripts
+              configMap:
+                name: relay-agent-release-scripts
+                defaultMode: 0555
+            # The chain that signed OpenBao's certificate; the leaf beside it is the report server's.
+            - name: tls
+              secret:
+                secretName: relay-agent-report-tls
+                items:
+                  - { key: ca.crt, path: ca.crt }
+            - name: work
+              emptyDir:
+                sizeLimit: 512Mi

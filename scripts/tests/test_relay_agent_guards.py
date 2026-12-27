@@ -186,6 +186,20 @@ class Admission(unittest.TestCase):
         self.assertGreater(len(found), 5)
         self.assertEqual({name: keys for name, keys in found.items() if keys != {"kubernetes.io/metadata.name"}}, {})
 
+    def test_none_goes_with_a_line_of_git_before_the_teardown_says_so(self):
+        """Flux deletes what a commit takes out of a tree, except an object that says `prune: disabled`. Stage 4 of the teardown
+        changes the word for the namespaces that hold the state and for these rules, in one commit. The two rules `-creates`
+        are copies of ADR 0052's own (scripts/relay_agent_site.py) and go with the controllers."""
+        def word(doc):
+            return doc["metadata"].get("annotations", {}).get("kustomize.toolkit.fluxcd.io/prune")
+        state = {doc["metadata"]["name"]: word(doc) for _, doc in tree_objects()
+                 if doc["kind"] == "Namespace" and doc["metadata"]["name"] in ("relay-agent-sdn", "relay-agent-vm", "relay-agent-release")}
+        stage = set(state.values())
+        self.assertEqual((len(state), len(stage)), (3, 1), state)
+        self.assertEqual({f"{doc['kind']} {doc['metadata']['name']}": word(doc) for doc in self.docs
+                          if {word(doc)} != stage and not doc["metadata"]["name"].endswith("-creates")}, {})
+
+
 class Order(unittest.TestCase):
     def test_every_unit_waits_for_the_guards(self):
         found = {name: unit["spec"] for name, unit in units().items()}
