@@ -766,6 +766,26 @@ job 0 BACK_OK back ACCEPT_LOSS=41
 [ "$(cat "$(D)"/made-anew-*.db)" = "an empty database of a command that missed the file" ] || no "the file made anew is gone"
 grep -qF "$CANARY" "$ST/data/$FILE" || no "the old file is not in its place"
 
+world "the way back with ACCEPT_LOSS unknown: only for a count that cannot be had"
+job 0 "MOVE_OK id=m1 sha256=*" move
+job 0 RESUME_OK resume
+echo 41 > "$ST/generation"
+job 1 "BACK_FAILED step=loss exit=3" back ACCEPT_LOSS=unknown # the server counts: the word stands for no number
+grep -qF "LOSS 41 transactions" "$ST/log" || no "the count is not told"
+[ -e "$ST/stopped" ] || no "work goes on in the old file"
+aside
+printf 'checks written\n1\n' > "$ST/fail" # the server does not answer, and that is accepted
+job 0 BACK_OK back ACCEPT_LOSS=unknown
+grep -qF "LOSS unknown transactions" "$ST/log" || no "a count that cannot be had is not unknown"
+grep -qF "$CANARY" "$ST/data/$FILE" || no "the old file is not in its place"
+[ ! -e "$ST/stopped" ] || no "work is still stopped in the old file"
+
+world "the way back with ACCEPT_LOSS unknown, and the server is back and counts nothing"
+job 0 "MOVE_OK id=m1 sha256=*" move
+job 0 BACK_OK back ACCEPT_LOSS=unknown # nothing is lost, so nothing has to be accepted: the value is not looked at
+grep -qF "LOSS 0 transactions" "$ST/log" || no "the count was not asked, or is not told"
+grep -qF "$CANARY" "$ST/data/$FILE" || no "the old file is not in its place"
+
 world "compare finds a difference"
 job 0 "MOVE_OK id=m1 sha256=*" move
 chmod -R a-w "$ST/data"
