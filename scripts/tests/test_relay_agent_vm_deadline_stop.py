@@ -931,6 +931,15 @@ class Role(unittest.TestCase):
             self.assertEqual({"pve_firewall": "off", "vm_firewall": "off", "outer_table": mode, "cluster_fw": "off"}, guard_of[GUARD])
             self.assertIs(mode != "off", guard_of[GUARD + "_on"])
 
+    def test_the_runbook_asks_nobody_to_type_a_command_on_a_host(self):
+        # The proof is the R1 gate's; what a person used to break and restore by hand is gone.
+        runbook = RUNBOOK.read_text(encoding="utf-8")
+        for block in re.findall(r"(?ms)^\s*```(\w*)\n(.*?)^\s*```", runbook):
+            self.assertIn(block[0], ("yaml", ""), block[1])
+        for typed in ("qm create", "qm start", "qm destroy", "node-ssh.py", "systemctl stop", "journalctl -f"):
+            self.assertNotIn(typed, runbook)
+        self.assertIn("deadline_stop", (ROOT / "kubernetes/apps/relay-agent-jobs/relay_agent_vm_job.py").read_text(encoding="utf-8"))
+
     def test_the_alerts_of_the_deadline_stop_read_what_it_writes(self):
         groups = {g["name"]: g["rules"] for g in yaml.safe_load(GUARD_RULES.read_text(encoding="utf-8"))["spec"]["groups"]}
         rules = groups["relay-agent-vm-deadline-stop"]

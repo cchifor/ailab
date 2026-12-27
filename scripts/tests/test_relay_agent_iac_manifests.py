@@ -1256,6 +1256,12 @@ class WhoMayApprove(unittest.TestCase):
         self.assertLessEqual({"ansible/roles/dev_worker/files/tool-manifest.json", "scripts/tools-parity.py"}, outside)
         self.assertEqual(self.uncovered(self.reviewer, sorted(outside)), [])
 
+    def test_a_page_that_the_list_sends_a_reader_to_exists(self):
+        text = (REPO / "ansible/roles/pr_reviewer/defaults/main.yml").read_text(encoding="utf-8")
+        pages = set(re.findall(r"docs/[\w./-]+\.md", text))
+        self.assertIn("docs/runbooks/relay-agent-automation.md", pages)
+        self.assertEqual(sorted(page for page in pages if not (REPO / page).exists()), [])
+
     def test_a_new_file_that_ansible_loads_by_its_place_needs_the_owner(self):
         """No play names it, so nobody who reads the play sees it, and it runs as root on a Proxmox host. The host refuses it
         too, in every spelling (scripts/tests/test_relay_agent_host_pull.py measures the places with the real Ansible)."""

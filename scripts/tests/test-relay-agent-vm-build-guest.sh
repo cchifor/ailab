@@ -281,6 +281,19 @@ PY
 eq "happy: result.json has exactly the agreed members" ok "$schema"
 if grep -q "$NOISE" "$ROOT/run/relay-agent-vm-build/result.json"; then bad "command output reached result.json"; else ok "happy: no command output in result.json"; fi
 
+# The driver of the Job accepts exactly this document.
+accepts="$(python3 - "$ROOT/run/relay-agent-vm-build/result.json" "$COMMIT" "$HERE/../../kubernetes/apps/relay-agent-jobs" << 'PY'
+import json, sys
+sys.path.insert(0, sys.argv[3])
+import relay_agent_vm_job as job
+try:
+    job.check_build_result(json.load(open(sys.argv[1])), sys.argv[2]); print("ok")
+except job.Failure as failure:
+    print(failure.code, failure.detail)
+PY
+)"
+eq "happy: kubernetes/apps/relay-agent-jobs/relay_agent_vm_job.py accepts the wrapper's result" ok "$accepts"
+
 # ---- the disk does not hold the pinned release ----
 setup sha256
 printf 'x' | dd of="$DISK" bs=1 seek=700 conv=notrunc status=none

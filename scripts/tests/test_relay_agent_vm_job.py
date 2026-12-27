@@ -1512,6 +1512,46 @@ class Watched(JobCase):
         self.assertEqual(self.fake.vms[BUILD_VMID]["status"], "stopped")
         self.assert_no_image()
 
+    def test_the_host_ends_a_vm_that_nobody_watches_any_more(self):
+        """What the host's own script reads of the VM, with the job's deadline in it: also when the cluster is gone."""
+        path = ROOT / "ansible/roles/relay_agent_vm_deadline_stop/files/relay-agent-vm-deadline-stop.py"
+        spec = importlib.util.spec_from_file_location("relay_agent_vm_deadline_stop", path)
+        host = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {spec.name: host}):
+            spec.loader.exec_module(host)
+        self.in_process()
+        pve = mock.Mock()
+        pve.vm = lambda vmid, rest: rest
+        config = {"description": TEST_DESCRIPTION}
+        pve.request = lambda method, _path, body=None: config.update(body) if body else dict(config)
+        monotonic, wall = [1000.0], [1_800_000_000.0]
+        with mock.patch.object(job.time, "monotonic", lambda: monotonic[0]), \
+                mock.patch.object(job.time, "time", lambda: wall[0]):
+            deadline = job.Deadline(pve, TEST_VMID)
+            deadline.renew()
+            first = host.parse_marker(config["description"])
+            self.assertEqual(first.deadline_epoch, wall[0] + job.UNWATCHED_SECONDS)
+            for passed, moved in ((job.RENEW_SECONDS - 1, 0), (1, job.RENEW_SECONDS)):
+                monotonic[0] += passed
+                wall[0] += passed
+                deadline.renew()
+                now = host.parse_marker(config["description"])
+                self.assertEqual(now.deadline_epoch - first.deadline_epoch, moved)
+            self.assertEqual(config["description"].partition("\n")[2], TEST_DESCRIPTION)
+
+            # Proxmox does not answer for a moment: the old deadline stands, and the next look tries again.
+            def refuse(*_args):
+                raise job.ApiStatus(503)
+
+            answer, pve.request = pve.request, refuse
+            monotonic[0] += job.RENEW_SECONDS
+            deadline.renew()
+            with self.assertRaises(job.Failure):  # but no VM starts without a first one
+                job.Deadline(pve, TEST_VMID).renew()
+            pve.request = answer
+            job.describe(pve, TEST_VMID, job.without_deadline)
+            self.assertEqual(config["description"], TEST_DESCRIPTION)
+
     def test_a_test_vm_whose_pod_was_killed_is_powered_off_by_the_next_run(self):
         self.fake.ping_failures = 0
         self.fake.probe_answers = None  # it waits for the answer to its first request when it is cut off

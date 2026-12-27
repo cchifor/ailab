@@ -63,6 +63,9 @@ MANIFEST_PATH = ROOT / "ansible/roles/dev_worker/files/tool-manifest.json"
 CHECK = ROLE / "files/relay-agent-vm-image-check.py"
 RUNNER = ROLE / "files/relay-agent-vm-probe-run.py"
 PLAYBOOK = ROOT / "ansible/relay-agent-vm-image.yml"
+# The other side of the parity probe: the Job's settings, its pinned probe and its driver.
+JOBS_TREE = ROOT / "kubernetes/apps/relay-agent-jobs"
+JOB_SCRIPT = ROOT / "kubernetes/apps/relay-agent-jobs/relay_agent_vm_job.py"
 # The runner needs O_NOFOLLOW, owners and modes: a POSIX file system (WSL's own, not a Windows drive).
 POSIX = os.name == "posix" and hasattr(os, "O_NOFOLLOW")
 
@@ -96,7 +99,8 @@ HUB_CA = VARS["relay_agent_vm_guest_site_content"]["hub-ca"]["path"]
 RECORD = VARS["relay_agent_vm_release_record"]
 PRESET = "/usr/lib/systemd/system-preset/00-relay-guest.preset"
 CERTIFICATE = "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n"
-sys.path.insert(0, str(Path(__file__).parent))  # for the made-up release
+sys.path[:0] = [str(ROOT / "scripts"), str(JOB_SCRIPT.parent), str(Path(__file__).parent)]  # for what the Job's driver imports, and the made-up release
+import relay_agent_guest_units as guest_units  # noqa: E402
 import relay_guest_release as made  # noqa: E402
 # The harness versions the made-up release names: what its turn driver reads the screens of.
 SCREENS = next(need["screensOf"] for need in made.NEEDS if "screensOf" in need)
@@ -112,8 +116,19 @@ try:
         _spec = importlib.util.spec_from_file_location("relay_agent_vm_probe_run", RUNNER)
         runner = importlib.util.module_from_spec(_spec)
         _spec.loader.exec_module(runner)
+    _spec = importlib.util.spec_from_file_location("relay_agent_vm_job_for_the_image_test", JOB_SCRIPT)
+    job = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(job)
 finally:
     sys.dont_write_bytecode = _bytecode
+
+
+def jobs_config():
+    """jobs.json of the committed probe-config.yaml: what the probe Job is given."""
+    for document in yaml.safe_load_all((JOBS_TREE / "probe-config.yaml").read_text(encoding="utf-8")):
+        if document and "jobs.json" in (document.get("data") or {}):
+            return json.loads(document["data"]["jobs.json"])
+    raise AssertionError("probe-config.yaml has no jobs.json")
 
 
 def role_files(*suffixes):
@@ -1772,6 +1787,41 @@ class ImageCheck(unittest.TestCase):
             self.assertLess(imported.index(earlier), imported.index("probe.yml"))
         self.assertLess(imported.index("probe.yml"), imported.index("checks.yml"))
 
+    def test_the_probe_paths_and_bounds_are_the_jobs(self):
+        # One contract, two repositories' worth of files: the Job names the directories in its settings, the
+        # image in its units. A change on either side alone fails here.
+        jobs = jobs_config()
+        base = VARS["relay_agent_vm_probe_dir"]
+        for section in (jobs["probe"], jobs["gate"]["network"]):
+            self.assertEqual(section["request_dir"], base + "/request")
+            self.assertIn(section["mode"], ("baseline", "agent"))
+        self.assertEqual(jobs["probe"]["result_dir"], base + "/result")
+        # The gate reads no file of its VM: it finds the exit code as a directory below the /tmp of the whole VM.
+        self.assertNotRegex((ROLE / "templates/relay-agent-vm-probe.service.j2").read_text(encoding="utf-8"),
+                            r"(?m)^(PrivateTmp|PrivateMounts|TemporaryFileSystem|RootDirectory|DynamicUser)=")
+        # The guest never ends a probe that is still waited for: the network rows, the tools, and the gate's disk step.
+        waits = (jobs["probe"]["deadline_seconds"], jobs["probe"]["tools_seconds"], jobs["gate"]["network"]["deadline_seconds"],
+                 jobs["gate"]["guest_wait_seconds"])
+        self.assertGreater(DEFAULTS["relay_agent_vm_probe_timeout_s"], max(waits))
+        text = RUNNER.read_text(encoding="utf-8")
+        self.assertIn('RUN_ID = re.compile(r"%s")' % job.RUN_ID.pattern, text)
+        limits = {}
+        for name, value in re.findall(r"(?m)^(MAX_[A-Z_]+) = ([0-9 *]+)$", text):
+            limits[name] = 1
+            for factor in value.split("*"):
+                limits[name] *= int(factor)
+        self.assertGreaterEqual(limits["MAX_CONFIG_BYTES"], job.MAX_WRITE_BYTES)
+        self.assertEqual(VARS["relay_agent_vm_probe_program"], guest_units.PROBE)
+        # Every row the probe has can be asked for, and every row the Job asks for is one of them.
+        rows = made.PROBE_ROWS
+        self.assertLessEqual(len(rows), limits["MAX_ONLY"])
+        row_id = re.compile(re.search(r'ROW_ID = re.compile\(r"([^"]+)"\)', text).group(1))
+        self.assertEqual([row for row in rows if not row_id.fullmatch(row)], [])
+        for section in (jobs["probe"], jobs["probe"]["network"], jobs["gate"]["network"]):
+            self.assertEqual(sorted(set(section["only"]) - set(rows)), [])
+        # What the Job stores is bounded below what the guest hands over at most; the Job refuses the rest.
+        self.assertLessEqual(job.MAX_STORED_BYTES // 2, limits["MAX_REPORT_BYTES"])
+
     def test_the_probe_parts_of_the_image_check(self):
         service_path = "etc/systemd/system/" + PROBE_SERVICE
         service = render(PROBE_SERVICE + ".j2", **self.image.context)
@@ -2394,6 +2444,121 @@ class ProbeRunner(ProbeRunnerCase):
         for argv in (["take", "--dir", str(self.base)], ["probe", "--dir", str(self.base)], ["record"], ["start", "--dir", "x"]):
             done = subprocess.run([sys.executable, "-B", str(RUNNER), *argv], capture_output=True, text=True, check=False)
             self.assertEqual(done.returncode, 2, argv)
+
+
+class GuestAgent:
+    """The Proxmox API's guest-agent file write and file read as the Job's driver calls them, on the probe
+    directory instead of a VM. A written request.json starts the unit, as the path unit does in a guest."""
+
+    def __init__(self, case):
+        self.case, self.writes, self.reads = case, [], 0
+
+    def vm(self, vmid, suffix):
+        return suffix
+
+    def guest_path(self, name):
+        base = VARS["relay_agent_vm_probe_dir"] + "/"
+        if not name.startswith(base):
+            raise AssertionError("the Job named a path outside the image's probe directory: " + name)
+        return self.case.base / name[len(base):]
+
+    def request(self, method, path, params=None, timeout=None):
+        if (method, path) == ("POST", "agent/file-write"):
+            if params.get("encode") != 0:
+                raise AssertionError("the Job did not send base64")
+            try:
+                self.guest_path(params["file"]).write_bytes(base64.b64decode(params["content"], validate=True))
+            except FileNotFoundError:
+                raise job.ApiStatus(500) from None
+            self.writes.append(params["file"])
+            if params["file"].endswith("/request.json"):
+                self.case.service()
+            return None
+        if (method, path) == ("GET", "agent/file-read"):
+            self.reads += 1
+            try:
+                return {"content": self.guest_path(params["file"]).read_text(encoding="utf-8")}
+            except OSError:
+                raise job.ApiStatus(500) from None
+        raise AssertionError("an API call the probe delivery does not make: %s %s" % (method, path))
+
+
+class ProbeContract(ProbeRunnerCase):
+    """THE JOB'S OWN CODE on one side (deliver_probe of kubernetes/apps/relay-agent-jobs/relay_agent_vm_job.py, with the committed settings), the
+    image's runner on the other. The VM in between and the release's probe are stand-ins."""
+    PROBE = made.PROBE.encode()
+    PIN = hashlib.sha256(PROBE).hexdigest()
+
+    def section(self, name):
+        jobs = jobs_config()
+        section = {"probe": jobs["probe"], "network": {**jobs["probe"], **jobs["probe"]["network"]},
+                   "gate": jobs["gate"]["network"]}[name].copy()
+        config = self.top / "probe-config.json"
+        config.write_text(json.dumps({"workspace": "/workspace", "compose": {"dir": "/workspace/sample", "service": "test"}}),
+                          encoding="utf-8")
+        section.update(probe_config_file=str(config), deadline_seconds=30, poll_seconds=0.05)
+        return section
+
+    def run_probe(self, section, run, pin=PIN):
+        agent = GuestAgent(self)
+        with mock.patch.object(job, "power_state", return_value="running"), contextlib.redirect_stdout(io.StringIO()) as events:
+            answer = job.deliver_probe(section, "probe", agent, 990002, job.Clock(section["deadline_seconds"], section["poll_seconds"]),
+                                       run, pin, job.probe_inputs(section, "probe"))
+        return answer, agent, [json.loads(line) for line in events.getvalue().splitlines()]
+
+    def test_the_r0_probe_from_the_jobs_request_to_the_jobs_verdict(self):
+        section = self.section("probe")
+        (exit_code, report), agent, events = self.run_probe(section, "r0-1")
+        self.assertEqual((exit_code, json.loads(report)), (0, self.REPORT))
+        # What node was given is the release's probe, whole, and the Job's configuration, byte for byte.
+        self.assertEqual((self.state / "probe-seen").read_bytes(), self.PROBE)
+        self.assertEqual(json.loads((self.state / "config-seen").read_text(encoding="utf-8")),
+                         json.loads(Path(section["probe_config_file"]).read_text(encoding="utf-8")))
+        argv = (self.state / "argv").read_text(encoding="utf-8").splitlines()
+        self.assertTrue(section["only"])  # the tools' rows, without the build measurement: they have a clock of their own
+        self.assertEqual(argv[1:3] + argv[5:], ["--mode", section["mode"], "--json", "--only", ",".join(section["only"])])
+        self.assertEqual(agent.writes, [section["request_dir"] + name for name in ("/config.json", "/request.json")])
+        self.assertEqual([e["event"] for e in events], ["probe_asked_for", "probe_result"])
+
+    def test_the_gate_reads_the_exit_code_off_a_directory(self):
+        """class Gate, `network`, whose token may write a file in the guest and read none."""
+        section = self.section("gate")
+        for answer, wanted in ((0, 0), (1, 1), (2, 2), (3, 3), ("other release", "failed")):
+            with self.subTest(answer):
+                self.answer(self.REPORT, answer if answer in (0, 1, 2, 3) else 0)
+                agent = GuestAgent(self)
+                pin = self.PIN if answer in (0, 1, 2, 3) else "0" * 64
+                gate = types.SimpleNamespace(pve=agent, section={"network": section}, look=lambda: None, config={
+                    "relay": {"probe_commit": "b" * 40, "probe_path": guest_units.PROBE, "probe_sha256": pin}})
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(job.Gate.network(gate, 990002), wanted)
+                self.assertEqual(agent.reads, 0)
+
+    def test_the_network_rows_and_a_probe_that_fails(self):
+        section = self.section("network")
+        self.assertTrue(section["only"])
+        self.answer({"exitCode": 1, "rows": [{"id": section["only"][0], "status": "fail"}]}, 1)
+        (exit_code, report), _, _ = self.run_probe(section, "r1-1")
+        self.assertEqual((exit_code, json.loads(report)["exitCode"]), (1, 1))
+        argv = (self.state / "argv").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(argv[1:3] + argv[5:], ["--mode", "agent", "--json", "--only", ",".join(section["only"])])
+
+    def test_a_refusal_in_the_guest_fails_the_job_at_once(self):
+        section = self.section("probe")
+        started = time.monotonic()
+        with self.assertRaises(job.Failure) as caught:
+            self.run_probe(section, "r0-2", pin="0" * 64)
+        self.assertEqual(caught.exception.code, "probe_did_not_run")
+        self.assertLess(time.monotonic() - started, 20, "the Job waited out its deadline")
+        self.assertEqual(self.result("r0-2"), {"version": 2, "run_id": "r0-2", "state": "failed",
+                                               "reason": "probe_sha256_mismatch"})
+        self.assertEqual(self.calls(), 0)
+
+    def test_a_pass_without_a_report_fails_the_job(self):
+        self.answer("", 0)
+        with self.assertRaises(job.Failure) as caught:
+            self.run_probe(self.section("probe"), "r0-3")
+        self.assertEqual(caught.exception.code, "probe_did_not_run")
 
 
 class ProbeRunnerSource(unittest.TestCase):

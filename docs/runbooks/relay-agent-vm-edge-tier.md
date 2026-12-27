@@ -205,7 +205,7 @@ host (`AgentTier.test_the_registry_as_committed`, and `test_agent_pins` once the
    just edge-test                            # unit tests and the runtime fixture (needs docker)
    ```
 
-4. Merge the pull request on Gitea (squash). **This is the apply.** Gitea mirrors to GitHub in
+4. Merge the pull request on Gitea with a merge commit, not squashed. **This is the apply.** Gitea mirrors to GitHub in
    seconds; Flux reconciles the `edge-proxy` layer; the new ConfigMap hash rolls the DaemonSet one
    pod at a time.
 5. Watch it, in this order:
