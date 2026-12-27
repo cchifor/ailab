@@ -34,10 +34,11 @@
 #     stale one fails relay-agent-sdn.yaml, relay-agent-outer-filter.yaml or relay-agent-guest-units.yaml there.
 #     `plan_commit` is BEHIND after every merge that changed what the workspaces plan, because a
 #     commit cannot name itself. The job renders the new pin and opens (or refreshes) ONE pull request from
-#     the branch relay-agent/site-values. Merging it is the decision "plan from this commit"; nothing here can
-#     merge. Any OTHER stale file on main means somebody merged past the check: the same pull request repairs
-#     it, and the run fails so that it is seen. A run is not cut off by the next one: between its push and its
-#     pull request nobody would know of the branch.
+#     the branch relay-agent/site-values. It has the label `no-automerge`, which the review bots never merge.
+#     Merging it is the decision "plan from this commit"; nothing here can merge. Any OTHER stale file on main
+#     means somebody merged past the check: the same pull request repairs it, and the run fails so that it is
+#     seen. A run is not cut off by the next one: between its push and its pull request nobody would know of
+#     the branch.
 #
 # A STANDING APPROVAL HOLDS THE PIN: while a plan is approved, a new pin would change what was approved
 # (scripts/relay_agent_approval.py refuses it). Main's job then proposes nothing, says so, and closes the pull request
@@ -378,7 +379,7 @@ jobs:
             echo "Changed: ${CHANGED[*]}"
           } >"${RUNNER_TEMP}/body.md"
           printf '%s\n' "$FORGE_TOKEN" | python3 scripts/relay_agent_forge.py propose --api "${API_URL}" \
-            --repo "${REPOSITORY}" --branch "${BRANCH}" --body-file "${RUNNER_TEMP}/body.md" \
+            --repo "${REPOSITORY}" --branch "${BRANCH}" --label no-automerge --body-file "${RUNNER_TEMP}/body.md" \
             --title "chore(relay-agent): move the generated site values to main" "${CHANGED[@]}"
           # Zero when only the pin was behind; anything else was merged stale, and is seen as a failed run.
           exit "${CHECK}"

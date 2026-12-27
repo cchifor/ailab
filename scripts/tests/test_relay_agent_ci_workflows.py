@@ -429,6 +429,7 @@ esac
                 if wanted == "propose":
                     changed = "missing" if stale == "missing" else "generated"
                     self.assertRegex(calls, rf"propose .* to main {changed}\n", "exactly the changed file")
+                    self.assertIn(" --label no-automerge ", calls, "the review bots merge none that has it")
                     self.assertEqual((tmp / "token").read_text(encoding="ascii"), "CANARYtoken\n")
                 for line in ("----- BEGIN PATCH -----", "----- END PATCH -----", "+new"):
                     self.assertEqual(done.stdout.splitlines().count(line), wanted == "patch", done.stdout)
