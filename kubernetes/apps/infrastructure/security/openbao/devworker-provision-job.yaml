@@ -428,6 +428,12 @@ spec:
   ttlSecondsAfterFinished: 86400
   template:
     metadata:
+      annotations:
+        # Bumped when the script's host or policy lists change. The template change makes Flux recreate
+        # this Job (the force annotation above), so the new policies are live minutes after the merge
+        # instead of at the next daily reap. The three syncs that share the k8stoken-sync policy
+        # (k8stoken-sync, platform pg-sync, trueswarm e2e token sync) fail on a new slot until then.
+        ailab.io/provision-script-rev: "2026-12-27-slots-7-8"
       labels:
         app.kubernetes.io/name: openbao-devworker-provision
         app.kubernetes.io/component: bootstrap

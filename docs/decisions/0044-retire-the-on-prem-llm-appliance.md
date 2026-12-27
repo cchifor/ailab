@@ -69,9 +69,9 @@ and the models NFS path.
 - **Freed capacity, not yet reallocated:** on each of ai-node2 and ai-node3, a lazy 22.5 GiB GTT load, a 160 GiB
   `local-lvm` volume and the LXC baseline. Reallocating it needs its own decision.
 - **The amdgpu page-table wedge risk is gone** (the `AILlmGpuPageTableExhausted` class of failure).
-- **`.45` and `.46` are released but stay reserved in `docs/network-plan.md` until 2027-01-07**, then return to the pool.
-  The LAN has no other free static space, so the next allocation depends on it. (Ended early on 2026-12-27: see the
-  status note.)
+- **`.45` and `.46` were released and reserved in `docs/network-plan.md` until 2027-01-07**, to return to the pool
+  then. The owner ended that reservation early on 2026-12-27, and they went to `dev-worker-7` / `dev-worker-8` (status
+  note above).
 - **Platform evals** can use Claude Opus as their LLM judge: on 2026-12-07 the eval router key `key_1cb2bb744e27`
   (strive-platform-eval) gained the route `claude-sub-opus` (edited in place, token and expiry unchanged). See
   `docs/runbooks/llm-router.md`.
