@@ -1,0 +1,17 @@
+# ailab-merge-styles: cchifor/ailab takes a pull request by merge or by squash only, and updates its branch by merge only.
+# The forge signs what it writes for an approved pull request, and a rebase writes commits: "Update branch by rebase" signs a
+# branch that is not merged, and a rebased merge also signs the commits in its middle. A fast-forward, and a rebase with nothing
+# to do, put a commit on `main` that has no signature. So these four go, and what the forge signs in this repository is a merge
+# commit or a squash commit on a protected branch (docs/runbooks/gitea-merge-signing.md).
+#   scripts/gitea-owner-op.sh scripts/owner-ops/ailab-merge-styles.ops             # dry run
+#   scripts/gitea-owner-op.sh scripts/owner-ops/ailab-merge-styles.ops --execute
+# WHEN: from a checkout of `main` that has these files, and before the forge has its key or, later, before a reader pins it. A
+# commit that was signed in between stays signed.
+# The PATCH sets these six fields and leaves every other one alone. scripts/tests/test-gitea-merge-signing.sh sends this body to
+# the pinned Gitea: the four are refused then, for an administrator too, and merge and squash are signed as before. The review
+# bots and scripts/gitea-owner-merge.sh merge by merge commit. An administrator of the repository can switch them on again.
+# Check, as any account that reads the repository; all four are `false`:
+#   scripts/gitea-api.sh GET /repos/cchifor/ailab | grep -oE '"allow_(rebase|rebase_explicit|fast_forward_only_merge|rebase_update)":[a-z]*'
+# The inverse is the same call with the four set to true.
+# scopes: write:repository
+PATCH /repos/cchifor/ailab ailab-merge-styles.json 200

@@ -62,6 +62,9 @@ EXPECTED_LOCAL_PATHS = frozenset(
         "./kubernetes/apps/apps",
         # Optional session key delivery must not gate the shared apps reconciliation.
         "./kubernetes/apps/apps/llm-router/sessions",
+        # 2026-12-26 - the key that signs the forge's merges, out of `apps`, whose HelmRelease gitea waits for it
+        # (docs/runbooks/gitea-merge-signing.md). Added deliberately.
+        "./kubernetes/apps/apps/gitea/merge-key",
         "./kubernetes/apps/backup",
         "./kubernetes/apps/infrastructure/cert-manager-config",
         "./kubernetes/apps/databases",
