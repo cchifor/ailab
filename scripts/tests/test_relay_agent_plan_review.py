@@ -818,17 +818,20 @@ class PlanReview(Case):
                 self.assertIn(f"{branch}: NOT closed: the forge answered HTTP 500", out)
                 self.assertFalse(self.on_the_forge(branch), "nothing is left to merge")
                 self.assertEqual((self.run_main(after)[0], self.forge.open_branches()), (0, []), "the next run closes it")
-        # An approval with another text: the list is not read when it is brought up to date, and not when it is withdrawn.
+        # An approval with another text. The list cannot be read before its new head is pushed, or right after; nor when it is withdrawn.
         approve, clear = f"relay-agent/approve-{TEMPLATE}", f"relay-agent/clear-{SDN}"
-        self.forge = FakeForge()
-        self.assertEqual((self.run_main(self.report(self.row(TEMPLATE)))[0], self.forge.open_branches()), (0, [approve]))
-        self.refuse_lists(2, 3)
-        code, out = self.run_main(self.report(self.row(TEMPLATE, text="OpenTofu will perform:\n  - another thing"), clear=[f"ns/{SDN}"]))
-        self.assertEqual(code, 1, out)
-        self.assertIn(f"{approve}: not brought up to date: the forge answered HTTP 500", out)
-        self.assertIn(f"{approve}: NOT closed: the forge answered HTTP 500", out)
-        self.assertEqual((self.on_the_forge(approve), self.on_the_forge(clear)), (False, True))
-        self.assertIn(clear, self.forge.open_branches(), "it holds up no other")
+        for numbers in ((2, 3), (3, 4)):
+            with self.subTest(refused=numbers):
+                self.forge = FakeForge()
+                self.assertEqual((self.run_main(self.report(self.row(TEMPLATE)))[0], self.forge.open_branches()), (0, [approve]))
+                self.refuse_lists(*numbers)
+                code, out = self.run_main(self.report(self.row(TEMPLATE, text="OpenTofu will perform:\n  - another thing"), clear=[f"ns/{SDN}"]))
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"{approve}: not brought up to date: the forge answered HTTP 500", out)
+                self.assertIn(f"{approve}: NOT closed: the forge answered HTTP 500", out)
+                self.assertEqual((self.on_the_forge(approve), self.on_the_forge(clear)), (False, True))
+                self.assertIn(clear, self.forge.open_branches(), "it holds up no other")
+                self.git("push", "-q", "origin", f":refs/heads/{clear}")
 
     def test_a_proposal_is_closed_too_when_git_does_not_reach_the_forge(self):
         """The API answers and the repository does not: the old text goes, and what is left of the branch is used again."""
