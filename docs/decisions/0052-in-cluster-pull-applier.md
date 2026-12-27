@@ -140,8 +140,8 @@ Merging this change starts nothing: both Flux units ship suspended. The runbook 
   differ from what was read. For the proof module it cannot. A workspace with real resources must accept this or
   close it, and the approval must be removed once applied, or it also approves the next plan of that commit.
 - **It is a gate against unreviewed change, not against a cluster administrator.** Anyone who may patch the Terraform
-  object can approve with `kubectl`, and Flux only reverts that afterwards. One such identity belongs to an agent:
-  `dsh/dsh-k8s-admin` is bound to `cluster-admin` (ADR 0025). Condition 7 below narrows this.
+  object can approve with `kubectl`, and Flux only reverts that afterwards. Condition 7 below narrows this. (When
+  this was written, one such identity belonged to an agent, ADR 0025.)
 - **The readable plan is plain text** in a ConfigMap. OpenTofu hides values marked sensitive in the `human` form. The
   `json` form does not, so it is not to be used.
 
@@ -210,9 +210,9 @@ This change installs none. Each of these is a condition for one. Conditions 6, 7
 7. **Only Flux may write what decides an apply. NOT met yet:** no such rule exists. It holds whoever merges, so it comes
    before the proof is unsuspended. A ValidatingAdmissionPolicy on `terraforms` in the workspace namespace: only
    `system:serviceaccount:flux-system:kustomize-controller` may create one or change its `approvePlan`, `path`, `sourceRef`
-   or `runnerPodTemplate`, and `approvePlan` must match `^(|plan-main-[0-9a-f]{10})$`. The reason is `dsh-k8s-admin`, the
-   agent identity with `cluster-admin`: today a single `kubectl patch` by an agent approves a plan.
-   The rule does not make that identity harmless. Whoever holds `cluster-admin` can still delete the policy or act as
+   or `runnerPodTemplate`, and `approvePlan` must match `^(|plan-main-[0-9a-f]{10})$`. The first reason was an agent identity
+   with `cluster-admin`, which is gone (ADR 0025). The rule stays needed: one `kubectl patch` approves a plan.
+   The rule does not bind an administrator. Whoever holds `cluster-admin` can still delete the policy or act as
    Flux, but no longer by one patch of one field.
    **Before any credential lies in a namespace of the applier or of a workspace,** admission guards after the pattern of
    ADR 0051 must also hold which workloads, ServiceAccounts and images may run there, and refuse foreign RoleBindings,
