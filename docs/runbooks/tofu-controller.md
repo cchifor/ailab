@@ -130,8 +130,10 @@ EOF
 - `MAY_GENERATE=no` in `tofu-controller-proof/openbao-provision-job.yaml`. It stays `no` from here on: a state that
   counts now exists under this passphrase. The tests refuse any later `yes`.
 
-**Never move the pin and approve its plan in the same change.** The id of a plan is known from the pin alone, so the controller would
-plan and apply in one pass, and nobody would have read that plan. The admission rule does not ask whether a plan waits.
+**That change brings these two values and nothing else, and nothing else changes while the approval stands:** not the pin, and no other
+field of the object's spec, `path`, `destroy`, `vars` or `runnerPodTemplate` for example. The id of a plan is known from the pin alone,
+so the controller would plan such a change and apply it in one pass, and nobody would have read that plan. The admission rule does not
+ask for this, so the reviewer does. Such a change waits until step 7 is merged. Only the stop may come at any time (`suspend`, "Stop it").
 
 **6. Check the apply.** Run the first and the third command of step 4 again. `pending` is `null`, `applied` is the id,
 `revision` names the pin and `outputs` is `["proof"]`. The state has `serial` 2, still encrypted and not readable.

@@ -235,9 +235,12 @@ This change installs none. Each of these is a condition for one. Conditions 6, 7
    ValidatingAdmissionPolicy on `terraforms` in the workspace namespace: only
    `system:serviceaccount:flux-system:kustomize-controller` may create one or change its `spec`. The whole of it, not a list of
    fields: `force` applies a waiting plan without an approval, and `destroy` turns an approved plan into another one. The one
-   exception is the stop by hand: anybody may set `suspend: true`, and only a commit takes it back. For everybody, Flux too,
+   exception is the stop by hand: anybody may set `suspend: true`. Nobody but Flux starts the object again, and Flux does so at its
+   next pass, so the stop that lasts is a commit (runbook, "Stop it"). For everybody, Flux too,
    `approvePlan` must match `^(|plan-main-[0-9a-f]{10})$`, no object is made with an approval in it, and `force`, a destroy
    when the object is deleted, an interactive runner and a source in another namespace are refused.
+   The rule covers the Terraform object alone. The source beside it falls under condition 8, which the proof does not meet. And it
+   does not ask what else changes while an approval stands: that is a rule for the reviewer (runbook, step 5).
    `scripts/relay_agent_guards_measure.py` asks a real API server, and step 4 of the runbook asks the cluster. The first reason
    was an agent identity with `cluster-admin`, which is gone (ADR 0025). The rule stays needed: without it one `kubectl patch`
    approves a plan.

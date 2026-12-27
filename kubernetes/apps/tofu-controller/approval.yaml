@@ -2,11 +2,13 @@
 # writes it:
 #   1. Flux alone creates one or changes its spec, so the approval, the path, the source and the runner come from a commit.
 #      Everybody else may write an object whose spec stays as it is: the controller its finalizer, a person the annotation that
-#      asks for a new plan. And everybody may stop it, `suspend: true`; only a commit takes that back. `status` is another
-#      resource and is not matched, and neither is a deletion.
+#      asks for a new plan. And everybody may stop it, `suspend: true`. Nobody but Flux starts it again, and Flux does so at its
+#      next pass: the stop that lasts is a commit (docs/runbooks/tofu-controller.md, "Stop it"). `status` is another resource
+#      and is not matched, and neither is a deletion.
 #   2. `approvePlan` is empty or the whole id of one plan. The controller would also take `auto`, and any prefix of an id.
 #   3. No object is made with an approval in it: nobody can have read a plan of an object that was not there.
-#   4. Nothing is applied without an approval, and no reference leaves the namespace.
+#   4. Nothing is applied without an approval, and the source is one of this namespace. The other fields that can name a namespace
+#      (`dependsOn`, `cliConfigSecretRef`) the controller holds to its own: `allowCrossNamespaceRefs: false` in helmrelease.yaml.
 # An error denies (failurePolicy: Fail). A policy does not bind whoever may delete it (the ADR, same condition).
 #
 # A file of its own, because scripts/relay_agent_site.py copies the rules of admission.yaml for the second applier. That one has
@@ -31,11 +33,12 @@ spec:
         resources: [terraforms]
   variables:
     # The same spec as before, or the same but suspended (as kubernetes/apps/relay-agent-guards/guards.yaml has it for a unit).
+    # All lines begin in the same column: kustomize writes a folded text with an indented line back with other line ends.
     - name: same
       expression: >-
         request.operation == 'UPDATE' &&
         object.spec.all(k, (k in oldObject.spec && object.spec[k] == oldObject.spec[k]) ||
-          (k == 'suspend' && object.spec[k] == true)) &&
+        (k == 'suspend' && object.spec[k] == true)) &&
         oldObject.spec.all(k, k in object.spec || (k == 'suspend' && oldObject.spec[k] == false))
   validations:
     - expression: "request.userInfo.username == 'system:serviceaccount:flux-system:kustomize-controller' || variables.same"
