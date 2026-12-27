@@ -18,11 +18,19 @@
 # ONE NOTICE FOR ONE CAUSE: every unit has an alert of its own, and the route of FluxUnitNotReady in kube-prometheus-stack.yaml
 # puts them into one message. On that evening the four came within ten minutes.
 #
+# A GAP IN THE METRIC: a scrape that fails, or a restart of kube-state-metrics, takes all series away until the next good scrape.
+# So the expression looks back 5 minutes (`last_over_time`). A gap up to that neither begins the 30 minutes again nor ends an alert.
+# A longer one does both, and after 15 minutes FluxUnitStateMissing says that the state is gone.
+# The state is in the labels, so the series from before a change lives on in those 5 minutes. Between "False" and "Unknown" that
+# changes nothing, because `max by` makes one alert of both. A unit that is Ready or suspended now is taken out at once by the
+# `unless`. A unit that was deleted has no such series, and its alert ends after at most 5 minutes.
+#
 # NOT COUNTED: a suspended unit. The expression asks for `suspended` and for no value of `ready`: a unit that was suspended
 # before its first run has no `ready` (tofu-controller, tofu-controller-proof and workbricks-c1 on 2026-12-27), and one that was
 # suspended later keeps its last. A unit whose manifest does not say `suspend` has no label `suspended`, and counts.
 #
-# NOT COUNTED, BY NAME (`name!~"..."` below): a unit that is not Ready for longer than 30 minutes by design.
+# NOT COUNTED, BY NAME (the last lines of the `unless` below): a Kustomization in flux-system that is not Ready for longer than
+# 30 minutes by design. Nothing of another kind or in another namespace is left out for its name.
 #   - specpulse-hosted-move-copy, Ready only when its Velero backup is Completed, which can take 150 minutes, and
 #     specpulse-hosted-move, which waits for it: from COPY OFF until RESUME or a way back, and during a repeated trial of the copy
 #     (`-trial2`) until TRIAL AWAY (docs/runbooks/specpulse-hosted-postgresql-cutover.md). At any other time the first is not in
@@ -50,14 +58,15 @@ spec:
         - alert: FluxUnitNotReady
           expr: |
             max by (customresource_kind, exported_namespace, name) (
-              gotk_resource_info{customresource_kind=~"Kustomization|HelmRelease", ready!="True", suspended!="true",
-                name!~"specpulse-hosted-move|specpulse-hosted-move-copy"}
+              last_over_time(gotk_resource_info{customresource_kind=~"Kustomization|HelmRelease", ready!="True"}[5m])
+            )
+            unless on (customresource_kind, exported_namespace, name) (
+              gotk_resource_info{ready="True"}
+              or gotk_resource_info{suspended="true"}
+              or gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system",
+                name=~"specpulse-hosted-move|specpulse-hosted-move-copy"}
             )
           for: 30m
-          # A restart of kube-state-metrics leaves a gap of a minute or two. Without this it would end the alert and begin it anew
-          # 30 minutes later: two more messages for nothing. It holds only an alert that fires already. A gap before that begins
-          # the 30 minutes again, and that delay is accepted.
-          keep_firing_for: 10m
           labels:
             severity: warning
           annotations:

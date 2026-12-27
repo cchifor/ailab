@@ -10,7 +10,10 @@ the units that depend on it wait. What is in the cluster stays as it is.
 
 Both go to the operators' stream (`ntfy-low`). All units that are not Ready come in **one** message, which names at most eight of them
 and counts the others. It goes out 15 minutes after the first alert fires, so 45 minutes after the unit stopped being Ready, and
-changes go out at most once an hour.
+changes go out at most once an hour. So the message that a unit is Ready again can take up to an hour as well.
+
+A gap of up to 5 minutes in the metric, from a scrape that fails or a restart of kube-state-metrics, changes nothing. After a longer
+one the 30 minutes begin again. A unit that was deleted counts for at most 5 minutes more.
 
 ## FluxUnitNotReady: what to look at first
 
