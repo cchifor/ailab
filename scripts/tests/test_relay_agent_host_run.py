@@ -934,7 +934,8 @@ else:
 
 @unittest.skipUnless(sys.platform == "linux", "the program is for a Linux container")
 class ForgeToken(Base):
-    """forge_token.py in a process of its own, and the whole run of `identity` in this one. It is switched on here and nowhere else."""
+    """forge_token.py in a process of its own, and the whole run of `identity` in this one. Whether it is approved is said here, for both, and
+    not by the line in the program: test_the_line_in_the_program_allows_it alone reads that one."""
 
     TOKEN = "0123456789abcdef" * 2 + "01234567"
 
@@ -1001,9 +1002,12 @@ class ForgeToken(Base):
         self.assertEqual([], self.sent)
         return code, err
 
-    def test_it_is_switched_off(self):
-        self.assertRegex((DIR / "forge_token.py").read_text(encoding="utf-8"), r"(?m)^APPROVED = False  # only a reviewed change of this line ",
+    def test_the_line_in_the_program_allows_it(self):
+        self.assertRegex((DIR / "forge_token.py").read_text(encoding="utf-8"), r"(?m)^APPROVED = True  # only a reviewed change of this line ",
                          "that line is changed by a pull request of its own, which the owner approves")
+        self.assertTrue(FORGE_TOKEN_APPROVED(), "the run reads the same line")
+
+    def test_without_that_approval_it_makes_none_and_connects_to_nothing(self):
         code, err = self.identity(approved=False)
         self.assertEqual((2, 2, []), (code, self.code, self.sent), err)
         self.assertIn("REFUSED: no forge token: that a forge token is made for `identity` is not approved yet", err)
@@ -1018,7 +1022,7 @@ class ForgeToken(Base):
             with self.subTest(said), mock.patch.object(places, "__file__", str(self.dir / "places.py")):
                 self.assertEqual(approved, FORGE_TOKEN_APPROVED())
         service = self.service()
-        with mock.patch.object(tool, "forge_token_approved", FORGE_TOKEN_APPROVED):
+        with mock.patch.object(tool, "forge_token_approved", lambda: False):
             code, err = self.run_alone()
         self.assertEqual((2, "nobody asked for a forge token, and none was made\n"), (code, service.communicate(timeout=60)[0]), err)
         self.assertIn("REFUSED: no forge token was made: that one is made for `identity` is not approved yet", err)

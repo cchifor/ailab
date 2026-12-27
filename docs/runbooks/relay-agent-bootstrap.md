@@ -369,7 +369,7 @@ a test asks that of every service in the file:
 | `dry-run`, `run`, `run-identity` | The same, and the key to the hosts | `github.com`, port 443; the one host of `--host`, port 22 |
 | `look` | Its program, and the kubeconfig | Nowhere: it has no network |
 | `token`, `token-identity` | The same as `look` | The API of the cluster, `192.168.0.40`, port 6443 |
-| `forge-token` (switched off) | The same as `token` | The same, and `git.chifor.me`, port 443, once |
+| `forge-token` | The same as `token` | The same, and `git.chifor.me`, port 443, once |
 
 `run` starts `token` by itself, and `run-identity` starts `token-identity`: each pair has the account of its own login, and cannot use the
 other's. A run asks for the token only when everything is checked: the commit, the archive, its own files, the pinned key. The container
@@ -397,13 +397,14 @@ The program connects to a host with OpenSSH and one key, to the three host keys 
 There is no password, no other machine on the way and no second way: a key that is refused ends the run.
 
 `identity` also needs the forge token of the [merge rule](#the-merge-rule-of-main). `forge-token` makes one for the length of the run, with
-the scope `read:repository`, and **is switched off until that is approved**: `APPROVED` of `scripts/relay-agent-host-run/forge_token.py`,
-which only a reviewed pull request changes. Until then `run-identity` is refused before it connects to a host, and `dry-run` works. **What
-was tried**, on 2026-12-27 with stand-ins for the cluster, the forge and the host: two runs at the same time, from one checkout and from two;
+the scope `read:repository`. **That this is allowed** is the line `APPROVED` of `scripts/relay-agent-host-run/forge_token.py`, which only a
+reviewed pull request changes. With `False` there `run-identity` is refused before it connects to a host, and `dry-run` works.
+
+**What was tried**, on 2026-12-27 with stand-ins for the cluster, the forge and the host: two runs at the same time, from one checkout and from two;
 two runs one after the other, also when the first one was killed and when the container beside it had not ended yet; and a run that is held
 until that container has ended by its time. The real forge and its database were not in it, and `token-identity` was not.
 
-Once it is on: the token is deleted by its name when the run is over, however it ends, also when the run was cut off or somebody stops the
+The token is deleted by its name when the run is over, however it ends, also when the run was cut off or somebody stops the
 container; then the database has to count none of that name, and the token's next use has to be refused with 401. When one of the two is not so, the
 run says it, with the name, and ends with 5. It ends with 5 as well when nobody knows whether there was a token: then the name, if there is
 one, is in what `logs forge-token` shows. A token that stayed because this computer itself went down is deleted by the next run, an hour
@@ -430,7 +431,7 @@ works also while `APPROVED` is `False`. It says how many it deleted, and ends wi
 ends with 5 when one is left, also one that is too young, and when it could not see that: then the line that it printed says why. A run
 that is at work keeps its token, because that one is never an hour old.
 
-**When that approval is not there on the day of the bootstrap**, `host` runs on all three hosts, and `identity` has its dry run and nothing
+**When `APPROVED` is `False` on the day of the bootstrap**, `host` runs on all three hosts, and `identity` has its dry run and nothing
 else. So act 13 of [the table](relay-agent-automation.md#the-acts-in-order) waits: `ai-node3` has no store and no automation user, OpenBao
 has none of the four Proxmox tokens and no public facts of the hosts. Steps 9 to 12 there go on without them, the first release tag of the hosts
 first (act 14). **What waits is step 13 and all that follows**: the pull request `relay-agent/host-facts` (act 5) has nothing to bring, and
@@ -621,7 +622,7 @@ old signed tag if the host is bootstrapped again.
 | --- | --- | --- |
 | Decide [the merge rule of `main`](#the-merge-rule-of-main), and put the paths of this work into both lists | Owner | above; the entries for `policy.json` come with the pull request that adds the paths here |
 | Open the two OpenBao logins, and close them | Owner merges; operator proposes | two pull requests, [above](#the-two-logins) |
-| Allow that the forge token of `identity` is made for it, for the length of its run | Owner merges; operator proposes | a pull request on `APPROVED` of `scripts/relay-agent-host-run/forge_token.py`; until then `identity` has its dry run only, [above](#from-another-machine) |
+| Allow that the forge token of `identity` is made for it, for the length of its run, or take that back | Owner merges; operator proposes | a pull request on `APPROVED` of `scripts/relay-agent-host-run/forge_token.py`; with `False` there `identity` has its dry run only, [above](#from-another-machine) |
 | Run `host` on each host | Owner, as root | [From another machine](#from-another-machine), in the order given there |
 | Run `identity` on `ai-node3` | Owner, as root | the same way |
 | Compare the CA certificate's fingerprint that `identity` prints with the one in the pull request `relay-agent/host-facts`, and merge it | Owner | once, and after each `host-facts` run |

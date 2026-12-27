@@ -36,8 +36,8 @@ asks cluster_token.py in the container beside it, which has that login and not t
 checked. It says whose token came and until when, never the token, and hands it to the host on standard input: in no argument, no
 variable that is exported, and no file.
     `identity` also needs a forge token that reads the merge rule of main. forge_token.py makes one in a third container, for the length of
-the run, and deletes it when the run is over, also when this program was cut off. THAT IS SWITCHED OFF until it is approved (APPROVED
-there). Until then `identity` is refused, and only its --dry-run works, which needs no token.
+the run, and deletes it when the run is over, also when this program was cut off. With APPROVED at False there, `identity` is refused, and
+only its --dry-run works, which needs no token.
     ONE RUN AT A TIME has the containers beside it. A second one on this computer is refused at once and tells them nothing (only_run).
 All runs of a day are started from one checkout, with the same AILAB_MAIN: from another one Docker Compose replaces the containers
 beside the first run, and that is before this program can refuse anything. The forge token of the first run is deleted then, and no second

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Makes ONE forge token for ONE run of `identity`, hands it over, and deletes it when that run is over, however the run ends.
 
-IT IS SWITCHED OFF until that is approved: APPROVED below, and only a reviewed change of that line switches it on. Until then it answers
-that, and connects to nothing.
+APPROVED below says that this may be done, and only a reviewed change of that line switches it off, or on again. With False it answers that
+it is not approved, and connects to nothing.
 
 A RUN GETS ONE TOKEN AND NO SECOND ONE. When `run-identity` is typed a second time while one is at work, its program refuses it, but Docker
 Compose looks at the containers beside it before that. From the same checkout it leaves this one as it is. For another checkout, or another
@@ -64,7 +64,7 @@ sys.path.append(str(pathlib.Path(__file__).resolve().parent))  # behind Python's
 import cluster_token as cluster  # noqa: E402
 import places  # noqa: E402
 
-APPROVED = False  # only a reviewed change of this line switches it on
+APPROVED = True  # only a reviewed change of this line switches it off, or on again
 OWNER, SCOPE, PREFIX = "chifor", "read:repository", "relay-agent-host-run-"
 MINE = f"(select id from \"user\" where name='{OWNER}')"
 HOLD_S = 2000  # the run gives up after 1900 s

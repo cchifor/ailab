@@ -12,8 +12,8 @@
 # `look` says whether the kubeconfig is one that this program uses: `yes`, or which word of it is wrong. It has no network and makes no token.
 # The authority in that file, which the certificate of the API is checked against, is taken as it is: the file is the administrator's own.
 # `dry-run` is the program's `run --dry-run`, always. `run` starts `token` by itself, and `run-identity` starts `token-identity`: the two
-# are the same, for the two accounts of the two logins. `run-identity` starts `forge-token` too, which is SWITCHED OFF until it is
-# approved: until then `run-identity` is refused before it connects to a host. Nobody types a line for one of the three that give a token,
+# are the same, for the two accounts of the two logins. `run-identity` starts `forge-token` too. With APPROVED at False in
+# forge_token.py `run-identity` is refused before it connects to a host. Nobody types a line for one of the three that give a token,
 # but for the last one above: with the word `sweep` forge_token.py makes none, and deletes what a run left behind.
 # `teardown` needs no token: with --no-deps its run starts none of them. What one of them said: `logs token` in the place of `run ...`.
 # Nothing is built: both images are published ones, each named by its digest.
@@ -157,7 +157,7 @@ services:
       - *kubeconfig
       - { type: volume, source: token-identity, target: /answer }
       - { type: volume, source: ask-identity, target: /ask, read_only: true }
-  # The forge token of `identity`: there for the length of that run. SWITCHED OFF until it is approved, by APPROVED of forge_token.py.
+  # The forge token of `identity`: there for the length of that run, and only while APPROVED of forge_token.py is True.
   forge-token:
     <<: *asks
     entrypoint: [/usr/bin/python3, -I, -B, /program/forge_token.py]
