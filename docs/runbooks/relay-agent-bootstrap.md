@@ -44,7 +44,7 @@ the script:
 | The privilege names of this Proxmox version | `preflight` | the Administrator role lacks one |
 | Free memory | `preflight` | less is available than the guests of `capacity` at full size plus `memory_reserve_mib` |
 | Free space and metadata of the pool the store is cut from | `preflight` | the pool would be fuller than `source_pool_max_percent` with the whole store in use |
-| Whether the template, the test VM and the agents fit the store | `preflight` | their disks can grow to more than the agents' pool |
+| Whether the template, the test VM and one more VM of its size fit the store | `preflight` | their disks can grow to more than the agents' pool |
 | The next-id range, and who uses a VMID of a band | `preflight` | a guest outside the plan's pools does. The range found is recorded and put back by the teardown |
 | Storage, volume group, zone and VNet names in use | `preflight` | one exists and is not what the plan would make, its size included |
 | Pools, users, tokens and roles with a name of the plan | `preflight` | the bootstrap did not make it: the comment of a pool, a user or a token is not the plan's, or a role is granted to somebody else |
@@ -484,8 +484,9 @@ name. To change it, tear the store down (no guest may be left) and run `identity
 | An agent VM while the test VM is there | 40 | 40 + 20 | 40 + 40 | 180: too much |
 
 So the test VM goes (`test_vm.enabled: false`, applied) before the first agent VM comes. The gate of R1 makes two VMs and a
-disk of 4 GiB while the test VM is there, at full size 184 GiB together. It does not count on that: it reads the storage
-first, and refuses to begin with less than 84 GiB free.
+disk of 4 GiB while the test VM is there, at full size 184 GiB together. It does not count on that: its first step, `read` of
+relay's gate program (`scripts/vm-provider-gate.ts`), refuses with less than 84 GiB free, which is two root disks of 40 and that
+disk. No VM is made before it.
 
 ### What relay's provider asks of the host
 

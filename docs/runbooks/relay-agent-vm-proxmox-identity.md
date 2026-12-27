@@ -196,7 +196,7 @@ limits are `capacity` in `identity.yaml`, the VM's size is `template` and `test_
 | --- | --- |
 | Memory available on the node | It is less than `guests` VMs at their fixed size plus `memory_reserve_mib`. A VM of this work that already runs is not counted twice |
 | The pool the store is cut from | It would be fuller than `source_pool_max_percent` with the whole store in use, or its metadata is fuller than that |
-| The store's own pool | The template, the test VM and the agent VMs can grow to more than it holds |
+| The store's own pool | The template, the test VM and `guests` more VMs of its size can grow to more than it holds |
 | Zeroing of reused blocks | The agents' pool is made with it on, and `verify` and every later run refuse the pool without it |
 | Memory and vCPU configured for the running guests, against what the node has | Never: printed only. Fixed memory of other guests is already gone from "available"; the vCPU ratio is for the owner to read |
 

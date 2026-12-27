@@ -1160,7 +1160,8 @@ class ReadBackTest(unittest.TestCase):
         raw = raw_plan()
         raw["guest"]["workspace_gib"] = 200
         plan = lib.check_plan(raw)
-        self.assertIn("can grow to", "".join(lib.preflight(plan, state_of(fresh_answers(plan), plan))))
+        self.assertIn("the test VM and 1 more of the test VM's size can grow to 520 GiB",
+                      "".join(lib.preflight(plan, state_of(fresh_answers(plan), plan))))
 
     def test_a_running_guest_of_this_work_is_not_counted_twice(self):
         answers = copy.deepcopy(self.applied)

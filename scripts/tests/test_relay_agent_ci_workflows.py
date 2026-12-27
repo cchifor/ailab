@@ -359,9 +359,10 @@ echo "$*" >>"$CALLS"
 case "$2 $3" in " "*) exit 0 ;; esac
 case "$1 $2" in
   "scripts/relay_agent_site.py check") if [ -e "$TMPDIR/rendered" ]; then exit 0; fi; exit "$WANT_SITE" ;;
-  "scripts/relay_agent_site.py render") : >"$TMPDIR/rendered"; [ -z "$STALE" ] || echo new >generated
+  "scripts/relay_agent_site.py render") : >"$TMPDIR/rendered"
+    case "$STALE" in "") ;; missing) echo new >missing ;; *) echo new >generated ;; esac
     [ "$STALE" != another ] || echo new >reviewed ;;
-  "scripts/relay_agent_site.py files") [ "$STALE" != unnamed ] || exit 1; echo generated ;;
+  "scripts/relay_agent_site.py files") [ "$STALE" != unnamed ] || exit 1; echo generated; echo missing ;;
   "scripts/relay_agent_approval.py check") exit "$WANT_APPROVAL" ;;
   "scripts/relay_agent_forge.py propose" | "scripts/relay_agent_forge.py withdraw") cat >"$TMPDIR/token" ;;
 esac
@@ -374,6 +375,8 @@ esac
                 (main, "1", 0, 1, 0, "withdraw"), (main, "1", 1, 1, 1, "withdraw"),
                 # Another file changed, or the generator does not name its own: nothing leaves the job.
                 (main, "another", 0, 0, 1, None), (main, "unnamed", 0, 0, 1, None),
+                # A file of the generator that the commit does not have: git shows it as untracked, and not as a difference.
+                (main, "missing", 1, 0, 1, "propose"), (render, "missing", 1, 0, 1, "patch"),
                 (render, "", 0, 0, 0, None), (render, "", 1, 0, 1, None), (render, "1", 1, 0, 1, "patch"), (render, "1", 1, 1, 1, None)):
             with self.subTest(job=job, stale=stale, site=site, approval=approval), tempfile.TemporaryDirectory() as tmp:
                 tmp, script = Path(tmp), jobs[job]["steps"][-1]["run"]
@@ -412,7 +415,8 @@ esac
                     self.assertEqual(f"relay_agent_forge.py {verb}" in calls, wanted == verb, calls)
                 self.assertEqual(git("for-each-ref", at="origin"), before, "the steps push nothing themselves")
                 if wanted == "propose":
-                    self.assertRegex(calls, r"propose .* generated\n", "exactly the changed file")
+                    changed = "missing" if stale == "missing" else "generated"
+                    self.assertRegex(calls, rf"propose .* to main {changed}\n", "exactly the changed file")
                     self.assertEqual((tmp / "token").read_text(encoding="ascii"), "CANARYtoken\n")
                 for line in ("----- BEGIN PATCH -----", "----- END PATCH -----", "+new"):
                     self.assertEqual(done.stdout.splitlines().count(line), wanted == "patch", done.stdout)

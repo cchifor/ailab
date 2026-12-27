@@ -278,9 +278,11 @@ jobs:
           python3 scripts/relay_agent_site.py check || CHECK=$?
           # Fails (and so does the job) when a source is malformed; it writes nothing then.
           python3 scripts/relay_agent_site.py render
-          # A file that is not tracked yet counts as a difference: a first lock file, a first table. No other is taken.
-          mapfile -t FIRST < <(git ls-files --others --exclude-standard -- 'kubernetes/infra/relay-agent-*/.terraform.lock.hcl' \
-            ansible/roles/relay_agent_outer_filter/files/generated)
+          # A file that is not tracked yet counts as a difference: a first lock file, a first table, a site file that this branch
+          # deletes or does not have. No other is taken.
+          mapfile -t FILES < <(python3 scripts/relay_agent_site.py files)
+          mapfile -t FIRST < <(git ls-files --others --exclude-standard -- "${FILES[@]}" \
+            'kubernetes/infra/relay-agent-*/.terraform.lock.hcl' ansible/roles/relay_agent_outer_filter/files/generated)
           [ "${#FIRST[@]}" -eq 0 ] || git add --intent-to-add -- "${FIRST[@]}"
           if git diff --quiet; then
             echo "Every generated file is current."
@@ -335,6 +337,11 @@ jobs:
           python3 scripts/relay_agent_site.py check || CHECK=$?
           # Fails (and so does the job) when a source is malformed; it writes nothing then.
           python3 scripts/relay_agent_site.py render
+          # What the generator writes. One of them that is not tracked yet counts as a difference, too.
+          mapfile -t FILES < <(python3 scripts/relay_agent_site.py files)
+          FIRST=()
+          [ "${#FILES[@]}" -eq 0 ] || mapfile -t FIRST < <(git ls-files --others --exclude-standard -- "${FILES[@]}")
+          [ "${#FIRST[@]}" -eq 0 ] || git add --intent-to-add -- "${FIRST[@]}"
           if git diff --quiet; then
             printf '%s\n' "$FORGE_TOKEN" | python3 scripts/relay_agent_forge.py withdraw --api "${API_URL}" \
               --repo "${REPOSITORY}" --branch "${BRANCH}" --reason "Closed by the automation: main is current."
@@ -343,7 +350,6 @@ jobs:
           fi
           git --no-pager diff --stat
           # Only what the generator writes may leave this job. Without its list every changed file counts as another one.
-          mapfile -t FILES < <(python3 scripts/relay_agent_site.py files)
           OTHERS="$(git diff --name-only -- . "${FILES[@]/#/:(exclude)}")"
           if [ -n "${OTHERS}" ]; then
             echo "This run changed what the generator does not write, and nothing is pushed: ${OTHERS}"
