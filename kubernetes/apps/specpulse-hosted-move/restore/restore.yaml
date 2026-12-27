@@ -1,0 +1,76 @@
+# What the restore changes in the pod. Velero fills a volume only through the pod that had it: it puts a container of its own
+# first, which waits until the data is there. The pod's other parts are of no use here, and the site must not start on a copy.
+# So only the volume stays, and one container that ends at once. No Secret, no port, not the site's label.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: specpulse-hosted-restore-rehearsal
+  namespace: velero
+data: # exactly one key, or Velero refuses it
+  resource-modifiers.yaml: |
+    version: v1
+    resourceModifierRules:
+      # The site's init container `prepare` would write into the volume. Velero's own container is before it, at 0.
+      - conditions:
+          groupResource: pods
+        patches:
+          - operation: test
+            path: /spec/initContainers/1/name
+            value: prepare
+          - operation: remove
+            path: /spec/initContainers/1
+      - conditions:
+          groupResource: pods
+        mergePatches:
+          - patchData: |
+              metadata:
+                labels:
+                  app.kubernetes.io/name: specpulse-hosted-restore
+              spec:
+                restartPolicy: Never
+                hostAliases: null
+                volumes:
+                  - name: customers
+                    persistentVolumeClaim:
+                      claimName: customers
+                containers:
+                  - name: nothing
+                    image: registry.chifor.me/specpulse/specpulse@sha256:586cfeb35be0996349ad933df0e8043f9227c177ca920da7dad7c6b33318a255
+                    command: ["true"]
+                    securityContext:
+                      allowPrivilegeEscalation: false
+                      capabilities:
+                        drop: [ALL]
+                      readOnlyRootFilesystem: true
+                      runAsNonRoot: true
+                      runAsUser: 10001
+                      runAsGroup: 10001
+                      seccompProfile:
+                        type: RuntimeDefault
+                    resources:
+                      requests: { cpu: 10m, memory: 32Mi }
+                      limits: { memory: 64Mi }
+---
+# The trial copy (copy/backup.yaml), into the scratch namespace. A Restore runs once; another one is another name.
+#  * Only the pod is restored: it alone has the label. The claims and volumes in the backup have it not, so no claim of the
+#    backup, `control` included, and no volume that names a live LUN is made.
+#  * The claims' and volumes' types are listed all the same: Velero 1.18 fills no volume of a pod if one of them is left out.
+#  * includeClusterResources: false is the second bar against a restored PersistentVolume.
+apiVersion: velero.io/v1
+kind: Restore
+metadata:
+  name: specpulse-hosted-restore-rehearsal-r1
+  namespace: velero
+spec:
+  backupName: specpulse-hosted-before-postgresql-m1-trial
+  includedNamespaces: [specpulse-hosted]
+  includedResources: [pods, persistentvolumeclaims, persistentvolumes]
+  includeClusterResources: false
+  labelSelector:
+    matchLabels:
+      app.kubernetes.io/name: specpulse-hosted
+  namespaceMapping:
+    specpulse-hosted: specpulse-hosted-restore
+  resourceModifier:
+    kind: ConfigMap
+    name: specpulse-hosted-restore-rehearsal
