@@ -837,6 +837,11 @@ class Unset(unittest.TestCase):
         self.assertEqual(JOBS["notice"]["guard_hosts_expected"], len(nodes))
         self.assertGreaterEqual(JOBS["notice"]["notice_minutes"], 10)
 
+    def test_the_probe_expects_every_member_of_etcd_that_is_scraped(self):
+        chart = ROOT / "kubernetes/apps/infrastructure/monitoring/kube-prometheus-stack.yaml"
+        (values,) = [doc["spec"]["values"] for doc in documents(chart) if doc.get("kind") == "HelmRelease"]
+        self.assertEqual(JOBS["outer"]["etcd_members_expected"], len(values["kubeEtcd"]["endpoints"]))
+
     def test_the_site_values_are_the_generators_and_agree_with_the_appliers(self):
         """No value is typed twice: the block and the five copied settings are what the generator writes from
         their one source (scripts/relay_agent_site.py; its own test holds the rest)."""
