@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """ci-rerun-watchdog - bounded auto-rerun of Gitea Actions jobs lost with a cloud CI runner.
 
-The cloud CI runners (`cloud-ci-N`, on the cloudlab hosts) power off every night and can die under
-a human at any hour. A job caught on one of them is failed by Gitea's zombie reaper ~10 min after
-the runner stops polling (or cancelled by the runner's own drain deadline just before) and is NEVER
-re-queued. This service re-runs a run's failed jobs ONCE when - and only when - every failed job in
+The cloud CI runners (`cloud-ci-N`, on the cloudlab hosts) power off when cloud-power's Auto OFF is
+enabled, and can die under a human at any hour. A job caught on one of them is failed by Gitea's
+zombie reaper ~10 min after the runner stops polling (or cancelled by the runner's own drain
+deadline just before) and is NEVER re-queued. This service re-runs a run's failed jobs ONCE when - and only when - every failed job in
 that run ran on a cloud runner that this service itself watched go offline, and the run is still
 the current one for its PR or branch. Everything else is a skip with a named reason.
 

@@ -1,6 +1,7 @@
 # Alerts for the OPPORTUNISTIC CI runner VMs on the cloudlab cluster (job=ci-runner-cloud, from
-# ci-runners-cloud.yaml; ADR 0032). Every rule is gated on the runner's cloud HOST being up: the
-# hosts are powered off at night, so an ungated `up == 0` would page every evening and be muted by
+# ci-runners-cloud.yaml; ADR 0032). Every rule is gated on the runner's cloud HOST being up: cloud-power
+# powers the hosts off when its Auto OFF is enabled (disabled since 2026-12-21, and the owner keeps it so:
+# the pool runs 24/7 for now) or on request, so an ungated `up == 0` would page at every OFF and be muted by
 # Friday. The join is `on (cloud_host)` between this job's `cloud_host` target label and
 # job="cloud-node"'s `nodename` (cloud1/2/3, from cloudlab's cloud-node.yaml Endpoints hostname),
 # renamed with label_replace so the two sides share a label. A join on a label that exists on only one
@@ -27,7 +28,7 @@ spec:
             )
         - alert: CloudCIRunnerDownWhileHostUp
           # The VM's node_exporter is unscrapeable while its hypervisor answers: the runner VM is
-          # down or wedged (never "the cluster is off for the night", which the join excludes).
+          # down or wedged (never "the cluster is powered off", which the join excludes).
           expr: >-
             up{job="ci-runner-cloud"} == 0
               and on (cloud_host) cloud_host:up == 1
@@ -39,7 +40,7 @@ spec:
               node_exporter on {{ $labels.nodename }} ({{ $labels.instance }}) has been unscrapeable for
               >10m while its cloudlab host {{ $labels.cloud_host }} answers. The runner VM did not come
               up after the host booted (onboot), or crashed. Check `qm status <vmid>` on the host and
-              the org runners API. A powered-off cluster does NOT fire this — that is the nightly state.
+              the org runners API. A powered-off cluster does NOT fire this: that is a planned OFF (cloud-power, when Auto OFF is enabled, or on request).
         - alert: CloudCIRunnerDiskCritical
           expr: >-
             (
@@ -230,7 +231,7 @@ spec:
         #     to export its schedule state (follow-up).
         #   - EVERY reporting host booted <15m ago (max, not min — a single-host maintenance reboot must
         #     not mute TargetDown for the other hosts' targets). TargetDown has been PENDING/FIRING all
-        #     night under the inhibition, so the moment the hosts answer it would page for the
+        #     OFF under the inhibition, so the moment the hosts answer it would page for the
         #     runners/pve-exporter that come up 1-3 minutes later; 15m covers the 3-minute wake.
         # A host that stays up but whose runner never returns is still caught by
         # CloudCIRunnerDownWhileHostUp above, which this does not inhibit.

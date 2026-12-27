@@ -13,7 +13,7 @@ resources:
   - pve-exporter.yaml # Proxmox VE metrics (hypervisors + VMs/CTs + storage pools)
   - proxmox-node.yaml # host node_exporter on the 3 Proxmox hosts (scrape target)
   - ci-runners-node.yaml # host node_exporter on the CI runner VMs (Gitea Actions; scrape target)
-  - ci-runners-cloud.yaml # host node_exporter on the OPPORTUNISTIC cloudlab runner VMs (cloud-ci-N, ADR 0032). Own job (ci-runner-cloud) + per-host cloud_host label so its rules can be gated on the host being up — the hosts are off at night. Endpoints ship EMPTY until the VMs exist
+  - ci-runners-cloud.yaml # host node_exporter on the OPPORTUNISTIC cloudlab runner VMs (cloud-ci-N, ADR 0032). Own job (ci-runner-cloud) + per-host cloud_host label so its rules can be gated on the host being up — cloud-power powers the hosts off when its Auto OFF is enabled. Endpoints ship EMPTY until the VMs exist
   - dev-workers-node.yaml # host node_exporter on the 6 dev-worker VMs (scrape target)
   - reviewers-node.yaml # host node_exporter + reviewbot_* textfile metrics on the 2 reviewer VMs
   - reviewbot-rules.yaml # reviewer VM + reviewbot service alerts (the 2026-09-04 silent-failure gap)

@@ -1,6 +1,6 @@
 # `promtool test rules` fixtures for ci-runners-gitea-rules.yaml (run by scripts/rules-lint.sh, which picks
 # up any <rule>.test.yaml sibling). Each case pairs a firing runner with silent twins: the deliberate
-# stops, the planned night of a cloud runner, a quarantined runner, a stale observation.
+# stops, a cloud runner paused for a planned OFF, a quarantined runner, a stale observation.
 # Expected annotations are rendered from the rule file with the fixture labels.
 rule_files:
   - ci-runners-gitea-rules.yaml
@@ -239,7 +239,7 @@ tests:
               description: 'A job on ci-runner-10 (id 17) has been in progress for longer than the 4h30m job timeout plus 15 minutes, so act_runner did not stop it and the runner takes no other work. Cancel the job in Gitea, then check `journalctl -u gitea-act-runner` on the VM.'
 
   - interval: 1m
-    name: paused with eligible work and the VM up fires after 2h; a cloud runner paused for its night (VM down) does not
+    name: paused with eligible work and the VM up fires after 2h; a cloud runner paused for a planned OFF (VM down) does not
     input_series:
       - series: 'ci_rerun_watchdog_runner_disabled{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-3", runner_id="13"}'
         values: 1+0x150

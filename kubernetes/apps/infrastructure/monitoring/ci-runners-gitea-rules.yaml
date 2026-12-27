@@ -297,7 +297,7 @@ spec:
               repo-scoped or instance-level runner counts here too.
 
         # CI is down: jobs wait and not one runner is online and unpaused. The 24/7 ci-runner pool keeps
-        # this silent at night. Pages (critical).
+        # this silent while the cloud pool is off. Pages (critical; the owner confirmed it on 2026-12-27).
         - alert: CIRunnerPoolDown
           expr: >-
             max(last_over_time(ci_rerun_watchdog_queued_jobs[5m])) > 0

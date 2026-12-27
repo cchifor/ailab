@@ -113,7 +113,7 @@ cloud-ci *args:
     cd {{ansible_dir}} && ANSIBLE_CONFIG="$(pwd)/ansible.cfg" SOPS_AGE_KEY_FILE=../kubernetes/infra/_out/age.agekey       ansible-playbook cloud-runners.yml {{args}}
 alias cloud-runners := cloud-ci
 
-# Ansible: connectivity check for the cloud-ci pool (offline at night by design)
+# Ansible: connectivity check for the cloud-ci pool (powered off when cloud-power's Auto OFF is enabled)
 ping-cloud-ci:
     cd {{ansible_dir}} && ANSIBLE_CONFIG="$(pwd)/ansible.cfg" ansible cloud_gitea_runners -m ping
 alias ping-cloud-runners := ping-cloud-ci
