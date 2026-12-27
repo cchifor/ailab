@@ -2224,6 +2224,20 @@ class Drill(ToolCase):
                     self.assertTrue(tool.restore(host, host.paths, io.StringIO()))
                 self.assertFalse(mark.exists())
 
+    def test_the_unit_restores_after_every_end_and_has_the_time_for_a_drill(self):
+        unit = (ROLE / "files/relay-agent-outer-filter-watch.service").read_text(encoding="utf-8")
+        program = yaml.safe_load((ROLE / "defaults/main.yml").read_text(encoding="utf-8"))["relay_agent_outer_filter_tool_path"]
+        self.assertIn(f"\nExecStart={program} watch\n", unit)
+        self.assertIn(f"\nExecStopPost={program} watch --restore\n", unit)
+        self.assertGreater(int(re.search(r"TimeoutStartSec=(\d+)", unit)[1]), tool.DRILL_SECONDS + 200)
+        timer = (ROLE / "files/relay-agent-outer-filter-watch.timer").read_text(encoding="utf-8")
+        self.assertIn("\nOnUnitActiveSec=30s\n", timer)
+        # The release's own bound: the guard needs two bad readings, one interval apart, and then stops the VM.
+        guard = yaml.safe_load((ROOT / "ansible/roles/relay_agent_vm_deadline_stop/defaults/main.yml").read_text(encoding="utf-8"))
+        self.assertLessEqual(2 * guard["relay_agent_vm_deadline_stop_interval_s"] + 30, tool.DRILL_SECONDS)
+        self.assertEqual(180, tool.DRILL_SECONDS)
+
+
 class RuleSets(unittest.TestCase):
     """generated/rule-sets.md: the rules before and after, for the pull request."""
 
@@ -2603,6 +2617,27 @@ class Role(unittest.TestCase):
         justfile = (ROOT / "justfile").read_text(encoding="utf-8")
         self.assertNotRegex(justfile, r"(?m)^relay-agent-outer-filter\b[^\n]*:")
         self.assertNotIn("--tags relay_agent_outer_filter", justfile)
+
+    def test_the_runbook_has_the_sections_an_apply_needs(self):
+        text = RUNBOOK.read_text(encoding="utf-8")
+        for word in ("## Preconditions", "## Apply", "## Read-back", "## Rollback", "## Not proved",
+                     "## If the timer fired", "## The lease check", "relay_agent_outer_filter_state",
+                     "deadman arm", "deadman cancel", "results/s20e-outer.md", "OA1", "pvecm status",
+                     "etcd status", "qnap-nfs", "--check --diff", "nft list table inet relay_agent_outer",
+                     "disable_ipv6", "nftables.service", "relay_agent_outer_filter.py render",
+                     # The firewall-bridge path: the precondition reads, the proof with a flagged NIC, and
+                     # what a count on the guard means for a host's own guests.
+                     "@agent_fwbr", "rule-sets.md", "net.ipv4.conf.all.arp_ignore", "net.ipv4.conf.all.rp_filter",
+                     "firewall=1", "IN=fwbr", "host-local journal"):
+            self.assertIn(word, text, word)
+        # The host loads a table that is gone again by itself (`live_drift` of its pull), so by hand the pull goes first.
+        console = text.split("**On the host, at once.**", 1)[1].split("```")[1]
+        self.assertLess(console.index("systemctl stop relay-agent-host-pull.timer"), console.index("nft 'delete table"))
+        # The play refuses the table's switch alone: the page names what it wants with it.
+        by_code = text.split("**By code.**", 1)[1].split("**On the host, at once.**")[0]
+        for word in ("relay_agent_host_outer_filter_state", "relay_agent_host_vnet_dns_state", "relay_agent_host_outer_drill", "`apply: true`"):
+            self.assertIn(word, by_code)
+
 
 if __name__ == "__main__":
     unittest.main()
