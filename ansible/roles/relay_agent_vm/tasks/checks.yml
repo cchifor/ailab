@@ -93,12 +93,14 @@
       harness_program_dirs: "{{ relay_agent_vm_harness_program_dirs }}"
 
 # Before the checks: the build is over, so the guard that kept package installs from starting services goes.
-# The image check fails on an image that still has it (no service would start from a later package install).
+# The image check fails on an image that still has it (no service would start from a later package install). On every
+# tag, because the guard is laid down on every tag (main.yml).
 - name: Remove the build's service-start guard
   ansible.builtin.file:
     path: /usr/sbin/policy-rc.d
     state: absent
   changed_when: false
+  tags: [always]
 
 # systemd breaks an ordering cycle by dropping one of its jobs, which can be any unit of the boot: a workspace.mount
 # without `nofail` cost systemd-tmpfiles-setup.service, and with it every directory below /run/relay. The boot itself
