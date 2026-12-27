@@ -43,15 +43,18 @@ that puts the firewall bridge (`fwbr+`) of EVERY guest of the host into another 
 (kubernetes/infra/relay-agent-sdn keeps `snat = false`), so nothing of it may appear. The reading holds, in order and without
 counters:
     - every nftables rule, the outer table's included, and every iptables and ip6tables rule. Conntrack-zone rules are among
-      them. Left out are only the chains pve-firewall writes per guest, which come and go with the guests;
+      them. Left out are only pve-firewall's own chains and every line that names one, the jumps from the base chains too: its
+      service writes and deletes them by itself, with the guests and when the firewall is switched. `nft`, `iptables-save` and
+      `ip6tables-save` have to be there: without one of them the host is not ready;
     - every forwarding switch of the host, IPv4 and IPv6, per interface, and the bridge-nf-call switches.
 `snapshot` and `status` take it again while the network files are the last-known-good, so it is at most one run of the pull
 timer old when an apply comes; `watch` never does before it has judged. After an apply this may differ and nothing else: the
-IPv4 forwarding switch of this host's own agent VNet (config `vnet`), and an interface that came or went with a guest.
-Anything beyond that is red. After the files are back, the guard also deletes the two rules Proxmox's SDN writes, when one was
-added and outlived the reload, and puts back a switch that moved. It deletes no other rule: a rule it does not know is
-REPORTED, in the journal, in `rules-changed.json` beside the last-known-good, and as relay_agent_sdn_guard_rules_changed
-(alert RelayAgentSdnRulesChanged), and the host stays not ready until the difference is gone.
+IPv4 forwarding switch of this host's own agent VNet (config `vnet`), which the apply may turn on and not off, and an interface
+that came or went, the VNet's own or a guest's. Anything beyond that is red. After the files are back, the guard also deletes
+the two rules Proxmox's SDN writes, when one was added and outlived the reload, and puts back a switch that moved. It deletes
+no other rule: a rule it does not know is REPORTED, in the journal, in `rules-changed.json` beside the last-known-good, and as
+relay_agent_sdn_guard_rules_changed (alert RelayAgentSdnRulesChanged), and the host stays not ready until the difference is
+gone.
 
 Standard library only.
 """
@@ -197,11 +200,9 @@ def call(argv, env=None, timeout=ASK_SYSTEMD_S, quiet=False):
 
 
 def read(argv, timeout=RULES_S):
-    """The output of a read-only command, or None when the program is not on this host."""
+    """The output of a read-only command. A program that is not on this host gives no reading either."""
     try:
         done = run(argv, timeout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
-    except FileNotFoundError:
-        return None
     except (OSError, subprocess.TimeoutExpired) as error:
         raise Unreadable(f"{argv[0]}: {error}") from error
     if done.returncode != 0:
@@ -300,11 +301,9 @@ def no_limit(most):
 def read_rules(paths, limit=no_limit):
     """{groups: {where: [line, ...]}, switches: {name: value}}: the host as the docstring says it is compared.
     `limit(seconds)` is how much of that a command may take."""
-    text = read([tool(paths, "/usr/sbin/nft"), "-s", "list", "ruleset"], limit(RULES_S))
-    groups = {"nft": ["not on this host"]} if text is None else nft_groups(text)
+    groups = nft_groups(read([tool(paths, "/usr/sbin/nft"), "-s", "list", "ruleset"], limit(RULES_S)))
     for program in ("iptables", "ip6tables"):
-        text = read([tool(paths, f"/usr/sbin/{program}-save")], limit(RULES_S))
-        groups.update({program: ["not on this host"]} if text is None else iptables_groups(program, text))
+        groups.update(iptables_groups(program, read([tool(paths, f"/usr/sbin/{program}-save")], limit(RULES_S))))
     kept = {}
     for where, lines in groups.items():
         left = [line for line in lines if not FIREWALL_CHAIN.search(f"{where} {line}")]
@@ -336,17 +335,17 @@ def judge_rules(before, after, vnet):
     for where in sorted(set(before["groups"]) | set(after["groups"])):
         old, new = before["groups"].get(where, []), after["groups"].get(where, [])
         rules += [[where, line[0], line[2:]] for line in difflib.ndiff(old, new) if old != new and line[0] in "+-"]
-    switches = {}
+    switches, own = {}, f"ipv4/conf/{vnet}/forwarding"
     for name in sorted(set(before["switches"]) | set(after["switches"])):
         old, new = before["switches"].get(name), after["switches"].get(name)
         family, _, rest = name.partition("/conf/")
         interface = rest.rpartition("/")[0]
-        if old == new or name == f"ipv4/conf/{vnet}/forwarding":
+        if old == new or (name == own and new == "1"):  # the apply turns it on. Without it the agents' VMs have no way out
             continue
         if interface not in ("", "all", "default"):
             if new is None:
                 continue  # the interface went: whether the host misses it is the health reading's question
-            if old is None and new == after["switches"].get(f"{family}/conf/default/forwarding"):
+            if old is None and name != own and new == after["switches"].get(f"{family}/conf/default/forwarding"):
                 continue  # a new interface, as this host makes every new one
         switches[name] = [old, new]
     return {"rules": rules, "switches": switches}
@@ -526,9 +525,21 @@ def on_disk(*written):
             os.close(handle)
 
 
+def take_back_old(paths):
+    """A `save_good` that a power loss ended between its two renames left no last-known-good, and the one from before beside its
+    place. That one goes back. The live files are the new ones then, and `watch` judges them once more. Only for a caller that
+    holds the lock alone: a `status` may run between the two renames of a watch."""
+    old = paths.state / "last-known-good.old"
+    if old.is_dir() and not paths.good.exists():
+        os.replace(old, paths.good)
+        on_disk(paths.state)
+        log("a run ended while it replaced the last-known-good; the one from before is back")
+
+
 def save_good(paths, judged):
-    """Replace the last-known-good with the live files. Built beside it and renamed, so it is never half. False, and nothing
-    is replaced, when they are not the files that were judged any more; `judged` is live() from before the reading."""
+    """Replace the last-known-good with the live files. Built beside it and renamed, so it is never half. Between the two renames
+    there is none: `take_back_old` is for a run that ends there. False, and nothing is replaced, when they are not the files that
+    were judged any more; `judged` is live() from before the reading."""
     if not paths.main.is_file():
         raise Unusable(f"{paths.main} is missing or is not a regular file")
     paths.state.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -784,6 +795,7 @@ def cmd_snapshot(paths, config, lock):
     if not lock.held:
         log("a watch is running; no snapshot")
         return NOT_READY
+    take_back_old(paths)
     if staged_exists(paths):
         log(f"{paths.staged} exists; the last-known-good is not replaced while a change is staged")
         return NOT_READY
@@ -839,6 +851,7 @@ def cmd_watch(paths, config, lock, sleep=time.sleep):
     if not lock.held:
         log("a watch is already running")
         return 0
+    take_back_old(paths)
     if not (paths.good / "interfaces").is_file():
         log("there is NO last-known-good to go back to, so a change of the interfaces files cannot be judged")
         write_metric(paths, False)
@@ -885,7 +898,7 @@ def judge(paths, config, change, sleep):
         if seen is not None:
             sleep(min(config["interval_s"], max(0.0, deadline - time.monotonic())))
         if time.monotonic() >= deadline:
-            log("THE APPLY CHANGED MORE THAN ITS OWN VNET on this host" if different else "HEALTH STAYED RED for the whole window")
+            log("THE APPLY CHANGED WHAT IT MAY NOT on this host" if different else "HEALTH STAYED RED for the whole window")
             return False
         if change.look():
             streak = 0
@@ -904,7 +917,7 @@ def judge(paths, config, change, sleep):
                 for line in found[:40]:
                     log(f"beyond what the apply may change: {line}")
             if different >= config["green_rounds"]:
-                log("THE APPLY CHANGED MORE THAN ITS OWN VNET on this host")
+                log("THE APPLY CHANGED WHAT IT MAY NOT on this host")
                 return False  # health can recover by itself; a rule for every guest of the host does not
         if not good:
             streak = 0

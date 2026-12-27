@@ -515,6 +515,65 @@ class WorkflowTest(unittest.TestCase):
                 self.assertIn(needle, done.stdout)
                 self.assertEqual(git("tag", at="forge"), "", "the canary is never left behind")
 
+    @unittest.skipUnless(shutil.which("git") and shutil.which("bash") and shutil.which("python3"), "git, bash or python3 is not installed")
+    def test_a_signature_tag_that_is_there_is_taken_only_when_it_is_annotated_and_on_the_releases_commit(self):
+        """The step itself, against a repository made here. The good message can be read from three of the four tags, so
+        `verify` alone would take them: one is a commit's message, which a host refuses."""
+        step = next(s["run"] for s in self.job["steps"] if "SIG_TAG" in s.get("run", ""))
+        tag, name = "sample-host-v7", release.signature_tag("sample-host-v7")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+
+            def git(*args, at="work"):
+                done = subprocess.run(["git", "-C", str(tmp / at), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                       "-c", "commit.gpgsign=false", *args], capture_output=True, text=True, timeout=60)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                return done.stdout.strip()
+
+            for place in ("work", "forge", "temp/release"):
+                (tmp / place).mkdir(parents=True)
+            (tmp / "work/scripts").symlink_to(ROOT / "scripts", target_is_directory=True)
+            git("init", "-q", "--bare", at="forge")
+            git("init", "-q", "-b", "main")
+            git("remote", "add", "origin", str(tmp / "forge"))
+            git("commit", "-q", "--allow-empty", "-m", "the release")
+            commit, tree = git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}")
+            work, key, message = tmp / "temp/release", tmp / "key.pem", tmp / "message"
+            (work / "commit").write_text(commit + "\n", encoding="ascii")
+            (work / "manifest.json").write_bytes(release.canonical_manifest(tag, commit, tree, 7))
+            openssl("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(key))
+            openssl("pkey", "-in", str(key), "-pubout", "-out", str(work / "key.pub"))
+            der = openssl("dgst", "-sha256", "-sign", str(key), str(work / "manifest.json"))
+            message.write_text(release.encode_signature_message(release.manifest(tag, commit, tree, 7), base64.b64encode(der).decode()),
+                               encoding="ascii")
+            git("commit", "-q", "--allow-empty", "--cleanup=verbatim", "-F", str(message))
+            crafted = git("rev-parse", "HEAD")
+            annotated = ("-a", "--cleanup=verbatim", "-F", str(message))
+            for what, args, good in (("not annotated, on a commit whose message is the good one", (name, crafted), False),
+                                     ("not annotated, on the release's commit", (name, commit), False),
+                                     ("annotated, on another commit", (*annotated, name, crafted), False),
+                                     ("annotated, on the release's commit", (*annotated, name, commit), True)):
+                with self.subTest(what):
+                    git("tag", *args)
+                    git("push", "-q", "origin", f"refs/tags/{name}")
+                    git("tag", "-d", name)
+                    before = git("for-each-ref", at="forge")
+                    done = subprocess.run(["bash", "-c", step], cwd=tmp / "work", capture_output=True, text=True, timeout=60,
+                                          env={"PATH": os.environ["PATH"], "HOME": str(tmp), "TAG": tag, "RUNNER_TEMP": str(tmp / "temp")})
+                    said = done.stdout + done.stderr
+                    # Never replaced, and gone again before the next case, whatever this one says.
+                    after, way = git("for-each-ref", at="forge"), f"git push origin :refs/tags/{name}"
+                    git(*way.split()[1:])
+                    git("tag", "-d", name)
+                    self.assertEqual((git("for-each-ref", at="forge"), after), ("", before))
+                    self.assertEqual(done.returncode, 0 if good else 1, said)
+                    self.assertEqual((f"{name} exists and verifies: nothing to publish" in said, way in said), (good, not good), said)
+                    if not good:
+                        self.assertIn(f"{name} (object {before.split()[0]}) is there and is not an annotated tag on commit {commit}", said)
+        page = (ROOT / "docs/runbooks/relay-agent-automation.md").read_text(encoding="utf-8")
+        acts = re.findall(r"docs/runbooks/relay-agent-automation\.md, act (\d+)\.", step)
+        self.assertEqual([len(re.findall(rf"(?m)^\| {act} \| Delete a signature tag ", page)) for act in acts], [1], acts)
+
 
 class TagProtectionTest(unittest.TestCase):
     """The protected-tag rule: only the owner creates a release tag. A signature tag stays unprotected, so the

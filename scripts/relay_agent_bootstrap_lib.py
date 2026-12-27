@@ -326,9 +326,10 @@ class Bao:
     def revoke_self(self):
         self.expect("POST", "/v1/auth/token/revoke-self", ok=(200, 204))
 
-    def login(self, role, cluster_token):
+    def login(self, role, cluster_token, uses=None):
         """Logs in with a token of a ServiceAccount and keeps what OpenBao gives. -> that token. It must be the role's own
-        and no more: its one policy, no other, and an end within ten minutes. Otherwise it is given back at once."""
+        and no more: its one policy, no other, an end within ten minutes, and good for `uses` requests where that is given.
+        Otherwise it is given back at once."""
         status, doc = self.call("POST", "/v1/auth/kubernetes/login", {"role": role, "jwt": cluster_token})
         auth = doc.get("auth") if isinstance(doc, dict) else None
         if status != 200 or not isinstance(auth, dict) or not isinstance(auth.get("client_token"), str):
@@ -342,6 +343,8 @@ class Bao:
             ttl = auth.get("lease_duration")
             require(isinstance(ttl, int) and not isinstance(ttl, bool) and 0 < ttl <= 600,
                     f"the login {role} lives {ttl!r} s, and not ten minutes at most")
+            require(uses is None or auth.get("num_uses") == uses,  # 0 is without a limit
+                    f"the login {role} is good for {auth.get('num_uses')!r} requests, and not for {uses}")
         except BaseException:
             with contextlib.suppress(Refused):  # best effort: it ends by itself as well
                 self.revoke_self()
@@ -1979,8 +1982,13 @@ def main(argv=None, stdin=None, opener=None):
                 check_ca_file(args.ca_file)
             jwt = read_cluster_token(stdin.readline())
             bao = Bao(args.addr, args.ca_file, "", opener=opener, connect_to=args.connect_to)
-            bao.login(KEY_READ_ROLE, jwt)  # good for one request, the next one: this process is the only one that has it
-            print(release_fingerprint(bao, args.name))
+            bao.login(KEY_READ_ROLE, jwt, uses=1)  # the next request: this process is the only one that has it
+            try:
+                print(release_fingerprint(bao, args.name))
+            except BaseException:  # that request may not have arrived: then this one ends the login, also when OpenBao refuses it
+                with contextlib.suppress(Refused):
+                    bao.revoke_self()
+                raise
         elif args.cmd == "bao-revoke-self":
             no_core_dumps()
             check_addr(args.addr)

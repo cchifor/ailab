@@ -770,10 +770,11 @@ install_packages() { # install_packages PACKAGE...
   [ "${#MISSING[@]}" -gt 0 ] || return 0
   SHOW_END=1 # this changes the host
   show "+" apt-get update
-  DEBIAN_FRONTEND=noninteractive apt-get update || die 3 "apt-get update failed"
+  # 9>&- here and in cmd_host: what one of these programs leaves running must not hold the lock of this run.
+  DEBIAN_FRONTEND=noninteractive apt-get update </dev/null 9>&- || die 3 "apt-get update failed"
   ask_apt "+" || die 3 "NOT installed: ${MISSING[*]}. For them apt would change what this host has, or its answer cannot be read (above). This step changed nothing but apt's package lists. An upgrade of this host is decided on its own, and after it this is run again"
   show "+" apt-get "${APT_INSTALL[@]}" "${MISSING[@]}"
-  DEBIAN_FRONTEND=noninteractive apt-get "${APT_INSTALL[@]}" "${MISSING[@]}" || die 3 "these packages could not be installed: ${MISSING[*]}"
+  DEBIAN_FRONTEND=noninteractive apt-get "${APT_INSTALL[@]}" "${MISSING[@]}" </dev/null 9>&- || die 3 "these packages could not be installed: ${MISSING[*]}"
 }
 
 # other_hosts_allowed: a host that identity.yaml does not name gets something only while the owner's one switch says so. Read
@@ -856,11 +857,11 @@ cmd_host() {
   # The pull wrapper, its library and its timer, from THIS checkout: the first copy has nothing to be verified
   # by, which is why the owner brings it. Every later copy comes from a tag the wrapper verified.
   show "+" ansible-playbook -i inventory/hosts.yml -l "$name" -c local -e relay_agent_host_phase=bootstrap ansible/relay-agent-host.yml
-  (cd "$REPO" && ansible-playbook -i inventory/hosts.yml -l "$name" -c local -e relay_agent_host_phase=bootstrap ansible/relay-agent-host.yml) \
+  (cd "$REPO" && ansible-playbook -i inventory/hosts.yml -l "$name" -c local -e relay_agent_host_phase=bootstrap ansible/relay-agent-host.yml) </dev/null 9>&- \
     || die 3 "the pull wrapper could not be installed (the key and the source stay pinned; run \`host\` again)"
 
   show "+" systemctl start relay-agent-host-pull.service
-  if systemctl start relay-agent-host-pull.service; then
+  if systemctl start relay-agent-host-pull.service </dev/null 9>&-; then
     say "the first pull ran. \`relay-agent-host-pull status\` shows what it applied"
   else
     warn "the pull wrapper is installed and its timer runs, but the first pull did not succeed. Read: journalctl -u relay-agent-host-pull.service"

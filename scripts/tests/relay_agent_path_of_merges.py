@@ -451,7 +451,8 @@ def provision_absent(estate):
 
 
 def namespaces_go(estate):
-    for rel, times in ((NAMESPACES, 2), ("kubernetes/apps/relay-agent-release/namespace.yaml", 1)):
+    for rel, times in ((NAMESPACES, 2), ("kubernetes/apps/relay-agent-release/namespace.yaml", 1),
+                       *((rel, 1) for rel in site.TERRAFORM_FILES.values())):
         estate.put(rel, r"(?m)^    kustomize\.toolkit\.fluxcd\.io/prune: (?P<v>disabled)$", "enabled", times)
     # And the rules that guard them, or they stay in the cluster after their file is gone.
     pattern = r"(?m)^  annotations: \{ kustomize\.toolkit\.fluxcd\.io/prune: (?P<v>disabled) \}$"

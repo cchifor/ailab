@@ -358,9 +358,10 @@ class Controller(unittest.TestCase):
 
     @unittest.skipUnless(REVIEWED_CONTROLLER.is_dir(), "kubernetes/apps/tofu-controller arrives with the change this one depends on")
     def test_the_instances_are_what_the_generator_makes_of_the_reviewed_controller(self):
+        kept = (IAC / "namespaces.yaml").read_text(encoding="utf-8")
         for namespace, path in CONTROLLERS.items():
             documents = load(REVIEWED_CONTROLLER / name for name in site.CONTROLLER_FILES)
-            self.assertEqual(site.controller_text(documents, namespace), path.read_text(encoding="utf-8"))
+            self.assertEqual(site.controller_text(documents, namespace, site.prune_word(kept, namespace)), path.read_text(encoding="utf-8"))
 
     def test_chart_and_images_are_pinned_and_come_from_the_mirror(self):
         for namespace, docs in self.docs.items():
@@ -516,6 +517,19 @@ class TerraformObjects(unittest.TestCase):
             # The second line of an approval; both empty in the draft (class Approval holds the rule).
             self.assertIn(ANNOTATION, doc["metadata"]["annotations"], name)
             self.assertEqual(approve == "", doc["metadata"]["annotations"][ANNOTATION] == "", name)
+
+    def test_a_commit_that_drops_a_workspace_does_not_remove_it(self):
+        """Its approval-serial is on the object alone (approval-admission.yaml). The word is that of its namespace, in the units and in
+        their teardown overlays: stage 4 of the teardown changes both. No other word to Flux is on it."""
+        prune = "kustomize.toolkit.fluxcd.io/prune"
+        kept = {d["metadata"]["name"]: d["metadata"].get("annotations", {}).get(prune) for d in docs_of(IAC / "namespaces.yaml")}
+        for teardown in (False, True):
+            for name, doc in terraforms(built(teardown=teardown)).items():
+                notes = doc["metadata"]["annotations"]
+                self.assertEqual(notes.get(prune), kept[WORKSPACES[name][0]], f"{name}, teardown {teardown}")
+                self.assertEqual(set(notes), {prune, ANNOTATION, SPEC_ANNOTATION, approval.SERIAL}, name)
+                # Flux reads its words in the labels as well.
+                self.assertEqual([key for key in doc["metadata"].get("labels", {}) if "toolkit.fluxcd.io" in key], [], name)
 
     def test_the_form_of_the_plan_is_the_same_as_built(self):
         """As Flux applies them, in an apply and in a teardown: no patch and no replacement gives a plan another form."""

@@ -11,7 +11,7 @@ Relay VM-per-agent provider, relay issue 1051. Runbook: docs/runbooks/relay-agen
 
 ONLY A COMMIT OF MAIN. Both commands fetch main from the public mirror that Flux and the hosts read (MAIN), and refuse a commit that
 main itself was never at: also one from the middle of a branch that was merged. They refuse as well when this program, its host
-keys or its containers are not those of that commit (OWN).
+keys or its containers are not those of that commit (OWN), and when anything else lies beside them in relay-agent-host-run/.
 
 `archive` builds the tree of the commit as one tar archive and prints ONE LINE that names the commit and the archive's SHA-256.
 The archive is the same bytes on every machine, whatever its git is set to. Whoever approves the run puts that line into their
@@ -56,11 +56,13 @@ The unpacked tree is removed at the end. Only a run that did not end within the 
 
 Exit: that of the bootstrap script (0 done, 1 a difference, 2 refused and nothing changed, 3 failed part-way, 4 teardown left something
 behind on purpose); 2 also for every refusal here; 5 when the forge token of `identity` is not proven gone, or nobody knows whether there
-was one, and when a run was sent to the host and came to its end, a line of the output says what it ended with; 124 when the time was up,
-also when the script was only showing the quorum and the edge by then: the last line `exit` of the log on the host says whether the work
-was done, but the log is that of all runs, so look at the time of that line: one from before this run belongs to an earlier run, and then
-this run is typed again; 137 when the time was up and the step at work took longer than the two minutes; 255 when ssh did not connect, or
-lost the connection.
+was one, and when a run was sent to the host and came to its end, a line of the output says what it ended with; 6 when an error came that
+this program does not know: the output names its kind and where it was, and when a line `log in to the host` stands above, the run may be
+at work there; 124 when the time was up, also when the script was only showing the quorum and the edge by then: the last line `exit` of the
+log on the host says whether the work was done, but the log is that of all runs, so look at the time of that line: one from before this run
+belongs to an earlier run, and then this run is typed again; 137 when the time was up and the step at work took longer than the two
+minutes; 255 when ssh did not connect, or lost the connection. What fails in the container before this program starts ends with 2 as well
+(enter.sh). When Docker itself cannot start a container, `docker compose run` ends with 1, and says why in words of its own.
 """
 import argparse
 import base64
@@ -77,7 +79,8 @@ import sys
 import tarfile
 import time
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().with_name("relay-agent-host-run")))
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.append(str(HERE / "relay-agent-host-run"))  # behind Python's own library: no file there stands for a module of that
 import places  # noqa: E402
 from places import Refused  # noqa: E402
 
@@ -143,11 +146,10 @@ tee=$!
 bash scripts/relay-agent-owner-bootstrap.sh "$@" <&0 >&8 2>&1 8>&- &
 script=$!
 exec 8>&-
-while :; do
-  code=0
-  wait "$script" || code=$?
-  kill -0 "$script" 2>/dev/null || break
-done
+# A signal ends a `wait` too, and that one says nothing of the script. So it is asked once more when the script is gone.
+while kill -0 "$script" 2>/dev/null; do wait "$script" || :; done
+code=0
+wait "$script" || code=$?
 hole=""
 wait "$tee" || hole=" (this log is not complete)"
 note "exit $code$hole"
@@ -221,14 +223,18 @@ def fetch_main(known):
 
 
 def of_main(commit, data):
-    """The commit is one that main itself was at, and this program is the one of that commit, with what starts it."""
+    """The commit is one that main itself was at, and this program is the one of that commit, with what starts it and nothing beside it."""
     if commit not in git(REPO, "rev-list", "--first-parent", FETCHED).decode().split():
         raise Refused(f"{commit} was never the state of main, as {MAIN} has it")
     with tarfile.open(fileobj=io.BytesIO(data)) as tar:
         for own in OWN:
-            name, here = f"scripts/{own}", pathlib.Path(__file__).resolve().parent / own
+            name, here = f"scripts/{own}", HERE / own
             if name not in tar.getnames() or not here.is_file() or tar.extractfile(name).read() != here.read_bytes().replace(b"\r\n", b"\n"):
                 raise Refused(f"{name} here is not that of {commit}: run it from a checkout of that commit")
+    beside = {f"relay-agent-host-run/{path.name}" for path in (HERE / "relay-agent-host-run").iterdir()}
+    if more := sorted(beside - set(OWN)):
+        raise Refused(f"{', '.join(f'scripts/{name}' for name in more)} does not belong to this program: delete it, or use a new checkout of {commit}. "
+                      "`__pycache__` is what Python leaves there when somebody runs the tests")
 
 
 def pinned(host):
@@ -460,6 +466,27 @@ def send(command, data, tokens):
     return child.returncode
 
 
+KNOWN = (Refused, OSError, subprocess.TimeoutExpired)
+
+
+def refused(error):
+    print(f"REFUSED: {error if isinstance(error, Refused) else type(error).__name__}. Nothing was sent to a host", file=sys.stderr)
+    return 2
+
+
+def unknown(error):
+    """An error that nobody thought of. Its kind is said and where it was, and not its words: those may have a value in them. -> 6, because
+    Python's own 1 would be the script's word for a difference."""
+    where, step = [], error.__traceback__
+    while step:
+        where.append(f"{pathlib.Path(step.tb_frame.f_code.co_filename).name}:{step.tb_lineno}")
+        step = step.tb_next
+    print(f"AN ERROR THAT THIS PROGRAM DOES NOT KNOW: {type(error).__name__} at {', '.join(where)}. When a line `log in to the host` stands above, "
+          "the run may be at work there: look at /var/log/relay-agent-bootstrap.log on the host. Without one, nothing was sent to a host",
+          file=sys.stderr, flush=True)
+    return 6
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -484,14 +511,17 @@ def main(argv=None):
             if args.host_only and args.subcommand != "teardown":
                 raise Refused("--host-only goes with teardown")
             return run(args)
-    except (Refused, OSError, subprocess.TimeoutExpired) as error:
-        print(f"REFUSED: {error if isinstance(error, Refused) else type(error).__name__}. Nothing was sent to a host", file=sys.stderr)
-        return 2
+    except KNOWN as error:
+        return refused(error)
     except StillThere as error:
-        if isinstance(error.__context__, Refused):
-            print(f"REFUSED: {error.__context__}. Nothing was sent to a host", file=sys.stderr)
+        if isinstance(error.__context__, KNOWN):
+            refused(error.__context__)
+        elif isinstance(error.__context__, Exception):
+            unknown(error.__context__)
         print(error, file=sys.stderr)
         return 5
+    except Exception as error:
+        return unknown(error)
 
 
 if __name__ == "__main__":

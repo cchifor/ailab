@@ -3,6 +3,8 @@
 # home directory, which is in memory and is gone with the container.
 set -eu
 umask 077
+# What fails here is a refusal: 1 would be the bootstrap script's word for a difference. The program has its own end, and this one no more.
+trap 'echo "REFUSED: the container could not be made ready, for the reason above. Nothing was sent to a host" >&2; exit 2' EXIT
 
 # The checkout is read-only, and the program fetches main. So it gets a repository of its own, empty until then. The program and the
 # files of this directory are copied beside it, and the program compares each of them with the commit before it connects to a host.

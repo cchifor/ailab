@@ -29,6 +29,8 @@ metadata:
   labels:
     app.kubernetes.io/part-of: relay-agent-iac
   annotations:
+    # A commit that drops this object does not remove it (../sdn/terraform-sdn.yaml).
+    kustomize.toolkit.fluxcd.io/prune: disabled
     # SHA-256 of the pin and of this object's rendered spec without approvePlan; empty exactly while
     # approvePlan is. Written and checked by scripts/relay_agent_approval.py, never by hand.
     relay-agent-iac/approved-spec-sha256: ""

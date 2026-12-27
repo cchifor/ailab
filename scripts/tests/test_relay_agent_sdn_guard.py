@@ -11,8 +11,9 @@ Pinned here: a last-known-good copy is taken only while the host is healthy and 
 not ready while /etc/network/interfaces.new exists; a changed SDN file that the host survives becomes the new
 last-known-good; health that stays red makes the dead-man script's `fire` put both files back and reload; a
 main file activated from a staged one is undone too; a change to the main file alone is never undone; an apply that adds
-any rule or moves any forwarding switch beyond the host's own agent VNet is undone and reported, Proxmox's own `fwbr+`
-conntrack rule among them; and the role, its units and its defaults.
+any rule, moves any forwarding switch beyond the host's own agent VNet, or turns that VNet's off, is undone and reported,
+Proxmox's own `fwbr+` conntrack rule among them; a host without nft, iptables-save or ip6tables-save is not ready; and the
+role, its units and its defaults.
 
     python3 -m unittest scripts.tests.test_relay_agent_sdn_guard -v
 """
@@ -679,7 +680,7 @@ class Guard(Host):
     def undone(self):
         code, out = self.guard("watch")
         self.assertEqual(1, code, out)
-        self.assertIn("THE APPLY CHANGED MORE THAN ITS OWN VNET", out)
+        self.assertIn("THE APPLY CHANGED WHAT IT MAY NOT", out)
         self.assertFalse(self.sdn.exists(), "the first apply is undone by removing the file")
         self.assertIn("ifreload -a", self.log())
         self.assertIn("relay-agent-sdn-deadman FIRING", out)
@@ -825,6 +826,30 @@ class Guard(Host):
         self.undone()
         self.assertEqual(("1", "1"), (self.switch("ipv4/ip_forward"), self.switch("ipv4/conf/vmbr0/forwarding")))
 
+    def test_the_vnets_own_switch_may_be_turned_on_and_not_off(self):
+        own = "ipv4/conf/testvn2/forwarding"   # None: the VNet is not there
+
+        def switch(value):
+            shutil.rmtree((self.root / "proc/sys/net" / own).parent, ignore_errors=True)
+            if value is not None:
+                self.switch(own, value)
+
+        # (0, 0): the apply did not do it. (None, 0): this host makes every new interface so, and it is no way out all the same.
+        for before, after, kept in ((None, 1, True), (0, 1, True), (0, 0, True), (1, None, True), (1, 0, False), (None, 0, False)):
+            with self.subTest(before=before, after=after):
+                self.sdn.unlink(missing_ok=True)
+                shutil.rmtree(self.root / "var/lib/relay-agent-sdn-guard", ignore_errors=True)
+                switch(before)
+                self.apply()
+                switch(after)
+                if kept:
+                    code, out = self.guard("watch")
+                    self.assertEqual((0, True), (code, self.sdn.exists()), out)
+                    continue
+                self.assertIn(f"beyond what the apply may change: {own}: {before} -> {after}", self.undone())
+                if before:
+                    self.assertEqual(("1", "1"), (self.switch(own), self.metric("relay_agent_sdn_guard_ready")), "put back")
+
     def test_a_blip_of_the_rules_inside_the_window_is_survived(self):
         self.apply()
         self.rules(SAVED + RAW)
@@ -937,6 +962,34 @@ class Window(Host):
         code, seconds, out = self.watch()
         self.assertEqual((0, []), (code, self.restored_at), out)
         self.assertLess(seconds, 90)
+
+    def test_without_one_of_the_three_programs_there_is_no_reading(self):
+        real = self.tool.run
+        for missing in ("nft", "iptables-save", "ip6tables-save"):
+            def run(argv, timeout, missing=missing, **options):   # the test machine may have the real one
+                if argv[0] == missing:
+                    raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), missing)
+                return real(argv, timeout, **options)
+
+            with self.subTest(missing=missing):
+                self.sdn.unlink(missing_ok=True)
+                shutil.rmtree(self.paths.state, ignore_errors=True)
+                self.code, self.restored_at = 0, []
+                with mock.patch.object(self.tool, "run", run):   # never there: the host says so, and is not ready
+                    for command in ("snapshot", "status"):
+                        said = io.StringIO()
+                        with contextlib.redirect_stdout(said):
+                            code = self.tool.main([command])
+                        self.assertEqual(3, code, said.getvalue())
+                        self.assertRegex(said.getvalue(), f"NOT READY: the host's rules cannot be read.*: {missing}: .*No such file")
+                    self.assertFalse(self.paths.rules.exists())
+                self.snapshot()
+                self.sdn.write_text(NEW_SDN, encoding="utf-8")
+                with mock.patch.object(self.tool, "run", run):   # gone after the reading from before the apply
+                    code, _, out = self.watch()
+                self.assertEqual((1, 1), (code, len(self.restored_at)), out)
+                self.assertIn(f"the rules cannot be compared: {missing}: ", out)
+                self.assertFalse(self.sdn.exists())
 
     def test_the_window_that_the_role_accepts_has_room_for_the_good_readings(self):
         """The window is seconds, so the time of the readings counts, and not the pauses between them alone."""
@@ -1084,6 +1137,50 @@ class Window(Host):
         self.assertEqual({str(fresh), *(str(fresh / name) for name in ("interfaces", "sdn", "sdn.state", "saved-at"))},
                          set(done[:counts]), done)
         self.assertIn(str(state), done[counts:], "and the new name too, or the files that were kept are judged once more")
+
+    def test_a_run_that_ends_between_the_two_renames_leaves_the_last_known_good_from_before(self):
+        """The copy of the new files is whole, and they were judged. But nobody has read how the host is after the power loss, so they
+        are judged once more, with the one from before to go back to. A `status` moves nothing: it may run between the two renames of
+        a watch."""
+        class PowerLoss(BaseException):   # nothing in the guard catches it
+            pass
+
+        def replace(source, target, real=os.replace):
+            if Path(target) == self.paths.good:
+                raise PowerLoss
+            real(source, target)
+
+        def directories():
+            """{the end of its name: the SDN file in it} of what `save_good` works with."""
+            return {path.name.removeprefix("last-known-good"): (path / "sdn").read_text(encoding="utf-8")
+                    for path in self.paths.state.glob("last-known-good*")}
+
+        lost = {".old": OLD_SDN, ".new": NEW_SDN}
+        for then, health, left, live in (("status", 0, lost, NEW_SDN), ("snapshot", 0, {"": OLD_SDN, ".new": NEW_SDN}, NEW_SDN),
+                                         ("watch", 0, {"": NEW_SDN}, NEW_SDN), ("watch", 1, {"": OLD_SDN, ".new": NEW_SDN}, OLD_SDN)):
+            with self.subTest(then=then, health=health):
+                for state in (self.paths.state, self.paths.deadman_state):
+                    shutil.rmtree(state, ignore_errors=True)
+                self.sdn.write_text(OLD_SDN, encoding="utf-8")
+                self.code, self.restored_at = 0, []
+                self.snapshot()
+                self.sdn.write_text(NEW_SDN, encoding="utf-8")
+                with mock.patch.object(os, "replace", side_effect=replace), self.assertRaises(PowerLoss):
+                    self.watch()
+                self.assertEqual(lost, directories())
+                self.code = health
+                if then == "watch":
+                    code, _, out = self.watch()
+                else:
+                    said = io.StringIO()
+                    with contextlib.redirect_stdout(said):
+                        code = self.tool.main([then])
+                    out = said.getvalue()
+                self.assertEqual((left, live), (directories(), self.sdn.read_text(encoding="utf-8")), out)
+                self.assertEqual({"status": 3, "snapshot": 3, "watch": health}[then], code, out)
+                self.assertEqual(health, len(self.restored_at), out)
+                self.assertIn({"status": "no last-known-good copy", "snapshot": "`watch` decides, not `snapshot`",
+                               "watch": "the one from before is back"}[then], out)
 
     def snapshot_here(self):
         with contextlib.redirect_stdout(io.StringIO()):

@@ -111,6 +111,7 @@ class Host:
         self.broken = set()            # paths whose read fails
         self.qm_knows_overrule = True
         self.qm_rc = {}                # vmid -> exit code of `qm stop`
+        self.qm_err = {}               # vmid -> what a failing `qm stop` says; absent means a lock
         self.qm_stops = True           # a successful `qm stop` really stops the VM
         # The filter layers the guard reads (D14). The defaults are a host where every layer is on.
         self.firewall_status = (0, "Status: enabled/running\n")
@@ -176,7 +177,7 @@ class Host:
         code = self.qm_rc.get(vmid, 0)
         if code == 0 and self.qm_stops:
             self.status[vmid] = "stopped"
-        return code, "", "" if code == 0 else "can't lock file '/var/lock/qemu-server/lock-%d.conf'" % vmid
+        return code, "", "" if code == 0 else self.qm_err.get(vmid, "can't lock file '/var/lock/qemu-server/lock-%d.conf'" % vmid)
 
     def run(self, now=DEADLINE + GRACE, **env):
         settings = {"RELAY_VM_DEADLINE_STOP_POOLS": "%s,%s" % (POOL, TEST_POOL)}
@@ -819,6 +820,22 @@ class Role(unittest.TestCase):
                                            env["RELAY_VM_DEADLINE_STOP_GRACE_S"]))
         self.assertTrue(stop.load_config(env, "ai-node3").dry_run)
 
+    def test_a_false_in_quotes_does_not_switch_anything_on(self):
+        """In quotes it is a string, and Jinja takes every string that is not empty for true: the timer would only report."""
+        names = ["relay_agent_vm_deadline_stop_" + name for name in ("overrule_shutdown", "dry_run", "ip_deny")]
+        quoted = dict.fromkeys(names, "false")
+        env = self.unit_environment(**quoted)
+        self.assertEqual(("0", "0"), (env["RELAY_VM_DEADLINE_STOP_OVERRULE_SHUTDOWN"], env["RELAY_VM_DEADLINE_STOP_DRY_RUN"]))
+        self.assertNotIn("IPAddressDeny=", self.render("relay-agent-vm-deadline-stop.service.j2", **quoted))
+        # And the settings check does not take it.
+        (that,) = [task["ansible.builtin.assert"]["that"] for task in yaml.safe_load(self.tasks)
+                   if task["name"] == "Check the deadline-stop settings"]
+        for name in names:
+            asked = [self.env.compile_expression(line) for line in that if name in line]
+            for value, taken in ((True, True), (False, True), ("false", False), ("true", False)):
+                with self.subTest(name=name, value=value):
+                    self.assertEqual(taken, all(line(**{name: value}) for line in asked))
+
     def test_the_unit(self):
         text = self.render("relay-agent-vm-deadline-stop.service.j2")
         self.assertIn("Type=oneshot\n", text)
@@ -1143,6 +1160,14 @@ class GuardReadings(GuardCase):
         self.assertNotIn("\x1b", text)
         self.assertNotIn("\n", text.split("guard: bad reading", 1)[1])
         self.assertLess(len(text), 1000)
+        # And what `qm` says when a stop fails.
+        self.host.vm(9002)
+        self.host.qm_rc[9002] = 1
+        self.host.qm_err[9002] = "\x1b[31mevil\x1b[0m\nline two " + "x" * 2000
+        self.assertEqual(1, self.host.run())
+        (said,) = [text for _level, text in self.host.logs if "failed (1): " in text]
+        self.assertIn("failed (1): ?[31mevil?[0m line two xxx", said)
+        self.assertRegex(said, r"\A[ -~]{1,500}\Z")
 
 
 class GuardVerdict(unittest.TestCase):
@@ -1489,10 +1514,13 @@ class GuardDecision(GuardCase):
             self.assertEqual(1, len([1 for level, _ in self.host.logs if level == "crit"]))
             self.assertIn("%s, not stopping. vmid 9001 (pool relay-agent-vms)" % word,
                           self.host.log_text("warning"))
+            self.assertEqual(self.T0 + 60, self.state()["last_trip"])     # so the critical alert fires all the same
         # Who comes from the alert reads the last of these sections; the mode in the metrics says "armed" in a dry run too.
         page = RUNBOOK.read_text(encoding="utf-8")
-        for section in ("### The four switches and the three modes", "### When the guard tripped"):
-            self.assertIn("`DRY RUN, it would stop`", page.split(section + "\n")[1].split("\n### ")[0], section)
+        for section, words in (("### The four switches and the three modes", "`DRY RUN, it would stop`"),
+                               ("### Rollout", "`RelayAgentVmGuardTripped`"),
+                               ("### When the guard tripped", "`DRY RUN, it would stop`")):
+            self.assertIn(words, page.split(section + "\n")[1].split("\n### ")[0], section)
 
     def test_a_condition_that_only_reports_stops_nothing_beside_one_that_is_armed(self):
         mixed = switches(pve_firewall="report", outer_table="armed")

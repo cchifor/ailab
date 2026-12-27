@@ -311,7 +311,13 @@ class Live(unittest.TestCase):
                 ("namespaces", self.item("relay-agent-vm"), "relay-agent-vm exists already"),
                 ("kustomizations", self.item("relay-agent-iac", "flux-system", spec={"path": "./kubernetes/apps/relay-agent-iac"}), "is not suspended"),
                 ("kustomizations", self.item("y", spec={"suspend": True, "path": "./kubernetes/apps/relay-agent-iac/vm"}), "holds files of this work"),
-                ("kustomizations", self.item("y", spec={"path": "kubernetes/apps"}), "holds files of this work"),
+                *(("kustomizations", self.item("y", spec={"path": path}), f"applies {path}, which holds files of this work")
+                  for path in ("kubernetes/apps", "/kubernetes/apps/", "./kubernetes/x/../apps")),
+                # The root of the source, in every way that Flux takes for it.
+                *(("kustomizations", self.item("y", spec={"path": root}), f"applies {root}, which holds files of this work")
+                  for root in ("./", ".", "/", "./.", "x/..")),
+                *(("kustomizations", self.item("y", spec=root), "applies the root of its source, which holds files of this work")
+                  for root in ({}, {"path": ""}, {"path": None})),
                 ("kustomizations", self.item("y", spec={"path": "./x", "targetNamespace": "relay-agent-sdn"}), "aims at relay-agent-sdn"),
                 ("rolebindings", self.item(subjects=[{"kind": "ServiceAccount", "namespace": "relay-agent-vm"}]), "aims at relay-agent-vm"),
                 ("clusterrolebindings", self.item(subjects=[{"kind": "Group", "name": "system:serviceaccounts:relay-agent-vm"}]), "aims at"),
@@ -473,6 +479,16 @@ class Live(unittest.TestCase):
                          "clusterrolebindings" if kind == "ClusterRole" else "rolebindings": [self.bound(own, who, kind=kind, place="kube-system")]}
                 got, said = self.ask(found, verb="administrators")
                 self.assertEqual((got, f"REFUSED: ServiceAccount kube-system/{name} holds {own} by" in said), (code, bool(code)), said)
+        # Its own role covers no second one: another binding of the same account is judged like anybody's.
+        account = ("ServiceAccount", "kube-system", "generic-garbage-collector")
+        for second in ("cluster-admin", "r", "system:controller:job-controller"):
+            for how in ("clusterrolebindings", "rolebindings"):
+                with self.subTest(second=second, how=how):
+                    found = {"clusterroles": [role, self.role(second, self.EVERY)], "clusterrolebindings": [self.bound(role["metadata"]["name"], account)]}
+                    found[how] = [*found.get(how, []), self.bound(second, account, place="kube-system")]
+                    code, said = self.ask(found, verb="administrators")
+                    self.assertEqual((code, said.count("REFUSED")), (1, 1), said)
+                    self.assertIn(f"REFUSED: ServiceAccount kube-system/generic-garbage-collector holds {second} by the {how} kube-system/b", said)
         # To act as one of them alone counts too.
         found = {"clusterroles": [role, self.role("r", ([""], ["serviceaccounts"], ["impersonate"], ["generic-garbage-collector"]))],
                  "clusterrolebindings": [self.bound(role["metadata"]["name"], ("ServiceAccount", "kube-system", "generic-garbage-collector")), self.bound("r", self.OTHER)]}

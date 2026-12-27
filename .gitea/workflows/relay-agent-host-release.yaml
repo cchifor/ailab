@@ -143,6 +143,15 @@ jobs:
           if git ls-remote --exit-code --tags origin "refs/tags/${SIG_TAG}" >/dev/null; then
             # A signature tag is written once. One that exists must verify, and is never replaced.
             git fetch --no-tags origin "+refs/tags/${SIG_TAG}:refs/tags/${SIG_TAG}"
+            # The message does not show what kind of tag it is: for one that is not annotated git gives the message of the
+            # commit. The hosts refuse that one, so a green run here would hide a release that stands still.
+            if [ "$(git cat-file -t "refs/tags/${SIG_TAG}")" != tag ] ||
+               [ "$(git rev-parse --verify --quiet "refs/tags/${SIG_TAG}^{commit}")" != "${COMMIT}" ]; then
+              echo "${SIG_TAG} (object $(git rev-parse "refs/tags/${SIG_TAG}")) is there and is not an annotated tag on commit ${COMMIT}. This job replaces no signature tag."
+              echo "Unless ${TAG} was moved since it was signed, the operator deletes it with: git push origin :refs/tags/${SIG_TAG}"
+              echo "and re-runs this run, which then pushes the right one: docs/runbooks/relay-agent-automation.md, act 46."
+              exit 1
+            fi
             git for-each-ref --format='%(contents)' "refs/tags/${SIG_TAG}" >"${WORK}/tag-message"
             python3 scripts/relay-agent-host-sign.py verify --manifest "${WORK}/manifest.json" \
               --message "${WORK}/tag-message" --public-key "${WORK}/key.pub"

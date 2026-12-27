@@ -319,8 +319,11 @@ lacks a right.
 the same script of the same reviewed commit, and nothing else: no option takes a command. **It is used only once the owner has
 approved this way.** Until then the bootstrap is not run.
 
-It runs in containers and not on the workstation itself. In a checkout of the commit, with Docker. `AILAB_MAIN` names the checkout that
-has the kubeconfig of this cluster, `kubernetes/infra/_out/kubeconfig`, which is not in git; without it, it is this checkout's own.
+It runs in containers and not on the workstation itself, with Docker, from **a new checkout of the commit** in which nobody has run the
+tests: they leave a `__pycache__` beside the program, and then it is refused. `AILAB_MAIN` names the checkout that has the kubeconfig of this
+cluster, `kubernetes/infra/_out/kubeconfig`, which is not in git; without it, it is this checkout's own. **That kubeconfig and the key to the
+hosts, `~/.ssh/id_ed25519`, are there before the first line is typed**: in the place of a file that is missing Docker Desktop makes an empty
+directory. Then the run is refused, and the directory has to be taken away before the file comes.
 
 ```bash
 docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm look
@@ -331,11 +334,13 @@ docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm run-identit
 ```
 
 1. **`look`** says whether the kubeconfig is one that this program uses: `yes`, or `NO` with the word of it that is wrong, and never a
-   value. It has no network, asks no cluster and makes no token, so it does not say that the cluster accepts that login. A dry run does
-   not read the kubeconfig: without this line a wrong one is seen only in the first real run, which is then refused.
+   value. It takes the authority in the file as it is. It has no network, asks no cluster and makes no token, so it does not say that the
+   cluster accepts that login. A dry run does not read the kubeconfig: without this line a wrong one is seen only in the first real run,
+   which is then refused.
    **`archive`** prints one line with the commit and the SHA-256 of its archive. The archive is the same bytes on every machine.
    A commit that `main` itself was never at is refused, also one from the middle of a merged branch, and so is a program or a
-   container that is not the one of that commit. The approval of the run is a comment that holds this line.
+   container that is not the one of that commit, and a file in `scripts/relay-agent-host-run/` that does not belong there: the refusal names
+   it. The approval of the run is a comment that holds this line.
 2. **`dry-run`, then `run`**, or `run-identity` for `identity`, take the line from that comment, build the archive again and refuse
    when it is another one. The host compares the SHA-256 itself before it unpacks anything. Each run comes after a `dry-run` with the
    same line, which is the script's `--dry-run`. The dry run of `host` asks `apt-get --simulate` too, but it does not run `apt-get update`,
@@ -389,8 +394,7 @@ There is no password, no other machine on the way and no second way: a key that 
 `identity` also needs the forge token of the [merge rule](#the-merge-rule-of-main). `forge-token` makes one for the length of the run, with
 the scope `read:repository`, and **is switched off until that is approved**: `APPROVED` of `scripts/relay-agent-host-run/forge_token.py`,
 which only a reviewed pull request changes. Until then `run-identity` is refused before it connects to a host, and `dry-run` works. **Before
-that pull request**, two `run-identity` at the same time from two checkouts are tried, with stand-ins for what connects: the container
-`forge-token` of the first run has to be the same one afterwards. Once it is
+that pull request** everything is tried that the head of that file lists under "BEFORE THAT LINE IS CHANGED". Once it is
 on: the token is deleted by its name when the run is over, however it ends, also when the run was cut off or somebody stops the container;
 then the database has to count none of that name, and the token's next use has to be refused with 401. When one of the two is not so, the
 run says it, with the name, and ends with 5. It ends with 5 as well when nobody knows whether there was a token: then the name, if there is
@@ -420,8 +424,10 @@ and a new run is refused until it has ended.
 
 **The exit codes** are those of the script: 0 done, 1 a difference, 2 refused and nothing changed, 3 failed part-way, 4 `teardown`
 left something behind on purpose. The program's own are 2 for a refusal, 5 when the forge token is not proven gone or nobody knows whether
-there was one (when a run was sent to the host and came to its end, a line of the output says what it ended with), 124 and 137 when the
-time was up, and 255 when `ssh` did not connect or lost the connection.
+there was one (when a run was sent to the host and came to its end, a line of the output says what it ended with), 6 when an error came that
+the program does not know (the output names its kind and where it was; when a line `log in to the host` stands above, the run may be at work
+there, and its log says how it ended), 124 and 137 when the time was up, and 255 when `ssh` did not connect or lost the connection. When
+Docker itself cannot start a container, the command ends with 1 too, and says why in Docker's words: nothing was sent to a host.
 
 ### The store
 
@@ -543,9 +549,8 @@ docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm --no-deps r
 docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm --no-deps run --host <the address of each other host> --approved "<the line>" teardown --host-only
 ```
 
-It removes, in the reverse order of `identity`: each token's ACL rows and the token, each user's
-rows and the user, the roles, the pools, puts the earlier `next-id` range back, then the two storages
-and the store with its unit; then it disables the pull timer and removes what the pull told node_exporter, its units, the pinned key,
+It removes, in this order: each token's ACL rows and the token, each user's rows and the user, the roles,
+the pools, the two storages and the store with its unit. Then it puts the earlier `next-id` range back. Then it disables the pull timer and removes what the pull told node_exporter, its units, the pinned key,
 `source.json` and `health.json`. It ends no run of the pull that is going on: it waits for it, in the first 20 minutes of its own run, and after
 that it stops with exit 3 and is run again.
 

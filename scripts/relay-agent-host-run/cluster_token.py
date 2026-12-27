@@ -25,7 +25,8 @@ compose.yaml names. It knows two accounts, and any argument beyond that one name
 
 WHERE IT CONNECTS: to the API of the cluster, and nowhere else. What holds it to that:
   - the kubeconfig has to name that API. One with another server, a proxy, another name for the certificate, a certificate that is
-    not checked, or a program for the login is refused before anything connects;
+    not checked, or a program for the login is refused before anything connects. The authority in it is taken as it is, and kubectl checks
+    the certificate of the API against that one: the file is the administrator's own;
   - kubectl gets the two variables of ENVIRONMENT and nothing else of this container. Docker puts the proxy variables of its own
     settings into every container, so compose.yaml alone would not keep them away.
 WHAT THIS DOES NOT HOLD: a kubectl that does not do what it is told, and a redirect by the API server itself, which kubectl would
@@ -43,7 +44,8 @@ import subprocess
 import sys
 import time
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # `python3 -I` looks into no directory by itself
+# `python3 -I` looks into no directory by itself. This one comes behind Python's own library: no file here stands for a module of that.
+sys.path.append(str(pathlib.Path(__file__).resolve().parent))
 import places  # noqa: E402
 
 ACCOUNTS = ("relay-agent-release-key-read", "relay-agent-iac-bootstrap")

@@ -46,6 +46,7 @@ places = tool.places
 DIR = REPO / "scripts/relay-agent-host-run"
 ACCOUNT = "relay-agent-release-key-read"
 HELD_TO, LOOK_UP, FORGE_TOKEN_APPROVED = tool.held_to, places.look_up, tool.forge_token_approved  # most tests put a stand-in in their place
+UNKNOWN = tool.unknown
 SSHD = shutil.which("sshd") or ("/usr/sbin/sshd" if os.path.exists("/usr/sbin/sshd") else None)
 ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
 ASKED = "RELAY_AGENT_HOST_RUN_REQUIRE_SSHD"
@@ -65,7 +66,7 @@ BOOTSTRAP = r"""#!/usr/bin/env bash
 # Stands for the bootstrap script: says what it was given, and never what a token was.
 echo "ran: $* in $(pwd)"
 echo "on stderr" >&2
-trap 'echo "cleaned up"; exit 143' TERM HUP
+trap 'echo "cleaned up"; exit "$(cat "$HOME/code" 2>/dev/null || echo 143)"' TERM HUP
 if [ -e "$HOME/late" ]; then trap : TERM; for i in $(seq 50); do sleep 0.1; done; echo "shown at the end"; exit 0; fi  # its work is done
 if [ -e "$HOME/step" ]; then bash -c 'trap "echo the step was cut off; exit 1" TERM; for i in $(seq 50); do sleep 0.1; done; echo the step ended by itself'; fi
 while [ -e "$HOME/hold" ]; do sleep 0.1; echo "waiting"; done
@@ -103,6 +104,14 @@ def make_repository(where):
     return where, git(where, "rev-parse", "HEAD")
 
 
+def program_in(where):
+    """The files of the program below WHERE, as they are here, and nothing beside them: who runs the tests leaves a `__pycache__` there."""
+    (where / "relay-agent-host-run").mkdir(parents=True)
+    for name in tool.OWN:
+        (where / name).write_bytes((REPO / "scripts" / name).read_bytes())
+    return where
+
+
 def another(repo, where):
     """A second repository with main of REPO, as `git init` and a fetch make it: `git clone` writes settings that the program refuses."""
     git(where.parent, "init", "-q", "-b", "main", str(where))
@@ -111,8 +120,13 @@ def another(repo, where):
 
 
 def call(*argv):
+    def unknown(error):  # a test that fails inside of the program is no error of the program
+        if isinstance(error, AssertionError):
+            raise error
+        return UNKNOWN(error)
+
     out, err = io.StringIO(), io.StringIO()
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), mock.patch.object(tool, "unknown", unknown):
         code = tool.main(list(argv))
     return code, out.getvalue(), err.getvalue()
 
@@ -187,8 +201,9 @@ class Base(unittest.TestCase):
         self.dir = pathlib.Path(tempfile.mkdtemp(prefix="relay-agent-host-run-"))
         self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         self.repo, self.commit = make_repository(self.dir / "repo")
+        self.program = program_in(self.dir / "program")
         for where, name, value in ((tool, "REPO", self.repo), (tool, "MAIN", str(self.repo)), (tool, "held_to", lambda address: []),
-                                   (places, "look_up", looked_up)):
+                                   (places, "look_up", looked_up), (tool, "HERE", self.program)):
             patch = mock.patch.object(where, name, value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -319,6 +334,42 @@ class Archive(Base):
                 self.refused(commit, f"scripts/{name} here is not that of {commit}")
                 git(self.repo, "reset", "-q", "--hard", self.commit)
 
+    def test_a_file_beside_the_program_is_refused(self):
+        """`archive`, a dry run and a run compare the files that the program has. What it does not have is named, with what to do."""
+        beside = self.program / "relay-agent-host-run"
+        for name in ("datetime.py", "places.pyc", ".x", "__pycache__"):
+            with self.subTest(name):
+                (beside / name).mkdir() if name == "__pycache__" else (beside / name).touch()
+                self.refused(self.commit, f"scripts/relay-agent-host-run/{name} does not belong to this program: delete it, or use a new checkout "
+                                          f"of {self.commit}")
+                (beside / name).rmdir() if name == "__pycache__" else (beside / name).unlink()
+        self.assertEqual(0, call("archive", "--commit", self.commit)[0])
+
+    def test_no_file_beside_the_programs_stands_for_a_module_of_python(self):
+        """The containers of the tokens start before `run` has compared a file. So here is one for every module that Python brings, and each
+        of the three programs comes to its own first refusal all the same, which is behind its imports."""
+        for name in sys.stdlib_module_names:
+            (self.program / f"relay-agent-host-run/{name}.py").write_text("raise SystemExit(f'{__name__} is not that of Python')\n", encoding="utf-8")
+        for words, code, said in ((["-I", "-B", "relay-agent-host-run/cluster_token.py", "x"], 2, "compose.yaml names the one account"),
+                                  (["-I", "-B", "relay-agent-host-run/cluster_token.py", "look"], 2, "NO: "),
+                                  (["-I", "-B", "relay-agent-host-run/forge_token.py", "x"], 2, "this program takes no words"),
+                                  (["-B", "relay_agent_host_run.py", "run", "--host", "x", "--approved", "x", "host"], 2, "--approved is the one line")):
+            if words[2].endswith("forge_token.py") and not importlib.util.find_spec("fcntl"):
+                continue  # it is for Linux
+            with self.subTest(words):
+                done = subprocess.run([sys.executable, *words], cwd=self.program, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT, text=True, timeout=60)
+                self.assertEqual(code, done.returncode, done.stdout)
+                self.assertIn(said, done.stdout)
+
+    def test_python_brings_nothing_under_the_names_of_the_program(self):
+        """Its directory is the last one that Python looks into, so such a module would be taken in the place of its own."""
+        names = sorted(pathlib.PurePath(name).stem for name in tool.OWN if name.endswith(".py"))
+        self.assertEqual(["cluster_token", "forge_token", "places", "relay_agent_host_run"], names)
+        self.assertEqual([], [name for name in names if name in sys.stdlib_module_names])
+        code = "import importlib.util, sys; print([name for name in sys.argv[1:] if importlib.util.find_spec(name)])"
+        self.assertEqual("[]\n", subprocess.run([sys.executable, "-I", "-c", code, *names], capture_output=True, text=True, check=True).stdout)
+
     def test_main_is_the_mirror_that_flux_and_the_hosts_read(self):
         identity = yaml.safe_load((REPO / "kubernetes/infra/relay-agent-identity/identity.yaml").read_text(encoding="utf-8"))
         self.assertIn(f'MAIN = "{identity["host_pull"]["mirror_url"]}"', (REPO / "scripts/relay_agent_host_run.py").read_text(encoding="utf-8"))
@@ -401,6 +452,10 @@ class BeforeItConnects(Base):
             self.refused("has no pinned key", f"--host={host}", "--approved", self.line, "host")
         self.refused("--host-only goes with teardown", *ok, "--host-only", "host")
         self.refused("no container beside this one can make the forge token", *ok, "identity")
+        beside = self.program / "relay-agent-host-run/another.py"
+        beside.touch()
+        self.refused("scripts/relay-agent-host-run/another.py does not belong to this program", *ok, "host")
+        beside.unlink()
         self.key.unlink()
         self.refused("there is no other way to connect", *ok, "--dry-run", "host")
         self.refused("there is no other way to connect", *ok, "host")
@@ -422,6 +477,24 @@ class BeforeItConnects(Base):
                 tool.main([*ok, *extra])
             self.assertEqual(2, end.exception.code)
             self.told()
+
+    @TAKES_THE_LOCK
+    def test_an_error_that_nobody_thought_of_has_a_code_of_its_own_and_no_value(self):
+        """Python would end with 1, which is a difference, and print the words of the error. One comes before the login, one after it."""
+        ok = ["run", "--host", "192.168.0.4", "--approved", self.line, "--dry-run", "host"]
+        for error in (ValueError("CANARY"), KeyError("CANARY"), MemoryError(), RecursionError("CANARY")):
+            for name, logged_in in (("fetch_main", False), ("send", True)):
+                with self.subTest(error=error, name=name), mock.patch.object(tool, name, side_effect=error):
+                    code, out, err = call(*ok)
+                    self.assertEqual((6, ""), (code, out), err)
+                    self.assertRegex(err, rf"(?m)^AN ERROR THAT THIS PROGRAM DOES NOT KNOW: {type(error).__name__} at relay_agent_host_run\.py:\d+, ")
+                    self.assertNotRegex(err, "CANARY|Traceback|REFUSED")
+                    self.assertEqual(logged_in, "log in to the host" in [step for step, _, _ in record(err)])
+                    self.told()
+        with mock.patch.object(tool, "fetch_main", side_effect=ValueError("CANARY")):
+            self.assertEqual((6, ""), call("archive", "--commit", self.commit)[:2])
+        for path in (REPO / "scripts/relay_agent_host_run.py", REPO / "docs/runbooks/relay-agent-bootstrap.md"):
+            self.assertRegex(" ".join(path.read_text(encoding="utf-8").split()), r"\b6 when an error came that (this|the) program does not know\b", path.name)
 
     def test_the_command_line_of_ssh(self):
         command = tool.ssh_command("192.168.0.4", "x")
@@ -1005,7 +1078,7 @@ class ForgeToken(Base):
         self.assertEqual(record(self.out), [entry for entry in record(err) if entry[0] not in ("read main", "log in to the host")])
 
     def test_it_is_gone_however_the_run_ends(self):
-        for end, code in ((3, 3), (124, 124), (255, 255), (tool.Refused("x"), 2), (OSError(), 2)):
+        for end, code in ((3, 3), (124, 124), (255, 255), (tool.Refused("x"), 2), (OSError(), 2), (ValueError(self.TOKEN), 6)):
             with self.subTest(end):
                 self.end = end
                 got, err = self.identity()
@@ -1066,6 +1139,11 @@ class ForgeToken(Base):
                 code, err = self.identity()
                 self.assertEqual((5, 5, []), (code, self.code, asked_elsewhere), self.out)
                 self.assertRegex(err, rf"the run itself ended with 0(.|\n)*IS NOT PROVEN GONE:.*{needle}.*Delete it now .* delete from access_token where ")
+        for self.end, said in ((ValueError(self.TOKEN), "THAT THIS PROGRAM DOES NOT KNOW: ValueError at "), (OSError(self.TOKEN), "REFUSED: OSError. ")):
+            code, err = self.identity()  # both are said, and the token counts more
+            self.assertEqual((5, 5), (code, self.code), err)
+            self.assertRegex(err, rf"{re.escape(said)}(.|\n)*IS NOT PROVEN GONE")
+        self.end = 0
         (self.beside / "keeps").touch()
         self.has(rows=[])
         code, err = self.identity()
@@ -1208,6 +1286,23 @@ class RemotePart(Base):
         self.assertEqual(124, code, err)
         self.assertIn("shown at the end", out)
         self.assertRegex(log.read_text(), r"Z exit 0\n$")
+
+    def test_the_end_of_the_script_is_the_end_when_a_signal_comes_right_before_it(self):
+        """The signal interrupts the waiting, and the script is gone before anybody looks again. `kill` takes its time here, so that it is."""
+        (self.home / "hold").touch()
+        slow = '() { builtin kill "$@"; local code=$?; if [ "$1" = -TERM ]; then sleep 2; fi; return "$code"; }'
+        for code in (4, 0):
+            with self.subTest(code):
+                (self.home / "code").write_text(str(code))
+                log = self.dir / f"log-{code}"
+                child = self.start(log, **{"BASH_FUNC_kill%%": slow})
+                while child.stdout.readline() not in (b"waiting\n", b""):  # its trap is there by then
+                    pass
+                child.send_signal(signal.SIGTERM)
+                out, err, got = self.ended(child)
+                self.assertIn("cleaned up", out)
+                self.assertEqual(code, got, err)
+                self.assertRegex(log.read_text(), rf"Z exit {code}\n$")
 
     def test_a_124_of_the_host_says_where_the_end_of_the_script_is(self):
         """One that comes before the time is up is the script's own, and needs no word."""
@@ -1425,8 +1520,13 @@ class Container(unittest.TestCase):
         for limit in ("NO CONTAINER HAS THE KEY THAT LOGS IN TO A HOST AND A LOGIN TO THE CLUSTER TOGETHER",
                       "THE NETWORKS BELOW. Docker Compose cannot limit a container by destination",
                       "a git, an ssh or a kubectl that does not do what its arguments say",
-                      "`--entrypoint`, `-e` and `-v` of `docker compose run` start something else"):
+                      "`--entrypoint`, `-e` and `-v` of `docker compose run` start something else",
+                      "every container runs as the user 1000.", "`noswap`, which keeps the tokens out of the swap, is there from Linux 6.4 on",
+                      "Docker Desktop makes an empty directory in the place of a file that is missing"):
             self.assertIn(limit, said)
+        self.assertEqual("1000:1000", self.SAFE["user"])
+        with_memory = {name for name, service in self.compose["services"].items() if any(mount["type"] == "volume" for mount in service["volumes"])}
+        self.assertEqual({"look", "archive", "dry-run"}, set(self.compose["services"]) - with_memory, "the head says that these start without it")
 
     def test_the_name_that_ssh_needs(self):
         name, _, uid, gid, _, home, shell = (DIR / "passwd").read_text(encoding="utf-8").rstrip("\n").split(":")
@@ -1483,6 +1583,27 @@ class Container(unittest.TestCase):
                     self.assertEqual((0o600, 0o700), (key.stat().st_mode & 0o777, key.parent.stat().st_mode & 0o777))
                     self.assertEqual("CANARY of a key\n", key.read_text())
                     self.assertNotIn("CANARY", (tmp / "home/argv").read_text() + (tmp / "home/env").read_text())
+
+    @unittest.skipUnless(sys.platform == "linux", "enter.sh is for the container")
+    def test_what_fails_before_the_program_starts_is_a_refusal(self):
+        """Python starts nothing then. The last one is a key that is not there: Docker Desktop makes an empty directory in its place."""
+        for name in ("git", "mkdir", "cp", "install", "a key that is a directory"):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                tmp = pathlib.Path(tmp)
+                for made in ("home", "login", "bin"):
+                    (tmp / made).mkdir()
+                (tmp / "checkout").symlink_to(REPO)
+                (tmp / "login/id_ed25519").touch() if " " not in name else (tmp / "login/id_ed25519").mkdir()
+                for program, end in (("python3", 'touch "$HOME/started"'), *([(name, "echo stand-in: no space left on device >&2; exit 1")] * (" " not in name))):
+                    (tmp / "bin" / program).write_text(f"#!/bin/sh\n{end}\n")
+                    (tmp / "bin" / program).chmod(0o755)
+                text = (DIR / "enter.sh").read_text(encoding="utf-8").replace(" /checkout/", f" {tmp}/checkout/").replace(" /login/", f" {tmp}/login/")
+                (tmp / "enter.sh").write_text(text)
+                done = subprocess.run(["sh", str(tmp / "enter.sh"), "run", "host"], capture_output=True, text=True, timeout=60,
+                                      env={"PATH": f"{tmp}/bin:{os.environ['PATH']}", "HOME": str(tmp / "home")})
+                self.assertEqual((2, ""), (done.returncode, done.stdout), done.stderr)
+                self.assertRegex(done.stderr, r"\A.+\nREFUSED: the container could not be made ready, for the reason above\. Nothing was sent to a host\n\Z")
+                self.assertFalse((tmp / "home/started").exists())
 
 
 class WhereTheRealSshdRuns(unittest.TestCase):
@@ -1597,15 +1718,15 @@ class RealSshd(Base):
         self.addCleanup(service.stdout.close)
         self.addCleanup(service.wait, 60)
         code = ("import pathlib, sys; sys.path.insert(0, sys.argv[1]); import relay_agent_host_run as t; "
-                "t.REPO, t.KNOWN_HOSTS, t.KEY, t.ASK, t.LOGIN = map(pathlib.Path, sys.argv[2:7]); t.places.SSH = int(sys.argv[7]); "
+                "t.REPO, t.HERE, t.KNOWN_HOSTS, t.KEY, t.ASK, t.LOGIN = map(pathlib.Path, sys.argv[2:8]); t.places.SSH = int(sys.argv[8]); "
                 # The mirror is a directory here, so its address is never used: 192.0.2.1 stands for it in the record.
                 "t.MAIN, t.held_to = sys.argv[2], lambda address: []; "
                 "t.places.look_up = lambda name, port: '192.0.2.1' if name == 'github.com' else name; "
-                "t.LOCAL_S, t.REMOTE_S, t.GRACE_S = map(int, sys.argv[8].split(',')); sys.exit(t.main(sys.argv[9:]))")
+                "t.LOCAL_S, t.REMOTE_S, t.GRACE_S = map(int, sys.argv[9].split(',')); sys.exit(t.main(sys.argv[10:]))")
         return subprocess.Popen(
-            [sys.executable, "-c", code, str(REPO / "scripts"), str(self.repo), str(self.known), str(tool.KEY), str(self.beside / "ask"),
-             str(self.beside / "login"), str(self.port), ",".join(map(str, self.limits)), "run", "--host", "127.0.0.1", "--approved", self.line,
-             *extra],
+            [sys.executable, "-c", code, str(REPO / "scripts"), str(self.repo), str(self.program), str(self.known), str(tool.KEY),
+             str(self.beside / "ask"), str(self.beside / "login"), str(self.port), ",".join(map(str, self.limits)), "run", "--host", "127.0.0.1",
+             "--approved", self.line, *extra],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
 
     limits = (60, 50, 120)  # this side, the host, and what the step at work gets when that is up

@@ -50,7 +50,8 @@ deadman     a transient systemd timer that removes the table unless it is cancel
             not loaded: it has counted nothing, and nobody has judged it. The chains pve-firewall
             makes per guest are left out of the comparison, because they come and go with the guests.
             `status` exits 0 while armed, 3 when not, and 2 when systemd does not say. `cancel` exits 1 also when
-            the timer fired while it was being cancelled, and 3 when no timer is armed: it has judged nothing then.
+            the timer has fired, while it was being cancelled or at any time since the last `arm`, and 3 when no
+            timer is armed and none has fired: it has judged nothing then.
 record      takes the present reading of the other rules as the one to compare with, and prints what moved since the last.
             The pull wrapper runs it at the end of each good release, so that a rule somebody added months ago, for a reason
             of its own, is not held against the next test. Refused while the timer is armed.

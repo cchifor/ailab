@@ -190,10 +190,15 @@ def read_forge(url, token, opener=None, shape=dict):
     request = urllib.request.Request(url, headers={"Authorization": "token " + token, "Accept": "application/json"})
     try:
         with opener(request, timeout=30) as response:
-            # Without an amount: with one, http.client gives an answer that breaks off as if it were whole.
-            answer = response.read()
+            # One byte more than the limit, so that a longer answer is seen and not held. With an amount http.client says nothing
+            # about an answer that breaks off: what is left of its length does. One with neither a length nor chunks ends where the
+            # connection does, and nobody can know that it is whole. (A stand-in of the tests has no `length`.)
+            answer = response.read(MOST + 1)
             if len(answer) > MOST:
                 raise Problem(f"the answer for {url} is longer than {MOST} bytes")
+            left = getattr(response, "length", 0)
+            if left or left is None and not response.chunked:
+                raise http.client.IncompleteRead(answer, left)
             answer = answer.decode("utf-8") if shape is str else json.loads(answer)
     except urllib.error.HTTPError as error:
         with error:

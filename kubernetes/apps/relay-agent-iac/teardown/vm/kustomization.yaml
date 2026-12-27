@@ -18,7 +18,7 @@
 #   stage 2  + relay-agent-template  Precondition: a commit has set the template's protection off and
 #                                    that plan is applied. Removes the build VM or template and the image.
 #   stage 3  ../sdn                  the SDN, in its own overlay and unit.
-#   stage 4  the namespaces and the state: ../../namespaces.yaml, then the Flux files.
+#   stage 4  the namespaces with the state, the three workspaces and the rules over them (runbook, step 7), then the Flux files.
 # Uncomment the next block for the next stage; never skip one, never reorder
 # (scripts/tests/test_relay_agent_iac_manifests.py refuses a stage without the one before it). After a stage:
 # approve its plan with the command above, wait for the workspace to report the destroy applied, and clear the

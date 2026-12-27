@@ -13,8 +13,8 @@ Type=oneshot
 Environment=RELAY_VM_DEADLINE_STOP_POOLS={{ relay_agent_vm_deadline_stop_pools | join(',') }}
 Environment=RELAY_VM_DEADLINE_STOP_GRACE_S={{ relay_agent_vm_deadline_stop_grace_s | int }}
 Environment=RELAY_VM_DEADLINE_STOP_STOP_TIMEOUT_S={{ relay_agent_vm_deadline_stop_stop_timeout_s | int }}
-Environment=RELAY_VM_DEADLINE_STOP_OVERRULE_SHUTDOWN={{ 1 if relay_agent_vm_deadline_stop_overrule_shutdown else 0 }}
-Environment=RELAY_VM_DEADLINE_STOP_DRY_RUN={{ 1 if relay_agent_vm_deadline_stop_dry_run else 0 }}
+Environment=RELAY_VM_DEADLINE_STOP_OVERRULE_SHUTDOWN={{ 1 if relay_agent_vm_deadline_stop_overrule_shutdown | bool else 0 }}
+Environment=RELAY_VM_DEADLINE_STOP_DRY_RUN={{ 1 if relay_agent_vm_deadline_stop_dry_run | bool else 0 }}
 Environment=RELAY_VM_DEADLINE_STOP_TEXTFILE_DIR={{ relay_agent_vm_deadline_stop_textfile_dir }}
 # The filter-layer guard (D14): off, report or armed for each condition. The two hashes are the ones S20e and S21b
 # commit.
@@ -38,7 +38,7 @@ ExecStart=/usr/local/sbin/relay-agent-vm-deadline-stop
 # commands per run; the timer does not start a second run while one is active. A trip that is cut off here is stored already,
 # so the next run tries the VMs that still run again, and its reading does not count as the first.
 TimeoutStartSec=15min
-{% if relay_agent_vm_deadline_stop_ip_deny %}
+{% if relay_agent_vm_deadline_stop_ip_deny | bool %}
 # No IP at all, loopback included: the kernel drops every packet of this unit. Unix sockets (QMP, pmxcfs) are
 # not IP and are not affected.
 IPAddressDeny=any

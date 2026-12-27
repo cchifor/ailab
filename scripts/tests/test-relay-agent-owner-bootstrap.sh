@@ -63,6 +63,7 @@ cat >"$stubs/_record" <<'STUB'
   echo "== ${0##*/} $*"
   env
 } >>"$STUB_LOG/env"
+[ ! -e /proc/self/fd/9 ] || echo "${0##*/} $*" >>"$STUB_LOG/has-the-lock"
 answer() { # the canned JSON for these arguments, from the host directory in force
   local dir=$STUB_HOST key
   if [ -e "$STUB_LOG/minted" ] && [ -n "${STUB_HOST_AFTER:-}" ]; then dir=$STUB_HOST_AFTER; fi
@@ -349,7 +350,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             else:
                 extra = ["default"] if (log / "wide").exists() else []
                 status, answer = 200, {"auth": {"client_token": known["roles"][asked["role"]], "policies": [asked["role"], *extra],
-                                                "token_policies": [asked["role"], *extra], "lease_duration": 600}}
+                                                "token_policies": [asked["role"], *extra], "lease_duration": 600,
+                                                "num_uses": 1 if asked["role"] == "relay-agent-release-key-read" else 0}}
         elif self.path == "/v1/auth/token/lookup-self":
             status, answer = 200, {"data": {"ttl": 500, "policies": ["relay-agent-iac-bootstrap"]}}
         elif self.path == "/v1/sys/capabilities-self":
@@ -1224,10 +1226,12 @@ doc = json.load(open(sys.argv[1], encoding="utf-8"))
 sys.exit(0 if doc == {"mirror_url": "https://github.com/cchifor/ailab.git", "tag_pattern": "^sample-host-v([1-9][0-9]*)$"} else 1)
 ' "$root/etc/relay-agent-host/source.json"
 check "host: apt ran without prompts" grep -q '^DEBIAN_FRONTEND=noninteractive$' "$run/env"
+check "host: what changes the host does not have the run's lock, as a program that only reads does" [ "$(grep -c -E '^(apt-get (update|install)|ansible-playbook|systemctl)( |$)' "$run/has-the-lock")" = 0 -a "$(grep -c -x 'pvecm status' "$run/has-the-lock")" = 1 ]
 check "host: what is read from apt is asked for in no language of the host" [ "$(sed -n '/^== apt-get --simulate /,/^== /p' "$run/env" | grep -c '^LC_ALL=C$')" = 1 ]
 new_run host-packages-there host-fresh
 STUB_INSTALLED="git openssl ansible-core" boot - --expect-fingerprint "$fp" host
 check "host that has every package: exit 0, apt is not called at all, and the run goes on" [ "$rc" -eq 0 -a "$(grep -c '^apt-get ' "$run/calls")" = 0 -a "$(grep -c '^systemctl start relay-agent-host-pull.service$' "$run/calls")" = 1 ]
+check "host that has every package: the quorum and the edge are what it ends with" quorum_is_the_end
 new_run host-pull-fails host-fresh
 : >"$run/systemctl-fails"
 boot - --expect-fingerprint "$fp" host
@@ -1352,8 +1356,9 @@ boot - host
 check "host without a token and without the option: refused, OpenBao got no token" [ "$rc" -eq 2 -a ! -s "$run/calls" -a "$(grep -c transit "$baolog/requests.jsonl")" = 0 ]
 new_run host-bao host-fresh
 with_bao
-boot "$CLUSTER_CANARY" host
+boot "$CLUSTER_CANARY"$'\n'"what is left of standard input" host
 check "host with the token: exit 0, the key is pinned, no fingerprint was typed" [ "$rc" -eq 0 -a "$(cmp "$sample/release.pub" "$root/etc/relay-agent-host/release.pub" && echo same)" = same ]
+check "host with the token: no command after it has what is left of standard input" [ ! -e "$run/was-given-a-line" -a "$(grep -c '^ansible-playbook ' "$run/calls")" = 1 ]
 check "host with the token: a login and one request with it, the read of the key" only_the_key_was_read
 check "host with the token: the canaries reached no argv, no environment, no output, no file" no_canary_outside_openbao
 new_run host-bao-closed host-fresh
@@ -1563,9 +1568,9 @@ check "teardown again: exit 0, nothing to do" [ "$rc" -eq 0 -a -z "$(mutating)" 
 check "no run ever called qm or pct" never_tripped
 check "nothing but \`host\` ever asked the edge" edge_only_from_host
 check "no run left a file in the temp directory" tmp_is_clean
-check "no recorded environment ever held a canary" bash -c "! grep -q -F -e '$PVE_CANARY' -e '$BAO_CANARY' -e '$KEY_CANARY' -e '$CLUSTER_CANARY' '$work'/run.*/env"
-check "no recorded argv ever held a canary" bash -c "! grep -q -F -e '$PVE_CANARY' -e '$BAO_CANARY' -e '$KEY_CANARY' -e '$CLUSTER_CANARY' '$work'/run.*/calls"
-check "nothing the script printed ever held a canary" bash -c "! grep -q -F -e '$PVE_CANARY' -e '$BAO_CANARY' -e '$KEY_CANARY' -e '$CLUSTER_CANARY' '$work'/run.*/out"
+check "no recorded environment ever held a canary" bash -c "! grep -q -F -e '$PVE_CANARY' -e '$BAO_CANARY' -e '$KEY_CANARY' -e '$CLUSTER_CANARY' -e '$FORGE_CANARY' '$work'/run.*/env"
+check "no recorded argv ever held a canary" bash -c "! grep -q -F -e '$PVE_CANARY' -e '$BAO_CANARY' -e '$KEY_CANARY' -e '$CLUSTER_CANARY' -e '$FORGE_CANARY' '$work'/run.*/calls"
+check "nothing the script printed ever held a canary" bash -c "! grep -q -F -e '$PVE_CANARY' -e '$BAO_CANARY' -e '$KEY_CANARY' -e '$CLUSTER_CANARY' -e '$FORGE_CANARY' '$work'/run.*/out"
 
 new_run traced host-fresh
 with_bao

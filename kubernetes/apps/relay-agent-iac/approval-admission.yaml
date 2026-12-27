@@ -21,6 +21,7 @@
 # AND AN APPROVAL IS USED ONCE. The public mirror could be moved back to an older commit of main: its signature is good, and
 # it may hold an approval that was used and cleared. So `approval-serial` never goes down, an approval that changes needs a
 # higher one, and no object is made with an approval in it. What was approved once needs a new commit to be approved again.
+# The number is on the object alone, so the three workspaces say `prune: disabled` as well: a commit that drops one leaves it.
 #
 # `prune: disabled`, like the guards (relay-agent-guards/guards.yaml): a line that goes out of Git takes no rule out of the
 # cluster while the workspaces exist. Stage 4 of the teardown changes the word.

@@ -19,6 +19,7 @@ Offline: no host, no Proxmox, no Ansible, and no `nft`. Pinned here:
     a later converge, a rollback that is refused while a VM is attached, and site.yml, the justfile and the
     runbook carrying the role.
 """
+import ast
 import fnmatch
 import hashlib
 import importlib.util
@@ -1068,7 +1069,8 @@ class Ports(unittest.TestCase):
             with tempfile.TemporaryDirectory() as root:
                 config = Path(root) / service.CONFIG
                 config.parent.mkdir(parents=True)
-                config.write_text(json.dumps({"interface": vnet.name, "node": vnet.node, "vmids": list(model.vmids),
+                config.write_text(json.dumps({"interface": vnet.name, "gateway": rows[vnet.node]["gateway"], "node": vnet.node,
+                                              "vmids": list(model.vmids),
                                               "range": [rows[vnet.node]["dhcp_start"], rows[vnet.node]["dhcp_end"]]}))
                 given += [(f"tap{vmid}i0", address) for vmid, address in service.read_config(Path(root))["addresses"].items()]
         self.assertEqual(given, rof.tap_addresses(model))
@@ -2311,7 +2313,27 @@ class RuleSets(unittest.TestCase):
 
 
 class Workflows(unittest.TestCase):
+    @staticmethod
+    def modules_of_the_renderer():
+        """Its own file and every module of this repository that it imports, also through another one."""
+        names, found = [rof.__name__], set()
+        for name in names:  # the list grows while it is read
+            for path in (f"scripts/{name}.py", f"scripts/edge/{name}.py"):
+                if path not in found and (ROOT / path).is_file():
+                    found.add(path)
+                    for node in ast.walk(ast.parse((ROOT / path).read_text(encoding="utf-8"))):
+                        if isinstance(node, ast.Import):
+                            names += [part.name for part in node.names]
+                        elif isinstance(node, ast.ImportFrom):
+                            names.append(node.module)
+        return found
+
     def test_a_change_to_any_input_starts_the_check_and_the_render(self):
+        modules = self.modules_of_the_renderer()
+        self.assertIn("scripts/relay_agent_firewall.py", modules)  # the blocked ports, by `from ... import`
+        self.assertIn("scripts/edge/agent_pins.py", modules)
+        for path in modules:
+            self.assertIn(path, rof.__doc__, "the head of the renderer names what it renders from")
         for name in ("relay-agent-outer-filter", "relay-agent-site-render"):
             doc = yaml.safe_load((ROOT / f".gitea/workflows/{name}.yaml").read_text(encoding="utf-8"))
             for event in ("pull_request", "push"):
@@ -2319,7 +2341,7 @@ class Workflows(unittest.TestCase):
                 for needed in ("kubernetes/infra/relay-agent-sdn/vnets.yaml", "kubernetes/infra/relay-agent-identity/agent-pins.yaml",
                                "kubernetes/infra/relay-agent-identity/identity.yaml", "inventory/hosts.yml",
                                "ansible/host_vars/ai-node*.yml", "ansible/roles/storage_router/**",
-                               "scripts/relay_agent_identity.py"):
+                               *sorted(modules)):
                     self.assertTrue(needed in paths or any(fnmatch.fnmatch(needed, path) for path in paths), (needed, name, event))
 
     @unittest.skipUnless(importlib.util.find_spec("fcntl"), "bash and a POSIX system")
@@ -2454,10 +2476,10 @@ class Role(unittest.TestCase):
                          read["failed_when"])
         self.assertIs(False, read["check_mode"])
         loaded = self.task(self.install, "Record whether this converge has to load the table")["ansible.builtin.set_fact"]
-        self.assertEqual("{{ relay_agent_outer_filter_live.results | selectattr('rc', 'ne', 0) | length == 0 }}",
+        self.assertEqual("{{ relay_agent_outer_filter_live.results | selectattr('rc', 'ne', 0) | list | length == 0 }}",
                          loaded["relay_agent_outer_filter_loaded"])
         # A part that is there alone is a loaded table too for what must not be replaced under it.
-        self.assertEqual(["not (relay_agent_outer_filter_file_differs | bool) or relay_agent_outer_filter_live.results | selectattr('rc', 'eq', 0) | length == 0"],
+        self.assertEqual(["not (relay_agent_outer_filter_file_differs | bool) or relay_agent_outer_filter_live.results | selectattr('rc', 'eq', 0) | list | length == 0"],
                          self.task(self.install, "Refuse to stage a different file under a loaded table")["ansible.builtin.assert"]["that"])
 
     def test_ipv6_is_switched_off_on_agent_vnets_only(self):
@@ -2617,7 +2639,7 @@ class Role(unittest.TestCase):
         self.assertEqual(["nft", "; ".join(f"table {family} {name}; delete table {family} {name}" for family, name in tool.TABLES)],
                          delete["ansible.builtin.command"]["argv"])
         self.assertEqual("relay_agent_outer_filter_live.results | map(attribute='stderr', default='')"
-                         f" | select('search', '{self.ABSENT}') | length < {len(tables)}", delete["when"])
+                         f" | select('search', '{self.ABSENT}') | list | length < {len(tables)}", delete["when"])
         self.assertNotIn("failed_when", delete)
         self.assertEqual(f"relay_agent_outer_filter_gone.rc == 0 or '{self.ABSENT}' not in relay_agent_outer_filter_gone.stderr | default('')",
                          back["failed_when"])
@@ -2719,6 +2741,18 @@ class Role(unittest.TestCase):
         # The host loads a table that is gone again by itself (`live_drift` of its pull), so by hand the pull goes first.
         console = text.split("**On the host, at once.**", 1)[1].split("```")[1]
         self.assertLess(console.index("systemctl stop relay-agent-host-pull.timer"), console.index("nft 'delete table"))
+        # The watch does so too while the mark of a drill is there, and its stop at once: so it stops, the mark goes, and only
+        # then the tables. It runs again at the end, or node_exporter keeps the numbers of before.
+        stop = next(line for line in console.splitlines() if line.startswith("systemctl stop relay-agent-outer-filter-watch.timer"))
+        self.assertIn(" relay-agent-outer-filter-watch.service", stop)
+        order = [console.index(stop), console.index("rm -f /var/lib/relay-agent-outer-filter/drill-running"),
+                 console.index("nft 'delete table"), console.rindex("nft 'delete table"),
+                 console.index("systemctl start relay-agent-outer-filter-watch.timer")]
+        self.assertEqual(sorted(order), order)
+        # What `cancel` says there is what test_cancel_stops_the_timer_and_reports_a_firing holds: the mark stays.
+        fired = " ".join(text.split("## If the timer fired\n", 1)[1].split("\n## ")[0].split())
+        for word in ("With no timer armed and none fired it ends with 3", "from then on until the next `deadman arm`"):
+            self.assertIn(word, fired)
         # The play refuses the table's switch alone: the page names what it wants with it.
         by_code = text.split("**By code.**", 1)[1].split("**On the host, at once.**")[0]
         for word in ("relay_agent_host_outer_filter_state", "relay_agent_host_vnet_dns_state", "relay_agent_host_outer_drill", "`apply: true`"):

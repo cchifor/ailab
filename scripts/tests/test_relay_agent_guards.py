@@ -130,6 +130,20 @@ class Guards(unittest.TestCase):
             self.assertEqual(unit["spec"]["path"], f"./kubernetes/apps/{name}")
             self.assertLessEqual(set(unit["spec"]), plain, name)
 
+    def test_no_unit_replaces_an_object_that_it_cannot_apply(self):
+        """Flux's definition writes `force: false` into every unit, so the rule has to know the field, with that one value. Another
+        field with a default would be refused in every unit: that is for the change that brings it."""
+        definition, = [doc for doc in yaml.load_all(read(FLUX_COMPONENTS), Loader=LOADER)
+                       if doc and doc["metadata"]["name"] == "kustomizations.kustomize.toolkit.fluxcd.io"]
+        fields, = [version["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"] for version in definition["spec"]["versions"]]
+        self.assertEqual({name: field["default"] for name, field in fields.items() if "default" in field}, {"force": False})
+        rule = " ".join(self.variable("units", "plain").split())
+        listed, rest = re.fullmatch(r"object\.spec\.all\(k, k in \[([^]]*)\](.*)\)", rule).groups()
+        self.assertNotIn("force", self.words(listed))
+        self.assertEqual(rest, " || (k == 'force' && object.spec[k] == false)")
+        for name in self.words(self.variable("units", "ours")) - {"flux-system"}:
+            self.assertNotIn("force", yaml.safe_load(read(f"{CLUSTER}{name}.yaml"))["spec"], name)
+
     def test_the_known_workloads_are_the_manifests_own(self):
         self.assertEqual(guards.text(read), read(guards.GUARDS), "run `python3 scripts/relay_agent_site.py render`")
         names, known = guards.table(read)
@@ -289,15 +303,14 @@ class Admission(unittest.TestCase):
     def test_none_goes_with_a_line_of_git_before_the_teardown_says_so(self):
         """Flux deletes what a commit takes out of a tree, except an object that says `prune: disabled`. Stage 4 of the teardown
         changes the word for the namespaces that hold the state and for these rules, in one commit. The two rules `-creates`
-        are copies of ADR 0052's own (scripts/relay_agent_site.py) and go with the controllers."""
+        get it from their namespaces (scripts/relay_agent_site.py)."""
         def word(doc):
             return doc["metadata"].get("annotations", {}).get("kustomize.toolkit.fluxcd.io/prune")
         state = {doc["metadata"]["name"]: word(doc) for _, doc in tree_objects()
                  if doc["kind"] == "Namespace" and doc["metadata"]["name"] in ("relay-agent-sdn", "relay-agent-vm", "relay-agent-release")}
         stage = set(state.values())
         self.assertEqual((len(state), len(stage)), (3, 1), state)
-        self.assertEqual({f"{doc['kind']} {doc['metadata']['name']}": word(doc) for doc in self.docs
-                          if {word(doc)} != stage and not doc["metadata"]["name"].endswith("-creates")}, {})
+        self.assertEqual({f"{doc['kind']} {doc['metadata']['name']}": word(doc) for doc in self.docs if {word(doc)} != stage}, {})
 
 
 class Order(unittest.TestCase):
@@ -372,6 +385,8 @@ class Source(unittest.TestCase):
         self.assertGreater(len(found), 6)
         for name, spec in found.items():
             self.assertEqual(spec["sourceRef"], VERIFIED, f"{name} would take a commit that nobody signed")
+            self.assertNotIn(BRINGS_SOURCE, [d["name"] for d in spec.get("dependsOn", [])],
+                             f"Flux would stop {name}, and not go on at the last verified commit, while the newest one is not signed")
         rule, = [v["expression"] for d in yaml.safe_load_all(read(guards.GUARDS)) if d["kind"] == "ValidatingAdmissionPolicy"
                  for v in d["spec"].get("variables", []) if v["name"] == "plain"]
         self.assertLessEqual({key for spec in found.values() for key in spec}, Guards.words(rule))

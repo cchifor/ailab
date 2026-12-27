@@ -376,11 +376,12 @@ def provisioned():
 def login_answer(role, **change):
     """What 2.6.6 answers to a login of the role as the provision Job writes it."""
     return {"auth": {"client_token": BAO_TOKEN, "accessor": "a", "policies": [role], "token_policies": [role], "identity_policies": None,
-                     "lease_duration": 600, "renewable": True, "token_type": "service", "orphan": True, **change}}
+                     "lease_duration": 600, "renewable": True, "token_type": "service", "orphan": True,
+                     "num_uses": 1 if role == lib.KEY_READ_ROLE else 0, **change}}
 
 
 class FakeBao:
-    """Stands for OpenBao behind urllib: records every request, answers from `routes`."""
+    """Stands for OpenBao behind urllib: records every request, answers from `routes`. An exception there is raised."""
 
     def __init__(self, routes=None, capabilities=("create", "update"), ttl=1500):
         self.requests, self.routes, self.capabilities, self.ttl = [], routes or {}, list(capabilities), ttl
@@ -390,6 +391,8 @@ class FakeBao:
         path = request.full_url.split("/v1/", 1)[1]
         self.requests.append({"method": request.get_method(), "path": path, "body": body,
                               "token": request.get_header("X-vault-token"), "url": request.full_url})
+        if isinstance(self.routes.get(path), Exception):
+            raise self.routes[path]
         if path in self.routes:
             status, answer = self.routes[path]
         elif path == "auth/token/lookup-self":
@@ -1479,6 +1482,28 @@ class SecretTest(unittest.TestCase):
         self.assertEqual([(r["path"], r["token"]) for r in fake.requests],
                          [("auth/kubernetes/login", None), ("transit/keys/sample-host-release", BAO_TOKEN)], "it is good for one request")
         self.assertEqual(fake.requests[0]["body"]["role"], "relay-agent-release-key-read")
+        for uses in (0, 2, None):  # a role that is no longer the provision Job's
+            with self.subTest(uses=uses):
+                fake = FakeBao(routes={"auth/kubernetes/login": (200, login_answer(lib.KEY_READ_ROLE, num_uses=uses)),
+                                       "transit/keys/sample-host-release": (200, {"data": key})})
+                code, out, err = run_main(command, CLUSTER_TOKEN + "\n", opener=fake)
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn(f"good for {uses} requests, and not for 1", err)
+                self.assertEqual([(r["path"], r["token"]) for r in fake.requests[1:]], [("auth/token/revoke-self", BAO_TOKEN)],
+                                 "given back at once, and the key was not asked for")
+
+    def test_a_login_whose_one_request_failed_is_given_back(self):
+        read, back = "transit/keys/sample-host-release", "auth/token/revoke-self"
+        # OpenBao counts a request that it refuses, so a 403 ends the login as well: its policy has nothing but the key.
+        for answer in ((204, None), (403, {"errors": ["permission denied"]}), urllib.error.URLError("no route")):
+            with self.subTest(answer):
+                fake = FakeBao(routes={read: urllib.error.URLError("timed out"), back: answer})
+                code, out, err = run_main(["bao-release-fingerprint", *self.LOGIN[1:], "--name", "sample-host-release"],
+                                          CLUSTER_TOKEN + "\n", opener=fake)
+                self.assertEqual((code, out), (2, ""))
+                self.assertRegex(err, rf"^REFUSED: OpenBao GET /v1/{read}: .*timed out.*\n$", "the failure of the read is what is said")
+                self.assertEqual([(r["path"], r["token"]) for r in fake.requests],
+                                 [("auth/kubernetes/login", None), (read, BAO_TOKEN), (back, BAO_TOKEN)])
 
     def test_the_provision_job_makes_what_is_read_back_and_lets_it_be_read(self):
         job = (ROOT / "kubernetes/apps/relay-agent-iac/openbao-provision-job.yaml").read_text(encoding="utf-8")

@@ -564,8 +564,16 @@ class Service(unittest.TestCase):
     def write_config(self, **changes):
         path = self.root / service.CONFIG
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"interface": VNET, "node": self.NODE, "range": ["198.51.100.100", "198.51.100.102"],
+        path.write_text(json.dumps({"interface": VNET, "gateway": GATEWAY, "node": self.NODE, "range": ["198.51.100.100", "198.51.100.102"],
                                     "vmids": [9100, 9101, 9300], **changes}), encoding="utf-8")
+
+    def ip(self):
+        """(a stand-in for `ip address show`, the file that says whether the VNet's bridge has the gateway's address)"""
+        there, program = self.root / "address", self.root / "ip"
+        program.write_text(f'[ "$*" = "dev {VNET} to {GATEWAY}/32" ] || exit 1\n[ ! -e "{there}" ] || echo "7: {VNET} inet {GATEWAY}/24"\n',
+                           encoding="utf-8")
+        there.touch()
+        return ["sh", str(program)], there
 
     def vm(self, vmid, mac, bridge=VNET, more=""):
         (self.vms / f"{vmid}.conf").write_text(
@@ -601,7 +609,8 @@ class Service(unittest.TestCase):
 
     def test_a_bad_configuration_is_refused(self):
         for change in ({"range": ["198.51.100.100", "198.51.100.101"]}, {"vmids": []}, {"vmids": [9101, 9100, 9300]},
-                       {"vmids": ["9100"]}, {"interface": "vm br"}, {"node": "../x"}, {"range": ["x", "y"]}, {"range": []}):
+                       {"vmids": ["9100"]}, {"interface": "vm br"}, {"node": "../x"}, {"range": ["x", "y"]}, {"range": []},
+                       {"gateway": "198.51.100"}, {"gateway": None}):
             with self.subTest(change=change):
                 self.write_config(**change)
                 with self.assertRaises(service.Unusable):
@@ -625,8 +634,10 @@ class Service(unittest.TestCase):
         program.chmod(0o755)
         table, hosts = self.root / "table", self.root / service.RUN / "hosts"
         bridge = self.root / "sys/class/net" / VNET / "bridge"
+        ip, address = self.ip()
+        address.unlink()
         server = service.Server(self.root, service.read_config(self.root), dnsmasq=str(program), conf="/the.conf",
-                                table=["test", "-e", str(table)])
+                                table=["test", "-e", str(table)], address=ip)
         self.addCleanup(server.stop)
 
         def round_(ran):
@@ -638,6 +649,12 @@ class Service(unittest.TestCase):
         round_(False)
         self.assertEqual(f"the bridge {VNET}", server.why)
         bridge.mkdir(parents=True)
+        table.touch()
+        # A network reload makes the bridge first. A dnsmasq that starts before the address is there never binds its DHCP socket to it.
+        round_(False)
+        self.assertEqual(f"the address {GATEWAY} on {VNET}", server.why)
+        table.unlink()
+        address.touch()
         round_(False)
         self.assertEqual("the outer table, inet relay_agent_outer", server.why)
         table.touch()
@@ -675,6 +692,54 @@ class Service(unittest.TestCase):
         self.assertFalse(server.step())  # it ended by itself: systemd starts the unit again
 
     @unittest.skipUnless(os.name == "posix", "runs a stand-in for dnsmasq")
+    def test_a_bridge_made_anew_between_two_rounds_gets_a_dnsmasq_of_its_own(self):
+        """dnsmasq's DHCP socket stays with the bridge that is gone. No round sees it gone, only that the new one has another number."""
+        program, net = self.root / "dnsmasq", self.root / "sys/class/net" / VNET
+        program.write_text(FAKE_DNSMASQ.format(log=self.root / "started"), encoding="utf-8")
+        program.chmod(0o755)
+        ip, address = self.ip()
+        self.vm(9100, "BC:24:11:00:00:0A")
+        server = service.Server(self.root, service.read_config(self.root), dnsmasq=str(program), conf="/the.conf", table=["true"], address=ip)
+        self.addCleanup(server.stop)
+        said, started, anew = [], f"dnsmasq started on {VNET} for 1 VMs", f"the bridge {VNET} was made anew"
+
+        def made(number):
+            (net / "bridge").mkdir(parents=True, exist_ok=True)
+            (net / "ifindex").write_text(f"{number}\n", encoding="ascii")
+
+        def rounds(*lines, runs=True):
+            """Two rounds: the first one says these lines, and the second one nothing."""
+            with mock.patch.object(service, "log", said.append):
+                self.assertTrue(server.step())
+                self.assertEqual(list(lines), said)
+                self.assertTrue(server.step())
+            self.assertEqual(list(lines), said)
+            said.clear()
+            self.assertEqual(runs, server.child is not None)
+            return server.child
+        made(7)
+        first = rounds(started)
+        self.assertIs(first, rounds())
+        made(8)
+        second = rounds(anew, started)
+        self.assertIsNot(first, second)
+        self.assertIsNotNone(first.poll())
+        # Its address comes later, and none of these rounds would have looked at it without the new number.
+        made(9)
+        address.unlink()
+        self.assertTrue(server.round % service.TABLE_EVERY and (server.round + 1) % service.TABLE_EVERY)
+        rounds(anew, f"waiting for the address {GATEWAY} on {VNET}", runs=False)
+        address.touch()
+        third = rounds("everything is there", started)
+        # The number cannot be read just now: that says nothing about the bridge. Without a bridge it is the bridge that is missing.
+        (net / "ifindex").unlink()
+        self.assertIs(third, rounds())
+        (net / "bridge").rmdir()
+        rounds(f"waiting for the bridge {VNET}", runs=False)
+        made(10)
+        rounds("everything is there", started)
+
+    @unittest.skipUnless(os.name == "posix", "runs a stand-in for dnsmasq")
     def test_configurations_that_cannot_be_read_are_said_once_when_it_begins_and_once_when_it_ends(self):
         """Without the line the unit is `active`, no VM gets an address, and the journal says that everything is there."""
         program = self.root / "dnsmasq"
@@ -682,7 +747,8 @@ class Service(unittest.TestCase):
         program.chmod(0o755)
         (self.root / "sys/class/net" / VNET / "bridge").mkdir(parents=True)
         self.vm(9100, "BC:24:11:00:00:0A")
-        server = service.Server(self.root, service.read_config(self.root), dnsmasq=str(program), conf="/the.conf", table=["true"])
+        server = service.Server(self.root, service.read_config(self.root), dnsmasq=str(program), conf="/the.conf", table=["true"],
+                                address=self.ip()[0])
         self.addCleanup(server.stop)
         said = []
 
@@ -1140,6 +1206,19 @@ class Role(unittest.TestCase):
         run_it = self.present[self.index(self.present, "Run the service now and at every boot")]["ansible.builtin.systemd"]
         for name in ("program", "addresses", "conf", "unit"):
             self.assertIn(f"relay_agent_vnet_dns_{name} is changed", run_it["state"])
+        # What the program reads is what the role writes.
+        written = self.present[self.index(self.present, "Write which VMID has which address")]["ansible.builtin.copy"]
+        self.assertEqual("/" + service.CONFIG, written["dest"])
+        env = self.jinja()
+        env.filters["to_json"] = json.dumps
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / service.CONFIG
+            path.parent.mkdir(parents=True)
+            path.write_text(env.from_string(written["content"]).render(
+                inventory_hostname="ai-node3", relay_agent_vnet_dns_interface=VNET, relay_agent_vnet_dns_gateway=GATEWAY,
+                relay_agent_vnet_dns_range=["198.51.100.100", "198.51.100.100"], relay_agent_vnet_dns_vmids=[9100]), encoding="utf-8")
+            self.assertEqual({"interface": VNET, "gateway": GATEWAY, "node": "ai-node3", "addresses": {9100: "198.51.100.100"}},
+                             service.read_config(Path(root)))
         conf = self.present[self.index(self.present, "Write dnsmasq's configuration")]["ansible.builtin.template"]
         self.assertEqual("/usr/sbin/dnsmasq --test --conf-file=%s", conf["validate"])
         self.assertEqual("/" + check.CONF, conf["dest"])

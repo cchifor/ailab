@@ -223,8 +223,9 @@ host_pull:
   # the release sequence (a host never applies a tag whose sequence is not higher than the last applied one).
   # The form ^<prefix>([1-9][0-9]*)$ is the one the forge's tag protection can repeat.
   tag_pattern: ^relay-agent-host-([1-9][0-9]*)$
-  # What the Proxmox hosts WITHOUT agent VMs get: `guard` or `nothing`. One switch for both of them. The owner allowed `guard`
-  # on 2026-12-26: the pull timer with its packages (git, openssl, ansible-core, python3-yaml) and the guard of a network change,
-  # because an SDN apply reloads the network of every host of the cluster. With `nothing` the bootstrap refuses there, the guard
-  # stays off, and no network plan is offered, because that waits for the guard on every host.
+  # What the Proxmox hosts WITHOUT agent VMs get: `guard` or `nothing`. One switch for both of them. `guard` is the pull timer
+  # with its packages (git, openssl, ansible-core, python3-yaml) and the guard of a network change, because an SDN apply reloads
+  # the network of every host of the cluster. It is part of what the owner approves with the bootstrap: acts 6 and 12 of
+  # docs/runbooks/relay-agent-automation.md. With `nothing` the bootstrap refuses there, the guard stays off, and no network plan
+  # is offered, because that waits for the guard on every host.
   other_hosts: guard

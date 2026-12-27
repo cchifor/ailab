@@ -9,6 +9,7 @@
 #   docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm --no-deps run --host 192.168.0.4 --approved "<the line>" teardown
 #
 # `look` says whether the kubeconfig is one that this program uses: `yes`, or which word of it is wrong. It has no network and makes no token.
+# The authority in that file, which the certificate of the API is checked against, is taken as it is: the file is the administrator's own.
 # `dry-run` is the program's `run --dry-run`, always. `run` starts `token` by itself, and `run-identity` starts `token-identity`: the two
 # are the same, for the two accounts of the two logins. `run-identity` starts `forge-token` too, which is SWITCHED OFF until it is
 # approved: until then `run-identity` is refused before it connects to a host. Nobody types a line for one of the three that give a token.
@@ -27,6 +28,14 @@
 # `run` and `run-identity` get their tokens in directories that are in memory only and that they cannot write to. What the containers
 # write is in memory and is gone with them. They have no swap.
 #
+# WHAT THIS COMPUTER HAS TO BE:
+#   - every container runs as the user 1000. Where Docker runs on Linux itself, the key and the kubeconfig have to belong to that number, so
+#     whoever types these lines is the user 1000 there. Docker Desktop lends the files so that this user can read them;
+#   - `noswap`, which keeps the tokens out of the swap, is there from Linux 6.4 on: `docker info` names the kernel. With an older one `run`
+#     and `run-identity` do not start. `look`, `archive` and `dry-run` have no such volume, so they do not show it;
+#   - the key and the kubeconfig are there before the first line is typed. Docker Desktop makes an empty directory in the place of a file that
+#     is missing, whatever `create_host_path` says. `look` says `NO` then, and a run is refused. Take the directory away before the file comes.
+#
 # WHERE THEY CONNECT, and nowhere else:
 #   github.com, port 443          archive, dry-run, run and run-identity, to read main. Without a login
 #   192.168.0.2, .3 or .4         dry-run, run and run-identity, port 22: the one host of --host
@@ -36,7 +45,8 @@
 #
 # WHAT HOLDS THEM TO THESE is the programs. Each gets its addresses from places.py, which knows these four, refuses every other one before
 # anything connects, and writes every connection down, a refused one too. git, ssh and kubectl are told to use that address, and no proxy,
-# no redirect and no settings of anybody else. All these files are compared with the approved commit before anybody asks for a token.
+# no redirect and no settings of anybody else. All these files are compared with the approved commit before anybody asks for a token, and
+# nothing else may lie in this directory then.
 # WHAT DOES NOT HOLD THEM:
 #   - THE NETWORKS BELOW. Docker Compose cannot limit a container by destination, and from in here every address can be reached that this
 #     computer reaches. What they do: they are not the computer's own, no other container is in them, and nothing connects to these

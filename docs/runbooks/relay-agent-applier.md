@@ -82,7 +82,8 @@ A second file, `estate.yaml` beside it, has the rules for live parts of the esta
   exception: the operator asks for a token of the two accounts of the bootstrap, for their one audience and for ten minutes at
   most (`docs/runbooks/relay-agent-bootstrap.md`, "The two logins").
 - **Where all of it is read from**: a unit of ours reads the verified source and has no field that rewrites what the source
-  says (no `patches`, no `postBuild`, no other identity). The source keeps its address, its branch, its check and its one key.
+  says (no `patches`, no `postBuild`, no other identity). None has `force: true` either, so an object that a rule refuses
+  stays in the cluster as it is. The source keeps its address, its branch, its check and its one key.
 - **A unit is known by a label** that kustomize-controller writes over whatever the manifest says. The one field that could
   forge it, `spec.commonMetadata` of a Flux Kustomization, is refused in the whole cluster, and so is a second unit with
   one of our names.
@@ -133,14 +134,15 @@ The limits of these rules are recorded with the owner and the operator.
 - An image changes in Git only. The guards are applied before the workload that needs the new digest. In between, a pod
   that must be started again with the old digest is refused, for the minutes until Flux has applied both.
 - Everybody may suspend one of these units, `tofu-controller` and `tofu-controller-proof` included. Only a commit resumes it.
-- A guard that a commit takes out of Git stays in the cluster (`prune: disabled`). Only stage 4 of the
-  [teardown](#teardown) lets Flux delete it, and a guard that gets another name leaves the old one behind.
+- A guard, or another admission rule of this work, that a commit takes out of Git stays in the cluster
+  (`prune: disabled`). Only stage 4 of the [teardown](#teardown) lets Flux delete it, and a guard that gets another name
+  leaves the old one behind.
 - When a guard itself is wrong and holds up a repair, a cluster admin deletes its binding
   (`ValidatingAdmissionPolicyBinding`), and Flux puts it back at the next reconcile.
 
 **Measured** on 2026-12-27 against the API server of the cluster's version (v1.35.9), started alone on a workstation with
 `scripts/relay_agent_guards_measure.py`: every object of the five trees and every known writer was admitted, and every
-case above was refused by the guard that is meant for it (770 answers, none of them not as expected).
+case above was refused by the guard that is meant for it (771 answers, none of them not as expected).
 `.gitea/workflows/relay-agent-guards.yaml` repeats it on a change. The rules on live parts were also run once, on 2026-12-26,
 with the real controller manager of that version, kustomize-controller v1.8.5, helm-controller v1.5.5, Flux's committed
 manifest and the chart 2.7.0 of External Secrets. The controllers applied the guards and all seven Deployments, upgraded them,
@@ -196,14 +198,17 @@ signs its merges (`docs/runbooks/gitea-merge-signing.md`), and the applier takes
 fetch. A direct push, a merge that an administrator forced without an approval and a forgery on the mirror have no signature of
 the forge. Then:
 
-- this applier stays at the last verified commit, and its running units go on. Every other unit of the estate is untouched;
+- this applier stays at the last verified commit: Flux goes on reconciling the units that read the verified source, the guards
+  first of all, at that commit. Therefore no unit has a `dependsOn` on `relay-agent-source`, which is not Ready at that time.
+  Every other unit of the estate is untouched;
 - `RelayAgentSourceUnverified` fires (critical): [When the source stops](#when-the-source-stops);
 - with the next approved merge the applier goes on. Who may push to `main` of the forge is the merge rule of `main` (act 40).
 
 **An approval is used once.** Each Terraform object has a number,
 `relay-agent-iac/approval-serial`, that goes up with every approval and every clearing. The API server refuses a lower one,
 and an approval that changes without a higher one, and an object that is made with an approval in it
-(`kubernetes/apps/relay-agent-iac/approval-admission.yaml`).
+(`kubernetes/apps/relay-agent-iac/approval-admission.yaml`). The number is on the object alone, so a commit that drops one of
+the three objects leaves it in the cluster (`prune: disabled`). Stage 4 of the [teardown](#teardown) changes that.
 
 **Measured** on 2026-12-26 on a workstation, with source-controller and kustomize-controller 1.8.5 (Flux 2.8.8) on Kubernetes
 1.35.9, and commits that Gitea 28.4.0 had merged with the signing settings of `kubernetes/apps/apps/gitea/gitea.yaml`: a merge and a
@@ -532,6 +537,7 @@ terraform-exec, on 2026-12-25; none was exercised.
 | A key that a `varsFrom` ConfigMap does not have is skipped, not an error | `runner/vars.go` |
 | A dependency must be Ready at the same source revision; cross-namespace needs `--allow-cross-namespace-refs`, which is off | `controllers/prerequisites.go` |
 | An object is Ready after an apply and after a plan without changes, not Ready while a plan waits or after an error | `api/v1alpha2/terraform_types.go` |
+| Deleting an object starts a runner once more, to finalize its Secrets; an object that another one depends on waits until that one is gone (read on 2026-12-27) | `controllers/finalize.go` |
 | `tofu init` upgrades providers unless `upgradeOnInit` is false | `api/v1alpha2/terraform_types.go` (`upgradeOnInit`, default true) |
 | The plan id is `plan-<branch>-<10 hex of the source revision>`, so it is the same for every plan of one revision | `api/planid` |
 | Flux's `allow-egress` policy admits only `flux-system` pods to the source-controller | `kubernetes/apps/clusters/ai/flux-system/gotk-components.yaml` |
@@ -610,12 +616,18 @@ and cleared like an apply.
    signing key stays unless the confirm value is `workspaces-destroyed-and-signing-key`.
 7. Stage 4: one commit changes `kustomize.toolkit.fluxcd.io/prune` from `disabled` to `enabled` for the two workspace
    namespaces, which hold the state (`kubernetes/apps/relay-agent-iac/namespaces.yaml`), for the namespace that holds the
-   signer's memory (`kubernetes/apps/relay-agent-release/namespace.yaml`; its ConfigMap goes with it), and for the rules
+   signer's memory (`kubernetes/apps/relay-agent-release/namespace.yaml`; its ConfigMap goes with it), for the three
+   Terraform objects (`sdn/terraform-sdn.yaml`, `vm/terraform-template.yaml` and `vm/terraform-pool.yaml` of
+   `kubernetes/apps/relay-agent-iac/`), and for the rules
    that guard them (every object of `kubernetes/apps/relay-agent-guards/` and
-   `kubernetes/apps/relay-agent-iac/approval-admission.yaml`). What keeps the word stays in the cluster after its file is
-   gone.
-8. Remove `kubernetes/apps/clusters/ai/relay-agent-jobs.yaml`, then `relay-agent-iac-vm.yaml`,
-   `relay-agent-iac-sdn.yaml` and `relay-agent-iac.yaml` of the same directory (Flux deletes the four namespaces and the
+   `kubernetes/apps/relay-agent-iac/approval-admission.yaml`). The rules `relay-agent-sdn-creates` and
+   `relay-agent-vm-creates` get the word of their namespace from `scripts/relay_agent_site.py render`, in the same commit.
+   What keeps the word stays in the cluster after its file is gone. The word in the cluster counts: the next step waits
+   until every unit has applied this commit, and `relay-agent-iac-vm` applies it only while `relay-agent-iac-sdn` is
+   Ready.
+8. Remove `kubernetes/apps/clusters/ai/relay-agent-jobs.yaml`, then `relay-agent-iac-vm.yaml` and
+   `relay-agent-iac-sdn.yaml` of the same directory: Flux deletes the three Terraform objects, and their controllers finish
+   them, each with one more runner. When the three are gone, remove `relay-agent-iac.yaml` (Flux deletes the four namespaces and the
    state in them), then `relay-agent-release.yaml`, then `relay-agent-guards.yaml`, and `relay-agent-source.yaml` last of all.
    The controller of ADR 0052 is not this work's and stays, and the forge goes on signing.
 

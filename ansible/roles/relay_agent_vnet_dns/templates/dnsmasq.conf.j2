@@ -3,7 +3,8 @@
 #
 # DHCP and DNS are served on this host's agent VNet and nowhere else: never on vmbr0 or the LAN.
 # relay-agent-vnet-dns-check fails if this file names another interface or a listen address. bind-dynamic binds the
-# addresses of that interface one by one (no 0.0.0.0) and follows it when a network reload makes it again. Never
+# addresses of that interface one by one (no 0.0.0.0) and follows them. Its DHCP socket stays with the bridge that was there
+# at its start, so the program that runs dnsmasq starts it again when a network reload makes the bridge anew. Never
 # `bind-interfaces` with it: dnsmasq refuses to start with both.
 bind-dynamic
 interface={{ relay_agent_vnet_dns_interface }}

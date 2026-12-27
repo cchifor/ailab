@@ -1,4 +1,4 @@
-# THE GUARDS THAT LOOK AT LIVE PARTS OF THE ESTATE (relay#1051). Those of guards.yaml hold the six namespaces of the Relay agent
+# THE GUARDS THAT LOOK AT LIVE PARTS OF THE ESTATE (relay#1051). Those of guards.yaml hold the namespaces of the Relay agent
 # VM applier. Those trust Flux and External Secrets, so these rules hold who runs, writes or asks as one of the two. Runbook:
 # docs/runbooks/relay-agent-applier.md, "The guards".
 #

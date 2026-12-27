@@ -34,6 +34,7 @@ import fnmatch
 import hashlib
 import importlib.util
 import json
+import posixpath
 import re
 import subprocess
 import sys
@@ -541,9 +542,11 @@ def live(ask, units, namespaces, trees):
                 continue
             if hit := aims(item, namespaces):
                 against.append(f"{name} aims at {hit}")
-            path = "/" + str(spec.get("path") or "x").removeprefix("./").strip("/") + "/"
+            # As Flux takes it: a path that is not there, or is empty, `./`, `.` or `/`, is the root of the source. Which source a unit
+            # has is not asked, so one that applies the root of another repository is named too.
+            path = posixpath.normpath("/" + str(spec.get("path") or "").lstrip("/")).rstrip("/") + "/"
             if resource == UNITS and any(f"/{tree}/".startswith(path) or path.startswith(f"/{tree}/") for tree in trees):
-                against.append(f"{name} applies {spec['path']}, which holds files of this work")
+                against.append(f"{name} applies {spec.get('path') or 'the root of its source'}, which holds files of this work")
     return against
 
 

@@ -21,7 +21,7 @@
 #   5. a passphrase that is gone: with generation closed REFUSED and not made anew; one that is only soft-deleted is not
 #      overwritten, also while generation is open.
 #   6. absent: refused without the confirm value; then every login and document is gone and the key stays; the second
-#      value removes the key too.
+#      value removes the key too, and the next run with it says that the key is gone.
 #   A. the applier's own provision Job (kubernetes/apps/tofu-controller-proof/openbao-provision-job.yaml, ADR 0052's change),
 #      as soon as it is in the tree: created once, the same afterwards, never made anew once generation is closed.
 #
@@ -350,7 +350,9 @@ for role in $SDN $VM $GATE $SIGNER; do if bao read auth/kubernetes/role/$role >/
 [ "$(public)" = "$PUB" ] || fail "the signing key went with the first confirm value"
 good RELAY_AGENT_IAC_PROVISION_MODE=absent RELAY_AGENT_IAC_ABSENT_CONFIRM=workspaces-destroyed-and-signing-key
 if bao read transit/keys/$KEY >/dev/null 2>&1; then fail "the signing key is still there"; fi
-echo "6: absent removes every login and document, and the key only when the confirm value names it"
+good RELAY_AGENT_IAC_PROVISION_MODE=absent RELAY_AGENT_IAC_ABSENT_CONFIRM=workspaces-destroyed-and-signing-key # the Job's next run
+grep -q "transit key $KEY is already gone" /tmp/run.$N || { cat /tmp/run.$N >&2; fail "run $N does not say that the key is gone"; }
+echo "6: absent removes every login and document, and the key only when the confirm value names it; the next run finds it gone"
 
 # ---- A. the applier's own Job
 if [ -f /w/proof.sh ]; then

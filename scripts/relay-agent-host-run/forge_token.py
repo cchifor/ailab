@@ -53,10 +53,11 @@ import secrets
 import signal
 import socket
 import ssl
+import subprocess  # noqa: F401  (for cluster_token.py. It looks for a module that Linux does not have, so it comes before the next line)
 import sys
 import time
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # `python3 -I` looks into no directory by itself
+sys.path.append(str(pathlib.Path(__file__).resolve().parent))  # behind Python's own library, as in cluster_token.py
 import cluster_token as cluster  # noqa: E402
 import places  # noqa: E402
 

@@ -16,6 +16,8 @@ THE RULE IT HOLDS: a value is typed in ONE file. The sources are
     kubernetes/infra/relay-agent-identity/host-facts.yaml   public facts the hosts and the signer reported, in a
                                                           pull request the automation opens (relay_agent_host_facts.py)
     kubernetes/apps/tofu-controller/{rbac,admission,networkpolicy,helmrelease}.yaml   the reviewed controller (ADR 0052)
+    kubernetes/apps/relay-agent-iac/namespaces.yaml       whether Flux may remove a namespace that holds a state, for the
+                                                          admission rule over it
     kubernetes/infra/relay-agent-sdn/vnets.yaml           the hosts with `apply: true`, the node's VNet
     kubernetes/infra/relay-agent-identity/agent-pins.yaml                       the edge, the one address of the LAN an agent may reach
     ansible/roles/relay_agent_skill/defaults/main.yml     the hub's public origin
@@ -46,10 +48,11 @@ the approval automation can tell from the live object WHICH committed spec a pen
 (scripts/relay_agent_plan_review.py). It approves nothing.
 
 THE CONTROLLER INSTANCES (ADR 0052: one per credential namespace) are the reviewed controller of
-kubernetes/apps/tofu-controller with two differences, the namespace and `crds: Skip` (that unit's chart alone owns the
-CRD). Written from its files, so a new version or a changed right is reviewed once and is never typed again here. While
-that directory is not in the tree (its pull request is not merged) the two files stay as committed, and that is
-accepted only as long as every unit of this applier is suspended.
+kubernetes/apps/tofu-controller with three differences, the namespace, `crds: Skip` (that unit's chart alone owns the
+CRD), and that the admission rule stays in the cluster as long as the namespace it is for. Written from its files, so a
+new version or a changed right is reviewed once and is never typed again here. While that directory is not in the tree
+(its pull request is not merged) the two files stay as committed, and that is accepted only as long as every unit of
+this applier is suspended.
 
 THE TWO VALUES THAT COME FROM GIT, so that nobody copies a commit id:
     plan_commit     the last commit OF MAIN that changed what the three workspaces plan (PIN_PATHS), along
@@ -125,11 +128,13 @@ CONTROLLER_FILES = ("rbac.yaml", "admission.yaml", "networkpolicy.yaml", "helmre
 # In those files: the controller's own namespace, the one it watches, and the one workspace of the no-op proof.
 REVIEWED_NS, REVIEWED_WORK_NS, REVIEWED_WORKSPACE = "tofu-controller", "tofu-controller-proof", "noop-proof"
 CONTROLLERS = {f"{IAC}/controller-{unit}.yaml": f"relay-agent-{unit}" for unit in approval.UNITS}
+NAMESPACES = f"{IAC}/namespaces.yaml"
+PRUNE = "kustomize.toolkit.fluxcd.io/prune"
 RELEASE_VALUES = "kubernetes/apps/relay-agent-release/site-values.yaml"
 TAG_RULE = "scripts/owner-ops/relay-agent-host-tag-protection.json"
 RELAY_SITE = "kubernetes/infra/relay-agent-identity/relay-site-input.json"
 SOURCES = (IDENTITY, INPUTS, HOST_FACTS, VNETS, INVENTORY, EDGE_PINS, SEED_DEFAULTS, HUB_DEFAULTS, FOREIGN, TEMPLATE_VARIABLES, source.KEY,
-           *network_rows.SOURCES,
+           NAMESPACES, *network_rows.SOURCES,
            *(rel for rel in guards.WORKLOADS if rel not in CONTROLLERS))
 GENERATED = (SITE_VALUES, PROBE_CONFIG, *TERRAFORM_FILES.values(), *TEARDOWNS.values(), *CONTROLLERS, RELEASE_VALUES,
              TAG_RULE, RELAY_SITE, guards.GUARDS)
@@ -920,8 +925,9 @@ CONTROLLER_HEADER = """\
 # module code, which runs in {namespace}, never shares a namespace with it. It is the same chart, the same two
 # images by digest, the same Roles, admission rule and network policies as the instance that ran the no-op proof. The
 # differences: the two namespaces, the names of the workspaces, `crds: Skip`, because the unit `tofu-controller`
-# alone owns the CRD, and that the runner has no DNS here: networkpolicy.yaml gives it a few names and no others, and
-# what else it reaches beyond that proof's runner.
+# alone owns the CRD, that the runner has no DNS here: networkpolicy.yaml gives it a few names and no others, and
+# what else it reaches beyond that proof's runner, and that Flux removes the admission rule only when it may remove
+# {namespace} (`prune` in namespaces.yaml).
 """
 
 
@@ -950,8 +956,18 @@ def _instance(node, namespace, workspaces, key=None):
     return re.sub(rf"'([a-z-]+-){REVIEWED_WORKSPACE}'", lambda m: ", ".join(f"'{m.group(1)}{w}'" for w in workspaces), node)
 
 
-def controller_text(documents, namespace):
-    """One controller instance: the documents of the reviewed controller, for another credential."""
+def prune_word(text, namespace):
+    """What NAMESPACES says of Flux and this namespace: `disabled` until stage 4 of the teardown, then `enabled`."""
+    words = [(doc["metadata"].get("annotations") or {}).get(PRUNE) for doc in yaml.safe_load_all(text)
+             if doc and doc["metadata"]["name"] == namespace]
+    if words not in (["disabled"], ["enabled"]):
+        raise Problem(f"{NAMESPACES}: {PRUNE} of {namespace} is {words}, neither disabled nor enabled")
+    return words[0]
+
+
+def controller_text(documents, namespace, prune="disabled"):
+    """One controller instance: the documents of the reviewed controller, for another credential. PRUNE is the word of the
+    namespace (`prune_word`): the rule over who writes there is cluster-wide, and stays as long as the namespace does."""
     workspaces = [name for name in approval.WORKSPACES if f"relay-agent-{approval.unit_of(name)}" == namespace]
     pair, out = (namespace, controller_namespace(namespace)), []
     for doc in documents:
@@ -963,6 +979,7 @@ def controller_text(documents, namespace):
         elif doc["kind"].startswith("ValidatingAdmissionPolicy"):
             if not meta["name"].startswith(namespace):
                 raise Problem(f"{CONTROLLER}: {doc['kind']} {meta['name']} is cluster-wide and has no name of the instance")
+            meta["annotations"] = {**(meta.get("annotations") or {}), PRUNE: prune}
         elif meta.get("namespace") not in pair:
             raise Problem(f"{CONTROLLER}: {doc['kind']} {meta.get('name')} is in namespace {meta.get('namespace')!r}: a "
                           "second instance of it cannot be made")
@@ -992,7 +1009,8 @@ def controllers(root, read, problems):
                             f"controller instances cannot be checked, and {', '.join(running)} is not suspended")
         return {rel: read(rel) for rel in CONTROLLERS}
     documents = [doc for name in CONTROLLER_FILES for doc in yaml.safe_load_all(read(f"{CONTROLLER}/{name}")) if doc]
-    return {rel: controller_text(documents, namespace) for rel, namespace in CONTROLLERS.items()}
+    kept = read(NAMESPACES)
+    return {rel: controller_text(documents, namespace, prune_word(kept, namespace)) for rel, namespace in CONTROLLERS.items()}
 
 
 def one_line_settings(text, keys, values):

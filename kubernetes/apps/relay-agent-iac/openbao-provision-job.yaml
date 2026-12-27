@@ -22,9 +22,10 @@
 #                                             ServiceAccount of that name in namespace relay-agent-bootstrap, where no
 #                                             pod may run (kubernetes/apps/relay-agent-guards). Its token has an audience of
 #                                             its own and lives for ten minutes; scripts/relay-agent-owner-bootstrap.sh logs
-#                                             in with it. NOBODY LOGS IN AS ROOT FOR IT. THE ROLE IS THERE FOR SOME HOURS
-#                                             ONLY: site.yaml `bootstrap_login.open_until` opens it, and `closed` there, or
-#                                             the first run of this Job after that time, takes it away (section 8 below).
+#                                             in with it. NOBODY LOGS IN AS ROOT FOR IT. THE ROLE IS THERE FOR THE
+#                                             BOOTSTRAP ONLY: site.yaml `bootstrap_login.open_until` opens it, and the closing
+#                                             pull request (`closed` there) ends it; that time alone does so only at this
+#                                             Job's next run, up to a day later, and only while the unit runs (section 8 below).
 #                                             Ten minutes at most, no default
 #                                             policy: `create`/`update` on the four token documents
 #                                             (af/data/relay-agent-iac/{pve-sdn,pve-vm} and
@@ -273,9 +274,14 @@ data:
         echo "af/$doc removed, every version"
       done
       if [ "$CONFIRM" = workspaces-destroyed-and-signing-key ]; then
-        bao write "${TRANSIT}/keys/${KEY}/config" deletion_allowed=true >/dev/null
-        bao delete "${TRANSIT}/keys/${KEY}" >/dev/null
-        echo "transit key $KEY deleted: no release can be signed for the hosts that still pin it"
+        # The Job runs again, about once a day, until its file is out of Git. OpenBao takes no setting for a key that is gone.
+        if not_in "${TRANSIT}/keys" "$KEY"; then
+          echo "transit key $KEY is already gone"
+        else
+          bao write "${TRANSIT}/keys/${KEY}/config" deletion_allowed=true >/dev/null
+          bao delete "${TRANSIT}/keys/${KEY}" >/dev/null
+          echo "transit key $KEY deleted: no release can be signed for the hosts that still pin it"
+        fi
       else
         echo "transit key $KEY left in place (confirm value did not name it)"
       fi

@@ -354,8 +354,9 @@ RELAY_GUEST_RELEASE=<what `relay_agent_guest_units.py unpack` made> python3 -m u
 The second form also compares the paths that a real release's programs use with the role's lists. Both run the probe
 Job's own code (`kubernetes/apps/relay-agent-jobs/relay_agent_vm_job.py`) against the guest's runner, in a temporary directory.
 `test_relay_agent_guest_units.py` holds the pin script's cases, against releases and a registry it makes itself.
-`scripts/tests/relay_agent_template_plan.py` plans the template module with a mocked Proxmox, with and without a
-release; it downloads the provider, so CI runs it and the offline check does not.
+`scripts/tests/relay_agent_template_plan.py` plans the template and the pool module with a mocked Proxmox: the template
+with and without a release, the test VM as a clone, and what each module refuses. It downloads the provider, so CI runs
+it and the offline check does not.
 
 In a container, with the network and no credential (several minutes; not privileged):
 

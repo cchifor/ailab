@@ -591,7 +591,7 @@ def cases(m, trees, units):
             "a patch": {"patches": patches}, "a component": {"components": ["../x"]},
             "a substitution": {"postBuild": {"substitute": {"a": "b"}}}, "another namespace": {"targetNamespace": "elsewhere"},
             "another image": {"images": [{"name": "a", "newName": "b"}]}, "another name": {"namePrefix": "x-"},
-            "another identity": {"serviceAccountName": "x"},
+            "another identity": {"serviceAccountName": "x"}, "`force: true`": {"force": True},
             "another cluster": {"kubeConfig": {"secretRef": {"name": "x"}}}}.items():
         m.patch(f"an unsigned commit gives our unit {title}", UNITS, unit, {"spec": change}, KUSTOMIZE)
     m.patch("a commit moves our unit to its teardown tree", None, unit,

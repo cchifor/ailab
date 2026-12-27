@@ -8,8 +8,8 @@
 # scripts/tests/test_relay_agent_guards.py holds the order.
 #
 # SHIPPED SUSPENDED, with the units it guards: none of them can be Ready before it, so none can be started without it.
-# It creates admission rules and nothing else. Those of guards.yaml match six namespaces that do not exist yet, the two
-# objects of the verified source, and two cluster-wide kinds: a ClusterSecretStore that names one of those namespaces or reads
+# It creates admission rules and nothing else. Those of guards.yaml match the namespaces of this work, which do not exist yet, the
+# two objects of the verified source, and two cluster-wide kinds: a ClusterSecretStore that names one of those namespaces or reads
 # OpenBao, and a Flux Kustomization that forges an owner label or takes the name of one of these units. THOSE OF estate.yaml ACT
 # ON LIVE PARTS from the first minute, and the file says on which. Nothing that these parts do today is refused (measured, see
 # there).

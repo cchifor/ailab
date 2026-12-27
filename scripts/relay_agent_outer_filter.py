@@ -20,7 +20,8 @@ keeps the host from taking ARP from an agent VM's tap device (TAP_RULE below). F
   * kubernetes/infra/relay-agent-identity/identity.yaml, through scripts/relay_agent_identity.py: the VMID bands
     and the template. They name the firewall bridges that are an agent's, and so every other guest's is left out;
   * inventory/hosts.yml: each host's LAN address, which its agents' traffic leaves with (SNAT), and the address of
-    the LAN registry, which no agent may reach (REGISTRY_CHAIN below).
+    the LAN registry, which no agent may reach (REGISTRY_CHAIN below);
+  * scripts/relay_agent_firewall.py: the ports that no agent may ask of the internet (BLOCKED_PORTS below).
 
 and writes, under ansible/roles/relay_agent_outer_filter/files/generated/:
 
@@ -56,7 +57,7 @@ table away from the host's own traffic):
     which any accept covers the registry's address;
   * a missing, extra, doubled or reordered rule, against the list built from the inputs;
   * a `bridge` table that judges a frame of anything but an agent VM's tap device or firewall bridge, or lets a VM use an
-    address that is not the one of its VMID;
+    address that is not its VMID's own. A VMID has three, one in the /24 of each host, since the file is the same on all three;
   * an `arp` table that judges ARP of anything but an agent VM's tap device.
 
 Exit status: 0 good, 1 a rule is broken, 2 a file could not be read.

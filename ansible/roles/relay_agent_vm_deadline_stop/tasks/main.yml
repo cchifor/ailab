@@ -18,14 +18,20 @@
       - relay_agent_vm_deadline_stop_stop_timeout_s | int >= 1
       - relay_agent_vm_deadline_stop_stop_timeout_s | int <= 600
       - relay_agent_vm_deadline_stop_textfile_dir is match('^/[A-Za-z0-9/._-]+$')
+      - relay_agent_vm_deadline_stop_overrule_shutdown is boolean
+      - relay_agent_vm_deadline_stop_dry_run is boolean
+      - relay_agent_vm_deadline_stop_ip_deny is boolean
     fail_msg: >-
       relay_agent_vm_deadline_stop_pools={{ relay_agent_vm_deadline_stop_pools | to_json }},
       relay_agent_vm_deadline_stop_grace_s={{ relay_agent_vm_deadline_stop_grace_s | to_json }},
       relay_agent_vm_deadline_stop_interval_s={{ relay_agent_vm_deadline_stop_interval_s | to_json }},
       relay_agent_vm_deadline_stop_stop_timeout_s={{ relay_agent_vm_deadline_stop_stop_timeout_s | to_json }},
-      relay_agent_vm_deadline_stop_textfile_dir={{ relay_agent_vm_deadline_stop_textfile_dir | to_json }}:
+      relay_agent_vm_deadline_stop_textfile_dir={{ relay_agent_vm_deadline_stop_textfile_dir | to_json }},
+      relay_agent_vm_deadline_stop_overrule_shutdown={{ relay_agent_vm_deadline_stop_overrule_shutdown | to_json }},
+      relay_agent_vm_deadline_stop_dry_run={{ relay_agent_vm_deadline_stop_dry_run | to_json }},
+      relay_agent_vm_deadline_stop_ip_deny={{ relay_agent_vm_deadline_stop_ip_deny | to_json }}:
       need at least one plain pool id, a grace of 0 to 86400 s, an interval of 10 s or more, a stop timeout of
-      1 to 600 s and an absolute directory
+      1 to 600 s, an absolute directory, and true or false without quotes for the last three
     quiet: true
   when: relay_agent_vm_deadline_stop_enabled | bool
   tags: [relay_agent_vm_deadline_stop]

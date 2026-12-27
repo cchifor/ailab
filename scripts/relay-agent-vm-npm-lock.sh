@@ -29,8 +29,8 @@ if [ -e "$into" ]; then
   echo "$into is there already: a lock is not written over" >&2
   exit 1
 fi
-made=$(mktemp)
-trap 'rm -rf "$made" "$into.new"' EXIT
+made=$(mktemp) new=
+trap 'rm -rf "$made" ${new:+"$new"}' EXIT  # what this run made, and nothing of another one
 docker run --rm -i --user 1000:1000 -e HOME=/tmp -e npm_config_update_notifier=false \
   -e TOOL="$tool" -e PACKAGE="$package" -e VERSION="$version" -e FAMILY="$family" --entrypoint node "$IMAGE" - > "$made" <<'NODE'
 const { execFileSync } = require("node:child_process");
@@ -65,9 +65,11 @@ for (const [path, one] of Object.entries(packages))
 process.stdout.write(JSON.stringify({ own: readFileSync("package.json", "utf8"), lock: readFileSync("package-lock.json", "utf8") }));
 NODE
 # Beside its place, and moved there when both files are whole: a directory of a version is a lock, or the next call would refuse.
-rm -rf "$into.new"
-mkdir -p "$into.new"
-python3 - "$made" "$into.new" <<'PY'
+# Each run has a directory of its own: of two for one version the second finds the lock of the first there, and the move fails.
+mkdir -p "$(dirname "$into")"
+new=$(mktemp -d "$into.XXXXXX")
+chmod "$(umask -S)" "$new"  # as mkdir makes one; mktemp's own is closed to everybody else
+python3 - "$made" "$new" <<'PY'
 import json
 import pathlib
 import sys
@@ -76,6 +78,6 @@ made, into = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")), 
 for name, key in (("package.json", "own"), ("package-lock.json", "lock")):
     (into / name).write_bytes(made[key].encode())
 PY
-packages=$(grep -c '"integrity"' "$into.new/package-lock.json")
-mv -T "$into.new" "$into"
+packages=$(grep -c '"integrity"' "$new/package-lock.json")
+mv -T "$new" "$into"
 echo "$into: $packages packages"

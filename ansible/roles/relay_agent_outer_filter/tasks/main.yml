@@ -146,7 +146,7 @@
 
     - name: Record whether this converge has to load the table
       ansible.builtin.set_fact:
-        relay_agent_outer_filter_loaded: "{{ relay_agent_outer_filter_live.results | selectattr('rc', 'ne', 0) | length == 0 }}"
+        relay_agent_outer_filter_loaded: "{{ relay_agent_outer_filter_live.results | selectattr('rc', 'ne', 0) | list | length == 0 }}"
         relay_agent_outer_filter_file_differs: >-
           {{ (not relay_agent_outer_filter_installed.stat.exists)
              or (relay_agent_outer_filter_installed.stat.checksum | default(''))
@@ -233,7 +233,7 @@
         that:
           - >-
             not (relay_agent_outer_filter_file_differs | bool)
-            or relay_agent_outer_filter_live.results | selectattr('rc', 'eq', 0) | length == 0
+            or relay_agent_outer_filter_live.results | selectattr('rc', 'eq', 0) | list | length == 0
         fail_msg: >-
           The table is loaded on {{ inventory_hostname }} and the rendered file differs from the installed one.
           Change a loaded table with state `present`, under the dead-man timer (the runbook, "Changing the
@@ -523,7 +523,7 @@
       changed_when: true
       when: >-
         relay_agent_outer_filter_live.results | map(attribute='stderr', default='')
-        | select('search', 'No such file or directory') | length < 3
+        | select('search', 'No such file or directory') | list | length < 3
 
     # disable_ipv6 stays 1 on a bridge that exists: nothing here turns IPv6 back on for an agent VNet.
     # The tool goes before the names it reads, as it came after them: a removal that is cut off can be made again.

@@ -587,7 +587,7 @@ class Sweep:
             if code == 0:
                 return True
             self.log("warning", "vmid %d: `%s` failed (%d): %s" % (
-                vmid, " ".join(argv[1:]), code, " ".join(err.split())[:300]))
+                vmid, " ".join(argv[1:]), code, one_line(err)))
             if UNKNOWN_OPTION not in err:
                 break   # a stop that hangs or finds a lock costs one timeout; the next run is a minute away
         return False

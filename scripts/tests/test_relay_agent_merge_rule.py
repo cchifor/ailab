@@ -71,6 +71,16 @@ class Forge:
         return contextlib.closing(body)
 
 
+class Wire(io.BytesIO):
+    """What a connection brings; `taken` is how far it was read when it was closed."""
+    taken = None
+
+    def close(self):
+        if not self.closed:
+            self.taken = self.tell()
+        super().close()
+
+
 class MergeRule(unittest.TestCase):
     contexts = ["* (pull_request)", "one check"]
 
@@ -169,35 +179,51 @@ class MergeRule(unittest.TestCase):
         self.assertEqual(self.ask("read", Forge({}))[0], 1, "a rule without its fields is an open one")
 
     @staticmethod
-    def sent(forge, url, part=None):
-        """FORGE, each answer as http.client's own; the connection for URL ends after PART bytes of the body, None all of them."""
+    def sent(forge, url, form="length", part=None):
+        """FORGE, each answer as http.client's own. The one for URL says its end by its `length`, in `chunks` or, with `neither`, not at
+        all, and the connection ends after PART bytes of its body, None all of them. `taken` counts what was read of it."""
         def opener(request, timeout):
             with forge(request, timeout) as body:
                 whole = body.read()
-            came = whole[:part] if request.full_url == url else whole
-            wire = mock.Mock(**{"makefile.return_value": io.BytesIO(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(whole) + came)})
-            response = http.client.HTTPResponse(wire)
+            how, came = (form, whole[:part]) if request.full_url == url else ("length", whole)
+            head = {"length": b"Content-Length: %d\r\n" % len(whole), "chunks": b"Transfer-Encoding: chunked\r\n", "neither": b""}[how]
+            if how == "chunks":  # each with its length before it, and one of length 0 at the end of a whole body
+                size = max(len(ACCOUNT), len(whole) // 8)
+                ends = [(at, min(at + size, len(whole))) for at in range(0, len(came), size)]
+                came = (b"".join(b"%x\r\n" % (end - at) + came[at:end] + b"\r\n" * (len(came) >= end) for at, end in ends)
+                        + b"0\r\n\r\n" * (len(came) == len(whole)))
+            wire = Wire(b"HTTP/1.1 200 OK\r\n" + head + b"\r\n" + came)
+            if request.full_url == url:
+                opener.wire = wire
+            response = http.client.HTTPResponse(mock.Mock(**{"makefile.return_value": wire}))
             response.begin()
             return response
         return opener
 
     def test_an_answer_that_breaks_off_is_a_no_and_not_a_trace(self):
         """Cut before its binding, or before its first byte, the file of dsh's rights reads like one without a right."""
-        self.assertEqual(self.ask("read", self.sent(Forge(), gate.DSH_URL))[0], 0)
-        self.assertEqual(self.ask("read", self.sent(Forge(dsh=BOUND), gate.DSH_URL))[0], 1, "the whole file holds a right")
-        for part in (0, 10, len(ACCOUNT)):
-            self.assertEqual(gate.dsh_rights(BOUND[:part]), [])
-            for url in (gate.DSH_URL, gate.RULE_URL, gate.POLICY_URL):
-                with self.subTest(url, part=part):
-                    code, _, err = self.ask("read", self.sent(Forge(dsh=BOUND), url, part))
-                    self.assertEqual((code, f"{url} could not be read: IncompleteRead" in err), (2, True), err)
+        for form in ("length", "chunks"):
+            for text, code in ((ACCOUNT, 0), ("", 0), (BOUND, 1)):
+                self.assertEqual(self.ask("read", self.sent(Forge(dsh=text), gate.DSH_URL, form))[0], code, (form, text))
+        for form, parts in (("length", (0, 10, len(ACCOUNT))), ("chunks", (0, 10, len(ACCOUNT))), ("neither", (0, 10, len(ACCOUNT), None))):
+            for part in parts:
+                self.assertEqual(gate.dsh_rights(BOUND[:part]) == [], part is not None)
+                for url in (gate.DSH_URL, gate.RULE_URL, gate.POLICY_URL):
+                    with self.subTest(url, form=form, part=part):
+                        code, _, err = self.ask("read", self.sent(Forge(dsh=BOUND), url, form, part))
+                        self.assertEqual((code, f"{url} could not be read: IncompleteRead" in err), (2, True), err)
 
     def test_an_answer_that_is_too_long_is_refused_and_not_cut(self):
         most = 4 * 1024 * 1024
         filled = ACCOUNT + "#" * (most - len(ACCOUNT))
-        self.assertEqual(self.ask("read", Forge(dsh=filled))[0], 0)
-        code, _, err = self.ask("read", Forge(dsh=filled + BOUND.removeprefix(ACCOUNT)))
-        self.assertEqual((code, f"{gate.DSH_URL} is longer than {most} bytes" in err), (2, True), err)
+        for form in ("length", "chunks"):
+            with self.subTest(form):
+                self.assertEqual(self.ask("read", self.sent(Forge(dsh=filled), gate.DSH_URL, form))[0], 0)
+                for text in (filled + BOUND.removeprefix(ACCOUNT), filled + "#", filled * 3):
+                    opener = self.sent(Forge(dsh=text), gate.DSH_URL, form)
+                    code, _, err = self.ask("read", opener)
+                    self.assertEqual((code, f"{gate.DSH_URL} is longer than {most} bytes" in err), (2, True), err)
+                    self.assertLess(opener.wire.taken, most + 1024, "the rest stays where it is")
 
     def test_no_token_while_dsh_has_rights_in_the_cluster(self):
         """dsh loses its rights before the first token exists, all of them (the owner's decision of 2026-12-26)."""

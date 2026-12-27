@@ -17,7 +17,8 @@
 # encrypted client-side). Removing the Flux Kustomization, or this file, must never delete the state of
 # resources that still exist on Proxmox: a state Secret is deleted only after its workspace reports
 # destroyed (runbook, "Teardown"), and the namespaces go last: a commit that changes the two values below to
-# `enabled`, and then the commit that removes the Flux file, which deletes them and the state.
+# `enabled`, and then the commit that removes the Flux file, which deletes them and the state. The admission rules over who
+# creates what in the two (relay-agent-sdn-creates, relay-agent-vm-creates) take these values: scripts/relay_agent_site.py.
 apiVersion: v1
 kind: Namespace
 metadata:

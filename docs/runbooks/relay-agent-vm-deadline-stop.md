@@ -344,7 +344,9 @@ host_vars change of one host in a pull request, and one release tag.
    ```
 
    The readings are the metric `relay_agent_vm_deadline_stop_guard_condition_bad`, one series per condition that is
-   on. A bad one fires `RelayAgentVmGuardConditionBad` and stops nothing.
+   on. A bad one fires `RelayAgentVmGuardConditionBad` and stops nothing. The same one bad on two
+   readings in a row also fires `RelayAgentVmGuardTripped`, which is critical, until an hour after the last trip: a trip
+   in `report` counts for that rule. It stops nothing either; the line `GUARD TRIPPED` has `GUARD REPORT ONLY`.
 
 2. With every series at 0 for a day with agent VMs running, the same three lines with `armed`.
 

@@ -332,7 +332,7 @@ is a gap to report there. It is not a reason to run the step by hand.
 | 1. Arm the dead-man timer on every host | Copy `relay-agent-sdn-deadman` to the host, `arm`, read `status`; `NOT ARMED, DO NOT APPLY` stops everything | The host tier installs the guard from the signed tag; the guard arms itself. Nothing is copied to a host |
 | 2. Apply the saved plan | The plan whose text was reviewed | The controller, after the `approvePlan` commit |
 | 3. The hosts are alive | Quorum, NFS, the control plane, `vmbr0`'s address, the routes, `main-unchanged`, `no-pending`, failed units; etcd status | The SDN guard's health check. A failure is not cancelled: the guard restores |
-| 4. What was created | The zone, VNet and subnet from the API; the SDN interfaces file; the bridge; the forwarding sysctls; no difference in `nft list ruleset`, `iptables-save` or the raw table; and that the other two hosts have none of it | The controller's second plan and outputs for the API objects; `kubernetes/apps/relay-agent-jobs/r1-gate-job.yaml` for what a guest can reach; the SDN guard for the rules and the sysctls; the host tier's checks for the rest of the host side |
+| 4. What was created | The zone, VNet and subnet from the API; the SDN interfaces file; the bridge; the forwarding sysctls; no difference in `nft list ruleset`, `iptables-save` or the raw table; and that the other two hosts have none of it | The controller's second plan and outputs for the API objects; `kubernetes/apps/relay-agent-jobs/r1-gate-job.yaml` for what a guest can reach; the SDN guard for the rules and the sysctls, also that the new VNet's own is 1; the host tier's checks for the rest of the host side |
 | 5. Conntrack, then cancel the timers | `nf_conntrack_count` beside the baseline; cancel only after steps 3 and 4 passed | The SDN guard |
 | 6. dnsmasq on the VNet | The S20c role converged with the VNet named; its check | The service starts by itself; the pull wrapper converges the applied release again when the bridge appears |
 | 7. Health again, the lock file, and the record | A plan with no changes; `zones_pending`; the lock file committed; `results/s20-readback.md` | The controller; `.gitea/workflows/relay-agent-site-render.yaml`; the R1 gate Job's stored result is the record |
@@ -344,7 +344,7 @@ is a gap to report there. It is not a reason to run the step by hand.
 These hold whoever reads them. They are what the gate and the review check against.
 
 - `nft list ruleset`, `iptables-save` and `ip6tables-save` do not differ at all, and of the forwarding
-  switches only `net.ipv4.conf.<vnet>.forwarding` came. The SDN guard holds this on every host and
+  switches only `net.ipv4.conf.<vnet>.forwarding` came, with the value 1. The SDN guard holds this on every host and
   undoes the apply otherwise.
 - **On `ai-node1` and `ai-node2` nothing turns on `net.ipv4.conf.vmbr0.forwarding`.** An answer from the
   LAN to a guest arrives on `vmbr0` and needs it. `ai-node3` has it through `storage_router`. It is
@@ -518,7 +518,7 @@ Each of these is an assumption of the draft. The step that settles it is named.
 | Proxmox writes the VNet to `/etc/network/interfaces.d/sdn`, and restoring that file and running `ifreload -a` removes the bridge and its address | Never tested on a host. The SDN guard reads the rules and switches again after a restore, deletes a rule of Proxmox's SDN that survived it, and reports the rest |
 | With `snat = false` Proxmox writes no packet-filter rule for a Simple zone | Read in `SimplePlugin.pm` of the published `pve-network` source, not on a 9.2.2 host. The SDN guard compares the rules around every apply and undoes one that adds any |
 | With `snat = true` it writes `iptables -t nat -A POSTROUTING -s <cidr> -o <uplink> -j SNAT --to-source <host address>` and `iptables -t raw -I PREROUTING -i fwbr+ -j CT --zone 1`, the second for every firewall-flagged guest NIC of the host | The same source. The module's guard and its test keep `snat` false; the SDN guard recognises both rules |
-| The VNet stanza turns forwarding on only for the VNet, not for the whole host | The same source (`ip-forward on` in the VNet's own stanza). The SDN guard undoes an apply that moves any other switch |
+| The VNet stanza turns forwarding on only for the VNet, not for the whole host | The same source (`ip-forward on` in the VNet's own stanza). The SDN guard undoes an apply that moves any other switch, turns this one off, or brings the VNet up without it |
 | The zone's `nodes` keeps the bridge off the other hosts | Step 4, on the other two hosts |
 | With no zone that has `dhcp`, the apply skips Proxmox's dnsmasq step on a host without the package and finishes the reload | Read in pve-network 1.6.5 (`Dhcp.pm`, `Dhcp/Dnsmasq.pm`) and pve-manager 9.2.2 (`PVE/API2/Network.pm`), not on a host. The SDN guard's reading after the first apply |
 | A zone with no `ipam` takes a VNet, a subnet and a VM as one with it does | Read in the same source (`Vnets.pm` and `Subnets.pm` return early); the apply and the first VM |

@@ -401,7 +401,7 @@
     - name: Write which VMID has which address
       ansible.builtin.copy:
         content: |
-          {{ {'interface': relay_agent_vnet_dns_interface, 'node': inventory_hostname,
+          {{ {'interface': relay_agent_vnet_dns_interface, 'gateway': relay_agent_vnet_dns_gateway, 'node': inventory_hostname,
               'range': relay_agent_vnet_dns_range, 'vmids': relay_agent_vnet_dns_vmids} | to_json }}
         dest: /etc/relay-agent-vnet-dns/config.json
         owner: root

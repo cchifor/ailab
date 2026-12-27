@@ -562,10 +562,11 @@ spec:
           object.spec.sourceRef.name == 'flux-system' && object.spec.path == './kubernetes/apps/' + object.metadata.name :
           object.spec.sourceRef.name == 'relay-agent-verified' && object.spec.path.startsWith('./kubernetes/apps/relay-agent-') &&
           !object.spec.path.contains('..'))
+    # Flux's definition adds `force: false` to every unit. With `true`, Flux would replace an object that it cannot apply.
     - name: plain
       expression: >-
         object.spec.all(k, k in ['interval', 'retryInterval', 'timeout', 'dependsOn', 'sourceRef', 'path', 'prune', 'wait',
-          'suspend', 'healthChecks', 'force'])
+          'suspend', 'healthChecks'] || (k == 'force' && object.spec[k] == false))
   validations:
     - expression: "!variables.forged"
       message: "The labels kustomize.toolkit.fluxcd.io/name and /namespace are written by kustomize-controller alone."
@@ -574,7 +575,7 @@ spec:
     - expression: "!variables.ours || variables.same || variables.verified"
       message: "The units of the Relay agent applier read GitRepository relay-agent-verified, and only their own trees in it."
     - expression: "!variables.ours || variables.same || variables.plain"
-      message: "No field here that rewrites what the verified source says: no patch, no substitution, no other identity."
+      message: "No field here that rewrites what the verified source says: no patch, no substitution, no other identity, no force."
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

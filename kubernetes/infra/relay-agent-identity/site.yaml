@@ -58,9 +58,10 @@ state_encryption:
 bootstrap_login:
   # Until when the two OpenBao logins of the bootstrap exist (docs/runbooks/relay-agent-bootstrap.md, "The two logins"):
   # `closed`, or a time in UTC in quotes, "2026-12-27T02:00:00Z", at most twelve hours away when the provision Job of
-  # kubernetes/apps/relay-agent-iac runs. The Job makes them then, and takes them away at its next run after that time, or at
-  # once when this says `closed` again. A time that is past never opens them, whoever starts the Job. A time that was refused
-  # as too far away opens them at a later run: set this back to `closed`.
+  # kubernetes/apps/relay-agent-iac runs. The Job makes them then. THE CLOSING PULL REQUEST ENDS THEM, the one that sets this
+  # back to `closed`: the time alone does it only at the Job's next run, up to a day later, and only while the unit runs. A
+  # time that is past never opens them, whoever starts the Job. A time that was refused as too far away opens them at a later
+  # run: set this back to `closed`.
   open_until: closed
 
 image:

@@ -7,8 +7,9 @@
 # module code, which runs in relay-agent-vm, never shares a namespace with it. It is the same chart, the same two
 # images by digest, the same Roles, admission rule and network policies as the instance that ran the no-op proof. The
 # differences: the two namespaces, the names of the workspaces, `crds: Skip`, because the unit `tofu-controller`
-# alone owns the CRD, and that the runner has no DNS here: networkpolicy.yaml gives it a few names and no others, and
-# what else it reaches beyond that proof's runner.
+# alone owns the CRD, that the runner has no DNS here: networkpolicy.yaml gives it a few names and no others, and
+# what else it reaches beyond that proof's runner, and that Flux removes the admission rule only when it may remove
+# relay-agent-vm (`prune` in namespaces.yaml).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -242,6 +243,8 @@ metadata:
   name: relay-agent-vm-creates
   labels:
     app.kubernetes.io/part-of: relay-agent-iac
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -278,6 +281,8 @@ metadata:
   name: relay-agent-vm-creates
   labels:
     app.kubernetes.io/part-of: relay-agent-iac
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled
 spec:
   policyName: relay-agent-vm-creates
   validationActions:

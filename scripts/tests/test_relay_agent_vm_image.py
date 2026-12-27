@@ -2588,6 +2588,7 @@ class ProbeRunnerSource(unittest.TestCase):
 class NpmLockScript(unittest.TestCase):
     """scripts/relay-agent-vm-npm-lock.sh, with a `docker` that answers what npm would have made, and a `python3`."""
     MADE = {"own": '{"private": true}\n', "lock": '{"packages": {"node_modules/x": {\n"integrity": "sha512-x"}}}\n'}
+    WHOLE = {"9.9.9/package.json": MADE["own"], "9.9.9/package-lock.json": MADE["lock"]}
     ANSWER, PYTHON = "cat > /dev/null; printf %%s %s" % shlex.quote(json.dumps(MADE)), 'exec %s "$@"' % shlex.quote(sys.executable)
 
     def setUp(self):
@@ -2599,10 +2600,10 @@ class NpmLockScript(unittest.TestCase):
         self.script = Path(shutil.copy(ROOT / "scripts/relay-agent-vm-npm-lock.sh", self.top / "scripts"))
         self.versions = self.top / "ansible/roles/relay_agent_vm/files/npm/codex"
 
-    def lock(self, docker=ANSWER, python3=PYTHON):
-        """Asks for the lock of Codex 9.9.9. ABORTS unless both stand-ins are the first of their name on PATH."""
+    def lock(self, docker=ANSWER, python3=PYTHON, **others):
+        """Asks for the lock of Codex 9.9.9. ABORTS unless every stand-in is the first of its name on PATH."""
         path = str(self.top / "bin") + os.pathsep + os.environ["PATH"]
-        for name, does in (("docker", docker), ("python3", python3)):
+        for name, does in {"docker": docker, "python3": python3, **others}.items():
             (self.top / "bin" / name).write_text("#!/bin/sh\n%s\n" % does, encoding="utf-8", newline="\n")
             (self.top / "bin" / name).chmod(0o755)
             if shutil.which(name, path=path) != str(self.top / "bin" / name):
@@ -2624,15 +2625,30 @@ class NpmLockScript(unittest.TestCase):
                 code, said = self.lock(**stand_ins)
                 self.assertNotEqual(code, 0, said)
                 self.assertEqual(list(self.versions.glob("*")), [], "in the way of the next call")
-        # What a call left that was killed is no lock, and no part of the next one.
-        (self.versions / "9.9.9.new").mkdir(parents=True)
-        (self.versions / "9.9.9.new/other.json").write_text("{}", encoding="utf-8")
+        # What another call has there, or left when it was killed, is no lock and no part of this one, and stays as it is.
+        left = self.versions / "9.9.9.new"
+        left.mkdir(parents=True)
+        (left / "other.json").write_text("{}", encoding="utf-8")
         code, said = self.lock()
         self.assertEqual((code, said.splitlines()[-1].rsplit(": ", 1)[1]), (0, "1 packages"), said)
-        made_by_it = {"9.9.9/package.json": self.MADE["own"], "9.9.9/package-lock.json": self.MADE["lock"]}
-        self.assertEqual((self.there(), sorted(p.name for p in self.versions.iterdir())), (made_by_it, ["9.9.9"]))
+        self.assertEqual((self.there(), stat.S_IMODE((self.versions / "9.9.9").stat().st_mode)),
+                         ({**self.WHOLE, "9.9.9.new/other.json": "{}"}, stat.S_IMODE(left.stat().st_mode)))
         code, said = self.lock(docker="cat > /dev/null; exit 1")
-        self.assertEqual((code, "a lock is not written over" in said, self.there()), (1, True, made_by_it))
+        self.assertEqual((code, "a lock is not written over" in said, self.there()), (1, True, {**self.WHOLE, "9.9.9.new/other.json": "{}"}))
+
+    def test_of_two_runs_for_one_version_one_makes_the_lock_and_it_is_whole(self):
+        """The second starts between the last look of the first at its files and the move, and has one file until that move is done."""
+        def wait(path):
+            return "n=0; until [ -e %s ] || [ $n = 200 ]; do sleep 0.05; n=$((n+1)); done" % shlex.quote(str(path))
+        second, half, script = (shlex.quote(str(path)) for path in (self.top / "second", self.top / "half", self.script))
+        code, said = self.lock(
+            grep='%s "$@"; code=$?\nif mkdir %s 2>/dev/null; then bash %s codex 9.9.9 >&2 & %s; fi\nexit $code' % (
+                shlex.quote(shutil.which("grep")), second, script, wait(self.top / "half")),
+            python3='if [ -e %s ]; then echo "{}" > "$3/package.json"; : > %s; %s; fi\n%s' % (second, half, wait(self.versions / "9.9.9"), self.PYTHON))
+        # The second holds this call's stderr open, so it has ended too: it found the lock there, and took its own directory away.
+        self.assertTrue((self.top / "half").exists(), said)
+        self.assertEqual((code, said.count(": 1 packages\n"), said.count("mv: cannot "), self.there()), (0, 1, 1, self.WHOLE), said)
+        self.assertEqual([p.name for p in self.versions.iterdir()], ["9.9.9"])
 
 
 class Wiring(unittest.TestCase):

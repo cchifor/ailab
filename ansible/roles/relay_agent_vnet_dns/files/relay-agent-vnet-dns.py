@@ -21,8 +21,9 @@ and nobody records it. What is read here is the MAC address of the VM's card, fr
 gives an address to a card it knows and to no other one. A VM that asks with a card of another VM still cannot use the
 address: the host's outer table lets each VM send from its own address only (docs/runbooks/relay-agent-outer-filter.md).
 
-dnsmasq runs only while the bridge of the VNet and the outer table are there. It is started again when a VM's card
-changes, and when its program file does: a security update is then in effect without a person.
+dnsmasq runs only while the bridge of the VNet, with the gateway's address on it, and the outer table are there. It is
+started again when a VM's card changes, when the bridge was made anew, and when its program file changes: a security
+update is then in effect without a person.
 
 Standard library only.
 """
@@ -41,9 +42,10 @@ CONF = "/etc/relay-agent-vnet-dns/dnsmasq.conf"
 CONFIG = "etc/relay-agent-vnet-dns/config.json"
 RUN = "run/relay-agent-vnet-dns"
 OUTER_TABLE = ["/usr/sbin/nft", "list", "table", "inet", "relay_agent_outer"]
+ADDRESS = ["/usr/sbin/ip", "-o", "-4", "address", "show"]
 GUESTS = "Proxmox's configuration of the VMs"
 POLL_S = 2
-TABLE_EVERY = 10  # rounds between two readings of the outer table: about 20 seconds
+TABLE_EVERY = 10  # rounds between two readings of the bridge's address and of the outer table: about 20 seconds
 CARD = re.compile(r"^net0:\s*(\S+)\s*$", re.M)
 MAC = re.compile(r"^(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
 
@@ -57,11 +59,12 @@ def log(text):
 
 
 def read_config(root):
-    """{interface, node, addresses: {vmid: address}}"""
+    """{interface, node, gateway, addresses: {vmid: address}}"""
     path = root / CONFIG
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         first, last = ipaddress.IPv4Address(raw["range"][0]), ipaddress.IPv4Address(raw["range"][1])
+        gateway = str(ipaddress.IPv4Address(raw["gateway"]))
         vmids = raw["vmids"]
         interface, node = raw["interface"], raw["node"]
     except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
@@ -72,7 +75,7 @@ def read_config(root):
         raise Unusable(f"{path}: {first} to {last} has fewer addresses than there are VMIDs ({len(vmids)})")
     if not (re.fullmatch(r"[a-z][a-z0-9]{0,7}", str(interface)) and re.fullmatch(r"[a-z0-9][a-z0-9-]*", str(node))):
         raise Unusable(f"{path}: interface or node is not a plain name")
-    return {"interface": interface, "node": node,
+    return {"interface": interface, "node": node, "gateway": gateway,
             "addresses": {vmid: str(first + index) for index, vmid in enumerate(vmids)}}
 
 
@@ -118,21 +121,46 @@ def leases(root, config):
     return "".join(sorted(lines)), notes
 
 
+def answer(argv):
+    """A command that only reads, after its end. None: it did not run, or not to its end."""
+    try:
+        return subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
 class Server:
     """One dnsmasq, and when it runs."""
 
-    def __init__(self, root, config, dnsmasq=DNSMASQ, conf=CONF, table=OUTER_TABLE):
+    def __init__(self, root, config, dnsmasq=DNSMASQ, conf=CONF, table=OUTER_TABLE, address=ADDRESS):
         self.root, self.config, self.dnsmasq, self.conf, self.table = root, config, dnsmasq, conf, table
-        self.child, self.lines, self.notes, self.program, self.why, self.round = None, None, None, None, None, 0
+        # It prints a line when the interface has the gateway's address, and nothing when it has not.
+        self.address = [*address, "dev", config["interface"], "to", f"{config['gateway']}/32"]
+        self.child = self.lines = self.notes = self.program = self.bridge = self.why = None
+        self.round = 0
+
+    def bridge_now(self):
+        """The kernel's number of the bridge: one that is deleted and made anew has another number. None: it is not there."""
+        try:
+            return int((self.root / "sys/class/net" / self.config["interface"] / "ifindex").read_text(encoding="ascii"))
+        except (OSError, ValueError):
+            return None
 
     def waiting_for(self):
         """What is missing for dnsmasq to run, or None."""
-        if not (self.root / "sys/class/net" / self.config["interface"] / "bridge").is_dir():
-            return f"the bridge {self.config['interface']}"
+        interface = self.config["interface"]
+        if not (self.root / "sys/class/net" / interface / "bridge").is_dir():
+            return f"the bridge {interface}"
         if self.child is None or self.round % TABLE_EVERY == 0:
-            try:
-                done = subprocess.run(self.table, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False)
-            except (OSError, subprocess.TimeoutExpired):
+            # A network reload makes the bridge first and gives it its address after that. dnsmasq binds its DHCP socket to the
+            # interface at its start or never, and only to one that has an address by then.
+            done = answer(self.address)
+            if done is None:
+                return "an answer of ip"
+            if done.returncode != 0 or not done.stdout.strip():
+                return f"the address {self.config['gateway']} on {interface}"
+            done = answer(self.table)
+            if done is None:
                 return "an answer of nft"
             if done.returncode != 0:
                 return "the outer table, inet relay_agent_outer"
@@ -171,6 +199,11 @@ class Server:
         if self.child is not None and self.child.poll() is not None:
             log(f"dnsmasq ended with {self.child.returncode}")
             return False
+        bridge = self.bridge_now()
+        if self.child is not None and bridge is not None and bridge != self.bridge:
+            # Between two rounds. dnsmasq's DHCP socket stays with the bridge that is gone, and no VM would get an address.
+            log(f"the bridge {self.config['interface']} was made anew")
+            self.stop()
         missing = self.waiting_for()
         self.round += 1
         read = None if missing else leases(self.root, self.config)
@@ -192,7 +225,7 @@ class Server:
             for note in notes:
                 log(note)
         if self.child is None or lines != self.lines or self.program_now() != self.program:
-            self.lines = lines
+            self.lines, self.bridge = lines, bridge
             self.stop()
             self.start()
         return True

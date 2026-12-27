@@ -48,11 +48,12 @@ destroyed one or a VMID with another card is in effect within seconds, and no ol
 | A VM start waits for a free address | Nothing to wait for: there is one address per VMID, and a test holds the range to the VMIDs |
 | Nothing: a guest is root and can set any address | The outer table lets each VM send from the address of its VMID only ([relay-agent-outer-filter.md](relay-agent-outer-filter.md)) |
 
-The service runs dnsmasq only while the VNet's bridge **and** the outer table are there. When the table goes, no VM gets an
-address or a name any more, and the deadline stop stops the VMs. When a network reload takes the bridge away and brings it
-back, dnsmasq is stopped and started again. When `/etc/pve` cannot be read, a running dnsmasq goes on with the cards it
-knows, and none is started before the first reading. The journal of the service names each of these reasons once when it
-begins, and says once when everything is there again.
+The service runs dnsmasq only while the VNet's bridge, with the gateway's address on it, **and** the outer table are
+there. When the table goes, no VM gets an address or a name any more, and the deadline stop stops the VMs. When a network
+reload takes the bridge away and brings it back, dnsmasq is stopped and started again, also when that is over before the
+service looks, which it does every two seconds: the journal then says `the bridge <vnet> was made anew`. When `/etc/pve`
+cannot be read, a running dnsmasq goes on with the cards it knows, and none is started before the first reading. The journal
+of the service names each of these reasons once when it begins, and says once when everything is there again.
 
 **Nothing on this page is done by hand.** The role is converged on each host by the host itself:
 the host tier's pull timer runs `ansible/relay-agent-host.yml` with a local connection from a
@@ -88,7 +89,7 @@ before the dead-man timer of the outer table is armed: steps 1 to 6, all that ne
    the package and only reads. Nothing gets out of that by itself, and nobody types a command that apt or dpkg names. The
    way out is a reviewed change, and no hand step on the host;
 7. writes the program `/usr/local/sbin/relay-agent-vnet-dns` and `/etc/relay-agent-vnet-dns/config.json` (the interface,
-   the range and the VMIDs);
+   the gateway, the range and the VMIDs);
 8. writes `/etc/relay-agent-vnet-dns/dnsmasq.conf`, the whole configuration. A file that `dnsmasq --test` refuses never
    takes the place of the old one:
 
@@ -110,7 +111,7 @@ before the dead-man timer of the outer table is armed: steps 1 to 6, all that ne
 9. writes `relay-agent-vnet-dns.service` and starts it, or restarts it when one of the files above changed. It is enabled
    at boot by a converge that did not load the outer table: while the table is on trial, neither unit is. The unit asks
    for `relay-agent-outer-filter.service` with `Requisite`: it starts after it, not without it, stops with it, and never
-   starts it. The bridge may not exist yet: the service waits for it;
+   starts it. The bridge may not exist yet, or have no address yet: the service waits for both;
 10. runs the check. It fails the converge unless the default unit is masked and idle, this service is active (asked twice, a
    few seconds apart, because a program that ends at each start is active for a moment), ports 53 and
    67 are held by it on the agent VNet only (or by nothing while its bridge does not exist), the configuration is
@@ -452,15 +453,26 @@ Proved offline, with the committed service, the committed configuration, the com
 package) in private Linux namespaces, 2026-12-26: dnsmasq listens on the bridge only (`<gateway>:53`, `0.0.0.0%<vnet>:67`);
 two VMs get the addresses of their VMIDs; a VM that asks for the other one's address gets its own; an unknown card gets no
 answer; a VMID with a new card gives that card the address; the bridge gone and back, and the outer table gone, stop and
-start it. Two things differed: the test could not change to the user `dnsmasq`, and `systemd` was not there.
+start it. Two things differed there: the test could not change to the user `dnsmasq`, and `systemd` was not there.
+
+Both were there on 2026-12-27, in a virtual machine with Debian 13, its own kernel and systemd 257, no network and Debian's
+`dnsmasq-base` 2.91-1+deb13u2, converged by the role in the states `staged` and `present`:
+
+- The package makes the user `dnsmasq` and brings no unit.
+- The unit's hardening leaves dnsmasq what it needs. It runs as `dnsmasq`, holds the lease file that root opened for it, and
+  was the same process after a minute. The guest got the address of its VMID, also after a new card and a restart of the unit,
+  and the lease was in the file.
+- A question from the network of `vmbr0` got no answer, also with port 67 on `0.0.0.0` without a device.
+
+It is no Proxmox host: read-backs A and B still look at the user, the unit and the sockets there. Not measured: whether a
+network reload on a host ever deletes the bridge and makes it anew, and how fast. The service handles that whether it sees
+the bridge gone or not.
 
 Each of these is an assumption of the draft. The step that settles it is named.
 
 | Assumption | Settled by |
 | --- | --- |
-| `dnsmasq-base` 2.91-1+deb13u2 makes the user `dnsmasq` when it is installed, and has no unit (read in the package) | Read-back A |
 | A mask written as a symlink before the package exists keeps a later `dnsmasq.service` from starting | The role's own read-back and Read-back A |
-| The unit's hardening leaves dnsmasq what it needs (it opens its sockets as root and then becomes `dnsmasq`) | Read-back A for the program, Read-back B for the sockets |
 | `/etc/pve` is there when the unit starts at boot (`pve-cluster.service`); if not, the service waits | The boot test of the R0 gate |
 | In the mode `dnsmasq-only`: `unattended-upgrades` with the default Debian origins covers `dnsmasq-base` on a Proxmox host, and the strict whitelist keeps it from touching anything else | Read-back A: the dry run |
 | The hosts have no `unattended-upgrades` today | Precondition 4 |

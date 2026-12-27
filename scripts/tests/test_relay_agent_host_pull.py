@@ -2297,7 +2297,7 @@ class RoleAndPlaybook(unittest.TestCase):
                     self.assertIsNotNone(artifact, "relay_artifact first: the seed role refuses, after the outer table is loaded")
 
     def test_what_a_host_without_agent_vms_gets_is_a_closed_list(self):
-        """The owner allowed these packages and the guard on ai-node1 and ai-node2 (2026-12-26). More is another question."""
+        """These packages and the guard are what the owner approves for ai-node1 and ai-node2 with the bootstrap. More is another question."""
         script = (ROOT / "scripts/relay-agent-owner-bootstrap.sh").read_text(encoding="utf-8")
         code = "\n".join(line for line in script.splitlines() if not line.lstrip().startswith("#"))
         (tools,) = re.findall(r"(?m)^ *local -a tools=\((.+)\)$", code)

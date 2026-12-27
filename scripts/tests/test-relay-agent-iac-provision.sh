@@ -26,7 +26,8 @@
 #   6. an exportable key: REFUSED before a policy or a role is written.
 #   7. a key rename: refused without the previous name, accepted with it.
 #   8. absent mode: refused without the confirm value, with the two logins of the bootstrap closed and nothing else
-#      changed; with it, removes roles, policies and documents and keeps the key; the second confirm value removes the key too.
+#      changed; with it, removes roles, policies and documents and keeps the key; the second confirm value removes the key too,
+#      and the next run with it says that the key is gone.
 #   9. generation closed (site.yaml, state_encryption.may_generate: false): a present passphrase is left alone; a
 #      missing one is REFUSED, and none is written.
 #  10. the two logins of the bootstrap (site.yaml, bootstrap_login.open_until): no time, a time that is past, one that is
@@ -229,7 +230,7 @@ elif cmd == "write":
     else:
         die("stub: unexpected write to " + path)
 elif cmd == "list":
-    names = {"auth/kubernetes/role": "k8s_roles", "auth/token/roles": "token_roles"}
+    names = {"auth/kubernetes/role": "k8s_roles", "auth/token/roles": "token_roles", "transit/keys": "transit_keys"}
     if rest[0] not in names or not as_json:
         die("stub: unexpected list of " + rest[0])
     if not S[names[rest[0]]]:  # measured on 2.6.6: an empty list is `{}` with exit code 2
@@ -619,7 +620,14 @@ run RELAY_AGENT_IAC_PROVISION_MODE=absent RELAY_AGENT_HOST_SIGNING_KEY="$KEYNAME
 run RELAY_AGENT_IAC_PROVISION_MODE=absent RELAY_AGENT_HOST_SIGNING_KEY="$KEYNAME" RELAY_AGENT_IAC_ABSENT_CONFIRM=workspaces-destroyed-and-signing-key ||
   { cat "$work/run.$N" >&2; fail "absent with the key"; }
 [ "$(state 's["transit_keys"]')" = "{}" ] || fail "the signing key survived the confirm value that names it"
-echo "8: absent -> refused without the confirm value, with both logins of the bootstrap closed and nothing else changed; removes roles, policies, documents; the key only when named; idempotent"
+# The Job's next run, with the same value. A list that cannot be read does not say that the key is gone.
+run RELAY_AGENT_IAC_PROVISION_MODE=absent RELAY_AGENT_HOST_SIGNING_KEY="$KEYNAME" RELAY_AGENT_IAC_ABSENT_CONFIRM=workspaces-destroyed-and-signing-key ||
+  { cat "$work/run.$N" >&2; fail "absent with the key is not idempotent"; }
+expect "transit key $KEYNAME is already gone"
+if STUB_BAO_FAIL="list -format=json transit/keys" run RELAY_AGENT_IAC_PROVISION_MODE=absent RELAY_AGENT_HOST_SIGNING_KEY="$KEYNAME" \
+  RELAY_AGENT_IAC_ABSENT_CONFIRM=workspaces-destroyed-and-signing-key; then fail "8: a list of the keys that cannot be read proves nothing"; fi
+if grep -q "already gone" "$work/run.$N"; then fail "8: the key was called gone without a list"; fi
+echo "8: absent -> refused without the confirm value, with both logins of the bootstrap closed and nothing else changed; removes roles, policies, documents; the key only when named; idempotent, with the key too"
 
 # ---- 9. generation closed --------------------------------------------------------------------------------
 fresh_vault

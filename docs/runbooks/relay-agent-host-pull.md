@@ -232,8 +232,10 @@ networking on every host. The guard replaces arming `relay-agent-sdn-deadman.sh`
   that changes during a watch of the main file makes it the watch of an SDN apply, and a watch that
   fails after an SDN change restores;
 - `relay-agent-sdn-guard.timer` starts the same watch ten minutes after boot and every ten minutes, for
-  a change that no file event told of, and for a watch or a restore that a power loss ended. It ends at
-  once when nothing changed. A restore whose `ifreload -a` failed is made again while the health is red;
+  a change that no file event told of, and for a watch or a restore that a power loss ended. When the loss
+  came while the last-known-good was being replaced, the one from before counts again and the new files are
+  judged once more. The watch ends at once when nothing changed. A restore whose `ifreload -a` failed is
+  made again while the health is red;
 - it compares the host's **packet-filter rules and forwarding switches** with its reading from before
   the apply (below);
 - it reports **not ready** while `/etc/network/interfaces.new` exists, because the apply's reload
@@ -270,10 +272,12 @@ into another conntrack zone. That rule is prevented first and judged second:
   nftables rule (the outer table's too), every `iptables-save` and `ip6tables-save` rule, every
   forwarding switch and the `bridge-nf-call` switches: `/var/lib/relay-agent-sdn-guard/rules.json`.
   Each run of the pull timer takes it again and logs what moved since. In a watch the guard reads again
-  and allows one difference: `net.ipv4.conf.<vnet>.forwarding` of this host's own VNet. Counters,
-  per-guest chains of `pve-firewall`, empty chains whose policy is accept, and the interfaces of a
-  guest that started or stopped are not compared. Anything else is red, a rule that went or moved as
-  much as one that came.
+  and allows one difference: `net.ipv4.conf.<vnet>.forwarding` of this host's own VNet is 1 now. An apply
+  that turns it off, or brings the VNet up without it, is undone: the agent VMs would have no way out. Counters,
+  the chains of `pve-firewall` and the jumps to them, empty chains whose policy is accept, and the interfaces
+  of a guest that started or stopped are not compared. Anything else is red, a rule that went or moved as
+  much as one that came. `nft`, `iptables-save` and `ip6tables-save` have to be on every host that has
+  the guard: without one of them the host is not ready.
 
 A difference on three consecutive readings undoes the apply at once; it does not wait for the end of
 the window. After `ifreload -a` the guard reads again. If one of the two rules above was added and is

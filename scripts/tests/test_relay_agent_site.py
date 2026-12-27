@@ -610,6 +610,29 @@ class Controllers(Tree):
                              "x in [" + ", ".join(f"'tfstate-default-{n}'" for n in names) + "]")
             self.assertEqual((release["spec"]["install"]["crds"], release["spec"]["upgrade"]["crds"]), ("Skip", "Skip"))
 
+    def test_the_admission_rule_stays_as_long_as_its_namespace(self):
+        """`prune` of the two kinds is the word of the namespace: stage 4 of the teardown changes namespaces.yaml, and the render the rest."""
+        self.reviewed()
+        doc = {**self.REVIEWED["admission.yaml"], "kind": "ValidatingAdmissionPolicyBinding", "spec": {"policyName": "tofu-controller-proof-creates"}}
+        rule = self.root / site.CONTROLLER / "admission.yaml"
+        rule.write_text(yaml.safe_dump_all([self.REVIEWED["admission.yaml"], doc]), encoding="utf-8")
+        path = self.root / site.NAMESPACES
+        before = re.sub(rf"{re.escape(site.PRUNE)}: \w+", f"{site.PRUNE}: disabled", path.read_text(encoding="utf-8"))  # at any stage
+        self.assertEqual(before.count(f"{site.PRUNE}: disabled"), 2)
+        for word in ("disabled", "enabled"):
+            path.write_text(before.replace(f"{site.PRUNE}: disabled", f"{site.PRUNE}: {word}"), encoding="utf-8")
+            site.render(self.root, FakeGit())
+            for rel in site.CONTROLLERS:
+                docs = [d for d in yaml.safe_load_all((self.root / rel).read_text(encoding="utf-8")) if d]
+                self.assertEqual({d["kind"]: d["metadata"]["annotations"] for d in docs if d["metadata"].get("annotations")},
+                                 {kind: {site.PRUNE: word} for kind in ("ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding")}, rel)
+        for title, text in (("no word", before.replace(f"    {site.PRUNE}: disabled\n", "    other: word\n")),
+                            ("another word", before.replace(f"{site.PRUNE}: disabled", f"{site.PRUNE}: Disabled")),
+                            ("no namespace", before.replace("  name: relay-agent-vm\n", "  name: relay-agent-other\n"))):
+            path.write_text(text, encoding="utf-8")
+            with self.subTest(title), self.assertRaisesRegex(site.Problem, "neither disabled nor enabled"):
+                site.render(self.root, FakeGit())
+
     def test_the_runner_of_an_instance_has_no_dns_of_its_own(self):
         """An allowance of port 53 without names opens every name again (kubernetes/apps/relay-agent-iac/networkpolicy.yaml)."""
         rules = [{"to": [{"podSelector": {}}], "ports": [{"port": 53, "protocol": p} for p in ("UDP", "TCP")]},
