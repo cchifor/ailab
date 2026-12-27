@@ -1,0 +1,21 @@
+# PUBLIC FACTS OF THE HOSTS, AS THE AUTOMATION REPORTED THEM. Written by scripts/relay_agent_plan_review.py in a pull
+# request it opens (.gitea/workflows/relay-agent-plan-review.yaml); a person reviews it and types nothing here.
+# docs/runbooks/relay-agent-automation.md, "Host facts". Nothing here is a secret.
+#
+#   captured_at               when the owner bootstrap read the hosts (UTC)
+#   proxmox_ca_certificate    /etc/pve/pve-root-ca.pem: the CA of the hosts' API certificates. The bootstrap read it on
+#                             the host and checked that the node's API answers with a certificate it signed
+#   corosync_link_networks    the networks of the corosync rings: an agent /24 may not overlap one
+#   migration_networks        the network live migration uses
+#   image_release_tag         the signed host release the VM image is built from. The automation proposes it once the host
+#                             with the build seed has applied it, and proposes a later one only when the image has to be
+#                             built again: a build that failed, or another relay release pinned on main
+#
+# An empty value is "not reported yet". While the certificate is empty no runner and no Job can reach the Proxmox API,
+# and while the tag is empty the template module refuses its plan.
+version: 1
+captured_at: ""
+proxmox_ca_certificate: ""
+corosync_link_networks: []
+migration_networks: []
+image_release_tag: ""

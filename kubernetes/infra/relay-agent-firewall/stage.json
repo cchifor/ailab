@@ -1,0 +1,14 @@
+{
+  "stage": "S21b",
+  "datacenter": {
+    "enable": 0,
+    "policy_in": "ACCEPT",
+    "policy_out": "ACCEPT",
+    "policy_forward": "ACCEPT"
+  },
+  "host": {
+    "enable": 1,
+    "nf_conntrack_allow_invalid": 1,
+    "nftables": 0
+  }
+}
