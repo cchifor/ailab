@@ -35,7 +35,7 @@ LAYERS = ("identity", "identity-dump", "data", "install", "app")
 # It is force-replaced on any template edit, so a new digest would re-run the
 # one-time installer. A re-run is a new Job name (docs/runbooks/specpulse-hosted.md, "Updating the image").
 IMAGE = ("registry.chifor.me/specpulse/specpulse@sha256:"
-         "IMAGE_PIN_PLACEHOLDER")
+         "586cfeb35be0996349ad933df0e8043f9227c177ca920da7dad7c6b33318a255")
 INSTALL_IMAGE = ("registry.chifor.me/specpulse/specpulse@sha256:"
                  "1a3ff73e93835d299431b24d44b477b6fb86c03f1c5d3b5831a4651bbe94b542")
 MODE_0440 = 0o440
