@@ -1,14 +1,19 @@
 # Runbook: dev-worker VMs (Claude Code + Codex)
 
-Four interactive developer VMs (`dev-worker-1..4`) that run **Claude Code**
+Six interactive developer VMs (`dev-worker-1..4`, and `dev-worker-7/8` since 2026-12-27) that run **Claude Code**
 and **Codex** inside tmux, with the homelab claude-worker feature set ported to ailab's idiom: a
-tofu module creates the VMs, the `dev_worker` Ansible role configures them. There were six until
-vmids 4206 (2026-09-21) and 4203 (2026-09-23) were retired and the survivors re-slotted, so slot ≠
-vmid: dw3 is vmid 4204 and dw4 is vmid 4205 (`plans/2026-09-21-retire-dev-workers-3-6-plan.md`).
+tofu module creates the VMs, the `dev_worker` Ansible role configures them. The first six were
+`dev-worker-1..6`; vmids 4206 (2026-09-21) and 4203 (2026-09-23) were retired and the survivors re-slotted,
+so slot ≠ vmid: dw3 is vmid 4204 and dw4 is vmid 4205 (`plans/2026-09-21-retire-dev-workers-3-6-plan.md`).
+Slots 5 and 6 stay retired, so the two added on 2026-12-27 are slots 7 and 8 (vmids 4207, 4208).
 
 - tofu: `kubernetes/infra/dev-workers/`
 - role: `ansible/roles/dev_worker/` · playbook: `ansible/dev-workers.yml`
-- inventory group: `dev_workers` (`.8`–`.11`) · secrets: `ansible/secrets/dev-worker.sops.yaml`
+- inventory group: `dev_workers` (`.8`–`.11`, `.45`/`.46`) · secrets: `ansible/secrets/dev-worker.sops.yaml`
+- **Until dev-worker-7/8 exist and their ceremonies are done** (VM, AppRole secret-id, Gitea bot account,
+  Access AUD), a play against the whole group cannot reach or configure them. Leave them out:
+  `cd ansible && SOPS_AGE_KEY_FILE=../kubernetes/infra/_out/age.agekey ansible-playbook dev-workers.yml --limit 'dev_workers:!dev-worker-7:!dev-worker-8'`
+  (`just dev-workers` takes no `--limit`). Drop each host from the limit once its ceremony is done.
 
 **The base spec is shared** — cores + ceiling + floor are module-wide scalars in
 `kubernetes/infra/dev-workers/variables.tf` (`dev_worker_cores`, `dev_worker_memory_mib`,
@@ -23,6 +28,8 @@ per-worker overrides: `memory_floating_mib` (12 GiB floor on dw3 and 16 GiB on d
 | dev-worker-2 | ai-node2 | 4202 | 192.168.0.9  | 8 vCPU / 16 GiB (**8**–16 balloon, node2 floor) / 60+**225** GiB |
 | dev-worker-3 | ai-node1 | 4204 | 192.168.0.10 | 8 vCPU / 16 GiB (**12**–16 balloon, node1 floor) / 60+128 GiB |
 | dev-worker-4 | ai-node2 | 4205 | 192.168.0.11 | 8 vCPU / 16 GiB (**6**–16 balloon, node2 floor) / 60+128 GiB |
+| dev-worker-7 | ai-node1 | 4207 | 192.168.0.45 | 8 vCPU / 16 GiB (4–16 balloon, the uniform floor: ai-node1 has no room for more) / 60+128 GiB (2026-12-27; slots 5/6 stay retired) |
+| dev-worker-8 | ai-node2 | 4208 | 192.168.0.46 | 8 vCPU / 16 GiB (**8**–16 balloon) / 60+128 GiB (2026-12-27; after ci-runner-10's retirement) |
 
 **Slot ≠ vmid since 2026-09-23.** **dev-worker-6** (ai-node3, 4206, 192.168.0.13) was **retired
 2026-09-21** and **slot 3's original VM** (ai-node3, 4203) on **2026-09-23**, both to fund the second

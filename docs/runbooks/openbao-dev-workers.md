@@ -357,6 +357,8 @@ Secret.
 | dev-worker-2 | 192.168.0.9  | 4202 | `dev-worker-2` |
 | dev-worker-3 | 192.168.0.10 | 4204 | `dev-worker-3` |
 | dev-worker-4 | 192.168.0.11 | 4205 | `dev-worker-4` |
+| dev-worker-7 | 192.168.0.45 | 4207 | `dev-worker-7` (2026-12-27; slots 5/6 stay retired) |
+| dev-worker-8 | 192.168.0.46 | 4208 | `dev-worker-8` (2026-12-27) |
 
 Slot ≠ vmid since the 2026-09-23 re-slot (`plans/2026-09-21-retire-dev-workers-3-6-plan.md`):
 vmid 4204 (ex-dev-worker-4) holds slot 3 and vmid 4205 (ex-dev-worker-5) holds slot 4. Role names
@@ -1042,7 +1044,11 @@ deleted, so git keeps working on the old PAT until that is rotated too).
 1. tofu + ansible for the VM itself (`docs/runbooks/dev-workers.md`).
 2. Add the hostname to the `for host in dev-worker-1 …` list in the provision script inside
    `devworker-provision-job.yaml` (one word), and the row to the table in this runbook. Merge; the
-   Job creates the policy + role.
+   Job creates the policy + role. The same change must add the slot to every other slot list, or CI
+   fails: `docs/runbooks/dev-worker-platform-access.md` § "Retiring or adding a slot" is the
+   checklist and `scripts/check-slot-enumerations.py` the gate. A retired slot number stays retired:
+   a new slot takes the next unused number (7 and 8 on 2026-12-27, while 5 and 6 stay in
+   `RETIRED_SLOTS`).
 3. Mint its secret-id (ceremony (e), one host) and add it to `dev_worker_openbao_credentials`.
 4. Run the playbook for that host.
 

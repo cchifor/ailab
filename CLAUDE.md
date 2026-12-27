@@ -55,7 +55,7 @@ gotchas; the source of truth is `docs/decisions/` (ADRs) and `docs/runbooks/`.
 
 **`docs/network-plan.md` is the IPAM registry — read it before allocating ANY address.** The LAN is
 shared with the `cloudlab` GPU cluster (`.20`–`.22`, `.26`–`.28`), which is invisible to ailab tooling.
-Free static space: **`.53` only** (verified free 2026-12-25; statics end at `.56`; the router DHCP pool starts at `.57`, applied 2026-12-21; `.54`–`.56` are cloud2's CI runners `cloud-ci-16/17/18`; `.45`/`.46` are reserved, not free, until 2027-01-07). A Kubernetes node's address also goes into `kubernetes/edge/hostnames.yaml` `trusted_sources.exclude` (its pods egress as the node). A free lab static is in `admin_sources.exclude` too, so it is never an edge admin source (see the `.53` row in `docs/network-plan.md`). The `Home` network is really a /23 (`192.168.0.0/23`). After `.53`, the next address needs a release or another pool shrink — see `docs/network-plan.md`.
+Free static space: **only the rows marked free in `docs/network-plan.md`** (`.53`, verified free 2026-12-25; statics end at `.56`; the router DHCP pool starts at `.57`, applied 2026-12-21; `.54`–`.56` are cloud2's CI runners `cloud-ci-16/17/18`; `.45`/`.46` went to dev-worker-7/8 on 2026-12-27). A Kubernetes node's address also goes into `kubernetes/edge/hostnames.yaml` `trusted_sources.exclude` (its pods egress as the node). A free lab static is in `admin_sources.exclude` too, so it is never an edge admin source (see the `.53` row in `docs/network-plan.md`). The `Home` network is really a /23 (`192.168.0.0/23`). After the free rows, the next address needs a release or another pool shrink — see `docs/network-plan.md`.
 
 | Role | IPs | vmid |
 |---|---|---|
@@ -68,7 +68,7 @@ Free static space: **`.53` only** (verified free 2026-12-25; statics end at `.56
 | Agent nodes (Talos workers running llm-router, llm-router-edge and relay) | .47 / .48 / .49 | 4301–4303 |
 | Relay-worker pool: Talos worker `relay-worker-1` on ai-node3, label `ailab.io/relay-worker-pool`, taint `dedicated=relay-worker`, gVisor schematic, RuntimeClass `relay-gvisor` (`infra/agent-nodes/relay-workers.tf`; `docs/runbooks/relay-worker-capacity.md`; KubeVirt spike `docs/runbooks/relay-worker-kubevirt-feasibility.md`) | .52 | 4304 |
 | Reviewer VMs (out-of-band, not in tofu) | .24 / .25 | 4501–4502 |
-| ~~AI LLM LXCs~~ retired 2026-12-08 (ADR 0044); **`.45` / `.46` stay reserved until 2027-01-07** | .45 / .46 | 5002–5003 (gone) |
+| dev-workers `dev-worker-7` / `dev-worker-8` (ai-node1 / ai-node2, 2026-12-27; slots 5/6 stay retired) — the addresses of the AI LLM LXCs retired 2026-12-08 (ADR 0044), whose rollback window the owner ended on 2026-12-27 | .45 / .46 (user `c4`) | 4207, 4208 |
 | registry LXC (node3; the old CT 5004 on node1 was archived and destroyed 2026-11-22) | .36 | 5005 |
 | Edge ingress VIP (MetalLB pool `edge`, Caddy `edge-proxy`; WAN 443 forwarded here; `docs/standards/edge-ingress.md`) | .51 | — |
 | Cloud CI runner VMs (`cloud-ci-1..18` on **cloudlab** cloud1 ×5 / cloud2 ×5 / cloud3 ×7; on cloud2, `cloud-ci-9` was retired 2026-12-27 (its `.13` is operator-1) and `cloud-ci-18` is created stopped (2026-12-26, ADR 0032); opportunistic, offline at night by design; `../cloudlab/kubernetes/infra/ci-runners`, ailab `just cloud-runners`, ADR 0032) | .32 / .33 / .29 / .37 / .39 (cloud1) · .44 / .50 / .54 / .55 / .56 (cloud2) · .34 / .35 / .30 / .5 / .6 / .7 / .12 (cloud3) | 6101–6118 (no 6109) |
