@@ -15,7 +15,7 @@ root=${1:-/restored} name=off-the-volume.db
 ended() { printf '%s\n' "$1"; case "$1" in RESTORE_OK*) exit 0 ;; *) exit 1 ;; esac; }
 failed() { ended "RESTORE_FAILED $1"; }
 bytes() { stat -c %s -- "$1" 2> /dev/null; }
-sum() { sha256sum < "$1" 2> /dev/null | cut -d' ' -f1; }
+sum() { { sha256sum < "$1"; } 2> /dev/null | cut -d' ' -f1; } # the braces: a file that cannot be opened is the shell's to say
 
 cd -- "$root/workspaces" 2> /dev/null || failed "the volume holds no workspaces: nothing was restored"
 found=$(mktemp) || failed "no room in /tmp"
@@ -26,8 +26,9 @@ mapfile -d '' -t copies < "$found"
 declare -A recorded=()
 for one in "${copies[@]}"; do
   if [ -f "$one.sha256" ]; then
-    read -r digest _ < "$one.sha256" 2> /dev/null
-    [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || failed "a record beside a checked copy holds no digest"
+    digest=''
+    { read -r digest _ < "$one.sha256"; } 2> /dev/null
+    [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || failed "a record beside a checked copy holds no digest, or cannot be read"
     recorded[$digest]=1
   fi
 done
