@@ -593,7 +593,7 @@ The public key is authorized on **reviewer-1 (`192.168.0.24`)**, **reviewer-2
 | ci-runner-5 | `192.168.0.18` |
 | ci-runner-6 | `192.168.0.19` |
 | ci-runner-9 | `192.168.0.31` |
-| ci-runner-10 | `192.168.0.23` |
+| ci-runner-10 | `192.168.0.23` (retired 2026-12-27; the key goes with the VM's disk at the destroy, so this host needs no revocation step) |
 
 These ten addresses were the only destinations that `operator-ssh-networkpolicy.yaml` allowed,
 on TCP 22 only. Retired runners and hypervisor hosts are not included.

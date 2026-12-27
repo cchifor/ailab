@@ -62,7 +62,7 @@ Free static space: **`.53` only** (verified free 2026-12-25; statics end at `.56
 | Proxmox hosts | ai-node1/2/3 = .2 / .3 / .4 | — |
 | Talos CPs (disks on `qnap-nfs`, ADR 0043) | .41 / .42 / .43 (API VIP .40:6443) | 4001–4003 |
 | GHA / Gitea CI runners | .14 / .15 / .16 / .17 / .18 | 4101–4105 |
-| CI runners | .19 / .31 / .23 | 4106, 4109, 4110 |
+| CI runners (ci-runner-6 / ci-runner-9; ci-runner-10 at .23 retired 2026-12-27) | .19 / .31 | 4106, 4109 |
 | dev-workers `dev-worker-1..4` (**slot ≠ vmid**: dw3 = vmid 4204, dw4 = vmid 4205) | .8–.11 (user `c4`) | 4201, 4202, 4204, 4205 |
 | Agent nodes (Talos workers running llm-router, llm-router-edge and relay) | .47 / .48 / .49 | 4301–4303 |
 | Relay-worker pool: Talos worker `relay-worker-1` on ai-node3, label `ailab.io/relay-worker-pool`, taint `dedicated=relay-worker`, gVisor schematic, RuntimeClass `relay-gvisor` (`infra/agent-nodes/relay-workers.tf`; `docs/runbooks/relay-worker-capacity.md`; KubeVirt spike `docs/runbooks/relay-worker-kubevirt-feasibility.md`) | .52 | 4304 |

@@ -237,7 +237,7 @@ variable "runner_ssh_public_key" {
 #          ci-runner-7  .29  ai-node3  vmid 4107   (was wrongly declared .20 = cloud1)
 #          ci-runner-8  .30  ai-node1  vmid 4108   (was wrongly declared .21 = cloud2)
 #          ci-runner-9  .31  ai-node2  vmid 4109   (was wrongly declared .22 = cloud3)
-#          ci-runner-10 .23  ai-node2  vmid 4110
+#          ci-runner-10 .23  ai-node2  vmid 4110   (retired 2026-12-27)
 #
 # `lifecycle { ignore_changes = [initialization] }` means `ip` here is DOCUMENTATION ONLY for an
 # existing VM -- but it is NOT documentation-only at CREATE time, which is exactly the path an
@@ -400,7 +400,13 @@ variable "runner_nodes" {
     # rule (D1d, above ci-runner-3): cp3 is the etcd leader. State: `tofu state rm` + `tofu import
     # 'proxmox_virtual_environment_vm.runner["ci-runner-9"]' ai-node3/4109` (no `migrate = true` here,
     # so a bare node_name change would plan a destroy+create).
-    "ci-runner-9"  = { node_name = "ai-node3", vm_id = 4109, ip = "192.168.0.31", hostname = "ci-runner-9", memory_mib = 14336, memory_floating_mib = 14336, disk_write_mibps = 60 } # pinned 14 GiB + node3 write cap, see above
-    "ci-runner-10" = { node_name = "ai-node2", vm_id = 4110, ip = "192.168.0.23", hostname = "ci-runner-10", rootfs_gb = 320, disk_write_mibps = 60 }                                # write cap: D1, above ci-runner-1
+    "ci-runner-9" = { node_name = "ai-node3", vm_id = 4109, ip = "192.168.0.31", hostname = "ci-runner-9", memory_mib = 14336, memory_floating_mib = 14336, disk_write_mibps = 60 } # pinned 14 GiB + node3 write cap, see above
+    # ci-runner-10 (vm_id 4110, .23, ai-node2) RETIRED 2026-12-27 (owner decision): removed from this map
+    # so the next apply destroys it and its 320 GB disk. It frees ai-node2's balloon floor (10 GiB) and
+    # thin pool for dev-worker-8 (kubernetes/infra/dev-workers). Drain first: disable the runner in Gitea,
+    # wait for its running job to end, then apply. stop_on_destroy = true hard-stops the VM, so a job still
+    # running at that moment is cut. Its Gitea registration is deleted after the destroy
+    # (check-ci-runners.py fails closed on duplicate runner names). .23 returns to the free list in
+    # docs/network-plan.md.
   }
 }

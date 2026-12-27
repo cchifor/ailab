@@ -597,7 +597,8 @@ delete `/home/runner/act-runner/.runner` on the VM → `just gitea-runners`. Ret
     by 05:25 and sit 5 min apart. The role default, 00:00-05:25 every day, is for a runner without one.
     - ai-node1: ci-runner-1 00:00-01:25, ci-runner-4 01:30-03:10, ci-runner-9 04:15-05:25 **except
       Sundays**.
-    - ai-node2: ci-runner-2 00:00-01:45, ci-runner-5 01:50-03:35, ci-runner-10 03:40-05:25.
+    - ai-node2: ci-runner-2 00:00-01:45, ci-runner-5 01:50-03:35 (ci-runner-10, 03:40-05:25, retired
+      2026-12-27).
     - ai-node3: ci-runner-3 00:00-01:45, ci-runner-6 01:50-03:35.
   - **Days, and the registry trim on ai-node1.** (History: that unit went with CT 5004 on 2026-11-22; the registry
     is CT 5005 on ai-node3, trimmed by that host's nightly sweep. ci-runner-9 still skips Sundays; the text below
