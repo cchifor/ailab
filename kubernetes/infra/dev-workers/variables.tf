@@ -289,8 +289,10 @@ variable "dev_worker_nodes" {
     # ai-node2's floors sum to 102 of 125 GiB.
     # Floor 12 GiB: on a host at the 80% balloon target the floor is the working memory, and the floors
     # below that are what swapped dw1 (2026-08-11) and dw4 (2026-09-01) to death. 6 vCPU with a CPU
-    # weight of 400. Measured 2026-12-27: no VM on ai-node2 sets cpuunits, so each runs at the cgroup-v2
-    # default of 100 and 400 is four times their weight. It mostly waits on model APIs, but node2's CI
+    # weight of 400. On these cgroup-v2 hosts PVE writes cpuunits straight into the guest's cpu.weight, and
+    # an unset value is 100 (PVE/CGroup.pm change_cpu_shares; read back 2026-12-27: dev-worker-1, unset,
+    # has cpu.weight 100, and dev-worker-3, cpuunits 200, has 200). The 1024 default is cgroup v1's. No VM on
+    # ai-node2 sets cpuunits, so 400 is four times their weight. It mostly waits on model APIs, but node2's CI
     # bursts (load 56 on
     # 32 threads, 2026-12-26) must not starve it. Address .13 (owner decision 2026-12-27): it belonged to
     # cloudlab's cloud-ci-9 (vmid 6109), quarantined since 2026-11-17 and retired 2026-12-27; that VM

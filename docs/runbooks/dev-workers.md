@@ -71,7 +71,8 @@ slot**:
   OpenBao agent with its own identity) is a separate change; until it lands nothing converges it.
 - Sizing: 6 vCPU with a CPU weight of 400, 16 GiB ceiling with a 12 GiB floor, 60+128 GiB. On
   2026-12-27 no VM on ai-node2 set `cpuunits`, so each ran at the cgroup-v2 default of 100, a quarter of
-  operator-1's weight. Check `qm config <vmid> | grep cpuunits` on the neighbours before changing it.
+  operator-1's weight. On cgroup v2, PVE writes `cpuunits` straight into the VM's `cpu.weight` (unset = 100;
+  the 1024 default is cgroup v1's): `cat /sys/fs/cgroup/qemu.slice/<vmid>.scope/cpu.weight` on the host shows it. Check `qm config <vmid> | grep cpuunits` on the neighbours before changing it.
   On a host at the 80% balloon target the floor is what the VM really gets.
 - `scripts/oom-protect-guests.sh` does not list vmid 4210, on purpose: it keeps the default score, so
   a host OOM takes a runner or a dev worker before it.
