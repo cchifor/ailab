@@ -1,8 +1,8 @@
 # Runbook: the Relay agent VM automation, from scratch
 
-Status: **DRAFT, nothing applied.** No object on this page has run against the estate: no plan, no
-host converge, no Job, no signature, no call to Proxmox, OpenBao, the forge or the cluster.
-Everything here is tested offline only (`scripts/relay-agent-offline-check.sh`).
+Status: **switched on step by step.** A Flux unit is on when its file in `kubernetes/apps/clusters/ai/` says `suspend: false`, and a
+host's part when its file in `ansible/host_vars/` says `present` and a signed release has carried it there. The steps are in
+[From scratch](#from-scratch-the-order). Before its first run a part is tested offline only (`scripts/relay-agent-offline-check.sh`).
 [Not proved](#not-proved) lists what the first run has to show.
 
 This page is the index of the VM-per-agent provider's estate side (relay issue 1051). The owner's

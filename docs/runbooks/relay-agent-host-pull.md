@@ -313,7 +313,7 @@ that storage only when `relay_agent_vm_build_seed_manage_content` is true.
 ## Switching a host on, and off
 
 Everything is a pull request to `ansible/host_vars/<node>.yml`, followed by a release tag. All
-three hosts carry the block, with every switch `off`: `ai-node1` and `ai-node2` need the SDN guard
+three hosts carry the block. `ai-node1` and `ai-node2` have the SDN guard alone, and they need it
 before any VNet is applied anywhere, because an SDN apply reloads networking on every host.
 `scripts/tests/test_relay_agent_sdn_guard.py` refuses a `vnets.yaml` with an `apply: true` row
 while a host of the inventory has the guard off.

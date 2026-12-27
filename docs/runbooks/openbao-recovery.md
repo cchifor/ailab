@@ -177,8 +177,8 @@ naming this one. Two readers with one name need an entry each, as
   policies `relay-agent-iac-bootstrap` and `relay-agent-release-key-read` (their two logins only for the hours of the
   bootstrap: `bootstrap_login.open_until` of `kubernetes/infra/relay-agent-identity/site.yaml` opens them, and the first run of
   the Job after that time takes them away), and the two state passphrases under `af/relay-agent-iac/`. Breakglass token,
-  `optional: false`. Its Flux unit is **suspended**, so it does not run yet. Once it has run, a wipe loses three things
-  that it does not make again:
+  `optional: false`. It runs since its Flux unit was switched on (`docs/runbooks/relay-agent-applier.md`, "First install, in
+  order", step 3). Once it has run, a wipe loses three things that it does not make again:
   the two passphrases (it generates none once generation is closed; the last copies are the rendered Secrets
   `relay-agent-iac-state-encryption` in `relay-agent-sdn` and `relay-agent-vm`, and the raft snapshot), the signing key
   (it cannot be exported, so only a raft snapshot has it; else a new one comes with a pull request that pins its public
