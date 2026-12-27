@@ -49,6 +49,8 @@ REVIEWER = os.path.join(PRESETS, "reviewer-onboard.ops")
 REVIEWER_CHECK = os.path.join(PRESETS, "reviewer-onboard-check.ops")
 WB_OUTDATED = os.path.join(PRESETS, "workbricks-main-allow-outdated.ops")
 SP_VERIFY_PG = os.path.join(PRESETS, "specpulse-main-require-verify-pg.ops")
+AILAB_MERGE = os.path.join(PRESETS, "ailab-main-merge-rule.ops")
+AILAB_MERGE_ROLLBACK = os.path.join(PRESETS, "ailab-main-merge-rule-rollback.ops")
 RELEASE_READ = os.path.join(PRESETS, "reviewer-release-read.ops")
 OLD_REMOVE = os.path.join(PRESETS, "ailab-old-accounts-remove.ops")
 OLD_RESTORE = os.path.join(PRESETS, "ailab-old-accounts-restore.ops")
@@ -91,6 +93,27 @@ REVIEWER_PROTECTION = {
 # The same rule for a repository on repository template v2, whose template-owned CI reports `CI / check
 # (pull_request)` (cchifor/home, 2026-12-20). Only the status context differs.
 REVIEWER_PROTECTION_CHECK = dict(REVIEWER_PROTECTION, status_check_contexts=["CI / check (pull_request)"])
+# cchifor/ailab `main`: who may merge, on which checks, who may push (owner decisions 2026-12-26), and whose approval counts.
+# Nothing else of the rule. Gitea ignores a key it does not know, so the names are held here: the last one has no `s`.
+AILAB_MERGE_RULE = {
+    "enable_merge_whitelist": True,
+    "merge_whitelist_usernames": ["reviewer-claude", "reviewer-codex", "chifor"],
+    "enable_status_check": True,
+    "status_check_contexts": [
+        "manifests / kustomize build + kubeconform (pull_request)",
+        "rules-lint / promtool check rules (pull_request)",
+        "script-tests / script unit tests (pull_request)",
+        "* (pull_request)",
+    ],
+    "enable_push": True,
+    "enable_push_whitelist": True,
+    "push_whitelist_usernames": ["chifor"],
+    "enable_approvals_whitelist": True,
+    "approvals_whitelist_username": ["reviewer-claude", "reviewer-codex", "chifor"],
+}
+# The status that the agent-VM automation (relay#1051) posts about its own change. A copy of CHECK_CONTEXT in
+# scripts/relay_agent_forge.py; the test below compares the two as soon as that file is here.
+JOBS_OWN_STATUS = "relay-agent-automation / checks run before this commit was proposed"
 BASH = shutil.which("bash")
 ORIGIN = "https://git.chifor.me/api/v1"
 TOKEN_NAME_TAIL = r"-\d{14}-[0-9a-f]{8}"
@@ -592,6 +615,12 @@ class GiteaOwnerOpTest(unittest.TestCase):
             (SP_VERIFY_PG, [], "owner-op-specpulse-main-require-verify-pg",
              ["1. PATCH /repos/cchifor/specpulse/branch_protections/main  body "
               "specpulse-main-require-verify-pg.json {enable_status_check, status_check_contexts}  expect 200"]),
+            (AILAB_MERGE, [], "owner-op-ailab-main-merge-rule",
+             ["1. PATCH /repos/cchifor/ailab/branch_protections/main  body ailab-main-merge-rule.json {"
+              + ", ".join(AILAB_MERGE_RULE) + "}  expect 200"]),
+            (AILAB_MERGE_ROLLBACK, [], "owner-op-ailab-main-merge-rule-rollback",
+             ["1. PATCH /repos/cchifor/ailab/branch_protections/main  body ailab-main-merge-rule-rollback.json {"
+              + ", ".join(AILAB_MERGE_RULE) + "}  expect 200"]),
             # Read on one repository, and nothing else: no --var can point it at another repository.
             (RELEASE_READ, [], "owner-op-reviewer-release-read",
              ["1. PUT /repos/cchifor/reviewer/collaborators/reviewer-claude  body "
@@ -845,6 +874,104 @@ class GiteaOwnerOpTest(unittest.TestCase):
         with open(SCRIPT, encoding="utf-8") as f:
             op = re.search(r"^PATH_RE = r'(.*)'$", f.read(), re.M).group(1)
         self.assertEqual(op, api)
+
+    def test_ailab_merge_rule_changes_nine_fields_and_its_rollback_is_the_inverse(self):
+        def raw(name):
+            with open(os.path.join(PRESETS, name), "rb") as f:
+                data = f.read()
+            self.assertNotIn(b"\r", data, name)
+            return data.decode("utf-8")
+        for name in ("ailab-main-merge-rule.ops", "ailab-main-merge-rule-rollback.ops"):
+            raw(name)
+        body = json.loads(raw("ailab-main-merge-rule.json"))
+        # Exactly these fields: teams, deploy keys, force push, the number of approvals, protected_file_patterns and the admin
+        # override are not sent, so Gitea leaves them alone. `is`: the JSON boolean, not 1.
+        self.assertEqual(body, AILAB_MERGE_RULE)
+        self.assertEqual(list(body), list(AILAB_MERGE_RULE))
+        self.assertIs(body["enable_merge_whitelist"], True)
+        self.assertIs(body["enable_status_check"], True)
+        self.assertIs(body["enable_approvals_whitelist"], True)
+        self.assertIn("chifor", body["merge_whitelist_usernames"], "without the owner, nobody could use the override")
+        self.assertEqual(body["approvals_whitelist_username"], body["merge_whitelist_usernames"],
+                         "the accounts that merge are the ones whose approval counts")
+        back = json.loads(raw("ailab-main-merge-rule-rollback.json"))
+        self.assertEqual(list(back), list(body), "the inverse touches the same fields, and no other")
+        self.assertIs(back["enable_merge_whitelist"], False)
+        self.assertIs(back["enable_status_check"], False)
+        self.assertIs(back["enable_approvals_whitelist"], False)
+        self.assertEqual((back["merge_whitelist_usernames"], back["status_check_contexts"], back["approvals_whitelist_username"]),
+                         ([], [], []))
+        # Only the owner pushes to main, and the way back is what was there on 2026-12-26. The two switches go along, both `true`:
+        # Gitea ignores enable_push_whitelist without enable_push, and `false` in either would also reset the deploy keys'
+        # field, and in the second open main to every writer.
+        for sent, users in ((body, ["chifor"]), (back, ["chifor", "gitea_admin"])):
+            self.assertIs(sent["enable_push"], True)
+            self.assertIs(sent["enable_push_whitelist"], True)
+            self.assertEqual(sent["push_whitelist_usernames"], users)
+        # The owner merge gate refuses a live rule that requires a context its file lacks: the two lists are one.
+        listed = [l for l in raw("required-contexts-ailab.txt").splitlines() if l.strip() and not l.startswith("#")]
+        self.assertEqual(listed, body["status_check_contexts"])
+
+    def test_ailab_required_contexts_are_the_names_gitea_builds_from_the_workflows(self):
+        # Gitea waits for ever for a named context that nothing reports, so a renamed workflow or job would hold every
+        # merge. A context is "<workflow name> / <job name> (<event>)". A workflow that a path filter left out does not
+        # wait: Gitea 28.4.0 posts `skipped`, which counts as passed. That the three have no filter is
+        # test_promrule_spec.py's WorkflowTriggers.
+        built = []
+        for name in ("manifests.yaml", "rules-lint.yaml", "script-tests.yaml"):
+            with open(os.path.join(REPO, ".gitea", "workflows", name), encoding="utf-8") as f:
+                text = f.read()
+            jobs = text[text.index("\njobs:\n"):]
+            self.assertEqual(len(re.findall(r"(?m)^  [A-Za-z0-9_-]+:[ \t]*$", jobs)), 1, f"{name}: one job")
+            self.assertNotRegex(jobs, r"(?m)^    if:", f"{name}: a job-level `if:` can skip, and skipped counts as passed")
+            self.assertNotRegex(jobs, r"(?m)^    (strategy|uses):", f"{name}: a matrix or a called workflow reports other "
+                                "names than the rule requires, and the merge waits for ever: owner-credentials.md, "
+                                "\"Renaming, removing or splitting\"")
+            workflow = re.findall(r"(?m)^name: (\S.*)$", text)
+            job = re.findall(r"(?m)^    name: (\S.*)$", jobs)
+            self.assertEqual((len(workflow), len(job)), (1, 1), name)
+            built.append(f"{workflow[0]} / {job[0]} (pull_request)")
+        named = [c for c in AILAB_MERGE_RULE["status_check_contexts"] if not re.search(r"[*?\[\]{}\\]", c)]
+        self.assertEqual(named, built)
+        self.assertEqual(AILAB_MERGE_RULE["status_check_contexts"], named + ["* (pull_request)"])
+
+    def test_ailab_rule_does_not_count_the_status_a_job_posts_about_itself(self):
+        # Gitea starts no workflow for a pull request of a job's own token, so such a job records its own checks as a status. If
+        # the rule matched that name, the job would vouch for its own change. Gitea 28.4.0 compiles every entry as a glob and names
+        # no separator (services/pull/commit_status.go:37), so `*` takes any text, a slash and a space too
+        # (modules/glob/glob.go:102-104, 162). An entry of the one form that is allowed here, one `*` in front of a plain end,
+        # therefore matches exactly the names with that end, and this test needs no matcher of its own.
+        # Tried on a Gitea 28.4.0 with this rule and these names (2026-12-26), the three named checks green: the runner-scripts
+        # check pending or failed: merge refused; skipped: merged. The (push) status or the job's own failed: merged, not counted.
+        contexts = AILAB_MERGE_RULE["status_check_contexts"]
+        for entry in contexts:
+            self.assertRegex(entry, r"\A\*?[^*?\[\]{}\\!]+\Z", "a plain name, or one `*` in front of a plain end")
+        def matched_by(context):
+            return [e for e in contexts if (context.endswith(e[1:]) if e.startswith("*") else context == e)]
+        self.assertEqual(matched_by(JOBS_OWN_STATUS), [])
+        self.assertEqual(matched_by("script-tests / script unit tests (push)"), [])
+        self.assertEqual(matched_by("runner-scripts / runner-scripts (pull_request)"), ["* (pull_request)"])
+        with open(os.path.join(REPO, "docs", "runbooks", "owner-credentials.md"), encoding="utf-8") as f:
+            self.assertIn(f"`{JOBS_OWN_STATUS}`", f.read(), "the runbook says what this status is worth")
+        poster = os.path.join(REPO, "scripts", "relay_agent_forge.py")
+        if os.path.exists(poster):
+            with open(poster, encoding="utf-8") as f:
+                self.assertEqual(re.findall(r"(?m)^CHECK_CONTEXT = (.*)$", f.read()), [json.dumps(JOBS_OWN_STATUS)],
+                                 "another name: check it against the rule, then change it here and in the runbook")
+
+    def test_ailab_read_out_only_reads_and_prints_every_empty_list_alike(self):
+        with open(os.path.join(PRESETS, "ailab-branch-rules-readout.sql"), encoding="utf-8") as f:
+            sql = "\n".join(l for l in f.read().splitlines() if not l.startswith("--"))
+        statements = [s.strip() for s in sql.split(";") if s.strip()]
+        self.assertEqual(len(statements), 2)
+        for s in statements:  # it runs as the database's superuser
+            self.assertRegex(s, r"\Aselect ")
+            self.assertNotRegex(s, r"(?i)\b(insert|update|delete|merge|into|alter|drop|create|truncate|grant|call|do|copy)\b")
+        # Gitea's writer turns a NULL list into null and an emptied one into []. Printed as they are, the runbook's
+        # "eight lines and no other" would fail after a correct act, and so would the rollback's comparison.
+        self.assertIn("case when e.value in ('null', '[]') then '' else e.value end", statements[0])
+        # The override is the owner's alone only while neither review bot is a repository admin.
+        self.assertIn("in ('reviewer-claude', 'reviewer-codex') or a.mode >= 3 or u.is_admin", statements[1])
 
     # -- the owner operation --------------------------------------------------------------------------------
     def test_execute_runs_the_calls_with_one_token_and_deletes_it(self):

@@ -10,8 +10,10 @@ Flux Kustomizations, each `dependsOn` the previous with `wait: true`: `specpulse
 CNPG, Keycloak) -> `specpulse-hosted-install` (the generated keys, Job `install-rN`; Flux waits for the Job to
 complete) -> `specpulse-hosted-app` (Google Secret, PVCs, Service, Deployment `specpulse-hosted` with `web` and
 `provision`). The only ingress is the edge proxy (phase 3, below): it reaches the app pod on 8000, and Keycloak's 8080
-is admitted to the edge proxy, the install Job and the app pod. Beside that chain, `specpulse-hosted-identity-dump` (the
-nightly dump, its volume and the restore drill) comes after the identity layer, and nothing waits for it.
+is admitted to the edge proxy, the install Job and the app pod. Beside that chain, two layers come after the identity
+layer, and nothing waits for either: `specpulse-hosted-identity-dump` (the nightly dump, its volume and the restore
+drill) and `specpulse-hosted-data` (a PostgreSQL server that nothing uses yet, and its dump: "PostgreSQL server for the
+workspace data").
 The retirement commit (below) is merged by hand AFTER the Job has succeeded AND the pre-retirement checks pass.
 
 Secrets (never printed, never regenerated; names only): `specpulse-hosted-install` (`install`, identity layer),
@@ -2761,68 +2763,62 @@ specpulse: the process did not end within 20 s and was cut after the server had 
 
 ## Delete the old restore points
 
-The restore points `/data/.pre-roll-<label>` ("Updating the image") filled the volume `customers`. **The owner has decided on
-2026-12-26 that all but the newest two go**, once both of those are proven to open. That replaces the earlier decision
-that the older ones stay, which an entry above still states. It is for `/data` alone: those on `/control` stay.
+**All but the newest two are deleted**, by the owner's decision of 2026-12-26. That replaces the earlier decision that the
+older ones stay, which an entry above still states. It is for `/data` alone: the restore points under `/control` stay. A
+one-shot Job, `prune-r1`, did it beside the running site, after it had proven that both of those open. The pull request that
+took the Job out, #2737, has these lines of its log: every restore point with the number of its files and its bytes, kept
+or deleted, and the last line. The SHA-256 of the two that were kept, before and after the deletions, were lines of the
+same log, and the operator compared them there before the Job went. The last line was:
 
-**Nobody types a command for it.** A reviewed Job does it, `prune-r1` in `kubernetes/apps/specpulse-hosted/prune/`. Flux applies
-it after the merge, beside the running site: the site never opens a restore point, so it stays up. Do not merge while a roll
-is under way or somebody runs a comparison with a restore point.
-
-**Do not restart or roll the site while `prune-r1` runs.** The Job holds the ReadWriteOnce volume on the node where the site was
-(`talos-cp2`). A site pod that starts on another node waits with a Multi-Attach error until the Job ends, up to three hours.
-
-**Keep it clear of 02:00Z to 03:00Z**: the daily Velero backup starts at 02:00Z, and on a Sunday the weekly at 03:00Z. Merge
-so that it has ended by then. The volume's storage also carries the etcd disks of the control plane, and the operator watches
-the latency of etcd while it runs. It reads about 24 GB: 13 to 36 minutes at the speeds of 2026-12-20.
-
-What it does, in this order:
-
-1. It lists every restore point: its name, and of each file the size and the time (`before`). A file is named for a workspace,
-   so the log has `database-1` instead.
-2. It keeps the newest two. The day in the name decides, and between two of one day the time at which the copies were
-   written. The log names these two (`will keep`) and the others (`will delete`), with their sizes. **`job.yaml` has the names
-   that were reviewed on the pull request, seven to delete and two to keep. If the names here are not exactly those, or if the
-   Job was given none, it deletes nothing.**
-3. It reads the two by content, for their SHA-256 (`keep`): it is what step 5 compares. It opens every database of both, read-only
-   and without making a file beside it, and runs `PRAGMA integrity_check`.
-4. It deletes the others, oldest first, one at a time. Before each one it compares the two with step 3 again, by names, inodes,
-   sizes and times, and stops if they have changed. Each file is first moved into a directory `.staged` in its restore point,
-   compared with the list there, and only then deleted. One that is not the listed file stays there, and the run ends.
-5. It lists what is left. That must be exactly the two, with the sizes, times and digests of step 3 (`after`).
-
-```sh
-kubectl --context admin@ai -n specpulse-hosted logs job/prune-r1
+```text
+PRUNE_OK kept=2 deleted=7 freed_bytes=20551213056
 ```
 
-| The last line | What it means | What to do |
-|---|---|---|
-| `PRUNE_OK kept=2 deleted=<n> freed_bytes=<n>` | done: `deleted` is the number of names it was given | merge the pull request that takes the Job out |
-| `PRUNE_REFUSED <why>` | **nothing was deleted by this run**, but for one reason: a file `is kept in .staged`. That line says how many restore points were deleted before | the line has the reason (below). Correct the cause in a reviewed pull request, with the Job as `prune-r2`. If the names are not the reviewed ones, **stop**: list the volume again and have the new names reviewed first. If a file is kept in `.staged`, or a restore point `holds a name that no roll writes`, a person looks at what lies there; nobody deletes it by hand |
-| `PRUNE_FAILED <step>` | `delete`: a deletion ended with an error, or one of the two that stay had changed. Nothing more was deleted. `after`: the two that are left are not what they were, or not alone | take no roll that needs a restore point before it is clear why. The `keep` lines in the log have the digests. If the line names a copy that is never deleted, or a file that is new or not the one that was listed, a person finds out what put it there before `prune-r2`; nobody deletes it |
-| none of these | the Job was cut off: its deadline of three hours, or the node | cut off between two files, or before the first: `prune-r2`, with the names that are still there, deletes the rest of a half-deleted one and goes on. Cut off while a file was in `.staged`: the next run refuses, for a restore point then `holds a name that no roll writes`. A person looks first: a file in `.staged` was not deleted, and an empty `.staged` means that its file is gone or had not been moved yet |
+That is 7 restore points and 20551213056 bytes.
 
-It refuses if the names are not the reviewed ones; if a restore point to delete holds a database that is not in both of those
-that stay (there is no exception for a workspace that was given up: that is a new reviewed pull request); if there are fewer
-than two; if one of the two does not open, is not whole, is empty, has a log beside it that is not empty, has a log without
-its database or holds no database, or the newest lacks one that the other holds; if the names and the times do not give the
-same two, or two have one time; if a name that begins with `.pre-roll-` has another form; and if a restore point is a link,
-or holds anything but files `sp-<32 hex>.db` with their `-wal`, `-shm` and `-journal`, each with one name only. That is all
-that a roll makes. It deletes a file only if it is still the one that it listed.
+The way back to a build before those two is gone, wherever an entry above needs one of the deleted restore points for it.
+`/data/.pre-roll-20261223-80bb608e` went too: it was `BASE` of `scripts/specpulse-clone/clone.py`, so a data refresh with
+that script needs another base first.
+
+What the Job did not prove or prevent:
+
+- It moved each file into a directory of its own and compared it there before the deletion, so another file that took the name
+  was not deleted. A file that somebody wrote to in place, after that last comparison, would still have been deleted. Nothing
+  that runs on the volume writes in a restore point.
+- It compared the device of a file as well as its inode, size and time, but no test covered the device by itself.
+- Nothing but the time of the merge was there to keep it clear of 02:00 to 03:00 UTC. It had no schedule and did not look at
+  the clock.
 
 **A copy whose name begins with `pre-model-accounts-` is never selected or touched, wherever it lives.** It was saved by
-itself and is never rotated. Beside the restore points or in another directory the Job does not look at it. Inside a restore
-point it stops the whole run by its name, before any file is opened: `a restore point holds a copy that is never deleted`.
+itself and is never rotated.
 
-**What it costs:** the way back to a build before the two that are kept is gone, wherever an entry above needs one of the
-deleted restore points for it. `/data/.pre-roll-20261223-80bb608e` goes too. It is `BASE` of
-`scripts/specpulse-clone/clone.py`, so a data refresh with that script needs another base first.
+To do it again, take the files back from the merge commit of #2736, which still has them and has the guard for that copy,
+and from no earlier one:
 
-**Take it out when it has run.** The pull request from the branch `specpulse-hosted-prune-restore-points-out` removes the
-Job, its Flux file and its tests, and Flux then deletes the Job. Merge it **before the next offline backup and before the
-next image**: the offline backup refuses while the Job's pod is there, an ended one too. The Job keeps the image that it was
-merged with, and a test pins it: another image would make the Job run again. Put the log on the pull request first: it goes
-with the Job.
+```text
+5dc4db5d0482fda15d26d0189656a99ce01554a4
+```
+
+From it come the Job (`kubernetes/apps/specpulse-hosted/prune/`), the Flux file that applies it
+(`kubernetes/apps/clusters/ai/specpulse-hosted-prune.yaml`: without it Flux makes no Job), its tests
+(`scripts/tests/test_specpulse_hosted_prune.py`), its entry in `scripts/tests/test_manifest_paths.py`, and this section as
+it was there, with the table of the Job's last lines: that table says what a refusal or a failure means. The tests do not
+pass as they come back. They hold the image and the names of that day (`IMAGE`, `DELETE`, `KEEP`) and ask this section for
+the Job's name and the name of the branch that takes it out again: all of these are set anew, with the Job.
+
+Give the Job a name that was not used yet and the site's image of then, in a reviewed pull request. List the volume first and
+give the Job those names, to delete and to keep: with other names it deletes nothing. Merge it so that the Job is clear of
+02:00 to 03:00 UTC, and of the other backups with a fixed time. Do not restart or roll the site while it runs. Nobody deletes
+a restore point of an earlier roll by hand.
+
+| UTC | What runs then |
+|---|---|
+| 22:30 | the dump of the hosted site's identity database (`sp-identity-pg-dump`) |
+| 23:00 | the dump of the private site's database (`specpulse-pg-dump`) |
+| 23:30, Sunday | the check that the newest hosted dump opens (`sp-identity-pg-open`) |
+| 01:30 | the Velero schedule `specpulse-identity`, which copies the hosted dumps |
+| 02:00 | Velero's daily |
+| 03:00, Sunday | Velero's weekly |
 
 ## The kartra.com workspace: analyses with the standalone's keys
 
@@ -3403,7 +3399,8 @@ Never put the key in OpenBao, CI, a transcript or argv.
    primary, claims and pod set; again at the end, with a watch kept from a snapshot resourceVersion): both Deployments at 0;
    applied revisions as derived; exactly the two claims bound to the recorded volumes; no pod but the CNPG instances
    (by ownership and label), the holder of the nightly dumps and dumps that have ended ("Nightly dump of the identity
-   database"), the baseline's completed installer pod and its own copy pod (admitted by UID, naming exactly
+   database"), the same pods and the instance of `sp-data-pg` ("PostgreSQL server for the workspace data"), the
+   baseline's completed installer pod and its own copy pod (admitted by UID, naming exactly
    the two claims); no `identity` session; the primary settled and never changed; exactly the two volume attachments, both
    on the copy pod's node. Inside the pod it checks the EFFECTIVE read-only flag of both mounts and the mount-root owner
    and mode before reading and again before publishing. It refuses a provisioned customer whose workspace database is
@@ -3597,8 +3594,8 @@ risk, as the owner accepted. The record is phase 4, step 4 ("Gates for the flip 
 `identity-dump/pg-dump-cronjob.yaml`: the CronJob `sp-identity-pg-dump` dumps every database of `sp-identity-pg` at
 22:30 UTC to the volume `sp-identity-pg-dumps` (10Gi) and keeps the newest 7 complete ones. The Deployment
 `sp-identity-pg-dumps-holder` keeps the volume mounted, read-only. Velero's schedule `velero-specpulse-identity` copies
-that volume at 01:30 and keeps it for 7 days, and `rclone-offsite` takes it off site at 04:00. Nothing else of this
-namespace is in Velero.
+that volume at 01:30 and keeps it for 7 days, and `rclone-offsite` takes it off site at 04:00. Of this namespace, only
+the dumps of `sp-data-pg` are in Velero besides ("PostgreSQL server for the workspace data").
 
 It is the way back from a broken or lost identity database, with the application's volumes intact. **Not covered:**
 
@@ -4013,6 +4010,9 @@ metadata:
 spec:
   backupName: $BACKUP
   includedNamespaces: [specpulse-hosted]
+  labelSelector: # the backup also holds the data server's dumps: leave those alone
+    matchLabels:
+      app.kubernetes.io/name: sp-identity-pg-dumps-holder
 YAML
 kubectl --context admin@ai -n velero get restores.velero.io
 ```
@@ -4022,6 +4022,119 @@ When the restore is `Completed`, look into the volume through the restored pod
 layer `specpulse-hosted-identity-dump` as in step 5, and Flux makes the Deployment again on
 the same claim. If the QNAP itself is lost, Velero's bucket is lost with it, and the copy is on Google Drive
 (`docs/decisions/`, ADR 0010).
+
+## PostgreSQL server for the workspace data
+
+`sp-data-pg` (`kubernetes/apps/specpulse-hosted/data/`, Flux Kustomization `specpulse-hosted-data`) is the server that
+the one customer workspace moves to (application issue #168). **Nothing uses it before the move.** The site stays on
+SQLite in the volume `customers`. The server admits the hosted pod on 5432, but that pod's own policy admits no egress to
+it; the switch adds that rule. Nothing waits for this layer: if it is not Ready, the site is not affected.
+
+**Not to be confused with `specpulse-pg`** in namespace `specpulse`: that is the private site's server, on talos-cp2, with
+its own dumps and its own runbook. `sp-data-pg` is a copy of it for this site and shares nothing with it.
+`docs/runbooks/specpulse.md`, "PostgreSQL instance", has the reasons for the settings.
+
+| What | Where |
+|---|---|
+| Server | `Cluster` `sp-data-pg`: **one** instance, no standby, 40Gi on `qnap-iscsi`, 2Gi memory. Never raise `instances` alone. It prefers a node other than talos-cp2 and is tied to none: a drain moves it, and its volume follows. The database is down until it has started again. |
+| Database | `workspace_a`, UTF8, collation and character type C. Which workspace that is, is not in Git. |
+| Owner's role | `specpulse_owner`, for migrations and the dump. Its password is in the operator's Secret `sp-data-pg-app`, which in spite of its name is **not** the application's. |
+| Application's role | `specpulse_app`, 80 connections at most. Its password is in `sp-data-pg-role-app`, made once by external-secrets. No right on any table until the application's migration gives it. |
+| Server CA | The operator's Secret `sp-data-pg-ca`. It also holds the CA's **private key**: a client mounts the one item `ca.crt`, never the whole Secret. A test refuses anything else. |
+| Dumps | CronJob `sp-data-pg-dump`, 20:00 UTC, the newest 7 complete ones on the volume `sp-data-pg-dumps` (20Gi), **readable**, not encrypted. `velero-specpulse-identity` copies the volume at 01:30 and keeps it 7 days; `rclone-offsite` takes it off site at 04:00. |
+
+### Check that the data server is healthy
+
+This only reads:
+
+```sh
+K() { kubectl --context admin@ai -n specpulse-hosted "$@"; }
+kubectl --context admin@ai -n flux-system get kustomization specpulse-hosted-data
+K get cluster sp-data-pg
+K get cluster sp-data-pg -o jsonpath='{.status.managedRolesStatus}{"\n"}'
+K get cronjob sp-data-pg-dump
+K get deploy sp-data-pg-dumps-holder
+K exec deploy/sp-data-pg-dumps-holder -- sh -c 'cd /dumps && df -h . && ls -d [0-9]*/COMPLETE'
+```
+
+The cluster shows 1 instance, 1 ready, `Cluster in healthy state`, and `specpulse_app` is under `reconciled`. If it is
+not, look at `K describe externalsecret sp-data-pg-role-app`. Before the first night there is no dump.
+
+Alerts:
+
+- `SpecpulseDataPostgresPodCountLow`: the instance has not been Ready for 10 minutes. There is no standby.
+- `SpecpulseDataPgDumpStale`: no good dump for 26 hours. `SpecpulseDataPgDumpFailed`: the newest scheduled one failed.
+- `SpecpulseDataPgDumpMissing`: the server has a pod and the dump's CronJob has not existed for 30 minutes. The two
+  alerts above and Velero's are silent then. Look at `flux --context admin@ai get kustomizations specpulse-hosted-data`,
+  or without the flux CLI at `kubectl --context admin@ai -n flux-system get kustomization specpulse-hosted-data`.
+- `VeleroSpecpulseDataBackupStale`: Velero has not copied the volume `data-dumps` for 36 hours.
+- With the other servers: `CNPGVolumeNearlyFull`, `PostgresMetricsMissing`, `PostgresMetricsTargetDown`.
+
+`FATAL: no database here holds the application's data`: earlier dumps hold data and the server is an empty one. Nothing
+was published or removed. Leave the dumps and the file `/dumps/.application-data` alone and restore.
+
+**One workspace only, while the dump is readable.** The dump takes every database of `specpulse_owner`. A test stops a
+second workspace in Git until a person has decided: encrypt the dump, or accept the second one readable. A database made
+by hand is not seen by that test, so make none.
+
+### The offline backup beside the data server
+
+The offline backup admits the server's instance, the holder, ended dumps and the ended pod of a staged restore
+(`sp-data-pg-restore-rN`), which stays until the pull request that ends the restore. **Its set holds nothing of this
+server.**
+That is complete while nothing uses the server. Once the workspace has moved, its `app.db` is gone from `customers`, and
+the capture refuses with `workspace-missing-at-capture`, but only after the site was stopped. So the last set comes before
+the **move**, from a checkout that knows this server, and none after it. The move's Jobs, which are not written yet, must
+refuse to start if there is no set, or if the newest is older than 24 hours before the start of the window. A dump that is
+running makes a capture refuse too: start none between 19:55 UTC and the end of that dump. A restore that is running
+does the same.
+
+### Restore a dump of the data server
+
+Always into a **new** database, never `--clean` and never into the one that the dump came from: the application would
+take the old state for the current one. `docs/runbooks/specpulse.md`, "Restore a dump into a new database", has the
+reasons, and how to find the active database and choose the dump.
+
+**In production: by pull requests, never by typed commands.** The Job is ready in
+`kubernetes/apps/specpulse-hosted/data/pg-restore-job.yaml`, and no layer applies it. It was tried on a throwaway server,
+not on the cluster.
+
+1. Stop the application by a commit ("Maintenance scale-down").
+2. In one pull request: list `pg-restore-job.yaml` in the `kustomization.yaml` beside it, and set `DUMP` to the time of a
+   complete dump. A test refuses one without the other. If the application already runs on `workspace_a_r1`, `FROM` is
+   that name, and `_r1` becomes `_r2` in the other places of the file.
+3. After the merge the operator makes the new database, and the Job checks the dump's checksums and loads it in one
+   transaction. This only reads:
+
+   ```sh
+   K get database.postgresql.cnpg.io,job
+   K logs job/sp-data-pg-restore-r1
+   ```
+
+   The last line is `LOAD_OK <time>/<from>.dump into <new>`. After any other end nothing was loaded: correct the cause in
+   Git, and the changed Job runs again. A database that is loaded already refuses a second load.
+
+   Flux waits for the Job, as for everything in the layer, but for 20 minutes only, and the Job may run for 2 hours. A
+   load that takes longer makes `specpulse-hosted-data` not Ready, with a failed health check, while the Job still
+   works. That is no failure of the restore: nothing waits for that layer, and Flux leaves the running Job as it is.
+   The layer is Ready again only when the Job has **succeeded**. A Job that ends in any other way, the limit of 2 hours
+   included, is not tried again (`backoffLimit: 0`), and the layer stays failed until the pull request that corrects
+   the restore, or the one that ends it. Judge the restore by the Job and its log, not by the layer.
+4. The load brings no rights, and the application refuses the new database until its own two steps have run as the owner
+   (`migrate` with the application's role, and the write gate's reset). **They are not written for this site yet. They
+   come with the switch, as reviewed Jobs too.**
+5. Check that the dumps' volume has room for two databases a night (step 8 in `docs/runbooks/specpulse.md`, whose
+   commands only read).
+6. By a commit, set the new name in the application's `SP_PG_TARGETS`, and start the application.
+7. In a last pull request, take the file out of `kustomization.yaml` and empty `DUMP`. The Job and the `Database` object
+   go, the database stays.
+
+**To look into a dump, or to prove it: local work.** Copy it from the holder to an owner-only directory, load it into a
+throwaway PostgreSQL 17 container without a network, and delete both afterwards. It holds the customer's data in readable
+form: never put it into a pull request, a log or an archive.
+
+If the volume of the dumps is lost, "Bring the dumps back from Velero" above has the way, with this server's names in
+place of the identity server's, the label in the `Restore` included.
 
 ## Keycloak administration
 

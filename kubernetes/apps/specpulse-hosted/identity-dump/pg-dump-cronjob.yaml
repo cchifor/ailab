@@ -14,8 +14,8 @@
 #
 # How the dumps leave the cluster: the daily and weekly Velero backups leave this namespace out, and keep doing so. A
 # schedule of its own (velero-specpulse-identity, backup/velero/helmrelease.yaml) takes the holder's pod, this claim and
-# its volume at 01:30, by the label app.kubernetes.io/name below, and nothing else. rclone-offsite (04:00) mirrors
-# Velero's bucket.
+# its volume at 01:30, by the label app.kubernetes.io/name below, and besides them only the same three of
+# ../data/pg-dump-cronjob.yaml. rclone-offsite (04:00) mirrors Velero's bucket.
 #
 # This is NOT the matched set of the offline backup (docs/runbooks/specpulse-hosted.md): it has nothing of the
 # application's volumes. That recipe knows the holder and the ended dump Jobs by name (scripts/specpulse_backup/lib.py).

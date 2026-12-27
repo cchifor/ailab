@@ -1,0 +1,26 @@
+# ailab-main-merge-rule: only the owner and the two review bots may merge into cchifor/ailab `main`, and only with green
+# tests; only the owner may push to it directly (owner decisions 2026-12-26); and only an approval of one of these three accounts
+# counts (proposed after those decisions, so the question to the owner names it). Until then every account with write access may
+# merge, with one approval and whatever the tests say, and gitea_admin may push too.
+#   scripts/gitea-owner-op.sh scripts/owner-ops/ailab-main-merge-rule.ops             # dry run
+#   scripts/gitea-owner-op.sh scripts/owner-ops/ailab-main-merge-rule.ops --execute
+# DO NOT --execute BEFORE THE OWNER'S GO, BEFORE THE TESTS OF THE APPLIER PATH AND THE START OF THE CHECKS FOR THE AUTOMATION'S
+# PULL REQUESTS ARE ON `main`, OR BEFORE THE READ-OUT: docs/runbooks/owner-credentials.md, "The merge rule of cchifor/ailab
+# main", has a command for the second (four lines, or do not run) and what the live rule must show first.
+# Run it only from a checkout of `main` that has these files: gitea-owner-merge.sh refuses a live rule that requires a
+# context required-contexts-ailab.txt lacks.
+# The three named contexts report on every pull request (no `paths:` filter; scripts/tests/test_promrule_spec.py holds
+# them to that, test_gitea_owner_op.py holds the names to the workflow files). Gitea waits without end for a named
+# context that nothing reports: its workflow or job was renamed, removed or never started. It does not wait for one
+# that a path filter left out: it posts `skipped`, which counts as passed, so a filter on one of the three would drop
+# that check without a sign. `* (pull_request)` is a pattern: every OTHER pull-request check that did report at the
+# head must be green too, and it never waits for one that did not. A status that a job posts about its own change must match
+# none of the four; the runbook section says why.
+# The PATCH names nine fields. enable_push and enable_push_whitelist go with the value they have: without them the call would
+# still answer 200 on a rule that lets every writer push, and `false` in either would also reset push_whitelist_deploy_keys.
+# approvals_whitelist_username is Gitea's name for the list, without an `s`; Gitea ignores a name it does not know.
+# Everything else is not sent and stays: teams, deploy keys, force push, the number of approvals, protected_file_patterns,
+# block_admin_merge_override. What a partial PATCH can reset is in the runbook section; the read-out after the act confirms
+# it. The inverse is ailab-main-merge-rule-rollback.ops.
+# scopes: write:repository
+PATCH /repos/cchifor/ailab/branch_protections/main ailab-main-merge-rule.json 200
