@@ -25,4 +25,4 @@ spec:
   wait: false
   # SHIPPED SUSPENDED: nothing is written to OpenBao and nothing is planned on merge. The change that unsuspends
   # it also sets the source pin (source.yaml), which can only name a commit that is already on main.
-  suspend: true
+  suspend: false

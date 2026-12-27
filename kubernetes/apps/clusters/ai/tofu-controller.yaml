@@ -24,4 +24,4 @@ spec:
   # images are pinned to registry.chifor.me only, and the zot sync entry that carries them applies only on a
   # registry restart. Unsuspend by a reviewed change, after the operator restarted zot and checked that all three
   # digests answer 200 through the mirror (runbook, steps 1 and 2).
-  suspend: true
+  suspend: false
