@@ -93,7 +93,7 @@ lease cloud-ci-11's static `.50`; the edge work moved it to `.52` and took `.51`
 | `.40` | Talos control-plane VIP (k8s API `:6443`) | — | `kubernetes/infra/variables.tf` |
 | `.41 / .42 / .43` | Talos control-plane VMs `talos-cp1/2/3` | 4001–4003 | `kubernetes/infra/variables.tf` |
 | `.44` | 🔒 **cloudlab** CI runner VM `cloud-ci-10` (cloud2, second; 2026-10-04; 12 GiB since its drained restart on 2026-12-27) — was AI LLM LXC `ai-llm-1` (5001), destroyed 2026-10-02 | 6110 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
-| `.45 / .46` | **released 2026-12-08** (ADR 0044), **reserved until 2027-01-07** — were the AI LLM LXCs `ai-llm-2/3` (5002–5003, destroyed with the retired `ai-lxc` module). Not free: a rollback rebuild needs them. They return to the pool after the window. | — | `kubernetes/infra/ai-lxc/` (removed; git history) |
+| `.45 / .46` | Dev-worker VMs `dev-worker-7` / `dev-worker-8` (2026-12-27; vmids 4207 / 4208, ai-node1 / ai-node2). Until then they were the AI LLM LXCs `ai-llm-2/3` (5002–5003), **released 2026-12-08** (ADR 0044) and reserved until 2027-01-07 for a rollback rebuild; **the owner ended that window on 2026-12-27**, and `dev-worker-8` is created only after `ci-runner-10` leaves ai-node2. Both were already in `kubernetes/edge/hostnames.yaml` `admin_sources.exclude` (`.32/28`) | 4207, 4208 | `kubernetes/infra/dev-workers/variables.tf` |
 | `.47 / .48 / .49` | Talos agent-node VMs `agent-node-1/2/3` (ADR 0019) | 4301–4303 | `kubernetes/infra/agent-nodes/variables.tf` |
 | `.50` | 🔒 **cloudlab** CI runner VM `cloud-ci-11` (cloud2, third; 2026-10-04, disk on `local-nvme`; 12 GiB since its drained restart on 2026-12-27) | 6111 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
 | `.51` | **Edge ingress VIP** — reserved 2026-10-27 for MetalLB pool `edge`, the `edge-proxy` front door for `*.chifor.me` (ADR 0040; deployed in its P2, and the gateway's WAN 443 forward points here from P3) | — | `kubernetes/apps/infrastructure/metallb-config/`, `kubernetes/edge/hostnames.yaml` |
@@ -104,16 +104,15 @@ lease cloud-ci-11's static `.50`; the edge work moved it to `.52` and took `.51`
 | `.56` | 🔒 **cloudlab** CI runner VM `cloud-ci-18` (cloud2, sixth; created **stopped** 2026-12-26, as `cloud-ci-16`; it starts once both `cloud-ci-10` and `cloud-ci-11` have shrunk to 12 GiB, which both did on 2026-12-27; ADR 0032 amendment 2026-12-26, points 2 and 4). The address is allocated: the VM's cloud-init holds it | 6118 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
 | `.57`–`.1.254` | router DHCP pool (see the warning above: it also holds unreserved non-lab devices) | — | UniFi controller (`kubernetes/edge/gateway.yaml` from P3) |
 
-**Free static space: `.53`**, the one free lab static (verified free 2026-12-25 on the UniFi controller's
-client list and by a ping and ARP check; see its row). Until then there was none since 2026-10-12
-(`.45`/`.46` were released 2026-12-08 but stay reserved until 2027-01-07, ADR 0044), when `.37`/`.39` went to the cloud1 CI runners
+**Free static space: the rows marked free above** (`.53` was verified free on 2026-12-25 on the UniFi controller's
+client list and by a ping and ARP check; see its row). Before that there was none from 2026-10-12 (`.45`/`.46`, released 2026-12-08 by ADR 0044, stayed reserved until the owner ended its rollback window on 2026-12-27, the day they went to `dev-worker-7`/`8`), when `.37`/`.39` went to the cloud1 CI runners
 `cloud-ci-14`/`15` (they had been released 2026-10-10 with the test-env pool, ADR 0037). Before
 that there was none since 2026-10-04, when the last five — `.7`, `.12`, `.13`, `.44`, `.50` — went to the
 cloudlab CI runner VMs `cloud-ci-9..13`; `.29`, `.30` and `.32`–`.35` went to cloud runners on
 2026-09-23, `.5`/`.6` on 2026-09-30, and `.38` to the cloudlab Windows VM `constantin-win-01` on
 2026-09-30. `.52` came from a pool shrink on 2026-11-08 (`relay-worker-1`), and `.53`–`.56` from another on
 2026-12-21 (`.54`–`.56` reserved for cloud2 CI runners, allocated to `cloud-ci-16/17/18` on 2026-12-26; `.53` stayed held by a home device's lease until it was
-verified free on 2026-12-25). After `.53`, the next static address needs either a release (a retired guest's row going back to free) or another deliberate shrink of the
+verified free on 2026-12-25). After the free rows, the next static address needs either a release (a retired guest's row going back to free) or another deliberate shrink of the
 router's DHCP pool — never an address from `.57`+ while the router can still lease it. A Kubernetes
 node's address also goes into `kubernetes/edge/hostnames.yaml` `trusted_sources.exclude` in the same
 change: above `.51` the edge would otherwise treat its pods as an admin source. Any other static above `.51`

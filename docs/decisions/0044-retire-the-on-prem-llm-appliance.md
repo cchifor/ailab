@@ -5,6 +5,11 @@ The owner then skipped the planned 7-day soak. The LXCs are destroyed on 2026-12
 `kubernetes/infra/ai-lxc`, and this ADR lands after that. Plan and review trail:
 `plans/2026-12-07-qwen-cloud-only-plan.md` (Part A).
 
+**Status note, 2026-12-27:** the owner ended the address part of the rollback window early. `.45` and `.46`
+went to the dev-worker VMs `dev-worker-7` / `dev-worker-8` (`docs/network-plan.md`), so a rebuild under
+"Rollback" below needs two other addresses, and step 4's router accounts would point at them. The model
+files on the QNAP are not part of this note.
+
 **Supersedes:** the serving parts of ADR 0008 (the llama.cpp/Vulkan LXC per node, `kubernetes/infra/ai-lxc/`, the
 models on NFS). ADR 0008's measurements stay as the historical record.
 
@@ -65,7 +70,8 @@ and the models NFS path.
   `local-lvm` volume and the LXC baseline. Reallocating it needs its own decision.
 - **The amdgpu page-table wedge risk is gone** (the `AILlmGpuPageTableExhausted` class of failure).
 - **`.45` and `.46` are released but stay reserved in `docs/network-plan.md` until 2027-01-07**, then return to the pool.
-  The LAN has no other free static space, so the next allocation depends on it.
+  The LAN has no other free static space, so the next allocation depends on it. (Ended early on 2026-12-27: see the
+  status note.)
 - **Platform evals** can use Claude Opus as their LLM judge: on 2026-12-07 the eval router key `key_1cb2bb744e27`
   (strive-platform-eval) gained the route `claude-sub-opus` (edited in place, token and expiry unchanged). See
   `docs/runbooks/llm-router.md`.

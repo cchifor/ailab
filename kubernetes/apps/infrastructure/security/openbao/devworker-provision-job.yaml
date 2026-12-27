@@ -78,7 +78,7 @@ data:
     # inventory_hostname, so an audit entry names the machine. Adding a worker is one word here plus
     # the mint ceremony in docs/runbooks/openbao-dev-workers.md; retiring one is the reverse: out of
     # this list, into RETIRED_SLOTS, and the same change drops it from the k8stoken-sync policy.
-    for host in dev-worker-1 dev-worker-2 dev-worker-3 dev-worker-4; do
+    for host in dev-worker-1 dev-worker-2 dev-worker-3 dev-worker-4 dev-worker-7 dev-worker-8; do
       # Read-only, scoped to this worker's own subtree plus the shared one. The metadata `list`
       # grants are what make `cred list` work; nothing here can create, update or delete, so a
       # compromised worker cannot rewrite another worker's credentials.
@@ -167,6 +167,8 @@ data:
     path "af/data/dev-workers/dev-worker-2" { capabilities = ["read", "create", "update", "patch"] }
     path "af/data/dev-workers/dev-worker-3" { capabilities = ["read", "create", "update", "patch"] }
     path "af/data/dev-workers/dev-worker-4" { capabilities = ["read", "create", "update", "patch"] }
+    path "af/data/dev-workers/dev-worker-7" { capabilities = ["read", "create", "update", "patch"] }
+    path "af/data/dev-workers/dev-worker-8" { capabilities = ["read", "create", "update", "patch"] }
     EOF
     # The kubernetes auth mount itself is created by provision-job.yaml (AF_OB_K8S_HOST, with
     # token_reviewer_jwt deliberately unset so the OpenBao SERVER pod's own SA does the TokenReview).

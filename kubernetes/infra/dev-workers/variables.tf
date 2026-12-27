@@ -264,5 +264,20 @@ variable "dev_worker_nodes" {
     # with the VM: its finding is that the ceiling was never the constraint — dw6 idled at
     # 3.7 GiB RSS — so the fleet-wide reduction it was meant to justify is decided from the
     # survivors' measured working sets, not from this POC.
+    # dev-worker-7 and dev-worker-8 (2026-12-27, owner decision: two more development workers). Slots 5
+    # and 6 stay RETIRED (devworker-provision-job.yaml RETIRED_SLOTS keeps their identities revoked, and
+    # its test pins that path), so the new slots are 7 and 8, on vmids 4207/4208. Addresses .45/.46:
+    # ADR 0044's rollback window ended on the owner's word on 2026-12-27 (docs/network-plan.md).
+    # dev-worker-8's floor is 8 GiB (dw2's), not the uniform 4: the fleet's 7-day working sets averaged 3-4 GiB
+    # and peaked at 9-12 GiB (2026-12-27), and 4/6 GiB floors are what swapped dw1 and dw4 to death.
+    # dev-worker-7 keeps the uniform 4 GiB floor (no override; owner decision 2026-12-27): ai-node1 processes
+    # data with a dead fan, and its floors would reach 112 of 125 GiB at 8 GiB; at 4 GiB they reach 108. A
+    # floor raise for it needs room on ai-node1 first.
+    # dev-worker-7 on ai-node1: its thin pool had the most room (56% used vs node2's 74%; the alert is at
+    # 85%), and dev workers fill /workspace (76-163 GB in use on dw1-dw4). dev-worker-8 on ai-node2 once
+    # ci-runner-10 (floor 10 GiB, a 320 GB disk) is retired there (owner decision 2026-12-27): apply it
+    # only after that destroy. ai-node3 gets neither (the hottest host, floors 116 of 125 GiB).
+    "dev-worker-7" = { node_name = "ai-node1", vm_id = 4207, ip = "192.168.0.45", hostname = "dev-worker-7" }
+    "dev-worker-8" = { node_name = "ai-node2", vm_id = 4208, ip = "192.168.0.46", hostname = "dev-worker-8", memory_floating_mib = 8192 }
   }
 }
