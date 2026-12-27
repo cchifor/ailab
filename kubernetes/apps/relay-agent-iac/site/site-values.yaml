@@ -95,7 +95,7 @@ data:
   # site.yaml template.root_disk_gb
   root_disk_gb: "40"
   # site.yaml test_vm.workspace_disk_gb
-  workspace_disk_gb: "40"
+  workspace_disk_gb: "20"
   # site.yaml template.protection
   protection: "true"
   # site.yaml test_vm.enabled

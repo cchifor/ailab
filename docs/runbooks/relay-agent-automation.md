@@ -508,7 +508,8 @@ file"). `kubernetes/infra/relay-agent-identity/relay-site-input.json` is the hal
 from the same functions as the configuration of the R1 gate's CLI, so the gate tests what R2 will be told. Nothing reads it
 yet.
 
-- **`site.workspace.sizeGiB` is the one size of a workspace disk.** The file has no `policy`: relay's installer writes the
+- **`site.workspace.sizeGiB` is the one size of an agent's workspace disk** (`relay.workspace_disk_gb` of `site.yaml`; the
+  test VM has a size of its own, `test_vm.workspace_disk_gb`). The file has no `policy`: relay's installer writes the
   size profile from the approval, and it refuses an input that states `policy.sizeProfiles`. `policy.maxWorkspaceGiB` no
   longer exists there.
 - **`proxmox.volumeVmids`** are the VMIDs of the holders of workspace disks, inside `vmidBand` (`agent_holders_from` of

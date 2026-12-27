@@ -9,7 +9,7 @@
 # THE SERIES OF THE FIRST TWO ALERTS IS THERE ALREADY: pve-thin-textfile (role pve_base, tag thin_textfile; job proxmox-node) exports every
 # thin volume of pve/data, so nothing has to be switched on for the store. What it reads is the store's own
 # allocation in the host's pool. That is never less than what the inner thin pool has allocated (the inner pool
-# writes every block it hands out), and the inner pool is full at about 93 % here, because its metadata and the
+# writes every block it hands out), and the inner pool is full at about 92 % here, because its metadata and the
 # image volume are in the store too. Hence 70 and 85, below the 85 and 95 of thin-pool-rules.yaml.
 #
 # THE THIRD compares the disks with the guests' files, on the host (relay-agent-host-pull, every run; it only reads). Two

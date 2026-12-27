@@ -437,11 +437,11 @@ volume of fixed size (`identity.yaml`, `storage.dedicated`):
 
 ```text
 pve/data                        the host's thin pool, unchanged
-  pve/relay-agent-store         ONE thin volume of size_gib (256 GiB): this size is the cap
+  pve/relay-agent-store         ONE thin volume of size_gib (180 GiB): this size is the cap
     /dev/mapper/relayagentstore   the same blocks as a plain device
       volume group relayagent
-        vmdisks                 thin pool, 236 GiB, blocks zeroed  -> Proxmox storage relay-agent-vm (images)
-        image                   16 GiB, ext4, /var/lib/relay-agent-image -> storage relay-agent-image (import, snippets)
+        vmdisks                 thin pool, 164 GiB, blocks zeroed  -> Proxmox storage relay-agent-vm (images)
+        image                   12 GiB, ext4, /var/lib/relay-agent-image -> storage relay-agent-image (import, snippets)
 ```
 
 - **The cap is hard.** When the store is full, the agent VMs get write errors and nobody else does.
@@ -474,6 +474,18 @@ lvs -o lv_name,lv_size,data_percent,pool_lv relayagent
 
 The size of an existing store is never changed by a run: a plan with another `size_gib` is refused by
 name. To change it, tear the store down (no guest may be left) and run `identity` again.
+
+**What fits, each disk at its full size**, into the 164 GiB for VM disks:
+
+| | Template | Test VM | Agent VM | Together |
+| --- | --- | --- | --- | --- |
+| R0 and R1: the template, the test VM and one more VM of its size (what the preflight counts) | 40 | 40 + 20 | 40 + 20 | 160 |
+| R2: the test VM is gone | 40 | | 40 + 40 | 120 |
+| An agent VM while the test VM is there | 40 | 40 + 20 | 40 + 40 | 180: too much |
+
+So the test VM goes (`test_vm.enabled: false`, applied) before the first agent VM comes. The gate of R1 makes two VMs and a
+disk of 4 GiB while the test VM is there, at full size 184 GiB together. It does not count on that: it reads the storage
+first, and refuses to begin with less than 84 GiB free.
 
 ### What relay's provider asks of the host
 

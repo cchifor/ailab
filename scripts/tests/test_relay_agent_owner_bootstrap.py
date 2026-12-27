@@ -1123,6 +1123,33 @@ class ReadBackTest(unittest.TestCase):
             answers["thinpools"][0]["used"] = used * lib.GIB
             self.assertEqual(len(lib.preflight(self.plan, state_of(answers, self.plan))), problems, used)
 
+    def test_the_committed_sizes_pass_on_a_pool_that_is_two_thirds_full(self):
+        """The one test here that takes the committed sizes: a store that a host with these readings has no room for
+        would be refused only on the host. The readings are numbers of a sample: 1754.72 GiB, 67.70 % in use."""
+        def preflight(used=67.70, **sizes):
+            spec, committed = sample_identity(), agent_pins.load_yaml(relay_agent_identity.IDENTITY)
+            spec["storage"], spec["capacity"] = committed["storage"], committed["capacity"]
+            store = spec["storage"]["dedicated"]
+            store.update(sizes)
+            raw = raw_plan(spec)
+            raw["guest"] = relay_agent_identity.guest_of(agent_pins.load_yaml(relay_agent_identity.SITE))
+            plan = lib.check_plan(raw)
+            answers = fresh_answers(plan)
+            size, source = int(1754.72 * lib.GIB), {"vg": store["source_vg"], "lv": store["source_pool"]}
+            answers["thinpools"] = [{**source, "lv_size": size, "used": int(size * used / 100),
+                                     "metadata_size": 10_000, "metadata_used": 251}]
+            answers["lvs"]["report"][0]["lv"][0].update(vg_name=source["vg"], lv_name=source["lv"], lv_size=str(size))
+            answers["pvs"]["report"][0]["pv"][0]["vg_name"] = source["vg"]
+            answers["node_status"]["memory"]["available"] = 25_635 * lib.MIB
+            return lib.preflight(plan, state_of(answers, plan))
+
+        self.assertEqual([], preflight())
+        self.assertEqual([], preflight(used=69.7))
+        for problems, said in ((preflight(used=69.8), "80 % full with the store"),
+                               (preflight(size_gib=256, image_gib=16), "82 % full with the store (256 GiB) in use; the limit is 80 %")):
+            self.assertEqual(1, len(problems), problems)
+            self.assertIn(said, problems[0])
+
     def test_the_size_of_a_guest_must_be_recorded(self):
         raw = raw_plan()
         raw["guest"]["memory_mib"] = None

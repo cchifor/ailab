@@ -49,7 +49,7 @@ tfvars file is reviewed by nobody, so there is none.
 | `vmid.template` | The build VM's VMID, which becomes the template; outside both bands | 9300 |
 | `vmid.next_id` | The datacenter `next-id` range, so that an id taken in the UI never lands in a band | 100-3999 |
 | `storage.vm_disk`, `storage.image` | The storage for VM disks, and the directory storage for the cloud image and the build seed (owner decision D23: never `local-lvm`, never `qnap-nfs`) | `relay-agent-vm`, `relay-agent-image` |
-| `storage.dedicated` | The store both are on, and its size, which is a hard cap | 256 GiB ([relay-agent-bootstrap.md](relay-agent-bootstrap.md), "The store") |
+| `storage.dedicated` | The store both are on, and its size, which is a hard cap | 180 GiB ([relay-agent-bootstrap.md](relay-agent-bootstrap.md), "The store") |
 | `capacity` | What `ai-node3` must still have free, measured by the bootstrap's preflight | one guest, 4 GiB of memory left, the host's pool at most 80 % full with the whole store in use |
 | `tokens.*.expire_days` | Each token's lifetime | 365 |
 | `host_pull.tag_pattern` | The only release tags a host accepts | `^relay-agent-host-([1-9][0-9]*)$` |

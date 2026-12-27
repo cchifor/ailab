@@ -188,6 +188,7 @@ INPUT_SHAPES = {
         r"closed|2[0-9]{3}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z"))},
     "relay": {
         "slot_width": (int, (1, 16)),
+        "workspace_disk_gb": (int, (1, 9999)),
         "agent_holders_from": (int, (100, 999999999)),
         "gate_from": (int, (100, 999999999)),
         "gate_holders_from": (int, (100, 999999999)),
@@ -665,7 +666,7 @@ def relay_bands(identity, relay, problems):
 def relay_files(root, identity, vnets, inputs, node, address, problems):
     """What relay's own programs are told of this site, from the estate's sources. {} while one of them is open."""
     row, template = (vnets.get("hosts") or {}).get(node) or {}, inputs["template"]
-    known = (*inputs["relay"].values(), *template.values(), inputs["test_vm"]["workspace_disk_gb"], row.get("vnet"), row.get("gateway"),
+    known = (*inputs["relay"].values(), *template.values(), row.get("vnet"), row.get("gateway"),
              identity["pools"].get("agent"), identity["storage"].get("vm_disk"), identity["vmid"].get("template"),
              *(identity["vmid"].get("agent_band") or {None: None}).values())
     if None in known:
@@ -695,7 +696,7 @@ def relay_files(root, identity, vnets, inputs, node, address, problems):
                 "release": {"version": 1, "kind": "vm", "minAgent": RELAY_MIN_AGENT, "sizeProfiles": [size]},
                 "egress": egress,
                 "enrolment": "delivered-secret",
-                "workspace": {"sizeGiB": inputs["test_vm"]["workspace_disk_gb"]},
+                "workspace": {"sizeGiB": inputs["relay"]["workspace_disk_gb"]},
             },
             "proxmox": relay_proxmox(root, identity, row, inputs, node, address, agents, holders),
         },

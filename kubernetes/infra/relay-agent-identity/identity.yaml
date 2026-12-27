@@ -191,10 +191,14 @@ storage:
     # Where the store is cut from: the node's existing thin pool.
     source_vg: pve
     source_pool: data
-    # THE CAP, in GiB: the fixed size of that one volume.
-    size_gib: 256
-    # Of it, for the image directory. The rest, less the pool's metadata, is the VM disk pool.
-    image_gib: 16
+    # THE CAP, in GiB: the fixed size of that one volume. Chosen from two numbers of the preflight: the source pool stays
+    # below capacity.source_pool_max_percent with all of it in use, and the template, the test VM and one more VM of its
+    # size fit into the VM disk pool at their full size (164 GiB for 160). A store is never resized
+    # (docs/runbooks/relay-agent-bootstrap.md, "The store"): a larger one is a change of its own.
+    size_gib: 180
+    # Of it, for the image directory: a cloud image (below 1 GiB) and a Relay release's disk (at most 256 MiB), each
+    # twice during a change, and the build seeds. The rest, less the pool's metadata, is the VM disk pool.
+    image_gib: 12
     # The volume group and the thin pool inside the store. The pool is also the name in the disk metrics.
     vg: relayagent
     pool: vmdisks
