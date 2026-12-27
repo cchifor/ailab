@@ -120,8 +120,8 @@ with its hash (`scripts/relay_agent_outer_filter.py`; the packet-filter rules of
 are in `ansible/roles/relay_agent_outer_filter/files/generated/rule-sets.md`, so the reviewer reads them in
 the pull request), and what follows from the pinned relay release (`scripts/relay_agent_guest_units.py`).
 
-`plan_commit` is the one value that cannot be in the commit it names. So after a merge that changes a module or
-`identity.yaml` the second job of that workflow, `relay-agent-site-values`, opens **one** pull request that moves it, from the
+`plan_commit` is the one value that cannot be in the commit it names. So after a merge that changes a module,
+`identity.yaml` or the image inputs the second job of that workflow, `relay-agent-site-values`, opens **one** pull request that moves it, from the
 branch `relay-agent/site-values`. It carries the label `no-automerge`, which the review bots never merge, and the operator merges it
 with the label on. When the forge refuses a step that is needed to bring it up to date, any but the status of the commit, the job closes
 the pull request and ends red; a rerun of that job opens it again.
@@ -630,10 +630,14 @@ After each merge that moves the plan commit, the automation offers `relay-agent/
 **R0 and R1 are one run.** The approvals of the network, the template and the pool stand until it is over, and one merge clears all three. An approval that stands longer than six hours would also approve a drift plan, so the clearing does not wait for anything else.
 
 **The relay release may merge by itself, before step 7,** when step 11 is done and every unit that step 13 switches on is still off. It merges
-alone, after every open correction of this work, and when the runs on `main` of the last of them have ended. When the hub rolls with it, the
-operator gives notice ten minutes before, does not roll it while SpecPulse rolls, and has a backup or says "no backup". Step 7 then opens
-only after the operator has looked at the new hub: the pod, the digest of its image, the schema, `/health` and the connectors. What is late
-holds up the next: the release waits for the corrections, and step 7 for the release.
+alone, after every open correction of this work, and when the runs on `main` of the last of them have ended. What is late holds up the next:
+the release waits for the corrections, and step 7 for the release.
+
+This merge says what the agent VMs are built from. It changes the image inputs and the pin of the parity probe in
+`kubernetes/apps/relay-agent-jobs/probe-config.yaml`, and no unit that is on by then reads either of them. **It does not roll the hub:** the
+hub's release is a pin of its own, in `kubernetes/apps/apps/relay/relay.yaml`. Only when that pin moves too, with this merge or before it, the
+operator gives notice ten minutes before the hub rolls, does not roll it while SpecPulse rolls, and has a backup or says "no backup"; and
+step 7 waits until the operator has looked at the new hub: the pod, the digest of its image, the schema, `/health` and the connectors.
 
 | Step | What | Acts | What waits for it |
 | --- | --- | --- | --- |
