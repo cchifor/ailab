@@ -4,7 +4,7 @@ Decision and limits: [ADR 0052](../decisions/0052-in-cluster-pull-applier.md). `
 
 | Piece | Where |
 |---|---|
-| Controller (ns `tofu-controller`), both namespaces, Roles, admission rule, network policies | `kubernetes/apps/tofu-controller/`, Flux unit `tofu-controller` |
+| Controller (ns `tofu-controller`), both namespaces, Roles, two admission rules, network policies | `kubernetes/apps/tofu-controller/`, Flux unit `tofu-controller` |
 | No-op proof | `kubernetes/apps/tofu-controller-proof/`, Flux unit `tofu-controller-proof` |
 | Proof module | `kubernetes/infra/tofu-controller-proof/` |
 | Terraform object, source, runner pods | ns `tofu-controller-proof`, the one namespace the controller watches |
@@ -30,16 +30,17 @@ Record the output of steps 2, 4 and 6 in the pull request of step 7. Put the `no
 of steps 3 and 5 when opening them: the review bots merge a clean, green one by themselves, and these two are a
 person's decision.
 
-**Preconditions of steps 3 and 5** (ADR 0052, conditions 6, 7 and 10). The first two are not met yet. While one is open, stop after
-step 2. Green tests do not replace them:
+**Preconditions of steps 3 and 5** (ADR 0052, conditions 6, 7 and 10). While one is open, stop after step 2. Green tests do not
+replace them, and the first is in another repository: read it there before each of the two merges.
 
 - **Owner approval, an act of the owner:** the six entries of condition 6 are in `policy.json` on `main` of
   `chifor/reviewer-coord` for `cchifor/ailab`, with the `epoch` unchanged, and both readers report the new digest
   (`dev-workers.md`, "Protected files and the reviewer policy"). The role variable in this repository (#2711) does not
   count: the packaged reviewers do not read it. Until then a bot can merge the unsuspend, the pin or the approval, and the
   label alone fails open.
-- **The admission rule on Terraform objects** (condition 7) is on `main`, in the controller unit. Flux applies that unit and
-  waits for it before the proof unit.
+- **The admission rule on Terraform objects** (condition 7) is on `main`, in the controller unit
+  (`kubernetes/apps/tofu-controller/approval.yaml`, the change of step 3 brings it). Flux applies that unit and waits for it
+  before the proof unit.
 - **The provision script has passed against a real OpenBao:** a test on `main` runs it under the Job's image against a
   `bao server -dev` (`scripts/tests/test-openbao-relay-agent-iac-provision.sh`, a step of `manifests.yaml`). Step 3 is its first run with the breakglass root token, and it generates a passphrase that nothing
   can replace. Step 5 changes the script.
@@ -104,11 +105,18 @@ $K auth can-i patch terraforms.infra.contrib.fluxcd.io -n tofu-controller-proof 
 $K auth can-i update secret/tofu-controller-state-encryption -n tofu-controller-proof --as=$R
 ```
 
-And the admission rule. This must be refused with "No ServiceAccount token Secrets"; with `--dry-run=server` nothing is
-created either way:
+And the two admission rules, with your own login. That a Flux unit is Ready says that the rules are stored, and only this says that
+they refuse. With `--dry-run=server` nothing is written either way. The first three commands try to approve the waiting plan by
+hand, to apply it without an approval, and to make a second object. Each must be refused with "Only Flux creates a Terraform
+object here or changes its spec". While one of them is not, stop: step 5 waits for these three refusals. The last command must be
+refused with "No ServiceAccount token Secrets".
 
 ```bash
-$K -n tofu-controller-proof create --dry-run=server -f - <<'EOF'
+W="$K -n tofu-controller-proof"; PLAN=$($W get terraform noop-proof -o jsonpath='{.status.plan.pending}'); echo "waiting: ${PLAN:?}"
+$W patch terraform noop-proof --dry-run=server --type merge -p "{\"spec\":{\"approvePlan\":\"$PLAN\"}}"
+$W patch terraform noop-proof --dry-run=server --type merge -p '{"spec":{"force":true}}'
+$W get terraform noop-proof -o json | jq '{apiVersion, kind, metadata: {name: "second"}, spec}' | $W create --dry-run=server -f -
+$W create --dry-run=server -f - <<'EOF'
 apiVersion: v1
 kind: Secret
 metadata: { name: probe, annotations: { kubernetes.io/service-account.name: tf-runner } }
@@ -116,7 +124,7 @@ type: kubernetes.io/service-account-token
 EOF
 ```
 
-**5. Approve (a reviewed pull request, once all three preconditions hold).** In one change:
+**5. Approve (a reviewed pull request, once all three preconditions hold and step 4 has shown its refusals).** In one change:
 
 - `approvePlan` in `tofu-controller-proof/terraform.yaml`: exactly that id;
 - `MAY_GENERATE=no` in `tofu-controller-proof/openbao-provision-job.yaml`. It stays `no` from here on: a state that
@@ -136,6 +144,7 @@ reason `TerraformPlannedNoChanges`: that is the no-op plan. The later hourly che
 |---|---|
 | `Ready=Unknown`, `TerraformPlannedWithChanges` | Normal: it waits for step 5 |
 | `forbidden` in the controller's log | A verb is missing from `rbac.yaml`. Nothing was applied. Add that verb; never turn the chart's RBAC on |
+| "ValidatingAdmissionPolicy 'tofu-controller-proof-approval' ... denied request" | Only Flux writes the spec, and not every value: the message says which rule. Change it by a reviewed commit. By hand only the stops below |
 | Timeout fetching the artifact | The `allow-tofu-controller-artifacts` policy in `flux-system` |
 | No runner pod, Secret not found | External Secrets has not delivered the passphrase: check the provision Job, then the ExternalSecret |
 | GitRepository not Ready | The pin is unset, or not a commit of `main` |
@@ -151,6 +160,10 @@ reason `TerraformPlannedNoChanges`: that is the no-op plan. The later hourly che
    (`tofu-controller-proof/terraform.yaml`). The controller then neither plans nor applies it, whatever its replicas and
    whatever `approvePlan` says. Once Flux has applied that, scale back to 1. The same field set by hand does not last
    either: Flux puts it back within ten minutes.
+
+**An approval is cleared by a commit only:** the API server refuses every other change of the spec. By hand there are three stops:
+scaling to 0, `suspend: true` (until Flux puts it back), and deleting the object. Flux makes a deleted object again, but not while
+an approval stands on `main`: no object is made with an approval in it.
 
 `suspend: true` on the two **Flux units** is not a stop. It only keeps Flux from applying their manifests; the controller
 runs on and plans every hour.

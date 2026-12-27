@@ -6,5 +6,6 @@ resources:
   - namespace.yaml
   - rbac.yaml
   - admission.yaml
+  - approval.yaml
   - networkpolicy.yaml
   - helmrelease.yaml

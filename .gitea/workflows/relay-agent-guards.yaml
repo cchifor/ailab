@@ -13,6 +13,8 @@ name: relay-agent-guards
 on:
   pull_request:
     paths:
+      - "kubernetes/apps/tofu-controller/**" # approval.yaml, and the object that it judges
+      - "kubernetes/apps/tofu-controller-proof/terraform.yaml"
       - "kubernetes/apps/relay-agent-guards/**"
       - "kubernetes/apps/relay-agent-iac/**"
       - "kubernetes/apps/relay-agent-jobs/**"
@@ -32,6 +34,8 @@ on:
   push:
     branches: [main]
     paths:
+      - "kubernetes/apps/tofu-controller/**" # approval.yaml, and the object that it judges
+      - "kubernetes/apps/tofu-controller-proof/terraform.yaml"
       - "kubernetes/apps/relay-agent-guards/**"
       - "kubernetes/apps/relay-agent-iac/**"
       - "kubernetes/apps/relay-agent-jobs/**"
