@@ -18,6 +18,7 @@ Run: python -m unittest scripts.tests.test_relay_agent_guards
 """
 import base64
 import functools
+import os
 import posixpath
 import re
 import subprocess
@@ -32,8 +33,12 @@ import yaml
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "scripts"))
 sys.path.insert(0, str(REPO / "scripts/tests"))
+import relay_agent_approval as approval  # noqa: E402
+import relay_agent_built as build  # noqa: E402
+import relay_agent_final_cut as final_cut  # noqa: E402
 import relay_agent_forge_key as sample  # noqa: E402
 import relay_agent_guards as guards  # noqa: E402
+import relay_agent_merge_rule as gate  # noqa: E402
 import relay_agent_source as source  # noqa: E402
 
 CLUSTER = "kubernetes/apps/clusters/ai/"
@@ -98,6 +103,52 @@ class Guards(unittest.TestCase):
         self.assertEqual(sorted(self.bindings, key=str), sorted(
             ({"policyName": f"relay-agent-guard-{name}", "validationActions": ["Deny"]} for name in self.policies), key=str))
 
+    def test_every_namespace_of_the_trees_is_guarded(self):
+        made = {doc["metadata"]["name"] for _, doc in tree_objects() if doc["kind"] == "Namespace"}
+        self.assertEqual(made, set(guards.NAMESPACES))
+        for name in NAMESPACED:
+            self.assertEqual(self.policies[name]["matchConstraints"]["namespaceSelector"], {"matchExpressions": [
+                {"key": "kubernetes.io/metadata.name", "operator": "In", "values": list(guards.NAMESPACES)}]}, name)
+        self.assertLessEqual(made, self.words(self.variable("objects", "inside")))
+        self.assertLessEqual(made, self.words(self.policies["stores"]["validations"][0]["expression"]))
+
+    def test_every_unit_of_the_trees_is_known_and_no_other(self):
+        writers = set(units()) - {FIRST, BRINGS_SOURCE}
+        labels = {"kustomize.toolkit.fluxcd.io/name", "kustomize.toolkit.fluxcd.io/namespace", "flux-system"}
+        for policy in ("workloads", "objects"):
+            self.assertEqual(self.words(self.variable(policy, "ours")), writers | labels, policy)
+        # The first applier and its proof have their own namespaces, and only a commit resumes them (ADR 0052, condition 6).
+        applier = {"tofu-controller", "tofu-controller-proof"}
+        self.assertEqual(self.words(self.variable("units", "ours")), writers | applier | {FIRST, BRINGS_SOURCE, "flux-system"})
+        self.assertEqual({spec["metadata"]["name"] for spec in units().values()}, writers | {FIRST, BRINGS_SOURCE})
+        # What comes before the verified source reads its own tree of `flux-system`, in fields that rewrite nothing.
+        plain = self.words(self.variable("units", "plain"))
+        for name in (*applier, BRINGS_SOURCE):
+            unit = yaml.safe_load(read(f"{CLUSTER}{name}.yaml"))
+            self.assertEqual(unit["metadata"], {"name": name, "namespace": "flux-system"})
+            self.assertEqual(unit["spec"]["sourceRef"], {"kind": "GitRepository", "name": "flux-system"}, name)
+            self.assertEqual(unit["spec"]["path"], f"./kubernetes/apps/{name}")
+            self.assertLessEqual(set(unit["spec"]), plain, name)
+
+    def test_the_known_workloads_are_the_manifests_own(self):
+        self.assertEqual(guards.text(read), read(guards.GUARDS), "run `python3 scripts/relay_agent_site.py render`")
+        names, known = guards.table(read)
+        self.assertEqual(self.words(self.variable("workloads", "names")), {*names, *(n for v in names.values() for n in v)})
+        running = {(doc["metadata"]["namespace"], doc["metadata"]["name"]) for _, doc in tree_objects()
+                   if doc["kind"] in ("CronJob", "Job", "Deployment", "StatefulSet", "DaemonSet", "Pod")
+                   and doc["metadata"]["namespace"] != "openbao" and doc["metadata"]["name"] != guards.GATE_JOB}
+        self.assertLessEqual(running, {(ns, name) for ns, listed in names.items() for name in listed})
+        images = {image for accounts in known.values() for listed in accounts.values() for image in listed}
+        loose = {i for i in images if not re.search(r"@sha256:[0-9a-f]{64}$", i)}
+        self.assertLessEqual(loose, {"registry.invalid/relay-vm-provider-cli:unset"}, "an image without a digest")
+
+    def test_the_accounts_that_may_get_a_token_are_the_credential_stores_own(self):
+        stores = {f"{doc['metadata']['namespace']}/{doc['spec']['provider']['vault']['auth']['kubernetes']['serviceAccountRef']['name']}"
+                  for _, doc in tree_objects() if doc["kind"] == "SecretStore"}
+        rule = self.policies["tokens"]["validations"][0]["expression"]
+        self.assertEqual({w for w in self.words(rule) if re.match(r"relay-agent-.*/", w)}, stores)
+        self.assertEqual(len(stores), 3)
+
     def test_no_store_of_the_cluster_reads_openbao_and_none_exists(self):
         """Who reads OpenBao has a SecretStore in its own namespace, so the rule needs no list of the ones that may not."""
         rules = [v["expression"] for v in self.policies["stores"]["validations"]]
@@ -160,6 +211,55 @@ class Guards(unittest.TestCase):
         files = {*ROOTS.values(), *carriers, CLUSTER + "a-new-unit.yaml", CLUSTER + "flux-system/gotk-components.yaml",
                  *(path.relative_to(REPO).as_posix() for path in (REPO / release).rglob("*") if path.is_file())}
         self.assertEqual(open_to_others(files), [])
+
+    def test_who_elsewhere_reads_openbao_is_judged_by_our_names(self):
+        rule = self.policies["readers"]
+        self.assertEqual(rule["matchConstraints"]["namespaceSelector"], {"matchExpressions": [
+            {"key": "kubernetes.io/metadata.name", "operator": "NotIn", "values": list(guards.NAMESPACES)}]})
+        refused = self.words(rule["validations"][0]["expression"]) - {"relay-"}  # it only spares the search in most objects
+        keys = {entry["remoteRef"]["key"].split("/")[0] for _, doc in tree_objects() if doc["kind"] == "ExternalSecret"
+                for entry in doc["spec"]["data"]}
+        self.assertEqual(keys, {"relay-agent-iac", "relay-agent-vm"})
+        for name in (*guards.NAMESPACES, *keys, "openbao-breakglass-token"):
+            self.assertTrue(any(word in name for word in refused), name)
+            self.assertTrue(name.startswith(("relay-", "openbao-")), name)
+        # A Secret can be asked for without its name: by a store that reads the namespace, by a pattern, or by labels.
+        others = " ".join(v["expression"] for v in rule["validations"][2:])
+        self.assertIn("object.spec.provider.kubernetes.remoteNamespace != 'openbao'", others)
+        self.assertIn("!object.spec.dataFrom.exists(d, has(d.find))", others)
+        self.assertIn("!has(object.spec.selector.secret.selector)", others)
+
+    def test_the_two_accounts_of_the_bootstrap_are_alone_and_no_pods(self):
+        # What the rule admits is asked of a real API server (scripts/relay_agent_guards_measure.py). Here: its names are the
+        # objects' own, the namespace holds nothing else, and the audience is the one that OpenBao's role asks for.
+        there = {(doc["kind"], doc["metadata"]["name"]) for _, doc in tree_objects() if doc["metadata"].get("namespace") == "relay-agent-bootstrap"}
+        names = {"relay-agent-iac-bootstrap", "relay-agent-release-key-read"}
+        self.assertEqual(there, {("ServiceAccount", name) for name in names})
+        rule = self.policies["tokens"]["validations"][0]["expression"]
+        self.assertLessEqual(names, self.words(rule))
+        self.assertIn("object.spec.audiences == ['relay-agent-bootstrap']", rule)
+        self.assertIn("\n    LOGIN_AUDIENCE=relay-agent-bootstrap ", read("kubernetes/apps/relay-agent-iac/openbao-provision-job.yaml"))
+        self.assertIn("expirationSeconds <= 600", rule)
+        self.assertIn('("admin", ["system:masters", "system:authenticated"])', read("scripts/tests/test_talos_apiserver_audit_policy.py"))
+        self.assertIn("request.userInfo.username == 'admin'", rule)
+        listed, known = guards.table(read)
+        self.assertEqual((listed["relay-agent-bootstrap"], known["relay-agent-bootstrap"]), ([], {}), "no workload is known there")
+
+    def test_every_kind_of_the_trees_that_lends_a_right_is_matched(self):
+        matched = {(group, resource) for name in ("workloads", "objects")
+                   for rule in self.policies[name]["matchConstraints"]["resourceRules"]
+                   for group in rule["apiGroups"] for resource in rule["resources"]}
+        for rule in (r for p in self.policies.values() for r in p["matchConstraints"]["resourceRules"]):
+            self.assertIn(sorted(rule["operations"]), (["CREATE", "UPDATE"], ["CONNECT"], ["CREATE"]))
+        # A kind that is not matched is a decision: a Namespace is no object of a namespace, and a Certificate only makes
+        # cert-manager write the report's own certificate.
+        for _, doc in tree_objects():
+            if doc["metadata"].get("namespace") not in guards.NAMESPACES or doc["kind"] == "Certificate":
+                continue
+            group = doc["apiVersion"].rpartition("/")[0]
+            plural = doc["kind"].lower()[:-1] + "ies" if doc["kind"].endswith("y") else doc["kind"].lower() + "s"
+            self.assertTrue({(group, plural), (group, "*")} & matched, f"{doc['kind']} of {group or 'core'} is not guarded")
+
 
 class Admission(unittest.TestCase):
     """Every admission object of this work: the guards, and the rules that the trees bring."""
@@ -266,6 +366,18 @@ class Source(unittest.TestCase):
         self.assertEqual({p.name for p in (REPO / SOURCE_TREE).iterdir()}, {"source.yaml", "kustomization.yaml", "forge.asc"})
         source.pinned(read(source.KEY))  # no key yet, or exactly one
 
+    def test_every_other_unit_reads_that_source_and_rewrites_nothing_of_it(self):
+        found = {name: unit["spec"] for name, unit in units().items()}
+        self.assertEqual(found.pop(BRINGS_SOURCE)["sourceRef"], {"kind": "GitRepository", "name": "flux-system"})
+        self.assertGreater(len(found), 6)
+        for name, spec in found.items():
+            self.assertEqual(spec["sourceRef"], VERIFIED, f"{name} would take a commit that nobody signed")
+        rule, = [v["expression"] for d in yaml.safe_load_all(read(guards.GUARDS)) if d["kind"] == "ValidatingAdmissionPolicy"
+                 for v in d["spec"].get("variables", []) if v["name"] == "plain"]
+        self.assertLessEqual({key for spec in found.values() for key in spec}, Guards.words(rule))
+        self.assertFalse({"patches", "postBuild", "components", "images", "targetNamespace", "commonMetadata", "kubeConfig",
+                          "serviceAccountName", "namePrefix", "nameSuffix", "decryption"} & Guards.words(rule))
+
     def test_the_guard_holds_the_source_to_what_is_committed(self):
         texts = " ".join(v["expression"] for v in self.policy["validations"])
         for value in (self.object["spec"]["url"], "main", "HEAD", "relay-agent-forge-key", "forge.asc"):
@@ -344,8 +456,8 @@ TOKEN = "kubernetes.io/service-account"
 WHO = {"roleRef", "subjects", "serviceAccountName", "serviceAccount"}
 #: The one file that may: it takes accounts out of a binding of Flux. test_tofu_controller.py holds each of its patches to the
 #: letter, and BuiltElsewhere asks what comes out.
-FLUX_PATCHES = CLUSTER + "flux-system/kustomization.yaml"
-FLUX_COMPONENTS = CLUSTER + "flux-system/gotk-components.yaml"
+FLUX_PATCHES = build.FLUX_SYSTEM + "/kustomization.yaml"
+FLUX_COMPONENTS = build.FLUX_SYSTEM + "/gotk-components.yaml"
 
 
 @functools.cache
@@ -378,7 +490,7 @@ def walk(value):
     elif isinstance(value, list):
         for inner in value:
             yield from walk(inner)
-    elif isinstance(value, str) and re.search(r"apiVersion|[\r\n\x85\u2028\u2029{\[]", value):
+    elif isinstance(value, str) and re.search("apiVersion|" + build.STRUCTURE, value):
         try:
             for inner in yaml.load_all(value, Text):
                 if isinstance(inner, (dict, list)):
@@ -614,6 +726,266 @@ class Elsewhere(unittest.TestCase):
                 ("another store of the same kind", "x.yaml", "apiVersion: external-secrets.io/v1\nkind: SecretStore\nmetadata: {name: external-secrets, namespace: y}\n")):
             with self.subTest(title):
                 self.assertEqual(problems(name, raw), [])
+
+
+class BuiltElsewhere(unittest.TestCase):
+    """The same questions to every object as kustomize builds it for Flux (scripts/relay_agent_built.py)."""
+
+    #: Present on main, goes with its file: {file: (account, binding, binding)}, one for each of the two questions below.
+    STILL_THERE = {gate.DSH: ("ServiceAccount dsh/dsh-k8s-admin ", "dsh-k8s-admin", "dsh-k8s-admin"),
+                   "kubernetes/apps/apps/headlamp/rbac-flux.yaml": (
+                       "ServiceAccount headlamp/headlamp ", "headlamp-flux-safeops", "headlamp-readonly")}
+
+    @classmethod
+    def still_there(cls):
+        return [said for rel, said in cls.STILL_THERE.items() if (REPO / rel).is_file()
+                and (rel != gate.DSH or gate.dsh_rights(read(rel)))]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.all = build.objects()
+        # Who is let through is a file. An object of the build is that file's as long as it is what the file says, and one of
+        # Flux's own by its kind and name: Flux's directory patches two of them.
+        files = {rel: build.documents(read(rel)) for rel in (*BREAKGLASS, *ROOTS.values())}
+        of_flux = {(doc["kind"], doc["metadata"].get("namespace"), doc["metadata"]["name"]) for doc in build.documents(read(FLUX_COMPONENTS))}
+
+        def origin(where, doc):
+            if where == build.FLUX_SYSTEM and (doc["kind"], doc["metadata"].get("namespace"), doc["metadata"]["name"]) in of_flux:
+                return FLUX_COMPONENTS
+            return next((rel for rel, docs in files.items() if doc in docs), where)
+
+        cls.elsewhere = [(origin(where, doc), doc) for where, doc in cls.all
+                         if not (where + "/").startswith(OWN) and not re.fullmatch(re.escape(CLUSTER) + r"relay-agent-[a-z-]+\.yaml", where)]
+
+    def test_no_object_that_flux_applies_reaches_into_these_namespaces(self):
+        self.assertGreater(len(self.elsewhere), 600)
+        self.assertEqual([p for name, doc in self.elsewhere for p in judged(name, list(walk(doc)), {doc["kind"]})], [])
+
+    def test_what_everything_comes_through_is_built_once_and_as_its_file_says(self):
+        for (kind, name), rel in ROOTS.items():
+            wanted = [doc for doc in build.documents(read(rel)) if (doc["kind"], doc["metadata"]["name"]) == (kind, name)]
+            self.assertEqual(len(wanted), 1)
+            self.assertEqual([doc for _, doc in self.all if (doc["kind"], doc["metadata"]["name"]) == (kind, name)], wanted, rel)
+
+    def test_the_forge_is_built_once_and_as_its_files_say(self):
+        """What the forge signs, and with which key. Only the owner approves the files that say it, so nothing that is built may say it
+        otherwise, or a second time. The release is the document of gitea.yaml, whatever kustomization it goes through. The objects of
+        merge-key/ are those of their file, with the namespace and the name of the script that the kustomization there gives them."""
+        apps, key = "kubernetes/apps/apps", "kubernetes/apps/apps/gitea/merge-key"
+        script, = [doc["metadata"]["name"] for where, doc in self.all if where == key and doc["kind"] == "ConfigMap"]
+        text = read(key + "/merge-key.yaml")
+        self.assertEqual(text.count("gitea-merge-key-script"), 1)
+        ours = [*build.documents(text.replace("gitea-merge-key-script", script)), {
+            "apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": script}, "data": {"make-key.sh": read(key + "/make-key.sh")}}]
+        wanted = [(apps, doc) for doc in build.documents(read(apps + "/gitea/gitea.yaml"))]
+        self.assertEqual([doc["kind"] for _, doc in wanted], ["HelmRepository", "HelmRelease"])
+        release = wanted[1][1]
+        wanted += [(key, {**doc, "metadata": {**doc["metadata"], "namespace": "gitea"}}) for doc in ours]
+
+        def named(doc):
+            return f"{doc['kind']} {doc['metadata'].get('namespace', '-')}/{doc['metadata']['name']}"
+
+        def installs(release):
+            spec = release.get("spec") or {}
+            return "gitea" in (release["metadata"].get("namespace"), spec.get("targetNamespace"),
+                               ((spec.get("chart") or {}).get("spec") or {}).get("chart"))
+
+        def otherwise(everything):
+            names = {named(doc) for _, doc in wanted}
+            found = [(where, doc) for where, doc in everything if where == key or named(doc) in names
+                     or any(map(installs, build.embedded(doc, ("HelmRelease",))))]
+            return [f"{where} builds {named(doc)}, which is not what the forge's files say" for where, doc in found if (where, doc) not in wanted] + [
+                f"{where} builds {named(doc)} as its file says it {found.count((where, doc))} times" for where, doc in wanted
+                if found.count((where, doc)) != 1]
+        self.assertEqual(otherwise(self.all), [])
+
+        without = [(where, doc) for where, doc in self.all if doc != release]
+        patched = {**release, "spec": {**release["spec"], "values": {**release["spec"]["values"], "one more": "value"}}}
+        other, not_ours = {"kind": "HelmRelease", "metadata": {"name": "x", "namespace": "y"}}, "which is not what the forge's files say"
+        gone = f"{apps} builds HelmRelease gitea/gitea as its file says it 0 times"
+        for title, everything, said in (
+                ("no release", without, [gone]),
+                ("a patched value", [*without, (apps, patched)], [f"{apps} builds HelmRelease gitea/gitea, {not_ours}", gone]),
+                ("the release from another tree", [*without, ("a", release)], [f"a builds HelmRelease gitea/gitea, {not_ours}", gone]),
+                ("the release twice", [*self.all, (apps, release)], [gone.replace("0", "2")]),
+                ("another one into its namespace", [*self.all, ("a", {**other, "spec": {"targetNamespace": "gitea"}})],
+                 [f"a builds HelmRelease y/x, {not_ours}"]),
+                ("another one of its chart, inside an object", [*self.all, ("a", {"kind": "X", "metadata": {"name": "x"}, "spec": [
+                    {**other, "spec": {"chart": {"spec": {"chart": "gitea"}}}}]})], [f"a builds X -/x, {not_ours}"]),
+                ("another Secret of the key", [*self.all, ("a", {"kind": "Secret", "metadata": {"name": "gitea-merge-key", "namespace": "gitea"}})],
+                 [f"a builds Secret gitea/gitea-merge-key, {not_ours}"]),
+                ("one more object beside the key", [*self.all, (key, {"kind": "Role", "metadata": {"name": "x"}})],
+                 [f"{key} builds Role -/x, {not_ours}"])):
+            with self.subTest(title):
+                self.assertEqual(otherwise(everything), said)
+
+    def test_the_tools_render_the_applier_as_kustomize_builds_it(self):
+        """An approval names the hash of what scripts/relay_agent_approval.py renders, and Flux applies what kustomize builds. A folded
+        text with a line that is indented deeper is one that the two write differently."""
+        def by_name(doc):
+            return doc["kind"], doc["metadata"].get("namespace", ""), doc["metadata"]["name"]
+        image = None if os.environ.get(build.BUILT) is None else build.pinned_image()  # the choice of build.built
+        for unit in ("", "/sdn", "/vm", "/teardown/sdn", "/teardown/vm"):
+            path = "kubernetes/apps/relay-agent-iac" + unit
+            with self.subTest(path):
+                built = sorted(build.documents(build.kustomize(path, REPO, image)), key=by_name)
+                self.assertTrue(built)
+                self.assertEqual(built, sorted(approval.built(REPO / path), key=by_name))
+
+    def test_the_hub_gets_the_reviewed_vm_sites_from_one_tree(self):
+        """scripts/relay_agent_pairing.py builds the hub's tree and no other. A second unit with a ConfigMap of that name would write it in
+        turn with the first one."""
+        import relay_agent_pairing as pairing
+
+        def given(objects):
+            return [(where, {key: o[key] for key in ("data", "binaryData") if o.get(key)}) for where, doc in objects
+                    for o in build.embedded(doc, ("ConfigMap",))
+                    if (o["metadata"].get("name"), o["metadata"].get("namespace")) == ("relay-vm-site-approvals", "relay")]
+        reviewed = (pairing.HUB_BUILT, {"data": {"approvals.json": read(pairing.APPROVALS)}})
+        found = given(self.all)
+        self.assertEqual(found, [reviewed] if pairing.switched_on(REPO) else [])
+        second = {"kind": "ConfigMap", "metadata": {"name": "relay-vm-site-approvals", "namespace": "relay"}, "data": {"approvals.json": "{}"}}
+        for doc in (second, {"kind": "HelmRelease", "spec": {"values": {"extraObjects": [second]}}}):
+            self.assertEqual(given([*self.all, ("another/unit", doc)]), [*found, ("another/unit", {"data": {"approvals.json": "{}"}})])
+
+    def test_nobody_new_is_an_administrator(self):
+        """By the rules of a role and not by its name: scripts/relay_agent_final_cut.py asks the same of the live cluster."""
+        kinds = {f"{kind.lower()}s": kind for kind in ("Role", "ClusterRole", "RoleBinding", "ClusterRoleBinding")}
+        found = {kind: [o for _, doc in self.all for o in build.embedded(doc, (kind,))] for kind in kinds.values()}
+        self.assertGreater(min(map(len, found.values())), 10, "the build was not read")
+        said = final_cut.administrators(lambda resource: found[kinds[resource.partition(".")[0]]], say=lambda line: None)
+        known = [[line for line in said if line.startswith(account) and f" -/{binding}:" in line] for account, binding, _ in self.still_there()]
+        self.assertEqual([len(lines) for lines in known], [1] * len(known), said)
+        self.assertEqual([line for line in said if [line] not in known], [])
+
+    def test_nobody_new_reads_every_secret(self):
+        """Neither in the whole cluster nor in the namespace of OpenBao. test_headlamp_rights.py asks the same of the files."""
+        def every(*kinds):
+            return [o for _, doc in self.all for o in build.embedded(doc, kinds)]
+        roles, bindings = every("ClusterRole"), every("ClusterRoleBinding", "RoleBinding")
+        known = {("-", name) for name in ("cluster-reconciler-flux-system", "crd-controller-flux-system", *(name for _, _, name in self.still_there()))}
+        self.assertEqual(readers_of_secrets(roles, bindings), known)  # each of these too, or nothing was built, or its line here is old
+
+    def test_the_question_who_reads_secrets_can_fail(self):
+        """A role by its rules, by a label that joins it to a built-in one, and one that no manifest here defines: a chart brings
+        that, or Kubernetes itself, and nobody here reads its rules."""
+        def role(name, resources, verbs=("get",), labels=None):
+            return {"kind": "ClusterRole", "metadata": {"name": name, "labels": labels or {}}, "rules": [
+                {"apiGroups": [""], "resources": [resources], "verbs": list(verbs)}]}
+
+        def binding(name, to, namespace=None):
+            return {"kind": "RoleBinding" if namespace else "ClusterRoleBinding", "roleRef": {"kind": "ClusterRole", "name": to},
+                    "metadata": {"name": "b", **({"namespace": namespace} if namespace else {})}}
+        plain, secret = role("plain", "pods"), role("secret", "secrets")
+        joins = role("joins", "secrets", labels={"rbac.authorization.k8s.io/aggregate-to-view": "true"})
+        for title, roles, to, namespace, hit in (
+                ("no Secret", [plain], "plain", None, False), ("every Secret", [secret], "secret", None, True),
+                ("a role of a chart", [plain], "external-secrets-controller", None, True),
+                ("a role of Kubernetes", [plain], "system:controller:clusterrole-aggregation-controller", None, True),
+                ("`view`, which reads no Secret", [plain], "view", None, False), ("`view`, that another role joins", [joins], "view", None, True),
+                ("the review of tokens", [plain], "system:auth-delegator", None, False), ("in OpenBao's namespace", [secret], "secret", "openbao", True),
+                ("a role of a chart in that namespace", [plain], "x", "openbao", True), ("in another namespace", [secret], "secret", "y", False)):
+            with self.subTest(title):
+                self.assertEqual(bool(readers_of_secrets(roles, [binding("b", to, namespace)])), hit)
+
+
+class BuiltInCi(unittest.TestCase):
+    def test_a_required_check_asks_the_build_and_skips_nothing(self):
+        steps = yaml.safe_load(read(".gitea/workflows/manifests.yaml"))["jobs"]["manifests"]["steps"]
+        at, = (n for n, step in enumerate(steps) if "bash scripts/manifest-lint.sh" in step.get("run", ""))
+        self.assertEqual({k: v for k, v in steps[at + 1].items() if k != "name"}, {  # no `if`, no `|| true`
+            "shell": "bash", "env": {build.BUILT: "out"}, "run": (
+                "set -euo pipefail\npython3 -B -m unittest -v scripts.tests.test_relay_agent_guards.BuiltElsewhere\n")})
+
+    def test_a_build_that_is_not_whole_is_an_error(self):
+        """What manifest-lint wrote, and Flux's own directory beside it, which is not in that: with the image that it pins, also where
+        the runner has a kustomize of its own."""
+        def docker(command, **_):
+            self.assertEqual((command[:2], command[-3:]), (["docker", "run"], [build.pinned_image(), "build", build.FLUX_SYSTEM]))
+            return subprocess.CompletedProcess(command, code, "kind: Own\n", "why")
+        for here in (None, "/usr/local/bin/kustomize"):
+            with self.subTest(here), tempfile.TemporaryDirectory() as out, mock.patch.object(build, "paths", return_value=["./a/b", "./c"]), \
+                    mock.patch.object(build.shutil, "which", return_value=here), mock.patch.object(build.subprocess, "run", docker):
+                for name in ("01-a__b.yaml", "02-c.yaml"):
+                    with self.assertRaisesRegex(build.Problem, "not the whole build"):
+                        build.built(REPO, out)
+                    (Path(out) / name).write_text(f"kind: X\nof: {name}\n", encoding="utf-8")
+                code = 0
+                self.assertEqual(build.built(REPO, out), {
+                    build.FLUX_SYSTEM: [{"kind": "Own"}], "a/b": [{"kind": "X", "of": "01-a__b.yaml"}], "c": [{"kind": "X", "of": "02-c.yaml"}]})
+                code = 1
+                with self.assertRaisesRegex(build.Problem, "kustomize build .*flux-system: why"):
+                    build.built(REPO, out)
+                if not here:
+                    self.assertIsNone(build.built(REPO))  # nothing here builds, and nobody promised it
+
+    def test_the_tools_are_compared_with_the_same_kustomize(self):
+        """With the image that manifest-lint pins where its build is given, also where the runner has a kustomize of its own."""
+        def kustomize(path, repo, image=None):
+            asked.add(image)
+            return yaml.safe_dump_all(approval.built(repo / path))
+        for given, image in (({build.BUILT: "out"}, build.pinned_image()), ({}, None)):
+            asked = set()
+            with self.subTest(given), mock.patch.dict(os.environ, given), mock.patch.object(build, "kustomize", kustomize), \
+                    mock.patch.object(build.shutil, "which", return_value="/usr/local/bin/kustomize"):
+                if not given:
+                    os.environ.pop(build.BUILT, None)
+                BuiltElsewhere("test_the_tools_render_the_applier_as_kustomize_builds_it").debug()
+                self.assertEqual(asked, {image})
+
+    def test_what_flux_builds_otherwise_than_it_is_built_here_is_an_error(self):
+        def unit(name, path, **more):
+            return {"apiVersion": "kustomize.toolkit.fluxcd.io/v1", "kind": "Kustomization", "metadata": {"name": name},
+                    "spec": {"path": path, "sourceRef": {"kind": "GitRepository", "name": "flux-system"}, **more}}
+        root, plain, thing = unit("flux-system", "./" + CLUSTER), unit("a", "./a"), {"apiVersion": "v1", "kind": "ConfigMap"}
+        for title, files, trees, said in (
+                ("as it is", [plain], ([root], [thing]), None),
+                ("a unit with a patch", [unit("a", "./a", patches=[])], ([root], [thing]), "Flux changes the build of ./a by patches"),
+                ("the root with a patch", [plain], ([unit("flux-system", CLUSTER, components=["x"])], [thing]), "Flux changes the build of"),
+                ("a unit whose path nobody built", [plain, unit("b", "./b")], ([root], [thing]), "the unit b applies b, which was not built"),
+                ("a unit over everything", [plain, unit("b", "./")], ([root], [thing]), "the unit b applies the whole repository"),
+                ("a unit that brings a unit", [plain], ([root], [unit("b", "./b")]), "a brings the Flux units b"),
+                ("Flux's directory brings a second unit", [plain], ([root, unit("b", "./b")], [thing]), "brings the Flux units flux-system, b")):
+            with self.subTest(title), mock.patch.object(build, "unit_files", return_value={"x.yaml": files}), \
+                    mock.patch.object(build, "built", return_value={build.FLUX_SYSTEM: trees[0], "a": trees[1]}):
+                if said:
+                    with self.assertRaisesRegex(build.Problem, re.escape(said)):
+                        build.applied()
+                else:
+                    self.assertEqual(build.applied(), (("x.yaml", plain), (build.FLUX_SYSTEM, root), ("a", thing)))
+        with tempfile.TemporaryDirectory() as repo:
+            for name in ("a.yaml", "flux-system/kustomization.yaml", "observer/deployment.yaml"):
+                path = Path(repo) / CLUSTER / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if name.startswith("observer"):
+                    self.assertEqual(build.unit_files(Path(repo)), {CLUSTER + "a.yaml": [{"kind": "X"}]})
+                path.write_text("kind: X\n", encoding="utf-8")
+            with self.assertRaisesRegex(build.Problem, "holds observer/deployment.yaml"):
+                build.unit_files(Path(repo))
+        with tempfile.TemporaryDirectory() as repo:
+            path = Path(repo) / CLUSTER / "a.yaml"
+            path.parent.mkdir(parents=True)
+            path.write_text("apiVersion: v1\nkind: List\nitems: [{kind: Kustomization}]\n", encoding="utf-8")
+            with self.assertRaisesRegex(build.Problem, "a.yaml: write each object of the list"):
+                build.unit_files(Path(repo))
+
+    def test_what_is_written_inside_a_text_is_read_or_it_is_an_error(self):
+        """The values of a chart may hold whole objects as a text."""
+        binding = "kind: ClusterRoleBinding\nmetadata: {name: x}\nroleRef: {name: cluster-admin}\n"
+        for title, text, names in (
+                ("one", binding, ["x"]), ("in JSON", '{"kind":"ClusterRoleBinding","metadata":{"name":"x"},"roleRef":{}}', ["x"]),
+                ("with an escaped word", '{"kind":"Cluster\\u0052oleBinding","metadata":{"name":"x"}}', ["x"]),
+                ("with an escaped key", '{"k\\u0069nd":"ClusterRoleBinding","metadata":{"name":"x"}}', ["x"]),
+                *((f"with an escaped key and {end!r} for the line end", f'"k\\u0069nd": ClusterRoleBinding{end}"metadata":{end}  "name": x', ["x"])
+                  for end in "\r\x85\u2028\u2029"),
+                ("in a text of a text", "a: |\n  " + binding.replace("\n", "\n  "), ["x"]),
+                ("prose", "a kind of text: with: colons", []), ("a script", "kind=$(x)\n[ -n \"$kind\" ] || {\n", [])):
+            with self.subTest(title):
+                self.assertEqual([o["metadata"]["name"] for o in build.embedded({"values": [text]}, ("ClusterRoleBinding",))], names)
+        template = binding.replace("name: x", "name: {{ .Release.Name }}")
+        for text in (template, *(template.replace("roleRef", key) for key in ('"role\\u0052ef"', '"role\\x52ef"', '"role\\U00000052ef"'))):
+            with self.subTest(text), self.assertRaisesRegex(build.Problem, "a roleRef cannot be read"):
+                list(build.embedded({"values": [text]}, ("ClusterRoleBinding",)))
 
 
 if __name__ == "__main__":

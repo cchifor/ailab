@@ -65,6 +65,31 @@ jobs:
           set -euo pipefail
           bash scripts/manifest-lint.sh
 
+      # Who is an administrator, who runs with an account that the admission guards trust, who reads every Secret: the lists
+      # that script-tests.yaml holds the files to, asked here of the objects that the step above has built. A patch changes an
+      # object after its file was read. Nothing is skipped: without the whole build this fails.
+      - name: the closed lists of rights, in what kustomize builds
+        shell: bash
+        env:
+          FLUX_PATHS_BUILT: out
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest -v scripts.tests.test_relay_agent_guards.BuiltElsewhere
+
+      # What kustomize writes into the release signer, the Jobs and the pairing of the agent VMs: a replacement that aims at
+      # another field builds as well, and only the built object shows it. script-tests has no kustomize and skips these tests.
+      # Here they get manifest-lint's pinned image, and nothing is skipped. test_relay_agent_ci_workflows.py holds the list.
+      - name: the agent VMs' trees build to what their tests read
+        shell: bash
+        run: |
+          set -euo pipefail
+          RELAY_AGENT_KUSTOMIZE=docker python3 -B -m unittest -v \
+            scripts.tests.test_relay_agent_jobs_manifests.Render \
+            scripts.tests.test_relay_agent_pairing.Check.test_with_the_real_kustomize_a_later_component_that_patches_the_file_is_seen \
+            scripts.tests.test_relay_agent_pairing.CollectorUnit.test_it_builds_and_the_namespace_reaches_the_pod \
+            scripts.tests.test_relay_agent_pairing.InTheHub.test_the_hub_with_it_builds \
+            scripts.tests.test_relay_agent_release_manifests.Render
+
       # The in-cluster pull applier (ADR 0052). Its checks read the files, and Flux applies what kustomize builds from
       # them: here the two are compared object by object, with manifest-lint's pinned image, and nothing is skipped. All
       # other checks of scripts/tests/test_tofu_controller.py need no kustomize and are run by script-tests.yaml.

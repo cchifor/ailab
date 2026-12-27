@@ -1,0 +1,71 @@
+# DRAFT (relay VM-per-agent provider, relay issue 1051). This workflow has never run.
+#
+# WHAT A VM SITE ASKS TO BE APPROVED WITH BECOMES A PULL REQUEST. Its one changed file is the reviewed approvals the hub
+# reads (kubernetes/components/relay-vm-site-approvals/approvals.json); merging it is the approval, and nobody copies a key.
+# What is proposed, when, and when it is closed again: scripts/relay_agent_pairing.py.
+#
+# OFF UNTIL kubernetes/apps/clusters/ai/relay-agent-pairing.yaml is unsuspended by a reviewed change: until then it has no schedule,
+# and a run after a push reads that one line, says so and ends.
+#
+# WHERE THE ENTRY COMES FROM: the cluster's read-only report (kubernetes/apps/relay-agent-release), over TLS that is
+# verified against the CA committed in this repository. This job sends no credential to it and reads NO SECRET; its forge
+# access is the job's own token, which opens a pull request. The hub's own program writes the entry into the file, in a
+# container without a network.
+# WHO CAN MERGE IT is not settled here: the merge whitelist of main, and the bots' hold on their owner-only list once it has
+# the paths (scripts/relay_agent_merge_rule.py reads both before the first token exists).
+#
+# THE PULL REQUEST CARRIES THE LABEL `no-automerge`, which the review bots never pass: a person merges it.
+#
+# ONE job, no `needs:`, no matrix, no `continue-on-error`, no `|| true`, and a timeout.
+#
+# UNPROVED until the first run with the switch on: that the runner's Docker can pull the hub's image
+# (docs/runbooks/registry-cache.md, "Pulling with Docker"), and what relay-agent-plan-review.yaml names.
+name: relay-agent-pairing-review
+
+on:
+  # Only while that unit is not suspended: the pull request that switches it on takes the two marks away in the same commit
+  # (scripts/tests/test_relay_agent_pairing.py refuses the one without the other).
+  # schedule:
+  #   - cron: "7,22,37,52 * * * *"
+  push:
+    branches: [main]
+    paths:
+      - "kubernetes/components/relay-vm-site-approvals/**"
+      - "kubernetes/apps/relay-agent-pairing/**"
+      - "kubernetes/apps/clusters/ai/relay-agent-pairing.yaml"
+      - "scripts/relay_agent_pairing.py"
+      - ".gitea/workflows/relay-agent-pairing-review.yaml"
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  # One at a time, and none cut off between a push and its pull request.
+  group: relay-agent-pairing-review
+  cancel-in-progress: false
+
+jobs:
+  relay-agent-pairing-review:
+    name: relay-agent-pairing-review
+    runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
+    timeout-minutes: 15
+    env:
+      REPOSITORY: ${{ github.repository }}
+      API_URL: ${{ github.api_url }}
+    steps:
+      # main as it is now, not as it was when a queued run was created. The whole history: a proposal that still stands
+      # keeps its head, and that is told from the merge base (`still_stands` in scripts/relay_agent_forge.py).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Show what the site asks for to its approver
+        shell: bash
+        env:
+          FORGE_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -c 'import yaml'
+          printf '%s\n' "$FORGE_TOKEN" | python3 scripts/relay_agent_pairing.py review --api "${API_URL}" --repo "${REPOSITORY}"

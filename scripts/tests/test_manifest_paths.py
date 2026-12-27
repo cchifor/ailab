@@ -132,6 +132,7 @@ EXPECTED_LOCAL_PATHS = frozenset(
         "./kubernetes/apps/relay-agent-iac/sdn",
         "./kubernetes/apps/relay-agent-iac/vm",
         "./kubernetes/apps/relay-agent-jobs",
+        "./kubernetes/apps/relay-agent-pairing",
         "./kubernetes/apps/relay-agent-release",
         "./kubernetes/apps/relay-agent-source",  # the verified source of the six above and of the guards
         "./kubernetes/apps/platform-bootstrap",

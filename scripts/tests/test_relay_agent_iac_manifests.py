@@ -1355,6 +1355,18 @@ class WhoMayApprove(unittest.TestCase):
                          "defaults/main.yml: without it a pull request of a bot that approves a plan is merged with no person")
         self.assertIn("chifor", self.reviewer["pr_reviewer_owner_approvers_by_repo"]["cchifor/ailab"])
 
+    def test_every_file_that_decides_is_owner_only(self):
+        for family in self.FAMILIES:
+            files = sorted(p.relative_to(REPO).as_posix() for p in REPO.glob(family)
+                           if p.is_file() and "__pycache__" not in p.parts and ".terraform" not in p.parts)
+            self.assertTrue(files, family)
+            self.assertEqual(self.uncovered(self.reviewer, files), [], family)
+        # What dsh may do in the cluster: nothing. The file goes when dsh is retired, so no family names it.
+        self.assertEqual(self.uncovered(self.reviewer, ["kubernetes/apps/apps/dsh/k8s-admin.yaml"]), [])
+        # What the approval of a VM site consists of; two of these files are the hub's own.
+        import relay_agent_pairing as pairing
+        self.assertEqual(self.uncovered(self.reviewer, list(pairing.FILES)), [])
+
     def test_every_file_a_host_reads_as_root_is_owner_only(self):
         """The play a Proxmox host runs on itself, the roles it takes, and every file they name outside of themselves."""
         play = REPO / "ansible/relay-agent-host.yml"
@@ -1449,6 +1461,28 @@ class WhoMayApprove(unittest.TestCase):
         self.assertEqual(self.uncovered(self.reviewer, places), [])
         for place in places:
             self.assertTrue(final_cut.stays_empty(place), place)
+
+    def test_every_file_that_may_name_the_applier_is_there(self):
+        """scripts/tests/test_tofu_controller.py says which files may. A line for a file that is gone would let a new one of
+        that name in unseen. It is asked here, because that test is on main before the files are."""
+        import test_tofu_controller as first
+        self.assertEqual([name for name in (*first.NAME_IT, *first.SECOND, *first.SECOND_PIN, first.SECOND_SOURCE)
+                          if not (REPO / name).exists()], [])
+
+    def test_every_exact_entry_of_this_work_names_a_file(self):
+        """An entry of a file that was renamed protects nothing. The release key arrives with the automation. The entries of
+        the controller are the owner list's own block, and its files arrive with the controller. And some places stay empty."""
+        listed = self.reviewer["pr_reviewer_owner_approval_paths_by_repo"]["cchifor/ailab"]
+        self.assertEqual(len(listed), len(set(listed)))
+        self.assertLessEqual({"kubernetes/apps/tofu-controller/", "kubernetes/apps/clusters/ai/tofu-controller.yaml"}, set(listed))
+        # Each of these files is in a pull request of its own that merges before the owner's act: `make` refuses until they are there.
+        later = {"docs/keys/relay-agent-host-release.pub", "kubernetes/apps/infrastructure/monitoring/relay-agent-source-rules.yaml",
+                 "kubernetes/apps/infrastructure/monitoring/relay-agent-controller-rules.yaml",
+                 "kubernetes/apps/infrastructure/monitoring/relay-agent-host-pull-rules.yaml",
+                 "scripts/tests/test_headlamp_built_rights.py", "scripts/tests/test_headlamp_rights.py",
+                 "scripts/reviewer-policy-edit.py", "scripts/tests/test_reviewer_policy_edit.py", *final_cut.NAMED_BEFORE}
+        self.assertEqual([e for e in listed if (REPO / e).exists() == final_cut.stays_empty(e) and e not in later and "tofu-controller" not in e
+                          and e != "scripts/tests/test_tofu_controller.py"], [])
 
     def test_an_approval_pull_request_carries_the_hold_the_bots_obey(self):
         import relay_agent_plan_review as review

@@ -263,5 +263,32 @@ class MergeRule(unittest.TestCase):
             self.assertEqual(READ_CONTEXTS(root), ["* (pull_request)", "one check"])
         self.assertTrue((ROOT / gate.CONTEXTS).is_file())
 
+    def test_the_paths_are_those_of_the_owner_only_list(self):
+        paths = gate.our_paths()
+        listed = yaml.safe_load((ROOT / gate.OWNER_ONLY).read_text(encoding="utf-8"))
+        self.assertEqual(paths, sorted(set(listed["pr_reviewer_owner_approval_paths_by_repo"]["cchifor/ailab"])))
+        self.assertGreater(len(paths), 100)
+        for path in ("scripts/relay_agent_merge_rule.py", "scripts/relay_agent_network_rows.py", "kubernetes/apps/relay-agent-iac/"):
+            self.assertIn(path, paths)
+        for path in paths:
+            self.assertRegex(path, r"\A[A-Za-z0-9._/-]+\Z")
+            # A workflow's pull request adds that key, and pull requests of their own the alerts of the source, of the stopped
+            # controller and of a host's pull, and the files of NAMED_BEFORE; the entries of other work are theirs to check.
+            if re.search("relay[-_]agent", path) and path not in (
+                    "docs/keys/relay-agent-host-release.pub", "kubernetes/apps/infrastructure/monitoring/relay-agent-source-rules.yaml",
+                    "kubernetes/apps/infrastructure/monitoring/relay-agent-controller-rules.yaml",
+                    "kubernetes/apps/infrastructure/monitoring/relay-agent-host-pull-rules.yaml", *final_cut.NAMED_BEFORE):
+                self.assertTrue((ROOT / path).is_dir() if path.endswith("/") else (ROOT / path).is_file(), path)
+
+    def test_no_file_says_that_the_forge_alone_keeps_the_job_token_from_merging(self):
+        """A work account may merge with one approval; nobody has read that a rule of the forge refuses this one."""
+        for rel in ("scripts/relay_agent_forge.py", ".gitea/workflows/relay-agent-plan-review.yaml",
+                    ".gitea/workflows/relay-agent-pairing-review.yaml"):
+            text = re.sub(r"\s*\n#? *", " ", (ROOT / rel).read_text(encoding="utf-8"))
+            with self.subTest(rel):
+                self.assertNotRegex(text, r"cannot(?: merge one)?: main is protected")
+                self.assertIn("merge whitelist", text)
+
+
 if __name__ == "__main__":
     unittest.main()
