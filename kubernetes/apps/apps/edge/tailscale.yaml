@@ -30,6 +30,23 @@ spec:
         kind: HelmRepository
         name: tailscale
         namespace: flux-system
+  # The operator reads the cluster's admission policies and changes none. It would write some for a ProxyGroupPolicy, and this
+  # estate has none. Only the verbs of the chart's rule change; each `test` fails the release, and nothing is changed, when a new
+  # chart has another rule in that place (scripts/tests/test_tailscale_operator.py).
+  postRenderers:
+    - kustomize:
+        patches:
+          - target: { kind: ClusterRole, name: tailscale-operator }
+            patch: |
+              - op: test
+                path: /rules/14/apiGroups
+                value: [admissionregistration.k8s.io]
+              - op: test
+                path: /rules/14/resources
+                value: [validatingadmissionpolicies, validatingadmissionpolicybindings]
+              - op: replace
+                path: /rules/14/verbs
+                value: [get, list, watch]
   values:
     # Uses the pre-created `operator-oauth` secret (oauth.* left empty so the chart doesn't recreate it).
     # The operator's own proxy of the Kubernetes API is off. A Tailscale device reaches the API at its usual address on the LAN,

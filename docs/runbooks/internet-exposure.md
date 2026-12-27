@@ -107,3 +107,7 @@ Prereq: **`chifor.me` is a zone on your Cloudflare account** (its nameservers po
   to `allow_email`, with `dns.tf` depending on the apps so Access enforces before each hostname resolves.
 - Tailscale gives private L3 reach to the whole `192.168.0.0/24` (nodes, LXCs, Talos VMs, k8s VIP) and the
   `10.55.0.0/24` storage fabric via one subnet-router `Connector` — no per-service config.
+- The Tailscale operator's own proxy of the Kubernetes API is off, so a kubeconfig made with `tailscale configure
+  kubeconfig` does not work here. Use the usual kubeconfig: the subnet router carries the API's address.
+- The operator may read the cluster's admission policies and change none. A `ProxyGroupPolicy` therefore has no effect here:
+  whoever wants one gives the operator that right back first, by a pull request to `kubernetes/apps/apps/edge/tailscale.yaml`.
