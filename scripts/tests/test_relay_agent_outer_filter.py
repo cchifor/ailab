@@ -1047,6 +1047,28 @@ class Decisions(unittest.TestCase):
 class Ports(unittest.TestCase):
     """The table of the family `bridge`: each agent VM sends from the address of its VMID, and from no other."""
 
+    def test_the_addresses_are_the_ones_the_hosts_dhcp_service_gives(self):
+        path = ROOT / "ansible/roles/relay_agent_vnet_dns/files/relay-agent-vnet-dns.py"
+        before, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+        try:
+            spec = importlib.util.spec_from_file_location("vnet_dns_for_outer", path)
+            service = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(service)
+        finally:
+            sys.dont_write_bytecode = before
+        model = rof.load_model()
+        rows = relay_agent_sdn.load(complete=True)["hosts"]
+        given = []
+        for vnet in model.vnets:
+            with tempfile.TemporaryDirectory() as root:
+                config = Path(root) / service.CONFIG
+                config.parent.mkdir(parents=True)
+                config.write_text(json.dumps({"interface": vnet.name, "node": vnet.node, "vmids": list(model.vmids),
+                                              "range": [rows[vnet.node]["dhcp_start"], rows[vnet.node]["dhcp_end"]]}))
+                given += [(f"tap{vmid}i0", address) for vmid, address in service.read_config(Path(root))["addresses"].items()]
+        self.assertEqual(given, rof.tap_addresses(model))
+        self.assertIn(("tap9200i0", "10.66.1.200"), rof.tap_addresses(model))
+
     def test_a_range_too_small_for_the_vmids_is_refused(self):
         for start in ("172.31.253.253", "172.31.252.100", "172.31.253.0"):
             subnets = {node: dict(row) for node, row in SUBNETS.items()}

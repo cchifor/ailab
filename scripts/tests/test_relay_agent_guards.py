@@ -247,6 +247,16 @@ class Source(unittest.TestCase):
         cls.policy, = [d["spec"] for d in yaml.safe_load_all(read(guards.GUARDS)) if d["kind"] == "ValidatingAdmissionPolicy"
                        and d["metadata"]["name"] == "relay-agent-guard-source"]
 
+    def test_the_source_takes_main_only_with_the_forges_signature(self):
+        parent, = [d["spec"] for d in yaml.safe_load_all(read(CLUSTER + "flux-system/gotk-sync.yaml")) if d["kind"] == "GitRepository"]
+        self.assertEqual({k: self.object["metadata"][k] for k in ("name", "namespace")},
+                         {"name": VERIFIED["name"], "namespace": "flux-system"})
+        self.assertEqual(self.object["spec"], {
+            "interval": "1m", "timeout": "60s", "url": parent["url"], "ref": {"branch": "main"},
+            "verify": {"mode": "HEAD", "secretRef": {"name": "relay-agent-forge-key"}}})
+        modules = yaml.safe_load(read("kubernetes/apps/relay-agent-iac/source/source.yaml"))["spec"]
+        self.assertEqual(modules["url"], parent["url"])
+
     def test_the_key_is_the_one_file_and_no_other_is_beside_it(self):
         """source-controller takes a signature of ANY key in the Secret."""
         self.assertEqual(self.tree["resources"], ["source.yaml"])

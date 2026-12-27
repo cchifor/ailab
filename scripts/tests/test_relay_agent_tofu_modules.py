@@ -395,6 +395,11 @@ class ThePlanHoldsNoValue(unittest.TestCase):
                     wrong.append(f"{file}: {place}: `{word}` is not marked, and no reason says that it is public")
         return wrong, used
 
+    def test_the_modules_of_the_workspaces_are_all_read(self):
+        paths = [doc["spec"]["path"] for file in sorted((ROOT / "kubernetes/apps/relay-agent-iac").rglob("*.yaml"))
+                 for doc in yaml.safe_load_all(read(file)) if doc and doc.get("kind") == "Terraform"]
+        self.assertEqual(sorted(paths), sorted(f"./{module.relative_to(ROOT).as_posix()}" for module in APPLIED))
+
     def test_a_module_is_its_tf_files_and_has_no_file_with_values(self):
         for module in LOCKED:
             for pattern in ("*.tofu", "*.tf.json", "*.tofu.json", *(("*.tfvars", "*.tfvars.json") if module in APPLIED else ())):
