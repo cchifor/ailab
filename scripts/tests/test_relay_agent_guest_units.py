@@ -844,6 +844,141 @@ class Workflow(Served):
             self.assertEqual((self.server.asked, (self.tmp / "calls").exists()), ([], False))
 
 
+@unittest.skipUnless(shutil.which("git"), "needs git")
+class ReleaseWithoutAnImage(unittest.TestCase):
+    """A tag before the relay release is pinned brings the hosts' filters and guards, and no VM. The files are this
+    repository's own, set here to the state such a tag has, whatever has been merged since."""
+
+    def setUp(self):
+        self.root = pathlib.Path(tempfile.mkdtemp(prefix="relay-agent-no-image-"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        hosts = sorted(path.relative_to(ROOT).as_posix() for path in (ROOT / "ansible/host_vars").glob("*.yml"))
+        for rel in (tool.INPUTS, tool.IDENTITY, tool.SITE, tool.VNETS, tool.HOST_FACTS, tool.GATE_JOB, *tool.APPLIER_UNITS, *tool.PLANS, *hosts):
+            (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(ROOT / rel, self.root / rel)
+        self.hosts = [rel for rel in hosts if tool.SEED_STATE in (self.root / rel).read_text(encoding="utf-8")]
+        self.assertEqual(len(self.hosts), 3)
+        self.git("init", "-q", "-b", "main")
+        self.put(tool.INPUTS, None, "relay_agent_vm_build", "relay_artifact")
+        self.put(tool.SITE, "unset", "runs", "gate")
+        self.put(tool.SITE, "registry.invalid/relay-vm-provider-cli:unset", "runs", "gate_image")
+        self.put(tool.GATE_JOB, True, "spec", "suspend", kind="Job")
+        self.put(tool.HOST_FACTS, "", "image_release_tag")
+        for rel in tool.APPLIER_UNITS:
+            self.put(rel, True, "spec", "suspend", kind="Kustomization")
+        for rel in tool.PLANS:
+            self.put(rel, "", "spec", "approvePlan", kind="Terraform")
+        for rel in self.hosts:
+            self.put(rel, "off", tool.SEED_STATE)
+        self.tag(1)
+
+    def git(self, *args):
+        env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        return subprocess.run(["git", "-C", str(self.root), "-c", "user.name=t", "-c", "user.email=t@invalid", "-c", "commit.gpgsign=false",
+                               *args], capture_output=True, text=True, check=True, env=env).stdout.strip()
+
+    def put(self, rel, value, *keys, kind=None):
+        documents = list(yaml.safe_load_all((self.root / rel).read_text(encoding="utf-8")))
+        (at,) = [doc for doc in documents if doc and kind in (None, doc.get("kind"))]
+        for key in keys[:-1]:
+            at = at[key]
+        at[keys[-1]] = value
+        (self.root / rel).write_text(yaml.safe_dump_all(documents), encoding="utf-8")
+
+    def tag(self, number):
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", f"release {number}")
+        self.git("tag", f"relay-agent-host-{number}")
+        return number
+
+    def named(self, number):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = tool.main(["named", "--commit", self.git("rev-parse", f"relay-agent-host-{number}^{{commit}}"),
+                              "--tag", f"relay-agent-host-{number}"], root=self.root)
+        return code, out.getvalue() + err.getvalue()
+
+    def test_it_is_published_and_says_that_it_has_no_image(self):
+        code, said = self.named(1)
+        self.assertEqual(code, 0, said)
+        self.assertIn("no image in this release", said)
+
+    def test_a_release_with_an_image_is_published_as_before(self):
+        # Whatever else is on by then: this release may build.
+        self.put(tool.INPUTS, "sha256:" + "a" * 64, "relay_agent_vm_build", "relay_artifact")
+        for rel in tool.APPLIER_UNITS:
+            self.put(rel, False, "spec", "suspend", kind="Kustomization")
+        code, said = self.named(self.tag(2))
+        self.assertEqual(code, 0, said)
+        self.assertIn("names the guest artifact sha256:" + "a" * 64, said)
+
+    def test_it_is_refused_when_anything_in_it_can_build_or_start_a_vm(self):
+        cases = [(tool.SITE, "r1-1", "the run of the gate is set", ("runs", "gate"), None),
+                 (tool.SITE, "registry.chifor.me/x@sha256:" + "b" * 64, "the run of the gate is set", ("runs", "gate_image"), None),
+                 (tool.GATE_JOB, False, "the Job of the gate is not suspended", ("spec", "suspend"), "Job"),
+                 (tool.HOST_FACTS, "relay-agent-host-1", "the release of an image is recorded", ("image_release_tag",), None)]
+        cases += [(rel, False, f"{rel} is not suspended", ("spec", "suspend"), "Kustomization") for rel in tool.APPLIER_UNITS]
+        cases += [(rel, "plan-main-0123456789", f"{rel} holds an approval", ("spec", "approvePlan"), "Terraform") for rel in tool.PLANS]
+        cases += [(rel, state, f"{rel} writes or removes a build seed", (tool.SEED_STATE,), None)
+                  for rel in self.hosts for state in ("present", "absent")]
+        for number, (rel, value, reason, keys, kind) in enumerate(cases, 2):
+            with self.subTest(rel=rel, value=value):
+                before = (self.root / rel).read_bytes()
+                self.put(rel, value, *keys, kind=kind)
+                code, said = self.named(self.tag(number))
+                self.assertEqual(code, 1, said)
+                self.assertIn(reason, said)
+                self.assertEqual(said.count("; "), 0, "one reason, and only the one that was made")
+                (self.root / rel).write_bytes(before)
+
+    def test_the_seed_of_each_host_is_read_as_yaml(self):
+        # As text, because safe_dump takes the quotes away. The two other hosts say `off` in every case.
+        rel = self.hosts[2]
+        before = (self.root / rel).read_text(encoding="utf-8")
+        others = "".join(line for line in before.splitlines(True) if not line.startswith(tool.SEED_STATE))
+        cases = {"the line is gone": "", "quoted, absent": f'"{tool.SEED_STATE}": "absent"\n', "quoted, present": f'"{tool.SEED_STATE}": "present"\n'}
+        for number, (name, line) in enumerate(cases.items(), 2):
+            with self.subTest(name):
+                (self.root / rel).write_text(others + line, encoding="utf-8")
+                code, said = self.named(self.tag(number))
+                self.assertEqual(code, 1, said)
+                self.assertIn(f"{rel} writes or removes a build seed", said)
+
+    def test_a_value_that_is_missing_counts_as_set(self):
+        for number, (rel, keys, kind) in enumerate([(tool.SITE, ("runs",), None), (tool.APPLIER_UNITS[1], ("spec", "suspend"), "Kustomization"),
+                                                    (tool.PLANS[2], ("spec", "approvePlan"), "Terraform")], 2):
+            with self.subTest(rel=rel):
+                before = (self.root / rel).read_bytes()
+                self.put(rel, None, *keys, kind=kind)
+                self.assertEqual(self.named(self.tag(number))[0], 1)
+                (self.root / rel).unlink()
+                self.assertEqual(self.named(self.tag(number + 10))[0], 1)
+                (self.root / rel).write_bytes(before)
+
+    def test_after_a_release_with_an_image_there_is_none_without(self):
+        before = (self.root / tool.INPUTS).read_bytes()
+        self.put(tool.INPUTS, "sha256:" + "a" * 64, "relay_agent_vm_build", "relay_artifact")
+        self.tag(9)
+        self.git("tag", "relay-agent-host-9.sig")
+        (self.root / tool.INPUTS).write_bytes(before)
+        code, said = self.named(self.tag(10))
+        self.assertEqual(code, 1, "by its number, not by its name: " + said)
+        self.assertIn("relay-agent-host-9 had an image", said)
+        self.assertEqual(self.named(1)[0], 0, "the run of an earlier release can still be repeated")
+        self.git("tag", "-f", "relay-agent-host-9", "relay-agent-host-10")
+        code, said = self.named(10)
+        self.assertEqual(code, 1, "the tag of the release was moved: " + said)
+        self.assertIn("relay-agent-host-9.sig had an image", said)
+        self.git("tag", "-d", "relay-agent-host-9")
+        self.assertEqual(self.named(10)[0], 1, "the tag of the release was deleted")
+
+    def test_a_tag_this_clone_does_not_have_is_refused(self):
+        head = self.git("rev-parse", "HEAD")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(tool.main(["named", "--commit", head, "--tag", "relay-agent-host-7"], root=self.root), 1)
+        self.assertIn("is no release tag of this clone", err.getvalue())
+
+
 class WorkflowFile(unittest.TestCase):
     def setUp(self):
         self.text = WORKFLOW.read_text(encoding="utf-8")

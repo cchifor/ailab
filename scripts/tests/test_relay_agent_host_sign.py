@@ -452,8 +452,10 @@ class WorkflowTest(unittest.TestCase):
         self.assertIsNotNone(re.search(r"^sample-host-v[1-9][0-9]*$", f"sample-host-v{sequence}"))
 
     @unittest.skipUnless(shutil.which("git") and shutil.which("bash") and shutil.which("python3"), "git, bash or python3 is not installed")
-    def test_a_release_that_names_no_relay_release_is_not_published(self):
-        """The step itself, for two commits of a repository made here: the inputs before relay_artifact, and with it."""
+    def test_a_release_that_names_no_relay_release_is_published_only_when_it_shows_that_no_vm_can_start(self):
+        """The step itself, for two commits of a repository made here: the inputs before relay_artifact, in a commit that says
+        nothing about its VMs, and with it. What such a commit has to say: ReleaseWithoutAnImage in
+        test_relay_agent_guest_units."""
         step = next(s["run"] for s in self.job["steps"] if "guest_units.py named" in s.get("run", ""))
         inputs = "ansible/relay-agent-vm-image-inputs.yml"
         with tempfile.TemporaryDirectory() as tmp:
@@ -471,10 +473,11 @@ class WorkflowTest(unittest.TestCase):
                                            "-c", "commit.gpgsign=false", *args], capture_output=True, text=True, timeout=60)
                     self.assertEqual(done.returncode, 0, done.stderr)
                 commits.append(done.stdout.strip())
-            for commit, code, needle in zip(commits, (1, 0), ("names no relay release", "names the guest artifact sha256:ccc")):
+            for commit, code, needle in zip(commits, (1, 0), ("site.yaml cannot be read at commit", "names the guest artifact sha256:ccc")):
                 (tmp / "temp/release/commit").write_text(commit + "\n", encoding="ascii")
                 done = subprocess.run(["bash", "-c", step], cwd=tmp / "work", capture_output=True, text=True, timeout=60,
-                                      env={"PATH": __import__("os").environ["PATH"], "HOME": str(tmp), "RUNNER_TEMP": str(tmp / "temp")})
+                                      env={"PATH": __import__("os").environ["PATH"], "HOME": str(tmp), "RUNNER_TEMP": str(tmp / "temp"),
+                                           "TAG": "relay-agent-host-1"})
                 self.assertEqual(done.returncode, code, done.stdout + done.stderr)
                 self.assertIn(needle, done.stdout + done.stderr)
 

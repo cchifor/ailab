@@ -65,6 +65,13 @@ import yaml
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 INPUTS = "ansible/relay-agent-vm-image-inputs.yml"
 JOBS = "kubernetes/apps/relay-agent-jobs/probe-config.yaml"
+# Where a commit says whether anything in it can build or start a VM (what_can_run).
+IDENTITY, SITE, HOST_FACTS = (f"kubernetes/infra/relay-agent-identity/{name}.yaml" for name in ("identity", "site", "host-facts"))
+GATE_JOB = "kubernetes/apps/relay-agent-jobs/r1-gate-job.yaml"
+APPLIER_UNITS = tuple(f"kubernetes/apps/clusters/ai/relay-agent-iac-{name}.yaml" for name in ("sdn", "vm"))
+PLANS = tuple(f"kubernetes/apps/relay-agent-iac/{name}.yaml" for name in ("sdn/terraform-sdn", "vm/terraform-template", "vm/terraform-pool"))
+VNETS = "kubernetes/infra/relay-agent-sdn/vnets.yaml"  # `hosts`: the Proxmox hosts
+SEED_STATE = "relay_agent_host_build_seed_state"
 ROLE_VARS = "ansible/roles/relay_agent_vm/vars/main.yml"
 ROLE_DEFAULTS = "ansible/roles/relay_agent_vm/defaults/main.yml"
 ROLE_LOCKS = "ansible/roles/relay_agent_vm/files/npm"
@@ -399,6 +406,63 @@ def named(root, commit):
     return digest_of(document)
 
 
+def git(root, *args):
+    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, check=False)
+
+
+def committed(root, commit, path, kind=None):
+    """The YAML mapping PATH holds at COMMIT; with KIND, the one object of that kind in it."""
+    done = git(root, "show", f"{commit}:{path}")
+    try:
+        documents = [doc for doc in yaml.safe_load_all(done.stdout.decode("utf-8")) if doc] if done.returncode == 0 else []
+    except (UnicodeDecodeError, yaml.YAMLError):
+        documents = []
+    documents = [doc for doc in documents if isinstance(doc, dict) and kind in (None, doc.get("kind"))]
+    if len(documents) != 1:
+        raise Problem(f"{path} cannot be read at commit {commit}")
+    return documents[0]
+
+
+def what_can_run(root, commit):
+    """What in COMMIT can build or start a VM, or leads to one; [] when nothing does. A value that is missing counts as set."""
+    def value(document, *keys):
+        for key in keys:
+            document = document.get(key) if isinstance(document, dict) else None
+        return document
+
+    runs, found = value(committed(root, commit, SITE), "runs"), []
+    if value(runs, "gate") != "unset" or not str(value(runs, "gate_image")).startswith("registry.invalid/"):
+        found.append("the run of the gate is set")
+    if value(committed(root, commit, GATE_JOB, "Job"), "spec", "suspend") is not True:
+        found.append("the Job of the gate is not suspended")
+    if value(committed(root, commit, HOST_FACTS), "image_release_tag") != "":
+        found.append("the release of an image is recorded")
+    found += [f"{path} is not suspended" for path in APPLIER_UNITS
+              if value(committed(root, commit, path, "Kustomization"), "spec", "suspend") is not True]
+    found += [f"{path} holds an approval" for path in PLANS
+              if value(committed(root, commit, path, "Terraform"), "spec", "approvePlan") != ""]
+    hosts = value(committed(root, commit, VNETS), "hosts")
+    if not isinstance(hosts, dict) or not hosts:
+        raise Problem(f"{VNETS} names no host at commit {commit}")
+    seeds = {name: committed(root, commit, name).get(SEED_STATE) for name in (f"ansible/host_vars/{host}.yml" for host in hosts)}
+    return found + [f"{name} writes or removes a build seed" for name, state in sorted(seeds.items()) if state != "off"]
+
+
+def images_before(root, commit, tag):
+    """The releases before TAG that name a relay release: from the first of them on, a host may hold a seed. The tag of a
+    signature counts too: it still names its commit when the release tag beside it was deleted or moved. A new prefix in
+    `tag_pattern` is not looked at, because the hosts keep the pattern that the owner bootstrap wrote on them. The answer
+    rests on the tags of this clone: a release whose tag and signature tag are both gone is not seen. Only the owner can
+    delete a release tag, and the runbook leaves tags alone."""
+    pattern = re.compile(str((committed(root, commit, IDENTITY).get("host_pull") or {}).get("tag_pattern")))
+    releases = [(int(match[1]), name) for name in git(root, "tag", "--list").stdout.decode("utf-8").split()
+                for match in [pattern.fullmatch(name.removesuffix(".sig"))] if match]
+    own = next((number for number, name in releases if name == tag), None)
+    if own is None:
+        raise Problem(f"{tag} is no release tag of this clone")
+    return [name for number, name in sorted(releases) if number < own and named(root, f"refs/tags/{name}") is not None]
+
+
 def pinned(root):
     """relay_artifact of the inputs file, or None while it is not decided."""
     return digest_of(load(root, INPUTS))
@@ -658,13 +722,22 @@ def main(argv=None, root=ROOT):
     one = sub.add_parser("unpack")
     one.add_argument("--from", required=True, dest="given", metavar="FILE", help="a file or disk that starts with the root filesystem")
     one.add_argument("--into", required=True, metavar="DIR", help="where the files go; must not exist")
-    sub.add_parser("named").add_argument("--commit", required=True, metavar="ID", help="a commit of this clone")
+    p = sub.add_parser("named")
+    p.add_argument("--commit", required=True, metavar="ID", help="a commit of this clone")
+    p.add_argument("--tag", required=True, help="the release tag on it: a release without an image comes before every one with")
     args = parser.parse_args(argv)
     try:
         if args.command == "named":
             digest = named(root, args.commit)
             if digest is None:
-                raise Problem(f"commit {args.commit} names no relay release (relay_artifact is null)")
+                against = what_can_run(root, args.commit)
+                against += [f"{name} had an image" for name in images_before(root, args.commit, args.tag)]
+                if against:
+                    raise Problem(f"commit {args.commit} names no relay release (relay_artifact is null). A release without an "
+                                  "image is for the hosts alone, before the first image: " + "; ".join(against))
+                print(f"relay_agent_guest_units: no image in this release: commit {args.commit} names no relay release, and "
+                      "nothing in it can build or start a VM")
+                return 0
             print(f"relay_agent_guest_units: commit {args.commit} names the guest artifact {digest}")
             return 0
         if args.command == "check":

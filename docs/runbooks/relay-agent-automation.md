@@ -193,9 +193,11 @@ back and revokes its token. No token is shown, stored in a file or passed as an 
    `ai-node3`, and `apply: true` for `ai-node3` in `vnets.yaml`.
 2. The owner creates a release tag on that commit of `main`. The cluster signs it and the release
    workflow publishes the signature ([The release signature](#the-release-signature)). A commit on which
-   `relay_artifact` is still null is refused there, by name: no image could be built from that release, and
-   its host could not write the build seed. So the relay release is pinned before the first tag.
-   The first release a host applies is also the one the image is built from ([Host facts](#host-facts)).
+   `relay_artifact` is still null gives a **release without an image**, for the hosts alone. It is published only when
+   nothing in the commit can build or start a VM (both workspace units suspended, no approval, no release of an image
+   recorded, no run of the gate, the build seed `off` on every host) and when no release before it had an image. The run
+   and the host's log then say `no image in this release`. Any other is refused by name. The image is built from the
+   first release a host applies that pins the relay release `main` pins ([Host facts](#host-facts)).
 3. On each host the root timer (`ansible/roles/relay_agent_host_pull/`) fetches the public mirror
    every five minutes and applies a tag only if it matches the pattern, carries a valid signature
    under the pinned key, points at a commit on `main` and has a higher sequence than the last one

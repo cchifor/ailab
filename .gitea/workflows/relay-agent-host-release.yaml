@@ -91,14 +91,14 @@ jobs:
             exit 1
           fi
 
-      # The VM image is built from a host release, from the relay release that release's commit pins. One without it can
-      # never build an image, and its hosts could not write the build seed: it is not published, and no host takes it.
-      # Pin relay_artifact first, then tag; the refused number is left alone.
-      - name: The release names the relay release the VM image is built from
+      # The VM image is built from a host release, from the relay release that release's commit pins. A release whose commit
+      # pins none has no image. It is published only for the hosts alone: before the first release with one, and only when
+      # nothing in it can build or start a VM (what_can_run of the script). Any other is refused, and its number left alone.
+      - name: The release names the relay release the VM image is built from, or has no image and starts no VM
         shell: bash
         run: |
           set -euo pipefail
-          python3 scripts/relay_agent_guest_units.py named --commit "$(cat "${RUNNER_TEMP}/release/commit")"
+          python3 scripts/relay_agent_guest_units.py named --commit "$(cat "${RUNNER_TEMP}/release/commit")" --tag "${TAG}"
 
       - name: The forge refuses a release tag that the owner did not create
         shell: bash
