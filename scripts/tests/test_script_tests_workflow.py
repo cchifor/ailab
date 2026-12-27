@@ -123,19 +123,27 @@ class Names(unittest.TestCase):
 
         One call is let through, in `scratch` of test_relay_agent_release_manifests, which comes with the infrastructure of the Relay
         agent VMs. It makes its directory in the checkout only with RELAY_AGENT_KUSTOMIZE=docker, for a container that need not see this
-        machine's /tmp. manifests.yaml sets that and script-tests.yaml does not, so here the module makes nothing in the checkout.
-        Without the condition, or with a second place beside it, the module is no exception any more."""
+        machine's /tmp. That is for a step of manifests.yaml that comes with the module. In script-tests nothing sets it, so here the
+        module makes nothing in the checkout. With another condition, or a second place, the module is no exception any more."""
         makes = re.compile(r"(?:TemporaryDirectory|NamedTemporaryFile|mkdtemp|mkstemp)\([^)]*\bdir=(?:str\()?(?:ROOT|REPO|HERE)\b")
         exception = "test_relay_agent_release_manifests"
-        condition = 'KUSTOMIZE = (["docker"] if os.environ.get("RELAY_AGENT_KUSTOMIZE") == "docker" else'
-        call = ("    return tempfile.TemporaryDirectory"  # in two parts, or the search finds this file
-                '(prefix=".relay-agent-render-", dir=ROOT if KUSTOMIZE == ["docker"] else None)')
+        condition = ('\nKUSTOMIZE = (["docker"] if os.environ.get("RELAY_AGENT_KUSTOMIZE") == "docker" else\n'
+                     '             ["kustomize", "build"] if shutil.which("kustomize") else\n'
+                     '             ["kubectl", "kustomize"] if shutil.which("kubectl") else None)\n')
+        call = ("\n    return tempfile.TemporaryDirectory"  # in two parts, or the search finds this file
+                '(prefix=".relay-agent-render-", dir=ROOT if KUSTOMIZE == ["docker"] else None)\n')
         self.assertNotIn("RELAY_AGENT_KUSTOMIZE", WORKFLOW.read_text(encoding="utf-8"), f"with it {exception} has to run alone")
+        # The step runs this module with the same environment as that one, so this sees what came another way than through the file.
+        self.assertNotEqual(os.environ.get("RELAY_AGENT_KUSTOMIZE"), "docker", f"with it {exception} has to run alone")
         found = set()
         for path in (ROOT / "scripts/tests").glob("test_*.py"):
             text = path.read_text(encoding="utf-8")
             if path.stem == exception:
-                self.assertEqual(re.findall(r"(?m)^(?: *KUSTOMIZE = .*|.*\bdir=.*)$", text), [condition, call], f"{exception} is no exception")
+                advice = f"{exception} may run beside the others only with these two, each once:\n{condition}{call}\nOtherwise put it into `alone`."
+                self.assertEqual((text.count(condition), text.count(call)), (1, 1), advice)
+                # Any other line that names a directory, or does more with KUSTOMIZE than compare it or hand it on.
+                others = re.findall(r"(?m)^.*(?:\bdir=|\bKUSTOMIZE\b(?! == |, )).*$", text.replace(condition, "\n").replace(call, "\n"))
+                self.assertEqual(others, [], advice)
             elif makes.search(text):
                 found.add(path.stem)
         self.assertLessEqual(found, set(named("alone")))
