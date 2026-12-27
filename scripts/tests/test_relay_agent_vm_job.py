@@ -3100,6 +3100,93 @@ class GateNetwork(GateCase):
                          ("false", "guest_write_proves_nothing", []))
 
 
+class HostGuards(JobCase):
+    """No Job starts a VM while the host's own guards are not seen to hold: the outer table, which is the only filter of
+    this network, and the deadline stop, which is all that stops a VM when nobody watches it any more."""
+
+    JOBS = (("build", "img-1"), ("probe", "r0-1"), ("gate-r1", "r1-1"))
+    FAULTS = (  # the first three for every Job, and the others, which are read at the same place, for the build
+        ("deadline_stop_does_not_run", lambda host: host.stop.update(last_run_timestamp_seconds=601)),
+        ("deadline_stop_fails", lambda host: host.stop.update(run_ok=0)),
+        ("outer_table_is_not_the_committed_one", lambda host: host.values.update(table_id=78)),
+        ("deadline_stop_only_reports", lambda host: host.stop.update(dry_run=1)),
+        ("deadline_stop_only_reports", lambda host: host.stop.update(guard_mode=1)),
+        ("deadline_stop_not_read", lambda host: host.stop.pop("last_run_timestamp_seconds")),
+        ("deadline_stop_not_read", lambda host: host.stop.clear()),
+        ("outer_table_is_not_the_committed_one", lambda host: host.values.update(loaded=0)),
+        ("outer_table_is_not_loaded_first_at_boot", lambda host: host.values.update(boot_order=0)),
+        ("outer_not_read", lambda host: setattr(host, "silent", True)),
+        ("outer_not_read", lambda host: setattr(host, "late", -30.0)),
+    )
+
+    def starts(self):
+        """Every start of a VM: over the API, and what the gate's CLI made."""
+        return [call for call in self.fake.calls if call[1].endswith("status/start")] + list(self.fake.gate_vms.iterdir())
+
+    def setUp(self):
+        super().setUp()
+        self.fake.ping_failures = 0
+
+    def test_each_job_refuses_to_start_a_vm_that_its_host_would_not_hold(self):
+        for number, (said, change) in enumerate(self.FAULTS):
+            kept = json.loads(json.dumps([self.outer.values, self.outer.stop, self.outer.silent, self.outer.late]))
+            change(self.outer)
+            for command, run in self.JOBS[:3 if number < 3 else 1]:
+                with self.subTest(said, job=command):
+                    self.make_configmap(IMAGE_MAP, PUBLISHED if command == "gate-r1" else None)
+                    code, events = self.run_job(command, self.config(build__scheduled=True), run_id=run)
+                    last = events[-1]
+                    if command == "gate-r1":  # nobody runs it again by itself
+                        self.assertEqual((code, last["code"], last["reason"]), (1, "host_guards_refused", said), self.stdout)
+                        self.assertEqual((self.data(R1_MAP)["passed"], self.data(R1_MAP)["ended_by"]), ("false", "host_guards_refused"))
+                        self.make_configmap(R1_MAP)
+                    else:
+                        event = "build_waiting" if command == "build" else "probe_waiting"
+                        self.assertEqual((code, last), (0, {"event": event, "reason": said}), self.stdout)
+            self.make_configmap(IMAGE_MAP)
+            self.outer.values, self.outer.stop, self.outer.silent, self.outer.late = kept
+        self.assertEqual(self.starts(), [])
+        self.assertEqual((self.data(R0_MAP), self.word()), ({}, None), "no verdict and no attempt")
+        self.assertEqual(self.run_job("build", self.config(build__scheduled=True))[0], 0, "the same VM, once they hold")
+
+    def test_a_build_that_is_not_scheduled_fails(self):
+        self.outer.stop["run_ok"] = 0
+        code, events = self.run_job("build", self.config())
+        self.assertEqual((code, events[-1]["code"], events[-1]["reason"]), (1, "host_guards_refused", "deadline_stop_fails"))
+        self.assertEqual(self.starts(), [])
+
+    def test_one_bad_run_of_the_timer_is_waited_out(self):
+        """`run_ok` is 0 for a minute when a VM was destroyed between the timer's listing and its reading."""
+        self.in_process()
+        self.outer.stop["run_ok"] = 0
+        watch = job.HeatWatch(self.config(outer__read_seconds=20), NODE, "gate-r1", "r1-1", TEST_MARKER, lambda: None, WATCH)
+        say = job.emit
+        with mock.patch.object(job, "emit", lambda event, **fields: (
+                say(event, **fields), self.outer.stop.update(run_ok=1) if event == "waiting_for_the_hosts_guards" else None)):
+            watch.may_start()
+        self.assertEqual(self.said[-1]["event"], "heat_start_allowed")
+        self.assertEqual([e for e in self.said if e["event"] == "waiting_for_the_hosts_guards"],
+                         [{"event": "waiting_for_the_hosts_guards", "reason": "deadline_stop_fails"}])
+
+    def test_the_step_that_starts_vms_by_itself_ends_when_the_guards_stay_away(self):
+        self.in_process()
+        watch = job.HeatWatch(self.config(), NODE, "gate-r1", "r1-1", TEST_MARKER, lambda: None, WATCH)
+        self.outer.stop["run_ok"] = 0
+        watch.look_as_before_a_start()  # one bad run ends nothing
+        self.outer.stop["run_ok"] = 1
+        watch.asked = None
+        time.sleep(0.5)  # longer than read_seconds: the time counts from the reading that was bad again
+        watch.look_as_before_a_start()
+        self.outer.stop["run_ok"] = 0
+        watch.asked = None
+        watch.look_as_before_a_start()
+        time.sleep(0.5)
+        watch.asked = None
+        with self.assertRaises(job.Failure) as caught:
+            watch.look_as_before_a_start()
+        self.assertEqual((caught.exception.code, caught.exception.detail), ("host_guards_refused", {"reason": "deadline_stop_fails"}))
+
+
 class GateVolumes(unittest.TestCase):
     """The last step waits for the host's next count. Its clock is this test's: ten minutes pass at once."""
 
@@ -3617,6 +3704,322 @@ class DeadlineStopSeries(unittest.TestCase):
         self.assertIn("%sguard_mode{condition=", script)
         self.assertRegex(script, r'GUARD_MODES = \("off", "report", "armed"\)')
         self.assertRegex(script, r'CONDITIONS = \([^)]*"outer_table"')
+
+
+class HostSeries(unittest.TestCase):
+    """What the driver asks about a host, answered out of the text that the host's own programs really write.
+
+    Prometheus adds `job` and `instance` to it (kubernetes/apps/infrastructure/monitoring/proxmox-node.yaml) and no name of a
+    host: only the outer filter writes that itself. OuterHost above answers to the driver's own words, so it would answer to a
+    label that nobody writes too."""
+
+    INSTANCES = {NODE: "192.0.2.4:9100", "ai-node2": "192.0.2.3:9100"}
+    ORPHANS = {NODE: 2, "ai-node2": 5}
+
+    def setUp(self):
+        self.now, self.series = int(time.time()), []
+        for node in self.INSTANCES:
+            root = pathlib.Path(tempfile.mkdtemp(prefix="relay-agent-host-series-"))
+            self.addCleanup(shutil.rmtree, root, True)
+            (root / "var/lib/prometheus/node-exporter").mkdir(parents=True)
+            self.scrape(node, f'node_uname_info{{nodename="{node}"}} 1')
+            for write in (self.pull, self.outer_filter, self.deadline_stop, self.sdn_guard):
+                self.scrape(node, write(node, root))
+
+    def program(self, path):
+        spec = importlib.util.spec_from_file_location("of_a_host_" + re.sub(r"\W", "_", path), ROOT / "ansible/roles" / path)
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {spec.name: module}), mock.patch.object(sys, "dont_write_bytecode", True):
+            spec.loader.exec_module(module)
+        return module
+
+    # --- the four programs, each with its own writer ---
+
+    def pull(self, node, root):
+        program = self.program("relay_agent_host_pull/files/relay-agent-host-pull.py")
+        paths = program.Paths(root, True)
+        paths.store.parent.mkdir(parents=True, exist_ok=True)
+        paths.store.write_text('{"vg": "agents", "lower": 9100, "upper": 9199}', encoding="utf-8")
+        paths.guests.mkdir(parents=True)
+        disks = " ".join(f"vm-{9100 + number}-disk-0" for number in range(self.ORPHANS[node]))
+        program.write_metrics(types.SimpleNamespace(
+            paths=paths, now=lambda: self.now, tool=lambda name: name, log=lambda text: None,
+            runner=lambda *args, **more: types.SimpleNamespace(code=0, out=disks)), "current")
+        return (paths.textfile_dir / "relay_agent_host_pull.prom").read_text(encoding="utf-8")
+
+    def outer_filter(self, node, root):
+        program = self.program("relay_agent_outer_filter/files/relay-agent-outer-filter.py")
+        paths = program.Paths(root)
+        for path, text in ((paths.nft_file, "table"), (paths.before_file, "a rule\n")):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        program.write_drill_state(paths, {"run": "r0-1", "table": 77, "seconds": 95, "at": self.now})
+        with mock.patch.multiple(program, live_listing=lambda runner: "", boot_order=lambda runner, paths: True,
+                                 other_rules=lambda runner, paths: ["a rule"],
+                                 rule_counters=lambda runner: {("relay_agent_outer", "forward_from_agent", "one"): 3}), \
+                mock.patch.object(program.socket, "gethostname", lambda: node + ".sample"):
+            return program.measurements(None, paths, None, types.SimpleNamespace(time=lambda: self.now))
+
+    def deadline_stop(self, node, root):
+        program = self.program("relay_agent_vm_deadline_stop/files/relay-agent-vm-deadline-stop.py")
+        config = program.Config(pools=(), node=node, grace_s=120, stop_timeout_s=60, overrule_shutdown=False, dry_run=False,
+                                textfile_dir=None, pvesh="", qm="", guard={"outer_table": "armed"})
+        return program.Sweep(config, None, lambda: self.now, None).metrics()
+
+    def sdn_guard(self, node, root):
+        program = self.program("relay_agent_sdn_guard/files/relay-agent-sdn-guard.py")
+        program.export(program.Paths(root, True), True, root / "guard.prom")
+        return (root / "guard.prom").read_text(encoding="utf-8")
+
+    # --- Prometheus, as far as these queries go ---
+
+    def scrape(self, node, text):
+        for line in filter(None, (line.partition("#")[0] for line in text.splitlines())):
+            name, labels, value = re.fullmatch(r"(\w+)(?:\{(.*)\})? (\S+)", line).groups()
+            labels = dict(re.findall(r'(\w+)="([^"]*)"', labels or ""))
+            self.series.append(({**labels, "__name__": name, "job": "proxmox-node", "instance": self.INSTANCES[node]}, value))
+
+    def answer(self, query):
+        """An instant query: a selector, or one that is joined over the scrape address with the series that has the host's name."""
+        def chosen(selector):
+            name, matchers = re.fullmatch(r"(\w*)\{(.*)\}", selector).groups()
+            matchers = re.findall(r'(\w+)(=~?)"([^"]*)"', matchers) + ([("__name__", "=", name)] if name else [])
+            return [(labels, value) for labels, value in self.series if all(
+                re.fullmatch(text if how == "=~" else re.escape(text), labels.get(label, "")) for label, how, text in matchers)]
+
+        left, *joined = re.split(r" (?:and|\*) on ?\(instance\) (?:group_left\(nodename\) )?", query)
+        there = [{labels["instance"] for labels, _ in chosen(selector)} for selector in joined]
+        return [{"metric": labels, "value": [self.now, value]} for labels, value in chosen(left)
+                if all(labels["instance"] in instances for instances in there)]
+
+    def outer(self):
+        outer = job.Outer(OnePacketForEachTarget.SETTINGS, NODE)
+        outer.ask = self.answer
+        return outer
+
+    def test_what_the_driver_asks_of_this_host_is_what_the_host_says(self):
+        outer = self.outer()
+        self.assertEqual(outer.disks(), (self.now, 2))
+        self.assertIsNone(outer.deadline_stop_fault())
+        reading = outer.reading()
+        self.assertEqual({key: reading[key] for key in ("at", "loaded", "boot_order", "drill_vmid", "rules", "drills")}, {
+            "at": self.now, "loaded": 1, "boot_order": 1, "drill_vmid": 0, "rules": {"forward_from_agent one": 3},
+            "drills": {"r0-1": {"drill_seconds": 95, "drill_table_id": 77}}})
+        self.assertEqual(set(reading["host_rules"]), {"armed", "now"})
+
+    def test_what_the_notice_asks_is_what_the_hosts_say(self):
+        settings = (SCRIPT.parent / "probe-config.yaml").read_text(encoding="utf-8")
+        (config,) = [document["data"]["jobs.json"] for document in yaml.safe_load_all(settings)
+                     if document["metadata"]["name"] == "relay-agent-jobs-config"]
+        section = json.loads(config)["notice"]
+        self.assertEqual(job.guard_count(self.answer(section["guard_query"])), (2, 2), "every host")
+        (row,) = self.answer(section["applied_query"])
+        self.assertEqual(row["metric"]["instance"], self.INSTANCES[NODE])
+
+    def test_of_two_hosts_with_one_name_neither_is_believed(self):
+        self.scrape("ai-node2", f'node_uname_info{{nodename="{NODE}"}} 1')
+        self.assertIsNone(self.outer().disks())
+        self.assertEqual(self.outer().deadline_stop_fault(), "deadline_stop_not_read")
+
+
+class StartOfABuild(JobCase):
+    """A build VM that never ran is not lost to one request that failed, and none ever runs without a deadline."""
+
+    def setUp(self):
+        super().setUp()
+        self.lost = []  # what is done and not answered as it was: [(method, the path's end), a word of the body, the status]
+        self.later = []  # hiccups that begin with the request for the start
+        handle = self.fake.handle
+
+        def answer(method, path, params, authorization):
+            if path.endswith("/status/start"):
+                self.fake.hiccups += self.later
+                self.later.clear()
+            said = handle(method, path, params, authorization)
+            if self.lost and (method, path.rsplit("/", 1)[1]) == self.lost[0] and self.lost[1] in str(params):
+                said = self.lost[2], None
+                self.lost.clear()
+            return said
+
+        self.fake.handle = answer
+
+    def fresh(self, hiccups=(), later=(), lost=()):
+        """A build VM that never ran, and what goes wrong with it."""
+        self.make_configmap(IMAGE_MAP)
+        self.fake.vms[BUILD_VMID] = {"status": "stopped", "config": dict(BUILD_CONFIG)}
+        self.fake.calls, self.fake.bodies, self.fake.files = [], [], {}
+        self.fake.results, self.fake.after_ack = [dict(GOOD_RESULT)], [dict(SEALED_RESULT)]
+        self.fake.hiccups, self.later[:], self.lost[:], self.fake.starting = list(hiccups), later, lost, None
+
+    def assert_met(self):
+        self.assertEqual((self.lost, self.later, [left for *_, left, _ in self.fake.hiccups if left]), ([], [], []), "it was met")
+
+    def test_the_next_run_starts_a_vm_that_never_ran(self):
+        begun = []
+        self.fake.on_start = lambda vmid: begun.append(self.fake.vms[vmid]["config"]["description"].partition("\n")[0])
+        word, start = "relay-build-state=started:", ["POST", "/status/start", ""]
+        wrong = (
+            ("the deadline was refused", "api_status", [["PUT", "/config", '"deadline"', 1, 500]], [], []),
+            ("the word was refused", "build_vm_not_started", [["PUT", "/config", word, 1, 500]], [], []),
+            ("the word's answer was lost", "build_vm_not_started", [], [], [("PUT", "config"), word, 0]),
+            ("the start was refused", "build_vm_not_started", [[*start, 1, 400]], [], []),
+            ("the start did not arrive", "build_vm_not_started", [[*start, 1, 0]], [], []),
+            ("the start did not arrive and the API stays away for three requests", "build_vm_not_started",
+             [[*start, 1, 0]], [["GET", "/status/current", "", 2, 0]], []),
+            ("the start did not arrive and the word stays for a moment", "build_vm_not_started",
+             [[*start, 1, 0]], [["PUT", "/config", "", 1, 500]], []),
+            ("the start's answer was lost", "transport", [], [], [("POST", "start"), "", 0]))
+        for name, code, *what in wrong:
+            with self.subTest(name):
+                self.fresh(*what)
+                self.assert_refused_build(*self.run_job("build", self.config()), code)
+                self.assert_met()
+                self.assertEqual(self.run_job("build", self.config())[0], 0, self.stdout + self.stderr)
+                self.assertEqual(self.data(IMAGE_MAP)["image_digest"], DIGEST)
+        self.assertEqual([line.startswith(job.DEADLINE_LINE) for line in begun], [True] * len(wrong))
+
+    def test_a_start_whose_task_failed_is_made_again_by_the_next_run(self):
+        self.fake.exitstatus = "start failed"
+        self.assert_refused_build(*self.run_job("build", self.config()), "build_vm_not_started")
+        self.assertIsNone(self.word())
+        self.fake.exitstatus = "OK"
+        self.assertEqual(self.run_job("build", self.config())[0], 0, self.stdout + self.stderr)
+
+    def test_a_start_that_is_still_at_work_is_not_taken_for_none(self):
+        """The VM reads `stopped` until the task of its start has it up. Whatever the run did not hear of that, the VM is
+        started once. One that the host stopped before the next run came was in the middle of its build: it is over."""
+        self.fake.slow_start = 1
+        answer = [("POST", "start"), ""]
+        for name, hiccups, lost, stopped in (
+                ("a look at the task was cut", [["GET", "/status", "", 1, 0]], [], False),
+                ("two looks at the task got a 5xx", [["GET", "/status", "", 2, 503]], [], False),
+                ("the start's answer was lost", [], [*answer, 0], False),
+                ("the start got a 5xx", [], [*answer, 596], False),
+                ("the start's answer was lost, and the host stopped the VM", [], [*answer, 0], True)):
+            with self.subTest(name):
+                self.fresh(hiccups, lost=lost)
+                code, events = self.run_job("build", self.config())
+                self.assert_met()
+                if lost:  # this run knows of no start, and the next one looks
+                    self.assertEqual(code, 1, self.stdout + self.stderr)
+                    self.assertRegex(self.word() or "", r"\Astarted:")
+                    self.assertEqual(self.fake.vms[BUILD_VMID]["status"], "running")
+                    if stopped:
+                        self.fake.vms[BUILD_VMID]["status"] = "stopped"
+                    code, events = self.run_job("build", self.config())
+                self.assertEqual([end for _, end, _ in self.fake.changes()].count("status/start"), 1)
+                if stopped:
+                    self.assertEqual((code, events[-1]["code"], self.word()), (1, "vm_powered_off", "failed:vm_powered_off"))
+                else:
+                    self.assertEqual(code, 0, self.stdout + self.stderr)
+                    self.assertEqual(self.data(IMAGE_MAP)["image_digest"], DIGEST)
+
+    def test_a_vm_that_may_be_up_is_watched_for_heat(self):
+        self.in_process()
+        self.fresh([["POST", "/status/start", "", 1, 0]])
+        with mock.patch.object(job.HeatWatch, "look", side_effect=job.Failure("heat_stopped")), \
+                self.assertRaises(job.Failure) as caught:
+            job.build(self.config())
+        self.assertEqual(caught.exception.code, "heat_stopped")
+        self.assertRegex(self.word() or "", r"\Astarted:")
+
+    def test_an_api_that_stays_away_after_the_request_for_the_start_closes_no_build(self):
+        """Nobody knows then whether the VM is up: the word stays, and the next run looks."""
+        self.in_process()
+        self.fresh([["POST", "/status/start", "", 1, 0]], later=[["GET", "/status/current", "", 1_000_000, 0]])
+        clock = job.Clock
+        with mock.patch.object(job, "Clock", lambda seconds, poll: clock(min(seconds, 0.5), poll)), \
+                self.assertRaises(job.Failure) as caught:
+            job.build(self.config())
+        self.assertEqual(caught.exception.code, "transport")
+        self.assertRegex(self.word() or "", r"\Astarted:")
+
+    def test_a_vm_that_heat_switched_off_while_it_started_is_not_taken_for_one_that_never_ran(self):
+        self.in_process()
+
+        def too_hot(pve, upid, clock, what, patient=False):
+            self.fake.vms[BUILD_VMID]["status"] = "stopped"  # as HeatWatch.look leaves it
+            raise job.Failure("heat_stopped")
+
+        with mock.patch.object(job.Pve, "task", too_hot), self.assertRaises(job.Failure) as caught:
+            job.build(self.config())
+        self.assertEqual(caught.exception.code, "heat_stopped")
+        self.assertRegex(self.word(), r"\Astarted:")
+
+    def test_what_was_written_into_the_description_meanwhile_stays(self):
+        """While the run waited for the host's guards, the applier put another VM in the place of one that never ran."""
+        self.in_process()
+        other, allowed = BUILD_DESCRIPTION.replace(MARKER, "relay-image-inputs=" + "7" * 64), job.HeatWatch.may_start
+
+        def may_start(watch, wait=False):
+            allowed(watch, wait)
+            self.fake.vms[BUILD_VMID]["config"]["description"] = other
+
+        with mock.patch.object(job.HeatWatch, "may_start", may_start):
+            self.assertEqual(job.build(self.config()), 0)
+        written = [body["description"] for _, _, body in self.fake.changes() if "description" in body]
+        self.assertEqual([other in text for text in written], [True] * 4, written)
+
+
+class EndOfABuild(JobCase):
+    def test_a_sealed_vm_that_ran_again_is_no_image_although_the_word_was_refused_once(self):
+        vm = self.fake.vms[BUILD_VMID]
+        vm["status"] = "running"
+        vm["config"]["description"] += f"\nrelay-build-state=sealed:{DIGEST}:{RELAY_COMMIT}"
+        self.fake.hiccups = [["PUT", "/config", "relay-build-state=failed:", 1, 500]]
+        self.in_process()
+        clock = job.Clock
+        with mock.patch.object(job, "Clock", lambda seconds, poll: clock(0.2 if seconds == 600 else seconds, min(poll, 0.02))):
+            with self.assertRaises(job.Failure):
+                job.build(self.config())
+            self.assertEqual((self.word(), vm["status"]), ("failed:timeout-power_off", "stopped"))
+            self.assertEqual(job.build(self.config()), 0)
+        self.assertEqual(self.said[-1]["event"], "build_closed")
+        self.assert_no_image()
+
+    def test_a_result_that_is_nested_without_end_ends_as_a_timeout(self):
+        self.fake.results, self.fake.files[RESULT_FILE] = [], b"[" * 100_000
+        self.assert_refused_build(*self.run_job("build", self.config(build__deadline_seconds=1)), "timeout")
+        self.assertEqual((self.word(), self.fake.vms[BUILD_VMID]["status"]), ("failed:timeout-build_result", "stopped"))
+
+
+class WhatTheCliSays(GateCase):
+    def test_a_vm_that_runs_when_it_was_made_ends_the_gate_before_the_proof(self):
+        code, _ = self.gate("create-runs")
+        self.assertEqual((code, self.data(R1_MAP)["passed"]), (1, "false"), self.stdout + self.stderr)
+        self.assertEqual(self.steps()["create"], {"step": "create", "clause": 1, "ok": False, "exit": 0, "state": "running"})
+        self.assertEqual(self.cli_calls(), ["gate read", "create"], "no proof and no start after it")
+        self.assertEqual(self.left(), [])
+
+    def test_a_line_that_is_no_json_is_named_and_not_repeated(self):
+        code, events = self.gate("babbles")
+        self.assertEqual(code, 0, self.stdout + self.stderr)
+        for verb in ("gate", "create"):
+            self.assertIn({"event": "cli_line_not_json", "verb": verb}, events)
+        self.assertNotIn("a plain line", self.stdout)
+
+
+class KilledGate(GateCase):
+    """A pod that is killed says nothing more: its verdict is there from the start, and its run is not made again."""
+
+    def test_a_pod_that_is_killed_has_its_verdict_and_its_run_is_not_made_again(self):
+        config = self.config(gate__deadline_seconds=60)
+        child = self.spawn("gate-r1", config, run_id="r1-1", RELAY_AGENT_JOB_R0_RUN_ID="r0-1")
+        calls = self.ORDER[:6]  # and then only the state is read, until the host stops the VM
+        self.until(lambda: self.cli_calls() == calls, "the VM does not run")
+        child.kill()
+        child.communicate(timeout=60)
+        kept = self.data(R1_MAP)
+        self.assertEqual([kept.get(key) for key in ("passed", "run_id", "ended_by")], ["false", "r1-1", "not_ended"])
+        code, events = self.gate(config=config)
+        self.assertEqual((code, events[-1]), (1, {"event": "already_recorded", "run_id": "r1-1", "passed": False}))
+        self.assertEqual((self.cli_calls(), self.fake.calls), (calls, []))
+
+    def test_a_run_whose_first_verdict_cannot_be_written_makes_no_vm(self):
+        (self.state / "replace-fails").touch()
+        code, events = self.gate()
+        self.assertEqual((code, events[-1]["code"], self.data(R1_MAP)), (1, "configmap_write_failed", {}))
+        self.assertEqual((self.cli_calls(), self.left()), ([], []))
 
 
 class Source(unittest.TestCase):

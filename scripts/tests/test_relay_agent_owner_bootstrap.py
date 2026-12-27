@@ -1631,10 +1631,17 @@ BASH = shutil.which("bash")
 @unittest.skipIf(BASH is None, "bash not available")
 class ShellScriptTest(unittest.TestCase):
     def test_bash_n(self):
-        for name in ("scripts/relay-agent-owner-bootstrap.sh",
+        for name in ("scripts/relay-agent-owner-bootstrap.sh", "scripts/tests/test-relay-agent-owner-bootstrap.sh",
                      "scripts/relay-agent-store.sh", "scripts/tests/test-relay-agent-store.sh"):
             done = subprocess.run([BASH, "-n", name], cwd=ROOT, capture_output=True, text=True, timeout=60)
             self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_the_behaviour_test_passes(self):
+        done = subprocess.run([BASH, "scripts/tests/test-relay-agent-owner-bootstrap.sh"], cwd=ROOT,
+                              capture_output=True, text=True, timeout=900)
+        self.assertEqual(done.returncode, 0, (done.stdout + done.stderr)[-6000:])
+        self.assertNotIn("FAIL ", done.stdout)
+        self.assertRegex(done.stdout, r"all \d+ checks passed")
 
     def test_the_store_script_s_behaviour_test_passes(self):
         done = subprocess.run([BASH, "scripts/tests/test-relay-agent-store.sh"], cwd=ROOT, capture_output=True, text=True,
