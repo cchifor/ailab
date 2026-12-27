@@ -565,3 +565,27 @@ tests:
       - eval_time: 70m
         alertname: CloudCIRunnerLeakedBuildxBuilders
         exp_alerts: []
+  - interval: 1m
+    name: a host under the 30 GiB floor for 30 minutes fires; one peak under it, or a host above it, does not
+    input_series:
+      - series: 'node_memory_MemAvailable_bytes{job="cloud-node", instance="192.168.0.21:9100", nodename="cloud2"}'
+        values: "26843545600+0x60"
+      - series: 'node_memory_MemAvailable_bytes{job="cloud-node", instance="192.168.0.20:9100", nodename="cloud1"}'
+        values: "42949672960+0x60"
+      - series: 'node_memory_MemAvailable_bytes{job="cloud-node", instance="192.168.0.22:9100", nodename="cloud3"}'
+        values: "42949672960+0x9 21474836480 42949672960+0x50"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: CloudHostMemoryUnderFloor
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: CloudHostMemoryUnderFloor
+        exp_alerts:
+          - exp_labels:
+              job: cloud-node
+              instance: 192.168.0.21:9100
+              nodename: cloud2
+              severity: warning
+            exp_annotations:
+              summary: cloudlab host cloud2 has 25GiB available, under the 30 GiB floor
+              description: 'cloud2 has stayed under 30 GiB MemAvailable for 30 minutes, the floor ADR 0032 sets for a host that carries cloud-ci runners. Look for a guest running above its declared size (a memory change pending until its next start: `qm pending <vmid>` on the host), a new guest, or the serving load on cloud1. Restart the guest with the pending change in a job gap, or take a runner out (`started = false` in cloudlab runner_nodes) until the host is back above it.'

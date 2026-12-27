@@ -243,3 +243,22 @@ spec:
           labels: { severity: none }
           annotations:
             summary: "cloudlab is powered off or still booting (inhibits TargetDown for its scrape jobs)"
+        # ADR 0032's memory gate as an alert: a cloudlab host's MemAvailable never below 30 GiB (the
+        # keep-or-revert gate of its 2026-10-04 and 2026-10-12 amendments; the runner sizes are chosen
+        # against it). Under it, one heavy job away from the host OOM-killing a runner VM, or cloud1's
+        # serving LXC. max_over_time: under the floor for the WHOLE 15 minutes, so a job's peak does not
+        # fire; with `for: 15m`, 30 minutes under. A host that is off has no series: a planned OFF is silent.
+        # (2026-12-27: cloud2 at ~25 GiB, because the 12 GiB shrink of cloud-ci-10/11 waits for their next
+        # start, which no nightly power cycle gives them since Auto OFF was disabled on 2026-12-21.)
+        - alert: CloudHostMemoryUnderFloor
+          expr: max_over_time(node_memory_MemAvailable_bytes{job="cloud-node"}[15m]) < 30 * 1024 * 1024 * 1024
+          for: 15m
+          labels: { severity: warning }
+          annotations:
+            summary: "cloudlab host {{ $labels.nodename }} has {{ $value | humanize1024 }}B available, under the 30 GiB floor"
+            description: >-
+              {{ $labels.nodename }} has stayed under 30 GiB MemAvailable for 30 minutes, the floor ADR 0032
+              sets for a host that carries cloud-ci runners. Look for a guest running above its declared
+              size (a memory change pending until its next start: `qm pending <vmid>` on the host), a new
+              guest, or the serving load on cloud1. Restart the guest with the pending change in a job gap,
+              or take a runner out (`started = false` in cloudlab runner_nodes) until the host is back above it.
