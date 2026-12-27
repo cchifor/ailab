@@ -24,11 +24,11 @@
 #
 # NOT COUNTED, BY NAME (`name!~"..."` below): a unit that is not Ready for longer than 30 minutes by design.
 #   - specpulse-hosted-move-copy, Ready only when its Velero backup is Completed, which can take 150 minutes, and
-#     specpulse-hosted-move, which waits for it: from COPY OFF until RESUME or a way back
-#     (docs/runbooks/specpulse-hosted-postgresql-cutover.md). At any other time the first is not in Git, and nothing of that length
-#     keeps the second from Ready. This alert is silent about it then too: the gate line of that runbook, read before each merge
-#     of the window, shows its state. Both names stay until the move is tidied up, so that no pull request of the window has to
-#     change this file.
+#     specpulse-hosted-move, which waits for it: from COPY OFF until RESUME or a way back, and during a repeated trial of the copy
+#     (`-trial2`) until TRIAL AWAY (docs/runbooks/specpulse-hosted-postgresql-cutover.md). At any other time the first is not in
+#     Git, and nothing of that length keeps the second from Ready. This alert is silent about it then too: the gate line of that
+#     runbook, read before each merge of the window, shows its state. Both names stay until the move is tidied up, so that no pull
+#     request of the window has to change this file.
 # Whoever brings in another such unit, or lifts its suspend, does this in the same pull request: the name into the expression,
 # the reason here, a case in the fixtures. Whoever takes the unit away takes the name out. Known to come:
 #   - specpulse-hosted-move-gate, only if its Job may take longer than 30 minutes: a gate that refuses should be seen.
