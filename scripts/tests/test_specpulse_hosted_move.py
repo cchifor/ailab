@@ -249,6 +249,11 @@ def problems(job):
     want(spec["securityContext"], {
         "runAsNonRoot": True, "runAsUser": 10001, "runAsGroup": 10001, "fsGroup": 10001,
         "fsGroupChangePolicy": "OnRootMismatch", "seccompProfile": {"type": "RuntimeDefault"}}, "pod security")  # fmt: skip
+    # The group and its policy are the site's own: a Job's pod then asks of the volume's root what the site's pod has
+    # made it already, and the kubelet changes no owner on the live volume.
+    site = pod(deployment())["securityContext"]
+    for key in ("runAsUser", "fsGroup", "fsGroupChangePolicy"):
+        want(spec["securityContext"].get(key), site[key], f"{key}, as the site's pod has it")
     boxes = spec.get("initContainers", []) + spec["containers"]
     want([box["name"] for box in boxes], ["key", "move"] if keyed else ["move"], "containers")
     box = boxes[-1]

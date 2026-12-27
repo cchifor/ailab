@@ -281,6 +281,10 @@ Those lines are the script's own: steps, seconds and digests, no value of a row 
 is not copied anywhere: in the step `pages` the application's own error output goes to the log as it is
 (`kubernetes/apps/specpulse-hosted-move/move.sh:506`), and what it says is not the script's to vouch for.
 
+**They are copied before the next pull request is merged, and before a way back above all.** Step 1 of a way back takes
+the Jobs of the move out of Git, a Job under a new number takes the place of the old one, and Flux removes what is gone
+from Git with its pod and its log.
+
 **Every Job of this set that runs the script ends itself two minutes below its own deadline** (`MOVE_ENDS_AFTER`), as
 the private site's Jobs do and for the same reason: a deadline that is reached deletes the pod, and the log and the last
 line go with it. The pod then stays, as Failed, and its last line is `<MODE>_FAILED step=<name> exit=143`, after a
