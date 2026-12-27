@@ -165,6 +165,30 @@ echo "went on after $slept waits"
         self.assertNotRegex(self.text, r'echo[^\n]*\$ERRORS')
 
 
+# The certificate of the server's CA, and never the Secret's other key, which is the CA's private key.
+AUTHORITY = {"name": "ca", "secret": {"secretName": "specpulse-pg-ca", "defaultMode": 0o440,
+                                      "items": [{"key": "ca.crt", "path": "ca.crt"}]}}  # fmt: skip
+
+
+class Nightly(unittest.TestCase):
+    """The nightly dump sends the owner's password, and so do the Jobs here, which are its pod: to a server whose
+    certificate is checked, by the name that the move's preflight checks it for."""
+
+    def test_it_checks_the_server_before_it_sends_the_password(self):
+        pod = nightly()["spec"]
+        [box] = pod["containers"]
+        env = {entry["name"]: entry.get("value") for entry in box["env"]}
+        self.assertEqual((env["PGHOST"], env["PGSSLMODE"], env["PGSSLROOTCERT"]),
+                         ("specpulse-pg-rw.specpulse.svc", "verify-full", "/run/specpulse-db/ca/ca.crt"))  # fmt: skip
+        self.assertIn({"name": "ca", "mountPath": "/run/specpulse-db/ca", "readOnly": True}, box["volumeMounts"])
+        self.assertEqual([volume for volume in pod["volumes"] if "secret" in volume], [AUTHORITY])
+        for path in (RECOVERY.parent / "preflight-job.yaml", RECOVERY.parent / "move-job.yaml"):
+            if path.exists():  # the same name as theirs: the preflight has asked the certificate for it
+                [job] = load(path)
+                theirs = {entry["name"]: entry.get("value") for entry in job["spec"]["template"]["spec"]["containers"][0]["env"]}
+                self.assertEqual(theirs["PG_HOST"], env["PGHOST"], path.name)
+
+
 class Objects(unittest.TestCase):
     """The Jobs and the scratch database of the step that the repository is at. Each test passes on none."""
 
@@ -219,10 +243,12 @@ class Objects(unittest.TestCase):
             self.assertNotIn("envFrom", box)
             self.assertEqual(box["volumeMounts"], [
                 {"name": "dumps", "mountPath": "/dumps"},
+                {"name": "ca", "mountPath": "/run/specpulse-db/ca", "readOnly": True},
                 {"name": "script", "mountPath": "/opt/specpulse-pg-recovery", "readOnly": True},
                 {"name": "tmp", "mountPath": "/tmp"}])  # fmt: skip
             self.assertEqual(pod["volumes"], [
                 {"name": "dumps", "persistentVolumeClaim": {"claimName": "specpulse-pg-dumps"}},
+                AUTHORITY,
                 {"name": "script", "configMap": {"name": "specpulse-pg-recovery-script", "defaultMode": 0o444}},
                 {"name": "tmp", "emptyDir": {"sizeLimit": "64Mi"}}])  # fmt: skip
 
