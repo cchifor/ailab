@@ -39,11 +39,14 @@
 #     Git, and nothing of that length keeps the second from Ready. This alert is silent about it then too: the gate line of that
 #     runbook, read before each merge of the window, shows its state. Both names stay until the move is tidied up, so that no pull
 #     request of the window has to change this file.
+#   - relay-agent-iac-sdn, Ready only when its Terraform object is (its `healthChecks`), and a plan that waits for its approval is
+#     not: that can take hours. relay-agent-iac-vm waits for it. A plan that failed is the same state here, so this alert is silent
+#     about it too, and no other alert tells of it: who waits for a plan that does not come reads these two units. The two names do no
+#     harm while the units are suspended, so the pull request that starts them does not have to change this file. `relay-agent-iac`,
+#     which the two wait for, counts.
 # Whoever brings in another such unit, or lifts its suspend, does this in the same pull request: the name into the expression,
 # the reason here, a case in the fixtures. Whoever takes the unit away takes the name out. Known to come:
 #   - specpulse-hosted-move-gate, only if its Job may take longer than 30 minutes: a gate that refuses should be seen.
-#   - relay-agent-iac-sdn, not Ready while its plan waits for an approval, and relay-agent-iac-vm, which waits for it: when
-#     their suspend is lifted.
 #
 # Fixtures: flux-unit-rules.test.yaml.
 apiVersion: monitoring.coreos.com/v1
@@ -66,7 +69,7 @@ spec:
               gotk_resource_info{ready="True"}
               or gotk_resource_info{suspended="true"}
               or gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system",
-                name=~"specpulse-hosted-move|specpulse-hosted-move-copy"}
+                name=~"specpulse-hosted-move|specpulse-hosted-move-copy|relay-agent-iac-sdn|relay-agent-iac-vm"}
             )
           for: 30m
           labels:
