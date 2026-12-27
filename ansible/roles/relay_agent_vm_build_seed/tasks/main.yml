@@ -23,9 +23,9 @@
       - relay_agent_vm_build_seed_storage is string
       - relay_agent_vm_build_seed_storage is match('^[A-Za-z][A-Za-z0-9_.-]{0,62}$')
     fail_msg: >-
-      relay_agent_vm_build_seed_storage is not set on {{ inventory_hostname }}. It is the Proxmox storage id of
-      the image storage, as kubernetes/infra/relay-agent-identity/identity.yaml records it; set it in this
-      host's host_vars in the same pull request. No default, and never a guess.
+      relay_agent_vm_build_seed_storage is not set on {{ inventory_hostname }}, or it is no storage id. It is the Proxmox
+      storage id of the image storage: `storage.image` of kubernetes/infra/relay-agent-identity/identity.yaml, which
+      ansible/relay-agent-host.yml reads. Correct it there, and set it nowhere else. No default, and never a guess.
     quiet: true
   when: relay_agent_vm_build_seed_state != 'off'
   tags: [relay_agent_vm_build_seed]

@@ -1090,6 +1090,9 @@ class FakeImage:
         self.write("etc/cloud/cloud.cfg.d/99-relay-agent-vm.cfg", "# managed\ndatasource_list: [ None ]\nusers: []\n")
         self.write(VARS["relay_agent_vm_netplan_file"], render("netplan.yaml.j2", **context))
         self.write("usr/lib/systemd/system/qemu-guest-agent.service", "[Unit]\n")
+        # As the package of Ubuntu 24.04 has it: one rule on two lines.
+        self.write("usr/lib/udev/rules.d/60-qemu-guest-agent.rules", 'SUBSYSTEM=="virtio-ports", ATTR{name}=="org.qemu.guest_agent.0", \\\n'
+                   '  TAG+="systemd", ENV{SYSTEMD_WANTS}="qemu-guest-agent.service"\n')
         self.write("etc/sysctl.d/99-kernel-panic.conf", "# managed\nkernel.panic=10\nkernel.panic_on_oops=0\n")
         self.write("etc/apparmor.d/bwrap-userns", "profile\n")
         self.write("etc/machine-id", "0123456789abcdef0123456789abcdef\n")
@@ -1462,6 +1465,35 @@ class ImageCheck(unittest.TestCase):
         self.image.write("usr/lib/systemd/system/qemu-guest-agent.service", "[Unit]\n")
         self.image.write("usr/sbin/policy-rc.d", "#!/bin/sh\nexit 101\n")
         self.fails("no leftover build guard")
+
+    def test_something_starts_the_guest_agent(self):
+        """No link enables it. Its package's udev rule does it, so the image needs that rule, and nothing may stand before it."""
+        rule = "usr/lib/udev/rules.d/" + check.AGENT_RULE
+        text = (self.image.root / rule).read_text(encoding="utf-8")
+        self.image.remove(rule)
+        self.assertIn("no " + check.AGENT_RULE, self.fails("a udev rule starts qemu-guest-agent"))
+        for wrong in ("", "# " + text.replace("\n", "\n# "), text.replace(check.AGENT_UNIT, "other.service")):
+            with self.subTest(wrong=wrong):
+                self.image.write(rule, wrong)
+                self.fails("a udev rule starts qemu-guest-agent")
+        self.image.write(rule, text)
+        for where in check.UDEV_DIRS[:3]:
+            with self.subTest(where=where):
+                before = f"{where}/{check.AGENT_RULE}"
+                self.image.write(before, "")
+                self.assertIn("/" + before, self.fails("a udev rule starts qemu-guest-agent"))
+                self.image.remove(before)
+        self.assertEqual(self.image.run()[1], [])
+
+    @unittest.skipUnless(POSIX, "needs a link to /dev/null")
+    def test_a_masked_guest_agent_fails(self):
+        for where in ("etc/systemd/system", "run/systemd/system", "usr/local/lib/systemd/system"):
+            with self.subTest(where=where):
+                self.image.link(f"{where}/{check.AGENT_UNIT}", "/dev/null")
+                self.assertIn(f"masked in /{where}", self.fails("qemu-guest-agent unit"))
+                self.image.remove(f"{where}/{check.AGENT_UNIT}")
+        self.image.link("etc/udev/rules.d/" + check.AGENT_RULE, "/dev/null")
+        self.fails("a udev rule starts qemu-guest-agent")
 
     # ---- plan D13 ----
     def test_the_zram_generator_and_netplan_packages_must_be_installed(self):

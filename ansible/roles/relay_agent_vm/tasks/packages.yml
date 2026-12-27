@@ -13,8 +13,8 @@
     state: present
 
 # The guest agent is how the VM agent delivers the bootstrap (file write) and how the host sees the guest
-# (plan A4). The package enables its unit, which starts when the virtio channel appears; nothing to start here.
-# tasks/checks.yml asserts the package and its unit file.
+# (plan A4). Nothing enables its unit: a udev rule of the package starts it when the virtio channel appears. There is nothing
+# to start here. The image check (tasks/checks.yml) asks for the package, the unit file and that rule.
 
 - name: Ensure the apt keyrings directory
   ansible.builtin.file:

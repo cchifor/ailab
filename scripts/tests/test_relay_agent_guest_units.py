@@ -224,10 +224,15 @@ class Pin(Fixture):
         self.refused("render needs --artifact", "render")
 
     def test_the_markers_are_there_once_and_nothing_is_set_beside_them(self):
-        good = self.inputs.read_bytes()
+        good, end = self.inputs.read_bytes(), tool.END.encode() + b"\n"
+        self.assertEqual(good.count(end), 1)
         for text, said in (
                 (good.replace(tool.BEGIN.encode() + b"\n", b""), "markers are missing"),
                 (good + good[good.index(tool.BEGIN.encode()):], "not there exactly once"),
+                (good.replace(end, end + end), "not there exactly once"),
+                (good.replace(end, b"  # a note, " + end + end), "each on a line of its own"),
+                (good.replace(end, b"  # a note, " + end), "each on a line of its own"),
+                (end + good.replace(end, b""), "the END marker is above the BEGIN marker"),
                 (good + b"relay_agent_vm_relay_release: {}\n", "is also set outside the GENERATED markers")):
             with self.subTest(said=said):
                 self.inputs.write_bytes(text)

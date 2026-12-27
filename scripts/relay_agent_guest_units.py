@@ -518,12 +518,13 @@ def split(root):
         text = path.read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError) as error:
         raise Problem(f"{INPUTS} cannot be read: {type(error).__name__}") from None
-    if text.count(BEGIN + "\n") != 1 or text.count("\n" + END + "\n") != 1:
-        raise Problem(f"{INPUTS}: the GENERATED markers are missing or not there exactly once")
-    before, rest = text.split(BEGIN + "\n")
-    if END + "\n" not in rest:
+    # Two END lines one after the other are two, and the words at the end of another line are no marker.
+    begin, end = ([found.start() for found in re.finditer(re.escape(mark + "\n"), text)] for mark in (BEGIN, END))
+    if len(begin) != 1 or len(end) != 1 or any(at and text[at - 1] != "\n" for at in begin + end):
+        raise Problem(f"{INPUTS}: the GENERATED markers are missing or not there exactly once, each on a line of its own")
+    if end < begin:
         raise Problem(f"{INPUTS}: the END marker is above the BEGIN marker")
-    inside, after = rest.split(END + "\n")
+    before, inside, after = text[:begin[0]], text[begin[0] + len(BEGIN) + 1:end[0]], text[end[0] + len(END) + 1:]
     # Read as YAML and not by a pattern: a key in quotes, or with a blank before its colon, is the same key.
     try:
         outside = yaml.safe_load(before + after)
