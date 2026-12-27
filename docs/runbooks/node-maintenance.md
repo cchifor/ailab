@@ -471,10 +471,10 @@ two hosts overlap (worst case: TimeoutStartSec plus TimeoutStopSec), the timeout
 the registry container is not excluded on its host.
 
 **Other trims on the same drives.** The CI runners trim inside their VMs every night
-([ci-runners.md](ci-runners.md), "Thin-pool trim"). On ai-node1
-(ci-runner-9, 04:15-05:25, not Sundays) a runner window covers this slot. On ai-node2 the runner windows
-end at 03:35 since ci-runner-10 was retired (2026-12-27; its window was 03:40-05:25). The sweep does not see a runner's slices; it waits while host IO
-pressure is high, which a runner slice raises. After the one-time cleanup a night's work is small (what
+([ci-runners.md](ci-runners.md), "Thin-pool trim"). Only ai-node1's slot meets one: ci-runner-9's window
+(04:15-05:25, not Sundays) covers its 05:10-05:29 sweep. On ai-node2 the runner windows end at 03:35 since
+ci-runner-10 was retired (2026-12-27; its window was 03:40-05:25), before that host's 04:30 slot. The sweep
+does not see a runner's slices; it waits while host IO pressure is high, which a runner slice raises. After the one-time cleanup a night's work is small (what
 a container freed that day). That overlap is the same class of residual risk as the runners' own, and the
 interlock that ci-runners.md requires on its triggers would cover this sweep too.
 

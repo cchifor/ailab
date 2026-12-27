@@ -403,10 +403,11 @@ variable "runner_nodes" {
     "ci-runner-9" = { node_name = "ai-node3", vm_id = 4109, ip = "192.168.0.31", hostname = "ci-runner-9", memory_mib = 14336, memory_floating_mib = 14336, disk_write_mibps = 60 } # pinned 14 GiB + node3 write cap, see above
     # ci-runner-10 (vm_id 4110, .23, ai-node2) RETIRED 2026-12-27 (owner decision): removed from this map
     # so the next apply destroys it and its 320 GB disk. It frees ai-node2's balloon floor (10 GiB) and
-    # thin pool for dev-worker-8 (kubernetes/infra/dev-workers). Drain first: disable the runner in Gitea,
-    # wait for its running job to end, then apply. stop_on_destroy = true hard-stops the VM, so a job still
-    # running at that moment is cut. Its Gitea registration is deleted after the destroy
-    # (check-ci-runners.py fails closed on duplicate runner names). .23 returns to the free list in
-    # docs/network-plan.md.
+    # thin pool for dev-worker-8 (kubernetes/infra/dev-workers). ORDER (owner decision 2026-12-27): the drain
+    # (runner disabled in Gitea, its running job ended) and a plan showing exactly 2 to destroy come BEFORE
+    # the merge, because after the merge ANY apply of this module destroys VM 4110; the targeted destroy
+    # follows the merge at once. stop_on_destroy = true hard-stops the VM, so a job still running at that
+    # moment is cut. Its Gitea registration is deleted after the destroy (check-ci-runners.py fails closed on
+    # duplicate runner names). .23 is free once VM 4110 is gone (docs/network-plan.md).
   }
 }
