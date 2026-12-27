@@ -1,0 +1,84 @@
+# A Flux unit (a Kustomization or a HelmRelease) that is not Ready, and that state itself missing.
+# docs/runbooks/flux-units.md says what to look at first.
+#
+# While a unit is not Ready, what was merged for it may not be in the cluster, and the units that depend on it wait. Until
+# 2026-12-27 only the dashboard "Kubernetes - Releases & Workloads" showed that.
+#
+# Source: gotk_resource_info, one series for each object, from kube-state-metrics (customResourceState in
+# kube-prometheus-stack.yaml). `ready` is the status of the object's condition Ready: "True", "False", "Unknown" while Flux works
+# on it, and no label at all when Flux has reported nothing yet. Everything but "True" counts: a unit that fails goes back and
+# forth between "False" and "Unknown". `max by` drops `ready` and `revision`, so a change of either does not start the
+# 30 minutes again. The object's own namespace is `exported_namespace`.
+#
+# `for: 30m`, by the longest time that each unit was not Ready in the 14 days to 2026-12-27: 8 minutes or less, but for the
+# evening of 23 December, when four units reached 30 minutes (and `apps` 27). The longest `timeout` in
+# kubernetes/apps/clusters/ai is 30 minutes as well (specpulse-hosted-identity, for a first start from nothing). In those
+# 14 days it never came near it.
+#
+# ONE NOTICE FOR ONE CAUSE: every unit has an alert of its own, and the route of FluxUnitNotReady in kube-prometheus-stack.yaml
+# puts them into one message. On that evening the four came within ten minutes.
+#
+# NOT COUNTED: a suspended unit. The expression asks for `suspended` and for no value of `ready`: a unit that was suspended
+# before its first run has no `ready` (tofu-controller, tofu-controller-proof and workbricks-c1 on 2026-12-27), and one that was
+# suspended later keeps its last. A unit whose manifest does not say `suspend` has no label `suspended`, and counts.
+#
+# NOT COUNTED, BY NAME (`name!~"..."` below): a unit that is not Ready for longer than 30 minutes by design.
+#   - specpulse-hosted-move-copy, Ready only when its Velero backup is Completed, which can take 150 minutes, and
+#     specpulse-hosted-move, which waits for it. Whoever runs the move reads the backup itself, at COPY TRIAL and at COPY OFF:
+#     docs/runbooks/specpulse-hosted-postgresql-cutover.md, "The copy off the volume". Both names go when the move is tidied up.
+# Whoever brings in another such unit, or lifts its suspend, does this in the same pull request: the name into the expression,
+# the reason here, a case in the fixtures. Whoever takes the unit away takes the name out. Known to come:
+#   - specpulse-hosted-move-restore, Ready only when a Velero restore is Completed, and specpulse-hosted-move-restore-check, which
+#     waits for it: with the pull request that restores the trial copy. Both go with the move, like the two above.
+#   - specpulse-hosted-move-gate, only if its Job may take longer than 30 minutes: a gate that refuses should be seen.
+#   - relay-agent-iac-sdn, not Ready while its plan waits for an approval, and relay-agent-iac-vm, which waits for it: when
+#     their suspend is lifted.
+#
+# Fixtures: flux-unit-rules.test.yaml.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: flux-unit
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: flux-unit
+      rules:
+        - alert: FluxUnitNotReady
+          expr: |
+            max by (customresource_kind, exported_namespace, name) (
+              gotk_resource_info{customresource_kind=~"Kustomization|HelmRelease", ready!="True", suspended!="true",
+                name!~"specpulse-hosted-move|specpulse-hosted-move-copy"}
+            )
+          for: 30m
+          # A restart of kube-state-metrics leaves a gap of a minute or two. Without this it would end the alert and begin it anew
+          # 30 minutes later: two more messages for nothing.
+          keep_firing_for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Flux {{ $labels.customresource_kind }} {{ $labels.exported_namespace }}/{{ $labels.name }} has not been Ready for 30 minutes"
+            description: >-
+              What was merged for {{ $labels.exported_namespace }}/{{ $labels.name }} may not be in the cluster, and the units
+              that depend on it wait. Look first at `flux --context admin@ai get kustomizations -A --status-selector ready=false`,
+              then at the same with `helmreleases`: the cause is the unit whose message does not name a dependency.
+              See docs/runbooks/flux-units.md.
+
+        # The alert above is silent when its series are gone: kube-state-metrics down, its customResourceState lost, or a kind
+        # served in another version. One alert for each kind, since each has an entry of its own there.
+        - alert: FluxUnitStateMissing
+          expr: |
+            absent(gotk_resource_info{customresource_kind="Kustomization"})
+            or
+            absent(gotk_resource_info{customresource_kind="HelmRelease"})
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Prometheus has no state of any Flux {{ $labels.customresource_kind }}: FluxUnitNotReady cannot fire for them"
+            description: >-
+              For 15 minutes there has been no series gotk_resource_info of the kind {{ $labels.customresource_kind }}. Either
+              kube-state-metrics is down or not scraped, or its customResourceState (kube-prometheus-stack.yaml) no longer
+              matches the kind. See docs/runbooks/flux-units.md.

@@ -23,7 +23,7 @@ SPEC = "      alertmanagerSpec:\n"
 SPEC_BLOCK = re.compile(r"^      alertmanagerSpec:\n(?:        .*\n)+", re.M)
 NULL = '          - name: "null"\n'
 LOW = "          - name: ntfy-low\n            webhook_configs:\n"
-GROUP_BY = "          group_by: ["
+GROUP_BY = "          group_by: ['alertname', 'namespace']\n"  # the root route's; a sub-route has one of its own
 GROUP_WAIT = "          group_wait: 30s\n"
 
 
@@ -92,7 +92,8 @@ REFUSE = [
 # (name, [(old, new)...], lines the cut config must contain exactly). Every case must also summarise the three
 # receivers.
 ACCEPT = [
-    ("the file as it is", [], []),
+    # With the grouping of FluxUnitNotReady, which amtool does not show: one message for the units of one cause.
+    ("the file as it is", [], ["      group_by: ['alertname']", "      group_wait: 15m", "      group_interval: 1h"]),
     ("a header comment, then a leading `---`",
      [("apiVersion: helm.toolkit", "# yaml-language-server: $schema=https://example.test/s.json\n---\n"
                                    "apiVersion: helm.toolkit")], []),
