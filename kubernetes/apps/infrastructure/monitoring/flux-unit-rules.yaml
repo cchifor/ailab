@@ -24,6 +24,8 @@
 # The state is in the labels, so the series from before a change lives on in those 5 minutes. Between "False" and "Unknown" that
 # changes nothing, because `max by` makes one alert of both. A unit that is Ready or suspended now is taken out at once by the
 # `unless`. A unit that was deleted has no such series, and its alert ends after at most 5 minutes.
+# In a gap the `unless` has nothing to look at either. So a unit that is suspended, left out by name or only just Ready can be
+# pending until the next good scrape, for 5 minutes at most. It never fires for that and sends nothing.
 #
 # NOT COUNTED: a suspended unit. The expression asks for `suspended` and for no value of `ready`: a unit that was suspended
 # before its first run has no `ready` (tofu-controller, tofu-controller-proof and workbricks-c1 on 2026-12-27), and one that was
