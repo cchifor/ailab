@@ -2457,6 +2457,67 @@ each protection again and diff its patterns against `owner_approval_paths_by_rep
 Gitea may match these patterns case-insensitively while the policy matches exact
 paths, so list any case variant that exists in the tree, or keep such a PR vetoed.
 
+**A decided change of `policy.json`** goes in as one commit that the operator sends with
+`scripts/reviewer-policy-edit.py`. The policy is private, so this repository holds only the change, in the code of that
+tool. The present one takes dsh out of its three places, and adds the six paths of ADR 0052, condition 6, and
+`ansible/roles/pr_reviewer/` to the owner's paths of `cchifor/ailab`. An entry in `merge_authors_by_repo` only adds to the
+global `merge_authors`, so taking dsh's two entries out takes a right from dsh and gives nobody one. `epoch` and `v` stay: a
+reviewer that sees another epoch stops until it is restarted.
+
+The tool knows two files, the one before and the one after the change, and does nothing while another one is live. It
+finds both itself, through git in the forge's pod, so nobody copies the policy or builds a request. It starts a write only
+while `main` there is still the commit that the operator read, and the forge refuses the write when `policy.json` has changed
+since. A commit of another file in between does not stop it: the new policy is live then, and the tool names that file.
+Nobody types a token: `gitea-owner-op.sh` makes one for the one run and deletes it.
+
+1. dsh's access to the five repositories ends first: `dsh-collaborator-readout.sql`, `dsh-collaborator-remove.ops` and
+   the read-out again (`owner-credentials.md`). Until then the tool sends no write: it ends with `NOT LIVE` and names the
+   repository.
+2. Look at it. This sends nothing, and prints every line it would add or remove:
+
+   ```bash
+   python3 scripts/reviewer-policy-edit.py write
+   ```
+
+   A path that is not in the output has the owner's approval already.
+3. The same with `--execute`. It ends with `LIVE`, the digest that both reviewers must report, and the ids of the new
+   commit and file. After `NOT LIVE` its last lines say why, and what comes next: no write was sent, the forge refused it, or
+   the answer was lost. After `NOT KNOWN` run `reviewer-policy-edit.py verify` first. The same command may always run again:
+   it reads first, and never writes twice.
+4. As root on **each** reviewer host. Both must print that digest (`reviewer-policy-edit.py verify` shows it again). A
+   running reviewer reads the policy again before every step, so nothing is restarted, and `reviewer_fenced` stays 0 on
+   both.
+
+   ```bash
+   /opt/reviewer/"${SHA:?}"/bin/reviewer policy gitea -c /etc/reviewer/config.toml | jq -cS . | sha256sum
+   ```
+
+5. Put the new file into the escrow in place of the old copy.
+
+**To stop a run**, press Ctrl-C once. The tool answers at once: with `stopped`, or after `EXECUTE` with `the run is
+stopping`. If no answer comes, the signal did not arrive: send it from another window with
+`docker kill --signal INT relay-owner-op`, the name the container was started with (`docker run --name relay-owner-op
+--stop-timeout 420 ...`). The call that is under way ends first, which can take a minute, then the owner token is deleted,
+and the tool says how things stand:
+
+| Last lines | What it means |
+| --- | --- |
+| `stopped (SIGINT), nothing was sent` | The run had not begun. |
+| `NOT LIVE`, `No PUT was sent` | The old file is live. Nothing has changed. |
+| `LIVE`, `came too late` | The write had begun, and the new file is live. `undo` takes it back. |
+| `NOT LIVE` with a lost answer, or `NOT KNOWN` | Run `reviewer-policy-edit.py verify` in a minute. |
+| Exit 5 | The owner token may still exist, and in a container nobody deletes it any more: the script ends together with the tool. Delete it by the name in the output, as `owner-credentials.md` says for exit 5. List the `chifor` tokens again: the name must be gone. Then `verify`. |
+
+- Closing the window or losing the connection may not stop it: a run in a container goes on to its end, and writes.
+- Without that `--stop-timeout`, `docker stop` kills after 10 seconds, which can be too early for the token.
+- After a hard kill or a crash the token can be left. The operator looks for one of `chifor` whose name begins with
+  `owner-op-reviewer-policy-put-`, deletes it as after exit 5, and then runs `verify`.
+
+If a reviewer refuses the new file, it stops all its work. **To undo**, run `reviewer-policy-edit.py undo`, then the same
+with `--execute`: it puts back the exact bytes from before, also when other files of that `main` have changed since. Undo this
+first, and give dsh its access back only after it.
+For the next change, a reviewed pull request puts the new start and the new change into the tool.
+
 #### Optional removal as a separate step after validation
 
 **Leave `pr_reviewer_legacy_removed: false` through activation and validation.**
