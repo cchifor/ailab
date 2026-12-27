@@ -41,8 +41,8 @@ on:
   # ONLY WHILE kubernetes/apps/clusters/ai/relay-agent-release.yaml IS NOT SUSPENDED. Before that the cluster reports nothing, and
   # no job starts to ask it. The pull request that switches that unit on takes the two marks away in the same commit, and one
   # that suspends it puts them back: scripts/tests/test_relay_agent_ci_workflows.py refuses the one without the other.
-  # schedule:
-  #   - cron: "*/15 * * * *"
+  schedule:
+    - cron: "*/15 * * * *"
   push:
     branches: [main]
     paths:

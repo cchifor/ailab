@@ -32,4 +32,4 @@ spec:
   path: ./kubernetes/apps/relay-agent-release
   prune: true
   wait: false
-  suspend: true
+  suspend: false

@@ -33,4 +33,4 @@ spec:
   path: ./kubernetes/apps/relay-agent-guards
   prune: true
   wait: true
-  suspend: true
+  suspend: false
