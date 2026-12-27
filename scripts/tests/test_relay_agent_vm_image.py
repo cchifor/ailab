@@ -912,6 +912,12 @@ class GuestContractInTheTasks(unittest.TestCase):
         keys = set(written)
         self.assertEqual(keys, set(check.LIST_KEYS) | set(check.TEXT_KEYS) | set(check.BOOL_KEYS) | {"uid", "gid"})
 
+    def test_kernel_steps_are_off_only_in_the_container_check(self):
+        self.assertIs(DEFAULTS["relay_agent_vm_kernel_checks"], True)
+        converge = yaml.safe_load((ROLE / "tests/converge/vars.yml").read_text(encoding="utf-8"))
+        site = yaml.safe_load((ROOT / "kubernetes/infra/relay-agent-identity/site.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(converge, {"relay_agent_vm_kernel_checks": False, "relay_agent_vm_hub_ca_source": "/repo/" + site["hub"]["ca_file"]})
+
     def test_a_build_installs_the_module_package_of_the_kernel_that_runs(self):
         # The cloud image has no zram module. Its package carries the kernel's release in its name: a metapackage would bring
         # the module of the newest kernel, and modinfo asks for the one that runs.
@@ -2492,6 +2498,13 @@ class Wiring(unittest.TestCase):
         text = "\n".join(code_lines(ROLE / "defaults/main.yml"))
         self.assertEqual(sorted(set(re.findall(r"\b[0-9]{1,3}(?:[.][0-9]{1,3}){3}(?:/[0-9]{1,2})?", text))), ["10.251.0.0/16"])
         self.assertIn("docs/network-plan.md", (ROLE / "defaults/main.yml").read_text(encoding="utf-8"))
+
+    def test_the_converge_check_is_not_privileged(self):
+        text = (ROLE / "tests/test-converge-docker.sh").read_text(encoding="utf-8")
+        run_line = text[text.index("docker run"):]
+        for flag in ("--privileged", "--cap-add", "--network host", "--pid", "docker.sock"):
+            self.assertNotIn(flag, run_line)
+
 
 if __name__ == "__main__":
     unittest.main()

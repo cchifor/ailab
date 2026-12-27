@@ -13,6 +13,13 @@
 # documentation only. Its steps: `scripts/relay_agent_firewall.py check` on the committed files, then fmt, init
 # and validate. It lives in this file, and not in a workflow of its own, so that one job proves both.
 #
+# AND THE TWO VM MODULES, kubernetes/infra/relay-agent-template and kubernetes/infra/relay-agent-pool, in the same
+# job: the applier's VM token applies both, and both pin the same provider constraint as the two modules above.
+# Their steps: `scripts/relay_agent_identity.py check` on the committed identity data (both modules read it), then
+# fmt, init and validate of each, written with `-chdir` in one loop. Both are also planned on a copy with a mocked
+# provider (scripts/tests/relay_agent_template_plan.py): the relay release's download and disk, the test VM as a clone,
+# and what each module refuses.
+#
 # FAIL CLOSED, following runner-scripts.yaml and relay-agent-vnet-dns.yaml: ONE job, no `needs:`, no matrix, no
 # aggregator, no `continue-on-error`, no `if:`, no `|| true`, and a timeout. A tool that cannot be installed
 # fails the step; nothing is skipped.
@@ -46,8 +53,13 @@ on:
       - "scripts/relay_agent_firewall.py"
       - "scripts/edge/agent_pins.py"
       - "scripts/relay_agent_host_facts.py"
+      - "kubernetes/infra/relay-agent-template/**"
+      - "kubernetes/infra/relay-agent-pool/**"
       - "kubernetes/infra/relay-agent-identity/**"
       - "scripts/relay_agent_identity.py"
+      - "ansible/relay-agent-vm-image-inputs.yml"
+      - "scripts/relay_agent_guest_units.py"
+      - "scripts/tests/relay_agent_template_plan.py"
       - ".gitea/workflows/relay-agent-sdn.yaml"
   push:
     branches: [main]
@@ -59,8 +71,13 @@ on:
       - "scripts/relay_agent_firewall.py"
       - "scripts/edge/agent_pins.py"
       - "scripts/relay_agent_host_facts.py"
+      - "kubernetes/infra/relay-agent-template/**"
+      - "kubernetes/infra/relay-agent-pool/**"
       - "kubernetes/infra/relay-agent-identity/**"
       - "scripts/relay_agent_identity.py"
+      - "ansible/relay-agent-vm-image-inputs.yml"
+      - "scripts/relay_agent_guest_units.py"
+      - "scripts/tests/relay_agent_template_plan.py"
 
 permissions:
   contents: read
@@ -113,6 +130,36 @@ jobs:
           tofu init -backend=false -input=false -lockfile=readonly
           tofu version
           tofu validate
+
+      # The VM modules. The identity data both read (pools, VMIDs, storage ids) is checked first, on the runner's
+      # python3 and system PyYAML; then each module's names against the locked provider. `-chdir` and one loop:
+      # the two modules are the same kind of check, and a third VM module is one more word here.
+      - name: Template and pool modules - the identity data is consistent
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/relay_agent_identity.py check
+
+      - name: Template and pool modules - tofu fmt and validate (no backend, no credential)
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'rm -rf kubernetes/infra/relay-agent-template/.terraform kubernetes/infra/relay-agent-pool/.terraform' EXIT
+          for module in kubernetes/infra/relay-agent-template kubernetes/infra/relay-agent-pool; do
+            echo "== ${module}"
+            tofu -chdir="${module}" fmt -check -diff
+            tofu -chdir="${module}" init -backend=false -input=false -lockfile=readonly
+            tofu -chdir="${module}" version
+            tofu -chdir="${module}" validate
+          done
+
+      # Planned by OpenTofu with a mocked provider, no Proxmox and no state: the template with and without a pinned relay
+      # release, the test VM as a clone, and the refusals of both modules.
+      - name: Template and pool modules - the plan cases (mocked provider)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/tests/relay_agent_template_plan.py
 
       - name: Dead-man script (syntax and behaviour, with stand-ins for systemd and ifupdown2)
         shell: bash

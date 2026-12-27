@@ -151,7 +151,8 @@ Merging this change starts nothing: both Flux units ship suspended. The runbook 
   object can approve with `kubectl`, and Flux only reverts that afterwards. One such identity belongs to an agent:
   `dsh/dsh-k8s-admin` is bound to `cluster-admin` (ADR 0025). Condition 7 below narrows this.
 - **The readable plan is plain text** in a ConfigMap. OpenTofu hides values marked sensitive in the `human` form. The
-  `json` form does not, so it is not to be used.
+  `json` form does not, so it is not to be used; and a test holds that a workspace's credential goes to its provider's
+  own block and nowhere else (`ThePlanHoldsNoValue` in `scripts/tests/test_relay_agent_tofu_modules.py`).
 
 ## What the tests cannot see
 

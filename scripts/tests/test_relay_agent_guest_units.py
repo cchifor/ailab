@@ -1,0 +1,751 @@
+"""Offline tests of scripts/relay_agent_guest_units.py: the pin of the relay release the agent VM image is built from, one
+digest, and what follows from it; and of the workflow that runs it, .gitea/workflows/relay-agent-guest-units.yaml. No
+network: each case makes a release up (scripts/tests/relay_guest_release.py), a registry on the loopback serves it, and a
+stand-in `docker` answers for cosign. The inputs file is made here too: what the committed one pins at the moment changes no
+case. The workflow's one step is also run, with this repository's side made here and the registry's address replaced.
+
+    python3 -m unittest discover -s scripts/tests -p "test_relay_agent_guest_units.py" -v
+"""
+import contextlib
+import copy
+import hashlib
+import http.server
+import importlib.util
+import io
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+import yaml
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "scripts/relay_agent_guest_units.py"
+WORKFLOW = ROOT / ".gitea/workflows/relay-agent-guest-units.yaml"  # main
+RENDER = ROOT / ".gitea/workflows/relay-agent-site-render.yaml"  # a pull request
+sys.path.insert(0, str(pathlib.Path(__file__).parent))
+import relay_guest_release as made  # noqa: E402
+
+SPEC = importlib.util.spec_from_file_location("relay_agent_guest_units", SCRIPT)
+tool = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(tool)
+INPUTS_TEXT = "---\n# stand-in\nrelay_agent_vm_build:\n  # decided by pull request\n  relay_artifact: null\n\n"
+
+
+class Fixture(unittest.TestCase):
+    """This repository's side in a directory: the role's two lists, and an inputs file with nothing decided."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="relay-agent-guest-units-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.root = self.tmp / "ailab"
+        for rel in (tool.ROLE_VARS, tool.ROLE_DEFAULTS, tool.SIGNER, *tool.PUBLIC_KEYS, tool.JOBS):
+            (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(ROOT / rel, self.root / rel)
+        # The role's npm locks: their names are all the tool looks at.
+        for of in ("codex/0.159.1", "pi/1.1.0"):
+            self.lock(of)
+        self.inputs = self.root / tool.INPUTS
+        self.inputs.write_bytes((INPUTS_TEXT + tool.block(tool.NO_RELEASE) + "\n# after the block\n").encode())
+        self.jobs = self.root / tool.JOBS
+        self.jobs.write_bytes(tool.jobs_text(self.root, tool.NO_RELEASE)[1].encode())
+
+    def lock(self, of):
+        """The role has an npm lock for <tool>/<version>."""
+        lock = self.root / tool.ROLE_LOCKS / of / "package-lock.json"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text("{}", encoding="utf-8")
+
+    def pin(self, digest):
+        """What the reviewed pull request changes: relay_artifact, and nothing else."""
+        text, count = re.subn(r"(?m)^  relay_artifact: .*$", f"  relay_artifact: {digest or 'null'}", self.inputs.read_bytes().decode())
+        self.assertEqual(count, 1)
+        self.inputs.write_bytes(text.encode())
+
+    def release(self, **over):
+        """(digest, the directory `fetch` would make) of a made-up release."""
+        directory = pathlib.Path(tempfile.mkdtemp(dir=self.tmp))
+        return made.write(directory, made.make(**over)), directory
+
+    def pinned(self, **over):
+        """The same, pinned; the options of the commands that compare with it."""
+        digest, directory = self.release(**over)
+        self.pin(digest)
+        return "--artifact", str(directory)
+
+    def run_tool(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = tool.main(list(args), root=self.root)
+        return code, out.getvalue() + err.getvalue()
+
+    def refused(self, said, *args):
+        """The command fails, says why, and writes nothing."""
+        before = self.inputs.read_bytes()
+        code, text = self.run_tool(*args)
+        self.assertEqual(code, 1, text)
+        self.assertIn(said, text)
+        self.assertNotIn("Traceback", text)
+        self.assertEqual(self.inputs.read_bytes(), before)
+        return text
+
+    def block(self):
+        return yaml.safe_load(self.inputs.read_text(encoding="utf-8"))[tool.RELEASE_KEY]
+
+
+class Pin(Fixture):
+    def test_the_committed_file_is_current(self):
+        done = subprocess.run([sys.executable, "-B", str(SCRIPT), "check"], capture_output=True, text=True, check=False)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        doc = yaml.safe_load((ROOT / tool.INPUTS).read_text(encoding="utf-8"))
+        # One value is decided, and until it is there is no pin: no stale and no invented one.
+        self.assertEqual((set(doc), set(doc["relay_agent_vm_build"])), ({"relay_agent_vm_build", tool.RELEASE_KEY}, {"relay_artifact"}))
+        self.assertEqual({value is None for value in doc[tool.RELEASE_KEY].values()}, {doc["relay_agent_vm_build"]["relay_artifact"] is None})
+        # The build stops at a harness version without its npm lock.
+        tools = yaml.safe_load((ROOT / tool.ROLE_VARS).read_text(encoding="utf-8"))["relay_agent_vm_harness_tools"]
+        for name, version in (doc[tool.RELEASE_KEY]["harness"] or {}).items():
+            self.assertTrue((ROOT / tool.ROLE_LOCKS / tools[name] / version / "package-lock.json").is_file(), f"{name} {version}")
+
+    def test_render_writes_what_follows_from_the_digest_and_nothing_else(self):
+        args = self.pinned()
+        before = self.inputs.read_bytes().decode()
+        self.assertEqual(self.run_tool("render", *args)[0], 0)
+        after = self.inputs.read_bytes().decode()
+        manifest, _, tar = ((pathlib.Path(args[1]) / name).read_bytes() for name in tool.FETCHED)
+        self.assertEqual(self.block(), {"version": made.VERSION, "commit": made.COMMIT, "artifact": made.digest(manifest),
+                                        "rootfs": made.digest(tar), "rootfs_bytes": len(tar),
+                                        "harness": {"codex": "0.159.1", "pi": "1.1.0"},
+                                        "probe": {"path": tool.PROBE, "sha256": made.digest(made.PROBE.encode())}})
+        self.assertEqual((after.split(tool.BEGIN)[0], after.split(tool.END + "\n")[1]),
+                         (before.split(tool.BEGIN)[0], before.split(tool.END + "\n")[1]))
+        self.assertNotIn("\r", after)
+        self.assertIn("are current", self.run_tool("render", *args)[1])
+        self.assertIn(made.VERSION, self.run_tool("check", *args)[1])
+        # Without the artifact `check` passes and says what it did not do.
+        code, said = self.run_tool("check")
+        self.assertEqual(code, 0)
+        self.assertIn("NOT compared with the artifact", said)
+
+    def probe_pin(self):
+        document = next(d for d in yaml.safe_load_all(self.jobs.read_text(encoding="utf-8")) if "jobs.json" in (d or {}).get("data", {}))
+        return json.loads(document["data"]["jobs.json"])["relay"]
+
+    def test_the_jobs_get_the_probes_pin_from_the_same_release_and_lose_it_with_it(self):
+        empty = {"probe_commit": "", "probe_path": "", "probe_sha256": ""}
+        clean = self.jobs.read_bytes()
+        self.assertEqual(self.probe_pin(), empty)
+        args = self.pinned()
+        self.assertEqual(self.run_tool("render", *args)[0], 0)
+        pin = {"probe_commit": made.COMMIT, "probe_path": "/opt/relay/guest/fleet-parity-probe.mjs",
+               "probe_sha256": hashlib.sha256(made.PROBE.encode()).hexdigest()}
+        self.assertEqual(self.probe_pin(), pin)
+        changed = [(a, b) for a, b in zip(clean.decode().split("\n"), self.jobs.read_bytes().decode().split("\n"), strict=True) if a != b]
+        self.assertEqual(len(changed), 3, "nothing else of the Jobs is touched")
+        good = self.jobs.read_bytes()
+        for value in pin.values():
+            with self.subTest(value):
+                self.jobs.write_bytes(good.replace(value.encode(), b"0" * 64))
+                self.refused("the probe's pin is not the one of the block", "check")
+        self.jobs.write_bytes(good)
+        self.pin(None)
+        self.assertEqual(self.run_tool("render")[0], 0)
+        self.assertEqual(self.jobs.read_bytes(), clean)
+        self.jobs.write_bytes(good)
+        self.refused("the probe's pin must be empty", "check")
+
+    def test_a_release_without_the_probe_is_refused(self):
+        self.refused(f"the release has no {tool.PROBE}", "render", *self.pinned(files={tool.PROBE: None}))
+        self.assertIsNone(self.block()["probe"])
+
+    def test_a_changed_digest_without_a_render_is_stale_with_and_without_the_artifact(self):
+        self.run_tool("render", *self.pinned())
+        args = self.pinned(version="v1.2.4")
+        for given in (("check",), ("check", *args)):
+            with self.subTest(args=given[:2]):
+                self.refused("do not edit it by hand", *given)
+        self.assertEqual(self.run_tool("render", *args)[0], 0)
+        self.assertEqual(self.block()["version"], "v1.2.4")
+
+    def test_a_block_edited_by_hand_is_stale(self):
+        clean = self.inputs.read_bytes()
+        self.inputs.write_bytes(clean.replace(b"  rootfs: null", b"  rootfs: sha256:" + b"a" * 64))
+        self.refused("relay_artifact is null, so the whole block must be", "check")
+        self.inputs.write_bytes(clean)
+        args = self.pinned()
+        self.refused("the block was not computed for the guest artifact", "check")
+        self.run_tool("render", *args)
+        good = self.inputs.read_bytes()
+        rootfs = self.block()["rootfs"].encode()
+        # A well-formed other value shows against the artifact only: `check` says when it had none.
+        self.inputs.write_bytes(good.replace(rootfs, b"sha256:" + b"a" * 64))
+        self.assertEqual(self.run_tool("check")[0], 0)
+        self.refused("the block is not what the guest artifact", "check", *args)
+        for bad in (b"null", b"sha256:" + b"A" * 64, b"a" * 64):
+            with self.subTest(bad=bad):
+                self.inputs.write_bytes(good.replace(rootfs, bad))
+                self.refused("the block was not computed for the guest artifact", "check")
+        for name, bad in (("version", "1.2.3"), ("version", "v01.2.3"), ("commit", "abc"), ("rootfs_bytes", "0"), ("rootfs_bytes", "'1'"),
+                          ("harness", "null"), ("harness", "{}"), ("harness", "{codex: latest}"), ("harness", "{codex: ^0.159.1}")):
+            with self.subTest(name=name, bad=bad):
+                self.inputs.write_bytes(re.sub(rf"(?m)^  {name}: .*$", f"  {name}: {bad}", good.decode()).encode())
+                self.refused("the block was not computed for the guest artifact", "check")
+
+    def test_taking_the_digest_back_takes_the_block_back(self):
+        clean = self.inputs.read_bytes()
+        self.run_tool("render", *self.pinned())
+        self.pin(None)
+        self.refused("the whole block must be", "check")
+        self.assertEqual(self.run_tool("render")[0], 0)
+        self.assertEqual(self.inputs.read_bytes(), clean)
+
+    def test_the_pin_is_a_digest_and_never_a_tag(self):
+        for bad in ("v1.2.3", "v1.2.3-7", "a" * 64, "sha256:" + "a" * 63, "sha256:" + "A" * 64, "''", "latest", "[]"):
+            with self.subTest(bad=bad):
+                self.pin(bad)
+                self.refused("is neither null nor `sha256:` and 64 hex digits", "check")
+                self.refused("is neither null nor `sha256:` and 64 hex digits", "fetch", "--into", str(self.tmp / "never"))
+        self.assertFalse((self.tmp / "never").exists())
+        self.inputs.write_bytes(self.inputs.read_bytes().replace(b"  relay_artifact: []\n", b""))
+        self.refused("is neither null", "check")
+
+    def test_another_releases_artifact_does_not_stand_in(self):
+        self.pinned()
+        _, other = self.release(version="v1.2.4")
+        for verb in ("render", "check", "signature"):
+            with self.subTest(verb=verb):
+                self.refused("holds the guest artifact sha256:", verb, "--artifact", str(other))
+        self.refused("render needs --artifact", "render")
+
+    def test_the_markers_are_there_once_and_nothing_is_set_beside_them(self):
+        good = self.inputs.read_bytes()
+        for text, said in (
+                (good.replace(tool.BEGIN.encode() + b"\n", b""), "markers are missing"),
+                (good + good[good.index(tool.BEGIN.encode()):], "not there exactly once"),
+                (good + b"relay_agent_vm_relay_release: {}\n", "is also set outside the GENERATED markers")):
+            with self.subTest(said=said):
+                self.inputs.write_bytes(text)
+                self.refused(said, "check")
+
+    def test_no_spelling_of_the_blocks_key_stands_beside_the_block(self):
+        """Every other reader takes the whole file, where another key of the same name can be the one that counts."""
+        nothing = self.inputs.read_bytes().decode()
+        args = self.pinned()
+        self.assertEqual(self.run_tool("render", *args)[0], 0)
+        good, into = self.inputs.read_bytes().decode(), self.tmp / "never"
+        other = json.dumps({**self.block(), "version": "v9.9.9", "commit": "f" * 40})
+        unpack = ("unpack", "--from", str(pathlib.Path(args[1]) / "rootfs.tar"), "--into", str(into))
+        for key in (f"{tool.RELEASE_KEY}:", f'"{tool.RELEASE_KEY}":', f"'{tool.RELEASE_KEY}':", f"{tool.RELEASE_KEY} :", f"? {tool.RELEASE_KEY}\n:",
+                    '"\\x72elay_agent_vm_relay_release":', f"<<: {{{tool.RELEASE_KEY}:"):
+            line = f"{key} {other}{'}' if key.startswith('<<') else ''}\n"
+            for text, commands in ((good, (("check",), ("check", *args), ("render", *args), unpack)), (nothing, (("check",), ("render",)))):
+                for place, put in (("above", text.replace(tool.BEGIN, line + tool.BEGIN)), ("below", text + line)):
+                    self.inputs.write_bytes(put.encode())
+                    self.assertIn(tool.RELEASE_KEY, yaml.safe_load(put.replace(tool.RELEASE_KEY + ":\n", "a_block:\n")), "the line sets the key")
+                    for command in commands:
+                        with self.subTest(key=key, place=place, command=command[:2]):
+                            self.refused("is also set outside the GENERATED markers", *command)
+        self.assertFalse(into.exists())
+
+    def test_a_block_that_the_whole_file_does_not_read_is_none(self):
+        """The markers and the block are there, and stand in a text that goes round them."""
+        nothing = self.inputs.read_bytes().decode()
+        args = self.pinned()
+        self.assertEqual(self.run_tool("render", *args)[0], 0)
+        good, into = self.inputs.read_bytes().decode(), self.tmp / "never"
+        unpack = ("unpack", "--from", str(pathlib.Path(args[1]) / "rootfs.tar"), "--into", str(into))
+        for text, commands in ((good, (("check",), ("check", *args), unpack)), (nothing, (("check",),))):
+            self.inputs.write_bytes((text.replace("\n\n" + tool.BEGIN, "\n  note: '\n" + tool.BEGIN) + "  '\n").encode())
+            self.assertEqual(list(yaml.safe_load(self.inputs.read_bytes())), ["relay_agent_vm_build"])
+            for command in commands:
+                with self.subTest(command=command[:2], pinned=text is good):
+                    self.refused("of the whole file is not what the block says", *command)
+        self.assertFalse(into.exists())
+
+    def test_show_lists_what_an_artifact_holds_for_the_review(self):
+        _, directory = self.release()
+        code, text = self.run_tool("show", "--artifact", str(directory))
+        self.assertEqual(code, 0, text)
+        for path, body in made.content().items():
+            self.assertRegex(text, rf"(?m)^file 0[0-7]+ {re.escape(path)} {hashlib.sha256(body).hexdigest()}$")
+        self.assertIn("link 0777 /opt/relay/bin/relay-turn -> /opt/relay/runtime/relay-turn.mjs", text)
+
+
+def need(kind, name, **change):
+    """NEEDS with one entry changed; a change to None takes the member away."""
+    needs = copy.deepcopy(made.NEEDS)
+    for entry in needs:
+        if entry["kind"] == kind and name in (entry.get("name"), entry.get("path"), (entry.get("names") or [None])[0]):
+            entry.update(change)
+            return [{k: v for k, v in one.items() if v is not None} for one in needs]
+    raise AssertionError(name)
+
+
+class Contract(Fixture):
+    """What a release may hold and ask for, against the image role's own lists."""
+
+    def unfit(self, said, **over):
+        text = self.refused(said, "render", *self.pinned(**over))
+        self.pin(None)
+        return text
+
+    def test_the_role_follows_the_relay_repositorys_list(self):
+        # NEEDS is the relay repository's whole list; the role's lists are its other side.
+        self.assertEqual(self.run_tool("render", *self.pinned())[0], 0)
+        # A release that names no version of a search program is taken as before: the image has a new one either way.
+        both = [n for n in made.NEEDS if n.get("names") not in (["fd"], ["rg"])] + [{"kind": "programs", "names": ["fd", "rg"], "in": made.WHERE}]
+        for needs in (need("programs", "fd", minimumVersion=None), both):
+            self.assertEqual(self.run_tool("render", *self.pinned(needs=needs))[0], 0)
+
+    def test_the_stand_in_holds_what_relays_allowlist_does(self):
+        artifact = tool.Artifact(self.release()[1])
+        links = {path: entry["target"] for path, entry in artifact.entries.items() if entry["type"] == "link"}
+        self.assertEqual((len(artifact.files), len(links)), (25, 4))
+        self.assertIn("/usr/lib/systemd/system-preset/00-relay-guest.preset", artifact.files)
+        self.assertEqual({target.rsplit("/", 1)[1] for target in links.values()},
+                         {"relay-bootstrap.path", "workspace.mount", "relay-identity-reset.service", "relay-turn.mjs"})
+
+    def test_what_the_release_asks_of_the_image_is_what_the_role_provides(self):
+        for said, needs in (
+                ("same users", need("user", "relay", group="agents")),
+                ("same programs of the image; not the same on both sides: /usr/bin/tmux (role 3.2, release 3.4)",
+                 need("program", "/usr/bin/tmux", minimumVersion="3.4")),
+                ("same programs of the image; not the same on both sides: /usr/bin/node (role 22, release 24)",
+                 need("program", "/usr/bin/node", minimumVersion="24")),
+                ("same services; not the same on both sides: docker (role data on the root disk, not below /workspace, "
+                 "release data on the cache disk, not below /workspace)",
+                 need("service", "docker", dataRoot={"on": "cache disk", "notBelow": "/workspace"})),
+                ("same services; the role lists and the release has not: docker", [n for n in made.NEEDS if n["kind"] != "service"]),
+                ("same services; the release has and the role does not list: podman",
+                 made.NEEDS + [{"kind": "service", "name": "podman", "dataRoot": {"on": "root disk", "notBelow": "/workspace"}}]),
+                ("not of the shape this tool knows", need("service", "docker", dataRoot=None)),
+                ("the release has and the role does not list: /usr/bin/git", made.NEEDS + [{"kind": "program", "path": "/usr/bin/git"}]),
+                ("the role lists and the release has not: /usr/sbin/wipefs", [n for n in made.NEEDS if n.get("path") != "/usr/sbin/wipefs"]),
+                ("same harness programs; the release has and the role does not list: gemini",
+                 need("programs", "claude", names=["claude", "codex", "pi", "gemini"])),
+                ("same harness programs; the role lists and the release has not: fd, rg", [n for n in made.NEEDS if n.get("names") not in (["fd"], ["rg"])]),
+                ("same least versions of the harness programs; not the same on both sides: fd (role 8.7, release 9.1)",
+                 need("programs", "fd", minimumVersion="9.1")),
+                ("same least versions of the harness programs; not the same on both sides: rg (role any version, release 14)",
+                 need("programs", "rg", minimumVersion="14")),
+                ("not the same on both sides: claude (role any version, release 2), codex (role any version, release 2)",
+                 need("programs", "claude", minimumVersion="2")),
+                ("same harness programs; not the same on both sides", need("programs", "fd", **{"in": ["/opt/tools"]})),
+                ("not named: pi; no program of the role, or no exact version: none", need("programs", "claude", screensOf={"codex": "0.159.1"})),
+                ("not named: codex, pi", need("programs", "claude", screensOf=None)),
+                ("no exact version: gemini 1.0.0", need("programs", "claude", screensOf={"codex": "0.159.1", "pi": "1.1.0", "gemini": "1.0.0"})),
+                ("no exact version: codex latest", need("programs", "claude", screensOf={"codex": "latest", "pi": "1.1.0"})),
+                ("no exact version: pi ^1.1.0", need("programs", "claude", screensOf={"codex": "0.159.1", "pi": "^1.1.0"})),
+                ("same packages of the image; the release has and the role does not list: podman",
+                 made.NEEDS + [{"kind": "package", "name": "podman"}]),
+                ("same site content; not the same on both sides: hub-ca", need("site", "hub-ca", path="/etc/hub-ca.pem")),
+                ("same site content; the release has and the role does not list: tenant", made.NEEDS + [{"kind": "site", "name": "tenant"}]),
+                ("asks for a 'device'", made.NEEDS + [{"kind": "device", "name": "gpu"}]),
+                ("not of the shape this tool knows", made.NEEDS + [{"name": "no kind"}])):
+            with self.subTest(said=said):
+                self.unfit(said, needs=needs)
+
+    def test_a_release_that_names_other_harness_versions_changes_the_image_with_the_pin(self):
+        """No edit of a list of the role, and Claude Code follows too once a release has captured its screen. The npm lock of the
+        version comes in the same pull request: without it the build would stop, so the pin does."""
+        for screens, locks in (({"codex": "0.200.0", "pi": "1.2.0"}, ["codex/0.200.0", "pi/1.2.0"]),
+                               ({"claude": "2.1.300", "codex": "0.159.1", "pi": "1.1.0"}, ["claude-code/2.1.300"])):
+            with self.subTest(screens=screens):
+                for lock in locks:
+                    self.unfit(f"files/npm/{lock}", needs=need("programs", "claude", screensOf=screens))
+                    self.lock(lock)
+                args = self.pinned(needs=need("programs", "claude", screensOf=screens))
+                self.assertEqual(self.run_tool("render", *args)[0], 0)
+                self.assertEqual(self.block()["harness"], screens)
+                self.assertEqual(self.run_tool("check", *args)[0], 0)
+                into = pathlib.Path(tempfile.mkdtemp(dir=self.tmp)) / "unpacked"
+                self.assertEqual(self.run_tool("unpack", "--from", str(pathlib.Path(args[1]) / "rootfs.tar"), "--into", str(into))[0], 0)
+                self.assertEqual(json.loads((into / "release.json").read_text(encoding="utf-8"))["release"]["harness"], screens)
+
+    def test_the_place_owner_and_mode_of_every_entry(self):
+        for said, over in (
+                ("file /etc/cron.d/x (0644, root:root)", {"files": {"/etc/cron.d/x": b"x"}}),
+                ("directory /etc/cron.d", {"files": {"/etc/cron.d/x": b"x"}}),
+                ("file /etc/systemd/system/x.service", {"files": {"/etc/systemd/system/x.service": b"[Unit]\n"}}),
+                ("directory /home", {"files": {"/home/relay/.ssh/authorized_keys": b"x"}}),
+                ("file /opt/relay/runtime/x (4755", {"files": {"/opt/relay/runtime/x": b"x"}, "modes": {"/opt/relay/runtime/x": "4755"}}),
+                ("file /opt/relay/bin/relay-holder (0644", {"modes": {"/opt/relay/bin/relay-holder": "0644"}}),
+                ("link /opt/relay/bin/sh (0777, root:root, to /bin/sh)", {"links": {"/opt/relay/bin/sh": "/bin/sh"}}),
+                ("link /opt/relay/bin/web", {"links": {"/opt/relay/bin/web": "/opt/relay/runtime/relay-web.cjs"}}),
+                ("link /opt/relay/runtime/x", {"links": {"/opt/relay/runtime/x": "/opt/relay/runtime/relay-turn.mjs"}}),
+                ("link /etc/systemd/system/multi-user.target.wants/ssh.service",
+                 {"links": {"/etc/systemd/system/multi-user.target.wants/ssh.service": "/usr/lib/systemd/system/ssh.service"}}),
+                ("the release has no /etc/machine-id", {"files": {"/etc/machine-id": None}})):
+            with self.subTest(said=said):
+                before = said if said.startswith("directory") else None
+                # A directory comes before the file in it, so one of the two is what is named.
+                text = self.unfit("", **over)
+                self.assertTrue(said in text or (before is None and "directory" in text), text)
+
+        def owned(guest):
+            guest["entries"][-1]["owner"] = "1000:1000"
+        self.unfit("does not hold what its guest manifest says", change=owned)
+
+    def test_the_units_enable_what_they_ask_for_and_nothing_else(self):
+        unit = made.UNITS + "relay-holder.service"
+        self.unfit("the release enables", links={"/etc/systemd/system/multi-user.target.wants/relay-holder.service": unit})
+        self.unfit("the release enables", links={"/etc/systemd/system/multi-user.target.wants/workspace.mount": None})
+        self.unfit("the release enables", change=lambda guest: guest["enabledUnits"].pop())
+        self.unfit("has no relay-holder.service, which the image role writes a drop-in for", files={unit: None})
+        self.unfit("has a CR", files={unit: b"[Unit]\r\n"})
+
+    def test_the_lines_without_which_a_guest_does_not_come_up(self):
+        for path, old, new, said in (
+                ("/usr/lib/tmpfiles.d/relay-guest.conf", "d /run/relay/router ", "d /run/relay/other ", "makes no /run/relay/router"),
+                ("/usr/lib/tmpfiles.d/relay-guest.conf", "d /run/relay/router ", "#d /run/relay/router ", "makes no /run/relay/router"),
+                (made.UNITS + "workspace.mount", "noatime,nofail", "noatime", "is not `nofail`"),
+                (made.UNITS + "workspace.mount", "noatime,nofail", "noatime,x-nofail.y", "is not `nofail`"),
+                (tool.PRESET, "disable *", "enable relay-*\ndisable *", "does not say `disable *` and nothing else"),
+                (tool.PRESET, "disable *", "#disable *", "does not say `disable *` and nothing else")):
+            with self.subTest(said=said, new=new):
+                self.unfit(said, files={path: made.FILES[path].replace(old, new).encode()})
+        for path in {line[0] for line in tool.LINES}:
+            with self.subTest(gone=path):
+                self.unfit(path, files={path: None})
+        # `nofail` first, last or alone is the same option.
+        for options in ("nofail", "nofail,noatime"):
+            files = {made.UNITS + "workspace.mount": made.FILES[made.UNITS + "workspace.mount"].replace("noatime,nofail", options).encode()}
+            self.assertEqual(self.run_tool("render", *self.pinned(files=files))[0], 0)
+
+    def test_a_private_key_is_refused_and_not_printed(self):
+        header = b"-----BEGIN PRIVATE " + b"KEY-----"
+        body = b"QUJDREVGR0hJSktMTU5PUA=="
+        text = self.unfit("holds a private key in /opt/relay/runtime/relay-web.cjs",
+                          files={"/opt/relay/runtime/relay-web.cjs": header + b"\n" + body + b"\n"})
+        self.assertNotIn(body.decode(), text)
+        # A program that names the header holds no key.
+        named = {"/opt/relay/runtime/relay-web.cjs": b'if (text.startsWith("' + header + b'")) throw 1;\n'}
+        self.assertEqual(self.run_tool("render", *self.pinned(files=named))[0], 0)
+
+    def test_the_role_names_no_file_of_a_release(self):
+        """The one copy of what a release holds is the release's own list. The probe is named: its runner is the image's."""
+        text = (ROOT / tool.ROLE_VARS).read_text(encoding="utf-8")
+        role = yaml.safe_load(text)
+        known = {path.rsplit("/", 1)[1] for path in made.content()} - set(
+            role["relay_agent_vm_harness_units"]) - {"machine-id", tool.PROBE.rsplit("/", 1)[1]}
+        named = {word for line in text.splitlines() if not line.lstrip().startswith("#") for word in re.findall(r"[A-Za-z0-9._-]+", line)}
+        self.assertEqual(sorted(known & named), [])
+
+
+class ArtifactFile(Fixture):
+    """The artifact itself: every byte is held to the digests of its manifest."""
+
+    def test_a_directory_that_is_not_what_the_manifest_names(self):
+        args = self.pinned()
+        directory = pathlib.Path(args[1])
+        for name, said in (("config.json", "the guest manifest of the guest artifact is not the one"),
+                           ("rootfs.tar", "the root filesystem of the guest artifact is not the one"),
+                           ("manifest.json", "")):
+            with self.subTest(name=name):
+                good = (directory / name).read_bytes()
+                (directory / name).write_bytes(good + b" ")
+                self.refused(said, "render", *args)
+                (directory / name).unlink()
+                self.refused("is not what `fetch` makes", "render", *args)
+                (directory / name).write_bytes(good)
+        self.assertEqual(self.run_tool("render", *args)[0], 0)
+
+    def test_a_guest_manifest_that_is_not_the_kind(self):
+        def set_member(name, value):
+            return lambda guest: guest.__setitem__(name, value)
+        for name, value in (("version", 2), ("component", "vm-guest"), ("platform", "linux/arm64"), ("release", "1.2.3"),
+                            ("sourceCommit", "main"), ("holderProfiles", 1), ("rootfs", {})):
+            with self.subTest(name=name):
+                self.refused("is not of the kind this tool knows", "render", *self.pinned(change=set_member(name, value)))
+        self.refused("not of the shape this tool knows", "render", *self.pinned(change=lambda guest: guest.pop("entries")))
+        self.refused("does not hold what its guest manifest says", "render", *self.pinned(change=lambda guest: guest["entries"].pop()))
+
+    def test_the_annotations_and_the_media_types(self):
+        manifest, config, tar = made.make()
+
+        def with_manifest(change):
+            document = json.loads(manifest)
+            change(document)
+            directory = pathlib.Path(tempfile.mkdtemp(dir=self.tmp))
+            self.pin(made.write(directory, [json.dumps(document).encode(), config, tar]))
+            return "render", "--artifact", str(directory)
+        note = "org.opencontainers.image.version"
+        self.refused("is not of the kind this tool knows", *with_manifest(lambda d: d["annotations"].__setitem__(note, "v9.9.9")))
+        self.refused("not of the shape", *with_manifest(lambda d: d.pop("annotations")))
+        for change in (lambda d: d.__setitem__("artifactType", "application/vnd.oci.image.config.v1+json"),
+                       lambda d: d["layers"].pop(), lambda d: d["layers"].reverse(),
+                       lambda d: d["config"].__setitem__("mediaType", "x"), lambda d: d.__setitem__("schemaVersion", 1)):
+            self.refused("it is no guest artifact of a relay release", *with_manifest(change))
+
+    def test_a_tar_with_a_path_twice_or_a_device(self):
+        for change in (lambda entries: entries + [entries[-1]],
+                       lambda entries: entries + [dict(entries[-1], path="/opt/relay/../../etc/passwd")]):
+            manifest, config, _ = made.make()
+            guest, document = json.loads(config), json.loads(manifest)
+            guest["entries"] = change(guest["entries"])
+            tar = made.rootfs(guest["entries"], {**made.content(), "/opt/relay/../../etc/passwd": b"x"})
+            guest["rootfs"] = {"digest": made.digest(tar), "bytes": len(tar), "unpackAt": "/"}
+            config = json.dumps(guest).encode()
+            document["config"].update(digest=made.digest(config), size=len(config))
+            document["layers"][0].update(digest=made.digest(tar), size=len(tar))
+            directory = pathlib.Path(tempfile.mkdtemp(dir=self.tmp))
+            self.pin(made.write(directory, [json.dumps(document).encode(), config, tar]))
+            self.refused("names a path twice, or one that is not plain", "render", "--artifact", str(directory))
+
+    def test_unpack_writes_the_pinned_bytes_for_the_role(self):
+        args = self.pinned()
+        given = pathlib.Path(args[1]) / "rootfs.tar"
+        into = self.tmp / "unpacked"
+        # Not before `render`: the block has the digest that the bytes are compared with.
+        self.refused("the block was not computed", "unpack", "--from", str(given), "--into", str(into))
+        self.run_tool("render", *args)
+        # The disk is larger than the tar: Proxmox rounds an image up.
+        disk = self.tmp / "disk"
+        disk.write_bytes(given.read_bytes() + b"\0" * 5000)
+        code, said = self.run_tool("unpack", "--from", str(disk), "--into", str(into))
+        self.assertEqual(code, 0, said)
+        for path, body in made.content().items():
+            self.assertEqual((into / "files" / path[1:]).read_bytes(), body)
+        record = json.loads((into / "release.json").read_text(encoding="utf-8"))
+        self.assertEqual(record["release"], self.block())
+        self.assertEqual([(e["path"], e["type"], e["mode"], e["owner"]) for e in record["entries"]],
+                         [(e["path"], e["type"], e["mode"], e["owner"]) for e in json.loads(made.make()[1])["entries"]])
+        self.refused("exists: name a directory that does not", "unpack", "--from", str(disk), "--into", str(into))
+
+    def test_unpack_takes_nothing_but_the_pinned_bytes(self):
+        into = self.tmp / "never"
+        given = self.tmp / "disk"
+        given.write_bytes(b"x")
+        self.refused("no relay release is pinned", "unpack", "--from", str(given), "--into", str(into))
+        args = self.pinned()
+        self.run_tool("render", *args)
+        tar = (pathlib.Path(args[1]) / "rootfs.tar").read_bytes()
+        for data in (b"", b"\0" * len(tar), tar[:-1], b"\0" + tar):
+            given.write_bytes(data)
+            self.refused("does not start with the root filesystem of relay", "unpack", "--from", str(given), "--into", str(into))
+        self.refused("could not be read", "unpack", "--from", str(self.tmp / "no-such-disk"), "--into", str(into))
+        self.assertFalse(into.exists())
+
+
+class Registry(http.server.BaseHTTPRequestHandler):
+    """Serves `answers` = {path below /v2/relay/vm-guest/: (status, body)} and records every request."""
+
+    def do_GET(self):  # noqa: N802
+        self.server.asked.append((self.path, dict(self.headers)))
+        status, body = self.server.answers.get(self.path.removeprefix("/v2/relay/vm-guest/"), (404, b"{}"))
+        self.send_response(status)
+        if status in (301, 302, 307):
+            self.send_header("Location", body.decode())
+            body = b""
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
+
+
+class Served(Fixture):
+    """A registry on the loopback that holds one release."""
+
+    def setUp(self):
+        super().setUp()
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Registry)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.address = f"http://127.0.0.1:{self.server.server_port}"
+        for patch in (mock.patch.object(tool, "REGISTRY", self.address),
+                      # A proxy of the environment is not used: this one answers nothing.
+                      mock.patch.dict(os.environ, {"http_proxy": "http://127.0.0.1:1", "https_proxy": "http://127.0.0.1:1"})):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.parts = made.make()
+        self.digest = self.serve(self.parts)
+        self.pin(self.digest)
+
+    def serve(self, parts):
+        manifest, config, tar = parts
+        self.server.asked = []
+        self.server.answers = {"manifests/" + made.digest(manifest): (200, manifest), "blobs/" + made.digest(config): (200, config),
+                               "blobs/" + made.digest(tar): (200, tar)}
+        return made.digest(manifest)
+
+
+class Fetch(Served):
+    def fetch(self, name="fetched"):
+        return "fetch", "--into", str(self.tmp / name)
+
+    def test_it_reads_the_artifact_by_its_digest_and_nothing_else(self):
+        code, said = self.run_tool(*self.fetch())
+        self.assertEqual(code, 0, said)
+        self.assertIn(made.VERSION, said)
+        self.assertEqual([(self.tmp / "fetched" / name).read_bytes() for name in tool.FETCHED], self.parts)
+        # Three requests, each names a digest: no tag, no list of tags, and not the unpack program.
+        paths = [path for path, _ in self.server.asked]
+        self.assertEqual(paths, ["/v2/relay/vm-guest/" + path for path in self.server.answers])
+        self.assertEqual([p for p in paths if "tags" in p or not re.search(r"/(manifests|blobs)/sha256:[0-9a-f]{64}$", p)], [])
+        for _, headers in self.server.asked:
+            self.assertNotIn("Authorization", headers)
+            self.assertNotIn("docker", headers["User-Agent"].lower())  # the registry asks such a client to log in
+        self.assertEqual(self.run_tool("render", "--artifact", str(self.tmp / "fetched"))[0], 0)
+        self.refused("exists: name a directory that does not", *self.fetch())
+
+    def test_nothing_is_fetched_while_nothing_is_pinned(self):
+        self.pin(None)
+        self.assertEqual(self.run_tool(*self.fetch()), (0, "relay_agent_guest_units: no relay release is pinned: nothing was fetched\n"))
+        self.assertEqual((self.server.asked, (self.tmp / "fetched").exists()), ([], False))
+
+    def test_what_the_registry_serves_wrong(self):
+        manifest, config, tar = self.parts
+        for name, data in (("manifests/" + self.digest, manifest), ("blobs/" + made.digest(config), config), ("blobs/" + made.digest(tar), tar)):
+            for answer, said in (((200, data + b" "), "larger than it may be" if name.startswith("blobs") else "is not what the registry served"),
+                                 ((200, data[:-1]), "is not what the registry served"), ((404, b"{}"), "HTTP 404"), ((401, b"{}"), "HTTP 401"),
+                                 ((307, f"{self.address}/elsewhere".encode()), "HTTP 307")):
+                with self.subTest(name=name[:12], said=said):
+                    self.serve(self.parts)
+                    self.server.answers[name] = answer
+                    self.refused(said, *self.fetch("never"))
+                    self.assertFalse((self.tmp / "never").exists())
+        self.assertNotIn("/elsewhere", [path for path, _ in self.server.asked])
+
+    def test_a_manifest_with_sizes_nobody_should_read(self):
+        document = json.loads(self.parts[0])
+        for size in (0, -1, tool.ROOTFS_LIMIT + 1, "10", None):
+            with self.subTest(size=size):
+                document["layers"][0]["size"] = size
+                self.pin(self.serve([json.dumps(document).encode(), *self.parts[1:]]))
+                self.refused("has a descriptor that is none", *self.fetch("never"))
+
+    def test_a_registry_that_is_not_there(self):
+        with mock.patch.object(tool, "REGISTRY", "http://127.0.0.1:1"):
+            self.refused("could not be read", *self.fetch("never"))
+
+
+DOCKER = """#!/usr/bin/env python3
+import json, os, sys
+with open(os.environ["STUB_LOG"], "a", encoding="utf-8") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\\n")
+key = next(a for a in sys.argv if a.startswith("type=bind"))
+if os.environ["STUB_SIGNED_BY"] not in key:
+    sys.exit("no matching signatures")
+print("\\nVerification for ...\\n" + json.dumps([{"critical": {"image": {"docker-manifest-digest": os.environ["STUB_DIGEST"]}}}]))
+"""
+
+
+@unittest.skipUnless(os.name == "posix", "the stand-in docker is a script with a shebang")
+class Signature(Fixture):
+    def setUp(self):
+        super().setUp()
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "docker").write_text(DOCKER, encoding="utf-8")
+        (bin_dir / "docker").chmod(0o755)
+        self.log = self.tmp / "calls"
+        self.args = self.pinned()
+        env = {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "STUB_LOG": str(self.log), "STUB_DIGEST": tool.pinned(self.root),
+               "STUB_SIGNED_BY": "relay-image-signing.pub"}
+        patch = mock.patch.dict(os.environ, env)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.assertEqual(shutil.which("docker"), str(bin_dir / "docker"), "the stand-in must be the first docker on PATH")
+
+    def calls(self):
+        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+
+    def test_the_active_key_verifies_the_digest_the_release_and_the_commit(self):
+        code, said = self.run_tool("signature", *self.args)
+        self.assertEqual(code, 0, said)
+        self.assertIn("is signed", said)
+        call, = self.calls()
+        signer = importlib.util.spec_from_file_location("signer", ROOT / tool.SIGNER)
+        module = importlib.util.module_from_spec(signer)
+        signer.loader.exec_module(module)
+        self.assertRegex(module.COSIGN_IMAGE, r"@sha256:[0-9a-f]{64}$")
+        at = call.index(module.COSIGN_IMAGE)
+        self.assertEqual(call[at + 1:], [
+            "verify", "--key", "/key.pub", "--insecure-ignore-tlog=true", "--offline=true", "--check-claims=true",
+            "-a", "repo=relay/vm-guest", "-a", f"version={made.VERSION}", "-a", f"commit={made.COMMIT}", "-o", "json",
+            f"registry.chifor.me/relay/vm-guest@{tool.pinned(self.root)}"])
+        # Nothing but the public key goes into the container, and no credential.
+        self.assertEqual(call[:at], ["run", "--rm", "--mount",
+                                     f"type=bind,source={(self.root / tool.PUBLIC_KEYS[0]).resolve()},target=/key.pub,readonly"])
+
+    def test_the_sha256_the_host_checks_is_the_one_the_signature_covers(self):
+        """Acceptance point (a). The signature is on the digest of the manifest, the manifest names the root filesystem by its
+        digest, and that digest is the `checksum` of the Proxmox host's download: no value on the way is another one's."""
+        for command in ("render", "signature"):
+            self.assertEqual(self.run_tool(command, *self.args)[0], 0)
+        signed = self.calls()[-1][-1].rpartition("@")[2]
+        manifest = (pathlib.Path(self.args[1]) / "manifest.json").read_bytes()
+        self.assertEqual(signed, "sha256:" + tool.sha256(manifest))
+        covered = json.loads(manifest)["layers"][0]["digest"]
+        self.assertEqual(covered, "sha256:" + tool.sha256((pathlib.Path(self.args[1]) / "rootfs.tar").read_bytes()))
+        self.assertEqual((self.block()["artifact"], self.block()["rootfs"]), (signed, covered))
+        module = (ROOT / "kubernetes/infra/relay-agent-template/main.tf").read_text(encoding="utf-8")
+        self.assertRegex(module, r'relay_release += yamldecode\(file\("[^"]*/' + re.escape(tool.INPUTS) + r'"\)\)\.' + tool.RELEASE_KEY + r"\n")
+        self.assertIn('(trimprefix(local.relay_release.rootfs, "sha256:")) = local.relay_release }', module)
+        download = module.split('resource "proxmox_download_file" "relay_release"')[1].split("\n}\n")[0]
+        for line in (r"for_each = local\.relay_rootfs", r'url += ".*/blobs/sha256:\$\{each\.key\}"', r"checksum += each\.key",
+                     r'checksum_algorithm += "sha256"'):
+            self.assertRegex(download, line)
+
+    def test_the_standby_key_is_the_second_and_there_is_no_third(self):
+        with mock.patch.dict(os.environ, {"STUB_SIGNED_BY": "relay-image-signing-standby.pub"}):
+            self.assertIn("signing-standby.pub", self.run_tool("signature", *self.args)[1])
+        self.log.unlink()
+        with mock.patch.dict(os.environ, {"STUB_SIGNED_BY": "nobody"}):
+            self.refused("no signature of relay/vm-guest@sha256:", "signature", *self.args)
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_an_answer_for_another_digest_is_no_signature(self):
+        for digest in ("sha256:" + "0" * 64, ""):
+            with self.subTest(digest=digest), mock.patch.dict(os.environ, {"STUB_DIGEST": digest}):
+                self.refused("no signature of", "signature", *self.args)
+
+    def test_a_missing_key_or_a_missing_docker_fails(self):
+        with mock.patch.dict(os.environ, {"PATH": str(self.tmp / "empty")}):
+            self.refused("docker could not be run", "signature", *self.args)
+        (self.root / tool.PUBLIC_KEYS[0]).unlink()
+        self.refused(f"{tool.PUBLIC_KEYS[0]} is missing", "signature", *self.args)
+
+
+class SignedBeforeUse(unittest.TestCase):
+    def test_a_workflow_that_fetches_a_release_verifies_it_before_anything_else(self):
+        """In the same step. A job beside it, or the run on main, comes too late for what this one has started by then."""
+        found = set()
+        for path in sorted(WORKFLOW.parent.glob("*.y*ml")):
+            for job in yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"].values():
+                for step in job.get("steps", []):
+                    lines = [line for line in step.get("run", "").splitlines() if not line.lstrip().startswith("#")]
+                    called = re.findall(r'relay_agent_guest_units\.py"?[ \t]+([a-z]+)([^\n]*)', "\n".join(lines))
+                    verbs = [verb for verb, _ in called]
+                    if not set(verbs) & {"fetch", "render", "unpack", "show"}:
+                        continue
+                    found.add(path.name)
+                    with self.subTest(workflow=path.name, step=step.get("name")):
+                        self.assertEqual((lines[0], verbs[:2]), ("set -euo pipefail", ["fetch", "signature"]))
+                        self.assertNotRegex(called[1][1], r"[|&;]", "a signature that does not verify ends the step")
+        self.assertLessEqual({"relay-agent-guest-units.yaml", "relay-agent-vm-image.yaml"}, found)
+
+
+class BuildWrapper(unittest.TestCase):
+    """scripts/relay-agent-vm-build-guest.sh, which unpacks the release in the build VM. Its test is a shell script, and
+    script-tests finds test_*.py only."""
+
+    @unittest.skipIf(os.name == "nt", "run it directly: bash scripts/tests/test-relay-agent-vm-build-guest.sh")
+    @unittest.skipUnless(shutil.which("bash"), "bash is not installed")
+    def test_the_wrapper_in_a_scratch_root(self):
+        done = subprocess.run(["bash", str(ROOT / "scripts/tests/test-relay-agent-vm-build-guest.sh")], capture_output=True, text=True, timeout=600)
+        self.assertEqual(done.returncode, 0, "\n".join(line for line in done.stdout.splitlines() if not line.startswith("PASS: ")) + done.stderr)
+        self.assertEqual(done.stdout.splitlines()[-1], "ALL PASSED")
+
+
+if __name__ == "__main__":
+    unittest.main()
