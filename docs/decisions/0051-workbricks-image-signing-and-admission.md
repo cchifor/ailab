@@ -249,7 +249,8 @@ gate: the cell unit takes none.
     that replaces the signer's code. In this
     repository (checked on main at 22ce7330; `scripts/tests/test_workbricks_release.py` reads every
     manifest under `kubernetes/apps` and pins this list exactly) those are every unit sourced from ailab
-    itself (GitRepository `flux-system/flux-system`, the GitHub mirror), and these, all on `clusters/ai`,
+    itself (GitRepository `flux-system/flux-system`, the GitHub mirror, and `flux-system/relay-agent-verified`, the same
+    mirror read only with the forge's signature: ADR 0052, condition 8), and these, all on `clusters/ai`,
     sourced from other repositories:
     - from `trueswarm-admin`: `trueswarm-admin`, `trueswarm-admin-foundation`, `trueswarm-admin-security`,
       `trueswarm-admin-migration`, `trueswarm-admin-qualification`, `trueswarm-admin-live-checks`,

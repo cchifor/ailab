@@ -1,0 +1,17 @@
+# Managed by ansible (role: relay_agent_sdn_guard). docs/runbooks/relay-agent-host-pull.md (ailab), "The SDN guard".
+#
+# Started by relay-agent-sdn-guard.path, and every ten minutes by relay-agent-sdn-guard.timer. Reads the host's health for a
+# window; if it stays red, restores the last-known-good interfaces files through
+# {{ relay_agent_sdn_guard_deadman_path }} fire. It needs no network, no quorum and no API, and it does not write to /etc/pve.
+[Unit]
+Description=Judge an SDN interfaces change and undo it if the host stays unhealthy (relay-agent SDN guard)
+Documentation=https://git.chifor.me/cchifor/ailab/src/branch/main/docs/runbooks/relay-agent-host-pull.md
+
+[Service]
+Type=oneshot
+ExecStart={{ relay_agent_sdn_guard_tool_path }} watch
+User=root
+# Two windows, and an hour for a restore with the undoing of the rules and for every reading beside it, however slow (vars/main.yml
+# of the role has the parts). Each command has a limit of its own, so this one ends nothing that still works.
+TimeoutStartSec={{ relay_agent_sdn_guard_run_limit_s }}
+SyslogIdentifier=relay-agent-sdn-guard

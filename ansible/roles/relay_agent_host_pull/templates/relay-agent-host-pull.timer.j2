@@ -1,0 +1,12 @@
+# Managed by ansible (role: relay_agent_host_pull). docs/runbooks/relay-agent-host-pull.md (ailab).
+[Unit]
+Description=Look for a newer signed release tag (relay-agent host tier)
+
+[Timer]
+OnBootSec=180s
+OnUnitInactiveSec={{ relay_agent_host_pull_interval_s }}s
+RandomizedDelaySec={{ relay_agent_host_pull_random_delay_s }}s
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

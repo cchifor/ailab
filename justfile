@@ -72,6 +72,27 @@ nfs-disk-gate *args:
 storage-link-watch *args:
     cd {{ansible_dir}} && ansible-playbook site.yml --tags storage_link_watch {{args}}
 
+# THERE IS NO APPLY RECIPE for the relay-agent host roles (relay_agent_vm_deadline_stop, relay_agent_vnet_dns,
+# relay_agent_outer_filter, relay_agent_sdn_guard, relay_agent_vm_build_seed): each Proxmox host converges
+# itself from a signed release tag (ansible/relay-agent-host.yml, run on the host by its own pull timer), and
+# the Proxmox API objects are applied in the cluster from merged main (docs/runbooks/relay-agent-automation.md).
+# What is left for a person to run is this one recipe. It reads files: no network, no credential, no plan.
+# Every validator's `check`, every relay-agent unit test, `bash -n` and the behaviour tests of the shell files,
+# a YAML parse, and `tofu fmt -check` when tofu is installed.
+# READ-ONLY: every offline check of the Relay agent VM automation (relay VM provider, relay#1051).
+relay-agent-offline-check:
+    bash scripts/relay-agent-offline-check.sh
+
+# DRAFT, READ-ONLY: the offline checks of the SDN module for the agent VNets (relay VM provider plan S20b).
+# Reads files; no credential, no API, no `tofu init`, no plan. `tofu validate` against the locked provider is
+# CI's (.gitea/workflows/relay-agent-sdn.yaml) and the operator's (docs/runbooks/relay-agent-sdn.md).
+relay-agent-sdn-check:
+    python scripts/edge/agent_pins.py check
+    python scripts/relay_agent_sdn.py check
+    python -m unittest scripts.tests.test_relay_agent_sdn
+    bash scripts/tests/test-relay-agent-sdn-deadman.sh
+    tofu -chdir=kubernetes/infra/relay-agent-sdn fmt -check -diff
+
 # DRAFT, READ-ONLY: the offline checks of the firewall-as-code module (relay VM provider plan S21b). Reads
 # files; no credential, no API, no `tofu init`, no plan (docs/runbooks/relay-agent-vm-firewall.md).
 relay-agent-firewall-check:

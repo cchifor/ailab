@@ -1,0 +1,32 @@
+# relay-agent-host-tag: create ONE release tag of the host tier, relay-agent-host-<N>, on ONE named commit of cchifor/ailab.
+# Relay VM-per-agent provider (relay issue 1051). Runbook: docs/runbooks/relay-agent-automation.md, act 14.
+# Each of the two lines whole: the check in front of the `&&` is part of the operation.
+#   python scripts/relay-agent-host-tag-check.py <commit> && scripts/gitea-owner-op.sh scripts/owner-ops/relay-agent-host-tag.ops --var N=<next number> --var COMMIT=<commit>
+#   python scripts/relay-agent-host-tag-check.py <commit> && scripts/gitea-owner-op.sh scripts/owner-ops/relay-agent-host-tag.ops --var N=<next number> --var COMMIT=<commit> --execute
+# THIS TAG LETS CODE RUN AS ROOT ON THE PROXMOX HOSTS: the in-cluster signer signs the tagged commit, and each host that
+# takes releases applies it. The tag's name, the commit and what the release switches on are shown first, and exactly that is
+# approved.
+#
+# COMMIT is the FULL id of a merge commit on main whose own run of the tests is green (about 45 minutes after the merge), and
+# the same one in both places. The forge would take a branch name here too: do not give one. The calls below compare HTTP
+# codes and cannot ask about a commit, so the program in front does: it refuses a commit that is not on main, or whose runs
+# of script-tests and relay-agent-guest-units for its push are not done or did not pass.
+# THAT CHECK IS THE ONE THAT COUNTS. The signer signs every release tag on the verified main within minutes: a signature says
+# that the tag is a release tag on main, and not that its tests passed. The release workflow looks for itself whether they
+# passed, and publishes nothing when they did not, but the signer does not wait for it.
+# N is one more than the highest release so far. The prefix is that of host_pull.tag_pattern in identity.yaml
+# (scripts/tests/test_relay_agent_host_sign.py holds the two together).
+# The calls:
+#   1. the tag must not exist (404). A second run stops here.
+#   2. create it (201), without a message: a plain tag, as `git tag <name> <commit>` makes.
+#   3. the tag must exist (200). Then read which commit it names, with any account that may read:
+#        git ls-remote https://git.chifor.me/cchifor/ailab.git refs/tags/relay-agent-host-<N>
+# To undo: a NEXT release with the switches back. Never delete or move a release tag: the signer refuses a moved one for good.
+#
+# The tag starts the release workflow as a pushed one does, because the token is the owner's: read in Gitea 28.4.0
+# (services/release/release.go, services/actions/notifier_helper.go), NOT SEEN LIVE. When no run appears within five minutes,
+# stop and say so.
+# scopes: write:repository
+GET /repos/cchifor/ailab/tags/relay-agent-host-${N} - 404
+POST /repos/cchifor/ailab/tags relay-agent-host-tag.json 201
+GET /repos/cchifor/ailab/tags/relay-agent-host-${N} - 200

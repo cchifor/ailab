@@ -1,0 +1,24 @@
+# WORKSPACE UNIT 1 of 2: the SDN workspace and its source, in namespace relay-agent-sdn. Reconciled by
+# clusters/ai/relay-agent-iac-sdn.yaml after the base (..), and Ready only while the workspace is.
+#
+# THE REPLACEMENTS copy the site values (../site, which ../source brings; never applied) into the inline `vars` of the
+# Terraform object. The literal UNSET they replace, and the empty value of a source that is not chosen, are refused by
+# the module. That is the gate. scripts/tests/test_relay_agent_iac_manifests.py holds the lists of the units complete: every site value
+# is used and every UNSET has a replacement.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: relay-agent-sdn
+resources:
+  - ../source
+  - terraform-sdn.yaml
+replacements:
+  - source: { kind: ConfigMap, name: relay-agent-iac-site, fieldPath: data.pve_endpoint }
+    targets:
+      - select: { kind: Terraform, name: relay-agent-sdn }
+        fieldPaths:
+          - spec.vars.[name=pve_endpoint].value
+  - source: { kind: ConfigMap, name: relay-agent-iac-site, fieldPath: data.pve_insecure }
+    targets:
+      - select: { kind: Terraform, name: relay-agent-sdn }
+        fieldPaths:
+          - spec.vars.[name=pve_insecure].value

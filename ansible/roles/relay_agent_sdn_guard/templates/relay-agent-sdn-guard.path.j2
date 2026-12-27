@@ -1,0 +1,17 @@
+# Managed by ansible (role: relay_agent_sdn_guard). docs/runbooks/relay-agent-host-pull.md (ailab), "The SDN guard".
+#
+# An SDN apply makes Proxmox rewrite /etc/network/interfaces.d/sdn on this host and reload networking. The
+# first two lines start the watch for it: the file itself, and its directory, because Proxmox may write the
+# file by renaming a new one over it and the file does not exist before the first apply. The third is for a
+# change to the main file alone: the guard adopts it when the host is healthy and never undoes it.
+[Unit]
+Description=Watch the SDN interfaces file (relay-agent SDN guard)
+
+[Path]
+PathChanged=/etc/network/interfaces.d/sdn
+PathChanged=/etc/network/interfaces.d
+PathChanged=/etc/network/interfaces
+Unit=relay-agent-sdn-guard.service
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,335 @@
+# Who the Relay agent VM Jobs are in the cluster (relay#1051; docs/runbooks/relay-agent-jobs.md).
+#
+# One ServiceAccount per Job, and each may do exactly this:
+#   - `get` the Terraform objects whose values it reads (never update: approving a plan is a merged commit);
+#   - `get`, `update` and `patch` the ONE result ConfigMap it writes, by name. No `create`, no `list`, no
+#     Secret: the token reaches a pod as a mounted file, which needs no API permission;
+#   - for the three Jobs that run a VM, `get` and `patch` the record of heat stops, which they share, and for the two on a
+#     schedule the leases too.
+#
+# The R1 gate works with the provider's TEST token, which the applier's login cannot read and no runner may read: it has
+# its own namespace (gate-namespace.yaml) and its own ESO login below. The OpenBao side of it (policy and Kubernetes-auth
+# role af-app-relay-agent-vm-gate, read on af/data/relay-agent-vm/provider-test only, bound to ServiceAccount
+# relay-agent-gate-eso in namespace relay-agent-gate) is made by kubernetes/apps/relay-agent-iac/openbao-provision-job.yaml. Until that Job and the
+# owner bootstrap have run, the ExternalSecret below is not Ready, the Secret does not exist and the gate pod
+# cannot start. Fail closed.
+#
+# The change notice also READS the three readable plans the controller stores, by name, and writes the approval
+# report of namespace relay-agent-release (the Role for that is in kubernetes/apps/relay-agent-release/rbac.yaml).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: relay-agent-image-build
+  namespace: relay-agent-vm
+  labels:
+    app.kubernetes.io/part-of: relay-agent-jobs
+automountServiceAccountToken: false # each pod asks for the token itself
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: relay-agent-image-build
+  namespace: relay-agent-vm
+  labels:
+    app.kubernetes.io/part-of: relay-agent-jobs
+rules:
+  - apiGroups: [infra.contrib.fluxcd.io]
+    resources: [terraforms]
+    resourceNames: [relay-agent-template]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [relay-agent-vm-image]
+    verbs: [get, update, patch]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [relay-agent-vm-heat-stops]
+    verbs: [get, patch]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [relay-agent-vm-watch]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: relay-agent-image-build
+  namespace: relay-agent-vm
+  labels:
+    app.kubernetes.io/part-of: relay-agent-jobs
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: relay-agent-image-build
+subjects:
+  - kind: ServiceAccount
+    name: relay-agent-image-build
+    namespace: relay-agent-vm
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: relay-agent-parity-probe
+  namespace: relay-agent-vm
+  labels:
+    app.kubernetes.io/part-of: relay-agent-jobs
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: relay-agent-parity-probe
+  namespace: relay-agent-vm
+  labels:
+    app.kubernetes.io/part-of: relay-agent-jobs
+rules:
+  - apiGroups: [infra.contrib.fluxcd.io]
+    resources: [terraforms]
+    resourceNames: [relay-agent-template, relay-agent-pool]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [relay-agent-vm-parity-r0]
+    verbs: [get, update, patch]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [relay-agent-vm-heat-stops]
+    verbs: [get, patch]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [relay-agent-vm-watch]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: relay-agent-parity-probe
+  namespace: relay-agent-vm
+  labels:
+    app.kubernetes.io/part-of: relay-agent-jobs
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: relay-agent-parity-probe
+subjects:
+  - kind: ServiceAccount
+    name: relay-agent-parity-probe
+    namespace: relay-agent-vm
+---
+# The gate runs in its own namespace. Here is what it reads of this one, and the record of heat stops, which it writes.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: relay-agent-gate-r1
+  namespace: relay-agent-vm
+  labels:
+    app.kubernetes.io/part-of: relay-agent-jobs
+rules:
+  - apiGroups: [infra.contrib.fluxcd.io]
+    resources: [terraforms]
+    resourceNames: [relay-agent-template]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [relay-agent-vm-image]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [relay-agent-vm-heat-stops]
+    verbs: [get, patch]
+  # Read only: Flux makes it together with the record above, and its age shows whether that one was made again.
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [relay-agent-vm-watch]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: relay-agent-gate-r1
+  namespace: relay-agent-vm
+  labels:
+    app.kubernetes.io/part-of: relay-agent-jobs
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: relay-agent-gate-r1
+subjects:
+  - kind: ServiceAccount
+    name: relay-agent-gate-r1
+    namespace: relay-agent-gate
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: relay-agent-change-notice
+  namespace: relay-agent-vm
+  labels:
+    app.kubernetes.io/part-of: relay-agent-jobs
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: relay-agent-change-notice
+  namespace: relay-agent-vm
+  labels:
+    app.kubernetes.io/part-of: relay-agent-jobs
+rules:
+  - apiGroups: [infra.contrib.fluxcd.io]
+    resources: [terraforms]
+    resourceNames: [relay-agent-template, relay-agent-pool]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [relay-agent-change-notice]
+    verbs: [get, update, patch]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [tfplan-default-relay-agent-template, tfplan-default-relay-agent-pool]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: relay-agent-change-notice
+  namespace: relay-agent-vm
+  labels:
+    app.kubernetes.io/part-of: relay-agent-jobs
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: relay-agent-change-notice
+subjects:
+  - kind: ServiceAccount
+    name: relay-agent-change-notice
+    namespace: relay-agent-vm
+---
+# The SDN Terraform object lives in the other applier namespace. Read only, that one object.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: relay-agent-change-notice
+  namespace: relay-agent-sdn
+  labels:
+    app.kubernetes.io/part-of: relay-agent-jobs
+rules:
+  - apiGroups: [infra.contrib.fluxcd.io]
+    resources: [terraforms]
+    resourceNames: [relay-agent-sdn]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [tfplan-default-relay-agent-sdn]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: relay-agent-change-notice
+  namespace: relay-agent-sdn
+  labels:
+    app.kubernetes.io/part-of: relay-agent-jobs
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: relay-agent-change-notice
+subjects:
+  - kind: ServiceAccount
+    name: relay-agent-change-notice
+    namespace: relay-agent-vm
+---
+# ---- the R1 gate, in its own namespace: its result, and its credential, the provider's TEST token and nothing else ----
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: relay-agent-gate-r1
+  namespace: relay-agent-gate
+  labels:
+    app.kubernetes.io/part-of: relay-agent-jobs
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: relay-agent-gate-r1
+  namespace: relay-agent-gate
+  labels:
+    app.kubernetes.io/part-of: relay-agent-jobs
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [relay-agent-vm-gate-r1]
+    verbs: [get, update, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: relay-agent-gate-r1
+  namespace: relay-agent-gate
+  labels:
+    app.kubernetes.io/part-of: relay-agent-jobs
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: relay-agent-gate-r1
+subjects:
+  - kind: ServiceAccount
+    name: relay-agent-gate-r1
+    namespace: relay-agent-gate
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: relay-agent-gate-eso
+  namespace: relay-agent-gate
+  labels:
+    app.kubernetes.io/part-of: relay-agent-jobs
+    app.kubernetes.io/component: credential
+automountServiceAccountToken: false # ESO mints its own token; nothing else may use this SA
+---
+apiVersion: external-secrets.io/v1
+kind: SecretStore
+metadata:
+  name: relay-agent-gate-store
+  namespace: relay-agent-gate
+  labels:
+    app.kubernetes.io/part-of: relay-agent-jobs
+spec:
+  provider:
+    vault:
+      server: https://openbao.openbao.svc:8200
+      path: af
+      version: v2
+      auth:
+        kubernetes:
+          mountPath: kubernetes
+          role: af-app-relay-agent-vm-gate
+          serviceAccountRef: { name: relay-agent-gate-eso }
+      caProvider: { type: ConfigMap, name: relay-agent-gate-openbao-ca, key: ca.crt }
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: relay-agent-vm-provider-test
+  namespace: relay-agent-gate
+  labels:
+    app.kubernetes.io/part-of: relay-agent-jobs
+spec:
+  refreshInterval: 15m
+  secretStoreRef: { name: relay-agent-gate-store, kind: SecretStore }
+  target:
+    name: relay-agent-vm-provider-test
+    creationPolicy: Owner
+    template:
+      engineVersion: v2
+      mergePolicy: Replace
+      metadata:
+        labels:
+          app.kubernetes.io/part-of: relay-agent-jobs
+          velero.io/exclude-from-backup: "true"
+      data:
+        pve_api_token: "{{ .api_token }}"
+  data:
+    - secretKey: api_token
+      remoteRef: { key: relay-agent-vm/provider-test, property: api_token }

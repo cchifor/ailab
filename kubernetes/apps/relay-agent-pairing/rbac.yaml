@@ -1,0 +1,72 @@
+# Who the collector is. It may `get` ONE ConfigMap of the agent's namespace, by its name, and `patch` the one it publishes.
+# It cannot list or read anything else there: the installer's state, which holds the pairing code while a request is open,
+# is another object, and so are the site's keys, which are Secrets.
+#
+# relay-vm-agent IS THE AGENT'S NAMESPACE OF THIS ESTATE. The site input that R2 brings names the same one, and this tree is
+# applied after that namespace exists: a Role cannot be made in a namespace that is not there.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: relay-agent-pairing-collector
+  namespace: relay-agent-release
+  labels:
+    app.kubernetes.io/part-of: relay-agent-pairing
+automountServiceAccountToken: false # the pod asks for the token itself
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: relay-agent-pairing-collector
+  namespace: relay-vm-agent
+  labels:
+    app.kubernetes.io/part-of: relay-agent-pairing
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [relay-vm-site-approval-request]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: relay-agent-pairing-collector
+  namespace: relay-vm-agent
+  labels:
+    app.kubernetes.io/part-of: relay-agent-pairing
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: relay-agent-pairing-collector
+subjects:
+  - kind: ServiceAccount
+    name: relay-agent-pairing-collector
+    namespace: relay-agent-release
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: relay-agent-pairing-report
+  namespace: relay-agent-release
+  labels:
+    app.kubernetes.io/part-of: relay-agent-pairing
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [relay-agent-pairing-report]
+    verbs: [patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: relay-agent-pairing-report
+  namespace: relay-agent-release
+  labels:
+    app.kubernetes.io/part-of: relay-agent-pairing
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: relay-agent-pairing-report
+subjects:
+  - kind: ServiceAccount
+    name: relay-agent-pairing-collector
+    namespace: relay-agent-release

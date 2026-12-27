@@ -11,6 +11,12 @@ OPs (the allowlist; nothing else is reachable):
     me                                  the signed-in actor (name, role)
     list-installations                  GET  /api/infrastructure/installations
     get-installation ID                 GET  /api/infrastructure/installations/ID
+    list-fleets                         GET  /api/fleets: the fleets that are not deleted, each reduced to
+                                        FLEET_FIELDS and its agents to FLEET_AGENT_FIELDS (ids, names, states, times
+                                        and the hub's own words about a state, `blockers` and `detail`; never a
+                                        task, an instruction or a message)
+    fleet-options                       GET  /api/fleets/options: where a new fleet can be made now. Each
+                                        installation's id, name, free places and the ids and names of its templates
     enrollment-token ID [--ttl S]       POST /api/infrastructure/installations/ID/enrollment-token
                                         (new operationId each time; ONLY the raw token goes to stdout)
     list-agent-keys [--match TEXT]      GET  /api/agent-keys, each key reduced to KEY_FIELDS (the list
@@ -129,6 +135,11 @@ UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 # no secret; the projection keeps the output to what picking and checking a key needs.
 KEY_FIELDS = ("id", "name", "prefix", "source", "state", "principalName", "role", "reportedHost",
               "reportedHarness", "createdAt", "activatedAt", "lastUsedAt", "expiresAt", "revokedAt", "revokedBy")
+# What list-fleets and fleet-options print (packages/contracts/fleets.ts FleetView, FleetAgentView, FleetOptions).
+FLEET_FIELDS = ("id", "name", "state", "installationId", "installation", "templateId", "template", "agentLimit",
+                "available", "blockers", "observedAt")
+FLEET_AGENT_FIELDS = ("id", "name", "state", "templateId", "template", "generation", "workerId", "runDeadline",
+                      "detail", "observedAt")
 RECENT_USE_S = 24 * 3600  # revoke-agent-key refuses a key used more recently unless --allow-recently-used
 OBSERVED_AT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$")  # the hub's exact microsecond text
 
@@ -256,6 +267,29 @@ def redact(o):
     if isinstance(o, list):
         return [redact(x) for x in o]
     return o
+
+
+def some(row, fields) -> dict:
+    """These fields of a row. One that is not an object is refused: a list with a hole in it is no evidence."""
+    if not isinstance(row, dict):
+        raise Fail("a row of the hub's answer is no object")
+    return {f: row.get(f) for f in fields}
+
+
+def list_fleets(c: Client) -> list[dict]:
+    st, out = c.api("GET", "/api/fleets")
+    if st != 200 or not isinstance(out, list) or not all(isinstance(f, dict) and isinstance(f.get("agents"), list) for f in out):
+        raise Fail(f"GET /api/fleets: HTTP {st}, or not a list of fleets with their agents")
+    return [{**some(f, FLEET_FIELDS), "agents": [some(a, FLEET_AGENT_FIELDS) for a in f["agents"]]} for f in out]
+
+
+def fleet_options(c: Client) -> list[dict]:
+    st, out = c.api("GET", "/api/fleets/options")
+    sites = out.get("installations") if isinstance(out, dict) else None
+    if st != 200 or not isinstance(sites, list) or not all(isinstance(s, dict) and isinstance(s.get("templates"), list) for s in sites):
+        raise Fail(f"GET /api/fleets/options: HTTP {st}, or not a list of installations with their templates")
+    return [{**some(s, ("id", "name", "available", "capacity")), "templates": [some(t, ("id", "name")) for t in s["templates"]]}
+            for s in sites]
 
 
 def key_view(k) -> dict:
@@ -1158,6 +1192,8 @@ def main() -> int:
     sub = p.add_subparsers(dest="op", required=True)
     sub.add_parser("me")
     sub.add_parser("list-installations")
+    sub.add_parser("list-fleets")
+    sub.add_parser("fleet-options")
     g = sub.add_parser("get-installation"); g.add_argument("id")
     t = sub.add_parser("enrollment-token"); t.add_argument("id"); t.add_argument("--ttl", type=int, default=900)
     lk = sub.add_parser("list-agent-keys"); lk.add_argument("--match")
@@ -1236,6 +1272,10 @@ def main() -> int:
                 raise Fail(f"enrollment-token: HTTP {st}, no fresh token (a retry must use a NEW operationId)")
             sys.stdout.write(tok)
             sys.stdout.flush()
+        elif a.op == "list-fleets":
+            print(json.dumps({"status": 200, "fleets": list_fleets(c)}, indent=1))
+        elif a.op == "fleet-options":
+            print(json.dumps({"status": 200, "installations": fleet_options(c)}, indent=1))
         elif a.op == "list-agent-keys":
             keys = [k for k in list_keys(c) if not a.match or key_matches(k, a.match)]
             print(json.dumps({"status": 200, "count": len(keys), "keys": keys}, indent=1))

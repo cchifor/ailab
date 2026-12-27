@@ -1,0 +1,150 @@
+# Egress of the Relay agent VM Job pods (relay#1051; docs/runbooks/relay-agent-jobs.md). The default deny (ingress and
+# egress, every pod) of relay-agent-vm is relay-agent-iac's, that of the gate's namespace is in gate-namespace.yaml; this
+# file only adds what each Job needs. No Job pod accepts a connection.
+#
+#   image build, parity probe, R1 gate   the Proxmox API of the node (TCP 8006), the Kubernetes API, DNS, the
+#                                        in-cluster Prometheus (the host's temperatures)
+#   change notice                        the Kubernetes API, DNS, the in-cluster Prometheus. Nothing else: the
+#                                        notice is an alert (host-network-change-rules.yaml), not a message
+#
+# The site value (the API's CIDR) is written in by kustomize replacement from probe-config.yaml. Unset, it is
+# the empty string, which the server refuses: the tree is then not applied. The literal UNSET below is what an
+# apply without kustomize would carry; no server accepts it either.
+#
+# Under Cilium a Kubernetes NetworkPolicy ipBlock does not admit the API server (its endpoints carry the
+# kube-apiserver identity), so that allowance is a CiliumNetworkPolicy, as in relay-agent-iac.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: relay-agent-jobs-proxmox
+  namespace: relay-agent-vm
+  labels:
+    app.kubernetes.io/part-of: relay-agent-jobs
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/part-of: relay-agent-jobs
+      relay-agent-jobs/reaches: proxmox
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - ipBlock: { cidr: "UNSET-pve-api-cidr" }
+      ports: [{ port: 8006, protocol: TCP }]
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+          podSelector: { matchLabels: { k8s-app: kube-dns } }
+      ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: relay-agent-jobs-proxmox
+  namespace: relay-agent-vm
+  labels:
+    app.kubernetes.io/part-of: relay-agent-jobs
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/part-of: relay-agent-jobs
+      relay-agent-jobs/reaches: proxmox
+  egress:
+    - toEntities: [kube-apiserver]
+      toPorts:
+        - ports:
+            - { port: "443", protocol: TCP }
+            - { port: "6443", protocol: TCP }
+    # The heat of the host: without it no VM is started (relay_agent_host_heat.py). The same labels as below.
+    - toEndpoints:
+        - matchLabels:
+            "k8s:io.kubernetes.pod.namespace": monitoring
+            app.kubernetes.io/name: prometheus
+            app.kubernetes.io/instance: kube-prometheus-stack-prometheus
+      toPorts:
+        - ports:
+            - { port: "9090", protocol: TCP }
+---
+# The same two for the R1 gate, in its namespace. It runs no other pod.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: relay-agent-gate-proxmox
+  namespace: relay-agent-gate
+  labels:
+    app.kubernetes.io/part-of: relay-agent-jobs
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/part-of: relay-agent-jobs
+      relay-agent-jobs/reaches: proxmox
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - ipBlock: { cidr: "UNSET-pve-api-cidr" }
+      ports: [{ port: 8006, protocol: TCP }]
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+          podSelector: { matchLabels: { k8s-app: kube-dns } }
+      ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: relay-agent-gate-proxmox
+  namespace: relay-agent-gate
+  labels:
+    app.kubernetes.io/part-of: relay-agent-jobs
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/part-of: relay-agent-jobs
+      relay-agent-jobs/reaches: proxmox
+  egress:
+    - toEntities: [kube-apiserver]
+      toPorts:
+        - ports:
+            - { port: "443", protocol: TCP }
+            - { port: "6443", protocol: TCP }
+    # The heat of the host: without it no VM is started (relay_agent_host_heat.py). The same labels as below.
+    - toEndpoints:
+        - matchLabels:
+            "k8s:io.kubernetes.pod.namespace": monitoring
+            app.kubernetes.io/name: prometheus
+            app.kubernetes.io/instance: kube-prometheus-stack-prometheus
+      toPorts:
+        - ports:
+            - { port: "9090", protocol: TCP }
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: relay-agent-jobs-notice
+  namespace: relay-agent-vm
+  labels:
+    app.kubernetes.io/part-of: relay-agent-jobs
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/part-of: relay-agent-jobs
+      relay-agent-jobs/reaches: notice
+  egress:
+    - toEntities: [kube-apiserver]
+      toPorts:
+        - ports:
+            - { port: "443", protocol: TCP }
+            - { port: "6443", protocol: TCP }
+    - toEndpoints:
+        - matchLabels:
+            "k8s:io.kubernetes.pod.namespace": kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - { port: "53", protocol: ANY }
+    # The guard-ready reading, and whether the notice's own alert fires. The labels are those ci-rerun-watchdog/networkpolicy.yaml records.
+    - toEndpoints:
+        - matchLabels:
+            "k8s:io.kubernetes.pod.namespace": monitoring
+            app.kubernetes.io/name: prometheus
+            app.kubernetes.io/instance: kube-prometheus-stack-prometheus
+      toPorts:
+        - ports:
+            - { port: "9090", protocol: TCP }

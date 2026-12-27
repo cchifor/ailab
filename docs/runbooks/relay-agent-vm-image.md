@@ -1,0 +1,501 @@
+# Runbook: the Relay agent VM image role
+
+Status: **DRAFT, nothing applied.** The role has run in a container on a workstation, never on a
+machine, and neither of its CI workflows has run. What was checked is under
+[Checks](#checks); what was not is under [What is not proved](#what-is-not-proved).
+
+This is stages S17a, S17b and D13 of the VM-per-agent provider plan (relay repository,
+`docs/plans/2026-12-25-vm-provider/plan.md`, section A4 "Guest contract"). D13 is the adopted
+design of 2026-12-25: [What D13 changed](#what-d13-changed). The role
+`ansible/roles/relay_agent_vm` turns a fresh Ubuntu 24.04 machine into the content of the template
+that every agent VM is cloned from. Building the qcow2 from it and signing it is S18a; importing it
+as a Proxmox template is S18b (`docs/runbooks/relay-agent-vm-template.md`, not written yet).
+
+ailab #2660 (the tool manifest) is merged on the branch this was drafted from:
+`ansible/roles/dev_worker/files/tool-manifest.json` is there, and the role reads it.
+
+The role is applied to a throwaway **build machine** only. It purges the SSH server and never
+starts Docker, so it must never reach a host of `inventory/hosts.yml`. It refuses any host that is
+in an inventory group other than `relay_agent_vm_image`, and that group is not in the inventory.
+
+## What the image holds
+
+Everything with a version comes from the dev_worker tool manifest, except Codex and Pi, whose versions are the
+relay release's ([below](#the-image-contract)), and Rust, which has none there. The tasks and variables of the role repeat no
+version of the manifest, and `scripts/tests/test_relay_agent_vm_image.py` fails if they do. What each version's bytes are is in
+the role's files ([What is fixed, and how it moves](#what-is-fixed-and-how-it-moves)).
+
+| Part | Source | Task file |
+| --- | --- | --- |
+| Base packages, `yq`, `tmux`, `qemu-guest-agent` | the manifest's `packages.yml` tools, less `ufw` and `postgresql-client` | `packages.yml` |
+| The user and group `relay`, uid and gid 2000, no password, no key, no sudo rule | the guest units name them | `user.yml` |
+| zram swap of half of memory (`systemd-zram-generator`, `zram-size = ram / 2`); no disk swap; `virtio_balloon` neither loaded nor blacklisted | plan A4, D13 | `memory.yml` |
+| `/cache`, a directory of the root disk. Only with `relay_agent_vm_cache_disk`: `cache.mount`, which mounts `/dev/disk/by-label/relay-cache` there, enabled, never formatted | plan A4, D13 | `cache.yml` |
+| Docker CE, buildx, Compose; `data-root` `/cache/docker`; `default-address-pools` `10.251.0.0/16` in /24s; enabled, not started. Only with `relay_agent_vm_cache_disk`: `docker.service` requires the `/cache` mount | the manifest's `docker.yml` tools, less `oxker` | `docker.yml` |
+| `kernel.panic=10` | the dev_worker role's value | `kernel_panic.yml` |
+| bubblewrap and the `bwrap-userns` AppArmor profile | the dev_worker role's profile file, read from that role | `sandbox.yml` |
+| Node 22 (NodeSource) | the major the relay release's programs are tested on | `manifest.yml`, `node.yml` |
+| Claude Code and Codex in `~relay/.npm-global`; Pi on its own Node in `/opt/qwen-pi`; `claude`, `codex` and `pi` in `/usr/local/bin`, where the guest launcher looks | the manifest; the versions of Codex and Pi: the relay release | `manifest.yml`, `harness.yml` |
+| Python, Go | the manifest's `toolchains.yml` tools | `toolchains.yml` |
+| Rust (`/opt/rust`) | one release, by the role's own file: the manifest says `stable` | `manifest.yml`, `toolchains.yml` |
+| `kubectl`, Helm, k9s | the manifest's `k8s_tools.yml` tools | `k8s_tools.yml` |
+| Playwright's OS libraries (no browser, no npm package) | the role's own list, see below | `playwright.yml` |
+| Everything a relay release brings: its units and the links that enable them, its programs in `/opt/relay`, the command `/opt/relay/bin/relay-turn`, its tmpfiles rule, and the preset with which the first boot enables no unit that the image did not | the release's guest artifact, pinned by one digest. See [The relay release](#the-relay-release) | `guest_units.yml` |
+| A PATH drop-in for the two units the harness runs below | the role | `guest_units.yml` |
+| `/opt/relay/etc/hub-ca.pem`, the certificates the guest trusts for the hub and the Router | `hub.ca_file` of `kubernetes/infra/relay-agent-identity/site.yaml` | `guest_units.yml` |
+| `fd` and `rg`, which Pi needs and may not download (`PI_OFFLINE=1`) | Ubuntu's `fd-find`; the manifest | `packages.yml`, `harness.yml` |
+| `/etc/netplan/60-relay-agent-vm.yaml`: DHCP for IPv4 on `en*`, no address | the role (cloud-init is purged) | `network.yml` |
+| The guest side of the parity probe: `relay-agent-vm-probe.path` (enabled), its service, the runner, the directories' tmpfiles rule. See [The parity probe in the guest](#the-parity-probe-in-the-guest) | the role | `probe.yml` |
+| `tools-parity` and `relay-agent-vm-image-check` | `scripts/tools-parity.py`, the role | `checks.yml` |
+
+`vars/main.yml` lists every manifest tool the image does **not** take, each with its reason. A tool
+added to the manifest stops the role, and the offline test, until it is put in one list or the other.
+
+## What is fixed, and how it moves
+
+Two builds of one commit take the same bytes from everywhere but Ubuntu's archive and the three added apt
+repositories, which are signed and move. Each row is a pull request; the offline test and the role's first tasks refuse
+a version that has none of what the last column names.
+
+| What | Fixed by | To move it |
+| --- | --- | --- |
+| Packages of Docker, NodeSource and Kubernetes | The repository's signing key: `files/apt-keys/<name>.asc`, its fingerprint in `relay_agent_vm_apt_key_fingerprints` | A repository with a new key stops the build at `apt`. Take the file from the manifest's `key_url`, compare the fingerprint with a second source, change both |
+| `yq`, Helm, k9s | The manifest's version and `files/download-digests.json` | With the version in the tool manifest: the sha256 from the release's own checksum file |
+| Rust | `files/rust-toolchain.json`: one release, rustup's installer, and the sha256 of each file. The dev-workers have `stable` | The version, the day in the paths and each `<file>.sha256` of `static.rust-lang.org`; the parts are those of the default profile |
+| Pi's own Node | The manifest's `qwen-node`, with its sha256 | With the manifest |
+| Claude Code, Codex and Pi, and every npm package below them | `files/npm/<tool>/<version>/package-lock.json`: each package by its version and the integrity the registry published. Pi's family is held at Pi's own version | `bash scripts/relay-agent-vm-npm-lock.sh <tool> <version>`, in the pull request that moves the version: for Codex and Pi the one that pins the relay release, for Claude Code the one that moves the tool manifest. The pin tool refuses a release that names a version without a lock, also one of Claude Code. Renovate leaves these files alone |
+
+## What the image must not hold
+
+Plan A4 excludes sshd, ttyd, Caddy, cloudflared, any user key, any credential, and any OpenBao
+client or `cred` helper. It also says cloud-init is dead in the image.
+
+- `exclusions.yml` purges `openssh-server`, `openssh-sftp-server`, `ttyd`, `caddy`, `cloudflared`,
+  `cloud-init`, `openbao` and `vault`, and removes SSH host keys.
+- cloud-init is **purged**, the first of the plan's two ways. The role also removes what cloud-init
+  generated on the build machine (`/etc/netplan/50-cloud-init.yaml`, `/var/lib/cloud`) and leaves
+  `/etc/cloud/cloud-init.disabled` and `datasource_list: [ None ]`, which keep a cloud-init that
+  came back as a dependency off. Nothing is put on the kernel command line.
+- The role removes no OpenBao client that is not a package. A `bao`, `openbao`, `vault` or `cred`
+  command, an `/etc/openbao-agent`, `/etc/openbao` or `/etc/vault.d` directory, or a `.vault-token`
+  in a home directory fails the image check, like a user key.
+- The role removes no disk swap either. An fstab swap line, a swap unit, `/swap.img` or
+  `/swapfile` fails the image check.
+- The role never deletes a user key or a credential. A key in a build machine means the build was
+  done wrong, so `relay-agent-vm-image-check` fails the build and names the path. It never prints a
+  file's content.
+- The check also fails on a Docker daemon with a TCP listener, a build guard left behind, and any part of
+  [the image contract](#the-image-contract) that is missing.
+
+Run it again on a mounted image with `--root <mount point>`.
+
+## The image contract
+
+**What a release holds is not listed in this repository.** Its guest artifact says it: every unit, program,
+link, owner and mode. The role installs what that list names, leaves the list in the image
+(`/usr/local/lib/relay-agent-vm/release.json`), and the image check compares the image with it, at the end
+of the role and once more at the end of the build. A new unit in a release needs no change here.
+
+What the role decides is in `ansible/roles/relay_agent_vm/vars/main.yml`, and a release that does not fit is
+refused twice, on the pull request that pins it and by the role's preflight:
+
+| List | What it says |
+| --- | --- |
+| `relay_agent_vm_release_places` | The directories a release may put a file into. Besides these it may only enable its own units |
+| `relay_agent_vm_release_not_installed` | `/etc/machine-id`: the build's last step seals the image, after everything that needs the machine's identity |
+| `relay_agent_vm_guest_programs` | `/usr/bin/node` 22, `/usr/bin/tmux` 3.2, `/usr/sbin/blkid`, `/usr/sbin/wipefs`, `/usr/sbin/mkfs.ext4` 1.43 (each version or newer), with the Ubuntu package of each |
+| `relay_agent_vm_harness_programs` | `claude`, `codex`, `pi`, linked into `/usr/local/bin`, one of the four directories the guest launcher searches |
+| `relay_agent_vm_search_programs` | `fd` 8.7 or newer and `rg`, in one of the same directories, with the Ubuntu package of each. The version is compared with the release's where the release names one |
+| `relay_agent_vm_harness_from_release` | `codex`, `pi`: the image installs exactly the versions a release names for them, and refuses a release that names none, see below |
+| `relay_agent_vm_guest_site_content` | What a release leaves to the site, and what this image does about each |
+
+Decisions about the content:
+
+- **The hub's CA is in the image** (`/opt/relay/etc/hub-ca.pem`), because the connector checks the hub against
+  this file. The role refuses a file without a certificate, and one with a private key.
+  Today it is the public CA bundle that the researcher agent uses for the same hub, whose certificate is from
+  Let's Encrypt. A Router policy that pins a CA digest must name the digest of this file.
+- **There is no `/etc/relay/site.env`.** No unit and no program reads one. A VM learns the hub's address with its
+  enrolment, and the hub knows the site. So the hub's URL and the site id are not inputs of the image.
+- **`openssl` is not installed for the release.** No unit, program or script of it runs it.
+- **Codex and Pi are exactly the versions the release names** (`screensOf` in its guest manifest; on 2026-12-26
+  Codex 0.159.1 and Pi 1.1.0), because its turn driver reads the screens of those versions. They travel with the
+  pin: CI writes them into the generated block, the build VM's role installs them, and `tools-parity --check` in the
+  image fails on any other version, a newer one too. A release that names others changes the image with the pull
+  request that pins it, and the only edit in the role is the npm lock of the new version
+  ([What is fixed, and how it moves](#what-is-fixed-and-how-it-moves)). The dev-workers keep the tool manifest's versions
+  (Codex 0.177.4 as a floor, Pi 1.8.0). What it costs: a model that the vendor serves only to a newer Codex is not
+  served to an agent VM. `gpt-6.3-astra` is one: it needs 0.177.4 (`docs/runbooks/dev-workers.md`).
+- **Claude Code is exactly the tool manifest's version** (2.1.311 on 2026-12-26). **Its screen has not been captured
+  yet**: no release names a version, so nothing shows that the turn driver reads this one. That comes before the
+  first agent turn with it (R2); R0 and R1 run none. A release that names a version for it is followed like the two others.
+
+The role formats nothing. `blkid`, `wipefs` and `mkfs.ext4` are in the image for
+`relay-workspace-init.service`, which makes the file system on a blank workspace volume in the guest.
+
+## The first boot
+
+A clone's first boot is a first boot for systemd: the seal leaves `uninitialized` in `/etc/machine-id`. Three
+things can go wrong then that no file check of a single unit shows, and the role refuses an image with one:
+
+| What | What it did | What refuses it |
+| --- | --- | --- |
+| An **ordering cycle**. systemd drops one of the jobs in it, which can be any unit | `workspace.mount` without `nofail` (relay commits before `3f2c691a8`, for example `06ce21823`) cost `systemd-tmpfiles-setup.service`, and with it `/run/relay/bootstrap` and the probe's directories | `checks.yml` runs `systemd-analyze verify multi-user.target` and stops on a cycle |
+| A unit's **sandbox names a path that is not there** when it starts. systemd sets the sandbox up before the unit's first command, also before an `ExecStartPre` that would make the path | `relay-bootstrap.service` listed `/run/relay/router` and made it itself: five failures with `226/NAMESPACE`, then nothing could enrol | the image check: each such path is made by a tmpfiles rule or the unit's `RuntimeDirectory`, or is in the image |
+| The **preset pass** enables every unit that has an `[Install]` section | some twenty units nobody chose, among them `systemd-sysupdate.timer` and, where installed, `nftables.service` | the release's preset file says `disable *` and sorts first; the pin tool and the image check look at both |
+
+`tests/test-boot-docker.sh` boots what the converge check built, sealed, under a real systemd, and asserts all
+three, the directories, that `systemd-networkd` is still part of the boot, and with a real relay release
+the chain from a delivered enrolment to `relay-turn-driver.service`.
+
+## The cache disk is optional, and off
+
+`relay_agent_vm_cache_disk` is `false` by default, and the first version is built that way: the
+template has no cache disk. The image then has no mount unit and `docker.service` waits for no disk;
+Docker starts with its data on the root disk, below the same `/cache/docker`.
+
+Set to `true` for a template that has a cache disk (`scsi2`), the role installs `cache.mount` and makes
+`docker.service` require it. In that image a clone whose disk lacks the label gets no cache mount and
+its Docker does not start: it must not fill the root disk unnoticed. Turned off again on the same build
+machine, the role removes both files. Any word other than true or false stops the role.
+
+The build wrapper (`scripts/relay-agent-vm-build-guest.sh`) formats and labels a blank cache disk it
+finds, but does **not** pass this variable yet. A template with a cache disk needs that change first.
+
+## The parity probe in the guest
+
+The cluster's probe Job (`docs/runbooks/relay-agent-jobs.md`, "The parity probe") has no login to the
+guest. It writes two files through the QEMU guest agent and reads one back. The probe itself is a file of the relay
+release, `/opt/relay/guest/fleet-parity-probe.mjs`; nothing starts it but such a request. The image holds the part in
+between:
+
+| Path below `/run/relay-agent-vm-probe` | Who writes | Who reads |
+| --- | --- | --- |
+| `request/`: `config.json`, then `request.json` last | the Job, as root through the guest agent | the runner, as root |
+| `work/`: the checked probe, its configuration, the accepted request | the runner, as root | the agent user's group |
+| `out/`: what the probe printed and how it ended | the probe, as the agent user | the runner, as root |
+| `result/<run_id>.json` | the runner, as root, mode 0600 | the Job, as root through the guest agent |
+| `result/<run_id>.exit-<code>/`, or `.exit-failed/` | the runner, as root, after the result | the gate of R1, whose token may write a file in the guest and read none: a write into a directory that is there is taken |
+
+A request names one of three modes: `baseline` and `agent` are the cluster's Jobs', and `disk` is the disk step of the R1
+gate, which relay's operator CLI sends (`gate disk`): the probe writes one file on the workspace's disk, or compares it, and
+its exit code is the whole answer. What the CLI sends is a contract of the two repositories, and the runner's test holds it
+to a copy (`scripts/tests/fixtures/relay-vm-probe-request.json`). An image whose runner does not take the mode fails the
+gate with `request-refused`.
+
+`relay-agent-vm-probe.path` watches for `request.json` and starts one run of
+`relay-agent-vm-probe.service`:
+
+1. **take** (root): checks the request's shape, compares the sha256 of the release's probe and of the
+   configuration with the request's, then removes the request. Everything in it is untrusted: names, sizes, counts and nesting
+   have limits, and no link is followed.
+2. **probe** (the agent user, with the environment the harness units give a turn): runs it with Node.
+3. **record** (root): writes the result, also when the probe never started, was killed or timed out.
+   What the probe printed is untrusted too: only a JSON object of the expected shape becomes a report,
+   and exit code 0 without a report is recorded as failed.
+
+The root steps keep two capabilities, `CAP_CHOWN` and `CAP_DAC_OVERRIDE`. The probe step is **not**
+confined more tightly than a turn is: it measures what a turn can do, and a tighter sandbox would change
+the answer. Nothing listens, and no credential is involved. A run id with a result is not run again.
+`/run` is a tmpfs, so a reboot forgets every run.
+
+On the guest's console: `journalctl -u relay-agent-vm-probe.service` has one line per step, with a
+reason and the run id, never the probe's output. The time limit is `relay_agent_vm_probe_timeout_s`; the
+offline test keeps it above what the Jobs wait for an answer.
+
+## What D13 changed
+
+| Item of plan D13 | In the role | Asserted by |
+| --- | --- | --- |
+| zram swap at half of memory, no disk swap | `memory.yml`, `templates/zram-generator.conf.j2` | image check: the generator's file, fstab, swap units, swap files |
+| `virtio_balloon` kept | nothing loads or configures it | image check: not blacklisted; in a real build, in every installed kernel's `modules.dep` or `modules.builtin` |
+| Cache disk mounted by label, when there is one | `cache.yml`, `templates/cache.mount.j2` | image check: with the disk, the unit's `What=` and `Where=` and its link; without it, neither; no fstab line for the mount point either way |
+| Docker's `data-root` below the cache path | `templates/daemon.json.j2`, the drop-in `10-relay-cache.conf` | image check: `data-root`; `RequiresMountsFor` with a cache disk, and none without |
+| The site file with the hub URL | **withdrawn**: nothing reads one ([The image contract](#the-image-contract)) | nothing: the role writes no such file |
+| No OpenBao client or `cred` helper | nothing installs one; `exclusions.yml` purges the two packages | image check: packages, units, commands, paths |
+| cloud-init purged | `exclusions.yml`, `network.yml` | image check: package, units, commands, generator, leftovers, the two off switches |
+
+Each row is also a case of the container converge check and of the offline test.
+
+Nothing is built for the enrolment channel. Owner decision O20 is open, so the role reads no SMBIOS
+field, confines no `qemu-guest-agent` and makes no enrolment directory.
+
+Three things follow from the purge of cloud-init, because cloud-init did them on the cloud image:
+
+- **Network.** The role writes the guest's only netplan file. A clone of an image that kept
+  cloud-init's file would match the build machine's MAC address and get no address.
+- **Root file system size.** cloud-init grew the root partition at first boot. Nothing in the image
+  does now. The build job (S18a) sizes the root disk to the profile's 40 GiB **before** the build
+  machine's first boot, while cloud-init is still there, or the import (S18b) grows it.
+- **Hostname.** Every clone keeps the build machine's hostname unless the relay repository's
+  `relay-identity-reset.service` sets one.
+
+## Proposed values, not decisions
+
+Each is a default in `defaults/main.yml`. None has been agreed with the plan owner.
+
+| Value | Proposed | Why it needs a decision |
+| --- | --- | --- |
+| uid and gid of `relay` | 2000 | Files on a workspace volume outlive the instance. Once a volume exists the numbers cannot change. |
+| `relay` in the `docker` group | yes | Compose parity needs the socket. It is root in the guest, which the contract already assumes. |
+| `relay` has no sudo rule | none | The contract says guest code is root; whether the harness also gets `sudo` is not stated anywhere. |
+| PATH for the harness | a drop-in on `relay-holder.service` and `relay-turn-driver.service` | systemd reads no `profile.d` file, so without it the harness finds no `claude`, `codex`, `pi` or `cargo`. The units are the relay repository's; it may prefer to carry the PATH in `holder.env`. |
+| Claude Code's version | exactly the manifest's | On a dev-worker it is a floor and the role installs `@latest`. An image must build the same twice. The CLI can still update itself in a running guest. |
+| `features.containerd-snapshotter` | `false` | See [What is not proved](#what-is-not-proved). |
+| Kubernetes clients and language toolchains in the image | yes | Plan A4 does not list them. The relay repository's parity probe has rows for both. |
+| `bao` | not in the image | Decided, not proposed: plan A4 excludes every OpenBao client. The hub brokers credentials. |
+| `gh` | not in the image | Not in A4. The forge is reached through the gateway (S47, S48). |
+| Cache mount point, label, file system, options | `/cache`, `relay-cache`, `ext4`, `noatime,discard` | The plan names none. The build wrapper writes the label on a blank cache disk, so it is fixed once a template with one exists. The mount point is Docker's place in every image. |
+| `docker.service` requires no workspace | the cache mount at most | A secretless test VM may have no workspace volume (S22, S26a). The relay repository's `deploy/vm-guest/README.md` still asks for the workspace mount. |
+| BuildKit GC | the dev-worker's `20GB` used, `20GB` free | Not resized. Without a cache disk the free floor is taken from the root disk, which also holds the system. On the `default` profile's 30 GiB cache disk it leaves the build cache about 10 GB less the images. |
+| Network without cloud-init | DHCP on `en*`, `optional: true`, `dhcp-identifier: mac` | `optional` means boot does not wait for an address (the S22 template has no NIC); a unit that needs the network must retry. |
+
+The agent subnets are allocated in `docs/network-plan.md` and are not repeated in the role.
+`scripts/tests/test_relay_agent_network.py` compares each of them with the image's Docker pool before a
+merge. `relay_agent_vm_segment_cidr` (empty) is for one more range the role itself must refuse.
+
+## The relay release
+
+**One value is decided, in a reviewed pull request:** `relay_agent_vm_build.relay_artifact` in
+`ansible/relay-agent-vm-image-inputs.yml`, the digest of a relay release's guest artifact,
+`registry.chifor.me/relay/vm-guest@sha256:...`. The release's receipt names it
+(`deployment-images-<run>.json`, `vmGuest.image`). It is never a tag: relay's tag `v<X.Y.Z>-<run>` is there from the
+push on, also for a run that failed afterwards. CI does the rest, but for one case. A release that names a version of
+Codex, Pi or Claude Code without a lock in the role needs that lock in the same pull request:
+`scripts/relay-agent-vm-npm-lock.sh`.
+
+The artifact is one OCI manifest. Its config is the list of what is in the release (the relay repository's
+`deploy/vm-guest/README.md`, "Guest artifact"; its `deploy/vm-guest-artifact/allowlist.json` holds a release to exactly 25
+files and 4 links; what may be in it was agreed in comments 209412 and 210051 of relay issue 1051, the second one for the
+parity probe), its first layer is the root filesystem as a plain tar, and its
+second is an unpack program that nothing here fetches or runs. On the pull request,
+`.gitea/workflows/relay-agent-site-render.yaml`:
+
+1. reads the artifact from the registry, by the digest and without a credential, and checks each part against
+   its digest;
+2. verifies its **signature** with `docs/keys/relay-image-signing.pub`, else with the standby key. Nothing after the
+   merge verifies a signature on a host, so the root filesystem that the Proxmox host downloads later is the one
+   the signed manifest names;
+3. compares the artifact's list with its content and with [the image contract](#the-image-contract), and refuses a
+   private key in it;
+4. writes the generated block of the inputs file: the release, its commit, the digest once more, the digest
+   and size of the root filesystem, and the harness versions the image installs;
+5. runs the tests that read the block, and pushes the file to the pull request's branch, in one fix-up commit with
+   everything else that is generated. On a pull request from a fork a difference fails the job instead.
+
+Any failure in 1 to 3 fails the job, and nothing is written.
+
+- **A release is published first and signed by the operator afterwards** (`docs/runbooks/relay-image-signing.md`).
+  Between the two, step 2 fails: run the job again after the signing.
+- **No host gets a tree that was not verified again.** `.gitea/workflows/relay-agent-guest-units.yaml` does 1 to 3 on
+  every push to `main`, compares the block and writes nothing, and `relay-agent-host-release.yaml` publishes a release for the hosts only when the commit has its success.
+- The fix-up commit starts no workflow (Gitea ignores the Actions user's own events). Push again, or close and
+  reopen the pull request, for a run on the new head.
+- `python3 scripts/relay_agent_guest_units.py check` is part of the offline check. It fails when the block was not
+  computed for the digest above it. It cannot see a well-formed block that somebody typed, and the workflow can.
+- To see what a release holds: `fetch --into <dir>`, then `show --artifact <dir>`.
+- **Today `relay_artifact` is null, and so is the block.** The build seed refuses, no release is downloaded, the
+  build VM gets no disk with one, and the build and the role's preflight stop.
+
+What a release must have, or it cannot be pinned: the `/run/relay/router` line in its tmpfiles rule, `nofail` in
+`workspace.mount`, and a preset that says `disable *` ([The first boot](#the-first-boot)).
+
+### How the release reaches the build VM
+
+**No guest reaches the registry.** The build VM's network reaches nothing of the estate but the edge, and the VM has no
+credential. So the root filesystem comes as a **disk**, `scsi3`, the same way as the cloud image:
+
+1. `kubernetes/infra/relay-agent-template` reads the generated block. The Proxmox host downloads
+   `https://registry.chifor.me/v2/relay/vm-guest/blobs/<rootfs>` to the image storage and compares its sha256. The
+   file's name carries the digest. While the block is null there is no download and no disk.
+2. In the build VM `scripts/relay-agent-vm-build-guest.sh` reads the pinned number of bytes from the disk, compares
+   their digest with the checkout's own block, and unpacks them. It stops at its `relay` step when the disk is
+   missing or holds anything else.
+3. `kubernetes/apps/relay-agent-jobs/relay_agent_vm_job.py` takes the disk off before the VM becomes a template.
+
+**The order of a new release**: the pull request with the digest, then `plan_commit` for the template module, then the
+release tag that asks for the build. A tag before the module is applied gives a build that stops at `relay`: the
+disk still holds the old release. Nothing is damaged; apply, and tag again.
+
+## How the build job applies it (for S18a)
+
+1. Start from the Ubuntu 24.04 cloud image, on a machine with its own kernel (a KVM guest), so that
+   `relay_agent_vm_kernel_checks` stays `true`: the AppArmor profile is loaded, bubblewrap is
+   exercised as `relay`, and the kernel is asked for `zram` and `virtio_balloon`. The cloud image has
+   no `zram` module; the role installs the package that carries it for the kernel that runs
+   (`relay_agent_vm_kernel_extra_packages`, `linux-modules-extra-<kernel>`), and stops if `modinfo`
+   finds none after that. Size the root disk before the first boot
+   ([What D13 changed](#what-d13-changed)).
+2. Run `ansible/relay-agent-vm-image.yml` **inside** the build machine with a local connection, or
+   over a channel that is not SSH. `exclusions.yml` purges the SSH server near the end; a play that
+   arrived over SSH would lose its transport before `checks.yml`.
+3. The role denies service starts from package installs while it runs (`/usr/sbin/policy-rc.d`) and
+   removes that file at the end. If the role fails midway the file stays; discard the machine.
+4. Seal the image as the last step, after the role: `/etc/machine-id` holding the single line
+   `uninitialized`, logs, apt lists and shell history cleared. The role does not seal.
+5. On the sealed image run both checks and keep their output with the image's digest:
+
+   ```bash
+   relay-agent-vm-image-check --root <mount> --require-release-content --sealed
+   runuser -u relay -- env HOME=/home/relay tools-parity --check    # in a boot of the image
+   ```
+
+   Both end with a line that says `0 failed`.
+
+## Checks
+
+Offline, no machine and no network:
+
+```bash
+python3 -m unittest discover -s scripts/tests -p "test_relay_agent_vm_image.py" -v
+RELAY_GUEST_RELEASE=<what `relay_agent_guest_units.py unpack` made> python3 -m unittest discover -s scripts/tests -p "test_relay_agent_vm_image.py" -v
+```
+
+The second form also compares the paths that a real release's programs use with the role's lists. Both run the probe
+Job's own code (`kubernetes/apps/relay-agent-jobs/relay_agent_vm_job.py`) against the guest's runner, in a temporary directory.
+`test_relay_agent_guest_units.py` holds the pin script's cases, against releases and a registry it makes itself.
+`scripts/tests/relay_agent_template_plan.py` plans the template and the pool module with a mocked Proxmox: the template
+with and without a release, the test VM as a clone, and what each module refuses. It downloads the provider, so CI runs
+it and the offline check does not.
+
+In a container, with the network and no credential (several minutes; not privileged):
+
+```bash
+bash ansible/roles/relay_agent_vm/tests/test-converge-docker.sh
+PLAYWRIGHT_VERSION=<x.y.z> bash ansible/roles/relay_agent_vm/tests/test-converge-docker.sh
+RELAY_GUEST_RELEASE=<what `relay_agent_guest_units.py unpack` made> bash ansible/roles/relay_agent_vm/tests/test-converge-docker.sh
+```
+
+It uses Ubuntu's own `ansible-core`, the package the build VM installs. `ANSIBLE_CORE=<x.y.z>` takes that version
+from PyPI instead. At the end it commits the container and boots it ([The first boot](#the-first-boot)); that
+container has no network and is not privileged, but it has `CAP_SYS_ADMIN` and no AppArmor profile.
+
+It starts from an Ubuntu 24.04 with an SSH server and cloud-init, applies the role, applies it again
+(no change) and once more on what a run leaves that ended in the middle of an install (it is finished, and its downloads are
+gone), and asserts the exclusions, both `0 failed` lines, and that the image check fails when
+a key or the SSH server is put back. For D13 it asserts each row of
+[What D13 changed](#what-d13-changed), the image without a cache disk, then with one, then without it
+again. For [the image contract](#the-image-contract) it asserts each file and link against the release's own list, the
+hub's CA, that a release which does not fit is refused, the programs and their packages, that `claude`, `codex` and `pi` start from the guest launcher's PATH, and that
+the image check fails when one part is taken away, and the role on an `fd` there that is too old or does not start. It also asserts that the image check fails on cloud-init
+put back, a `bao`
+or `cred` command, an OpenBao agent directory, a swap line, a swap file, a capped zram size and
+cloud-init's network file. Without `RELAY_GUEST_RELEASE` it makes a release up, and pins, compares and unpacks it with
+the real tool. With `PLAYWRIGHT_VERSION` it also compares the library list with that Playwright
+release.
+
+### CI
+
+`.gitea/workflows/relay-agent-vm-image.yaml` runs the lint and the container converge. **It starts by hand only**
+(`workflow_dispatch`, on main): it holds a runner for up to an hour, downloads from ten hosts and starts a container with
+more rights than the other checks have. Before its first run the operator confirms:
+
+- the runners may reach the hosts the converge downloads from (the workflow's header lists them) and
+  `registry.chifor.me`;
+- a runner's Docker starts a container with `CAP_SYS_ADMIN` and without an AppArmor profile, for the boot;
+- the `ansible-lint` and `yamllint` versions, which this repository pins nowhere else;
+- the repository variable `RELAY_AGENT_VM_UBUNTU_IMAGE`, `ubuntu:24.04` by digest.
+
+After a green run, a pull request of its own gives the workflow its two triggers, a pull request and a push to `main` that
+touch the role or what it reads. The paths are in the file.
+
+## Operator acts
+
+1. Owner: the rows of [Proposed values](#proposed-values-not-decisions), the uid and gid first.
+2. Operator: the CI points above, then the first run by hand, and with it green the pull request that adds the two
+   triggers. That run is the plan's success measure for S17a and S17b, and the first time the role runs in CI.
+3. Operator: a pull request that sets `relay_artifact` to the digest of the relay release the image is built for
+   ([The relay release](#the-relay-release)). A release that names a version of Codex, Pi or Claude Code without a
+   lock in the role needs that lock in the same pull request: `scripts/relay-agent-vm-npm-lock.sh`. CI adds everything else
+   that follows from it.
+4. Nothing for the hub's address or a site id: the image has neither. The hub's CA is `hub.ca_file` of `site.yaml`.
+5. Nothing for the cache disk: the first version has none. For a template with one, see
+   [The cache disk is optional, and off](#the-cache-disk-is-optional-and-off).
+6. Operator, at template import (S18b): the root disk at the profile's size with its file system
+   grown, since no cloud-init grows it in the guest.
+7. Nothing for the kernel's modules: the role names the package. Whoever moves the pinned cloud image (`image` in
+   `site.yaml`) runs `ansible/roles/relay_agent_vm/tests/base-image-kernel.py`; the workflow does it too.
+8. Owner or operator: a Playwright version to compare the library list with, and that comparison
+   run once.
+
+No act here touches Proxmox, OpenBao, Gitea's settings or the cluster.
+
+## What is not proved
+
+- **The role on a machine.** It ran on 2026-12-26 in an unprivileged Ubuntu 24.04 container on a
+  workstation, with Ubuntu's ansible-core 2.16.3: the converge check above, then the boot of its result
+  under systemd 255, all cases passed. A container has no kernel of its own, so what needs one was skipped or
+  only read as a file. **Later than that run** are the marks of the npm and Rust installs, the start of `fd` in the
+  role's checks, and the cases of both in the converge check. ansible-core 2.16.3 has run those tasks with stand-ins for
+  npm, rustup's installer and `fd`; the converge check has not run since.
+- **The role with a real relay release.** That run had the release the test makes up. An earlier one, before the image
+  took a whole release by one digest, had the guest units and programs of relay commit `3c7e1e0ef` with the
+  `/run/relay/router` rule added; the connector, the holder and the proxy bundle in it were stand-ins. Only that one tried
+  the chain from an enrolment to `relay-turn-driver.service`.
+- **`ansible-lint` in CI.** `yamllint` 1.38.0, the syntax check and `ansible-lint` 26.9.0 (with
+  ansible-core 2.20.0, `--offline`) were run on a workstation with the workflow's own command lines
+  on 2026-12-25 and ended clean. That run is not the CI run: the workflow has never run on a runner.
+  `meta/main.yml` got an `author` and a `license` because the linter's schema requires them; both are
+  placeholders.
+- **Idempotence on a real build machine.** In the container a second apply changed nothing. The first such
+  run found one task that did: purging the SSH server removes empty directories below
+  `/etc/systemd/system`, and the role made one again each time. It is now made only when it holds a file.
+- **Playwright's library list.** Written from memory of Playwright's table for Ubuntu 24.04, not read
+  from a release. A wrong name fails the converge; a missing one shows only in the comparison with
+  `PLAYWRIGHT_VERSION`, or when a browser fails to start.
+- **The Chromium sandbox.** Playwright's Chromium needs an unprivileged user namespace, which Ubuntu
+  24.04's AppArmor restricts, and its binary is in the user's cache, where a profile cannot safely
+  attach. The role adds the bubblewrap profile only. Whether Chromium starts with its sandbox on in a
+  guest is the parity probe's row (S52b on a dev-worker, S53 on an agent VM).
+- **Docker's image store.** The role writes `containerd-snapshotter: false` so that images stay
+  below `data-root` on the cache path. That a new installation of the Docker version the build gets
+  would otherwise use the containerd image store on the root disk is from general knowledge, not
+  read on that version. `dockerd --validate` in the role catches a key it does not know. Docker's
+  own `containerd` keeps `/var/lib/containerd` on the root disk either way.
+- **dockerd.** Never started in the build or in the converge check. That it starts in a clone without a
+  cache disk is S22. With one, that it waits for the mount and starts on a fresh, labelled disk, and
+  that it stays down when the label is missing, waits for the first template that has a cache disk.
+- **The parity probe in a guest.** The rendered units ran under a user manager of systemd 255 on a
+  workstation on 2026-12-25, with the Job's own code on the other side, and without what needs root:
+  the root steps' capability set and the change to the agent user. The guest agent's file writes and
+  reads against these directories, and the units at boot, are the first R0 run.
+- **zram.** `systemd-zram-generator` and its `zram-size = ram / 2` expression are from general
+  knowledge of the generator, not read on Ubuntu 24.04's version. The converge check proves the
+  package name and the file; no device is made in a container. A zram device of half of `MemTotal`
+  and no disk swap in a guest is S22. The package with `zram.ko` was read from Ubuntu's archive and the pinned
+  image's package list; that it installs on the build machine is the first real build. **A second kernel** is not
+  expected: the build seed upgrades nothing. If Ubuntu's own `unattended-upgrades` brought one during the build, the
+  image check would stop the build, because it asks every installed kernel for the modules. Tag again then.
+- **Installing `systemd-zram-generator` on the build machine.** The role starts nothing, but whether
+  the package's own scripts turn a zram device on in the build machine was not seen. It would not be
+  in the image either way.
+- **The network without cloud-init.** That a clone gets an address from the segment's DHCP server
+  with the role's netplan file, and that no service waits for one that is not there, is S22 and
+  S25a. `netplan generate` is not run by the role.
+- **Purging cloud-init from the cloud image.** Which packages apt removes with it there (a
+  metapackage may depend on it) is not known; the converge check purges it from a plain container
+  image. Nothing was checked against a cloud-init release, including the marker file and the
+  datasource setting.
+- **`systemctl enable` without a running systemd** in a chroot build. In the container check the links it made
+  were there after the boot.
+- **The AppArmor profile loaded and bubblewrap as `relay`.** Skipped in the container check
+  (`relay_agent_vm_kernel_checks: false`); they run only in a real build.
+- **Ubuntu's packages and those of the three added repositories** are what the archives have on the build day, signed.
+  They are the part of the image that differs between two builds of one commit
+  ([What is fixed, and how it moves](#what-is-fixed-and-how-it-moves)). `dpkg -l` in the image says which.
+- **A session of the npm tools.** The converge check of 2026-12-26 installed `claude`, `codex` and `pi` from their locks
+  with Node 22, and each printed its version. The tree of the first two is file for file what `npm install -g` of the same
+  versions makes, but for the role's mark, and the registry's own signatures of the packages verified. No session was started.
+- **The pin workflow.** It has never run. That a runner reaches `registry.chifor.me`, that it may read
+  `relay/vm-guest` there without a credential, that its Docker can pull the pinned cosign image, and that the job token
+  may push to a pull request's branch were not checked. If any of them is not so, the job fails and nothing can be
+  pinned. An earlier form of the script read from the registry's own version (v2.1.24) on a workstation, with the access
+  rules `ansible/roles/registry_zot` renders and without a credential; the present form has not.
+- **The release's disk.** That the Proxmox host reaches the registry, that it accepts the tar as a raw image, and
+  that the guest sees the disk as `scsi-0QEMU_QEMU_HARDDISK_drive-scsi3` were not tried.
+- **A relay release to pin.** On 2026-12-26 none had published a guest artifact, and the release line that signs one had
+  not started. The first one must contain relay commit `ca9860b06` (the `/run/relay/router` line) and the workspace mount
+  with `nofail`: the pin tool refuses one without them.
+- **A guest boot.** The boot test has no kernel, workspace disk, network or hub, and its redemption, connector,
+  holder and turn driver are stand-ins; the units, their order and their sandboxes are the image's. S22 is the
+  first boot of a VM.
