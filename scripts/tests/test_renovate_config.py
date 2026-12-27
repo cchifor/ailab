@@ -137,6 +137,43 @@ class RepoConfigTest(unittest.TestCase):
         self.assertIsNone(pattern.search('1.110.3'), 'the hold must exclude the unaudited 1.110 line')
         self.assertIsNone(pattern.search('v1.110.3'), 'the hold must exclude the unaudited 1.110 line')
 
+    def test_negative_tests_follow_the_probe_freeze(self):
+        # The cell's negative admission tests run the S2S probe's python image (test_workbricks_c1_images requires the
+        # two equal), and the probe's image is frozen, so Renovate must not move the negative tests alone (#2709).
+        package = 'mirror.gcr.io/library/python'
+        rules = self.config['packageRules']
+        for path in ('kubernetes/apps/infrastructure/s2s-phase4-probe/job.yaml',
+                     'kubernetes/apps/infrastructure/workbricks-c1-images/negative-tests.yaml'):
+            images = re.findall(r'(?m)^\s*image:\s*(\S+)', (REPO / path).read_text(encoding='utf-8'))
+            self.assertTrue(images, path)
+            for image in images:
+                self.assertTrue(image.startswith(package + ':'), (path, image))
+            holds = [i for i, r in enumerate(rules)
+                     if r.get('matchFileNames') == [path] and r.get('matchPackageNames') == [package]]
+            self.assertEqual(len(holds), 1, path)
+            rule = rules[holds[0]]
+            self.assertEqual(set(rule), {'description', 'matchFileNames', 'matchPackageNames', 'enabled'}, path)
+            self.assertIs(rule['enabled'], False, path)
+            # Later packageRules win: none after the hold may turn updates back on.
+            self.assertEqual([r for r in rules[holds[0] + 1:] if r.get('enabled') is True], [], path)
+
+    def test_vendored_agent_sandbox_tree_is_never_edited(self):
+        # ADR 0050 (Upgrades) moves an agent-sandbox release only by re-vendoring its manifest and updating the sha256
+        # and digest pins together. Renovate's bump of the manifest's image tag alone broke the byte-for-byte pin
+        # (test_agent_sandbox) and changed nothing that runs (#2691).
+        tree = 'kubernetes/apps/infrastructure/agent-sandbox/**'
+        rules = self.config['packageRules']
+        holds = [i for i, r in enumerate(rules) if tree in r.get('matchFileNames', [])]
+        self.assertEqual(len(holds), 1)
+        rule = rules[holds[0]]
+        self.assertEqual(rule, {'description': rule['description'], 'matchFileNames': [tree], 'enabled': False})
+        self.assertEqual([r for r in rules[holds[0] + 1:] if r.get('enabled') is True], [])
+        # The pattern covers the vendored manifest whose image line Renovate edited.
+        directory = REPO / tree[:-len('/**')]
+        manifests = sorted(p.name for p in directory.glob('sandbox-v*.yaml'))
+        self.assertEqual(len(manifests), 1, manifests)
+        self.assertIn('/agent-sandbox-controller:v', (directory / manifests[0]).read_text(encoding='utf-8'))
+
 
 class ProxmoxProviderGroupTest(unittest.TestCase):
     def test_proxmox_provider_moves_as_one_reviewed_group(self):
