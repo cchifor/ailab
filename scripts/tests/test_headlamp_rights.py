@@ -23,16 +23,20 @@ KNOWN = {"cluster-reconciler-flux-system", "crd-controller-flux-system"}
 # Who the account is to the API server, besides its own name.
 ITS_GROUPS = {"system:serviceaccounts", "system:serviceaccounts:headlamp", "system:authenticated"}
 # Kinds that can hold a value and not only the name of a Secret (read in the definitions of the versions this repository pins).
-# Headlamp gets none of them, so a group that has one is listed by resource. The kinds of value_in() below are shown all the same.
+# Headlamp gets none of them, so a group that has one is listed by resource. Others that can are shown all the same (rbac.yaml),
+# and value_in() below looks at them.
 HOLD_A_VALUE = {
     "": {"secrets"},
     "aquasecurity.github.io": {"exposedsecretreports"},
     "cilium.io": {"ciliumclusterwideenvoyconfigs", "ciliumenvoyconfigs"},
+    "external-secrets.io": {"clusterexternalsecrets", "clusterpushsecrets", "clustersecretstores", "pushsecrets"},
     "gateway.envoyproxy.io": {"envoypatchpolicies"},
     "generators.external-secrets.io": {"clustergenerators", "fakes", "generatorstates", "vaultdynamicsecrets", "webhooks"},
     "internal.kro.run": {"graphrevisions"},
     "kro.run": {"resourcegraphdefinitions"},
     "kyverno.io": {"updaterequests"},  # another repository installs Kyverno, so this one is not from a pinned version
+    "metallb.io": {"bgppeers"},
+    "tailscale.com": {"proxyclasses", "recorders"},
     "trident.qnap.io": {"tridentbackends", "tridenttransactions", "tridentvolumes"},  # read in NetApp's Trident, which QNAP's is made from
     "velero.io": {"downloadrequests"},
 }
@@ -137,7 +141,7 @@ def faults(found):
 
 
 # A text that names one of the kinds of value_in(), also where it stands in quotes inside another text.
-NAMES_ONE = re.compile(r"""kind[\\"']*\s*:\s*[\\"']*(BGPPeer|(Cluster)?SecretStore|(Cluster)?(External|Push)Secret|(Cluster)?Policy|(Namespaced)?GeneratingPolicy|Provider)\b""")
+NAMES_ONE = re.compile(r"""kind[\\"']*\s*:\s*[\\"']*((Cluster)?SecretStore|(Cluster)?(External|Push)Secret|(Cluster)?Policy|(Namespaced)?GeneratingPolicy|Provider)\b""")
 # The keys of a Secret that a template of External Secrets may write as they stand. Any other key is filled from the store.
 PLAIN_KEYS = {"username"}
 # A name that says that its value is a credential. Not one that only ends in "secret": in this repository that is the name of a Secret.
@@ -164,13 +168,13 @@ def inside(value):
 @functools.lru_cache(maxsize=None)
 def shown_whole():
     """The API groups of which Headlamp is shown every kind, so also the kinds that take anything: the values of a HelmRelease, the
-    environment of a pod. And Trident's: of the two kinds that it is shown, one takes anything."""
+    environment of a pod. And two that are listed by resource: of the kinds that it is shown there, some can hold a value too."""
     return {group for _, rule in rights(list(objects())) if rule and "*" in (rule.get("resources") or [])
-            for group in rule.get("apiGroups") or []} | {"trident.qnap.io"}
+            for group in rule.get("apiGroups") or []} | {"external-secrets.io", "trident.qnap.io"}
 
 
 def value_in(one):
-    """Where an object of a kind that Headlamp shows holds a value itself, or nothing."""
+    """Where an object of a kind that Headlamp shows holds a value itself, or nothing. Of External Secrets it knows every kind."""
     if "unreadable" in one:
         return "a text that names one of these kinds and cannot be read"
     group, kind = str(one.get("apiVersion")).rpartition("/")[0], one.get("kind")
@@ -261,6 +265,14 @@ class Headlamp(unittest.TestCase):
                 ("headlamp-readonly", rule("cilium.io", "ciliumenvoyconfigs", "get")),
                 ("headlamp-readonly", rule("trident.qnap.io", "*", "get")),
                 ("headlamp-readonly", rule("trident.qnap.io", "tridentvolumes", "get")),
+                ("headlamp-readonly", rule("external-secrets.io", "*", "get")),
+                *(("headlamp-readonly", rule("external-secrets.io", name, "get")) for name in (
+                    "clusterexternalsecrets", "clusterpushsecrets", "clustersecretstores", "pushsecrets")),
+                ("headlamp-readonly", rule("metallb.io", "*", "get")),
+                ("headlamp-readonly", rule("metallb.io", "bgppeers", "get")),
+                ("headlamp-readonly", rule("tailscale.com", "*", "get")),
+                ("headlamp-readonly", rule("tailscale.com", "proxyclasses", "get")),
+                ("headlamp-readonly", rule("tailscale.com", "recorders", "get")),
                 ("headlamp-readonly", rule("velero.io", "*", "get")),
                 ("headlamp-readonly", rule("velero.io", "downloadrequests", "get")),
                 ("headlamp-readonly", rule("generators.external-secrets.io", "*", "get")),
@@ -272,7 +284,8 @@ class Headlamp(unittest.TestCase):
                 ("a-role-of-its-own", rule("rbac.authorization.k8s.io", "clusterroles", "patch"))):
             with self.subTest(role=role, rule=one):
                 self.assertTrue(refused(role, one))
-        self.assertFalse(refused("headlamp-readonly", rule("", "pods", "get", "list", "watch")))
+        for group, name in (("", "pods"), ("external-secrets.io", "externalsecrets"), ("external-secrets.io", "secretstores")):
+            self.assertFalse(refused("headlamp-readonly", rule(group, name, "get", "list", "watch")))
 
     def test_a_right_in_one_namespace_counts_too(self):
         def bound(kind, name, subject, *rules):
@@ -359,8 +372,7 @@ class Headlamp(unittest.TestCase):
     def test_a_value_in_an_object_is_found(self):
         stores, policy, flux = "external-secrets.io/v1", "kyverno.io/v1", "notification.toolkit.fluxcd.io/v1beta3"
         generate = {"kind": "ConfigMap", "name": "made", "synchronize": True}
-        wrong = [("metallb.io/v1beta2", "BGPPeer", {"myASN": 1, "password": "x"}),
-                 (stores, "SecretStore", {"provider": {"fake": {"data": [{"key": "a", "value": "x"}]}}}),
+        wrong = [(stores, "SecretStore", {"provider": {"fake": {"data": [{"key": "a", "value": "x"}]}}}),
                  (stores, "ClusterSecretStore", {"provider": {"webhook": {"url": "https://a.example", "headers": {"A": "x"}}}}),
                  (stores, "SecretStore", {"provider": {"vault": {}, "fake": {"data": []}}}),
                  (stores, "SecretStore", {"provider": {"vault": {"server": "https://a.example", "headers": {"A": "x"}}}}),
@@ -374,8 +386,7 @@ class Headlamp(unittest.TestCase):
                  ("policies.kyverno.io/v1", "GeneratingPolicy", {}), ("policies.kyverno.io/v1", "NamespacedGeneratingPolicy", {}),
                  (flux, "Provider", {"type": "generic", "address": "https://a.example/x"}),
                  (flux, "Provider", {"type": "generic", "secretRef": {"name": "a"}, "proxy": "http://a.example:3128"})]
-        right = [("metallb.io/v1beta2", "BGPPeer", {"myASN": 1, "passwordSecret": {"name": "a"}}),
-                 (stores, "SecretStore", {"provider": {"vault": {"server": "https://a.example"}}}),
+        right = [(stores, "SecretStore", {"provider": {"vault": {"server": "https://a.example"}}}),
                  (stores, "ClusterSecretStore", {"provider": {"vault": {"server": "https://a.example"}}}),
                  (stores, "ExternalSecret", {"data": [{"secretKey": "a", "remoteRef": {"key": "b"}}]}),
                  (stores, "ExternalSecret", {"target": {"template": {"data": {"username": "a", "token": "{{ .a }}"},
@@ -411,6 +422,7 @@ class Headlamp(unittest.TestCase):
                  ("monitoring.coreos.com/v1", "Prometheus", {"remoteWrite": [{"headers": {"Authorization": "x"}}]}),
                  ("gateway.networking.k8s.io/v1", "HTTPRoute", {"rules": [{"filters": [{"requestHeaderModifier": {"set": [{"name": "Authorization", "value": "x"}]}}]}]}),
                  (pods, "Deployment", {"template": {"spec": {"containers": [{"env": [{"name": "A_API_KEY", "value": "x"}]}]}}}),
+                 ("external-secrets.io/v1", "ExternalSecret", {"target": {"template": {"metadata": {"annotations": {"token": "x"}}}}}),
                  ("trident.qnap.io/v1", "TridentBackendConfig", {"credentials": {"name": "a"}, "chapInitiatorSecret": "x"})]
         right = [(release, "HelmRelease", {"values": {"auth": {"existingSecret": "a", "password": ""}}}),
                  (release, "HelmRelease", {"values": {"a": {"password": "${a}"}, "b": {"token": "{{ .a }}"}, "c": {"password": {"name": "a", "key": "password"}}}}),
