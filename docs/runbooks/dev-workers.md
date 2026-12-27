@@ -83,13 +83,52 @@ slot**:
   On a host at the 80% balloon target the floor is what the VM really gets.
 - `scripts/oom-protect-guests.sh` does not list vmid 4210, on purpose: it keeps the default score, so
   a host OOM takes a runner or a dev worker before it.
-- Before the apply, while cloudlab's VM 6109 (the retired `cloud-ci-9`) still exists: `qm status 6109` on
-  cloud2 says stopped, and nothing answers ARP for `.13` (`ping -c2 192.168.0.13; ip neigh show 192.168.0.13`
-  from a LAN host shows no MAC). 6109's stopped config still carries `.13` until its destroy.
-- Apply it alone: `tofu -chdir=kubernetes/infra/dev-workers apply -target='proxmox_virtual_environment_vm.dev_worker["operator-1"]'`,
-  never from the owner's workstation (its RAM is faulty). The module's only other resource is the shared
-  cloud image (`download_file`), which the VM depends on, so the target covers everything this VM needs.
-  Then a plan of the whole module must show no change.
+- Created on 2026-12-27 at 12:08Z by a targeted apply
+  (`-target='proxmox_virtual_environment_vm.dev_worker["operator-1"]'`, from a saved plan) on dev-worker-4,
+  never from the owner's workstation (its RAM is faulty). At that point cloudlab's VM 6109 (the retired
+  `cloud-ci-9`) was stopped and nothing answered ARP for `.13`. cloudlab destroyed 6109 at 13:08Z.
+  A plan of the whole module is not a no-op yet: see the known lines below.
+
+## State and known plan lines (since 2026-12-27)
+
+The module's state is on dev-worker-4, in `~/vm-apply-20261227/ailab/kubernetes/infra/dev-workers/terraform.tfstate`.
+Copies taken before and after each 2026-12-27 apply are in `~/vm-apply-20261227/state-backup/`. The state was moved there,
+not copied. The workstation copy is renamed `terraform.tfstate.moved-to-dev-worker-4-20261227` (read-only, next to a
+`STATE-MOVED-TO-DEV-WORKER-4.txt` note), so a plan on the workstation starts from no state and would try to create
+every VM. Never rename it back: it predates the 2026-12-27 applies, so a plan from it would create operator-1,
+dev-worker-7 and dev-worker-8 again. `just dev-workers-plan` and `just dev-workers-apply` refuse to run without a
+state they can confirm (valid JSON with a non-empty top-level `resources` list). They also refuse in a directory
+that holds a `terraform.tfstate.moved-to-*` file or a `STATE-MOVED-TO-*` note, so neither a copy back nor a rename
+back passes (`scripts/require-tofu-state.sh`). The same
+holds for `kubernetes/infra/runners` and cloudlab's `kubernetes/infra/ci-runners`, which have no such recipe in
+this repo. The 2026-12-27 runs used OpenTofu 1.12.2 in Docker on dev-worker-4, from a wrapper that is not in this repo,
+with the connection variables on the command line and bpg/proxmox 0.127.0 from the lock committed with
+dev-worker-7/8 (#2803). The recipes therefore do not run there as they stand. The guard is for every other checkout.
+
+**Which copy counts.** A second copy of the three states and `state-backup/` has been on operator-1 since
+2026-12-27 13:18Z, in `~/tofu-state-20261227/` (same paths, sha256 checked on both sides). Until a dated handover:
+- dev-worker-4's copy is the only one to plan and apply from.
+- operator-1's copy is a backup. Re-sync it after every apply, and check that its serial and sha256 match.
+At the handover (after the operator session moves to operator-1), operator-1's copy becomes the one to use.
+dev-worker-4's copy is then renamed `terraform.tfstate.moved-to-operator-1-<date>`, with a
+`STATE-MOVED-TO-OPERATOR-1.txt` note beside it, as the workstation's was, and the handover is recorded here. An apply from the copy that does not count makes the two copies diverge, and a later
+apply from the stale one would create or destroy VMs again. Both copies live on VMs that this same state manages.
+An apply that replaces dev-worker-4 or operator-1 takes that VM's copy with it, so bring the other copy up to date
+first.
+
+A whole-module plan with `-refresh=false` shows these known lines. None of them changes a VM:
+
+- `dev-worker-2`: memory `floating` 4096 -> 8192, and the workspace disk 128 -> 225. State-only drift from
+  8b601dccd; clear with a -refresh-only apply under the normal tofu credential later. The VM already has
+  both (`qm config 4202`: balloon 8192, scsi1 225G).
+- `operator-1`, `dev-worker-7`, `dev-worker-8`: `+ pool_id = "ailab"` and `cpu { + flags = [] }`. Provider
+  read-back drift after create (pool_id / cpu.flags); clear under the normal tofu credential later. All
+  three are in pool `ailab` (`pvesh get /pools/ailab`). bpg 0.127 stored `pool_id = ""` and no `cpu.flags` at
+  create, where dev-worker-1..4, created by an older provider, carry `ailab` and `[]`.
+
+`dev-worker-3`'s live `cpuunits: 200` shows no diff: its entry leaves `cpu_units` null, and null leaves the weight
+to PVE. Until those lines are cleared, apply a new or changed VM by `-target`, from a saved plan checked to hold
+only that VM's change. Do not use `just dev-workers-apply` until then: it is a whole-module apply that plans again.
 
 ## Pre-flight gate (clear BEFORE `tofu apply`)
 

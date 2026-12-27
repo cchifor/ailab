@@ -22,7 +22,7 @@ See ADR 0013. IaC: `kubernetes/infra/runners/` (VMs) + `ansible/roles/github_run
 |---|---|---|
 | Members | `ci-runner-N`, 24/7 | `cloud-ci-N`, opportunistic: powered off by cloud-power when its Auto OFF is enabled (ADR 0032). Auto OFF has been disabled since 2026-12-21, and the owner keeps it so (2026-12-27), so the pool runs 24/7 for now |
 | Where | ai-node1..3 (this cluster) | cloud1..3 (the cloudlab cluster) |
-| VMs (OpenTofu) | `kubernetes/infra/runners/` (`tofu -chdir=kubernetes/infra/runners plan/apply`) | `../cloudlab/kubernetes/infra/ci-runners/` (cloudlab `just ci-runners-plan/apply`) |
+| VMs (OpenTofu) | `kubernetes/infra/runners/` (`tofu -chdir=kubernetes/infra/runners plan/apply`; the state is on dev-worker-4 since 2026-12-27, see CLAUDE.md) | `../cloudlab/kubernetes/infra/ci-runners/` (cloudlab `just ci-runners-plan/apply`; the state is on dev-worker-4 since 2026-12-27) |
 | Configure + register (Ansible) | `just runners` (base toolchain), then `just gitea-runners` | `just cloud-ci` (`just cloud-runners` is its old name, kept as an alias) |
 | Inventory group | `github_runners` + `gitea_runners` | `cloud_gitea_runners` |
 | Prometheus scrape job | `ci-runner-node` (`ci-runners-node.yaml`) | `ci-runner-cloud` (`ci-runners-cloud.yaml`) |
@@ -37,7 +37,7 @@ Endpoints (copied into the Prometheus label `nodename`), and so the Grafana lege
 The alert rules join Gitea's view to the VM's on that name, so a mismatch is not cosmetic:
 `CIRunnerTargetNameMismatch` fires when a host reports another name than its Endpoints entry declares,
 `CIRunnerTargetUnnamed` when an address has no `hostname:`. A number is never reused: `ci-runner-7` and
-`-8` are retired, `ci-runner-10` and `cloud-ci-9` are being retired (owner, 2026-12-27), and a rebuilt
+`-8` are retired, `ci-runner-10` and `cloud-ci-9` were retired on 2026-12-27 (owner), and a rebuilt
 runner keeps its name (a Gitea rename means a new registration).
 
 **`cloud-ci`, not "cloud runners".** The pool and its members are `cloud-ci`. The recipe that configures
@@ -60,9 +60,10 @@ Prometheus job `ci-runner-cloud` (a new job name splits every series' history).
 **Taking a runner out.** Retire: destroy the VM, remove its address, and delete its Gitea registration
 (otherwise `CIRunnerOrphanRegistration`). Quarantine (out for now, coming back): stop the VM with
 `started = false`, remove the address, keep the registration, and add the runner with its reason to
-`ci_runner:quarantined` in `ci-runners-gitea-rules.yaml`. Today: **`cloud-ci-9`**, out since 2026-11-17
-with bad RAM on cloud2 (ailab#1824, cloudlab#69) and now being retired; its entry goes in the change that
-deletes its Gitea registration. `CIRunnerQuarantinedOnline` fires if a quarantined runner polls Gitea again.
+`ci_runner:quarantined` in `ci-runners-gitea-rules.yaml`. Nobody is quarantined today. The last was
+`cloud-ci-9`, out since 2026-11-17 with bad RAM on cloud2 (ailab#1824, cloudlab#69) and retired on 2026-12-27:
+its VM 6109 was destroyed and its Gitea registration (id 93) deleted, and its entry left the list.
+`CIRunnerQuarantinedOnline` fires if a quarantined runner polls Gitea again.
 
 **Only org runners are watched.** ci-rerun-watchdog lists the org's runners, so a repo-scoped or
 instance-level runner is invisible to every alert below, and nothing here says which host it runs on.
@@ -905,7 +906,7 @@ this way on 2026-09-24 (#848).
      - In this order:
        1. `qm stop <vmid>`, and check that `qm status` says `stopped`. The module sets `stop_on_destroy = false`, so destroying a running guest is a graceful shutdown, and a guest hung in the initramfs never answers it.
        2. If the runner is quarantined, restore its `started = true`, inventory entry and Endpoints address (the quarantine paragraph above). With `started = false` the guest-agent hook cannot reach the VM, and the playbook has no host to run on.
-       3. Plan from a cloudlab checkout at `main`. The state and `terraform.tfvars` are local (both gitignored) to the cloudlab checkout that holds them. A worktree needs `tofu init -backend-config=path=<that checkout>/kubernetes/infra/ci-runners/terraform.tfstate`, `-var-file` on every plan, and a copy of that checkout's `.env`, because the guest-agent hook runs `scripts/node-ssh.py` from the worktree. Remove the copy afterwards.
+       3. Plan from a cloudlab checkout at `main`. The state and `terraform.tfvars` are local (both gitignored) to the cloudlab checkout that holds them. Since 2026-12-27 the state is in the checkout on dev-worker-4 (CLAUDE.md), not the workstation's. A worktree needs `tofu init -backend-config=path=<that checkout>/kubernetes/infra/ci-runners/terraform.tfstate`, `-var-file` on every plan, and a copy of that checkout's `.env`, because the guest-agent hook runs `scripts/node-ssh.py` from the worktree. Remove the copy afterwards.
        4. Run a plain `plan` first. The only drift allowed is `started = false -> true` on the dead VM, because step 1 stopped it. Never apply that plan: it would only start the hung guest again.
        5. Then plan the replacement and apply that saved plan. A bare `apply` re-plans without the `-replace`:
           ```bash

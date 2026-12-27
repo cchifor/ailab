@@ -295,10 +295,9 @@ variable "dev_worker_nodes" {
     # ai-node2 sets cpuunits, so 400 is four times their weight. It mostly waits on model APIs, but node2's CI
     # bursts (load 56 on
     # 32 threads, 2026-12-26) must not starve it. Address .13 (owner decision 2026-12-27): it belonged to
-    # cloudlab's cloud-ci-9 (vmid 6109), quarantined since 2026-11-17 and retired 2026-12-27; that VM
-    # is stopped with onboot off, so nothing answers on .13 before its destroy (docs/network-plan.md).
-    # Until cloudlab's apply destroys it, its stopped config still carries .13: check before this VM's
-    # apply that 6109 is stopped and that nothing answers ARP for .13 (docs/runbooks/dev-workers.md).
+    # cloudlab's cloud-ci-9 (vmid 6109), quarantined since 2026-11-17 and retired 2026-12-27. This VM was
+    # created at 12:08Z that day, with 6109 stopped and nothing answering ARP for .13, and cloudlab
+    # destroyed 6109 at 13:08Z (docs/network-plan.md).
     "operator-1" = { node_name = "ai-node2", vm_id = 4210, ip = "192.168.0.13", hostname = "operator-1", role = "operator", cores = 6, cpu_units = 400, memory_floating_mib = 12288 }
     # Slot 3's ORIGINAL VM (vm_id 4203, .10, ai-node3) RETIRED 2026-09-23 (PR-C2, gate G3a-2) once the
     # operator declared its work done: the last dev-worker on node3, 16.3 GiB measured, retired to fund

@@ -118,10 +118,15 @@ ping-cloud-ci:
     cd {{ansible_dir}} && ANSIBLE_CONFIG="$(pwd)/ansible.cfg" ansible cloud_gitea_runners -m ping
 alias ping-cloud-runners := ping-cloud-ci
 
+# The guard refuses when this checkout has no current state: since 2026-12-27 it lives on dev-worker-4
+# (docs/runbooks/dev-workers.md, "State and known plan lines").
 # OpenTofu: plan/apply ONLY the dev-worker VMs (separate state from runners + Talos).
 dev-workers-plan:
+    bash scripts/require-tofu-state.sh kubernetes/infra/dev-workers
     tofu -chdir=kubernetes/infra/dev-workers plan
+# OpenTofu: whole-module apply. Not while the runbook's known plan lines stand: apply by -target from a saved plan.
 dev-workers-apply:
+    bash scripts/require-tofu-state.sh kubernetes/infra/dev-workers
     tofu -chdir=kubernetes/infra/dev-workers apply
 
 # Ansible: provision/refresh the interactive dev-worker VMs (Claude Code + Codex).
