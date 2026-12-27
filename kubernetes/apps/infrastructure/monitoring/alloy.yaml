@@ -101,10 +101,16 @@ spec:
             // namespaces: other workloads' lines are not ours to interpret. A line without the field, or
             // with another value, gets no label. NEVER add request_id, tenant_id, code or logger here:
             // each is unbounded and would make one stream per value.
+            // The field is read as JSON, so the line's spacing does not matter and a "level" inside
+            // another value is not taken; the second stage lets only the four words through.
             stage.match {
               selector = "{namespace=~\"strive-ailab|strive-gatekeeper\"}"
+              stage.json {
+                expressions = { line_level = "level" }
+              }
               stage.regex {
-                expression = "\"level\":\"(?P<level>error|warning|info|debug)\""
+                source     = "line_level"
+                expression = "^(?P<level>error|warning|info|debug)$"
               }
               stage.labels {
                 values = { level = "" }
