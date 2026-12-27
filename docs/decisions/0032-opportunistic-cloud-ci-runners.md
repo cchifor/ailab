@@ -288,3 +288,6 @@ VM stayed stopped with onboot off (cloudlab `started = false`). Its entry leaves
 registration is deleted. Its address `.13` goes to ailab's operator VM `operator-1` (`docs/network-plan.md`).
 cloud2 keeps cloud-ci-10/11 and cloud-ci-16/17/18 (cloudlab #75). A runner on cloud2 after a clean host memory
 test takes a new name and a new address.
+
+Done on 2026-12-27: cloudlab #76 merged at 13:06Z, its apply destroyed VM 6109 and its disks at 13:08Z, Gitea
+registration id 93 was deleted, and cloud-ci-9 left the quarantine list (`ci_runner:quarantined` is empty).

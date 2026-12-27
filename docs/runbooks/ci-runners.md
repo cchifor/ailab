@@ -60,9 +60,10 @@ Prometheus job `ci-runner-cloud` (a new job name splits every series' history).
 **Taking a runner out.** Retire: destroy the VM, remove its address, and delete its Gitea registration
 (otherwise `CIRunnerOrphanRegistration`). Quarantine (out for now, coming back): stop the VM with
 `started = false`, remove the address, keep the registration, and add the runner with its reason to
-`ci_runner:quarantined` in `ci-runners-gitea-rules.yaml`. Today: **`cloud-ci-9`**, out since 2026-11-17
-with bad RAM on cloud2 (ailab#1824, cloudlab#69) and now being retired; its entry goes in the change that
-deletes its Gitea registration. `CIRunnerQuarantinedOnline` fires if a quarantined runner polls Gitea again.
+`ci_runner:quarantined` in `ci-runners-gitea-rules.yaml`. Nobody is quarantined today. The last was
+`cloud-ci-9`, out since 2026-11-17 with bad RAM on cloud2 (ailab#1824, cloudlab#69) and retired on 2026-12-27:
+its VM 6109 was destroyed and its Gitea registration (id 93) deleted, and its entry left the list.
+`CIRunnerQuarantinedOnline` fires if a quarantined runner polls Gitea again.
 
 **Only org runners are watched.** ci-rerun-watchdog lists the org's runners, so a repo-scoped or
 instance-level runner is invisible to every alert below, and nothing here says which host it runs on.
