@@ -435,6 +435,9 @@ pr_reviewer_owner_approval_paths_by_repo:
     # every entry of this repository, the reviewers that run take the list from policy.json of chifor/reviewer-coord (ADR 0052,
     # condition 6), so the same lines go there.
     - kubernetes/apps/apps/gitea/gitea.yaml
+    - kubernetes/apps/apps/gitea/gitea-admin.sops.yaml   # read by gitea.yaml
+    - kubernetes/apps/apps/gitea/kustomization.yaml   # builds gitea.yaml
+    - kubernetes/apps/apps/kustomization.yaml   # builds every application, gitea/ with it
     - kubernetes/apps/apps/gitea/merge-key/
     - kubernetes/apps/clusters/ai/gitea-merge-key.yaml
     - scripts/owner-ops/ailab-merge-styles.json
@@ -461,6 +464,8 @@ pr_reviewer_owner_approval_paths_by_repo:
     - scripts/tests/test_gitea_owner_op.py
     - scripts/reviewer-policy-edit.py   # what writes the reviewers' policy, this list with it
     - scripts/tests/test_reviewer_policy_edit.py
+    - scripts/reviewer-list-complete.py   # what completes that list
+    - scripts/tests/test_reviewer_list_complete.py
     - scripts/owner-ops/
     # The tests of the forge's own signature on a merge, whose files are above, and the workflow that runs one of them. The
     # applier takes that signature for a merge of main (ADR 0052, condition 8).

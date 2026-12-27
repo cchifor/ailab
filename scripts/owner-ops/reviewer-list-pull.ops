@@ -1,0 +1,6 @@
+# reviewer-list-pull: the pull request for the branch that reviewer-list-branch made in chifor/reviewer-coord.
+# NOT BEFORE THE OWNER'S YES.
+# Do not run this file by hand: scripts/reviewer-list-complete.py does, after it has read the branch again and compared it.
+# The whole procedure: dev-workers.md, "Protected files and the reviewer policy".
+# scopes: write:repository
+POST /repos/chifor/reviewer-coord/pulls reviewer-list-pull.json 201
