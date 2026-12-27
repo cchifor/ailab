@@ -2766,8 +2766,9 @@ specpulse: the process did not end within 20 s and was cut after the server had 
 **All but the newest two are deleted**, by the owner's decision of 2026-12-26. That replaces the earlier decision that the
 older ones stay, which an entry above still states. It is for `/data` alone: the restore points under `/control` stay. A
 one-shot Job, `prune-r1`, did it beside the running site, after it had proven that both of those open. The pull request that
-took the Job out has its log, with the names and sizes of all, and the SHA-256 of the two before and after. Its last line
-was:
+took the Job out, #2737, has these lines of its log: every restore point with the number of its files and its bytes, kept
+or deleted, and the last line. The SHA-256 of the two that were kept, before and after the deletions, were lines of the
+same log, and the operator compared them there before the Job went. The last line was:
 
 ```text
 PRUNE_OK kept=2 deleted=7 freed_bytes=20551213056
@@ -2791,15 +2792,19 @@ What the Job did not prove or prevent:
 **A copy whose name begins with `pre-model-accounts-` is never selected or touched, wherever it lives.** It was saved by
 itself and is never rotated.
 
-To do it again, take these back from this commit, which has the guard for that copy, and from no earlier one: the Job
-(`kubernetes/apps/specpulse-hosted/prune/`), the Flux file that applies it
-(`kubernetes/apps/clusters/ai/specpulse-hosted-prune.yaml`: without it Flux makes no Job), its tests
-(`scripts/tests/test_specpulse_hosted_prune.py`) and its entry in `scripts/tests/test_manifest_paths.py`. The Job then
-needs the names of that day's restore points, and a new number:
+To do it again, take the files back from the merge commit of #2736, which still has them and has the guard for that copy,
+and from no earlier one:
 
 ```text
 5dc4db5d0482fda15d26d0189656a99ce01554a4
 ```
+
+From it come the Job (`kubernetes/apps/specpulse-hosted/prune/`), the Flux file that applies it
+(`kubernetes/apps/clusters/ai/specpulse-hosted-prune.yaml`: without it Flux makes no Job), its tests
+(`scripts/tests/test_specpulse_hosted_prune.py`), its entry in `scripts/tests/test_manifest_paths.py`, and this section as
+it was there, with the table of the Job's last lines: that table says what a refusal or a failure means. The tests do not
+pass as they come back. They hold the image and the names of that day (`IMAGE`, `DELETE`, `KEEP`) and ask this section for
+the Job's name and the name of the branch that takes it out again: all of these are set anew, with the Job.
 
 Give the Job a name that was not used yet and the site's image of then, in a reviewed pull request. List the volume first and
 give the Job those names, to delete and to keep: with other names it deletes nothing. Merge it so that the Job is clear of
