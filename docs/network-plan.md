@@ -77,7 +77,7 @@ lease cloud-ci-11's static `.50`; the edge work moved it to `.52` and took `.51`
 | `.14`–`.18` | CI runner VMs `ci-runner-1..5` (GitHub + Gitea Actions) | 4101–4105 | `kubernetes/infra/runners/variables.tf` |
 | `.19` | CI runner VM `ci-runner-6` | 4106 | `kubernetes/infra/runners/variables.tf` |
 | `.20 / .21 / .22` | 🔒 **cloudlab** GPU hosts `cloud1/2/3` (bare metal, static) | — | `../cloudlab/inventory/hosts.yml` |
-| `.23` | CI runner VM `ci-runner-10` | 4110 | `kubernetes/infra/runners/variables.tf` |
+| `.23` | **free once VM 4110 is destroyed** — was CI runner VM `ci-runner-10` (4110, ai-node2), retired by owner decision on 2026-12-27 to make room on ai-node2 for `dev-worker-8`. Until `qm list` on ai-node2 no longer shows 4110 (the destroy follows this row's merge at once), the VM may still answer on `.23`: do not allocate it before then. Inside `kubernetes/edge/hostnames.yaml` `admin_sources.exclude` (`.0/27`) | — | — |
 | `.24 / .25` | Reviewer VMs `reviewer-1/2` | 4501–4502 | ⚠️ unmanaged — see note below |
 | `.26` | 🔒 **cloudlab** LXC `cloud-llm-3` | 5101 | `../cloudlab/README.md` |
 | `.27 / .28` | 🔒 **cloudlab** LXCs `cloud-exec-1/2` | 5102–5103 | `../cloudlab/kubernetes/infra/executor-lxc/variables.tf` |

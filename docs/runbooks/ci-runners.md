@@ -595,10 +595,11 @@ delete `/home/runner/act-runner/.runner` on the VM → `just gitea-runners`. Ret
     min at the defaults). A `stuck` fstrim can outlast any tail; see "Residual risk".
     Every window plus its tail ends by 05:30, and windows on one node are at least a tail apart: they end
     by 05:25 and sit 5 min apart. The role default, 00:00-05:25 every day, is for a runner without one.
-    - ai-node1: ci-runner-1 00:00-01:25, ci-runner-4 01:30-03:10, ci-runner-9 04:15-05:25 **except
-      Sundays**.
-    - ai-node2: ci-runner-2 00:00-01:45, ci-runner-5 01:50-03:35, ci-runner-10 03:40-05:25.
-    - ai-node3: ci-runner-3 00:00-01:45, ci-runner-6 01:50-03:35.
+    - ai-node1: ci-runner-1 00:00-01:25, ci-runner-4 01:30-03:10.
+    - ai-node2: ci-runner-2 00:00-01:45, ci-runner-5 01:50-03:35 (ci-runner-10, 03:40-05:25, retired
+      2026-12-27).
+    - ai-node3: ci-runner-3 00:00-01:45, ci-runner-6 01:50-03:35, ci-runner-9 04:15-05:25 **except
+      Sundays** (on ai-node3 since 2026-11-26; it kept its ai-node1 window).
   - **Days, and the registry trim on ai-node1.** (History: that unit went with CT 5004 on 2026-11-22; the registry
     is CT 5005 on ai-node3, trimmed by that host's nightly sweep. ci-runner-9 still skips Sundays; the text below
     explains `gitea_runner_fstrim_days`.) The node's weekly registry LXC trim
