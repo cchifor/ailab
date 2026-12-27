@@ -140,6 +140,18 @@ class MergeRule(unittest.TestCase):
                 self.assertIn(said, err)
                 self.assertEqual(err.count("the owner's act that closes it: "), 1, err)
 
+    def test_the_number_of_approvals_is_the_one_of_the_runbook(self):
+        """Without a required approval the list of who may approve proves nothing."""
+        runbook = (ROOT / "docs/runbooks/relay-agent-bootstrap.md").read_text(encoding="utf-8")
+        self.assertIn(f"At least {gate.APPROVALS} approval is required.", runbook)
+        for number, code in ((0, 1), (None, 1), ("1", 1), (gate.APPROVALS, 0), (gate.APPROVALS + 1, 0)):
+            with self.subTest(number):
+                got, _, err = self.ask("read", Forge({**RULE, "required_approvals": number}))
+                self.assertEqual((got, err.count("NOT ENOUGH: ")), (code, code), err)
+                if code:
+                    self.assertIn(f"requires {number or 0} approvals, and has to require at least 1\n", err)
+                    self.assertIn("the owner's act that closes it: in the rule of main, required_approvals = 1\n", err)
+
     def test_the_refusal_of_a_list_says_what_the_owners_act_does_not_change(self):
         """The act sends no teams, and the forge drops an account without read access: to run it again would not help."""
         for kind, users in (("merge", "merge_whitelist_usernames"), ("approvals", "approvals_whitelist_username")):

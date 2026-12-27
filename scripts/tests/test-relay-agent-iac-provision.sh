@@ -647,8 +647,9 @@ expect "REFUSING: af/relay-agent-iac/state-encryption-vm is missing and generati
 echo "9: generation closed -> a present passphrase is left alone; a missing one is refused and never replaced"
 
 # ---- 10. the two logins of the bootstrap -----------------------------------------------------------------
-# The line of a closing run. The page that has the reader look for it comes with the bootstrap.
-closed_says="bootstrap logins: closed (bootstrap_login.open_until of site.yaml names no time)"
+# The line that step 3 of docs/runbooks/relay-agent-bootstrap.md, "The two logins", has the reader look for.
+closed_says="$(sed -n 's/^ *- its log has the line `\(.*\)`\. .*/\1/p' "$here/../../docs/runbooks/relay-agent-bootstrap.md")"
+[ -n "$closed_says" ] || fail "10: the runbook names no line for the closing"
 fresh_vault
 for time in "" closed "$(in_hours -0.01)" 2020-01-01T00:00:00Z; do
   seed_logins

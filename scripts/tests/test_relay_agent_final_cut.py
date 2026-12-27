@@ -572,6 +572,26 @@ class Live(unittest.TestCase):
                 {"kind": "ServiceAccount", "namespace": namespace, "name": name}])]}
             self.assertEqual(self.ask(found, verb="administrators")[0], 1, name)
 
+    def test_every_reason_and_every_accepted_name_stands_in_the_runbook_word_for_word(self):
+        """One table for the reasons, one for who may have every right, one for who is accepted for some reasons."""
+        page = (ROOT / "docs/runbooks/relay-agent-bootstrap.md").read_text(encoding="utf-8")
+        page = page.partition("### No agent administers the cluster")[2].partition("\n## ")[0].replace("`", "").lower()
+        rows = [[cell.strip() for cell in line.strip("|").split("|")] for line in page.splitlines() if line.startswith("| ")]
+        reasons = [cut.FULL, cut.EVERY_KIND, cut.GIVES, cut.ACTS, cut.POLICIES, cut.WEBHOOKS, cut.TOKENS, cut.RUNS, *cut.OF_FLUX]
+        self.assertEqual([row[0] for row in rows if row[0] in map(str.lower, reasons)], [reason.lower() for reason in reasons])
+
+        def names(cell):
+            return re.findall(r"[\w:-]+/[\w-]+|system:[\w:-]+", cell)
+
+        def called(who):
+            return (who[2] if who[1] is None else f"{who[1]}/{who[2]}").lower()
+        self.assertEqual({row[0]: row[1] for row in rows if len(row) == 2 and names(row[0]) and row[0] not in map(str.lower, reasons)},
+                         {called(who): why.lower() for who, why in cut.ADMINISTRATORS.items()})
+        said = {(name, reason, row[2]) for row in rows if len(row) == 3 and names(row[0]) for name in names(row[0]) for reason in row[1].split("; ")}
+        self.assertEqual(said, {(called(who), reason.lower(), why.lower()) for who, whys in cut.ACCEPTED_FOR.items() for reason, why in whys.items()})
+        for why in (*cut.ADMINISTRATORS.values(), *(why for whys in cut.ACCEPTED_FOR.values() for why in whys.values())):
+            self.assertGreater(len(why), 20)
+
     def test_the_parts_of_flux_are_accepted_with_the_role_the_repository_installs(self):
         text = (ROOT / "kubernetes/apps/clusters/ai/flux-system/gotk-components.yaml").read_text(encoding="utf-8")
         docs = [yaml.safe_load(part) for part in text.split("\n---\n") if re.search(r"(?m)^kind: ClusterRole(Binding)?$", part)]
