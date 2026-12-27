@@ -161,20 +161,22 @@ last line: treat that as a failure of the step that began last.
 **For the window of 27 December 2026 only: the operator's ruling of 2026-12-26.** The day of normal runs after PIN
 cannot be had before 06:00 UTC. For this window, and for no later one, it is replaced by three proofs:
 
-1. PIN is merged by 01:45 UTC, so that the site's roll (8 to 10 minutes) has ended before Velero's daily backup of
-   02:00: the backup of the site's volume in the night of the move is the one that must be whole;
+1. PIN is merged by 01:15 UTC, so that the site's roll has ended well before Velero's daily backup of 02:00: the
+   backup of the site's volume in the night of the move is the one that must be whole. The roll takes 8 to 10 minutes
+   from the moment Flux applies the commit, and Flux first has to fetch it (it looks every minute) and to reconcile
+   `apps`; the hour was 01:45 until a review of PIN found that it counted the roll alone;
 2. `PREFLIGHT_OK` and `SOURCE_OK`;
 3. the weekly run of 04:00 UTC has ended normally on the new image: the call at 05:45 UTC reads it.
 
 Where proof 2 comes from is decided by the look at the file, which refuses on a Sunday from 02:00 to 05:00 UTC
 (`SOURCE_FAILED step=window`, "A Sunday" below); `specpulse-preflight-r1` has no such window:
 
-- **PIN merged by 01:30 UTC:** `PREFLIGHT_OK`, and `SOURCE_OK` from `specpulse-source-r1`, both at PIN.
-- **PIN merged between 01:30 and 01:45 UTC:** `PREFLIGHT_OK` at PIN, and `SOURCE_OK` from `specpulse-source-r2` at COPY
-  OFF, which the move waits for anyway. A `SOURCE_FAILED` there means no MOVE: nothing more is merged, and the window
-  is over.
-- **PIN not merged by 01:45 UTC:** no-go for 06:00 UTC. The move then goes with a full day of runs, on Monday or
+- **PIN merged by 01:15 UTC:** `PREFLIGHT_OK`, and `SOURCE_OK` from `specpulse-source-r1`, both at PIN, before 02:00.
+- **PIN not merged by 01:15 UTC:** no-go for 06:00 UTC. The move then goes with a full day of runs, on Monday or
   later.
+- If `specpulse-source-r1` all the same runs after 02:00 and ends with `SOURCE_FAILED step=window`, that is no fault:
+  the look is then `specpulse-source-r2` at COPY OFF, which the move waits for anyway. A `SOURCE_FAILED` there means no
+  MOVE: nothing more is merged, and the window is over.
 
 The fallback, 10:00 to 12:00 UTC, goes only on the same three proofs. The window is
 announced as 06:00 to 09:00 UTC: the three hours of "Days before", step 6. The site is down from MOVE until SWITCH has
@@ -227,7 +229,7 @@ later window.
   the way on is the same Job with the next number, after 05:00.
 - **The site's own weekly analysis begins at 04:00. No roll of the site is merged between 04:00 and the end of that
   run, PIN included**: a PIN that slips into those hours waits until the run has ended. (For the window of
-  27 December 2026 the ruling above is stricter: a PIN that is not merged by 01:45 is no-go for 06:00.)
+  27 December 2026 the ruling above is stricter: a PIN that is not merged by 01:15 is no-go for 06:00.)
 - **Why: a roll that cuts the run leaves its lease behind.** The restarted site does not clear it, and no waiting ends
   it: by the product's code a stale lease is taken over, and the run that was cut off closed, only when the next
   analysis begins. Until then both looks end with `SOURCE_FAILED step=idle` and the line `the lease is held, though

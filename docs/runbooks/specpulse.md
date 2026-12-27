@@ -1989,6 +1989,11 @@ CNPG operator makes a database (`bootstrap.initdb`) only for a new `Cluster` obj
 never deletes it, and there is no second instance to copy from. So the object is deleted by hand and Flux makes it again.
 Every deletion here is the cluster operator's own act, with the owner's word.
 
+**While the site's move to PostgreSQL is under way, from the merge of MOVE until `RESUME_OK`, nothing of this section
+is done before `BACK_OK`.** The way back needs what these steps take away: with the `Cluster` go the Secrets that the
+back Job mounts, and a suspended `apps` keeps the site from going to 0 replicas. A new, empty server also has no record
+to count a loss from. `docs/runbooks/specpulse-postgresql-cutover.md`, "The ways back".
+
 Steps marked *(to verify in the rehearsal)* rest on how the CNPG operator is known to behave, and were not tried here.
 
 1. **Suspend the dump, before anything else**, and leave the dumps alone. Another field manager than kubectl's own,
