@@ -450,8 +450,10 @@ its settings; what the cluster runs is put together from more files than these. 
 the list, or a recorded decision says why not (`docs/runbooks/gitea-merge-signing.md`, "Before anything pins this key").
 
 1. `make <commit> <list before>` writes the manifest `relay-agent-final-cut.json`: every file below the new entries with its
-   mode and its git blob id, as `main` had it at the commit of the final reviewed cut. An entry that names no file is refused, but
-   when its files come later by a pull request of their own (`NAMED_BEFORE`, empty today): it prints it as
+   mode and its git blob id, as `main` had it at the commit of the final reviewed cut. The new entries are the paths that the
+   list at `<list before>` has not. For the act itself the tool of step 4 takes the **live** list there, so the manifest covers
+   every path that the act begins to protect. An entry that names no file is refused, but when its files come later by a pull request
+   of their own (`NAMED_BEFORE`, empty today): it prints it as
    `named before they exist`.
 2. `compare --manifest relay-agent-final-cut.json`, with a forge token on standard input. It refuses by name a file that is missing,
    changed or added, and while [the merge rule of `main`](relay-agent-bootstrap.md#the-merge-rule-of-main) is not live or the tests
@@ -462,6 +464,8 @@ the list, or a recorded decision says why not (`docs/runbooks/gitea-merge-signin
    list the bindings and the kinds of the whole cluster.
 4. The pull request to `chifor/reviewer-coord` holds both files. The manifest is a file of its own, because the reviewers refuse a
    policy with a member they do not know. Only the owner merges there, so the act covers it. It is merged with a merge commit, as always: its date is the moment of the act.
+   `scripts/reviewer-list-complete.py` does steps 1, 2 and 4 in one: it makes both files, compares, opens the pull request and merges
+   the reviewed commit (`docs/runbooks/dev-workers.md`, "The act that completes the list").
 5. When both reviewers report the new digest, `compare` without a manifest: it reads both files from there, wants every path of ours on
    the list, and compares `main` **as it was when the act was merged**. The bootstrap asks the same before the first token. A change
    after the act had the owner's approval; it is shown and no reason to refuse.
