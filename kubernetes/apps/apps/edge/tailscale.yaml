@@ -32,8 +32,10 @@ spec:
         namespace: flux-system
   values:
     # Uses the pre-created `operator-oauth` secret (oauth.* left empty so the chart doesn't recreate it).
+    # The operator's own proxy of the Kubernetes API is off. A Tailscale device reaches the API at its usual address on the LAN,
+    # through the subnet router (../../edge-connector/connector.yaml), with the certificate of its own kubeconfig.
     apiServerProxyConfig:
-      mode: "true" # reach the k8s API over Tailscale
+      mode: "false"
     operatorConfig:
       hostname: ailab-operator
 # The subnet-router Connector lives in ../../edge-connector/ (its own Flux Kustomization that
