@@ -82,15 +82,12 @@ spec:
             )
         # The quarantine list (see the header). One label_replace pair per runner, joined with `or`. With
         # nobody quarantined the expr is `vector(1) == 0`, an empty set, and the rules that read it still work.
-        # cloud-ci-9: VM stopped with onboot 0 since 2026-11-17 (bad RAM on cloud2), out of the inventory and
-        # the Endpoints list, Gitea registration id 93 kept. The owner RETIRED it on 2026-12-27: drop this
-        # entry in the change that deletes that registration.
+        # An entry looks like:
+        #   label_replace(label_replace(vector(1), "nodename", "<runner>", "", ""), "reason", "<why, since when>", "", "")
+        # Nobody is quarantined. The last, cloud-ci-9 (out since 2026-11-17 with bad RAM on cloud2), was
+        # retired on 2026-12-27: VM 6109 destroyed, Gitea registration id 93 deleted.
         - record: ci_runner:quarantined
-          expr: >-
-            label_replace(
-              label_replace(vector(1), "nodename", "cloud-ci-9", "", ""),
-              "reason", "retiring (owner 2026-12-27), out since 2026-11-17 with bad RAM on cloud2", "", ""
-            )
+          expr: vector(1) == 0
         # Seconds since the watchdog last completed a runner observation: the freshness gate (see the
         # header). Absent when it has published none for 30 minutes, which closes every gate.
         - record: ci_runner:gitea_status_age_seconds
@@ -260,7 +257,7 @@ spec:
               is deliberately out of the pool, add it to the quarantine list with the reason.
 
         # A quarantined runner is online again: its VM was started without lifting the quarantine. It takes
-        # jobs, and the reason it was pulled (cloud-ci-9: memory that corrupts builds) still holds.
+        # jobs, and the reason it was pulled (for cloud-ci-9, memory that corrupted builds) still holds.
         - alert: CIRunnerQuarantinedOnline
           expr: >-
             ci_runner:quarantined

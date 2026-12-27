@@ -103,8 +103,8 @@ resource "cloudflare_zero_trust_access_application" "dev_worker" {
   same_site_cookie_attribute = "lax"
 }
 
-# Cloudflare Access for the in-cluster k8s tools: k8s.chifor.me = Headlamp (read-only cluster
-# explorer; the UI can read Secrets) and hubble.chifor.me = Cilium Hubble UI (network flows). Both
+# Cloudflare Access for the in-cluster k8s tools: k8s.chifor.me = Headlamp (cluster explorer; its
+# roles are in kubernetes/apps/apps/headlamp) and hubble.chifor.me = Cilium Hubble UI (network flows). Both
 # expose cluster internals, so they get the same default-deny + allow_me gate. dns.tf `depends_on`
 # these so Access enforces BEFORE the hostname resolves.
 resource "cloudflare_zero_trust_access_application" "k8s_tools" {

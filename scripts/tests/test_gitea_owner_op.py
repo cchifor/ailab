@@ -59,6 +59,10 @@ OLD_NINE = ("conductor-bot", "af-reviewer", "agentforge-bootstrap-bot", "agentfo
             "planner-bot", "reviewer-bot", "tester-bot")
 WB_RELEASE_READER = os.path.join(PRESETS, "workbricks-release-reader.ops")
 SECRET_SET = os.path.join(PRESETS, "actions-secret-set.ops")
+DSH_REMOVE = os.path.join(PRESETS, "dsh-collaborator-remove.ops")
+DSH_READOUT = os.path.join(PRESETS, "dsh-collaborator-readout.sql")
+DSH_REPOS = ("ailab", "llm-router", "dsh-team-conductor", "cloudlab", "platform")
+DSH_PATHS = [f"/repos/cchifor/{repo}/collaborators/dsh" for repo in DSH_REPOS]
 SECRET_ARGS = ("--var", "REPO=workbricks", "--var", "SECRET=REGISTRY_PASSWORD")
 SECRET_PATH = "/repos/cchifor/workbricks/actions/secrets/REGISTRY_PASSWORD"
 # A FAKE value, never a real one. It holds what could break an encoding: quotes, a backslash, JSON's and HTML's
@@ -634,6 +638,11 @@ class GiteaOwnerOpTest(unittest.TestCase):
             # One secret, its value from stdin: 201 creates it, 204 replaces it (Gitea 28 CreateOrUpdateSecret).
             (SECRET_SET, list(SECRET_ARGS), "owner-op-actions-secret-set-workbricks-REGISTRY_PASSWORD",
              [f"1. PUT {SECRET_PATH}  body {{data}} from stdin-secret  expect 201,204"]),
+            # dsh's five entries, each deleted and then proved gone. No --var: it can name nobody else.
+            (DSH_REMOVE, [], "owner-op-dsh-collaborator-remove",
+             [f"{n}. {call}" for n, call in enumerate(
+                 (c for path in DSH_PATHS for c in (f"DELETE {path}  no body  expect 204",
+                                                    f"GET {path}  no body  expect 404")), 1)]),
         )
         for ops, args, name, lines in cases:
             with self.subTest(ops=os.path.basename(ops)):
@@ -806,7 +815,8 @@ class GiteaOwnerOpTest(unittest.TestCase):
                      "reviewer-release-read.ops", "reviewer-release-read-collaborator.json",
                      "workbricks-release-reader.ops", "workbricks-release-reader-collaborator.json",
                      "specpulse-main-require-verify-pg.ops", "specpulse-main-require-verify-pg.json",
-                     "required-contexts-specpulse.txt", "actions-secret-set.ops"):
+                     "required-contexts-specpulse.txt", "actions-secret-set.ops",
+                     "reviewer-policy-put.ops", "dsh-collaborator-remove.ops", "dsh-collaborator-readout.sql"):
             with open(os.path.join(PRESETS, name), "rb") as f:
                 self.assertNotIn(b"\r", f.read(), name)
         # One call, the value from stdin only: the path takes the repository and the secret's NAME, never its value.
@@ -867,6 +877,76 @@ class GiteaOwnerOpTest(unittest.TestCase):
         self.assertEqual(contexts, check["status_check_contexts"])
         with open(TEMPLATE, encoding="utf-8") as f:
             self.assertIn(".gitea/branch-protection.json", f.read(), "point at where the protection is recorded")
+
+    # -- dsh leaves (the new policy.json: test_reviewer_policy_edit.py) ---------------------------------------
+    def test_the_policy_put_does_not_run_from_the_repository(self):
+        # The request is private and is not here: without it nothing is minted.
+        self.assert_nothing_called(self.run_script(os.path.join(PRESETS, "reviewer-policy-put.ops")))
+
+    def test_dsh_removal_passes_twice_and_stops_when_an_entry_is_still_there(self):
+        gone = {**{f"DELETE {path}": [204, ""] for path in DSH_PATHS}, **{f"GET {path}": [404, ""] for path in DSH_PATHS}}
+        for run in ("first", "second"):  # the forge answers both the same way
+            with self.subTest(run):
+                self.scenario(responses=gone)
+                r = self.run_script(DSH_REMOVE)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for f in ("argv.curl", "argv.kubectl", "events"):
+            open(os.path.join(self.dir, f), "w").close()
+        self.scenario(responses={**gone, f"GET {DSH_PATHS[1]}": [204, ""]})
+        r = self.run_script(DSH_REMOVE)
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertEqual([(m, p) for m, p, _ in self.owner_calls()],
+                         [(m, path) for path in DSH_PATHS[:2] for m in ("DELETE", "GET")])
+
+    def test_dsh_readout_shows_the_five_entries_before_and_none_after(self):
+        with open(DSH_READOUT, encoding="utf-8") as f:
+            sql = f.read()
+        code = "\n".join(l for l in sql.splitlines() if not l.startswith("--"))
+        self.assertNotRegex(code.lower(), r"\b(insert|update|delete|alter|drop|create|grant|truncate)\b")
+        # The shipped query itself, on the columns of Gitea's tables it reads (SQLite has no concat before 3.44).
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.create_function("concat", -1, lambda *a: "".join("" if x is None else str(x) for x in a))
+        db.executescript("""
+            create table "user" (id, lower_name, is_admin);
+            create table repository (id, owner_id, lower_name);
+            create table collaboration (repo_id, user_id, mode);
+            create table access (repo_id, user_id, mode);
+            create table team_user (uid, team_id);
+            create table issue (id, is_pull, is_closed);
+            create table review (issue_id, reviewer_id, type, official, dismissed);
+            insert into "user" values (1, 'cchifor', 0), (2, 'renovate-bot', 0);
+            insert into repository values (10, 1, 'ailab'), (11, 1, 'llm-router'), (12, 1, 'dsh-team-conductor'),
+              (13, 1, 'cloudlab'), (14, 1, 'platform'), (15, 9, 'notes');
+            insert into collaboration values (10, 2, 2);
+            insert into access values (10, 2, 2);
+            insert into issue values (20, 1, 0), (21, 1, 1);""")
+
+        def readout():
+            rows = [row for s in code.split(";") if s.strip() for row in db.execute(s).fetchall()]
+            return ({name: text for kind, name, text in rows if kind == "entry"},
+                    [text for kind, _, text in rows if kind == "account"])
+
+        self.assertEqual(readout(), ({}, ["NO SUCH ACCOUNT: this proves nothing"]))
+        modes = {10: 2, 11: 2, 12: 3, 13: 1, 14: 1}
+        db.execute("""insert into "user" values (9, 'dsh', 0)""")
+        for table in ("collaboration", "access"):
+            db.executemany(f"insert into {table} values (?, 9, ?)", modes.items())
+        db.execute("insert into access values (15, 9, 4)")  # its own repository is no access to somebody else's
+        # One approval counts: official, not dismissed, on an open pull request.
+        db.executemany("insert into review values (?, 9, ?, ?, ?)",
+                       [(20, 1, 1, 0), (20, 1, 0, 0), (20, 1, 1, 1), (20, 3, 1, 0), (21, 1, 1, 0)])
+        entries, account = readout()
+        before = re.search(r"Before, exactly:\n--\s+(.*?)\.\n", sql).group(1)
+        self.assertEqual(entries, {n: f"mode {m}" for n, m in (e.split() for e in before.split(", "))},
+                         "the query shows what the header says it must show")
+        self.assertEqual(set(entries), {f"cchifor/{repo}" for repo in DSH_REPOS}, "the removal names the same five")
+        self.assertEqual(account, ["id 9, entries 5, teams 0, access 5, own_repositories 1, approvals_open 1, site_admin 0"])
+        db.execute("delete from collaboration where user_id = 9")
+        db.execute("delete from access where user_id = 9 and repo_id = 10")
+        db.execute("insert into team_user values (9, 7)")
+        self.assertEqual(readout(), ({}, ["id 9, entries 0, teams 1, access 4, own_repositories 1, approvals_open 1, "
+                                          "site_admin 0"]), "what a team or Gitea's own table still gives shows")
 
     def test_path_rule_is_gitea_api_sh_s(self):
         with open(os.path.join(REPO, "scripts", "gitea-api.sh"), encoding="utf-8") as f:
@@ -1181,6 +1261,27 @@ class GiteaOwnerOpTest(unittest.TestCase):
         self.assertIn("next use -> HTTP 401", r.stdout)
         self.assertIn("may still complete in the pod", r.stderr)
         self.assert_no_token_in_argv_or_output(r)
+
+    def test_a_timeout_that_ends_with_143_is_a_mint_that_timed_out(self):
+        # BusyBox's `timeout` ends with the status of the program that it stopped (128 + TERM), and not with 124.
+        for stall in ("before_output", "after_output"):
+            with self.subTest(stall):
+                self.tearDown()
+                self.setUp()
+                p = os.path.join(self.bin, "timeout")
+                with open(p, "w", encoding="utf-8", newline="\n") as f:
+                    f.write('#!/usr/bin/env bash\nreal=$(PATH=${PATH#*:}; command -v timeout)\n"$real" "$@"\nrc=$?\n'
+                            '[ "$rc" -ne 124 ] || rc=143\nexit "$rc"\n')
+                os.chmod(p, os.stat(p).st_mode | stat.S_IEXEC)
+                self.scenario(stall_mint=stall)
+                r, elapsed = self.timed_run(RENOVATE, "--var", "REPO=relay")
+                self.assertLess(elapsed, 45)
+                self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+                self.assertIn("the mint timed out after 2s", r.stderr)
+                self.assertIn("may still complete in the pod", r.stderr)
+                self.assertEqual(self.owner_calls(), [], "an uncertain mint makes no call")
+                self.assertEqual(self.deletes(), [self.mints()[0][0]])
+                self.assert_no_token_in_argv_or_output(r)
 
     def test_a_delete_that_stalls_is_cut_off_and_not_confirmed(self):
         self.scenario(stall_delete=True)

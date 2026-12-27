@@ -39,6 +39,7 @@ from __future__ import annotations
 import copy
 import functools
 import importlib.util
+import itertools
 import json
 import os
 import pathlib
@@ -310,10 +311,29 @@ class Fixture:
 
     def start_reloader(self):
         """cert-reloader.sh with the DaemonSet's env (one pass a second), in the proxy's container: the same files,
-        the same uid, the same admin API on localhost, as the sidecar has in the pod."""
+        the same uid, the same admin API on localhost, as the sidecar has in the pod. Returns once it has said its first
+        line: `docker exec -d` reports neither a script that did not start nor a log that could not be opened."""
         env = daemonset_env("cert-reloader")
         args = [a for k in ("CERT_PAIRS", "BASE_CERTIFICATE", "STAGED_DIR") for a in ("-e", f"{k}={env[k]}")]
-        docker("exec", "-d", "-e", "RELOAD_INTERVAL=1", *args, f"{P}-proxy", "sh", "/reloader.sh")
+        before = self.reloader_said("watching ")
+        docker("exec", "-d", "-e", "RELOAD_INTERVAL=1", *args, f"{P}-proxy",
+               "sh", "-c", "exec sh /reloader.sh >>/config/reloader.log 2>&1")
+        if not wait_for(lambda: self.reloader_said("watching ") > before):
+            raise RuntimeError("the reloader did not start, or could not write /config/reloader.log")
+
+    def reloader_lines(self):
+        p = self.work / "config" / "reloader.log"
+        return p.read_text(encoding="utf-8", errors="replace").splitlines() if p.exists() else []
+
+    def reloader_said(self, start):
+        """How many lines of the reloaders of this run begin with this."""
+        return sum(line.startswith(f"cert-reloader: {start}") for line in self.reloader_lines())
+
+    def reloader_log(self):
+        """What the reloaders of this run said, in order; a line repeated pass after pass stands once, with its count.
+        The last 200 of these."""
+        said = [f"{len(list(same)):4d}x {line}" for line, same in itertools.groupby(self.reloader_lines())]
+        return "\n".join(said[-200:])
 
     def mounted(self, cert):
         d = self.work / self.zone_certs[cert][0]
@@ -1712,17 +1732,24 @@ def check_reloader(fx, reg):
                           and all(served_fingerprint(n) == kept for n in names) and gauge(fx, cert, 1),
                           f"wildcard {served_fingerprint()[:12]} (want {w1[:12]}), {cert} {served_fingerprint(names[0])[:12]} "
                           f"(want {kept[:12]})")
-        # 3. its Secret gone: the same, and the absence is not an invalid pair
+        # 3. its Secret gone: the same, and the absence is not an invalid pair: the counter stands still over a full pass
+        #    before the renewal is written, and over another once it is served. In between it may rise, but only by the
+        #    passes that say they refused the wildcard: renew() copies two files, and a pass that reads between them
+        #    rightly counts the half-written pair (in the pod the volume swaps both at once)
         remove_pair(fx, cert)
-        invalid = settled_invalid(fx)  # not a fixed wait: a pass that read the broken pair may still count it
+        settled = settled_invalid(fx)  # not a fixed wait: a pass that read the broken pair may still count it
+        refused = fx.reloader_said("the base pair ")
         w2 = renew(fx, "edge-wildcard", f"while-{cert}-missing")
+        served = wait_for(lambda: served_fingerprint() == w2) and wait_for(lambda: gauge(fx, "edge-wildcard", 0))
+        invalid = invalid_total(fx)
+        later = invalid_total(fx) if full_pass(fx) else None
+        refused = fx.reloader_said("the base pair ") - refused
         failures += check(f"a wildcard renewal is served while the {cert} pair is missing",
-                          invalid is not None
-                          and wait_for(lambda: served_fingerprint() == w2) and wait_for(lambda: gauge(fx, "edge-wildcard", 0))
+                          settled is not None and served
                           and all(served_fingerprint(n) == kept for n in names) and gauge(fx, cert, 1)
-                          and f"edge_cert_invalid_total {invalid}\n" in reloader_metrics(fx),
-                          f"invalid {invalid} -> {invalid_total(fx)}, "
-                          f"wildcard {served_fingerprint()[:12]} (want {w2[:12]})")
+                          and invalid - settled == refused and later == invalid,
+                          f"invalid {settled} before the renewal, {invalid} after it and {later} a full pass later, the "
+                          f"wildcard refused {refused} times, {served_fingerprint()[:12]} served (want {w2[:12]})")
         # 4. Caddy restarts (a liveness kill: the pod's emptyDirs survive) with the Secret still missing: it starts
         #    on the staged copy, the site active, and the wildcard as mounted
         docker("restart", "-t", "2", f"{P}-proxy")
@@ -1858,10 +1885,15 @@ def main() -> int:
         failures += check_reloader(fx, reg)
         failures += check_cold_start(fx, reg)
     finally:
-        if failures:
-            print(fx.logs()[-4000:])
-        fx.down()
-        shutil.rmtree(work, ignore_errors=True)
+        try:
+            if failures:
+                print(fx.logs()[-4000:])
+                print(f"the certificate reloader said:\n{fx.reloader_log()}")
+        finally:  # whatever became of the logs: nothing of this run stays behind
+            try:
+                fx.down()
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
     print(f"edge runtime fixture: {'FAILED ' + str(len(failures)) if failures else 'all passed'}")
     return 1 if failures else 0
 

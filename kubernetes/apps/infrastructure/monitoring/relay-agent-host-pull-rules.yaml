@@ -1,0 +1,56 @@
+# A Proxmox host that converges itself from a signed release (relay#1051; ansible role relay_agent_host_pull) and has not been
+# current for a day. The program runs every five minutes and writes the result of its last run into node_exporter's textfile
+# directory: relay_agent_host_pull_last_result{result} is 1 on the result it had and 0 on every other one, and
+# relay_agent_host_pull_last_run_timestamp_seconds says when that run ended. One alert for each host, in three cases:
+#
+#   1. Its runs do not end well: for 26 hours none ended `applied` or `current`. The results `notice_sent` and `waiting` do not
+#      count as good: they are steps on the way, over within the hour, and a release that is announced again and again never
+#      arrives. A host that is new gets the same 26 hours: the rule looks whether the series was there 25 to 31 hours ago.
+#      After a gap of more than 6 hours this case therefore pauses, from 31 hours after the gap began to 26 hours after its end.
+#   2. It does not run: the last run ended 26 hours ago, whatever its result was. The file stays when the program stops.
+#   3. Nothing says how it ended: the series was there within the last 25 hours and has been missing for one.
+#
+# SILENT where the program was never installed: each case needs a series that was there. So the third case ends by itself, 25
+# hours after the series was last seen. When a host gives the program up, the teardown of the owner bootstrap removes the file
+# relay_agent_host_pull.prom. The alert then comes once, an hour later, because the result is missing, and ends by itself 25
+# hours after the removal. While the file stays there, the second case goes on.
+#
+# It goes to the operators' stream by the default route. Fixtures: relay-agent-host-pull-rules.test.yaml.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: relay-agent-host-pull
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: relay-agent-host-pull
+      rules:
+        - alert: RelayAgentHostPullNotCurrent
+          expr: |
+            (
+              max by (job, instance) (
+                max_over_time(relay_agent_host_pull_last_result{job="proxmox-node", result=~"applied|current"}[25h])
+              ) == 0
+                and on (job, instance)
+              max_over_time(relay_agent_host_pull_last_run_timestamp_seconds{job="proxmox-node"}[6h] offset 25h)
+            )
+            or
+            max by (job, instance) (
+              time() - relay_agent_host_pull_last_run_timestamp_seconds{job="proxmox-node"}
+            ) > 25 * 3600
+            or
+            (
+              max by (job, instance) (
+                max_over_time(relay_agent_host_pull_last_result{job="proxmox-node"}[25h])
+              )
+                unless on (job, instance)
+              relay_agent_host_pull_last_result{job="proxmox-node"}
+            )
+          for: 1h
+          labels:
+            severity: warning
+          annotations:
+            summary: "Proxmox host {{ $labels.instance }}: its pull of signed releases has not ended well for a day, does not run, or says nothing any more"
+            description: "relay-agent-host-pull on {{ $labels.instance }} had no run that ended `applied` or `current` for 26 hours, or has not run for 26 hours, or its result has been missing for 1h. The host keeps the release it has and takes no newer one. `relay_agent_host_pull_last_result` names the last result; the reason is on the host: `journalctl -u relay-agent-host-pull` and `systemctl status relay-agent-host-pull.timer`. `refused`: no newer release tag passed the checks, look at the tag and its signature. `refused_no_key`: the pinned key is missing or not as it has to be. `blocked`: the network step of that release failed, and a newer tag is needed. `failed` and `error`: the next run tries again, so the cause lasts. With no result at all, look first whether the host and its node_exporter answer. Runbook: docs/runbooks/relay-agent-host-pull.md \"Reading a host\"."
