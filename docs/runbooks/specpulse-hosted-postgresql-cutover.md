@@ -48,7 +48,12 @@ fails", its first row): it sets 0 replicas, and it is applied when that wait has
    `specpulse-hosted/install/specpulse-hosted-keys.sops.yaml` in PIN itself, with no line end after it. A test fails
    while it is missing or has another length. The Jobs mount that one directory by it, the site and the backup's hook
    read it as `SP_WORKSPACE_A`, and the preflight refuses if there is no `app.db` in it. The database is marked with it, too
-   ("The mark of the database").
+   ("The mark of the database"). **A value of the right length that names no directory leaves one behind.** The kubelet
+   makes the directory of such a mount before the container starts, of a read-only mount too: the preflight then ends
+   with `PREFLIGHT_FAILED step=file`, and an empty directory of that name stands in `/data/workspaces`. It holds
+   nothing, and nothing takes it for a workspace: the site opens a directory only by a realm of the registry, and the
+   offline set counts only directories that hold `app.db`. It is taken away by a reviewed Job of its own, which is not
+   prepared, never by hand; the preflight runs again under the next number with the right value.
 6. The two placeholders are replaced in every pull request: the image's digest (`IMAGE_PIN_PLACEHOLDER`, a release
    that has `SP_PG_TARGETS`), and on the day the start of the window (`WINDOW_START_PLACEHOLDER`, UTC, as
    `20260101T200000Z`). A test fails while one is left.
@@ -214,9 +219,22 @@ kubectl --context admin@ai -n specpulse-hosted-restore logs job/specpulse-hosted
 made with another image than the site has: a new pin after the rehearsal means a new rehearsal. While the rehearsal stands,
 Flux also makes no Job of the move before the check has succeeded.
 
-**`RESTORE_FAILED <why>`, or a `Restore` that is not `Completed`:** there is no window. Merge 2b and 2c all the same, find out
-why, and begin again with a trial under another name (`-trial2`), and `-r2` for the restore and its check. A Job
-whose volume does not mount ends after an hour.
+**`RESTORE_FAILED <why>`, a Job that failed with any other last line, or a `Restore` that is not `Completed`:** there is
+no window. Merge 2b and 2c all the same, find out why, and begin again with a trial under another name (`-trial2`), and
+`-r2` for the restore and its check. A Job whose volume does not mount ends after an hour.
+
+**Before 2b is merged:** neither layer of the rehearsal is suspended, and the name of the restored volume is written down.
+Flux deletes what a layer applied when the layer itself goes, and not for a layer that is suspended: the namespace, the
+claim and the volume would stay, and nothing would say so. A layer that somebody suspended, to stop its tries after a
+rehearsal that failed, is resumed first. The first two lines must end with `suspended=` or `suspended=false`:
+
+```sh
+for one in restore restore-check; do
+  kubectl --context admin@ai -n flux-system get kustomizations.kustomize.toolkit.fluxcd.io "specpulse-hosted-move-$one" \
+    -o jsonpath='{.metadata.name} suspended={.spec.suspend}{"\n"}'
+done
+kubectl --context admin@ai get persistentvolumes -o custom-columns=NAME:.metadata.name,CLASS:.spec.storageClassName,PHASE:.status.phase | grep restore-rehearsal
+```
 
 **REHEARSAL AWAY** makes Flux delete the namespace, the claim, the class and the `Restore`, and the storage driver delete the
 volume with its LUN. Look: the first command finds nothing, and the second has no line of that class. A line there that
@@ -226,6 +244,12 @@ stays is the customer's data on a LUN that nobody uses, and the operator settles
 kubectl --context admin@ai get namespace specpulse-hosted-restore
 kubectl --context admin@ai get persistentvolumes -o custom-columns=NAME:.metadata.name,CLASS:.spec.storageClassName,PHASE:.status.phase | grep restore-rehearsal
 ```
+
+The class goes in the same pass as the claim, so the driver deletes a volume whose class is gone already. The volume has
+the policy `Delete` of its own, and the class holds no secret, so nothing of the class is needed; that the driver then
+removes the LUN is its expected behaviour and was not tried here. So read the NAS as well: `qcli_iscsi -l` lists no LUN
+`trident-<the name written down>`. A PersistentVolume that stays `Released` or `Failed`, or a LUN that stays, is removed
+before GATE as `docs/runbooks/qnap-storage-setup.md` says ("Orphan testpool PVs").
 
 After that the customer's data in readable form is where it was before: on the volume `customers`, and in Velero's store with its
 off-site copy, for the hours that the trial has left.
@@ -261,8 +285,10 @@ is not copied anywhere: in the step `pages` the application's own error output g
 the private site's Jobs do and for the same reason: a deadline that is reached deletes the pod, and the log and the last
 line go with it. The pod then stays, as Failed, and its last line is `<MODE>_FAILED step=<name> exit=143`, after a
 `note:` that it ended itself. If a pod started more than two minutes after its Job was made, the deadline comes first
-all the same: `k get job` then shows `DeadlineExceeded`, and there is no pod and no log. The check of the offline set
-and the check of the restored copy have scripts of their own and no such end.
+all the same: `k get job` then shows `DeadlineExceeded`, and there is no pod and no log. Read that as a Job without a
+last line: a failure of the step that began last, and for RESUME the row of `step=resume` in "When COMPARE or RESUME
+fails" of the private runbook: the next number, at once. The check of the offline set and the check of the restored
+copy have scripts of their own and no such end.
 
 ## The gate: the offline set
 
@@ -289,7 +315,9 @@ does it prove that the set has left the NAS: the off-site copy of 04:00 UTC does
 - A set that is captured but not uploaded is not seen. `docs/runbooks/specpulse-hosted.md` has the upload.
 
 **The set is made with no Job of the move in the namespace.** The offline backup refuses any pod that it does not
-know, an ended one too. That is why COPY TRIAL takes the preflight away. It needs its own stop of the site.
+know, an ended one too. That is why COPY TRIAL takes the preflight away. Flux removes it only once the trial's
+backup is `Completed`: until then the Jobs' layer waits for the copy's layer, and applies and removes nothing. After
+a trial that did not pass, the preflight stays until TRIAL AWAY. The set needs its own stop of the site.
 
 **If the window slips before MOVE: no MOVE in this window.** The site runs, and nothing has to be undone. The move's
 Job refuses to begin more than three hours after its `WINDOW_START`. A new start is a new reviewed pull request, and it
@@ -356,7 +384,17 @@ carried the copy.** "After the move" has the step.
 
 **It holds the customer's data in readable form**, as the nightly dump of the server does. The one that counts stays 7
 days, whatever follows: the operator's condition. The trial stays 72 hours. RESUME takes the backup's file away, and not
-the backup, or Flux would make it again after those 7 days, of the site as it is then.
+the backup, or Flux would make it again after those 7 days, of the site as it is then. Step 1 of a way back takes the
+file away too. **If the move is put off after COPY OFF, or this backup is deleted, the pull request that says so takes
+`copy/` and its layer out as well**, as TRIAL AWAY does for the trial: while the file is in Git, Flux makes a backup of
+that name again within ten minutes of the old one's end, of the site as it is then.
+
+**TRIAL AWAY is merged before the trial's 72 hours end, whether the trial and the rehearsal have passed or not.** The
+hour is the column `EXPIRES` of the first command above, read with the trial's name. Past it Velero removes the
+expired trial, and Flux makes it again from its file within ten minutes, under the same name and by no reviewed step:
+the hook writes the copy anew beside the running site, as the trial did, a second copy of the customer's data is in
+the store for 72 hours more, and the Jobs' layer applies nothing while that backup runs. Nothing is lost by it. TRIAL
+AWAY is still the way out; the second backup then stays to its own end.
 
 **How long it takes is not known before the trial.** The schedules read 15 GB in 32 to 41 minutes. At that rate a first
 read of 50 GiB takes about two hours, and Velero gives up after 150 minutes. The second backup is expected to read only
@@ -704,7 +742,10 @@ which step 2 follows.
    `rclone-offsite` in `backup-offsite` that began after the backup's `COMPLETED`, and it must have succeeded. Its time
    goes into TIDY. Until then nobody deletes the old volume or its PV, or gives the volume free for something else. No
    pull request of this set does either, at any step, and a test keeps it so.
-4. TIDY, after 1 to 3. Its Job only reads.
+4. TIDY, after 1 to 3. Its Job only reads. **From MOVE until TIDY has taken the Jobs of the move out of Git, the image
+   pin, `move.sh` and `checks.py` are not changed**: the image and the name of the generated ConfigMap are in every
+   Job's template, and Flux runs a Job again whose template has changed. "A pin during the move" of the private
+   runbook has the rule, and what a second run of each Job does: after its good end it changes nothing.
 5. **Last**, a pull request takes away `kubernetes/apps/specpulse-hosted-move/`, its Flux file, its tests and their
    step, and its entry in `test_manifest_paths.py`. Whichever of the two sets goes last takes
    `scripts/tests/test-specpulse-move.sh` with it: the step of each needs it.

@@ -790,6 +790,12 @@ class Rehearsal(unittest.TestCase):
             with self.subTest(wanted):
                 last, _ = self.read(**changes)
                 self.assertTrue(last.startswith("RESTORE_FAILED ") and wanted in last, last)
+        if os.geteuid():  # root reads every file, so the two cases cannot be made as root
+            # A record, or a file of the copy's name, that cannot be opened: a verdict all the same, and the shell names no path.
+            for wanted, unreadable in (("cannot be read", f"{self.COPY}.sha256"), ("0 files have the digest", self.COPY)):
+                with self.subTest(unreadable=wanted):
+                    last, _ = self.read(lambda volume, place, unreadable=unreadable: (place / unreadable).chmod(0))
+                    self.assertTrue(last.startswith("RESTORE_FAILED ") and wanted in last, last)
 
 
 class Around(unittest.TestCase):

@@ -8,8 +8,10 @@
 # only a pull request that touches the move does, and manifests.yaml stays as it is.
 #
 # The Jobs' contracts (scripts/tests/test_specpulse_move.py, test_specpulse_hosted_move.py) run here as well, so that
-# this workflow's answer on the two moves is whole. script-tests.yaml runs every module under scripts/tests on every
-# pull request, those included.
+# this workflow's answer on the two moves is whole when it runs. It does not run for every file that the contracts
+# read: the runbooks, the Flux objects, the server's files, the Secret and the backup's policy are not among the paths
+# below, so that a change of a text does not start the long tests. Such a change is judged by script-tests.yaml, which
+# runs every module under scripts/tests on every pull request and on every push to main, those two included.
 #
 # ONE STEP, SIX COMMANDS, EACH RUN WHATEVER THE OTHERS DID: a failure of one must not hide what the others say. The
 # step counts the failures and ends with 1 if there was any, after the last command.
