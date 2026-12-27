@@ -83,16 +83,29 @@ tests:
 
   - interval: 1m
     name: a frozen observation gates the per-runner alerts off and raises CIRunnerStatusStale
+    # With fresh data, ci-runner-1 would be offline in Gitea (fires at 15m), ci-runner-4 not registered
+    # and cloud-ci-16 unmonitored (both at 30m). The observation freezes at 5m, so the gate closes at 11m
+    # and none fires. The last two are `A unless B ... and gate`: the gate applies to the whole (review).
     input_series:
       - series: 'up{job="ci-runner-node", instance="192.168.0.14:9100", nodename="ci-runner-1"}'
         values: 1+0x40
       - series: 'ci_rerun_watchdog_runner_online{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="ci-runner-1", runner_id="9"}'
         values: 0+0x40
+      - series: 'up{job="ci-runner-node", instance="192.168.0.17:9100", nodename="ci-runner-4"}'
+        values: 1+0x40
+      - series: 'ci_rerun_watchdog_runner_online{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="cloud-ci-16", runner_id="102"}'
+        values: 1+0x40
       - series: 'ci_rerun_watchdog_runners_observed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8080"}'
         values: 0+60x5 300+0x35
     alert_rule_test:
       - eval_time: 30m
         alertname: CIRunnerOfflineInGitea
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: CIRunnerNotRegisteredInGitea
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: CIRunnerUnmonitored
         exp_alerts: []
       - eval_time: 18m
         alertname: CIRunnerStatusStale
@@ -283,6 +296,19 @@ tests:
               description: 'cloud-ci-19 is an org runner in Gitea, offline, in no scrape job and not on the quarantine list (ci_runner:quarantined in ci-runners-gitea-rules.yaml). Either delete the registration (a retired runner) or bring the runner back with its Endpoints address. If it is deliberately out of the pool, add it to the quarantine list with the reason.'
       - eval_time: 1460m
         alertname: CIRunnerQuarantinedOnline
+        exp_alerts: []
+
+  - interval: 1m
+    name: an orphan on a frozen observation stays silent once the 30-minute gate closes
+    input_series:
+      - series: 'ci_rerun_watchdog_runner_online{job="ci-rerun-watchdog", instance="10.244.0.10:8080", runner="cloud-ci-19", runner_id="104"}'
+        values: 0+0x1500
+      # Frozen at 5m: the 30-minute gate closes at 36m, long before the 24h for: is reached.
+      - series: 'ci_rerun_watchdog_runners_observed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8080"}'
+        values: 0+60x5 300+0x1495
+    alert_rule_test:
+      - eval_time: 1460m
+        alertname: CIRunnerOrphanRegistration
         exp_alerts: []
 
   - interval: 1m

@@ -25,6 +25,8 @@
 # minutes does not reset a day-long clock. A watchdog pod roll leaves no gap at all: the inputs are read
 # through last_over_time(...[5m]), and the age through last_over_time(...[30m]), which bridge the
 # minute between the old pod's staleness markers and the new pod's first observation (review of #2800).
+# The gate is the last operand, outside parentheses around the rest. `and` and `unless` share one
+# precedence level and associate left, so the parentheses change nothing; they are there for the reader.
 #
 # CLOUD RUNNERS POWERED OFF (ADR 0032): cloud-power can power the cloudlab cluster off, on its Auto OFF
 # schedule or on request, and PAUSES the cloud-ci runners (disabled) before it does. That schedule is
@@ -103,11 +105,13 @@ spec:
         - alert: CIRunnerOfflineInGitea
           expr: >-
             (
-              up{job=~"ci-runner-node|ci-runner-cloud", nodename!=""} == 1
-                and on (nodename) (ci_runner:gitea_online:max == 0)
+              (
+                up{job=~"ci-runner-node|ci-runner-cloud", nodename!=""} == 1
+                  and on (nodename) (ci_runner:gitea_online:max == 0)
+              )
+              unless on (instance) (gitea_runner_cleanup_drain_pending == 1)
+              unless on (instance) (gitea_runner_buildkit_runner_held == 1)
             )
-            unless on (instance) (gitea_runner_cleanup_drain_pending == 1)
-            unless on (instance) (gitea_runner_buildkit_runner_held == 1)
             and on () (ci_runner:gitea_status_age_seconds < 300)
           for: 15m
           labels: { severity: warning }
@@ -122,9 +126,11 @@ spec:
         # another name. Its act_runner can take no job.
         - alert: CIRunnerNotRegisteredInGitea
           expr: >-
-            up{job=~"ci-runner-node|ci-runner-cloud", nodename!=""} == 1
-              unless on (nodename) ci_runner:gitea_online:max
-              and on () (ci_runner:gitea_status_age_seconds < 300)
+            (
+              up{job=~"ci-runner-node|ci-runner-cloud", nodename!=""} == 1
+                unless on (nodename) ci_runner:gitea_online:max
+            )
+            and on () (ci_runner:gitea_status_age_seconds < 300)
           for: 30m
           labels: { severity: warning }
           annotations:
@@ -141,10 +147,12 @@ spec:
         # CIRunnerQuarantinedOnline's, not this one's.
         - alert: CIRunnerUnmonitored
           expr: >-
-            ci_runner:gitea_online:max == 1
-              unless on (nodename) up{job=~"ci-runner-node|ci-runner-cloud"}
-              unless on (nodename) ci_runner:quarantined
-              and on () (ci_runner:gitea_status_age_seconds < 300)
+            (
+              ci_runner:gitea_online:max == 1
+                unless on (nodename) up{job=~"ci-runner-node|ci-runner-cloud"}
+                unless on (nodename) ci_runner:quarantined
+            )
+            and on () (ci_runner:gitea_status_age_seconds < 300)
           for: 30m
           labels: { severity: warning }
           annotations:
@@ -235,10 +243,12 @@ spec:
         # Endpoints edit and its first boot does not fire. Quarantined runners are excluded by name.
         - alert: CIRunnerOrphanRegistration
           expr: >-
-            ci_runner:gitea_online:max == 0
-              unless on (nodename) up{job=~"ci-runner-node|ci-runner-cloud"}
-              unless on (nodename) ci_runner:quarantined
-              and on () (ci_runner:gitea_status_age_seconds < 1800)
+            (
+              ci_runner:gitea_online:max == 0
+                unless on (nodename) up{job=~"ci-runner-node|ci-runner-cloud"}
+                unless on (nodename) ci_runner:quarantined
+            )
+            and on () (ci_runner:gitea_status_age_seconds < 1800)
           for: 24h
           labels: { severity: warning }
           annotations:
