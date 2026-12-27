@@ -185,8 +185,9 @@ without any change of a right. The plan owner has to accept this in the threat m
 
 ## Capacity on `ai-node3`
 
-A hard precondition of the first agent VM: a fresh reading that fits one agent VM of the first
-version's profile, plus the template and the test VM. The reading of 2026-11-08 in
+A hard precondition of the first agent VM: a fresh reading that fits the template, the test VM and one
+more VM of the test VM's size. An agent VM has a larger workspace, and comes when the test VM is gone
+([relay-agent-bootstrap.md](relay-agent-bootstrap.md), "The store"). The reading of 2026-11-08 in
 `docs/runbooks/relay-worker-capacity.md` is stale and does not count.
 
 The bootstrap's `preflight` takes it on the host, prints it, and refuses; nobody reads it by hand. The
