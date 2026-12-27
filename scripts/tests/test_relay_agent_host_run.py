@@ -1257,12 +1257,20 @@ class RemotePart(Base):
         with child.stdout, child.stderr:
             return child.stdout.read().decode(), child.stderr.read().decode(), child.wait(60)
 
+    def start_with_a_full_log(self):
+        """What the host runs locks its log, and /dev/full is one file for the whole machine: two copies of these tests at the same time
+        would refuse each other. So `flock` is a stand-in here."""
+        (self.dir / "bin").mkdir(exist_ok=True)
+        (self.dir / "bin/flock").write_text("#!/bin/sh\nexit 0\n")
+        (self.dir / "bin/flock").chmod(0o755)
+        return self.start("/dev/full", PATH=f"{self.dir}/bin:{os.environ['PATH']}")
+
     def test_a_log_that_takes_nothing_is_said_and_changes_no_exit_code(self):
         """As when the packages filled the disk that the log is on."""
         for code in (0, 3):
             with self.subTest(code):
                 (self.home / "code").write_text(str(code))
-                out, err, got = self.ended(self.start("/dev/full"))
+                out, err, got = self.ended(self.start_with_a_full_log())
                 self.assertEqual(code, got, err)
                 self.assertIn("ran: host in ", out)
                 self.assertIn("the log /dev/full is not complete", err)
@@ -1345,7 +1353,7 @@ class RemotePart(Base):
 
     def test_a_full_log_and_a_lost_connection_together_do_not_end_the_script(self):
         (self.home / "hold").touch()
-        child = self.start("/dev/full")
+        child = self.start_with_a_full_log()
         self.assertIn(b"ran: host", child.stdout.readline())
         child.stdout.close()
         child.stderr.close()

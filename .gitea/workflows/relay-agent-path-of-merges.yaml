@@ -6,7 +6,9 @@
 # main on the day the owner switches the first thing on. There it would stop every host release.
 #
 # IT TAKES MINUTES, so it is not a part of `script-tests`, which has 20 for everything, and not of the offline check. It
-# runs only when a file of this work changes. The jobs share out the tests and run at once, each along the whole path.
+# runs only when a file of this work changes. The jobs share out the tests and run at once, each along the whole path. The
+# program deals the tests out by the time that each takes, so that the five jobs have about the same to do: half an hour.
+# A job may take 90 minutes, and one test 20: a runner with other work beside this is slower.
 #
 # NO SECRET IS READ and nothing is reached: no `secrets` context below. The tests run without a proxy that answers.
 name: relay-agent-path-of-merges
@@ -85,48 +87,80 @@ jobs:
   relay-agent-path-of-merges-1:
     name: relay-agent-path-of-merges-1
     runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
-    timeout-minutes: 20
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Every relay-agent test after every merge of the path, part 1 of 3
+      - name: Every relay-agent test after every merge of the path, part 1 of 5
         shell: bash
         run: |
           set -euo pipefail
           command -v bash git openssl python3
           python3 -c 'import yaml, jinja2'
-          python3 scripts/tests/relay_agent_path_of_merges.py --part 1/3
+          python3 scripts/tests/relay_agent_path_of_merges.py --part 1/5
   relay-agent-path-of-merges-2:
     name: relay-agent-path-of-merges-2
     runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
-    timeout-minutes: 20
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Every relay-agent test after every merge of the path, part 2 of 3
+      - name: Every relay-agent test after every merge of the path, part 2 of 5
         shell: bash
         run: |
           set -euo pipefail
           command -v bash git openssl python3
           python3 -c 'import yaml, jinja2'
-          python3 scripts/tests/relay_agent_path_of_merges.py --part 2/3
+          python3 scripts/tests/relay_agent_path_of_merges.py --part 2/5
   relay-agent-path-of-merges-3:
     name: relay-agent-path-of-merges-3
     runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
-    timeout-minutes: 20
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Every relay-agent test after every merge of the path, part 3 of 3
+      - name: Every relay-agent test after every merge of the path, part 3 of 5
         shell: bash
         run: |
           set -euo pipefail
           command -v bash git openssl python3
           python3 -c 'import yaml, jinja2'
-          python3 scripts/tests/relay_agent_path_of_merges.py --part 3/3
+          python3 scripts/tests/relay_agent_path_of_merges.py --part 3/5
+  relay-agent-path-of-merges-4:
+    name: relay-agent-path-of-merges-4
+    runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Every relay-agent test after every merge of the path, part 4 of 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v bash git openssl python3
+          python3 -c 'import yaml, jinja2'
+          python3 scripts/tests/relay_agent_path_of_merges.py --part 4/5
+  relay-agent-path-of-merges-5:
+    name: relay-agent-path-of-merges-5
+    runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Every relay-agent test after every merge of the path, part 5 of 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v bash git openssl python3
+          python3 -c 'import yaml, jinja2'
+          python3 scripts/tests/relay_agent_path_of_merges.py --part 5/5
