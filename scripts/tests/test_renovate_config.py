@@ -48,8 +48,9 @@ def _path_matches(path, pattern):
 
 def _name_matches(package, pattern):
     """Whether a matchPackageNames entry might match a package: '/regex/' (with an `i` flag or none), a glob, or
-    an exact name. A negation (`!name`, `!/regex/`) or a regex with any other flag is answered True, so
-    could_apply() never drops a rule that might apply."""
+    an exact name; a glob or an exact name in any case, as Renovate matches them case-insensitively. A negation
+    (`!name`, `!/regex/`) or a regex with any other flag is answered True, so could_apply() never drops a rule
+    that might apply."""
     if pattern.startswith('!'):
         return True
     regex = re.fullmatch(r'/(.+)/([a-z]*)', pattern)
@@ -58,8 +59,8 @@ def _name_matches(package, pattern):
             return True
         return re.search(regex.group(1), package, re.IGNORECASE if regex.group(2) else 0) is not None
     if any(c in pattern for c in '*?['):
-        return fnmatch.fnmatchcase(package, pattern)
-    return package == pattern
+        return fnmatch.fnmatchcase(package.lower(), pattern.lower())
+    return package.lower() == pattern.lower()
 
 
 def could_apply(rule, path, package=None):
@@ -251,6 +252,9 @@ class RepoConfigTest(unittest.TestCase):
         self.assertTrue(could_apply({'matchFileNames': ['kubernetes/**/agent-sandbox/sandbox-v1.0.7.yaml']},
                                     'kubernetes/agent-sandbox/sandbox-v1.0.7.yaml'))
         self.assertFalse(could_apply({'matchPackageNames': ['/^ghcr/i']}, path, package))
+        # Globs and exact names match in any case.
+        self.assertTrue(could_apply({'matchPackageNames': ['Mirror.GCR.io/Library/Python']}, path, package))
+        self.assertTrue(could_apply({'matchPackageNames': ['MIRROR.gcr.io/**']}, path, package))
 
 
 class ProxmoxProviderGroupTest(unittest.TestCase):
