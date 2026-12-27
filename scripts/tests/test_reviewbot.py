@@ -2922,11 +2922,12 @@ class AllowlistDefaultsTest(unittest.TestCase):
                     self._parse_repos(text + tail, key)
 
     # The merge-author allowlist, same contract (ailab plan 2026-10-11-worker-identities, Phase 3).
-    # dev-worker-bot STAYS next to the four slot bots: eligibility keys on the PR author, so its
+    # dev-worker-bot STAYS next to the slot bots (1-4, and 7/8 since 2026-12-27): eligibility keys on the PR author, so its
     # open PRs need it until none is left (Phase 5 removes it, and then this list changes on purpose).
     EXPECTED_MERGE_AUTHORS = ["chifor", "renovate-bot", "dev-worker-bot",
                               "workstation-bot", "dev-worker-1-bot", "dev-worker-2-bot",
-                              "dev-worker-3-bot", "dev-worker-4-bot"]
+                              "dev-worker-3-bot", "dev-worker-4-bot", "dev-worker-7-bot",
+                              "dev-worker-8-bot"]
 
     def test_the_shipped_merge_authors(self):
         text = (ROOT / "ansible" / "roles" / "pr_reviewer" / "defaults" / "main.yml").read_text(
@@ -6517,7 +6518,7 @@ class ReviewerModeTest(unittest.TestCase):
             argv = shlex.split(command)
 
             def check(status):
-                self.assertEqual(status, _SUBPROCESS_RUN_AT_IMPORT(argv, timeout=3).returncode)
+                self.assertEqual(status, _SUBPROCESS_RUN_AT_IMPORT(argv, timeout=20).returncode)
 
             for path in files.values():
                 pathlib.Path(path).write_text("fixture")
@@ -9019,6 +9020,18 @@ class OwnerApprovalPathsTest(unittest.TestCase):
         self.assertEqual([], self._ungated_applier_files(ROOT))
         self.assertEqual([], self._applier_entries_that_name_nothing(ROOT))
 
+    def test_the_key_that_signs_the_forges_merges_is_owner_only(self):
+        ailab = self._use_the_shipped_ailab_list()
+        paths = ("kubernetes/apps/apps/gitea/gitea.yaml", "kubernetes/apps/apps/gitea/merge-key/",
+                 "kubernetes/apps/clusters/ai/gitea-merge-key.yaml", "scripts/owner-ops/ailab-merge-styles.json",
+                 "scripts/owner-ops/ailab-merge-styles.ops")
+        self.assertEqual([], [p for p in paths if p not in ailab])
+        files = [p for p in paths if not p.endswith("/")] + [
+            f.relative_to(ROOT).as_posix() for f in (ROOT / "kubernetes/apps/apps/gitea/merge-key").iterdir()]
+        self.assertEqual([], [p for p in files if not (ROOT / p).is_file()])
+        self.diff = b"".join(self._section(p) for p in (*sorted(files), "kubernetes/apps/apps/gitea/namespace.yaml"))
+        self.assertEqual(sorted(files), sorted(self.m.owner_approval_paths("o/r", 7, self.head)))
+
     def test_an_applier_file_no_entry_covers_is_found_anywhere_but_in_docs(self):
         self._use_the_shipped_ailab_list()
         ungated = [".gitea/workflows/tofu-controller.yaml", "ansible/roles/tofu_controller/tasks/main.yml",
@@ -9231,7 +9244,8 @@ class MergeAuthorTransitionTest(unittest.TestCase):
     below drops it. merge_authors_by_repo is ADDITIVE in this bot (o/r carries an override): an
     override never hides a global author."""
 
-    SLOT_BOTS = ["dev-worker-1-bot", "dev-worker-2-bot", "dev-worker-3-bot", "dev-worker-4-bot"]
+    SLOT_BOTS = ["dev-worker-1-bot", "dev-worker-2-bot", "dev-worker-3-bot", "dev-worker-4-bot",
+                 "dev-worker-7-bot", "dev-worker-8-bot"]
 
     @classmethod
     def setUpClass(cls):

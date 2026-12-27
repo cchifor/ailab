@@ -593,10 +593,10 @@ The public key is authorized on **reviewer-1 (`192.168.0.24`)**, **reviewer-2
 | ci-runner-5 | `192.168.0.18` |
 | ci-runner-6 | `192.168.0.19` |
 | ci-runner-9 | `192.168.0.31` |
-| ci-runner-10 | `192.168.0.23` |
+| ci-runner-10 | `192.168.0.23` (retired 2026-12-27, kept here as a record; once VM 4110 is destroyed the key is gone with its disk and this host needs no revocation step) |
 
 These ten addresses were the only destinations that `operator-ssh-networkpolicy.yaml` allowed,
-on TCP 22 only. Retired runners and hypervisor hosts are not included.
+on TCP 22 only. Retired runners (except ci-runner-10, kept above as a record) and hypervisor hosts are not included.
 
 Host keys were obtained over SSH connections verified against the workstation's existing
 known-host entries, except ci-runner-3: its saved entries were stale. Its current Ed25519 key

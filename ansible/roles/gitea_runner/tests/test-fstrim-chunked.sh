@@ -622,7 +622,7 @@ nodes = dict(re.findall(r'^\s*"(ci-runner-\d+)"\s*=\s*\{\s*node_name\s*=\s*"([^"
 inv = (repo / "inventory/hosts.yml").read_text(encoding="utf-8")
 group = re.search(r"^    gitea_runners:\n(.*?)(?=^    \S)", inv, re.M | re.S).group(1)
 hosts = re.findall(r"^        (ci-runner-\d+):", group, re.M)
-print(("ok " if len(hosts) >= 8 else "BAD ") + "gitea_runners hosts found: " + " ".join(hosts))
+print(("ok " if len(hosts) >= 7 else "BAD ") + "gitea_runners hosts found: " + " ".join(hosts))  # 7 since ci-runner-10 retired 2026-12-27
 load = lambda p: (yaml.safe_load((repo / p).read_text(encoding="utf-8")) or {}) if (repo / p).exists() else {}
 base = dict(load("ansible/roles/gitea_runner/defaults/main.yml")); base.update(load("ansible/group_vars/gitea_runners.yml"))
 NAMES = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]

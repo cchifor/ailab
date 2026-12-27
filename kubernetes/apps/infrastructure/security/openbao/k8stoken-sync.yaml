@@ -145,6 +145,38 @@ subjects:
   - { kind: ServiceAccount, name: openbao-k8stoken-sync, namespace: openbao }
 roleRef: { kind: Role, name: openbao-k8stoken-sync, apiGroup: rbac.authorization.k8s.io }
 ---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: openbao-k8stoken-sync, namespace: helmtest-dw7 }
+rules:
+  - apiGroups: [""]
+    resources: ["serviceaccounts/token"]
+    resourceNames: ["helmtest-dw7"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: openbao-k8stoken-sync, namespace: helmtest-dw7 }
+subjects:
+  - { kind: ServiceAccount, name: openbao-k8stoken-sync, namespace: openbao }
+roleRef: { kind: Role, name: openbao-k8stoken-sync, apiGroup: rbac.authorization.k8s.io }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: openbao-k8stoken-sync, namespace: helmtest-dw8 }
+rules:
+  - apiGroups: [""]
+    resources: ["serviceaccounts/token"]
+    resourceNames: ["helmtest-dw8"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: openbao-k8stoken-sync, namespace: helmtest-dw8 }
+subjects:
+  - { kind: ServiceAccount, name: openbao-k8stoken-sync, namespace: openbao }
+roleRef: { kind: Role, name: openbao-k8stoken-sync, apiGroup: rbac.authorization.k8s.io }
+---
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -191,7 +223,7 @@ data:
     # The context namespace equals the SA namespace for helmtest; the platform observer's SA
     # lives in platform-access but its kubeconfig must land the agent in strive-ailab.
     TARGETS = []
-    for _n in (1, 2, 3, 4):
+    for _n in (1, 2, 3, 4, 7, 8):
         TARGETS.append((f"dev-worker-{_n}", "helmtest_kubeconfig", f"helmtest-dw{_n}", f"helmtest-dw{_n}", f"helmtest-dw{_n}"))
         TARGETS.append((f"dev-worker-{_n}", "platform_kubeconfig", "platform-access", f"platform-dw{_n}", "strive-ailab"))
 

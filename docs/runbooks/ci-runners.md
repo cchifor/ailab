@@ -12,6 +12,77 @@ See ADR 0013. IaC: `kubernetes/infra/runners/` (VMs) + `ansible/roles/github_run
 | Registration | Ephemeral, GitHub App auth → `ephem-<host>-<epoch>-<8hex>`, one job per cycle |
 | Toolchain | Docker CE + Compose v2.31.0 + Buildx, uv, k6, Node 20, plus the system packages jobs expect (`github_runner_ci_job_packages`: Playwright's browser libraries for jobs that run Playwright on the host, build-essential, postgresql-client, ffmpeg, …) |
 
+## Naming, pools and monitoring
+
+*(2026-12-27. The rest of this runbook predates it in places; where they differ, this section wins.)*
+
+**Two pools, two names.** Every Gitea Actions runner of the estate belongs to one of them:
+
+| | `ci-runner` pool | `cloud-ci` pool |
+|---|---|---|
+| Members | `ci-runner-N`, 24/7 | `cloud-ci-N`, opportunistic: powered off by cloud-power when its Auto OFF is enabled (ADR 0032). Auto OFF has been disabled since 2026-12-21, and the owner keeps it so (2026-12-27), so the pool runs 24/7 for now |
+| Where | ai-node1..3 (this cluster) | cloud1..3 (the cloudlab cluster) |
+| VMs (OpenTofu) | `kubernetes/infra/runners/` (`tofu -chdir=kubernetes/infra/runners plan/apply`) | `../cloudlab/kubernetes/infra/ci-runners/` (cloudlab `just ci-runners-plan/apply`) |
+| Configure + register (Ansible) | `just runners` (base toolchain), then `just gitea-runners` | `just cloud-ci` (`just cloud-runners` is its old name, kept as an alias) |
+| Inventory group | `github_runners` + `gitea_runners` | `cloud_gitea_runners` |
+| Prometheus scrape job | `ci-runner-node` (`ci-runners-node.yaml`) | `ci-runner-cloud` (`ci-runners-cloud.yaml`) |
+| Alerts | `CIRunner*` (`ci-runners-rules.yaml`) | `CloudCIRunner*` (`ci-runners-cloud-rules.yaml`, gated on the cloud host being up) |
+| Both pools | Gitea-side status: `ci-runners-gitea-rules.yaml`. Dashboards: "AI Lab Fleet", row "CI Runners", and "CI Runners" (every runner, its Gitea status, the queue) | |
+| vmid | 4100 + N | 6100 + N |
+
+**One name per runner, everywhere.** A runner's name is `<pool>-<N>` and it is the same string as:
+the Proxmox VM name, the guest hostname, the Ansible inventory host, the Gitea runner name
+(`gitea_runner_name` defaults to `inventory_hostname`), the `hostname:` of its address in the scrape
+Endpoints (copied into the Prometheus label `nodename`), and so the Grafana legend and every alert.
+The alert rules join Gitea's view to the VM's on that name, so a mismatch is not cosmetic:
+`CIRunnerTargetNameMismatch` fires when a host reports another name than its Endpoints entry declares,
+`CIRunnerTargetUnnamed` when an address has no `hostname:`. A number is never reused: `ci-runner-7` and
+`-8` are retired, `ci-runner-10` and `cloud-ci-9` are being retired (owner, 2026-12-27), and a rebuilt
+runner keeps its name (a Gitea rename means a new registration).
+
+**`cloud-ci`, not "cloud runners".** The pool and its members are `cloud-ci`. The recipe that configures
+them is `just cloud-ci` / `just ping-cloud-ci`; the old `cloud-runners` names remain as aliases. These
+keep their names on purpose, because renaming them buys nothing and costs state or history:
+cloudlab's module directory `kubernetes/infra/ci-runners` and its `ci-runners-*` recipes (the module's
+local state lives in that directory, and on cloudlab these are its only runners), the tofu `for_each`
+keys (a key change is a destroy and re-create of the VM), the Gitea registrations (a rename is a new
+runner id, which breaks the rerun watchdog's loss correlation), the inventory group `cloud_gitea_runners`
+and the playbook `ansible/cloud-runners.yml` (internal; the recipe is the entry point), and the
+Prometheus job `ci-runner-cloud` (a new job name splits every series' history).
+
+**Adding a runner** (either pool), in one change where the repo allows:
+1. Allocate the address in `docs/network-plan.md`; add the VM to its tofu map under its name; apply.
+2. Add it to the inventory group under the same name; converge (`just gitea-runners` or `just cloud-ci -l <name>`).
+3. Add its address with `hostname: <name>` to `ci-runners-node.yaml` or `ci-runners-cloud.yaml`. Skipping
+   this leaves a runner that takes jobs with no node alerts and no panel: `CIRunnerUnmonitored` fires
+   after 30 minutes.
+
+**Taking a runner out.** Retire: destroy the VM, remove its address, and delete its Gitea registration
+(otherwise `CIRunnerOrphanRegistration`). Quarantine (out for now, coming back): stop the VM with
+`started = false`, remove the address, keep the registration, and add the runner with its reason to
+`ci_runner:quarantined` in `ci-runners-gitea-rules.yaml`. Today: **`cloud-ci-9`**, out since 2026-11-17
+with bad RAM on cloud2 (ailab#1824, cloudlab#69) and now being retired; its entry goes in the change that
+deletes its Gitea registration. `CIRunnerQuarantinedOnline` fires if a quarantined runner polls Gitea again.
+
+**Only org runners are watched.** ci-rerun-watchdog lists the org's runners, so a repo-scoped or
+instance-level runner is invisible to every alert below, and nothing here says which host it runs on.
+Register runners at the org level. On 2026-12-27 the audit found `dsh-conductor-ci-runner-1` (repo-scoped to
+cchifor/dsh-team-conductor) only by its registration: it was a second act_runner unit,
+`gitea-dsh-runner.service`, on ci-runner-1. The owner deleted the registration at 10:20Z, and the unit
+was stopped and disabled with no job running (its files are kept).
+
+**Stale-runner alerts** (`ci-runners-gitea-rules.yaml`, from Gitea's view, published by ci-rerun-watchdog,
+the one service whose token may list org runners): `CIRunnerOfflineInGitea` (VM up, daemon not polling),
+`CIRunnerNotRegisteredInGitea`, `CIRunnerUnmonitored`, `CIRunnerIdleWhileJobsQueued` (polls but takes
+no work), `CIRunnerJobStuck` (one job past the 4h30m cap), `CIRunnerPausedWhileJobsQueued`,
+`CIRunnerDuplicateRegistration`, `CIRunnerOrphanRegistration`, `CIRunnerQuarantinedOnline`,
+`CIJobsQueuedNoRunnerCanTake`, `CIRunnerPoolDown` (critical: jobs wait and no runner is online), and
+`CIRunnerStatusStale` / `CIRunnerStatusMissing` for the input itself. None fires on a planned OFF of the
+cloud pool, and none reads a clock: they key on what is up, so they stay right whether or not
+cloud-power's Auto OFF is enabled (it has been disabled since 2026-12-21). The file's header says why,
+rule by rule. A cloudlab host under ADR 0032's 30 GiB MemAvailable floor is `CloudHostMemoryUnderFloor`
+(`ci-runners-cloud-rules.yaml`).
+
 ## 1. Create the GitHub App (one-time)
 1. GitHub → Settings → Developer settings → **GitHub Apps → New GitHub App**. Name it (e.g.
    `ailab-ci-runners`). Webhook: **uncheck Active**. Permissions → **Repository**:
@@ -524,10 +595,11 @@ delete `/home/runner/act-runner/.runner` on the VM → `just gitea-runners`. Ret
     min at the defaults). A `stuck` fstrim can outlast any tail; see "Residual risk".
     Every window plus its tail ends by 05:30, and windows on one node are at least a tail apart: they end
     by 05:25 and sit 5 min apart. The role default, 00:00-05:25 every day, is for a runner without one.
-    - ai-node1: ci-runner-1 00:00-01:25, ci-runner-4 01:30-03:10, ci-runner-9 04:15-05:25 **except
-      Sundays**.
-    - ai-node2: ci-runner-2 00:00-01:45, ci-runner-5 01:50-03:35, ci-runner-10 03:40-05:25.
-    - ai-node3: ci-runner-3 00:00-01:45, ci-runner-6 01:50-03:35.
+    - ai-node1: ci-runner-1 00:00-01:25, ci-runner-4 01:30-03:10.
+    - ai-node2: ci-runner-2 00:00-01:45, ci-runner-5 01:50-03:35 (ci-runner-10, 03:40-05:25, retired
+      2026-12-27).
+    - ai-node3: ci-runner-3 00:00-01:45, ci-runner-6 01:50-03:35, ci-runner-9 04:15-05:25 **except
+      Sundays** (on ai-node3 since 2026-11-26; it kept its ai-node1 window).
   - **Days, and the registry trim on ai-node1.** (History: that unit went with CT 5004 on 2026-11-22; the registry
     is CT 5005 on ai-node3, trimmed by that host's nightly sweep. ci-runner-9 still skips Sundays; the text below
     explains `gitea_runner_fstrim_days`.) The node's weekly registry LXC trim
@@ -718,10 +790,12 @@ Extra act_runners on the **cloudlab** Proxmox cluster (cloud1, cloud2 and cloud3
 the same jobs. cloud2 hosts runners only since its BIOS SVM was enabled on 2026-10-04 (Gigabyte TRX40
 AORUS MASTER: Tweaker → Advanced CPU Settings → SVM Mode, **default Disabled** — a CMOS clear or
 Load Optimized Defaults turns it off again; the cloudlab runbook has the check). The cloud
-hosts are **powered off at night by a human**, so these runners are `offline` in Gitea for hours
-every day **by design** — nothing registers or deregisters at runtime: act_runner registration is
-persistent, Gitea only hands a task to a runner that polls, and a runner is `offline` one minute
-after its last poll and back the minute the VM boots (`onboot`, `Restart=always`).
+hosts are **powered off by cloud-power when its Auto OFF is enabled**, or on request, so these runners
+can be `offline` in Gitea for hours **by design** (Auto OFF has been disabled since 2026-12-21 and the
+owner keeps it so, 2026-12-27: the pool runs 24/7 for now) — nothing registers or deregisters at
+runtime: act_runner registration is persistent, Gitea only hands a task to a runner that polls, and a
+runner is `offline` one minute after its last poll and back the minute the VM boots (`onboot`,
+`Restart=always`).
 
 **Where things live.** VMs: `../cloudlab/kubernetes/infra/ci-runners` (`just ci-runners-plan|apply`
 there; vmids 61xx, IPs in `docs/network-plan.md`). Config + registration: **this repo**,
@@ -732,12 +806,21 @@ of `github_runners`/`gitea_runners`: `just runners`, `just gitea-runners` and
 it; `--include-cloud` lists them as info. Monitoring: job `ci-runner-cloud`
 (`ci-runners-cloud.yaml`, one Service+Endpoints per cloud host carrying a `cloud_host` label) with
 rules **gated on the host being up** (`ci-runners-cloud-rules.yaml`) — the 24/7 rules would page
-every evening.
+at every OFF.
 
 **The roles, minus the GitHub agent.** `github_runner` runs for its base toolchain only
 (`github_runner_agent_enabled: false` skips `tasks/agent.yml`: no App key, no ephemeral wrapper, no
 unit); `gitea_runner` runs unmodified with `gitea_runner_cleanup_peer_services: "none"` (the sentinel
 for "no co-located runner" — an empty string falls back to the GitHub unit).
+
+**A role change reaches this pool only through `just cloud-runners`.** `just gitea-runners` converges
+the on-prem pool alone, so a change to `roles/gitea_runner` is half deployed until the cloud converge
+runs as well (a runner asleep at that converge needs `just cloud-runners -l cloud-ci-N` later). On
+2026-12-26, cloud-ci-1..15 still ran the `gitea-runner-cleanup.sh` of 2026-12-14, without the drain
+under pressure of 2026-12-21 (Troubleshooting): with back-to-back jobs and no gap, cloud-ci-8 reached
+98% and cloud-ci-5 93%, while the on-prem pool drained and swept. To see what a runner runs, compare
+`sha256sum /usr/local/bin/gitea-runner-cleanup.sh` on it with
+`ansible/roles/gitea_runner/files/gitea-runner-cleanup.sh` at main.
 
 **The Homepage OFF button drains at the forge first (ADR 0032 amendment 2026-09-28).** Confirming
 OFF on home.chifor.me pauses every enabled `cloud-ci-*` runner in Gitea (`disabled: true` — it
@@ -775,8 +858,8 @@ global — do NOT lower it, a >2 min infra-pg stall would reap every live job). 
 `ci-rerun-watchdog` (`kubernetes/apps/apps/ci-rerun-watchdog/`, deployed 2026-09-23, ailab#839) re-runs
 a run's failed jobs once when the failure is correlated with the loss of the cloud runner it ran on
 (its own observation of the runner going offline, within a bounded window) and the run is still the
-current head of its open PR / branch; re-queued jobs go to whichever labelled runner is online (at
-the nightly power-off, necessarily an ailab one). **It is in SHADOW mode (`DRY_RUN=true`) for its
+current head of its open PR / branch; re-queued jobs go to whichever labelled runner is online (while
+the cloud pool is powered off, necessarily an ailab one). **It is in SHADOW mode (`DRY_RUN=true`) for its
 first week**: it logs `would-rerun …` and counts `ci_rerun_watchdog_reruns_total{mode="dry_run"}`
 but POSTs nothing, so until the `DRY_RUN=false` PR lands a lost job still needs a MANUAL rerun:
 `POST /api/v1/repos/{o}/{r}/actions/runs/{run}/rerun-failed-jobs` (201; the run id is in the commit
@@ -786,8 +869,9 @@ cm ci-rerun-watchdog-state -p '{"data":{"disabled":"true"}}'` (next scan, ≤ 60
 `ci_rerun_watchdog_*` metrics; `CIRerunWatchdogScanStale` / `…Missing` fire when it stops scanning.
 
 **Reading an `offline` `cloud-ci-*`.** Check whether the host is up first (`up{job="cloud-node"}`
-or cloudlab `just power-status`). Host down = nightly state, nothing to do. Host up + runner offline
-= `CloudCIRunnerDownWhileHostUp` territory: `qm status <vmid>` on the host, then the daemon.
+or cloudlab `just power-status`). Host down = a planned OFF (Auto OFF enabled, or on request),
+nothing to do. Host up + runner offline = `CloudCIRunnerDownWhileHostUp` territory: `qm status <vmid>`
+on the host, then the daemon.
 **Quarantining a runner that corrupts jobs.** Symptom: one `cloud-ci-N` fails jobs the rest of the
 pool passes, with host-level errors rather than test failures: git `inflate: data stream error
 (incorrect data check)`, segfaults (`exit code: 139`) in npm, pip or python, and checkout failing

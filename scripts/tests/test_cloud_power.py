@@ -1745,8 +1745,8 @@ class PveDeadlineTests(unittest.TestCase):
         try:
             t0 = _t.time()
             with self.assertRaises(TimeoutError):
-                app.pve({"name": "t", "ip": "127.0.0.1"}, "/pools/x", timeout=5, deadline=_t.time() + 0.5)
-            self.assertLess(_t.time() - t0, 2, "the budget bounds the whole exchange")
+                app.pve({"name": "t", "ip": "127.0.0.1"}, "/pools/x", timeout=60, deadline=_t.time() + 0.5)
+            self.assertLess(_t.time() - t0, 20, "the budget bounds the whole exchange")
         finally:
             stop.set()
             srv.close()

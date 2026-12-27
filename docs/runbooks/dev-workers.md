@@ -1,14 +1,19 @@
 # Runbook: dev-worker VMs (Claude Code + Codex)
 
-Four interactive developer VMs (`dev-worker-1..4`) that run **Claude Code**
+Six interactive developer VMs (`dev-worker-1..4`, and `dev-worker-7/8` since 2026-12-27) that run **Claude Code**
 and **Codex** inside tmux, with the homelab claude-worker feature set ported to ailab's idiom: a
-tofu module creates the VMs, the `dev_worker` Ansible role configures them. There were six until
-vmids 4206 (2026-09-21) and 4203 (2026-09-23) were retired and the survivors re-slotted, so slot ≠
-vmid: dw3 is vmid 4204 and dw4 is vmid 4205 (`plans/2026-09-21-retire-dev-workers-3-6-plan.md`).
+tofu module creates the VMs, the `dev_worker` Ansible role configures them. The first six were
+`dev-worker-1..6`; vmids 4206 (2026-09-21) and 4203 (2026-09-23) were retired and the survivors re-slotted,
+so slot ≠ vmid: dw3 is vmid 4204 and dw4 is vmid 4205 (`plans/2026-09-21-retire-dev-workers-3-6-plan.md`).
+Slots 5 and 6 stay retired, so the two added on 2026-12-27 are slots 7 and 8 (vmids 4207, 4208).
 
 - tofu: `kubernetes/infra/dev-workers/`
 - role: `ansible/roles/dev_worker/` · playbook: `ansible/dev-workers.yml`
-- inventory group: `dev_workers` (`.8`–`.11`) · secrets: `ansible/secrets/dev-worker.sops.yaml`
+- inventory group: `dev_workers` (`.8`–`.11`, `.45`/`.46`) · secrets: `ansible/secrets/dev-worker.sops.yaml`
+- **Until dev-worker-7/8 exist and their ceremonies are done** (VM, AppRole secret-id, Gitea bot account,
+  Access AUD), a play against the whole group cannot reach or configure them. Leave them out:
+  `cd ansible && SOPS_AGE_KEY_FILE=../kubernetes/infra/_out/age.agekey ansible-playbook dev-workers.yml --limit 'dev_workers:!dev-worker-7:!dev-worker-8'`
+  (`just dev-workers` takes no `--limit`). Drop each host from the limit once its ceremony is done.
 
 **The base spec is shared** — cores + ceiling + floor are module-wide scalars in
 `kubernetes/infra/dev-workers/variables.tf` (`dev_worker_cores`, `dev_worker_memory_mib`,
@@ -23,6 +28,8 @@ per-worker overrides: `memory_floating_mib` (12 GiB floor on dw3 and 16 GiB on d
 | dev-worker-2 | ai-node2 | 4202 | 192.168.0.9  | 8 vCPU / 16 GiB (**8**–16 balloon, node2 floor) / 60+**225** GiB |
 | dev-worker-3 | ai-node1 | 4204 | 192.168.0.10 | 8 vCPU / 16 GiB (**12**–16 balloon, node1 floor) / 60+128 GiB |
 | dev-worker-4 | ai-node2 | 4205 | 192.168.0.11 | 8 vCPU / 16 GiB (**6**–16 balloon, node2 floor) / 60+128 GiB |
+| dev-worker-7 | ai-node1 | 4207 | 192.168.0.45 | 8 vCPU / 16 GiB (4–16 balloon, the uniform floor: ai-node1 has no room for more) / 60+128 GiB (2026-12-27; slots 5/6 stay retired) |
+| dev-worker-8 | ai-node2 | 4208 | 192.168.0.46 | 8 vCPU / 16 GiB (**8**–16 balloon) / 60+128 GiB (2026-12-27; after ci-runner-10's retirement) |
 
 **Slot ≠ vmid since 2026-09-23.** **dev-worker-6** (ai-node3, 4206, 192.168.0.13) was **retired
 2026-09-21** and **slot 3's original VM** (ai-node3, 4203) on **2026-09-23**, both to fund the second
@@ -53,6 +60,36 @@ rollbacks live there). No dev-worker runs on ai-node3 any more.
 > at boot again AND started); `start` alone would leave the unit disabled after the next reboot.
 > `systemctl mask` is not available for these units (they live in `/etc/systemd/system`);
 > `disable --now` plus the disabled daily converge is the quiesce.
+
+## The operator VM (`operator-1`)
+
+The VM the operator session runs on instead of the owner's workstation (2026-12-27, owner decision):
+`operator-1`, vmid 4210 on ai-node2, `192.168.0.13` (user `c4`). The same tofu module and base image
+as the dev workers (`role = "operator"` in `dev_worker_nodes`, tag `operator`), but **not a dev-worker
+slot**:
+
+- `scripts/check-slot-enumerations.py` counts only `dev-worker-N` keys, so it is outside the slot
+  lists (OpenBao dev-worker roles, platform access, helmtest, per-slot Gitea logins).
+- Inventory group `operators`, not `dev_workers`. The `dev_worker` role refuses any hostname that is
+  not `dev-worker-N`, and none of the fleet features belong on this VM: no shared LAN web-terminal
+  password, no public `dwN.chifor.me` tunnel, no platform observer, no helmtest namespace, no
+  dev-worker OpenBao policy. SSH only, with keys.
+- Its guest configuration (agents, Docker for small tool containers, kubectl/talosctl/tofu/sops, the
+  OpenBao agent with its own identity) is a separate change; until it lands nothing converges it.
+- Sizing: 6 vCPU with a CPU weight of 400, 16 GiB ceiling with a 12 GiB floor, 60+128 GiB. On
+  2026-12-27 no VM on ai-node2 set `cpuunits`, so each ran at the cgroup-v2 default of 100, a quarter of
+  operator-1's weight. On cgroup v2, PVE writes `cpuunits` straight into the VM's `cpu.weight` (unset = 100;
+  the 1024 default is cgroup v1's): `cat /sys/fs/cgroup/qemu.slice/<vmid>.scope/cpu.weight` on the host shows it. Check `qm config <vmid> | grep cpuunits` on the neighbours before changing it.
+  On a host at the 80% balloon target the floor is what the VM really gets.
+- `scripts/oom-protect-guests.sh` does not list vmid 4210, on purpose: it keeps the default score, so
+  a host OOM takes a runner or a dev worker before it.
+- Before the apply, while cloudlab's VM 6109 (the retired `cloud-ci-9`) still exists: `qm status 6109` on
+  cloud2 says stopped, and nothing answers ARP for `.13` (`ping -c2 192.168.0.13; ip neigh show 192.168.0.13`
+  from a LAN host shows no MAC). 6109's stopped config still carries `.13` until its destroy.
+- Apply it alone: `tofu -chdir=kubernetes/infra/dev-workers apply -target='proxmox_virtual_environment_vm.dev_worker["operator-1"]'`,
+  never from the owner's workstation (its RAM is faulty). The module's only other resource is the shared
+  cloud image (`download_file`), which the VM depends on, so the target covers everything this VM needs.
+  Then a plan of the whole module must show no change.
 
 ## Pre-flight gate (clear BEFORE `tofu apply`)
 

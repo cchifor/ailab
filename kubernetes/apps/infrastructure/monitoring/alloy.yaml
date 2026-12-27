@@ -63,6 +63,15 @@ spec:
               source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_name"]
               target_label  = "app"
             }
+            // Strive names every process with the pod label strive.io/service (airlock, mcp-worker, ...),
+            // workers and jobs included, which carry no app.kubernetes.io/name. As a stream label it lets a
+            // person or a dashboard ask for one service's lines without parsing every line of the namespace.
+            // An empty value sets no label, so other namespaces' streams are unchanged.
+            rule {
+              source_labels = ["__meta_kubernetes_pod_label_strive_io_service"]
+              regex         = "(.+)"
+              target_label  = "service"
+            }
             // map each container to its on-node log file: /var/log/pods/<ns>_<pod>_<uid>/<container>/*.log
             rule {
               source_labels = ["__meta_kubernetes_pod_uid", "__meta_kubernetes_pod_container_name"]
@@ -86,6 +95,26 @@ spec:
             stage.drop {
               expression          = "remotecfg.+noop client"
               drop_counter_reason = "alloy_remotecfg_noop"
+            }
+            // Strive's services write one JSON object per line with a closed "level" (platform spec
+            // platform-logging). Four values, so at most four streams per container. Only these two
+            // namespaces: other workloads' lines are not ours to interpret. A line without the field, or
+            // with another value, gets no label. NEVER add request_id, tenant_id, code or logger here:
+            // each is unbounded and would make one stream per value.
+            // The field is read as JSON, so the line's spacing does not matter and a "level" inside
+            // another value is not taken; the second stage lets only the four words through.
+            stage.match {
+              selector = "{namespace=~\"strive-ailab|strive-gatekeeper\"}"
+              stage.json {
+                expressions = { line_level = "level" }
+              }
+              stage.regex {
+                source     = "line_level"
+                expression = "^(?P<level>error|warning|info|debug)$"
+              }
+              stage.labels {
+                values = { level = "" }
+              }
             }
             forward_to = [loki.write.default.receiver]
           }

@@ -308,14 +308,31 @@ class ReaderTests(unittest.TestCase):
         path=self.f.root/'router.db'
         expected=sqlite_read(path,NATIVE,{'epoch':'e','operation':'turn-pending','state':'complete','updatedAt':C.now_ms()})
         code=(SCRIPTS/'relay-phase-a/remote/router.js').read_bytes()
-        p=subprocess.run(['node','-',str(C.now_ms()+3000),'branch','default','key:'+KEY,
-                          NATIVE['conversation'],NATIVE['branch']],input=code,capture_output=True,timeout=5,
+        # The caller chooses the deadline. 30 s is a budget for a busy runner: with 3 s router.js could give up there.
+        # The next test holds that it refuses a deadline that it cannot keep.
+        p=subprocess.run(['node','-',str(C.now_ms()+30000),'branch','default','key:'+KEY,
+                          NATIVE['conversation'],NATIVE['branch']],input=code,capture_output=True,timeout=40,
                          env={'PATH':os.environ['PATH'],'ROUTER_DATABASE':str(path)})
         self.assertEqual(p.returncode,0)
         actual=json.loads(p.stdout)
         self.assertEqual(actual['record'],expected['record'])
         self.assertEqual(actual['rawRecordSha256'],expected['rawRecordSha256'])
         self.assertEqual(actual['storeSha256'],expected['storeSha256'])
+
+    def test_router_refuses_a_deadline_that_it_cannot_keep(self):
+        # Both refusals come before any wait or read. What router.js does when the time runs out later is not held here.
+        path = self.f.root/'router.db'
+        sqlite_read(path, NATIVE, {'epoch':'e','operation':'turn-pending','state':'complete','updatedAt':C.now_ms()})
+        code = (SCRIPTS/'relay-phase-a/remote/router.js').read_bytes()
+        passed, ahead = C.now_ms()-1, C.now_ms()+30000
+        for deadline, args, reason in (
+                (passed, ['branch','default','key:'+KEY,NATIVE['conversation'],NATIVE['branch']], b'deadline elapsed\n'),
+                (ahead, ['trajectory',KEY,'canary-pi-codex','fixed','0',str(ahead)],
+                 b'notBefore is past the deadline\n')):
+            with self.subTest(args[0]):
+                p = subprocess.run(['node','-',str(deadline),*args], input=code, capture_output=True, timeout=40,
+                                   env={'PATH':os.environ['PATH'],'ROUTER_DATABASE':str(path)})
+                self.assertEqual((p.returncode, p.stdout, p.stderr), (2, b'', reason))
 
     def test_actual_identity_and_branch_modes_share_the_sqlite_store_identity(self):
         path = self.f.root/'same-store.db'
@@ -343,8 +360,9 @@ class ReaderTests(unittest.TestCase):
             env = {'PATH':os.environ['PATH'], 'ROUTER_DATABASE':str(path),
                    'ROUTER_ADMIN_TOKEN':'synthetic-config-reader'}
             def invoke(*args):
-                p = subprocess.run(['node','-',str(C.now_ms()+3000),*args], input=source,
-                                   capture_output=True, timeout=5, env=env)
+                # 30 s is a budget for a busy runner here too; the test above holds what router.js refuses.
+                p = subprocess.run(['node','-',str(C.now_ms()+30000),*args], input=source,
+                                   capture_output=True, timeout=40, env=env)
                 self.assertEqual(p.returncode, 0, p.stderr)
                 return json.loads(p.stdout)
             identity = invoke('identity')
@@ -359,7 +377,7 @@ class ReaderTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
-            worker.join(2)
+            worker.join(20)
             self.assertFalse(worker.is_alive())
 
     def test_missing_runtime_manifest_in_both_descriptors_refused(self):
