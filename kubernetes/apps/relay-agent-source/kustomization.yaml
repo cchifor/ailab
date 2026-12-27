@@ -1,0 +1,18 @@
+# The verified source of the Relay agent VM applier (source.yaml) and the key it verifies with.
+#
+# forge.asc IS THE PUBLIC HALF of the key that signs the forge's merges (docs/runbooks/gitea-merge-signing.md). It is no
+# secret: Flux takes it from a Secret and from nothing else. It comes by the pull request relay-agent/forge-key, never by hand, and
+# the guards admit exactly these bytes. Until that is merged it is no key at all, and nothing is verified and nothing applied.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: flux-system
+resources:
+  - source.yaml
+secretGenerator:
+  - name: relay-agent-forge-key
+    files:
+      - forge.asc
+    options:
+      disableNameSuffixHash: true
+      labels:
+        app.kubernetes.io/part-of: relay-agent-source

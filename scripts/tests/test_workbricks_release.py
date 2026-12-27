@@ -173,7 +173,8 @@ class TrustRootsTest(unittest.TestCase):
             source = spec["sourceRef"]
             key = f"{source['kind']}/{source.get('namespace', namespace)}/{source['name']}"
             trusted.add(key)
-            if key == "GitRepository/flux-system/flux-system":  # ailab itself, through its GitHub mirror
+            # ailab itself, through its GitHub mirror; the second one takes main only with the forge's signature
+            if key in ("GitRepository/flux-system/flux-system", "GitRepository/flux-system/relay-agent-verified"):
                 continue
             found.setdefault(key, set()).add(name)
         listed = r4_sources()
@@ -189,6 +190,7 @@ class TrustRootsTest(unittest.TestCase):
         gitea = "ssh://git@gitea-ssh.gitea.svc.cluster.local:2222/cchifor"
         self.assertEqual({key: urls.get(key) for key in trusted}, {
             "GitRepository/flux-system/flux-system": "https://github.com/cchifor/ailab.git",
+            "GitRepository/flux-system/relay-agent-verified": "https://github.com/cchifor/ailab.git",
             "GitRepository/flux-system/trueswarm-admin": f"{gitea}/trueswarm-admin.git",
             "GitRepository/flux-system/cloudlab": f"{gitea}/cloudlab.git",
             "GitRepository/flux-system/muse-stream": f"{gitea}/muse-stream.git",

@@ -51,8 +51,11 @@ jobs:
     # `self-hosted-hv`, and nothing answers `ubuntu-latest` (a job asking for it queues forever
     # rather than failing). Fall back to the real pool label if RUNNER_LABEL is ever unset.
     runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
-    # Includes separate cold-image pulls and the containerized backup suite.
-    timeout-minutes: 25
+    # Includes separate cold-image pulls and the containerized backup suite. As in script-tests.yaml, a number to stay
+    # under and no guard: act_runner 0.6.1 ends a job only at its own runner.timeout. On 2026-12-26 ten green runs took
+    # 19 min 44 s to 26 min 35 s, four of them more than the 25 that stood here. A newer runner holds jobs to this number
+    # (release notes of 6.1.0) and would have ended those four red.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
 
@@ -284,6 +287,15 @@ jobs:
           set -euo pipefail
           bash scripts/tests/test-relay-router-provision.sh
           bash scripts/tests/test-relay-router-connection-render.sh
+
+      # The Relay agent VM applier (docs/runbooks/relay-agent-applier.md): its OpenBao provision script under the Job's image
+      # against a real `bao server -dev-tls`, without a network (ADR 0052, condition 10). It generates the state passphrases,
+      # which nothing can replace: made once, never made anew; each login judged by the server; drift; the teardown.
+      - name: Relay agent applier OpenBao provision under its Job image
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/tests/test-openbao-relay-agent-iac-provision.sh
 
       # Relay release image signing (docs/runbooks/relay-image-signing.md): its OpenBao provision script
       # under the Job's image against a real `bao server -dev`: the transit-mount guard, an exportable

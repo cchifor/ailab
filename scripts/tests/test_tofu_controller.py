@@ -66,7 +66,7 @@ API = {"ConfigMap": "v1", "Namespace": "v1", "ServiceAccount": "v1", "Job": "bat
        "Terraform": "infra.contrib.fluxcd.io/v1alpha2"}
 #: The Job that holds the breakglass token: its spec, and its script with MAY_GENERATE taken out. Compared with nothing that
 #: could change along with it. After a reviewed change the failing test prints the new value.
-JOB_SHA256 = {"spec": "7cd136a15b5f0dede4f11e95139d7211069c8f847f22eed976eb590d88adec6c",
+JOB_SHA256 = {"spec": "3e803bc206e7d57229f7316b39e7a45a930596be52fdaf5713beb27b4ceec028",
               "script": "58ba8861a63dc39c1d714cd0dd3a95d6ef0939a2984b5bc18a1245f89332e99c"}
 UNIT = "interval retryInterval timeout sourceRef path prune wait suspend"
 #: EVERYTHING FLUX APPLIES HERE: file -> its objects in order -> the fields each has under `spec` (or, without a spec,

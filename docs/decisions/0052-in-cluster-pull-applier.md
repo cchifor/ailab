@@ -53,10 +53,18 @@ Job, not another operator: the modules, the encrypted states and the approval co
   both units and compares them with what the tests read.
 - **Outside them** the test parses every YAML and JSON file of the repository, whatever its name or directory. None may name
   the applier, give a right to a group that its accounts are in, or open the network for its pods.
+- **The second applier is the Relay agent's** (`docs/runbooks/relay-agent-applier.md`), reviewed in a change of its own, with
+  controllers, namespaces and workspaces of its own. Its files are listed in the test (`SECOND`). They may name the software
+  and the kind of its objects, and none may name this applier's namespaces, accounts, workspace, units or directories.
 - **Only the parent unit applies `clusters/ai`.** A second Flux unit over that directory could patch both units after every
   check of their files, for example unsuspend them. So no other unit and no kustomization may reach that directory or the
-  two units, by whatever path, and nothing else may define the parent unit or its source, or a second source of this
-  repository. The parent itself is pinned: its path, its source and the branch `main`.
+  two units by a path that is written in a file here, and nothing else may define the parent unit or its source, or a
+  second source of this repository, however its address is written. The parent itself is pinned: its path, its source and
+  the branch `main`.
+- **Every Flux unit is a file of `clusters/ai`,** where `test_manifest_paths.py` lists the reviewed sources. A unit
+  elsewhere could apply another repository past that list. And no kustomization changes the kind, the API version or the
+  name of an object by a patch, or aims a patch or a replacement at a Flux object: either could turn a harmless object into
+  a unit after every check of the files.
 - **The tests are a tripwire, not the control.** They run from the pull request's own copy, and they see only what the
   files here say ("What the tests cannot see", below). **The controls before any unsuspend are conditions 6 and 7 below:**
   the reviewers' policy, which makes the owner approve these paths, and the admission rule on Terraform objects. Neither is
@@ -115,8 +123,8 @@ Job, not another operator: the modules, the encrypted states and the approval co
    name. The cluster fetches nothing of the applier from the internet.
 6. **Default-deny network.** The controller reaches the API server, the source-controller, its runners and DNS. The
    runner reaches the API server and DNS: no internet, no Proxmox, no OpenBao.
-7. **The control planes stay out.** The repository holds one Terraform object, and the test lists it by path. A
-   second one is a review decision. `kubernetes/infra` itself is never a workspace.
+7. **The control planes stay out.** These two units hold one Terraform object, and the test lists it by path. Any
+   other is a review decision: the Relay agent's three are listed by `scripts/tests/test_relay_agent_iac_manifests.py`. `kubernetes/infra` itself is never a workspace.
 
 ## The proof
 
@@ -160,7 +168,10 @@ account gets in one of these ways serves module code only, and that is what `mai
 - **An object that reaches the applier without naming it.** The test knows two: a binding to `system:serviceaccounts` or
   `system:authenticated`, and a cluster-wide Cilium policy that is not bound to other namespaces. It does not know a selector
   on namespaces, a wildcard in a name, or a webhook or Kyverno policy that matches more than it names. One example is a
-  Kyverno ClusterPolicy that mutates every Flux Kustomization in `flux-system`, and so unsuspends these two.
+  Kyverno ClusterPolicy that mutates every Flux Kustomization in `flux-system`, and so unsuspends these two. Another is a
+  Job in `flux-system` that runs with the account of kustomize-controller and sets `suspend: false` on every Kustomization
+  it finds: it names no unit. (Such a Job is refused from the day the Flux unit `relay-agent-guards` runs, by its rule
+  `relay-agent-guard-accounts`, and before that by `scripts/tests/test_relay_agent_guards.py`.)
 - **A digest that was swapped.** The test sees that the chart and the images are pinned by digest, not that the digest is the
   reviewed one. Condition 9 covers that.
 - **What an account can do already.** Whoever holds `cluster-admin` needs no file at all (condition 7).
@@ -204,9 +215,18 @@ This change installs none. Each of these is a condition for one. Conditions 6, 7
      "kubernetes/infra/tofu-controller-proof/", "scripts/tests/test_tofu_controller.py"
      ```
 
-   - Left out on purpose: the shared CI workflows, which would put the owner into everybody's pull requests. **Open, for
-     the owner:** `kubernetes/apps/clusters/ai/flux-system/`. A change there can alter what Flux applies here, but the entry
-     would gate every change of Flux's own sync, for the whole estate. Recommended, because those files change rarely.
+   - **Who approves:** the owner, for one act at a time and after seeing its difference. The operator may do it instead where the row
+     of the act says "delegable to the operator by the owner's recorded word" (that word is of 2026-12-26;
+     `docs/runbooks/relay-agent-automation.md`, "Human acts"). They then write "approved by the operator, delegated by the owner" and
+     the time as a comment into the pull request, never as the owner's approval. The operator merges with
+     `scripts/gitea-owner-merge.sh`. A delegated act is weaker than two people behind one act: no check can tell such a merge from one
+     without an approval. What remains is the comment, and that both reviewers approved exactly that commit.
+   - **What the list for the Relay agent's applier has beyond that** (decided on 2026-12-26): the whole directory
+     `kubernetes/apps/clusters/ai/`, `flux-system/` with it, because a change there can alter what Flux applies here. The price:
+     from the owner's act on, every new or changed unit of any application needs the owner too. Since November that was about one
+     merge in forty.
+   - Left out on purpose: the shared CI workflows, which would put the owner into everybody's pull requests. The exceptions are
+     the three whose checks the merge rule of `main` waits for: `manifests.yaml`, `rules-lint.yaml` and `script-tests.yaml`.
 7. **Only Flux may write what decides an apply. NOT met yet:** no such rule exists. It holds whoever merges, so it comes
    before the proof is unsuspended. A ValidatingAdmissionPolicy on `terraforms` in the workspace namespace: only
    `system:serviceaccount:flux-system:kustomize-controller` may create one or change its `approvePlan`, `path`, `sourceRef`
@@ -218,13 +238,23 @@ This change installs none. Each of these is a condition for one. Conditions 6, 7
    ADR 0051 must also hold which workloads, ServiceAccounts and images may run there, and refuse foreign RoleBindings,
    ExternalSecrets, NetworkPolicies and `exec`: a manifest anywhere in Flux can start a pod there and read the Secret
    without touching a path that needs the owner.
-8. **The source is verified.** The pin and the approval come through `main` of the public mirror, which nothing
+   **The Relay agent's applier has both** in its own namespaces (`kubernetes/apps/relay-agent-guards`,
+   `docs/runbooks/relay-agent-applier.md`, "The guards"): a namespace that holds a Proxmox token has admission guards
+   after ADR 0051's pattern, which also hold who writes a Terraform object and its `approvePlan`, applied by a unit of
+   their own before the first credential exists there. The namespace of this proof has neither, and stays under "NOT met".
+8. **The source is verified. NOT met yet.** The pin and the approval come through `main` of the public mirror, which nothing
    authenticates: whoever can write there can approve, past the forge and its tests. Two sources
    have to be covered: the workspace's own, which carries the module, and `flux-system`, through which the pin and the
    approval arrive. For the first: `spec.verify` on its GitRepository, or a read-only source from Gitea. For the second,
    one of two, and **the owner chooses when the first credential comes**: `flux-system` itself verifies commit signatures
    (merges signed by Gitea; a change for the whole cluster), or the Terraform object and its pin move into a unit of
    their own whose source is verified.
+   **The Relay agent's applier has the second, built and not switched on**: Gitea signs approved merges, and all its units read
+   a GitRepository of their own that verifies `HEAD` with that one key (`docs/runbooks/relay-agent-applier.md`, "Condition 8:
+   the two sources"). For its workspaces the condition is met when row 8 there names
+   a commit that the cluster has verified, and the pinned key; a test refuses the first credentialed workspace before that,
+   and refuses the row without both. The owner's choice is the merge of `relay-agent/forge-key`. The workspace of this proof
+   holds no credential, reads no verified source, and stays under "NOT met".
 9. **The upstream artifacts are verified** (runbook, step 2).
    - **The two images:** cosign verifies the pinned digests against the identity that releases them. Read, not verified,
      on 2026-12-26: ghcr.io has a signature for both, whose certificate names

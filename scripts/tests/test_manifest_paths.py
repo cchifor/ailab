@@ -120,6 +120,16 @@ EXPECTED_LOCAL_PATHS = frozenset(
         "./kubernetes/apps/relay-router-connection/credentials",
         # (2026-11-16 the Relay candidate journal overlay ./kubernetes/apps/relay-candidate-journal was
         # added here; RETIRED 2026-11-22 with its Flux Kustomization, ailab #1753 comment 136889.)
+        # 2026-12-25 — the Relay agent VM provider's in-cluster applier (relay issue 1051): one instance of the
+        # ADR 0052 controller per credential namespace with its credential delivery, the two workspace units, the
+        # image-build, probe, gate and notice Jobs, the host-release signer with its read-only report, and the collector of
+        # the site's pairing requests
+        # (docs/runbooks/relay-agent-automation.md). All ship suspended. Added deliberately. The teardown overlays
+        # ./kubernetes/apps/relay-agent-iac/teardown/{sdn,vm} are in TEARDOWN_LOCAL_PATHS below: one takes the place of the
+        # unit's own path when a teardown names it.
+        "./kubernetes/apps/relay-agent-guards",  # who may run and write what in the namespaces of the five below
+        "./kubernetes/apps/relay-agent-iac",
+        "./kubernetes/apps/relay-agent-source",  # the verified source of the six above and of the guards
         "./kubernetes/apps/platform-bootstrap",
         "./kubernetes/apps/muse-stream-bootstrap",
         "./kubernetes/apps/cloudlab-bootstrap",
@@ -357,9 +367,10 @@ class DiscoverPathsAgainstRealRepo(unittest.TestCase):
         sources = mp.declared_git_repositories()
         self.assertEqual(
             set(sources),
-            {("flux-system", "flux-system"), ("flux-system", "platform"), ("flux-system", "muse-stream"), ("flux-system", "trueswarm-admin"), ("flux-system", "cloudlab"), ("flux-system", "envoy-gateway"), ("flux-system", "workbricks-c1")},
+            {("flux-system", "flux-system"), ("flux-system", "relay-agent-verified"), ("flux-system", "platform"), ("flux-system", "muse-stream"), ("flux-system", "trueswarm-admin"), ("flux-system", "cloudlab"), ("flux-system", "envoy-gateway"), ("flux-system", "workbricks-c1")},
         )
         self.assertTrue(mp.is_this_repo(sources[("flux-system", "flux-system")]))
+        self.assertEqual(sources[("flux-system", "relay-agent-verified")], sources[("flux-system", "flux-system")])
         self.assertFalse(mp.is_this_repo(sources[("flux-system", "platform")]))
         self.assertFalse(mp.is_this_repo(sources[("flux-system", "muse-stream")]))
         self.assertFalse(mp.is_this_repo(sources[("flux-system", "trueswarm-admin")]))

@@ -55,6 +55,14 @@ state_encryption:
   # test-opened (docs/runbooks/owner-escrow.md). While it is true no plan can be approved.
   may_generate: true
 
+bootstrap_login:
+  # Until when the two OpenBao logins of the bootstrap exist (docs/runbooks/relay-agent-bootstrap.md, "The two logins"):
+  # `closed`, or a time in UTC in quotes, "2026-12-27T02:00:00Z", at most twelve hours away when the provision Job of
+  # kubernetes/apps/relay-agent-iac runs. The Job makes them then, and takes them away at its next run after that time, or at
+  # once when this says `closed` again. A time that is past never opens them, whoever starts the Job. A time that was refused
+  # as too far away opens them at a later run: set this back to `closed`.
+  open_until: closed
+
 image:
   # The Ubuntu 24.04 LTS server cloud image, at a DATED release URL (the dated directory never changes).
   # SOURCE, read on 2026-12-25: https://cloud-images.ubuntu.com/releases/noble/release-20261213/ , the newest dated
