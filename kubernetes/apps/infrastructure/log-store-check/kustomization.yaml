@@ -1,0 +1,21 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# log-store-check: verifies the log store's policy and renews the attestation the platform's failure reader mounts.
+# Reconciled by the DEDICATED clusters/ai/log-store-check.yaml (wait:false, no decryption: nothing here is a secret).
+# The policy it verifies is monitoring/loki-networkpolicy.yaml.
+resources:
+  - namespace.yaml
+  - rbac.yaml # read the policies in monitoring and the cluster-wide ones, read the loki-0 pod
+  - attestation.yaml # strive-ailab/failure-source (created empty) and the right to patch it, by name
+  - networkpolicy.yaml # default-deny; Loki, DNS and the API server out, Prometheus in
+  - deployment.yaml
+  - servicemonitor.yaml
+  - log-store-check-rules.yaml # + .test.yaml fixture, run by scripts/rules-lint.sh
+
+configMapGenerator:
+  # Hash-named: editing either file rolls the pod.
+  - name: log-store-check-app
+    namespace: log-store-check
+    files:
+      - check.py
+      - expected-policy.json # the reviewed copy of monitoring/loki-networkpolicy.yaml's spec (held equal by a test)

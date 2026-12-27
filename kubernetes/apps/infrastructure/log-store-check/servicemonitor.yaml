@@ -1,0 +1,23 @@
+# Scrape check.py's /metrics (log_store_check_*). Same shape as ci-rerun-watchdog/servicemonitor.yaml: the
+# `release` label is what the operator selects on, and networkpolicy.yaml admits the Prometheus pod to :8129.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: log-store-check
+  namespace: log-store-check
+  labels:
+    release: kube-prometheus-stack
+spec:
+  namespaceSelector:
+    matchNames: [log-store-check]
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: log-store-check
+  endpoints:
+    - port: http
+      path: /metrics
+      scheme: http
+      interval: 60s
+      relabelings:
+        - targetLabel: job # a pin, not a rename: the alert rules select on it
+          replacement: log-store-check

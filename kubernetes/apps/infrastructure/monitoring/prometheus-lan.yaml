@@ -23,8 +23,7 @@
 # and repoint this Service's selector — the platform side only knows a URL
 # (repo var LOAD_PROM_RW_URL).
 #
-# The monitoring namespace runs no NetworkPolicies (nothing to conform to
-# here); source-IP scoping to the runner subnet would need
+# Source-IP scoping to the runner subnet would need
 # externalTrafficPolicy: Local + a Cilium policy and is deferred until
 # something untrusted joins the LAN.
 #

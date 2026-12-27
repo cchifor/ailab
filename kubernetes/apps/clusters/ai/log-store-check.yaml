@@ -1,0 +1,24 @@
+# log-store-check (infrastructure/log-store-check): is the reviewed policy of the log store in force, and the attestation
+# of it for the platform's failure reader. DEDICATED Kustomization, wait:false, no decryption.
+#
+# dependsOn infrastructure: it brings the policy the check verifies (monitoring/loki-networkpolicy.yaml) and has
+# wait: true, so the policy of a revision is applied before the check of that revision starts.
+# NOT on `platform`, although one Role and the ConfigMap land in strive-ailab, which `platform` creates: until that
+# namespace exists the apply fails and is retried every retryInterval. Nothing else waits for this tree.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: log-store-check
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: infrastructure # the policy
+  interval: 10m
+  retryInterval: 1m
+  timeout: 5m
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  path: ./kubernetes/apps/infrastructure/log-store-check
+  prune: true
+  wait: false

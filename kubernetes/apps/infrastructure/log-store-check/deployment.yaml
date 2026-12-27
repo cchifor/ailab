@@ -1,0 +1,91 @@
+# log-store-check: every 5 minutes, is the reviewed policy of the log store in force? If so, renew the
+# attestation (attestation.yaml). What each step does and why is in check.py; the runbook is docs/runbooks/log-store.md.
+#
+# Stock python:3.15-slim and the standard library, like ci-rerun-watchdog: no image of our own. check.py and
+# the reviewed copy of the policy come in through a hash-named ConfigMap, so an edit of either rolls the pod.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: log-store-check
+  namespace: log-store-check
+  labels:
+    app.kubernetes.io/name: log-store-check
+    app.kubernetes.io/part-of: log-store-check
+spec:
+  replicas: 1 # one writer of the attestation; a missed round costs 5 of its 30 minutes
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: log-store-check
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: log-store-check
+        app.kubernetes.io/part-of: log-store-check
+    spec:
+      serviceAccountName: log-store-check # part of the match in loki-networkpolicy.yaml
+      automountServiceAccountToken: true # what the token may do is rbac.yaml and attestation.yaml
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: log-store-check
+          image: mirror.gcr.io/library/python:3.15-slim
+          command: ["python3", "-u", "/app/check.py"]
+          env:
+            - { name: LOKI_URL, value: "http://loki.monitoring.svc.cluster.local:3100" }
+            - { name: LOKI_GRPC, value: "loki.monitoring.svc.cluster.local:9095" }
+            - { name: INTERVAL_SECONDS, value: "300" }
+            # The collector reads the log file, batches and pushes: seconds in practice. Loki restarts take 1-2 min.
+            - { name: COLLECTOR_WAIT_SECONDS, value: "120" }
+            - { name: ATTESTATION_NAMESPACE, value: "strive-ailab" }
+            - { name: ATTESTATION_CONFIGMAP, value: "failure-source" }
+            - { name: PORT, value: "8129" }
+            - { name: PYTHONDONTWRITEBYTECODE, value: "1" } # rootfs is read-only
+            - name: POD_NAME
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - name: POD_NAMESPACE
+              valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
+          ports:
+            - { name: http, containerPort: 8129, protocol: TCP }
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8129 }
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          # /healthz turns 503 when no round has ended for 15 minutes, passed or failed: a stuck loop is restarted,
+          # a failing check is not (its alert says which step).
+          livenessProbe:
+            httpGet: { path: /healthz, port: 8129 }
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            failureThreshold: 5
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { memory: 128Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: app, mountPath: /app, readOnly: true }
+      volumes:
+        - name: app
+          configMap: { name: log-store-check-app }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: log-store-check
+  namespace: log-store-check
+  labels:
+    app.kubernetes.io/name: log-store-check # servicemonitor.yaml selects on this
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: log-store-check
+  ports:
+    - { name: http, port: 8129, targetPort: 8129, protocol: TCP }
