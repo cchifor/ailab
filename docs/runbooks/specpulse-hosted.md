@@ -2764,13 +2764,14 @@ specpulse: the process did not end within 20 s and was cut after the server had 
 **All but the newest two are deleted**, by the owner's decision of 2026-12-26. That replaces the earlier decision that the
 older ones stay, which an entry above still states. It is for `/data` alone: the restore points under `/control` stay. A
 one-shot Job, `prune-r1`, did it beside the running site, after it had proven that both of those open. The pull request that
-took the Job out has its log, with the names and sizes of all, and the SHA-256 of the two before and after. It ended with,
-and removed:
+took the Job out has its log, with the names and sizes of all, and the SHA-256 of the two before and after. Its last line
+was:
 
 ```text
 PRUNE_OK kept=2 deleted=7 freed_bytes=20551213056
-removed: 7 restore points, 20551213056 bytes
 ```
+
+That is 7 restore points and 20551213056 bytes.
 
 The way back to a build before those two is gone, wherever an entry above needs one of the deleted restore points for it.
 `/data/.pre-roll-20261223-80bb608e` went too: it was `BASE` of `scripts/specpulse-clone/clone.py`, so a data refresh with
@@ -2788,8 +2789,11 @@ What the Job did not prove or prevent:
 **A copy whose name begins with `pre-model-accounts-` is never selected or touched, wherever it lives.** It was saved by
 itself and is never rotated.
 
-To do it again, take the Job and its tests (`kubernetes/apps/specpulse-hosted/prune/`) back from this commit, which has the
-guard for that copy, and from no earlier one:
+To do it again, take these back from this commit, which has the guard for that copy, and from no earlier one: the Job
+(`kubernetes/apps/specpulse-hosted/prune/`), the Flux file that applies it
+(`kubernetes/apps/clusters/ai/specpulse-hosted-prune.yaml`: without it Flux makes no Job), its tests
+(`scripts/tests/test_specpulse_hosted_prune.py`) and its entry in `scripts/tests/test_manifest_paths.py`. The Job then
+needs the names of that day's restore points, and a new number:
 
 ```text
 5dc4db5d0482fda15d26d0189656a99ce01554a4
