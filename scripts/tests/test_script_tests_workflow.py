@@ -119,9 +119,25 @@ class Names(unittest.TestCase):
         self.assertEqual(list((ROOT / "scripts/tests").glob("*/__init__.py")), [])
 
     def test_a_module_that_makes_files_in_the_checkout_runs_alone(self):
-        """Others list the checkout and walk through it: a file that goes away meanwhile fails them now and then."""
+        """Others list the checkout and walk through it: a file that goes away meanwhile fails them now and then.
+
+        One call is let through, in `scratch` of test_relay_agent_release_manifests, which comes with the infrastructure of the Relay
+        agent VMs. It makes its directory in the checkout only with RELAY_AGENT_KUSTOMIZE=docker, for a container that need not see this
+        machine's /tmp. manifests.yaml sets that and script-tests.yaml does not, so here the module makes nothing in the checkout.
+        Without the condition, or with a second place beside it, the module is no exception any more."""
         makes = re.compile(r"(?:TemporaryDirectory|NamedTemporaryFile|mkdtemp|mkstemp)\([^)]*\bdir=(?:str\()?(?:ROOT|REPO|HERE)\b")
-        found = {path.stem for path in (ROOT / "scripts/tests").glob("test_*.py") if makes.search(path.read_text(encoding="utf-8"))}
+        exception = "test_relay_agent_release_manifests"
+        condition = 'KUSTOMIZE = (["docker"] if os.environ.get("RELAY_AGENT_KUSTOMIZE") == "docker" else'
+        call = ("    return tempfile.TemporaryDirectory"  # in two parts, or the search finds this file
+                '(prefix=".relay-agent-render-", dir=ROOT if KUSTOMIZE == ["docker"] else None)')
+        self.assertNotIn("RELAY_AGENT_KUSTOMIZE", WORKFLOW.read_text(encoding="utf-8"), f"with it {exception} has to run alone")
+        found = set()
+        for path in (ROOT / "scripts/tests").glob("test_*.py"):
+            text = path.read_text(encoding="utf-8")
+            if path.stem == exception:
+                self.assertEqual(re.findall(r"(?m)^(?: *KUSTOMIZE = .*|.*\bdir=.*)$", text), [condition, call], f"{exception} is no exception")
+            elif makes.search(text):
+                found.add(path.stem)
         self.assertLessEqual(found, set(named("alone")))
         self.assertTrue(found, "the pattern finds none any more")
 
