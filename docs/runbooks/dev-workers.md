@@ -95,12 +95,24 @@ The module's state is on dev-worker-4, in `~/vm-apply-20261227/ailab/kubernetes/
 Copies taken before and after each 2026-12-27 apply are in `~/vm-apply-20261227/state-backup/`. The state was moved there,
 not copied. The workstation copy is renamed `terraform.tfstate.moved-to-dev-worker-4-20261227` (read-only, next to a
 `STATE-MOVED-TO-DEV-WORKER-4.txt` note), so a plan on the workstation starts from no state and would try to create
-every VM. `just dev-workers-plan` and `just dev-workers-apply` refuse to run in that case
-(`scripts/require-tofu-state.sh`). The same holds for `kubernetes/infra/runners` and cloudlab's
-`kubernetes/infra/ci-runners`, which have no such recipe in this repo. A second copy of the three states and
-`state-backup/` has been on operator-1 since 2026-12-27 13:18Z, in `~/tofu-state-20261227/` (same paths, sha256
-checked on both sides). It becomes their home after the operator session moves there. The 2026-12-27 runs used OpenTofu 1.12.2 in Docker on dev-worker-4, with bpg/proxmox 0.127.0 from the lock committed
-with dev-worker-7/8 (#2803).
+every VM. Never rename it back: it predates the 2026-12-27 applies, so a plan from it would create operator-1,
+dev-worker-7 and dev-worker-8 again. `just dev-workers-plan` and `just dev-workers-apply` refuse to run without a
+state they can confirm, or next to a `terraform.tfstate.moved-to-*` file (`scripts/require-tofu-state.sh`). The same
+holds for `kubernetes/infra/runners` and cloudlab's `kubernetes/infra/ci-runners`, which have no such recipe in
+this repo. The 2026-12-27 runs used OpenTofu 1.12.2 in Docker on dev-worker-4, from a wrapper that is not in this repo,
+with the connection variables on the command line and bpg/proxmox 0.127.0 from the lock committed with
+dev-worker-7/8 (#2803). The recipes therefore do not run there as they stand. The guard is for every other checkout.
+
+**Which copy counts.** A second copy of the three states and `state-backup/` has been on operator-1 since
+2026-12-27 13:18Z, in `~/tofu-state-20261227/` (same paths, sha256 checked on both sides). Until a dated handover:
+- dev-worker-4's copy is the only one to plan and apply from.
+- operator-1's copy is a backup. Re-sync it after every apply, and check that its serial and sha256 match.
+At the handover (after the operator session moves to operator-1), operator-1's copy becomes the one to use.
+dev-worker-4's copy is then renamed `terraform.tfstate.moved-to-operator-1-<date>`, as the workstation's was, and
+the handover is recorded here. An apply from the copy that does not count makes the two copies diverge, and a later
+apply from the stale one would create or destroy VMs again. Both copies live on VMs that this same state manages.
+An apply that replaces dev-worker-4 or operator-1 takes that VM's copy with it, so bring the other copy up to date
+first.
 
 A whole-module plan with `-refresh=false` shows these known lines. None of them changes a VM:
 
@@ -113,8 +125,8 @@ A whole-module plan with `-refresh=false` shows these known lines. None of them 
   create, where dev-worker-1..4, created by an older provider, carry `ailab` and `[]`.
 
 `dev-worker-3`'s live `cpuunits: 200` shows no diff: its entry leaves `cpu_units` null, and null leaves the weight
-to PVE. Until those lines are cleared, apply a new or changed VM
-by `-target`, from a saved plan checked to hold only that VM's change.
+to PVE. Until those lines are cleared, apply a new or changed VM by `-target`, from a saved plan checked to hold
+only that VM's change. Do not use `just dev-workers-apply` until then: it is a whole-module apply that plans again.
 
 ## Pre-flight gate (clear BEFORE `tofu apply`)
 

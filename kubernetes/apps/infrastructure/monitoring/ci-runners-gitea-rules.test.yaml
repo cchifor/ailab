@@ -343,6 +343,19 @@ tests:
         alertname: CIRunnerUnmonitored
         exp_alerts: []
 
+  # The cases above inject ci_runner:quarantined, so this one evaluates the REAL recording expression. It pins
+  # the list as empty: adding an entry fails here, and the fix is to list that entry's nodename and reason
+  # labels below, which also catches a typo in the label_replace pair.
+  - interval: 1m
+    name: the real quarantine list evaluates to its entries (none since cloud-ci-9 was retired)
+    input_series:
+      - series: 'ci_rerun_watchdog_runners_observed_timestamp_seconds{job="ci-rerun-watchdog", instance="10.244.0.10:8080"}'
+        values: 0+60x5
+    promql_expr_test:
+      - expr: ci_runner:quarantined
+        eval_time: 2m
+        exp_samples: []
+
   - interval: 1m
     name: the last runner going offline with work queued pages after 10m; a label nobody carries warns after 30m
     input_series:
