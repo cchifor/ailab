@@ -166,6 +166,16 @@ function deployment() {
     hubSource: a.RUN_SOURCE,
   };
 }
+// The Runner hashes the original report on a worker thread before its first
+// checkpoint, so the number of event loop turns until then is not fixed. Wait for
+// the checkpoint itself. The bound is real time: callers mock setTimeout.
+async function until(condition, message) {
+  const end = performance.now() + 10000;
+  while (!condition()) {
+    assert.ok(performance.now() < end, message);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
 
 test("exclusive store preserves original bytes and refuses reuse or partial directories", (t) => {
   const dir = fixture(t),
@@ -529,7 +539,7 @@ test("heartbeat rejection aborts actual Runner checkpoint and clears future rene
   });
   const host = createAutomation(o);
   const rejected = assert.rejects(host.run(), /preserve store/);
-  await new Promise((resolve) => setImmediate(resolve));
+  await until(() => collectorSignal, "Runner did not ask for its checkpoint");
   assert.equal(collectorSignal.aborted, false);
   t.mock.timers.tick(19999);
   assert.equal(renew.mock.callCount(), 0);
@@ -643,7 +653,7 @@ test("actual Runner pre-lease heartbeat is a no-op during pending checkpoint", a
       settled = true;
     },
   );
-  await new Promise((resolve) => setImmediate(resolve));
+  await until(() => checkpointSignal, "Runner did not ask for its checkpoint");
   t.mock.timers.tick(20000);
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(checkpointSignal.aborted, false);
