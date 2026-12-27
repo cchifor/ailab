@@ -16,6 +16,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import yaml
 
@@ -975,6 +976,30 @@ class Render(unittest.TestCase):
         rendered = self.render(**{"pve-ca.crt": pem})
         gates = [d for d in rendered if d["metadata"]["name"] == "relay-agent-gate-config"][0]["data"]
         self.assertEqual(gates["pve-ca.crt"], pem)
+
+    def test_the_protection_of_the_template_reaches_the_driver_as_a_word(self):
+        """It is a boolean in site.yaml. The driver takes none, because it reads a value that is no word as one that is not set."""
+        config = {"terraform": {"template": {"namespace": NAMESPACE, "name": "relay-agent-template"}}}
+
+        def driver_reads(document):
+            with mock.patch.object(job, "kubectl", return_value=(0, json.dumps(document).encode())):
+                return job.site_values(config, "protection")
+        for value, word in ((True, "true"), (False, "false")):
+            with self.subTest(value), scratch() as directory:
+                applier = pathlib.Path(directory) / "relay-agent-iac"
+                shutil.copytree(ROOT / "kubernetes/apps/relay-agent-iac", applier)
+                site = applier / "site/site-values.yaml"
+                text, count = re.subn(r"(?m)^  protection: .*$", f"  protection: {json.dumps(site_generator._text(value))}", site.read_text(encoding="utf-8"))
+                self.assertEqual(count, 1)
+                site.write_text(text, encoding="utf-8")
+                (template,) = [d for d in kustomized(pathlib.Path(directory), "relay-agent-iac/vm")
+                               if (d["kind"], d["metadata"]["name"]) == ("Terraform", "relay-agent-template")]
+                self.assertEqual(driver_reads(template), {"protection": word})
+        (row,) = [row for row in template["spec"]["vars"] if row["name"] == "protection"]
+        row["value"] = True
+        with self.assertRaises(job.Refusal) as refused:
+            driver_reads(template)
+        self.assertEqual(refused.exception.args[0], "site_unset")
 
     @staticmethod
     def cidrs(rendered):

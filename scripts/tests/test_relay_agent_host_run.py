@@ -1261,7 +1261,7 @@ class RemotePart(Base):
         """What the host runs locks its log, and /dev/full is one file for the whole machine: two copies of these tests at the same time
         would refuse each other. So `flock` is a stand-in here, and it leaves a mark (`the_stand_in_was_asked`)."""
         (self.dir / "bin").mkdir(exist_ok=True)
-        (self.dir / "bin/flock").write_text(f"#!/bin/sh\n: >'{self.dir}/asked'\n")
+        (self.dir / "bin/flock").write_text(f'#!/bin/sh\n: >"{self.dir}/asked"\n')
         (self.dir / "bin/flock").chmod(0o755)
         (self.dir / "asked").unlink(missing_ok=True)
         return self.start("/dev/full", PATH=f"{self.dir}/bin:{os.environ['PATH']}")

@@ -236,7 +236,11 @@ SECOND_VERIFIED = "kubernetes/apps/relay-agent-source/source.yaml"
 #: And where that commit is written into it, by a replacement.
 SECOND_PIN = ("kubernetes/apps/relay-agent-iac/source/kustomization.yaml",)
 #: This applier's own namespaces, accounts, workspace and directories, wherever they stand in a text ...
-OURS = re.compile(r"tofu-controller-proof|noop-proof|serviceaccounts?:tofu-controller\b|kubernetes/apps/tofu-controller")
+OURS = re.compile(
+    r"tofu-controller-proof|noop-proof|serviceaccounts?:tofu-controller\b|kubernetes/apps/tofu-controller"
+    # its first namespace inside a longer text: an option of a command, a comparison, a line of YAML or JSON, a name in DNS
+    r"|(?:-n|--namespace)[\s=,'\"]*tofu-controller(?![\w-])|(?i:namespace)['\"]?\s*(?:[=!]=|:)\s*['\"]?tofu-controller(?![\w-])"
+    r"|(?i:namespace)\s+in\s*\[[^]]*['\"]tofu-controller['\"]|\.tofu-controller\.svc")
 #: ... but for one list, which protects them: the rule over Flux units names the three that come before the verified source, so
 #: that only a commit changes one of them, and only to its own tree (kubernetes/apps/relay-agent-guards, `ours` and `verified`).
 PROTECTS = ("kubernetes/apps/relay-agent-guards/guards.yaml", "'relay-agent-source', 'tofu-controller', 'tofu-controller-proof']")
@@ -1765,6 +1769,20 @@ class OneDocument(unittest.TestCase):
             self.assertIn("names the applier", self.problems(text, where))
         self.assertEqual(raw_problems(SECOND[-1], b"get terraforms\n"), [])
         self.assertNotEqual(raw_problems(SECOND[-1], b"get terraforms -n tofu-controller-proof\n"), [])
+        for text in ("kubectl -n tofu-controller get secrets", "kubectl --namespace=tofu-controller get secrets", "kubectl --namespace 'tofu-controller' get a",
+                     "object.metadata.namespace == 'tofu-controller'", "request.namespace != 'tofu-controller'",
+                     "object.metadata.namespace in ['a', 'tofu-controller']", "metadata: { namespace: tofu-controller }", '{"targetNamespace": "tofu-controller"}',
+                     "http://tofu-controller.tofu-controller.svc:8080", "a.tofu-controller.svc.cluster.local"):
+            with self.subTest(text):
+                self.assertIn("names the applier", self.problems("a: %s" % json.dumps(text), name))
+                self.assertEqual(len(raw_problems(SECOND[-1], text.encode())), 1)
+        self.assertEqual(len(raw_problems(SECOND[-1], b'kubectl(["--namespace", "tofu-controller", "get", "secrets"])')), 1)
+        for text in ("kubectl -n relay-agent-vm-controller get deployment tofu-controller", "--namespace=tofu-controller-of-another", "namespace: relay-agent-vm",
+                     "object.metadata.namespace == 'relay-agent-vm-controller' && object.metadata.name == 'tofu-controller'",
+                     "object.metadata.namespace in ['a'] && object.metadata.name in ['tofu-controller']",
+                     "http://tofu-controller.relay-agent-vm-controller.svc"):
+            with self.subTest(text):
+                self.assertEqual((self.problems("a: %s" % json.dumps(text), name), raw_problems(SECOND[-1], text.encode())), ("", []))
 
     def test_a_file_that_may_name_it_holds_no_object(self):
         for name in NAME_IT:
