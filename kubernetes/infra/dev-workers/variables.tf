@@ -279,18 +279,24 @@ variable "dev_worker_nodes" {
     # `qm set 4205 --balloon 6144` + monitor-inflate during recovery; codified so every apply keeps
     # it. Shrink back to the uniform floor only after node2's budget has real balloon headroom.
     "dev-worker-4" = { node_name = "ai-node2", vm_id = 4205, ip = "192.168.0.11", hostname = "dev-worker-4", memory_floating_mib = 6144 }
-    # operator-1 (2026-12-27, owner request): the VM the operator session moves to from the owner's
+    # operator-1 (2026-12-27, owner decision): the VM the operator session moves to from the owner's
     # workstation. Same base image and disks as a dev worker; NOT a dev-worker slot: the slot gate counts
     # only dev-worker-N keys, and Ansible keeps it out of the dev_workers group (the dev_worker role
     # refuses any other hostname), so it gets none of the fleet features (web terminal, platform access,
     # helmtest, dev-worker OpenBao policy). ai-node2 because it has the most balloon-floor room (floors
     # summed 92 of 125 GiB on 2026-12-27; ai-node1 104 and pinned at its floors, ai-node3 116 and hot).
+    # With this VM, dev-worker-8 (8 GiB floor) and ci-runner-10's retirement (10 GiB) all applied,
+    # ai-node2's floors sum to 102 of 125 GiB.
     # Floor 12 GiB: on a host at the 80% balloon target the floor is the working memory, and the floors
     # below that are what swapped dw1 (2026-08-11) and dw4 (2026-09-01) to death. 6 vCPU with a CPU
-    # weight of 400 (PVE default 100): it mostly waits on model APIs, but node2's CI bursts (load 56 on
+    # weight of 400. Measured 2026-12-27: no VM on ai-node2 sets cpuunits, so each runs at the cgroup-v2
+    # default of 100 and 400 is four times their weight. It mostly waits on model APIs, but node2's CI
+    # bursts (load 56 on
     # 32 threads, 2026-12-26) must not starve it. Address .13 (owner decision 2026-12-27): it belonged to
-    # cloudlab's cloud-ci-9 (vmid 6109), quarantined since 2026-11-17 and retired the same day; that VM
+    # cloudlab's cloud-ci-9 (vmid 6109), quarantined since 2026-11-17 and retired 2026-12-27; that VM
     # is stopped with onboot off, so nothing answers on .13 before its destroy (docs/network-plan.md).
+    # Until cloudlab's apply destroys it, its stopped config still carries .13: check before this VM's
+    # apply that 6109 is stopped and that nothing answers ARP for .13 (docs/runbooks/dev-workers.md).
     "operator-1" = { node_name = "ai-node2", vm_id = 4210, ip = "192.168.0.13", hostname = "operator-1", role = "operator", cores = 6, cpu_units = 400, memory_floating_mib = 12288 }
     # Slot 3's ORIGINAL VM (vm_id 4203, .10, ai-node3) RETIRED 2026-09-23 (PR-C2, gate G3a-2) once the
     # operator declared its work done: the last dev-worker on node3, 16.3 GiB measured, retired to fund

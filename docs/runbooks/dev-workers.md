@@ -69,12 +69,19 @@ slot**:
   dev-worker OpenBao policy. SSH only, with keys.
 - Its guest configuration (agents, Docker for small tool containers, kubectl/talosctl/tofu/sops, the
   OpenBao agent with its own identity) is a separate change; until it lands nothing converges it.
-- Sizing: 6 vCPU with a CPU weight of 400 (PVE default 100), 16 GiB ceiling with a 12 GiB floor,
-  60+128 GiB. On a host at the 80% balloon target the floor is what the VM really gets.
+- Sizing: 6 vCPU with a CPU weight of 400, 16 GiB ceiling with a 12 GiB floor, 60+128 GiB. On
+  2026-12-27 no VM on ai-node2 set `cpuunits`, so each ran at the cgroup-v2 default of 100, a quarter of
+  operator-1's weight. Check `qm config <vmid> | grep cpuunits` on the neighbours before changing it.
+  On a host at the 80% balloon target the floor is what the VM really gets.
 - `scripts/oom-protect-guests.sh` does not list vmid 4210, on purpose: it keeps the default score, so
   a host OOM takes a runner or a dev worker before it.
+- Before the apply, while cloudlab's VM 6109 (the retired `cloud-ci-9`) still exists: `qm status 6109` on
+  cloud2 says stopped, and nothing answers ARP for `.13` (`ping -c2 192.168.0.13; ip neigh show 192.168.0.13`
+  from a LAN host shows no MAC). 6109's stopped config still carries `.13` until its destroy.
 - Apply it alone: `tofu -chdir=kubernetes/infra/dev-workers apply -target='proxmox_virtual_environment_vm.dev_worker["operator-1"]'`,
-  never from the owner's workstation (its RAM is faulty).
+  never from the owner's workstation (its RAM is faulty). The module's only other resource is the shared
+  cloud image (`download_file`), which the VM depends on, so the target covers everything this VM needs.
+  Then a plan of the whole module must show no change.
 
 ## Pre-flight gate (clear BEFORE `tofu apply`)
 
