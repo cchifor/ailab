@@ -133,7 +133,10 @@ The limits of these rules are recorded with the owner and the operator.
   its own runbook names.
 - An image changes in Git only. The guards are applied before the workload that needs the new digest. In between, a pod
   that must be started again with the old digest is refused, for the minutes until Flux has applied both.
-- Everybody may suspend one of these units, `tofu-controller` and `tofu-controller-proof` included. Only a commit resumes it.
+- Everybody may suspend one of these units, `tofu-controller` and `tofu-controller-proof` included, and nobody can resume it by
+  hand. But where the unit's file says `suspend: false`, Flux itself resumes it within about ten minutes, because `flux-system`
+  applies that file again; only a unit whose file says `suspend: true` stays off. What lasts is a commit with `suspend: true`.
+  A suspended unit does not stop a controller that runs: that is [the emergency stop](#the-emergency-stop).
 - A guard, or another admission rule of this work, that a commit takes out of Git stays in the cluster
   (`prune: disabled`). Only stage 4 of the [teardown](#teardown) lets Flux delete it, and a guard that gets another name
   leaves the old one behind.
