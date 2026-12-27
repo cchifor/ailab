@@ -143,10 +143,11 @@ variable "dev_worker_ssh_public_key" {
   default = ""
 }
 
-# ---- TWO dev-worker VMs per physical host (was one) ----
+# ---- TWO dev-worker VMs per physical host (was one), plus the operator VM ----
 # The base spec is shared: cores + dev_worker_memory_mib (ceiling) + dev_worker_memory_floating_mib
-# (floor) are module-wide scalars; this map carries identity (node/vmid/ip/hostname) plus three
-# OPTIONAL per-worker sizing overrides (memory_floating_mib, memory_mib and workspace_gb, documented below).
+# (floor) are module-wide scalars; this map carries identity (node/vmid/ip/hostname, and role: dev or
+# operator) plus OPTIONAL per-VM overrides (memory_floating_mib, memory_mib, workspace_gb, cores and
+# cpu_units, documented below).
 # Placement (fault isolation): dw1/3 -> node1, dw2/4 -> node2, NO dev-worker on node3 since PR-C2
 # (2026-09-23): dev-worker-6 was retired 2026-09-21 and slot 3's original VM (4203) on 2026-09-23,
 # to fund a second testpool env node on node3 that was never built (the pool was retired, ADR 0037;
@@ -218,7 +219,35 @@ variable "dev_worker_nodes" {
     # below the uniform size; lowering or removing an existing override is NOT caught there, so check
     # the live size (`qm config <vmid>`) before editing one.
     workspace_gb = optional(number)
+    # null => use the uniform dev_worker_cores.
+    cores = optional(number)
+    # null => leave the PVE CPU weight (cpuunits) unset, as it is on every original worker. A value
+    # weights this VM against its neighbours under CPU contention only; it reserves nothing.
+    cpu_units = optional(number)
+    # The VM's second tag: "dev" for a dev worker, "operator" for the operator VM. Only the tag: the
+    # Ansible side decides what a VM is from its inventory group (dev_workers or operators).
+    role = optional(string, "dev")
   }))
+  validation {
+    condition     = alltrue([for k, v in var.dev_worker_nodes : contains(["dev", "operator"], v.role)])
+    error_message = "dev_worker_nodes[*].role must be \"dev\" or \"operator\"."
+  }
+  validation {
+    # Slot names are load-bearing (the slot gate, OpenBao roles, Gitea logins): a dev entry is
+    # dev-worker-N, an operator entry is operator-N, and the hostname equals the key.
+    condition = alltrue([for k, v in var.dev_worker_nodes :
+      v.hostname == k && can(regex(v.role == "dev" ? "^dev-worker-[0-9]+$" : "^operator-[0-9]+$", k))
+    ])
+    error_message = "Each dev_worker_nodes key must equal its hostname and be dev-worker-N (role dev) or operator-N (role operator)."
+  }
+  validation {
+    # Two entries on one vmid or one address would only fail at apply (vmid) or not at all (address).
+    condition = (
+      length(distinct([for v in values(var.dev_worker_nodes) : v.vm_id])) == length(var.dev_worker_nodes) &&
+      length(distinct([for v in values(var.dev_worker_nodes) : v.ip])) == length(var.dev_worker_nodes)
+    )
+    error_message = "dev_worker_nodes: every entry needs its own vm_id and its own ip."
+  }
   default = {
     # dev-worker-1's floor was raised to 16 GiB by hand outside tofu and codified on 2026-10-09 (operator
     # decision, found by the W6 root-disk plan: plans/2026-10-09-dev-worker-disk-hardening-plan.md).
@@ -250,6 +279,27 @@ variable "dev_worker_nodes" {
     # `qm set 4205 --balloon 6144` + monitor-inflate during recovery; codified so every apply keeps
     # it. Shrink back to the uniform floor only after node2's budget has real balloon headroom.
     "dev-worker-4" = { node_name = "ai-node2", vm_id = 4205, ip = "192.168.0.11", hostname = "dev-worker-4", memory_floating_mib = 6144 }
+    # operator-1 (2026-12-27, owner decision): the VM the operator session moves to from the owner's
+    # workstation. Same base image and disks as a dev worker; NOT a dev-worker slot: the slot gate counts
+    # only dev-worker-N keys, and Ansible keeps it out of the dev_workers group (the dev_worker role
+    # refuses any other hostname), so it gets none of the fleet features (web terminal, platform access,
+    # helmtest, dev-worker OpenBao policy). ai-node2 because it has the most balloon-floor room (floors
+    # summed 92 of 125 GiB on 2026-12-27; ai-node1 104 and pinned at its floors, ai-node3 116 and hot).
+    # With this VM, dev-worker-8 (8 GiB floor) and ci-runner-10's retirement (10 GiB) all applied,
+    # ai-node2's floors sum to 102 of 125 GiB.
+    # Floor 12 GiB: on a host at the 80% balloon target the floor is the working memory, and the floors
+    # below that are what swapped dw1 (2026-08-11) and dw4 (2026-09-01) to death. 6 vCPU with a CPU
+    # weight of 400. On these cgroup-v2 hosts PVE writes cpuunits straight into the guest's cpu.weight, and
+    # an unset value is 100 (PVE/CGroup.pm change_cpu_shares; read back 2026-12-27: dev-worker-1, unset,
+    # has cpu.weight 100, and dev-worker-3, cpuunits 200, has 200). The 1024 default is cgroup v1's. No VM on
+    # ai-node2 sets cpuunits, so 400 is four times their weight. It mostly waits on model APIs, but node2's CI
+    # bursts (load 56 on
+    # 32 threads, 2026-12-26) must not starve it. Address .13 (owner decision 2026-12-27): it belonged to
+    # cloudlab's cloud-ci-9 (vmid 6109), quarantined since 2026-11-17 and retired 2026-12-27; that VM
+    # is stopped with onboot off, so nothing answers on .13 before its destroy (docs/network-plan.md).
+    # Until cloudlab's apply destroys it, its stopped config still carries .13: check before this VM's
+    # apply that 6109 is stopped and that nothing answers ARP for .13 (docs/runbooks/dev-workers.md).
+    "operator-1" = { node_name = "ai-node2", vm_id = 4210, ip = "192.168.0.13", hostname = "operator-1", role = "operator", cores = 6, cpu_units = 400, memory_floating_mib = 12288 }
     # Slot 3's ORIGINAL VM (vm_id 4203, .10, ai-node3) RETIRED 2026-09-23 (PR-C2, gate G3a-2) once the
     # operator declared its work done: the last dev-worker on node3, 16.3 GiB measured, retired to fund
     # a second testpool env node there (never built, ADR 0037). Its 2026-09-11 starvation story (pinned at the 4 GiB floor

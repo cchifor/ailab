@@ -64,13 +64,14 @@ Free static space: **`.53` only** (verified free 2026-12-25; statics end at `.56
 | GHA / Gitea CI runners | .14 / .15 / .16 / .17 / .18 | 4101–4105 |
 | CI runners | .19 / .31 / .23 | 4106, 4109, 4110 |
 | dev-workers `dev-worker-1..4` (**slot ≠ vmid**: dw3 = vmid 4204, dw4 = vmid 4205) | .8–.11 (user `c4`) | 4201, 4202, 4204, 4205 |
+| Operator VM `operator-1` (ai-node2; where the operator session runs instead of the owner's workstation, 2026-12-27; `infra/dev-workers` module, role `operator`, not a dev-worker slot; inventory group `operators`) | .13 (user `c4`) | 4210 |
 | Agent nodes (Talos workers running llm-router, llm-router-edge and relay) | .47 / .48 / .49 | 4301–4303 |
 | Relay-worker pool: Talos worker `relay-worker-1` on ai-node3, label `ailab.io/relay-worker-pool`, taint `dedicated=relay-worker`, gVisor schematic, RuntimeClass `relay-gvisor` (`infra/agent-nodes/relay-workers.tf`; `docs/runbooks/relay-worker-capacity.md`; KubeVirt spike `docs/runbooks/relay-worker-kubevirt-feasibility.md`) | .52 | 4304 |
 | Reviewer VMs (out-of-band, not in tofu) | .24 / .25 | 4501–4502 |
 | ~~AI LLM LXCs~~ retired 2026-12-08 (ADR 0044); **`.45` / `.46` stay reserved until 2027-01-07** | .45 / .46 | 5002–5003 (gone) |
 | registry LXC (node3; the old CT 5004 on node1 was archived and destroyed 2026-11-22) | .36 | 5005 |
 | Edge ingress VIP (MetalLB pool `edge`, Caddy `edge-proxy`; WAN 443 forwarded here; `docs/standards/edge-ingress.md`) | .51 | — |
-| Cloud CI runner VMs (`cloud-ci-1..18` on **cloudlab** cloud1 ×5 / cloud2 ×6 / cloud3 ×7; on cloud2, `cloud-ci-9` is quarantined for bad RAM and `cloud-ci-18` is created stopped (2026-12-26, ADR 0032); opportunistic, offline at night by design; `../cloudlab/kubernetes/infra/ci-runners`, ailab `just cloud-runners`, ADR 0032) | .32 / .33 / .29 / .37 / .39 (cloud1) · .13 / .44 / .50 / .54 / .55 / .56 (cloud2) · .34 / .35 / .30 / .5 / .6 / .7 / .12 (cloud3) | 6101–6118 |
+| Cloud CI runner VMs (`cloud-ci-1..18` on **cloudlab** cloud1 ×5 / cloud2 ×5 / cloud3 ×7; on cloud2, `cloud-ci-9` was retired 2026-12-27 (its `.13` is operator-1) and `cloud-ci-18` is created stopped (2026-12-26, ADR 0032); opportunistic, offline at night by design; `../cloudlab/kubernetes/infra/ci-runners`, ailab `just cloud-runners`, ADR 0032) | .32 / .33 / .29 / .37 / .39 (cloud1) · .44 / .50 / .54 / .55 / .56 (cloud2) · .34 / .35 / .30 / .5 / .6 / .7 / .12 (cloud3) | 6101–6118 (no 6109) |
 | Cloud Windows 11 Pro VM `constantin-win-01` (**cloudlab** cloud3; RDP as `c4` with the `af/estate/cloudlab-win11` password, key-only SSH `ssh c4@192.168.0.38`; `../cloudlab/kubernetes/infra/windows-vm`) | .38 | 6201 |
 
 > **Renumbering a guest takes THREE edits**: the guest (netplan), the tofu variable, AND the Proxmox
