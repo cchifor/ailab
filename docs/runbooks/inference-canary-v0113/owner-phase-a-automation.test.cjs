@@ -176,6 +176,9 @@ async function until(condition, message) {
     await new Promise((resolve) => setImmediate(resolve));
   }
 }
+// For runs that end by their own limit after the first checkpoint: the limit
+// starts before that hash, so it has to leave time for it on a busy machine.
+const RUN_LIMIT_MS = 1000;
 
 test("exclusive store preserves original bytes and refuses reuse or partial directories", (t) => {
   const dir = fixture(t),
@@ -387,7 +390,7 @@ test("execution timeout aborts collector and permits no late confirmation or HTT
     collectorSignal,
     answer;
   const o = setup(t, {
-    maxDurationMs: 30,
+    maxDurationMs: RUN_LIMIT_MS,
     authenticatedFetch: async () => {
       calls++;
     },
@@ -431,7 +434,7 @@ test("abort drains cooperative authenticated request before returning", async (t
 test("uncooperative transport ends bounded with retained unresolved cleanup and no retry", async (t) => {
   let calls = 0;
   const o = setup(t, {
-    maxDurationMs: 30,
+    maxDurationMs: RUN_LIMIT_MS,
     cleanupTimeoutMs: 30,
     collectCheckpoint: async () => deployment(),
     authenticatedFetch: () => {
@@ -456,7 +459,7 @@ test("response body is part of auth drain; hung body is explicitly unresolved", 
   let calls = 0,
     bodyStarted = false;
   const o = setup(t, {
-    maxDurationMs: 30,
+    maxDurationMs: RUN_LIMIT_MS,
     cleanupTimeoutMs: 30,
     collectCheckpoint: async () => deployment(),
     authenticatedFetch: async () => {
@@ -489,7 +492,7 @@ test("uncooperative collector is retained as unresolved; late value cannot dispa
   let answer,
     calls = 0;
   const o = setup(t, {
-    maxDurationMs: 30,
+    maxDurationMs: RUN_LIMIT_MS,
     cleanupTimeoutMs: 30,
     collectCheckpoint: () =>
       new Promise((resolve) => {
