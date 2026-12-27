@@ -72,6 +72,16 @@ nfs-disk-gate *args:
 storage-link-watch *args:
     cd {{ansible_dir}} && ansible-playbook site.yml --tags storage_link_watch {{args}}
 
+# DRAFT, READ-ONLY: the offline checks of the SDN module for the agent VNets (relay VM provider plan S20b).
+# Reads files; no credential, no API, no `tofu init`, no plan. `tofu validate` against the locked provider is
+# CI's (.gitea/workflows/relay-agent-sdn.yaml) and the operator's (docs/runbooks/relay-agent-sdn.md).
+relay-agent-sdn-check:
+    python scripts/edge/agent_pins.py check
+    python scripts/relay_agent_sdn.py check
+    python -m unittest scripts.tests.test_relay_agent_sdn
+    bash scripts/tests/test-relay-agent-sdn-deadman.sh
+    tofu -chdir=kubernetes/infra/relay-agent-sdn fmt -check -diff
+
 # DRAFT, READ-ONLY: the offline checks of the firewall-as-code module (relay VM provider plan S21b). Reads
 # files; no credential, no API, no `tofu init`, no plan (docs/runbooks/relay-agent-vm-firewall.md).
 relay-agent-firewall-check:

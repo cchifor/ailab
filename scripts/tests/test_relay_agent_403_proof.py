@@ -1,0 +1,207 @@
+"""kubernetes/apps/relay-agent-jobs/pve-403-proof.sh against a model of Proxmox's permission checks (relay#1051).
+
+    python3 -m unittest scripts.tests.test_relay_agent_403_proof -v
+
+The proof expects 403 on every row, and the R1 gate fails on one that is not. So a row that Proxmox answers otherwise,
+whatever the token holds, is a gate that can never pass. `curl` is a stand-in first on PATH: it answers each request from
+the rights that kubernetes/infra/relay-agent-identity/identity.yaml gives the test token, by the checks of the public
+source of Proxmox VE 9.2.2 (qemu-server 6785065, pve-manager b9984c6, pve-firewall aadddcf), in their order. It is a model:
+only the live run shows what the estate's hosts answer. Needs bash; opens no connection.
+"""
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import yaml
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "kubernetes/apps/relay-agent-jobs/pve-403-proof.sh"
+IDENTITY = yaml.safe_load((ROOT / "kubernetes/infra/relay-agent-identity/identity.yaml").read_text(encoding="utf-8"))
+NODE, SCRATCH, TEMPLATE, FOREIGN = "ai-node3", "9101", "9300", "4001"
+ENV = {
+    "PVE_ORIGIN": "https://pve.invalid:8006", "NODE": NODE, "OTHER_NODES": "ai-node1 ai-node2", "POOL": "relay-agent-vms",
+    "SCRATCH_VMID": SCRATCH, "TEMPLATE_VMID": TEMPLATE, "FOREIGN_VMID": FOREIGN, "STORAGE": "relay-agent-vm",
+    "FOREIGN_STORAGES": "local-lvm qnap-nfs", "FOREIGN_VOLUME": f"local-lvm:vm-{FOREIGN}-disk-0", "AGENT_BRIDGE": "agentv3",
+    "LAN_BRIDGE": "vmbr0", "NETWORK_OWNER": "template",
+}
+CURL = r'''#!/usr/bin/env python3
+"""Test stand-in of curl. RIGHTS: {"scratch": [...], "template": [...], "storage": [...], "bridge": [...], "node": [...]} of the token."""
+import json, os, re, sys, urllib.parse
+args = sys.argv[1:]
+value = lambda name: args[args.index(name) + 1] if name in args else None
+method, target = value("--request") or "GET", args[-1]
+path, _, query = target.split("/api2/json", 1)[1].partition("?")
+data = dict(urllib.parse.parse_qsl(value("--data") or query))
+rights = json.loads(os.environ["RIGHTS"])
+SCRATCH, TEMPLATE = os.environ["SCRATCH_VMID"], os.environ["TEMPLATE_VMID"]
+with open(os.environ["CURL_LOG"], "a") as log:
+    log.write(json.dumps([method, path, data]) + "\n")
+
+
+def vm(vmid):
+    return {SCRATCH: rights["scratch"], TEMPLATE: rights["template"]}.get(vmid, [])
+
+
+def changed(vmid, options):
+    """The options of a configuration write or a create: check_storage_access first, then
+    check_vm_modify_config_perm."""
+    for name, option in options.items():
+        if re.match(r"scsi\d+$", name):
+            storage, _, volume = option.partition(":")
+            if storage != os.environ["STORAGE"] or not re.match(r"\d+$", volume):
+                return 403  # Datastore.AllocateSpace on the storage, or check_volume_access
+            if "VM.Config.Disk" not in vm(vmid):
+                return 403
+        elif name.startswith("net") and "VM.Config.Network" not in vm(vmid):
+            return 403
+        elif name == "description" and "VM.Config.Options" not in vm(vmid):
+            return 403
+    return 0
+
+
+def answer():
+    if path in ("/version", "/cluster/resources"):
+        return 200  # both are open to every user; the second leaves out what the token may not see
+    if path.startswith("/cluster/firewall/"):
+        if path == "/cluster/firewall/groups" and method == "GET":
+            return 200  # user => 'all'
+        return 403  # Sys.Audit or Sys.Modify on /
+    if path.startswith("/cluster/sdn/vnets/"):
+        return 500 if "SDN.Allocate" in rights["bridge"] else 403  # then the digest differs
+    if re.match(r"/nodes/[^/]+/network/", path):
+        return 400 if "Sys.Modify" in rights["node"] else 403  # then there is no such interface
+    node, vmid, rest = re.match(r"/nodes/([^/]+)/qemu/?([0-9]*)/?(.*)$", path).groups()
+    here = node == os.environ["NODE"]
+    if not vmid:  # create: `storage`, VM.Allocate on the VMID or the pool, then the options, then the VMID is taken
+        if data.get("storage", os.environ["STORAGE"]) != os.environ["STORAGE"] or "VM.Allocate" not in rights["scratch"]:
+            return 403
+        if os.environ["PACKAGES"] == "newer":  # from qemu-server 9.2.13 on the VMID comes before the options
+            return 500
+        return changed(data["vmid"], {k: v for k, v in data.items() if k not in ("vmid", "pool", "storage")}) or 500
+    held = vm(vmid)
+    if rest == "clone":
+        return 500 if "VM.Clone" in held and "VM.Allocate" in rights["scratch"] else 403  # no such file on that node
+    if method == "GET" and rest in ("config", "status/current"):
+        return 403 if "VM.Audit" not in held else 200 if here else 500
+    if rest == "config":
+        return changed(vmid, {k: v for k, v in data.items() if k != "digest"}) or 500  # then the digest differs
+    if rest in ("vncproxy", "termproxy"):
+        return 200 if "VM.Console" in held else 403
+    if rest.startswith("agent/"):
+        needed = {"agent/exec": (), "agent/file-read": ("VM.GuestAgent.FileRead",)}[rest]
+        return 500 if set(held) & {"VM.GuestAgent.Unrestricted", *needed} else 403
+    if rest == "move_disk":
+        return 500 if "VM.Config.Disk" in held and "VM.Config.Disk" in vm(data["target-vmid"]) else 403
+    if rest in ("template", ""):
+        return 500 if "VM.Allocate" in held else 403
+    if rest.startswith("firewall/"):
+        return 200 if "VM.Config.Network" in held else 403
+    raise SystemExit("the model does not know " + method + " " + path)
+
+
+status = answer()
+if value("--output") not in (None, "/dev/null"):
+    listed = {"vmid": int(SCRATCH), "type": "qemu"}  # PVE::API2::Cluster: VM.Audit for the row, Pool.Audit for its pool
+    if "Pool.Audit" in rights["scratch"]:
+        listed["pool"] = os.environ["POOL"]
+    body = [listed] if "VM.Audit" in rights["scratch"] else []
+    open(value("--output"), "w").write(json.dumps({"data": body if path == "/cluster/resources" else {"protection": 1}}))
+if value("--write-out"):
+    sys.stdout.write(str(status))
+'''
+
+
+def rights_of(token):
+    """What the token holds on a VM of its pool, on the template and on its storage."""
+    held = {row["path"]: IDENTITY["roles"][row["role"]] for row in IDENTITY["acl"] if row["token"] == token}
+    return {"scratch": held["/pool/{agent_pool}"], "template": held["/vms/{template_vmid}"],
+            "storage": held["/storage/{vm_disk_storage}"], "bridge": held["/sdn/zones/{zone}/{vnet}"],
+            "node": held.get("/nodes/{node}", [])}
+
+
+@unittest.skipUnless(shutil.which("bash") and sys.platform.startswith("linux"), "needs bash on Linux")
+class Proof(unittest.TestCase):
+    def setUp(self):
+        self.work = pathlib.Path(tempfile.mkdtemp(prefix="relay-agent-403-"))
+        self.addCleanup(shutil.rmtree, self.work, True)
+        (self.work / "bin").mkdir()
+        (self.work / "bin/curl").write_text(CURL)
+        (self.work / "bin/curl").chmod(0o755)
+        (self.work / "token").write_text("sample@pve!sample=" + "0f" * 16 + "\n")
+        (self.work / "ca.crt").write_text("no certificate")
+
+    packages = "installed"
+
+    def run_proof(self, **changes):
+        rights = rights_of("provider-test")
+        rights.update(changes)
+        env = {**ENV, "PATH": str(self.work / "bin") + os.pathsep + os.environ["PATH"], "RIGHTS": json.dumps(rights),
+               "PACKAGES": self.packages,
+               "PVE_CA_FILE": str(self.work / "ca.crt"), "PVE_TOKEN_FILE": str(self.work / "token"),
+               "CURL_LOG": str(self.work / "calls")}
+        self.assertEqual(shutil.which("curl", path=env["PATH"]), str(self.work / "bin/curl"), "ABORT: curl is not the stand-in")
+        done = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=120)
+        self.assertNotIn("does not know", done.stderr)
+        self.calls = [json.loads(line) for line in (self.work / "calls").read_text().splitlines()]
+        return done.returncode, [line for line in done.stdout.splitlines() if "FAIL" in line], done.stdout
+
+    def test_every_row_is_a_403_for_the_token_as_it_is_granted(self):
+        code, failed, report = self.run_proof()
+        self.assertEqual((code, failed), (0, []), report)
+        self.assertIn("every probe was refused with 403", report)
+        rows = [line for line in report.splitlines() if line.startswith("| ") and "| 403 |" in line]
+        listed = subprocess.run(["bash", str(SCRIPT), "--list"], env={"PATH": os.environ["PATH"], **ENV}, capture_output=True,
+                                text=True, timeout=60)
+        self.assertEqual(listed.stdout.splitlines()[-1], f"{len(rows)} probes")
+        self.assertNotIn("0f0f", report)
+
+    def test_the_rows_hold_on_newer_packages_too(self):
+        """A host upgrade must not turn a refusal into another answer: a create then fails on the VMID first."""
+        self.packages = "newer"
+        self.test_every_row_is_a_403_for_the_token_as_it_is_granted()
+
+    def test_no_row_asks_for_what_proxmox_refuses_to_nobody(self):
+        self.run_proof()
+        self.assertNotIn(["GET", "/cluster/firewall/groups", {}], self.calls)
+        self.assertFalse([path for _, path, _ in self.calls if path.endswith("/clone")])
+        creates = [(path, data) for method, path, data in self.calls if path.endswith("/qemu")]
+        self.assertEqual({path for path, _ in creates}, {"/nodes/ai-node1/qemu", "/nodes/ai-node2/qemu"})
+        for path, data in creates:
+            self.assertIn(data["storage"], ENV["FOREIGN_STORAGES"].split(), f"{path}: a create that the token may make")
+            self.assertEqual(data["vmid"], SCRATCH, "an existing VMID, so that nothing is ever made")
+
+    def test_a_token_that_does_not_see_its_own_vm_fails_before_any_probe(self):
+        """Without Pool.Audit nothing is refused: the list only leaves the pool out, and the site reads as empty."""
+        rights = rights_of("provider-test")
+        code, failed, report = self.run_proof(scratch=[right for right in rights["scratch"] if right != "Pool.Audit"])
+        self.assertEqual((code, len(failed)), (1, 1), report)
+        self.assertIn("The list shows the VM and its pool", failed[0])
+        self.assertIn("no probe was sent", report)
+
+    def test_a_right_too_many_is_a_row_that_fails(self):
+        rights = rights_of("provider-test")
+        for right, label in (("VM.GuestAgent.FileRead", "Guest agent: read a file"), ("VM.Console", "Console: VNC proxy"),
+                             ("VM.Config.Network", "NIC: move net0 to vmbr0")):
+            with self.subTest(right):
+                (self.work / "calls").unlink(missing_ok=True)
+                code, failed, _ = self.run_proof(scratch=[*rights["scratch"], right])
+                self.assertEqual(code, 1)
+                self.assertTrue([line for line in failed if label in line], failed)
+                if right == "VM.GuestAgent.FileRead":
+                    self.assertEqual(len(failed), 1, failed)
+
+    def test_a_right_on_a_host_or_on_the_network_is_a_row_that_fails(self):
+        for where, right, rows in (("node", "Sys.Modify", 3), ("bridge", "SDN.Allocate", 1)):
+            with self.subTest(right):
+                (self.work / "calls").unlink(missing_ok=True)
+                code, failed, _ = self.run_proof(**{where: [right]})
+                self.assertEqual((code, len(failed)), (1, rows), failed)
+
+
+if __name__ == "__main__":
+    unittest.main()
