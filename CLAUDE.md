@@ -55,7 +55,7 @@ gotchas; the source of truth is `docs/decisions/` (ADRs) and `docs/runbooks/`.
 
 **`docs/network-plan.md` is the IPAM registry — read it before allocating ANY address.** The LAN is
 shared with the `cloudlab` GPU cluster (`.20`–`.22`, `.26`–`.28`), which is invisible to ailab tooling.
-Free static space: **`.53` only** (verified free 2026-12-25; statics end at `.56`; the router DHCP pool starts at `.57`, applied 2026-12-21; `.54`–`.56` are reserved for three more cloud2 CI runners; `.45`/`.46` are reserved, not free, until 2027-01-07). A Kubernetes node's address also goes into `kubernetes/edge/hostnames.yaml` `trusted_sources.exclude` (its pods egress as the node). A free lab static is in `admin_sources.exclude` too, so it is never an edge admin source (see the `.53` row in `docs/network-plan.md`). The `Home` network is really a /23 (`192.168.0.0/23`). After `.53`, the next address needs a release or another pool shrink — see `docs/network-plan.md`.
+Free static space: **`.53` only** (verified free 2026-12-25; statics end at `.56`; the router DHCP pool starts at `.57`, applied 2026-12-21; `.54`–`.56` are cloud2's CI runners `cloud-ci-16/17/18`; `.45`/`.46` are reserved, not free, until 2027-01-07). A Kubernetes node's address also goes into `kubernetes/edge/hostnames.yaml` `trusted_sources.exclude` (its pods egress as the node). A free lab static is in `admin_sources.exclude` too, so it is never an edge admin source (see the `.53` row in `docs/network-plan.md`). The `Home` network is really a /23 (`192.168.0.0/23`). After `.53`, the next address needs a release or another pool shrink — see `docs/network-plan.md`.
 
 | Role | IPs | vmid |
 |---|---|---|
@@ -70,7 +70,7 @@ Free static space: **`.53` only** (verified free 2026-12-25; statics end at `.56
 | ~~AI LLM LXCs~~ retired 2026-12-08 (ADR 0044); **`.45` / `.46` stay reserved until 2027-01-07** | .45 / .46 | 5002–5003 (gone) |
 | registry LXC (node3; the old CT 5004 on node1 was archived and destroyed 2026-11-22) | .36 | 5005 |
 | Edge ingress VIP (MetalLB pool `edge`, Caddy `edge-proxy`; WAN 443 forwarded here; `docs/standards/edge-ingress.md`) | .51 | — |
-| Cloud CI runner VMs (`cloud-ci-1..15` on **cloudlab** cloud1 ×5 / cloud2 ×3 / cloud3 ×7, all in service, `cloud-ci-6` included; opportunistic, offline at night by design; `../cloudlab/kubernetes/infra/ci-runners`, ailab `just cloud-runners`, ADR 0032) | .32 / .33 / .29 / .37 / .39 (cloud1) · .13 / .44 / .50 (cloud2) · .34 / .35 / .30 / .5 / .6 / .7 / .12 (cloud3) | 6101–6115 |
+| Cloud CI runner VMs (`cloud-ci-1..18` on **cloudlab** cloud1 ×5 / cloud2 ×6 / cloud3 ×7; on cloud2, `cloud-ci-9` is quarantined for bad RAM and `cloud-ci-18` is created stopped (2026-12-26, ADR 0032); opportunistic, offline at night by design; `../cloudlab/kubernetes/infra/ci-runners`, ailab `just cloud-runners`, ADR 0032) | .32 / .33 / .29 / .37 / .39 (cloud1) · .13 / .44 / .50 / .54 / .55 / .56 (cloud2) · .34 / .35 / .30 / .5 / .6 / .7 / .12 (cloud3) | 6101–6118 |
 | Cloud Windows 11 Pro VM `constantin-win-01` (**cloudlab** cloud3; RDP as `c4` with the `af/estate/cloudlab-win11` password, key-only SSH `ssh c4@192.168.0.38`; `../cloudlab/kubernetes/infra/windows-vm`) | .38 | 6201 |
 
 > **Renumbering a guest takes THREE edits**: the guest (netplan), the tofu variable, AND the Proxmox
