@@ -1428,13 +1428,18 @@ config change, no converge, no restart.
 
 **2026-12-26: both reviewers on subscriptions (owner order).** `pool-codex-api`'s API accounts ran out of credit at
 19:44:29Z (`OUT_OF_BALANCE`, then 429 `CAPACITY_UNAVAILABLE` on every retry), so reviewer-codex stopped reviewing.
-The fix was one router write at 20:59Z:
-- the two keys got `pool-codex` added next to their routes, defaults unchanged, so a 403 park was impossible;
-- one `PUT /admin/v1/config` (`If-Match: 3080`, to revision 3081) changed only `reviewer-codex`'s `target`;
-- both models previewed eligible on all four seats first.
+The fix was two key updates and then one config write, done by 20:59Z:
+- first, the two keys got `pool-codex` added next to their routes, defaults unchanged. With the keys done
+  before the pointer moved, a 403 park was impossible;
+- then one `PUT /admin/v1/config` (`If-Match: 3080`, to revision 3081) changed only `reviewer-codex`'s `target`;
+- before that write, both models previewed eligible on all four seats.
 
-Its next requests (21:00:38Z, 21:01:02Z) completed on codex-2 and codex-3. Rollback: repoint to `pool-codex-api`.
-The keys still list it.
+Its next requests (21:00:38Z, 21:01:02Z) completed on codex-2 and codex-3.
+
+Roll back only once `pool-codex-api`'s accounts have credit again and both models preview eligible on it. Before
+that, a rollback puts reviewer-codex back on 429 `CAPACITY_UNAVAILABLE`. The keys still list `pool-codex-api`, so
+no key changes: one `PUT /admin/v1/config` with `If-Match` set to the current revision, changing only
+`reviewer-codex`'s `target` back to `pool-codex-api`.
 
 The pointers were created at config revision 3054 (from 3053; one `PUT /admin/v1/config` that added only the
 two policies), and the four keys were then given their pointer next to the pool route they already had, with

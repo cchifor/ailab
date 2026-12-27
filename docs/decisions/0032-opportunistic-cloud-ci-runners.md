@@ -230,16 +230,28 @@ with cloud-ci-10/11 at 24 GiB. So memory is its only limit. Sizes follow the 202
    - Each VM's RAM was scanned in the guest before the role ran: 8 parallel `memtester 1200M 1`, ~9.4 GiB
      of 12. All 8 full loops passed with 0 failures on both VMs, and the kernel logged no error. Any failure
      would have meant: stop, translate the address on the host, retire the page, and rescan.
+   - The scan covers only the host pages that backed each guest while it ran. A restart can place the VM on
+     other host pages, so the scan is a check at admission, not a lasting one. What keeps watching is the
+     canary below and the gates' "no segfault or EXT4 error". The check of cloud2's own RAM is still the
+     host memtest of point 5.
    - Both registered at 21:21Z and took jobs at once. A short canary (segfaults, EXT4 errors, failure rate)
      follows before they count as in service.
 2. **cloud-ci-10 and cloud-ci-11 go from 24 to 12 GiB** at their next start. `reboot_after_update = false`,
-   so each shrink waits for the drained nightly power cycle. dev-worker-2 measured 74 workbricks `verify`
-   runs (2026-12-26): whole-VM peak p50 5.7 GiB, max 8.8.
+   so each shrink waits for that VM's next start, at a drained power cycle. dev-worker-2 measured 74
+   workbricks `verify` runs (2026-12-26): whole-VM peak p50 5.7 GiB, max 8.8. A shrink has taken effect
+   when `qm pending <vmid>` on cloud2 no longer lists `new memory: 12288`. Read on 2026-12-27, both 6110
+   and 6111 still list it: both VMs have run since 2026-12-22.
 3. **Disks are 300 GB.** A workbricks run writes ~71 GB and grows used space by up to 44 GiB. The 200 GB
    cloud disks peak at 91-94 %, at the runner cleanup's 92 % line. The module gained a per-runner
-   `rootfs_gb`. 16/17 were built at 200 and grown online; their filesystems follow at the next boot.
+   `rootfs_gb`. 16/17 were built at 200 GB and their disks were grown online to 300 GB. Their root
+   filesystems grow at the next boot (cloud-init's growpart). On 2026-12-27 at 08:24Z each was still
+   193 GB, 67 % and 72 % used. Until that boot they have the same room as every other cloud runner on a
+   200 GB disk, which the cleanup's 92 % line already covers, so they stay in service meanwhile. After
+   the boot, `df -BG /` on each shows about 295 GB.
 4. **cloud-ci-18 (.56) is created stopped.** It starts (`started = true`, then scan, register, scrape
-   target) only after point 2 has taken effect. The low is then ~47 GiB.
+   target) only after BOTH shrinks of point 2 have taken effect, cloud-ci-10's and cloud-ci-11's (no
+   `new memory` line in `qm pending 6110` or `qm pending 6111`). The low is then ~47 GiB:
+   58.9 - 2 x 12 (16/17) + 2 x 12 (the shrinks) - 12 (18).
 5. **cloud-ci-9 stays quarantined.** Its undo condition is still a clean memtest of cloud2. The bad cell
    found on 2026-11-19 is retired at every boot, but no clean re-test has been recorded since.
 6. **More vCPU per runner was not chosen.** At capacity 1, a job is held inside the same 10 GiB cgroup, so
