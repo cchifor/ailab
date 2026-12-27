@@ -1,0 +1,229 @@
+# `promtool test rules` fixtures for relay-agent-controller-rules.yaml. Run by scripts/rules-lint.sh on every PR.
+# `rule_files` is the extracted spec name (rules-lint.sh hands promtool each PrometheusRule's `spec:` body under the
+# manifest's basename). The series are what kube-state-metrics makes of the Deployments and of the Flux units. The controllers'
+# Deployments have another name in the cluster; the rule file says why it is not here.
+rule_files:
+  - relay-agent-controller-rules.yaml
+
+evaluation_interval: 1m
+
+# The first four cases are the estate while the applier is not switched on: silent.
+tests:
+  - interval: 1m
+    name: no series at all
+    input_series: []
+    alert_rule_test:
+      - { eval_time: 0m, alertname: RelayAgentControllerStopped, exp_alerts: [] }
+      - { eval_time: 3h, alertname: RelayAgentControllerStopped, exp_alerts: [] }
+
+  - interval: 1m
+    name: as it ships, the unit is suspended and no controller is there, beside a unit that is on
+    input_series:
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-iac", suspended="true"}'
+        values: "1x200"
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="apps", suspended="false"}'
+        values: "1x200"
+    alert_rule_test:
+      - { eval_time: 3h, alertname: RelayAgentControllerStopped, exp_alerts: [] }
+
+  - interval: 1m
+    name: before the unit is in the cluster, beside a unit that is on
+    input_series:
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="apps", suspended="false"}'
+        values: "1x200"
+    alert_rule_test:
+      - { eval_time: 3h, alertname: RelayAgentControllerStopped, exp_alerts: [] }
+
+  - interval: 1m
+    name: the unit is suspended, and a controller is at 0
+    input_series:
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-iac", suspended="true"}'
+        values: "1x200"
+      - series: 'kube_deployment_spec_replicas{namespace="relay-agent-sdn-controller", deployment="controller"}'
+        values: "0x200"
+      - series: 'kube_deployment_spec_replicas{namespace="relay-agent-vm-controller", deployment="controller"}'
+        values: "1x200"
+    alert_rule_test:
+      - { eval_time: 3h, alertname: RelayAgentControllerStopped, exp_alerts: [] }
+
+  # Switched on at 10m, and the controllers come at 15m. The 30 minutes of a controller that never comes end at 40m.
+  - interval: 1m
+    name: switched on, and both controllers come
+    input_series:
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-iac", suspended="true"}'
+        values: "1x9 stale"
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-iac", suspended="false"}'
+        values: "_x10 1x190"
+      - series: 'kube_deployment_spec_replicas{namespace="relay-agent-sdn-controller", deployment="controller"}'
+        values: "_x15 1x185"
+      - series: 'kube_deployment_spec_replicas{namespace="relay-agent-vm-controller", deployment="controller"}'
+        values: "_x15 1x185"
+    alert_rule_test:
+      - { eval_time: 14m, alertname: RelayAgentControllerStopped, exp_alerts: [] }
+      - { eval_time: 40m, alertname: RelayAgentControllerStopped, exp_alerts: [] }
+      - { eval_time: 3h, alertname: RelayAgentControllerStopped, exp_alerts: [] }
+
+  - interval: 1m
+    name: switched on, and one controller never comes
+    input_series:
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-iac", suspended="true"}'
+        values: "1x9 stale"
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-iac", suspended="false"}'
+        values: "_x10 1x190"
+      - series: 'kube_deployment_spec_replicas{namespace="relay-agent-vm-controller", deployment="controller"}'
+        values: "_x15 1x185"
+    alert_rule_test:
+      - { eval_time: 39m, alertname: RelayAgentControllerStopped, exp_alerts: [] }
+      - eval_time: 40m
+        alertname: RelayAgentControllerStopped
+        exp_alerts:
+          - &sdn
+            exp_labels: { severity: warning, namespace: relay-agent-sdn-controller }
+            exp_annotations:
+              summary: "No hurry, and nothing to do at night. By day, tell the operator: a controller of the Relay agent VMs is stopped (relay-agent-sdn-controller), or nothing says that it runs. Until it runs again, their set-up takes no change."
+              description: "For 30m the controller's Deployment in relay-agent-sdn-controller has wanted 0 replicas, or nothing has said how many it wants, while the applier of the Relay agent VMs is switched on. This controller plans and applies nothing meanwhile. After an emergency stop that is right until the clearing has merged: look whether it has, and then take the way back. Without a stop, look at `kubectl -n relay-agent-sdn-controller get deployment,helmrelease`: a Deployment that wants 0 was stopped by somebody, a missing one has its reason in the Ready condition of the HelmRelease, and if both are well, kube-state-metrics does not report them. Runbook: docs/runbooks/relay-agent-applier.md \"The emergency stop\"."
+
+  # The stop at 60m and the way back at 181m, of one controller. The other one runs all the time.
+  - interval: 1m
+    name: one controller is stopped, and started again two hours later
+    input_series:
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-iac", suspended="false"}'
+        values: "1x240"
+      - series: 'kube_deployment_spec_replicas{namespace="relay-agent-sdn-controller", deployment="controller"}'
+        values: "1x240"
+      - series: 'kube_deployment_spec_replicas{namespace="relay-agent-vm-controller", deployment="controller"}'
+        values: "1x59 0x120 1x59"
+    alert_rule_test:
+      - { eval_time: 59m, alertname: RelayAgentControllerStopped, exp_alerts: [] }
+      - { eval_time: 89m, alertname: RelayAgentControllerStopped, exp_alerts: [] }
+      - eval_time: 90m
+        alertname: RelayAgentControllerStopped
+        exp_alerts:
+          - &vm
+            exp_labels: { severity: warning, namespace: relay-agent-vm-controller }
+            exp_annotations:
+              summary: "No hurry, and nothing to do at night. By day, tell the operator: a controller of the Relay agent VMs is stopped (relay-agent-vm-controller), or nothing says that it runs. Until it runs again, their set-up takes no change."
+              description: "For 30m the controller's Deployment in relay-agent-vm-controller has wanted 0 replicas, or nothing has said how many it wants, while the applier of the Relay agent VMs is switched on. This controller plans and applies nothing meanwhile. After an emergency stop that is right until the clearing has merged: look whether it has, and then take the way back. Without a stop, look at `kubectl -n relay-agent-vm-controller get deployment,helmrelease`: a Deployment that wants 0 was stopped by somebody, a missing one has its reason in the Ready condition of the HelmRelease, and if both are well, kube-state-metrics does not report them. Runbook: docs/runbooks/relay-agent-applier.md \"The emergency stop\"."
+      - { eval_time: 180m, alertname: RelayAgentControllerStopped, exp_alerts: [*vm] }
+      - { eval_time: 181m, alertname: RelayAgentControllerStopped, exp_alerts: [] }
+
+  - interval: 1m
+    name: both controllers stay stopped for longer than a day
+    input_series:
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-iac", suspended="false"}'
+        values: "1x1600"
+      - series: 'kube_deployment_spec_replicas{namespace="relay-agent-sdn-controller", deployment="controller"}'
+        values: "0x1600"
+      - series: 'kube_deployment_spec_replicas{namespace="relay-agent-vm-controller", deployment="controller"}'
+        values: "0x1600"
+    alert_rule_test:
+      - { eval_time: 26h, alertname: RelayAgentControllerStopped, exp_alerts: [*sdn, *vm] }
+
+  # A namespace of the workspaces, and one whose name only begins like a controller's.
+  - interval: 1m
+    name: deployments elsewhere are at 0, and both controllers run
+    input_series:
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-iac", suspended="false"}'
+        values: "1x200"
+      - series: 'kube_deployment_spec_replicas{namespace="relay-agent-sdn", deployment="another"}'
+        values: "0x200"
+      - series: 'kube_deployment_spec_replicas{namespace="relay-agent-sdn-controller-x", deployment="another"}'
+        values: "0x200"
+      - series: 'kube_deployment_spec_replicas{namespace="relay-agent-sdn-controller", deployment="controller"}'
+        values: "1x200"
+      - series: 'kube_deployment_spec_replicas{namespace="relay-agent-vm-controller", deployment="controller"}'
+        values: "1x200"
+    alert_rule_test:
+      - { eval_time: 3h, alertname: RelayAgentControllerStopped, exp_alerts: [] }
+
+  - interval: 1m
+    name: a second Deployment beside a controller counts as well
+    input_series:
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-iac", suspended="false"}'
+        values: "1x200"
+      - series: 'kube_deployment_spec_replicas{namespace="relay-agent-sdn-controller", deployment="controller"}'
+        values: "1x200"
+      - series: 'kube_deployment_spec_replicas{namespace="relay-agent-sdn-controller", deployment="another"}'
+        values: "0x200"
+      - series: 'kube_deployment_spec_replicas{namespace="relay-agent-vm-controller", deployment="controller"}'
+        values: "1x200"
+    alert_rule_test:
+      - { eval_time: 3h, alertname: RelayAgentControllerStopped, exp_alerts: [*sdn] }
+
+  # A unit whose file has no `suspend` has no such label. The series of one controller ends after 60m.
+  - interval: 1m
+    name: nothing says any more how many replicas one controller wants
+    input_series:
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-iac"}'
+        values: "1x200"
+      - series: 'kube_deployment_spec_replicas{namespace="relay-agent-sdn-controller", deployment="controller"}'
+        values: "1x200"
+      - series: 'kube_deployment_spec_replicas{namespace="relay-agent-vm-controller", deployment="controller"}'
+        values: "1x60 stale"
+    alert_rule_test:
+      - { eval_time: 90m, alertname: RelayAgentControllerStopped, exp_alerts: [] }
+      - { eval_time: 91m, alertname: RelayAgentControllerStopped, exp_alerts: [*vm] }
+      - { eval_time: 3h, alertname: RelayAgentControllerStopped, exp_alerts: [*vm] }
+
+  - interval: 1m
+    name: a controller is at 0, and nothing says anything about the unit
+    input_series:
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="apps", suspended="false"}'
+        values: "1x200"
+      - series: 'kube_deployment_spec_replicas{namespace="relay-agent-sdn-controller", deployment="controller"}'
+        values: "0x200"
+      - series: 'kube_deployment_spec_replicas{namespace="relay-agent-vm-controller", deployment="controller"}'
+        values: "1x200"
+    alert_rule_test:
+      - { eval_time: 29m, alertname: RelayAgentControllerStopped, exp_alerts: [] }
+      - { eval_time: 30m, alertname: RelayAgentControllerStopped, exp_alerts: [*sdn] }
+
+  # All series end after 120m, while one controller is stopped: it goes on alerting without a gap, the other one follows after 30
+  # minutes. One day after the unit was last seen, at 1560m, nothing says any more that the applier is on.
+  - interval: 1m
+    name: nothing is reported any more, one controller was stopped before
+    input_series:
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-iac", suspended="false"}'
+        values: "1x120 stale"
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="apps", suspended="false"}'
+        values: "1x120 stale"
+      - series: 'kube_deployment_spec_replicas{namespace="relay-agent-sdn-controller", deployment="controller"}'
+        values: "1x59 0x60 stale"
+      - series: 'kube_deployment_spec_replicas{namespace="relay-agent-vm-controller", deployment="controller"}'
+        values: "1x120 stale"
+    alert_rule_test:
+      - { eval_time: 120m, alertname: RelayAgentControllerStopped, exp_alerts: [*sdn] }
+      - { eval_time: 121m, alertname: RelayAgentControllerStopped, exp_alerts: [*sdn] }
+      - { eval_time: 150m, alertname: RelayAgentControllerStopped, exp_alerts: [*sdn] }
+      - { eval_time: 151m, alertname: RelayAgentControllerStopped, exp_alerts: [*sdn, *vm] }
+      - { eval_time: 25h, alertname: RelayAgentControllerStopped, exp_alerts: [*sdn, *vm] }
+      - { eval_time: 27h, alertname: RelayAgentControllerStopped, exp_alerts: [] }
+
+  - interval: 1m
+    name: kube-state-metrics starts again, both controllers run
+    input_series:
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-iac", suspended="false"}'
+        values: "1x59 stale _x4 1x120"
+      - series: 'kube_deployment_spec_replicas{namespace="relay-agent-sdn-controller", deployment="controller"}'
+        values: "1x59 stale _x4 1x120"
+      - series: 'kube_deployment_spec_replicas{namespace="relay-agent-vm-controller", deployment="controller"}'
+        values: "1x59 stale _x4 1x120"
+    alert_rule_test:
+      - { eval_time: 62m, alertname: RelayAgentControllerStopped, exp_alerts: [] }
+      - { eval_time: 90m, alertname: RelayAgentControllerStopped, exp_alerts: [] }
+      - { eval_time: 3h, alertname: RelayAgentControllerStopped, exp_alerts: [] }
+
+  - interval: 1m
+    name: the applier is taken down, and other units are still there
+    input_series:
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-iac", suspended="false"}'
+        values: "1x60 stale"
+      - series: 'gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="apps", suspended="false"}'
+        values: "1x200"
+      - series: 'kube_deployment_spec_replicas{namespace="relay-agent-sdn-controller", deployment="controller"}'
+        values: "1x60 stale"
+      - series: 'kube_deployment_spec_replicas{namespace="relay-agent-vm-controller", deployment="controller"}'
+        values: "1x60 stale"
+    alert_rule_test:
+      - { eval_time: 91m, alertname: RelayAgentControllerStopped, exp_alerts: [] }
+      - { eval_time: 3h, alertname: RelayAgentControllerStopped, exp_alerts: [] }
