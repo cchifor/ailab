@@ -68,9 +68,9 @@ tests:
   - name: a suspended unit is silent, with no ready, with "False" and with "Unknown"
     interval: 1m
     input_series:
-      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="tofu-controller",namespace="monitoring",suspended="true"}
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="workbricks-c1",namespace="monitoring",suspended="true"}
         values: 1x300
-      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="workbricks-c1",namespace="monitoring",ready="False",suspended="true"}
+      - series: gotk_resource_info{customresource_kind="Kustomization",exported_namespace="flux-system",name="databases",namespace="monitoring",ready="False",suspended="true"}
         values: 1x300
       - series: gotk_resource_info{customresource_kind="HelmRelease",exported_namespace="gitea",name="gitea",namespace="monitoring",ready="Unknown",suspended="true"}
         values: 1x300
