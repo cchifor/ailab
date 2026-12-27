@@ -629,6 +629,12 @@ After each merge that moves the plan commit, the automation offers `relay-agent/
 
 **R0 and R1 are one run.** The approvals of the network, the template and the pool stand until it is over, and one merge clears all three. An approval that stands longer than six hours would also approve a drift plan, so the clearing does not wait for anything else.
 
+**The relay release may merge by itself, before step 7,** when step 11 is done and every unit that step 13 switches on is still off. It merges
+alone, after every open correction of this work, and when the runs on `main` of the last of them have ended. When the hub rolls with it, the
+operator gives notice ten minutes before, does not roll it while SpecPulse rolls, and has a backup or says "no backup". Step 7 then opens
+only after the operator has looked at the new hub: the pod, the digest of its image, the schema, `/health` and the connectors. What is late
+holds up the next: the release waits for the corrections, and step 7 for the release.
+
 | Step | What | Acts | What waits for it |
 | --- | --- | --- | --- |
 | 1 | The decisions | 1, 2, 4 | What is generated from them (`scripts/relay_agent_site.py`): a null value fails the module's plan or the Job that needs it |
@@ -639,11 +645,11 @@ After each merge that moves the plan commit, the automation offers `relay-agent/
 | 6 | The rule for the release tags | 9 | `.gitea/workflows/relay-agent-host-release.yaml`, which publishes nothing without it. To take the rule away again while a host takes releases, the signer is stopped first, by `suspend: true` in the `spec` of `kubernetes/apps/relay-agent-release/host-signer-cronjob.yaml` ([how to stop it](#which-main-the-signer-means)) |
 | 7 | `the release key, and no passphrase any more`: `may_generate`. It closes the approval of the no-op proof too | 10, 26, 44 | The hosts' pull timers: step 8 pins this key. Every approval: `scripts/relay_agent_approval.py` `check` refuses one while `may_generate` is true |
 | 8 | The owner bootstrap on the hosts, between two merges of `open_until`: `the logins of the bootstrap are open`, then `the logins of the bootstrap are closed` | 11, 12, 13 | The pull timers, and the ExternalSecrets of the four tokens |
-| 9 | The first release tag, for the hosts alone, on the commit of step 5 or on a later merge commit of `main` before step 13: `relay_artifact` is still null there. The newest merge that changes what a host release carries has to be in it | 14 | The pull timer of each host. A fault of a host shows now, and not when a plan waits |
+| 9 | The first release tag, for the hosts alone, on the commit of step 5 or on a later merge commit of `main` from before the relay release is merged: `relay_artifact` is still null there. The newest merge that changes what a host release carries has to be in it | 14 | The pull timer of each host. A fault of a host shows now, and not when a plan waits |
 | 10 | The edge tier | 19, 35 | The first VM on the agent network: it asks the edge for the hub |
-| 11 | The relay release is signed | 36 | The check of step 13's pull request, which verifies that signature |
+| 11 | The relay release is signed | 36 | The check of the pull request with `relay_artifact`, which verifies that signature |
 | 12 | The image of the gate | 38 | `runs.gate_image` |
-| 13 | `the relay release, the facts and the workspace units`: `relay_artifact`, `relay_agent_host_build_seed_state` | 3, 5, 6, 27 | The runners' and the Jobs' TLS to Proxmox, and the plans' refusal of the link networks. The unit `relay-agent-jobs`, with the report of the plans and the change notice: not before, because two of its Jobs mount a token that step 8 makes. Until its first report the runs of `relay-agent-plan-review` end red, and still offer the key and the facts; before this step they say that there can be none. The units `relay-agent-iac-sdn` and `relay-agent-iac-vm`; the second waits until the network is as committed. The first release tag with an image |
+| 13 | `the relay release, the facts and the workspace units`: `relay_artifact`, `relay_agent_host_build_seed_state`. The relay release may also merge by itself before step 7, as said above: then `relay_artifact` is in that merge, and the rest stays here | 3, 5, 6, 27 | The runners' and the Jobs' TLS to Proxmox, and the plans' refusal of the link networks. The unit `relay-agent-jobs`, with the report of the plans and the change notice: not before, because two of its Jobs mount a token that step 8 makes. Until its first report the runs of `relay-agent-plan-review` end red, and still offer the key and the facts; before this step they say that there can be none. The units `relay-agent-iac-sdn` and `relay-agent-iac-vm`; the second waits until the network is as committed. The first release tag with an image |
 | 14 | The second release tag, on that commit | 14 | The build seed on `ai-node3`, and the release that step 16 records |
 | 15 | `approve the SDN plan` | 15 | The Terraform object `relay-agent-sdn`, and through it `relay-agent-iac-vm` |
 | 16 | `the host release the image is built from` | 45 | The seed that the build VM names |
