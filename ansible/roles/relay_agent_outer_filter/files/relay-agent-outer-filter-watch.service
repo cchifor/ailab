@@ -1,0 +1,18 @@
+# Managed by ansible (role: relay_agent_outer_filter). docs/runbooks/relay-agent-outer-filter.md (ailab), "The watch".
+#
+# One run: the numbers of the outer filter for Prometheus and, on the host that is asked for it, the drill of R0.
+[Unit]
+Description=Numbers of the Relay agent outer filter, and its drill
+Documentation=https://git.chifor.me/cchifor/ailab/src/branch/main/docs/runbooks/relay-agent-outer-filter.md
+After=relay-agent-outer-filter.service pve-cluster.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/relay-agent-outer-filter watch
+# After every end, also a kill: a drill that was cut off gets its tables back.
+ExecStopPost=/usr/local/sbin/relay-agent-outer-filter watch --restore
+# Longer than a drill (three minutes) with its reads.
+TimeoutStartSec=400
+ProtectSystem=full
+ProtectHome=true
+NoNewPrivileges=true
