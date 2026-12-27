@@ -104,15 +104,19 @@ gitea-runners:
 ping-gitea-runners:
     cd {{ansible_dir}} && ANSIBLE_CONFIG="$(pwd)/ansible.cfg" ansible gitea_runners -m ping
 
-# Ansible: the opportunistic Gitea runners on the CLOUDLAB cluster (cloud-ci-N, ADR 0032): base
-# toolchain (no GitHub agent) + act_runner. Create the VMs first (../cloudlab `just ci-runners-apply`).
-# Extra args pass through (`just cloud-runners --check --diff`, `-l cloud-ci-1`, `--syntax-check`).
-cloud-runners *args:
+# Ansible: configure + register the cloud-ci pool, the opportunistic Gitea runners cloud-ci-N on the
+# CLOUDLAB cluster (ADR 0032): base toolchain (no GitHub agent) + act_runner. The VMs themselves are
+# created by cloudlab's tofu first (../cloudlab `just ci-runners-apply`). The pool's one name is
+# `cloud-ci` (docs/runbooks/ci-runners.md, "Naming"); `cloud-runners` is the old name of this recipe and
+# stays as an alias. Extra args pass through (`just cloud-ci --check --diff`, `-l cloud-ci-1`, `--syntax-check`).
+cloud-ci *args:
     cd {{ansible_dir}} && ANSIBLE_CONFIG="$(pwd)/ansible.cfg" SOPS_AGE_KEY_FILE=../kubernetes/infra/_out/age.agekey       ansible-playbook cloud-runners.yml {{args}}
+alias cloud-runners := cloud-ci
 
-# Ansible: connectivity check for the cloudlab runner VMs (offline at night by design)
-ping-cloud-runners:
+# Ansible: connectivity check for the cloud-ci pool (powered off when cloud-power's Auto OFF is enabled)
+ping-cloud-ci:
     cd {{ansible_dir}} && ANSIBLE_CONFIG="$(pwd)/ansible.cfg" ansible cloud_gitea_runners -m ping
+alias ping-cloud-runners := ping-cloud-ci
 
 # OpenTofu: plan/apply ONLY the dev-worker VMs (separate state from runners + Talos).
 dev-workers-plan:
