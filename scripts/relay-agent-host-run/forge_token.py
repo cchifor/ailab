@@ -160,7 +160,7 @@ class Token:
         try:
             address = self.known.connection("prove that the forge token is gone", *places.FORGE)
             with contextlib.closing(Forge(address, *places.FORGE)) as connection:
-                connection.request("GET", USE, headers={"Authorization": f"token {self.value}"})
+                connection.request("GET", USE, headers={"Authorization": f"token {self.value}", "User-Agent": "relay-agent-forge-token/1"})
                 return connection.getresponse().status
         except (places.Refused, *cluster.FAULTS, http.client.HTTPException):
             return None

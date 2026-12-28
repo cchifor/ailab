@@ -65,7 +65,7 @@ class FakeForge:
     rows on a page than it is asked for, as a forge with a lower limit does. `refuse(method, path, body)`: whether it answers HTTP 500."""
 
     def __init__(self):
-        self.pulls, self.statuses, self.comments, self.calls = {}, [], [], []
+        self.pulls, self.statuses, self.comments, self.calls, self.clients = {}, [], [], [], set()
         self.labels, self.deaf, self.signs_with = [{"id": 3, "name": "other"}], False, None
         self.down, self.page_size, self.after = [], 30, lambda method, path: None
         self.refuse = lambda method, path, body: False
@@ -77,6 +77,7 @@ class FakeForge:
         method, path = request.get_method(), request.full_url.split("/repos/owner/name", 1)[1]
         body = json.loads(request.data) if request.data else None
         self.calls.append((method, path))
+        self.clients.add(request.get_header("User-agent"))
         if request.get_header("Authorization") != f"token {TOKEN}":
             raise urllib.error.HTTPError(request.full_url, 401, "no", {}, io.BytesIO(b"{}"))
         for start in self.down:
@@ -1217,6 +1218,24 @@ class ForgeHelper(Case):
             code, out = self.main("withdraw", "--branch", "relay-agent/site-values", "--reason", "done")
         self.assertEqual(code, 1)
         self.assertIn("could not be reached: IncompleteRead", out)
+
+    def test_it_names_itself_and_says_when_the_public_address_refuses_it(self):
+        """The forge's public address refuses Python's default client name: HTTP 403, and this one line is the whole answer. A 403 of the
+        forge itself has another one, and nothing of that is repeated."""
+        words = "withdraw", "--branch", "relay-agent/a", "--reason", "r"
+        self.assertEqual(self.main(*words)[0], 0)
+        self.assertEqual(self.forge.clients, {"relay-agent-forge/1"})
+        for answer, said in ((b"error code: 1010", True), (b"error code: 1010\n", True), (b"error code: 1010 and more", False),
+                             (b"error code: 1020\n", False), (b'{"message": "error code: 1010"}', False), (b"", False)):
+            def refuse(request, timeout=None):
+                raise urllib.error.HTTPError(request.full_url, 403, "no", {}, io.BytesIO(answer))
+
+            with self.subTest(answer), mock.patch.object(self.forge, "open", refuse):
+                code, out = self.main(*words)
+                self.assertEqual(code, 1)
+                self.assertIn("the forge answered HTTP 403 for GET /pulls", out)
+                self.assertEqual(": error code: 1010, from the forge's public address and not from the forge\n" in out, said, out)
+                self.assertEqual(("1010" in out, "1020" in out), (said, False), out)
 
     def test_propose_refresh_and_withdraw(self):
         body = self.dir / "body.md"

@@ -51,7 +51,7 @@ data:
   state_may_generate: "false"
   # site.yaml bootstrap_login.open_until: until when the provision Job keeps the two OpenBao logins of
   # the bootstrap, or "closed"; not a module variable.
-  bootstrap_open_until: "closed"
+  bootstrap_open_until: "2026-12-28T16:00:00Z"
   # inventory/hosts.yml: the address of identity.yaml's node, once site.yaml proxmox.insecure is
   # decided
   pve_endpoint: "https://192.168.0.4:8006/"

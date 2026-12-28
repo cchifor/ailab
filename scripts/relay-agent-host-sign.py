@@ -19,6 +19,7 @@ never written, never printed.
 The signature is checked with the `openssl` program, the same check a host makes. No openssl, no release.
 """
 import argparse
+import http.client
 import json
 import re
 import shutil
@@ -41,6 +42,7 @@ require = lib.require
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
 MAX_STATUS_PAGES = 20
+USER_AGENT = "relay-agent-host-sign/1"  # the forge's public address refuses Python's default client name
 
 
 # ---- the manifest and the signature ----------------------------------------------------------------------------------
@@ -126,6 +128,17 @@ def status_problem(statuses, prefix):
     return None
 
 
+def of_the_address(error):
+    """What to say of a 403 that comes from the forge's public address, or "". Its whole answer is the documented
+    `error code: 1010`. Every other answer, also one with another code, is not taken for it, and nothing of that is repeated.
+    This function stands in three programs on purpose, because each of them runs alone."""
+    try:
+        said = re.fullmatch(rb"error code: 1010\r?\n?", error.read(64)) if error.code == 403 else None
+    except (OSError, http.client.HTTPException):
+        said = None
+    return ": error code: 1010, from the forge's public address and not from the forge" if said else ""
+
+
 def fetch_statuses(api, repo, sha, token, opener=None):
     parts = urllib.parse.urlsplit(api)
     require(parts.scheme == "https" and bool(parts.hostname) and not parts.query, "the forge API URL must be https://")
@@ -140,11 +153,12 @@ def fetch_statuses(api, repo, sha, token, opener=None):
     for page in range(1, MAX_STATUS_PAGES + 1):
         request = urllib.request.Request(f"{api.rstrip('/')}/repos/{repo}/commits/{sha}/statuses?limit=50&page={page}")
         request.add_header("Authorization", f"token {token}")
+        request.add_header("User-Agent", USER_AGENT)
         try:
             with opener.open(request, timeout=30) as response:
                 batch = json.loads(response.read())
         except urllib.error.HTTPError as err:
-            raise Refused(f"the forge answered HTTP {err.code} for the commit statuses") from None
+            raise Refused(f"the forge answered HTTP {err.code} for the commit statuses{of_the_address(err)}") from None
         except (urllib.error.URLError, OSError, ValueError) as err:
             raise Refused(lib.scrub(f"the forge's commit statuses could not be read: {type(err).__name__}")) from None
         require(isinstance(batch, list), "the forge's commit statuses are not a list")
