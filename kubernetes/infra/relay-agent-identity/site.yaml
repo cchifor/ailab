@@ -62,7 +62,7 @@ bootstrap_login:
   # back to `closed`: the time alone does it only at the Job's next run, up to a day later, and only while the unit runs. A
   # time that is past never opens them, whoever starts the Job. A time that was refused as too far away opens them at a later
   # run: set this back to `closed`.
-  open_until: "2026-12-28T16:00:00Z"
+  open_until: closed
 
 image:
   # The Ubuntu 24.04 LTS server cloud image, at a DATED release URL (the dated directory never changes).
