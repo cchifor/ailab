@@ -14,4 +14,4 @@ configMapGenerator:
 images: # the digest of ../app/deployment.yaml: change both in one commit, and a test keeps the two equal
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:586cfeb35be0996349ad933df0e8043f9227c177ca920da7dad7c6b33318a255
+    digest: sha256:efeb57c58fa7e421d74947b3f67d3747f585085393892bb0a18c08fe51c53380
