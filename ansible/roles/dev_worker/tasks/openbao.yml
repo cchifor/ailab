@@ -55,6 +55,16 @@
     openbao_agent_sink_readers: "{{ dev_worker_users | map(attribute='name') | list }}"
     openbao_agent_unit_description: "OpenBao agent (dev-worker credential plumbing)"
 
+# Before every task below that runs it (the vault check, the platform probe, the kubeconfig
+# pre-flight): on a fresh host it is not there yet (dev-worker-5 and -6, 2026-12-28).
+- name: Install the cred helper
+  ansible.builtin.copy:
+    src: cred
+    dest: /usr/local/bin/cred
+    owner: root
+    group: root
+    mode: "0755"
+
 # Destination directories for the kubeconfig templates, for EVERY dev_worker_users entry. These
 # must exist BEFORE the agent starts or restarts: a template whose destination directory is missing
 # is a render failure, and exit_on_retry_failure turns that into a dead agent. (~/.tep is no longer
@@ -84,9 +94,22 @@
 # ~/.git-credentials down with it (error_on_missing_key + exit_on_retry_failure). So: reachable and
 # all three fields readable => render; reachable and any field missing => no stanza, retry next run;
 # unreachable => stop.
+#
+# One exception: a host whose agent has NEVER been configured (no agent.hcl, no readable sink token),
+# i.e. a fresh host's first converge. `cred` has no token to read with until openbao_switch.yml first
+# starts the agent, so the check could never pass there. It prints "deferred" and passes instead, the
+# probe is skipped and the platform fields count as absent for this run. That removes nothing, as
+# there is no agent.hcl to drop a stanza from; the second converge (the runbook runs a new host
+# twice) finds the running agent and adds them. Wherever agent.hcl exists, this stays fail-closed.
 - name: Check that the vault is reachable under this host's own AppRole
-  ansible.builtin.command:
-    cmd: /usr/local/bin/cred list
+  ansible.builtin.shell: |
+    if [ ! -e /etc/openbao-agent/agent.hcl ] && [ ! -r {{ dev_worker_openbao_sink_token | quote }} ]; then
+      echo "deferred: the bao agent was never configured on this host, so cred has no sink token yet; the next converge adds platform access"
+      exit 0
+    fi
+    exec /usr/local/bin/cred list
+  args:
+    executable: /bin/bash
   register: dev_worker_cred_list
   changed_when: false
   # Read-only, so it runs in CHECK MODE too. Skipping it there would make the fact false on a fully
@@ -119,11 +142,14 @@
   changed_when: false
   failed_when: dev_worker_platform_probe.rc not in [0, 90]
   check_mode: false # read-only; see the task above
-  when: dev_worker_cred_list is succeeded
+  when:
+    - dev_worker_cred_list is succeeded
+    - dev_worker_cred_list.stdout is not search('^deferred')
 
 - name: Record whether this host has its platform credentials yet
   ansible.builtin.set_fact:
-    # NOT cacheable on purpose (see the block comment above).
+    # NOT cacheable on purpose (see the block comment above). A skipped probe (the vault check
+    # deferred on a fresh host) has no rc, so the fields count as absent.
     dev_worker_platform_fields_present: >-
       {{ (dev_worker_platform_probe.rc | default(1)) == 0 }}
 
@@ -239,14 +265,6 @@
   loop: "{{ dev_worker_users }}"
   loop_control:
     label: "{{ item.name }}"
-
-- name: Install the cred helper
-  ansible.builtin.copy:
-    src: cred
-    dest: /usr/local/bin/cred
-    owner: root
-    group: root
-    mode: "0755"
 
 # The shared role still notifies its topics (pr_reviewer restarts from them), but on a dev worker the
 # agent is restarted only by a TASK inside openbao_switch.yml's guarded block, so a failed restart is
