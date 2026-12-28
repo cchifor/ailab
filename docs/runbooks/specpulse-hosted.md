@@ -4212,7 +4212,8 @@ cannot end itself, so the Job's deadline ends it.
 |---|---|
 | The pod is `Pending` and has no log; the Job fails after 15 minutes | The site's pod is not there (the site is at 0 replicas, or it cannot start), so the copy has no node. Expected during a window with the site stopped. The alert clears with the next good night. |
 | `OpenBao gave no token (the login ended with <n>)` | OpenBao is down or sealed, or the role `sp-identity-dump-encrypt` or its binding is gone: `openbao/sp-identity-dump-provision-job.yaml`. |
-| `sops ended with <n>` | OpenBao refused the encryption or went away, or the volume is full (`df` above). |
+| `sops ended with <n>` | OpenBao refused the encryption or went away. |
+| `the copies' volume is full or cannot be written (<name>)` | The volume `sp-registry-copies` took no more (`ENOSPC`: the NFS export is full; the claim's 1Gi is not a limit there) or cannot be written (`EROFS`, `EACCES`, `EIO`). Read `df` above and the holder's events, make room or repair the export, then run one by hand. |
 | `what sops wrote is not a sops file for OpenBao and the owner` | The file was not wrapped for exactly the two keys. Nothing was published. Compare `TRANSIT_KEY` and `ESCROW` in `cronjob.yaml` with the identity dump's. |
 | `no consistent copy of the registry in 20 attempts (the last: <name>)` | For a minute or more the registry could not be read as one state. `SQLITE_BUSY`: a writer held it the whole time. `the registry changed during the copy`: the site wrote each time. `SQLITE_FULL`: the copy does not fit the memory volume `work` (128 MiB), so the registry with its log is far beyond the limit above. Run one by hand; if it repeats, look at the site. |
 | `the copy does not pass SQLite's integrity check`, or `SQLite cannot read the copy (<name>)` | **The registry on `control` is damaged**, or was read while torn. Run one by hand. If it repeats, the newest good copy is the way back: do not wait, 7 nights later it is gone. |

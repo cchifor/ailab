@@ -18,6 +18,7 @@ import json
 import os
 import pathlib
 import re
+import resource
 import shutil
 import sqlite3
 import stat
@@ -427,12 +428,13 @@ class Program(unittest.TestCase):
                "TRANSIT_KEY": "https://openbao.invalid:8200/v1/transit/keys/sp-identity-dump", "ESCROW": "age1owner",
                "SOPS_WAITS": "", **env}
 
-    def run_copy(self, **env):
+    def run_copy(self, file_limit=None, **env):
         env = self.environment(**env)
+        limit = (lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))) if file_limit else None
         while time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) in self.names():  # one copy a second, and a run is faster
             time.sleep(0.05)
         done = subprocess.run([sys.executable, "-I", "-B", str(PROGRAM)], env=env, capture_output=True, text=True,
-                              stdin=subprocess.DEVNULL, timeout=120)
+                              stdin=subprocess.DEVNULL, timeout=120, preexec_fn=limit)
         out = done.stdout + done.stderr
         self.assertEqual(list((self.root / "work").iterdir()), [], "the copy in the clear was left behind")
         for mark in self.MARKS + ("0123456789abcdef", "jwt-synthetic"):
@@ -601,6 +603,30 @@ class Program(unittest.TestCase):
                                                         "drain): nothing published, nothing removed")
         self.assertEqual(self.names(), before)
         self.assertEqual(list((self.root / "work").iterdir()), [])
+
+    def test_a_copies_volume_that_takes_no_more_is_said_without_a_path(self):
+        with contextlib.closing(sqlite3.connect(self.source)) as db:
+            db.executemany("INSERT INTO members VALUES (?, 'c0')", ((f"subject-synthetic-more-{i}",) for i in range(3000)))
+            db.commit()
+        self.old_copies(9)
+        before = self.names()
+        # No file may grow past a little more than the registry: the copy in the clear fits, what sops writes does not.
+        code, out = self.run_copy(file_limit=self.source.stat().st_size + 8192)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(out.rstrip().splitlines()[-1], "FATAL: the copies' volume is full or cannot be written (EFBIG): "
+                                                        "nothing published, nothing removed")
+        self.assertEqual(self.names(), before)
+        os.chmod(self.root / "copies", 0o555)
+        try:
+            if os.access(self.root / "copies", os.W_OK):
+                return  # root writes where no mode allows it
+            code, out = self.run_copy()
+        finally:
+            os.chmod(self.root / "copies", 0o755)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(out.rstrip().splitlines()[-1], "FATAL: the copies' volume is full or cannot be written (EACCES): "
+                                                        "nothing published, nothing removed")
+        self.assertEqual(self.names(), before)
 
     def test_a_damaged_registry_and_one_beyond_the_limit_are_refused(self):
         with contextlib.closing(sqlite3.connect(self.source)) as db:

@@ -15,6 +15,7 @@ NOTHING OF THE REGISTRY IS PRINTED OR WRITTEN IN THE CLEAR: a log line and the m
 numbers of rows by table name. No message of SQLite's is printed, only the name of its error.
 """
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -56,6 +57,16 @@ def too_large(size):
 
 
 PUBLISHED = []  # the copy of this run, once its directory has its final name
+
+
+@contextlib.contextmanager
+def on_the_copies_volume():
+    """A failure to read or write the copies' volume, said as such: the error's short name, and no path."""
+    try:
+        yield
+    except OSError as error:
+        name = errno.errorcode.get(error.errno, type(error).__name__)
+        raise Fatal(f"the copies' volume is full or cannot be written ({name})") from None
 
 
 def say(text):
@@ -173,6 +184,12 @@ def seal(plain, sealed, key, escrow, token):
                               "binary", "--output-type", "json", "--filename-override", "registry"],
                              stdin=source, stdout=out, env=env, cwd="/")
     if run.returncode:
+        # What sops printed is not read. A volume that is full, or cannot be written, takes no more bytes from this
+        # program either, and then that is the failure that is named.
+        with open(sealed, "ab") as out:
+            out.write(bytes(65536))
+            out.flush()
+            os.fsync(out.fileno())
         raise Fatal(f"sops ended with {run.returncode}")
     size = os.path.getsize(sealed)
     with open(sealed, "rb") as file:
@@ -225,10 +242,11 @@ def run():
     if os.path.lexists(final):
         raise Fatal("a copy of this very second is there already")
     # What a killed run left, of this program's own names only.
-    for name in os.listdir(COPIES):
-        left = os.path.join(COPIES, name)
-        if name.startswith(".staging-") and os.path.isdir(left) and time.time() - os.stat(left).st_mtime > 8 * 3600:
-            shutil.rmtree(left)
+    with on_the_copies_volume():
+        for name in os.listdir(COPIES):
+            left = os.path.join(COPIES, name)
+            if name.startswith(".staging-") and os.path.isdir(left) and time.time() - os.stat(left).st_mtime > 8 * 3600:
+                shutil.rmtree(left)
     plain = os.path.join(WORK, "registry.db")
     stage = None
     try:
@@ -253,28 +271,29 @@ def run():
         manifest = {"format": 1, "taken": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "read": how,
                     "plaintext": {"bytes": size, "sha256": sha256(plain)}}
         token = login()  # only now: nothing waits while the token runs out
-        stage = tempfile.mkdtemp(prefix=f".staging-{stamp}-", dir=COPIES)
-        seal(plain, os.path.join(stage, SEALED), key, escrow, token)
-        os.unlink(plain)
-        os.chmod(os.path.join(stage, SEALED), 0o644)
-        settle(os.path.join(stage, SEALED))
-        manifest["ciphertext"] = {"file": SEALED, "bytes": os.path.getsize(os.path.join(stage, SEALED)),
-                                  "sha256": sha256(os.path.join(stage, SEALED))}
-        manifest["tables"] = tables
-        write(os.path.join(stage, "MANIFEST.json"), json.dumps(manifest, indent=2) + "\n")
-        write(os.path.join(stage, "SHA256SUMS"), "".join(  # as sha256sum writes it, for `sha256sum -c`
-            f"{sha256(os.path.join(stage, name))}  ./{name}\n" for name in ("MANIFEST.json", SEALED)))
-        say(f"    encrypted: {manifest['ciphertext']['bytes']} bytes")
-        # Publish: the marker, then one rename.
-        write(os.path.join(stage, "COMPLETE"), manifest["taken"] + "\n")
-        os.chmod(stage, 0o755)
-        settle(stage)
-        os.rename(stage, final)
-        stage = None
-        PUBLISHED.append(final)
-        if holds and not os.path.exists(SEEN):  # before the removal. The runbook says when this file may go.
-            write(SEEN, stamp + "\n")
-        settle(COPIES)
+        with on_the_copies_volume():
+            stage = tempfile.mkdtemp(prefix=f".staging-{stamp}-", dir=COPIES)
+            seal(plain, os.path.join(stage, SEALED), key, escrow, token)
+            os.unlink(plain)
+            os.chmod(os.path.join(stage, SEALED), 0o644)
+            settle(os.path.join(stage, SEALED))
+            manifest["ciphertext"] = {"file": SEALED, "bytes": os.path.getsize(os.path.join(stage, SEALED)),
+                                      "sha256": sha256(os.path.join(stage, SEALED))}
+            manifest["tables"] = tables
+            write(os.path.join(stage, "MANIFEST.json"), json.dumps(manifest, indent=2) + "\n")
+            write(os.path.join(stage, "SHA256SUMS"), "".join(  # as sha256sum writes it, for `sha256sum -c`
+                f"{sha256(os.path.join(stage, name))}  ./{name}\n" for name in ("MANIFEST.json", SEALED)))
+            say(f"    encrypted: {manifest['ciphertext']['bytes']} bytes")
+            # Publish: the marker, then one rename.
+            write(os.path.join(stage, "COMPLETE"), manifest["taken"] + "\n")
+            os.chmod(stage, 0o755)
+            settle(stage)
+            os.rename(stage, final)
+            stage = None
+            PUBLISHED.append(final)
+            if holds and not os.path.exists(SEEN):  # before the removal. The runbook says when this file may go.
+                write(SEEN, stamp + "\n")
+            settle(COPIES)
     finally:
         for name in (plain, plain + "-journal", plain + "-wal", plain + "-shm"):
             with contextlib.suppress(FileNotFoundError):
@@ -282,12 +301,13 @@ def run():
         if stage:
             shutil.rmtree(stage, ignore_errors=True)
     # Only now, and only complete copies count and go. The rename lets the sweep above finish a removal that was killed.
-    for old in complete()[:-KEEP]:
-        say(f"    removing {old}")
-        gone = os.path.join(COPIES, f".staging-old-{old}")
-        os.rename(os.path.join(COPIES, old), gone)
-        shutil.rmtree(gone)
-    settle(COPIES)
+    with on_the_copies_volume():
+        for old in complete()[:-KEEP]:
+            say(f"    removing {old}")
+            gone = os.path.join(COPIES, f".staging-old-{old}")
+            os.rename(os.path.join(COPIES, old), gone)
+            shutil.rmtree(gone)
+        settle(COPIES)
     say(f"COPY_OK {final}")
 
 
