@@ -8,8 +8,8 @@ OpenBao. Nothing in this runbook is done from a workstation and nothing is appli
 which chose the controller, installs its CRD and proves it with a module that can touch nothing. That is a pull
 request of its own and this work depends on it: nothing here installs a second CRD, chart source or proof.
 
-**Status: draft. Nothing here has been installed, planned or applied.** The section
-[Not proved](#not-proved) lists what the first run has to show.
+**Status: switched on step by step** ([First install, in order](#first-install-in-order)). A unit is on when its file in
+`kubernetes/apps/clusters/ai/` says `suspend: false`. The section [Not proved](#not-proved) lists what the first run has to show.
 
 Index of the whole automation: `docs/runbooks/relay-agent-automation.md`.
 
@@ -35,7 +35,7 @@ name any runner label and read every repository and organisation secret. So:
 | `relay-agent-iac-sdn` (after `relay-agent-iac`) | `kubernetes/apps/relay-agent-iac/sdn` | The SDN workspace and its pinned source. Ready only while the workspace is |
 | `relay-agent-iac-vm` (after `relay-agent-iac-sdn`) | `kubernetes/apps/relay-agent-iac/vm` | The template and pool workspaces and their pinned source |
 
-All five units ship `suspend: true`. Merging creates nothing in the cluster.
+All five units were shipped with `suspend: true`, and a reviewed commit switches each one on. The two of the workspaces come last.
 
 | # | Terraform object | Module | Token | Workspace namespace | Its controller |
 | --- | --- | --- | --- | --- | --- |
@@ -163,7 +163,7 @@ a row below still says **Open** (`scripts/tests/test_relay_agent_automation_inde
 | 5 | The passphrases are recoverable before the first apply | **Open**, the owner's: `state_encryption.may_generate` of `site.yaml` ([below](#the-state-passphrases)) |
 | 6 | An approval, an unsuspend and a pin need the owner | **Open**, the owner's: act 32 of [the automation](relay-agent-automation.md#human-acts). Met when both reviewers report the digest of a `policy.json` that has the paths of this work |
 | 7 | Only Flux writes what decides an apply, and never `auto` | Met by `relay-agent-guard-objects` (who: `approvePlan`, `suspend`, the source, the pin and every other field of a Terraform object or a GitRepository) and by `relay-agent-iac-approval` and `relay-agent-iac-approval-pin` (what: also no `force`, and no destroy when an object is deleted), and measured: a cluster admin's `kubectl patch` that approves a plan is refused ([above](#the-guards)) |
-| 8 | The source is verified: the workspaces' own, and the one through which the pin and the approval arrive | **Open**: built, and not switched on. Met when the cluster has verified a merge: this row then names that commit and the key ([below](#condition-8-the-two-sources)), and a test compares the key |
+| 8 | The source is verified: the workspaces' own, and the one through which the pin and the approval arrive | **Open**: built, and on with `relay-agent-source`. Met when the cluster has verified a merge: this row then names that commit and the key ([below](#condition-8-the-two-sources)), and a test compares the key |
 | 9 | The upstream artifacts are verified | **Open** until the registry was restarted: met by the green run of `.gitea/workflows/relay-agent-applier-upstream.yaml` on the pull request that sets `suspend: false` in `kubernetes/apps/clusters/ai/tofu-controller.yaml`. It asks the mirror for the three digests, verifies the signature of both images against upstream's release workflow, and compares the chart with upstream's sources at the tag, file by file. **The chart has no signature of upstream's.** In its place stand the pinned digest and that comparison, which trusts the tag as it is on that day |
 | 10 | The provision script has run against a real OpenBao | Met by `scripts/tests/test-openbao-relay-agent-iac-provision.sh`, a step of `.gitea/workflows/manifests.yaml`: under the Job's own image and user, without a network, for this work's script and for the controller's. Run on a workstation on 2026-12-26; CI has not run it yet |
 | 11 | DNS is no way out | Met by `kubernetes/apps/relay-agent-iac/networkpolicy.yaml`: the runner looks up the four names of the provider and the cluster's own names, and nothing else. **Not proved**: no policy with names has run on this cluster |
@@ -271,7 +271,7 @@ A key that leaked is replaced in the same way, at once and through to step 4.
 
 ### The applier's own installation
 
-The controller comes from ADR 0052's change, which is on `main` and suspended. Its seven steps are in
+The controller comes from ADR 0052's change, which is on `main`. Its seven steps are in
 `docs/runbooks/tofu-controller.md`. This is who does each, and what could:
 
 | Step there | Today | What carries it |
@@ -316,15 +316,15 @@ replaces the Job and it runs at once.
 ## First install, in order
 
 1. ADR 0052's pull request is merged, its controller runs and its no-op proof has passed.
-2. This work is merged. Nothing happens: every unit is suspended.
-3. The forge's key is pinned and `relay-agent-source` unsuspended ([condition 8](#condition-8-the-two-sources)). Then a pull
-   request unsuspends `relay-agent-guards`, and then one `relay-agent-iac`, which waits for it. The provision Job
+2. This work is merged. Nothing happens: every unit is suspended at that time.
+3. The forge's key is pinned ([condition 8](#condition-8-the-two-sources)). Then one pull request unsuspends the four units that
+   the bootstrap needs: `relay-agent-source`, from which the other three are read, `relay-agent-guards`, and the two that wait for the
+   guards, `relay-agent-iac` and `relay-agent-release`. The provision Job
    creates, in OpenBao: the read policies and Kubernetes-auth roles (SDN, VM, and the R1 gate's,
    which reads the provider's test token only), the release signer's policy and Kubernetes-auth role,
    the two policies of the bootstrap, whose logins it makes later, for the hours of the bootstrap
-   (`docs/runbooks/relay-agent-bootstrap.md`, "The two logins"), the transit key, and the two state passphrases. At the end
-   of this step a pull request unsuspends `relay-agent-release`: it brings the two accounts that step 4 logs in with, and the
-   signer whose key step 4 pins.
+   (`docs/runbooks/relay-agent-bootstrap.md`, "The two logins"), the transit key, and the two state passphrases. The unit of
+   the release brings the two accounts that step 4 logs in with, and the signer whose key step 4 pins.
 4. The owner runs the one-time bootstrap (`docs/runbooks/relay-agent-bootstrap.md`), which writes T-sdn
    and T-vm to OpenBao. The two token ExternalSecrets become Ready.
 5. The owner records that the passphrases are recoverable ([below](#the-state-passphrases)).
@@ -336,6 +336,10 @@ replaces the Job and it runs at once.
 
 Until step 4 the token ExternalSecrets are not-Ready and no runner pod can be handed a token. That is
 the honest state, not a fault.
+
+In step 3 the signer does not wait for the provision Job. It runs every five minutes, and a run that comes before the Job has made its
+role and the key fails at the login. That failed Job stays for up to a day, and `KubeJobFailed` reports it. It is right when the provision
+Job is complete and a later run of the signer has succeeded.
 
 ## The state passphrases
 

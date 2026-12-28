@@ -262,7 +262,7 @@ This change installs none. Each of these is a condition for one. Conditions 6, 7
    one of two, and **the owner chooses when the first credential comes**: `flux-system` itself verifies commit signatures
    (merges signed by Gitea; a change for the whole cluster), or the Terraform object and its pin move into a unit of
    their own whose source is verified.
-   **The Relay agent's applier has the second, built and not switched on**: Gitea signs approved merges, and all its units read
+   **The Relay agent's applier has the second**: Gitea signs approved merges, and all its units read
    a GitRepository of their own that verifies `HEAD` with that one key (`docs/runbooks/relay-agent-applier.md`, "Condition 8:
    the two sources"). For its workspaces the condition is met when row 8 there names
    a commit that the cluster has verified, and the pinned key; a test refuses the first credentialed workspace before that,

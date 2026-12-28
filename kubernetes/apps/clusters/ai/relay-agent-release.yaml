@@ -10,8 +10,8 @@
 # (ClusterIssuer ailab-ca signs the report's certificate). NOT relay-agent-iac: a release has to be signed
 # before the applier's site values are complete.
 #
-# SHIPPED SUSPENDED, with the applier's units: a reviewed change unsuspends it after relay-agent-iac, whose provision
-# Job makes the signing key and the signer's role.
+# SHIPPED SUSPENDED, with the applier's units, and switched on in one change with relay-agent-iac, whose provision Job makes the
+# signing key and the signer's role.
 apiVersion: kustomize.toolkit.fluxcd.io/v1
 kind: Kustomization
 metadata:
@@ -32,4 +32,4 @@ spec:
   path: ./kubernetes/apps/relay-agent-release
   prune: true
   wait: false
-  suspend: true
+  suspend: false

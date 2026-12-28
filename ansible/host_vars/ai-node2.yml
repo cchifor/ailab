@@ -28,7 +28,7 @@ pve_ec_fan_enabled: true
 #   off | present | absent. `absent` is the teardown.
 relay_agent_host_vnet_dns_state: "off"       # dnsmasq for the agent VNet (role relay_agent_vnet_dns)
 relay_agent_host_outer_filter_state: "off"   # the nftables outer table (role relay_agent_outer_filter)
-relay_agent_host_sdn_guard_state: "off"      # the local guard of an SDN apply (role relay_agent_sdn_guard)
+relay_agent_host_sdn_guard_state: "present"  # the local guard of an SDN apply (role relay_agent_sdn_guard)
 relay_agent_host_build_seed_state: "off"     # the build VM's cloud-init snippet (role relay_agent_vm_build_seed)
 # The deadline stop timer, and with it the watch over the outer table (role relay_agent_vm_deadline_stop): on exactly where
 # the table is, so no agent network comes without them.

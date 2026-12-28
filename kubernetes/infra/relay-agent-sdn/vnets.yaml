@@ -36,9 +36,9 @@
 #
 # `relay_agent_sdn.py check` accepts nulls. `check --complete` refuses a null on any row.
 #
-# `apply: true` ON ai-node3 IS NOT SET YET, on purpose. An SDN apply reloads networking on every Proxmox host, so
-# the row is refused (scripts/tests/test_relay_agent_sdn_guard.py) until the SDN guard is `present` on all three
-# hosts and the outer table on ai-node3. One pull request flips those switches in ansible/host_vars and this one.
+# `apply: true` ON ai-node3 NEEDS ITS SWITCHES. An SDN apply reloads networking on every Proxmox host, so the row is
+# refused (scripts/tests/test_relay_agent_sdn_guard.py) unless the SDN guard is `present` on all three hosts and the
+# outer table on ai-node3. One pull request flips those switches in ansible/host_vars and this one.
 version: 1
 
 hosts:
@@ -59,7 +59,7 @@ hosts:
     dhcp_start: 10.66.3.100
     dhcp_end: 10.66.3.220
   ai-node3:
-    apply: false
+    apply: true
     zone: agentz3
     vnet: agentv3
     cidr: 10.66.1.0/24
