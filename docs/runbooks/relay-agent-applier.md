@@ -409,7 +409,10 @@ with nobody reading it. Four things hold the line:
   another object, so a second rule of that file compares a new approval with the pin that the workspace's source has in the
   cluster. Then the unit reports the refusal until the approval is cleared; the clearing may bring the new spec, the
   controller plans it, and that plan is read. The first rule also refuses an approval that was used before
-  ([condition 8](#condition-8-the-two-sources)). It is measured with [the guards](#the-guards);
+  ([condition 8](#condition-8-the-two-sources)), and the two marks with which Flux leaves an object as it is,
+  `kustomize.toolkit.fluxcd.io/reconcile` and `kustomize.toolkit.fluxcd.io/ssa`, as a label or as an annotation: neither can
+  hold a clearing back. [The emergency stop](#the-emergency-stop) sets the first one on two other objects, and that stays
+  possible. It is measured with [the guards](#the-guards);
 - the change-notice CronJob lists an approval that outlived its plan in the ConfigMap
   `relay-agent-change-notice` (`approvals_to_clear`).
 
