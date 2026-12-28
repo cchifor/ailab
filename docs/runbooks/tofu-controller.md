@@ -257,7 +257,8 @@ The operator went through steps 2 to 7, with the pin `3ed833b6892a32b49d152af612
 - **Step 6,** 09:33Z, after the merge of the approval (#2838): `pending` was `null`, `applied` was `plan-main-3ed833b689`, `revision`
   was `main@sha1:3ed833b6892a32b49d152af61242294ad670470f`, and `outputs` was `["proof"]`. The state had `serial` 2, still encrypted and
   not readable. On the object `approvePlan` was the id, `suspend` was `false` and `marks` was `[]`.
-- **Step 7:** @@STEP7@@
+- **Step 7,** 11:40Z, after the merge that closed the approval (#2849): `approvePlan` was `""`, `suspend` was `false` and
+  `marks` was `[]`. The object was `Ready=True` with the reason `TerraformPlannedNoChanges`.
 
 So these have run on the cluster: the chart and the images from the mirror, the passphrase from OpenBao through External Secrets,
 the source through Flux, the approval by a commit, and the controller under the rule of `approval.yaml`, with a plan and an apply.
