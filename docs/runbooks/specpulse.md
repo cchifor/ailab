@@ -72,7 +72,8 @@ Keep backup retention and any separately saved copies intact.
    `curl -sI -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' https://registry.chifor.me/v2/specpulse/specpulse/manifests/sha-<commit> | grep -i docker-content-digest`.
 3. Copy `deploy/manifests/postgresql/manifests.yaml` from that commit over `kubernetes/apps/apps/specpulse/manifests.yaml`. Set
    `images[0].digest` in `kubernetes/components/specpulse-image/kustomization.yaml` and write its provenance in the
-   site's `kustomization.yaml`. While `kubernetes/apps/specpulse-move` lists Jobs, read "A pin during the move" in
+   site's `kustomization.yaml`. `kubernetes/apps/specpulse-move` lists no Job since the pin of application #263, and a
+   test keeps it so: a pin runs none. If one is listed again, read "A pin during the move" in
    `docs/runbooks/specpulse-postgresql-cutover.md` first. Check that the specpulse README lists no new placeholder.
 4. `kubectl kustomize` the directory with a dummy Secret: no `PLACEHOLDER` may remain.
 5. Open the PR. Flux rolls it as a Recreate. The `migrate` init container applies the migrations, and only then does

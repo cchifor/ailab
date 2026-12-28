@@ -938,9 +938,19 @@ SWITCH the way back is BACK BEFORE SWITCH, never a revert.
 ## A pin during the move
 
 **The image pin, `move.sh` and `checks.py` are frozen from the merge of MOVE until the Jobs of the move are out of
-Git, and the pull request that takes them out comes before any pin.** That pull request is the last one of "The days
-after", or step 1 of a way back; if a pin cannot wait for it, the pin's own pull request takes the finished Jobs out of
-`kubernetes/apps/specpulse-move/kustomization.yaml` first.
+the list that Flux applies, and the pull request that takes them out comes before any pin.** That pull request is the
+last one of "The days after", or step 1 of a way back; if a pin cannot wait for it, the pin's own pull request takes
+the finished Jobs out of `kubernetes/apps/specpulse-move/kustomization.yaml` first.
+
+**No Job is listed since the pin of application #263 (2026-12-28), which could not wait.** The move had ended on
+2026-12-27 with `MOVE_OK`, `COMPARE_OK` and `RESUME_OK`, and those lines are on the record of the move. The pin's pull
+request took the five finished Jobs out of the list: the preflight, the look at the file, the move, the comparison and
+the resume. Flux prunes their objects, with their pods and logs. Their files stay in Git until the tidying, and
+`backup.yaml` stays in the list ("The days after", 3). So that pin ran no Job, and neither does a later pin or a
+re-pin of an earlier digest. Two tests keep the list without a Job: `test_no_job_is_listed` in
+`scripts/tests/test_specpulse_move.py`, and `scripts/tests/test-specpulse-move-render.sh` on what kustomize builds. A
+pull request that lists a Job again, as TIDY and a way back do, changes them, and the freeze holds again for as long
+as its Job is listed.
 
 Why: Flux replaces a Job whose template has changed, and a replaced Job runs again
 (`kustomize.toolkit.fluxcd.io/force: enabled`, the repository's guard for every Job that Flux applies). The image is
