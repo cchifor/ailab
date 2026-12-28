@@ -13,8 +13,9 @@ of those slots (4205 until its re-slot, and 4206).
 - tofu: `kubernetes/infra/dev-workers/`
 - role: `ansible/roles/dev_worker/` · playbook: `ansible/dev-workers.yml`
 - inventory group: `dev_workers` (`.8`–`.11`, `.45`/`.46`) · secrets: `ansible/secrets/dev-worker.sops.yaml`
-- **Until dev-worker-5/6 have their ceremonies done** (VM, AppRole secret-id, Gitea bot account,
-  Access AUD), a play against the whole group cannot reach or configure them. Leave them out:
+- **Until dev-worker-5/6 have their ceremonies done** (AppRole secret-id, Gitea bot account; no Access
+  app: the owner wants no public web terminal for them, LAN and SSH only, 2026-12-28), a play against the
+  whole group cannot configure them. Leave them out:
   `cd ansible && SOPS_AGE_KEY_FILE=../kubernetes/infra/_out/age.agekey ansible-playbook dev-workers.yml --limit 'dev_workers:!dev-worker-5:!dev-worker-6'`
   (`just dev-workers` takes no `--limit`). Drop each host from the limit once its ceremony is done.
 
@@ -79,6 +80,9 @@ slot**:
   dev-worker OpenBao policy. SSH only, with keys.
 - Its guest configuration (agents, Docker for small tool containers, kubectl/talosctl/tofu/sops, the
   OpenBao agent with its own identity) is a separate change; until it lands nothing converges it.
+- Owner decision 2026-12-28: it logs in to the forge as `workstation-bot` (the operator session's login,
+  moving with the session) and holds the full admin set: the cluster kubeconfig, the talosconfig, the SOPS
+  age key and the tofu credentials.
 - Sizing: 6 vCPU with a CPU weight of 400, 16 GiB ceiling with a 12 GiB floor, 60+128 GiB. On
   2026-12-27 no VM on ai-node2 set `cpuunits`, so each ran at the cgroup-v2 default of 100, a quarter of
   dev-operator's weight. On cgroup v2, PVE writes `cpuunits` straight into the VM's `cpu.weight` (unset = 100;
@@ -132,6 +136,16 @@ A whole-module plan with `-refresh=false` shows these known lines. None of them 
 `dev-worker-3`'s live `cpuunits: 200` shows no diff: its entry leaves `cpu_units` null, and null leaves the weight
 to PVE. Until those lines are cleared, apply a new or changed VM by `-target`, from a saved plan checked to hold
 only that VM's change. Do not use `just dev-workers-apply` until then: it is a whole-module apply that plans again.
+
+**Renaming a VM (2026-12-28: dev-worker-7/8 -> dev-worker-5/6, operator-1 -> dev-operator).** A `moved` block
+(`moved.tf`) turns the map-key change into a move plus an in-place `name` update. One saved plan targets every
+new address (a moved instance left out of the targets is an error); apply it only if it shows the moves, 0 to
+add, 0 to destroy, and the name updates plus the known lines above. Proxmox regenerates the cloud-init drive at
+every cold start, so once the new name is applied the next start of the VM, planned or not, gives it a new
+instance-id: a new hostname, new SSH host keys, the per-instance modules again. Straight after the apply, one VM
+at a time: `qm cloudinit update <vmid>`, `qm reboot <vmid>`, check that `ip neigh show <ip>` on the host is the
+VM's `net0` MAC and `/etc/machine-id` is unchanged, then re-pin `known_hosts` (IP renumber, above). Re-sync the
+backup state copy before the VM that holds it reboots, and compare serial and sha256 after.
 
 ## Pre-flight gate (clear BEFORE `tofu apply`)
 
