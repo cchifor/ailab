@@ -84,7 +84,8 @@ spec:
   wait: true
 ---
 # The PostgreSQL server for the workspace's data and its nightly dump (application issue #168). NOTHING may depend on
-# it: the site does not use it yet, and a server that cannot start must not hold back the site.
+# it. The site runs on this server, and its init container `migrate` fails without it; the layers still have no edge
+# between them, so that a change of this server's layer that does not become ready holds back no rollout of the site's.
 apiVersion: kustomize.toolkit.fluxcd.io/v1
 kind: Kustomization
 metadata:
