@@ -19,6 +19,7 @@ Run: python -m unittest scripts.tests.test_relay_agent_guards
 """
 import base64
 import contextlib
+import copy
 import functools
 import io
 import os
@@ -421,6 +422,64 @@ class Measured(unittest.TestCase):
         self.assertLess({guards.GUARDS, guards.ESTATE, measure.GOTK, f"{CLUSTER}tofu-controller.yaml"}, found)
         found |= {Path(module.__file__).relative_to(REPO).as_posix() for module in (measure, measure.guards, measure.guards.source)}
         self.assertEqual([rel for rel in sorted({*found, self.WORKFLOW}) if not self.starts(rel)], [])
+
+    def test_an_approval_in_the_tree_is_measured_as_an_update_of_a_workspace_that_waits(self):
+        """No object is made with an approval, whichever workspace holds one. The approval comes once, as the file has it, to the
+        workspace as it was before, and while the one source of its namespace has the pin of the tree. Without an approval there is no
+        such case."""
+        import relay_agent_guards_measure as measure
+        base, pin, spec = "kubernetes/apps/relay-agent-iac/", "ab" * 20, "c" * 64
+        others, every = measure.of_others(), functools.cache(measure.every)
+
+        def measured(approved):
+            files, sent = {base + "site/site-values.yaml": {"data": {"plan_commit": pin}}}, []
+            for rel in approval.WORKSPACES.values():
+                files[base + rel] = doc = yaml.safe_load(read(base + rel))
+                doc["spec"]["approvePlan"] = f"plan-main-{pin[:10]}" if approved else ""
+                doc["metadata"]["annotations"].update({
+                    approval.ANNOTATION: spec if approved else "", approval.SPEC_ANNOTATION: spec, approval.SERIAL: "7" if approved else "6"})
+
+            class Server(self.Server):
+                def call(self, method, path, body=None, *_, **__):
+                    if "dryRun" not in path:
+                        sent.append((method, path.partition("?")[0], copy.deepcopy(body)))
+                    return super().call(method)
+
+            with mock.patch.object(measure, "of_others", lambda: others), mock.patch.object(measure, "Server", Server), \
+                    mock.patch.object(measure, "every", every), mock.patch.object(measure.time, "sleep"), \
+                    mock.patch.object(measure, "read", lambda rel: yaml.safe_dump(files[rel]) if rel in files else read(rel)), \
+                    mock.patch.object(sys, "argv", ["measure", "--bin", "."]), contextlib.redirect_stdout(io.StringIO()) as said:
+                measure.main()
+            return [files[base + rel] for rel in approval.WORKSPACES.values()], sent, int(re.search(r"RESULT (\d+)", said.getvalue())[1])
+
+        waiting, sent, without = measured(False)
+        self.assertNotIn(f"plan-main-{pin[:10]}", str(sent))
+        approving, sent, answers = measured(True)
+        made = [body for method, path, body in sent if method == "POST" and re.search(r"/relay-agent-[a-z]+/terraforms$", path)]
+        self.assertEqual({(body["spec"]["approvePlan"], body["metadata"]["annotations"][approval.ANNOTATION],
+                           body["metadata"]["annotations"][approval.SERIAL]) for body in made}, {("", "", "6")})
+
+        def at(verb, end, holds=lambda body: True):
+            """The places in SENT where VERB went to a path with that END."""
+            return [i for i, (method, path, body) in enumerate(sent) if method == verb and path.endswith(end) and holds(body)]
+
+        for before, after in zip(waiting, approving):
+            name, namespace = (after["metadata"][key] for key in ("name", "namespace"))
+            with self.subTest(name):
+                given, = at("PATCH", f"/{namespace}/terraforms/{name}",
+                            lambda body: body.get("spec", {}).get("approvePlan") == after["spec"]["approvePlan"])
+                self.assertEqual({key: sent[given][2]["metadata"]["annotations"][key] for key in after["metadata"]["annotations"]},
+                                 after["metadata"]["annotations"])
+                self.assertEqual(sent[given][2]["spec"], after["spec"])
+                was = at("POST", f"/{namespace}/terraforms", lambda body: body["metadata"]["name"] == name)[0]
+                self.assertEqual((sent[was][2]["spec"], sent[was][2]["metadata"]["annotations"]),
+                                 (before["spec"], before["metadata"]["annotations"]))
+                brought = at("POST", f"/{namespace}/gitrepositories", lambda body: body["spec"]["ref"].get("commit") == pin)
+                self.assertEqual(len(brought), 1, "one source for the workspaces of a namespace")
+                gone = at("DELETE", f"/{namespace}/gitrepositories/{sent[brought[0]][2]['metadata']['name']}")[0]
+                self.assertLess(max(was, brought[0]), given)
+                self.assertLess(given, gone)
+        self.assertEqual(answers, without + 3 * len(approving) + len({doc["metadata"]["namespace"] for doc in approving}))
 
     def test_the_external_secrets_of_other_applications_are_named(self):
         """Those of one day, by their files. None is asked for here that comes later, moves or goes."""
