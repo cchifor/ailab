@@ -647,6 +647,20 @@ components:
   # Previous image (publish run 212290, main f79aec47c104ff5a23f45bb67f398d5c4275ee60,
   # includes #225, #228, #231 to #233, #239, schema 0038)
   # sha256:7f34965a45553a05a6e1abd85aec2b6448d4cfcfa2c3b1ed3d8733862be13efc
+  #
+  # This release (main b35917db, image digest prefix efeb57c5, publish run 216321) adds application #263 (the
+  # feature page shows the evidence again when two or more groups of a feature set are open: on PostgreSQL the page's
+  # request for several groups answered 500, UnsupportedSQL, because the rows of the statement's list gave their
+  # placeholders no type; each row now says its own) and #262 (the commands of the move refuse a server whose
+  # certificate is not checked, and `db open` makes the mark of a moved hosted workspace; no container of the site
+  # runs one of them). #263 is a read: nothing was written, so nothing is repaired.
+  # No migration and no change of the schema. No new setting, dependency, environment variable or Secret key.
+  # manifests.yaml is unchanged. The digest is in components/specpulse-image. The same pull request took the
+  # finished Jobs of the move out of apps/specpulse-move, so this pin runs none of them, and neither does a re-pin.
+  # Checks and rollback: docs/runbooks/specpulse.md.
+  # Previous image (infrastructure #2724, publish run 213876, main 29c645e643b107424e818f730e8fc735389ae9fd,
+  # includes #234 to #238 and #243, the release of the PostgreSQL move, schema 0038)
+  # sha256:c77f6d23572867709253649f28ba25dffc65735fb2c20d52f9a34a383e6db191
 patches:
   # The private edge overwrites both forwarded headers. Keep the rendered NetworkPolicy
   # selecting the edge namespace AND edge-proxy labels, so only those pods can reach port 8000.
