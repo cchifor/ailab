@@ -50,9 +50,9 @@ state_encryption:
   # Whether the provision Job may still GENERATE the two passphrases that encrypt the OpenTofu states (ADR 0052). true
   # until they are recoverable, then false FOR GOOD: an encryption key cannot be set anew, and a passphrase generated
   # after a vault wipe would replace the last copy of the old one. THE OWNER sets it to false, once, by the pull request
-  # that records the two facts nobody else can state: a nightly raft snapshot taken after the first run of the Job is
-  # verified off-site (docs/runbooks/openbao-recovery.md, "Raft snapshot"), and the escrow it is encrypted to was
-  # test-opened (docs/runbooks/owner-escrow.md). While it is true no plan can be approved.
+  # that records two facts in docs/runbooks/owner-escrow.md, "History": a raft snapshot, from a run that was started by
+  # hand after the first run of the Job, is verified off-site (docs/runbooks/openbao-recovery.md, "Raft snapshot"), and the
+  # escrow it is encrypted to was test-opened. While it is true no plan can be approved.
   may_generate: false
 
 bootstrap_login:
