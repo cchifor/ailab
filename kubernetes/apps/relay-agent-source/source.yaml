@@ -30,3 +30,4 @@ spec:
     mode: HEAD
     secretRef:
       name: relay-agent-forge-key
+  suspend: false # in the file, so that Flux writes it back: a stop that has to last is a commit

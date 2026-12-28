@@ -84,6 +84,12 @@ A second file, `estate.yaml` beside it, has the rules for live parts of the esta
 - **Where all of it is read from**: a unit of ours reads the verified source and has no field that rewrites what the source
   says (no `patches`, no `postBuild`, no other identity). None has `force: true` either, so an object that a rule refuses
   stays in the cluster as it is. The source keeps its address, its branch, its check and its one key.
+- **A commit reaches all of these**: on a unit of ours, on `tofu-controller` and `tofu-controller-proof`, on the source and on the Secret
+  with its key, neither `kustomize.toolkit.fluxcd.io/reconcile` nor `kustomize.toolkit.fluxcd.io/ssa` is admitted, as a label or as
+  an annotation, whatever the value and whoever brings it, because Flux leaves an object with such a mark as it is. An object that
+  has a mark from before takes no other change of its metadata or its spec until a person takes the mark off. Its controller still
+  writes its `status`, so a source with a mark goes on fetching. A unit or the source with a mark can be deleted, but the removal does
+  not end before that, because the controller cannot take the finalizer off.
 - **A unit is known by a label** that kustomize-controller writes over whatever the manifest says. The one field that could
   forge it, `spec.commonMetadata` of a Flux Kustomization, is refused in the whole cluster, and so is a second unit with
   one of our names.
@@ -143,9 +149,9 @@ The limits of these rules are recorded with the owner and the operator.
 - When a guard itself is wrong and holds up a repair, a cluster admin deletes its binding
   (`ValidatingAdmissionPolicyBinding`), and Flux puts it back at the next reconcile.
 
-**Measured** on 2026-12-27 against the API server of the cluster's version (v1.35.9), started alone on a workstation with
+**Measured** on 2026-12-28 against the API server of the cluster's version (v1.35.9), started alone on a workstation with
 `scripts/relay_agent_guards_measure.py`: every object of the five trees and every known writer was admitted, and every
-case above was refused by the guard that is meant for it (771 answers, none of them not as expected).
+case above was refused by the guard that is meant for it (945 answers, none of them not as expected).
 `.gitea/workflows/relay-agent-guards.yaml` repeats it on a change. The rules on live parts were also run once, on 2026-12-26,
 with the real controller manager of that version, kustomize-controller v1.8.5, helm-controller v1.5.5, Flux's committed
 manifest and the chart 2.7.0 of External Secrets. The controllers applied the guards and all seven Deployments, upgraded them,
@@ -253,7 +259,11 @@ the next merge.
    says `merge key: NOT READY` or names the key (`docs/runbooks/gitea-merge-signing.md`).
 
 `RelayAgentSourceNotReady`: read the Ready condition of the object that the alert names. A suspended source raises it too and
-keeps its old Ready condition: look at `spec.suspend`. After a new key, it is the guard that refuses it: the next section.
+keeps its old Ready condition: look at `spec.suspend`. A suspension by hand ends when the unit `relay-agent-source` applies the file
+again, within ten minutes; a longer stop is a commit. The stop that needs no commit is [the emergency stop](#the-emergency-stop), and no
+guard refuses it: a controller of the applier stands still, and nothing new of its workspaces is planned or applied. Everything else
+goes on, the Jobs of `relay-agent-jobs` and the signer of host releases among it. The owner has allowed that stop for the one case that
+it names; in any other case the owner is asked first. After a new key, it is the guard that refuses it: the next section.
 `RelayAgentSourceNotChecked`: the object or its `spec.verify` is gone, or the metric's label is.
 
 ### Another key of the forge
@@ -394,6 +404,19 @@ writes and opens it, with the plan in its description; what the reviewer sees an
 4. The controller plans once more and applies only if that plan carries the approved id.
 5. When no plan waits any more, the automation opens a second pull request that empties the approval and raises the number.
    **It must merge before the next interval plan of the object (six hours).**
+6. **After each clearing, read in the cluster that it has arrived.** For the network `NS` and `OBJECT` are `relay-agent-sdn`, and
+   `UNIT` is `relay-agent-iac-sdn`. For the template and the pool `NS` is `relay-agent-vm`, `OBJECT` is `relay-agent-template` or
+   `relay-agent-pool`, and `UNIT` is `relay-agent-iac-vm`.
+
+   ```bash
+   kubectl --context admin@ai -n $NS get terraform $OBJECT -o jsonpath='[{.spec.approvePlan}] {.metadata.annotations} {.metadata.labels}{"\n"}'
+   kubectl --context admin@ai -n flux-system get kustomization $UNIT -o jsonpath='[{.spec.suspend}] {.metadata.annotations} {.metadata.labels}{"\n"}'
+   ```
+
+   Right is `[]` in the first line and `[false]` in the second, and in neither of them `kustomize.toolkit.fluxcd.io/reconcile` or
+   `kustomize.toolkit.fluxcd.io/ssa`. Flux needs some minutes after the merge. As long as it is not right, the approval counts as
+   standing: the Ready condition of the unit says what holds it up, and a suspension by hand ends within ten minutes
+   ([The guards](#the-guards)).
 
 Why step 5 is not optional: every plan made at one pin has the same id, whatever it contains. An
 approval left in place approves the next drift plan, and the next plan after a site value changes,
