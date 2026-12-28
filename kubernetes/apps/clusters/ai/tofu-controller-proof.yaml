@@ -23,6 +23,6 @@ spec:
   path: ./kubernetes/apps/tofu-controller-proof
   prune: true
   wait: false
-  # SHIPPED SUSPENDED: nothing is written to OpenBao and nothing is planned on merge. The change that unsuspends
-  # it also sets the source pin (source.yaml), which can only name a commit that is already on main.
-  suspend: true
+  # SWITCHED ON by step 3 of the runbook, in the change that also set the source pin (source.yaml): the pin can only name a
+  # commit that is already on main. From then on the Job writes to OpenBao and the controller plans.
+  suspend: false

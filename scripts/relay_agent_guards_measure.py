@@ -9,7 +9,8 @@ It starts the two on 127.0.0.1 in a temporary directory, with nothing else of a 
   * every object of the five trees, as Flux: all of them must be admitted;
   * what the controllers of Kubernetes, Flux, External Secrets, cert-manager and Velero make of them: admitted;
   * the life of Flux and External Secrets, whose accounts the guards trust: an upgrade, an eviction, a restart, a repair;
-  * each thing the guards are there for: refused, and by the guard that is named.
+  * each thing the guards are there for: refused, and by the guard that is named;
+  * the same for the rule over the first applier's Terraform object (kubernetes/apps/tofu-controller/approval.yaml).
 
 The definitions of the two Flux kinds are the cluster's own (clusters/ai/flux-system/gotk-components.yaml), so what the server
 adds by default is seen by the guards here as there. The server is authorised to allow everything, so a refusal is the guards' alone. It proves nothing about RBAC. Take the
@@ -55,6 +56,9 @@ SDN, VM, VMC, RELEASE, GATE = ("relay-agent-sdn", "relay-agent-vm", "relay-agent
 LOGINS = "relay-agent-bootstrap"  # a namespace, and the audience of its two accounts
 APPROVAL, PINNED = "relay-agent-iac-approval", "relay-agent-iac-approval-pin"
 ACCOUNTS, IDENTITIES, READERS = ("relay-agent-guard-" + name for name in ("accounts", "identities", "readers"))
+#: The first applier (docs/runbooks/tofu-controller.md): the namespace of its proof, and the rule over the object there.
+FIRST, DECIDES = "tofu-controller-proof", "tofu-controller-proof-approval"
+FIRST_RULE = "kubernetes/apps/tofu-controller/approval.yaml"
 GOTK = "kubernetes/apps/clusters/ai/flux-system/gotk-components.yaml"
 CLUSTER = {"Namespace", "ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding", "CustomResourceDefinition",
            "ClusterSecretStore", "ClusterExternalSecret"}
@@ -225,6 +229,7 @@ def every(*files):
 DEFAULTS = {"Terraform": {"properties": {"spec": {
     "type": "object", "x-kubernetes-preserve-unknown-fields": True, "properties": {
         "alwaysCleanupRunnerPod": {"type": "boolean", "default": True}, "parallelism": {"type": "integer", "default": 0},
+        "force": {"type": "boolean", "default": False}, "destroyResourcesOnDeletion": {"type": "boolean", "default": False},
         "retryStrategy": {"type": "string", "default": "StaticInterval"}}}}}}
 
 
@@ -259,14 +264,14 @@ def prepare(server, docs, units, before=()):
             time.sleep(0.2)
     made = {doc["metadata"]["name"]: doc for doc in docs if doc["kind"] == "Namespace"}
     for name in (*guards.NAMESPACES, "flux-system", "external-secrets", "elsewhere",
-                 *sorted({doc["metadata"]["namespace"] for doc in of_others()} - {"flux-system"})):
+                 *sorted({FIRST, *(doc["metadata"]["namespace"] for doc in of_others())} - {"flux-system"})):
         doc = made.get(name, {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": name}})
         status, answer = server.call("POST", "/api/v1/namespaces", doc)
         assert status == 201, answer
     for doc in before:
         status, answer = server.call("POST", path_of(doc, False), doc)
         assert status == 201, answer
-    for doc in [*every(guards.GUARDS, guards.ESTATE), *(d for d in docs if d["kind"].startswith("ValidatingAdmission"))]:
+    for doc in [*every(FIRST_RULE, guards.GUARDS, guards.ESTATE), *(d for d in docs if d["kind"].startswith("ValidatingAdmission"))]:
         status, answer = server.call("POST", path_of(doc, False), doc)
         assert status == 201, answer
     # The last one that is made is the last one that the server knows.
@@ -308,6 +313,7 @@ def main():
             accounts(measure)
             identities(measure)
             readers(measure)
+            first_applier(measure)
         finally:
             server.stop()
     print(f"RESULT {measure.count} answers, {measure.wrong} not as expected")
@@ -981,6 +987,61 @@ def without_label(m, docs):
     terraform["spec"]["approvePlan"] = "auto"
     m.create("then Flux brings a Terraform object with `auto` there", APPROVAL, labelled(terraform, "relay-agent-iac-sdn"),
              KUSTOMIZE)
+
+
+def first_applier(m):
+    """ADR 0052, condition 7, for the no-op proof: only a commit decides an apply, and never `auto`."""
+    doc = yaml.safe_load(read("kubernetes/apps/tofu-controller-proof/terraform.yaml"))
+    doc["spec"]["approvePlan"] = ""  # as it ships, whatever has been merged since
+    plan, controller = "plan-main-0123456789", "system:serviceaccount:tofu-controller:tofu-controller"
+    others = {"a person": OWNER, "the controller": controller, "a runner": f"system:serviceaccount:{FIRST}:tf-runner", "Helm": HELM}
+
+    def flux(**spec):
+        return labelled({**doc, "spec": {**doc["spec"], **spec}}, FIRST)
+
+    def note(*finalizers):
+        return {"metadata": {"finalizers": [*finalizers] or None}}
+
+    kept = {"force": True, "destroyResourcesOnDeletion": True, "breakTheGlass": True,
+            "sourceRef": {**doc["spec"]["sourceRef"], "namespace": "elsewhere"}}
+    for who, user in others.items():
+        m.create(f"{who} makes the proof's object", DECIDES, doc, user)
+    for field, value in {"approvePlan": plan, **kept}.items():
+        m.apply(f"Flux makes the proof's object with {field} {json.dumps(value)}", DECIDES, flux(**{field: value}), KUSTOMIZE)
+    m.apply("Flux makes the proof's object as committed", None, flux(), KUSTOMIZE)
+    m.patch("the controller sets its finalizer on it", None, doc, note("a.b/c"), controller)
+    m.patch("the controller writes down the plan that waits", None, doc, {"status": {"plan": {"pending": plan}}}, controller)
+    m.patch("a person asks for another plan of it", None, doc, {"metadata": {"annotations": {"a": "b"}}}, OWNER)
+    for who, user in others.items():
+        m.patch(f"{who} approves its plan", DECIDES, doc, {"spec": {"approvePlan": plan}}, user)
+    for field, value in [("path", "./x"), ("sourceRef", {"name": "x"}), ("runnerPodTemplate", {"spec": {"image": "x"}}), ("interval", "2h"),
+                         ("serviceAccountName", "x"), ("approvePlan", None), ("destroy", True), *kept.items()]:
+        m.patch(f"a person writes {field} {json.dumps(value)} into it", DECIDES, doc, {"spec": {field: value}}, OWNER)
+    for value in ("auto", plan[:-1], plan + "0", plan + "\n", "plan-other-0123456789", plan.upper(), " "):
+        m.patch(f"Flux brings the approval {json.dumps(value)}", DECIDES, doc, {"spec": {"approvePlan": value}}, KUSTOMIZE)
+    for field, value in kept.items():
+        m.patch(f"Flux brings {field} {json.dumps(value)}", DECIDES, doc, {"spec": {field: value}}, KUSTOMIZE)
+    m.apply("Flux brings the approval of a commit", None, flux(approvePlan=plan), KUSTOMIZE)
+    m.apply("Flux applies the same commit again", None, flux(approvePlan=plan), KUSTOMIZE)
+    m.patch("the controller writes while the approval stands", None, doc, {**note("a.b/c", "a.b/d"), "status": {"plan": {"pending": ""}}}, controller)
+    m.patch("a person clears the approval", DECIDES, doc, {"spec": {"approvePlan": ""}}, OWNER)
+    for field in ("destroy", "force"):
+        m.patch(f"a person sets {field} while the approval stands", DECIDES, doc, {"spec": {field: True}}, OWNER)
+    # The stop by hand: anybody stops it, whatever stands in it, and Flux alone starts it again.
+    m.patch("a person stops it and changes something else with that", DECIDES, doc, {"spec": {"suspend": True, "interval": "2h"}}, OWNER)
+    m.patch("a person stops it while the approval stands", None, doc, {"spec": {"suspend": True}}, OWNER)
+    m.patch("the controller writes while it is stopped", None, doc, {**note("a.b/c"), "status": {"plan": {"pending": plan}}}, controller)
+    for who, user in others.items():
+        for value in (False, None):
+            m.patch(f"{who} starts it again with {json.dumps(value)}", DECIDES, doc, {"spec": {"suspend": value}}, user)
+    m.apply("Flux starts it again as committed", None, flux(approvePlan=plan), KUSTOMIZE)
+    m.expect("a person deletes it", None, m.server.call("DELETE", path_of(doc) + "?dryRun=All", user=OWNER))
+    m.apply("Flux clears the approval", None, flux(), KUSTOMIZE)
+    m.apply("Flux stops the object by a commit", None, flux(suspend=True), KUSTOMIZE)
+    m.expect("a commit takes the object away", None, m.server.call("DELETE", path_of(doc), user=KUSTOMIZE))
+    m.patch("the controller lets go of it", None, doc, note(), controller)
+    elsewhere = {**doc, "metadata": {"name": "x", "namespace": "elsewhere"}, "spec": {**doc["spec"], "approvePlan": "auto"}}
+    m.create("a Terraform object in another namespace", None, elsewhere, OWNER)
 
 
 if __name__ == "__main__":

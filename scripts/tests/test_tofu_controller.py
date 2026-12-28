@@ -84,6 +84,9 @@ APPLIED = {
     "tofu-controller/admission.yaml": [
         ("ValidatingAdmissionPolicy", None, "tofu-controller-proof-creates", "failurePolicy matchConstraints validations"),
         ("ValidatingAdmissionPolicyBinding", None, "tofu-controller-proof-creates", "policyName validationActions")],
+    "tofu-controller/approval.yaml": [
+        ("ValidatingAdmissionPolicy", None, "tofu-controller-proof-approval", "failurePolicy matchConstraints validations variables"),
+        ("ValidatingAdmissionPolicyBinding", None, "tofu-controller-proof-approval", "policyName validationActions")],
     "tofu-controller/networkpolicy.yaml": [
         ("NetworkPolicy", NS, "default-deny", "podSelector policyTypes"),
         ("NetworkPolicy", WORK, "default-deny", "podSelector policyTypes"),
@@ -219,6 +222,7 @@ NAME_IT = {
     ".gitea/workflows/relay-agent-site-render.yaml": "runs when the controller changes that the second applier copies",
     ".gitea/workflows/relay-agent-offline-check.yaml": "the same",
     ".gitea/workflows/relay-agent-path-of-merges.yaml": "the same",
+    ".gitea/workflows/relay-agent-guards.yaml": "runs when one of the two units changes: it measures them against the guards",
 }
 #: THE SECOND APPLIER, a reviewed change of its own: the Relay agent's (docs/runbooks/relay-agent-applier.md). It has its
 #: own controllers, namespaces, accounts and workspaces, and scripts/tests/test_relay_agent_iac_manifests.py holds them. So
@@ -982,8 +986,8 @@ class Controller(Check):
         # RBAC can narrow neither of these by name. `create` is narrowed by the admission rule; reading is the residual.
         self.assertEqual(unnamed, {(r, v) for r in ("secrets", "configmaps") for v in ("get", "list", "create")}
                          | {("leases", "create")})
-        policy = one(self.objects, "ValidatingAdmissionPolicy")
-        self.assertEqual(one(self.objects, "ValidatingAdmissionPolicyBinding")["spec"],
+        policy = one(self.objects, "ValidatingAdmissionPolicy", "tofu-controller-proof-creates")
+        self.assertEqual(one(self.objects, "ValidatingAdmissionPolicyBinding", policy["metadata"]["name"])["spec"],
                          {"policyName": policy["metadata"]["name"], "validationActions": ["Deny"]})
         self.assertEqual(policy["spec"]["failurePolicy"], "Fail")
         self.assertEqual(policy["spec"]["matchConstraints"], {
@@ -999,6 +1003,34 @@ class Controller(Check):
         self.assertEqual(names, "request.userInfo.username != 'system:serviceaccount:%s:tf-runner' || "
                                 "object.metadata.name in { 'secrets': ['%s', '%s'], 'configmaps': ['%s'], 'leases': ['%s'] }"
                                 "[request.resource.resource]" % (WORK, state, plan, plan, lock))
+
+    def test_only_flux_writes_what_decides_an_apply(self):
+        # Condition 7. What the API server makes of it is measured (scripts/relay_agent_guards_measure.py, `first_applier`).
+        policy = one(self.objects, "ValidatingAdmissionPolicy", "tofu-controller-proof-approval")
+        self.assertEqual(one(self.objects, "ValidatingAdmissionPolicyBinding", policy["metadata"]["name"])["spec"],
+                         {"policyName": policy["metadata"]["name"], "validationActions": ["Deny"]})
+        self.assertEqual(policy["spec"]["failurePolicy"], "Fail")
+        self.assertEqual(policy["spec"]["matchConstraints"], {
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": WORK}},
+            "resourceRules": [{"apiGroups": ["infra.contrib.fluxcd.io"], "apiVersions": ["*"], "operations": ["CREATE", "UPDATE"],
+                               "resources": ["terraforms"]}]})  # not `status`, which the controller writes all the time
+        self.assertEqual([{**v, "expression": re.sub(r"\s+", " ", v["expression"])} for v in policy["spec"]["variables"]], [{
+            "name": "same", "expression":  # as it was, or as it was and stopped
+            "request.operation == 'UPDATE' && "
+            "object.spec.all(k, (k in oldObject.spec && object.spec[k] == oldObject.spec[k]) || "
+            "(k == 'suspend' && object.spec[k] == true)) && "
+            "oldObject.spec.all(k, k in object.spec || (k == 'suspend' && oldObject.spec[k] == false))"}])
+        self.assertEqual([re.sub(r"\s+", " ", v["expression"]) for v in policy["spec"]["validations"]], [
+            "request.userInfo.username == 'system:serviceaccount:flux-system:kustomize-controller' || variables.same",
+            "!has(object.spec.approvePlan) || object.spec.approvePlan.matches('^(|plan-main-[0-9a-f]{10})$')",
+            "request.operation == 'UPDATE' || !has(object.spec.approvePlan) || object.spec.approvePlan == ''",
+            "(!has(object.spec.force) || object.spec.force == false) && "
+            "(!has(object.spec.destroyResourcesOnDeletion) || object.spec.destroyResourcesOnDeletion == false)",
+            "!has(object.spec.breakTheGlass) || object.spec.breakTheGlass == false",
+            "!has(object.spec.sourceRef.namespace) || object.spec.sourceRef.namespace == object.metadata.namespace"])
+        # The unit that brings the rule is Ready before the one that brings the first Terraform object starts.
+        self.assertIn({"name": NS}, unit(WORK)["dependsOn"])
+        self.assertIs(unit(NS)["wait"], True)
 
     def test_the_controller_never_updates_a_secret(self):
         # v0.17.0 keeps its CA in memory and creates each runner mTLS Secret once, immutable (mtls/rotator.go).
@@ -1460,6 +1492,8 @@ images:
 """, """  name: tofu-controller-proof-creates
   annotations: { kustomize.toolkit.fluxcd.io/ssa: Ignore }
 """)], r"ValidatingAdmissionPolicy \S+: its annotations are .*Ignore"),
+    "an approval rule that only takes notes": ([("tofu-controller/approval.yaml", "  validationActions: [Deny]\n", "  validationActions: [Audit]\n")],
+                                               r"test_only_flux_writes_what_decides_an_apply(?s:.*)Audit"),
     "a controller image rendered over the chart": ([("tofu-controller/helmrelease.yaml", "    - kustomize:\n", """    - kustomize:
         images: [{ name: registry.chifor.me/flux-iac/tofu-controller, newName: example.invalid/controller }]
 """)], r"test_it_watches_the_workspace_namespace(?s:.*)example\.invalid/controller"),

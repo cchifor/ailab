@@ -168,9 +168,9 @@ naming this one. Two readers with one name need an entry each, as
   generated password.
 - **`openbao-tofu-controller-provision`** (`kubernetes/apps/tofu-controller-proof/openbao-provision-job.yaml`, ADR 0052) —
   owns policy and k8s-auth role `af-app-tofu-controller-state`, and creates `af/tofu-controller/state-encryption` once
-  with a generated passphrase. Breakglass token, `optional: false`. Its Flux unit is **suspended**, so it does not run
-  yet. After the first approved apply it never generates again: a wipe then loses the passphrase, and the last copy is
-  the rendered Secret in `tofu-controller-proof`.
+  with a generated passphrase. Breakglass token, `optional: false`. It runs since its Flux unit was switched on
+  (`docs/runbooks/tofu-controller.md`, step 3). After the first approved apply it never generates again: a wipe then
+  loses the passphrase, and the last copy is the rendered Secret in `tofu-controller-proof`.
 - **`openbao-relay-agent-iac-provision`** (`kubernetes/apps/relay-agent-iac/openbao-provision-job.yaml`, ADR 0052) — owns
   the policies and k8s-auth roles of the Relay agent VM applier (`af-app-relay-agent-iac-sdn`, `af-app-relay-agent-iac-vm`,
   `af-app-relay-agent-vm-gate`), those of the host release's signer (`relay-agent-host-signer`) with its transit key, the

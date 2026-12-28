@@ -1,4 +1,4 @@
-# DRAFT (relay VM-per-agent provider, relay issue 1051). This workflow has never run on the forge.
+# Relay VM-per-agent provider, relay issue 1051.
 #
 # Asks a real Kubernetes API server whether the admission guards of the Relay agent VM applier admit the committed trees
 # and refuse what they are there for (scripts/relay_agent_guards_measure.py lists the cases). A unit test can read the
@@ -13,6 +13,8 @@ name: relay-agent-guards
 on:
   pull_request:
     paths:
+      - "kubernetes/apps/tofu-controller/**" # approval.yaml, and the object that it judges
+      - "kubernetes/apps/tofu-controller-proof/terraform.yaml"
       - "kubernetes/apps/relay-agent-guards/**"
       - "kubernetes/apps/relay-agent-iac/**"
       - "kubernetes/apps/relay-agent-jobs/**"
@@ -32,6 +34,8 @@ on:
   push:
     branches: [main]
     paths:
+      - "kubernetes/apps/tofu-controller/**" # approval.yaml, and the object that it judges
+      - "kubernetes/apps/tofu-controller-proof/terraform.yaml"
       - "kubernetes/apps/relay-agent-guards/**"
       - "kubernetes/apps/relay-agent-iac/**"
       - "kubernetes/apps/relay-agent-jobs/**"
