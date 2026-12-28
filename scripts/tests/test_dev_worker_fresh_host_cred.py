@@ -5,19 +5,25 @@
 On 2026-12-28 the first converge of two new VMs (dev-worker-5 and dev-worker-6) stopped at "Check that the
 vault is reachable under this host's own AppRole": it ran /usr/local/bin/cred, which the role installed
 only further down. And once installed, `cred` reads the bao agent's sink token, which a fresh host
-does not have until openbao_switch.yml first starts the agent. These tests hold:
+does not have until openbao_switch.yml first starts the agent. Later that night a first switch that
+failed and rolled back left agent.hcl in place, with no agent.hcl.last-good and the agent dead, and the
+next run failed closed at the same check. These tests hold:
 
 - the cred helper is installed before every task that runs /usr/local/bin/cred, imported files included;
-- the vault check defers ("deferred: ...", exit 0, `cred` never run) only on a host whose agent was never
-  configured: no agent.hcl and no readable sink token. The probe is then skipped and the platform fact is
-  false, so this run renders no platform stanza;
+- the vault check defers ("deferred: ...", exit 0, `cred` never run) only on a host whose agent has never
+  been verified: no agent.hcl.last-good (the copy openbao_switch.yml keeps of the last verified agent.hcl)
+  and no readable sink token, whether agent.hcl is there or not. The probe is then skipped, the platform
+  fact is false, so this run renders no platform stanza, and the report does not claim the KV lacks the
+  fields (that is not known);
 - everywhere else it still runs `cred list`, and an unreachable vault fails the play: an outage must never
   remove the platform stanzas from a working agent.hcl.
 
 The check's shell is rendered from the task with jinja2 and run with bash against a stub cred and fixture
-paths. Nothing here touches a vault or a host.
+paths, for every combination of agent.hcl.last-good, agent.hcl, sink token and vault state. Nothing here
+touches a vault or a host.
 """
 
+import itertools
 import os
 import pathlib
 import re
@@ -30,18 +36,26 @@ import jinja2
 import yaml
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
-TASKS = REPO / "ansible/roles/dev_worker/tasks"
-DEFAULTS = yaml.safe_load((REPO / "ansible/roles/dev_worker/defaults/main.yml").read_text(encoding="utf-8"))
+ROLE = REPO / "ansible/roles/dev_worker"
+TASKS = ROLE / "tasks"
+DEFAULTS = yaml.safe_load((ROLE / "defaults/main.yml").read_text(encoding="utf-8"))
+SWITCH_FILES = yaml.safe_load((ROLE / "vars/main.yml").read_text(encoding="utf-8"))["dev_worker_openbao_switch_files"]
 CRED = "/usr/local/bin/cred"
 CHECK = "Check that the vault is reachable under this host's own AppRole"
 PROBE = "Probe this host's platform_* KV fields"
 RECORD = "Record whether this host has its platform credentials yet"
+REPORT = "Report that platform access is not provisioned yet on this host"
+HOST = "dev-worker-5"
 
 ENV = jinja2.Environment(undefined=jinja2.StrictUndefined, trim_blocks=True, keep_trailing_newline=True)
 ENV.filters["quote"] = lambda s: shlex.quote(str(s))  # ansible's `quote` is shlex.quote
 ENV.filters["bool"] = lambda v: v if isinstance(v, bool) else str(v).strip().lower() in ("1", "true", "yes", "on")
 ENV.tests["succeeded"] = lambda r: not r.get("failed", False)  # ansible's `succeeded`: not failed
 ENV.tests["search"] = lambda v, pat: re.search(pat, str(v)) is not None  # ansible's `search` test
+
+DEFERRED = {"rc": 0, "failed": False, "stdout": "deferred: no verified bao agent on this host yet"}
+LISTED = {"rc": 0, "failed": False, "stdout": "Keys\n----\ncommon"}
+SKIPPED = {"changed": False, "skipped": True, "skip_reason": "Conditional result was False"}
 
 
 def flatten(items):
@@ -111,33 +125,37 @@ class VaultCheckDeferralTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.check = task("openbao.yml", CHECK)
-        # The agent's config is where openbao_switch.yml writes it; the check must look there.
+        # The agent's config, and the copy of it that the switch records after a verified start: the
+        # check must look where openbao_switch.yml writes them.
         cls.hcl = task("openbao_switch.yml", "Lay down the bao agent config")["ansible.builtin.template"]["dest"]
+        record = task("openbao_switch.yml", "Record every managed file as the last verified version")
+        assert record["loop"] == "{{ dev_worker_openbao_switch_files }}" and "agent.hcl" in SWITCH_FILES
+        cls.last_good = ENV.from_string(record["ansible.builtin.copy"]["dest"]).render(item="agent.hcl")
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        d = pathlib.Path(self.tmp.name)
-        self.fix_hcl, self.sink, self.calls = d / "agent.hcl", d / "sink-token", d / "cred-calls"
-        stub = d / "cred"
+        self.dir = pathlib.Path(self.tmp.name)
+        stub = self.dir / "cred"
         stub.write_text('#!/bin/sh\necho "$*" >>"$STUB_CALLS"\n[ "$1" = list ] || exit 2\n'
                         '[ -n "$STUB_VAULT_UP" ] || { echo "cred: vault unreachable" >&2; exit 1; }\n'
                         'printf "Keys\\n----\\ncommon\\n"\n', encoding="utf-8")
         stub.chmod(0o755)
         self.stub = str(stub)
 
-    def run_check(self, hcl, sink, vault_up):
-        if hcl:
-            self.fix_hcl.write_text("vault { address = \"https://openbao.invalid:8200\" }\n", encoding="utf-8")
-        if sink:
-            self.sink.write_text("stub-sink", encoding="utf-8")
-        sh = self.check["ansible.builtin.shell"]
-        self.assertIn(self.hcl, sh, "the check does not look for the agent config at %s" % self.hcl)
-        script = ENV.from_string(sh).render(dev_worker_openbao_sink_token=str(self.sink))
-        script = script.replace(self.hcl, str(self.fix_hcl)).replace(CRED, self.stub)
-        env = dict(os.environ, STUB_CALLS=str(self.calls), STUB_VAULT_UP="1" if vault_up else "")
+    def run_check(self, last_good, hcl, sink, vault_up):
+        case = self.dir / ("case-%d%d%d%d" % (last_good, hcl, sink, vault_up))
+        case.mkdir()
+        f_last_good, f_hcl, f_sink, calls = case / "agent.hcl.last-good", case / "agent.hcl", case / "sink", case / "calls"
+        for want, f, text in ((last_good, f_last_good, "vault {}\n"), (hcl, f_hcl, "vault {}\n"), (sink, f_sink, "stub-sink")):
+            if want:
+                f.write_text(text, encoding="utf-8")
+        script = ENV.from_string(self.check["ansible.builtin.shell"]).render(dev_worker_openbao_sink_token=str(f_sink))
+        # last-good first: the agent.hcl path is a prefix of it.
+        script = script.replace(self.last_good, str(f_last_good)).replace(self.hcl, str(f_hcl)).replace(CRED, self.stub)
+        env = dict(os.environ, STUB_CALLS=str(calls), STUB_VAULT_UP="1" if vault_up else "")
         r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env)
-        called = self.calls.exists() and self.calls.read_text(encoding="utf-8").strip() != ""
+        called = calls.exists() and calls.read_text(encoding="utf-8").strip() != ""
         return r.returncode, r.stdout, r.stderr, called
 
     def test_the_task_fails_closed(self):
@@ -148,38 +166,29 @@ class VaultCheckDeferralTest(unittest.TestCase):
         for k in ("failed_when", "ignore_errors", "when"):
             self.assertNotIn(k, c, "a non-zero exit must fail the play, on every host")
 
-    def test_a_never_configured_agent_defers_without_running_cred(self):
-        rc, out, err, called = self.run_check(hcl=False, sink=False, vault_up=False)
-        self.assertEqual(rc, 0, (out, err))
-        self.assertTrue(out.startswith("deferred: "), out)
-        self.assertFalse(called, "cred has no sink token to read with on such a host")
+    def test_it_keys_on_the_last_verified_config(self):
+        self.assertEqual(self.last_good, self.hcl + ".last-good")
+        self.assertIn(self.last_good, self.check["ansible.builtin.shell"])
 
-    def test_an_existing_agent_config_still_fails_closed(self):
-        for sink in (False, True):
-            with self.subTest(sink_token=sink):
-                self.calls.unlink(missing_ok=True)
-                self.sink.unlink(missing_ok=True)
-                rc, out, err, called = self.run_check(hcl=True, sink=sink, vault_up=False)
-                self.assertNotEqual(rc, 0, "an unreachable vault must fail the play (%r)" % out)
-                self.assertTrue(called and not out.startswith("deferred"), (out, err))
-
-    def test_a_readable_sink_token_without_agent_config_still_fails_closed(self):
-        rc, out, err, called = self.run_check(hcl=False, sink=True, vault_up=False)
-        self.assertNotEqual(rc, 0, out)
-        self.assertTrue(called, "a host with a sink token has a running agent: ask the vault")
-
-    def test_a_reachable_vault_is_listed(self):
-        for hcl, sink in ((True, True), (True, False), (False, True)):
-            with self.subTest(agent_hcl=hcl, sink_token=sink):
-                for p in (self.calls, self.sink, self.fix_hcl):
-                    p.unlink(missing_ok=True)
-                rc, out, err, called = self.run_check(hcl=hcl, sink=sink, vault_up=True)
-                self.assertEqual(rc, 0, err)
-                self.assertTrue(called and out.startswith("Keys"), out)
+    def test_every_combination(self):
+        for last_good, hcl, sink, vault_up in itertools.product((False, True), repeat=4):
+            with self.subTest(last_good=last_good, agent_hcl=hcl, sink_token=sink, vault_up=vault_up):
+                rc, out, err, called = self.run_check(last_good, hcl, sink, vault_up)
+                if not last_good and not sink:
+                    # Never verified here (a fresh host, or a first switch that rolled back): defer.
+                    self.assertEqual((rc, called), (0, False), (out, err))
+                    self.assertTrue(out.startswith("deferred: "), out)
+                    self.assertNotRegex(out, r"(?i)no platform_\* fields|has no platform", "unknown when deferred")
+                else:
+                    self.assertTrue(called and not out.startswith("deferred"), (out, err))
+                    if vault_up:
+                        self.assertEqual(rc, 0, err)
+                        self.assertTrue(out.startswith("Keys"), out)
+                    else:
+                        self.assertNotEqual(rc, 0, "an unreachable vault must fail the play (%r)" % out)
 
     def test_the_sink_token_is_the_one_cred_reads(self):
-        cred_sink = re.search(r"CRED_TOKEN_FILE:-([^}]+)\}", (REPO / "ansible/roles/dev_worker/files/cred")
-                              .read_text(encoding="utf-8")).group(1)
+        cred_sink = re.search(r"CRED_TOKEN_FILE:-([^}]+)\}", (ROLE / "files/cred").read_text(encoding="utf-8")).group(1)
         self.assertEqual(DEFAULTS["dev_worker_openbao_sink_token"], cred_sink)
         self.assertIn("dev_worker_openbao_sink_token", self.check["ansible.builtin.shell"])
 
@@ -190,17 +199,24 @@ class DeferredProbeTest(unittest.TestCase):
     def test_the_probe_is_skipped_when_the_check_deferred(self):
         probe = task("openbao.yml", PROBE)
         self.assertIs(probe.get("check_mode"), False)
-        deferred = {"rc": 0, "failed": False, "stdout": "deferred: the bao agent has never been configured"}
-        listed = {"rc": 0, "failed": False, "stdout": "Keys\n----\ncommon"}
         cond = " and ".join("(%s)" % w for w in when_list(probe))
-        self.assertFalse(holds(cond, dev_worker_cred_list=deferred), "the probe must not run on a deferred check")
-        self.assertTrue(holds(cond, dev_worker_cred_list=listed), "the probe must run after a real list")
+        self.assertFalse(holds(cond, dev_worker_cred_list=DEFERRED), "the probe must not run on a deferred check")
+        self.assertTrue(holds(cond, dev_worker_cred_list=LISTED), "the probe must run after a real list")
 
     def test_a_skipped_probe_records_no_platform_fields(self):
         expr = task("openbao.yml", RECORD)["ansible.builtin.set_fact"]["dev_worker_platform_fields_present"]
-        skipped = {"changed": False, "skipped": True, "skip_reason": "Conditional result was False"}
-        self.assertEqual(ENV.from_string(expr).render(dev_worker_platform_probe=skipped).strip(), "False")
+        self.assertEqual(ENV.from_string(expr).render(dev_worker_platform_probe=SKIPPED).strip(), "False")
         self.assertEqual(ENV.from_string(expr).render(dev_worker_platform_probe={"rc": 0}).strip(), "True")
+
+    def test_the_report_does_not_claim_absent_fields_when_deferred(self):
+        msg = task("openbao.yml", REPORT)["ansible.builtin.debug"]["msg"]
+        deferred = ENV.from_string(msg).render(inventory_hostname=HOST, dev_worker_cred_list=DEFERRED,
+                                               dev_worker_platform_probe=SKIPPED)
+        self.assertNotRegex(deferred, r"has no platform_\* fields", "whether the KV has them is not known")
+        self.assertIn("skipped", deferred)
+        missing = ENV.from_string(msg).render(inventory_hostname=HOST, dev_worker_cred_list=LISTED,
+                                              dev_worker_platform_probe={"rc": 90, "stdout": "missing:platform_pg_user"})
+        self.assertIn("has no platform_* fields yet (missing:platform_pg_user)", missing)
 
 
 if __name__ == "__main__":

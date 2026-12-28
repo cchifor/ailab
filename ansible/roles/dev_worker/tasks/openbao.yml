@@ -95,16 +95,20 @@
 # all three fields readable => render; reachable and any field missing => no stanza, retry next run;
 # unreachable => stop.
 #
-# One exception: a host whose agent has NEVER been configured (no agent.hcl, no readable sink token),
-# i.e. a fresh host's first converge. `cred` has no token to read with until openbao_switch.yml first
-# starts the agent, so the check could never pass there. It prints "deferred" and passes instead, the
-# probe is skipped and the platform fields count as absent for this run. That removes nothing, as
-# there is no agent.hcl to drop a stanza from; the second converge (the runbook runs a new host
-# twice) finds the running agent and adds them. Wherever agent.hcl exists, this stays fail-closed.
+# One exception: a host whose agent has never been VERIFIED here: no agent.hcl.last-good and no
+# readable sink token. openbao_switch.yml alone writes agent.hcl.last-good: it seeds it from an
+# agent.hcl already in place when a switch starts, and rewrites it after a verified switch. A fresh
+# host has neither, and `cred` has no token to read with until the switch first starts the agent, so
+# the check could never pass there. It keys on last-good, not on agent.hcl: a first switch that fails
+# and rolls back leaves its agent.hcl behind with the agent dead (dev-worker-5/6, 2026-12-28). The
+# check then prints "deferred" and passes; the probe is skipped and the platform fields count as
+# absent for this run. That drops no verified stanza, as this host has never had a verified config;
+# the next converge (the runbook runs a new host twice), with the agent running, probes them. A host
+# with agent.hcl.last-good (every worker that ever passed a switch) or a sink token stays fail-closed.
 - name: Check that the vault is reachable under this host's own AppRole
   ansible.builtin.shell: |
-    if [ ! -e /etc/openbao-agent/agent.hcl ] && [ ! -r {{ dev_worker_openbao_sink_token | quote }} ]; then
-      echo "deferred: the bao agent was never configured on this host, so cred has no sink token yet; the next converge adds platform access"
+    if [ ! -e /etc/openbao-agent/agent.hcl.last-good ] && [ ! -r {{ dev_worker_openbao_sink_token | quote }} ]; then
+      echo "deferred: no verified bao agent on this host yet (no sink token), so the platform probe is skipped; the next converge runs it"
       exit 0
     fi
     exec /usr/local/bin/cred list
@@ -149,17 +153,27 @@
 - name: Record whether this host has its platform credentials yet
   ansible.builtin.set_fact:
     # NOT cacheable on purpose (see the block comment above). A skipped probe (the vault check
-    # deferred on a fresh host) has no rc, so the fields count as absent.
+    # deferred: the agent has not been verified on this host yet) has no rc, so the fields count as
+    # absent for this run.
     dev_worker_platform_fields_present: >-
       {{ (dev_worker_platform_probe.rc | default(1)) == 0 }}
 
+# Deferred, whether the KV has the fields is NOT known (nothing was read), so the message must not
+# say it lacks them.
 - name: Report that platform access is not provisioned yet on this host
   ansible.builtin.debug:
     msg: >-
+      {% if dev_worker_cred_list.stdout is search('^deferred') %}
+      The platform probe was skipped on {{ inventory_hostname }}: its bao agent has not run verified
+      here yet (no agent.hcl.last-good, no sink token), so whether af/dev-workers/{{ inventory_hostname }}
+      has the platform_* fields is not known. The agent will render no platform credentials this run;
+      the next converge, with the agent running, probes them.
+      {% else %}
       af/dev-workers/{{ inventory_hostname }} has no platform_* fields yet
       ({{ dev_worker_platform_probe.stdout | default('probe skipped') }}); the agent will render no
       platform credentials this run. Check openbao-platform-pg-sync / openbao-k8stoken-sync in the
       cluster, then re-run with -t openbao — docs/runbooks/dev-worker-platform-access.md.
+      {% endif %}
   when: not dev_worker_platform_fields_present | bool
 
 # DUPLICATED from packages.yml on purpose — the same pattern the old SOPS credential path used. The documented rollout is `-t openbao`, which does NOT run packages.yml, so without this an
