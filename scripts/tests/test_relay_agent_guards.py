@@ -481,6 +481,32 @@ class Measured(unittest.TestCase):
                 self.assertLess(given, gone)
         self.assertEqual(answers, without + 3 * len(approving) + len({doc["metadata"]["namespace"] for doc in approving}))
 
+    def test_the_gates_job_is_measured_with_its_run_and_its_image(self):
+        """As Flux gets it from kustomize, whatever run is named: its file has neither, and the list of known workloads has both. The list
+        and the measurement have them from one function, so that one is compared with what kustomize is told to write."""
+        import relay_agent_guards_measure as measure
+        tree, job = "kubernetes/apps/relay-agent-jobs", {"kind": "Job", "name": guards.GATE_JOB}
+        written = [(one["source"]["name"], one["source"]["fieldPath"], path, target.get("options"))
+                   for one in yaml.safe_load(read(f"{tree}/kustomization.yaml"))["replacements"] for target in one["targets"]
+                   if all(job.get(key, value) == value for key, value in target["select"].items())
+                   for path in target["fieldPaths"] if ".env." not in path]
+        self.assertEqual(written, [
+            ("relay-agent-jobs-site", "data.gate_image", "spec.template.spec.containers.[name=gate].image", None),
+            ("relay-agent-jobs-site", "data.gate_run", "metadata.name", {"delimiter": "-", "index": guards.GATE_JOB.count("-")})])
+        image = "registry.invalid/a-cli@sha256:" + "ab" * 32
+        site, runs = re.subn(r"(?m)^  gate_run: .+$", '  gate_run: "r1-9"', read(guards.SITE))
+        site, images = re.subn(r"(?m)^  gate_image: .+$", f'  gate_image: "{image}"', site)
+        self.assertEqual((runs, images), (1, 1))
+        with mock.patch.object(measure, "read", lambda rel: site if rel == guards.SITE else read(rel)):
+            job, = [doc for doc in measure.documents(tree) if doc["kind"] == "Job"]
+            names, known = guards.table(measure.read)
+        pod, namespace = guards.pod_of(job), job["metadata"]["namespace"]
+        self.assertEqual(job["metadata"]["name"], "relay-agent-vm-gate-r1-r1-9")
+        self.assertEqual([job["metadata"]["name"]], names[namespace])
+        used = {one["image"] for one in (*pod["initContainers"], *pod["containers"])}
+        self.assertIn(image, used)
+        self.assertEqual(sorted(used), known[namespace][pod["serviceAccountName"]])
+
     def test_the_external_secrets_of_other_applications_are_named(self):
         """Those of one day, by their files. None is asked for here that comes later, moves or goes."""
         there = [rel for rel in self.paths if (REPO / rel).is_file() and re.search(r"(?m)^apiVersion: external-secrets\.io/", read(rel))]

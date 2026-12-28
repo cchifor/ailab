@@ -41,12 +41,23 @@ def pod_of(doc):
     return spec["template"]["spec"]
 
 
+def objects(read, files):
+    """Every object of FILES. The gate's Job has the run, as the last word of its name, and the image that kustomize writes into it: two
+    replacements of relay-agent-jobs/kustomization.yaml, and a test compares them. The measurement of the guards takes it from here too."""
+    site, = [doc["data"] for doc in yaml.safe_load_all(read(SITE)) if doc["metadata"]["name"] == "relay-agent-jobs-site"]
+    found = [doc for rel in files for doc in yaml.safe_load_all(read(rel)) if doc]
+    for job in (doc for doc in found if (doc["kind"], doc["metadata"]["name"]) == ("Job", GATE_JOB)):
+        job["metadata"]["name"] = f"{GATE_JOB.rpartition('-')[0]}-{site['gate_run']}"
+        container, = [one for one in pod_of(job)["containers"] if one["name"] == "gate"]
+        container["image"] = site["gate_image"]
+    return found
+
+
 def table(read):
     """-> ({namespace: the names of its workloads}, {namespace: {service account: its images}})."""
     names = {namespace: set() for namespace in NAMESPACES}
     known = {namespace: {} for namespace in NAMESPACES}
-    site, = [doc["data"] for doc in yaml.safe_load_all(read(SITE)) if doc["metadata"]["name"] == "relay-agent-jobs-site"]
-    for doc in (doc for rel in WORKLOADS for doc in yaml.safe_load_all(read(rel)) if doc):
+    for doc in objects(read, WORKLOADS):
         kind, name, namespace = doc["kind"], doc["metadata"]["name"], doc["metadata"].get("namespace")
         if kind == "HelmRelease":  # the one release: a controller, and the runner image that it starts beside it
             values, watched = doc["spec"]["values"], namespace.removesuffix("-controller")
@@ -55,12 +66,9 @@ def table(read):
             known[watched][RUNNER] = {"{repository}:{tag}".format(**values["runner"]["image"])}
         elif kind in ("CronJob", "Job", "Deployment"):
             pod = pod_of(doc)
-            images = {c["name"]: c["image"] for c in (*pod.get("initContainers", ()), *pod["containers"])}
-            if name == GATE_JOB:  # the two replacements of relay-agent-jobs/kustomization.yaml
-                name = f"{name.rpartition('-')[0]}-{site['gate_run']}"
-                images["gate"] = site["gate_image"]
+            images = {c["image"] for c in (*pod.get("initContainers", ()), *pod["containers"])}
             names[namespace].add(name)
-            known[namespace].setdefault(pod["serviceAccountName"], set()).update(images.values())
+            known[namespace].setdefault(pod["serviceAccountName"], set()).update(images)
     return ({k: sorted(v) for k, v in names.items()},
             {k: {account: sorted(images) for account, images in sorted(v.items())} for k, v in known.items()})
 
