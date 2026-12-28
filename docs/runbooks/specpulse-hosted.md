@@ -4096,6 +4096,12 @@ compared row by row. On the cluster nobody has decrypted a copy or put one back.
 is written from that test and from how SQLite, sops and the site are known to behave. Rehearse it once in a throwaway
 namespace, and correct the steps marked *(to verify in the rehearsal)*.
 
+**Nothing in the cluster ever opens a copy, and there is no drill.** The Job cannot decrypt, and it checks only the
+outside of what `sops` wrote. A green run and quiet alerts say that a file was written, not that it opens to the
+registry. Until a drill exists, the rehearsal is the only proof. Follow-up, not built yet: a scheduled drill, with the
+identity dump's decrypt ServiceAccount `sp-identity-pg-open`, that decrypts the newest copy into memory, compares it
+with the manifest's `plaintext.sha256` and runs `PRAGMA integrity_check`.
+
 It is the way back from a broken or lost registry. **Not covered:**
 
 - **Up to a day.** Workspaces and members made since 23:15 UTC are not in the newest copy.
