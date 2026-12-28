@@ -159,7 +159,7 @@ class DevWorkerFstrim(unittest.TestCase):
         self.vars = worker_vars()
 
     def test_the_workers_are_found(self):
-        # dev-worker-5/6 (2026-12-27, named 7/8 until 2026-12-28) have no host_vars slot yet, so the role default keeps their trim off.
+        # dev-worker-5/6 (2026-12-27, named 7/8 until 2026-12-28): dev-worker-5 trims at 01:39; dev-worker-6 has no turn yet, so the role default keeps its trim off.
         self.assertEqual(["dev-worker-1", "dev-worker-2", "dev-worker-3", "dev-worker-4", "dev-worker-5",
                           "dev-worker-6"], sorted(self.vars))
 
