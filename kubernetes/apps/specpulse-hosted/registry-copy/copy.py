@@ -59,14 +59,23 @@ def too_large(size):
 PUBLISHED = []  # the copy of this run, once its directory has its final name
 
 
+# What a volume says when it is full or refuses a write. Any other error of the system in the same steps (a program
+# of the image that is missing, a name that is not there) is not the volume's, and is not said to be.
+VOLUME_SAYS = frozenset((errno.ENOSPC, errno.EDQUOT, errno.EFBIG, errno.EROFS, errno.EACCES, errno.EPERM, errno.EIO,
+                         errno.ESTALE))
+
+
 @contextlib.contextmanager
 def on_the_copies_volume():
-    """A failure to read or write the copies' volume, said as such: the error's short name, and no path."""
+    """A failure of the system while the copies' volume is written, said by the error's short name and with no path:
+    as the volume's when the error is one that a full or unwritable volume gives, else as what it is."""
     try:
         yield
     except OSError as error:
         name = errno.errorcode.get(error.errno, type(error).__name__)
-        raise Fatal(f"the copies' volume is full or cannot be written ({name})") from None
+        if error.errno in VOLUME_SAYS:
+            raise Fatal(f"the copies' volume is full or cannot be written ({name})") from None
+        raise Fatal(f"a step of the copy failed in the system, and not for a full volume ({name})") from None
 
 
 def say(text):

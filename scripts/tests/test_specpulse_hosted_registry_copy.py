@@ -628,6 +628,18 @@ class Program(unittest.TestCase):
                                                         "nothing published, nothing removed")
         self.assertEqual(self.names(), before)
 
+    def test_a_failure_that_is_not_the_volumes_is_not_said_to_be(self):
+        self.old_copies(2)
+        before = self.names()
+        (self.root / "tools/sops").unlink()  # an image without the program: ENOENT, and the volume has room
+        code, out = self.run_copy()
+        self.assertNotEqual(code, 0)
+        self.assertEqual(out.rstrip().splitlines()[-1], "FATAL: a step of the copy failed in the system, and not for a "
+                                                        "full volume (ENOENT): nothing published, nothing removed")
+        self.assertNotIn("the copies' volume is full", out)
+        self.assertNotIn(str(self.root), out)
+        self.assertEqual(self.names(), before)
+
     def test_a_damaged_registry_and_one_beyond_the_limit_are_refused(self):
         with contextlib.closing(sqlite3.connect(self.source)) as db:
             db.executemany("INSERT INTO members VALUES (?, 'c0')", ((f"subject-synthetic-more-{i}",) for i in range(3000)))
