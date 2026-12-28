@@ -47,8 +47,8 @@ spec:
         # 36h against a 02:00 daily schedule. `absent()` is load-bearing: if Velero has NEVER
         # produced a successful backup the timestamp series does not exist at all, and a bare
         # staleness comparison would silently evaluate to nothing instead of firing.
-        # The selector drops ad-hoc backups (empty label) and velero-specpulse-identity: that one copies two volumes
-        # of dumps every night, and under the max() its success would hide a daily that fails. It has its own rule below.
+        # The selector drops ad-hoc backups (empty label) and velero-specpulse-identity: that one copies three volumes
+        # of dumps and copies every night, and under the max() its success would hide a daily that fails. It has its own rule below.
         - alert: VeleroBackupStale
           expr: |
             (time() - max(velero_backup_last_successful_timestamp{schedule!~"|velero-specpulse-identity"})) > 129600
@@ -511,6 +511,84 @@ spec:
               deploy/sp-identity-pg-dumps-holder in specpulse-hosted is Ready, and `kubectl -n velero get
               podvolumebackups.velero.io -l velero.io/backup-name=<the newest velero-specpulse-identity backup>`: it
               must list the volume dumps as Completed.
+        # ── the registry's nightly copy (specpulse-hosted/registry-copy/cronjob.yaml, 23:15Z) ──────────────────
+        # As the four of the identity dump, with the same deadlines: the expressions are those, with this CronJob's name
+        # and this volume's, and a test compares them. It is the only copy of the registry off its volume.
+        - alert: SpecpulseRegistryCopyStale
+          expr: |
+            (time() - kube_cronjob_status_last_successful_time{namespace="specpulse-hosted", cronjob="sp-registry-copy"}) > 93600
+            or
+            (
+              (time() - kube_cronjob_created{namespace="specpulse-hosted", cronjob="sp-registry-copy"}) > 93600
+              unless on (namespace, cronjob)
+              kube_cronjob_status_last_successful_time{namespace="specpulse-hosted", cronjob="sp-registry-copy"}
+            )
+          for: 30m
+          labels: { severity: warning }
+          annotations:
+            summary: "No successful copy of the hosted registry in >26h"
+            description: >-
+              The nightly sp-registry-copy CronJob (23:15Z) has not succeeded for over 26 hours, or never has since it
+              was made. It makes the only copy of the hosted site's registry (customers, members, sign-in tickets) off
+              its volume, so a lost volume now loses more than a day of sign-ups. Check `kubectl -n specpulse-hosted get
+              cronjob,jobs` and the newest Job's log; see docs/runbooks/specpulse-hosted.md, "Nightly copy of the
+              registry".
+        - alert: SpecpulseRegistryCopyMissing
+          expr: absent(kube_cronjob_created{namespace="specpulse-hosted", cronjob="sp-registry-copy"})
+          for: 30m
+          labels: { severity: warning }
+          annotations:
+            summary: "The CronJob that copies the hosted registry does not exist"
+            description: >-
+              There has been no CronJob sp-registry-copy in specpulse-hosted for 30 minutes, so the hosted site's
+              registry is not copied off its volume, and the alerts on the age of its copies and on their Velero copy
+              may stay silent. Check `kubectl -n flux-system get kustomization specpulse-hosted-registry-copy` (or
+              `flux get kustomizations specpulse-hosted-registry-copy`): that layer makes the CronJob, after
+              specpulse-hosted-identity. The copies that exist are on the volume sp-registry-copies, which Flux never
+              deletes. If other alerts on absent series fire too, kube-state-metrics is down.
+        # Scheduled runs only (digits after the name): a run by hand is watched by whoever started it.
+        - alert: SpecpulseRegistryCopyFailed
+          expr: |
+            max(
+              kube_job_status_start_time{namespace="specpulse-hosted", job_name=~"sp-registry-copy-[0-9]+"}
+              and on (namespace, job_name)
+              (kube_job_failed{namespace="specpulse-hosted", job_name=~"sp-registry-copy-[0-9]+", condition="true"} > 0)
+            )
+            >
+            (max(kube_cronjob_status_last_successful_time{namespace="specpulse-hosted", cronjob="sp-registry-copy"}) or vector(0))
+          for: 5m
+          labels: { severity: warning }
+          annotations:
+            summary: "The latest copy of the hosted registry failed"
+            description: >-
+              A sp-registry-copy Job failed after the CronJob's last success (or before its first). The older copies
+              are untouched. Read the Job's log: its last line starts with FATAL and names the step. A pod that never
+              started has no log: the copy runs only on the node of the site's pod, so with the site at 0 replicas it
+              has no node. `FATAL: this registry holds no customer` means that the registry is an empty one: leave the
+              copies alone. docs/runbooks/specpulse-hosted.md, "Nightly copy of the registry", has these cases and how
+              to run a copy by hand; this alert clears with the next scheduled success.
+        # The copies' way out of the cluster. As VeleroSpecpulseIdentityBackupStale above, which has the reasons. The three
+        # volumes share a schedule and a namespace, so only the volume's name tells them apart.
+        - alert: VeleroSpecpulseRegistryBackupStale
+          expr: |
+            (time() - max(velero_podvolumebackup_completion_timestamp{backup=~"velero-specpulse-identity-.+", pod_namespace="specpulse-hosted", volume="registry-copies", phase="Completed"})) > 129600
+            or
+            (
+              absent(velero_podvolumebackup_completion_timestamp{backup=~"velero-specpulse-identity-.+", pod_namespace="specpulse-hosted", volume="registry-copies", phase="Completed"})
+              and on ()
+              (time() - kube_cronjob_created{namespace="specpulse-hosted", cronjob="sp-registry-copy"}) > 129600
+            )
+          for: 30m
+          labels: { severity: warning }
+          annotations:
+            summary: "No Velero copy of the hosted registry's copies in >36h"
+            description: >-
+              No backup of the Velero schedule velero-specpulse-identity (01:30Z) has copied the volume registry-copies
+              for over 36 hours, or none ever has, even if the backup itself says Completed. The encrypted copies of
+              the hosted site's registry are then only on their own volume, on the same QNAP as the registry. Check
+              that deploy/sp-registry-copies-holder in specpulse-hosted is Ready, and `kubectl -n velero get
+              podvolumebackups.velero.io -l velero.io/backup-name=<the newest velero-specpulse-identity backup>`: it
+              must list the volume registry-copies as Completed.
         # ── versitygw round-trip probe (W4) ────────────────────────────────────────────────────────
         # These two alerts exist because on 2026-09-08 versitygw was unusable for ~4.5h and NOTHING
         # said so. The first alert of the whole incident was GiteaForgeDown, 1.5h in — a downstream
