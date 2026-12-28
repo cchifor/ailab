@@ -36,11 +36,12 @@ asks cluster_token.py in the container beside it, which has that login and not t
 checked. It says whose token came and until when, never the token, and hands it to the host on standard input: in no argument, no
 variable that is exported, and no file.
     `identity` also needs a forge token that reads the merge rule of main. forge_token.py makes one in a third container, for the length of
-the run, and deletes it when the run is over, also when this program was cut off. THAT IS SWITCHED OFF until it is approved (APPROVED
-there). Until then `identity` is refused, and only its --dry-run works, which needs no token.
+the run, and deletes it when the run is over, also when this program was cut off. With APPROVED at False there, `identity` is refused, and
+only its --dry-run works, which needs no token.
     ONE RUN AT A TIME has the containers beside it. A second one on this computer is refused at once and tells them nothing (only_run).
-All runs of a day are started from one checkout, with the same AILAB_MAIN: from another one Docker Compose may replace the containers
-beside the first run, and that is before this program can refuse anything.
+All runs of a day are started from one checkout, with the same AILAB_MAIN: from another one Docker Compose replaces the containers
+beside the first run, and that is before this program can refuse anything. The forge token of the first run is deleted then, and no second
+one is made.
 
 THE ORDER IS NOT CHECKED HERE. `host` goes to ai-node3 first, and to ai-node1 and then ai-node2 only while etcd has all three
 members healthy and the cluster is quorate (the runbook, step 3). `host` ends with the output of `pvecm status`, its dry run too, and
@@ -103,7 +104,8 @@ AT_WORK = "another run is at work on this computer: wait for its end"
 LEFT = "what an earlier run told the containers beside this one is still there: try again in two minutes"
 AGAIN = "The same line typed again works: the container beside it starts anew"  # one that a killed run left waits only what is left of its time
 LOGS = "docker compose -f scripts/relay-agent-host-run/compose.yaml logs"  # what a container beside this one said, also after its end
-ANSWER_S, FORGE_S, TOKEN_S = 90, 300, 600  # how long it waits for a token and for the forge's, and how long one may be good for
+ANSWER_S, TOKEN_S = 90, 600  # how long it waits for a token, and how long one may be good for
+FORGE_S = 330  # how long it waits for the forge's token, and again for the word that it is gone: 300 s and 285 s at the longest (forge_token.py)
 MAIN = "https://github.com/cchifor/ailab.git"  # `host_pull.mirror_url` of identity.yaml: what Flux applies comes from there
 LINE = "relay-agent-host-run commit {commit} archive-sha256 {digest}"
 LINE_RE = re.compile(r"relay-agent-host-run commit ([0-9a-f]{40}) archive-sha256 ([0-9a-f]{64})")
