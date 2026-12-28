@@ -738,10 +738,19 @@ which step 2 follows.
    `rclone-offsite` in `backup-offsite` that began after the backup's `COMPLETED`, and it must have succeeded. Its time
    goes into TIDY. Until then nobody deletes the old volume or its PV, or gives the volume free for something else. No
    pull request of this set does either, at any step, and a test keeps it so.
-4. TIDY, after 1 to 3. Its Job only reads. **From MOVE until TIDY has taken the Jobs of the move out of Git, the image
-   pin, `move.sh` and `checks.py` are not changed**: the image and the name of the generated ConfigMap are in every
-   Job's template, and Flux runs a Job again whose template has changed. "A pin during the move" of the private
+4. TIDY, after 1 to 3. Its Job only reads. **From MOVE on, while a Job of the move is in the list that Flux applies,
+   the image pin, `move.sh` and `checks.py` are not changed**: the image and the name of the generated ConfigMap are in
+   every Job's template, and Flux runs a Job again whose template has changed. "A pin during the move" of the private
    runbook has the rule, and what a second run of each Job does: after its good end it changes nothing.
+   **No Job is listed since the pin of application #263 (2026-12-28), which could not wait for TIDY.** The move had
+   ended that day with `MOVE_OK`, `COMPARE_OK` and `RESUME_OK`, and those lines are on the record of the move. As
+   that rule asks, the pin's own pull request first took the four finished Jobs out of
+   `kubernetes/apps/specpulse-hosted-move/kustomization.yaml`: the preflight, the move, the comparison and the
+   resume. Flux prunes their objects, with their pods and logs. Their files stay in Git until TIDY. So that pin ran
+   no Job, and neither does a later pin or a re-pin of an earlier digest. Two tests keep the list without a Job:
+   `test_no_job_is_listed` in `scripts/tests/test_specpulse_hosted_move.py`, and
+   `scripts/tests/test-specpulse-hosted-move-render.sh` on what kustomize builds. A pull request that lists a Job
+   again, as TIDY does, changes them, and the image pin is held again for as long as its Job is listed.
 5. **Last**, a pull request takes away `kubernetes/apps/specpulse-hosted-move/`, its Flux file, its tests and their
    step, and its entry in `test_manifest_paths.py`. Whichever of the two sets goes last takes
    `scripts/tests/test-specpulse-move.sh` with it: the step of each needs it.

@@ -28,14 +28,16 @@ import test_specpulse_hosted_identity as base  # noqa: E402  (a module import: i
 
 ROOT = base.REPO / "kubernetes/apps/specpulse-hosted"
 LAYERS = ("identity", "identity-dump", "data", "install", "app")
-# The release that can hold a workspace on PostgreSQL (cchifor/specpulse#168), the same digest as the Jobs of the move
-# (apps/specpulse-hosted-move). Before it: SpecPulse main 993cb0d5, digest prefix b437c5ec (cchifor/specpulse#208, #219, #207, #196, #222
+# SpecPulse main b35917db, digest prefix efeb57c5 (cchifor/specpulse#263: on PostgreSQL the feature page shows the evidence
+# of several open groups again; no migration), the same digest as apps/specpulse-hosted-move names. Before it: main
+# 9688ba7b, digest prefix 586cfeb3, the release that can hold a workspace on PostgreSQL (cchifor/specpulse#168). Before
+# that: main 993cb0d5, digest prefix b437c5ec (cchifor/specpulse#208, #219, #207, #196, #222
 # and #199 to #202; workspace migrations to 0038, the only new one, and identity migrations to 0002, as before).
 # The install Job keeps its original digest, 1a3ff73e (the build of specpulse commit 00da414).
 # It is force-replaced on any template edit, so a new digest would re-run the
 # one-time installer. A re-run is a new Job name (docs/runbooks/specpulse-hosted.md, "Updating the image").
 IMAGE = ("registry.chifor.me/specpulse/specpulse@sha256:"
-         "586cfeb35be0996349ad933df0e8043f9227c177ca920da7dad7c6b33318a255")
+         "efeb57c58fa7e421d74947b3f67d3747f585085393892bb0a18c08fe51c53380")
 INSTALL_IMAGE = ("registry.chifor.me/specpulse/specpulse@sha256:"
                  "1a3ff73e93835d299431b24d44b477b6fb86c03f1c5d3b5831a4651bbe94b542")
 WORKSPACE = "specpulse-hosted-workspace"  # a Secret of its own: a value is added to an encrypted file only with its key
