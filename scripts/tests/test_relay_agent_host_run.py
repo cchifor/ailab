@@ -47,7 +47,7 @@ places = tool.places
 DIR = REPO / "scripts/relay-agent-host-run"
 ACCOUNT = "relay-agent-release-key-read"
 HELD_TO, LOOK_UP, FORGE_TOKEN_APPROVED = tool.held_to, places.look_up, tool.forge_token_approved  # most tests put a stand-in in their place
-UNKNOWN = tool.unknown
+UNKNOWN, FORGE_S = tool.unknown, tool.FORGE_S
 SSHD = shutil.which("sshd") or ("/usr/sbin/sshd" if os.path.exists("/usr/sbin/sshd") else None)
 ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
 ASKED = "RELAY_AGENT_HOST_RUN_REQUIRE_SSHD"
@@ -892,10 +892,15 @@ here = pathlib.Path(sys.argv[2])
 f.cluster.KUBECTL, f.cluster.ASK, f.cluster.ANSWER, f.cluster.WAIT_S = str(here / "kubectl"), here / "ask-forge", here / "login/forge", 20
 f.places.FORGE, f.HOLD_S, f.APPROVED = ("127.0.0.1", int(sys.argv[3])), float(sys.argv[4]), sys.argv[5] == "True"
 f.Forge = lambda address, name, port: http.client.HTTPConnection(address, port, timeout=30)
+f.ENDED_S, run = (0.1, 0.1), f.cluster.subprocess.run
+if (here / "late").exists():  # the kubectl that makes the token is cut off, long before its 60 s
+    f.ENDED_S = 3, 0.1
+    f.cluster.subprocess.run = lambda words, **how: run(words, **{**how, "timeout": 3 if "generate-access-token" in words else how["timeout"]})
 sys.exit(f.main(sys.argv[6:]))
 """
 
-# Stands for kubectl, for the forge's pod and for its database, whose rows are the names in one file.
+# Stands for kubectl, for the forge's pod and for its database, whose rows are the names in one file. With `late` the row of a new token comes
+# only so many seconds after the question, whatever becomes of who asked. With `later` it comes right after the next deletion.
 FORGE_KUBECTL = """#!%s -I
 import json, pathlib, re, sys, time
 here = pathlib.Path(%r)
@@ -903,12 +908,19 @@ words = sys.argv[3:]
 said, rows = " ".join(words), json.loads((here / "rows").read_text())
 with open(here / "asked", "a") as file:
     file.write(said + "\\n")
+if (here / "comes").exists() and time.time() >= (comes := json.loads((here / "comes").read_text()))["at"]:
+    rows.append(comes["name"])
+    (here / "comes").unlink()
 while (here / "hold").exists() and "generate-access-token" in words:
     time.sleep(0.1)
 if words[0] == "config":
     print((here / "view").read_text())
 elif words[0] == "get":
     print("" if (here / "no-primary").exists() and "infra-pg" in said else "pod/one")
+elif "generate-access-token" in words and (here / "late").exists():
+    comes = {"name": words[words.index("--token-name") + 1], "at": time.time() + float((here / "late").read_text())}
+    (here / "comes").write_text(json.dumps(comes))
+    time.sleep(120)
 elif "generate-access-token" in words:
     rows.append(words[words.index("--token-name") + 1])
     print((here / "made").read_text())
@@ -923,9 +935,13 @@ elif "psql" in words:
             print(len([row for row in rows if row.startswith(every[1]) and row not in gone]))
     else:
         name, = set(re.findall(r" name='(relay-agent-host-run-\\d{14}-[0-9a-f]{8})';", text))
-        gone = [] if (here / "keeps").exists() else [name]
+        gone = [] if (here / "keeps").exists() or (here / "keeps-once").exists() else [name]
+        (here / "keeps-once").unlink(missing_ok=True)
         print(rows.count(name) if not gone else 0)
     rows = [row for row in rows if row not in gone]
+    if (here / "later").exists() and gone:
+        (here / "later").unlink()
+        rows += gone
 else:
     sys.exit("it does not know: " + said)
 (here / "rows").write_text(json.dumps(rows))
@@ -1078,7 +1094,7 @@ class ForgeToken(Base):
         self.assertEqual([[self.TOKEN, "the cluster's for relay-agent-iac-bootstrap"]], self.sent, "in the order in which the script reads them")
         asked = (self.beside / "asked").read_text(encoding="utf-8").splitlines()
         made, = [line for line in asked if "generate-access-token" in line]
-        self.assertRegex(made, r"^exec pod/one --namespace=gitea --container=gitea -- gitea admin user generate-access-token --username chifor "
+        self.assertRegex(made, r"^exec pod/one --namespace=gitea --container=gitea -- timeout -k 5 30 gitea admin user generate-access-token --username chifor "
                                r"--token-name relay-agent-host-run-\d{14}-[0-9a-f]{8} --scopes read:repository --raw$")
         self.assertRegex(err, r"(?m)^forge token (\S+) made for this run$(.|\n)*^the run itself ended with 0$(.|\n)*"
                               r"^forge token \1 deleted, and refused at its next use$")
@@ -1171,7 +1187,68 @@ class ForgeToken(Base):
                 code, err = self.identity()
                 self.assertEqual((5, 5, [], []), (code, self.code, self.rows(), self.sent), err)
                 self.assertIn("REFUSED: no forge token: the forge made no token. Nothing was sent to a host", err)
-                self.assertIn("it is not known whether the forge made it after all", err)
+                self.assertRegex(err, "IS NOT PROVEN GONE: it is not known whether the forge made it after all. It was deleted by its name twice, ")
+
+    def deletions(self):
+        return len(re.findall(r"(?m)^connection \S+ delete the forge token: ", self.out)) / 2  # each looks for the primary first
+
+    def test_a_token_that_the_forge_makes_after_its_kubectl_was_cut_off_does_not_stay(self):
+        """The program in the pod goes on without that kubectl. A signal while this one waits for its end changes nothing."""
+        def stop():
+            self.until((self.beside / "comes").exists)
+            time.sleep(4)  # 3 s are the time of that kubectl, and then it waits for 3 s
+            self.child.send_signal(signal.SIGTERM)
+
+        for stopped in (False, True):
+            with self.subTest(stopped=stopped):
+                self.has(late=4.5, rows=[])
+                (self.beside / "comes").unlink(missing_ok=True)
+                beside = threading.Thread(target=stop if stopped else lambda: None)
+                beside.start()
+                code, err = self.identity()
+                beside.join(60)
+                self.assertFalse((self.beside / "comes").exists(), "the row came while this program was still there")
+                self.assertEqual((5, 5, [], [], 2), (code, self.code, self.rows(), self.sent, self.deletions()), err + self.out)
+                self.assertIn("deleted by its name twice, the first time 3 s after that kubectl had ended, and the database does not list it", err)
+
+    def test_a_row_that_comes_after_the_first_deletion_is_deleted_too(self):
+        """The database had been told to write it before the program in the pod was ended."""
+        (self.beside / "made").write_text("", encoding="utf-8")
+        (self.beside / "later").touch()
+        code, err = self.identity()
+        self.assertEqual((5, 5, [], 2), (code, self.code, self.rows(), self.deletions()), err + self.out)
+        self.assertFalse((self.beside / "later").exists())
+
+    def test_of_the_two_deletions_the_last_one_counts(self):
+        (self.beside / "made").write_text("", encoding="utf-8")
+        for keeps, left, said in (("keeps-once", 0, "It was deleted by its name once, and before that in vain, and the database does not list it"),
+                                  ("keeps", 1, "IS NOT PROVEN GONE: the database still lists it. Delete it now")):
+            with self.subTest(keeps):
+                self.has(rows=[])
+                (self.beside / keeps).touch()
+                code, err = self.identity()
+                self.assertEqual((5, 5, left, 2), (code, self.code, len(self.rows()), self.deletions()), err + self.out)
+                self.assertIn(said, err)
+                self.assertNotIn("deleted by its name twice", err)
+
+    def test_the_two_limits_are_longer_than_the_longest_way(self):
+        """How long a run waits for the container beside it, and how long Docker waits for the end of that one."""
+        import forge_token  # not on Windows
+        kubectl_s, = re.findall(r"capture_output=True, timeout=(\d+)\)", (DIR / "cluster_token.py").read_text(encoding="utf-8"))
+        forge_s, = re.findall(r"super\(\).__init__\(name, port, timeout=(\d+),", (DIR / "forge_token.py").read_text(encoding="utf-8"))
+        self.assertGreaterEqual(forge_token.ENDED_S[0], forge_token.POD_S + forge_token.KILL_S + 5)
+        ways = {}
+        for made in (self.TOKEN, ""):
+            (self.beside / "made").write_text(made, encoding="utf-8")
+            (self.beside / "asked").unlink(missing_ok=True)
+            self.identity()
+            asked = (self.beside / "asked").read_text(encoding="utf-8").splitlines()
+            before = 1 + max(number for number, line in enumerate(asked) if "generate-access-token" in line)
+            ways[made] = int(kubectl_s) * before, int(kubectl_s) * (len(asked) - before) + (3 * int(forge_s) if made else sum(forge_token.ENDED_S))
+        self.assertEqual({self.TOKEN: (300, 210), "": (300, 285)}, ways, "the numbers in forge_token.py")
+        self.assertGreater(FORGE_S, max(max(way) for way in ways.values()))
+        grace = yaml.safe_load((DIR / "compose.yaml").read_text(encoding="utf-8"))["services"]["forge-token"]["stop_grace_period"]
+        self.assertGreater(60 * int(grace.removesuffix("m")), max(map(sum, ways.values())))
 
     def test_who_cannot_delete_a_token_makes_none(self):
         (self.beside / "no-primary").touch()
@@ -1304,12 +1381,19 @@ class ForgeToken(Base):
         return name
 
     def test_a_token_that_was_made_and_not_handed_over_is_named_and_no_second_one_is_made(self):
-        """The line is typed again while the first run still waits for its answer, and Docker Compose starts this container once more beside it."""
-        name = self.killed_before_it_hands_it_over()
-        out = self.service(again=True).communicate(timeout=60)[0]
-        self.assertRegex(out, rf"\AREFUSED: a container before this one began to make the forge token {name}, and ended before .*\n\Z")
-        self.assertEqual((5, [name], ["gone", "tried"]), (self.child.returncode, self.rows(), names_in(self.beside / "login/forge")))
-        self.assertFalse((self.beside / "asked").exists(), "it asked nobody")
+        """The line is typed again while the first run still waits for its answer, and Docker Compose starts this container once more beside it. The
+        first one can also have been killed while it wrote its last word: then a half of that is there."""
+        for half in (False, True):
+            with self.subTest(half=half):
+                self.has(rows=[])
+                name = self.killed_before_it_hands_it_over()
+                if half:
+                    (self.beside / "login/forge/.gone").write_text('{"na', encoding="utf-8")
+                out = self.service(again=True).communicate(timeout=60)[0]
+                self.assertRegex(out, rf"\AREFUSED: a container before this one began to make the forge token {name}, and ended before .*\n\Z")
+                self.assertEqual((5, [name], ["gone", "tried"]), (self.child.returncode, self.rows(), names_in(self.beside / "login/forge")))
+                self.assertEqual(name, json.loads((self.beside / "login/forge/gone").read_text(encoding="utf-8"))["name"])
+                self.assertFalse((self.beside / "asked").exists(), "it asked nobody")
 
     def test_the_run_beside_it_ends_at_once_and_says_the_name(self):
         """The same with a whole run, which waits for its answer when the first container is killed and the second one starts."""
@@ -1681,7 +1765,7 @@ class Container(unittest.TestCase):
                 **self.SAFE, "entrypoint": ["/usr/bin/python3", "-I", "-B", f"/program/{program[0]}", *program[1:]], "cpus": 1,
                 "mem_limit": "256m", "memswap_limit": "256m", "pids_limit": 64, "volumes": [
                     self.bind(".", "/program"), self.bind(self.KUBECONFIG, cluster_token.KUBECONFIG), *volumes],
-                **({"stop_grace_period": "5m"} if name == "forge-token" else {}), **more}, services.pop(name), name)
+                **({"stop_grace_period": "10m"} if name == "forge-token" else {}), **more}, services.pop(name), name)
         self.assertEqual({}, services)
         self.assertEqual({"name", "services", "volumes", "networks", "x-safe", "x-base", "x-kubectl", "x-asks", "x-lent", "x-memory"}, set(self.compose))
         image = r"docker\.io/[\w./-]+:[\w.-]+@sha256:[0-9a-f]{64}"

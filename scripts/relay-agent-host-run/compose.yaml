@@ -161,7 +161,7 @@ services:
   forge-token:
     <<: *asks
     entrypoint: [/usr/bin/python3, -I, -B, /program/forge_token.py]
-    stop_grace_period: 5m # whoever stops it waits until the token is deleted
+    stop_grace_period: 10m # whoever stops it waits until the token is deleted: 585 s at the longest (forge_token.py)
     volumes:
       - *program
       - *kubeconfig

@@ -41,9 +41,9 @@ WHAT IT DOES in the cluster, all of it with kubectl and one kubeconfig, which ha
   - it looks for the forge's pod and for the primary of the forge's database. Who cannot delete a token makes none;
   - it deletes what an earlier run of this program left behind: tokens with its own name and a time more than an hour ago. That happens
     when this computer itself went down in the middle of a run;
-  - it makes the token in the forge's pod, under a name that says when;
+  - it makes the token in the forge's pod, under a name that says when. The program there ends after POD_S, whatever becomes of kubectl;
   - when the run is over, or after HOLD_S at the latest, it deletes that name in the database and counts it. A signal makes that come
-    earlier, and does not stop it.
+    earlier, and does not stop it. When the forge gave it no token, it waits for the end of the program in the pod first, and does it twice.
 Then ONE CONNECTION TO THE FORGE, git.chifor.me, port 443: the next use of the token has to be refused with 401. No proxy and no redirect:
 behind a redirect somebody else could answer 401, and would have the token.
 
@@ -74,6 +74,19 @@ APPROVED = True  # only a reviewed change of this line switches it off, or on ag
 OWNER, SCOPE, PREFIX = "chifor", "read:repository", "relay-agent-host-run-"
 MINE = f"(select id from \"user\" where name='{OWNER}')"
 HOLD_S = 2000  # the run gives up after 1900 s
+# A kubectl that is cut off does not end the program that it began in the forge's pod. That one could make the token when its name was deleted
+# already. So `timeout` ends it there after POD_S, and by force KILL_S later. When this program has no token to show, it waits before it deletes
+# the name: so long that also one which began at the last moment of kubectl has ended, with 5 s for the way. And it deletes it twice, because the
+# database may still write a row that it was told before.
+#     THE LIMIT OF THIS: nothing says how long the cluster may take to start a program whose request was on its way when kubectl ended. When that
+# is more than the 5 s, the token can still come after both. So this ends with 5 and the name in any case, and an hour later `sweep` sees it.
+POD_S, KILL_S = 30, 5
+ENDED_S = (POD_S + KILL_S + 5, 5)  # before the first time and before the second
+# THE LONGEST WAY, with the 60 s that each kubectl has at most (cluster_token.py):
+#   from the question to `answer`       five of them: 300 s
+#   from the end of the run to `gone`   two, and three waits of 30 s for the forge: 210 s. Without a token to show four, and ENDED_S: 285 s
+# FORGE_S of relay_agent_host_run.py is longer than each of the two, and stop_grace_period of compose.yaml longer than both together. The look-up
+# of the forge's name has no time of its own here: with a token to show, both limits leave more than a minute for it.
 USE = "/api/v1/repos/cchifor/ailab/branch_protections/main"
 
 
@@ -124,14 +137,16 @@ class Token:
     def make(self):
         """-> how many of earlier runs it deleted first."""
         forge = self.pod("look for the forge", "gitea", "app.kubernetes.io/name=gitea,app.kubernetes.io/instance=gitea")
-        # younger ones stop no run: a killed one left them. A run at work is seen in /ask and /answer, which every checkout shares (compose.yaml)
+        # younger ones stop no run: a killed one left them, and the next need not wait an hour for that. Each run deletes its own by its name. A run
+        # at work is seen in /ask and /answer, which every checkout shares: one project name, so the same volumes (compose.yaml)
         swept, _ = self.sweep()
         cluster.write({"name": self.name}, "tried")
         self.tried = True
         print(f"now it makes the forge token {self.name}", flush=True)  # who ends this program in the next line leaves its name here
         try:
-            found = self.kubectl("make the forge token", "exec", forge, "--namespace=gitea", "--container=gitea", "--", "gitea", "admin", "user",
-                                 "generate-access-token", "--username", OWNER, "--token-name", self.name, "--scopes", SCOPE, "--raw").strip()
+            found = self.kubectl("make the forge token", "exec", forge, "--namespace=gitea", "--container=gitea", "--",
+                                 "timeout", "-k", str(KILL_S), str(POD_S), "gitea", "admin", "user", "generate-access-token",
+                                 "--username", OWNER, "--token-name", self.name, "--scopes", SCOPE, "--raw").strip()
         except (places.Refused, *cluster.FAULTS):
             found = ""
         if not re.fullmatch(r"[0-9a-f]{40}", found):
@@ -146,22 +161,33 @@ class Token:
             with contextlib.closing(Forge(address, *places.FORGE)) as connection:
                 connection.request("GET", USE, headers={"Authorization": f"token {self.value}"})
                 return connection.getresponse().status
-        except (places.Refused, OSError, ValueError, http.client.HTTPException):
+        except (places.Refused, *cluster.FAULTS, http.client.HTTPException):
             return None
 
-    def delete(self):
-        """By its name, and then the proof: the database lists it no more, and its next use is refused. -> what is not proven, or ''."""
+    def unlisted(self):
+        """Deletes it by its name, once. -> what is wrong, or '' when the database lists it no more."""
         try:
             left = self.sql("delete the forge token", f"delete from access_token where uid={MINE} and name='{self.name}';\n"
                                                       f"select count(*) from access_token where uid={MINE} and name='{self.name}';\n")
-            if left != ["0"]:
-                return "the database still lists it"
-            if not self.value:
-                return "it is not known whether the forge made it after all"
-            answered = self.status()
-            return "" if answered == 401 else f"its next use was answered with {answered}, and not with 401"
+            return "" if left == ["0"] else "the database still lists it"
         except (places.Refused, *cluster.FAULTS) as error:
             return f"the forge's database did not answer ({type(error).__name__})"
+
+    def delete(self):
+        """By its name, and then the proof: the database lists it no more, and its next use is refused. Without the token there is no such use, so
+        that is never proven. -> what is not proven, or ''."""
+        if self.value:
+            if problem := self.unlisted():
+                return problem
+            answered = self.status()
+            return "" if answered == 401 else f"its next use was answered with {answered}, and not with 401"
+        print(f"it is not known whether the forge made {self.name}. Its name is deleted in {ENDED_S[0]} s, and once more after that", flush=True)
+        first = last = ""
+        for seconds in ENDED_S:
+            time.sleep(seconds)  # a signal does not end it, and no signal takes the second time away
+            first, last = last, self.unlisted()
+        times = "once, and before that in vain" if first else f"twice, the first time {ENDED_S[0]} s after that kubectl had ended"
+        return last or f"it is not known whether the forge made it after all. It was deleted by its name {times}, and the database does not list it"
 
 
 def over():
@@ -225,6 +251,8 @@ def main(words):
         print("REFUSED: a run had its forge token already, from a container before this one. It gets no second one, and none was made. "
               "When that run is over, the same line typed again works", file=sys.stderr)
         return 2
+    with contextlib.suppress(OSError):  # a killed one was at work on it. It is no word yet, and it would be in the way of the next one
+        (cluster.ANSWER / ".gone").unlink()
     if left != "":
         print("REFUSED: a container before this one " + (f"began to make the forge token {left}, and ended before it said what became of it" if left else
                                                          "left a word that cannot be read") +
