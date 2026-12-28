@@ -1,0 +1,63 @@
+---
+# Where the admin set may land, checked before the agent is configured (imported first by openbao.yml).
+# A destination is ~/.git-credentials of the admin user, or a file directly in the admin directory, which is
+# itself a directory directly in that home (/home/<user>). No "." or ".." component, no empty component, no
+# symlinked component (the canonical path must be the path itself), and nothing inside a git work tree: an
+# override such as dev_operator_admin_home=<a checkout> must not put the age key or a token where `git add`
+# reaches it. The string checks run on the controller; the canonical-path and work-tree checks on the host.
+# Only paths are printed. scripts/tests/test_dev_operator_role.py evaluates the string checks;
+# tests/test-dev-operator.sh [F] runs both against traversal, a checkout and a symlinked admin directory.
+
+- name: Assert the admin set's destinations stay in the admin directory (strings)
+  vars:
+    renders: "{{ dev_operator_admin_renders }}"
+    home: "{{ dev_operator_admin_home }}"
+    adm: "{{ dev_operator_admin_dir }}"
+    adm_re: "^{{ dev_operator_admin_dir | regex_escape }}/[A-Za-z0-9][A-Za-z0-9._-]*$"
+    bad_part: '(^|/)\.\.?(/|$)|//|/$'
+  ansible.builtin.assert:
+    that:
+      - dev_operator_admin_user is match('^[a-z][a-z0-9-]*$')
+      - home == '/home/' ~ dev_operator_admin_user
+      - adm is not search(bad_part)
+      - (adm | dirname) == home
+      - (adm | basename) is match('^\.?[A-Za-z0-9][A-Za-z0-9_-]*$')
+      - renders | map(attribute='dest') | select('search', bad_part) | list | length == 0
+      - renders | selectattr('check', 'eq', 'git-credentials') | map(attribute='dest') | list == [home ~ '/.git-credentials']
+      - renders | rejectattr('check', 'eq', 'git-credentials') | map(attribute='dest') | reject('match', adm_re) | list | length == 0
+    fail_msg: >-
+      The admin set must land in {{ '/home/' ~ dev_operator_admin_user }}/.git-credentials and in files directly in
+      a directory directly in that home (now dev_operator_admin_home={{ home }}, dev_operator_admin_dir={{ adm }},
+      destinations {{ renders | map(attribute='dest') | join(', ') }}), with no '.', '..' or empty component.
+    quiet: true
+
+# A walk up the tree for .git (a directory, or the file of a linked worktree) rather than `git rev-parse`:
+# the directories need not exist yet, and git run as root refuses a work tree the user owns ("dubious
+# ownership"), which would read as "not inside one".
+- name: Refuse a destination behind a symlink or inside a git work tree (on the host)
+  vars:
+    dests: "{{ dev_operator_admin_renders | map(attribute='dest') | list }}"
+  ansible.builtin.shell: |
+    set -euo pipefail
+    bad=0
+    h="$(getent passwd {{ dev_operator_admin_user | quote }} | cut -d: -f6 || true)"
+    if [ "$h" != {{ dev_operator_admin_home | quote }} ]; then
+      echo "the home of {{ dev_operator_admin_user }} is ${h:-unknown}, not {{ dev_operator_admin_home }}" >&2; bad=1
+    fi
+    for d in {{ dests | map('quote') | join(' ') }}; do
+      c="$(realpath -m -- "$d")"
+      if [ "$c" != "$d" ]; then
+        echo "$d resolves to $c (a symlinked component)" >&2; bad=1; continue
+      fi
+      p="$(dirname -- "$d")"
+      while :; do
+        if [ -e "$p/.git" ]; then echo "$d is inside the git work tree $p" >&2; bad=1; break; fi
+        [ "$p" = / ] && break
+        p="$(dirname -- "$p")"
+      done
+    done
+    exit "$bad"
+  args:
+    executable: /bin/bash
+  changed_when: false
+  check_mode: false # read-only

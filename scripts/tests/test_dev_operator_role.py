@@ -10,8 +10,12 @@ shared web-terminal password, no public dwN tunnel, no Relay connector, no dev-w
 - the playbook targets only `operators`, applies neither dev_worker nor pr_reviewer, and reads only this host's AppRole
   pair from the SOPS file, never the whole file;
 - dev-operator is in no dev-worker group, and group_vars/operators.yml switches the fleet features off;
-- the dev-operator policy is exactly its three reads, its AppRole is the reviewers' shape, it is not a slot anywhere
-  in the Job, and every file the bao agent renders reads a granted path (and every grant is used);
+- the dev-operator policy is exactly one read, on the operator's own document (nothing under af/estate/: a grant is
+  per path, and af/estate/proxmox also holds root_password), its AppRole is the reviewers' shape, it is not a slot
+  anywhere in the Job, and the document's fields are exactly what the bao agent renders;
+- every task that handles a value, the agent's token or a rendered file's content is no_log, and the scripts that
+  read values print codes only;
+- the destinations are checked before anything else in tasks/openbao.yml, and the checks refuse traversal;
 - the tofu modules that get the rendered credentials declare both variables, and no relay-agent module is among them.
 
 The Job's script itself runs under its own image in scripts/tests/test-devworker-provision.sh; the role under real
@@ -57,9 +61,11 @@ NEVER = {
     "tep.yml": "a retired fleet cleanup", "qwen_agent.yml": "the router key", "subagents.yml": "the fleet's routing",
     "firewall.yml": "opens 80/443 for the web terminal's Caddy",
 }
-GRANTS = [f'path "af/data/operator-hosts/{HOST}" {{ capabilities = ["read"] }}',
-          'path "af/data/estate/proxmox" { capabilities = ["read"] }',
-          'path "af/data/estate/cloudflare" { capabilities = ["read"] }']
+GRANTS = [f'path "af/data/operator-hosts/{HOST}" {{ capabilities = ["read"] }}']
+# The fields of af/operator-hosts/dev-operator: the runbook's table (docs/runbooks/openbao-dev-workers.md, "The
+# operator VM (dev-operator)"), and every one of them rendered.
+DOC_FIELDS = {"gitea_pat", "kubeconfig", "talosconfig", "sops_age_key", "pve_ssh_private_key", "pve_api_token",
+              "cloudflare_api_token"}
 
 
 def provision_script():
@@ -232,9 +238,10 @@ class Policy(unittest.TestCase):
         self.assertIsNotNone(m, "the dev-operator block is not in the Job's script")
         return m.group(1).replace("${host}", HOST).splitlines(), m.group(2)
 
-    def test_the_policy_is_exactly_three_reads(self):
+    def test_the_policy_is_exactly_one_read_of_the_operators_document(self):
         grants, _ = self.block()
         self.assertEqual(grants, GRANTS)
+        self.assertNotIn("estate", "\n".join(grants), "a grant is per path: estate/proxmox also holds root_password")
 
     def test_the_approle_is_the_reviewers_shape(self):
         _, role = self.block()
@@ -265,8 +272,192 @@ class Policy(unittest.TestCase):
     def test_the_admin_document_carries_the_owners_set(self):
         fields = {r["field"] for r in DEFAULTS["dev_operator_admin_renders"]
                   if resolve(r["path"]) == f"af/data/operator-hosts/{HOST}"}
-        self.assertEqual(fields, {"gitea_pat", "kubeconfig", "talosconfig", "sops_age_key", "pve_ssh_private_key"})
+        self.assertEqual(fields, DOC_FIELDS)
+        self.assertEqual(len(DEFAULTS["dev_operator_admin_renders"]), len(DOC_FIELDS), "one file per field, and no field unused")
+        runbook = (REPO / "docs" / "runbooks" / "openbao-dev-workers.md").read_text(encoding="utf-8")
+        section = runbook.split("## The operator VM (dev-operator)", 1)[1].split("\n## ", 1)[0]
+        self.assertEqual(set(re.findall(r"(?m)^\| `([a-z_]+)` \| ", section)), DOC_FIELDS, "the runbook's table of fields")
+        for field in DOC_FIELDS:
+            self.assertIn(f"{field}=@", section, f"enrolment step 3 does not write {field}")
+        self.assertEqual(len(re.findall(r"\b[a-z_]+=@", section.split("**Rotation.**")[0])), len(DOC_FIELDS))
+
+    def test_the_two_token_copies_are_named_where_their_rotation_is(self):
+        """The Proxmox and Cloudflare tokens are copies in the operator's document: their estate rows list it as a
+        home, so a rotation there reaches it."""
+        estate = (REPO / "docs" / "runbooks" / "openbao-estate-credentials.md").read_text(encoding="utf-8")
+        for path, field in (("proxmox", "pve_api_token"), ("cloudflare", "cloudflare_api_token")):
+            row = re.search(rf"(?m)^\| `af/estate/{path}` \|.*$", estate).group(0)
+            self.assertIn(f"field `{field}` of `af/operator-hosts/{HOST}`", row)
         self.assertEqual(DEFAULTS["dev_operator_gitea_user"], "workstation-bot")
+
+
+def walk(tasks):
+    """Every task of a task list, block/rescue/always children included."""
+    for task in tasks or []:
+        if isinstance(task, dict):
+            yield task
+            for key in ("block", "rescue", "always"):
+                yield from walk(task.get(key))
+
+
+# A task "handles a value" when its text does any of these: reads the SOPS file, uses or reads the agent's token,
+# reads OpenBao, or reads a file's content. A rendered file is read only by content (open/read/cat/slurp).
+HANDLES_A_VALUE = [r"community\.sops", r"/run/openbao-agent/token", r"\bBAO_TOKEN\b", r"\bbao (read|kv|write|token)\b",
+                   r"\bopen\(", r"\.read\(\)", r"read_text\(", r"\bcat\b", r'"(ansible\.builtin\.)?(slurp|fetch)"']
+IMPORTS = ("ansible.builtin.import_role", "ansible.builtin.include_role", "ansible.builtin.import_tasks",
+           "ansible.builtin.include_tasks", "import_role", "include_role", "import_tasks", "include_tasks")
+# Facts that hold a value (set by a no_log task, read by name): any task that names one must be no_log too.
+VALUE_FACTS = {"dev_operator_openbao_credentials"}
+
+
+def missing_no_log(tasks):
+    """(name, reason) of every task that handles a value, a token or a registered result of such a task, and is
+    not no_log. An import is not a task (the tasks it brings are checked where they live)."""
+    tasks = list(walk(tasks))
+    sensitive = set(VALUE_FACTS) | {t["register"] for t in tasks if t.get("no_log") is True and t.get("register")}
+    out = []
+    for task in tasks:
+        if any(k in task for k in IMPORTS) or "block" in task:
+            continue
+        text = json.dumps(task)
+        reasons = [p for p in HANDLES_A_VALUE if re.search(p, text)]
+        reasons += [n for n in sorted(sensitive) if re.search(rf"\b{n}\b", text) and task.get("register") != n]
+        if reasons and task.get("no_log") is not True:
+            out.append((task.get("name"), reasons))
+    return out
+
+
+class NoLog(unittest.TestCase):
+    """No value in the output: every task that handles a credential, the agent's token or a rendered file is
+    no_log, its registered result included, and what such a task prints is a code, never a value."""
+
+    def test_the_rule_catches_a_task_without_no_log(self):
+        """The check is not vacuous: each kind of task it must catch is caught."""
+        cases = [{"name": "reads the token", "ansible.builtin.shell": "cat /run/openbao-agent/token"},
+                 {"name": "reads a file", "ansible.builtin.shell": "python3 -c 'open(\"/home/c4/x\").read()'"},
+                 {"name": "reads OpenBao", "ansible.builtin.command": "bao read af/data/x"},
+                 {"name": "reads SOPS", "ansible.builtin.set_fact": {"x": "{{ lookup('community.sops.sops', f) }}"}},
+                 {"name": "slurps", "ansible.builtin.slurp": {"src": "/home/c4/x"}}]
+        for case in cases:
+            with self.subTest(case=case["name"]):
+                self.assertEqual([n for n, _ in missing_no_log([case])], [case["name"]])
+                self.assertEqual(missing_no_log([dict(case, no_log=True)]), [])
+        produced = [{"name": "probe", "ansible.builtin.shell": "true", "register": "r", "no_log": True},
+                    {"name": "uses its result", "ansible.builtin.debug": {"msg": "{{ r.stdout }}"}},
+                    {"name": "uses the pair", "ansible.builtin.debug": {"msg": "{{ dev_operator_openbao_credentials }}"}},
+                    {"name": "in a block", "block": [{"name": "nested", "ansible.builtin.shell": "cat x"}]}]
+        self.assertEqual([n for n, _ in missing_no_log(produced)], ["uses its result", "uses the pair", "nested"])
+
+    def test_every_value_handling_task_of_the_role_is_no_log(self):
+        for path in sorted((ROLE / "tasks").glob("*.yml")):
+            with self.subTest(file=path.name):
+                self.assertEqual(missing_no_log(task_list(path)), [])
+        # And the rule sees them (a rename or a rewrite that slipped past the patterns would leave this short).
+        seen = {t.get("name") for t in walk(task_list(ROLE / "tasks" / "openbao.yml")) if t.get("no_log") is True}
+        self.assertLessEqual({"Read this host's OpenBao AppRole pair (that entry only)",
+                              "Record whether the pair is complete (a yes or no; the values stay in the no_log fact)",
+                              "Probe every path and field of the admin set with the running agent's token (codes only)",
+                              "Keep only the probe's code lines",
+                              "Verify the agent is up on the new config and rendered every file (codes only)",
+                              "Keep only the verification's code lines"}, seen)
+
+    def test_the_shared_agent_role_writes_the_pair_no_log(self):
+        """openbao_agent is imported, not checked by the rule above: its tasks that write the pair are no_log."""
+        tasks = list(walk(task_list(REPO / "ansible" / "roles" / "openbao_agent" / "tasks" / "main.yml")))
+        writes = [t for t in tasks
+                  if re.search(r"openbao_agent_(role|secret)_id", str((t.get("ansible.builtin.copy") or t.get("copy") or {}).get("content", "")))]
+        self.assertEqual(len(writes), 2)
+        for task in writes:
+            self.assertIs(task.get("no_log"), True, task.get("name"))
+
+    def test_the_value_reading_scripts_print_codes_only(self):
+        """The probe and the verification read values inside python; stdout is code lines (stderr is dropped), and
+        the task that makes the message keeps only lines of the code pattern."""
+        tasks = {t.get("name", ""): t for t in walk(task_list(ROLE / "tasks" / "openbao.yml"))}
+        for prefix in ("Probe every path and field", "Verify the agent is up"):
+            with self.subTest(task=prefix):
+                shell = next(t for n, t in tasks.items() if n.startswith(prefix))["ansible.builtin.shell"]
+                self.assertIn("<<'PY' 2>/dev/null || echo \"FAIL internal\"", shell)
+                body = re.search(r"<<'PY'[^\n]*\n(.*?)\nPY\n", shell, re.S).group(1)
+                calls = re.findall(r"print\(([^)]*)\)", body)
+                self.assertEqual(len(calls), body.count("print("))
+                self.assertGreaterEqual(len(calls), 3)
+                for call in calls:
+                    self.assertRegex(call, r'^f?"(OK|FAIL [a-z0-9 {}-]+)"$', "prints something other than a code")
+                    self.assertLessEqual(set(re.findall(r"\{([^}]*)\}", call)), {"i"}, "a code carries the index alone")
+                self.assertNotRegex(body, r"sys\.exit\((?!0\))", "an exit message would carry what it names")
+                self.assertNotIn("stderr=None", body)
+                outside = shell.replace(body, "")
+                for echo in re.findall(r"\becho\b([^;|}\n]*)", outside):
+                    self.assertRegex(echo.strip(), r'^("FAIL [a-z-]+"|FIRST-START)$')
+
+    def test_the_failure_messages_use_the_codes_alone(self):
+        for task in walk(task_list(ROLE / "tasks" / "openbao.yml")):
+            fail = task.get("ansible.builtin.fail")
+            if fail:
+                with self.subTest(task=task.get("name")):
+                    self.assertNotRegex(json.dumps(task), r"\bdev_operator_(preflight|verify)\b(?!_codes)")
+                    self.assertNotIn("stdout", json.dumps(task))
+                    self.assertNotIn("stderr", json.dumps(task))
+
+
+class Destinations(unittest.TestCase):
+    """The admin set lands in /home/<user>/.git-credentials and directly in the admin directory; tasks/admin_paths.yml
+    checks that first. The role test ([F]) runs the checks under Ansible against traversal and checkouts."""
+
+    def setUp(self):
+        self.tasks = task_list(ROLE / "tasks" / "admin_paths.yml")
+        self.assert_task = next(t for t in self.tasks if "ansible.builtin.assert" in t)
+
+    def test_openbao_checks_the_destinations_before_anything_else(self):
+        first = task_list(ROLE / "tasks" / "openbao.yml")[0]
+        self.assertEqual(first.get("ansible.builtin.import_tasks"), "admin_paths.yml")
+
+    def test_the_component_pattern_refuses_traversal(self):
+        bad_part = self.assert_task["vars"]["bad_part"]
+        for path in ["/home/c4/.ailab-admin/../work/home/ailab/x", "/home/c4/..", "/home/c4/./x", "/home/c4//x",
+                     "/home/c4/x/", "../x", "./x", "/home/c4/.ailab-admin/.."]:
+            self.assertRegex(path, bad_part)
+        for path in ["/home/c4/.ailab-admin/kubeconfig", "/home/c4/.git-credentials", "/home/c4/.ailab-admin/age.agekey",
+                     "/home/c4/.ailab-admin/pve-credentials.auto.tfvars", "/home/c4/..ailab"]:
+            self.assertNotRegex(path, bad_part)
+
+    def test_the_assert_pins_home_dir_and_every_destination(self):
+        that = "\n".join(self.assert_task["ansible.builtin.assert"]["that"])
+        self.assertIn("home == '/home/' ~ dev_operator_admin_user", that)
+        self.assertIn("(adm | dirname) == home", that)
+        self.assertIn("adm is not search(bad_part)", that)
+        self.assertIn("select('search', bad_part)", that)
+        self.assertIn("== [home ~ '/.git-credentials']", that)
+        self.assertIn("reject('match', adm_re)", that)
+        self.assertEqual(self.assert_task["vars"]["adm_re"],
+                         "^{{ dev_operator_admin_dir | regex_escape }}/[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+    def test_the_role_defaults_pass_the_checks(self):
+        adm = DEFAULTS["dev_operator_admin_dir"].replace("{{ dev_operator_admin_home }}", "/home/c4")
+        self.assertEqual(DEFAULTS["dev_operator_admin_home"], "/home/{{ dev_operator_admin_user }}")
+        self.assertEqual(adm, "/home/c4/.ailab-admin")
+        bad_part = self.assert_task["vars"]["bad_part"]
+        adm_re = "^" + re.escape(adm) + "/[A-Za-z0-9][A-Za-z0-9._-]*$"
+        for r in DEFAULTS["dev_operator_admin_renders"]:
+            dest = (r["dest"].replace("{{ dev_operator_pve_ssh_key_path }}", DEFAULTS["dev_operator_pve_ssh_key_path"])
+                    .replace("{{ dev_operator_admin_dir }}", adm).replace("{{ dev_operator_admin_home }}", "/home/c4"))
+            with self.subTest(dest=dest):
+                self.assertNotIn("{{", dest)
+                self.assertNotRegex(dest, bad_part)
+                if r["check"] == "git-credentials":
+                    self.assertEqual(dest, "/home/c4/.git-credentials")
+                else:
+                    self.assertRegex(dest, adm_re)
+
+    def test_the_host_check_resolves_links_and_looks_for_a_work_tree(self):
+        shell = next(t for t in self.tasks if "ansible.builtin.shell" in t)
+        self.assertNotIn("no_log", shell, "it prints paths only, and they are what an operator needs to see")
+        text = shell["ansible.builtin.shell"]
+        self.assertIn('c="$(realpath -m -- "$d")"', text)
+        self.assertIn('if [ -e "$p/.git" ]', text)
+        self.assertIn("getent passwd", text)
+        self.assertEqual(shell.get("check_mode"), False)
 
 
 class TofuModules(unittest.TestCase):

@@ -140,22 +140,20 @@ data:
     # slot: it is outside the `for host in dev-worker-...` list above, so the slot checks
     # (scripts/check-slot-enumerations.py), the k8stoken-sync policy, RETIRED_SLOTS and the seed loop never
     # name it, and its policy has nothing under af/dev-workers/ (no codex projection either: the VM keeps
-    # its own codex login). Three read grants, data paths only, no list or metadata:
-    #   af/operator-hosts/dev-operator: what has no other home in the vault - gitea_pat (workstation-bot),
-    #     kubeconfig (admin@ai), talosconfig, sops_age_key, pve_ssh_private_key. Written by hand, NEVER
-    #     seeded by this Job (docs/runbooks/openbao-dev-workers.md, "The operator VM (dev-operator)").
-    #   af/estate/proxmox and af/estate/cloudflare: the tofu credentials at their single home, so a rotation
-    #     there reaches the VM's rendered files with no second copy. A grant is per path: estate/proxmox
-    #     also hands over root_password (the registry-lxc module's root@pam login). That widens nothing the
-    #     VM does not already hold: its kubeconfig is cluster-admin (it can read the breakglass Secret) and
-    #     its age key decrypts every seed (docs/runbooks/openbao-estate-credentials.md, "Access").
-    # Same AppRole shape as the reviewers: periodic token, explicit 720h cap, durable secret-id. The mint is
-    # the ceremony in docs/runbooks/openbao-dev-workers.md (e).
+    # its own codex login). ONE read grant, on a data path, no list or metadata:
+    #   af/operator-hosts/dev-operator, exactly the seven fields the VM renders: gitea_pat (workstation-bot),
+    #     kubeconfig (admin@ai), talosconfig, sops_age_key, pve_ssh_private_key, pve_api_token and
+    #     cloudflare_api_token. Written by hand, NEVER seeded by this Job (docs/runbooks/openbao-dev-workers.md,
+    #     "The operator VM (dev-operator)").
+    # Nothing under af/estate/*: a grant is per path, and af/estate/proxmox also holds root_password, so the
+    # two tokens are COPIES in the operator's document (a rotation updates that copy too; the estate
+    # runbook's table lists it as a home). Same AppRole shape as the reviewers: periodic token, explicit
+    # 720h cap, durable secret-id, and, like every AppRole here, no CIDR binding (OpenBao sees the node's
+    # SNAT address, not the VM's: docs/runbooks/openbao-dev-workers.md, "The IP column is documentation"). The mint is the
+    # ceremony in docs/runbooks/openbao-dev-workers.md (e).
     host=dev-operator
     bao policy write "$host" - <<EOF
     path "af/data/operator-hosts/${host}" { capabilities = ["read"] }
-    path "af/data/estate/proxmox" { capabilities = ["read"] }
-    path "af/data/estate/cloudflare" { capabilities = ["read"] }
     EOF
     bao write "auth/approle/role/${host}" \
       token_policies="${host}" \

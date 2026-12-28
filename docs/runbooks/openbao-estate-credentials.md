@@ -49,9 +49,9 @@ Mount `af` (KV v2), prefix `estate/`, one path per system:
 
 | Path | Fields | Where the value came from | Other live homes (rotation must touch ALL) |
 |---|---|---|---|
-| `af/estate/proxmox` | `root_password`, `api_token` | `.env` `NODE_ROOT_PASSWORD`; `pve_api_token` in `terraform.tfvars` | root password: `.env` + typed into the registry-lxc tfvars (root@pam gate; the ai-lxc module that used it was retired 2026-12-08, ADR 0044); api_token: **five** gitignored tfvars files (`tofu/`, `kubernetes/infra{,/agent-nodes,/dev-workers,/runners}`) |
+| `af/estate/proxmox` | `root_password`, `api_token` | `.env` `NODE_ROOT_PASSWORD`; `pve_api_token` in `terraform.tfvars` | root password: `.env` + typed into the registry-lxc tfvars (root@pam gate; the ai-lxc module that used it was retired 2026-12-08, ADR 0044); api_token: **five** gitignored tfvars files (`tofu/`, `kubernetes/infra{,/agent-nodes,/dev-workers,/runners}`), and the operator VM's copy, field `pve_api_token` of `af/operator-hosts/dev-operator` (its bao agent renders it; [openbao-dev-workers.md, "The operator VM (dev-operator)"](openbao-dev-workers.md#the-operator-vm-dev-operator)) |
 | `af/estate/qnap` | `admin_user`, `admin_password` | `.env` `QNAP_SSH_USER` / `QNAP_ADMIN_PASSWORD` | `.env`; possibly the same account as Trident's `kubernetes/apps/qnap-storage/backend-secret.sops.yaml` — VERIFY before rotating, Trident breaks on the next PVC op otherwise |
-| `af/estate/cloudflare` | `api_token` | `.env` `CLOUDFLARE_API_TOKEN` (verified identical to `cloudflare_dns_api_token` in `ansible/secrets/registry.sops.yaml`) | `.env` (tofu provider reads env only); `ansible/secrets/registry.sops.yaml` (certbot on the registry LXC); `kubernetes/apps/infrastructure/cert-manager/cloudflare-api-token.sops.yaml` (DNS-01) — **three consumers, one token** |
+| `af/estate/cloudflare` | `api_token` | `.env` `CLOUDFLARE_API_TOKEN` (verified identical to `cloudflare_dns_api_token` in `ansible/secrets/registry.sops.yaml`) | `.env` (tofu provider reads env only); `ansible/secrets/registry.sops.yaml` (certbot on the registry LXC); `kubernetes/apps/infrastructure/cert-manager/cloudflare-api-token.sops.yaml` (DNS-01) — **three consumers, one token**; and the operator VM's copy, field `cloudflare_api_token` of `af/operator-hosts/dev-operator` (same page as the line above) |
 | `af/estate/registry` | `ci_password`, `oidc_client_secret`, `pull_password`, `trueswarm_ci_password`, `workbricks_ci_password` | `ansible/secrets/registry.sops.yaml` | same SOPS file (zot htpasswd + OIDC); the OIDC secret's pbkdf2 **hash** is separately committed in `kubernetes/apps/apps/auth/authelia-config.yaml`; `pull_password` (read-only user `pull`) is also projected to dev-workers as `af/dev-workers/common` `registry_pull_password` — rotate both; `trueswarm_ci_password` (zot user `trueswarm-ci`, push to `trueswarm/**` only) has a second home, the `cchifor/trueswarm` Gitea Actions secret `REGISTRY_PASSWORD` — rotate both; `workbricks_ci_password` (zot user `workbricks-ci`, push to `workbricks/**` only) likewise lives in the `cchifor/workbricks` Actions secret `REGISTRY_PASSWORD` — rotate both |
 | `af/estate/gitea` | `runner_registration_token` | `ansible/secrets/gitea-runner.sops.yaml` | same SOPS file (5 VM act_runners); the KEDA pool uses its own `operator/ci/runner-registration` |
 | `af/estate/github` | `app_private_key` | `ansible/secrets/github-runner.sops.yaml` | same SOPS file (`github_runner` role → runner VMs) |
@@ -82,8 +82,8 @@ split-brain this page exists to prevent:
 > **decrypts nothing**, so it is not a DR artifact and must not be treated as one. Before deleting
 > it, establish whether any *retained* snapshot predates a key change and was encrypted to it.
 
-**Access:** **four** policies grant anything under `estate/*`. Each is deliberately narrow, and the first
-three are on one path each:
+**Access:** **three** policies grant anything under `estate/*`, each deliberately narrow and each
+on one path:
 - `af-app-dsh` has `read` on `af/data/estate/litellm` (+ its metadata) and nothing else
   (`dsh-provision-job.yaml`, where that grant is pinned into the BASELINE/DESIRED strings so a
   policy rewrite cannot silently drop it).
@@ -95,20 +95,12 @@ three are on one path each:
   fields, the guest Wi-Fi passphrase's copy) and nothing else: no create, patch, delete, list or
   metadata (same Job, pinned the same way; owner decision 2026-12-26). It is the only grant under
   `estate/*` that writes, and the same login as the line above carries it.
-- `dev-operator` has `read` on `af/data/estate/proxmox` and `af/data/estate/cloudflare` (no metadata),
-  plus its own `af/data/operator-hosts/dev-operator` (`devworker-provision-job.yaml`; owner decision
-  2026-12-28: the operator VM holds the full admin set). Its only login is the operator VM's own AppRole.
-  The VM's bao agent renders the tofu modules' Proxmox token and the Cloudflare token from here, so a
-  rotation of these two paths reaches it with no other copy to update. `read` on `estate/proxmox` also
-  covers `root_password`. That widens nothing the VM does not already hold: its kubeconfig is
-  cluster-admin and its age key decrypts this seed file. It is a grant, not a projection, for that reason
-  ([openbao-dev-workers.md, "The operator VM (dev-operator)"](openbao-dev-workers.md#the-operator-vm-dev-operator)).
 
 Everything else here is root-tokens-only: no dev-worker AppRole and no ESO SecretStore has a
 grant, and the `cred` helper is denied by design. Widening further is a deliberate decision, not
 a default. Since 2026-09-19 a second ESO SecretStore exists (`litellm-store` in ns `ai`, policy
 `af-app-litellm`, `chatgpt-provision-job.yaml`, ADR 0026), and it reads exactly one NON-estate
-path, `af/litellm/chatgpt` — `estate/*` itself still has only the four grants this paragraph names.
+path, `af/litellm/chatgpt` — `estate/*` itself still has only the three grants this paragraph names.
 
 > *Corrected 2026-09-12 — this paragraph previously read "no policy grants `estate/*` to
 > anything", which had been false since before `dsh-provision-job.yaml` landed. It was quoted
