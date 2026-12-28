@@ -178,6 +178,7 @@
     owner: root
     group: "{{ dev_operator_admin_user }}"
     mode: "2750"
+    follow: false
 
 - name: Lay down the render templates
   ansible.builtin.template:

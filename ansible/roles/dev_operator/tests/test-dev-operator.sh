@@ -21,12 +21,14 @@
 #     moved, removed, linked or `git init`ed there; another user reads nothing; the token reads nothing outside
 #     its one grant (af/estate/proxmox and af/estate/cloudflare included); the probe and verification bodies of
 #     tasks/openbao.yml print codes only, whatever they read; a missing field stops the agent.
-# [E] tasks/admin_links.yml: links into a checkout and the home, a missing checkout left alone, a file of its
-#     own kept.
+# [E] tasks/admin_links.yml as c4, twice, after the render (every run but the VM's first): links into a
+#     checkout and the home, each a link and c4's; every rendered file still root:c4 0640 (no file task follows
+#     a link); a missing checkout left alone, a file of its own kept, a linked ~/.bashrc left alone.
 # [F] tasks/admin_paths.yml refuses any admin directory but /var/lib/ailab-admin (the home, a checkout,
 #     '.', '..' and empty components, a destination below it), a symlinked admin directory or destination, one
 #     c4 owns, a parent c4 owns or a group can write, a work tree around it (a .git directory or file), and a
-#     group c4 with another member; a home that is a git work tree passes, as it holds links only.
+#     group c4 or openbao-agent (the token's readers) with a member or primary-group user beyond what the role
+#     makes; a home that is a git work tree passes, as it holds links only.
 # [G] the message tasks of tasks/openbao.yml, run on canned results with a value among the lines: the failure
 #     names files, paths, fields and reasons, and never the value.
 #
@@ -45,7 +47,7 @@ ROLE="$(cd "$HERE/.." && pwd)"
 ANSIBLE_DIR="$(cd "$ROLE/../.." && pwd)"
 REPO="$(cd "$ANSIBLE_DIR/.." && pwd)"
 JOB="$REPO/kubernetes/apps/infrastructure/security/openbao/devworker-provision-job.yaml"
-for tool in ansible-playbook python3 bao pipx useradd getent realpath install runuser gpasswd git; do
+for tool in ansible-playbook python3 bao pipx useradd userdel groupadd getent realpath install runuser gpasswd git; do
 	command -v "$tool" >/dev/null 2>&1 || { echo "FATAL: $tool not found"; exit 2; }
 done
 python3 -c 'import yaml' 2>/dev/null || { echo "FATAL: python3 lacks PyYAML"; exit 2; }
@@ -396,65 +398,93 @@ else
 	bad "a missing field did not stop the agent (rc $AGENT_RC)" "$(grep -i -m3 'missing\|error' "$T/agent.log")"
 fi
 
-echo "[E] the admin set is linked into a checkout, a missing checkout is left alone, a file of its own is kept"
-CO="$T/co"
+# The full set back, so every link below has a rendered target (the step above took git-credentials away).
+put_doc || bad "kv put restoring the document"
+run_agent render
+[ -e /var/lib/ailab-admin/git-credentials ] || bad "the admin set did not render again" "$(tail -n 5 "$T/agent.log")"
+
+echo "[E] the admin set is linked into a checkout and the home as c4, twice, and no target changes hands"
+# As on the VM: the admin user c4, its own home and a checkout it owns, the rendered files root:c4 0640. The links
+# run AFTER the render here, which is every run but the first on the VM: a file task that followed a link would
+# hand its target to c4.
+CO=/home/c4/co
 mkdir -p "$CO/.git" "$CO/kubernetes/infra/_out" "$CO/tofu" "$CO/kubernetes/infra/runners" "$CO/kubernetes/infra/dev-workers" \
 	"$CO/kubernetes/infra/agent-nodes" # no reviewers/: a checkout that lacks a module
 echo "by hand" >"$CO/kubernetes/infra/_out/talosconfig"
+chown -R c4:c4 "$CO"
 cat >"$T/links.yml" <<EOF
 - hosts: dev-operator
   connection: local
   gather_facts: false
   vars:
-    dev_operator_admin_user: root
-    dev_operator_admin_home: "$T/home"
-    dev_operator_ailab_checkouts: ["$CO", "$T/not-cloned"]
+    dev_operator_admin_user: c4
+    dev_operator_ailab_checkouts: ["$CO", "/home/c4/not-cloned"]
   tasks:
     - ansible.builtin.import_role: { name: dev_operator, tasks_from: admin_links.yml }
 EOF
+links() { ansible-playbook -i "dev-operator," -e ansible_python_interpreter=python3 "$T/links.yml" 2>&1; }
 for run in 1 2; do
-	if out="$(ansible-playbook -i "dev-operator," -e ansible_python_interpreter=python3 "$T/links.yml" 2>&1)"; then
-		ok "admin_links run $run"
-	else
-		bad "admin_links run $run" "$(tail -n 30 <<<"$out")"
-	fi
+	if out="$(links)"; then ok "admin_links run $run"; else bad "admin_links run $run" "$(tail -n 30 <<<"$out")"; fi
 done
 grep -Eq 'changed=0 .*failed=0' <<<"$out" && ok "a second run changes nothing" || bad "the second admin_links run changed something" "$(grep -E 'changed:' <<<"$out" | head)"
-python3 - "$T" "$CO" "$ROLE/defaults/main.yml" <<'PY' || fails=$((fails + 1))
-import os, sys, yaml
-t, co = sys.argv[1], sys.argv[2]
-modules = yaml.safe_load(open(sys.argv[3]))["dev_operator_pve_tofu_modules"]
+check_tree() { # every rendered file still root:c4 0640 in a root:c4 2750 directory; every link still a link, c4's
+	python3 - "$CO" "$ROLE/defaults/main.yml" "$T/renders.json" "$1" <<'PY'
+import json, os, pwd, stat, sys, yaml
+co, modules, renders, label = sys.argv[1], yaml.safe_load(open(sys.argv[2]))["dev_operator_pve_tofu_modules"], json.load(open(sys.argv[3])), sys.argv[4]
+c4 = pwd.getpwnam("c4")
 adm = "/var/lib/ailab-admin"
-want = {f"{t}/home/.ssh/id_ed25519": f"{adm}/pve-ssh-key",
-        f"{t}/home/.git-credentials": f"{adm}/git-credentials",
+want = {"/home/c4/.ssh/id_ed25519": f"{adm}/pve-ssh-key",
+        "/home/c4/.git-credentials": f"{adm}/git-credentials",
         f"{co}/kubernetes/infra/_out/kubeconfig": f"{adm}/kubeconfig",
         f"{co}/kubernetes/infra/_out/age.agekey": f"{adm}/age.agekey",
         f"{co}/kubernetes/infra/_out/talosctl-1142.exe": "/usr/local/lib/dev-operator/talosctl-v1.14.2/talosctl"}
 want.update({f"{co}/{m}/zz-pve-credentials.auto.tfvars": f"{adm}/pve-credentials.auto.tfvars" for m in modules if m != "kubernetes/infra/reviewers"})
 bad = 0
 for link, target in want.items():
-    if not os.path.islink(link) or os.readlink(link) != target:
-        print(f"  FAIL: {link} is not a link to {target}"); bad += 1
+    st = os.lstat(link) if os.path.lexists(link) else None
+    if st is None or not stat.S_ISLNK(st.st_mode) or os.readlink(link) != target:
+        print(f"  FAIL: {label}: {link} is not a link to {target}"); bad += 1
+    elif st.st_uid != c4.pw_uid:
+        print(f"  FAIL: {label}: the link {link} is not c4's"); bad += 1
+for r in renders:
+    st = os.lstat(r["dest"])
+    if not stat.S_ISREG(st.st_mode) or (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)) != (0, c4.pw_gid, 0o640):
+        print(f"  FAIL: {label}: {r['dest']} is now {st.st_uid}:{st.st_gid} {oct(stat.S_IMODE(st.st_mode))}, not root:c4 0640"); bad += 1
+d = os.lstat(adm)
+if not stat.S_ISDIR(d.st_mode) or (d.st_uid, d.st_gid, stat.S_IMODE(d.st_mode)) != (0, c4.pw_gid, 0o2750):
+    print(f"  FAIL: {label}: the admin directory is now {d.st_uid}:{d.st_gid} {oct(stat.S_IMODE(d.st_mode))}"); bad += 1
 own = f"{co}/kubernetes/infra/_out/talosconfig"
 if os.path.islink(own) or open(own).read() != "by hand\n":
-    print("  FAIL: a file put there by hand was replaced"); bad += 1
+    print(f"  FAIL: {label}: a file put there by hand was replaced"); bad += 1
 if os.path.lexists(f"{co}/kubernetes/infra/reviewers"):
-    print("  FAIL: a missing module directory was created"); bad += 1
-if os.path.exists(f"{t}/not-cloned"):
-    print("  FAIL: a missing checkout was created"); bad += 1
-if "03-dev-operator-admin.sh" not in open(f"{t}/home/.bashrc").read():
-    print("  FAIL: ~/.bashrc does not source the profile"); bad += 1
-print("  PASS: links, the kept file, the missing checkout, the shell profile" if not bad else "")
+    print(f"  FAIL: {label}: a missing module directory was created"); bad += 1
+if os.path.exists("/home/c4/not-cloned"):
+    print(f"  FAIL: {label}: a missing checkout was created"); bad += 1
+if "03-dev-operator-admin.sh" not in open("/home/c4/.bashrc").read():
+    print(f"  FAIL: {label}: ~/.bashrc does not source the profile"); bad += 1
+print(f"  PASS: {label}: every link a link and c4's, every target still root:c4 0640, the kept file, the profile" if not bad else "")
 sys.exit(1 if bad else 0)
 PY
+}
+check_tree "after two runs as c4" || fails=$((fails + 1))
 # A key of the VM's own at ~/.ssh/id_ed25519, even a link and even a dangling one, is never replaced.
-ln -sfn /nowhere/own-key "$T/home/.ssh/id_ed25519"
-if out="$(ansible-playbook -i "dev-operator," -e ansible_python_interpreter=python3 "$T/links.yml" 2>&1)" &&
-	[ "$(readlink "$T/home/.ssh/id_ed25519")" = /nowhere/own-key ]; then
+ln -sfn /nowhere/own-key /home/c4/.ssh/id_ed25519
+if out="$(links)" && [ "$(readlink /home/c4/.ssh/id_ed25519)" = /nowhere/own-key ]; then
 	ok "an existing ~/.ssh/id_ed25519 (a dangling link) is left alone"
 else
-	bad "an existing ~/.ssh/id_ed25519 was replaced (now $(readlink "$T/home/.ssh/id_ed25519"))" "$(tail -n 20 <<<"$out")"
+	bad "an existing ~/.ssh/id_ed25519 was replaced (now $(readlink /home/c4/.ssh/id_ed25519))" "$(tail -n 20 <<<"$out")"
 fi
+ln -sfn /var/lib/ailab-admin/pve-ssh-key /home/c4/.ssh/id_ed25519 && chown -h c4:c4 /home/c4/.ssh/id_ed25519
+# A ~/.bashrc that is a link (here into the admin directory) is left alone: lineinfile would write through it.
+mv /home/c4/.bashrc "$T/bashrc-away"
+ln -s /var/lib/ailab-admin/kubeconfig /home/c4/.bashrc
+if out="$(links)" && grep -qF ".bashrc is a link" <<<"$out" && ! grep -q 03-dev-operator /var/lib/ailab-admin/kubeconfig; then
+	ok "a ~/.bashrc that is a link is reported and left alone, its target unwritten"
+else
+	bad "a linked ~/.bashrc was written through" "$(tail -n 20 <<<"$out")"
+fi
+rm /home/c4/.bashrc && mv "$T/bashrc-away" /home/c4/.bashrc
+check_tree "after the dangling key and the linked .bashrc" || fails=$((fails + 1))
 
 echo "[F] the admin set lands only in the fixed directory, which c4 cannot move: other paths and loose trees are refused"
 cat >"$T/paths.yml" <<'EOF'
@@ -518,6 +548,17 @@ rm $A/kubeconfig && mv "$T/kubeconfig-away" $A/kubeconfig
 gpasswd -a nobody c4 >/dev/null
 refused "a group c4 with another member" "group c4 has other members (nobody)"
 gpasswd -d nobody c4 >/dev/null
+# Group openbao-agent reads the agent's token. As the openbao_agent role leaves it: its system user, c4 the one
+# member. That passes; one more member, or another user with it as the primary group, is refused.
+groupadd --system openbao-agent && useradd --system -g openbao-agent -M -s /usr/sbin/nologin openbao-agent &&
+	gpasswd -a c4 openbao-agent >/dev/null || bad "cannot make the openbao-agent group"
+if out="$(paths)"; then ok "group openbao-agent as the role makes it passes"; else bad "group openbao-agent as the role makes it is refused" "$(tail -n 20 <<<"$out")"; fi
+gpasswd -a nobody openbao-agent >/dev/null
+refused "a group openbao-agent with another member" "group openbao-agent has members beyond c4 (nobody);"
+gpasswd -d nobody openbao-agent >/dev/null
+useradd -M -g openbao-agent -s /usr/sbin/nologin intruder
+refused "another user whose primary group is openbao-agent" "group openbao-agent is the primary group of intruder (only"
+userdel intruder
 # Nothing is rendered into the home, so a home that is a work tree is no concern.
 mkdir /home/c4/.git
 if out="$(paths)"; then ok "a home that is a git work tree passes (it holds links only)"; else bad "a git home is refused" "$(tail -n 20 <<<"$out")"; fi

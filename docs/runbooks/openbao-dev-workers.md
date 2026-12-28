@@ -1048,9 +1048,19 @@ Before it touches the agent, the role (`ansible/roles/dev_operator/tasks/admin_p
 - a symlink as the directory or as a destination, a directory c4 owns, and a parent that c4 owns or a group
   can write;
 - a git work tree around the directory (a `.git` directory or file);
-- a group `c4` with another member.
+- a group `c4` with another member;
+- a group `openbao-agent` with a member other than c4, or that is the primary group of any user but the
+  `openbao-agent` system user. That group reads the agent's token (`/run/openbao-agent/token`), and the
+  token reads all seven values. c4 (the sink reader) and that system user are the role's own needs.
 
 Its verification after every start checks the directory (`root:c4 2750`) and each file (`0640 root:c4`).
+Every file task the role runs on these paths and on the links has `follow: false`. A `~/.bashrc` that is
+a link is left alone, because lineinfile writes through links.
+
+**What this holds against.** c4 has passwordless sudo and is in the docker group, so c4 is root-equivalent
+and no file mode holds against c4 itself: the guarantee is against ordinary tools and processes running as
+c4 without root (git, kubectl, talosctl, editors), which cannot write a rendered secret anywhere else or
+replace the directory or a file, and not against c4 using sudo or docker.
 
 **Enrolment (once, from the workstation, which holds the admin set today).** The tunnel and Shell 2's TLS
 setup are those of (e), including its `umask 077` and `$MINT`. Values go from file to file and are never

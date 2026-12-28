@@ -443,7 +443,7 @@ class Destinations(unittest.TestCase):
         mk = next(t for t in task_list(ROLE / "tasks" / "openbao.yml")
                   if (t.get("ansible.builtin.file") or {}).get("path") == "{{ dev_operator_admin_dir }}")
         self.assertEqual(mk["ansible.builtin.file"], {"path": "{{ dev_operator_admin_dir }}", "state": "directory", "owner": "root",
-                                                      "group": "{{ dev_operator_admin_user }}", "mode": "2750"})
+                                                      "group": "{{ dev_operator_admin_user }}", "mode": "2750", "follow": False})
         names = [t.get("name") for t in task_list(ROLE / "tasks" / "openbao.yml")]
         self.assertLess(names.index(mk["name"]), names.index("Lay down the bao agent config"))
         for path in sorted((ROLE / "tasks").glob("*.yml")):
@@ -488,9 +488,30 @@ class Destinations(unittest.TestCase):
         text = shell["ansible.builtin.shell"]
         for needle in ('[ "$uid" = 0 ] || no', "(8#$mode & 8#022) == 0", 'if [ -L "$adm" ]', 'is not owned by root"',
                        '[ ! -L "$d" ] || no', '[ ! -e "$p/.git" ] || no', 'group $user has other members',
-                       "is the primary group of", "getent passwd"):
+                       "is the primary group of", "getent passwd", "getent group openbao-agent",
+                       'grep -vxF -e "$user" -e', '$1 != "openbao-agent"', "group openbao-agent has members beyond $user"):
             self.assertIn(needle, text)
         self.assertEqual(shell.get("check_mode"), False)
+
+    def test_no_file_task_follows_a_link(self):
+        """Root runs these on paths the admin user controls, links into the admin directory among them. With the
+        default follow, a file task's owner/group would land on the rendered file a link points at (every run but
+        the first, as the links then point at real files). lineinfile cannot be told not to follow, so it only
+        runs on a ~/.bashrc that is not a link."""
+        def unfollowed(tasks):
+            return [t.get("name") for t in walk(tasks) if "ansible.builtin.file" in t and t["ansible.builtin.file"].get("follow") is not False]
+        self.assertEqual(unfollowed([{"name": "x", "ansible.builtin.file": {"path": "/a", "state": "link", "src": "/b"}}]), ["x"])
+        for name in ("admin_links.yml", "openbao.yml", "admin_paths.yml"):
+            with self.subTest(file=name):
+                self.assertEqual(unfollowed(task_list(ROLE / "tasks" / name)), [])
+        tasks = task_list(ROLE / "tasks" / "admin_links.yml")
+        self.assertGreaterEqual(sum("ansible.builtin.file" in t for t in tasks), 3)
+        line = next(t for t in tasks if "ansible.builtin.lineinfile" in t)
+        look = next(t for t in tasks if (t.get("ansible.builtin.stat") or {}).get("path") == line["ansible.builtin.lineinfile"]["path"])
+        self.assertIs(look["ansible.builtin.stat"]["follow"], False)
+        self.assertEqual(line.get("when"), f"not ({look['register']}.stat.islnk | default(false))")
+        self.assertEqual([t for t in tasks if any(k in t for k in ("ansible.builtin.copy", "ansible.builtin.template"))
+                          and "{{ dev_operator_admin_home }}" in json.dumps(t)], [], "a copy or template into the home follows links")
 
     def test_the_home_holds_links_to_the_directory(self):
         links = next(t for t in task_list(ROLE / "tasks" / "admin_links.yml") if t.get("name", "").startswith("Record every link"))

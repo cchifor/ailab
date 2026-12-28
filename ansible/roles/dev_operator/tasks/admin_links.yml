@@ -12,6 +12,11 @@
 # Every target is in the fixed admin directory, outside the home: a link is all the home holds, and git commits
 # a link as its target path, never the content. A path that already holds a regular file is left alone and
 # reported: it was put there by hand.
+# ROOT RUNS THESE TASKS ON PATHS THE ADMIN USER CONTROLS. Every file task here has `follow: false`, so a link
+# (ours into the admin directory, or one the user made) is changed itself and its target never is: with the
+# default follow, owner/group would land on an existing target and hand the admin set to the user
+# (scripts/tests/test_dev_operator_role.py holds this; tests/test-dev-operator.sh [E] runs it twice as c4).
+# lineinfile has no follow and writes through a link, so a ~/.bashrc that is a link is left alone and reported.
 
 - name: Export the admin set's locations for the admin user's login shells
   ansible.builtin.template:
@@ -20,6 +25,19 @@
     owner: root
     group: root
     mode: "0644"
+
+- name: Look at ~/.bashrc (not following a link)
+  ansible.builtin.stat:
+    path: "{{ dev_operator_admin_home }}/.bashrc"
+    follow: false
+  register: dev_operator_bashrc_stat
+
+- name: Report a ~/.bashrc that is a link (left alone; add the line by hand)
+  ansible.builtin.debug:
+    msg: >-
+      {{ dev_operator_admin_home }}/.bashrc is a link (to {{ dev_operator_bashrc_stat.stat.lnk_target }}); it is left
+      alone. Add "[ -r /etc/profile.d/03-dev-operator-admin.sh ] && . /etc/profile.d/03-dev-operator-admin.sh" to it by hand.
+  when: dev_operator_bashrc_stat.stat.islnk | default(false)
 
 # /etc/profile.d covers login shells only; tmux panes are interactive non-login shells.
 - name: Source the same from interactive non-login shells (tmux panes)
@@ -30,6 +48,7 @@
     owner: "{{ dev_operator_admin_user }}"
     group: "{{ dev_operator_admin_user }}"
     mode: "0644"
+  when: not (dev_operator_bashrc_stat.stat.islnk | default(false))
 
 - name: Look for the configured ailab checkouts
   ansible.builtin.stat:
@@ -83,6 +102,7 @@
     owner: "{{ dev_operator_admin_user }}"
     group: "{{ dev_operator_admin_user }}"
     mode: "0700"
+    follow: false
   loop: "{{ dev_operator_live_checkouts }}"
 
 - name: Ensure ~/.ssh exists (the user's, 0700)
@@ -92,6 +112,7 @@
     owner: "{{ dev_operator_admin_user }}"
     group: "{{ dev_operator_admin_user }}"
     mode: "0700"
+    follow: false
 
 - name: Look at each link path
   ansible.builtin.stat:
@@ -133,6 +154,7 @@
     dest: "{{ item.0.item.link }}"
     state: link
     force: true # the target may not be rendered yet (first run before enrolment)
+    follow: false # owner/group on the LINK; with follow they would land on the rendered file it points at
     owner: "{{ dev_operator_admin_user }}"
     group: "{{ dev_operator_admin_user }}"
   loop: "{{ dev_operator_link_stat.results | zip(dev_operator_link_dir_stat.results) | list }}"

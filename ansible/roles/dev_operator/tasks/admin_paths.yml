@@ -6,8 +6,9 @@
 # it after every start) and every parent is root-owned and writable by root alone, so the admin user cannot
 # create, rename or replace anything on the agent's paths: no later symlink, move or `git init` can send a render
 # into a work tree. Group <admin user> must have no other member, or the files would not be the admin user's
-# alone. The admin user's home holds links only (~/.git-credentials, ~/.ssh/id_ed25519, the checkout links),
-# which git stores as links, never as content.
+# alone, and group openbao-agent (which reads the agent's token, and so every value) no member but the admin
+# user and no other user's primary group but its own system user's. The admin user's home holds links only
+# (~/.git-credentials, ~/.ssh/id_ed25519, the checkout links), which git stores as links, never as content.
 # The string checks run on the controller, the rest on the host; only paths are printed.
 # scripts/tests/test_dev_operator_role.py evaluates the string checks; tests/test-dev-operator.sh [F] runs both.
 
@@ -52,8 +53,18 @@
     members="$(getent group "$user" | cut -d: -f4)"
     [ -n "$gid" ] || no "there is no group $user"
     [ -z "$members" ] || no "group $user has other members ($members); the admin set would not be $user's alone"
-    others="$(getent passwd | awk -F: -v g="$gid" -v u="$user" '$4 == g && $1 != u { print $1 }' | tr '\n' ' ')"
+    others="$(getent passwd | awk -F: -v g="$gid" -v u="$user" '$4 == g && $1 != u { print $1 }' | paste -sd ' ' -)"
     [ -z "$others" ] || no "group $user is the primary group of $others; the admin set would not be $user's alone"
+    # Group openbao-agent reads the token of the agent (its file sink is 0640 root:openbao-agent), which reads all seven
+    # values. What the role itself needs there: $user as the one member (the sink reader, openbao.yml), and the
+    # openbao-agent system user (the openbao_agent role) as the one user whose primary group it is. Anything else is
+    # refused. On a first run the group does not exist yet.
+    if bgid="$(getent group openbao-agent | cut -d: -f3)" && [ -n "$bgid" ]; then
+      extra="$(getent group openbao-agent | cut -d: -f4 | tr ',' '\n' | grep -vxF -e "$user" -e '' | paste -sd ' ' -)"
+      [ -z "$extra" ] || no "group openbao-agent has members beyond $user ($extra); they could read the agent's token"
+      prim="$(getent passwd | awk -F: -v g="$bgid" '$4 == g && $1 != "openbao-agent" { print $1 }' | paste -sd ' ' -)"
+      [ -z "$prim" ] || no "group openbao-agent is the primary group of $prim (only the openbao-agent user may have it)"
+    fi
     # Every parent: a real directory, owned by root, writable by root alone.
     p="$(dirname -- "$adm")"
     while :; do

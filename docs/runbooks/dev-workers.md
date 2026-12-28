@@ -91,7 +91,11 @@ slot**:
   age key and the tofu credentials. The VM's own bao agent (AppRole `dev-operator`) renders all of it
   from its one OpenBao document, `af/operator-hosts/dev-operator`, into the fixed directory
   `/var/lib/ailab-admin` (root:c4 2750, files 0640 root:c4: c4 reads them and can change, move or replace
-  nothing there). Nothing is rendered into a home directory, and nothing is copied onto the VM by hand.
+  nothing there). c4 has passwordless sudo and is in the docker group, so c4 is root-equivalent and no file
+  mode holds against c4 itself: the guarantee is against ordinary tools and processes running as c4 without
+  root (git, kubectl, talosctl, editors), which cannot write a rendered secret anywhere else or replace the
+  directory or a file, and not against c4 using sudo or docker.
+  Nothing is rendered into a home directory, and nothing is copied onto the VM by hand.
   `~/.git-credentials` is a link to the rendered Gitea login. The admin set's paths and the enrolment ceremony are in
   [openbao-dev-workers.md, "The operator VM (dev-operator)"](openbao-dev-workers.md#the-operator-vm-dev-operator).
   `KUBECONFIG`, `TALOSCONFIG` and `SOPS_AGE_KEY_FILE` point at the rendered files. In each checkout listed in
