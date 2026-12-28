@@ -84,7 +84,7 @@ case "$1 $2" in
       *) exit 0 ;;
     esac ;;
   "delete auth/approle/role/dev-worker-8") touch "$STATE/role-gone"; exit 0 ;;
-  "delete auth/approle/role/dev-worker-7") touch "$STATE/role5-gone"; exit 0 ;;   # already-converged slot: 204 on absence
+  "delete auth/approle/role/dev-worker-7") touch "$STATE/role7-gone"; exit 0 ;;   # already-converged slot: 204 on absence
   "list -format=json")   # generic list: `bao list -format=json <path>` — NO -mount flag here
     case "$3" in
       -mount*|-*) echo "flag provided but not defined: ${3%%=*}" >&2; exit 1 ;;
@@ -96,7 +96,7 @@ case "$1 $2" in
       auth/approle/role/dev-worker-8/secret-id)
         if [ -f "$STATE/FAIL_SID_LIST_ONCE" ]; then rm -f "$STATE/FAIL_SID_LIST_ONCE"; echo "Error listing $3: connection refused" >&2; exit 2; fi
         # A CONVERGED retirement: the role itself is gone, so this listing is a 400 with OpenBao's
-        # own wording — NOT "no value found". Measured live 2026-09-21 on a vault where slot 8 had
+        # own wording — NOT "no value found". Measured live 2026-09-21 on a vault where slot 6 had
         # already been retired; the run aborted here on every daily pass until the guard learned it.
         if [ -f "$STATE/role-gone" ]; then
           echo "Error listing $3: Error making API request." >&2
@@ -311,7 +311,7 @@ echo "H: a failed moved-fields probe aborts the run"
 # ---- F. a CONVERGED retirement stays converged -------------------------------------------------
 # Run 1 deletes the role; run 2 therefore gets OpenBao's 400 `role "..." does not exist` from every
 # listing that names it. That must read as "nothing left to do" and the run must reach the seed
-# loop. The estate's daily Job was red from the moment slot 8's retirement finished until this was
+# loop. The estate's daily Job was red from the moment slot 6's retirement finished until this was
 # fixed (2026-09-21) — nothing watches a Job that only runs itself.
 reset_state
 out1="$(run 2>&1)" || { echo "F: run 1 failed"; echo "$out1" >&2; exit 1; }
