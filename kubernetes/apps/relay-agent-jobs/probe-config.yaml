@@ -46,9 +46,9 @@ data:
   # site.yaml runs.probe: the R0 run. A new value runs the probe again.
   probe_run: "r0-1"
   # site.yaml runs.gate: the R1 run. `unset` until R1: the gate Job is committed suspended.
-  gate_run: unset
+  gate_run: "r1-1"
   # site.yaml runs.gate_image. `.invalid` never resolves (RFC 2606): no such image is released yet.
-  gate_image: registry.invalid/relay-vm-provider-cli:unset
+  gate_image: "registry.chifor.me/relay/vm-provider-cli@sha256:966717b550d9067dca427196d3281444cf9ab1cbdf98e2466cb3e990383af6f3"
   # END GENERATED
 ---
 apiVersion: v1

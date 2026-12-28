@@ -64,7 +64,6 @@ metadata:
     app.kubernetes.io/name: relay-agent-vm-gate-r1
     app.kubernetes.io/part-of: relay-agent-jobs
 spec:
-  suspend: true
   backoffLimit: 0
   # The wait for R0 and for a cooler host, the run, a sweep before and after, a stop, and the host's next count of the disks
   # that are left (gate.volumes_wait_seconds): test_relay_agent_jobs_manifests adds
