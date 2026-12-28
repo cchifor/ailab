@@ -9,11 +9,14 @@ Compose looks at the containers beside it before that. From the same checkout it
 AILAB_MAIN, the paths of the mounts are others, and Compose puts a container of its own in the place of this one: tried on 2026-12-27, with
 stand-ins in the place of what connects. Then this one deletes its token while the first run is at work. The one in its place finds what was
 said before, and makes none. So all runs of a day are started from one checkout.
+    A container that is killed says nothing any more. So the name is written down before the token is made, and taken away when it is said what
+became of it. One that starts beside the same run and finds that name says it, and makes none.
     What is in the two directories stays as long as a container uses them. When this program has ended by its time while a run was held before
 its question, and starts again beside that run, its own word that nobody asked is still there. It takes that away first.
 
 WITH THE WORD `sweep` IT ONLY TAKES AWAY what a run left behind, for whoever finds a token of this program after the last run. It makes none,
-so APPROVED does not count for it. It has no part in a run that is at work, and that run's token is too young for it.
+so APPROVED does not count for it. It is typed only when no run is at work. The token of one that is at work is too young for it, but only as
+long as the clock of this computer is right: the time in the name and the hour are both from there.
 
 It is the program of the service `forge-token` of compose.yaml in this directory, and `run-identity` starts it. Relay VM-per-agent
 provider, relay issue 1051. Runbook: docs/runbooks/relay-agent-bootstrap.md, "From another machine".
@@ -29,7 +32,8 @@ meet in two directories that are in memory only:
               this one looks at both. Read-only here
     /answer   `answer`: the token, or the reason why there is none; then `gone`: whether the token is proven gone, and alone when nobody
               asked in time. Each with the token's name, which is empty when none was tried, and with the connections that were made
-              for it, and each in one move. Read-only on the other side
+              for it, and each in one move. `tried`: the name alone, from before the token is made until `gone` is there. Read-only on
+              the other side, which does not read `tried`
 
 WHAT IT DOES in the cluster, all of it with kubectl and one kubeconfig, which has to name the API of this cluster and nothing else
 (cluster_token.py says what it accepts):
@@ -119,6 +123,7 @@ class Token:
         """-> how many of earlier runs it deleted first."""
         forge = self.pod("look for the forge", "gitea", "app.kubernetes.io/name=gitea,app.kubernetes.io/instance=gitea")
         swept, _ = self.sweep()
+        cluster.write({"name": self.name}, "tried")
         self.tried = True
         print(f"now it makes the forge token {self.name}", flush=True)  # who ends this program in the next line leaves its name here
         try:
@@ -187,7 +192,7 @@ def sweep():
         if (server := cluster.server_of_the_kubeconfig()) != places.CLUSTER:
             token.known.connection("look for the forge", *server)  # refuses it, and writes that down
         gone, left = token.sweep()
-    except (places.Refused, *cluster.FAULTS) as error:
+    except Exception as error:  # whatever it was: nobody has seen that none is left
         said = error if isinstance(error, places.Refused) else type(error).__name__
         print(f"IT IS NOT KNOWN WHETHER A FORGE TOKEN IS LEFT: {said}", file=sys.stderr)
         return 5
@@ -203,10 +208,15 @@ def main(words):
     if words:
         print("REFUSED: this program takes no word but `sweep`", file=sys.stderr)
         return 2
-    gone = cluster.ANSWER / "gone"
+    gone, tried = cluster.ANSWER / "gone", cluster.ANSWER / "tried"
     if (cluster.ASK / "taken").exists() or gone.exists() and json.loads(gone.read_text(encoding="utf-8"))["name"]:
         print("REFUSED: a run had its forge token already, from a container before this one. It gets no second one, and none was made. "
               "When that run is over, the same line typed again works", file=sys.stderr)
+        return 2
+    if tried.exists():  # and `ready` alone is no reason: a run may have asked before this program has come so far
+        print(f"REFUSED: a container before this one began to make the forge token {json.loads(tried.read_text(encoding='utf-8'))['name']}, and ended "
+              "before it said what became of it. None is made now. When the run beside it is over, the same line typed again works. When that name is "
+              "there after the last run, the word `sweep` takes it away, an hour after the time in it", file=sys.stderr)
         return 2
     gone.unlink(missing_ok=True)  # that nobody had asked. Who asks now would take it for the answer
     entries, stopped = [], []
@@ -247,6 +257,7 @@ def main(words):
             problem = token.delete()
             print(f"forge token {token.name} " + (f"IS NOT PROVEN GONE: {problem}" if problem else "deleted, and refused at its next use"), flush=True)
         tell("gone", name=token.name if token.tried else "", problem=problem)
+        tried.unlink(missing_ok=True)
     return 5 if problem else 128 + stopped[0] if stopped else 2 if refused else 0
 
 

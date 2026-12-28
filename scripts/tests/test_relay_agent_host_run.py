@@ -1282,6 +1282,67 @@ class ForgeToken(Base):
                 self.assertEqual((2, before), (service.returncode, word.read_bytes() if word.exists() else None))
                 self.assertEqual((False, []), ((self.beside / "asked").exists(), self.rows()), "it asked nobody and made none")
 
+    def killed_before_it_hands_it_over(self):
+        """-> the name of the token. A run has asked, and this program is killed when the forge has made the token and nobody has it yet."""
+        (self.beside / "asked").unlink(missing_ok=True)  # of a run before this one
+        service = self.service()
+        (self.beside / "hold").touch()
+        for name in ("held", "ready"):
+            (self.beside / "ask-forge" / name).touch()
+        self.until(lambda: (self.beside / "asked").exists() and "generate-access-token" in (self.beside / "asked").read_text(encoding="utf-8"))
+        service.kill()
+        service.communicate(timeout=60)
+        name = re.search(r"--token-name (\S+)", (self.beside / "asked").read_text(encoding="utf-8"))[1]
+        (self.beside / "hold").unlink()
+        self.until(lambda: name in (self.beside / "rows").read_text(encoding="utf-8"))  # what kubectl had begun goes on without it
+        self.assertEqual(([name], ["tried"]), (self.rows(), names_in(self.beside / "login/forge")))
+        (self.beside / "asked").unlink()
+        return name
+
+    def test_a_token_that_was_made_and_not_handed_over_is_named_and_no_second_one_is_made(self):
+        """The line is typed again while the first run still waits for its answer, and Docker Compose starts this container once more beside it."""
+        name = self.killed_before_it_hands_it_over()
+        out = self.service(again=True).communicate(timeout=60)[0]
+        self.assertRegex(out, rf"\AREFUSED: a container before this one began to make the forge token {name}, and ended before .*\n\Z")
+        self.assertEqual((2, [name], ["tried"]), (self.child.returncode, self.rows(), names_in(self.beside / "login/forge")))
+        self.assertFalse((self.beside / "asked").exists(), "it asked nobody")
+
+    def test_the_next_run_starts_after_a_good_end_and_after_a_crash(self):
+        """Then no container uses the two directories any more, and Docker has emptied them (service)."""
+        for before in (self.identity, self.killed_before_it_hands_it_over):
+            with self.subTest(before.__name__):
+                self.has(rows=[])
+                before()
+                left, self.sent = self.rows(), []
+                self.has(rows=[])  # send() counts the token of its own run alone
+                code, err = self.identity()
+                self.assertEqual((0, 0, 1, []), (code, self.code, len(self.sent), self.rows()), err + self.out)
+                self.assertEqual(before == self.killed_before_it_hands_it_over, bool(left))
+
+    def test_a_run_that_has_asked_before_this_program_looks_gets_its_token(self):
+        import fcntl  # not on Windows
+        self.beside_it()
+        with open(self.beside / "ask-forge/held", "w", encoding="utf-8") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            (self.beside / "ask-forge/ready").touch()
+            service = self.service(again=True)
+            self.until(lambda: (self.beside / "login/forge/answer").exists())
+            self.assertEqual(self.TOKEN, json.loads((self.beside / "login/forge/answer").read_text(encoding="utf-8"))["token"])
+            for name in ("taken", "done"):
+                (self.beside / "ask-forge" / name).touch()
+            out = service.communicate(timeout=60)[0]
+        self.assertEqual((0, [], ["gone"]), (service.returncode, self.rows(), names_in(self.beside / "login/forge")), out)
+
+    def test_the_look_after_the_last_run_asks_for_the_same_names_as_sweep(self):
+        """The runbook's statement stands in double quotes of the shell, so its own have a backslash."""
+        page = (REPO / "docs/runbooks/relay-agent-bootstrap.md").read_text(encoding="utf-8")
+        found, = re.findall(r'(?m)^  ("select name from access_token where .*")$', page)
+        program = (DIR / "forge_token.py").read_text(encoding="utf-8")
+        owner, prefix = re.search(r'(?m)^OWNER, SCOPE, PREFIX = "(\w+)", "[\w:]+", "([\w-]+)"$', program).groups()
+        said = subprocess.run(["bash", "-c", f"printf %s {found}"], capture_output=True, text=True, timeout=60, check=True).stdout
+        self.assertEqual(f"select name from access_token where uid=(select id from \"user\" where name='{owner}') and name like '{prefix}%' order by name", said)
+        self.assertIn("MINE = f\"(select id from \\\"user\\\" where name='{OWNER}')\"\n", program)
+
     def test_what_an_earlier_run_said_is_not_taken_for_this_ones(self):
         self.service().kill()
         self.child.communicate(timeout=60)

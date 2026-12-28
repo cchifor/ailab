@@ -402,13 +402,17 @@ reviewed pull request changes. With `False` there `run-identity` is refused befo
 
 **What was tried**, on 2026-12-27 with stand-ins for the cluster, the forge and the host: two runs at the same time, from one checkout and from two;
 two runs one after the other, also when the first one was killed and when the container beside it had not ended yet; and a run that is held
-until that container has ended by its time. The real forge and its database were not in it, and `token-identity` was not.
+until that container has ended by its time. On 2026-12-28 with a forge and a database of their own, from the images that this repository pins,
+with throwaway accounts and only `kubectl` as a stand-in: a token was made, could read the merge rule and change nothing, and was refused after its
+end; and `sweep` removed one that a killed program had left. The estate's own forge and database were in neither, and `token-identity` was not.
 
 The token is deleted by its name when the run is over, however it ends, also when the run was cut off or somebody stops the
 container; then the database has to count none of that name, and the token's next use has to be refused with 401. When one of the two is not so, the
 run says it, with the name, and ends with 5. It ends with 5 as well when nobody knows whether there was a token: then the name, if there is
-one, is in what `logs forge-token` shows. A token that stayed because this computer itself went down is deleted by the next run, an hour
-later or more: only tokens of the same account whose name begins with `relay-agent-host-run-`, and the run says how many.
+one, is in what `logs forge-token` shows. When that container was killed before it handed the token over, and it is started again beside the
+same run, it makes no second one: it names the first and ends with 2. A token that stayed because this computer itself went down is deleted
+by the next run, an hour later or more: only tokens of the same account whose name begins with `relay-agent-host-run-`, and the run says how
+many.
 
 **After the last run of the day** the operator reads that no such token is left. This only reads, and shows names, never a value. A name says
 when the token was made, in UTC: `relay-agent-host-run-<year month day hour minute second>-<8 characters>`.
@@ -416,7 +420,7 @@ when the token was made, in UTC: `relay-agent-host-run-<year month day hour minu
 ```bash
 primary=$(kubectl --context admin@ai -n databases get pod -l cnpg.io/cluster=infra-pg,cnpg.io/instanceRole=primary -o name)
 kubectl --context admin@ai -n databases exec "$primary" -c postgres -- psql -U postgres -d gitea -Atc \
-  "select name from access_token where name like 'relay-agent-host-run-%' order by name"
+  "select name from access_token where uid=(select id from \"user\" where name='chifor') and name like 'relay-agent-host-run-%' order by name"
 ```
 
 No line is right. When a name is there while no run is at work, the operator removes it with the same program, an hour after the time in
@@ -428,8 +432,9 @@ docker compose -f scripts/relay-agent-host-run/compose.yaml run --rm forge-token
 
 It deletes the tokens of the same account whose name begins so and is more than an hour old, and nothing else. It makes no token, so it
 works also while `APPROVED` is `False`. It says how many it deleted, and ends with 0 when the database has none of these names any more. It
-ends with 5 when one is left, also one that is too young, and when it could not see that: then the line that it printed says why. A run
-that is at work keeps its token, because that one is never an hour old.
+ends with 5 when one is left, also one that is too young, and when it could not see that: then the line that it printed says why. A run that
+is at work keeps its token as long as the clock of this computer is right, because that one is never an hour old. **So type it only when no
+run is at work.**
 
 **When `APPROVED` is `False` on the day of the bootstrap**, `host` runs on all three hosts, and `identity` has its dry run and nothing
 else. So act 13 of [the table](relay-agent-automation.md#the-acts-in-order) waits: `ai-node3` has no store and no automation user, OpenBao
