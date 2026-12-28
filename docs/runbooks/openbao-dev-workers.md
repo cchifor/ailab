@@ -1054,8 +1054,9 @@ Before it touches the agent, the role (`ansible/roles/dev_operator/tasks/admin_p
   token reads all seven values. c4 (the sink reader) and that system user are the role's own needs.
 
 Its verification after every start checks the directory (`root:c4 2750`) and each file (`0640 root:c4`).
-Every file task the role runs on these paths and on the links has `follow: false`. A `~/.bashrc` that is
-a link is left alone, because lineinfile writes through links.
+Every file task in `admin_links.yml` and `openbao.yml` that touches these paths or the links has
+`follow: false`. `admin_links.yml` does not write through a `~/.bashrc` that is a link; it reports it and
+leaves it.
 
 **What this holds against.** c4 has passwordless sudo and is in the docker group, so c4 is root-equivalent
 and no file mode holds against c4 itself: the guarantee is against ordinary tools and processes running as
