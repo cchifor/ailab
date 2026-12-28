@@ -856,21 +856,45 @@ LUN, and no error. Since 12-23 it fires 7 to 16 times a night. On 12-28 it fired
 00:01:44Z (02:00 local). `nc.log` shows every message of the window, these included, as `not match any policy`:
 Notification Center sent nothing to email, ntfy or the phone. The buzzer was the only sound.
 
-**How to silence it without muting errors.** These are the owner's decisions. Each one touches iSCSI storage, so none
-has been applied:
+**The fix: the LUN's threshold goes to 0 (owner, 2026-12-28).** The buzzer switch stays on, so errors keep sounding.
+The other options were an `fstrim` of the filesystem (§6), which frees about 43 GB only until the allocation climbs
+back, and unticking "System events", which silences errors too. A thin zvol that nothing trims ratchets towards 100%,
+so any threshold under 100 fires again. 0 means no threshold, and QNAP supports it per LUN: 64 datasets here are
+already at 0, among them the Trident zvol `zpool1/zfs289`. Fullness stays covered by `CNPGVolumeNearlyFull` (over 85%
+used, critical, `cnpg-replication-rules.yaml`), by the chart's `KubePersistentVolumeFillingUp`, and by the pool's own
+threshold (`[POOL_1] threshold = 80` in `qzpool.conf`), which nothing here changes.
 
-1. Reclaim the LUN with one `fstrim` of the infra-pg-6 filesystem, from a privileged pod on its node (§6). That frees
-   about 43 GB. The warning stops until the allocation climbs back, because nothing trims it after that.
-2. Set this LUN's threshold to 0 (no alert) or to a higher value, in Storage & Snapshots, the LUN, Edit. Five volumes
-   on this NAS are already at 0 (`ZFS_289`, `ZFS_530`, `ZFS_1107`, `ZFS_5300001`, `ZFS_5300002`). The cluster still
-   alerts on the filesystem filling (the chart's default `KubePersistentVolumeFillingUp`). Do not edit `qzfs.conf`
-   by hand.
-3. Untick "System events". This silences errors too, so it is not recommended.
+**`scripts/qnap-lun-thresholds.sh`** holds the per-LUN list. Without a flag it is a dry run: it checks the two buzzer
+keys (report only), lists every zvol at or within 10 points of its threshold, and prints each listed LUN's current
+`qthresh` and `qzfs.conf` threshold against the desired value. `--apply` writes only the LUNs that differ, then reads
+them back. Run it with the control plane watched: the CP disks are on this NAS.
 
-**No IaC home.** Nothing in the repo holds the buzzer keys or the LUN thresholds. The smallest addition would be a
-script in the pattern of `scripts/qnap-tb-storage-ip-install.sh`: idempotent, `DRY_RUN=1` by default. It would assert
-the two buzzer keys, and apply a declared per-LUN threshold list through QNAP's storage CLI, once that CLI's threshold
-flag has been confirmed on this NAS, with a read-back from `qzfs.conf`.
+```bash
+bash scripts/qnap-lun-thresholds.sh            # dry run
+bash scripts/qnap-lun-thresholds.sh --apply    # operator, with etcd watched
+```
+
+**Why the write is safe for iSCSI (read from the NAS's own binaries, 2026-12-28).**
+
+- The live threshold is the zvol's ZFS property `qthresh`. QNAP's kernel module checks it (`qnap/zfs_qthresh.c` in
+  `zfs.ko`). On a crossing it sends `hal_daemon` the netlink event `HIT_iSCSI_LUN_THRESHOLD`; that handler logs the
+  warning and calls `SE_Set_Buzzer`. It also informs the target through the in-kernel call
+  `zvol_scst_set_qthreshold_or_not`.
+- QNAP's own setter, `Zfs_Set_Threshold` in `libuLinux_Storage.so`, makes two writes: `/sbin/zfs set 'qthresh=N'`,
+  and the `threshold` field of `[ZFS_<id>]` in `qzfs.conf`, under the ini write lock. It calls nothing in the iSCSI
+  stack.
+- The script makes the same two writes: `zfs set` (a property sync task) and `setcfg`, which takes the same lock. It
+  never calls `scst_util`, `iscsitrgt.sh` or `qcli`. As evidence after the fact, it records the PIDs of
+  `iscsi-scstd` and of the `[scst*]`/`[iscsi*]` kernel threads. It exits 3 if they change.
+
+**Caveat.** QNAP's setter, like the script, leaves two older copies at 90: the creation-time user property
+`qnap:zfs_threshold`, and `threshold` in `/etc/config/hero_zfs_lun.json` (the iSCSI service's config). Whether a NAS
+boot re-applies `qthresh` from them is unknown. Run the dry run after every NAS boot; it shows `DIFFERS` if it did.
+
+**Other LUNs near their threshold (dry run, 2026-12-28).** `monitoring/prometheus-…-prometheus-0` is at 99.0% and
+`databases/postgres-dumps` at 94.8%. Both sit over 90 (`overqthresh=yes`), and only a crossing raises the event, so
+neither beeped in the window. A dip and a re-cross would sound once each. `llm-router/llm-router-data` is at 87.9%
+(near). Adding a LUN to the list is the owner's call.
 
 **The phone paths, for the record.** Notification Center holds nine default email rules (every level, for firmware,
 App Center, QuLog and the like) and `NTFY SMS Rule`. That rule sends Warning and Error from Storage & Snapshots and
@@ -887,4 +911,4 @@ there. Both are UI steps (§7). The iPhone paired under Push Service on 2026-10-
 | **QNAP-native notification** | Cluster side is built and verified (§7); the last mile is two UI steps in Notification Center, because QuTS hero exposes no CLI and no usable API for it. |
 | **`/mnt/ext` at 93%** | 29 MB free on the 417 MB QTS app partition (`/dev/md13`). All QNAP system files — nothing safe to prune by hand. Firmware updates and app installs write here, so it is a known wedge point. Not exposed over SNMP; check by hand. |
 | **Thin-LUN reclaim** | See §6. Needs a privileged `fstrim` DaemonSet; deliberately not built without an operator decision on the PSA/hostPath trade-off. |
-| **Night beeps (§15)** | The infra-pg-6 LUN's threshold warning sounds the buzzer most nights. The only buzzer switch covers errors and warnings together, so it stays on. Trimming the LUN or changing its threshold is the owner's decision. |
+| **Night beeps (§15)** | The infra-pg-6 LUN's threshold warning sounds the buzzer most nights. The only buzzer switch covers errors and warnings together, so it stays on. The owner chose threshold 0 for that LUN (2026-12-28). `bash scripts/qnap-lun-thresholds.sh --apply` makes the change; the operator runs it with the control plane watched. Until then, the dry run shows the LUN as `DIFFERS`. |
