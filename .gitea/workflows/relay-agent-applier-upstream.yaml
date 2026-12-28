@@ -11,7 +11,9 @@
 #
 # THE MIRROR SERVES THEM since its registry was restarted with the new allowlist, which is an outage and stays an act of the
 # operator (docs/runbooks/tofu-controller.md, step 1). With `suspend: false` in the applier's unit this job fails unless all
-# three are served and verified. While that unit is suspended it says NOT VERIFIED instead, and ends well.
+# three are served and verified. While that unit is suspended, one fault is excused: the mirror says that it does not serve
+# one of the three. The job then says NOT VERIFIED and ends well. Every other fault fails there too, and when the mirror
+# serves all three, they are verified as usual.
 #
 # NO SECRET IS READ. No `secrets` context appears below. The mirror, ghcr.io and codeload.github.com let anyone read, and
 # nothing that is read is run: the one container is the estate's pinned cosign.
