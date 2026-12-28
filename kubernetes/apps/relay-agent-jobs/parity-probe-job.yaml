@@ -12,7 +12,7 @@
 # secret; it is destroyed by the next plan after a commit sets test_vm_enabled to false.
 #
 # The request names the sha256 that probe-config.yaml pins (`relay`), and the guest runs no other file. While that pin is
-# empty, because no relay release is pinned yet, a run ends 0 with `probe_waiting`, `probe_not_pinned` and asks nobody.
+# empty, because no relay release is pinned, a run ends 0 with `probe_waiting`, `probe_not_pinned` and asks nobody.
 #
 # IT RUNS ON A SCHEDULE, every 5 minutes, SO THAT
 #   * a start that the heat of the host forbids needs no commit: the run ends 0 (`probe_waiting`) and the next one asks

@@ -9,7 +9,7 @@
 # unit. The Jobs of kubernetes/apps/relay-agent-jobs read the objects and depend on the base only: the change notice has
 # to run while the SDN plan still waits, because the plan is offered for approval only after the notice.
 #
-# SHIPPED SUSPENDED. Unsuspended by a reviewed change of its own, after the SDN is applied.
+# SHIPPED SUSPENDED, and switched on in one change with relay-agent-iac-sdn. Until the SDN is applied, `dependsOn` holds it.
 #
 # TEARDOWN: `path` becomes ./kubernetes/apps/relay-agent-iac/teardown/vm, one reviewed commit per workspace.
 apiVersion: kustomize.toolkit.fluxcd.io/v1
@@ -29,4 +29,4 @@ spec:
   path: ./kubernetes/apps/relay-agent-iac/vm
   prune: true
   wait: false
-  suspend: true
+  suspend: false

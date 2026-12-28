@@ -249,6 +249,17 @@ class Estate:
 
 # ---- the state before the first merge --------------------------------------------------------------------------------
 
+def conditions_open(estate):
+    """ADR 0052's conditions, as they are before the pull request that records them (`sdn_on`). What main has recorded of them is said
+    of its own cluster, and row 8 of a key that `begin` takes away."""
+    before, head, rest = estate.read(CONDITIONS).partition("\n| # | Condition | Here |\n| --- | --- | --- |\n")
+    table, end, after = rest.partition("\n\n")
+    table, count = re.subn(r"(?m)^(\| (?:[1-9]|1[01]) \| [^|\n]+ \| ).+( \|)$", r"\1**Open**\2", table)
+    if count != 11:
+        raise Stuck(f"{CONDITIONS}: the table of the conditions has {count} rows, not 11")
+    estate.write(CONDITIONS, before + head + table + end + after)
+
+
 def begin(estate):
     """Nothing is switched on, whatever main has reached by now. The lock files that CI writes are there."""
     unset.applier(estate.root)
@@ -269,6 +280,7 @@ def begin(estate):
     (estate.root / review.KEY_FILE).unlink(missing_ok=True)
     estate.write(host_facts.FILE, host_facts.text({**dict.fromkeys(host_facts.KEYS, ""), "corosync_link_networks": [],
                                                    "migration_networks": []}))
+    conditions_open(estate)
     if not re.search(r"(?m)^  suspend: true$", estate.read(GATE_JOB)):
         estate.put(GATE_JOB, r"(?m)^spec:\n(?P<v>)", "  suspend: true\n")
     for name in MODULES:

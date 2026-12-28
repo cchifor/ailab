@@ -10,7 +10,8 @@ It starts the two on 127.0.0.1 in a temporary directory, with nothing else of a 
   * what the controllers of Kubernetes, Flux, External Secrets, cert-manager and Velero make of them: admitted;
   * the life of Flux and External Secrets, whose accounts the guards trust: an upgrade, an eviction, a restart, a repair;
   * each thing the guards are there for: refused, and by the guard that is named;
-  * the same for the rule over the first applier's Terraform object (kubernetes/apps/tofu-controller/approval.yaml).
+  * the same for the rule over the first applier's Terraform object (kubernetes/apps/tofu-controller/approval.yaml);
+  * the emergency stop of the applier and its way back (docs/runbooks/relay-agent-applier.md), as the operator: admitted.
 
 The definitions of the two Flux kinds are the cluster's own (clusters/ai/flux-system/gotk-components.yaml), so what the server
 adds by default is seen by the guards here as there. The server is authorised to allow everything, so a refusal is the guards' alone. It proves nothing about RBAC. Take the
@@ -55,6 +56,8 @@ SDN, VM, VMC, RELEASE, GATE = ("relay-agent-sdn", "relay-agent-vm", "relay-agent
                                "relay-agent-gate")
 LOGINS = "relay-agent-bootstrap"  # a namespace, and the audience of its two accounts
 APPROVAL, PINNED = "relay-agent-iac-approval", "relay-agent-iac-approval-pin"
+#: With one of these on an object in the cluster Flux leaves it as it is (`disabled`, `Ignore`), and says Ready.
+MARKS = ("kustomize.toolkit.fluxcd.io/reconcile", "kustomize.toolkit.fluxcd.io/ssa")
 ACCOUNTS, IDENTITIES, READERS = ("relay-agent-guard-" + name for name in ("accounts", "identities", "readers"))
 #: The first applier (docs/runbooks/tofu-controller.md): the namespace of its proof, and the rule over the object there.
 FIRST, DECIDES = "tofu-controller-proof", "tofu-controller-proof-approval"
@@ -305,9 +308,10 @@ def main():
         server = Server(binaries, pathlib.Path(work))
         try:
             live = [doc for deployment, _, _ in trusted() for doc in (deployment, replica_set(deployment, deployment["metadata"]["name"] + "-old"))]
-            prepare(server, docs, units, [old, STORE_BEFORE, *live])
+            prepare(server, docs, units, [old, STORE_BEFORE, marked("relay-agent-before"), *live])
             measure = Measure(server)
             cases(measure, trees, units)
+            marks(measure)
             roll_out(measure, old)
             without_label(measure, docs)
             accounts(measure)
@@ -975,6 +979,46 @@ def readers(m):
     for title, doc in READS_OTHERS.items():
         m.create(f"another unit brings {title}", None, labelled(doc, "apps"), KUSTOMIZE)
         m.server.call("DELETE", path_of(doc))
+
+
+def marked(name):
+    """A workspace that had a mark before the rule came."""
+    doc = yaml.safe_load(read("kubernetes/apps/relay-agent-iac/vm/terraform-pool.yaml"))
+    doc["metadata"].update(name=name, annotations={**doc["metadata"]["annotations"], MARKS[0]: "disabled"})
+    return labelled(doc, "relay-agent-iac-vm")
+
+
+def marks(m):
+    """A commit reaches a workspace: nothing on it tells Flux to leave it as it is. The emergency stop says so of two other objects."""
+    tree = "kubernetes/apps/relay-agent-iac"
+    for rel, unit in (("sdn/terraform-sdn.yaml", "sdn"), ("vm/terraform-template.yaml", "vm"), ("vm/terraform-pool.yaml", "vm")):
+        doc = labelled(yaml.safe_load(read(f"{tree}/{rel}")), f"relay-agent-iac-{unit}")
+        name = doc["metadata"]["name"]
+        doc["metadata"]["annotations"][MARKS[0]] = "disabled"
+        m.create(f"Flux makes {name} with a mark", APPROVAL, doc, KUSTOMIZE)
+    pool = yaml.safe_load(read(f"{tree}/vm/terraform-pool.yaml"))
+    for key, value in ((MARKS[0], "disabled"), (MARKS[0], "Disabled"), (MARKS[1], "Ignore"), (MARKS[1], "Merge")):
+        for place in ("annotations", "labels"):
+            for who, user in (("a person", OWNER), ("Flux", KUSTOMIZE), ("the controller", "system:serviceaccount:{}:tofu-controller".format(VMC))):
+                m.patch(f"{who} sets {key.split('/')[1]}={value} on a workspace, in its {place}", APPROVAL, pool,
+                        {"metadata": {place: {key: value}}}, user)
+    m.patch("a person asks a workspace for a look at once", None, pool, {"metadata": {"annotations": {
+        "reconcile.fluxcd.io/requestedAt": "2026-01-01T00:00:00Z"}}}, OWNER)
+    before = marked("relay-agent-before")
+    m.patch("the controller writes to a workspace that had a mark before", APPROVAL, before, {"metadata": {"finalizers": ["a.b/c"]}},
+            "system:serviceaccount:{}:tofu-controller".format(VMC))
+    m.patch("a person takes that mark away", None, before, {"metadata": {"annotations": {MARKS[0]: None}}}, OWNER)
+
+    # docs/runbooks/relay-agent-applier.md, "The emergency stop", as `kubectl` sends it: the two annotations, and the replicas.
+    def stops(title, doc, change, part=""):
+        m.expect(title, None, m.server.call("PATCH", path_of(doc) + part, change, *OPERATOR, kind="application/merge-patch+json"))
+
+    parts = [doc for doc in documents(tree) if doc["kind"] in ("HelmRelease", "OCIRepository")]
+    deployment = obj("Deployment", VMC, "tofu-controller", "apps/v1")
+    for step, value, replicas in (("the stop", "disabled", 0), ("the way back", None, 1)):
+        for doc in parts:
+            stops(f"{step}: {doc['kind']} {doc['metadata']['namespace']}/{doc['metadata']['name']}", doc, {"metadata": {"annotations": {MARKS[0]: value}}})
+        stops(f"{step}: {replicas} replicas", deployment, {"spec": {"replicas": replicas}}, "/scale")
 
 
 def without_label(m, docs):

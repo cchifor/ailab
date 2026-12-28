@@ -1,24 +1,27 @@
-# DRAFT (relay VM-per-agent provider, relay issue 1051). This workflow has never run.
+# Part of the relay VM-per-agent provider (relay issue 1051).
 #
 # ADR 0052, condition 9: the applier's two images and its chart are what upstream released. Its green run on the pull
-# request that switches the applier on is what shows it (docs/runbooks/relay-agent-applier.md, "Conditions").
+# request that switched the applier on is what shows it (docs/runbooks/relay-agent-applier.md, "Conditions"): run 215675 on
+# #2837, 2026-12-27. Run 216299 on `main`, 2026-12-28, showed it again.
 #
 # scripts/relay_agent_applier_upstream.py takes the version and the three digests from
 # kubernetes/apps/tofu-controller/helmrelease.yaml. It asks the estate's mirror for each of them, which also makes the mirror
 # fetch them, verifies the images' signatures, and compares the chart, which has none, with upstream's sources. Nobody
 # types a digest or a command for it.
 #
-# THE MIRROR SERVES NONE OF THEM until its registry was restarted with the new allowlist, which is an outage and stays an act
-# of the operator (docs/runbooks/tofu-controller.md, step 1). While the applier's unit is suspended this job then says NOT
-# VERIFIED and ends well. A pull request with `suspend: false` in that unit fails until all three are served and verified.
+# THE MIRROR SERVES THEM since its registry was restarted with the new allowlist, which is an outage and stays an act of the
+# operator (docs/runbooks/tofu-controller.md, step 1). With `suspend: false` in the applier's unit this job fails unless all
+# three are served and verified. While that unit is suspended, one fault is excused: the mirror says that it does not serve
+# one of the three. The job then says NOT VERIFIED and ends well. Every other fault fails there too, and when the mirror
+# serves all three, they are verified as usual.
 #
 # NO SECRET IS READ. No `secrets` context appears below. The mirror, ghcr.io and codeload.github.com let anyone read, and
 # nothing that is read is run: the one container is the estate's pinned cosign.
 #
 # ONE job, no `needs:`, no matrix, no `continue-on-error`, no `|| true`, and a timeout.
 #
-# UNPROVED until the first run: that a runner reaches those three, and that cosign in a container reaches ghcr.io and
-# Sigstore's trust root.
+# Those runs also showed that a runner reaches those three, and that cosign in a container reaches ghcr.io and Sigstore's
+# trust root.
 name: relay-agent-applier-upstream
 
 on:

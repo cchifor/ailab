@@ -134,7 +134,8 @@ makes the approval testable: a module with nothing at all plans as "No changes" 
 "Changes to Outputs", "without changing any real infrastructure", and waits. After the approval commit it writes the
 encrypted state. Every later plan is "No changes".
 
-Merging this change starts nothing: both Flux units ship suspended. The runbook has the sequence.
+Merging the change that brought this record started nothing: both Flux units shipped suspended. They are on since 2026-12-28. The
+runbook has the sequence, and what the cluster showed.
 
 ## What approval does not cover
 
@@ -241,6 +242,11 @@ This change installs none. Each of these is a condition for one. Conditions 6, 7
    when the object is deleted, an interactive runner and a source in another namespace are refused.
    The rule covers the Terraform object alone. The source beside it falls under condition 8, which the proof does not meet. And it
    does not ask what else changes while an approval stands: that is a rule for the reviewer (runbook, step 5).
+   **Before the first approval in a workspace with a real resource,** its rule must also refuse the two marks that tell Flux to
+   leave an object as it is, `kustomize.toolkit.fluxcd.io/reconcile: disabled` and `kustomize.toolkit.fluxcd.io/ssa: Ignore`, so
+   that no mark on it holds a clearing back. The rule of the Relay agent's three workspaces refuses them
+   (`kubernetes/apps/relay-agent-iac/approval-admission.yaml`). The proof has no real resource: its runbook reads on the object
+   that the commit has arrived (steps 6 and 7).
    `scripts/relay_agent_guards_measure.py` asks a real API server, and step 4 of the runbook asks the cluster. The first reason
    was an agent identity with `cluster-admin`, which is gone (ADR 0025). The rule stays needed: without it one `kubectl patch`
    approves a plan.
@@ -268,6 +274,8 @@ This change installs none. Each of these is a condition for one. Conditions 6, 7
    a commit that the cluster has verified, and the pinned key; a test refuses the first credentialed workspace before that,
    and refuses the row without both. The owner's choice is the merge of `relay-agent/forge-key`. The workspace of this proof
    holds no credential, reads no verified source, and stays under "NOT met".
+   **One account.** Most Flux units of the estate run as the account that the rule of condition 7 lets through ("What the tests
+   cannot see"). So that rule says that Flux wrote a change, and not which unit brought it.
 9. **The upstream artifacts are verified** (runbook, step 2).
    - **The two images:** cosign verifies the pinned digests against the identity that releases them. Read, not verified,
      on 2026-12-26: ghcr.io has a signature for both, whose certificate names
