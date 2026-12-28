@@ -10,7 +10,8 @@ AILAB_MAIN, the paths of the mounts are others, and Compose puts a container of 
 stand-ins in the place of what connects. Then this one deletes its token while the first run is at work. The one in its place finds what was
 said before, and makes none. So all runs of a day are started from one checkout.
     A container that is killed says nothing any more. So the name is written down before the token is made, and taken away when it is said what
-became of it. One that starts beside the same run and finds that name says it, and makes none.
+became of it. One that starts beside the same run, before that run has its token, and finds that name makes none and says it in the place of the
+killed one. So the run need not wait until its time is up. The same when it finds a word that it cannot read, but then without a name.
     What is in the two directories stays as long as a container uses them. When this program has ended by its time while a run was held before
 its question, and starts again beside that run, its own word that nobody asked is still there. It takes that away first.
 
@@ -31,9 +32,9 @@ meet in two directories that are in memory only:
               has read the answer, and `done` when the run is over. The lock is gone when that program is gone, whatever ended it, and
               this one looks at both. Read-only here
     /answer   `answer`: the token, or the reason why there is none; then `gone`: whether the token is proven gone, and alone when nobody
-              asked in time. Each with the token's name, which is empty when none was tried, and with the connections that were made
-              for it, and each in one move. `tried`: the name alone, from before the token is made until `gone` is there. Read-only on
-              the other side, which does not read `tried`
+              asked in time, or when a container before this one was killed. Each with the token's name, which is empty when none was
+              tried, and with the connections that were made for it, and each in one move. `tried`: the name alone, from before the token
+              is made until `gone` is there. Read-only on the other side, which does not read `tried`
 
 WHAT IT DOES in the cluster, all of it with kubectl and one kubeconfig, which has to name the API of this cluster and nothing else
 (cluster_token.py says what it accepts):
@@ -47,7 +48,8 @@ Then ONE CONNECTION TO THE FORGE, git.chifor.me, port 443: the next use of the t
 behind a redirect somebody else could answer 401, and would have the token.
 
 It never prints the token. Each connection is printed before it is made. Exit: 0 also when nobody asked; 2 for every refusal; 5 when the
-token is not proven gone, and when `sweep` has not seen that none is left; 143 when it was stopped and the token is gone.
+token is not proven gone, also one of a container before this one, and when `sweep` has not seen that none is left; 143 when it was stopped and
+the token is gone.
 """
 import contextlib
 import datetime
@@ -122,6 +124,7 @@ class Token:
     def make(self):
         """-> how many of earlier runs it deleted first."""
         forge = self.pod("look for the forge", "gitea", "app.kubernetes.io/name=gitea,app.kubernetes.io/instance=gitea")
+        # younger ones stop no run: a killed one left them. A run at work is seen in /ask and /answer, which every checkout shares (compose.yaml)
         swept, _ = self.sweep()
         cluster.write({"name": self.name}, "tried")
         self.tried = True
@@ -190,7 +193,7 @@ def sweep():
     token = Token(places.Places((places.CLUSTER,), lambda entry: print(places.line(entry), flush=True)))
     try:
         if (server := cluster.server_of_the_kubeconfig()) != places.CLUSTER:
-            token.known.connection("look for the forge", *server)  # refuses it, and writes that down
+            token.known.connection("delete the forge tokens of earlier runs", *server)  # refuses it, and writes that down
         gone, left = token.sweep()
     except Exception as error:  # whatever it was: nobody has seen that none is left
         said = error if isinstance(error, places.Refused) else type(error).__name__
@@ -202,6 +205,10 @@ def sweep():
     return 5 if left else 0
 
 
+def name_in(place):
+    return json.loads(place.read_text(encoding="utf-8"))["name"]
+
+
 def main(words):
     if words == ["sweep"]:
         return sweep()
@@ -209,15 +216,23 @@ def main(words):
         print("REFUSED: this program takes no word but `sweep`", file=sys.stderr)
         return 2
     gone, tried = cluster.ANSWER / "gone", cluster.ANSWER / "tried"
-    if (cluster.ASK / "taken").exists() or gone.exists() and json.loads(gone.read_text(encoding="utf-8"))["name"]:
+    try:
+        had = (cluster.ASK / "taken").exists() or gone.exists() and name_in(gone) != ""
+        left = "" if had or not tried.exists() else name_in(tried)  # `ready` alone is no reason: a run may have asked before this program came so far
+    except cluster.FAULTS:
+        had, left = False, None
+    if had:
         print("REFUSED: a run had its forge token already, from a container before this one. It gets no second one, and none was made. "
               "When that run is over, the same line typed again works", file=sys.stderr)
         return 2
-    if tried.exists():  # and `ready` alone is no reason: a run may have asked before this program has come so far
-        print(f"REFUSED: a container before this one began to make the forge token {json.loads(tried.read_text(encoding='utf-8'))['name']}, and ended "
-              "before it said what became of it. None is made now. When the run beside it is over, the same line typed again works. When that name is "
-              "there after the last run, the word `sweep` takes it away, an hour after the time in it", file=sys.stderr)
-        return 2
+    if left != "":
+        print("REFUSED: a container before this one " + (f"began to make the forge token {left}, and ended before it said what became of it" if left else
+                                                         "left a word that cannot be read") +
+              ". None is made now. When the run beside it is over, the same line typed again works. When a token of this program is there after the "
+              "last run, the word `sweep` takes it away, an hour after the time in its name", file=sys.stderr)
+        with contextlib.suppress(OSError):  # without that word the run waits until its time is up, and ends in the same way
+            cluster.write({"name": left, "problem": "the container that began to make it ended before it said what became of it", "connections": []}, "gone")
+        return 5
     gone.unlink(missing_ok=True)  # that nobody had asked. Who asks now would take it for the answer
     entries, stopped = [], []
 

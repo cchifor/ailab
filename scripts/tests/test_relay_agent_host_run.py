@@ -1038,12 +1038,15 @@ class ForgeToken(Base):
             (self.beside / "login/forge/gone").write_text(json.dumps({"connections": [], **gone}), encoding="utf-8")
 
     def test_when_nobody_knows_whether_there_is_one_no_name_is_made_up(self):
-        self.beside_it()
-        with mock.patch.object(tool, "FORGE_S", 0):
-            code, err = self.run_alone()
-        self.assertEqual(5, code, err)
-        self.assertIn(f"\nit is not known whether a forge token was made. Its name, if there is one, is in {tool.LOGS} forge-token\n", err)
-        self.assertNotRegex(err, "relay-agent-host-run-|delete from|no forge token was made")
+        for gone in ({}, {"name": None, "problem": "x"}):
+            with self.subTest(gone), mock.patch.object(tool, "FORGE_S", 60 if gone else 0):
+                self.beside_it(**gone)
+                started = time.monotonic()
+                code, err = self.run_alone()
+                self.assertEqual(5, code, err)
+                self.assertIn(f"\nit is not known whether a forge token was made. Its name, if there is one, is in {tool.LOGS} forge-token\n", err)
+                self.assertNotRegex(err, "relay-agent-host-run-|delete from|no forge token was made")
+                self.assertLess(time.monotonic() - started, 60, "it does not wait for more when the last word is there")
 
     def test_without_an_answer_the_name_comes_with_the_last_word(self):
         """Somebody stopped the container while it made the token: the answer was there for a moment, and this side did not see it."""
@@ -1219,6 +1222,7 @@ class ForgeToken(Base):
                 out = self.service("sweep").communicate(timeout=60)[0]
                 self.assertEqual((5, [old]), (self.child.returncode, self.rows()), out)
                 self.assertIn(said, out)
+                self.assertLessEqual({step for step, *_ in record(out)}, {"delete the forge tokens of earlier runs"}, "and it names no step of a run")
 
     def test_what_an_earlier_run_left_goes_first_and_nothing_else(self):
         left, young = self.names_from(4000, 60)
@@ -1304,8 +1308,55 @@ class ForgeToken(Base):
         name = self.killed_before_it_hands_it_over()
         out = self.service(again=True).communicate(timeout=60)[0]
         self.assertRegex(out, rf"\AREFUSED: a container before this one began to make the forge token {name}, and ended before .*\n\Z")
-        self.assertEqual((2, [name], ["tried"]), (self.child.returncode, self.rows(), names_in(self.beside / "login/forge")))
+        self.assertEqual((5, [name], ["gone", "tried"]), (self.child.returncode, self.rows(), names_in(self.beside / "login/forge")))
         self.assertFalse((self.beside / "asked").exists(), "it asked nobody")
+
+    def test_the_run_beside_it_ends_at_once_and_says_the_name(self):
+        """The same with a whole run, which waits for its answer when the first container is killed and the second one starts."""
+        def second():
+            self.until(lambda: (self.beside / "asked").exists() and "generate-access-token" in (self.beside / "asked").read_text(encoding="utf-8"))
+            first.kill()
+            first.communicate(timeout=60)
+            (self.beside / "hold").unlink()
+            self.until(lambda: "relay-agent-host-run-" in (self.beside / "rows").read_text(encoding="utf-8"))
+            self.service(again=True)
+            self.killed = time.monotonic()
+
+        first, self.killed = self.service(), None
+        (self.beside / "hold").touch()
+        beside = threading.Thread(target=second)
+        beside.start()
+        with mock.patch.object(tool, "FORGE_S", 60):
+            code, err = self.run_alone()
+        beside.join(60)
+        self.assertLess(time.monotonic() - self.killed, 40, "it did not wait until its time was up")
+        out = self.child.communicate(timeout=60)[0]
+        name, = self.rows()
+        self.assertEqual((5, 5), (code, self.child.returncode), err + out)
+        self.assertRegex(err, rf"(?m)^the forge token {name} IS NOT PROVEN GONE: the container that began to make it ended before it said what became "
+                              rf"of it\. Delete it now .* and name='{name}';$")
+        self.assertIn("Nothing was sent to a host", err)
+
+    def test_a_word_that_cannot_be_read_makes_no_token_and_is_no_traceback(self):
+        """What the run beside it reads then has no name (test_when_nobody_knows_whether_there_is_one_no_name_is_made_up)."""
+        for place, text in (("gone", ""), ("gone", "[]"), ("gone", '{"problem": ""}'), ("tried", '{"na'), ("tried", "[]")):
+            for taken in (False, True):
+                with self.subTest(place, text=text, taken=taken):
+                    self.beside_it()
+                    for word in ("held", "ready", *["taken"] * taken):
+                        (self.beside / "ask-forge" / word).touch()
+                    (self.beside / "login/forge" / place).write_text(text, encoding="utf-8")
+                    out = self.service(again=True).communicate(timeout=60)[0]
+                    self.assertRegex(out, r"\AREFUSED: a run had its forge token already.*\n\Z" if taken else
+                                     r"\AREFUSED: a container before this one left a word that cannot be read\. .*\n\Z")
+                    self.assertEqual((2 if taken else 5, False, []), (self.child.returncode, (self.beside / "asked").exists(), self.rows()))
+                    if taken:  # that run has the name, and says it at its end
+                        self.assertEqual(text, (self.beside / "login/forge" / place).read_text(encoding="utf-8"))
+                    else:
+                        told = json.loads((self.beside / "login/forge/gone").read_text(encoding="utf-8"))
+                        self.assertEqual((None, []), (told["name"], told["connections"]))
+                        self.assertEqual(2, self.service(again=True).wait(60), "and one more makes none either")
+                        self.child.communicate()
 
     def test_the_next_run_starts_after_a_good_end_and_after_a_crash(self):
         """Then no container uses the two directories any more, and Docker has emptied them (service)."""

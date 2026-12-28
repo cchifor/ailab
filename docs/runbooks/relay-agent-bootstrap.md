@@ -410,9 +410,9 @@ The token is deleted by its name when the run is over, however it ends, also whe
 container; then the database has to count none of that name, and the token's next use has to be refused with 401. When one of the two is not so, the
 run says it, with the name, and ends with 5. It ends with 5 as well when nobody knows whether there was a token: then the name, if there is
 one, is in what `logs forge-token` shows. When that container was killed before it handed the token over, and it is started again beside the
-same run, it makes no second one: it names the first and ends with 2. A token that stayed because this computer itself went down is deleted
-by the next run, an hour later or more: only tokens of the same account whose name begins with `relay-agent-host-run-`, and the run says how
-many.
+same run, it makes no second one: it names the first, the run says that name at once, and both end with 5. A token that stayed because this
+computer itself went down is deleted by the next run, an hour later or more: only tokens of the same account whose name begins with
+`relay-agent-host-run-`, and the run says how many.
 
 **After the last run of the day** the operator reads that no such token is left. This only reads, and shows names, never a value. A name says
 when the token was made, in UTC: `relay-agent-host-run-<year month day hour minute second>-<8 characters>`.
