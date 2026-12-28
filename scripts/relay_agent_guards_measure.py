@@ -10,6 +10,7 @@ It starts the two on 127.0.0.1 in a temporary directory, with nothing else of a 
   * what the controllers of Kubernetes, Flux, External Secrets, cert-manager and Velero make of them: admitted;
   * the life of Flux and External Secrets, whose accounts the guards trust: an upgrade, an eviction, a restart, a repair;
   * each thing the guards are there for: refused, and by the guard that is named;
+  * the approval of a plan that the tree holds, if it holds one, as the update of a workspace that waits: admitted;
   * the same for the rule over the first applier's Terraform object (kubernetes/apps/tofu-controller/approval.yaml);
   * the emergency stop of the applier and its way back (docs/runbooks/relay-agent-applier.md), as the operator: admitted;
   * a guard that refuses too much, and the commit that repairs it: admitted.
@@ -57,6 +58,11 @@ SDN, VM, VMC, RELEASE, GATE = ("relay-agent-sdn", "relay-agent-vm", "relay-agent
                                "relay-agent-gate")
 LOGINS = "relay-agent-bootstrap"  # a namespace, and the audience of its two accounts
 APPROVAL, PINNED = "relay-agent-iac-approval", "relay-agent-iac-approval-pin"
+IAC = "kubernetes/apps/relay-agent-iac"
+#: The files of the three workspaces, with the Flux unit and the namespace of each.
+WORKSPACES = {"sdn/terraform-sdn.yaml": ("relay-agent-iac-sdn", SDN), "vm/terraform-template.yaml": ("relay-agent-iac-vm", VM),
+              "vm/terraform-pool.yaml": ("relay-agent-iac-vm", VM)}
+APPROVED, SERIAL = "relay-agent-iac/approved-spec-sha256", "relay-agent-iac/approval-serial"
 #: With one of these on an object in the cluster Flux leaves it as it is (`disabled`, `Ignore`), and says Ready.
 MARKS = ("kustomize.toolkit.fluxcd.io/reconcile", "kustomize.toolkit.fluxcd.io/ssa")
 MARKED = ((MARKS[0], "disabled"), (MARKS[0], "Disabled"), (MARKS[1], "Ignore"), (MARKS[1], "Merge"))
@@ -78,6 +84,16 @@ def documents(tree):
     """Every object of a tree, as the files that its kustomization.yaml lists hold them."""
     listed = yaml.safe_load(read(f"{tree}/kustomization.yaml"))["resources"]
     return [doc for name in listed if name.endswith(".yaml") for doc in yaml.safe_load_all(read(f"{tree}/{name}")) if doc]
+
+
+def workspace(rel):
+    """A workspace as it was before the approval that its file holds: an approval is an update of an object that waits, and no object
+    is made with one. Without an approval it is as the file says."""
+    doc = yaml.safe_load(read(f"{IAC}/{rel}"))
+    notes = doc["metadata"]["annotations"]
+    if doc["spec"]["approvePlan"] or notes[APPROVED]:
+        doc["spec"]["approvePlan"], notes[APPROVED], notes[SERIAL] = "", "", str(int(notes[SERIAL]) - 1)
+    return doc
 
 
 def source_objects():
@@ -314,6 +330,7 @@ def main():
             prepare(server, docs, units, [old, STORE_BEFORE, marked("relay-agent-before"), *marked_units(), *live])
             measure = Measure(server)
             units_before(measure)
+            approvals(measure)
             cases(measure, trees, units)
             marks(measure)
             unit_marks(measure, units)
@@ -328,6 +345,31 @@ def main():
             server.stop()
     print(f"RESULT {measure.count} answers, {measure.wrong} not as expected")
     return 1 if measure.wrong else 0
+
+
+def approvals(m):
+    """The approval that a workspace's file holds, as Flux brings it: the workspace waits, its source has the pin of this tree, and then
+    the file comes as it is. A tree without an approval has no case here. `cases` makes the objects anew."""
+    source = yaml.safe_load(read(f"{IAC}/source/source.yaml"))
+    source["spec"]["ref"]["commit"] = yaml.safe_load(read(f"{IAC}/site/site-values.yaml"))["data"]["plan_commit"]
+    for rel, (unit, namespace) in WORKSPACES.items():
+        waits, committed = workspace(rel), yaml.safe_load(read(f"{IAC}/{rel}"))
+        if waits == committed:
+            continue
+        name, pinned = committed["metadata"]["name"], {**source, "metadata": {**source["metadata"], "namespace": namespace}}
+        m.create(f"Flux makes {name} as it was before its approval", None, labelled(waits, unit), KUSTOMIZE)
+        m.create(f"Flux brings the source of {name} at the pin of this tree", None, labelled(pinned, unit), KUSTOMIZE)
+        # A new source takes a moment to reach the server's own cache, and this answer needs it.
+        other = {"metadata": {"annotations": committed["metadata"]["annotations"]}, "spec": {"approvePlan": "plan-main-" + "0" * 10}}
+        for _ in range(120):
+            answer = m.server.call("PATCH", path_of(waits) + "?dryRun=All", other, KUSTOMIZE, kind="application/merge-patch+json")
+            if answer[0] in (403, 422):
+                break
+            time.sleep(0.5)
+        m.expect(f"Flux brings {name} the approval of a plan at another pin", PINNED, answer)
+        m.apply(f"Flux brings {name} the approval that this tree holds", None, labelled(committed, unit), KUSTOMIZE)
+        for doc in (waits, pinned):
+            m.server.call("DELETE", path_of(doc))
 
 
 def cases(m, trees, units):
@@ -394,7 +436,7 @@ def cases(m, trees, units):
     result = found["ConfigMap", VM, "relay-agent-vm-image"]
     m.patch("a Job writes its result", None, result, {"data": {"result": "x"}},
             f"system:serviceaccount:{VM}:relay-agent-image-build")
-    terraform = yaml.safe_load(read("kubernetes/apps/relay-agent-iac/vm/terraform-pool.yaml"))
+    terraform = workspace("vm/terraform-pool.yaml")
     source = {**yaml.safe_load(read("kubernetes/apps/relay-agent-iac/source/source.yaml"))}
     source["metadata"] = {**source["metadata"], "namespace": VM}
     for title, ref in (("no pin, as before the first one", {"branch": "main", "commit": ""}), ("a branch alone", {"branch": "main"}),
@@ -535,7 +577,7 @@ def cases(m, trees, units):
     m.patch("Flux brings a moved pin and its approval in one step", APPROVAL, terraform, step(first + 1, committed=another), KUSTOMIZE)
     m.patch("Flux brings an approval at a pin that its source does not have", PINNED, terraform, {
         **step(first + 1), "spec": {"approvePlan": "plan-main-9876543210"}}, KUSTOMIZE)
-    early = yaml.safe_load(read("kubernetes/apps/relay-agent-iac/sdn/terraform-sdn.yaml"))
+    early = workspace("sdn/terraform-sdn.yaml")
     m.create("Flux applies a workspace before its source", None, labelled(early, "relay-agent-iac-sdn"), KUSTOMIZE)
     m.server.call("DELETE", path_of(early))
     m.patch("Flux brings a commit's approval", None, terraform, approval, KUSTOMIZE)
@@ -990,20 +1032,19 @@ def readers(m):
 
 def marked(name):
     """A workspace that had a mark before the rule came."""
-    doc = yaml.safe_load(read("kubernetes/apps/relay-agent-iac/vm/terraform-pool.yaml"))
+    doc = workspace("vm/terraform-pool.yaml")
     doc["metadata"].update(name=name, annotations={**doc["metadata"]["annotations"], MARKS[0]: "disabled"})
     return labelled(doc, "relay-agent-iac-vm")
 
 
 def marks(m):
     """A commit reaches a workspace: nothing on it tells Flux to leave it as it is. The emergency stop says so of two other objects."""
-    tree = "kubernetes/apps/relay-agent-iac"
-    for rel, unit in (("sdn/terraform-sdn.yaml", "sdn"), ("vm/terraform-template.yaml", "vm"), ("vm/terraform-pool.yaml", "vm")):
-        doc = labelled(yaml.safe_load(read(f"{tree}/{rel}")), f"relay-agent-iac-{unit}")
+    for rel, (unit, _) in WORKSPACES.items():
+        doc = labelled(workspace(rel), unit)
         name = doc["metadata"]["name"]
         doc["metadata"]["annotations"][MARKS[0]] = "disabled"
         m.create(f"Flux makes {name} with a mark", APPROVAL, doc, KUSTOMIZE)
-    pool = yaml.safe_load(read(f"{tree}/vm/terraform-pool.yaml"))
+    pool = workspace("vm/terraform-pool.yaml")
     for key, value in MARKED:
         for place in ("annotations", "labels"):
             for who, user in (("a person", OWNER), ("Flux", KUSTOMIZE), ("the controller", "system:serviceaccount:{}:tofu-controller".format(VMC))):
@@ -1019,7 +1060,7 @@ def marks(m):
     def stops(title, doc, change, part=""):
         m.expect(title, None, m.server.call("PATCH", path_of(doc) + part, change, *OPERATOR, kind="application/merge-patch+json"))
 
-    parts = [doc for doc in documents(tree) if doc["kind"] in ("HelmRelease", "OCIRepository")]
+    parts = [doc for doc in documents(IAC) if doc["kind"] in ("HelmRelease", "OCIRepository")]
     deployment = obj("Deployment", VMC, "tofu-controller", "apps/v1")
     for step, value, replicas in (("the stop", "disabled", 0), ("the way back", None, 1)):
         for doc in parts:
@@ -1124,7 +1165,7 @@ def without_label(m, docs):
     m.patch("a person takes the labels off a namespace", None, namespace, {"metadata": {"labels": {
         "app.kubernetes.io/part-of": None}}}, OWNER)
     time.sleep(3)  # the server's own cache of namespaces
-    terraform = yaml.safe_load(read("kubernetes/apps/relay-agent-iac/sdn/terraform-sdn.yaml"))
+    terraform = workspace("sdn/terraform-sdn.yaml")
     terraform["spec"]["approvePlan"] = "auto"
     m.create("then Flux brings a Terraform object with `auto` there", APPROVAL, labelled(terraform, "relay-agent-iac-sdn"),
              KUSTOMIZE)
