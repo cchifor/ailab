@@ -1,13 +1,15 @@
 """scripts/qnap-lun-thresholds.sh against a fake cluster and a fake NAS, through the real scripts/qnap-ssh.py --sudo.
 
 The claims resolve through a fake `kubectl` that serves PVCs and PVs from a JSON file and filters label selectors. The
-remote half runs under /bin/bash (what `qnap-ssh.py --sudo` hands it) with fake `sudo`, `zfs`, `getcfg`, `setcfg`, `ps`
-and `netstat` on PATH. The zvols live in a JSON file; qzfs.conf, qzpool.conf and uLinux.conf are real ini files under a
-temporary root, which the fake getcfg/setcfg read and write. A stub `paramiko` runs the command locally, with
+remote halves run under /bin/bash (what `qnap-ssh.py --sudo` hands them) with fake `sudo`, `zfs`, `getcfg`, `setcfg`,
+`ps` and `netstat` on PATH. The zvols live in a JSON file; qzfs.conf, qzpool.conf and uLinux.conf are real ini files
+under a temporary root, which the fake getcfg/setcfg read and write. A stub `paramiko` runs each command locally, with
 /etc/config/ moved under that root, and returns its real exit status, so every case also checks that qnap-ssh.py hands
 the remote exit code back as its own. Every write the fakes receive is logged, so "nothing written" is checked, not
-assumed.
+assumed. The fakes can fail a write, commit it and then fail, write a wrong value, or change the cluster or the NAS
+between the read and the writes.
 """
+import itertools
 import json
 import os
 import pathlib
@@ -107,6 +109,16 @@ def find(lines, section, field):
         if sec == section.lower() and '=' in s and s.split('=', 1)[0].strip().lower() == field.lower():
             return n
     return None
+def calls(name, prefix):
+    with open(os.path.join(ROOT, name), 'a') as f:
+        f.write(' '.join(sys.argv[1:]) + '\\n')
+    with open(os.path.join(ROOT, name)) as f:
+        return sum(1 for l in f if l.startswith(prefix))
+def swap_after(state, after_name, n):
+    # the second read (session 2, or the second resolution) sees the "after" state, when a test provides one
+    after = os.path.join(ROOT, after_name)
+    if n >= 2 and os.path.exists(after):
+        os.replace(after, state)
 '''
 
 PY_MOCKS = {
@@ -132,13 +144,16 @@ if n is None:
 lines[n] = pos[1] + ' = ' + pos[2]
 with open(kw['-f'], 'w') as f:
     f.write('\\n'.join(lines) + '\\n')
+if os.environ.get('MOCK_SETCFG_COMMIT_FAIL'):
+    sys.exit(1)
 ''',
     'zfs': INI + '''
 state = os.path.join(ROOT, 'zvols.json')
-vols = json.load(open(state))
 a = sys.argv[1:]
-with open(os.path.join(ROOT, 'zfs-calls'), 'a') as f:
-    f.write(' '.join(a) + '\\n')
+nlist = calls('zfs-calls', 'list ')
+if a[0] == 'list':
+    swap_after(state, 'zvols-after.json', nlist)
+vols = json.load(open(state))
 if a[0] == 'list':
     for name in sorted(vols):
         v = vols[name]
@@ -152,23 +167,23 @@ elif a[0] == 'get':
         print('yes' if v['qthresh'] and 100.0 * v['used'] / v['volsize'] >= v['qthresh'] else 'no')
 elif a[0] == 'set':
     log('zfs', *a)
-    if os.environ.get('MOCK_ZFS_SET_FAIL'):
+    k, val = a[1].split('=', 1)
+    if os.environ.get('MOCK_ZFS_SET_FAIL') or val in os.environ.get('MOCK_ZFS_FAIL_ON', '').split(','):
         sys.exit(1)
     if os.environ.get('MOCK_CANARY_AFTER'):
         open(os.path.join(ROOT, 'ps'), 'w').write(os.environ['MOCK_CANARY_AFTER'].replace('|', '\\n') + '\\n')
     if not os.environ.get('MOCK_ZFS_SET_NOOP'):
-        k, val = a[1].split('=', 1)
-        vols[a[2]][k] = int(val)
+        remap = dict(x.split(':') for x in os.environ.get('MOCK_ZFS_MAP', '').split(',') if x)
+        vols[a[2]][k] = int(remap.get(val, val))
         json.dump(vols, open(state, 'w'))
+    if os.environ.get('MOCK_ZFS_SET_COMMIT_FAIL'):
+        sys.exit(1)
 else:
     sys.exit(2)
 ''',
-    'kubectl': '''
-import json, os, sys
-ROOT = os.environ['MOCK_ROOT']
+    'kubectl': INI + '''
 a = sys.argv[1:]
-with open(os.path.join(ROOT, 'kubectl-calls'), 'a') as f:
-    f.write(' '.join(a) + '\\n')
+npv = calls('kubectl-calls', '--context admin@ai get pv ')
 if os.environ.get('MOCK_KUBECTL_FAIL'):
     sys.stderr.write('Unable to connect to the server: dial tcp 192.168.0.40:6443: i/o timeout\\n'); sys.exit(1)
 arg = lambda flag: a[a.index(flag) + 1] if flag in a else None
@@ -176,12 +191,15 @@ if arg('--context') != 'admin@ai':
     sys.stderr.write('error: context "%s" does not exist\\n' % arg('--context')); sys.exit(1)
 if a[-2:] != ['-o', 'json'] or 'get' not in a:
     sys.exit(2)
-state = json.load(open(os.path.join(ROOT, 'k8s.json')))
+state = os.path.join(ROOT, 'k8s.json')
 kind = arg('get')
 if kind == 'pv':
-    items = state['pvs']
+    swap_after(state, 'k8s-after.json', npv)
+k8s = json.load(open(state))
+if kind == 'pv':
+    items = k8s['pvs']
 elif kind == 'pvc':
-    items = [c for c in state['pvcs'] if c['metadata']['namespace'] == arg('-n')]
+    items = [c for c in k8s['pvcs'] if c['metadata']['namespace'] == arg('-n')]
     if arg('-l'):
         want = dict(kv.split('=', 1) for kv in arg('-l').split(','))
         items = [c for c in items if all(c['metadata'].get('labels', {}).get(k) == v for k, v in want.items())]
@@ -254,6 +272,7 @@ ULINUX = '[System]\nModel = TS-X74P\n\n[Misc]\nBuzzer Warning Enable = TRUE\nWak
 QZPOOL = '[Global]\nversion = 1\n\n[POOL_1]\npoolId = 1\nthreshold = 80\n\n[VDEV_1]\nthreshold = 99\n'
 WRITES_6 = ['zfs set qthresh=0 zpool1/zfs293', 'setcfg ZFS_293 threshold 0 -f qzfs.conf']
 WRITES_5 = ['zfs set qthresh=0 zpool1/zfs296', 'setcfg ZFS_296 threshold 0 -f qzfs.conf']
+ROLLED_BACK_6 = f'rolled back: {LUN6} reads qthresh 90%, qzfs.conf threshold 90, as before; rerun --apply'
 
 
 @unittest.skipUnless(os.name == 'posix' and shutil.which('bash') and os.path.exists('/bin/sh')
@@ -277,6 +296,8 @@ class QnapLunThresholdsTest(unittest.TestCase):
             shutil.copy(REPO / 'scripts' / name, repo / 'scripts' / name)
         (repo / '.env').write_text('QNAP_SSH_USER=u\nQNAP_ADMIN_PASSWORD=pw\n')
         self.script = repo / 'scripts' / 'qnap-lun-thresholds.sh'
+        self.work = self.tmp / 'work'   # the operator's current directory
+        self.work.mkdir()
         (self.tmp / 'py').mkdir()
         (self.tmp / 'py' / 'paramiko.py').write_text(FAKE_PARAMIKO)
         bin_ = self.tmp / 'bin'
@@ -289,9 +310,10 @@ class QnapLunThresholdsTest(unittest.TestCase):
             p.chmod(0o755)
         self.env = dict(os.environ, PATH=f'{bin_}{os.pathsep}{os.environ.get("PATH", "")}', MOCK_ROOT=str(self.root),
                         PYTHONPATH=str(self.tmp / 'py'), SETTLE='0')
-        for k in ('NEAR', 'KUBE_CONTEXT', 'MOCK_CANARY_AFTER', 'MOCK_ZFS_SET_NOOP', 'MOCK_ZFS_SET_FAIL',
-                  'MOCK_SETCFG_NOOP', 'MOCK_SETCFG_FAIL', 'MOCK_KUBECTL_FAIL'):
-            self.env.pop(k, None)
+        for k in list(self.env):
+            if k.startswith('MOCK_') and k != 'MOCK_ROOT' or k in ('NEAR', 'KUBE_CONTEXT', 'RECORD_FILE'):
+                del self.env[k]
+        self.runs = itertools.count()
 
     def write_state(self, vols, conf):
         (self.root / 'zvols.json').write_text(json.dumps(vols))
@@ -307,8 +329,10 @@ class QnapLunThresholdsTest(unittest.TestCase):
         self.script.write_text(text)
 
     def run_script(self, *args, **env):
+        # each run gets its own record file unless the test names one (an empty value means the default name)
+        env.setdefault('RECORD_FILE', str(self.tmp / f'run-{next(self.runs)}.record'))
         p = subprocess.run(['bash', str(self.script), *args], env=dict(self.env, **env), capture_output=True,
-                           text=True, timeout=60)
+                           text=True, timeout=60, cwd=self.work)
         return p.returncode, p.stdout + p.stderr
 
     def assertExit(self, want, *args, pattern=None, **env):
@@ -329,6 +353,9 @@ class QnapLunThresholdsTest(unittest.TestCase):
         text = (self.cfg / 'qzfs.conf').read_text()
         return re.search(rf'\[{section}\][^\[]*?threshold = (\d+)', text).group(1)
 
+    def records(self):
+        return sorted(self.tmp.rglob('*.record'))
+
     # the committed list
     def test_committed_list_holds_the_infra_pg_cluster_at_0_by_selector(self):
         text = self.script.read_text()
@@ -344,10 +371,13 @@ class QnapLunThresholdsTest(unittest.TestCase):
                       'qzfs.conf threshold 90, desired 0: DIFFERS', out)
         self.assertIn(f'LUN {LUN5} (databases/infra-pg-5, zpool1/zfs296, [ZFS_296]): alloc 40.0%', out)
         self.assertNotIn(f'LUN {LUND}', out)   # postgres-dumps carries no cnpg.io/cluster label
+        self.assertNotIn('PLAN', out)          # the machine lines stay internal
         self.assertEqual(self.writes(), [])
         calls = (self.root / 'zfs-calls').read_text().splitlines()
         self.assertEqual([c for c in calls if not c.startswith(('list ', 'get '))], [])
+        self.assertEqual(len([c for c in calls if c.startswith('list ')]), 1)   # one read session only
         self.assertNotIn('iSCSI canary', out)
+        self.assertEqual(self.records(), [])
 
     def test_claims_resolve_on_the_ailab_context_only(self):
         self.assertExit(0)
@@ -404,6 +434,131 @@ class QnapLunThresholdsTest(unittest.TestCase):
 
     def test_settle_watch_runs_after_a_write(self):
         self.assertExit(0, '--apply', pattern='watching the iSCSI canary for 1 s', SETTLE='1')
+
+    def test_a_prefix_zvol_and_section_are_never_touched(self):
+        # zfs29 / [ZFS_29] come before zfs293 / [ZFS_293] everywhere, and its LUN name is a prefix of infra-pg-6's
+        self.set_claims('databases infra-pg-6 0')
+        prefix = LUN6[:-3]
+        self.write_state(zvols(**{'zpool1/zfs29': dict(used=57933301312, volsize=VOLSIZE, qthresh=90, lun=prefix)}),
+                         qzfs([(29, 90, prefix)]) + QZFS)
+        out = self.assertExit(0, '--apply', pattern=f'LUN {LUN6} (databases/infra-pg-6, zpool1/zfs293, [ZFS_293])')
+        self.assertEqual(self.writes(), WRITES_6)
+        self.assertEqual((self.qthresh('zpool1/zfs29'), self.conf_threshold('ZFS_29')), (90, '90'))
+        self.assertEqual((self.qthresh(), self.conf_threshold()), (0, '0'))
+        self.assertNotIn('LUN ' + prefix + ' ', out)
+
+    # the record of the old values
+    def test_apply_writes_the_record_before_any_write_in_the_current_directory(self):
+        (self.root / 'ps').write_text('\n'.join(l for l in PS.splitlines() if 'iscsi-scstd' not in l) + '\n')
+        out = self.assertExit(5, '--apply', RECORD_FILE='')   # refused before any write, after the record
+        self.assertEqual(self.writes(), [])
+        [record] = self.records()
+        self.assertEqual(record.parent, self.work)
+        self.assertRegex(record.name, r'^qnap-lun-thresholds-\d{8}T\d{6}Z\.record$')
+        self.assertIn(f'record of the old values (keep it until the apply is checked): {record}', out)
+        lines = [l for l in record.read_text().splitlines() if not l.startswith('#')]
+        self.assertEqual(lines, [
+            f'{LUN5} databases/infra-pg-5 zpool1/zfs296 ZFS_296 old_qthresh=90 old_threshold=90 desired=0',
+            f'{LUN6} databases/infra-pg-6 zpool1/zfs293 ZFS_293 old_qthresh=90 old_threshold=90 desired=0'])
+        self.assertFalse(list(self.root.rglob('*.record')))   # never on the NAS
+
+    def test_record_file_is_never_overwritten(self):
+        path = self.tmp / 'old-values.record'
+        path.write_text('earlier\n')
+        self.assertExit(9, '--apply', pattern=f'cannot create the record file {path}', RECORD_FILE=str(path))
+        self.assertEqual(path.read_text(), 'earlier\n')
+        self.assertEqual(self.writes(), [])
+
+    # rollback: decided by reading both stores back
+    def test_zfs_set_that_fails_writes_nothing_more_and_reads_back_as_before(self):
+        self.set_claims('databases infra-pg-6 0')
+        self.assertExit(9, '--apply', pattern=ROLLED_BACK_6, MOCK_ZFS_SET_FAIL='1')
+        self.assertEqual(self.writes(), ['zfs set qthresh=0 zpool1/zfs293'])
+
+    def test_zfs_set_that_commits_then_fails_is_rolled_back(self):
+        self.set_claims('databases infra-pg-6 0')
+        out = self.assertExit(9, '--apply', pattern=ROLLED_BACK_6, MOCK_ZFS_SET_COMMIT_FAIL='1')
+        self.assertIn('(zfs set returned non-zero)', out)
+        self.assertEqual(self.writes(), ['zfs set qthresh=0 zpool1/zfs293', 'zfs set qthresh=90 zpool1/zfs293'])
+        self.assertEqual((self.qthresh(), self.conf_threshold()), (90, '90'))
+
+    def test_zfs_set_that_does_nothing_is_rolled_back(self):
+        self.set_claims('databases infra-pg-6 0')
+        self.assertExit(9, '--apply', pattern=ROLLED_BACK_6, MOCK_ZFS_SET_NOOP='1')
+        self.assertEqual(self.writes(), WRITES_6 + ['setcfg ZFS_293 threshold 90 -f qzfs.conf'])
+        self.assertEqual((self.qthresh(), self.conf_threshold()), (90, '90'))
+
+    def test_setcfg_that_does_nothing_is_rolled_back(self):
+        self.set_claims('databases infra-pg-6 0')
+        self.assertExit(9, '--apply', pattern=ROLLED_BACK_6, MOCK_SETCFG_NOOP='1')
+        self.assertEqual(self.writes(), WRITES_6 + ['zfs set qthresh=90 zpool1/zfs293'])
+        self.assertEqual((self.qthresh(), self.conf_threshold()), (90, '90'))
+
+    def test_setcfg_that_fails_is_rolled_back(self):
+        self.set_claims('databases infra-pg-6 0')
+        self.assertExit(9, '--apply', pattern=ROLLED_BACK_6, MOCK_SETCFG_FAIL='1')
+        self.assertEqual(self.writes(), WRITES_6 + ['zfs set qthresh=90 zpool1/zfs293'])
+
+    def test_setcfg_that_commits_then_fails_is_kept_because_both_read_back(self):
+        self.set_claims('databases infra-pg-6 0')
+        out = self.assertExit(0, '--apply', pattern='NOTE: setcfg returned non-zero, but both stores read back as 0',
+                              MOCK_SETCFG_COMMIT_FAIL='1')
+        self.assertIn('applied: every listed LUN reads back as desired', out)
+        self.assertEqual(self.writes(), WRITES_6)
+        self.assertEqual((self.qthresh(), self.conf_threshold()), (0, '0'))
+
+    def test_a_read_back_mismatch_is_rolled_back(self):
+        self.set_claims('databases infra-pg-6 0')
+        out = self.assertExit(9, '--apply', pattern=ROLLED_BACK_6, MOCK_ZFS_MAP='0:5')   # zfs stores 5, not 0
+        self.assertIn(f'read back {LUN6}: qthresh 5%, qzfs.conf threshold 0', out)
+        self.assertIn(f'FAIL: {LUN6} does not read back as 0', out)
+        self.assertEqual(self.writes(), WRITES_6 + ['zfs set qthresh=90 zpool1/zfs293',
+                                                    'setcfg ZFS_293 threshold 90 -f qzfs.conf'])
+        self.assertEqual((self.qthresh(), self.conf_threshold()), (90, '90'))
+
+    def test_a_rollback_that_fails_says_inconsistent_and_points_at_the_record(self):
+        self.set_claims('databases infra-pg-6 0')
+        record = self.tmp / 'r.record'
+        out = self.assertExit(9, '--apply', MOCK_SETCFG_FAIL='1', MOCK_ZFS_FAIL_ON='90', RECORD_FILE=str(record))
+        self.assertIn(f'INCONSISTENT: {LUN6} reads qthresh 0%, qzfs.conf threshold 90; its old values were 90 and 90 '
+                      '(see the record file); rerun --apply', out)
+        self.assertIn(f'record of the old values: {record}', out)
+        self.assertIn('old_qthresh=90 old_threshold=90 desired=0', record.read_text())
+
+    def test_a_failure_on_the_second_lun_leaves_the_first_applied(self):
+        vols = zvols()
+        vols['zpool1/zfs296']['qthresh'] = 0   # infra-pg-5 needs only setcfg; infra-pg-6 needs zfs set, which fails
+        self.write_state(vols, QZFS)
+        self.assertExit(9, '--apply', pattern=ROLLED_BACK_6, MOCK_ZFS_SET_FAIL='1')
+        self.assertEqual((self.qthresh('zpool1/zfs296'), self.conf_threshold('ZFS_296')), (0, '0'))
+        self.assertEqual((self.qthresh(), self.conf_threshold()), (90, '90'))
+
+    # stale mapping: anything that changed between the read and the writes stops the run before any write
+    def test_claims_that_resolve_differently_before_the_writes_stop_the_run(self):
+        state = cluster()
+        state['pvcs'][1]['spec']['volumeName'] = PV7
+        state['pvs'].append(pv(PV7, LUN7, 'infra-pg-6'))
+        (self.root / 'k8s-after.json').write_text(json.dumps(state))
+        self.assertExit(8, '--apply', pattern='STALE: the claims resolve differently than at the read; nothing written')
+        self.assertEqual(self.writes(), [])
+
+    def test_a_zvol_that_moved_before_the_writes_stops_the_run(self):
+        vols = zvols(**{'zpool1/zfs300': dict(used=1, volsize=VOLSIZE, qthresh=90, lun=LUN6)})
+        del vols['zpool1/zfs293']
+        (self.root / 'zvols-after.json').write_text(json.dumps(vols))
+        self.write_state(zvols(), QZFS + qzfs([(300, 90, LUN6)]))
+        out = self.assertExit(8, '--apply', pattern='nothing written: the NAS changed since the read; rerun')
+        self.assertIn(f'STALE: LUN {LUN6} (databases/infra-pg-6) is now zpool1/zfs300 ZFS_300, not zpool1/zfs293 ZFS_293',
+                      out)
+        self.assertEqual(self.writes(), [])
+
+    def test_a_value_that_changed_before_the_writes_stops_the_run(self):
+        vols = zvols()
+        vols['zpool1/zfs293']['qthresh'] = 80
+        (self.root / 'zvols-after.json').write_text(json.dumps(vols))
+        self.assertExit(8, '--apply', pattern=f'STALE: LUN {LUN6} now reads qthresh 80%, qzfs.conf threshold 90 '
+                                              '(the read said 90, 90)')
+        self.assertEqual(self.writes(), [])
 
     # claims: followed to the current PV and LUN at run time
     def test_a_claim_rebound_to_a_new_pv_follows_the_new_lun(self):
@@ -470,6 +625,22 @@ class QnapLunThresholdsTest(unittest.TestCase):
                 self.assertExit(4, '--apply', pattern=f'UNRESOLVED: databases/infra-pg-6: {why}')
                 self.assertEqual(self.writes(), WRITES_5)
 
+    def test_names_from_kubectl_that_are_not_dns_1123_stop_the_run(self):
+        cases = {
+            "PVC name that is not DNS-1123: 'infra-pg-6;touch x'": lambda s: s['pvcs'][1]['metadata'].update(
+                name='infra-pg-6;touch x'),
+            "PV name that is not DNS-1123: 'PVC-Upper'": lambda s: s['pvcs'][1]['spec'].update(volumeName='PVC-Upper'),
+            "PV name that is not DNS-1123: 'pv with space'": lambda s: s['pvs'].append(pv('pv with space', LUN7, 'x')),
+        }
+        for why, change in cases.items():
+            with self.subTest(why=why):
+                state = cluster()
+                change(state)
+                self.write_cluster(state)
+                self.assertExit(2, '--apply', pattern=f'FAIL: kubectl returned a {why}; nothing done')
+                self.assertFalse((self.root / 'zfs-calls').exists())   # the NAS is never contacted
+                self.assertEqual(self.writes(), [])
+
     def test_kubectl_failure_exits_7_before_the_nas_is_contacted(self):
         self.assertExit(7, '--apply', pattern='FAIL: kubectl get pv: Unable to connect', MOCK_KUBECTL_FAIL='1')
         self.assertFalse((self.root / 'zfs-calls').exists())
@@ -489,6 +660,7 @@ class QnapLunThresholdsTest(unittest.TestCase):
         self.write_state(vols, QZFS)
         self.assertExit(4, '--apply', pattern=f'LUN {LUN6} (databases/infra-pg-6): 0 zvols carry that name')
         self.assertEqual(self.writes(), [])
+        self.assertEqual(self.records(), [])
 
     def test_two_zvols_with_the_name_exit_4(self):
         vols = zvols(**{'zpool1/zfs300': dict(used=1, volsize=VOLSIZE, qthresh=90, lun=LUN6)})
@@ -513,10 +685,11 @@ class QnapLunThresholdsTest(unittest.TestCase):
         self.assertEqual(self.writes(), [])
         self.assertExit(0)  # a dry run needs no canary
 
-    def test_target_restart_during_apply_exits_3(self):
+    def test_target_restart_during_apply_exits_3_and_stops_there(self):
         restarted = PS.replace('5901 admin', '7901 admin').replace(' 5702 ', ' 7702 ')
         out = self.assertExit(3, '--apply', pattern='check etcd now', MOCK_CANARY_AFTER=restarted.replace('\n', '|'))
         self.assertIn('identical: NO', out)
+        self.assertEqual(self.writes(), WRITES_5)   # infra-pg-6 is not touched after the change
 
     def test_target_restart_wins_over_a_failed_read_back(self):
         restarted = PS.replace('5901 admin', '7901 admin')
@@ -526,26 +699,6 @@ class QnapLunThresholdsTest(unittest.TestCase):
     def test_the_initiator_daemon_is_not_mistaken_for_the_target(self):
         changed = PS.replace('14224 admin', '24224 admin')
         self.assertExit(0, '--apply', MOCK_CANARY_AFTER=changed.replace('\n', '|'))
-
-    # writes that fail or do not stick
-    def test_zfs_set_that_does_not_stick_exits_9(self):
-        self.assertExit(9, '--apply', pattern='did not read back as 0; rerun --apply', MOCK_ZFS_SET_NOOP='1')
-
-    def test_setcfg_that_does_not_stick_exits_9(self):
-        self.assertExit(9, '--apply', pattern='did not read back as 0', MOCK_SETCFG_NOOP='1')
-
-    def test_failed_zfs_set_exits_9_before_the_conf_write(self):
-        self.set_claims('databases infra-pg-6 0')
-        self.assertExit(9, '--apply', pattern='FAIL: zfs set qthresh=0 zpool1/zfs293', MOCK_ZFS_SET_FAIL='1')
-        self.assertEqual(self.writes(), ['zfs set qthresh=0 zpool1/zfs293'])
-
-    def test_failed_setcfg_rolls_the_zfs_property_back(self):
-        self.set_claims('databases infra-pg-6 0')
-        out = self.assertExit(9, '--apply', pattern='rolled back: ' + LUN6 + ' is as before (qthresh 90%, qzfs.conf '
-                              'threshold 90); rerun --apply', MOCK_SETCFG_FAIL='1')
-        self.assertEqual(self.writes(), WRITES_6 + ['zfs set qthresh=90 zpool1/zfs293'])
-        self.assertEqual((self.qthresh(), self.conf_threshold()), (90, '90'))
-        self.assertIn('identical: yes', out)   # the exit guard still compares the canary
 
     # the buzzer: checked, never written
     def test_buzzer_drift_is_reported_with_6_and_never_written(self):

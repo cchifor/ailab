@@ -823,11 +823,12 @@ bash scripts/qnap-archive-share.sh   # idempotent; SHARE (ailab-* only), SIZE, S
 - **Layout.** `/share/ailab-archive/evidence/<name>-<yyyymmdd>/`, one directory per evidence set, each with its own
   `SHA256SUMS`.
 
-## 15. Alarm buzzer: the night beeps are one warning (2026-12-28)
+## 15. Alarm buzzer and the infra-pg-6 LUN threshold warning (2026-12-28)
 
-The owner asked for silent warnings and audible errors after several beeps a night. On the NAS, the sound was its own
-buzzer, for a single warning: the allocation threshold of one thin LUN. What else was checked, and what was not, is
-under "Evidence" below.
+The owner asked for silent warnings and audible errors after several beeps a night. On those nights the NAS event log
+holds one warning, repeated: infra-pg-6's LUN has reached its 90% allocation threshold. That warning's handler sounds
+the buzzer (below). No beep has been matched to a timestamp, and a UPS and the workstation were not checked: see
+"Evidence" below.
 
 **What drives the buzzer.** `hal_daemon` handles the kernel event `HIT_iSCSI_LUN_THRESHOLD`. It writes the warning
 `[LUN <name>] LUN has reached the threshold (90%)`, calls `SE_Set_Sound_Alert(0, 0x14)` and sets the status LED. This
@@ -864,8 +865,8 @@ event again; the shortest gap between two events in the log is 4 s.
   (02:00 EET).
 - **`nc.log`.** It shows every message of the window, these included, as `not match any policy`: Notification Center
   sent nothing on.
-- **What that shows.** The NAS's own sound on those nights was its buzzer, for this warning. Nobody has yet matched a
-  beep heard at night to a timestamp.
+- **What that shows.** On those nights the NAS logged this warning and no other, and the code path below sounds the
+  buzzer for it. Nobody has yet matched a beep heard at night to a timestamp.
 - **Phone.** ntfy received `NtfyUpstreamBudgetHigh` (firing and flapping 12-26 21:23Z to 05:29Z, and again on 12-27
   and 12-28) and `GatusEndpointDown` (12-28 05:25Z). The phone had no working push until 2026-12-28 15:32Z, when the
   ntfy app's registration was fixed. So those messages made no phone sound on those nights; from now on they can (open
@@ -900,10 +901,25 @@ the selector `cnpg.io/cluster=infra-pg` in namespace `databases`.
 - **Dry run (no flag).** It checks the two buzzer keys (report only) and lists every zvol at or within 10 points of
   its threshold. For each resolved LUN, it prints the current `qthresh` and `qzfs.conf` threshold against the desired
   value.
-- **`--apply`.** It writes only the LUNs that differ, then reads them back. If the second write fails, it sets the
-  first back.
+- **`--apply`.** It writes only the LUNs that differ. It runs in two SSH sessions; the first only reads.
 
 Run it with the control plane watched: the CP disks are on this NAS.
+
+**How `--apply` writes, and how to recover.**
+
+1. Before any write, it writes each LUN's old `qthresh` and old `qzfs.conf` threshold to a record file on the machine
+   it runs on, and prints the path. That file is `RECORD_FILE`, by default `qnap-lun-thresholds-<UTC>.record` in the
+   directory you run it from. It is never written on the NAS and never overwritten.
+2. Right before the writes, it resolves the claims again and reads every zvol, its section and both values again. If
+   anything changed since the read, it writes nothing and exits 8.
+3. For each LUN it decides by reading both stores back, never by a command's exit code. Unless both hold the desired
+   value, it restores both to the old values and reads them back again. Then it stops with `rolled back` or
+   `INCONSISTENT` (exit 9).
+4. A LUN that already reads back as desired is left as it is, so a failure on the second LUN leaves the first one
+   applied. Both are consistent.
+5. If the run is killed between two writes, nothing restores. To go forward, rerun the dry run and then `--apply`,
+   which writes only the store that differs. To go back, the record file holds each LUN's old values and the two
+   commands that put them back.
 
 ```bash
 bash scripts/qnap-lun-thresholds.sh            # dry run
@@ -951,5 +967,6 @@ is in no rule.
 | **QNAP-native notification** | Cluster side is built and verified (§7). In Notification Center, `NTFY SMS Rule` exists (§15) but matched none of the 64 messages of 2026-12-26 to 12-28 (`nc.log`: `not match any policy`), the Storage LUN warnings included. Why is not known. Checking the rule is a UI step, because QuTS hero exposes no CLI and no usable API for it. |
 | **`/mnt/ext` at 93%** | 29 MB free on the 417 MB QTS app partition (`/dev/md13`). All QNAP system files — nothing safe to prune by hand. Firmware updates and app installs write here, so it is a known wedge point. Not exposed over SNMP; check by hand. |
 | **Thin-LUN reclaim** | See §6. Needs a privileged `fstrim` DaemonSet; deliberately not built without an operator decision on the PSA/hostPath trade-off. |
-| **Night beeps (§15)** | The infra-pg-6 LUN's threshold warning sounds the buzzer most nights. The only buzzer switch covers errors and warnings together, so it stays on. The owner chose threshold 0 for that LUN (2026-12-28). The script holds it for the infra-pg cluster's claims, so infra-pg-5's LUN goes to 0 too. `bash scripts/qnap-lun-thresholds.sh --apply` makes the change; the operator runs it with the control plane watched. Until then, the dry run shows both LUNs as `DIFFERS`. Rerun the dry run after a NAS boot or a CNPG re-clone. |
+| **`scripts/qnap-ssh.py` trusts any host key** | It uses paramiko's `AutoAddPolicy`, so it does not pin the NAS's SSH host key. The admin password it sends for `--sudo` would go to whatever answers at the NAS's address. This is older than §15's script, which uses it. Not changed here. |
+| **Night beeps (§15)** | The infra-pg-6 LUN's threshold warning is logged most nights, and its handler sounds the buzzer. The only buzzer switch covers errors and warnings together, so it stays on. The owner chose threshold 0 for that LUN (2026-12-28). The script holds it for the infra-pg cluster's claims, so infra-pg-5's LUN goes to 0 too. `bash scripts/qnap-lun-thresholds.sh --apply` makes the change; the operator runs it with the control plane watched. Until then, the dry run shows both LUNs as `DIFFERS`. Rerun the dry run after a NAS boot or a CNPG re-clone. |
 | **Night phone alerts (from 2026-12-28 15:32Z)** | The phone's push works again since 15:32Z. The named warning `NtfyUpstreamBudgetHigh`, which fired and flapped on the nights of 12-26 and 12-27, can now sound at night. The options are `active_time_intervals: [daytime]` for it, or a templated `priority` for warnings. Monitoring is frozen until the owner's phone test. |
