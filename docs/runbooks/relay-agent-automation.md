@@ -394,8 +394,9 @@ Nobody looks a plan up in the cluster and nobody types its id.
 6. When the plan waits no more, the same workflow opens the pull request
    `relay-agent/clear-<workspace>`, which empties the approval. Merge it the same day: an approval
    that stays would also approve a later plan of the same commit, such as a drift plan (six hours at
-   the earliest). While an approval stands, `plan_commit` is not moved, a pull request that was open to
-   move it is closed, and the offline check refuses any change to that workspace.
+   the earliest). Then read in the cluster that the clearing has arrived: step 6 of
+   [Approving a plan](relay-agent-applier.md#approving-a-plan) has the two commands. While an approval stands, `plan_commit` is not
+   moved, a pull request that was open to move it is closed, and the offline check refuses any change to that workspace.
 
 A plan is **not** offered, and an open approval pull request is closed, when any of this fails: the
 report is older than 30 minutes; the plan was made from another commit or another spec than the

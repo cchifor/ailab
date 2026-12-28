@@ -21,8 +21,10 @@
 #              the bootstrap's two for ten minutes at most, and good for its login in OpenBao only.
 #   stores     no ClusterSecretStore names one of these namespaces, reads OpenBao, or logs in as Flux or External Secrets.
 #   units      no Flux unit forges the label below, and nobody else defines a unit with one of our names. Ours read the
-#              verified source, and nothing in a unit's own file rewrites what that source says.
-#   source     the verified source has the one address, branch and check that are reviewed here, and the one key.
+#              verified source, and nothing in a unit's own file rewrites what that source says. No mark on one of ours tells
+#              Flux to leave it as it is.
+#   source     the verified source has the one address, branch and check that are reviewed here, and the one key. No such
+#              mark is on either of the two objects.
 #
 # HOW A UNIT IS KNOWN. kustomize-controller writes the labels kustomize.toolkit.fluxcd.io/name and /namespace on every
 # object just before it applies it, whatever the manifest says (kustomization_controller.go, v1.8.5, SetOwnerLabels). Only
@@ -512,6 +514,11 @@ spec:
 # have no field with which its own file could rewrite an object of that source: `patches` alone could approve a plan. What is
 # left to such a file is to start or stop its unit and to choose between our own trees. The unit that brings the verified
 # source, the first applier and its proof still read `flux-system`, each its own tree and no other.
+#
+# A COMMIT REACHES EVERY UNIT OF OURS. Flux leaves an object as it is while it has `kustomize.toolkit.fluxcd.io/reconcile: disabled`
+# or `kustomize.toolkit.fluxcd.io/ssa: Ignore`, as a label or as an annotation. So neither key is admitted on one of ours, whatever
+# its value and whoever brings it. Who takes one away is admitted. The same rule is on the verified source below, and on the
+# three workspaces (../relay-agent-iac/approval-admission.yaml).
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -567,6 +574,10 @@ spec:
       expression: >-
         object.spec.all(k, k in ['interval', 'retryInterval', 'timeout', 'dependsOn', 'sourceRef', 'path', 'prune', 'wait',
           'suspend', 'healthChecks'] || (k == 'force' && object.spec[k] == false))
+    - name: marked
+      expression: >-
+        ['kustomize.toolkit.fluxcd.io/reconcile', 'kustomize.toolkit.fluxcd.io/ssa'].exists(k, k in variables.labels ||
+          (has(object.metadata.annotations) && k in object.metadata.annotations))
   validations:
     - expression: "!variables.forged"
       message: "The labels kustomize.toolkit.fluxcd.io/name and /namespace are written by kustomize-controller alone."
@@ -576,6 +587,8 @@ spec:
       message: "The units of the Relay agent applier read GitRepository relay-agent-verified, and only their own trees in it."
     - expression: "!variables.ours || variables.same || variables.plain"
       message: "No field here that rewrites what the verified source says: no patch, no substitution, no other identity, no force."
+    - expression: "!variables.ours || !variables.marked"
+      message: "A commit has to reach this unit: neither kustomize.toolkit.fluxcd.io/reconcile nor /ssa on it, as a label or as an annotation."
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -637,6 +650,12 @@ spec:
         request.kind.kind != 'Secret' || (has(object.data) && object.data.size() == 1 && 'forge.asc' in object.data &&
         object.data['forge.asc'] == variables.key)
       message: "Not the key of the forge that kubernetes/apps/relay-agent-source/forge.asc had when the guards were applied."
+    # Neither object may tell Flux to leave it as it is: the rule `units`, above.
+    - expression: >-
+        !['kustomize.toolkit.fluxcd.io/reconcile', 'kustomize.toolkit.fluxcd.io/ssa'].exists(k,
+        (has(object.metadata.labels) && k in object.metadata.labels) ||
+        (has(object.metadata.annotations) && k in object.metadata.annotations))
+      message: "A commit has to reach this object: neither kustomize.toolkit.fluxcd.io/reconcile nor /ssa on it, as a label or as an annotation."
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

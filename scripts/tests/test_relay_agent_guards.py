@@ -147,6 +147,26 @@ class Guards(unittest.TestCase):
         for name in self.words(self.variable("units", "ours")) - {"flux-system"}:
             self.assertNotIn("force", yaml.safe_load(read(f"{CLUSTER}{name}.yaml"))["spec"], name)
 
+    def test_no_mark_keeps_a_commit_from_a_unit_or_from_the_source(self):
+        """With one of the two keys on an object in the cluster Flux leaves it as it is, and says Ready. What the API server answers:
+        relay_agent_guards_measure.py."""
+        import relay_agent_guards_measure as measure
+        listed = "['{}', '{}'].exists(k, ".format(*measure.MARKS)
+        noted = "(has(object.metadata.annotations) && k in object.metadata.annotations)"
+        rules = {name: [" ".join(v["expression"].split()) for v in self.policies[name]["validations"]] for name in ("units", "source")}
+        self.assertIn("!variables.ours || !variables.marked", rules["units"])
+        self.assertEqual(" ".join(self.variable("units", "marked").split()), f"{listed}k in variables.labels || {noted})")
+        self.assertEqual(self.variable("units", "labels"), "has(object.metadata.labels) ? object.metadata.labels : {}")
+        self.assertIn(f"!{listed}(has(object.metadata.labels) && k in object.metadata.labels) || {noted})", rules["source"])
+        # What is committed is admitted, and says `suspend` itself: a stop by hand ends when Flux applies the file again.
+        ours = self.words(self.variable("units", "ours")) - {"flux-system"}
+        committed = [yaml.safe_load(read(f"{CLUSTER}{name}.yaml")) for name in sorted(ours)] + [yaml.safe_load(read(f"{SOURCE_TREE}/source.yaml"))]
+        self.assertEqual(len(committed), 11)
+        for doc in committed:
+            metadata = doc["metadata"]
+            self.assertFalse({*metadata.get("labels", {}), *metadata.get("annotations", {})} & set(measure.MARKS), metadata["name"])
+            self.assertIn(doc["spec"].get("suspend"), (True, False), metadata["name"])
+
     def test_the_known_workloads_are_the_manifests_own(self):
         self.assertEqual(guards.text(read), read(guards.GUARDS), "run `python3 scripts/relay_agent_site.py render`")
         names, known = guards.table(read)
@@ -425,7 +445,8 @@ class Source(unittest.TestCase):
                          {"name": VERIFIED["name"], "namespace": "flux-system"})
         self.assertEqual(self.object["spec"], {
             "interval": "1m", "timeout": "60s", "url": parent["url"], "ref": {"branch": "main"},
-            "verify": {"mode": "HEAD", "secretRef": {"name": "relay-agent-forge-key"}}})
+            "verify": {"mode": "HEAD", "secretRef": {"name": "relay-agent-forge-key"}},
+            "suspend": False})  # said in the file, or Flux would not write it back over a stop by hand
         modules = yaml.safe_load(read("kubernetes/apps/relay-agent-iac/source/source.yaml"))["spec"]
         self.assertEqual(modules["url"], parent["url"])
 

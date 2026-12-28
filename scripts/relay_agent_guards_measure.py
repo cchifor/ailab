@@ -11,7 +11,8 @@ It starts the two on 127.0.0.1 in a temporary directory, with nothing else of a 
   * the life of Flux and External Secrets, whose accounts the guards trust: an upgrade, an eviction, a restart, a repair;
   * each thing the guards are there for: refused, and by the guard that is named;
   * the same for the rule over the first applier's Terraform object (kubernetes/apps/tofu-controller/approval.yaml);
-  * the emergency stop of the applier and its way back (docs/runbooks/relay-agent-applier.md), as the operator: admitted.
+  * the emergency stop of the applier and its way back (docs/runbooks/relay-agent-applier.md), as the operator: admitted;
+  * a guard that refuses too much, and the commit that repairs it: admitted.
 
 The definitions of the two Flux kinds are the cluster's own (clusters/ai/flux-system/gotk-components.yaml), so what the server
 adds by default is seen by the guards here as there. The server is authorised to allow everything, so a refusal is the guards' alone. It proves nothing about RBAC. Take the
@@ -58,6 +59,8 @@ LOGINS = "relay-agent-bootstrap"  # a namespace, and the audience of its two acc
 APPROVAL, PINNED = "relay-agent-iac-approval", "relay-agent-iac-approval-pin"
 #: With one of these on an object in the cluster Flux leaves it as it is (`disabled`, `Ignore`), and says Ready.
 MARKS = ("kustomize.toolkit.fluxcd.io/reconcile", "kustomize.toolkit.fluxcd.io/ssa")
+MARKED = ((MARKS[0], "disabled"), (MARKS[0], "Disabled"), (MARKS[1], "Ignore"), (MARKS[1], "Merge"))
+LOOK = {"metadata": {"annotations": {"reconcile.fluxcd.io/requestedAt": "2026-01-01T00:00:00Z"}}}
 ACCOUNTS, IDENTITIES, READERS = ("relay-agent-guard-" + name for name in ("accounts", "identities", "readers"))
 #: The first applier (docs/runbooks/tofu-controller.md): the namespace of its proof, and the rule over the object there.
 FIRST, DECIDES = "tofu-controller-proof", "tofu-controller-proof-approval"
@@ -308,10 +311,13 @@ def main():
         server = Server(binaries, pathlib.Path(work))
         try:
             live = [doc for deployment, _, _ in trusted() for doc in (deployment, replica_set(deployment, deployment["metadata"]["name"] + "-old"))]
-            prepare(server, docs, units, [old, STORE_BEFORE, marked("relay-agent-before"), *live])
+            prepare(server, docs, units, [old, STORE_BEFORE, marked("relay-agent-before"), *marked_units(), *live])
             measure = Measure(server)
+            units_before(measure)
             cases(measure, trees, units)
             marks(measure)
+            unit_marks(measure, units)
+            repaired(measure, units)
             roll_out(measure, old)
             without_label(measure, docs)
             accounts(measure)
@@ -620,6 +626,7 @@ def cases(m, trees, units):
             m.patch(f"{who} gives the verified source {title}", SOURCE, trusted, {"spec": change}, user)
     m.patch("a person asks the source to look again", None, trusted, {"metadata": {"annotations": {"a": "b"}}}, OWNER)
     m.patch("a person stops the source", None, trusted, {"spec": {"suspend": True}}, OWNER)
+    goes_on(m, "Flux writes `suspend: false` back", trusted, "relay-agent-source")
     other_key = {"data": {"forge.asc": base64.b64encode(b"another key").decode()}}
     for who, user in (("an unsigned commit", KUSTOMIZE), ("a person", OWNER)):
         m.patch(f"{who} replaces the forge's key", SOURCE, key, other_key, user)
@@ -997,13 +1004,12 @@ def marks(m):
         doc["metadata"]["annotations"][MARKS[0]] = "disabled"
         m.create(f"Flux makes {name} with a mark", APPROVAL, doc, KUSTOMIZE)
     pool = yaml.safe_load(read(f"{tree}/vm/terraform-pool.yaml"))
-    for key, value in ((MARKS[0], "disabled"), (MARKS[0], "Disabled"), (MARKS[1], "Ignore"), (MARKS[1], "Merge")):
+    for key, value in MARKED:
         for place in ("annotations", "labels"):
             for who, user in (("a person", OWNER), ("Flux", KUSTOMIZE), ("the controller", "system:serviceaccount:{}:tofu-controller".format(VMC))):
                 m.patch(f"{who} sets {key.split('/')[1]}={value} on a workspace, in its {place}", APPROVAL, pool,
                         {"metadata": {place: {key: value}}}, user)
-    m.patch("a person asks a workspace for a look at once", None, pool, {"metadata": {"annotations": {
-        "reconcile.fluxcd.io/requestedAt": "2026-01-01T00:00:00Z"}}}, OWNER)
+    m.patch("a person asks a workspace for a look at once", None, pool, LOOK, OWNER)
     before = marked("relay-agent-before")
     m.patch("the controller writes to a workspace that had a mark before", APPROVAL, before, {"metadata": {"finalizers": ["a.b/c"]}},
             "system:serviceaccount:{}:tofu-controller".format(VMC))
@@ -1019,6 +1025,83 @@ def marks(m):
         for doc in parts:
             stops(f"{step}: {doc['kind']} {doc['metadata']['namespace']}/{doc['metadata']['name']}", doc, {"metadata": {"annotations": {MARKS[0]: value}}})
         stops(f"{step}: {replicas} replicas", deployment, {"spec": {"replicas": replicas}}, "/scale")
+
+
+def marked_units():
+    """A unit of ours and the verified source, each with a mark from before the rule came."""
+    unit = labelled(yaml.safe_load(read("kubernetes/apps/clusters/ai/relay-agent-pairing.yaml")), "flux-system")
+    unit["metadata"]["annotations"] = {MARKS[0]: "disabled"}
+    source = labelled(source_objects()[0], "relay-agent-source")
+    source["metadata"]["labels"][MARKS[1]] = "Ignore"
+    return unit, source
+
+
+def goes_on(m, title, doc, unit):
+    """A person stops it as a manager whose fields Flux does not take away, and Flux applies the file, which says `suspend` itself."""
+    status, body = m.server.call("PATCH", path_of(doc) + "?fieldManager=a-person", {"spec": {"suspend": True}}, OWNER, kind="application/merge-patch+json")
+    if status < 300:
+        status, body = m.server.call("PATCH", path_of(doc) + "?force=true&fieldManager=kustomize-controller",
+                                     labelled({**doc, "spec": {**doc["spec"], "suspend": False}}, unit), KUSTOMIZE, kind="application/apply-patch+yaml")
+    if status < 300 and body.get("spec", {}).get("suspend"):
+        status, body = 500, {"message": "it is still suspended"}
+    m.expect(title, None, (status, body))
+
+
+def units_before(m):
+    """The mark goes first, and whoever takes it away is admitted. The two are deleted then: `cases` makes them as committed."""
+    for doc, guard, place, key in zip(marked_units(), (UNITS, SOURCE), ("annotations", "labels"), MARKS):
+        what = f"{doc['kind']} {doc['metadata']['name']}, which had a mark before"
+        m.patch(f"a person asks {what}, for a look at once", guard, doc, LOOK, OWNER)
+        m.patch(f"a person takes the mark off {what}", None, doc, {"metadata": {place: {key: None}}}, OWNER)
+        m.server.call("DELETE", path_of(doc))
+
+
+def unit_marks(m, units):
+    """A commit reaches each unit of ours, and the two objects of the verified source. A person may suspend a unit as before."""
+    for unit in (*units, *(yaml.safe_load(read(f"kubernetes/apps/clusters/ai/{name}.yaml")) for name in ("tofu-controller", "tofu-controller-proof"))):
+        doc = labelled(unit, "flux-system")
+        doc["metadata"].setdefault("annotations", {})[MARKS[0]] = "disabled"
+        m.apply(f"Flux brings the unit {doc['metadata']['name']} with a mark", UNITS, doc, KUSTOMIZE)
+    sdn = next(unit for unit in units if unit["metadata"]["name"] == "relay-agent-iac-sdn")
+    source, key = source_objects()
+    for doc, guard, what in ((sdn, UNITS, "a unit"), (source, SOURCE, "the verified source")):
+        for mark, value in MARKED:
+            for place in ("annotations", "labels"):
+                for who, user in (("a person", OWNER), ("Flux", KUSTOMIZE)):
+                    m.patch(f"{who} sets {mark.split('/')[1]}={value} on {what}, in its {place}", guard, doc, {"metadata": {place: {mark: value}}}, user)
+        m.patch(f"a person asks {what} for a look at once", None, doc, LOOK, OWNER)
+    for who, user, place, (mark, value) in (("a person", OWNER, "annotations", MARKED[0]), ("Flux", KUSTOMIZE, "labels", MARKED[2])):
+        m.patch(f"{who} sets {mark.split('/')[1]}={value} on the Secret of the forge's key, in its {place}", SOURCE, key, {"metadata": {place: {mark: value}}}, user)
+    mark = {"metadata": {"annotations": dict(MARKED[:1])}}
+    m.patch("a person suspends a unit and sets a mark in one step", UNITS, sdn, {**mark, "spec": {"suspend": True}}, OWNER)
+    m.patch("a person suspends that unit", None, sdn, {"spec": {"suspend": True}}, OWNER)
+    m.patch("a person sets a mark on it while it is suspended", UNITS, sdn, mark, OWNER)
+    goes_on(m, "Flux writes `suspend: false` back on it", sdn, "flux-system")
+    m.patch("a person sets a mark on a unit of somebody else", None, obj("Kustomization", "elsewhere", "x", sdn["apiVersion"]), mark, OWNER)
+
+
+def repaired(m, units):
+    """A commit repairs a guard that refuses every write on our units, the unit of the guards with them: no policy judges a policy,
+    and what the controller says of a unit is written into its `status`, which no guard here matches."""
+    policy, = [doc for doc in every(guards.GUARDS) if doc["kind"] == "ValidatingAdmissionPolicy" and doc["metadata"]["name"] == UNITS]
+    wrong = {**policy, "spec": {**policy["spec"], "validations": [{"expression": "!variables.ours", "message": "too much"}]}}
+    unit = next(unit for unit in units if unit["metadata"]["name"] == "relay-agent-guards")
+
+    def until(refused):  # a changed policy takes a moment to reach the server's own cache
+        for _ in range(120):
+            answer = m.server.call("PATCH", path_of(unit) + "?dryRun=All", LOOK, OWNER, kind="application/merge-patch+json")
+            if (answer[0] in (403, 422)) == refused:
+                break
+            time.sleep(0.5)
+
+    m.apply("a commit brings a guard that refuses too much", None, labelled(wrong, "relay-agent-guards"), KUSTOMIZE)
+    until(True)
+    m.patch("then a person asks the unit of the guards for a look at once", UNITS, unit, LOOK, OWNER)
+    m.expect("Flux writes the status of that unit all the same", None, m.server.call(
+        "PATCH", path_of(unit) + "/status", {"status": {"lastAttemptedRevision": "main@sha1:" + PIN}}, KUSTOMIZE, kind="application/merge-patch+json"))
+    m.apply("Flux brings the guard of the next commit", None, labelled(policy, "relay-agent-guards"), KUSTOMIZE)
+    until(False)
+    m.patch("then a person asks that unit again", None, unit, LOOK, OWNER)
 
 
 def without_label(m, docs):
