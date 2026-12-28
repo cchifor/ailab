@@ -12,6 +12,7 @@ kind: Kustomization
 resources:
   - networkpolicies.yaml
   - preflight-job.yaml
+  - move-job.yaml
 configMapGenerator:
   - name: specpulse-move-script
     namespace: specpulse-hosted
