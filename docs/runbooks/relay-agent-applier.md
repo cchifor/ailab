@@ -87,7 +87,9 @@ A second file, `estate.yaml` beside it, has the rules for live parts of the esta
 - **A commit reaches all of these**: on a unit of ours, on `tofu-controller` and `tofu-controller-proof`, on the source and on the Secret
   with its key, neither `kustomize.toolkit.fluxcd.io/reconcile` nor `kustomize.toolkit.fluxcd.io/ssa` is admitted, as a label or as
   an annotation, whatever the value and whoever brings it, because Flux leaves an object with such a mark as it is. An object that
-  has a mark from before takes no other write until a person takes the mark off, not even the last one of its own removal.
+  has a mark from before takes no other change of its metadata or its spec until a person takes the mark off. Its controller still
+  writes its `status`, so a source with a mark goes on fetching. A unit or the source with a mark can be deleted, but the removal does
+  not end before that, because the controller cannot take the finalizer off.
 - **A unit is known by a label** that kustomize-controller writes over whatever the manifest says. The one field that could
   forge it, `spec.commonMetadata` of a Flux Kustomization, is refused in the whole cluster, and so is a second unit with
   one of our names.
