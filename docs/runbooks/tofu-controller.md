@@ -77,7 +77,8 @@ curl -sSI -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
 
 ```bash
 $K -n tofu-controller-proof get terraform noop-proof -o json | jq '.status |
-  {pending: .plan.pending, applied: .plan.lastApplied, revision: .lastAppliedRevision, outputs: .availableOutputs}'
+  {ready: [.conditions[]? | select(.type == "Ready") | .reason],
+   pending: .plan.pending, applied: .plan.lastApplied, revision: .lastAppliedRevision, outputs: .availableOutputs}'
 $K -n tofu-controller-proof get configmap tfplan-default-noop-proof -o jsonpath='{.data.tfplan}'
 $K -n tofu-controller-proof get secret tfstate-default-noop-proof -o jsonpath='{.data.tfstate}' | base64 -d | gunzip \
   | jq '{serial, encrypted: has("encrypted_data"), readable: has("outputs")}'
@@ -85,6 +86,7 @@ $K -n tofu-controller-proof get secret tfstate-default-noop-proof -o jsonpath='{
 
 - `pending` must be `plan-main-` and the first ten characters of the pin. `applied`, `revision` and `outputs` must be
   `null`: that is what says that nothing was applied.
+- `ready` must be `["TerraformPlannedWithChanges"]`. Read it once more directly before the merge of step 5.
 - The plan must be exactly the output `proof` and "without changing any real infrastructure".
 - **The state Secret exists already, and that is right.** OpenTofu's Kubernetes backend writes an empty state when `init`
   opens a new workspace, before any plan. Expect `serial` 1, `encrypted` `true`, `readable` `false`. A higher serial means
@@ -135,14 +137,19 @@ of step 4 and a passphrase that is lost may be made anew. From there on `no` is 
 well, and a vault that loses the document before the apply would leave the proof without a passphrase.
 
 **If the vault loses the document between step 3 and the merge of this step,** do not approve. `main` still says `MAY_GENERATE=yes` then,
-so the next run of the Job, at most a day later, makes a new passphrase, and External Secrets brings it within the hour. The empty state
-of step 4 is still encrypted with the old one, so the next plan says "decryption failed". This once the state may go, and only while the
-commands of step 4 say `applied` `null` and `serial` 1: the operator deletes the Secrets `tfstate-default-noop-proof` and
-`tfplan-default-noop-proof`, the next plan makes them anew, and step 4 begins again. This case has not been tried.
+so the next run of the Job, at most a day later, makes a new passphrase, and External Secrets brings it within the hour. That is for a
+document of which no version is left, as after a wipe. One that was only deleted is not lost: the Job refuses it, the Secret in the
+cluster keeps the passphrase, and `bao kv undelete -mount=af -versions=<n> tofu-controller/state-encryption` brings it back. The state
+stays then. With a new passphrase the empty state of step 4 is still encrypted with the old one, so the next plan says "decryption
+failed". This once the state may go, and only while the commands of step 4 say `applied` `null` and `serial` 1: the operator deletes the
+Secrets `tfstate-default-noop-proof` and `tfplan-default-noop-proof`, the next plan makes them anew, and step 4 begins again. This case
+has not been tried.
 
-**From that merge on this does not hold any more, also while the apply has not gone through yet.** `MAY_GENERATE=no` stands, so the Job
-makes nothing new: it refuses, and it says that the old passphrase has to be restored. Restore it as the row "decryption failed" below
-says (the Secret in the cluster still has it), and leave the state alone.
+**From that merge on the Job makes nothing new, also while the apply has not gone through yet:** it refuses, and it says that the old
+passphrase has to be restored. Restore it as the row "decryption failed" below says, and leave the state alone. One case is different:
+the Job runs well and the plan still says "decryption failed". Then a new passphrase was made before the merge, and the Secret has that
+one. Only while `applied` is `null` and `serial` is 1: close the approval first (step 7), then the two Secrets may go as above, and
+step 4 begins again.
 
 **That change brings these two values and nothing else, and nothing else changes while the approval stands:** not the pin, and no other
 field of the object's spec, `path`, `destroy`, `vars` or `runnerPodTemplate` for example. The id of a plan is known from the pin alone,
@@ -185,7 +192,7 @@ while the pin is the same. The way back of such a change is a new change that le
 | Timeout fetching the artifact | The `allow-tofu-controller-artifacts` policy in `flux-system` |
 | No runner pod, Secret not found | External Secrets has not delivered the passphrase: check the provision Job, then the ExternalSecret |
 | GitRepository not Ready | The pin is unset, or not a commit of `main` |
-| "decryption failed" | The passphrase changed. Restore the old value (`openbao-recovery.md`). Never delete the state to get past it; the one exception ends with the merge of step 5 (see there) |
+| "decryption failed" | The passphrase changed. Restore the old value (`openbao-recovery.md`). Never delete the state to get past it; the one exception is in step 5 |
 
 ## Stop it
 
