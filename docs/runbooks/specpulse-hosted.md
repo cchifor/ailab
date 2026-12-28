@@ -4151,9 +4151,10 @@ COPY_OK /copies/20261228T231502Z
 ```
 
 So a copy also needs, at 23:15 UTC: OpenBao up and unsealed, and the site's pod on a node. If either is missing the run
-fails and the older copies stay. **The registry may have 64 MiB at most** (`LIMIT` in `copy.py`): `sops` needs about
-nine times the file's size in memory, and the pod has 1Gi. A larger registry ends the run with a line that says so.
-Raise `LIMIT`, the container's memory limit and the size of the volume `work` together, in one pull request.
+fails and the older copies stay. **The registry may have 32 MiB at most** (`LIMIT` in `copy.py`): `sops` needs many
+times the file's size in memory, and the pod has 1Gi. The program bounds it with `GOMEMLIMIT`; at 32 MiB the measured
+peak was about half of the pod's memory. A larger registry ends the run with a line that says so.
+Measure `sops` again before raising `LIMIT`, and change it together with its `GOMEMLIMIT`, the container's memory limit and the size of the volume `work`, in one pull request.
 
 **A roll of the site at 23:15 UTC** can wait for the copy: while the Job's pod has `control` mounted, the volume stays
 on that node. A copy takes seconds, and the Job is ended after 15 minutes at the latest.

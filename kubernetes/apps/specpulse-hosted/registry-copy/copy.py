@@ -38,10 +38,13 @@ LOGIN_TOKEN = os.environ.get("LOGIN_TOKEN", "/var/run/secrets/openbao/token")
 ROLE = "sp-identity-dump-encrypt"  # the identity dump's role: it may encrypt with the key and nothing else
 SEALED = "identity.db.sops"
 KEEP = 7
-# The copy is in memory once, and sops takes about nine times the registry's size while it encrypts (557 MB for 60 MiB,
-# measured with the pinned sops). So a registry beyond this ends the run, instead of the pod's memory ending it. Raise
-# it together with the memory limit and the volume `work` (cronjob.yaml).
-LIMIT = 64 * 2**20
+# The copy is in memory once, and sops takes many times the registry's size while it encrypts. Measured with the pinned
+# sops and no bound on it: up to 929 MiB for 64 MiB (killed in 3 runs of 6 at 60 MiB inside the pod's 1Gi), up to 571 MiB
+# for 32 MiB. With the bound below, 32 MiB took at most 459 MiB (the whole container 508 MiB) in 12 runs. So a registry
+# beyond LIMIT ends the run, instead of the pod's memory ending it. Measure again before raising it, the memory limit
+# or the bound (cronjob.yaml).
+LIMIT = 32 * 2**20
+SOPS_MEMORY = "400MiB"  # GOMEMLIMIT of sops, a Go program: it collects garbage harder as it nears this. No hard limit.
 TRIES = 20
 PAUSE = float(os.environ.get("PAUSE", "3"))
 SEEN = os.path.join(COPIES, ".registry-data")
@@ -188,7 +191,8 @@ def login():
 def seal(plain, sealed, key, escrow, token):
     """`plain`, encrypted, to `sealed`. This Job cannot open it again, so only the outside is checked: encrypted data,
     and exactly two wrapped keys, OpenBao's and the owner's."""
-    env = {**os.environ, "VAULT_TOKEN": token, "VAULT_CACERT": os.environ.get("BAO_CACERT", "")}  # Vault's names
+    env = {**os.environ, "VAULT_TOKEN": token, "VAULT_CACERT": os.environ.get("BAO_CACERT", ""),  # Vault's names
+           "GOMEMLIMIT": SOPS_MEMORY}
     with open(plain, "rb") as source, open(sealed, "wb") as out:
         # cwd: sops looks for a .sops.yaml upwards from there, and / has none.
         run = subprocess.run([f"{TOOLS}/sops", "encrypt", "--hc-vault-transit", key, "--age", escrow, "--input-type",

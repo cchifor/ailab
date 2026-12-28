@@ -9,6 +9,7 @@ import http.server
 import json
 import os
 import re
+import resource
 import secrets
 import shutil
 import sqlite3
@@ -437,6 +438,10 @@ def main():
     restored, manifest = restore(newest(), owner)
     check(manifest["plaintext"]["bytes"] == size and restored is not None, "the large copy does not restore")
     passed(f"a registry of {size >> 20} MiB: copied inside the Job's memory limit, and restored")
+    # For whoever changes the limits: the largest program of the run (sops, at the large registry) and the container.
+    with contextlib.suppress(OSError), open("/sys/fs/cgroup/memory.peak", encoding="ascii") as file:
+        print(f"    peak MiB: largest process {resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss >> 10}, "
+              f"the test's container {int(file.read()) >> 20}", flush=True)
     with open(SITE, "ab") as file:
         file.truncate(int(os.environ["LIMIT"]) + 4096)
     code, out = copy()

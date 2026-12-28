@@ -149,8 +149,12 @@ class Contract(unittest.TestCase):
     def test_the_program_s_limit_fits_the_memory_the_scratch_volume_and_the_claim(self):
         made = program()
         self.assertLessEqual(made.LIMIT, size(self.volumes["work"]["emptyDir"]["sizeLimit"]))
-        # sops takes about nine times the registry's size (measured), and the copy itself is in memory once.
-        self.assertLessEqual(10 * made.LIMIT + 64 * MI, size(self.box["resources"]["limits"]["memory"]))
+        # Measured: sops with no bound took up to 18 times a registry of 32 MiB, and the copy itself is in memory once.
+        memory = size(self.box["resources"]["limits"]["memory"])
+        self.assertEqual(made.LIMIT, 32 * MI)
+        self.assertLessEqual(20 * made.LIMIT + 64 * MI, memory)
+        # The bound that sops gets leaves room in the pod for the copy and for this program.
+        self.assertLessEqual(size(made.SOPS_MEMORY.removesuffix("B")) + made.LIMIT + 64 * MI, memory)
         # Every kept copy and the one being written, each a third larger than the registry.
         self.assertLessEqual((made.KEEP + 1) * made.LIMIT * 1.4, size(self.claim["spec"]["resources"]["requests"]["storage"]))
         self.assertEqual(made.KEEP, 7)
@@ -370,6 +374,7 @@ class Program(unittest.TestCase):
         [ "$1 $2 $4" = "encrypt --hc-vault-transit --age" ] || exit 64
         printf '%s\\n' "$*" > "$ROOT/sops.args"
         printf '%s' "${VAULT_TOKEN:-}" > "$ROOT/sops.token"
+        printf '%s' "${GOMEMLIMIT:-}" > "$ROOT/sops.memory"
         [ -z "$SOPS_WAITS" ] || { : > "$ROOT/sops.waits"; exec sleep 60; }
         [ -z "$SOPS_FAILS" ] || { head -c 100 > /dev/null; exit 3; }
         printf '{\\n\\t"data": "ENC[AES256_GCM,data:%s,type:str]",\\n\\t"sops": {\\n' "$(base64 -w0)"
@@ -532,6 +537,7 @@ class Program(unittest.TestCase):
         self.assertEqual((self.root / "bao.args").read_text(encoding="utf-8"),
                          f"write -field=token auth/kubernetes/login role=sp-identity-dump-encrypt jwt=@{self.root}/jwt\n")
         self.assertEqual((self.root / "sops.token").read_text(encoding="utf-8"), "t0ken-synthetic")
+        self.assertEqual((self.root / "sops.memory").read_text(encoding="utf-8"), "400MiB")
         self.assertEqual((self.root / "sops.args").read_text(encoding="utf-8"),
                          "encrypt --hc-vault-transit https://openbao.invalid:8200/v1/transit/keys/sp-identity-dump "
                          "--age age1owner --input-type binary --output-type json --filename-override registry\n")

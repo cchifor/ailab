@@ -57,8 +57,8 @@ spec:
   storageClassName: nfs-csi
   resources:
     requests:
-      # 7 copies and the one being written, each at most 1.4 times the program's limit for the registry (64 MiB, and
-      # sops's JSON is about a third larger): 0.7 GiB. The registry is expected to be a few MiB. CHECK against the
+      # 7 copies and the one being written, each at most 1.4 times the program's limit for the registry (32 MiB, and
+      # sops's JSON is about a third larger): 0.35 GiB. The registry is expected to be a few MiB. CHECK against the
       # first real copy. One-way, never lower.
       storage: 1Gi
 ---
@@ -206,10 +206,10 @@ spec:
                 - { name: HOME, value: /work }
               resources:
                 requests: { cpu: 50m, memory: 128Mi }
-                # The copy in `work` counts here, and sops takes about nine times the registry's size while it encrypts
-                # (557 MB for 60 MiB, measured). For a registry at the program's limit of 64 MiB that is about 0.7 GiB:
-                # scripts/tests/test-specpulse-registry-copy.sh runs that case inside this limit. Raise it together
-                # with LIMIT in copy.py and the size of `work`.
+                # The copy in `work` counts here, and sops takes many times the registry's size while it encrypts. copy.py
+                # bounds sops (GOMEMLIMIT) and the registry (LIMIT, 32 MiB): at that size the whole container peaked at
+                # 508 MiB in 12 measured runs. scripts/tests/test-specpulse-registry-copy.sh runs a case near the limit
+                # inside this one. Measure again before raising LIMIT, and raise it together with this and `work`.
                 limits: { memory: 1Gi }
               securityContext:
                 allowPrivilegeEscalation: false
