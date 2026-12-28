@@ -626,7 +626,7 @@ def cases(m, trees, units):
             m.patch(f"{who} gives the verified source {title}", SOURCE, trusted, {"spec": change}, user)
     m.patch("a person asks the source to look again", None, trusted, {"metadata": {"annotations": {"a": "b"}}}, OWNER)
     m.patch("a person stops the source", None, trusted, {"spec": {"suspend": True}}, OWNER)
-    goes_on(m, "Flux writes `suspend: false` back", trusted, "relay-agent-source")
+    goes_on(m, "Flux writes back what the source's file says about `suspend`", trusted, "relay-agent-source")
     other_key = {"data": {"forge.asc": base64.b64encode(b"another key").decode()}}
     for who, user in (("an unsigned commit", KUSTOMIZE), ("a person", OWNER)):
         m.patch(f"{who} replaces the forge's key", SOURCE, key, other_key, user)
@@ -1028,11 +1028,13 @@ def marks(m):
 
 
 def marked_units():
-    """A unit of ours and the verified source, each with a mark from before the rule came."""
+    """A unit of ours and the verified source, each with a mark from before the rule came, and with the finalizer of its controller."""
     unit = labelled(yaml.safe_load(read("kubernetes/apps/clusters/ai/relay-agent-pairing.yaml")), "flux-system")
     unit["metadata"]["annotations"] = {MARKS[0]: "disabled"}
     source = labelled(source_objects()[0], "relay-agent-source")
     source["metadata"]["labels"][MARKS[1]] = "Ignore"
+    for doc in (unit, source):
+        doc["metadata"]["finalizers"] = ["finalizers.fluxcd.io"]
     return unit, source
 
 
@@ -1044,17 +1046,26 @@ def goes_on(m, title, doc, unit):
         status, body = m.server.call("PATCH", path_of(doc) + "?force=true&fieldManager=kustomize-controller", labelled(doc, unit), KUSTOMIZE,
                                      kind="application/apply-patch+yaml")
     if status < 300 and body.get("spec", {}).get("suspend", False) != doc["spec"].get("suspend", False):
-        status, body = 500, {"message": "it is still suspended, and the file does not say so"}
+        status, body = 500, {"message": "its `suspend` is not what the file says"}
     m.expect(title, None, (status, body))
 
 
 def units_before(m):
-    """The mark goes first, and whoever takes it away is admitted. The two are deleted then: `cases` makes them as committed."""
-    for doc, guard, place, key in zip(marked_units(), (UNITS, SOURCE), ("annotations", "labels"), MARKS):
+    """The mark goes first, and whoever takes it away is admitted. Until then no other write is, so a removal does not end either: the
+    controller cannot take its finalizer off. At the end both are gone, and `cases` makes them as committed."""
+    let_go = {"metadata": {"finalizers": None}}
+    for doc, guard, place, key, controller in zip(marked_units(), (UNITS, SOURCE), ("annotations", "labels"), MARKS,
+                                                  (KUSTOMIZE, FLUX + "source-controller")):
         what = f"{doc['kind']} {doc['metadata']['name']}, which had a mark before"
         m.patch(f"a person asks {what}, for a look at once", guard, doc, LOOK, OWNER)
+        m.expect(f"a person deletes {what}", None, m.server.call("DELETE", path_of(doc), user=OWNER))
+        m.expect(f"its controller lets go of {what}, while it has the mark", guard, m.server.call(
+            "PATCH", path_of(doc) + "?dryRun=All", let_go, controller, kind="application/merge-patch+json"))
         m.patch(f"a person takes the mark off {what}", None, doc, {"metadata": {place: {key: None}}}, OWNER)
-        m.server.call("DELETE", path_of(doc))
+        answer = m.server.call("PATCH", path_of(doc), let_go, controller, kind="application/merge-patch+json")
+        if answer[0] < 300 and m.server.call("GET", path_of(doc))[0] != 404:
+            answer = 500, {"message": "it is still there"}
+        m.expect(f"then its controller lets go of {what}, and it is gone", None, answer)
 
 
 def unit_marks(m, units):
@@ -1077,7 +1088,7 @@ def unit_marks(m, units):
     m.patch("a person suspends a unit and sets a mark in one step", UNITS, sdn, {**mark, "spec": {"suspend": True}}, OWNER)
     m.patch("a person suspends that unit", None, sdn, {"spec": {"suspend": True}}, OWNER)
     m.patch("a person sets a mark on it while it is suspended", UNITS, sdn, mark, OWNER)
-    goes_on(m, "Flux writes `suspend: false` back on it", sdn, "flux-system")
+    goes_on(m, "Flux writes back what that unit's file says about `suspend`", sdn, "flux-system")
     m.patch("a person sets a mark on a unit of somebody else", None, obj("Kustomization", "elsewhere", "x", sdn["apiVersion"]), mark, OWNER)
 
 
@@ -1092,8 +1103,11 @@ def repaired(m, units):
         for _ in range(120):
             answer = m.server.call("PATCH", path_of(unit) + "?dryRun=All", LOOK, OWNER, kind="application/merge-patch+json")
             if (answer[0] in (403, 422)) == refused:
-                break
+                return
             time.sleep(0.5)
+        print(f"FAIL a minute after {UNITS} was changed the API server still {'admits' if refused else 'refuses'} a write on "
+              f"{unit['metadata']['name']} (HTTP {answer[0]}): nothing more is asked", flush=True)
+        raise SystemExit(1)
 
     m.apply("a commit brings a guard that refuses too much", None, labelled(wrong, "relay-agent-guards"), KUSTOMIZE)
     until(True)
