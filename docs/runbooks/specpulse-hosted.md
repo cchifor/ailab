@@ -4212,10 +4212,10 @@ of the registry, a name or a message of SQLite's.
 | `OpenBao gave no token (the login ended with <n>)` | OpenBao is down or sealed, or the role `sp-identity-dump-encrypt` or its binding is gone: `openbao/sp-identity-dump-provision-job.yaml`. |
 | `sops ended with <n>` | OpenBao refused the encryption or went away, or the volume is full (`df` above). |
 | `what sops wrote is not a sops file for OpenBao and the owner` | The file was not wrapped for exactly the two keys. Nothing was published. Compare `TRANSIT_KEY` and `ESCROW` in `cronjob.yaml` with the identity dump's. |
-| `no consistent copy of the registry in 20 attempts (the last: <name>)` | For a minute or more the registry could not be read as one state. `SQLITE_BUSY`: a writer held it the whole time. `the registry changed during the copy`: the site wrote each time. Run one by hand; if it repeats, look at the site. |
+| `no consistent copy of the registry in 20 attempts (the last: <name>)` | For a minute or more the registry could not be read as one state. `SQLITE_BUSY`: a writer held it the whole time. `the registry changed during the copy`: the site wrote each time. `SQLITE_FULL`: the copy does not fit the memory volume `work` (128 MiB), so the registry with its log is far beyond the limit above. Run one by hand; if it repeats, look at the site. |
 | `the copy does not pass SQLite's integrity check`, or `SQLite cannot read the copy (<name>)` | **The registry on `control` is damaged**, or was read while torn. Run one by hand. If it repeats, the newest good copy is the way back: do not wait, 7 nights later it is gone. |
 | `the registry cannot be read (<name>)` | `/control/identity.db` is not there or not readable for the site's user. |
-| `the registry has <n> bytes, more than the <limit>` | See the limit above. |
+| `the registry has <n> bytes, more than the <limit>` | See the limit above. It is checked on the main file before the copy, and again on the copy, which holds the pages of the log too. |
 | `this registry holds no customer, and earlier copies do` | Next section. |
 | `a copy of this very second is there already` | Two runs in one second. Run it again. |
 | `<name> at line <n>` | An error the program does not know, named without its message. The number is the line of `copy.py`. |

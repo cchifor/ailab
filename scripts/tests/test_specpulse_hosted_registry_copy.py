@@ -602,6 +602,21 @@ class Program(unittest.TestCase):
         self.assertEqual(self.names(), [])
         self.assertFalse((self.root / "bao.args").exists())
 
+    def test_a_registry_that_outgrew_the_limit_through_its_log_is_refused_after_the_copy(self):
+        limit = program().LIMIT
+        with contextlib.closing(sqlite3.connect(self.source, isolation_level=None)) as site:
+            site.execute("PRAGMA wal_autocheckpoint=0")
+            site.execute("CREATE TABLE filler(x)")
+            site.execute("INSERT INTO filler VALUES (zeroblob(?))", (limit + 4 * MI,))
+            self.assertLess(self.source.stat().st_size, limit)  # the check before the copy lets it pass
+            code, out = self.run_copy()
+        self.assertNotEqual(code, 0)
+        self.assertRegex(out.rstrip().splitlines()[-1], rf"\AFATAL: the registry has [0-9]+ bytes, more than the {limit} "
+                         r"that this Job's memory is sized for: nothing published, nothing removed\Z")
+        self.assertNotIn("    registry: ", out)
+        self.assertEqual(self.names(), [])
+        self.assertFalse((self.root / "bao.args").exists())
+
     def test_a_registry_that_changes_while_it_is_read_at_rest_is_read_again(self):
         """The check of the file at rest, on its own: a state that differs after the copy is not accepted."""
         made = program()

@@ -50,6 +50,10 @@ class Fatal(Exception):
     pass
 
 
+def too_large(size):
+    return Fatal(f"the registry has {size} bytes, more than the {LIMIT} that this Job's memory is sized for")
+
+
 PUBLISHED = []  # the copy of this run, once its directory has its final name
 
 
@@ -230,10 +234,12 @@ def run():
         except OSError as error:
             raise Fatal(f"the registry cannot be read ({type(error).__name__})") from None
         if size > LIMIT:
-            raise Fatal(f"the registry has {size} bytes, more than the {LIMIT} that this Job's memory is sized for")
+            raise too_large(size)
         how = snapshot(plain)
-        tables = examine(plain)
         size = os.path.getsize(plain)
+        if size > LIMIT:  # the copy holds the pages of the log too, which the main file's size does not count
+            raise too_large(size)
+        tables = examine(plain)
         say(f"    registry: {size} bytes, {len(tables)} tables, {sum(tables.values())} rows, read {how}")
         # A site that starts on a new, empty volume makes an EMPTY registry. Copied every night, it would push out
         # every copy that holds customers, each time as a success. So once a copy held a customer, a run that finds
