@@ -76,7 +76,9 @@ networks of the cluster's links. Nobody copies them:
 2. the signer CronJob publishes them in the read-only report;
 3. `.gitea/workflows/relay-agent-plan-review.yaml` opens the pull request `relay-agent/host-facts`,
    which writes `kubernetes/infra/relay-agent-identity/host-facts.yaml` and everything generated from
-   it, and shows the certificate's fingerprint, which the bootstrap printed too.
+   it, and shows the certificate's fingerprint, which the bootstrap printed too. On 2026-12-28 the
+   fingerprint of the committed file and the one on the terminal of the bootstrap were the same:
+   `691fe3a68fdddfa608223c7e881691c8d076e121914a94e1b7d73c2408048469`.
 
 The same file records the host release the image is built from. The automation proposes it when the
 host with the build seed has applied it and its commit pins the relay release `main` pins. It proposes a
