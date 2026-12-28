@@ -12,7 +12,8 @@ failure before the rename publishes and removes nothing, so a broken run never r
 that the kernel ends for memory, or that is killed, prints no such line.
 
 NOTHING OF THE REGISTRY IS PRINTED OR WRITTEN IN THE CLEAR: a log line and the manifest hold times, sizes, checksums and
-numbers of rows by table name. No message of SQLite's is printed, only the name of its error.
+numbers of rows by table name. No message of SQLite's is printed, only the name of its error. What sops and bao write
+to their error stream is discarded unread: a failure of theirs is named by this program, with the exit status.
 """
 import contextlib
 import errno
@@ -176,7 +177,8 @@ def login():
     """A token of OpenBao's that lasts 30 minutes and may only encrypt. It is in this process and in sops's environment,
     and nowhere else: not in an argument, not in a file, not in the log."""
     run = subprocess.run([f"{TOOLS}/bao", "write", "-field=token", "auth/kubernetes/login", f"role={ROLE}",
-                          f"jwt=@{LOGIN_TOKEN}"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True, cwd="/")
+                          f"jwt=@{LOGIN_TOKEN}"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, text=True, cwd="/")
     token = run.stdout.strip()
     if run.returncode or not token:
         raise Fatal(f"OpenBao gave no token (the login ended with {run.returncode})")
@@ -191,9 +193,9 @@ def seal(plain, sealed, key, escrow, token):
         # cwd: sops looks for a .sops.yaml upwards from there, and / has none.
         run = subprocess.run([f"{TOOLS}/sops", "encrypt", "--hc-vault-transit", key, "--age", escrow, "--input-type",
                               "binary", "--output-type", "json", "--filename-override", "registry"],
-                             stdin=source, stdout=out, env=env, cwd="/")
+                             stdin=source, stdout=out, stderr=subprocess.DEVNULL, env=env, cwd="/")
     if run.returncode:
-        # What sops printed is not read. A volume that is full, or cannot be written, takes no more bytes from this
+        # sops's own words are not read. A volume that is full, or cannot be written, takes no more bytes from this
         # program either, and then that is the failure that is named.
         with open(sealed, "ab") as out:
             out.write(bytes(65536))

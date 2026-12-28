@@ -366,6 +366,7 @@ class Program(unittest.TestCase):
 
     # "Encrypts" with base64, which the test can undo, and writes the two wrappings as sops does.
     SOPS = """
+        echo DIAGNOSTIC-synthetic-sops >&2
         [ "$1 $2 $4" = "encrypt --hc-vault-transit --age" ] || exit 64
         printf '%s\\n' "$*" > "$ROOT/sops.args"
         printf '%s' "${VAULT_TOKEN:-}" > "$ROOT/sops.token"
@@ -375,10 +376,12 @@ class Program(unittest.TestCase):
         printf '\\t\\t"hc_vault": [{"key_name": "%s", "enc": "v"}],\\n' "${OTHER_KEY:-${3##*/}}"
         printf '\\t\\t"age": [{"recipient": "%s", "enc": "a"}]%s\\n\\t}\\n}\\n' "${OTHER_OWNER:-$5}" "$EXTRA_KEY" """
     BAO = """
+        echo DIAGNOSTIC-synthetic-bao >&2
         printf '%s\\n' "$*" >> "$ROOT/bao.args"
         [ -z "$SEALED" ] || exit 2
         echo t0ken-synthetic"""
-    MARKS = ("synthetic.invalid", "Synthetic Customer", "subject-synthetic", "t0ken-synthetic")
+    # The last is what the stand-ins write to their error stream, on every run: no log may hold it.
+    MARKS = ("synthetic.invalid", "Synthetic Customer", "subject-synthetic", "t0ken-synthetic", "DIAGNOSTIC-synthetic")
 
     def setUp(self):
         self.assertIsNotNone(shutil.which("bash"), "bash is needed for the stand-ins")
@@ -601,6 +604,7 @@ class Program(unittest.TestCase):
         self.assertEqual(running.returncode, 1, out)
         self.assertEqual(out.rstrip().splitlines()[-1], "FATAL: ended from outside by SIGTERM (the Job's deadline, or a "
                                                         "drain): nothing published, nothing removed")
+        self.assertNotIn("DIAGNOSTIC-synthetic", out)
         self.assertEqual(self.names(), before)
         self.assertEqual(list((self.root / "work").iterdir()), [])
 
