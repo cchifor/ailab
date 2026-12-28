@@ -14,9 +14,11 @@
 # plan in the report, up to about twenty minutes after that plan was made (scripts/relay_agent_plan_review.py, `decide`).
 # Who approves a VM plan right after the pin moved looks at the SDN first.
 #
-# SHIPPED SUSPENDED, and switched on by a reviewed change after the base, with every condition of ADR 0052 recorded as met
-# (docs/runbooks/relay-agent-applier.md). Once it runs, a plan is made with the T-sdn token. AN SDN APPLY RELOADS
-# NETWORKING ON EVERY PROXMOX HOST; it needs the approval commit, the ten-minute notice and every host's SDN guard.
+# SHIPPED SUSPENDED, and switched on by a reviewed change after the base, which recorded the conditions of ADR 0052
+# (docs/runbooks/relay-agent-applier.md). The last part of condition 7, which an approval needs and a plan does not, came after
+# it: the rule against the two marks of Flux (relay-agent-iac/approval-admission.yaml). Once this unit runs, a plan is made with
+# the T-sdn token. AN SDN APPLY RELOADS NETWORKING ON EVERY PROXMOX HOST; it needs the approval commit, the ten-minute notice
+# and every host's SDN guard.
 #
 # TEARDOWN: `path` becomes ./kubernetes/apps/relay-agent-iac/teardown/sdn, after the VM unit's two stages.
 apiVersion: kustomize.toolkit.fluxcd.io/v1

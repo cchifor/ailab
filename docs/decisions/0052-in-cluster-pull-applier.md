@@ -244,8 +244,9 @@ This change installs none. Each of these is a condition for one. Conditions 6, 7
    does not ask what else changes while an approval stands: that is a rule for the reviewer (runbook, step 5).
    **Before the first approval in a workspace with a real resource,** its rule must also refuse the two marks that tell Flux to
    leave an object as it is, `kustomize.toolkit.fluxcd.io/reconcile: disabled` and `kustomize.toolkit.fluxcd.io/ssa: Ignore`, so
-   that no mark on it holds a clearing back. That is not there yet on 2026-12-28: a request of its own brings it before any
-   approval. The proof has no real resource: its runbook reads on the object that the commit has arrived (steps 6 and 7).
+   that no mark on it holds a clearing back. The rule of the Relay agent's three workspaces refuses them
+   (`kubernetes/apps/relay-agent-iac/approval-admission.yaml`). The proof has no real resource: its runbook reads on the object
+   that the commit has arrived (steps 6 and 7).
    `scripts/relay_agent_guards_measure.py` asks a real API server, and step 4 of the runbook asks the cluster. The first reason
    was an agent identity with `cluster-admin`, which is gone (ADR 0025). The rule stays needed: without it one `kubectl patch`
    approves a plan.

@@ -165,7 +165,7 @@ a row below still says **Open** (`scripts/tests/test_relay_agent_automation_inde
 | 4 | The provider archive has a reviewed path into the runner | The committed `.terraform.lock.hcl` of each module names the archive by hash, `upgradeOnInit: false` keeps `tofu init` to it, and the runner reaches four exact names and nothing else on the internet. Met: the lock files of all three modules are committed, and a test refuses a pin without them |
 | 5 | The passphrases are recoverable before the first apply | Met on 2026-12-28, by the owner's act: `state_encryption.may_generate` of `site.yaml` is false ([below](#the-state-passphrases)). The snapshot and the escrow behind it are in `docs/runbooks/owner-escrow.md`, "History" |
 | 6 | An approval, an unsuspend and a pin need the owner | Met on 2026-12-28, by act 32 of [the automation](relay-agent-automation.md#human-acts): `policy.json` has the paths of this work, and both reviewers report the digest of the live `policy.json`, read at 14:02Z |
-| 7 | Only Flux writes what decides an apply, and never `auto` | Met by `relay-agent-guard-objects` (who: `approvePlan`, `suspend`, the source, the pin and every other field of a Terraform object or a GitRepository) and by `relay-agent-iac-approval` and `relay-agent-iac-approval-pin` (what: also no `force`, and no destroy when an object is deleted), and measured: a cluster admin's `kubectl patch` that approves a plan is refused ([above](#the-guards)). **Before any approval** `relay-agent-iac-approval` must also refuse the two marks with which Flux leaves an object as it is (ADR 0052, condition 7). That is not there yet on 2026-12-28: a request of its own brings it |
+| 7 | Only Flux writes what decides an apply, and never `auto` | Met by `relay-agent-guard-objects` (who: `approvePlan`, `suspend`, the source, the pin and every other field of a Terraform object or a GitRepository) and by `relay-agent-iac-approval` and `relay-agent-iac-approval-pin` (what: also no `force`, no destroy when an object is deleted, and neither of the two marks with which Flux leaves an object as it is), and measured: a cluster admin's `kubectl patch` that approves a plan is refused ([above](#the-guards)) |
 | 8 | The source is verified: the workspaces' own, and the one through which the pin and the approval arrive | Met on 2026-12-28: the cluster verified the commit `d40fa73d61db949b90f9840488cf28b8eed0eac6` of `main` with the key `E7B12D4FEF15BC47` ([below](#condition-8-the-two-sources)). A test compares the key |
 | 9 | The upstream artifacts are verified | Met on 2026-12-27 by the green run of `.gitea/workflows/relay-agent-applier-upstream.yaml` on the pull request that set `suspend: false` in `kubernetes/apps/clusters/ai/tofu-controller.yaml` (#2837), and on 2026-12-28 again by the one on `main`. It asks the mirror for the three digests, verifies the signature of both images against upstream's release workflow, and compares the chart with upstream's sources at the tag, file by file. **The chart has no signature of upstream's.** In its place stand the pinned digest and that comparison, which trusts the tag as it is on that day |
 | 10 | The provision script has run against a real OpenBao | Met by `scripts/tests/test-openbao-relay-agent-iac-provision.sh`, a step of `.gitea/workflows/manifests.yaml`: under the Job's own image and user, without a network, for this work's script and for the controller's. It is green in CI |
@@ -233,7 +233,7 @@ answer on what stays open is recorded with the operator.
    with it. Look at it at once ([When the source stops](#when-the-source-stops)).
 3. The operator reads the condition, and the pull request that unsuspends `relay-agent-iac-sdn` puts the commit and the key's
    last 16 digits into row 8, each in backticks:
-   `kubectl -n flux-system get gitrepository relay-agent-verified -o jsonpath='{.status.conditions[?(@.type=="SourceVerified")].message}'`
+   `kubectl --context admin@ai -n flux-system get gitrepository relay-agent-verified -o jsonpath='{.status.conditions[?(@.type=="SourceVerified")].message}'`
 
 ### When the source stops
 
@@ -335,7 +335,10 @@ replaces the Job and it runs at once.
    notice reports the waiting plans, `relay-agent-iac-sdn` and `relay-agent-iac-vm`. Without that report nothing is offered
    for approval.
 7. The controller plans workspace 1. From here on, each apply is one approval pull request.
-8. Once the SDN is applied, `relay-agent-iac-vm` follows without another commit: until then its `dependsOn` holds it.
+8. Once the SDN is applied, `relay-agent-iac-vm` follows without another commit. Until then its `dependsOn` holds it: it waits for
+   `relay-agent-iac-sdn` to be Ready, and the health check of that unit reads the Terraform object of the SDN, which is not Ready
+   while its plan waits or has failed. As long as the first plan waits, `kubectl --context admin@ai -n relay-agent-vm get terraform`
+   finds no object.
 
 Until step 4 the token ExternalSecrets are not-Ready and no runner pod can be handed a token. That is
 the honest state, not a fault.
@@ -589,8 +592,8 @@ The first run has to show each of these; each fails closed if it is wrong.
 
 ## Open items for the owner
 
-1. **The conditions of ADR 0052** are recorded above, and none is open. What the first run still has to show is in
-   [Not proved](#not-proved).
+1. **The conditions of ADR 0052** are recorded above, and none is open since the rule of condition 7 refuses
+   the two marks of Flux too. What the first run still has to show is in [Not proved](#not-proved).
 2. **Who may merge an approval.** The paths of this work are in `policy.json` of `chifor/reviewer-coord` since 2026-12-28
    (`docs/runbooks/relay-agent-automation.md`, "Who may approve"). That is condition 6 of ADR 0052 too, for these paths.
 3. **An approval must be cleared by a second merge** within the object's interval (six hours),
