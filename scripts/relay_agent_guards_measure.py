@@ -1037,13 +1037,14 @@ def marked_units():
 
 
 def goes_on(m, title, doc, unit):
-    """A person stops it as a manager whose fields Flux does not take away, and Flux applies the file, which says `suspend` itself."""
+    """A person stops it as a manager whose fields Flux does not take away, and Flux applies the file as it is. Then the object has to
+    say what the file says, and it can only do that if the file says `suspend` itself."""
     status, body = m.server.call("PATCH", path_of(doc) + "?fieldManager=a-person", {"spec": {"suspend": True}}, OWNER, kind="application/merge-patch+json")
     if status < 300:
-        status, body = m.server.call("PATCH", path_of(doc) + "?force=true&fieldManager=kustomize-controller",
-                                     labelled({**doc, "spec": {**doc["spec"], "suspend": False}}, unit), KUSTOMIZE, kind="application/apply-patch+yaml")
-    if status < 300 and body.get("spec", {}).get("suspend"):
-        status, body = 500, {"message": "it is still suspended"}
+        status, body = m.server.call("PATCH", path_of(doc) + "?force=true&fieldManager=kustomize-controller", labelled(doc, unit), KUSTOMIZE,
+                                     kind="application/apply-patch+yaml")
+    if status < 300 and body.get("spec", {}).get("suspend", False) != doc["spec"].get("suspend", False):
+        status, body = 500, {"message": "it is still suspended, and the file does not say so"}
     m.expect(title, None, (status, body))
 
 

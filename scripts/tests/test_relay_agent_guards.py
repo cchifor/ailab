@@ -443,10 +443,10 @@ class Source(unittest.TestCase):
         parent, = [d["spec"] for d in yaml.safe_load_all(read(CLUSTER + "flux-system/gotk-sync.yaml")) if d["kind"] == "GitRepository"]
         self.assertEqual({k: self.object["metadata"][k] for k in ("name", "namespace")},
                          {"name": VERIFIED["name"], "namespace": "flux-system"})
-        self.assertEqual(self.object["spec"], {
+        # `suspend` may be either: a stop that has to last is a commit of that one line. That the file says it is asked above.
+        self.assertEqual({k: v for k, v in self.object["spec"].items() if k != "suspend"}, {
             "interval": "1m", "timeout": "60s", "url": parent["url"], "ref": {"branch": "main"},
-            "verify": {"mode": "HEAD", "secretRef": {"name": "relay-agent-forge-key"}},
-            "suspend": False})  # said in the file, or Flux would not write it back over a stop by hand
+            "verify": {"mode": "HEAD", "secretRef": {"name": "relay-agent-forge-key"}}})
         modules = yaml.safe_load(read("kubernetes/apps/relay-agent-iac/source/source.yaml"))["spec"]
         self.assertEqual(modules["url"], parent["url"])
 
