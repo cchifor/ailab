@@ -78,7 +78,7 @@ data:
     # inventory_hostname, so an audit entry names the machine. Adding a worker is one word here plus
     # the mint ceremony in docs/runbooks/openbao-dev-workers.md; retiring one is the reverse: out of
     # this list, into RETIRED_SLOTS, and the same change drops it from the k8stoken-sync policy.
-    for host in dev-worker-1 dev-worker-2 dev-worker-3 dev-worker-4 dev-worker-7 dev-worker-8; do
+    for host in dev-worker-1 dev-worker-2 dev-worker-3 dev-worker-4 dev-worker-5 dev-worker-6; do
       # Read-only, scoped to this worker's own subtree plus the shared one. The metadata `list`
       # grants are what make `cred list` work; nothing here can create, update or delete, so a
       # compromised worker cannot rewrite another worker's credentials.
@@ -167,8 +167,8 @@ data:
     path "af/data/dev-workers/dev-worker-2" { capabilities = ["read", "create", "update", "patch"] }
     path "af/data/dev-workers/dev-worker-3" { capabilities = ["read", "create", "update", "patch"] }
     path "af/data/dev-workers/dev-worker-4" { capabilities = ["read", "create", "update", "patch"] }
-    path "af/data/dev-workers/dev-worker-7" { capabilities = ["read", "create", "update", "patch"] }
-    path "af/data/dev-workers/dev-worker-8" { capabilities = ["read", "create", "update", "patch"] }
+    path "af/data/dev-workers/dev-worker-5" { capabilities = ["read", "create", "update", "patch"] }
+    path "af/data/dev-workers/dev-worker-6" { capabilities = ["read", "create", "update", "patch"] }
     EOF
     # The kubernetes auth mount itself is created by provision-job.yaml (AF_OB_K8S_HOST, with
     # token_reviewer_jwt deliberately unset so the OpenBao SERVER pod's own SA does the TokenReview).
@@ -220,7 +220,13 @@ data:
     # dev-worker-6 (vmid 4206, .13) retired 2026-09-21 (PR-C1); slot 5 retired 2026-09-23 (PR-C2):
     # its VM 4205 lives on as dev-worker-4, so the slot-5 identity is revoked here while the
     # machine re-logs in as dev-worker-4 with a freshly minted SecretID (the gate rotates slots 3/4).
-    RETIRED_SLOTS="dev-worker-5 dev-worker-6"
+    # 2026-12-28 (owner decision): the names dev-worker-5/6 are reused by vmids 4207/4208, created on
+    # 2026-12-27 as dev-worker-7/8. Slots 5/6 are live again (their old identities were purged here every
+    # day since 2026-09-23), and 7/8 retire: no SecretID was ever minted for them, so the purge removes the
+    # role, the policy and the KV documents the syncs wrote (helmtest/platform kubeconfigs, e2e tokens).
+    # The seed Secret (devworker-seeds.sops.yaml) held only common.json and dev-worker-1..4.json on that day:
+    # no seed of the first slots 5/6 is put into the new documents, and none was ever made for 7/8.
+    RETIRED_SLOTS="dev-worker-7 dev-worker-8"
 
     # A listing answers "No value found" for an empty or absent path; anything else on stderr is an
     # operational failure (sealed, auth, network) and must fail the run rather than read as "nothing
@@ -433,7 +439,7 @@ spec:
         # this Job (the force annotation above), so the new policies are live minutes after the merge
         # instead of at the next daily reap. The three syncs that share the k8stoken-sync policy
         # (k8stoken-sync, platform pg-sync, trueswarm e2e token sync) fail on a new slot until then.
-        ailab.io/provision-script-rev: "2026-12-27-slots-7-8"
+        ailab.io/provision-script-rev: "2026-12-28-slots-5-6-reused-7-8-retired"
       labels:
         app.kubernetes.io/name: openbao-devworker-provision
         app.kubernetes.io/component: bootstrap

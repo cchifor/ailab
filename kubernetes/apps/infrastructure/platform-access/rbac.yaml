@@ -124,7 +124,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["serviceaccounts/token"]
-    resourceNames: ["platform-dw1", "platform-dw2", "platform-dw3", "platform-dw4", "platform-dw7", "platform-dw8"]
+    resourceNames: ["platform-dw1", "platform-dw2", "platform-dw3", "platform-dw4", "platform-dw5", "platform-dw6"]
     verbs: ["create"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -161,12 +161,12 @@ automountServiceAccountToken: false
 ---
 apiVersion: v1
 kind: ServiceAccount
-metadata: { name: platform-dw7, namespace: platform-access }
+metadata: { name: platform-dw5, namespace: platform-access }
 automountServiceAccountToken: false
 ---
 apiVersion: v1
 kind: ServiceAccount
-metadata: { name: platform-dw8, namespace: platform-access }
+metadata: { name: platform-dw6, namespace: platform-access }
 automountServiceAccountToken: false
 ---
 # One RoleBinding per platform namespace. The ClusterRole is never ClusterRoleBound: a worker sees
@@ -183,8 +183,8 @@ subjects:
   - { kind: ServiceAccount, name: platform-dw2, namespace: platform-access }
   - { kind: ServiceAccount, name: platform-dw3, namespace: platform-access }
   - { kind: ServiceAccount, name: platform-dw4, namespace: platform-access }
-  - { kind: ServiceAccount, name: platform-dw7, namespace: platform-access }
-  - { kind: ServiceAccount, name: platform-dw8, namespace: platform-access }
+  - { kind: ServiceAccount, name: platform-dw5, namespace: platform-access }
+  - { kind: ServiceAccount, name: platform-dw6, namespace: platform-access }
 roleRef:
   kind: ClusterRole
   name: dev-worker-platform-observer
@@ -200,8 +200,8 @@ subjects:
   - { kind: ServiceAccount, name: platform-dw2, namespace: platform-access }
   - { kind: ServiceAccount, name: platform-dw3, namespace: platform-access }
   - { kind: ServiceAccount, name: platform-dw4, namespace: platform-access }
-  - { kind: ServiceAccount, name: platform-dw7, namespace: platform-access }
-  - { kind: ServiceAccount, name: platform-dw8, namespace: platform-access }
+  - { kind: ServiceAccount, name: platform-dw5, namespace: platform-access }
+  - { kind: ServiceAccount, name: platform-dw6, namespace: platform-access }
 roleRef:
   kind: ClusterRole
   name: dev-worker-platform-observer
@@ -217,8 +217,8 @@ subjects:
   - { kind: ServiceAccount, name: platform-dw2, namespace: platform-access }
   - { kind: ServiceAccount, name: platform-dw3, namespace: platform-access }
   - { kind: ServiceAccount, name: platform-dw4, namespace: platform-access }
-  - { kind: ServiceAccount, name: platform-dw7, namespace: platform-access }
-  - { kind: ServiceAccount, name: platform-dw8, namespace: platform-access }
+  - { kind: ServiceAccount, name: platform-dw5, namespace: platform-access }
+  - { kind: ServiceAccount, name: platform-dw6, namespace: platform-access }
 roleRef:
   kind: ClusterRole
   name: dev-worker-platform-observer

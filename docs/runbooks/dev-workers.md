@@ -1,18 +1,22 @@
 # Runbook: dev-worker VMs (Claude Code + Codex)
 
-Six interactive developer VMs (`dev-worker-1..4`, and `dev-worker-7/8` since 2026-12-27) that run **Claude Code**
+Six interactive developer VMs (`dev-worker-1..6`; 5 and 6 since 2026-12-27) that run **Claude Code**
 and **Codex** inside tmux, with the homelab claude-worker feature set ported to ailab's idiom: a
 tofu module creates the VMs, the `dev_worker` Ansible role configures them. The first six were
 `dev-worker-1..6`; vmids 4206 (2026-09-21) and 4203 (2026-09-23) were retired and the survivors re-slotted,
 so slot ≠ vmid: dw3 is vmid 4204 and dw4 is vmid 4205 (`plans/2026-09-21-retire-dev-workers-3-6-plan.md`).
-Slots 5 and 6 stay retired, so the two added on 2026-12-27 are slots 7 and 8 (vmids 4207, 4208).
+The two added on 2026-12-27 (vmids 4207, 4208) were created as slots 7 and 8 while 5 and 6 were still retired,
+and renamed dev-worker-5 and dev-worker-6 on 2026-12-28 (owner decision; `moved.tf` in the module, and 7/8 went to
+`RETIRED_SLOTS`). The old notes below that name dev-worker-5 or dev-worker-6 before 2026-12-27 mean the first VMs
+of those slots (4205 until its re-slot, and 4206).
 
 - tofu: `kubernetes/infra/dev-workers/`
 - role: `ansible/roles/dev_worker/` · playbook: `ansible/dev-workers.yml`
 - inventory group: `dev_workers` (`.8`–`.11`, `.45`/`.46`) · secrets: `ansible/secrets/dev-worker.sops.yaml`
-- **Until dev-worker-7/8 exist and their ceremonies are done** (VM, AppRole secret-id, Gitea bot account,
-  Access AUD), a play against the whole group cannot reach or configure them. Leave them out:
-  `cd ansible && SOPS_AGE_KEY_FILE=../kubernetes/infra/_out/age.agekey ansible-playbook dev-workers.yml --limit 'dev_workers:!dev-worker-7:!dev-worker-8'`
+- **Until dev-worker-5/6 have their ceremonies done** (AppRole secret-id, Gitea bot account; no Access
+  app: the owner wants no public web terminal for them, LAN and SSH only, 2026-12-28), a play against the
+  whole group cannot configure them. Leave them out:
+  `cd ansible && SOPS_AGE_KEY_FILE=../kubernetes/infra/_out/age.agekey ansible-playbook dev-workers.yml --limit 'dev_workers:!dev-worker-5:!dev-worker-6'`
   (`just dev-workers` takes no `--limit`). Drop each host from the limit once its ceremony is done.
 
 **The base spec is shared** — cores + ceiling + floor are module-wide scalars in
@@ -28,10 +32,10 @@ per-worker overrides: `memory_floating_mib` (12 GiB floor on dw3 and 16 GiB on d
 | dev-worker-2 | ai-node2 | 4202 | 192.168.0.9  | 8 vCPU / 16 GiB (**8**–16 balloon, node2 floor) / 60+**225** GiB |
 | dev-worker-3 | ai-node1 | 4204 | 192.168.0.10 | 8 vCPU / 16 GiB (**12**–16 balloon, node1 floor) / 60+128 GiB |
 | dev-worker-4 | ai-node2 | 4205 | 192.168.0.11 | 8 vCPU / 16 GiB (**6**–16 balloon, node2 floor) / 60+128 GiB |
-| dev-worker-7 | ai-node1 | 4207 | 192.168.0.45 | 8 vCPU / 16 GiB (4–16 balloon, the uniform floor: ai-node1 has no room for more) / 60+128 GiB (2026-12-27; slots 5/6 stay retired) |
-| dev-worker-8 | ai-node2 | 4208 | 192.168.0.46 | 8 vCPU / 16 GiB (**8**–16 balloon) / 60+128 GiB (2026-12-27; after ci-runner-10's retirement) |
+| dev-worker-5 | ai-node1 | 4207 | 192.168.0.45 | 8 vCPU / 16 GiB (4–16 balloon, the uniform floor: ai-node1 has no room for more) / 60+128 GiB (2026-12-27 as dev-worker-7; renamed 2026-12-28) |
+| dev-worker-6 | ai-node2 | 4208 | 192.168.0.46 | 8 vCPU / 16 GiB (**8**–16 balloon) / 60+128 GiB (2026-12-27 as dev-worker-8, after ci-runner-10's retirement; renamed 2026-12-28) |
 
-**Slot ≠ vmid since 2026-09-23.** **dev-worker-6** (ai-node3, 4206, 192.168.0.13) was **retired
+**Slot ≠ vmid since 2026-09-23.** The first **dev-worker-6** (ai-node3, 4206, 192.168.0.13) was **retired
 2026-09-21** and **slot 3's original VM** (ai-node3, 4203) on **2026-09-23**, both to fund the second
 testpool env node on ai-node3; the survivors were re-slotted the same day to close the numbering
 gap — vmid 4204 (ex-dw4) is `dev-worker-3`/`.10` and vmid 4205 (ex-dw5) is `dev-worker-4`/`.11`
@@ -61,10 +65,10 @@ rollbacks live there). No dev-worker runs on ai-node3 any more.
 > `systemctl mask` is not available for these units (they live in `/etc/systemd/system`);
 > `disable --now` plus the disabled daily converge is the quiesce.
 
-## The operator VM (`operator-1`)
+## The operator VM (`dev-operator`)
 
 The VM the operator session runs on instead of the owner's workstation (2026-12-27, owner decision):
-`operator-1`, vmid 4210 on ai-node2, `192.168.0.13` (user `c4`). The same tofu module and base image
+`dev-operator` (created as `operator-1`, renamed 2026-12-28), vmid 4210 on ai-node2, `192.168.0.13` (user `c4`). The same tofu module and base image
 as the dev workers (`role = "operator"` in `dev_worker_nodes`, tag `operator`), but **not a dev-worker
 slot**:
 
@@ -76,15 +80,18 @@ slot**:
   dev-worker OpenBao policy. SSH only, with keys.
 - Its guest configuration (agents, Docker for small tool containers, kubectl/talosctl/tofu/sops, the
   OpenBao agent with its own identity) is a separate change; until it lands nothing converges it.
+- Owner decision 2026-12-28: it logs in to the forge as `workstation-bot` (the operator session's login,
+  moving with the session) and holds the full admin set: the cluster kubeconfig, the talosconfig, the SOPS
+  age key and the tofu credentials.
 - Sizing: 6 vCPU with a CPU weight of 400, 16 GiB ceiling with a 12 GiB floor, 60+128 GiB. On
   2026-12-27 no VM on ai-node2 set `cpuunits`, so each ran at the cgroup-v2 default of 100, a quarter of
-  operator-1's weight. On cgroup v2, PVE writes `cpuunits` straight into the VM's `cpu.weight` (unset = 100;
+  dev-operator's weight. On cgroup v2, PVE writes `cpuunits` straight into the VM's `cpu.weight` (unset = 100;
   the 1024 default is cgroup v1's): `cat /sys/fs/cgroup/qemu.slice/<vmid>.scope/cpu.weight` on the host shows it. Check `qm config <vmid> | grep cpuunits` on the neighbours before changing it.
   On a host at the 80% balloon target the floor is what the VM really gets.
 - `scripts/oom-protect-guests.sh` does not list vmid 4210, on purpose: it keeps the default score, so
   a host OOM takes a runner or a dev worker before it.
 - Created on 2026-12-27 at 12:08Z by a targeted apply
-  (`-target='proxmox_virtual_environment_vm.dev_worker["operator-1"]'`, from a saved plan) on dev-worker-4,
+  (`-target='proxmox_virtual_environment_vm.dev_worker["operator-1"]'`, the key before the rename, from a saved plan) on dev-worker-4,
   never from the owner's workstation (its RAM is faulty). At that point cloudlab's VM 6109 (the retired
   `cloud-ci-9`) was stopped and nothing answered ARP for `.13`. cloudlab destroyed 6109 at 13:08Z.
   A plan of the whole module is not a no-op yet: see the known lines below.
@@ -95,25 +102,25 @@ The module's state is on dev-worker-4, in `~/vm-apply-20261227/ailab/kubernetes/
 Copies taken before and after each 2026-12-27 apply are in `~/vm-apply-20261227/state-backup/`. The state was moved there,
 not copied. The workstation copy is renamed `terraform.tfstate.moved-to-dev-worker-4-20261227` (read-only, next to a
 `STATE-MOVED-TO-DEV-WORKER-4.txt` note), so a plan on the workstation starts from no state and would try to create
-every VM. Never rename it back: it predates the 2026-12-27 applies, so a plan from it would create operator-1,
-dev-worker-7 and dev-worker-8 again. `just dev-workers-plan` and `just dev-workers-apply` refuse to run without a
+every VM. Never rename it back: it predates the 2026-12-27 applies, so a plan from it would create dev-operator,
+dev-worker-5 and dev-worker-6 (then operator-1, dev-worker-7 and dev-worker-8) again. `just dev-workers-plan` and `just dev-workers-apply` refuse to run without a
 state they can confirm (valid JSON with a non-empty top-level `resources` list). They also refuse in a directory
 that holds a `terraform.tfstate.moved-to-*` file or a `STATE-MOVED-TO-*` note, so neither a copy back nor a rename
 back passes (`scripts/require-tofu-state.sh`). The same
 holds for `kubernetes/infra/runners` and cloudlab's `kubernetes/infra/ci-runners`, which have no such recipe in
 this repo. The 2026-12-27 runs used OpenTofu 1.12.2 in Docker on dev-worker-4, from a wrapper that is not in this repo,
 with the connection variables on the command line and bpg/proxmox 0.127.0 from the lock committed with
-dev-worker-7/8 (#2803). The recipes therefore do not run there as they stand. The guard is for every other checkout.
+dev-worker-7/8 (#2803; now dev-worker-5/6). The recipes therefore do not run there as they stand. The guard is for every other checkout.
 
-**Which copy counts.** A second copy of the three states and `state-backup/` has been on operator-1 since
+**Which copy counts.** A second copy of the three states and `state-backup/` has been on dev-operator (then operator-1) since
 2026-12-27 13:18Z, in `~/tofu-state-20261227/` (same paths, sha256 checked on both sides). Until a dated handover:
 - dev-worker-4's copy is the only one to plan and apply from.
-- operator-1's copy is a backup. Re-sync it after every apply, and check that its serial and sha256 match.
-At the handover (after the operator session moves to operator-1), operator-1's copy becomes the one to use.
-dev-worker-4's copy is then renamed `terraform.tfstate.moved-to-operator-1-<date>`, with a
-`STATE-MOVED-TO-OPERATOR-1.txt` note beside it, as the workstation's was, and the handover is recorded here. An apply from the copy that does not count makes the two copies diverge, and a later
+- dev-operator's copy is a backup. Re-sync it after every apply, and check that its serial and sha256 match.
+At the handover (after the operator session moves to dev-operator), dev-operator's copy becomes the one to use.
+dev-worker-4's copy is then renamed `terraform.tfstate.moved-to-dev-operator-<date>`, with a
+`STATE-MOVED-TO-DEV-OPERATOR.txt` note beside it, as the workstation's was, and the handover is recorded here. An apply from the copy that does not count makes the two copies diverge, and a later
 apply from the stale one would create or destroy VMs again. Both copies live on VMs that this same state manages.
-An apply that replaces dev-worker-4 or operator-1 takes that VM's copy with it, so bring the other copy up to date
+An apply that replaces dev-worker-4 or dev-operator takes that VM's copy with it, so bring the other copy up to date
 first.
 
 A whole-module plan with `-refresh=false` shows these known lines. None of them changes a VM:
@@ -121,7 +128,7 @@ A whole-module plan with `-refresh=false` shows these known lines. None of them 
 - `dev-worker-2`: memory `floating` 4096 -> 8192, and the workspace disk 128 -> 225. State-only drift from
   8b601dccd; clear with a -refresh-only apply under the normal tofu credential later. The VM already has
   both (`qm config 4202`: balloon 8192, scsi1 225G).
-- `operator-1`, `dev-worker-7`, `dev-worker-8`: `+ pool_id = "ailab"` and `cpu { + flags = [] }`. Provider
+- `dev-operator`, `dev-worker-5`, `dev-worker-6` (named operator-1, dev-worker-7, dev-worker-8 when measured): `+ pool_id = "ailab"` and `cpu { + flags = [] }`. Provider
   read-back drift after create (pool_id / cpu.flags); clear under the normal tofu credential later. All
   three are in pool `ailab` (`pvesh get /pools/ailab`). bpg 0.127 stored `pool_id = ""` and no `cpu.flags` at
   create, where dev-worker-1..4, created by an older provider, carry `ailab` and `[]`.
@@ -129,6 +136,16 @@ A whole-module plan with `-refresh=false` shows these known lines. None of them 
 `dev-worker-3`'s live `cpuunits: 200` shows no diff: its entry leaves `cpu_units` null, and null leaves the weight
 to PVE. Until those lines are cleared, apply a new or changed VM by `-target`, from a saved plan checked to hold
 only that VM's change. Do not use `just dev-workers-apply` until then: it is a whole-module apply that plans again.
+
+**Renaming a VM (2026-12-28: dev-worker-7/8 -> dev-worker-5/6, operator-1 -> dev-operator).** A `moved` block
+(`moved.tf`) turns the map-key change into a move plus an in-place `name` update. One saved plan targets every
+new address (a moved instance left out of the targets is an error); apply it only if it shows the moves, 0 to
+add, 0 to destroy, and the name updates plus the known lines above. Proxmox regenerates the cloud-init drive at
+every cold start, so once the new name is applied the next start of the VM, planned or not, gives it a new
+instance-id: a new hostname, new SSH host keys, the per-instance modules again. Straight after the apply, one VM
+at a time: `qm cloudinit update <vmid>`, `qm reboot <vmid>`, check that `ip neigh show <ip>` on the host is the
+VM's `net0` MAC and `/etc/machine-id` is unchanged, then re-pin `known_hosts` (IP renumber, above). Re-sync the
+backup state copy before the VM that holds it reboots, and compare serial and sha256 after.
 
 ## Pre-flight gate (clear BEFORE `tofu apply`)
 

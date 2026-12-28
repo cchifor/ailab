@@ -357,8 +357,8 @@ Secret.
 | dev-worker-2 | 192.168.0.9  | 4202 | `dev-worker-2` |
 | dev-worker-3 | 192.168.0.10 | 4204 | `dev-worker-3` |
 | dev-worker-4 | 192.168.0.11 | 4205 | `dev-worker-4` |
-| dev-worker-7 | 192.168.0.45 | 4207 | `dev-worker-7` (2026-12-27; slots 5/6 stay retired) |
-| dev-worker-8 | 192.168.0.46 | 4208 | `dev-worker-8` (2026-12-27) |
+| dev-worker-5 | 192.168.0.45 | 4207 | `dev-worker-5` (2026-12-27 as dev-worker-7; renamed 2026-12-28) |
+| dev-worker-6 | 192.168.0.46 | 4208 | `dev-worker-6` (2026-12-27 as dev-worker-8; renamed 2026-12-28) |
 
 Slot ≠ vmid since the 2026-09-23 re-slot (`plans/2026-09-21-retire-dev-workers-3-6-plan.md`):
 vmid 4204 (ex-dev-worker-4) holds slot 3 and vmid 4205 (ex-dev-worker-5) holds slot 4. Role names
@@ -1046,9 +1046,11 @@ deleted, so git keeps working on the old PAT until that is rotated too).
    `devworker-provision-job.yaml` (one word), and the row to the table in this runbook. Merge; the
    Job creates the policy + role. The same change must add the slot to every other slot list, or CI
    fails: `docs/runbooks/dev-worker-platform-access.md` § "Retiring or adding a slot" is the
-   checklist and `scripts/check-slot-enumerations.py` the gate. A retired slot number stays retired:
-   a new slot takes the next unused number (7 and 8 on 2026-12-27, while 5 and 6 stay in
-   `RETIRED_SLOTS`).
+   checklist and `scripts/check-slot-enumerations.py` the gate. A retired slot number is reused only on
+   the owner's word: on 2026-12-27 the new slots took 7 and 8, and on 2026-12-28 the owner had them
+   renamed to 5 and 6 (7 and 8 went to `RETIRED_SLOTS`). Reusing a number takes it out of
+   `RETIRED_SLOTS` in the same change, and only after the Job's log has said
+   `retired dev-worker-N: converged` for it.
 3. Mint its secret-id (ceremony (e), one host) and add it to `dev_worker_openbao_credentials`.
 4. Run the playbook for that host.
 

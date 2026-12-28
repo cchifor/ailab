@@ -6,7 +6,7 @@ The owner then skipped the planned 7-day soak. The LXCs are destroyed on 2026-12
 `plans/2026-12-07-qwen-cloud-only-plan.md` (Part A).
 
 **Status note, 2026-12-27:** the owner ended the address part of the rollback window early. `.45` and `.46`
-went to the dev-worker VMs `dev-worker-7` / `dev-worker-8` (`docs/network-plan.md`), so a rebuild under
+went to the dev-worker VMs `dev-worker-7` / `dev-worker-8`, renamed `dev-worker-5` / `dev-worker-6` on 2026-12-28 (`docs/network-plan.md`), so a rebuild under
 "Rollback" below needs two other addresses, and step 4's router accounts would point at them. The model
 files on the QNAP are not part of this note.
 
@@ -70,7 +70,7 @@ and the models NFS path.
   `local-lvm` volume and the LXC baseline. Reallocating it needs its own decision.
 - **The amdgpu page-table wedge risk is gone** (the `AILlmGpuPageTableExhausted` class of failure).
 - **`.45` and `.46` were released and reserved in `docs/network-plan.md` until 2027-01-07**, to return to the pool
-  then. The owner ended that reservation early on 2026-12-27, and they went to `dev-worker-7` / `dev-worker-8` (status
+  then. The owner ended that reservation early on 2026-12-27, and they went to `dev-worker-7` / `dev-worker-8`, renamed `dev-worker-5` / `dev-worker-6` on 2026-12-28 (status
   note above).
 - **Platform evals** can use Claude Opus as their LLM judge: on 2026-12-07 the eval router key `key_1cb2bb744e27`
   (strive-platform-eval) gained the route `claude-sub-opus` (edited in place, token and expiry unchanged). See
