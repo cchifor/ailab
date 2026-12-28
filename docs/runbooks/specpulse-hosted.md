@@ -2812,6 +2812,46 @@ With no Job listed it runs nothing but the site's own Recreate: leave the Jobs o
 same schema, and this release stores nothing in a new form, so `586cfeb3` reads everything that `efeb57c5` wrote.
 Under it the feature page fails again as before, for several open groups.
 
+2026-12-28: moves from `efeb57c5` (specpulse `b35917db`, publish run 216321) to `b5acfd5b` (specpulse `40f3dcca`,
+publish run 216785). In between is #264 alone. The standalone takes the same build in a pull request of its own,
+which is merged and checked first. Use `no-automerge` to hold the pull request, and do not merge it while a run is
+in progress on this site. The merge restarts the site (Recreate): visitors see 503 until the new pod is Ready.
+
+- **#264 changes how three things behind the pages are read, in a few statements each instead of one per row or per
+  key.** The commits of a feature set's period (its **Code** tab) take two statements. The cited evidence of the keys
+  that moved in a period (read for the figures that compare two runs) is read in batches of a fixed size: what is
+  held in memory is bounded, for two distant runs too. A past snapshot of the code index answers many chunk
+  questions of that comparison in one statement. These are reads: nothing is repaired.
+- **No migration**, for a workspace or for the identity database, and no change of the schema. There is no new
+  setting, dependency, environment variable or Secret.
+- **No restore point is taken for this roll, and no Job runs.** A release without a migration does not wait for a
+  dump, and `kubernetes/apps/specpulse-hosted-move` lists no Job.
+- **Pins:** the four image lines of `app/deployment.yaml` (`prepare`, `migrate`, `web` and `provision`), the digest
+  in `kubernetes/apps/specpulse-hosted-move/kustomization.yaml`, which a test keeps equal to them, and `IMAGE` in
+  `scripts/tests/test_specpulse_hosted_phase2.py`. Never the install Job.
+
+**After the merge**, both read only:
+
+```sh
+K get pod -l app.kubernetes.io/name=specpulse-hosted -o jsonpath='{range .items[*].spec.initContainers[*]}{.name} {.image}{"\n"}{end}{range .items[*].spec.containers[*]}{.name} {.image}{"\n"}{end}{range .items[*].status.containerStatuses[*]}{.name}={.restartCount}{"\n"}{end}'
+logs=$(K logs deploy/specpulse-hosted -c web) && printf '%s\n' "$logs" | awk '/UnsupportedSQL/ {u++} /Request failed/ {r++} /Traceback/ {t++} END {print "UnsupportedSQL", u+0, "Request failed", r+0, "Traceback", t+0}'
+```
+
+- The first prints `prepare`, `migrate`, `web` and `provision`, each with
+  `registry.chifor.me/specpulse/specpulse@sha256:b5acfd5b753a52bb620f3cb8daf24ffbdd1ab0bf2a60280ec4f9a40ba88e8d92`,
+  then `web=0` and `provision=0`. The pod stays 2/2 Ready for at least 2 minutes.
+- A member of a workspace signs in, opens **Iterations**, which compares two runs, and on a feature set the
+  **History** and **Code** tabs, which show a run's metric evidence and the commits of the period. Their requests
+  (`/api/v1/pages/iterations`, `/api/v1/pages/feature` with `tab=hist` and with `tab=code`) answer 200.
+- Only then the second command: it prints `UnsupportedSQL 0 Request failed 0 Traceback 0`. A count before the pages
+  were opened says nothing about #264. When the log cannot be read it prints kubectl's error and no counts: that is
+  no result.
+
+**Going back to `efeb57c5` is a re-pin**: put
+`sha256:efeb57c58fa7e421d74947b3f67d3747f585085393892bb0a18c08fe51c53380` back in the places that "Pins" names.
+With no Job listed it runs nothing but the site's own Recreate. Both builds have the same schema, and this release
+stores nothing in a new form, so `efeb57c5` reads everything that `b5acfd5b` wrote.
+
 ## Delete the old restore points
 
 **All but the newest two are deleted**, by the owner's decision of 2026-12-26. That replaces the earlier decision that the
