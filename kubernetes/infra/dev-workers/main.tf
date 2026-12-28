@@ -1,5 +1,5 @@
 ###############################################################################
-# Interactive dev-worker VMs, plus the operator VM (operator-1, role "operator").
+# Interactive dev-worker VMs, plus the operator VM (dev-operator, role "operator").
 # Ubuntu 24.04 boxes that run Claude Code + Codex inside tmux for interactive,
 # persistent agent development (the ailab port of the homelab "claude-worker" VMs).
 # Guest config is applied by the ansible role `dev_worker` (just dev-workers).
@@ -25,7 +25,7 @@ resource "proxmox_virtual_environment_vm" "dev_worker" {
   vm_id     = each.value.vm_id
   node_name = each.value.node_name
   pool_id   = "ailab"
-  # `role` is "dev" unless the entry says otherwise (operator-1 is "operator"), so the four original
+  # `role` is "dev" unless the entry says otherwise (dev-operator is "operator"), so the four original
   # workers keep exactly the tags they were created with.
   tags = ["vm", each.value.role, "agent", "claude-code", "ailab"]
 

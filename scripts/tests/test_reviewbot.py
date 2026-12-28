@@ -2922,12 +2922,12 @@ class AllowlistDefaultsTest(unittest.TestCase):
                     self._parse_repos(text + tail, key)
 
     # The merge-author allowlist, same contract (ailab plan 2026-10-11-worker-identities, Phase 3).
-    # dev-worker-bot STAYS next to the slot bots (1-4, and 7/8 since 2026-12-27): eligibility keys on the PR author, so its
+    # dev-worker-bot STAYS next to the slot bots (1-6; 5/6 since 2026-12-27, named 7/8 until 2026-12-28): eligibility keys on the PR author, so its
     # open PRs need it until none is left (Phase 5 removes it, and then this list changes on purpose).
     EXPECTED_MERGE_AUTHORS = ["chifor", "renovate-bot", "dev-worker-bot",
                               "workstation-bot", "dev-worker-1-bot", "dev-worker-2-bot",
-                              "dev-worker-3-bot", "dev-worker-4-bot", "dev-worker-7-bot",
-                              "dev-worker-8-bot"]
+                              "dev-worker-3-bot", "dev-worker-4-bot", "dev-worker-5-bot",
+                              "dev-worker-6-bot"]
 
     def test_the_shipped_merge_authors(self):
         text = (ROOT / "ansible" / "roles" / "pr_reviewer" / "defaults" / "main.yml").read_text(
@@ -9247,7 +9247,7 @@ class MergeAuthorTransitionTest(unittest.TestCase):
     override never hides a global author."""
 
     SLOT_BOTS = ["dev-worker-1-bot", "dev-worker-2-bot", "dev-worker-3-bot", "dev-worker-4-bot",
-                 "dev-worker-7-bot", "dev-worker-8-bot"]
+                 "dev-worker-5-bot", "dev-worker-6-bot"]
 
     @classmethod
     def setUpClass(cls):
@@ -9307,7 +9307,8 @@ class MergeAuthorTransitionTest(unittest.TestCase):
 
     def test_an_unrelated_author_is_denied(self):
         m = self._bot(self.shipped)
-        for author in ("a-stranger", "dev-worker-5-bot", "dev-worker-bot-evil", "reviewer-claude",
+        # dev-worker-7-bot: a retired slot number (slots 5/6 are live again since 2026-12-28).
+        for author in ("a-stranger", "dev-worker-7-bot", "dev-worker-bot-evil", "reviewer-claude",
                        "dsh", "", None):
             with self.subTest(author=author):
                 self.assertFalse(self._merges(m, author, "o/other"))

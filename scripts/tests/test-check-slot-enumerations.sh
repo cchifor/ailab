@@ -96,27 +96,27 @@ expect_fail "a whole RoleBinding deleted" "no dev-worker-platform-observer RoleB
 restore kubernetes/apps/infrastructure/platform-access/rbac.yaml
 
 edit kubernetes/apps/infrastructure/platform-access/pg-sync.yaml \
-  's.replace(chr(34) + "1 2 3 4 7 8" + chr(34), chr(34) + "1 2 3 7 8" + chr(34), 1)'
+  's.replace(chr(34) + "1 2 3 4 5 6" + chr(34), chr(34) + "1 2 3 5 6" + chr(34), 1)'
 expect_fail "the CronJob and bootstrap Job disagreeing on LIVE_SLOTS" "disagree on LIVE_SLOTS"
 restore kubernetes/apps/infrastructure/platform-access/pg-sync.yaml
 
 edit kubernetes/apps/trueswarm-e2e-tokens/token-sync.yaml \
-  's.replace(chr(34) + "1 2 3 4 7 8" + chr(34), chr(34) + "1 2 3 7 8" + chr(34))'
+  's.replace(chr(34) + "1 2 3 4 5 6" + chr(34), chr(34) + "1 2 3 5 6" + chr(34))'
 expect_fail "the e2e token sync dropping a live slot from both copies" "DIFF"
 restore kubernetes/apps/trueswarm-e2e-tokens/token-sync.yaml
 
 edit kubernetes/apps/trueswarm-e2e-tokens/token-sync.yaml \
-  's.replace(chr(34) + "1 2 3 4 7 8" + chr(34), chr(34) + "1 2 3 7 8" + chr(34), 1)'
+  's.replace(chr(34) + "1 2 3 4 5 6" + chr(34), chr(34) + "1 2 3 5 6" + chr(34), 1)'
 expect_fail "the e2e token sync CronJob and bootstrap Job disagreeing" "disagree on LIVE_SLOTS"
 restore kubernetes/apps/trueswarm-e2e-tokens/token-sync.yaml
 
 edit kubernetes/apps/infrastructure/platform-access/pg-sync.yaml \
-  's.replace("                - { name: RETIRED_SLOTS, value: " + chr(34) + "5 6" + chr(34) + " }", "", 1)'
+  's.replace("                - { name: RETIRED_SLOTS, value: " + chr(34) + "7 8" + chr(34) + " }", "", 1)'
 expect_fail "one RETIRED_SLOTS env entry deleted" "RETIRED_SLOTS env entries, expected 2"
 restore kubernetes/apps/infrastructure/platform-access/pg-sync.yaml
 
 edit kubernetes/apps/infrastructure/security/openbao/k8stoken-sync.yaml \
-  's.replace("    for _n in (1, 2, 3, 4, 7, 8):", "    for _n in LIVE:  # reformatted away from a literal")'
+  's.replace("    for _n in (1, 2, 3, 4, 5, 6):", "    for _n in LIVE:  # reformatted away from a literal")'
 expect_fail "the sync loop reformatted" "no match for"
 restore kubernetes/apps/infrastructure/security/openbao/k8stoken-sync.yaml
 
@@ -126,7 +126,7 @@ restore ansible/group_vars/dev_workers.yml
 
 # Valid YAML naming the same four logins: the text reader still refuses a shape it does not parse.
 edit ansible/group_vars/dev_workers.yml \
-  's.replace("dev_worker_gitea_users:\n" + "".join("  - dev-worker-%d-bot\n" % n for n in (1, 2, 3, 4, 7, 8)), "dev_worker_gitea_users: [" + ", ".join("dev-worker-%d-bot" % n for n in (1, 2, 3, 4, 7, 8)) + "]\n", 1)'
+  's.replace("dev_worker_gitea_users:\n" + "".join("  - dev-worker-%d-bot\n" % n for n in (1, 2, 3, 4, 5, 6)), "dev_worker_gitea_users: [" + ", ".join("dev-worker-%d-bot" % n for n in (1, 2, 3, 4, 5, 6)) + "]\n", 1)'
 expect_fail "the Gitea login list reflowed to a flow list" "must be a block list"
 restore ansible/group_vars/dev_workers.yml
 
@@ -191,9 +191,9 @@ restore ansible/group_vars/dev_workers.yml
 
 echo "[D] a slot that is both live and retired fails"
 edit kubernetes/apps/infrastructure/security/openbao/devworker-provision-job.yaml \
-  's.replace("RETIRED_SLOTS=" + chr(34) + "dev-worker-5 dev-worker-6" + chr(34), "RETIRED_SLOTS=" + chr(34) + "dev-worker-4 dev-worker-5 dev-worker-6" + chr(34), 1)'
+  's.replace("RETIRED_SLOTS=" + chr(34) + "dev-worker-7 dev-worker-8" + chr(34), "RETIRED_SLOTS=" + chr(34) + "dev-worker-4 dev-worker-7 dev-worker-8" + chr(34), 1)'
 edit kubernetes/apps/infrastructure/platform-access/pg-sync.yaml \
-  's.replace("{ name: RETIRED_SLOTS, value: " + chr(34) + "5 6" + chr(34) + " }", "{ name: RETIRED_SLOTS, value: " + chr(34) + "4 5 6" + chr(34) + " }")'
+  's.replace("{ name: RETIRED_SLOTS, value: " + chr(34) + "7 8" + chr(34) + " }", "{ name: RETIRED_SLOTS, value: " + chr(34) + "4 7 8" + chr(34) + " }")'
 expect_fail "slot 4 listed as both live and retired" "both live and retired"
 restore kubernetes/apps/infrastructure/security/openbao/devworker-provision-job.yaml
 restore kubernetes/apps/infrastructure/platform-access/pg-sync.yaml
@@ -268,22 +268,22 @@ edit_all "$RBAC" ', "platform-dw4"' '' 1
 # Three permanent observer subjects plus any project-scoped grants (e.g. temporary Relay R0).
 # A COMPLETE retirement removes all of them, including after the temporary grant is removed.
 edit_all "$RBAC" '  - { kind: ServiceAccount, name: platform-dw4, namespace: platform-access }\n' '' '3+'
-edit_all "$PGSYNC" 'value: "1 2 3 4 7 8"' 'value: "1 2 3 7 8"' 2
-edit_all "$PGSYNC" 'value: "5 6"' 'value: "4 5 6"' 2
-edit_all "$K8STOKEN" 'for _n in (1, 2, 3, 4, 7, 8):' 'for _n in (1, 2, 3, 7, 8):' 1
-edit_all "$PROVISION" 'for host in dev-worker-1 dev-worker-2 dev-worker-3 dev-worker-4 dev-worker-7 dev-worker-8; do' 'for host in dev-worker-1 dev-worker-2 dev-worker-3 dev-worker-7 dev-worker-8; do' 1
-edit_all "$PROVISION" 'RETIRED_SLOTS="dev-worker-5 dev-worker-6"' 'RETIRED_SLOTS="dev-worker-4 dev-worker-5 dev-worker-6"' 1
+edit_all "$PGSYNC" 'value: "1 2 3 4 5 6"' 'value: "1 2 3 5 6"' 2
+edit_all "$PGSYNC" 'value: "7 8"' 'value: "4 7 8"' 2
+edit_all "$K8STOKEN" 'for _n in (1, 2, 3, 4, 5, 6):' 'for _n in (1, 2, 3, 5, 6):' 1
+edit_all "$PROVISION" 'for host in dev-worker-1 dev-worker-2 dev-worker-3 dev-worker-4 dev-worker-5 dev-worker-6; do' 'for host in dev-worker-1 dev-worker-2 dev-worker-3 dev-worker-5 dev-worker-6; do' 1
+edit_all "$PROVISION" 'RETIRED_SLOTS="dev-worker-7 dev-worker-8"' 'RETIRED_SLOTS="dev-worker-4 dev-worker-7 dev-worker-8"' 1
 edit_all "$HELMTEST" 'kind: Namespace\nmetadata:\n  name: helmtest-dw4\n' 'kind: Namespace\nmetadata:\n  name: helmtest-retired\n' 1
 edit_all "$TOFU" '"dev-worker-4" = {' '"retired-4" = {' 1
 edit_all "$INVENTORY" '        dev-worker-4:\n' '' 1
 edit_all "$TS" '- kind: ServiceAccount\n  name: platform-dw4\n  namespace: platform-access\n' '' 1
 edit_all "$TSA" '- kind: ServiceAccount\n  name: platform-dw4\n  namespace: platform-access\n' '' 1
-edit_all "$E2E" '{ name: LIVE_SLOTS, value: "1 2 3 4 7 8" }' '{ name: LIVE_SLOTS, value: "1 2 3 7 8" }' 2
+edit_all "$E2E" '{ name: LIVE_SLOTS, value: "1 2 3 4 5 6" }' '{ name: LIVE_SLOTS, value: "1 2 3 5 6" }' 2
 edit_all "$GROUPVARS" '  - dev-worker-4-bot\n' '' 1
 run_check || fail "a complete retirement of slot 4 must pass"
-grep -q "live slots (reference): \[1, 2, 3, 7, 8\]" "$WORK/.out" || fail "[F] the retirement did not take effect"
-grep -q "retired slots (reference): \[4, 5, 6\]" "$WORK/.out" || fail "[F] slot 4 is not recorded as retired"
-echo "  ok  retiring slot 4 everywhere goes green (live [1, 2, 3, 7, 8], retired [4, 5, 6])"
+grep -q "live slots (reference): \[1, 2, 3, 5, 6\]" "$WORK/.out" || fail "[F] the retirement did not take effect"
+grep -q "retired slots (reference): \[4, 7, 8\]" "$WORK/.out" || fail "[F] slot 4 is not recorded as retired"
+echo "  ok  retiring slot 4 everywhere goes green (live [1, 2, 3, 5, 6], retired [4, 7, 8])"
 for f in "$RBAC" "$PGSYNC" "$K8STOKEN" "$PROVISION" "$HELMTEST" "$TOFU" "$INVENTORY" "$TS" "$TSA" "$E2E" "$GROUPVARS"; do restore "$f"; done
 
 run_check || fail "the tree must pass again after every fixture is restored"
