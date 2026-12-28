@@ -293,7 +293,7 @@ Any failure in 1 to 3 fails the job, and nothing is written.
 - `python3 scripts/relay_agent_guest_units.py check` is part of the offline check. It fails when the block was not
   computed for the digest above it. It cannot see a well-formed block that somebody typed, and the workflow can.
 - To see what a release holds: `fetch --into <dir>`, then `show --artifact <dir>`.
-- **Today `relay_artifact` is null, and so is the block.** The build seed refuses, no release is downloaded, the
+- **While `relay_artifact` is null, so is the block.** The build seed then refuses, no release is downloaded, the
   build VM gets no disk with one, and the build and the role's preflight stop.
 
 What a release must have, or it cannot be pinned: the `/run/relay/router` line in its tmpfiles rule, `nofail` in
@@ -485,16 +485,16 @@ No act here touches Proxmox, OpenBao, Gitea's settings or the cluster.
 - **A session of the npm tools.** The converge check of 2026-12-26 installed `claude`, `codex` and `pi` from their locks
   with Node 22, and each printed its version. The tree of the first two is file for file what `npm install -g` of the same
   versions makes, but for the role's mark, and the registry's own signatures of the packages verified. No session was started.
-- **The pin workflow.** It has never run. That a runner reaches `registry.chifor.me`, that it may read
-  `relay/vm-guest` there without a credential, that its Docker can pull the pinned cosign image, and that the job token
-  may push to a pull request's branch were not checked. If any of them is not so, the job fails and nothing can be
+- **The pin workflow with a release.** Its first run with one is the pull request that pins v0.30.0. That a runner reaches
+  `registry.chifor.me`, that it may read `relay/vm-guest` there without a credential, and that its Docker can pull the
+  pinned cosign image were not checked before it. If any of them is not so, the job fails and nothing can be
   pinned. An earlier form of the script read from the registry's own version (v2.1.24) on a workstation, with the access
-  rules `ansible/roles/registry_zot` renders and without a credential; the present form has not.
+  rules `ansible/roles/registry_zot` renders and without a credential; the present form read v0.30.0 from the estate's registry
+  on 2026-12-27, on a workstation and without a credential, and did not verify the signature there.
 - **The release's disk.** That the Proxmox host reaches the registry, that it accepts the tar as a raw image, and
   that the guest sees the disk as `scsi-0QEMU_QEMU_HARDDISK_drive-scsi3` were not tried.
-- **A relay release to pin.** On 2026-12-26 none had published a guest artifact, and the release line that signs one had
-  not started. The first one must contain relay commit `ca9860b06` (the `/run/relay/router` line) and the workspace mount
-  with `nofail`: the pin tool refuses one without them.
+- **An image with a pinned relay release.** v0.30.0 is the first release with a guest artifact, and the first one pinned. The
+  pin tool compared it with the role, and it fits. No image has been built from it.
 - **A guest boot.** The boot test has no kernel, workspace disk, network or hub, and its redemption, connector,
   holder and turn driver are stand-ins; the units, their order and their sandboxes are the image's. S22 is the
   first boot of a VM.
