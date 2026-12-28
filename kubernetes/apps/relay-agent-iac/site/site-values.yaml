@@ -48,7 +48,7 @@ data:
   signing_key_name: "relay-agent-host-release"
   # site.yaml state_encryption.may_generate: whether the provision Job may still generate a state
   # passphrase. While it is "true" no plan can be approved (scripts/relay_agent_approval.py).
-  state_may_generate: "true"
+  state_may_generate: "false"
   # site.yaml bootstrap_login.open_until: until when the provision Job keeps the two OpenBao logins of
   # the bootstrap, or "closed"; not a module variable.
   bootstrap_open_until: "closed"
