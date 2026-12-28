@@ -1226,7 +1226,7 @@ class ForgeHelper(Case):
         self.assertEqual(self.main(*words)[0], 0)
         self.assertEqual(self.forge.clients, {"relay-agent-forge/1"})
         for answer, said in ((b"error code: 1010", True), (b"error code: 1010\n", True), (b"error code: 1010 and more", False),
-                             (b'{"message": "error code: 1010"}', False), (b"", False)):
+                             (b"error code: 1020\n", False), (b'{"message": "error code: 1010"}', False), (b"", False)):
             def refuse(request, timeout=None):
                 raise urllib.error.HTTPError(request.full_url, 403, "no", {}, io.BytesIO(answer))
 
@@ -1235,7 +1235,7 @@ class ForgeHelper(Case):
                 self.assertEqual(code, 1)
                 self.assertIn("the forge answered HTTP 403 for GET /pulls", out)
                 self.assertEqual(": error code: 1010, from the forge's public address and not from the forge\n" in out, said, out)
-                self.assertEqual("1010" in out, said, out)
+                self.assertEqual(("1010" in out, "1020" in out), (said, False), out)
 
     def test_propose_refresh_and_withdraw(self):
         body = self.dir / "body.md"

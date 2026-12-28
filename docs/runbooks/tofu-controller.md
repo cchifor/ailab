@@ -147,10 +147,10 @@ has not been tried.
 
 **From that merge on the Job makes nothing new, also while the apply has not gone through yet:** it refuses, and it says that the old
 passphrase has to be restored. Restore it as the row "decryption failed" below says, and leave the state alone. A document that was only
-deleted comes back with `bao kv undelete` as above, now as well: `bao kv put -cas=0` is refused for it, and is for one that is gone with
-its metadata, as after a wipe. One case is different: the Job runs well and the plan still says "decryption failed". Then a new
-passphrase was made before the merge, and the Secret has that one. Only while `applied` is `null` and `serial` is 1: close the approval
-first (step 7), then the two Secrets may go as above, and step 4 begins again.
+deleted comes back with `bao kv undelete` as above, now as well. `bao kv put -cas=0` is refused for a document that was only deleted; it
+works only for one that is gone together with its metadata, as after a wipe. One case is different: the Job runs well and the plan still
+says "decryption failed". Then a new passphrase was made before the merge, and the Secret has that one. Only while `applied` is `null`
+and `serial` is 1: close the approval first (step 7), then the two Secrets may go as above, and step 4 begins again.
 
 **That change brings these two values and nothing else, and nothing else changes while the approval stands:** not the pin, and no other
 field of the object's spec, `path`, `destroy`, `vars` or `runnerPodTemplate` for example. The id of a plan is known from the pin alone,

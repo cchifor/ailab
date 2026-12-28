@@ -202,13 +202,13 @@ class StatusTest(unittest.TestCase):
                 raise urllib.error.HTTPError(request.full_url, 403, "no", {}, io.BytesIO(answer))
 
         for answer, said in ((b"error code: 1010", True), (b"error code: 1010\n", True), (b"error code: 1010 and more", False),
-                             (b'{"message": "error code: 1010"}', False), (b"", False)):
+                             (b"error code: 1020\n", False), (b'{"message": "error code: 1010"}', False), (b"", False)):
             with self.subTest(answer):
                 code, _, err = run_main(["status-check", "--api", "https://forge.example/api/v1", "--repo", "owner/name",
                                          "--sha", COMMIT, "--context-prefix", self.PREFIX], FORGE_TOKEN + "\n", Forge())
                 self.assertEqual((code, "the forge answered HTTP 403 for the commit statuses" in err), (2, True), err)
                 self.assertEqual(": error code: 1010, from the forge's public address and not from the forge\n" in err, said, err)
-                self.assertEqual("1010" in err, said, err)
+                self.assertEqual(("1010" in err, "1020" in err), (said, False), err)
         self.assertEqual(set(names), {"relay-agent-host-sign/1"})
 
     def test_a_commit_without_a_passed_run_is_refused(self):

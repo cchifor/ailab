@@ -1137,6 +1137,7 @@ class ForgeToken(Base):
             handler.end_headers()
 
         for answers, needle in ((lambda handler: handler.send_error(200), "answered with 200"), (redirect, "answered with 302"),
+                                (lambda handler: handler.send_error(403), "answered with 403"),
                                 (lambda handler: handler.wfile.write(b"garbage\r\n"), "answered with None"),
                                 (lambda handler: None, "answered with None")):
             with self.subTest(needle):

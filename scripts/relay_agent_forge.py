@@ -72,13 +72,14 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def of_the_address(error):
-    """What to say of a 403 that comes from the forge's public address, or "". Its whole answer is `error code: N`. An answer of the
-    forge itself is another one, and nothing of that is repeated."""
+    """What to say of a 403 that comes from the forge's public address, or "". Its whole answer is the documented
+    `error code: 1010`. Every other answer, also one with another code, is not taken for it, and nothing of that is repeated.
+    This function stands in three programs on purpose, because each of them runs alone."""
     try:
-        said = re.fullmatch(rb"(error code: [0-9]{1,6})\r?\n?", error.read(64)) if error.code == 403 else None
+        said = re.fullmatch(rb"error code: 1010\r?\n?", error.read(64)) if error.code == 403 else None
     except (OSError, http.client.HTTPException):
         said = None
-    return f": {said[1].decode()}, from the forge's public address and not from the forge" if said else ""
+    return ": error code: 1010, from the forge's public address and not from the forge" if said else ""
 
 
 class Forge:
