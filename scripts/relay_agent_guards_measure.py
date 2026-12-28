@@ -1105,9 +1105,8 @@ def repaired(m, units):
             if (answer[0] in (403, 422)) == refused:
                 return
             time.sleep(0.5)
-        print(f"FAIL a minute after {UNITS} was changed the API server still {'admits' if refused else 'refuses'} a write on "
-              f"{unit['metadata']['name']} (HTTP {answer[0]}): nothing more is asked", flush=True)
-        raise SystemExit(1)
+        m.expect(f"a minute after {UNITS} was changed the API server goes by it", None, (500, {
+            "message": f"it still {'admits' if refused else 'refuses'} a write on {unit['metadata']['name']}, HTTP {answer[0]}"}))
 
     m.apply("a commit brings a guard that refuses too much", None, labelled(wrong, "relay-agent-guards"), KUSTOMIZE)
     until(True)
