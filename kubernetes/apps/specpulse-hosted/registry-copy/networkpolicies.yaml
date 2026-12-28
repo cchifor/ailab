@@ -1,0 +1,31 @@
+# The nightly copy of the registry (cronjob.yaml): DNS and OpenBao, and nobody reaches it. It reads a file and needs no
+# database. On top of the identity layer's default deny, in a policy of its own. The copies' holder needs nothing and
+# gets nothing.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sp-registry-copy
+  namespace: specpulse-hosted
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: sp-registry-copy
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: openbao
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: openbao
+      ports:
+        - { protocol: TCP, port: 8200 }
