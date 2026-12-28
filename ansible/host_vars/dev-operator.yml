@@ -1,0 +1,13 @@
+---
+# dev-operator (192.168.0.13, vmid 4210 on ai-node2; created as operator-1 on 2026-12-27, renamed 2026-12-28).
+# The operator session's VM (owner decision 2026-12-27/28): docs/runbooks/dev-workers.md, "The operator VM".
+
+# The ailab checkout the admin set is linked into, at the workstation's layout (~/work/home/ailab, with the
+# sibling checkouts such as ../cloudlab beside it). Clone it as c4, then re-run with -t admin-links.
+dev_operator_ailab_checkouts:
+  - /home/c4/work/home/ailab
+
+# Commits made here carry the forge login the VM pushes with (owner decision 2026-12-28: workstation-bot).
+# The address is Gitea's NO_REPLY_ADDRESS form, as for the dev-worker bots (dev_worker_git_user_email).
+dev_operator_git_user_name: workstation-bot
+dev_operator_git_user_email: workstation-bot@noreply.git.chifor.me

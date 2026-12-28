@@ -169,6 +169,14 @@ dev-workers:
 ping-dev-workers:
     cd {{ansible_dir}} && ansible dev_workers -m ping
 
+# The operator VM's own playbook, never part of `just dev-workers`: it is not a dev-worker slot and gets
+# none of the fleet features. Preview first: just dev-operator --check --diff
+# (docs/runbooks/dev-workers.md, "The operator VM").
+# Ansible: provision/refresh the operator VM (dev-operator; inventory group operators)
+dev-operator *args:
+    cd {{ansible_dir}} && ANSIBLE_CONFIG="$(pwd)/ansible.cfg" SOPS_AGE_KEY_FILE=../kubernetes/infra/_out/age.agekey \
+      ansible-playbook dev-operator.yml {{args}}
+
 # Ansible: the relay-bus agent skill (Relay v0.9.0+) for the dev-workers' agent user. Opt-in per host
 # (relay_agent_skill_enabled) and never part of `just dev-workers`. Needs the release's two skill assets
 # on the controller; one host at a time, check first:

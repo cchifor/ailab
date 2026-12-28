@@ -1,0 +1,5 @@
+{#- Managed by ansible (role: dev_operator). consul-template markup consumed by the bao agent, NOT by
+    ansible: ONE token field of ONE KV-v2 document, trimmed (a token written from a file may carry its
+    newline) and ended with one newline, so `$(cat file)` gives the token alone. The path and the field are
+    validated as in admin-field.ctmpl.j2 before anything renders this file. -#}
+{% raw %}{{ with secret "{% endraw %}{{ item.path }}{% raw %}" }}{{ .Data.data.{% endraw %}{{ item.field }}{% raw %} | trimSpace }}{{ end }}{% endraw %}

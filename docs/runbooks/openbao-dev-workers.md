@@ -30,7 +30,7 @@ Secret.
 |---|---|---|
 | Service `openbao-lan` | `kubernetes/apps/infrastructure/security/openbao/openbao-lan.yaml` | NodePort **30820** on the node IPs (.41/.42/.43) → OpenBao :8200. No endpoints while sealed (selector needs `openbao-active`). |
 | SAN `openbao.lan.chifor.me` | `.../openbao/tls.yaml` | The name the workers dial. cert-manager re-issues on spec change; **the server only re-reads on pod restart**. |
-| Job `openbao-devworker-provision` (+ ConfigMap `openbao-devworker-provision-script`) | `.../openbao/devworker-provision-job.yaml` | Daily: enable `approle`, upsert 6 policies + 6 roles (periodic 72h tokens, no CIDR binding — see below), seed-patch the KV from one `<name>.json` per path. |
+| Job `openbao-devworker-provision` (+ ConfigMap `openbao-devworker-provision-script`) | `.../openbao/devworker-provision-job.yaml` | Daily: enable `approle`, upsert the policy and role of each of the 6 dev-worker slots (periodic 72h tokens, no CIDR binding — see below), of the 2 reviewers and of the operator VM `dev-operator` (these 3 with a 720h cap), seed-patch the KV from one `<name>.json` per path. |
 | Secret `openbao-devworker-seeds` | `.../openbao/devworker-seeds.sops.yaml` | Seed values for `af/dev-workers/*`. **Seed wins over live KV** on every run — see the precedence warning below. |
 | Secret `openbao-breakglass-token` | live cluster only — **not in git** | The Job's auth. Never-expiring root, left by the 2026-08-30 re-bootstrap. **Data key is `root_token`.** |
 | `bao agent` + unit | `ansible/roles/dev_worker/templates/openbao-agent.hcl.j2`, `openbao-agent.service.j2` | AppRole auto-auth → periodic token → sink + template rendering. |
@@ -992,6 +992,146 @@ sudo journalctl -u openbao-agent --since -31d | grep -E 'agent.auth.handler: (au
 
 If re-authentication fails (`invalid role or secret ID`), the secret-id was destroyed or the
 vault was wiped: re-mint it with (e) and re-run the playbook for that host.
+
+## The operator VM (dev-operator)
+
+The operator VM (`dev-operator`, inventory group `operators`, [dev-workers.md, "The operator
+VM"](dev-workers.md#the-operator-vm-dev-operator)) has its own AppRole, `dev-operator`, with the reviewers'
+shape: a periodic 72h token, an explicit 720h cap, and a durable secret-id. `devworker-provision-job.yaml`
+writes the role and the policy, outside the dev-worker slot list. The policy is ONE `read` grant, on the
+data path of the operator's own document. It has no list, no metadata, nothing under `af/dev-workers/` and
+nothing under `af/estate/`. Like every AppRole on this page it has no CIDR binding: OpenBao sees the node's
+SNAT address, not the VM's ("The IP column is documentation, not a control", above), so the secret-id is a
+live credential from anywhere on the LAN that reaches :30820.
+
+The document holds exactly the seven fields the VM renders, and nothing else. A grant is per path, so any
+other field written into it reaches the VM too:
+
+| Field of `af/operator-hosts/dev-operator` | Written from (on the workstation) | Rendered to (in `/var/lib/ailab-admin`, 0640 `root:c4`) |
+|---|---|---|
+| `gitea_pat` | a new `workstation-bot` token, minted for the VM (step 2) | `git-credentials` (as `https://workstation-bot:<token>@git.chifor.me`; `~/.git-credentials` links to it) |
+| `kubeconfig` | `kubernetes/infra/_out/kubeconfig` (context `admin@ai`) | `kubeconfig` |
+| `talosconfig` | `kubernetes/infra/_out/talosconfig` | `talosconfig` |
+| `sops_age_key` | `kubernetes/infra/_out/age.agekey` (the identity `.sops.yaml` encrypts to) | `age.agekey` |
+| `pve_ssh_private_key` | `~/.ssh/id_ed25519`, the file `pve_ssh_key_path` names in the workstation's `terraform.tfvars` (the key the bpg provider and `node-ssh.py` use for root on the Proxmox hosts) | `pve-ssh-key` (`~/.ssh/id_ed25519` links to it when the VM has no key of its own) |
+| `pve_api_token` | a COPY of `af/estate/proxmox` field `api_token` (the value of `pve_api_token` in the workstation's `terraform.tfvars`) | `pve-credentials.auto.tfvars` (`pve_api_token`, `pve_ssh_key_path`) |
+| `cloudflare_api_token` | a COPY of `af/estate/cloudflare` field `api_token` (the workstation's `.env` `CLOUDFLARE_API_TOKEN`) | `cloudflare-api-token` |
+
+The two tokens are copies, not grants: `af/estate/proxmox` also holds `root_password`, and a grant on it
+would hand that over too. So the policy grants only what is rendered, and **rotating the Proxmox API token
+or the Cloudflare token now also means updating this copy** (the estate runbook's table lists it as one of
+their homes; "Rotation" below). `af/operator-hosts/dev-operator` is written by hand and is no seed: a vault
+wipe loses it (the estate Job restores only `af/estate/*`), so it is written again by step 3.
+
+**Where the files land.** The agent renders into ONE fixed directory outside every home,
+`/var/lib/ailab-admin`. `templates/openbao-agent.hcl.j2` names each destination literally, so no host
+variable can move them. Nothing is rendered into a home directory. A render there could be sent elsewhere
+later: a symlink swapped in for the directory or a parent, or a `git init` that puts the admin set where a
+commit picks it up.
+- The directory is `root:c4`, mode `2750`, and every parent (`/var/lib`, `/var`, `/`) is root-owned and
+  writable by root alone. c4 can read in it but cannot create, rename, replace or delete anything there, and
+  cannot move it.
+- Each file is `0640`, owner `root` (the agent), group `c4` (from the directory's setgid bit, so the agent runs
+  no `chown` or any other command as root on a path). The role checks that group `c4` has no other member and
+  is no other user's primary group, so the files are c4's alone.
+- Why `0640 root:c4` rather than `0600 c4:c4`: c4 then cannot change, chmod or remove a credential either;
+  only the agent writes it. OpenSSH accepts the key: it checks a key's mode only when the user owns the file.
+- The consequence: a tool that writes back into its config (`kubectl config use-context`, `talosctl config
+  endpoint`) gets "permission denied". Use flags (`--context`, `-n`) or a copy of your own.
+- The home holds links only: `~/.git-credentials` (read by the read-only helper the role installs),
+  `~/.ssh/id_ed25519` (when the VM has none of its own) and each checkout's gitignored
+  `kubernetes/infra/_out/{kubeconfig,talosconfig,age.agekey}` and `zz-pve-credentials.auto.tfvars`. Git
+  stores a link as its target path, never the content.
+
+Before it touches the agent, the role (`ansible/roles/dev_operator/tasks/admin_paths.yml`) refuses:
+- any other directory, and a `.`, `..` or empty path component;
+- a symlink as the directory or as a destination, a directory c4 owns, and a parent that c4 owns or a group
+  can write;
+- a git work tree around the directory (a `.git` directory or file);
+- a group `c4` with another member;
+- a group `openbao-agent` with a member other than c4, or that is the primary group of any user but the
+  `openbao-agent` system user. That group reads the agent's token (`/run/openbao-agent/token`), and the
+  token reads all seven values. c4 (the sink reader) and that system user are the role's own needs.
+
+Its verification after every start checks the directory (`root:c4 2750`) and each file (`0640 root:c4`).
+Every file task in `admin_links.yml` and `openbao.yml` that touches these paths or the links has
+`follow: false`. `admin_links.yml` does not write through a `~/.bashrc` that is a link; it reports it and
+leaves it.
+
+**What this holds against.** c4 has passwordless sudo and is in the docker group, so c4 is root-equivalent
+and no file mode holds against c4 itself: the guarantee is against ordinary tools and processes running as
+c4 without root (git, kubectl, talosctl, editors), which cannot write a rendered secret anywhere else or
+replace the directory or a file, and not against c4 using sudo or docker.
+
+**Enrolment (once, from the workstation, which holds the admin set today).** The tunnel and Shell 2's TLS
+setup are those of (e), including its `umask 077` and `$MINT`. Values go from file to file and are never
+printed.
+
+1. After the merge, check that the Job ran with the new script (`ailab.io/provision-script-rev`):
+   `kubectl --context admin@ai -n openbao logs job/openbao-devworker-provision | tail -1` shows
+   `devworker provision complete`, and `bao policy read dev-operator` (breakglass token inline) is the one
+   `path "af/data/operator-hosts/dev-operator"` line.
+2. Mint a new `workstation-bot` token for the VM, with the same four scopes as `ws-20261007`
+   (`write:repository`, `write:issue`, `read:organization`, `read:user`), into the 0600 file
+   `"$MINT/gitea-pat"`. A token of its own can be revoked without touching the workstation's.
+3. Write the operator's document, the seven fields of the table and no other (`@file` reads the file and
+   keeps the value off argv). The two tokens are copied from their estate paths through 0600 files:
+
+   ```bash
+   O="$(pwd)/kubernetes/infra/_out"     # the MAIN checkout's _out
+   (
+     umask 077
+     export BAO_TOKEN="$(kubectl --context admin@ai -n openbao get secret openbao-breakglass-token \
+       -o jsonpath='{.data.root_token}' | base64 -d)"
+     bao kv get -mount=af -field=api_token estate/proxmox >"$MINT/pve-api-token"
+     bao kv get -mount=af -field=api_token estate/cloudflare >"$MINT/cloudflare-api-token"
+     bao kv put -mount=af operator-hosts/dev-operator gitea_pat=@"$MINT/gitea-pat" \
+       kubeconfig=@"$O/kubeconfig" talosconfig=@"$O/talosconfig" sops_age_key=@"$O/age.agekey" \
+       pve_ssh_private_key=@"$HOME/.ssh/id_ed25519" \
+       pve_api_token=@"$MINT/pve-api-token" cloudflare_api_token=@"$MINT/cloudflare-api-token"
+   )
+   rm -f "$MINT/gitea-pat" "$MINT/pve-api-token" "$MINT/cloudflare-api-token"
+   ```
+
+4. With the breakglass token exported as in step 3, check the document's field names (this prints names only; the list must be exactly the table's seven):
+   `bao kv get -format=json -mount=af operator-hosts/dev-operator | python3 -c 'import json,sys; print(sorted(json.load(sys.stdin)["data"]["data"]))'`.
+   The copies match their estate values when
+   `cmp -s <(bao kv get -mount=af -field=api_token estate/proxmox) <(bao kv get -mount=af -field=pve_api_token operator-hosts/dev-operator) && echo same`
+   prints `same` (likewise `estate/cloudflare` against `cloudflare_api_token`); `cmp -s` prints no value.
+5. Mint the pair as in (e), with `h=dev-operator`, into `"$MINT/dev-operator.role-id"` and
+   `"$MINT/dev-operator.secret-id"`.
+6. Add it to `ansible/secrets/dev-worker.sops.yaml` as `dev_worker_openbao_credentials.dev-operator.{role_id,secret_id}`,
+   with the editor (`sops edit`), pasting from the two mint files. The key `dev_worker_openbao_credentials`
+   is already in the file, and the file's own `encrypted_regex` covers it. Before committing, check that both new
+   leaves are ciphertext: `git diff -- ansible/secrets/dev-worker.sops.yaml` shows only `ENC[...]` values.
+   Then `rm -f "$MINT"/dev-operator.*`. The role reads that one entry and nothing else from the file, and only
+   in its `openbao` step.
+7. `just dev-operator` (`--check --diff` previews later changes; on a fresh VM it stops early). The run
+   renders and checks every file, or stops the agent and names the file, path or field that failed. Its
+   output carries paths, field names and reasons only: every task that handles a value, the agent's token or
+   a rendered file is `no_log`. On a re-run with a running agent, a field the new run would render must
+   already be in the document: the run checks that with the running token first and stops, naming the path
+   and field, before it changes the agent.
+
+**Check on the VM:** `sudo systemctl is-active openbao-agent`,
+`ls -ld /var/lib/ailab-admin` (`drwxr-s--- root c4`), `ls -l /var/lib/ailab-admin` (seven files, all `-rw-r----- root c4`), `ls -l ~/.git-credentials` (a link into it),
+`kubectl get nodes`, `talosctl -n 192.168.0.41 version --short`, `bash scripts/gitea-api.sh GET /user | jq -r .login`
+(`workstation-bot`) and `sops -d ansible/secrets/dev-worker.sops.yaml >/dev/null && echo decrypts`.
+
+**Rotation.** Write the changed field with `bao kv patch -mount=af operator-hosts/dev-operator <field>=@<file>`.
+The agent renders it within its template refresh, with no playbook run. For a new workstation-bot token,
+patch first, then revoke the old one. **The Proxmox API token and the Cloudflare token:** after the estate
+runbook's rotation of `af/estate/proxmox` or `af/estate/cloudflare` (seed, vault and their other homes),
+copy the new value here (breakglass token exported as in step 3), or the VM keeps rendering the old one:
+
+```bash
+( umask 077; bao kv get -mount=af -field=api_token estate/proxmox >"$MINT/pve-api-token" &&
+  bao kv patch -mount=af operator-hosts/dev-operator pve_api_token=@"$MINT/pve-api-token" )
+rm -f "$MINT/pve-api-token"
+# Cloudflare: estate/cloudflare api_token -> cloudflare_api_token, the same way.
+```
+
+The `cmp -s` check of step 4 shows a copy that was missed.
 
 ## Failure modes
 
