@@ -27,7 +27,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import test_specpulse_hosted_identity as base  # noqa: E402  (a module import: its TestCases are not re-run here)
 
 ROOT = base.REPO / "kubernetes/apps/specpulse-hosted"
-LAYERS = ("identity", "identity-dump", "data", "install", "app")
+LAYERS = ("identity", "identity-dump", "registry-copy", "data", "install", "app")
 # SpecPulse main b35917db, digest prefix efeb57c5 (cchifor/specpulse#263: on PostgreSQL the feature page shows the evidence
 # of several open groups again; no migration), the same digest as apps/specpulse-hosted-move names. Before it: main
 # 9688ba7b, digest prefix 586cfeb3, the release that can hold a workspace on PostgreSQL (cchifor/specpulse#168). Before
@@ -88,6 +88,7 @@ EXPECTED_EGRESS = {
 EXPECTED_PATHS = {
     "specpulse-hosted-identity": "./kubernetes/apps/specpulse-hosted/identity",
     "specpulse-hosted-identity-dump": "./kubernetes/apps/specpulse-hosted/identity-dump",
+    "specpulse-hosted-registry-copy": "./kubernetes/apps/specpulse-hosted/registry-copy",
     "specpulse-hosted-data": "./kubernetes/apps/specpulse-hosted/data",
     "specpulse-hosted-install": "./kubernetes/apps/specpulse-hosted/install",
     "specpulse-hosted-app": "./kubernetes/apps/specpulse-hosted/app",
@@ -241,8 +242,9 @@ def flux_problems(ks, objs_by_layer):
             continue
         if spec["path"] != path:
             problems.append(f"{name}: path {spec['path']}")
-        # The layers of the dump and of the data server hold no SOPS file.
-        if spec.get("wait") is not True or (name not in ("specpulse-hosted-identity-dump", "specpulse-hosted-data")
+        # The layers of the dump, of the registry's copy and of the data server hold no SOPS file.
+        if spec.get("wait") is not True or (name not in ("specpulse-hosted-identity-dump", "specpulse-hosted-data",
+                                                         "specpulse-hosted-registry-copy")
                                             and spec["decryption"]["provider"] != "sops"):
             problems.append(f"{name}: wait/decryption")
         kind = EXPECTED_KIND.get(name)
@@ -437,7 +439,7 @@ class Phase2(unittest.TestCase):
     def test_secret_ownership_and_prune_protection(self):
         names = {layer: [d["metadata"]["name"] for d in objs if d["kind"] == "Secret"]
                  for layer, objs in self.by_layer.items()}
-        self.assertEqual(names, {"identity": [INSTALL], "identity-dump": [], "data": [],
+        self.assertEqual(names, {"identity": [INSTALL], "identity-dump": [], "registry-copy": [], "data": [],
                                  "install": [KEYS, WORKSPACE],
                                  "app": [GOOGLE, MCP]})
         for name in (INSTALL, KEYS, WORKSPACE, GOOGLE, MCP):

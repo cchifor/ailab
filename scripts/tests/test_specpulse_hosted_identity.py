@@ -254,9 +254,11 @@ class IdentityLayer(unittest.TestCase):
         self.assertEqual(sorted(spec["includedResources"]), ["persistentvolumeclaims", "persistentvolumes", "pods"])
         self.assertIs(spec["defaultVolumesToFsBackup"], True)
         self.assertIs(spec["snapshotVolumes"], False)
-        # The second holder is the data server's (test_specpulse_hosted_data_pg.py).
+        # The second holder is the data server's (test_specpulse_hosted_data_pg.py), the third the one of the registry's
+        # encrypted copies (test_specpulse_hosted_registry_copy.py).
         self.assertEqual(spec["orLabelSelectors"], [{"matchLabels": {"app.kubernetes.io/name": name}} for name in
-                                                    ("sp-identity-pg-dumps-holder", "sp-data-pg-dumps-holder")])
+                                                    ("sp-identity-pg-dumps-holder", "sp-data-pg-dumps-holder",
+                                                     "sp-registry-copies-holder")])
         self.assertNotIn("labelSelector", spec)  # Velero refuses both together
         want = {"app.kubernetes.io/name": "sp-identity-pg-dumps-holder"}
         claim = self.find("PersistentVolumeClaim", "sp-identity-pg-dumps")["metadata"]
