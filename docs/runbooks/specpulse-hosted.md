@@ -4115,7 +4115,9 @@ Either of the two keys of "Nightly dump of the identity database" opens a copy: 
 
 **How it reads a registry that is in use.** `control` is a volume for one node, and the site's pod has it mounted. So
 the Job's pod runs only on the node of the site's pod (a required pod affinity) and mounts `control` **read-only**, in
-the claim and in the mount. It writes nothing there and holds no lock that a writer waits for: the registry is in WAL
+the mount only, as the Jobs of the move did beside the running site. The claim's volume does not say `readOnly`: the
+storage driver publishes the device once for each pod, and a read-only publish of a device that the site has mounted
+read-write is refused. The copy writes nothing there, and no commit of the site waits for it: the registry is in WAL
 mode, where a reader blocks no writer. It takes one consistent copy with SQLite's online backup into the pod's memory.
 When the site has the registry closed there is no log beside it, and the file is read as it is and compared before
 and after, byte for byte. SQLite then checks the copy (`PRAGMA integrity_check`). The copy in the clear is only in the

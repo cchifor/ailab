@@ -87,8 +87,11 @@ class Contract(unittest.TestCase):
             self.assertEqual(d["metadata"]["namespace"], "specpulse-hosted")
 
     # --- the source --------------------------------------------------------------------------------------------
-    def test_the_registry_s_claim_is_mounted_read_only_twice_over_and_by_the_copy_alone(self):
-        self.assertEqual(self.volumes["control"]["persistentVolumeClaim"], {"claimName": "control", "readOnly": True})
+    def test_the_registry_s_claim_is_read_only_at_the_mount_only_and_mounted_by_the_copy_alone(self):
+        # NOT readOnly on the claim: the driver publishes the device once per pod, and a read-only publish of a device
+        # that the site's pod has mounted read-write is refused, so the copy's pod would never start. The mount's flag
+        # is what keeps the container from writing, as for the move's Jobs beside the running site.
+        self.assertEqual(self.volumes["control"]["persistentVolumeClaim"], {"claimName": "control"})
         mounts = {c["name"]: {m["name"]: m for m in c["volumeMounts"]}
                   for c in self.pod["initContainers"] + self.pod["containers"]}
         self.assertEqual([name for name, m in mounts.items() if "control" in m], ["copy"])

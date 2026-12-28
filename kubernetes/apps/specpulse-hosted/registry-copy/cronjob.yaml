@@ -11,8 +11,9 @@
 #   - A second pod can mount such a volume only on the node of the first. So the pod is tied to the site's pod
 #     (podAffinity, required). With the site at 0 replicas it has no node: the run fails after its deadline, and says
 #     so by its alert. A registry that nobody writes has not changed since the last copy.
-#   - It mounts `control` READ ONLY, twice over: the claim's volume and the mount. The kubelet then also leaves the
-#     volume's ownership alone. The program opens the file with a connection that cannot write (copy.py has how, and
+#   - It mounts `control` READ ONLY, in the mount and NOT in the claim's volume (the volume list below says why). The
+#     pod has the site's own fsGroup and OnRootMismatch, so the kubelet finds the volume's root as the site's pod left
+#     it and changes nothing. The program opens the file with a connection that cannot write (copy.py has how, and
 #     what it does when the site has closed the file).
 #   - While this pod runs, the volume cannot leave the node: a roll of the site that starts in these seconds waits for
 #     it, at most activeDeadlineSeconds.
@@ -223,10 +224,12 @@ spec:
                 - { name: openbao-ca, mountPath: /openbao-ca, readOnly: true }
                 - { name: sa-token, mountPath: /var/run/secrets/openbao, readOnly: true }
           volumes:
+            # No `readOnly: true` on the claim, only on the mount above. The storage driver publishes the device once
+            # for each pod, and a read-only publish of a device that the site's pod has mounted read-write is refused:
+            # this pod would never start. The move's Jobs mounted `customers` beside the running site the same way.
             - name: control
               persistentVolumeClaim:
                 claimName: control
-                readOnly: true
             - name: registry-copies
               persistentVolumeClaim:
                 claimName: sp-registry-copies
