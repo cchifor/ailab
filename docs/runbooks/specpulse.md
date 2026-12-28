@@ -92,8 +92,8 @@ PostgreSQL (main `29c645e6`, digest prefix `c77f6d23`) plus these two changes, a
   "? without a type"), and the page showed no evidence for them. With one group open it worked. The rows of the
   statement's list gave their placeholders no type on PostgreSQL, and each row now says its own (`sp_text(?)`). It
   is a read: nothing was written, so nothing is repaired.
-- #262 changes the commands of the move alone: `specpulse db ..` and `migrate --for-import` refuse a server on
-  another host unless its certificate is checked, and `db open --moved-from` makes the mark of a moved hosted
+- #262 changes the commands of the move alone: `specpulse db <subcommand>` and `migrate --for-import` refuse a server
+  on another host unless its certificate is checked, and `db open --moved-from` makes the mark of a moved hosted
   workspace. No container of this site runs one of them.
 
 No migration and no change of the schema. There is no new setting, dependency, environment variable or Secret key.
@@ -124,7 +124,36 @@ logs=$(kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpuls
    `registry.chifor.me/specpulse/specpulse@sha256:efeb57c58fa7e421d74947b3f67d3747f585085393892bb0a18c08fe51c53380`.
    The second prints `0`: the container has not restarted, so the log is whole since the start.
 2. The third lists none of `specpulse-preflight-r1`, `specpulse-source-r2`, `specpulse-move-r1`,
-   `specpulse-compare-r1` and `specpulse-resume-r1`: Flux has pruned them. None of them has run again.
+   `specpulse-compare-r1` and `specpulse-resume-r1`: Flux has pruned them. That does not show that none of them ran
+   again, because a pruned Job is not listed whether it ran or not. The namespace's events show it, while they last:
+
+   ```sh
+   kubectl --context admin@ai -n specpulse get events --field-selector involvedObject.kind=Job,reason=SuccessfulCreate
+   ```
+
+   An event lives as long as the API server's event TTL, one hour by default: read this within the hour after the
+   reconcile. None of the five should have a `SuccessfulCreate` since the reconcile. Other Jobs' events appear too,
+   and so does an earlier, legitimate run of one of the five inside that hour: compare the event's time with the
+   reconcile's. An empty list read hours later says nothing.
+
+   What a second run of each would do on the moved site, by `kubernetes/apps/specpulse-move/move.sh`. This is a
+   guard against harm, not proof that none ran. A `$..` in a quoted line stands for a value in the log.
+
+   - **preflight** is not refused as a second run. It writes nothing, and against the database that holds the data it
+     ends `PREFLIGHT_FAILED step=target`, at the latest with `the target is not empty`.
+   - **source** is not refused as a second run. It can change nothing (`/data` read-only, no Secret, no network). The
+     old file is set aside, so it ends `SOURCE_FAILED step=file` with `$LIVE is missing`, or `step=window` in the hours
+     in which it refuses.
+   - **move** is refused. After `MOVE_OK` it ends at its first look, `MOVE_FAILED step=preflight`, with
+     `the move $MOVE_ID has ended already with: $(cat "$D/move.ok"). Nothing was changed`. Inside a move that goes on,
+     a step that finds the target past it says `the target is $STATE already: this step is not run again`.
+   - **compare** is not refused, and is harmless: it only reads. Since the application may write after RESUME, it ends
+     `COMPARE_FAILED step=writes`.
+   - **resume** changes nothing after a good resume. While work goes on it ends `RESUME_OK` with
+     `work goes on already: a resume has ended here before. Nothing was changed`. Where somebody stopped work since,
+     and the application may still write, it ends `RESUME_FAILED step=status` with
+     `work was stopped by somebody after a resume, not by the move. Nothing was changed: it is theirs to resume`.
+     The other states are in the cutover runbook, "A pin during the move".
 3. Signed in, open a feature set that has two or more groups, and open two of them. The evidence of both appears.
    The request is `/api/v1/pages/feature` with `group=` twice, and it answers 200.
 4. Only then the fourth command: it prints `UnsupportedSQL 0 status 500 0`. A count before the page was opened says
