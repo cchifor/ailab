@@ -78,8 +78,9 @@ HOLD_S = 2000  # the run gives up after 1900 s
 # already. So `timeout` ends it there after POD_S, and by force KILL_S later. When this program has no token to show, it waits before it deletes
 # the name: so long that also one which began at the last moment of kubectl has ended, with 5 s for the way. And it deletes it twice, because the
 # database may still write a row that it was told before.
-#     THE LIMIT OF THIS: nothing says how long the cluster may take to start a program whose request was on its way when kubectl ended. When that
-# is more than the 5 s, the token can still come after both. So this ends with 5 and the name in any case, and an hour later `sweep` sees it.
+#     THE LIMIT OF THIS: nothing says how long the cluster may take to start a program whose request was on its way when kubectl ended, or how long
+# the database may take for a row that it was told before. When that is more than the 5 s, the token can still come after both. So this ends with 5
+# and the name in any case, and an hour later `sweep` sees it.
 POD_S, KILL_S = 30, 5
 ENDED_S = (POD_S + KILL_S + 5, 5)  # before the first time and before the second
 # THE LONGEST WAY, with the 60 s that each kubectl has at most (cluster_token.py):

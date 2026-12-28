@@ -417,8 +417,8 @@ computer itself went down is deleted by the next run, an hour later or more: onl
 **When the forge gives no token**, for example because the connection to the cluster was too slow, it may still make one after that. Its program
 in the pod ends by itself after 35 seconds at the latest. So the container waits 40 seconds, deletes the name, and deletes it once more after 5.
 The run says the name and ends with 5 all the same: nothing says how long the cluster may take to start a program whose request was on its way
-already. A token that comes later still is found by the look after the last run, below. This end can take five minutes when the cluster answers
-slowly. Leave it that time.
+already, or how long the database may take for a row that it was told before. A token that comes later still is found by the look after the last
+run, below. This end can take five minutes when the cluster answers slowly. Leave it that time.
 
 **After the last run of the day** the operator reads that no such token is left. This only reads, and shows names, never a value. A name says
 when the token was made, in UTC: `relay-agent-host-run-<year month day hour minute second>-<8 characters>`.
