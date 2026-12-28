@@ -527,6 +527,21 @@ class Steps(unittest.TestCase):
         text = (REPO / "docs/runbooks/specpulse-postgresql-cutover.md").read_text(encoding="utf-8")
         self.assertNotRegex(text, r"(?i)drop\s+database|dropdb|create job|kubectl[^\n]* exec|\bk exec")
 
+    def test_the_lines_that_the_runbook_quotes_for_a_second_run_are_the_scripts(self):
+        """An operator greps a Job's log for them: each stands on one line of the pin's entry, as the script has it."""
+        script = (MOVE / "move.sh").read_text(encoding="utf-8")
+        text = (REPO / "docs/runbooks/specpulse.md").read_text(encoding="utf-8")
+        for line in (
+            "the target is not empty",
+            "$LIVE is missing",
+            'the move $MOVE_ID has ended already with: $(cat "$D/move.ok"). Nothing was changed',
+            "the target is $STATE already: this step is not run again",
+            "work goes on already: a resume has ended here before. Nothing was changed",
+            "work was stopped by somebody after a resume, not by the move. Nothing was changed: it is theirs to resume",
+        ):
+            self.assertIn(line, script)
+            self.assertIn(f"`{line}`", text)
+
 
 class LiveChecks(unittest.TestCase):
     """What could not be tried before the move is checked live, by reads alone: the runbook's section "Live checks"."""
