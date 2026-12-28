@@ -1,6 +1,7 @@
 """Pins the contract of the Jobs that move the one hosted workspace (specpulse.ai) from SQLite to PostgreSQL
 (kubernetes/apps/specpulse-hosted-move, application issue #168; docs/runbooks/specpulse-hosted-postgresql-cutover.md), at
-every step of the move: the same tests run on the preflight, the move, the switch, the resume, the tidying and the way back.
+every step of the move: the same tests run on the preflight, the move, the switch, the resume, the tidying and the way back,
+and on the list without a Job that a pin leaves once the move has ended.
 
 What each Job may mount and reach, that nothing names the private key of the database's CA or puts the workspace's key into
 an argument, that the Jobs and the site have one image, name one workspace and one database, that a completed copy off
@@ -98,6 +99,13 @@ def objects(directory):
 
 def jobs():
     return {doc["metadata"]["name"]: doc for doc in objects(MOVE) if doc["kind"] == "Job"}
+
+
+def kept():
+    """Every Job that has a file here, listed or not, and every listed one: a pin takes the finished Jobs out of the
+    list and their files stay until the tidying, so a pull request can list one again as it stands."""
+    filed = [doc for path in sorted(MOVE.glob("*-job.yaml")) for doc in load(path) if doc["kind"] == "Job"]
+    return {doc["metadata"]["name"]: doc for doc in filed} | jobs()
 
 
 def pod(doc):
@@ -381,7 +389,7 @@ def ca_problems(docs):
 
 class Jobs(unittest.TestCase):
     def test_every_job_keeps_the_contract(self):
-        for name, job in jobs().items():
+        for name, job in kept().items():  # the files too: a Job that is out of the list keeps the contract
             with self.subTest(name):
                 self.assertEqual(problems(job), [])
 
@@ -396,7 +404,7 @@ class Jobs(unittest.TestCase):
             self.assertTrue(ca_problems([{"kind": "Job", "metadata": {"name": "x"}, "spec": bad}]), bad)
 
     def test_the_contract_sees_what_is_wrong(self):
-        for good in jobs().values():
+        for good in kept().values():
             def broken(change):
                 job = copy.deepcopy(good)
                 change(job, pod(job), pod(job)["containers"][0])
@@ -464,6 +472,7 @@ class Steps(unittest.TestCase):
             (["move", "compare"], 1, "postgresql", on, on), (["move", "compare", "resume"], 1, "postgresql", off, on),
             (["move", "compare", "resume"], 1, "postgresql", off, off), (["tidy"], 1, "postgresql", off, off),
             (["back"], 0, "sqlite", off, on), (["back"], 1, "sqlite", off, off),
+            ([], 1, "postgresql", off, off),  # after the resume, a pin took the finished Jobs out of the list
         ):  # fmt: skip
             self.assertEqual(step_problems(names(*kinds), replicas, form, copied=copied, maintenance=maintenance), [], kinds)
         for kinds, replicas, form, copied, maintenance in (
@@ -472,7 +481,7 @@ class Steps(unittest.TestCase):
             (["move", "compare"], 1, "postgresql", on, off), (["move", "resume"], 1, "postgresql", on, on),
             (["compare"], 0, "postgresql", on, on), (["compare", "tidy"], 1, "postgresql", off, off),
             (["move", "compare", "resume"], 1, "postgresql", on, on), (["move", "compare"], 1, "postgresql", off, on),
-            (["resume"], 1, "sqlite", on, on), (["back"], 1, "postgresql", off, off),
+            (["resume"], 1, "sqlite", on, on), (["back"], 1, "postgresql", off, off), ([], 0, "postgresql", off, on),
         ):  # fmt: skip
             self.assertTrue(step_problems(names(*kinds), replicas, form, copied=copied, maintenance=maintenance), kinds)
 
@@ -797,6 +806,14 @@ class Around(unittest.TestCase):
         used = {box["image"] for box in pod(deployment())["initContainers"] + pod(deployment())["containers"]}
         self.assertEqual({f"{pin['newName']}@{pin['digest']}"}, used)
         self.assertEqual(pin["name"], IMAGE_NAME)
+
+    def test_no_job_is_listed(self):
+        """The image is in every Job's template, and Flux runs a Job again whose template has changed. The move has
+        ended, and the pin of application #263 took its finished Jobs out of the list, so that this pin and every
+        later one runs none of them again. A pull request that lists a Job again (the tidying, a way back) changes
+        this test on purpose, and no pin is merged while its Job is listed: "A pin during the move" of the private
+        site's runbook, and "After the move", 4, of this one."""
+        self.assertEqual(sorted(jobs()), [], "a pin of the site would run it again")
 
     def test_the_script_is_this_set_s_own_copy(self):
         found = kustomization(MOVE)
