@@ -130,6 +130,20 @@ EOF
 - `MAY_GENERATE=no` in `tofu-controller-proof/openbao-provision-job.yaml`. It stays `no` from here on: a state that
   counts now exists under this passphrase. The tests refuse any later `yes`.
 
+**Why both together:** the apply makes the first state that counts. Up to there `yes` is right, because the only state is the empty one
+of step 4 and a passphrase that is lost may be made anew. From there on `no` is right. A `no` that came earlier would be for good as
+well, and a vault that loses the document before the apply would leave the proof without a passphrase.
+
+**If the vault loses the document between step 3 and the merge of this step,** do not approve. `main` still says `MAY_GENERATE=yes` then,
+so the next run of the Job, at most a day later, makes a new passphrase, and External Secrets brings it within the hour. The empty state
+of step 4 is still encrypted with the old one, so the next plan says "decryption failed". This once the state may go, and only while the
+commands of step 4 say `applied` `null` and `serial` 1: the operator deletes the Secrets `tfstate-default-noop-proof` and
+`tfplan-default-noop-proof`, the next plan makes them anew, and step 4 begins again. This case has not been tried.
+
+**From that merge on this does not hold any more, also while the apply has not gone through yet.** `MAY_GENERATE=no` stands, so the Job
+makes nothing new: it refuses, and it says that the old passphrase has to be restored. Restore it as the row "decryption failed" below
+says (the Secret in the cluster still has it), and leave the state alone.
+
 **That change brings these two values and nothing else, and nothing else changes while the approval stands:** not the pin, and no other
 field of the object's spec, `path`, `destroy`, `vars` or `runnerPodTemplate` for example. The id of a plan is known from the pin alone,
 so the controller would plan such a change and apply it in one pass, and nobody would have read that plan. The admission rule does not
@@ -138,10 +152,28 @@ ask for this, so the reviewer does. Such a change waits until step 7 is merged. 
 **6. Check the apply.** Run the first and the third command of step 4 again. `pending` is `null`, `applied` is the id,
 `revision` names the pin and `outputs` is `["proof"]`. The state has `serial` 2, still encrypted and not readable.
 
-**7. Close the approval (a reviewed pull request).** Set `approvePlan` back to `""`, and only that: do not revert the
-commit of step 5, which would open the passphrase's generation again (the tests refuse it). The id stays the same while
+Then read on the object itself that the commit has arrived. This command only reads. Step 7 and "Stop it" need it as well:
+
+```bash
+$K -n tofu-controller-proof get terraform noop-proof -o json | jq '{
+  approvePlan: (.spec.approvePlan // ""), suspend: (.spec.suspend // false),
+  marks: [.metadata | (.labels, .annotations) // {} | to_entries[] | select(.key | test("fluxcd.io/(reconcile|ssa)$"))]}'
+```
+
+Here `approvePlan` must be the id, `suspend` `false` and `marks` `[]`. A mark is a label or an annotation that tells Flux to leave the
+object as it is: `kustomize.toolkit.fluxcd.io/reconcile: disabled` or `kustomize.toolkit.fluxcd.io/ssa: Ignore`. With one of them no
+later commit reaches the object, and the Flux unit still says Ready. If the command says anything else ten minutes after the merge,
+stop the controller by hand ("Stop it", 1). Find out who set the mark before it is taken away.
+
+**7. Close the approval (a reviewed pull request, on the day of step 5).** Set `approvePlan` back to `""`, and only that: do not revert the
+commit of step 5, which would open the passphrase's generation again (the tests refuse it). The next reviewed change of that day may
+carry this line. If it is late, the line goes alone, the same evening. The id stays the same while
 the pin does, so an approval left in place would approve the next plan too. The object then reports `Ready=True` with
-reason `TerraformPlannedNoChanges`: that is the no-op plan. The later hourly checks report `NoDrift`.
+reason `TerraformPlannedNoChanges`: that is the no-op plan. The later hourly checks report `NoDrift`. Read it back with the last command
+of step 6: `approvePlan` is `""`, and `marks` is `[]`.
+
+**A change that carries this line is never reverted as a whole afterwards:** that would bring the approval back, and no test refuses it
+while the pin is the same. The way back of such a change is a new change that leaves `approvePlan` at `""`.
 
 ## When it does not work
 
@@ -153,7 +185,7 @@ reason `TerraformPlannedNoChanges`: that is the no-op plan. The later hourly che
 | Timeout fetching the artifact | The `allow-tofu-controller-artifacts` policy in `flux-system` |
 | No runner pod, Secret not found | External Secrets has not delivered the passphrase: check the provision Job, then the ExternalSecret |
 | GitRepository not Ready | The pin is unset, or not a commit of `main` |
-| "decryption failed" | The passphrase changed. Restore the old value (`openbao-recovery.md`). Never delete the state to get past it |
+| "decryption failed" | The passphrase changed. Restore the old value (`openbao-recovery.md`). Never delete the state to get past it; the one exception ends with the merge of step 5 (see there) |
 
 ## Stop it
 
@@ -163,8 +195,9 @@ reason `TerraformPlannedNoChanges`: that is the no-op plan. The later hourly che
    state behind what it changed. This stop does not last: the next Helm upgrade starts the controller again.
 2. **For good, by a reviewed pull request:** `suspend: true` on the Terraform object
    (`tofu-controller-proof/terraform.yaml`). The controller then neither plans nor applies it, whatever its replicas and
-   whatever `approvePlan` says. Once Flux has applied that, scale back to 1. The same field set by hand does not last
-   either: Flux puts it back within ten minutes.
+   whatever `approvePlan` says. Scale back to 1 only when the last command of step 6 shows `suspend` `true` and `marks` `[]` on
+   the object: that Flux says Ready is not enough. The same field set by hand does not last either: Flux puts it back within
+   ten minutes.
 
 **An approval is cleared by a commit only:** the API server refuses every other change of the spec. By hand there are three stops:
 scaling to 0, `suspend: true` (until Flux puts it back), and deleting the object. Flux makes a deleted object again, but not while
