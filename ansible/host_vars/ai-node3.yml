@@ -65,7 +65,7 @@ relay_agent_host_outer_filter_state: "present" # the nftables outer table (role 
 # docs/runbooks/relay-agent-automation.md).
 relay_agent_host_outer_drill: true
 relay_agent_host_sdn_guard_state: "present"  # the local guard of an SDN apply (role relay_agent_sdn_guard)
-relay_agent_host_build_seed_state: "off"     # the build VM's cloud-init snippet (role relay_agent_vm_build_seed)
+relay_agent_host_build_seed_state: "present" # the build VM's cloud-init snippet (role relay_agent_vm_build_seed)
 # The deadline stop timer, and with it the watch over the outer table (role relay_agent_vm_deadline_stop): on exactly where
 # the table is, so no agent network comes without them.
 relay_agent_host_deadline_stop_enabled: "{{ relay_agent_host_outer_filter_state == 'present' }}"

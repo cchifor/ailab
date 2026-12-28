@@ -11,8 +11,8 @@
 # there yet says so and ends. Nothing here applies anything: no Job holds a privilege on a Terraform object beyond
 # `get`.
 #
-# SHIPPED SUSPENDED, and that alone keeps it off: a reviewed change unsuspends it with the workspace units, after the owner
-# bootstrap. Two of its Jobs mount the token that the bootstrap makes; before it their pods would only wait.
+# SHIPPED SUSPENDED, and switched on in one change with the workspace units, after the owner bootstrap: two of its Jobs mount
+# the token that the bootstrap makes, and before it their pods would only wait.
 # Of the site values, only an empty `pve_api_cidr` makes the server refuse the tree; the others unset say so in the Jobs.
 apiVersion: kustomize.toolkit.fluxcd.io/v1
 kind: Kustomization
@@ -33,4 +33,4 @@ spec:
   path: ./kubernetes/apps/relay-agent-jobs
   prune: true
   wait: false
-  suspend: true
+  suspend: false

@@ -243,6 +243,23 @@ That run had one admission rule, `admission.yaml`. `approval.yaml` came later. O
 such an API server with that rule in it: it wrote its finalizer and its status, and none of its writes was refused. It made no
 plan there.
 
-**Not proven yet:** the network policies, the chart and images through zot, delivery of the passphrase by OpenBao and
-External Secrets, the source through Flux, the approval by commit, and the real controller on the cluster under the rule of
-`approval.yaml`, with a plan and an apply. The first run of the steps above is the proof of those.
+### On the cluster, 2026-12-28
+
+The operator went through steps 2 to 7, with the pin `3ed833b6892a32b49d152af61242294ad670470f`.
+
+- **Step 2,** 08:39Z: `relay-agent-applier-upstream` was green on `main` at `9764fb3ce972e124bb3a431533862a460685241e`. The mirror served
+  all three digests, both images had the signature of upstream's release workflow at v0.17.0, and the chart's 17 files were the
+  ones in upstream's sources at that tag.
+- **Step 4,** 09:30Z, before the approval: `pending` was `plan-main-3ed833b689`, and `applied`, `revision` and `outputs` were `null`.
+  The reason of `Ready` was `TerraformPlannedWithChanges`. The plan was the output `proof` alone, "without changing any real
+  infrastructure". The state had `serial` 1, encrypted and not readable. The questions about the authority were answered
+  `yes`, `yes` and five times `no`. All four changes by hand were refused, with the messages of step 4.
+- **Step 6,** 09:33Z, after the merge of the approval (#2838): `pending` was `null`, `applied` was `plan-main-3ed833b689`, `revision`
+  was `main@sha1:3ed833b6892a32b49d152af61242294ad670470f`, and `outputs` was `["proof"]`. The state had `serial` 2, still encrypted and
+  not readable. On the object `approvePlan` was the id, `suspend` was `false` and `marks` was `[]`.
+- **Step 7:** @@STEP7@@
+
+So these have run on the cluster: the chart and the images from the mirror, the passphrase from OpenBao through External Secrets,
+the source through Flux, the approval by a commit, and the controller under the rule of `approval.yaml`, with a plan and an apply.
+
+**Not proven yet:** that the network policies refuse what they do not name. This run shows only that they let through what it needs.
