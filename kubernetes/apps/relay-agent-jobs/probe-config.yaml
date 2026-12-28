@@ -87,7 +87,8 @@ data:
         "quiet": ["forward_to_agent ct direction reply ct original ip daddr @hard_deny goto drop_logged", "forward_to_agent ct direction reply ct original proto-dst { 25, 53, 465, 587, 853 } goto drop_logged"],
         "read_seconds": 180,
         "drill_seconds": 180,
-        "drill_wait_seconds": 420
+        "drill_wait_seconds": 420,
+        "etcd_members_expected": 3
       },
       "relay": {
         "probe_commit": "",

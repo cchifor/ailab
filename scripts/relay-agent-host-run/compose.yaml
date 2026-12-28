@@ -34,7 +34,8 @@
 #   - `noswap`, which keeps the tokens out of the swap, is there from Linux 6.4 on: `docker info` names the kernel. With an older one `run`
 #     and `run-identity` do not start. `look`, `archive` and `dry-run` have no such volume, so they do not show it;
 #   - the key and the kubeconfig are there before the first line is typed. Docker Desktop makes an empty directory in the place of a file that
-#     is missing, whatever `create_host_path` says. `look` says `NO` then, and a run is refused. Take the directory away before the file comes.
+#     is missing, whatever `create_host_path` says. For the kubeconfig `look` says `NO` then, and `run` is refused; for the key `look` says
+#     nothing, and `dry-run` and `run` are refused. Take the directory away before the file comes.
 #
 # WHERE THEY CONNECT, and nowhere else:
 #   github.com, port 443          archive, dry-run, run and run-identity, to read main. Without a login

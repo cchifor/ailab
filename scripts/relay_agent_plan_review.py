@@ -25,7 +25,8 @@ pull request open for each of these:
 
 MERGING IS THE APPROVAL, AND THIS TOOL CANNOT MERGE. An approval pull request carries the label `no-automerge` from
 its first moment (ADR 0052): no bot merges one, whatever its reviews say; the owner does. Nobody copies a plan id: the reviewer reads the text in the
-pull request and merges it, or does not.
+pull request and merges it, or does not. The pull requests with the release key and with the hosts' facts carry the label too:
+later steps trust what those say.
 
 AN APPROVAL IS PROPOSED ONLY WHEN ALL OF THIS HOLDS (`refusal` below); otherwise the reason is printed and an open
 approval pull request of that workspace is CLOSED, because what it shows is no longer what waits:
@@ -305,7 +306,7 @@ def records(root, key=None, facts=None, release_tag=None):
             # As the owner bootstrap computes and prints it: over the key itself (DER), not over the text around it.
             digest = hashlib.sha256(base64.b64decode("".join(key.splitlines()[1:-1]))).hexdigest()
             wanted[KEY_BRANCH] = {
-                "verb": "key", "key": key, "title": "docs(keys): the public key of the host-tier releases",
+                "verb": "key", "key": key, "labels": (HOLD,), "title": "docs(keys): the public key of the host-tier releases",
                 "body": "The public half of the key OpenBao made for the in-cluster release signer, read from the "
                         f"cluster over verified TLS.\n\nSHA-256 fingerprint: `{digest}`\n\nThe hosts pin this key and from then on "
                         "trust what the cluster signs with it. Do not take the fingerprint from here: "
@@ -317,8 +318,8 @@ def records(root, key=None, facts=None, release_tag=None):
                           "Nothing is proposed (docs/runbooks/relay-agent-automation.md, \"Rotation\")")
     new = facts_wanted(root, facts, release_tag)
     if new is not None:
-        wanted[FACTS_BRANCH] = {"verb": "facts", "facts": new, "title": "chore(relay-agent): record the host facts",
-                                "body": facts_body(host_facts.committed(root), new)}
+        wanted[FACTS_BRANCH] = {"verb": "facts", "facts": new, "labels": (HOLD,), "body": facts_body(host_facts.committed(root), new),
+                                "title": "chore(relay-agent): record the host facts"}
     return wanted
 
 

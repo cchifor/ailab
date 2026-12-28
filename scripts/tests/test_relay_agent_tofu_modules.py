@@ -709,12 +709,12 @@ class Workflows(unittest.TestCase):
     def active(text):
         return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
 
-    def test_they_parse_and_have_one_job_each(self):
-        for doc in (self.lock, self.sdn):
-            self.assertEqual(len(doc["jobs"]), 1)
-            job = next(iter(doc["jobs"].values()))
-            self.assertIn("timeout-minutes", job)
-            self.assertTrue(job["steps"])
+    def test_they_parse_and_have_the_jobs_that_are_known(self):
+        for doc, names in ((self.lock, ["relay-agent-site-render", "relay-agent-site-values"]), (self.sdn, ["relay-agent-sdn"])):
+            self.assertEqual(list(doc["jobs"]), names)
+            for job in doc["jobs"].values():
+                self.assertIn("timeout-minutes", job)
+                self.assertTrue(job["steps"])
 
     def test_no_secret_is_read(self):
         for text in (self.lock_text, self.sdn_text):
@@ -729,7 +729,7 @@ class Workflows(unittest.TestCase):
 
     def test_event_data_never_reaches_a_script_by_interpolation(self):
         for doc in (self.lock, self.sdn):
-            for step in next(iter(doc["jobs"].values()))["steps"]:
+            for step in (step for job in doc["jobs"].values() for step in job["steps"]):
                 self.assertNotIn("${{", step.get("run", ""), step.get("name"))
 
     def test_the_lock_job_covers_the_four_modules(self):

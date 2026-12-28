@@ -88,7 +88,7 @@ jobs:
   relay-agent-offline-check:
     name: relay-agent-offline-check
     runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
-    timeout-minutes: 30
+    timeout-minutes: 60  # it took 27 on a runner
     steps:
       # The whole history: scripts/relay_agent_site.py derives two commit ids from it and refuses a shallow clone.
       - uses: actions/checkout@v7

@@ -22,8 +22,8 @@ deploy/vm-guest/README.md):
   absent     each path that must not exist: what cloud-init generated, a swap file, an OpenBao client's
              configuration directory.
   contract   the relay user and group with their fixed numbers; Docker's data-root below the cache path, its
-             address pool, no TCP listener and docker.service enabled; qemu-guest-agent; the kernel-panic setting;
-             the bwrap AppArmor profile; no leftover build guard.
+             address pool, no TCP listener and docker.service enabled; qemu-guest-agent, not masked, and the udev
+             rule that starts it; the kernel-panic setting; the bwrap AppArmor profile; no leftover build guard.
   release    the relay release, against its own list, which the image role left in the image: each directory, file
              and link with its owner and mode, a file's sha256, a link's target; nothing else in the release's
              directories below /opt but the hub's CA; each unit enabled where the release enables it and nowhere
@@ -91,6 +91,9 @@ PRESET_DIRS = ("etc/systemd/system-preset", "run/systemd/system-preset", "usr/lo
 UNIT_OVERRIDES = ("etc/systemd/system.control", "run/systemd/system.control", "run/systemd/transient", "etc/systemd/system",
                   "etc/systemd/system.attached", "run/systemd/system", "run/systemd/system.attached",
                   "usr/local/lib/systemd/system")
+# No link enables the guest agent. This rule of its package starts it when the virtio channel appears.
+AGENT_UNIT, AGENT_RULE = "qemu-guest-agent.service", "60-qemu-guest-agent.rules"
+UDEV_DIRS = ("etc/udev/rules.d", "run/udev/rules.d", "usr/local/lib/udev/rules.d", "usr/lib/udev/rules.d", "lib/udev/rules.d")
 RELEASE_UNITS = "/usr/lib/systemd/system/"
 RELEASE_ENTRY = {"directory": ("path", "mode"), "file": ("path", "mode", "sha256"), "link": ("path", "target")}
 # The settings of a service whose paths systemd resolves before it runs any of the service's commands.
@@ -336,8 +339,16 @@ def check_contract(root, c):
     out.append((unit is not None and os.path.isfile(under(root, unit)), "docker.service enabled",
                 "no link to its unit file at %sdocker.service" % MULTI_USER_WANTS))
 
-    qga = [d for d in UNIT_DIRS if os.path.isfile(under(root, d + "/qemu-guest-agent.service"))]
-    out.append((bool(qga), "qemu-guest-agent unit", "no qemu-guest-agent.service"))
+    qga = [d for d in UNIT_DIRS if os.path.isfile(under(root, d + "/" + AGENT_UNIT))]
+    hidden = [d for d in dict.fromkeys(UNIT_OVERRIDES + UNIT_DIRS) if masked(under(root, d + "/" + AGENT_UNIT))]
+    out.append((bool(qga) and not hidden, "qemu-guest-agent unit",
+                "masked in /" + ", /".join(hidden) if hidden else "no " + AGENT_UNIT))
+    # The first file of that name counts, also when it is empty or a link to /dev/null.
+    rule = next((d + "/" + AGENT_RULE for d in UDEV_DIRS if os.path.lexists(under(root, d + "/" + AGENT_RULE))), None)
+    starts = [line for line in (read_text(under(root, rule)) or "" if rule else "").splitlines()
+              if not line.lstrip().startswith("#") and "SYSTEMD_WANTS" in line and AGENT_UNIT in line]
+    out.append((bool(starts), "a udev rule starts qemu-guest-agent",
+                "no " + AGENT_RULE if rule is None else "/%s does not name %s" % (rule, AGENT_UNIT)))
 
     panic = None
     for line in (read_text(under(root, "/etc/sysctl.d/99-kernel-panic.conf")) or "").splitlines():

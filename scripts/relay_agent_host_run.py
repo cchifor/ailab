@@ -81,8 +81,12 @@ import time
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.append(str(HERE / "relay-agent-host-run"))  # behind Python's own library: no file there stands for a module of that
-import places  # noqa: E402
-from places import Refused  # noqa: E402
+try:
+    import places
+    from places import Refused
+except (Exception, SystemExit) as unread:  # an end of 1, Python's or the file's own, would be the bootstrap script's word for a difference
+    print(f"REFUSED: places.py beside this program cannot be used: {type(unread).__name__}. Nothing was sent to a host", file=sys.stderr)
+    raise SystemExit(2) from None
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 KNOWN_HOSTS = pathlib.Path(__file__).resolve().with_name("relay_agent_host_run.known_hosts")

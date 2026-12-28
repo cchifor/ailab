@@ -2192,6 +2192,20 @@ class RoleAndPlaybook(unittest.TestCase):
         self.assertIn("'stage': (relay_agent_host_want.vnet_dns == 'present'\n", plan)
         self.assertIn("or relay_agent_host_want.outer_filter == 'present'),\n", plan)
 
+    def test_no_image_is_said_only_where_no_seed_is_written_or_removed(self):
+        (task,) = [task for task in self.play[0]["pre_tasks"] if task["name"] == "No image in this release"]
+        self.assertIn("no build seed is written or removed", task["ansible.builtin.debug"]["msg"])
+        env = self.jinja()
+        env.filters["from_yaml"] = yaml.safe_load
+        for seed, artifact, said in (("off", None, True), ("present", None, False), ("absent", None, False),
+                                     ("off", "sha256:" + "a" * 64, False)):
+            with self.subTest(seed=seed, artifact=artifact):
+                inputs = yaml.safe_dump({"relay_agent_vm_build": {"relay_artifact": artifact}})
+                env.globals["lookup"] = lambda *_, inputs=inputs: inputs
+                known = {"relay_agent_host_phase": "converge", "inventory_hostname": "a", "relay_agent_host_identity": {"node": "a"},
+                         "playbook_dir": "/x", "relay_agent_host_want": {**self.WANT, "build_seed": seed}}
+                self.assertIs(all(env.compile_expression(line)(**known) for line in task["when"]), said)
+
     def test_nothing_of_a_teardown_happens_while_the_vnet_is_there(self):
         """The role that goes first, the deadline stop, looks at no VNet. The two after it do, and by then it would be gone."""
         tasks = self.play[0]["pre_tasks"]

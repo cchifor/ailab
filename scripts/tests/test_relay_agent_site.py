@@ -48,7 +48,7 @@ INPUTS = {
     "bootstrap_login": {"open_until": "closed"},
     "hub": {"ca_file": "kubernetes/sample/hub-ca.crt"},
     "relay": {"slot_width": 2, "agent_holders_from": 9160, "gate_from": 9180, "gate_holders_from": 9194,
-              "gate_site_id": "5c000000-0000-4000-8000-000000000001"},
+              "gate_site_id": "5c000000-0000-4000-8000-000000000001", "workspace_disk_gb": 50},
     "runs": {"probe": "r0-1", "gate": site.GATE_RUN_UNSET, "gate_image": site.GATE_IMAGE_UNSET},
 }
 FACTS = {"captured_at": "2026-01-02T11:00:00Z", "proxmox_ca_certificate": CA, "corosync_link_networks": ["192.0.2.0/25"],
@@ -372,7 +372,7 @@ class RelayFiles(Tree):
             "hub": {"origin": "https://relay.chifor.me", "guestUrl": "https://relay.chifor.me"},
             "site": {"release": {"version": 1, "kind": "vm", "minAgent": "0.1.0", "sizeProfiles": [gate["size"]]},
                      "egress": gate["egress"], "enrolment": "delivered-secret",
-                     "workspace": {"sizeGiB": INPUTS["test_vm"]["workspace_disk_gb"]}}})
+                     "workspace": {"sizeGiB": 50}}})  # an agent's, not the test VM's 20
         # The installer writes these itself. The largest workspace is the site's own, and the size the approval's.
         self.assertNotIn("policy", told)
         self.assertEqual(list(told["proxmox"]["profiles"]), [told["site"]["release"]["sizeProfiles"][0]["profile"]])

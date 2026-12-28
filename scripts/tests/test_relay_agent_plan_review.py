@@ -111,6 +111,7 @@ class FakeForge:
         elif method == "POST" and path.endswith("/labels"):
             pull = self.pulls[int(path.split("/")[2])]
             pull["labels"] = pull["labels"] + self.named(body["labels"])
+            answer = pull["labels"]
         elif method == "PATCH" and path.startswith("/pulls/"):
             self.pulls[int(path.rsplit("/", 1)[1])].update(body)
         elif method == "POST" and path.startswith("/statuses/"):
@@ -130,6 +131,12 @@ class FakeForge:
 
     def open_branches(self):
         return sorted(p["head"]["ref"] for p in self.pulls.values() if p["state"] == "open")
+
+
+#: What the forge does when it is asked to set a label on an open pull request, what the run says then, and how the stand-in does it.
+NOT_LABELLED = (("refused", "not brought up to date: the forge answered HTTP 500 for POST /issues/1/labels",
+                 {"refuse": lambda method, path, body: method == "POST" and path.endswith("/labels")}),
+                ("yes, and not set", "without no-automerge: closed", {"deaf": True}))
 
 
 class Pinned:
@@ -431,6 +438,8 @@ class PlanReview(Case):
                 self.forge = FakeForge()
                 code, out = self.run_main(bad, key=KEY, facts=FACTS)
                 self.assertEqual(self.forge.open_branches(), [review.FACTS_BRANCH, review.KEY_BRANCH], out)
+                self.assertEqual([[row["name"] for row in pull["labels"]] for pull in self.forge.pulls.values()], [[review.HOLD]] * 2,
+                                 "later steps trust both, so a person merges them")
                 self.assertEqual(code, 1, "what waits for approval is still not known, and the run says so")
         # Both stay open and unchanged, and one that main has is closed, also while the report is missing.
         path = self.root / review.KEY_FILE
@@ -738,6 +747,16 @@ class PlanReview(Case):
         self.run_main(self.report(self.row(POOL)))
         self.assertEqual([row["name"] for row in self.forge.pulls[2]["labels"]], [review.HOLD])
         self.assertEqual(len([row for row in self.forge.labels if row["name"] == review.HOLD]), 1)
+        # It is taken off again, and the forge refuses to set it, or says yes and does not.
+        for title, said, change in NOT_LABELLED:
+            with self.subTest(title):
+                self.forge = FakeForge()
+                self.assertEqual(self.run_main(self.report(self.row(POOL)))[0], 0)
+                self.forge.pulls[1]["labels"] = []
+                vars(self.forge).update(change)
+                code, out = self.run_main(self.report(self.row(POOL)))
+                self.assertEqual((code, self.forge.open_branches(), self.on_the_forge(f"relay-agent/approve-{POOL}")), (1, [], False), out)
+                self.assertIn(said, out)
 
     def on_the_forge(self, branch):
         return self.git("ls-remote", "origin", f"refs/heads/{branch}") != ""
@@ -799,17 +818,20 @@ class PlanReview(Case):
                 self.assertIn(f"{branch}: NOT closed: the forge answered HTTP 500", out)
                 self.assertFalse(self.on_the_forge(branch), "nothing is left to merge")
                 self.assertEqual((self.run_main(after)[0], self.forge.open_branches()), (0, []), "the next run closes it")
-        # An approval with another text: the list is not read when it is brought up to date, and not when it is withdrawn.
+        # An approval with another text. The list cannot be read before its new head is pushed, or right after; nor when it is withdrawn.
         approve, clear = f"relay-agent/approve-{TEMPLATE}", f"relay-agent/clear-{SDN}"
-        self.forge = FakeForge()
-        self.assertEqual((self.run_main(self.report(self.row(TEMPLATE)))[0], self.forge.open_branches()), (0, [approve]))
-        self.refuse_lists(2, 3)
-        code, out = self.run_main(self.report(self.row(TEMPLATE, text="OpenTofu will perform:\n  - another thing"), clear=[f"ns/{SDN}"]))
-        self.assertEqual(code, 1, out)
-        self.assertIn(f"{approve}: not brought up to date: the forge answered HTTP 500", out)
-        self.assertIn(f"{approve}: NOT closed: the forge answered HTTP 500", out)
-        self.assertEqual((self.on_the_forge(approve), self.on_the_forge(clear)), (False, True))
-        self.assertIn(clear, self.forge.open_branches(), "it holds up no other")
+        for numbers in ((2, 3), (3, 4)):
+            with self.subTest(refused=numbers):
+                self.forge = FakeForge()
+                self.assertEqual((self.run_main(self.report(self.row(TEMPLATE)))[0], self.forge.open_branches()), (0, [approve]))
+                self.refuse_lists(*numbers)
+                code, out = self.run_main(self.report(self.row(TEMPLATE, text="OpenTofu will perform:\n  - another thing"), clear=[f"ns/{SDN}"]))
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"{approve}: not brought up to date: the forge answered HTTP 500", out)
+                self.assertIn(f"{approve}: NOT closed: the forge answered HTTP 500", out)
+                self.assertEqual((self.on_the_forge(approve), self.on_the_forge(clear)), (False, True))
+                self.assertIn(clear, self.forge.open_branches(), "it holds up no other")
+                self.git("push", "-q", "origin", f":refs/heads/{clear}")
 
     def test_a_proposal_is_closed_too_when_git_does_not_reach_the_forge(self):
         """The API answers and the repository does not: the old text goes, and what is left of the branch is used again."""
@@ -1207,6 +1229,7 @@ class ForgeHelper(Case):
             self.assertEqual(code, 0, out)
             self.assertIn(want, out)
         self.assertEqual(len(self.forge.pulls), 1)
+        self.assertEqual([path for _, path in self.forge.calls if "/labels" in path], [], "it is to have none, so none is asked for")
         self.assertEqual(self.git("show", "origin/relay-agent/site-values:file"), "two")
         self.assertEqual(self.main("withdraw", "--branch", "relay-agent/site-values", "--reason", "done")[0], 0)
         self.assertEqual((self.forge.open_branches(), self.forge.comments), ([], ["done"]))
@@ -1235,10 +1258,77 @@ class ForgeHelper(Case):
         self.assertEqual(code, 1, out)
         self.assertIn("git ls-remote failed", out)
 
-    def propose(self, text="one", branch="relay-agent/a"):
+    def propose(self, text="one", branch="relay-agent/a", *more):
         (self.dir / "body.md").write_text("why\n", encoding="utf-8")
         (self.root / "file").write_text(text, encoding="ascii")
-        return self.main("propose", "--branch", branch, "--title", "t", "--body-file", str(self.dir / "body.md"), "file")
+        return self.main("propose", "--branch", branch, "--title", "t", "--body-file", str(self.dir / "body.md"), *more, "file")
+
+    def test_what_the_render_job_proposes_is_open_with_its_label_or_not_at_all(self):
+        """relay-agent-site-render.yaml proposes the plan commit by the command line. The review bots never merge what has this label."""
+        branch = "relay-agent/site-values"
+
+        def propose(text):
+            code, out = self.propose(text, branch, "--label", review.HOLD)
+            pulls = [[row["name"] for row in pull["labels"]] for pull in self.forge.pulls.values() if pull["state"] == "open"]
+            self.assertEqual(bool(pulls), self.git("ls-remote", "origin", f"refs/heads/{branch}") != "", "a branch without one could be merged")
+            return code, pulls, out
+
+        code, pulls, out = propose("one")
+        self.assertEqual((code, pulls), (0, [[review.HOLD]]), out)
+        self.forge.calls = []
+        code, pulls, out = propose("one")
+        self.assertEqual((code, pulls), (0, [[review.HOLD]]), out)
+        self.assertIn("unchanged", out)
+        self.assertEqual({method for method, _ in self.forge.calls}, {"GET"}, "it is there, and nothing is sent again")
+        self.forge.pulls[1]["labels"] = []  # somebody took it off
+        code, pulls, out = propose("one")
+        self.assertEqual((code, pulls), (0, [[review.HOLD]]), out)
+        # Only the status of the commit was refused: the pull request is as it should be, and stays.
+        self.forge.refuse = lambda method, path, body: path.startswith("/statuses/")
+        code, pulls, out = propose("two")
+        self.assertEqual((code, pulls), (1, [[review.HOLD]]), out)
+        self.assertIn("its commit has no status", out)
+        for title, said, change in (*NOT_LABELLED, ("the labels cannot be read", "HTTP 500 for GET /labels", {
+                "refuse": lambda method, path, body: method == "GET" and path.startswith("/labels?")})):
+            with self.subTest(title):
+                self.forge = FakeForge()
+                self.assertEqual(propose("three")[:2], (0, [[review.HOLD]]))
+                self.forge.pulls[1]["labels"] = []
+                vars(self.forge).update(change)
+                code, pulls, out = propose("four")
+                self.assertEqual((code, pulls), (1, []), out)
+                self.assertIn(said, out)
+        # One that has its label needs none: it stays as it is when the labels cannot be read, and is brought up to date.
+        self.forge = FakeForge()
+        self.assertEqual(propose("five")[:2], (0, [[review.HOLD]]))
+        head = self.git("ls-remote", "origin", f"refs/heads/{branch}")
+        self.forge.calls, self.forge.refuse = [], lambda method, path, body: "/labels" in path
+        code, pulls, out = propose("five")
+        self.assertEqual((code, pulls, list(self.forge.pulls)), (0, [[review.HOLD]], [1]), out)
+        self.assertEqual(self.git("ls-remote", "origin", f"refs/heads/{branch}"), head)
+        code, pulls, out = propose("six")
+        self.assertEqual((code, pulls, list(self.forge.pulls)), (0, [[review.HOLD]], [1]), out)
+        self.assertEqual([path for _, path in self.forge.calls if "/labels" in path], [])
+        # A step that is needed closes it, and another run opens it again.
+        self.forge.refuse = lambda method, path, body: method == "PATCH" and "title" in body
+        code, pulls, out = propose("seven")
+        self.assertEqual((code, pulls), (1, []), out)
+        self.forge.refuse = lambda method, path, body: False
+        code, pulls, out = propose("seven")
+        self.assertEqual((code, pulls), (0, [[review.HOLD]]), out)
+
+        def after(method, path):  # somebody takes the label off when the open ones were read for the first time
+            if path.startswith("/pulls?") and path.endswith("&page=2"):
+                self.forge.pulls[2]["labels"], self.forge.after = [], lambda method, path: None
+
+        self.forge.after = after
+        code, pulls, out = propose("eight")
+        self.assertEqual((code, pulls), (0, [[review.HOLD]]), out)
+        self.forge = FakeForge()
+        self.forge.deaf = True
+        code, pulls, out = propose("five")
+        self.assertEqual((code, pulls), (1, []), out)
+        self.assertIn("without no-automerge", out)
 
     def test_a_status_that_was_lost_is_posted_by_the_next_run_and_once(self):
         self.forge.down = ["POST /statuses/"]

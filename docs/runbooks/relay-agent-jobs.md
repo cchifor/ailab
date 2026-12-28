@@ -328,7 +328,7 @@ A number that is too high in all three rounds, and another one in each, is neith
 something else in it asks for a denied address.
 
 The result is in the ConfigMap's key `outer`: `short` is what was missing. In R0 the Job starts no VM until, beside
-[the host's guards](#the-hosts-guards), the host reports unchanged other rules, the three members of etcd have a leader
+[the host's guards](#the-hosts-guards), the host reports unchanged other rules, all members of etcd (`outer.etcd_members_expected`) have a leader
 and every host's guard (quorum, NFS, packet rules) is ready; `probe_waiting` names what is missing. It reads all of that
 again at the end. Then it asks for [the drill](relay-agent-outer-filter.md#the-drill).
 

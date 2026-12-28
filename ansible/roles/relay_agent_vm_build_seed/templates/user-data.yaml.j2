@@ -14,18 +14,6 @@ packages:
   - {{ package }}
 {% endfor %}
 write_files:
-  # The image role refuses a host that is in any group but this one.
-  - path: /etc/relay-agent-vm-build/inventory.yml
-    owner: root:root
-    permissions: "0644"
-    content: |
-      all:
-        children:
-          relay_agent_vm_image:
-            hosts:
-              localhost:
-                ansible_connection: local
-                ansible_python_interpreter: /usr/bin/python3
   # What the wrapper builds: ailab at the exact commit the host verified, and the image inputs of that commit.
   - path: /etc/relay-agent-vm-build/build.env
     owner: root:root

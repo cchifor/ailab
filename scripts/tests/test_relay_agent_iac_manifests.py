@@ -655,7 +655,7 @@ class TerraformObjects(unittest.TestCase):
         missing = [w[1][2:] for w in WORKSPACES.values() if not (REPO / w[1] / ".terraform.lock.hcl").is_file()]
         if site_values()["data"]["plan_commit"] == "":
             return  # nothing is planned from anywhere
-        self.assertEqual(missing, [], "run .gitea/workflows/relay-agent-site-render.yaml: it commits them")
+        self.assertEqual(missing, [], "run .gitea/workflows/relay-agent-site-render.yaml: it prints them as a patch")
 
     def test_no_workspace_can_be_handed_the_other_namespaces_token(self):
         text = {name: yaml.safe_dump(doc) for name, doc in self.tf.items()}

@@ -6,7 +6,7 @@
 # changes nothing else for it, but for one case: a release that names a version of Codex, Pi or Claude Code without a lock in
 # the role needs that lock in the same pull request: scripts/relay-agent-vm-npm-lock.sh. CI
 # (.gitea/workflows/relay-agent-site-render.yaml) reads that artifact from the estate's registry, verifies its signature,
-# compares it with the image role, and adds everything between the GENERATED markers to the same pull request.
+# compares it with the image role, and prints everything between the GENERATED markers as a patch for the same pull request.
 # docs/runbooks/relay-agent-vm-image.md, "The relay release".
 #
 # While the value is null, "not decided yet", nothing is built:

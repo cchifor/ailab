@@ -21,10 +21,11 @@
   tags: [always]
 
 # FIRST change on the machine: no package installed below may start its service during the build (dockerd
-# would start with its built-in configuration before daemon.json exists). Removed again by checks.yml.
+# would start with its built-in configuration before daemon.json exists). Removed again by checks.yml. Both on every
+# tag: more task files than packages.yml and docker.yml install packages.
 - name: Keep package installs from starting services during the build
   ansible.builtin.import_tasks: build_guard.yml
-  tags: [relay_agent_vm_packages, relay_agent_vm_docker]
+  tags: [always]
 
 - name: Base packages, yq, qemu-guest-agent
   ansible.builtin.import_tasks: packages.yml

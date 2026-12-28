@@ -49,7 +49,7 @@ tfvars file is reviewed by nobody, so there is none.
 | `vmid.template` | The build VM's VMID, which becomes the template; outside both bands | 9300 |
 | `vmid.next_id` | The datacenter `next-id` range, so that an id taken in the UI never lands in a band | 100-3999 |
 | `storage.vm_disk`, `storage.image` | The storage for VM disks, and the directory storage for the cloud image and the build seed (owner decision D23: never `local-lvm`, never `qnap-nfs`) | `relay-agent-vm`, `relay-agent-image` |
-| `storage.dedicated` | The store both are on, and its size, which is a hard cap | 256 GiB ([relay-agent-bootstrap.md](relay-agent-bootstrap.md), "The store") |
+| `storage.dedicated` | The store both are on, and its size, which is a hard cap | 180 GiB ([relay-agent-bootstrap.md](relay-agent-bootstrap.md), "The store") |
 | `capacity` | What `ai-node3` must still have free, measured by the bootstrap's preflight | one guest, 4 GiB of memory left, the host's pool at most 80 % full with the whole store in use |
 | `tokens.*.expire_days` | Each token's lifetime | 365 |
 | `host_pull.tag_pattern` | The only release tags a host accepts | `^relay-agent-host-([1-9][0-9]*)$` |
@@ -185,8 +185,9 @@ without any change of a right. The plan owner has to accept this in the threat m
 
 ## Capacity on `ai-node3`
 
-A hard precondition of the first agent VM: a fresh reading that fits one agent VM of the first
-version's profile, plus the template and the test VM. The reading of 2026-11-08 in
+A hard precondition of the first agent VM: a fresh reading that fits the template, the test VM and one
+more VM of the test VM's size. An agent VM has a larger workspace, and comes when the test VM is gone
+([relay-agent-bootstrap.md](relay-agent-bootstrap.md), "The store"). The reading of 2026-11-08 in
 `docs/runbooks/relay-worker-capacity.md` is stale and does not count.
 
 The bootstrap's `preflight` takes it on the host, prints it, and refuses; nobody reads it by hand. The
@@ -196,7 +197,7 @@ limits are `capacity` in `identity.yaml`, the VM's size is `template` and `test_
 | --- | --- |
 | Memory available on the node | It is less than `guests` VMs at their fixed size plus `memory_reserve_mib`. A VM of this work that already runs is not counted twice |
 | The pool the store is cut from | It would be fuller than `source_pool_max_percent` with the whole store in use, or its metadata is fuller than that |
-| The store's own pool | The template, the test VM and the agent VMs can grow to more than it holds |
+| The store's own pool | The template, the test VM and `guests` more VMs of its size can grow to more than it holds |
 | Zeroing of reused blocks | The agents' pool is made with it on, and `verify` and every later run refuse the pool without it |
 | Memory and vCPU configured for the running guests, against what the node has | Never: printed only. Fixed memory of other guests is already gone from "available"; the vCPU ratio is for the owner to read |
 

@@ -261,6 +261,21 @@ class RoleShape(unittest.TestCase):
         for task in main[:2]:
             self.assertEqual(task["tags"], ["always"])
 
+    def test_no_run_installs_a_package_without_the_build_guard(self):
+        """A run may be limited by a tag, and packages are installed under many tags. So the guard is laid down on every tag, before
+        the first of them, and is taken away on every tag, in the last file."""
+        main = yaml.safe_load((ROLE / "tasks/main.yml").read_text(encoding="utf-8"))
+        tasks = [(entry, task) for entry in main
+                 for task in walk(yaml.safe_load((ROLE / "tasks" / entry["ansible.builtin.import_tasks"]).read_text(encoding="utf-8")))]
+        guard = [i for i, (_, task) in enumerate(tasks) if "/usr/sbin/policy-rc.d" in (module_of(task)[1].get("dest"), module_of(task)[1].get("path"))]
+        installs = [i for i, (_, task) in enumerate(tasks)
+                    if module_of(task)[0] == "ansible.builtin.apt" and module_of(task)[1].get("state") != "absent"]
+        self.assertEqual([module_of(tasks[i][1])[1].get("state", "laid down") for i in guard], ["laid down", "absent"])
+        self.assertTrue(installs)
+        self.assertTrue(guard[0] < min(installs) and max(installs) < guard[1])
+        for i in guard:
+            self.assertIn("always", tasks[i][0]["tags"] + tasks[i][1].get("tags", []))
+
     def test_lf_line_endings(self):
         # A CRLF script or unit would not run on the machine it is copied to.
         for path in role_files(".yml", ".j2", ".py", ".sh"):
@@ -817,6 +832,23 @@ class GuestContractInTheTasks(unittest.TestCase):
         self.assertEqual(VARS["relay_agent_vm_release_directories"],
                          sorted({"/".join(path.split("/")[:depth]) for path in below for depth in range(2, path.count("/") + 2)}))
 
+    def test_the_home_is_where_the_image_check_looks(self):
+        """The image check looks for keys and logins in /root and in every directory of /home, and nowhere else."""
+        that = self.preflight("Check the user, path and kernel-panic settings")["ansible.builtin.assert"]["that"]
+        e = env()
+        e.tests["match"] = lambda value, pattern: re.match(pattern, value) is not None
+
+        def accepted(home):
+            return all(e.compile_expression(c)(**role_context(relay_agent_vm_home=home)) for c in that)
+        with tempfile.TemporaryDirectory() as top:
+            (Path(top) / "home/relay").mkdir(parents=True)
+            self.assertEqual([os.path.join(top, "home", "relay")], check.homes(top))
+        self.assertTrue(accepted(DEFAULTS["relay_agent_vm_home"]))
+        for home in ("/srv/relay", "/var/lib/relay", "/relay", "/root", "/home", "/home/", "/home/agents/relay", "/home/relay/", "/home/.", "/home/..",
+                     "/home/../srv", "/homes/relay", "home/relay"):
+            with self.subTest(home=home):
+                self.assertFalse(accepted(home))
+
     def test_the_hubs_ca_is_certificates_and_no_key(self):
         that = self.preflight("Check the hub's CA file")["ansible.builtin.assert"]["that"]
         e = env()
@@ -1090,6 +1122,9 @@ class FakeImage:
         self.write("etc/cloud/cloud.cfg.d/99-relay-agent-vm.cfg", "# managed\ndatasource_list: [ None ]\nusers: []\n")
         self.write(VARS["relay_agent_vm_netplan_file"], render("netplan.yaml.j2", **context))
         self.write("usr/lib/systemd/system/qemu-guest-agent.service", "[Unit]\n")
+        # As the package of Ubuntu 24.04 has it: one rule on two lines.
+        self.write("usr/lib/udev/rules.d/60-qemu-guest-agent.rules", 'SUBSYSTEM=="virtio-ports", ATTR{name}=="org.qemu.guest_agent.0", \\\n'
+                   '  TAG+="systemd", ENV{SYSTEMD_WANTS}="qemu-guest-agent.service"\n')
         self.write("etc/sysctl.d/99-kernel-panic.conf", "# managed\nkernel.panic=10\nkernel.panic_on_oops=0\n")
         self.write("etc/apparmor.d/bwrap-userns", "profile\n")
         self.write("etc/machine-id", "0123456789abcdef0123456789abcdef\n")
@@ -1462,6 +1497,35 @@ class ImageCheck(unittest.TestCase):
         self.image.write("usr/lib/systemd/system/qemu-guest-agent.service", "[Unit]\n")
         self.image.write("usr/sbin/policy-rc.d", "#!/bin/sh\nexit 101\n")
         self.fails("no leftover build guard")
+
+    def test_something_starts_the_guest_agent(self):
+        """No link enables it. Its package's udev rule does it, so the image needs that rule, and nothing may stand before it."""
+        rule = "usr/lib/udev/rules.d/" + check.AGENT_RULE
+        text = (self.image.root / rule).read_text(encoding="utf-8")
+        self.image.remove(rule)
+        self.assertIn("no " + check.AGENT_RULE, self.fails("a udev rule starts qemu-guest-agent"))
+        for wrong in ("", "# " + text.replace("\n", "\n# "), text.replace(check.AGENT_UNIT, "other.service")):
+            with self.subTest(wrong=wrong):
+                self.image.write(rule, wrong)
+                self.fails("a udev rule starts qemu-guest-agent")
+        self.image.write(rule, text)
+        for where in check.UDEV_DIRS[:3]:
+            with self.subTest(where=where):
+                before = f"{where}/{check.AGENT_RULE}"
+                self.image.write(before, "")
+                self.assertIn("/" + before, self.fails("a udev rule starts qemu-guest-agent"))
+                self.image.remove(before)
+        self.assertEqual(self.image.run()[1], [])
+
+    @unittest.skipUnless(POSIX, "needs a link to /dev/null")
+    def test_a_masked_guest_agent_fails(self):
+        for where in ("etc/systemd/system", "run/systemd/system", "usr/local/lib/systemd/system"):
+            with self.subTest(where=where):
+                self.image.link(f"{where}/{check.AGENT_UNIT}", "/dev/null")
+                self.assertIn(f"masked in /{where}", self.fails("qemu-guest-agent unit"))
+                self.image.remove(f"{where}/{check.AGENT_UNIT}")
+        self.image.link("etc/udev/rules.d/" + check.AGENT_RULE, "/dev/null")
+        self.fails("a udev rule starts qemu-guest-agent")
 
     # ---- plan D13 ----
     def test_the_zram_generator_and_netplan_packages_must_be_installed(self):
@@ -2428,6 +2492,14 @@ class ProbeRunner(ProbeRunnerCase):
         (self.base / "request").chmod(0o700)
         (self.base / "result").chmod(0o755)
         self.assertEqual(self.step("take")[0], 0)  # readable is not writable; the tmpfiles rule keeps it at 0700
+
+    def test_a_request_in_an_image_without_the_group_is_removed(self):
+        self.deliver()
+        code, said = self.step("take", "--group", "no-such-group")
+        self.assertEqual((code, said), (1, "relay-agent-vm-probe-run: take: group_unknown\n"))
+        # While it exists the path unit would start the service again.
+        self.assertEqual([self.listing(name) for name in ("request", "work", "result")], [[], [], []])
+        self.assertEqual(self.calls(), 0)
 
     def test_what_was_left_from_an_earlier_request_is_cleared_first(self):
         (self.base / "work/probe.mjs").write_text("// stale", encoding="utf-8")

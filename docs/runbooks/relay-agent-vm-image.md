@@ -280,8 +280,9 @@ second is an unpack program that nothing here fetches or runs. On the pull reque
    private key in it;
 4. writes the generated block of the inputs file: the release, its commit, the digest once more, the digest
    and size of the root filesystem, and the harness versions the image installs;
-5. runs the tests that read the block, and pushes the file to the pull request's branch, in one fix-up commit with
-   everything else that is generated. On a pull request from a fork a difference fails the job instead.
+5. runs the tests that read the block, and prints the difference in one patch with everything else that is generated.
+   The job is red until whoever holds the branch has applied the patch and pushed
+   ([how](relay-agent-automation.md#what-is-generated-and-is-never-typed)).
 
 Any failure in 1 to 3 fails the job, and nothing is written.
 
@@ -289,8 +290,6 @@ Any failure in 1 to 3 fails the job, and nothing is written.
   Between the two, step 2 fails: run the job again after the signing.
 - **No host gets a tree that was not verified again.** `.gitea/workflows/relay-agent-guest-units.yaml` does 1 to 3 on
   every push to `main`, compares the block and writes nothing, and `relay-agent-host-release.yaml` publishes a release for the hosts only when the commit has its success.
-- The fix-up commit starts no workflow (Gitea ignores the Actions user's own events). Push again, or close and
-  reopen the pull request, for a run on the new head.
 - `python3 scripts/relay_agent_guest_units.py check` is part of the offline check. It fails when the block was not
   computed for the digest above it. It cannot see a well-formed block that somebody typed, and the workflow can.
 - To see what a release holds: `fetch --into <dir>`, then `show --artifact <dir>`.
@@ -406,8 +405,8 @@ touch the role or what it reads. The paths are in the file.
    triggers. That run is the plan's success measure for S17a and S17b, and the first time the role runs in CI.
 3. Operator: a pull request that sets `relay_artifact` to the digest of the relay release the image is built for
    ([The relay release](#the-relay-release)). A release that names a version of Codex, Pi or Claude Code without a
-   lock in the role needs that lock in the same pull request: `scripts/relay-agent-vm-npm-lock.sh`. CI adds everything else
-   that follows from it.
+   lock in the role needs that lock in the same pull request: `scripts/relay-agent-vm-npm-lock.sh`. CI prints everything else
+   that follows from it as one patch.
 4. Nothing for the hub's address or a site id: the image has neither. The hub's CA is `hub.ca_file` of `site.yaml`.
 5. Nothing for the cache disk: the first version has none. For a template with one, see
    [The cache disk is optional, and off](#the-cache-disk-is-optional-and-off).

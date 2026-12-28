@@ -23,6 +23,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -164,9 +165,10 @@ def token_service(where, *words, token=None, cluster=CLUSTER, user=USER, kubectl
     for name, answer in answers.items():
         (where / f"{name}.json").write_text(json.dumps(answer), encoding="utf-8")
     kubectl = where / "kubectl"
-    kubectl.write_text(f'#!/bin/sh\necho "$*" >>"{where}/asked"\nenv >>"{where}/env"\n[ {kubectl_ends} = 0 ] || {{ echo "it says why" >&2; '
-                       f'exit {kubectl_ends}; }}\ncase " $* " in\n*" config view "*) exec cat "{where}/view.json" ;;\n'
-                       f'*" create token "*) while [ -e "{where}/hold" ]; do sleep 0.1; done; exec cat "{where}/create.json" ;;\nesac\nexit 9\n',
+    there = shlex.quote(str(where))
+    kubectl.write_text(f'#!/bin/sh\necho "$*" >>{there}/asked\nenv >>{there}/env\n[ {kubectl_ends} = 0 ] || {{ echo "it says why" >&2; '
+                       f'exit {kubectl_ends}; }}\ncase " $* " in\n*" config view "*) exec cat {there}/view.json ;;\n'
+                       f'*" create token "*) while [ -e {there}/hold ]; do sleep 0.1; done; exec cat {there}/create.json ;;\nesac\nexit 9\n',
                        encoding="utf-8")
     kubectl.chmod(0o755)
     code = ("import pathlib, sys; sys.path.insert(0, sys.argv[1]); import cluster_token as t; t.KUBECTL = sys.argv[2] + '/kubectl'; "
@@ -1261,7 +1263,7 @@ class RemotePart(Base):
         """What the host runs locks its log, and /dev/full is one file for the whole machine: two copies of these tests at the same time
         would refuse each other. So `flock` is a stand-in here, and it leaves a mark (`the_stand_in_was_asked`)."""
         (self.dir / "bin").mkdir(exist_ok=True)
-        (self.dir / "bin/flock").write_text(f"#!/bin/sh\n: >'{self.dir}/asked'\n")
+        (self.dir / "bin/flock").write_text(f"#!/bin/sh\n: >{shlex.quote(str(self.dir / 'asked'))}\n")
         (self.dir / "bin/flock").chmod(0o755)
         (self.dir / "asked").unlink(missing_ok=True)
         return self.start("/dev/full", PATH=f"{self.dir}/bin:{os.environ['PATH']}")
@@ -1391,6 +1393,12 @@ class Container(unittest.TestCase):
     def setUpClass(cls):
         cls.text = (DIR / "compose.yaml").read_text(encoding="utf-8")
         cls.compose = yaml.safe_load(cls.text)
+
+    def enter_below(self, tmp):
+        """enter.sh with the directories of the container below TMP, whatever name that has."""
+        text, there = (DIR / "enter.sh").read_text(encoding="utf-8"), shlex.quote(str(tmp))
+        self.assertEqual((3, 2), (text.count(" /checkout/"), text.count(" /login/")))
+        (tmp / "enter.sh").write_text(text.replace(" /checkout/", f" {there}/checkout/").replace(" /login/", f" {there}/login/"))
 
     def against_the_rule(self, compose):
         """THE RULE: no service has the key to the hosts together with a login to the cluster, or with a way to get one. -> what breaks it.
@@ -1578,9 +1586,7 @@ class Container(unittest.TestCase):
                 (tmp / "bin").mkdir()
                 (tmp / "bin/python3").write_text('#!/bin/sh\nprintf "%s\\n" "$@" >"$HOME/argv"\nenv >"$HOME/env"\nexit 7\n')
                 (tmp / "bin/python3").chmod(0o755)
-                text = (DIR / "enter.sh").read_text(encoding="utf-8")
-                self.assertEqual(3, text.count(" /checkout/"))
-                (tmp / "enter.sh").write_text(text.replace(" /checkout/", f" {tmp}/checkout/").replace(" /login/", f" {tmp}/login/"))
+                self.enter_below(tmp)
                 done = subprocess.run(["sh", str(tmp / "enter.sh"), name, "--approved", "a line of words", "host"], capture_output=True, text=True,
                                       env={"PATH": f"{tmp}/bin:{os.environ['PATH']}", "HOME": str(tmp / "home")}, timeout=60)
                 self.assertEqual((7, "", ""), (done.returncode, done.stdout, done.stderr), "the program's end is the end")
@@ -1611,13 +1617,67 @@ class Container(unittest.TestCase):
                 for program, end in (("python3", 'touch "$HOME/started"'), *([(name, "echo stand-in: no space left on device >&2; exit 1")] * (" " not in name))):
                     (tmp / "bin" / program).write_text(f"#!/bin/sh\n{end}\n")
                     (tmp / "bin" / program).chmod(0o755)
-                text = (DIR / "enter.sh").read_text(encoding="utf-8").replace(" /checkout/", f" {tmp}/checkout/").replace(" /login/", f" {tmp}/login/")
-                (tmp / "enter.sh").write_text(text)
+                self.enter_below(tmp)
                 done = subprocess.run(["sh", str(tmp / "enter.sh"), "run", "host"], capture_output=True, text=True, timeout=60,
                                       env={"PATH": f"{tmp}/bin:{os.environ['PATH']}", "HOME": str(tmp / "home")})
                 self.assertEqual((2, ""), (done.returncode, done.stdout), done.stderr)
                 self.assertRegex(done.stderr, r"\A.+\nREFUSED: the container could not be made ready, for the reason above\. Nothing was sent to a host\n\Z")
                 self.assertFalse((tmp / "home/started").exists())
+
+    def test_a_program_without_its_places_is_a_refusal(self):
+        """Python's own end for it is 1, and that is the bootstrap script's word for a difference."""
+        for title, text in (("not there", None), ("empty", ""), ("cut off", "def look_up("), ("fails", "raise RuntimeError('CANARY')"),
+                            ("ends by itself", "raise SystemExit(1)")):
+            with self.subTest(title), tempfile.TemporaryDirectory() as tmp:
+                program = program_in(pathlib.Path(tmp) / "program")
+                (program / "relay-agent-host-run/places.py").unlink()
+                if text is not None:
+                    (program / "relay-agent-host-run/places.py").write_text(text, encoding="utf-8")
+                done = subprocess.run([sys.executable, "-B", str(program / "relay_agent_host_run.py"), "archive", "--commit", "0" * 40],
+                                      capture_output=True, text=True, timeout=60)
+                self.assertEqual((2, ""), (done.returncode, done.stdout), done.stderr)
+                self.assertRegex(done.stderr, r"\AREFUSED: places\.py beside this program cannot be used: \w+\. Nothing was sent to a host\n\Z")
+
+    @unittest.skipUnless(sys.platform == "linux", "enter.sh is for the container")
+    def test_one_run_after_the_other_starts_with_python_itself(self):
+        """What the file has for `archive` and for `dry-run`, the entry and the variables, twice and from one checkout, each time in a new
+        container. Only what the network gives is not real: main is in a directory, no name is looked up, and a stand-in is there for ssh."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp, lines = pathlib.Path(tmp), set()
+            repo, _ = make_repository(tmp / "checkout")
+            for name, was, now in (("relay_agent_host_run.py", f'MAIN = "{tool.MAIN}"', f"MAIN = {str(repo)!r}"),
+                                   ("relay_agent_host_run.py", '"protocol.https.allow=always"', '"protocol.file.allow=always"'),
+                                   ("relay-agent-host-run/places.py", "return socket.getaddrinfo(name, port, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]",
+                                    'return "192.0.2.1"')):
+                text = (repo / "scripts" / name).read_text(encoding="utf-8")
+                self.assertEqual(1, text.count(was), was)
+                (repo / "scripts" / name).write_text(text.replace(was, now), encoding="utf-8")
+            git(repo, "commit", "-q", "-a", "-m", "two")
+            commit = git(repo, "rev-parse", "HEAD")
+            (tmp / "login").mkdir()
+            (tmp / "login/id_ed25519").write_text("CANARY of a key\n")
+            (tmp / "bin").mkdir()
+            (tmp / "bin/ssh").write_text(f'#!/bin/sh\ncat >/dev/null\necho "$*" >>{shlex.quote(str(tmp / "ssh"))}\n')
+            (tmp / "bin/ssh").chmod(0o755)
+            self.enter_below(tmp)
+            for turn in (1, 2):
+                for name in ("archive", "dry-run"):
+                    with self.subTest(turn=turn, name=name):
+                        service, home = self.compose["services"][name], tmp / f"home-{turn}-{name}"
+                        home.mkdir()
+                        self.assertEqual(["sh", "/checkout/scripts/relay-agent-host-run/enter.sh"], service["entrypoint"][:2])
+                        words = ["--commit", commit] if name == "archive" else ["--host", "192.168.0.4", "--approved", min(lines, default=""), "host"]
+                        done = subprocess.run(["sh", str(tmp / "enter.sh"), *service["entrypoint"][2:], *words], capture_output=True, text=True, timeout=120,
+                                              env={**service["environment"], "PATH": f"{tmp}/bin:{os.environ['PATH']}", "HOME": str(home)})
+                        self.assertEqual(0, done.returncode, done.stderr)
+                        self.assertRegex(done.stderr, r"(?m)^connection \S+ read main: github\.com 192\.0\.2\.1:443$")
+                        if name == "archive":
+                            lines.add(done.stdout.strip())
+                        self.assertNotIn("CANARY", done.stdout + done.stderr)
+            self.assertEqual(1, len(lines), "the same commit is the same archive")
+            self.assertRegex(min(lines), tool.LINE_RE)
+            self.assertEqual(2, len((tmp / "ssh").read_text().splitlines()), "one connection for each dry run")
+            self.assertEqual("", git(repo, "status", "--porcelain", "--ignored"), "nothing was written to the checkout, which is lent read-only")
 
 
 class WhereTheRealSshdRuns(unittest.TestCase):

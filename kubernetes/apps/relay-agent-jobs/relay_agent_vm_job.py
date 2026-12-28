@@ -353,12 +353,16 @@ class Pve:
     """One fixed origin, one pinned CA, a fresh direct connection per request, no proxy, no redirect."""
 
     def __init__(self, origin, ca_file, token_file, node, vmids, timeout=60.0):
-        parsed = urllib.parse.urlsplit(origin)
+        try:
+            parsed = urllib.parse.urlsplit(origin)
+            port = parsed.port
+        except ValueError:  # half an IPv6 address, or a port that is none
+            raise Refusal("config_invalid", path="proxmox.origin") from None
         if parsed.scheme != "https" or not parsed.hostname or parsed.path not in ("", "/") or parsed.query:
             raise Refusal("config_invalid", path="proxmox.origin")
         if parsed.username or parsed.password or parsed.fragment:
             raise Refusal("config_invalid", path="proxmox.origin")
-        self.host, self.port = parsed.hostname, parsed.port or 8006
+        self.host, self.port = parsed.hostname, port or 8006
         try:
             self.context = ssl.create_default_context(cafile=ca_file)
         except (OSError, ssl.SSLError):
@@ -1081,8 +1085,13 @@ def build_state(vm_config):
         return "", ""
     word, _, rest = (described(vm_config, BUILD_STATE_LINE) or "").partition(":")
     shapes = {"started": r"[0-9]{8}T[0-9]{6}Z", SEALED: r"[0-9a-f]{64}:[0-9a-f]{40}", "failed": r"[a-z0-9_-]{1,64}"}
-    if word not in shapes or not re.fullmatch(shapes[word], rest):
-        raise Failure("build_state_unclear")
+    try:
+        if word not in shapes or not re.fullmatch(shapes[word], rest):
+            raise ValueError
+        if word == "started":
+            time.strptime(rest, STARTED_FORMAT)  # there is such a day
+    except ValueError:
+        raise Failure("build_state_unclear") from None
     return word, rest
 
 
@@ -1712,6 +1721,7 @@ class Outer:
     def __init__(self, config, node):
         self.config, self.section, self.node = config, config["outer"], node
         self.table = _need(self.section, "table_id", int, "outer")
+        self.etcd_members = _need(self.section, "etcd_members_expected", int, "outer")
         self.counted, self.quiet = (_need(self.section, key, list, "outer") for key in ("counted", "quiet"))
         self.seconds, self.drill_limit, self.drill_wait = numbers(self.section, "outer", "read_seconds", "drill_seconds",
                                                                   "drill_wait_seconds")
@@ -1838,7 +1848,7 @@ class Outer:
         leaders = self.ask('etcd_server_has_leader{job="kube-etcd"} == 1')
         members = self.ask('up{job="kube-etcd"}')
         expected = _need(self.config["notice"], "guard_hosts_expected", int, "notice")
-        if leaders is None or members is None or not len(leaders) == len(members) == expected:
+        if leaders is None or members is None or not len(leaders) == len(members) == self.etcd_members:
             return "etcd_is_not_whole"
         return guard_refusal(guard_count(self.ask(self.config["notice"]["guard_query"])), expected)
 
@@ -2664,19 +2674,24 @@ class Gate:
         return all(step["ok"] for step in self.steps) and {step["step"] for step in self.steps} == set(GATE_CLAUSES)
 
 
+def proof_command(section):
+    """The command of the proof and what its environment has beside the site's values."""
+    argv, extra = section.get("proof_argv"), section.get("proof_env")
+    if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a for a in argv):
+        raise Refusal("config_invalid", path="gate.proof_argv")
+    if not isinstance(extra, dict) or not all(
+            re.match(r"^[A-Z][A-Z0-9_]{0,63}$", str(k)) and isinstance(v, str) and v for k, v in extra.items()):
+        raise Refusal("config_invalid", path="gate.proof_env")
+    return argv, extra
+
+
 def forbidden_proof(section, site, config, vmid):
     """pve-403-proof.sh with the test token: every probe must be refused with exactly 403.
 
     The script reads the token from the file named in its environment; the value is in neither the arguments
     nor the environment. Its report holds statuses and its own words, never a response body.
     """
-    argv = section["proof_argv"]
-    extra = section["proof_env"]
-    if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a for a in argv):
-        raise Refusal("config_invalid", path="gate.proof_argv")
-    if not isinstance(extra, dict) or not all(
-            re.match(r"^[A-Z][A-Z0-9_]{0,63}$", str(k)) and isinstance(v, str) and v for k, v in extra.items()):
-        raise Refusal("config_invalid", path="gate.proof_env")
+    argv, extra = proof_command(section)
     env = {
         "PATH": os.environ.get("PATH", ""), **extra,
         "PVE_ORIGIN": site["origin"].rstrip("/"), "PVE_CA_FILE": config["proxmox"]["ca_file"],
@@ -2724,9 +2739,19 @@ def gate_r1(config):
     _, pin = probe_pin(config)
     configmap, namespace = (_need(section, key, str, "gate", NAME) for key in ("configmap", "namespace"))
     token_file = _need(section, "token_file", str, "gate")
-    probe_inputs(section["network"], "gate.network")
-    numbers(section, "gate", "deadline_seconds", "deadline_grace_seconds", "poll_seconds", "vm_deadline_seconds",
-            "guest_wait_seconds", "sweep_seconds", "settle_seconds", "r0_wait_seconds", "run_seconds", "wait_start_seconds")
+    # Every setting that a step reads later is read here: a mistake in one uses up no run id and makes no VM.
+    _need(section, "deadline_seconds", int, "gate")
+    numbers(section, "gate", "deadline_grace_seconds", "poll_seconds", "vm_deadline_seconds", "guest_wait_seconds", "sweep_seconds",
+            "settle_seconds", "r0_wait_seconds", "run_seconds", "wait_start_seconds", "volumes_wait_seconds")
+    proof_command(section)
+    _need(config["probe"], "configmap", str, "probe", NAME)
+    network = section.get("network")
+    if not isinstance(network, dict):
+        raise Refusal("config_invalid", path="gate.network")
+    network_requests(probe_inputs(network, "gate.network"), "gate.network")
+    for key in ("request_dir", "result_dir"):
+        _need(network, key, str, "gate.network", GUEST_PATH)
+    numbers(network, "gate.network", "deadline_seconds", "poll_seconds")
     done = recorded(config, configmap, run, namespace)
     if done is not None:
         return done

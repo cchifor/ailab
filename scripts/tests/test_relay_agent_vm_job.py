@@ -617,7 +617,8 @@ exit "${STUB_PROOF_RC:-0}"
 # The proof by the host's counters, small: the settings, and the host whose watch answers for them.
 OUTER = {"table_id": 77, "counted": [{"rules": ["forward_from_agent one"], "packets": 3},
                                      {"rules": ["forward_from_agent two", "input_from_agent three"], "packets": 4}],
-         "quiet": ["forward_to_agent answer"], "read_seconds": 0.4, "drill_seconds": 180, "drill_wait_seconds": 0.4}
+         "quiet": ["forward_to_agent answer"], "read_seconds": 0.4, "drill_seconds": 180, "drill_wait_seconds": 0.4,
+         "etcd_members_expected": 3}
 
 
 DEADLINE_STOP_QUERY, DISKS_QUERY = (
@@ -1181,7 +1182,7 @@ class Build(JobCase):
         self.assert_closed("vm_powered_off")
 
     def test_a_state_that_cannot_be_read_is_refused(self):
-        for state in ("sealed", "sealed:" + DIGEST, "done:1", "started:yesterday",
+        for state in ("sealed", "sealed:" + DIGEST, "done:1", "started:yesterday", "started:20261399T000000Z",
                       "failed:x\nrelay-build-state=sealed:%s:%s" % (DIGEST, RELAY_COMMIT)):
             with self.subTest(state):
                 self.fake.vms[BUILD_VMID]["config"]["description"] = BUILD_DESCRIPTION + "\nrelay-build-state=" + state
@@ -1683,6 +1684,13 @@ class Client(JobCase):
             with self.subTest(origin), self.assertRaises(job.Refusal):
                 job.Pve(origin, str(self.pki / "good-ca.crt"), str(self.token_file), NODE, {BUILD_VMID})
 
+    def test_an_origin_that_is_no_address_is_refused_by_name(self):
+        for origin in ("https://127.0.0.1:port", "https://127.0.0.1:99999", "https://[::1:8006"):
+            with self.subTest(origin):
+                code, events = self.run_job("build", self.config(site__template__pve_endpoint=origin))
+                self.assertEqual((code, events[-1]), (2, {"event": "refused", "code": "config_invalid", "path": "proxmox.origin"}), self.stderr)
+        self.assertEqual(self.fake.calls, [])
+
     def test_the_script_has_no_insecure_switch(self):
         text = SCRIPT.read_text()
         for word in ("CERT_NONE", "_create_unverified_context", "check_hostname = False", "verify=False"):
@@ -2162,6 +2170,14 @@ class OuterProof(JobCase):
                 self.assertEqual((code, events[-1]), (0, {"event": "probe_waiting", "reason": reason}), self.stdout)
                 self.assertEqual((self.power(), self.data(R0_MAP)), ([], {}))
                 outer.values, outer.host_rules, outer.etcd, outer.guards, outer.silent = kept
+
+    def test_the_members_of_etcd_have_a_number_of_their_own(self):
+        """There are as many as Proxmox hosts today. A control plane more or less changes the one number and not the other."""
+        code, events, _ = self.probe(outer__etcd_members_expected=2)
+        self.assertEqual((code, events[-1]), (0, {"event": "probe_waiting", "reason": "etcd_is_not_whole"}), self.stdout)
+        self.outer.etcd = [1, 1]
+        code, _, outer = self.probe(outer__etcd_members_expected=2)
+        self.assertEqual((code, outer["passed"]), (0, True), self.stdout + self.stderr)
 
     def test_a_guard_that_does_not_stop_the_vm_fails_the_run_and_the_run_stops_it(self):
         self.outer.stops_vm = False
@@ -2994,6 +3010,18 @@ class Gate(GateCase):
         (self.work / "cli.json").write_text("null")
         self.assertEqual(self.gate()[1][-1]["code"], "gate_cli_config_invalid")
         self.assertEqual((self.cli_calls(), self.fake.calls), ([], []))
+
+    def test_a_setting_that_is_wrong_is_refused_before_the_run_is_recorded(self):
+        """Whatever step reads it. A run id is good for one run, and the VM of a run that ends in the middle was made for nothing."""
+        wrong = {"volumes_wait_seconds": "60", "deadline_seconds": 2.5, "proof_argv": [], "proof_env": {"small": "x"},
+                 "network__result_dir": "result", "network__request_dir": "", "network__deadline_seconds": 0,
+                 "network__poll_seconds": True, "network__only": ["workspace.write"], "network": [], "r0_wait_seconds": -1}
+        for key, value in (*((f"gate__{key}", value) for key, value in wrong.items()), *(("gate__deadline_seconds", value) for value in (0, -5, True)),
+                           ("probe__configmap", "No Name")):
+            with self.subTest(key, value=value):
+                code, events = self.gate(config=self.config(**{key: value}))
+                self.assertEqual((code, events[-1]), (2, {"event": "refused", "code": "config_invalid", "path": key.replace("__", ".")}))
+                self.assertEqual((self.fake.calls, self.data(R1_MAP)), ([], {}))
 
 
 class GateNetwork(GateCase):

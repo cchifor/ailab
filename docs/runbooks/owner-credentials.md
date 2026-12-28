@@ -394,8 +394,8 @@ when platform `owner-ack.md` requires one.
    - for `platform` only, the W8 fleet-pin hold (§ "The W8 fleet-pin hold" below).
 
    A head that a workflow pushed with its own token has no pull request check at all, because Gitea starts no workflow for
-   that token: a pull request of the author `gitea-actions`, or a person's whose last commit is the generated files of
-   `.gitea/workflows/relay-agent-site-render.yaml`. With `--execute` the script closes and reopens it once, as
+   that token: a pull request of the author `gitea-actions`, or a person's whose last commit a workflow made
+   (`scripts/relay_agent_forge.py`). With `--execute` the script closes and reopens it once, as
    `workstation-bot`, which starts the real checks at the same head; the dry run only says so. If the pull request cannot be
    reopened after three tries, the script says that it is CLOSED. Look first for a newer pull request of the same branch: the
    automation opens one when it finds none open, and the forge then refuses to open the old one. Go on with the newer one;

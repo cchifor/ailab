@@ -224,10 +224,15 @@ class Pin(Fixture):
         self.refused("render needs --artifact", "render")
 
     def test_the_markers_are_there_once_and_nothing_is_set_beside_them(self):
-        good = self.inputs.read_bytes()
+        good, end = self.inputs.read_bytes(), tool.END.encode() + b"\n"
+        self.assertEqual(good.count(end), 1)
         for text, said in (
                 (good.replace(tool.BEGIN.encode() + b"\n", b""), "markers are missing"),
                 (good + good[good.index(tool.BEGIN.encode()):], "not there exactly once"),
+                (good.replace(end, end + end), "not there exactly once"),
+                (good.replace(end, b"  # a note, " + end + end), "each on a line of its own"),
+                (good.replace(end, b"  # a note, " + end), "each on a line of its own"),
+                (end + good.replace(end, b""), "the END marker is above the BEGIN marker"),
                 (good + b"relay_agent_vm_relay_release: {}\n", "is also set outside the GENERATED markers")):
             with self.subTest(said=said):
                 self.inputs.write_bytes(text)
@@ -750,7 +755,7 @@ class BuildWrapper(unittest.TestCase):
 @unittest.skipUnless(os.name == "posix" and shutil.which("git"), "needs git and a stand-in docker")
 class Workflow(Served):
     """The step of a pull request, which writes the block, and the step of main, which only compares. Run as they stand: the
-    registry on the loopback and a stand-in docker. (That everything written becomes one commit: test_relay_agent_ci_workflows.)"""
+    registry on the loopback and a stand-in docker. (That everything written comes as one patch: test_relay_agent_ci_workflows.)"""
 
     def setUp(self):
         super().setUp()
@@ -891,11 +896,13 @@ class ReleaseWithoutAnImage(unittest.TestCase):
         self.git("tag", f"relay-agent-host-{number}")
         return number
 
-    def named(self, number):
+    def commit_of(self, number):
+        return self.git("rev-parse", f"relay-agent-host-{number}^{{commit}}")
+
+    def named(self, number, commit=None):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = tool.main(["named", "--commit", self.git("rev-parse", f"relay-agent-host-{number}^{{commit}}"),
-                              "--tag", f"relay-agent-host-{number}"], root=self.root)
+            code = tool.main(["named", "--commit", commit or self.commit_of(number), "--tag", f"relay-agent-host-{number}"], root=self.root)
         return code, out.getvalue() + err.getvalue()
 
     def test_it_is_published_and_says_that_it_has_no_image(self):
@@ -911,6 +918,50 @@ class ReleaseWithoutAnImage(unittest.TestCase):
         code, said = self.named(self.tag(2))
         self.assertEqual(code, 0, said)
         self.assertIn("names the guest artifact sha256:" + "a" * 64, said)
+
+    def test_the_tag_and_the_commit_are_one_release(self):
+        """With an image and without one: what is asked of one commit says nothing about the tag of another."""
+        self.put(tool.INPUTS, "sha256:" + "a" * 64, "relay_agent_vm_build", "relay_artifact")
+        self.tag(2)
+        for tag, commit in ((2, 1), (1, 2)):
+            with self.subTest(tag=tag, commit=commit):
+                code, said = self.named(tag, self.commit_of(commit))
+                self.assertEqual(code, 1, said)
+                self.assertIn(f"relay-agent-host-{tag} is on commit {self.commit_of(tag)}, not on {self.commit_of(commit)}", said)
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("python3") and os.name != "nt", "bash and python3, not on Windows")
+    def test_the_step_of_the_release_workflow_publishes_it(self):
+        """The two other cases of the step: test_relay_agent_host_sign. `TAG` comes from the job, for every step of it."""
+        (job,) = yaml.safe_load((ROOT / ".gitea/workflows/relay-agent-host-release.yaml").read_text(encoding="utf-8"))["jobs"].values()
+        self.assertEqual(job["env"]["TAG"], "${{ github.ref_name }}")
+        (step,) = [step for step in job["steps"] if "guest_units.py named" in step.get("run", "")]
+        self.assertNotIn("env", step)
+        (self.root / "scripts").mkdir()
+        shutil.copy(SCRIPT, self.root / "scripts")
+        with tempfile.TemporaryDirectory() as tmp:
+            (pathlib.Path(tmp) / "release").mkdir()
+            (pathlib.Path(tmp) / "release/commit").write_text(self.commit_of(1) + "\n", encoding="ascii")
+            done = subprocess.run(["bash", "-c", step["run"]], cwd=self.root, capture_output=True, text=True, timeout=60,
+                                  env={"PATH": os.environ["PATH"], "HOME": tmp, "RUNNER_TEMP": tmp, "TAG": "relay-agent-host-1"})
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("no image in this release", done.stdout)
+
+    def test_the_seed_is_asked_of_every_host_that_can_have_one(self):
+        """`what_can_run` goes through the hosts of vnets.yaml. The seed's state stands in the variables of a host."""
+        asked = {f"ansible/host_vars/{host}.yml" for host in yaml.safe_load((ROOT / tool.VNETS).read_text(encoding="utf-8"))["hosts"]}
+        have = {path.relative_to(ROOT).as_posix() for path in (ROOT / "ansible/host_vars").glob("*.yml")
+                if tool.SEED_STATE in (yaml.safe_load(path.read_text(encoding="utf-8")) or {})}
+        self.assertEqual(asked, have)
+
+    def test_a_tag_pattern_that_gives_no_number_is_refused(self):
+        cases = {"none": None, "no group": "^relay-agent-host-[1-9][0-9]*$", "two groups": "^relay-agent-(host)-([1-9][0-9]*)$",
+                 "no regular expression": "^relay-agent-host-([1-9][0-9]*$"}
+        for number, (name, pattern) in enumerate(cases.items(), 2):
+            with self.subTest(name):
+                self.put(tool.IDENTITY, pattern, "host_pull", "tag_pattern")
+                code, said = self.named(self.tag(number))
+                self.assertEqual(code, 1, said)
+                self.assertRegex(said, "host_pull.tag_pattern of .* is no regular expression with exactly one group")
 
     def test_it_is_refused_when_anything_in_it_can_build_or_start_a_vm(self):
         cases = [(tool.SITE, "r1-1", "the run of the gate is set", ("runs", "gate"), None),
@@ -964,6 +1015,7 @@ class ReleaseWithoutAnImage(unittest.TestCase):
         code, said = self.named(self.tag(10))
         self.assertEqual(code, 1, "by its number, not by its name: " + said)
         self.assertIn("relay-agent-host-9 had an image", said)
+        self.assertNotIn("relay-agent-host-9.sig", said, "one release, one name")
         self.assertEqual(self.named(1)[0], 0, "the run of an earlier release can still be repeated")
         self.git("tag", "-f", "relay-agent-host-9", "relay-agent-host-10")
         code, said = self.named(10)

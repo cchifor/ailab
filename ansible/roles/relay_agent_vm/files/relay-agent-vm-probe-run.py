@@ -269,6 +269,7 @@ def take(args):
     try:
         gid = grp.getgrnam(args.group).gr_gid
     except KeyError:
+        empty(request_dir)  # while request.json exists the path unit starts this service again
         say("take", "group_unknown")
         return 1
     empty(work)

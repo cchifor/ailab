@@ -133,7 +133,10 @@ The limits of these rules are recorded with the owner and the operator.
   its own runbook names.
 - An image changes in Git only. The guards are applied before the workload that needs the new digest. In between, a pod
   that must be started again with the old digest is refused, for the minutes until Flux has applied both.
-- Everybody may suspend one of these units, `tofu-controller` and `tofu-controller-proof` included. Only a commit resumes it.
+- Everybody may suspend one of these units, `tofu-controller` and `tofu-controller-proof` included, and nobody can resume it by
+  hand. But where the unit's file says `suspend: false`, Flux itself resumes it within about ten minutes, because `flux-system`
+  applies that file again; only a unit whose file says `suspend: true` stays off. What lasts is a commit with `suspend: true`.
+  A suspended unit does not stop a controller that runs: that is [the emergency stop](#the-emergency-stop).
 - A guard, or another admission rule of this work, that a commit takes out of Git stays in the cluster
   (`prune: disabled`). Only stage 4 of the [teardown](#teardown) lets Flux delete it, and a guard that gets another name
   leaves the old one behind.
@@ -159,7 +162,7 @@ a row below still says **Open** (`scripts/tests/test_relay_agent_automation_inde
 | 1 | The no-op proof has passed and its evidence is in `docs/runbooks/tofu-controller.md` | **Open**, the operator's |
 | 2 | The runner's OpenTofu is recent enough, or why it is not exposed | Not exposed, below |
 | 3 | Its own pair of namespaces, controller, passphrase, admission and network rules | Met by the manifests. The guards were measured on a local API server ([above](#the-guards)); the cluster has not evaluated the rest |
-| 4 | The provider archive has a reviewed path into the runner | The committed `.terraform.lock.hcl` of each module names the archive by hash, `upgradeOnInit: false` keeps `tofu init` to it, and the runner reaches four exact names and nothing else on the internet. **Open** until `.gitea/workflows/relay-agent-site-render.yaml` has committed the lock files; a test refuses a pin without them |
+| 4 | The provider archive has a reviewed path into the runner | The committed `.terraform.lock.hcl` of each module names the archive by hash, `upgradeOnInit: false` keeps `tofu init` to it, and the runner reaches four exact names and nothing else on the internet. **Open** until the lock files that `.gitea/workflows/relay-agent-site-render.yaml` makes are committed; a test refuses a pin without them |
 | 5 | The passphrases are recoverable before the first apply | **Open**, the owner's: `state_encryption.may_generate` of `site.yaml` ([below](#the-state-passphrases)) |
 | 6 | An approval, an unsuspend and a pin need the owner | **Open**, the owner's: act 32 of [the automation](relay-agent-automation.md#human-acts). Met when both reviewers report the digest of a `policy.json` that has the paths of this work |
 | 7 | Only Flux writes what decides an apply, and never `auto` | Met by `relay-agent-guard-objects` (who: `approvePlan`, `suspend`, the source, the pin and every other field of a Terraform object or a GitRepository) and by `relay-agent-iac-approval` and `relay-agent-iac-approval-pin` (what: also no `force`, and no destroy when an object is deleted), and measured: a cluster admin's `kubectl patch` that approves a plan is refused ([above](#the-guards)) |
