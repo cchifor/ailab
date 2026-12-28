@@ -24,9 +24,9 @@
 # Nobody edits those by hand: `.gitea/workflows/relay-agent-site-render.yaml` renders them, fails on a pull request and on
 # main when one is stale, and prints the patch for the pull request's branch.
 #
-# NO VALUE MAY BE NULL: the generator refuses one (scripts/relay_agent_site.py). The one input of R0 that is still
-# open is not in this file: `relay_artifact` of ansible/relay-agent-vm-image-inputs.yml, the digest of a relay
-# release's guest artifact, by the pull request that names it. A value here is a decision or a public fact with its
+# NO VALUE MAY BE NULL: the generator refuses one (scripts/relay_agent_site.py). Which relay release the agent VMs are
+# built from is not in this file: that is `relay_artifact` of ansible/relay-agent-vm-image-inputs.yml, the digest of the
+# release's guest artifact, and a pull request there names it. A value here is a decision or a public fact with its
 # source; NOTHING HERE IS A SECRET, and nothing may become one.
 #
 # NOT IN THE PINNED PLAN: this file is in the directory the workspaces' source carries, but no module reads
@@ -62,7 +62,7 @@ bootstrap_login:
   # back to `closed`: the time alone does it only at the Job's next run, up to a day later, and only while the unit runs. A
   # time that is past never opens them, whoever starts the Job. A time that was refused as too far away opens them at a later
   # run: set this back to `closed`.
-  open_until: closed
+  open_until: "2026-12-28T16:00:00Z"
 
 image:
   # The Ubuntu 24.04 LTS server cloud image, at a DATED release URL (the dated directory never changes).
