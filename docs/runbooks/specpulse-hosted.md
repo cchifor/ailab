@@ -2762,6 +2762,56 @@ specpulse: the process did not end within 20 s and was cut after the server had 
   image pinned.
 - `scripts/specpulse-clone/` still names `80bb608e`, as the entries above say.
 
+2026-12-28: moves from `586cfeb3` (specpulse `9688ba7b`, the release that can hold a workspace on PostgreSQL; its
+pin was step 1 of `docs/runbooks/specpulse-hosted-postgresql-cutover.md`) to `efeb57c5` (specpulse `b35917db`, publish
+run 216321). In between is #263 alone. The standalone takes the same build in a pull request of its own. Use
+`no-automerge` to hold the pull request. The merge restarts the site (Recreate): visitors see 503 until the new pod
+is Ready.
+
+- **What a member sees: the feature page shows the evidence again when two or more groups of a feature set are
+  open.** Since the workspace's move to PostgreSQL the page's request for the evidence of several groups answered
+  500 (`UnsupportedSQL`, "? without a type"), and the page showed no evidence for them. With one group open it
+  worked. The rows of the statement's list gave their placeholders no type on PostgreSQL, and each row now says its
+  own (`sp_text(?)`). It is a read: nothing was written, so nothing is repaired. A workspace on its file never had
+  the fault.
+- **No migration**, for a workspace or for the identity database, and no change of the schema. There is no new
+  setting, dependency, environment variable or Secret.
+- **No restore point is taken for this roll, and none is needed.** The moved workspace's data is on PostgreSQL,
+  where nothing copies it before the start: the newest copy is the nightly dump of 20:00 UTC. A release without a
+  migration does not wait for one.
+- **The same pull request takes the finished Jobs of the move out of
+  `kubernetes/apps/specpulse-hosted-move/kustomization.yaml`**
+  (`docs/runbooks/specpulse-hosted-postgresql-cutover.md`, "After the move", 4): the image is in every Job's
+  template, and Flux would have run each of them again. Flux prunes the four Job objects.
+- **Pins:** the four image lines of `app/deployment.yaml` (`prepare`, `migrate`, `web` and `provision`), the digest
+  in `kubernetes/apps/specpulse-hosted-move/kustomization.yaml`, which a test keeps equal to them, and `IMAGE` in
+  `scripts/tests/test_specpulse_hosted_phase2.py`. Never the install Job.
+
+**After the merge**, all three read only:
+
+```sh
+K get pod -l app.kubernetes.io/name=specpulse-hosted -o jsonpath='{range .items[*].spec.initContainers[*]}{.name} {.image}{"\n"}{end}{range .items[*].spec.containers[*]}{.name} {.image}{"\n"}{end}{range .items[*].status.containerStatuses[*]}{.name}={.restartCount}{"\n"}{end}'
+K get jobs
+logs=$(K logs deploy/specpulse-hosted -c web) && printf '%s\n' "$logs" | awk '/UnsupportedSQL/ {u++} /Request failed/ {r++} /Traceback/ {t++} END {print "UnsupportedSQL", u+0, "Request failed", r+0, "Traceback", t+0}'
+```
+
+- The first prints `prepare`, `migrate`, `web` and `provision`, each with
+  `registry.chifor.me/specpulse/specpulse@sha256:efeb57c58fa7e421d74947b3f67d3747f585085393892bb0a18c08fe51c53380`,
+  then `web=0` and `provision=0`. The pod stays 2/2 Ready for at least 2 minutes.
+- The second lists none of `specpulse-hosted-preflight-r2`, `specpulse-hosted-move-r1`,
+  `specpulse-hosted-compare-r1` and `specpulse-hosted-resume-r1`: Flux has pruned them. None of them has run again.
+- A member of the moved workspace signs in, opens a feature set that has two or more groups, and opens two of them.
+  The evidence of both appears. The request is `/api/v1/pages/feature` with `group=` twice, and it answers 200.
+- Only then the third command: it prints `UnsupportedSQL 0 Request failed 0 Traceback 0`. A count before the page
+  was opened says nothing about #263. When the log cannot be read it prints kubectl's error and no counts: that is
+  no result.
+
+**Going back to `586cfeb3` is a re-pin**: put
+`sha256:586cfeb35be0996349ad933df0e8043f9227c177ca920da7dad7c6b33318a255` back in the places that "Pins" names.
+With no Job listed it runs nothing but the site's own Recreate: leave the Jobs out of the list. Both builds have the
+same schema, and this release stores nothing in a new form, so `586cfeb3` reads everything that `efeb57c5` wrote.
+Under it the feature page fails again as before, for several open groups.
+
 ## Delete the old restore points
 
 **All but the newest two are deleted**, by the owner's decision of 2026-12-26. That replaces the earlier decision that the
