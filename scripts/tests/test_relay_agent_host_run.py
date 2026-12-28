@@ -1061,8 +1061,11 @@ class ForgeToken(Base):
                 time.sleep(0.05)
             self.assertFalse(answer.exists(), "it is there until it was read, and not as long as the run takes")
 
+        clients = []
+        self.answers = lambda handler: (clients.append(handler.headers["User-Agent"]), handler.send_error(401))
         self.meanwhile = meanwhile
         code, err = self.identity()
+        self.assertEqual(["relay-agent-forge-token/1"], clients, "it names itself: else the forge's public address may answer, and not the forge")
         self.assertEqual((0, 0, []), (code, self.code, self.rows()), err + self.out)
         self.assertEqual([[self.TOKEN, "the cluster's for relay-agent-iac-bootstrap"]], self.sent, "in the order in which the script reads them")
         asked = (self.beside / "asked").read_text(encoding="utf-8").splitlines()

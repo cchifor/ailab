@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
@@ -189,6 +190,26 @@ class StatusTest(unittest.TestCase):
         code, _, err = check()
         self.assertEqual(code, 2)
         self.assertIn("script-tests / y (push) is failure", err)
+
+    def test_it_names_itself_and_says_when_the_public_address_refuses_it(self):
+        """The forge's public address refuses Python's default client name: HTTP 403, and this one line is the whole answer. A 403 of the
+        forge itself has another one, and nothing of that is repeated."""
+        names = []
+
+        class Forge:
+            def open(self, request, timeout=None):
+                names.append(request.get_header("User-agent"))
+                raise urllib.error.HTTPError(request.full_url, 403, "no", {}, io.BytesIO(answer))
+
+        for answer, said in ((b"error code: 1010", True), (b"error code: 1010\n", True), (b"error code: 1010 and more", False),
+                             (b'{"message": "error code: 1010"}', False), (b"", False)):
+            with self.subTest(answer):
+                code, _, err = run_main(["status-check", "--api", "https://forge.example/api/v1", "--repo", "owner/name",
+                                         "--sha", COMMIT, "--context-prefix", self.PREFIX], FORGE_TOKEN + "\n", Forge())
+                self.assertEqual((code, "the forge answered HTTP 403 for the commit statuses" in err), (2, True), err)
+                self.assertEqual(": error code: 1010, from the forge's public address and not from the forge\n" in err, said, err)
+                self.assertEqual("1010" in err, said, err)
+        self.assertEqual(set(names), {"relay-agent-host-sign/1"})
 
     def test_a_commit_without_a_passed_run_is_refused(self):
         class Forge:

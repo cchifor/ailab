@@ -55,6 +55,7 @@ CHECK_CONTEXT = "relay-agent-automation / checks run before this commit was prop
 AUTHOR = ("relay-agent-automation", "relay-agent-automation@noreply.invalid")
 MAX_BODY = 240 * 1024
 PAGE = 50  # rows of a list in one answer; the forge gives no more than 50 either (`max_response_items` of its /settings/api)
+USER_AGENT = "relay-agent-forge/1"  # the forge's public address refuses Python's default client name
 
 
 class Problem(Exception):
@@ -68,6 +69,16 @@ class NotMarked(Problem):
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args):
         return None
+
+
+def of_the_address(error):
+    """What to say of a 403 that comes from the forge's public address, or "". Its whole answer is `error code: N`. An answer of the
+    forge itself is another one, and nothing of that is repeated."""
+    try:
+        said = re.fullmatch(rb"(error code: [0-9]{1,6})\r?\n?", error.read(64)) if error.code == 403 else None
+    except (OSError, http.client.HTTPException):
+        said = None
+    return f": {said[1].decode()}, from the forge's public address and not from the forge" if said else ""
 
 
 class Forge:
@@ -89,10 +100,13 @@ class Forge:
                                          data=None if body is None else json.dumps(body).encode("utf-8"))
         request.add_header("Authorization", f"token {self.token}")
         request.add_header("Content-Type", "application/json")
+        request.add_header("User-Agent", USER_AGENT)
         try:
             with self.opener.open(request, timeout=30) as response:
                 return response.status, response.read()
         except urllib.error.HTTPError as error:
+            if said := of_the_address(error):
+                raise Problem(f"the forge answered HTTP {error.code} for {method} {path.split('?')[0]}{said}") from None
             return error.code, b""
         except (OSError, http.client.HTTPException) as error:  # the last is an answer that breaks off
             raise Problem(f"the forge could not be reached: {type(error).__name__}") from None
