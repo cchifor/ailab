@@ -166,7 +166,7 @@ History:
   Its step 9 PR (#2603) was not merged the same day. Every nightly snapshot from 2026-12-23 up to the first snapshot
   run that passes its envelope check on the new recipient is encrypted to the 12-19 identity, whose passphrase is
   lost, so the escrow cannot open them. The 12-22 bundle holds a
-  raft snapshot of its own. The owner has not yet test-opened the 12-22 escrow (step 10).
+  raft snapshot of its own. The owner test-opened the 12-22 escrow with its passphrase on 2026-12-26 (step 10).
 
 ## Recover
 

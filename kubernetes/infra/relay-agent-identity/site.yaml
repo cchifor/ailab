@@ -53,7 +53,7 @@ state_encryption:
   # that records the two facts nobody else can state: a nightly raft snapshot taken after the first run of the Job is
   # verified off-site (docs/runbooks/openbao-recovery.md, "Raft snapshot"), and the escrow it is encrypted to was
   # test-opened (docs/runbooks/owner-escrow.md). While it is true no plan can be approved.
-  may_generate: true
+  may_generate: false
 
 bootstrap_login:
   # Until when the two OpenBao logins of the bootstrap exist (docs/runbooks/relay-agent-bootstrap.md, "The two logins"):
