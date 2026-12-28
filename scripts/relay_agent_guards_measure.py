@@ -349,16 +349,19 @@ def main():
 
 def approvals(m):
     """The approval that a workspace's file holds, as Flux brings it: the workspace waits, its source has the pin of this tree, and then
-    the file comes as it is. A tree without an approval has no case here. `cases` makes the objects anew."""
-    source = yaml.safe_load(read(f"{IAC}/source/source.yaml"))
+    the file comes as it is. A tree without an approval has no case here. `cases` makes the objects anew. The workspaces of a namespace
+    have one source, as in the cluster, and it stays until the last of them is through."""
+    source, sources = yaml.safe_load(read(f"{IAC}/source/source.yaml")), {}
     source["spec"]["ref"]["commit"] = yaml.safe_load(read(f"{IAC}/site/site-values.yaml"))["data"]["plan_commit"]
     for rel, (unit, namespace) in WORKSPACES.items():
         waits, committed = workspace(rel), yaml.safe_load(read(f"{IAC}/{rel}"))
         if waits == committed:
             continue
-        name, pinned = committed["metadata"]["name"], {**source, "metadata": {**source["metadata"], "namespace": namespace}}
+        name = committed["metadata"]["name"]
         m.create(f"Flux makes {name} as it was before its approval", None, labelled(waits, unit), KUSTOMIZE)
-        m.create(f"Flux brings the source of {name} at the pin of this tree", None, labelled(pinned, unit), KUSTOMIZE)
+        if namespace not in sources:
+            sources[namespace] = {**source, "metadata": {**source["metadata"], "namespace": namespace}}
+            m.create(f"Flux brings the source of {namespace} at the pin of this tree", None, labelled(sources[namespace], unit), KUSTOMIZE)
         # A new source takes a moment to reach the server's own cache, and this answer needs it.
         other = {"metadata": {"annotations": committed["metadata"]["annotations"]}, "spec": {"approvePlan": "plan-main-" + "0" * 10}}
         for _ in range(120):
@@ -368,8 +371,9 @@ def approvals(m):
             time.sleep(0.5)
         m.expect(f"Flux brings {name} the approval of a plan at another pin", PINNED, answer)
         m.apply(f"Flux brings {name} the approval that this tree holds", None, labelled(committed, unit), KUSTOMIZE)
-        for doc in (waits, pinned):
-            m.server.call("DELETE", path_of(doc))
+        m.server.call("DELETE", path_of(waits))
+    for doc in sources.values():
+        m.server.call("DELETE", path_of(doc))
 
 
 def cases(m, trees, units):

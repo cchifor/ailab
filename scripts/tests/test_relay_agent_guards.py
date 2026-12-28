@@ -425,7 +425,8 @@ class Measured(unittest.TestCase):
 
     def test_an_approval_in_the_tree_is_measured_as_an_update_of_a_workspace_that_waits(self):
         """No object is made with an approval, whichever workspace holds one. The approval comes once, as the file has it, to the
-        workspace as it was before, and after the source with the pin of the tree. Without an approval there is no such case."""
+        workspace as it was before, and while the one source of its namespace has the pin of the tree. Without an approval there is no
+        such case."""
         import relay_agent_guards_measure as measure
         base, pin, spec = "kubernetes/apps/relay-agent-iac/", "ab" * 20, "c" * 64
         others, every = measure.of_others(), functools.cache(measure.every)
@@ -457,20 +458,28 @@ class Measured(unittest.TestCase):
         made = [body for method, path, body in sent if method == "POST" and re.search(r"/relay-agent-[a-z]+/terraforms$", path)]
         self.assertEqual({(body["spec"]["approvePlan"], body["metadata"]["annotations"][approval.ANNOTATION],
                            body["metadata"]["annotations"][approval.SERIAL]) for body in made}, {("", "", "6")})
+
+        def at(verb, end, holds=lambda body: True):
+            """The places in SENT where VERB went to a path with that END."""
+            return [i for i, (method, path, body) in enumerate(sent) if method == verb and path.endswith(end) and holds(body)]
+
         for before, after in zip(waiting, approving):
             name, namespace = (after["metadata"][key] for key in ("name", "namespace"))
             with self.subTest(name):
-                at, = [i for i, (method, path, body) in enumerate(sent) if method == "PATCH" and path.endswith(f"/terraforms/{name}")
-                       and body.get("spec", {}).get("approvePlan") == after["spec"]["approvePlan"]]
-                self.assertEqual({key: sent[at][2]["metadata"]["annotations"][key] for key in after["metadata"]["annotations"]},
+                given, = at("PATCH", f"/{namespace}/terraforms/{name}",
+                            lambda body: body.get("spec", {}).get("approvePlan") == after["spec"]["approvePlan"])
+                self.assertEqual({key: sent[given][2]["metadata"]["annotations"][key] for key in after["metadata"]["annotations"]},
                                  after["metadata"]["annotations"])
-                self.assertEqual(sent[at][2]["spec"], after["spec"])
-                source, was = sent[at - 1], sent[at - 2]
-                self.assertEqual((source[0], source[2]["kind"], source[2]["metadata"]["namespace"], source[2]["spec"]["ref"]["commit"]),
-                                 ("POST", "GitRepository", namespace, pin))
-                self.assertEqual((was[0], was[2]["spec"], was[2]["metadata"]["annotations"]),
-                                 ("POST", before["spec"], before["metadata"]["annotations"]))
-        self.assertEqual(answers, without + 4 * len(approving))
+                self.assertEqual(sent[given][2]["spec"], after["spec"])
+                was = at("POST", f"/{namespace}/terraforms", lambda body: body["metadata"]["name"] == name)[0]
+                self.assertEqual((sent[was][2]["spec"], sent[was][2]["metadata"]["annotations"]),
+                                 (before["spec"], before["metadata"]["annotations"]))
+                brought = at("POST", f"/{namespace}/gitrepositories", lambda body: body["spec"]["ref"].get("commit") == pin)
+                self.assertEqual(len(brought), 1, "one source for the workspaces of a namespace")
+                gone = at("DELETE", f"/{namespace}/gitrepositories/{sent[brought[0]][2]['metadata']['name']}")[0]
+                self.assertLess(max(was, brought[0]), given)
+                self.assertLess(given, gone)
+        self.assertEqual(answers, without + 3 * len(approving) + len({doc["metadata"]["namespace"] for doc in approving}))
 
     def test_the_external_secrets_of_other_applications_are_named(self):
         """Those of one day, by their files. None is asked for here that comes later, moves or goes."""
