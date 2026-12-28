@@ -72,7 +72,8 @@ Keep backup retention and any separately saved copies intact.
    `curl -sI -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' https://registry.chifor.me/v2/specpulse/specpulse/manifests/sha-<commit> | grep -i docker-content-digest`.
 3. Copy `deploy/manifests/postgresql/manifests.yaml` from that commit over `kubernetes/apps/apps/specpulse/manifests.yaml`. Set
    `images[0].digest` in `kubernetes/components/specpulse-image/kustomization.yaml` and write its provenance in the
-   site's `kustomization.yaml`. While `kubernetes/apps/specpulse-move` lists Jobs, read "A pin during the move" in
+   site's `kustomization.yaml`. `kubernetes/apps/specpulse-move` lists no Job since the pin of application #263, and a
+   test keeps it so: a pin runs none. If one is listed again, read "A pin during the move" in
    `docs/runbooks/specpulse-postgresql-cutover.md` first. Check that the specpulse README lists no new placeholder.
 4. `kubectl kustomize` the directory with a dummy Secret: no `PLACEHOLDER` may remain.
 5. Open the PR. Flux rolls it as a Recreate. The `migrate` init container applies the migrations, and only then does
@@ -80,6 +81,62 @@ Keep backup retention and any separately saved copies intact.
    SQLite file, and the newest copy is the nightly dump, up to a day old. So a pin whose release carries a schema
    migration is merged only after a dump that ended with `DUMP_OK` after the last work that matters, and that was
    checked: "Run a dump by hand, before a release that carries a migration", below.
+
+### Deploy the evidence of several open groups on PostgreSQL (application #263, with #262)
+
+The image (specpulse main `b35917db`, digest prefix `efeb57c5`, publish run 216321) is the release of the move to
+PostgreSQL (main `29c645e6`, digest prefix `c77f6d23`) plus these two changes, and the pin replaces that digest.
+
+- **#263 is what a reader sees: the feature page shows the evidence again when two or more groups of a feature set
+  are open.** Since the move, the page's request for the evidence of several groups answered 500 (`UnsupportedSQL`,
+  "? without a type"), and the page showed no evidence for them. With one group open it worked. The rows of the
+  statement's list gave their placeholders no type on PostgreSQL, and each row now says its own (`sp_text(?)`). It
+  is a read: nothing was written, so nothing is repaired.
+- #262 changes the commands of the move alone: `specpulse db ..` and `migrate --for-import` refuse a server on
+  another host unless its certificate is checked, and `db open --moved-from` makes the mark of a moved hosted
+  workspace. No container of this site runs one of them.
+
+No migration and no change of the schema. There is no new setting, dependency, environment variable or Secret key.
+The chart did not change, so `manifests.yaml` is unchanged: only the digest and its provenance change.
+
+**No copy before the start, and none is needed.** On PostgreSQL nothing copies the database before `migrate`
+("Update to a new specpulse release", 5), and a release without a migration does not wait for a dump.
+
+**The same pull request takes the finished Jobs of the move out of
+`kubernetes/apps/specpulse-move/kustomization.yaml`**, as the cutover runbook asks of a pin that cannot wait
+(`docs/runbooks/specpulse-postgresql-cutover.md`, "A pin during the move"): the image is in every Job's template,
+and Flux would have run each of them again. Flux prunes the five Job objects. `specpulse-pg-dump-once-r1` is not
+one of them: it has the server's image and a directory of its own, and it stays.
+
+Hold the pull request with `no-automerge`. The merge restarts the site (Recreate): it answers 503 until the new pod
+is Ready.
+
+**After the merge**, all four read only:
+
+```sh
+kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse -o jsonpath='{range .items[*].spec.containers[*]}{.name} {.image}{"\n"}{end}'
+kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse -o jsonpath='{.items[*].status.containerStatuses[?(@.name=="specpulse")].restartCount}{"\n"}'
+kubectl --context admin@ai -n specpulse get jobs
+logs=$(kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse) && printf '%s\n' "$logs" | awk '/UnsupportedSQL/ {u++} /" 500 / {f++} END {print "UnsupportedSQL", u+0, "status 500", f+0}'
+```
+
+1. The first prints one line, `specpulse` with
+   `registry.chifor.me/specpulse/specpulse@sha256:efeb57c58fa7e421d74947b3f67d3747f585085393892bb0a18c08fe51c53380`.
+   The second prints `0`: the container has not restarted, so the log is whole since the start.
+2. The third lists none of `specpulse-preflight-r1`, `specpulse-source-r2`, `specpulse-move-r1`,
+   `specpulse-compare-r1` and `specpulse-resume-r1`: Flux has pruned them. None of them has run again.
+3. Signed in, open a feature set that has two or more groups, and open two of them. The evidence of both appears.
+   The request is `/api/v1/pages/feature` with `group=` twice, and it answers 200.
+4. Only then the fourth command: it prints `UnsupportedSQL 0 status 500 0`. A count before the page was opened says
+   nothing about #263. When the log cannot be read it prints kubectl's error and no counts: that is no result, so
+   ask again.
+
+**Going back is a re-pin**: put
+`sha256:c77f6d23572867709253649f28ba25dffc65735fb2c20d52f9a34a383e6db191` back in
+`kubernetes/components/specpulse-image/kustomization.yaml`. With no Job listed it runs nothing but the site's own
+Recreate: leave the Jobs out of the list. Both builds have the same schema, and this release stores nothing in a
+new form, so the previous build reads everything this one wrote. Under it the feature page fails again as before,
+for several open groups.
 
 ### Deploy the shorter overview cards and the developers of every change (application #239, with #225, #228 and #231 to #233)
 
