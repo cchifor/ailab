@@ -32,24 +32,30 @@ dev_operator_openbao_addr: "https://openbao.lan.chifor.me:30820" # openbao-lan N
 # af/estate/proxmox also holds root_password). Written by hand: docs/runbooks/openbao-dev-workers.md, "The
 # operator VM (dev-operator)".
 dev_operator_kv_doc: "af/data/operator-hosts/{{ inventory_hostname }}"
-# The Gitea login rendered into ~/.git-credentials (owner decision 2026-12-28).
+# The Gitea login rendered into the admin directory's git-credentials, which ~/.git-credentials links to
+# (owner decision 2026-12-28).
 dev_operator_gitea_user: workstation-bot
 
-dev_operator_admin_dir: "{{ dev_operator_admin_home }}/.ailab-admin"
+# FIXED, not a knob: templates/openbao-agent.hcl.j2 writes into this directory by literal path, and
+# tasks/admin_paths.yml refuses any other value. Outside every home: root:<admin user> 2750 under root-owned
+# parents, so the admin user can read the files and cannot create, rename or replace anything there. A render
+# into a home directory could be sent elsewhere later by a symlink, or land in a `git init`ed tree.
+dev_operator_admin_dir: /var/lib/ailab-admin
 dev_operator_pve_ssh_key_path: "{{ dev_operator_admin_dir }}/pve-ssh-key"
 
 # What the bao agent renders, one entry per file. path + field = the KV-v2 read; template = the .ctmpl
-# source in templates/; ctmpl = its name in /etc/openbao-agent; dest = the file (0600, owned by the admin
-# user; tasks/admin_paths.yml holds every dest to ~/.git-credentials or a file directly in the admin directory);
-# check = how tasks/openbao.yml proves the render without printing it. Every path must be granted by the
-# dev-operator policy, and every field of the document rendered (scripts/tests/test_dev_operator_role.py).
+# source in templates/; ctmpl = its name in /etc/openbao-agent; dest = the file, which openbao-agent.hcl.j2
+# names literally (0640, owner root, group the admin user's; tasks/admin_paths.yml holds every dest to a file
+# directly in the admin directory); check = how tasks/openbao.yml proves the render without printing it.
+# Every path must be granted by the dev-operator policy, every field of the document rendered, and every
+# source and dest be the agent template's (scripts/tests/test_dev_operator_role.py).
 dev_operator_admin_renders:
   - what: "workstation-bot's Gitea login (git, scripts/gitea-api.sh)"
     template: git-credentials.ctmpl.j2
     ctmpl: git-credentials.ctmpl
     path: "{{ dev_operator_kv_doc }}"
     field: gitea_pat
-    dest: "{{ dev_operator_admin_home }}/.git-credentials"
+    dest: "{{ dev_operator_admin_dir }}/git-credentials"
     check: git-credentials
   - what: "the cluster kubeconfig (context admin@ai)"
     template: admin-field.ctmpl.j2

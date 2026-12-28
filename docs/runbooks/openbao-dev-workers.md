@@ -1007,15 +1007,15 @@ live credential from anywhere on the LAN that reaches :30820.
 The document holds exactly the seven fields the VM renders, and nothing else. A grant is per path, so any
 other field written into it reaches the VM too:
 
-| Field of `af/operator-hosts/dev-operator` | Written from (on the workstation) | Rendered to (0600, owner `c4`) |
+| Field of `af/operator-hosts/dev-operator` | Written from (on the workstation) | Rendered to (in `/var/lib/ailab-admin`, 0640 `root:c4`) |
 |---|---|---|
-| `gitea_pat` | a new `workstation-bot` token, minted for the VM (step 2) | `~/.git-credentials` (as `https://workstation-bot:<token>@git.chifor.me`) |
-| `kubeconfig` | `kubernetes/infra/_out/kubeconfig` (context `admin@ai`) | `~/.ailab-admin/kubeconfig` |
-| `talosconfig` | `kubernetes/infra/_out/talosconfig` | `~/.ailab-admin/talosconfig` |
-| `sops_age_key` | `kubernetes/infra/_out/age.agekey` (the identity `.sops.yaml` encrypts to) | `~/.ailab-admin/age.agekey` |
-| `pve_ssh_private_key` | `~/.ssh/id_ed25519`, the file `pve_ssh_key_path` names in the workstation's `terraform.tfvars` (the key the bpg provider and `node-ssh.py` use for root on the Proxmox hosts) | `~/.ailab-admin/pve-ssh-key` |
-| `pve_api_token` | a COPY of `af/estate/proxmox` field `api_token` (the value of `pve_api_token` in the workstation's `terraform.tfvars`) | `~/.ailab-admin/pve-credentials.auto.tfvars` (`pve_api_token`, `pve_ssh_key_path`) |
-| `cloudflare_api_token` | a COPY of `af/estate/cloudflare` field `api_token` (the workstation's `.env` `CLOUDFLARE_API_TOKEN`) | `~/.ailab-admin/cloudflare-api-token` |
+| `gitea_pat` | a new `workstation-bot` token, minted for the VM (step 2) | `git-credentials` (as `https://workstation-bot:<token>@git.chifor.me`; `~/.git-credentials` links to it) |
+| `kubeconfig` | `kubernetes/infra/_out/kubeconfig` (context `admin@ai`) | `kubeconfig` |
+| `talosconfig` | `kubernetes/infra/_out/talosconfig` | `talosconfig` |
+| `sops_age_key` | `kubernetes/infra/_out/age.agekey` (the identity `.sops.yaml` encrypts to) | `age.agekey` |
+| `pve_ssh_private_key` | `~/.ssh/id_ed25519`, the file `pve_ssh_key_path` names in the workstation's `terraform.tfvars` (the key the bpg provider and `node-ssh.py` use for root on the Proxmox hosts) | `pve-ssh-key` (`~/.ssh/id_ed25519` links to it when the VM has no key of its own) |
+| `pve_api_token` | a COPY of `af/estate/proxmox` field `api_token` (the value of `pve_api_token` in the workstation's `terraform.tfvars`) | `pve-credentials.auto.tfvars` (`pve_api_token`, `pve_ssh_key_path`) |
+| `cloudflare_api_token` | a COPY of `af/estate/cloudflare` field `api_token` (the workstation's `.env` `CLOUDFLARE_API_TOKEN`) | `cloudflare-api-token` |
 
 The two tokens are copies, not grants: `af/estate/proxmox` also holds `root_password`, and a grant on it
 would hand that over too. So the policy grants only what is rendered, and **rotating the Proxmox API token
@@ -1023,9 +1023,34 @@ or the Cloudflare token now also means updating this copy** (the estate runbook'
 their homes; "Rotation" below). `af/operator-hosts/dev-operator` is written by hand and is no seed: a vault
 wipe loses it (the estate Job restores only `af/estate/*`), so it is written again by step 3.
 
-The role writes only to `/home/c4/.git-credentials` and to files directly in `/home/c4/.ailab-admin`. It
-refuses, before it touches the agent, any other home, a `.`, `..` or empty path component, a symlinked
-component and a destination inside a git work tree (`ansible/roles/dev_operator/tasks/admin_paths.yml`).
+**Where the files land.** The agent renders into ONE fixed directory outside every home,
+`/var/lib/ailab-admin`. `templates/openbao-agent.hcl.j2` names each destination literally, so no host
+variable can move them. Nothing is rendered into a home directory. A render there could be sent elsewhere
+later: a symlink swapped in for the directory or a parent, or a `git init` that puts the admin set where a
+commit picks it up.
+- The directory is `root:c4`, mode `2750`, and every parent (`/var/lib`, `/var`, `/`) is root-owned and
+  writable by root alone. c4 can read in it but cannot create, rename, replace or delete anything there, and
+  cannot move it.
+- Each file is `0640`, owner `root` (the agent), group `c4` (from the directory's setgid bit, so the agent runs
+  no `chown` or any other command as root on a path). The role checks that group `c4` has no other member and
+  is no other user's primary group, so the files are c4's alone.
+- Why `0640 root:c4` rather than `0600 c4:c4`: c4 then cannot change, chmod or remove a credential either;
+  only the agent writes it. OpenSSH accepts the key: it checks a key's mode only when the user owns the file.
+- The consequence: a tool that writes back into its config (`kubectl config use-context`, `talosctl config
+  endpoint`) gets "permission denied". Use flags (`--context`, `-n`) or a copy of your own.
+- The home holds links only: `~/.git-credentials` (read by the read-only helper the role installs),
+  `~/.ssh/id_ed25519` (when the VM has none of its own) and each checkout's gitignored
+  `kubernetes/infra/_out/{kubeconfig,talosconfig,age.agekey}` and `zz-pve-credentials.auto.tfvars`. Git
+  stores a link as its target path, never the content.
+
+Before it touches the agent, the role (`ansible/roles/dev_operator/tasks/admin_paths.yml`) refuses:
+- any other directory, and a `.`, `..` or empty path component;
+- a symlink as the directory or as a destination, a directory c4 owns, and a parent that c4 owns or a group
+  can write;
+- a git work tree around the directory (a `.git` directory or file);
+- a group `c4` with another member.
+
+Its verification after every start checks the directory (`root:c4 2750`) and each file (`0640 root:c4`).
 
 **Enrolment (once, from the workstation, which holds the admin set today).** The tunnel and Shell 2's TLS
 setup are those of (e), including its `umask 077` and `$MINT`. Values go from file to file and are never
@@ -1078,7 +1103,7 @@ printed.
    and field, before it changes the agent.
 
 **Check on the VM:** `sudo systemctl is-active openbao-agent`,
-`ls -l ~/.ailab-admin ~/.git-credentials` (seven files, all `-rw-------`, owner `c4`),
+`ls -ld /var/lib/ailab-admin` (`drwxr-s--- root c4`), `ls -l /var/lib/ailab-admin` (seven files, all `-rw-r----- root c4`), `ls -l ~/.git-credentials` (a link into it),
 `kubectl get nodes`, `talosctl -n 192.168.0.41 version --short`, `bash scripts/gitea-api.sh GET /user | jq -r .login`
 (`workstation-bot`) and `sops -d ansible/secrets/dev-worker.sops.yaml >/dev/null && echo decrypts`.
 

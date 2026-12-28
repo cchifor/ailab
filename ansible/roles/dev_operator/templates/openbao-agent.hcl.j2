@@ -33,15 +33,68 @@ template_config {
   // (Restart=always) retries until the vault answers.
   exit_on_retry_failure = true
 }
-{% for f in dev_operator_admin_renders %}
 
-// {{ f.what }}
+// THE DESTINATIONS ARE FIXED HERE, not taken from a variable: every file goes into /var/lib/ailab-admin,
+// which the role keeps root:{{ dev_operator_admin_user }} 2750 under root-owned parents (tasks/openbao.yml,
+// checked by tasks/admin_paths.yml). The admin user can read it and cannot create, rename or replace anything in
+// it, so no later symlink or `git init` in a home directory can send a render somewhere else. Each file is
+// 0640: owner root (the agent), and group {{ dev_operator_admin_user }} from the directory's setgid bit, so no
+// command runs as root on a path. scripts/tests/test_dev_operator_role.py holds these stanzas to the role's render
+// list (defaults/main.yml), source for source and destination for destination. A missing FIELD fails the
+// render (and so the agent) instead of writing "<no value>" into the file.
+
+// workstation-bot's Gitea login (~/.git-credentials links here)
 template {
-  source      = "/etc/openbao-agent/{{ f.ctmpl }}"
-  destination = "{{ f.dest }}"
-  perms       = "0600"
-  command     = "chown {{ dev_operator_admin_user }}:{{ dev_operator_admin_user }} {{ f.dest }}"
-  // A missing FIELD fails the render (and so the agent) instead of writing "<no value>" into the file.
+  source               = "/etc/openbao-agent/git-credentials.ctmpl"
+  destination          = "/var/lib/ailab-admin/git-credentials"
+  perms                = "0640"
   error_on_missing_key = true
 }
-{% endfor %}
+
+// the cluster kubeconfig (context admin@ai)
+template {
+  source               = "/etc/openbao-agent/admin-kubeconfig.ctmpl"
+  destination          = "/var/lib/ailab-admin/kubeconfig"
+  perms                = "0640"
+  error_on_missing_key = true
+}
+
+// the Talos client configuration
+template {
+  source               = "/etc/openbao-agent/admin-talosconfig.ctmpl"
+  destination          = "/var/lib/ailab-admin/talosconfig"
+  perms                = "0640"
+  error_on_missing_key = true
+}
+
+// the SOPS age identity
+template {
+  source               = "/etc/openbao-agent/admin-age-key.ctmpl"
+  destination          = "/var/lib/ailab-admin/age.agekey"
+  perms                = "0640"
+  error_on_missing_key = true
+}
+
+// the Proxmox SSH key (pve_ssh_key_path; ~/.ssh/id_ed25519 links here when the VM has no key of its own)
+template {
+  source               = "/etc/openbao-agent/admin-pve-ssh-key.ctmpl"
+  destination          = "/var/lib/ailab-admin/pve-ssh-key"
+  perms                = "0640"
+  error_on_missing_key = true
+}
+
+// the Proxmox credentials of the VM tofu modules (zz-pve-credentials.auto.tfvars links here)
+template {
+  source               = "/etc/openbao-agent/admin-pve-tfvars.ctmpl"
+  destination          = "/var/lib/ailab-admin/pve-credentials.auto.tfvars"
+  perms                = "0640"
+  error_on_missing_key = true
+}
+
+// the Cloudflare API token (CLOUDFLARE_API_TOKEN)
+template {
+  source               = "/etc/openbao-agent/admin-cloudflare-token.ctmpl"
+  destination          = "/var/lib/ailab-admin/cloudflare-api-token"
+  perms                = "0640"
+  error_on_missing_key = true
+}

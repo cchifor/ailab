@@ -15,7 +15,8 @@ shared web-terminal password, no public dwN tunnel, no Relay connector, no dev-w
   anywhere in the Job, and the document's fields are exactly what the bao agent renders;
 - every task that handles a value, the agent's token or a rendered file's content is no_log, and the scripts that
   read values print codes only;
-- the destinations are checked before anything else in tasks/openbao.yml, and the checks refuse traversal;
+- the bao agent's destinations are literal in its template, all in the fixed root-owned /var/lib/ailab-admin, and
+  tasks/openbao.yml checks that directory and its parents before anything else;
 - the tofu modules that get the rendered credentials declare both variables, and no relay-agent module is among them.
 
 The Job's script itself runs under its own image in scripts/tests/test-devworker-provision.sh; the role under real
@@ -401,13 +402,52 @@ class NoLog(unittest.TestCase):
                     self.assertNotIn("stderr", json.dumps(task))
 
 
+ADMIN_DIR = "/var/lib/ailab-admin"
+
+
+def resolved_dest(render):
+    """A render's dest as it resolves for dev-operator with the role's defaults."""
+    return (render["dest"].replace("{{ dev_operator_pve_ssh_key_path }}", DEFAULTS["dev_operator_pve_ssh_key_path"])
+            .replace("{{ dev_operator_admin_dir }}", DEFAULTS["dev_operator_admin_dir"]))
+
+
 class Destinations(unittest.TestCase):
-    """The admin set lands in /home/<user>/.git-credentials and directly in the admin directory; tasks/admin_paths.yml
-    checks that first. The role test ([F]) runs the checks under Ansible against traversal and checkouts."""
+    """The agent renders into ONE fixed directory outside every home, named literally in its template; the role
+    keeps it root:c4 2750 under root-owned parents, so c4 can read the files and cannot move or replace anything
+    on the agent's paths. tasks/admin_paths.yml checks that first; the role test ([D], [F]) runs it for real."""
 
     def setUp(self):
         self.tasks = task_list(ROLE / "tasks" / "admin_paths.yml")
         self.assert_task = next(t for t in self.tasks if "ansible.builtin.assert" in t)
+        self.hcl = (ROLE / "templates" / "openbao-agent.hcl.j2").read_text(encoding="utf-8")
+
+    def test_the_agent_template_names_every_destination_literally(self):
+        """The destinations are the template's, not a variable's: each stanza is literal, and the stanzas are
+        exactly the render list's sources and destinations, all directly in the fixed directory."""
+        stanzas = re.findall(r'(?m)^template \{\n  source += "([^"]+)"\n  destination += "([^"]+)"\n'
+                             r'  perms += "0640"\n  error_on_missing_key = true\n\}$', self.hcl)
+        self.assertEqual(len(stanzas), self.hcl.count("template {"), "a template stanza of another shape")
+        for source, dest in stanzas:
+            with self.subTest(dest=dest):
+                self.assertNotIn("{", source + dest, "a stanza takes a path from a variable")
+                self.assertRegex(dest, rf"^{re.escape(ADMIN_DIR)}/[a-z0-9][a-z0-9.-]*$")
+        renders = DEFAULTS["dev_operator_admin_renders"]
+        self.assertEqual(sorted(stanzas), sorted(("/etc/openbao-agent/" + r["ctmpl"], resolved_dest(r)) for r in renders))
+        self.assertNotRegex(self.hcl, r"(?m)^\s*(command|exec|user|group)\s*=", "no command runs as root on a path")
+        self.assertNotIn("dev_operator_admin_renders", self.hcl)
+        self.assertNotIn("dev_operator_admin_dir", self.hcl)
+
+    def test_the_admin_directory_is_fixed_and_made_root_owned_setgid(self):
+        self.assertEqual(DEFAULTS["dev_operator_admin_dir"], ADMIN_DIR)
+        self.assertEqual(DEFAULTS["dev_operator_pve_ssh_key_path"], "{{ dev_operator_admin_dir }}/pve-ssh-key")
+        mk = next(t for t in task_list(ROLE / "tasks" / "openbao.yml")
+                  if (t.get("ansible.builtin.file") or {}).get("path") == "{{ dev_operator_admin_dir }}")
+        self.assertEqual(mk["ansible.builtin.file"], {"path": "{{ dev_operator_admin_dir }}", "state": "directory", "owner": "root",
+                                                      "group": "{{ dev_operator_admin_user }}", "mode": "2750"})
+        names = [t.get("name") for t in task_list(ROLE / "tasks" / "openbao.yml")]
+        self.assertLess(names.index(mk["name"]), names.index("Lay down the bao agent config"))
+        for path in sorted((ROLE / "tasks").glob("*.yml")):
+            self.assertNotIn(".ailab-admin", path.read_text(encoding="utf-8"), path.name)
 
     def test_openbao_checks_the_destinations_before_anything_else(self):
         first = task_list(ROLE / "tasks" / "openbao.yml")[0]
@@ -415,49 +455,49 @@ class Destinations(unittest.TestCase):
 
     def test_the_component_pattern_refuses_traversal(self):
         bad_part = self.assert_task["vars"]["bad_part"]
-        for path in ["/home/c4/.ailab-admin/../work/home/ailab/x", "/home/c4/..", "/home/c4/./x", "/home/c4//x",
-                     "/home/c4/x/", "../x", "./x", "/home/c4/.ailab-admin/.."]:
+        for path in ["/var/lib/ailab-admin/../../home/c4/x", "/var/lib/..", "/var/lib/ailab-admin/./x", "/var/lib//x",
+                     "/var/lib/ailab-admin/", "../x", "./x", "/var/lib/ailab-admin/.."]:
             self.assertRegex(path, bad_part)
-        for path in ["/home/c4/.ailab-admin/kubeconfig", "/home/c4/.git-credentials", "/home/c4/.ailab-admin/age.agekey",
-                     "/home/c4/.ailab-admin/pve-credentials.auto.tfvars", "/home/c4/..ailab"]:
+        for path in ["/var/lib/ailab-admin/kubeconfig", "/var/lib/ailab-admin/git-credentials", "/var/lib/ailab-admin/age.agekey",
+                     "/var/lib/ailab-admin/pve-credentials.auto.tfvars", "/var/lib/..ailab"]:
             self.assertNotRegex(path, bad_part)
 
-    def test_the_assert_pins_home_dir_and_every_destination(self):
+    def test_the_assert_pins_the_directory_and_every_destination(self):
         that = "\n".join(self.assert_task["ansible.builtin.assert"]["that"])
+        self.assertIn(f"adm == '{ADMIN_DIR}'", that)
         self.assertIn("home == '/home/' ~ dev_operator_admin_user", that)
-        self.assertIn("(adm | dirname) == home", that)
-        self.assertIn("adm is not search(bad_part)", that)
         self.assertIn("select('search', bad_part)", that)
-        self.assertIn("== [home ~ '/.git-credentials']", that)
         self.assertIn("reject('match', adm_re)", that)
+        self.assertIn("dev_operator_pve_ssh_key_path is match(adm_re)", that)
         self.assertEqual(self.assert_task["vars"]["adm_re"],
                          "^{{ dev_operator_admin_dir | regex_escape }}/[A-Za-z0-9][A-Za-z0-9._-]*$")
 
     def test_the_role_defaults_pass_the_checks(self):
-        adm = DEFAULTS["dev_operator_admin_dir"].replace("{{ dev_operator_admin_home }}", "/home/c4")
-        self.assertEqual(DEFAULTS["dev_operator_admin_home"], "/home/{{ dev_operator_admin_user }}")
-        self.assertEqual(adm, "/home/c4/.ailab-admin")
         bad_part = self.assert_task["vars"]["bad_part"]
-        adm_re = "^" + re.escape(adm) + "/[A-Za-z0-9][A-Za-z0-9._-]*$"
+        adm_re = "^" + re.escape(ADMIN_DIR) + "/[A-Za-z0-9][A-Za-z0-9._-]*$"
         for r in DEFAULTS["dev_operator_admin_renders"]:
-            dest = (r["dest"].replace("{{ dev_operator_pve_ssh_key_path }}", DEFAULTS["dev_operator_pve_ssh_key_path"])
-                    .replace("{{ dev_operator_admin_dir }}", adm).replace("{{ dev_operator_admin_home }}", "/home/c4"))
+            dest = resolved_dest(r)
             with self.subTest(dest=dest):
                 self.assertNotIn("{{", dest)
                 self.assertNotRegex(dest, bad_part)
-                if r["check"] == "git-credentials":
-                    self.assertEqual(dest, "/home/c4/.git-credentials")
-                else:
-                    self.assertRegex(dest, adm_re)
+                self.assertRegex(dest, adm_re)
 
-    def test_the_host_check_resolves_links_and_looks_for_a_work_tree(self):
+    def test_the_host_check_holds_the_tree_root_owned_and_out_of_any_work_tree(self):
         shell = next(t for t in self.tasks if "ansible.builtin.shell" in t)
         self.assertNotIn("no_log", shell, "it prints paths only, and they are what an operator needs to see")
         text = shell["ansible.builtin.shell"]
-        self.assertIn('c="$(realpath -m -- "$d")"', text)
-        self.assertIn('if [ -e "$p/.git" ]', text)
-        self.assertIn("getent passwd", text)
+        for needle in ('[ "$uid" = 0 ] || no', "(8#$mode & 8#022) == 0", 'if [ -L "$adm" ]', 'is not owned by root"',
+                       '[ ! -L "$d" ] || no', '[ ! -e "$p/.git" ] || no', 'group $user has other members',
+                       "is the primary group of", "getent passwd"):
+            self.assertIn(needle, text)
         self.assertEqual(shell.get("check_mode"), False)
+
+    def test_the_home_holds_links_to_the_directory(self):
+        links = next(t for t in task_list(ROLE / "tasks" / "admin_links.yml") if t.get("name", "").startswith("Record every link"))
+        expr = links["ansible.builtin.set_fact"]["dev_operator_links"]
+        self.assertIn("{'link': dev_operator_admin_home ~ '/.git-credentials', 'target': dev_operator_admin_dir ~ '/git-credentials'}", expr)
+        helper = (REPO / "ansible" / "roles" / "dev_worker" / "files" / "git-credential-store-readonly").read_text(encoding="utf-8")
+        self.assertIn('--file "$HOME/.git-credentials" get', helper, "the helper reads the path the link is at")
 
 
 class TofuModules(unittest.TestCase):

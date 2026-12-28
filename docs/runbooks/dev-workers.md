@@ -89,14 +89,16 @@ slot**:
 - Owner decision 2026-12-28: it logs in to the forge as `workstation-bot` (the operator session's login,
   moving with the session) and holds the full admin set: the cluster kubeconfig, the talosconfig, the SOPS
   age key and the tofu credentials. The VM's own bao agent (AppRole `dev-operator`) renders all of it
-  from its one OpenBao document, `af/operator-hosts/dev-operator`, into `~/.ailab-admin/` (0700, files 0600), plus `~/.git-credentials`. Nothing is copied
-  onto the VM by hand. The admin set's paths and the enrolment ceremony are in
+  from its one OpenBao document, `af/operator-hosts/dev-operator`, into the fixed directory
+  `/var/lib/ailab-admin` (root:c4 2750, files 0640 root:c4: c4 reads them and can change, move or replace
+  nothing there). Nothing is rendered into a home directory, and nothing is copied onto the VM by hand.
+  `~/.git-credentials` is a link to the rendered Gitea login. The admin set's paths and the enrolment ceremony are in
   [openbao-dev-workers.md, "The operator VM (dev-operator)"](openbao-dev-workers.md#the-operator-vm-dev-operator).
   `KUBECONFIG`, `TALOSCONFIG` and `SOPS_AGE_KEY_FILE` point at the rendered files. In each checkout listed in
   `dev_operator_ailab_checkouts` (`host_vars/dev-operator.yml`), `kubernetes/infra/_out/` gets links to
   them and to the talosctl client (`talosctl-1142.exe`, the name `scripts/talos-upgrade-node.sh` looks for).
   Each VM tofu module gets `zz-pve-credentials.auto.tfvars`, which sets `pve_api_token` and
-  `pve_ssh_key_path`. The Cloudflare token is a file: `export CLOUDFLARE_API_TOKEN="$(cat ~/.ailab-admin/cloudflare-api-token)"`.
+  `pve_ssh_key_path`. The Cloudflare token is a file: `export CLOUDFLARE_API_TOKEN="$(cat /var/lib/ailab-admin/cloudflare-api-token)"`. The files are read-only for c4, so `kubectl config use-context` and the like get "permission denied": use `--context` and other flags.
   `~/.ssh/id_ed25519` becomes a link to the Proxmox SSH key when the VM has none.
 - First converge (from a machine with the age key and ansible, after the enrolment ceremony):
   `just dev-operator`. A `--check` run on a fresh VM stops at the first task that needs what an earlier

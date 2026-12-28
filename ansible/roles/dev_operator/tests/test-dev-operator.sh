@@ -12,17 +12,21 @@
 # [B] tasks/admin_tools.yml converged on this container twice: every tool installed, linked and answering with
 #     its pinned version; the second run changes nothing.
 # [C] the role's templates rendered for dev-operator (admin user c4, a real user here): every .ctmpl is exactly
-#     one consul-template action around a field of the operator's own document, agent.hcl has one template
-#     stanza per render, each handing its file to c4.
+#     one consul-template action around a field of the operator's own document; agent.hcl's stanzas are the
+#     render list's sources and FIXED destinations in /var/lib/ailab-admin, with no command and no owner.
 # [D] a bao dev server with the policy and AppRole taken from devworker-provision-job.yaml's own script, canned
 #     values (NOT secrets) in the operator's document (and in the paths it must not reach), and the bao agent,
-#     as root, on the rendered agent.hcl: every file is rendered byte-exact, a regular file, 0600, owner and
-#     group c4; the token reads nothing outside its one grant (af/estate/proxmox and af/estate/cloudflare
-#     included); the probe and verification bodies of tasks/openbao.yml print codes only, whatever they read;
-#     a missing field stops the agent.
-# [E] tasks/admin_links.yml: links into a checkout, a missing checkout left alone, a file of its own kept.
-# [F] tasks/admin_paths.yml refuses a home or admin directory that is a checkout, '.', '..' and empty
-#     components, a symlinked admin directory, a home that is a git work tree and a linked worktree's .git file.
+#     as root, on the rendered agent.hcl: every file is rendered byte-exact, a regular file, 0640, owner root,
+#     group c4, in a root:c4 2750 directory; as c4: every file reads, and nothing can be written, chmodded,
+#     moved, removed, linked or `git init`ed there; another user reads nothing; the token reads nothing outside
+#     its one grant (af/estate/proxmox and af/estate/cloudflare included); the probe and verification bodies of
+#     tasks/openbao.yml print codes only, whatever they read; a missing field stops the agent.
+# [E] tasks/admin_links.yml: links into a checkout and the home, a missing checkout left alone, a file of its
+#     own kept.
+# [F] tasks/admin_paths.yml refuses any admin directory but /var/lib/ailab-admin (the home, a checkout,
+#     '.', '..' and empty components, a destination below it), a symlinked admin directory or destination, one
+#     c4 owns, a parent c4 owns or a group can write, a work tree around it (a .git directory or file), and a
+#     group c4 with another member; a home that is a git work tree passes, as it holds links only.
 # [G] the message tasks of tasks/openbao.yml, run on canned results with a value among the lines: the failure
 #     names files, paths, fields and reasons, and never the value.
 #
@@ -41,7 +45,7 @@ ROLE="$(cd "$HERE/.." && pwd)"
 ANSIBLE_DIR="$(cd "$ROLE/../.." && pwd)"
 REPO="$(cd "$ANSIBLE_DIR/.." && pwd)"
 JOB="$REPO/kubernetes/apps/infrastructure/security/openbao/devworker-provision-job.yaml"
-for tool in ansible-playbook python3 bao pipx useradd getent realpath install; do
+for tool in ansible-playbook python3 bao pipx useradd getent realpath install runuser gpasswd git; do
 	command -v "$tool" >/dev/null 2>&1 || { echo "FATAL: $tool not found"; exit 2; }
 done
 python3 -c 'import yaml' 2>/dev/null || { echo "FATAL: python3 lacks PyYAML"; exit 2; }
@@ -49,8 +53,8 @@ python3 -c 'import yaml' 2>/dev/null || { echo "FATAL: python3 lacks PyYAML"; ex
 [ -x /usr/local/bin/bao ] || { echo "FATAL: the probe body runs /usr/local/bin/bao; mount bao there"; exit 2; }
 # The VM's admin user, for real: the agent (root) hands each file to c4, and the checks read the owner back.
 id c4 >/dev/null 2>&1 || useradd -m -s /bin/bash c4 || { echo "FATAL: cannot create the user c4"; exit 2; }
-[ "$(getent passwd c4 | cut -d: -f6)" = /home/c4 ] && [ -d /home/c4 ] && [ ! -e /home/c4/.git ] && [ ! -e /home/c4/.ailab-admin ] ||
-	{ echo "FATAL: c4 needs a fresh /home/c4 (this test writes there)"; exit 2; }
+[ "$(getent passwd c4 | cut -d: -f6)" = /home/c4 ] && [ -d /home/c4 ] && [ ! -e /home/c4/.git ] && [ ! -e /var/lib/ailab-admin ] ||
+	{ echo "FATAL: c4 needs a fresh /home/c4 and no /var/lib/ailab-admin (this test writes both)"; exit 2; }
 T="$(mktemp -d)"
 SERVER=""
 trap '[ -z "$SERVER" ] || kill "$SERVER" 2>/dev/null; rm -rf "$T"' EXIT
@@ -195,16 +199,17 @@ for r in renders:
         print(f"  FAIL: {r['ctmpl']} carries Jinja markup: {text!r}"); bad += 1
     if r["path"] != "af/data/operator-hosts/dev-operator":
         print(f"  FAIL: {r['ctmpl']} reads {r['path']}, not the operator's own document"); bad += 1
-    if not (r["dest"] == "/home/c4/.git-credentials" or re.fullmatch(r"/home/c4/\.ailab-admin/[a-z0-9][a-z0-9.-]*", r["dest"])):
-        print(f"  FAIL: {r['dest']} is not in c4's home as the role means it"); bad += 1
+    if not re.fullmatch(r"/var/lib/ailab-admin/[a-z0-9][a-z0-9.-]*", r["dest"]):
+        print(f"  FAIL: {r['dest']} is not a file of the fixed admin directory"); bad += 1
 hcl = open(f"{t}/etc/agent.hcl").read()
-if hcl.count("template {") != len(renders) or hcl.count("error_on_missing_key = true") != len(renders):
-    print("  FAIL: agent.hcl does not have one checked template stanza per render"); bad += 1
-if hcl.count('command     = "chown c4:c4 ') != len(renders):
-    print("  FAIL: agent.hcl does not hand every file to c4"); bad += 1
+stanzas = re.findall(r'(?m)^template \{\n  source += "([^"]+)"\n  destination += "([^"]+)"\n  perms += "0640"\n  error_on_missing_key = true\n\}$', hcl)
+if hcl.count("template {") != len(renders) or sorted(stanzas) != sorted(("/etc/openbao-agent/" + r["ctmpl"], r["dest"]) for r in renders):
+    print(f"  FAIL: agent.hcl's stanzas are not the render list's sources and destinations: {stanzas}"); bad += 1
+if re.search(r"(?m)^\s*(command|exec|user|group)\s*=", hcl):
+    print("  FAIL: agent.hcl runs a command or sets an owner"); bad += 1
 if "{{" in hcl or "{%" in hcl:
     print("  FAIL: agent.hcl carries template markup"); bad += 1
-print("  PASS: every .ctmpl is one read of the operator's document; agent.hcl has one stanza per render" if not bad else "")
+print("  PASS: every .ctmpl is one read of the operator's document; agent.hcl has one fixed stanza per render" if not bad else "")
 sys.exit(1 if bad else 0)
 PY
 
@@ -247,18 +252,18 @@ bao kv put -mount=af dev-workers/common gitea_pat=not-for-the-operator >/dev/nul
 bao kv put -mount=af estate/unifi api_key=not-for-the-operator >/dev/null || bad "kv put unifi"
 bao read -field=role_id auth/approle/role/dev-operator/role-id >"$T/etc/role-id" || bad "role-id"
 bao write -f -field=secret_id auth/approle/role/dev-operator/secret-id >"$T/etc/secret-id" || bad "secret-id"
-# As tasks/openbao.yml leaves it: the admin directory c4's, 0700; c4's home without the files.
-install -d -o c4 -g c4 -m 0700 /home/c4/.ailab-admin
+# As tasks/openbao.yml leaves it: the fixed admin directory root:c4 2750 (setgid).
+install -d -o root -g c4 -m 2750 /var/lib/ailab-admin
 # The rendered agent.hcl, pointed at the dev server and the scratch tree (the only edits).
 sed -e "s#https://openbao.lan.chifor.me:30820#http://127.0.0.1:8200#" -e '/ca_cert/d' \
 	-e "s#/etc/openbao-agent/#$T/etc/#g" -e "s#/run/openbao-agent/#$T/run/#g" "$T/etc/agent.hcl" >"$T/agent.hcl"
-run_agent() { # wait until every file exists and is c4's, or the agent exits; leaves AGENT_RC (or "running")
+run_agent() { # wait until every file exists, or the agent exits; leaves AGENT_RC (or "running")
 	env -u BAO_TOKEN bao agent -config="$T/agent.hcl" >"$T/agent.log" 2>&1 &
 	local pid=$! n
 	AGENT_RC=running
 	for n in $(seq 1 60); do
 		if ! kill -0 "$pid" 2>/dev/null; then wait "$pid"; AGENT_RC=$?; return; fi
-		[ "$1" = render ] && python3 -c 'import json,os,pwd,sys; u=pwd.getpwnam("c4").pw_uid; sys.exit(0 if all(os.path.exists(r["dest"]) and os.stat(r["dest"]).st_uid == u for r in json.load(open(sys.argv[1]))) else 1)' "$T/renders.json" && sleep 1 && break
+		[ "$1" = render ] && python3 -c 'import json,os,sys; sys.exit(0 if all(os.path.exists(r["dest"]) for r in json.load(open(sys.argv[1]))) else 1)' "$T/renders.json" && sleep 1 && break
 		sleep 0.5
 	done
 	kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
@@ -274,7 +279,7 @@ want = {
     "talosconfig": open(f"{t}/in-talosconfig").read() + "\n",
     "age-key": open(f"{t}/in-age").read() + "\n",
     "ssh-key": open(f"{t}/in-ssh").read() + "\n",
-    "tfvars": 'pve_api_token    = "root@pam!tofu=canned-uuid"\npve_ssh_key_path = "/home/c4/.ailab-admin/pve-ssh-key"\n',
+    "tfvars": 'pve_api_token    = "root@pam!tofu=canned-uuid"\npve_ssh_key_path = "/var/lib/ailab-admin/pve-ssh-key"\n',
     "token": "canned-cf\n",
 }
 bad = 0
@@ -285,13 +290,33 @@ for r in json.load(open(f"{t}/renders.json")):
         print(f"  FAIL: {r['dest']} not rendered ({e})"); bad += 1; continue
     if got != want[r["check"]]:
         print(f"  FAIL: {r['dest']} is {got!r}, not {want[r['check']]!r}"); bad += 1
-    if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o600:
-        print(f"  FAIL: {r['dest']} is not a regular file of mode 0600 ({oct(st.st_mode)})"); bad += 1
-    if (st.st_uid, st.st_gid) != (c4.pw_uid, c4.pw_gid):
-        print(f"  FAIL: {r['dest']} is owned by {st.st_uid}:{st.st_gid}, not c4 ({c4.pw_uid}:{c4.pw_gid})"); bad += 1
-print("  PASS: every admin file rendered byte-exact, a regular file, mode 0600, owner and group c4" if not bad else "")
+    if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o640:
+        print(f"  FAIL: {r['dest']} is not a regular file of mode 0640 ({oct(st.st_mode)})"); bad += 1
+    if (st.st_uid, st.st_gid) != (0, c4.pw_gid):
+        print(f"  FAIL: {r['dest']} is owned by {st.st_uid}:{st.st_gid}, not root:c4 (0:{c4.pw_gid})"); bad += 1
+d = os.lstat("/var/lib/ailab-admin")
+if (d.st_uid, d.st_gid, stat.S_IMODE(d.st_mode)) != (0, c4.pw_gid, 0o2750):
+    print(f"  FAIL: the admin directory is {d.st_uid}:{d.st_gid} {oct(stat.S_IMODE(d.st_mode))}, not root:c4 2750"); bad += 1
+print("  PASS: every admin file rendered byte-exact, a regular file, mode 0640, owner root, group c4" if not bad else "")
 sys.exit(1 if bad else 0)
 PY
+# What c4 can and cannot do there, as c4: read every file; write, chmod, move, delete or add nothing, and move
+# the directory nowhere. Another user reads nothing.
+A=/var/lib/ailab-admin
+as_c4() { runuser -u c4 -- sh -c "$1" >/dev/null 2>&1; }
+before=$fails
+for r in $(python3 -c 'import json,sys; [print(r["dest"]) for r in json.load(open(sys.argv[1]))]' "$T/renders.json"); do
+	as_c4 "cat '$r'" || bad "c4 cannot read $r"
+	runuser -u nobody -- sh -c "cat '$r'" >/dev/null 2>&1 && bad "another user reads $r"
+done
+for cmd in "echo x >>$A/kubeconfig" "chmod 0644 $A/kubeconfig" "mv $A/kubeconfig $A/k2" "rm -f $A/kubeconfig" \
+	"ln -s /home/c4 $A/elsewhere" "ln -sfn /home/c4/work $A/kubeconfig" "mv $A /var/lib/ailab-admin-moved" \
+	"cd $A && git init -q ." "mkdir $A/.git" "touch /var/lib/.git"; do
+	as_c4 "$cmd" && bad "c4 can: $cmd"
+done
+[ "$(stat -c '%U:%G %a' $A/kubeconfig)" = "root:c4 640" ] && [ -d $A ] && [ ! -L $A ] && [ ! -e /var/lib/.git ] ||
+	bad "c4 changed the admin directory ($(stat -c '%U:%G %a' $A/kubeconfig))"
+[ "$fails" = "$before" ] && ok "c4 reads every file and can change, move or replace nothing; another user reads nothing"
 [ -s "$T/run/token" ] || bad "no token in the sink" "$(tail -n 20 "$T/agent.log")"
 TOKEN="$(cat "$T/run/token" 2>/dev/null)"
 for p in af/data/estate/proxmox af/data/estate/cloudflare af/data/dev-workers/common af/data/estate/unifi \
@@ -321,7 +346,7 @@ for prefix, out in (("Probe every path and field", "probe"), ("Verify the agent 
     body = re.search(r"<<'PY'[^\n]*\n(.*?)\nPY\n", task["ansible.builtin.shell"], re.S).group(1)
     open(f"{sys.argv[2]}/{out}-body.py", "w").write(body)
 PY
-CODES='^(OK|FIRST-START|FAIL (token|internal|agent-[a-z]+)|FAIL [0-9]+ (read|field|missing|type|mode|shape))$'
+CODES='^(OK|FIRST-START|FAIL (dir|token|internal|agent-[a-z]+)|FAIL [0-9]+ (read|field|missing|type|mode|shape))$'
 codes_only() { # stdout of a body: every line a code, no canned value anywhere
 	! grep -Evq "$CODES" <<<"$1" && ! grep -Eq 'canned|CANNED|tofu=|not-for-the-operator' <<<"$1"
 }
@@ -330,8 +355,8 @@ mapfile -t PPAIRS < <(python3 -c 'import json,sys; [print(r["path"] + "#" + r["f
 out="$(python3 "$T/verify-body.py" c4 "${VPAIRS[@]}" 2>/dev/null)"
 [ "$out" = OK ] && ok "the verification passes on the agent's files" || bad "the verification does not pass on the agent's files" "$out"
 # The same files, copied (owner and mode kept) and spoiled: a wrong mode, a wrong shape, a missing file.
-mkdir -p "$T/spoilt"
-cp -a /home/c4/.ailab-admin/kubeconfig /home/c4/.ailab-admin/age.agekey "$T/spoilt/"
+install -d -o root -g c4 -m 2750 "$T/spoilt"
+cp -a /var/lib/ailab-admin/kubeconfig /var/lib/ailab-admin/age.agekey "$T/spoilt/"
 chmod 0644 "$T/spoilt/kubeconfig"
 printf 'canned-value-but-no-key\n' >"$T/spoilt/age.agekey"
 out="$(python3 "$T/verify-body.py" c4 "$T/spoilt/kubeconfig#kubeconfig" "$T/spoilt/age.agekey#age-key" "$T/spoilt/gone#token" 2>/dev/null)"
@@ -340,6 +365,12 @@ if [ "$out" = "$(printf 'FAIL 0 mode\nFAIL 1 shape\nFAIL 2 missing')" ] && codes
 else
 	bad "the verification output is not three codes" "$(sed 's/canned.*/<value>/' <<<"$out")"
 fi
+# A good file in a directory that is not root:c4 2750.
+install -d -o root -g root -m 0755 "$T/spoilt-dir"
+cp -a /var/lib/ailab-admin/cloudflare-api-token "$T/spoilt-dir/"
+out="$(python3 "$T/verify-body.py" c4 "$T/spoilt-dir/cloudflare-api-token#token" 2>/dev/null)"
+[ "$out" = "FAIL dir" ] && codes_only "$out" && ok "the verification refuses a directory that is not root:c4 2750" ||
+	bad "the verification output for a loose directory is not FAIL dir" "$(sed 's/canned.*/<value>/' <<<"$out")"
 # The probe reads with the agent's token from the sink path the task reads (a throwaway container's /run).
 mkdir -p /run/openbao-agent && cp "$T/run/token" /run/openbao-agent/token
 out="$(env -u BAO_TOKEN python3 "$T/probe-body.py" "${PPAIRS[@]}" 2>/dev/null)"
@@ -356,10 +387,10 @@ out="$(env -u BAO_TOKEN python3 "$T/probe-body.py" "${PPAIRS[@]}" 2>/dev/null)"
 [ "$out" = "FAIL token" ] && ok "the probe without a token says so" || bad "the probe without a token" "$out"
 
 # A field taken away: the agent must stop, not write "<no value>" into a file.
-rm -f /home/c4/.git-credentials
+rm -f /var/lib/ailab-admin/git-credentials
 put_doc gitea_pat || bad "kv put without gitea_pat"
 run_agent missing
-if [ "$AGENT_RC" != running ] && [ "$AGENT_RC" != 0 ] && [ ! -e /home/c4/.git-credentials ]; then
+if [ "$AGENT_RC" != running ] && [ "$AGENT_RC" != 0 ] && [ ! -e /var/lib/ailab-admin/git-credentials ]; then
 	ok "a missing field stops the agent (rc $AGENT_RC) and writes no file"
 else
 	bad "a missing field did not stop the agent (rc $AGENT_RC)" "$(grep -i -m3 'missing\|error' "$T/agent.log")"
@@ -393,8 +424,9 @@ python3 - "$T" "$CO" "$ROLE/defaults/main.yml" <<'PY' || fails=$((fails + 1))
 import os, sys, yaml
 t, co = sys.argv[1], sys.argv[2]
 modules = yaml.safe_load(open(sys.argv[3]))["dev_operator_pve_tofu_modules"]
-adm = f"{t}/home/.ailab-admin"
+adm = "/var/lib/ailab-admin"
 want = {f"{t}/home/.ssh/id_ed25519": f"{adm}/pve-ssh-key",
+        f"{t}/home/.git-credentials": f"{adm}/git-credentials",
         f"{co}/kubernetes/infra/_out/kubeconfig": f"{adm}/kubeconfig",
         f"{co}/kubernetes/infra/_out/age.agekey": f"{adm}/age.agekey",
         f"{co}/kubernetes/infra/_out/talosctl-1142.exe": "/usr/local/lib/dev-operator/talosctl-v1.14.2/talosctl"}
@@ -424,7 +456,7 @@ else
 	bad "an existing ~/.ssh/id_ed25519 was replaced (now $(readlink "$T/home/.ssh/id_ed25519"))" "$(tail -n 20 <<<"$out")"
 fi
 
-echo "[F] the admin set lands only in c4's admin directory: traversal, a checkout and a symlink are refused"
+echo "[F] the admin set lands only in the fixed directory, which c4 cannot move: other paths and loose trees are refused"
 cat >"$T/paths.yml" <<'EOF'
 - hosts: dev-operator
   connection: local
@@ -434,7 +466,8 @@ cat >"$T/paths.yml" <<'EOF'
   tasks:
     - ansible.builtin.import_role: { name: dev_operator, tasks_from: admin_paths.yml }
 EOF
-paths() { ansible-playbook -i "dev-operator," -e ansible_python_interpreter=python3 "$T/paths.yml" "$@" 2>&1; }
+# JSON results: a refusal's stderr stays on one line (the YAML callback folds long lines).
+paths() { ANSIBLE_CALLBACK_RESULT_FORMAT=json ansible-playbook -i "dev-operator," -e ansible_python_interpreter=python3 "$T/paths.yml" "$@" 2>&1; }
 if out="$(paths)"; then ok "the role's own destinations pass"; else bad "the role's own destinations are refused" "$(tail -n 20 <<<"$out")"; fi
 refused() { # name, text the refusal must carry, extra args...
 	local name="$1" want="$2"; shift 2
@@ -446,27 +479,52 @@ refused() { # name, text the refusal must carry, extra args...
 		bad "$name is refused without saying '$want'" "$(tail -n 20 <<<"$out")"
 	fi
 }
-refused "a home that is a checkout (dev_operator_admin_home)" "The admin set must land in /home/c4/.git-credentials" \
-	-e dev_operator_admin_home=/home/c4/work/home/ailab
-refused "a traversal in the admin directory" "The admin set must land in" -e dev_operator_admin_dir=/home/c4/.ailab-admin/..
-refused "an admin directory two levels down" "The admin set must land in" -e dev_operator_admin_dir=/home/c4/work/.ailab-admin
-refused "a traversal in a destination" "The admin set must land in" \
-	-e dev_operator_pve_ssh_key_path=/home/c4/.ailab-admin/../work/home/ailab/kubernetes/infra/_out/k
-refused "a './' component" "The admin set must land in" -e dev_operator_pve_ssh_key_path=/home/c4/.ailab-admin/./pve-ssh-key
-refused "an empty component" "The admin set must land in" -e dev_operator_pve_ssh_key_path=/home/c4/.ailab-admin//pve-ssh-key
+A=/var/lib/ailab-admin
+MUST="The admin set must land in files directly in /var/lib/ailab-admin"
+refused "a home that is a checkout (dev_operator_admin_home)" "$MUST" -e dev_operator_admin_home=/home/c4/work/home/ailab
+refused "the admin directory in the home (dev_operator_admin_dir)" "$MUST" -e dev_operator_admin_dir=/home/c4/.ailab-admin
+refused "a checkout as the admin directory" "$MUST" -e dev_operator_admin_dir=/home/c4/work/home/ailab/kubernetes/infra/_out
+refused "a traversal in the admin directory" "$MUST" -e dev_operator_admin_dir=$A/..
+refused "a traversal to the same directory" "$MUST" -e dev_operator_admin_dir=/var/lib/../lib/ailab-admin
+refused "a traversal in a destination" "$MUST" -e dev_operator_pve_ssh_key_path=$A/../../../home/c4/work/home/ailab/kubernetes/infra/_out/k
+refused "a './' component" "$MUST" -e dev_operator_pve_ssh_key_path=$A/./pve-ssh-key
+refused "an empty component" "$MUST" -e dev_operator_pve_ssh_key_path=$A//pve-ssh-key
+refused "a destination below the directory" "$MUST" -e dev_operator_pve_ssh_key_path=$A/sub/pve-ssh-key
 # The host half: what only the host can tell.
 mkdir -p /home/c4/work/home/ailab/.git
-mv /home/c4/.ailab-admin "$T/admin-away"
-ln -s /home/c4/work/home/ailab /home/c4/.ailab-admin
-refused "an admin directory that is a link into a checkout" "/home/c4/.ailab-admin/kubeconfig resolves to /home/c4/work/home/ailab/kubeconfig"
-rm /home/c4/.ailab-admin && mv "$T/admin-away" /home/c4/.ailab-admin
+mv $A "$T/admin-away"
+ln -s /home/c4/work/home/ailab $A
+refused "an admin directory that is a link into a checkout" "$A is a symlink (to /home/c4/work/home/ailab)"
+rm $A && mv "$T/admin-away" $A
+chown c4 $A
+refused "an admin directory c4 owns" "$A is not owned by root"
+chown root $A && chmod 2750 $A # a chown may drop the setgid bit
+chmod g+w /var/lib
+refused "a parent a group can write" "/var/lib (a parent of $A) is writable by a group or by others (mode 775)"
+chmod g-w /var/lib
+chown c4 /var/lib
+refused "a parent c4 owns" "/var/lib (a parent of $A) is not owned by root"
+chown root /var/lib
+mkdir /var/lib/.git
+refused "an admin directory inside a work tree" "$A is inside the git work tree /var/lib"
+rmdir /var/lib/.git
+printf 'gitdir: /elsewhere\n' >$A/.git
+refused "an admin directory that is a linked worktree (.git file)" "$A is inside the git work tree $A"
+rm -f $A/.git
+mv $A/kubeconfig "$T/kubeconfig-away"
+ln -s /home/c4/work/home/ailab/kubeconfig $A/kubeconfig
+refused "a destination that is a symlink" "$A/kubeconfig is a symlink"
+rm $A/kubeconfig && mv "$T/kubeconfig-away" $A/kubeconfig
+gpasswd -a nobody c4 >/dev/null
+refused "a group c4 with another member" "group c4 has other members (nobody)"
+gpasswd -d nobody c4 >/dev/null
+# Nothing is rendered into the home, so a home that is a work tree is no concern.
 mkdir /home/c4/.git
-refused "a home that is itself a git work tree" "/home/c4/.git-credentials is inside the git work tree /home/c4"
+if out="$(paths)"; then ok "a home that is a git work tree passes (it holds links only)"; else bad "a git home is refused" "$(tail -n 20 <<<"$out")"; fi
 rm -rf /home/c4/.git
-printf 'gitdir: /elsewhere\n' >/home/c4/.ailab-admin/.git
-refused "an admin directory that is a linked worktree (.git file)" "/home/c4/.ailab-admin/kubeconfig is inside the git work tree /home/c4/.ailab-admin"
-rm -f /home/c4/.ailab-admin/.git
 if out="$(paths)"; then ok "the role's own destinations pass again"; else bad "the clean tree is refused" "$(tail -n 20 <<<"$out")"; fi
+[ "$(stat -c '%U:%G %a' $A)" = "root:c4 2750" ] && [ "$(stat -c '%U %a' /var/lib)" = "root 755" ] ||
+	bad "phase F did not restore the tree ($(stat -c '%U:%G %a' $A), /var/lib $(stat -c '%U %a' /var/lib))"
 
 echo "[G] a failed probe or verification names files, paths and fields, never what the task read"
 # The tasks that turn the codes into a message, taken from tasks/openbao.yml as they are and run on canned results.
@@ -508,9 +566,10 @@ out="$(message probe "[$leak]")"; rc=$?
 says "the probe's message without a code" "$out" "$rc" "The probe gave no result (output withheld)."
 if out="$(message probe '["OK"]')"; then ok "a probe that passed stops nothing"; else bad "a probe that passed stops the run" "$(tail -n 10 <<<"$out")"; fi
 if out="$(message probe '["FIRST-START"]')"; then ok "a first start stops nothing"; else bad "a first start stops the run" "$(tail -n 10 <<<"$out")"; fi
-out="$(message verify "[$leak, \"FAIL 3 shape\", \"FAIL 1 mode\", \"FAIL agent-looping\", \"FAIL 42 missing\"]")"; rc=$?
-says "the verification's message" "$out" "$rc" "/home/c4/.ailab-admin/age.agekey: not the shape of its kind (content not shown)" \
-	"/home/c4/.ailab-admin/kubeconfig: not mode 0600 and owner c4" "openbao-agent is restart-looping" "not in the list (output withheld)"
+out="$(message verify "[$leak, \"FAIL dir\", \"FAIL 3 shape\", \"FAIL 1 mode\", \"FAIL agent-looping\", \"FAIL 42 missing\"]")"; rc=$?
+says "the verification's message" "$out" "$rc" "/var/lib/ailab-admin/age.agekey: not the shape of its kind (content not shown)" \
+	"/var/lib/ailab-admin/kubeconfig: not mode 0640, owner root, group c4" "openbao-agent is restart-looping" \
+	"not in the list (output withheld)" "the admin directory is not a root:c4 directory of mode 2750"
 out="$(message verify "[$leak]")"; rc=$?
 says "the verification's message without a code" "$out" "$rc" "The verification gave no result (output withheld)."
 if out="$(message verify '["OK"]')"; then ok "a verification that passed stops nothing"; else bad "a verification that passed fails the run" "$(tail -n 10 <<<"$out")"; fi
