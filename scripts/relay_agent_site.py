@@ -247,8 +247,8 @@ SITE_KEYS = (
 JOBS_SITE_KEYS = (
     ("pve_api_cidr", "inventory/hosts.yml: the same value as the applier's."),
     ("probe_run", "site.yaml runs.probe: the R0 run. A new value runs the probe again."),
-    ("gate_run", "site.yaml runs.gate: the R1 run. `unset` until R1: the gate Job is committed suspended."),
-    ("gate_image", "site.yaml runs.gate_image. `.invalid` never resolves (RFC 2606): no such image is released yet."),
+    ("gate_run", "site.yaml runs.gate: the R1 run. `unset` = no run, and the gate Job is then committed suspended."),
+    ("gate_image", "site.yaml runs.gate_image, by digest. The `.invalid` name of the unset state never resolves (RFC 2606)."),
 )
 RELEASE_KEYS = (
     ("signing_key_name", "site.yaml release.signing_key: the same value as the provision Job's."),
