@@ -124,7 +124,14 @@ logs=$(kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpuls
    `registry.chifor.me/specpulse/specpulse@sha256:efeb57c58fa7e421d74947b3f67d3747f585085393892bb0a18c08fe51c53380`.
    The second prints `0`: the container has not restarted, so the log is whole since the start.
 2. The third lists none of `specpulse-preflight-r1`, `specpulse-source-r2`, `specpulse-move-r1`,
-   `specpulse-compare-r1` and `specpulse-resume-r1`: Flux has pruned them. None of them has run again.
+   `specpulse-compare-r1` and `specpulse-resume-r1`: Flux has pruned them. That does not show that none of them ran
+   again, because a pruned Job is not listed whether it ran or not. Shortly after the reconcile,
+   `kubectl --context admin@ai -n specpulse get events --field-selector involvedObject.kind=Job` shows it: it has no
+   `SuccessfulCreate` for any of the five. The cluster keeps an event for a short time only, so an empty list read
+   hours later says nothing. The script also guards a second run: the move's Job, run again after `MOVE_OK`, ends at
+   its first look with `the move <MOVE_ID> has ended already with: <its last line>. Nothing was changed`
+   (`kubernetes/apps/specpulse-move/move.sh`). A step of the move that finds the target past it says
+   `the target is <state> already: this step is not run again`.
 3. Signed in, open a feature set that has two or more groups, and open two of them. The evidence of both appears.
    The request is `/api/v1/pages/feature` with `group=` twice, and it answers 200.
 4. Only then the fourth command: it prints `UnsupportedSQL 0 status 500 0`. A count before the page was opened says

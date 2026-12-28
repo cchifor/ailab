@@ -16,6 +16,10 @@
 #     the resume need; the copy off the volume is an object of the namespace that Velero watches;
 #   * the site on SQLite does not start on a volume without its data file;
 #   * no Job is built since the pin of application #263: the move has ended, and a pin would run a listed Job again.
+# While no Job is listed, what is said above of each Job (the site's image, the mounted script) and the other checks
+# that go over the listed Jobs run over nothing: they apply only when a Job is listed again, and the line that asserts
+# that none is built changes then. Meanwhile `kept()` in test_specpulse_move.py holds the retained Job files to the
+# contract.
 # Whether the image is a real digest is test_specpulse_move.py's. Requires docker.
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
