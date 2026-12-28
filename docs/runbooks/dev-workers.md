@@ -78,11 +78,35 @@ slot**:
   not `dev-worker-N`, and none of the fleet features belong on this VM: no shared LAN web-terminal
   password, no public `dwN.chifor.me` tunnel, no platform observer, no helmtest namespace, no
   dev-worker OpenBao policy. SSH only, with keys.
-- Its guest configuration (agents, Docker for small tool containers, kubectl/talosctl/tofu/sops, the
-  OpenBao agent with its own identity) is a separate change; until it lands nothing converges it.
+- Its guest configuration is `ansible/dev-operator.yml` (role `dev_operator`, `just dev-operator`), never
+  `just dev-workers`. The role imports `dev_worker`'s task files one by one for the same tool set as a dev
+  worker (packages, Docker, tmux, Node, Claude Code, Codex, the toolchains, kubectl/helm/k9s, gh), and
+  never its fleet files (web terminal, tunnel, jobs, dashboard, the dev-worker OpenBao plumbing, the
+  per-slot Gitea identity). `scripts/tests/test_dev_operator_role.py` holds both lists. On top, it installs
+  talosctl (the cluster's version), tofu, sops, age and just, pinned with checksums in
+  `ansible/roles/dev_operator/files/operator-tool-manifest.json`, and ansible for `c4` through pipx, at the
+  CI converge venv's pin. The firewall opens SSH and node_exporter only.
 - Owner decision 2026-12-28: it logs in to the forge as `workstation-bot` (the operator session's login,
   moving with the session) and holds the full admin set: the cluster kubeconfig, the talosconfig, the SOPS
-  age key and the tofu credentials.
+  age key and the tofu credentials. The VM's own bao agent (AppRole `dev-operator`) renders all of it
+  from OpenBao into `~/.ailab-admin/` (0700, files 0600), plus `~/.git-credentials`. Nothing is copied
+  onto the VM by hand. The admin set's paths and the enrolment ceremony are in
+  [openbao-dev-workers.md, "The operator VM (dev-operator)"](openbao-dev-workers.md#the-operator-vm-dev-operator).
+  `KUBECONFIG`, `TALOSCONFIG` and `SOPS_AGE_KEY_FILE` point at the rendered files. In each checkout listed in
+  `dev_operator_ailab_checkouts` (`host_vars/dev-operator.yml`), `kubernetes/infra/_out/` gets links to
+  them and to the talosctl client (`talosctl-1142.exe`, the name `scripts/talos-upgrade-node.sh` looks for).
+  Each VM tofu module gets `zz-pve-credentials.auto.tfvars`, which sets `pve_api_token` and
+  `pve_ssh_key_path`. The Cloudflare token is a file: `export CLOUDFLARE_API_TOKEN="$(cat ~/.ailab-admin/cloudflare-api-token)"`.
+  `~/.ssh/id_ed25519` becomes a link to the Proxmox SSH key when the VM has none.
+- First converge (from a machine with the age key and ansible, after the enrolment ceremony):
+  `just dev-operator`. A `--check` run on a fresh VM stops at the first task that needs what an earlier
+  task would have installed, so `--check --diff` is the preview for later changes. Then clone ailab as `c4` into
+  `~/work/home/ailab` and run `just dev-operator -t admin-links` to link the admin set into it. Re-run it
+  after a re-clone. The run fails closed before it changes the agent if the AppRole pair is missing. If
+  the agent cannot render every file, the run stops the agent and names the path.
+- `ansible/roles/dev_operator/tests/test-dev-operator.sh` converges the tools and renders the admin set
+  through a real bao agent, under the provision Job's own policy, in a throwaway container. It is not in a
+  workflow yet: its header gives the command.
 - Sizing: 6 vCPU with a CPU weight of 400, 16 GiB ceiling with a 12 GiB floor, 60+128 GiB. On
   2026-12-27 no VM on ai-node2 set `cpuunits`, so each ran at the cgroup-v2 default of 100, a quarter of
   dev-operator's weight. On cgroup v2, PVE writes `cpuunits` straight into the VM's `cpu.weight` (unset = 100;

@@ -30,7 +30,7 @@ Secret.
 |---|---|---|
 | Service `openbao-lan` | `kubernetes/apps/infrastructure/security/openbao/openbao-lan.yaml` | NodePort **30820** on the node IPs (.41/.42/.43) → OpenBao :8200. No endpoints while sealed (selector needs `openbao-active`). |
 | SAN `openbao.lan.chifor.me` | `.../openbao/tls.yaml` | The name the workers dial. cert-manager re-issues on spec change; **the server only re-reads on pod restart**. |
-| Job `openbao-devworker-provision` (+ ConfigMap `openbao-devworker-provision-script`) | `.../openbao/devworker-provision-job.yaml` | Daily: enable `approle`, upsert 6 policies + 6 roles (periodic 72h tokens, no CIDR binding — see below), seed-patch the KV from one `<name>.json` per path. |
+| Job `openbao-devworker-provision` (+ ConfigMap `openbao-devworker-provision-script`) | `.../openbao/devworker-provision-job.yaml` | Daily: enable `approle`, upsert the policy and role of each of the 6 dev-worker slots (periodic 72h tokens, no CIDR binding — see below), of the 2 reviewers and of the operator VM `dev-operator` (these 3 with a 720h cap), seed-patch the KV from one `<name>.json` per path. |
 | Secret `openbao-devworker-seeds` | `.../openbao/devworker-seeds.sops.yaml` | Seed values for `af/dev-workers/*`. **Seed wins over live KV** on every run — see the precedence warning below. |
 | Secret `openbao-breakglass-token` | live cluster only — **not in git** | The Job's auth. Never-expiring root, left by the 2026-08-30 re-bootstrap. **Data key is `root_token`.** |
 | `bao agent` + unit | `ansible/roles/dev_worker/templates/openbao-agent.hcl.j2`, `openbao-agent.service.j2` | AppRole auto-auth → periodic token → sink + template rendering. |
@@ -992,6 +992,74 @@ sudo journalctl -u openbao-agent --since -31d | grep -E 'agent.auth.handler: (au
 
 If re-authentication fails (`invalid role or secret ID`), the secret-id was destroyed or the
 vault was wiped: re-mint it with (e) and re-run the playbook for that host.
+
+## The operator VM (dev-operator)
+
+The operator VM (`dev-operator`, inventory group `operators`, [dev-workers.md, "The operator
+VM"](dev-workers.md#the-operator-vm-dev-operator)) has its own AppRole, `dev-operator`, with the reviewers'
+shape: a periodic 72h token, an explicit 720h cap, and a durable secret-id. `devworker-provision-job.yaml`
+writes the role and the policy, outside the dev-worker slot list. The policy is three `read` grants on
+data paths. It has no list, no metadata and nothing under `af/dev-workers/`:
+
+| Path | Fields | Rendered to (0600, `c4`) |
+|---|---|---|
+| `af/operator-hosts/dev-operator` | `gitea_pat` (a `workstation-bot` token), `kubeconfig` (context `admin@ai`), `talosconfig`, `sops_age_key` (the identity `.sops.yaml` encrypts to), `pve_ssh_private_key` (the key the bpg provider and `node-ssh.py` use for root on the Proxmox hosts) | `~/.git-credentials` (as `https://workstation-bot:<token>@git.chifor.me`), `~/.ailab-admin/{kubeconfig,talosconfig,age.agekey,pve-ssh-key}` |
+| `af/estate/proxmox` | `api_token` (the policy also covers `root_password`: a grant is per path) | `~/.ailab-admin/pve-credentials.auto.tfvars` (`pve_api_token`, `pve_ssh_key_path`) |
+| `af/estate/cloudflare` | `api_token` | `~/.ailab-admin/cloudflare-api-token` |
+
+`af/operator-hosts/dev-operator` is written by hand and is no seed. A vault wipe loses it, so it is
+written again from the same sources. The two estate paths are their single home, seeded by the estate
+Job: a rotation there reaches the VM's files with no second copy to update. This widens nothing the VM
+does not already hold, because its kubeconfig is cluster-admin and its age key decrypts every seed
+([openbao-estate-credentials.md, "Access"](openbao-estate-credentials.md)).
+
+**Enrolment (once, from the workstation, which holds the admin set today).** The tunnel and Shell 2's TLS
+setup are those of (e). Values go from file to file and are never printed.
+
+1. After the merge, check that the Job ran with the new script (`ailab.io/provision-script-rev`):
+   `kubectl --context admin@ai -n openbao logs job/openbao-devworker-provision | tail -1` shows
+   `devworker provision complete`, and `bao policy read dev-operator` (breakglass token inline) lists the
+   three paths.
+2. Mint a new `workstation-bot` token for the VM, with the same four scopes as `ws-20261007`
+   (`write:repository`, `write:issue`, `read:organization`, `read:user`), into the 0600 file
+   `"$MINT/gitea-pat"`. A token of its own can be revoked without touching the workstation's.
+3. Write the operator's document from the files the workstation uses (`@file` reads the file and keeps
+   the value off argv). `pve_ssh_private_key` is the file `pve_ssh_key_path` names in the workstation's
+   `terraform.tfvars`:
+
+   ```bash
+   O="$(pwd)/kubernetes/infra/_out"     # the MAIN checkout's _out
+   BAO_TOKEN="$(kubectl --context admin@ai -n openbao get secret openbao-breakglass-token \
+     -o jsonpath='{.data.root_token}' | base64 -d)" \
+     bao kv put -mount=af operator-hosts/dev-operator gitea_pat=@"$MINT/gitea-pat" \
+       kubeconfig=@"$O/kubeconfig" talosconfig=@"$O/talosconfig" sops_age_key=@"$O/age.agekey" \
+       pve_ssh_private_key=@"$HOME/.ssh/id_ed25519"
+   rm -f "$MINT/gitea-pat"
+   ```
+
+4. Check that `af/estate/proxmox` and `af/estate/cloudflare` each have an `api_token`. This prints field
+   names only:
+   `bao kv get -format=json -mount=af estate/proxmox | python3 -c 'import json,sys; print(sorted(json.load(sys.stdin)["data"]["data"]))'`
+   (same for `estate/cloudflare`).
+5. Mint the pair as in (e), with `h=dev-operator`, into `"$MINT/dev-operator.role-id"` and
+   `"$MINT/dev-operator.secret-id"`.
+6. Add it to `ansible/secrets/dev-worker.sops.yaml` as `dev_worker_openbao_credentials.dev-operator.{role_id,secret_id}`,
+   with the editor (`sops edit`), pasting from the two mint files. The key `dev_worker_openbao_credentials`
+   is already in the file, and the file's own `encrypted_regex` covers it. Before committing, check that both new
+   leaves are ciphertext: `git diff -- ansible/secrets/dev-worker.sops.yaml` shows only `ENC[...]` values.
+   Then `rm -f "$MINT"/dev-operator.*`. The role reads that one entry and nothing else from the file, and only
+   in its `openbao` step.
+7. `just dev-operator` (`--check --diff` previews later changes; on a fresh VM it stops early). The run
+   renders and checks every file, or stops the agent and names the path it could not read.
+
+**Check on the VM:** `sudo systemctl is-active openbao-agent`,
+`ls -l ~/.ailab-admin ~/.git-credentials` (seven files, all `-rw-------`, owner `c4`),
+`kubectl get nodes`, `talosctl -n 192.168.0.41 version --short`, `bash scripts/gitea-api.sh GET /user | jq -r .login`
+(`workstation-bot`) and `sops -d ansible/secrets/dev-worker.sops.yaml >/dev/null && echo decrypts`.
+
+**Rotation.** Write the changed field with `bao kv patch -mount=af operator-hosts/dev-operator <field>=@<file>`.
+The agent renders it within its template refresh, with no playbook run. For a new workstation-bot token,
+patch first, then revoke the old one. For the estate tokens, the estate runbook's rotation is the whole job.
 
 ## Failure modes
 

@@ -1,0 +1,47 @@
+// Managed by ansible (role: dev_operator). bao agent for the operator VM: AppRole auto-auth with the
+// dev-operator role (devworker-provision-job.yaml) -> a PERIODIC token with an explicit 720h cap, at which
+// the agent logs in again with its durable secret-id. It renders the admin set
+// (docs/runbooks/openbao-dev-workers.md, "The operator VM") and nothing else: no dev-worker document, no
+// codex projection, no platform or helmtest credential.
+vault {
+  address = "{{ dev_operator_openbao_addr }}"
+  // In the system store too (openbao_agent installs it); pinned here so a rebuilt bundle cannot drop it.
+  ca_cert = "/usr/local/share/ca-certificates/ailab-root-ca.crt"
+}
+
+auto_auth {
+  method "approle" {
+    config = {
+      role_id_file_path   = "/etc/openbao-agent/role-id"
+      secret_id_file_path = "/etc/openbao-agent/secret-id"
+      // Durable per-VM bootstrap credential (ADR 0020): nothing re-delivers it after a reboot.
+      remove_secret_id_file_after_reading = false
+    }
+  }
+  // The admin user is in the openbao-agent group (openbao_agent_sink_readers), so ad-hoc reads of the same
+  // grant work with BAO_TOKEN="$(cat /run/openbao-agent/token)". That grant is the admin set itself.
+  sink "file" {
+    config = {
+      path = "/run/openbao-agent/token"
+      mode = 0640
+    }
+  }
+}
+
+template_config {
+  // An unreachable or sealed vault EXITS the agent instead of leaving a half-rendered file; systemd
+  // (Restart=always) retries until the vault answers.
+  exit_on_retry_failure = true
+}
+{% for f in dev_operator_admin_renders %}
+
+// {{ f.what }}
+template {
+  source      = "/etc/openbao-agent/{{ f.ctmpl }}"
+  destination = "{{ f.dest }}"
+  perms       = "0600"
+  command     = "chown {{ dev_operator_admin_user }}:{{ dev_operator_admin_user }} {{ f.dest }}"
+  // A missing FIELD fails the render (and so the agent) instead of writing "<no value>" into the file.
+  error_on_missing_key = true
+}
+{% endfor %}

@@ -82,8 +82,8 @@ split-brain this page exists to prevent:
 > **decrypts nothing**, so it is not a DR artifact and must not be treated as one. Before deleting
 > it, establish whether any *retained* snapshot predates a key change and was encrypted to it.
 
-**Access:** **three** policies grant anything under `estate/*`, each deliberately narrow and each
-on one path:
+**Access:** **four** policies grant anything under `estate/*`. Each is deliberately narrow, and the first
+three are on one path each:
 - `af-app-dsh` has `read` on `af/data/estate/litellm` (+ its metadata) and nothing else
   (`dsh-provision-job.yaml`, where that grant is pinned into the BASELINE/DESIRED strings so a
   policy rewrite cannot silently drop it).
@@ -95,12 +95,20 @@ on one path:
   fields, the guest Wi-Fi passphrase's copy) and nothing else: no create, patch, delete, list or
   metadata (same Job, pinned the same way; owner decision 2026-12-26). It is the only grant under
   `estate/*` that writes, and the same login as the line above carries it.
+- `dev-operator` has `read` on `af/data/estate/proxmox` and `af/data/estate/cloudflare` (no metadata),
+  plus its own `af/data/operator-hosts/dev-operator` (`devworker-provision-job.yaml`; owner decision
+  2026-12-28: the operator VM holds the full admin set). Its only login is the operator VM's own AppRole.
+  The VM's bao agent renders the tofu modules' Proxmox token and the Cloudflare token from here, so a
+  rotation of these two paths reaches it with no other copy to update. `read` on `estate/proxmox` also
+  covers `root_password`. That widens nothing the VM does not already hold: its kubeconfig is
+  cluster-admin and its age key decrypts this seed file. It is a grant, not a projection, for that reason
+  ([openbao-dev-workers.md, "The operator VM (dev-operator)"](openbao-dev-workers.md#the-operator-vm-dev-operator)).
 
 Everything else here is root-tokens-only: no dev-worker AppRole and no ESO SecretStore has a
 grant, and the `cred` helper is denied by design. Widening further is a deliberate decision, not
 a default. Since 2026-09-19 a second ESO SecretStore exists (`litellm-store` in ns `ai`, policy
 `af-app-litellm`, `chatgpt-provision-job.yaml`, ADR 0026), and it reads exactly one NON-estate
-path, `af/litellm/chatgpt` — `estate/*` itself still has only the three grants this paragraph names.
+path, `af/litellm/chatgpt` — `estate/*` itself still has only the four grants this paragraph names.
 
 > *Corrected 2026-09-12 — this paragraph previously read "no policy grants `estate/*` to
 > anything", which had been false since before `dsh-provision-job.yaml` landed. It was quoted
