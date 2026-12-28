@@ -368,6 +368,7 @@ class Program(unittest.TestCase):
         [ "$1 $2 $4" = "encrypt --hc-vault-transit --age" ] || exit 64
         printf '%s\\n' "$*" > "$ROOT/sops.args"
         printf '%s' "${VAULT_TOKEN:-}" > "$ROOT/sops.token"
+        [ -z "$SOPS_WAITS" ] || { : > "$ROOT/sops.waits"; exec sleep 60; }
         [ -z "$SOPS_FAILS" ] || { head -c 100 > /dev/null; exit 3; }
         printf '{\\n\\t"data": "ENC[AES256_GCM,data:%s,type:str]",\\n\\t"sops": {\\n' "$(base64 -w0)"
         printf '\\t\\t"hc_vault": [{"key_name": "%s", "enc": "v"}],\\n' "${OTHER_KEY:-${3##*/}}"
@@ -419,12 +420,15 @@ class Program(unittest.TestCase):
         os.chmod(self.root / "control", 0o555)
         return not os.access(self.root / "control", os.W_OK)
 
-    def run_copy(self, **env):
-        env = {"PATH": os.environ["PATH"], "ROOT": str(self.root), "REGISTRY": str(self.source),
+    def environment(self, **env):
+        return {"PATH": os.environ["PATH"], "ROOT": str(self.root), "REGISTRY": str(self.source),
                "COPIES": str(self.root / "copies"), "WORK": str(self.root / "work"), "TOOLS": str(self.root / "tools"),
                "LOGIN_TOKEN": str(self.root / "jwt"), "PAUSE": "0", "SOPS_FAILS": "", "SEALED": "", "EXTRA_KEY": "",
                "TRANSIT_KEY": "https://openbao.invalid:8200/v1/transit/keys/sp-identity-dump", "ESCROW": "age1owner",
-               **env}
+               "SOPS_WAITS": "", **env}
+
+    def run_copy(self, **env):
+        env = self.environment(**env)
         while time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) in self.names():  # one copy a second, and a run is faster
             time.sleep(0.05)
         done = subprocess.run([sys.executable, "-I", "-B", str(PROGRAM)], env=env, capture_output=True, text=True,
@@ -562,7 +566,7 @@ class Program(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertNotIn(".registry-data", self.names())
 
-    def test_every_failure_ends_the_run_and_publishes_and_removes_nothing(self):
+    def test_each_failure_ends_the_run_and_publishes_and_removes_nothing(self):
         self.old_copies(9)
         before = self.names()
         cases = (
@@ -578,6 +582,25 @@ class Program(unittest.TestCase):
             self.assertNotEqual(code, 0, env)
             self.assertEqual(out.rstrip().splitlines()[-1], f"{want}: nothing published, nothing removed", env)
             self.assertEqual(self.names(), before, env)
+
+    def test_a_run_that_is_ended_from_outside_says_so_and_leaves_nothing(self):
+        self.old_copies(9)
+        before = self.names()
+        with subprocess.Popen([sys.executable, "-I", "-B", str(PROGRAM)], env=self.environment(SOPS_WAITS="1"),
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True) as running:
+            deadline = time.monotonic() + 60
+            while not (self.root / "sops.waits").exists():
+                self.assertIsNone(running.poll())
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+            running.terminate()
+            out, _ = running.communicate(timeout=30)
+        self.assertEqual(running.returncode, 1, out)
+        self.assertEqual(out.rstrip().splitlines()[-1], "FATAL: ended from outside by SIGTERM (the Job's deadline, or a "
+                                                        "drain): nothing published, nothing removed")
+        self.assertEqual(self.names(), before)
+        self.assertEqual(list((self.root / "work").iterdir()), [])
 
     def test_a_damaged_registry_and_one_beyond_the_limit_are_refused(self):
         with contextlib.closing(sqlite3.connect(self.source)) as db:

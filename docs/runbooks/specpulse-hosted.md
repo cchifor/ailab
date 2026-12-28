@@ -4202,9 +4202,11 @@ publish their own copy, and the one that loses the removal of an old copy ends w
 
 ### When a copy fails
 
-The last line of the log starts with `FATAL:` and ends with what the run left: `nothing published, nothing removed`,
-or `<directory> is published and complete, the older copies were not all removed`. No line of the log ever holds a row
-of the registry, a name or a message of SQLite's.
+Every failure that the program sees ends the log with a line that starts with `FATAL:` and ends with what the run left:
+`nothing published, nothing removed`, or `<directory> is published and complete, the older copies were not all removed`.
+No line of the log ever holds a row of the registry, a name or a message of SQLite's. Two ends print no such line: the
+kernel ends a pod for memory, and while the registry stays locked the program waits inside SQLite's backup call, where it
+cannot end itself, so the Job's deadline ends it.
 
 | What you see | What it means, and what to do |
 |---|---|

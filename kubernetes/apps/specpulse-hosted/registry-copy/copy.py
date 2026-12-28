@@ -7,8 +7,9 @@
   3. sops encrypts it for OpenBao's transit key and the owner's escrow key, straight onto the copies' volume.
   4. A manifest, checksums and the marker COMPLETE; one rename publishes the directory; then the oldest copies go.
 
-Any failure ends the run with a line that starts with FATAL and a status that is not 0, before the rename and the
-removal, so a broken run never replaces or removes a good copy.
+Every failure that the program sees ends the run with a line that starts with FATAL and a status that is not 0. A
+failure before the rename publishes and removes nothing, so a broken run never replaces or removes a good copy. A pod
+that the kernel ends for memory, or that is killed, prints no such line.
 
 NOTHING OF THE REGISTRY IS PRINTED OR WRITTEN IN THE CLEAR: a log line and the manifest hold times, sizes, checksums and
 numbers of rows by table name. No message of SQLite's is printed, only the name of its error.
@@ -87,7 +88,9 @@ def state():
 
 def online(query, target):
     """SQLite's online backup, all pages in ONE read transaction of a connection that cannot write. While the source is
-    locked the backup waits and tries again by itself, without an end of its own: the Job's deadline is the end."""
+    locked the backup waits and tries again by itself, without an end of its own, and no Python code runs meanwhile, so
+    the handler of SIGTERM cannot either. The Job's deadline is the end, by SIGKILL after the grace period, without a
+    FATAL line."""
     for name in (target, target + "-journal", target + "-wal", target + "-shm"):
         with contextlib.suppress(FileNotFoundError):
             os.unlink(name)
@@ -294,9 +297,13 @@ def outcome():
     return "nothing published, nothing removed"
 
 
+def ended(*_):
+    raise Fatal("ended from outside by SIGTERM (the Job's deadline, or a drain)")
+
+
 def main():
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))  # the staging directory goes on the way out
     try:
+        signal.signal(signal.SIGTERM, ended)  # the staging directory goes on the way out
         run()
     except Fatal as fatal:
         say(f"FATAL: {fatal}: {outcome()}")
