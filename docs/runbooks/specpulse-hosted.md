@@ -2830,8 +2830,9 @@ in progress on this site. The merge restarts the site (Recreate): visitors see 5
 - **No restore point is taken for this roll, and no Job runs.** A release without a migration does not wait for a
   dump, and `kubernetes/apps/specpulse-hosted-move` lists no Job.
 - **Pins:** the four image lines of `app/deployment.yaml` (`prepare`, `migrate`, `web` and `provision`), the digest
-  in `kubernetes/apps/specpulse-hosted-move/kustomization.yaml`, which a test keeps equal to them, and `IMAGE` in
-  `scripts/tests/test_specpulse_hosted_phase2.py`. Never the install Job.
+  in `kubernetes/apps/specpulse-hosted-move/kustomization.yaml`, which a test keeps equal to them, `IMAGE` in
+  `scripts/tests/test_specpulse_hosted_phase2.py`, and the digest in `registry-copy/kustomization.yaml`, which the
+  nightly copy of the registry runs in and a test keeps equal to the site's. Never the install Job.
 
 **After the merge**, both read only:
 
