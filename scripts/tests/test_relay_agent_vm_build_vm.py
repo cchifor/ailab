@@ -464,6 +464,21 @@ class Started(unittest.TestCase):
         for never in ("secrets", "upload-artifact", "docker push", "|| true"):
             self.assertNotIn(never, code)
 
+    def test_some_runner_has_each_label_that_a_workflow_names(self):
+        """A job whose label no runner has waits, and nothing turns red. Of every workflow, but only the labels that stand there as they
+        are: the others come from a variable of the forge."""
+        asked, given = {}, set()
+        for path in sorted(WORKFLOW.parent.glob("*.y*ml")):
+            for job in yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"].values():
+                if "${{" not in str(job["runs-on"]):
+                    for label in [job["runs-on"]] if isinstance(job["runs-on"], str) else job["runs-on"]:
+                        asked.setdefault(label, set()).add(path.name)
+        for path in (ROOT / "ansible").glob("*_vars/**/*.yml"):
+            for labels in re.findall(r"(?m)^gitea_runner_(?:label|extra_labels): *([^#\n]*)", path.read_text(encoding="utf-8")):
+                given |= set(re.findall(r"[\w.-]+", labels))
+        self.assertIn(WORKFLOW.name, asked["vm-boot"])
+        self.assertEqual({}, {label: files for label, files in asked.items() if label not in given})
+
     @unittest.skipUnless(os.name == "posix" and os.path.exists("/dev/null"), "needs a shell and a character device")
     def test_the_first_step_refuses_a_runner_without_the_device_or_the_memory(self):
         """The step's own words, with /dev/null in the place of the device and a file in that of /proc/meminfo."""

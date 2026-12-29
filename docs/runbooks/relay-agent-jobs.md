@@ -220,7 +220,9 @@ nothing again.
 ### The build failed: what now
 
 The last line of the run that saw it, and the key `build_failure` of ConfigMap `relay-agent-vm-image`, say the same. The record
-stays until an image is made; the log goes with its pod.
+stays until an image is made; the log goes with its pod. The record names its host release in `release`: with another release in it, it
+is about an earlier build. Two ends write none: a record that could not be written, and then the log has `build_failure_not_kept`, and a
+stop for heat, which has a record of its own ([After a heat stop](#after-a-heat-stop)).
 
 ```json
 {"event": "failed", "code": "build_failed", "step": "role", "task": "Stop on a failed image check", "checks": ["no unit ssh.service"]}

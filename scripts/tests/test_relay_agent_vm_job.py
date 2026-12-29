@@ -2583,6 +2583,7 @@ class Heat(JobCase):
         self.assertNotIn(self.START, self.fake.calls)
         self.assert_no_image()
         self.assertEqual(list(self.stops()), [key], "the record stays")
+        self.assertNotIn("build_failure", self.data(IMAGE_MAP), "and is the only one: the runbook says so")
 
     def test_the_probe_that_heat_stopped_runs_again_after_the_commit(self):
         self.stopped("probe", "r0-1")

@@ -407,6 +407,12 @@ run somebody -t "$LOGIN_TAGS" && bad "an image with a home in use was accepted" 
 says somebody 'no user ubuntu' && ok "and it says why" || { bad "refused for another reason"; show somebody; }
 eq "the file without a key is gone, and somebody's file is not" " present" "$(keyfiles) $(exists /home/ubuntu/notes)"
 rm -f /home/ubuntu/notes
+# A key and nothing beside it: a search of the home that passes over .ssh would find nothing, and the key would go with the user.
+echo 'ssh-ed25519 AAAA stand-in' > /home/ubuntu/.ssh/authorized_keys
+run userkey -t "$LOGIN_TAGS" && bad "an image with a key for ubuntu was accepted" || ok "an image with a key for ubuntu is refused"
+says userkey 'no user ubuntu' && ok "and it says why" || { bad "refused for another reason"; show userkey; }
+eq "and the key is where it was" 1 "$(grep -c stand-in /home/ubuntu/.ssh/authorized_keys)"
+rm -f /home/ubuntu/.ssh/authorized_keys
 run nologin -t "$LOGIN_TAGS" || { bad "the role did not remove the user again"; show nologin; }
 eq "and the role removes the user again" " absent" "$(getent passwd ubuntu) $(exists /home/ubuntu)"
 rmdir /root/.ssh
