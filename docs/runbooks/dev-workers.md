@@ -547,13 +547,16 @@ registration from VLAN 3 before anything else moves. Before it: "Before the firs
       cloud-ci-18: a single apply that untags and stops leaves it untagged on `Home` with its `Lab` address for up to
       those 900 s.
    3. **Then, to return it to the `Home` addressing as well, a second apply.** Take its name out of `lab_vlan_guests`
-      in the tree. Its entry keeps `ip = "192.168.0.56"`, `started = false` and `lab_only = true`, so it stays down. Do
-      step 2's undo, then plan and apply again. That plan must show only `vlan_id = 3 -> 0`. `.56` stays reserved for
-      it on `Home` until then.
-   4. **Booting it on `Home` ever again** takes `lab_only = true` off its entry together with a `Home` `ipconfig0`, in
-      one list change. The PR that drops `lab_only` (and `started = false`) lands only once step 2's undo is done and
-      `qm cloudinit dump 6118 network` shows `192.168.0.56/23` via `192.168.0.1`. Never take `lab_only` off on its
-      own: a plan would then start it on `Home` with its `Lab` address.
+      in the state copy's checkout, and land the same change on cloudlab `main` by PR straight after (as in 7.1). Its
+      entry keeps `ip = "192.168.0.56"`, `started = false` and `lab_only = true`, so it stays down. Do step 2's undo,
+      then plan and apply again. That plan must show only `vlan_id = 3 -> 0`. Afterwards `qm config 6118` must show
+      `net0` with no `tag=`. `.56` stays reserved for it on `Home` until then.
+   4. **Booting it on `Home` ever again** comes only after 7.3, in this order:
+      1. 7.3 is applied: its name is out of `lab_vlan_guests`, and `net0` has no tag.
+      2. Step 2's undo is done, and `qm cloudinit dump 6118 network` shows `192.168.0.56/23` via `192.168.0.1`.
+      3. Then one PR drops both `lab_only = true` and `started = false` from its entry.
+      Never drop `lab_only` and `started = false` while either the tag or the `ipconfig0` is still the `Lab` one: the
+      next plan would start it with one side on `Lab` and the other on `Home`.
 
 ## Pre-flight gate (clear BEFORE `tofu apply`)
 
