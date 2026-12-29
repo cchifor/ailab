@@ -32,7 +32,7 @@ import agent_pins  # noqa: E402
 
 VNETS = ROOT / "kubernetes/infra/relay-agent-sdn/vnets.yaml"
 
-TOP_KEYS = {"version", "hosts"}
+TOP_KEYS = {"version", "apply_round", "hosts"}
 ROW_KEYS = {"apply", "zone", "vnet", "cidr", "gateway", "dhcp_start", "dhcp_end"}
 VALUE_KEYS = ("zone", "vnet", "cidr", "gateway", "dhcp_start", "dhcp_end")
 
@@ -111,6 +111,8 @@ def validate(spec, nodes, *, complete=False, link_networks=None, pin_gateways=No
         return errors
     if spec["version"] != 1:
         errors.append(f"version {spec['version']!r}: this reader knows version 1")
+    if type(spec["apply_round"]) is not int or spec["apply_round"] < 1:  # not isinstance: `true` is an int in Python
+        errors.append(f"apply_round {spec['apply_round']!r}: must be a whole number from 1; one higher asks for one more SDN apply")
 
     hosts = spec["hosts"]
     if not isinstance(hosts, dict):

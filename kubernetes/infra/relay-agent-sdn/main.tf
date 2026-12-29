@@ -71,9 +71,9 @@ resource "proxmox_sdn_subnet" "agent" {
 }
 
 # The SDN apply (PUT /cluster/sdn). Created after every object, and replaced, so applied again, whenever
-# terraform_data.config changes (a new host, new values) or an object is changed in place. The second is a repair: somebody
-# changed the object in Proxmox, the values here are the same, and without an apply the repair would stay pending there and
-# reach no host. It applies nothing on destroy: the finalizer does that, after the objects.
+# terraform_data.config changes (a new host, new values, a higher `apply_round`) or an object is changed in place. The last is a
+# repair: somebody changed the object in Proxmox, the values here are the same, and without an apply the repair would stay pending
+# there and reach no host. It applies nothing on destroy: the finalizer does that, after the objects.
 resource "proxmox_sdn_applier" "apply" {
   count = length(local.hosts) > 0 ? 1 : 0
 

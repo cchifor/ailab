@@ -7,6 +7,10 @@
 locals {
   spec = yamldecode(file("${path.module}/vnets.yaml"))
 
+  # One higher asks for one more apply of the same rows. A host whose SDN guard undid an apply needs that: Proxmox and the state
+  # still hold the VNet, so nothing else would differ.
+  apply_round = try(local.spec.apply_round, null)
+
   # Only the rows with `apply: true`. A row with `apply: false` creates nothing, whatever else it holds.
   hosts = { for node, row in local.spec.hosts : node => row if row.apply == true }
 
@@ -52,6 +56,11 @@ resource "terraform_data" "guard" {
     precondition {
       condition     = try(local.spec.version, null) == 1
       error_message = "vnets.yaml: this module reads version 1."
+    }
+
+    precondition {
+      condition     = try(local.apply_round >= 1 && floor(local.apply_round) == local.apply_round, false)
+      error_message = "vnets.yaml: apply_round must be a whole number from 1."
     }
 
     precondition {
@@ -108,7 +117,7 @@ resource "terraform_data" "guard" {
 resource "terraform_data" "config" {
   count = length(local.hosts) > 0 ? 1 : 0
 
-  triggers_replace = sha256(jsonencode({ hosts = local.sdn_rows, fixed = local.fixed }))
+  triggers_replace = sha256(jsonencode({ hosts = local.sdn_rows, fixed = local.fixed, round = local.apply_round }))
 
   depends_on = [terraform_data.guard]
 }

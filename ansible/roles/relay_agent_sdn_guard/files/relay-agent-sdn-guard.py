@@ -49,12 +49,13 @@ counters:
     - every forwarding switch of the host, IPv4 and IPv6, per interface, and the bridge-nf-call switches.
 `snapshot` and `status` take it again while the network files are the last-known-good, so it is at most one run of the pull
 timer old when an apply comes; `watch` never does before it has judged. After an apply this may differ and nothing else: the
-IPv4 forwarding switch of this host's own agent VNet (config `vnet`), which the apply may turn on and not off, and an interface
-that came or went, the VNet's own or a guest's. Anything beyond that is red. After the files are back, the guard also deletes
-the two rules Proxmox's SDN writes, when one was added and outlived the reload, and puts back a switch that moved. It deletes
-no other rule: a rule it does not know is REPORTED, in the journal, in `rules-changed.json` beside the last-known-good, and as
-relay_agent_sdn_guard_rules_changed (alert RelayAgentSdnRulesChanged), and the host stays not ready until the difference is
-gone.
+two forwarding switches of this host's own agent VNet (config `vnet`), which the apply may turn on and not off, and an interface
+that came or went, the VNet's own or a guest's. ifupdown2 turns both on for every bridge with an address. The IPv6 one is allowed
+only while the host as a whole forwards no IPv6, `net.ipv6.conf.all.forwarding` 0 after the apply: the kernel asks that one alone.
+Anything beyond that is red. After the files are back, the guard also deletes the two rules Proxmox's SDN writes, when one was
+added and outlived the reload, and puts back a switch that moved. It deletes no other rule: a rule it does not know is REPORTED,
+in the journal, in `rules-changed.json` beside the last-known-good, and as relay_agent_sdn_guard_rules_changed (alert
+RelayAgentSdnRulesChanged), and the host stays not ready until the difference is gone.
 
 Standard library only.
 """
@@ -335,12 +336,16 @@ def judge_rules(before, after, vnet):
     for where in sorted(set(before["groups"]) | set(after["groups"])):
         old, new = before["groups"].get(where, []), after["groups"].get(where, [])
         rules += [[where, line[0], line[2:]] for line in difflib.ndiff(old, new) if old != new and line[0] in "+-"]
-    switches, own = {}, f"ipv4/conf/{vnet}/forwarding"
+    switches, own, own_ipv6 = {}, f"ipv4/conf/{vnet}/forwarding", f"ipv6/conf/{vnet}/forwarding"
     for name in sorted(set(before["switches"]) | set(after["switches"])):
         old, new = before["switches"].get(name), after["switches"].get(name)
         family, _, rest = name.partition("/conf/")
         interface = rest.rpartition("/")[0]
         if old == new or (name == own and new == "1"):  # the apply turns it on. Without it the agents' VMs have no way out
+            continue
+        if name == own_ipv6 and new == "1":  # ifupdown2 does that on every bridge with an address; the kernel forwards IPv6 by `all`
+            if after["switches"].get("ipv6/conf/all/forwarding") != "0":
+                switches[name] = [old, new]
             continue
         if interface not in ("", "all", "default"):
             if new is None:
