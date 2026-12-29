@@ -25,6 +25,7 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import ssl
 import subprocess
 import sys
@@ -935,10 +936,21 @@ class JobCase(unittest.TestCase):
         config_file = self.work / "spawned.json"
         config_file.write_text(json.dumps(config))
         child = subprocess.Popen([*self.driver(), command, "--config", str(config_file)],
-                                 env={"PATH": path, "STUB_STATE": str(self.state), "RELAY_AGENT_JOB_RUN_ID": run_id, **env},
+                                 env={"PATH": path, "STUB_STATE": str(self.state), "RELAY_AGENT_JOB_RUN_ID": run_id,
+                                      "PYTHONFAULTHANDLER": "1", **env},
                                  stdout=subprocess.PIPE, text=True)
         self.addCleanup(child.kill)
         return child
+
+    def ended(self, child, seconds=30):
+        """What the driver printed, which is told to end. When it does not end, its stack is written into this test's log."""
+        child.terminate()
+        try:
+            return child.communicate(timeout=seconds)[0]
+        except subprocess.TimeoutExpired:
+            child.send_signal(signal.SIGABRT)
+            child.wait(timeout=30)
+            raise
 
     def until(self, true, what):
         end = time.monotonic() + 30
@@ -1076,8 +1088,7 @@ class Build(JobCase):
         self.fake.results = [{"version": 1, "state": "running", "step": "role"}] * 3000
         self.until(lambda: self.image_state()[0], "no state was written")
         self.assertEqual(self.image_state(), ("building", SEED_VERSION))
-        child.terminate()
-        child.wait(timeout=30)
+        self.ended(child)
         # A label that cannot be written ends no build: the image is made all the same, and the next run says it.
         self.fresh_vm()
         self.make_configmap(IMAGE_MAP)
@@ -2023,8 +2034,7 @@ class Probe(JobCase):
         self.fake.probe_answers = None
         child = self.spawn("probe", self.config(probe__deadline_seconds=60), "r0-1")
         self.until(lambda: any(name.endswith("/request.json") for name, _ in self.fake.writes), "no request")
-        child.terminate()
-        stdout, _ = child.communicate(timeout=30)
+        stdout = self.ended(child)
         self.assertEqual((child.returncode, json.loads(stdout.splitlines()[-1])["code"]), (1, "terminated"), stdout)
         self.assertEqual((self.fake.vms[TEST_VMID]["status"], self.data(WATCH)), ("stopped", {}))
 
@@ -3470,8 +3480,7 @@ class GateSweep(GateCase):
         config = self.config(gate__deadline_seconds=60)
         child = self.spawn("gate-r1", config, run_id="r1-1", RELAY_AGENT_JOB_R0_RUN_ID="r0-1")
         self.until(lambda: (self.fake.load(CREATED) or {}).get("status") == "running", "the VM does not run")
-        child.terminate()
-        said = [json.loads(line) for line in child.communicate(timeout=60)[0].splitlines()]
+        said = [json.loads(line) for line in self.ended(child, 60).splitlines()]
         self.assertEqual((child.returncode, said[-1]["code"], self.left()), (1, "terminated", []))
         self.assertEqual((self.data(R1_MAP)["passed"], self.data(R1_MAP)["ended_by"]), ("false", "terminated"), "a cut-off gate is over")
 
