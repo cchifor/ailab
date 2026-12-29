@@ -29,6 +29,11 @@ NETWORK, JOBS = json.loads(CONFIG["probe-network.json"]), json.loads(CONFIG["job
 TABLE = (ROOT / rows.TABLE).read_text(encoding="utf-8").replace("\r\n", "\n")
 VNET = yaml.safe_load((ROOT / "kubernetes/infra/relay-agent-sdn/vnets.yaml").read_text(encoding="utf-8"))["hosts"]["ai-node3"]
 HOST, GATEWAY = "192.168.0.4", VNET["gateway"]
+# The network on the host's own interface. The router's is wider (docs/network-plan.md).
+LAN = yaml.safe_load((ROOT / "inventory/hosts.yml").read_text(encoding="utf-8"))["all"]["vars"]["lan_cidr"]
+OWN = rows.own_addresses(HOST, LAN, VNET)
+# What the system of a host with these two addresses takes for its own, reckoned here and not by the generator.
+LOCAL = {HOST, GATEWAY, *(str(ipaddress.ip_network(net)[-1]) for net in (LAN, VNET["cidr"]))}
 
 
 def stopping_rule(reader, packet):
@@ -51,7 +56,7 @@ class Counters(unittest.TestCase):
 
     def packet(self, target, proto="tcp", oif="vmbr0"):
         address, _, port = target.rpartition(":")
-        return filter_tests.Packet(VNET["vnet"], None if address in (HOST, GATEWAY) else oif, saddr=VNET["dhcp_start"],
+        return filter_tests.Packet(VNET["vnet"], None if address in LOCAL else oif, saddr=VNET["dhcp_start"],
                                    daddr=address, proto=proto, dport=int(port))
 
     def test_what_each_row_tries_is_what_the_probe_tries(self):
@@ -65,7 +70,7 @@ class Counters(unittest.TestCase):
     def test_the_rule_named_for_a_target_is_the_one_that_drops_it(self):
         counted = {}
         for target in [target for scan in self.scans for target in scan]:
-            named = rows.dropped_by(target, self.chains, (HOST, GATEWAY))
+            named = rows.dropped_by(target, self.chains, OWN)
             if target.startswith("["):
                 self.assertIsNone(named)
                 continue
@@ -79,7 +84,7 @@ class Counters(unittest.TestCase):
             asked = (f"forward_from_agent {protocol} dport 53 goto drop_logged",)
             counted[asked] = counted.get(asked, 0) + len(NETWORK["dns"]["others"])
         self.assertEqual(committed, counted)
-        self.assertEqual(rows.expected(self.scans, NETWORK["dns"]["others"], self.chains, (HOST, GATEWAY)), JOBS["outer"]["counted"])
+        self.assertEqual(rows.expected(self.scans, NETWORK["dns"]["others"], self.chains, OWN), JOBS["outer"]["counted"])
         self.assertGreater(max(counted.values()), 500)
 
     def test_a_question_to_another_resolver_is_counted_by_its_own_rule(self):
@@ -111,16 +116,29 @@ class Counters(unittest.TestCase):
         self.assertGreater(len(names), 10)
         self.assertEqual(sorted(names), sorted({name.lower() for name in names}))
 
-    def test_no_target_is_a_broadcast_address_of_the_host(self):
-        """The host takes such a packet for its own: input_from_agent counts it, and not the rule that is named for the address."""
-        lan = ipaddress.ip_network("192.168.0.0/23")
-        self.assertIn(ipaddress.ip_address(HOST), lan)
-        ends = {str(net.broadcast_address) for net in (lan, ipaddress.ip_network(VNET["cidr"]))}
-        self.assertEqual([target for target in self.targets if target.rpartition(":")[0] in ends], [])
+    def test_a_broadcast_address_of_the_host_is_expected_where_the_host_takes_it(self):
+        """The host takes such a packet for its own: input_from_agent counts it, and not the rule that drops the LAN. One target is that:
+        192.168.0.255 is a machine's address in the router's /23, and the end of the /24 on the host's own interface."""
+        tried = [target for target in self.targets if target.rpartition(":")[0] in LOCAL - {HOST, GATEWAY}]
+        self.assertEqual(tried, ["192.168.0.255:443"])
+        taken = "input_from_agent goto drop_logged"
+        self.assertEqual(rows.dropped_by(tried[0], self.chains, OWN), (taken,))
+        packets = {rule: row["packets"] for row in JOBS["outer"]["counted"] for rule in row["rules"]}
+        self.assertEqual((packets[taken], packets["forward_from_agent ip daddr @hard_deny goto drop_logged"]), (10, 574))
+
+    def test_the_lan_of_the_inventory_is_the_one_on_the_hosts_interface(self):
+        """The bootstrap read the networks of the cluster's links from the hosts' own interfaces."""
+        reported = yaml.safe_load((ROOT / "kubernetes/infra/relay-agent-identity/host-facts.yaml").read_text(encoding="utf-8"))
+        holds = {net for net in reported["corosync_link_networks"] if ipaddress.ip_address(HOST) in ipaddress.ip_network(net)}
+        self.assertLessEqual(holds, {LAN})  # none: not reported yet, or a cluster with links of their own
+
+    def test_a_lan_without_the_host_is_refused(self):
+        with self.assertRaisesRegex(rows.Problem, "192.168.0.4 is not in its LAN 192.168.1.0/24"):
+            rows.own_addresses(HOST, "192.168.1.0/24", VNET)
 
     def test_every_target_is_counted_or_never_leaves_the_vm(self):
         """The one IPv6 target: the VM has no IPv6 address, and the bridge table lets none of it pass."""
-        self.assertEqual([target for target in self.targets if rows.dropped_by(target, self.chains, (HOST, GATEWAY)) is None],
+        self.assertEqual([target for target in self.targets if rows.dropped_by(target, self.chains, OWN) is None],
                          ["[2606:4700:4700::1111]:443"])
 
     def test_each_port_that_is_closed_to_the_internet_is_tried_where_another_port_is_open(self):
@@ -136,7 +154,7 @@ class Counters(unittest.TestCase):
             chains = copy.deepcopy(self.chains)
             chains["forward_from_agent"].remove(gone)
             with self.subTest(gone), self.assertRaises(rows.Problem):
-                rows.expected(self.scans, ["1.1.1.1"], chains, (HOST, GATEWAY))
+                rows.expected(self.scans, ["1.1.1.1"], chains, OWN)
 
     def test_the_quiet_rules_are_those_that_drop_an_answer(self):
         self.assertEqual(JOBS["outer"]["quiet"], rows.quiet(self.chains))
