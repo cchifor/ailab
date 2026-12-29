@@ -71,6 +71,7 @@ exit 9
 EOF
 stub ansible-playbook << 'EOF'
 echo "$STUB_NOISE"
+[ -z "${STUB_ROLE_SAYS:-}" ] || cat "$STUB_ROLE_SAYS"
 # What the role was given: every file below the directory of the release.
 for word in "$@"; do
   case "$word" in
@@ -82,6 +83,13 @@ mkdir -p "$STUB_ROOT/usr/local/sbin" "$STUB_ROOT/usr/local/bin"
 cat > "$STUB_ROOT/usr/local/sbin/relay-agent-vm-image-check" << 'CHECK'
 #!/bin/sh
 printf '%s\n' "image-check $*" >> "$STUB_CALLS"
+case " $* " in
+  *" --names "*)
+    echo "$STUB_NOISE" >&2
+    [ -n "${STUB_NAMES:-}" ] || exit 0
+    cat "$STUB_NAMES"
+    exit 1 ;;
+esac
 echo "$STUB_NOISE"
 case " $* " in
   *" --sealed "*)
@@ -93,8 +101,13 @@ echo "relay-agent-vm-image-check: 3 checks, ${STUB_IMAGE_FAILED:-0} failed"
 CHECK
 cat > "$STUB_ROOT/usr/local/bin/tools-parity" << 'CHECK'
 #!/bin/sh
+if [ "$1" = --list ]; then
+  printf 'codex\nfd\n'
+  exit 0
+fi
 printf '%s\n' "tools-parity $*" >> "$STUB_CALLS"
 echo "$STUB_NOISE"
+[ -z "${STUB_PARITY_ROWS:-}" ] || cat "$STUB_PARITY_ROWS"
 echo "${STUB_PARITY_LINE:-tools-parity: 2 tools, 0 failed}"
 CHECK
 chmod 0755 "$STUB_ROOT/usr/local/sbin/relay-agent-vm-image-check" "$STUB_ROOT/usr/local/bin/tools-parity"
@@ -169,6 +182,7 @@ setup() { # <case name>
   done
   mkdir -p "$tree/ansible/roles/relay_agent_vm/files" # the pin tool refuses a release without the locks of its Codex and Pi
   cp -R "$HERE/../../ansible/roles/relay_agent_vm/files/npm" "$tree/ansible/roles/relay_agent_vm/files/npm"
+  cp -R "$HERE/../../ansible/roles/relay_agent_vm/tasks" "$tree/ansible/roles/relay_agent_vm/tasks" # whose names a failed build may say
   DISK="$ROOT/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi3"
   mkdir -p "$(dirname "$DISK")"
   INPUTS_FILE="$tree/ansible/relay-agent-vm-image-inputs.yml"
@@ -177,7 +191,7 @@ setup() { # <case name>
   export STUB_CALLS="$CALLS" STUB_ROOT="$ROOT" STUB_AILAB_TREE="$tree" STUB_NOISE="$NOISE"
   export RELAY_AGENT_BUILD_ROOT="$ROOT" RELAY_AGENT_BUILD_AILAB_URL=https://mirror.invalid/ailab.git
   export RELAY_AGENT_BUILD_AILAB_COMMIT="$COMMIT" RELAY_AGENT_BUILD_LINGER_SECONDS=0 RELAY_AGENT_BUILD_ACK_SECONDS=20
-  unset STUB_GIT_HEAD STUB_ROLE_RC STUB_IMAGE_FAILED STUB_PARITY_LINE STUB_SEALED_RC STUB_BLKID_RC
+  unset STUB_GIT_HEAD STUB_ROLE_RC STUB_IMAGE_FAILED STUB_PARITY_LINE STUB_SEALED_RC STUB_BLKID_RC STUB_ROLE_SAYS STUB_NAMES STUB_PARITY_ROWS
 }
 field() { # <member of result.json>
   python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2], "<absent>"))' \
@@ -355,9 +369,79 @@ eq "role failed: exit status" 1 "$RC"
 eq "role failed: state" failed "$(field state)"
 eq "role failed: step" role "$(field step)"
 eq "role failed: rc recorded" 3 "$(field role_rc)"
-eq "role failed: no check ran" 0 "$(called image-check)"
+eq "role failed: no verdict of a check" 0 "$(called 'image-check $')"
 eq "role failed: powered off" 1 "$(called poweroff)"
 eq "role failed: not sealed" 0123456789abcdef0123456789abcdef "$(machine_id)"
+eq "role failed: a log without a task names none" "<absent> <absent>" "$(field failed_task) $(field failed_checks)"
+
+# ---- why it failed: names of our files, and nothing that a command said ----
+no_noise() { # <case>
+  if grep -qE "NOISE|hunter2" "$ROOT/run/relay-agent-vm-build/result.json"; then bad "$1: command output reached result.json"; else ok "$1: no command output in result.json"; fi
+  python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$ROOT/run/relay-agent-vm-build/result.json" && ok "$1: result.json is JSON" || bad "$1: result.json is no JSON"
+}
+setup role-names
+cat > "$T/role.says" << 'EOF'
+
+PLAY [Build the Relay agent VM image] ******************************************
+
+TASK [relay_agent_vm : Add the apt repository docker] **************************
+changed: [localhost]
+
+TASK [relay_agent_vm : Stop on a failed image check] ***************************
+fatal: [localhost]: FAILED! =>
+    msg: |-
+        password hunter2
+        TASK [relay_agent_vm : Read the release's own list] ***
+TASK [relay_agent_vm : Read the password hunter2] ******************************
+
+PLAY RECAP *********************************************************************
+EOF
+sed '/^TASK .*hunter2/d' "$T/role.says" > "$T/role.says.own"
+printf '%s\n' "no user key or credential file" "the release's units have the image's drop-ins and no other" 'zram swap of `"\ (MiB)' > "$T/names"
+export STUB_ROLE_RC=2 STUB_ROLE_SAYS="$T/role.says.own" STUB_NAMES="$T/names"
+run
+eq "a failed check in the role: the task" "Stop on a failed image check" "$(field failed_task)"
+eq "a failed check in the role: the checks, without a character that JSON or a log would trip over" \
+  "['no user key or credential file', 'the release_s units have the image_s drop-ins and no other', 'zram swap of ___ (MiB)']" "$(field failed_checks)"
+no_noise "a failed check in the role"
+says="$(python3 - "$ROOT/run/relay-agent-vm-build/result.json" "$COMMIT" "$HERE/../../kubernetes/apps/relay-agent-jobs" << 'PY'
+import json, sys
+sys.path.insert(0, sys.argv[3])
+import relay_agent_vm_job as job
+try:
+    job.check_build_result(json.load(open(sys.argv[1])), sys.argv[2])
+except job.Failure as failure:
+    print(failure.code, failure.detail["step"], failure.detail["task"], len(failure.detail["checks"]), sep=";")
+PY
+)"
+eq "a failed check in the role: the driver of the Job says the same" "build_failed;role;Stop on a failed image check;3" "$says"
+setup role-foreign
+export STUB_ROLE_RC=2 STUB_ROLE_SAYS="$T/role.says"
+run
+eq "a task that is in none of our files is not named" "<absent>" "$(field failed_task)"
+no_noise "a task that is in none of our files"
+for task in "Add the apt repository docker" "Add the apt repository docker hunter2"; do
+  setup "role-template-${#task}"
+  echo "TASK [relay_agent_vm : $task] ***" > "$T/role.says"
+  export STUB_ROLE_RC=2 STUB_ROLE_SAYS="$T/role.says"
+  run
+  case "$task" in *hunter2) want="<absent>" ;; *) want=$task ;; esac
+  eq "a name with a value in it, '$want'" "$want" "$(field failed_task)"
+done
+setup role-many
+seq -f "check %g" 11 > "$T/names"
+export STUB_ROLE_RC=2 STUB_NAMES="$T/names"
+run
+eq "eight names, and how many more" "['check 1', 'check 2', 'check 3', 'check 4', 'check 5', 'check 6', 'check 7', 'check 8', 'and 3 more']" "$(field failed_checks)"
+printf '%-22s %-7s %-14s %-16s %s\n' fd present 10.2.0 ">=10.1" ok codex present 0.1.0 ">=0.2 <0.3" "fail  (hunter2)" "$NOISE" absent - any fail > "$T/rows"
+for at in role image-check; do
+  setup "parity-$at"
+  export STUB_PARITY_ROWS="$T/rows" STUB_PARITY_LINE="tools-parity: 3 tools checked, 2 failed"
+  [ "$at" = image-check ] || export STUB_ROLE_RC=2
+  run
+  eq "a tool that failed, at $at" "$at ['tool codex']" "$(field step) $(field failed_checks)"
+  no_noise "a tool that failed, at $at"
+done
 
 # ---- a check that does not say "0 failed" ----
 setup image-check
@@ -424,9 +508,12 @@ eq "no ack: not sealed" 0123456789abcdef0123456789abcdef "$(machine_id)"
 
 # ---- the sealed image is not sound ----
 setup sealed-check
-export STUB_SEALED_RC=1
+echo "sealed: /etc/machine-id absent or \`uninitialized\`" > "$T/names"
+export STUB_SEALED_RC=1 STUB_NAMES="$T/names"
 run_with_ack good_ack
 RC=$?
+eq "sealed check failed: which one" "<absent> ['sealed: /etc/machine-id absent or _uninitialized_']" "$(field failed_task) $(field failed_checks)"
+eq "sealed check failed: asked of the sealed image" 1 "$(called 'image-check --names --sealed')"
 eq "sealed check failed: exit status" 1 "$RC"
 eq "sealed check failed: state" failed "$(field state)"
 eq "sealed check failed: step" sealed-check "$(field step)"

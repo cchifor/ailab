@@ -2102,8 +2102,24 @@ class ImageCheck(unittest.TestCase):
         self.image.remove("etc/machine-id")
         self.assertEqual(self.image.run(sealed=True)[0], 0)
 
+    def test_the_names_of_the_failed_checks_and_nothing_of_what_was_found(self):
+        """What a build that failed may say outside its VM (scripts/relay-agent-vm-build-guest.sh, `why`)."""
+        self.assertEqual(self.image.run(names=True), (0, [], []))
+        self.image.write("home/somebody/.ssh/id_ed25519", "x")
+        self.image.write("usr/sbin/sshd", "x")
+        code, _, lines = self.image.run(names=True, sealed=True)
+        self.assertEqual((code, lines), (1, ["no command sshd", "no user key or credential file", "sealed: /etc/machine-id absent or `uninitialized`"]))
+
+    def test_the_last_task_of_a_log_is_the_one_that_failed(self):
+        """The build names it so. It holds while no task of the role goes on after a failure."""
+        for path in sorted((ROLE / "tasks").glob("*.yml")):
+            text = path.read_text(encoding="utf-8")
+            self.assertNotRegex(text, r"(?m)^ *(- )?(rescue|always|ignore_errors|notify):", path.name)
+            for name in re.findall(r"(?m)^ *- name: +(.+?) *$", text):
+                self.assertRegex(re.sub(r"\{\{.*?\}\}", "x", name), r"^[ -~]{1,120}$", path.name)
+
     def test_bad_settings_exit_2(self):
-        missing = os.path.join(self._tmp.name, "nope.json")
+        missing =os.path.join(self._tmp.name, "nope.json")
         self.assertEqual(quiet_main(["--root", self._tmp.name, "--config", missing]), 2)
         bad = self.image.write("bad.json", json.dumps(dict(settings(), excluded_packages="openssh-server")))
         self.assertEqual(quiet_main(["--root", self._tmp.name, "--config", str(bad)]), 2)

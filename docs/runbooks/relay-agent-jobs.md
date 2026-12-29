@@ -217,7 +217,37 @@ New image: a pull request pins another relay release in `ansible/relay-agent-vm-
 host release that contains it. Everything else is proposed, as for a failed build. A later host release alone builds
 nothing again.
 
-Failed build: read the Job log, or the description of the build VM.
+### The build failed: what now
+
+The last line of the run that saw it, and the key `build_failure` of ConfigMap `relay-agent-vm-image`, say the same. The record
+stays until an image is made; the log goes with its pod.
+
+```json
+{"event": "failed", "code": "build_failed", "step": "role", "task": "Stop on a failed image check", "checks": ["no unit ssh.service"]}
+```
+
+- `code` and `step` say how far it came; the steps are in the head of `scripts/relay-agent-vm-build-guest.sh`.
+- `task` is the task at which the role stopped, by its name in `ansible/roles/relay_agent_vm/tasks`.
+- `checks` are the names of the failed checks: of `relay-agent-vm-image-check` as it names them, and `tool <name>` of
+  `tools-parity`. Eight at most, then `and N more`. A character that is in no such name stands there as `_`.
+
+**These are names and never what a command said**, so a cause that lies in a command's output is not in them. That output is in
+`/var/log/relay-agent-vm-build/` on the disk of the build VM, which is off and is not started again. Whoever may read that disk
+reads it there; nobody changes the VM.
+
+What to do, by what they say:
+
+1. `checks` names something: the image is not what the contract asks for. The check and the list that it goes by are in the image
+   role; what changed is the base image, a package of the day, or the role.
+2. Only a `task`: a command of the role failed. A download that did not come is the same error as a digest that is not right, and the
+   name says which file it was.
+3. `step` alone: `checkout`, `inputs` and `relay` are the pins and the disk with the release; `wait-ack` is the way through the guest
+   agent; `vm_powered_off` and `timeout` have no step of the guest.
+4. Repair it on `main`, and try the commit before the next release tag: `.gitea/workflows/relay-agent-vm-build-trial.yaml` runs the same
+   build in a virtual machine that is thrown away (`docs/runbooks/relay-agent-vm-image.md`).
+5. Then the owner tags a new host release, and the rest is proposed as below.
+
+What the Job does with it:
 
 - **Outside the guest** (the API was unreachable, the pod was evicted): nothing to do. The next run goes on from what
   Proxmox shows; it recognises a build that is already a template and leaves it alone.

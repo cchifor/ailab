@@ -25,9 +25,9 @@
 # Job can read the verdict. A failure after the seal writes `failed` and does NOT power off: the Job converts
 # only a VM that powered off, so a VM that stays up never becomes a template.
 #
-# result.json holds this script's own words, exit codes, digests and the two summary lines; never a command's
-# output. The output of the role and of the checks goes to the build log on the VM's disk, which the seal
-# removes.
+# result.json holds this script's own words, exit codes, digests and the two summary lines, and of a failure the name of
+# the role's task and the names of the failed checks; never a command's output. The output of the role and of the checks
+# goes to the build log on the VM's disk, which the seal removes.
 #
 # Environment (the seed sets the first two; the rest have defaults):
 #   RELAY_AGENT_BUILD_AILAB_URL      https URL of the public mirror of this repository
@@ -75,6 +75,8 @@ TOOLS_PARITY_RC=-1
 IMAGE_CHECK_SUMMARY=""
 TOOLS_PARITY_SUMMARY=""
 CACHE_DISK=unknown
+FAILED_TASK=""   # as JSON: one string
+FAILED_CHECKS="" # as JSON: the members of a list
 SEALED=0
 STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 FINISHED_AT=""
@@ -92,6 +94,8 @@ write_result() {
     [ -z "$MANIFEST_SHA256" ] || printf ',"manifest_sha256":"%s"' "$MANIFEST_SHA256"
     printf ',"role_rc":%d,"image_check_rc":%d,"tools_parity_rc":%d' "$ROLE_RC" "$IMAGE_CHECK_RC" "$TOOLS_PARITY_RC"
     printf ',"image_check_summary":"%s","tools_parity_summary":"%s"' "$IMAGE_CHECK_SUMMARY" "$TOOLS_PARITY_SUMMARY"
+    [ -z "$FAILED_TASK" ] || printf ',"failed_task":%s' "$FAILED_TASK"
+    [ -z "$FAILED_CHECKS" ] || printf ',"failed_checks":[%s]' "$FAILED_CHECKS"
     printf ',"cache_disk":"%s"}\n' "$CACHE_DISK"
   } > "$RESULT.tmp"
   chmod 0644 "$RESULT.tmp"
@@ -110,6 +114,69 @@ summary_of() {
   if [[ "$line" =~ ^[A-Za-z0-9\ .:,_\(\)/-]{1,200}$ ]]; then printf '%s' "$line"; fi
 }
 
+# ---- why a build failed: names, and nothing that a command said ----
+# Lines on stdin as the members of a JSON list: eight of them, and how many more there are. Whatever is in none of our names becomes `_`.
+names() {
+  local LC_ALL=C name list="" count=0
+  while IFS= read -r name; do
+    count=$((count + 1))
+    [ "$count" -le 8 ] || continue
+    name="${name:0:120}"
+    list+="${list:+,}\"${name//[^A-Za-z0-9 .:,_()\/-]/_}\""
+  done
+  [ "$count" -le 8 ] || list+=",\"and $((count - 8)) more\""
+  printf '%s' "$list"
+}
+
+# The role ends at the first task that fails, so the last task in its log is that one. The log is a text with the output of commands in
+# it: the name is taken only when it stands in the role's files, where a `{{ ... }}` may be any one word.
+last_task() {
+  python3 - "$LOG/role.log" "$WORK/ailab/ansible/roles/relay_agent_vm/tasks" << 'PY'
+import pathlib
+import re
+import sys
+
+log = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+last = (re.findall(r"(?m)^TASK \[relay_agent_vm : (.+)\] \*+$", log) or [""])[-1]
+for path in sorted(pathlib.Path(sys.argv[2]).glob("*.yml")):
+    for name in re.findall(r"(?m)^ *- name: +(.+?) *$", path.read_text(encoding="utf-8")):
+        parts = re.split(r"\{\{.*?\}\}", name.strip("\"'"))
+        if re.fullmatch("[A-Za-z0-9._-]{1,40}".join(map(re.escape, parts)), last):
+            print(last)
+            sys.exit()
+PY
+}
+
+# The tools that failed, each one a name of the manifest. In the role the check may not have come to them.
+failed_tools() {
+  local parity="$R/usr/local/bin/tools-parity" tools name rest
+  [ -x "$parity" ] || return 0
+  if [ "$STEP" = role ]; then
+    (cd / && timeout 300 runuser -u relay -- env HOME=/home/relay "$parity" --check) > "$LOG/tools-parity.log" 2>&1 || true
+  fi
+  tools="$("$parity" --list 2> /dev/null)"
+  while read -r name rest; do
+    [[ "${rest%%  (*}" == *" fail" ]] || continue
+    grep -qxF -- "$name" <<< "$tools" && printf 'tool %s\n' "$name"
+  done < "$LOG/tools-parity.log"
+}
+
+why() {
+  local check="$R/usr/local/sbin/relay-agent-vm-image-check" sealed=()
+  case "$STEP" in
+    role) FAILED_TASK="$(last_task | names)" ;;
+    image-check) ;;
+    sealed-check) sealed=(--sealed) ;;
+    *) return 0 ;;
+  esac
+  FAILED_CHECKS="$(
+    {
+      [ ! -x "$check" ] || timeout 60 "$check" --names "${sealed[@]}" 2> /dev/null || true
+      [ "$STEP" = sealed-check ] || failed_tools
+    } | names
+  )"
+}
+
 finish() {
   local rc=$?
   trap - EXIT
@@ -118,6 +185,7 @@ finish() {
   fi
   STATE=failed
   FINISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  why || true
   write_result || true
   if [ "$SEALED" -eq 1 ]; then
     # Sealed but not sound: stay up, so that nothing converts this VM to a template.

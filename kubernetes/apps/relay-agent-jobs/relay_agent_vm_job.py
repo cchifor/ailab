@@ -104,7 +104,7 @@ NOT_THERE_YET = ("vm_not_there", "vm_not_in_pool", "marker_missing")
 BUILD_RESULT_KEYS = {
     "version", "state", "step", "source_commit", "relay_commit", "inputs_sha256", "manifest_sha256", "role_rc",
     "image_check_rc", "image_check_summary", "tools_parity_rc", "tools_parity_summary", "cache_disk",
-    "started_at", "finished_at",
+    "started_at", "finished_at", "failed_task", "failed_checks",
 }
 
 
@@ -1025,9 +1025,22 @@ FIREWALL_RULE = {"type": "group", "action": "relay-agent-egress", "enable": 1}
 RULE_NOISE = ("pos", "digest", "ipversion", "comment", "log")
 STARTED_FORMAT = "%Y%m%dT%H%M%SZ"
 START_SECONDS = 120  # longer than Proxmox lets the task of a start be at work: the VM's lock, the cloud-init drive, QEMU (verify)
+NAMED_CHECKS = 9  # of the failed checks of a build: eight names and "and N more" (scripts/relay-agent-vm-build-guest.sh)
 # How a build ends for good. The VM is powered off and says `failed`; new image inputs make another one.
 BUILD_ENDS = frozenset(("result_invalid", "build_failed", "source_commit_mismatch", "check_failed", "seal_failed",
                         "digest_mismatch", "vm_powered_off", "timeout"))
+
+
+def where_it_failed(result):
+    """What a failed build says of itself, for the log and the record: the step, the role's task, and the checks that failed. NAMES
+    only. The build takes them from the files of its commit; here each has to have the shape of one, or it is left out."""
+    def name(value):
+        return value if isinstance(value, str) and SUMMARY.match(value) and not CREDENTIAL_SHAPED.search(value) else None
+
+    checks = result.get("failed_checks")
+    said = {"step": name(result.get("step")), "task": name(result.get("failed_task")),
+            "checks": [one for one in map(name, checks[:NAMED_CHECKS]) if one] if isinstance(checks, list) else None}
+    return {key: value for key, value in said.items() if value or key == "step"}
 
 
 def check_build_result(result, expected_commit):
@@ -1035,7 +1048,10 @@ def check_build_result(result, expected_commit):
     if set(result) - BUILD_RESULT_KEYS or result.get("version") != 1:
         raise Failure("result_invalid")
     if result.get("state") != "done":
-        raise Failure("build_failed", step=result.get("step") if SUMMARY.match(str(result.get("step"))) else None)
+        raise Failure("build_failed", **where_it_failed(result))
+    for key in ("failed_task", "failed_checks"):  # of a build that did not fail
+        if key in result:
+            raise Failure("result_invalid", field=key)
     if result.get("source_commit") != expected_commit:
         raise Failure("source_commit_mismatch")
     for key in ("role_rc", "image_check_rc", "tools_parity_rc"):
@@ -1281,6 +1297,7 @@ def build_under_lease(config, section, site, pve, marker, template_name, lease):
         except Failure as failure:
             if failure.code in BUILD_ENDS:
                 close_build(pve, vmid, vm_config, failure, stop)
+                keep_failure(config, section["configmap"], site["seed_version"], failure)
             raise
     word, rest = build_state(vm_config)
     if word != SEALED:
@@ -1308,6 +1325,19 @@ def close_build(pve, vmid, vm_config, failure, stop):
         except Failure as problem:
             # The next scheduled run finds it off after a start, or running and watches it: neither is an image.
             emit("build_vm_not_closed", code=problem.code)
+
+
+def keep_failure(config, name, release, failure):
+    """Why there is no image, in the image's own record: the log goes with its pod, and the VM with its replacement. The next image
+    writes the record whole, without this. It is said about a build and never ends one."""
+    said = {"build_failure": json.dumps({"release": release, "code": failure.code, **failure.detail}, sort_keys=True)}
+    try:
+        refuse_secrets(config, name, said)
+        kept = patch_configmap(config, name, {"data": said})
+    except (Failure, Refusal):
+        kept = False
+    if not kept:
+        emit("build_failure_not_kept")
 
 
 def start_taken_back(pve, vmid, vm_config, heat, step, failure):
@@ -1400,7 +1430,7 @@ def attend_build(config, section, pve, vmid, vm_config, heat, commit, word, rest
 
     def sealed(seen):
         if seen.get("state") == "failed":
-            raise Failure("seal_failed", step=seen.get("step") if SUMMARY.match(str(seen.get("step"))) else None)
+            raise Failure("seal_failed", **where_it_failed(seen))
         return seen.get("state") == "done" and seen.get("step") == SEALED
 
     result = check_build_result(verdict(lambda seen: seen.get("state") in ("done", "failed"), "build_result"), commit)

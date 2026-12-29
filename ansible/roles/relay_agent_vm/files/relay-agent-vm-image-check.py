@@ -773,7 +773,7 @@ def check_sealed(root):
              "it is there and holds something else (an empty file is not a first boot either)")]
 
 
-def run(root, config, sealed=False, out=None):
+def run(root, config, sealed=False, out=None, names=False):
     out = out or sys.stdout
     results = (check_excluded(root, config) + check_contract(root, config) + check_release(root, config)
                + check_programs(root, config) + check_first_boot(root, config)
@@ -781,6 +781,10 @@ def run(root, config, sealed=False, out=None):
                + check_cloud_init_off(root) + check_network(root, config))
     if sealed:
         results += check_sealed(root)
+    if names:
+        failed = [name for ok, name, _ in results if not ok]
+        print("".join(name + "\n" for name in failed), end="", file=out)
+        return 1 if failed else 0
     failed = 0
     for ok, name, detail in results:
         failed += 0 if ok else 1
@@ -794,6 +798,7 @@ def main(argv=None):
     ap.add_argument("--root", default="/", help="the image's root directory (default: /)")
     ap.add_argument("--config", default=None, help="the settings file (default: %s below --root)" % DEFAULT_CONFIG)
     ap.add_argument("--sealed", action="store_true", help="also fail unless /etc/machine-id is sealed")
+    ap.add_argument("--names", action="store_true", help="print the names of the failed checks and nothing of what they found")
     a = ap.parse_args(argv)
     try:
         config = load_config(a.config or under(a.root, DEFAULT_CONFIG))
@@ -801,7 +806,7 @@ def main(argv=None):
     except ConfigError as e:
         print("relay-agent-vm-image-check: %s" % e, file=sys.stderr)
         return 2
-    return run(a.root, config, a.sealed)
+    return run(a.root, config, a.sealed, names=a.names)
 
 
 if __name__ == "__main__":
