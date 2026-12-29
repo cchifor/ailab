@@ -208,7 +208,8 @@ class Build(Over):
     def attend(self):
         return self.call(trial.build, job, SETTINGS, COMMIT, [], self.here / "seed.iso", self.here / "root.qcow2")
 
-    def test_the_jobs_own_code_goes_from_the_start_to_the_sealed_image(self):
+    def sealed(self, code):
+        """The build to its sealed end, and QEMU's exit code after it."""
         reads = iter(range(1000))
 
         def read(path):
@@ -222,10 +223,20 @@ class Build(Over):
 
         def written(path):
             if path == RESULT and json.loads(self.guest.files[RESULT])["step"] == "sealed":
-                self.process.code = 0  # it was read, and the machine goes off
+                self.process.code = code  # it was read, and the machine goes off
 
         self.guest.read, self.guest.written = read, written
-        (good, built_as), said = self.attend()
+        return self.attend()
+
+    def test_a_machine_that_was_killed_after_the_seal_did_not_switch_itself_off(self):
+        """The Job sees one like the other."""
+        (good, _), said = self.sealed(-9)
+        self.assertEqual("build_vm_stopped", self.events[-1])
+        self.assertFalse(good)
+        self.assertIn("FAIL: the machine is not sealed and off by itself: QEMU ended with -9\n", said)
+
+    def test_the_jobs_own_code_goes_from_the_start_to_the_sealed_image(self):
+        (good, built_as), said = self.sealed(0)
         self.assertTrue(good, said)
         self.assertEqual("f" * 32, built_as)
         self.assertEqual({"version": 1, "ack": True, "source_commit": COMMIT, "manifest_sha256": DIGEST}, json.loads(self.guest.files[ACK]))
@@ -293,6 +304,8 @@ class Clone(Over):
     GOOD = {"/usr/bin/systemctl --no-pager is-system-running --wait": (0, "running"),
             "/usr/bin/systemctl --no-pager list-units --failed --plain --no-legend --full": (0, ""),
             "/usr/bin/systemctl --no-pager is-active docker.service": (0, "active"),
+            "/usr/bin/systemd-analyze --no-pager blame": (0, "".join(f"{90 - n}s unit-{n}.service\n" for n in range(60))),
+            "/usr/bin/systemd-analyze --no-pager critical-chain": (0, "multi-user.target @92.0s"),
             "/usr/sbin/ip -4 -o address show scope global dynamic": (0, "2: ens3    inet 10.0.2.15/24 metric 100 brd 10.0.2.255 scope global dynamic ens3"),
             "/usr/sbin/swapon --show=NAME,SIZE --noheadings --bytes": (0, "/dev/zram0 3100000000"),
             "/usr/bin/awk /^MemTotal:/ {print $2 * 1024} /proc/meminfo": (0, "6200000000"),
@@ -314,6 +327,9 @@ class Clone(Over):
         self.assertTrue(good, said)
         self.assertNotIn("FAIL", said)
         self.assertEqual(-9, self.process.code, "no machine is left")
+        for line in ("90s unit-0.service", "66s unit-24.service", "multi-user.target @92.0s"):
+            self.assertIn(f"\n{line}\n", said, "where the time of the boot went")
+        self.assertNotIn("unit-25.service", said)
 
     def test_a_clone_has_a_network_card_of_its_own(self):
         """An image that is bound to the build machine's card has a network with that card, and none as a clone."""

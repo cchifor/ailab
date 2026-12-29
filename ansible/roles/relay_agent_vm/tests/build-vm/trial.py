@@ -375,8 +375,9 @@ def build(job, settings, commit, disks, drive, root):
     try:
         result = job.attend_build({}, section, machine, 1, vm_config, Watch(5), commit, "", "", False, lambda: None)
         word, rest = job.build_state(machine.request("GET", "config"))
-        if machine.runs() or word != job.SEALED or rest != f"{result['manifest_sha256']}:{result['relay_commit']}":
-            say("FAIL: the Job ended its watch, and the machine is not sealed and off")
+        code = machine.process.poll()  # 0 when the guest switched itself off, and not when QEMU was killed or broke
+        if code != 0 or word != job.SEALED or rest != f"{result['manifest_sha256']}:{result['relay_commit']}":
+            say(f"FAIL: the machine is not sealed and off by itself: QEMU {'still runs' if code is None else f'ended with {code}'}")
             return False, facts["machine-id"]
         say(f"PASS: sealed and off; {result['image_check_summary']}; {result['tools_parity_summary']}")
         return True, facts["machine-id"]
@@ -407,6 +408,9 @@ def clone(job, root, built_as):
         _, state = agent.output(*SYSTEMCTL, "is-system-running", "--wait", seconds=CLONE_SECONDS)
         _, units = agent.output(*SYSTEMCTL, "list-units", "--failed", "--plain", "--no-legend", "--full")
         holds("no unit failed", not units and state == "running", units or state)
+        # The guest agent answers long before the boot has ended. Where the time went, longest first: to read, and no limit.
+        for what in ("blame", "critical-chain"):
+            shown(f"systemd-analyze {what}", "\n".join(agent.output("/usr/bin/systemd-analyze", "--no-pager", what)[1].splitlines()[:25]))
         _, docker = agent.output(*SYSTEMCTL, "is-active", "docker.service")
         holds("docker.service is active", docker == "active", docker)
         for _ in range(30):  # the boot does not wait for it: the network file says `optional`
