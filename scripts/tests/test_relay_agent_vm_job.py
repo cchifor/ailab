@@ -401,7 +401,7 @@ MADE_AT = "2026-12-25T09:00:00Z"
 KUBECTL_STUB = """#!/usr/bin/env python3
 # Test stub. Records its arguments. A ConfigMap is a file: `get`, `replace` and a merge `patch` do to it what the API
 # server does, a wrong resourceVersion and an object that is not there are refused, and a dry run stores nothing.
-import json, os, pathlib, sys
+import json, os, pathlib, signal, sys, time
 state, args = pathlib.Path(os.environ["STUB_STATE"]), sys.argv[1:]
 with open(state / "kubectl-calls", "a") as calls:
     calls.write(" ".join(args) + "\\n")
@@ -445,7 +445,12 @@ elif verb == "patch" and what[0] == "configmap" and path(what[1]).exists() \\
     if "--dry-run=server" not in what:
         store(held)
 elif verb == "replace" and not (state / "replace-fails").exists():
-    document = json.loads(sys.stdin.read())
+    document, at_the_verdict = json.loads(sys.stdin.read()), state / "at-the-verdict"
+    if document["data"].get("passed") == "true" and at_the_verdict.exists():
+        if at_the_verdict.read_text() == "it is refused":
+            sys.exit(1)
+        os.kill(os.getppid(), signal.SIGTERM)  # the pod ends while its last word is written
+        time.sleep(0.5)
     (state / "replaced.json").write_text(json.dumps(document))
     held = json.loads(path(document["metadata"]["name"]).read_text())["metadata"]
     document["metadata"].update({key: held[key] for key in ("creationTimestamp", "resourceVersion")})
@@ -4230,6 +4235,17 @@ class KilledGate(GateCase):
         code, events = self.gate(config=config)
         self.assertEqual((code, events[-1]), (1, {"event": "already_recorded", "run_id": "r1-1", "passed": False}))
         self.assertEqual((self.cli_calls(), self.fake.calls), (calls, []))
+
+    def test_what_ends_a_run_while_its_verdict_is_written_is_in_the_record(self):
+        """Every step passed and no VM is left. The record says why it is no pass, and not that the run never came to its end."""
+        for run_id, happens, code in (("r1-1", "the pod ends", "terminated"), ("r1-2", "it is refused", "configmap_write_failed")):
+            with self.subTest(happens):
+                (self.state / "at-the-verdict").write_text(happens)
+                exits, events = self.gate(run_id=run_id)
+                kept = self.data(R1_MAP)
+                self.assertEqual([kept.get(key) for key in ("passed", "run_id", "ended_by")], ["false", run_id, code])
+                self.assertEqual((exits, events[-1]["code"], self.left()), (1, code, []))
+                self.assertEqual({name for name, step in self.steps().items() if step["ok"]}, set(job.GATE_CLAUSES))
 
     def test_a_run_whose_first_verdict_cannot_be_written_makes_no_vm(self):
         (self.state / "replace-fails").touch()

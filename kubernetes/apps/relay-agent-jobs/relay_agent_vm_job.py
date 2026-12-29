@@ -2893,6 +2893,9 @@ def gate_r1(config):
             # A run that began has failed until its end says otherwise, also one that is killed.
             record(False, ended_by="not_ended")
             gate.all()
+            # In here, so that the record names what ended the run also when that comes while the verdict is written.
+            passed = gate.passed()
+            record(passed)
         except BaseException as ended:
             cli.look = None
             try:
@@ -2904,8 +2907,6 @@ def gate_r1(config):
             except (Failure, Refusal) as failure:
                 emit("gate_record_not_written", code=failure.code)
             raise
-    passed = gate.passed()
-    record(passed)
     emit("gate_done", passed=passed, steps=len(gate.steps))
     return 0 if passed else 1
 
