@@ -3859,8 +3859,8 @@ class HostSeries(unittest.TestCase):
         paths.store.parent.mkdir(parents=True, exist_ok=True)
         paths.store.write_text('{"vg": "agents", "lower": 9100, "upper": 9199}', encoding="utf-8")
         paths.guests.mkdir(parents=True)
-        if self.RELEASES[node]:
-            paths.applied.write_text(json.dumps({"sequence": self.RELEASES[node]}), encoding="utf-8")
+        paths.applied.parent.mkdir(parents=True)
+        paths.applied.write_text(json.dumps({"sequence": self.RELEASES[node]}), encoding="utf-8")
         disks = " ".join(f"vm-{9100 + number}-disk-0" for number in range(self.ORPHANS[node]))
         program.write_metrics(types.SimpleNamespace(
             paths=paths, now=lambda: self.now, tool=lambda name: name, log=lambda text: None,
