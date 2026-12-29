@@ -104,8 +104,9 @@ spec:
       # gpg's home, with the imported key. In memory, and not in a backup (podAnnotations below).
       - name: merge-key-home
         emptyDir: { medium: Memory, sizeLimit: 8Mi }
-      # The in-pod TLS listener (internal-tls.yaml): its ailab-ca certificate (a directory mount, never subPath, so a
-      # renewal swaps the pair together), its Caddyfile and reloader, and Caddy's own state, in memory and not in a backup.
+      # The in-pod TLS listener (internal-tls.yaml): its ailab-ca certificate (a directory mount, never subPath, so
+      # a renewal swaps the pair together), its Caddyfile and reloader, and Caddy's own state, in memory and not in
+      # a backup.
       - name: gitea-tls-certs
         secret: { secretName: gitea-tls-cert, defaultMode: 0440 }
       - name: gitea-tls-config

@@ -81,9 +81,10 @@ spec:
                 - { name: PYTHONDONTWRITEBYTECODE, value: "1" }
                 - { name: COSIGN, value: /tools/cosign }
                 - { name: SIGNER_KEYS, value: /signer/keys }
-                # The forge's in-pod TLS listener (apps/gitea/internal-tls.yaml): TLS from this pod to the forge's own pod,
-                # verified against the ailab CA, so neither the C6 token nor the forge's answers cross the LAN in plain
-                # (condition 8; ADR 0051, R7). The CA is the one OpenBao's is verified against: both are ailab-ca's.
+                # The forge's in-pod TLS listener (apps/gitea/internal-tls.yaml): TLS from this pod to the forge's
+                # own pod, verified against the ailab CA, so neither the C6 token nor the forge's answers cross the
+                # LAN in plain (condition 8; ADR 0051, R7). The CA is the one OpenBao's is verified against: both
+                # are ailab-ca's.
                 - { name: FORGE_URL, value: "https://gitea-tls.gitea.svc.cluster.local:3443" }
                 - { name: FORGE_CACERT, value: /openbao-ca/ca.crt }
                 - { name: FORGE_TOKEN_FILE, value: /secrets/forge/token }

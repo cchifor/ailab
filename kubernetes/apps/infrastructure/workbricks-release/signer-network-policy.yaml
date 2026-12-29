@@ -1,7 +1,7 @@
 # The signer's whole reach (ADR 0051), on top of network-policy.yaml's default deny: DNS, the OpenBao server pods
 # (login, the two key reads, the signatures, revoke-self), the in-cluster forge by pod label on its in-pod TLS port only
-# (Service gitea-tls:3443, apps/gitea/internal-tls.yaml; never its plain http port 3000), and the registry LXC (registry.chifor.me, 192.168.0.36:443;
-# docs/network-plan.md) for the anonymous manifest reads and the signature pushes. No ingress. cosign needs nothing
+# (Service gitea-tls:3443, apps/gitea/internal-tls.yaml; never its plain http port 3000), and the registry LXC
+# (registry.chifor.me, 192.168.0.36:443; docs/network-plan.md) for the anonymous manifest reads and the signature pushes. No ingress. cosign needs nothing
 # more: no Sigstore TUF repository, Rekor or Fulcio (its offline flags, signer.py TUF_DIR; checked with every other
 # packet dropped by scripts/tests/test-workbricks-signer-offline.sh, an unsuspend condition).
 apiVersion: networking.k8s.io/v1
