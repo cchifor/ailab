@@ -295,11 +295,15 @@ class Clone(Over):
             "/usr/sbin/swapon --show=NAME,SIZE --noheadings --bytes": (0, "/dev/zram0 3100000000"),
             "/usr/bin/awk /^MemTotal:/ {print $2 * 1024} /proc/meminfo": (0, "6200000000"),
             "/usr/bin/find /etc -path /etc/ssh/ssh_host_*": (0, ""),
+            "/usr/bin/systemctl --no-pager show --property=LoadState,ActiveState a.timer a.service": (
+                0, "LoadState=masked\nActiveState=inactive\n\nLoadState=masked\nActiveState=inactive"),
+            "/usr/bin/systemctl --no-pager list-timers": (0, "NEXT LEFT LAST PASSED UNIT ACTIVATES\n- - - - fstrim.timer fstrim.service"),
             "/usr/bin/journalctl -b --no-pager -n 40 -u x.service": (0, "why x failed")}
 
     def start(self, says=None, files=None):
         self.guest.says = {**self.GOOD, **(says or {})}
-        self.guest.files = {"/etc/passwd": "root:x:0:0::/root:/bin/bash\n", "/etc/machine-id": "e" * 32 + "\n", **(files or {})}
+        self.guest.files = {"/etc/passwd": "root:x:0:0::/root:/bin/bash\n", "/etc/machine-id": "e" * 32 + "\n",
+                            trial.CHECK_SETTINGS: '{"units_off": ["a.timer", "a.service"]}', **(files or {})}
         self.process.code = None
         return self.call(trial.clone, job, self.here / "root.qcow2", "f" * 32)
 
@@ -322,8 +326,11 @@ class Clone(Over):
         output, answers = trial.Agent.output, iter(answers)
         return lambda agent, *argv, **more: next(answers) if " ".join(argv) == asks else output(agent, *argv, **more)
 
+    def test_what_a_clone_still_does_by_itself_is_in_the_log(self):
+        self.assertIn("\n- - - - fstrim.timer fstrim.service\n", self.start()[1])
+
     def test_each_of_it_can_fail(self):
-        failed, *_ = [key for key in self.GOOD if "--failed" in key]
+        failed, upgrades = (next(key for key in self.GOOD if word in key) for word in ("--failed", "LoadState"))
         for what, says, files in (
                 ("no unit failed", {failed: (0, "x.service loaded failed failed X")}, {}),
                 ("no unit failed", {"/usr/bin/systemctl --no-pager is-system-running --wait": (1, "degraded")}, {}),
@@ -335,7 +342,12 @@ class Clone(Over):
                 ("no user ubuntu", {}, {"/etc/passwd": "ubuntu:x:1000:1000::/home/ubuntu:/bin/bash\n"}),
                 ("no SSH host key", {"/usr/bin/find /etc -path /etc/ssh/ssh_host_*": (0, "/etc/ssh/ssh_host_ed25519_key")}, {}),
                 ("a machine id of its own", {}, {"/etc/machine-id": "f" * 32 + "\n"}),
-                ("a machine id of its own", {}, {"/etc/machine-id": "uninitialized\n"})):
+                ("a machine id of its own", {}, {"/etc/machine-id": "uninitialized\n"}),
+                ("Ubuntu's own upgrades are off", {upgrades: (0, "LoadState=loaded\nActiveState=active\n\nLoadState=masked\nActiveState=inactive")}, {}),
+                ("Ubuntu's own upgrades are off", {upgrades: (0, "LoadState=masked\nActiveState=active\n\nLoadState=masked\nActiveState=inactive")}, {}),
+                ("Ubuntu's own upgrades are off", {upgrades: (0, "LoadState=masked\nActiveState=inactive")}, {}),
+                ("Ubuntu's own upgrades are off", {"/usr/bin/systemctl --no-pager show --property=LoadState,ActiveState": (0, "")},
+                 {trial.CHECK_SETTINGS: '{"units_off": []}'})):
             with self.subTest(what=what, says=says, files=files):
                 good, said = self.start(says, files)
                 self.assertFalse(good)

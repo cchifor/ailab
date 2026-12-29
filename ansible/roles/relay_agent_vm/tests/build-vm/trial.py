@@ -44,6 +44,7 @@ CORES, MEMORY_MIB = 4, 6144
 BUILD_SECONDS, CLONE_SECONDS = 2400, 300
 MAC = "bc:24:11:00:00:01"
 LOGS = "/var/log/relay-agent-vm-build/"
+CHECK_SETTINGS = "/usr/local/lib/relay-agent-vm/image-check.json"  # the role's lists, as the image has them
 SYSTEMCTL = ("/usr/bin/systemctl", "--no-pager")
 BEGAN = time.monotonic()
 
@@ -426,6 +427,12 @@ def clone(job, root, built_as):
         own = agent.read("/etc/machine-id")[0].strip()
         new = bool(re.fullmatch(r"[0-9a-f]{32}", own)) and own != built_as
         holds("a machine id of its own", new, "a new one" if new else "the build machine's" if own == built_as else own[:40])
+        off = json.loads(agent.read(CHECK_SETTINGS)[0])["units_off"]
+        said = agent.output(*SYSTEMCTL, "show", "--property=LoadState,ActiveState", *off)[1].split()
+        quiet = bool(off) and sorted(said) == ["ActiveState=inactive"] * len(off) + ["LoadState=masked"] * len(off)
+        holds("Ubuntu's own upgrades are off", quiet, f"{len(off)} units, masked and inactive" if quiet else " ".join(said))
+        # What a clone still does by itself, and when: to read, and no limit.
+        shown("systemctl list-timers", agent.output(*SYSTEMCTL, "list-timers")[1])
         if failed:
             for unit in [line.split()[0] for line in units.splitlines() if line.split()][:10]:
                 shown(unit, agent.output("/usr/bin/journalctl", "-b", "--no-pager", "-n", "40", "-u", unit)[1])

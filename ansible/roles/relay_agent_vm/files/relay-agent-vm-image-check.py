@@ -23,7 +23,8 @@ deploy/vm-guest/README.md):
              an OpenBao client's configuration directory.
   contract   the relay user and group with their fixed numbers; Docker's data-root below the cache path, its
              address pool, no TCP listener and docker.service enabled; qemu-guest-agent, not masked, and the udev
-             rule that starts it; the kernel-panic setting; the bwrap AppArmor profile; no leftover build guard.
+             rule that starts it; the kernel-panic setting; the bwrap AppArmor profile; no leftover build guard; and
+             each unit of Ubuntu's own upgrades off: the first file of its name that systemd finds is a link to /dev/null.
   release    the relay release, against its own list, which the image role left in the image: each directory, file
              and link with its owner and mode, a file's sha256, a link's target; nothing else in the release's
              directories below /opt but the hub's CA; each unit enabled where the release enables it and nowhere
@@ -72,7 +73,7 @@ COMMAND_DIRS = ("usr/local/sbin", "usr/local/bin", "usr/sbin", "usr/bin", "sbin"
 DPKG_PRESENT = ("installed", "unpacked", "half-installed", "half-configured", "triggers-awaited", "triggers-pending",
                 "config-files")
 NPMRC_AUTH = ("_auth", "_password", ":username", ":email")
-LIST_KEYS = ("excluded_packages", "excluded_units", "excluded_commands", "excluded_users", "excluded_home_paths",
+LIST_KEYS = ("excluded_packages", "excluded_units", "units_off", "excluded_commands", "excluded_users", "excluded_home_paths",
              "excluded_system_paths", "absent_paths", "required_packages", "docker_address_pools",
              "release_not_installed", "release_drop_ins", "kernel_modules", "probe_units", "guest_programs",
              "harness_programs", "search_programs", "harness_program_dirs")
@@ -363,6 +364,10 @@ def check_contract(root, c):
                 "no /etc/apparmor.d/bwrap-userns"))
     out.append((not os.path.lexists(under(root, "/usr/sbin/policy-rc.d")), "no leftover build guard",
                 "/usr/sbin/policy-rc.d is still there: no package's service would start"))
+    for u in c["units_off"]:
+        files = ["/%s/%s" % (d, u) for d in UNIT_OVERRIDES + UNIT_DIRS if os.path.lexists(under(root, d + "/" + u))]
+        out.append((bool(files) and link_target(under(root, files[0])) == "/dev/null", "unit %s is off" % u,
+                    "%s is no link to /dev/null" % files[0] if files else "nothing masks it"))
     return out
 
 

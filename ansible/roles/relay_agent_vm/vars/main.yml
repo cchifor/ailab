@@ -122,6 +122,21 @@ relay_agent_vm_rust: "{{ lookup('ansible.builtin.file', role_path ~ '/files/rust
 # Where they are during the install (tasks/toolchains.yml), and gone after it.
 relay_agent_vm_rust_files: /var/tmp/relay-agent-vm-rust
 
+# ---- what the image does not do by itself: Ubuntu's own upgrades ----
+# Ubuntu upgrades a machine every day: two timers of the package `apt`, and unattended-upgrades behind the second one. In an agent
+# VM that would change packages and the kernel under an agent's work, and needrestart then restarts the services that use a changed
+# library. It would also come early: both timers are `Persistent`, so in a clone that starts on a later day than its image was built
+# both are overdue from its first boot on.
+# An agent VM is replaced and not upgraded: a new image takes the upgrades' place (docs/runbooks/relay-agent-vm-image.md, "How old an
+# image gets"). tasks/own_upgrades.yml masks these units, so that nothing starts them, neither a timer nor a package that is
+# installed later. The packages stay: `apt` works as before for whoever calls it, and `systemctl unmask` takes the masks away.
+relay_agent_vm_units_off:
+  - apt-daily.timer
+  - apt-daily.service
+  - apt-daily-upgrade.timer
+  - apt-daily-upgrade.service
+  - unattended-upgrades.service
+
 # ---- operating-system packages that are not manifest tools ----
 # python3-debian: ansible's deb822_repository needs it on the target. apparmor: apparmor_parser, which checks and
 # loads the bwrap profile (the cloud image has it; a bare container does not).

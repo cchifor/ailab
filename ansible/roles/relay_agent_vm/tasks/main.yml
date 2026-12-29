@@ -27,6 +27,12 @@
   ansible.builtin.import_tasks: build_guard.yml
   tags: [always]
 
+# Before the first install, on every tag: an upgrade that begins by itself takes apt's lock from the installs below. The guard above
+# does not keep systemd's timers from starting one.
+- name: Ubuntu's own upgrades are off, in this build and in every clone
+  ansible.builtin.import_tasks: own_upgrades.yml
+  tags: [always]
+
 - name: Base packages, yq, qemu-guest-agent
   ansible.builtin.import_tasks: packages.yml
   tags: [relay_agent_vm_packages]

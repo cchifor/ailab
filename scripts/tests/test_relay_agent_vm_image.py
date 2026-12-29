@@ -276,6 +276,37 @@ class RoleShape(unittest.TestCase):
         for i in guard:
             self.assertIn("always", tasks[i][0]["tags"] + tasks[i][1].get("tags", []))
 
+    def test_ubuntus_own_upgrades_are_over_before_the_first_install(self):
+        """Whoever upgrades holds apt's lock, and the build machine's own timers run. So on every tag, and in this order: no new one can
+        begin, the one that runs is waited for and not stopped, the units are off."""
+        main = yaml.safe_load((ROLE / "tasks/main.yml").read_text(encoding="utf-8"))
+        files = [entry["ansible.builtin.import_tasks"] for entry in main]
+        apt = {name for name, task in all_tasks() if module_of(task)[0] == "ansible.builtin.apt"}
+        own = files.index("own_upgrades.yml")
+        self.assertEqual(main[own]["tags"], ["always"])
+        self.assertLess(own, min(files.index(name) for name in apt if name in files))
+        look, stop, wait, mask = yaml.safe_load((ROLE / "tasks/own_upgrades.yml").read_text(encoding="utf-8"))
+        self.assertEqual(look["ansible.builtin.stat"], {"path": "/run/systemd/system"})
+        e = env()
+        e.tests["search"] = lambda value, pattern: re.search(pattern, value) is not None
+        e.filters["regex_replace"] = lambda value, pattern, text: re.sub(pattern, text, value)
+
+        def each(task):
+            return e.compile_expression(task["loop"].strip()[2:-2].strip())(**role_context())
+        for task, verb, units in ((stop, "stop", ["apt-daily.timer", "apt-daily-upgrade.timer"]),
+                                  (wait, "is-active", ["apt-daily.service", "apt-daily-upgrade.service"])):
+            self.assertEqual(task["ansible.builtin.command"]["argv"], ["systemctl", verb, "{{ item }}"])
+            self.assertEqual(each(task), units)
+            self.assertEqual(task["when"], look["register"] + ".stat.exists")  # a container has no systemd that runs
+        over, stops = e.compile_expression(wait["until"]), e.compile_expression(str(wait["failed_when"]))
+        # What `systemctl is-active` says of a unit of `Type=oneshot` while it works is `activating`. An upgrade that is not over at the
+        # end of the wait stops the build: `failed_when: false` would go on.
+        for said, ends in (("inactive", True), ("failed", True), ("activating", False), ("active", False), ("deactivating", False), ("", False)):
+            self.assertEqual((over(**{wait["register"]: {"stdout": said}}), stops(**{wait["register"]: {"stdout": said}})), (ends, not ends), said)
+        self.assertGreaterEqual(wait["retries"] * wait["delay"], 600)
+        self.assertEqual(mask["ansible.builtin.file"], {"src": "/dev/null", "dest": "/etc/systemd/system/{{ item }}", "state": "link"})
+        self.assertEqual(each(mask), VARS["relay_agent_vm_units_off"])
+
     def test_lf_line_endings(self):
         # A CRLF script or unit would not run on the machine it is copied to.
         for path in role_files(".yml", ".j2", ".py", ".sh"):
@@ -725,7 +756,8 @@ class GuestContractInTheTasks(unittest.TestCase):
                 self.assertNotIn(module, ("ansible.builtin.service", "ansible.builtin.systemd", "ansible.builtin.systemd_service"))
                 argv = args.get("argv") or str(args.get("_raw") or args.get("cmd") or "").split()
                 if argv and argv[0] == "systemctl":
-                    self.assertEqual(argv[1], "enable")
+                    # One file asks about Ubuntu's own upgrades and stops their timers.
+                    self.assertIn(argv[1], ("enable", "is-active", "stop") if name == "own_upgrades.yml" else ("enable",))
                     self.assertNotIn("--now", argv)
 
     def test_nothing_is_formatted_or_mounted(self):
@@ -1004,6 +1036,7 @@ def settings(**over):
     c = {
         "excluded_packages": VARS["relay_agent_vm_excluded_packages"],
         "excluded_units": VARS["relay_agent_vm_excluded_units"],
+        "units_off": VARS["relay_agent_vm_units_off"],
         "excluded_commands": VARS["relay_agent_vm_excluded_commands"],
         "excluded_users": VARS["relay_agent_vm_excluded_users"],
         "excluded_home_paths": VARS["relay_agent_vm_excluded_home_paths"],
@@ -1104,6 +1137,9 @@ class FakeImage:
         self.write("home/relay/.npmrc", "prefix=/home/relay/.npm-global\n")
         self.write("usr/lib/systemd/system/docker.service", "[Unit]\n")
         self.enable("docker.service", "/usr/lib/systemd/system/")
+        for unit in VARS["relay_agent_vm_units_off"]:  # the package's file, and the mask before it
+            self.write("usr/lib/systemd/system/" + unit, "[Unit]\n")
+            self.link("etc/systemd/system/" + unit, "/dev/null")
         self.write("etc/docker/daemon.json", json.dumps({
             "data-root": "/cache/docker", "default-address-pools": [{"base": "10.251.0.0/16", "size": 24}]}))
         # Plan D13, each file as the role's own template renders it.
@@ -1275,6 +1311,28 @@ class ImageCheck(unittest.TestCase):
                     path = self.image.write("%s/%s" % (where, unit), "[Unit]\n")
                     self.fails("no unit " + unit)
                     path.unlink()
+
+    def test_a_unit_of_ubuntus_own_upgrades_that_is_on_fails(self):
+        """The packages and the kernel stay as the image has them until somebody in the VM changes them."""
+        units = VARS["relay_agent_vm_units_off"]
+        self.assertEqual(sorted(units), ["apt-daily-upgrade.service", "apt-daily-upgrade.timer", "apt-daily.service", "apt-daily.timer",
+                                         "unattended-upgrades.service"])
+        for unit in units:
+            with self.subTest(unit=unit):
+                mask, packaged = "etc/systemd/system/" + unit, "usr/lib/systemd/system/" + unit
+                self.image.remove(mask)
+                self.fails("unit %s is off: /%s is no link to /dev/null" % (unit, packaged))
+                self.image.link(mask, "/" + packaged)
+                self.fails("unit %s is off: /%s is no link to /dev/null" % (unit, mask))
+                self.image.remove(mask)
+                self.image.remove(packaged)
+                self.fails("unit %s is off: nothing masks it" % unit)
+                self.image.link(mask, "/dev/null")
+                self.assertEqual(self.image.run()[1], [])
+                # systemd takes the first file of a name, and this directory comes before the mask's.
+                self.image.write("etc/systemd/system.control/" + unit, "[Unit]\n")
+                self.fails("unit %s is off: /etc/systemd/system.control/%s is no link to /dev/null" % (unit, unit))
+                self.image.remove("etc/systemd/system.control/" + unit)
 
     def test_an_excluded_command_fails(self):
         for command in VARS["relay_agent_vm_excluded_commands"]:

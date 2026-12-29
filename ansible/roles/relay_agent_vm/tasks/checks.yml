@@ -58,6 +58,7 @@
     relay_agent_vm_image_check_settings:
       excluded_packages: "{{ relay_agent_vm_excluded_packages }}"
       excluded_units: "{{ relay_agent_vm_excluded_units }}"
+      units_off: "{{ relay_agent_vm_units_off }}"
       excluded_commands: "{{ relay_agent_vm_excluded_commands }}"
       excluded_users: "{{ relay_agent_vm_excluded_users }}"
       excluded_home_paths: "{{ relay_agent_vm_excluded_home_paths }}"

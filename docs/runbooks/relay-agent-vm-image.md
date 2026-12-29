@@ -45,6 +45,7 @@ the role's files ([What is fixed, and how it moves](#what-is-fixed-and-how-it-mo
 | `/opt/relay/etc/hub-ca.pem`, the certificates the guest trusts for the hub and the Router | `hub.ca_file` of `kubernetes/infra/relay-agent-identity/site.yaml` | `guest_units.yml` |
 | `fd` and `rg`, which Pi needs and may not download (`PI_OFFLINE=1`) | Ubuntu's `fd-find`; the manifest | `packages.yml`, `harness.yml` |
 | `/etc/netplan/60-relay-agent-vm.yaml`: DHCP for IPv4 on `en*`, no address | the role (cloud-init is purged) | `network.yml` |
+| Ubuntu's own upgrades masked: `apt-daily` and `apt-daily-upgrade`, timer and service of each, and `unattended-upgrades.service`. See [How old an image gets](#how-old-an-image-gets) | the role | `own_upgrades.yml` |
 | The guest side of the parity probe: `relay-agent-vm-probe.path` (enabled), its service, the runner, the directories' tmpfiles rule. See [The parity probe in the guest](#the-parity-probe-in-the-guest) | the role | `probe.yml` |
 | `tools-parity` and `relay-agent-vm-image-check` | `scripts/tools-parity.py`, the role | `checks.yml` |
 
@@ -153,6 +154,36 @@ things can go wrong then that no file check of a single unit shows, and the role
 three, the directories, that `systemd-networkd` is still part of the boot, and with a real relay release
 the chain from a delivered enrolment to `relay-turn-driver.service`.
 
+## How old an image gets
+
+**An agent VM is replaced and not upgraded.** Ubuntu's two daily timers would change packages and the kernel under an agent's work,
+and restart the services that use a changed library. In a clone whose image is from an earlier day both are overdue at the first start.
+The role masks them in the image, and the image check fails a build in which one of them is on. Who works in a VM still installs
+with `apt` as before. So security updates reach an agent VM with a new image, and only with one: a build takes what Ubuntu's archive
+and the three added repositories hold on its day.
+
+- **How old one may get: 30 days from its build.** Proposed and not decided ([Proposed values](#proposed-values-not-decisions)).
+- **Who sees it: nobody is told yet.** The day is in the record, `finished_at` in the key `build_result` of ConfigMap
+  `relay-agent-vm-image`. No alert and no check reads it.
+- **What builds a new one**: a pull request that pins another relay release, and a host release that contains it
+  (`docs/runbooks/relay-agent-jobs.md`, "The image build"). An old image alone leads to none, because the automation compares the relay
+  releases and not the days. Before a build the clones of the old template go: Proxmox does not replace a template that has some.
+
+What else a clone does by itself stays as Ubuntu has it. Read from the packages of the pinned cloud image; the packages of the
+three added repositories were not read for this:
+
+| Unit | What it does | In an agent VM |
+| --- | --- | --- |
+| `snapd`, its socket and `snapd.seeded` | refreshes the snaps that are installed, and there are none | on: somebody who installs a snap gets its refreshes too |
+| `motd-news.timer` | twice a day one request to `motd.ubuntu.com`, for the text of a login | on: changes nothing |
+| `fwupd-refresh.timer` | fetches the list of firmware, and installs none | on: changes nothing |
+| `update-notifier-motd.timer`, `update-notifier-download.timer`, `apt-news`, `esm-cache` | ask for a newer Ubuntu release and for news about packages | on: change no package |
+| `man-db.timer`, `logrotate.timer`, `dpkg-db-backup.timer` | the index of the manuals, the logs, a copy of dpkg's lists, each once a day | on: a little disk work, `man-db` at idle priority |
+| `systemd-tmpfiles-clean.timer` | 15 minutes after the boot and once a day: removes from `/tmp` what is older than 30 days | on: a file there does not stay for ever |
+| `fstrim.timer` | once a week: gives freed blocks back to the storage | on, and wanted: the storage pool is thin |
+| `e2scrub_all.timer`, `xfs_scrub_all.timer`, `mdcheck_start.timer` | check volumes of LVM, XFS and RAID | on or waiting: a clone has none of the three |
+| `needrestart`, no timer: `apt` calls it after each install | restarts the services that use a library which the install has changed, but not Docker, D-Bus and the network | on: **an install by hand can restart a relay unit, and with it a turn that runs** |
+
 ## The cache disk is optional, and off
 
 `relay_agent_vm_cache_disk` is `false` by default, and the first version is built that way: the
@@ -241,6 +272,7 @@ Each is a default in `defaults/main.yml`. None has been agreed with the plan own
 
 | Value | Proposed | Why it needs a decision |
 | --- | --- | --- |
+| How old an image may get | 30 days | Security updates reach an agent VM with a new image only ([How old an image gets](#how-old-an-image-gets)). |
 | uid and gid of `relay` | 2000 | Files on a workspace volume outlive the instance. Once a volume exists the numbers cannot change. |
 | `relay` in the `docker` group | yes | Compose parity needs the socket. It is root in the guest, which the contract already assumes. |
 | `relay` has no sudo rule | none | The contract says guest code is root; whether the harness also gets `sudo` is not stated anywhere. |
@@ -491,8 +523,8 @@ No act here touches Proxmox, OpenBao, Gitea's settings or the cluster.
   package name and the file; no device is made in a container. A zram device of half of `MemTotal`
   and no disk swap in a guest is S22. The package with `zram.ko` was read from Ubuntu's archive and the pinned
   image's package list; that it installs on the build machine is the first real build. **A second kernel** is not
-  expected: the build seed upgrades nothing. If Ubuntu's own `unattended-upgrades` brought one during the build, the
-  image check would stop the build, because it asks every installed kernel for the modules. Tag again then.
+  expected: the build seed upgrades nothing, and the role stops Ubuntu's own upgrades before its first install. If one brought a
+  kernel before that, the image check would stop the build, because it asks every installed kernel for the modules. Tag again then.
 - **Installing `systemd-zram-generator` on the build machine.** The role starts nothing, but whether
   the package's own scripts turn a zram device on in the build machine was not seen. It would not be
   in the image either way.

@@ -8,9 +8,10 @@
 #
 # What it shows: the role applies to a bare Ubuntu 24.04; a second run changes nothing; a run after one that ended in the
 # middle of an install finishes it and leaves none of its downloads; the excluded packages and units are gone even though the
-# machine started with an SSH server and cloud-init, and so is what a first boot of cloud-init made (first-boot.sh); the
-# image check and the manifest check both report "0 failed"; the image
-# check fails when a key or an excluded package is put back, and the role when the launcher would start another fd.
+# machine started with an SSH server and cloud-init, and so is what a first boot of cloud-init made (first-boot.sh); Ubuntu's own
+# upgrades are off, also after their packages were installed once more; the image check and the manifest check both report "0 failed";
+# the image check fails when a key, an excluded package or one of those upgrades is put back, and the role when the launcher would
+# start another fd.
 # Plan D13, each item asserted below: zram configured at half of memory and no disk swap; no cache disk by
 # default, so no mount unit and nothing Docker waits for, and with relay_agent_vm_cache_disk the mount unit by
 # label, enabled, with Docker requiring it; no OpenBao client and no `cred` helper; cloud-init purged, its leftovers gone and its two off switches in place.
@@ -51,11 +52,13 @@ pkg_state() { dpkg-query -W -f='${db:Status-Status}' "$1" 2> /dev/null || echo n
 # ---- a build machine in miniature: Ubuntu 24.04 with an SSH server, its host keys and cloud-init, as the cloud
 # ---- image has, and what cloud-init leaves on a machine it has configured ----
 apt-get update -q > /dev/null && apt-get install -y -q --no-install-recommends \
-  ca-certificates python3 python3-yaml systemd systemd-sysv dbus openssh-server cloud-init > /tmp/seed.log 2>&1 || { echo "seed install failed"; tail -20 /tmp/seed.log; exit 1; }
+  ca-certificates python3 python3-yaml systemd systemd-sysv dbus openssh-server cloud-init unattended-upgrades > /tmp/seed.log 2>&1 || { echo "seed install failed"; tail -20 /tmp/seed.log; exit 1; }
 ssh-keygen -A > /dev/null 2>&1
 eq "precondition: the machine starts with an SSH server" installed "$(pkg_state openssh-server)"
 [ -n "$(ls /etc/ssh/ssh_host_* 2> /dev/null)" ] && ok "precondition: SSH host keys are there" || bad "no SSH host keys to remove"
 eq "precondition: the machine starts with cloud-init" installed "$(pkg_state cloud-init)"
+eq "precondition: the machine starts with Ubuntu's own upgrades on" "enabled enabled enabled" \
+  "$(systemctl is-enabled apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service 2>&1 | paste -sd' ')"
 # cloud-init's own first boot, with the build VM's user-data. Nobody gave it a key, and it makes the files for one all the same.
 bash /t/first-boot.sh || { echo "cloud-init's first boot could not be made"; tail -20 /tmp/first-boot.log; exit 1; }
 keyfiles() { stat -c '%n %s' /root/.ssh/authorized_keys /home/ubuntu/.ssh/authorized_keys 2> /dev/null | paste -sd' '; }
@@ -176,6 +179,13 @@ done
 for c in sshd ttyd caddy cloudflared cloud-init cloud-id bao openbao vault cred; do
   command -v "$c" > /dev/null 2>&1 && bad "excluded command $c is on PATH" || ok "no command $c"
 done
+# Ubuntu's own upgrades: systemd's own answer for each unit, and the same one after their packages were installed once more.
+OFF=$(role_list relay_agent_vm_units_off)
+off() { systemctl is-enabled $OFF 2>&1 | sort -u | paste -sd' '; }
+eq "every unit of Ubuntu's own upgrades is masked" "5 masked" "$(wc -w <<< "$OFF") $(off)"
+apt-get install -y -q --reinstall --no-install-recommends apt unattended-upgrades > /tmp/upgrades.log 2>&1
+eq "their packages can still be installed" 0 $?
+eq "and that leaves the masks" masked "$(off)"
 
 # ---- plan D13 ----
 # cloud-init: purged (above), what it generated is gone, and the two switches that keep it off if it comes back.
@@ -369,6 +379,12 @@ cp -p /usr/lib/systemd/system/relay-bootstrap.service /tmp/bootstrap.keep
 sed -i 's|^\[Service\]$|&\nExecStartPre=+/usr/bin/install -d /run/relay/nowhere\nReadWritePaths=/run/relay/nowhere|' /usr/lib/systemd/system/relay-bootstrap.service
 check_fails "a sandbox path that nothing makes" "relay-bootstrap.service: the paths of its sandbox are there before it starts: nothing makes /run/relay/nowhere"
 cat /tmp/bootstrap.keep > /usr/lib/systemd/system/relay-bootstrap.service
+# Ubuntu's own upgrades on again, one unit at a time.
+for u in $OFF; do
+  rm -f "/etc/systemd/system/$u"
+  check_fails "$u on again" "unit $u is off: /usr/lib/systemd/system/$u is no link to /dev/null"
+  ln -s /dev/null "/etc/systemd/system/$u"
+done
 # Units in an ordering cycle: the role itself refuses the image.
 mkdir -p /etc/systemd/system/relay-bootstrap.path.d
 printf '[Unit]\nBefore=sysinit.target\n' > /etc/systemd/system/relay-bootstrap.path.d/cycle.conf
