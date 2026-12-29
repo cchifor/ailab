@@ -389,6 +389,28 @@ cloud-init's network file. Without `RELAY_GUEST_RELEASE` it makes a release up, 
 the real tool. With `PLAYWRIGHT_VERSION` it also compares the library list with that Playwright
 release.
 
+### The build in a virtual machine
+
+A container has no kernel of its own, no cloud-init that ran, and no Job on the other side. So before a release tag that asks
+for an image build, the whole build runs once in a virtual machine that is thrown away:
+`.gitea/workflows/relay-agent-vm-build-trial.yaml`, started by hand on the commit that is to be tested. It publishes nothing and
+gets no secret. QEMU runs in a container that gets `/dev/kvm` and nothing else of the runner. The job takes a runner with the
+label `vm-boot`; one without that device, or with less than 9 GiB of memory available, ends the job at once, red.
+
+| Real | Not in it |
+| --- | --- |
+| The pinned cloud image with its kernel, and cloud-init with the build VM's own user-data | The mirror: this repository comes from a git server in the container, by one line more in the build's environment |
+| The build program and the role of the commit, to the sealed image and the power-off | Proxmox: the API, the seal in the VM's description, the drives taken off, the template, a clone |
+| The image-build Job's own code: it reads the verdict through the guest agent, acknowledges it and waits for the seal | The host: its outer filter, its disk limits, its own download of the release |
+| The pinned relay release, its signature verified, as the disk `scsi3` | The size: 6 GiB of memory instead of 8 |
+
+Then the sealed disk starts once more, as a clone does: without cloud-init and with an empty workspace disk. It must bring up the
+guest agent, an address from DHCP, swap on zram at half of the memory, `docker.service` and no failed unit, and it must have no
+user `ubuntu`, no SSH host key and a machine id of its own.
+
+A red run shows the lines of the failed checks and the end of the build's logs. What the build stops at there is repaired
+and tried again without a release of the hosts.
+
 ### CI
 
 `.gitea/workflows/relay-agent-vm-image.yaml` runs the lint and the container converge. **It starts by hand only**
