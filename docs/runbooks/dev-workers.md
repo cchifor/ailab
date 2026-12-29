@@ -493,9 +493,14 @@ registration from VLAN 3 before anything else moves. Before it: "Before the firs
    `192.168.3.1`, and nothing on `192.168.0`. There is no netplan to edit: cloud-init writes it from this at the first
    boot. *Undo:* `qm set 6118 --ipconfig0 ip=192.168.0.56/23,gw=192.168.0.1 --name cloud-ci-18`, then
    `qm cloudinit update 6118`.
-3. **The saved plan, still stopped.** From the state's checkout, at a cloudlab `main` with cloud-ci-18's list PR
-   merged: one PR that adds `"cloud-ci-18"` to `lab_vlan_guests` (`kubernetes/infra/ci-runners/lab-vlan.tf`) and
-   drops its entry's `started = false`, merged after step 2. Then `just ci-runners-plan cloud-ci-18`. Read it as step 6 of "Per guest": `Plan: 0 to
+3. **The saved plan, still stopped.** From the state's checkout, at a cloudlab `main` where cloud-ci-18's list PR
+   (cloudlab #78) was merged after step 2. That PR adds `"cloud-ci-18"` to `lab_vlan_guests`
+   (`kubernetes/infra/ci-runners/lab-vlan.tf`), and puts `lab_only = true` in place of `started = false` on its entry.
+   `lab_only` means the runner may boot only while it is in `lab_vlan_guests`. The module's `started` and `on_boot` are
+   `started && (!lab_only || listed)` (`main.tf`). So a plan with the list empty or left out keeps cloud-ci-18 down: it
+   never boots on `Home`, where its `ipconfig0` (step 2) would be wrong. And `started = false` still stops it, listed or
+   not, which is its quarantine and step 7's first apply.
+   Then `just ci-runners-plan cloud-ci-18`. Read it as step 6 of "Per guest": `Plan: 0 to
    add, 1 to change, 0 to destroy.`, `proxmox_virtual_environment_vm.runner["cloud-ci-18"]` updated in-place, and
    inside it only `network_device` `vlan_id = 0 -> 3`, `started = false -> true` and `on_boot = false -> true`; no
    `terraform_data` line, nothing else. Any other line: do not apply. *Undo:* delete
@@ -531,14 +536,27 @@ registration from VLAN 3 before anything else moves. Before it: "Before the firs
    inventory entry (prepared at `192.168.3.56`) and adds `192.168.3.56` to the `ci-runner-cloud` Endpoints; then
    `just cloud-runners -l cloud-ci-18`. Passed when it is `online` in Gitea, its first job ends green, and
    `getent hosts git.chifor.me` → `192.168.0.51` from `/etc/hosts` (`lan_direct_dns`).
-7. **Undo** (a failed check). It has no `Home` life to go back to, so the way back is to stop it again: `started =
-   false` on its entry, in the state copy's checkout and on cloudlab `main` by PR straight after (as in step 12), then
-   `just ci-runners-plan cloud-ci-18` (only `started = true -> false` and `on_boot = true -> false`) and `just
-   ci-runners-apply cloud-ci-18`. bpg asks PVE for a shutdown; before step 6 there is no guest agent to take it, so
-   expect the stop when the module's 900 s shutdown timeout runs out. To return it to the `Home` addressing as well:
-   its name out of `lab_vlan_guests` in the tree (its entry keeps `ip = "192.168.0.56"`), step 2's undo, and with it
-   stopped the plan and apply again (`vlan_id = 3 -> 0`). `.56` stays reserved for it on `Home`
-   until then.
+7. **Undo** (a failed check). It has no `Home` life to go back to, so the way back is two applies: first stop it,
+   then untag it.
+   1. **Stop first, still tagged on `Lab`.** Put `started = false` on its entry (it keeps `lab_only = true`) in the
+      state copy's checkout, and land the same change on cloudlab `main` by PR straight after (as in step 12). Then run
+      `just ci-runners-plan cloud-ci-18`. The plan must show only `started = true -> false` and
+      `on_boot = true -> false`, with no `vlan_id` line. Apply it with `just ci-runners-apply cloud-ci-18`.
+   2. bpg asks PVE for a shutdown. Before step 6 there is no guest agent to take it, so expect the stop when the module's
+      900 s shutdown timeout runs out. `qm status 6118` must say `stopped` before you go on. Never untag a running
+      cloud-ci-18: a single apply that untags and stops leaves it untagged on `Home` with its `Lab` address for up to
+      those 900 s.
+   3. **Then, to return it to the `Home` addressing as well, a second apply.** Take its name out of `lab_vlan_guests`
+      in the state copy's checkout, and land the same change on cloudlab `main` by PR straight after (as in 7.1). Its
+      entry keeps `ip = "192.168.0.56"`, `started = false` and `lab_only = true`, so it stays down. Do step 2's undo,
+      then plan and apply again. That plan must show only `vlan_id = 3 -> 0`. Afterwards `qm config 6118` must show
+      `net0` with no `tag=`. `.56` stays reserved for it on `Home` until then.
+   4. **Booting it on `Home` ever again** comes only after 7.3, in this order:
+      1. 7.3 is applied: its name is out of `lab_vlan_guests`, and `net0` has no tag.
+      2. Step 2's undo is done, and `qm cloudinit dump 6118 network` shows `192.168.0.56/23` via `192.168.0.1`.
+      3. Then one PR drops both `lab_only = true` and `started = false` from its entry.
+      Never drop `lab_only` and `started = false` while either the tag or the `ipconfig0` is still the `Lab` one: the
+      next plan would start it with one side on `Lab` and the other on `Home`.
 
 ## Pre-flight gate (clear BEFORE `tofu apply`)
 
