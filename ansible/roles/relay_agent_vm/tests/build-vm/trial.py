@@ -42,7 +42,7 @@ REPO = HERE / "repo"
 GIT_HOST, GIT_PORT, URL = "10.0.2.2", 9418, "https://mirror.example.invalid/ailab.git"
 CORES, MEMORY_MIB = 4, 6144
 BUILD_SECONDS, CLONE_SECONDS = 2400, 300
-MAC = "bc:24:11:00:00:01"
+MAC, CLONE_MAC = "bc:24:11:00:00:01", "bc:24:11:00:00:02"  # a clone gets a card with an address of its own
 LOGS = "/var/log/relay-agent-vm-build/"
 CHECK_SETTINGS = "/usr/local/lib/relay-agent-vm/image-check.json"  # the role's lists, as the image has them
 SYSTEMCTL = ("/usr/bin/systemctl", "--no-pager")
@@ -224,7 +224,7 @@ def command(name, root, extra):
             "-display", "none", "-monitor", "none", "-serial", f"file:{HERE / name}.console.log", "-no-reboot",
             "-chardev", f"socket,path={HERE / name}.qga,server=on,wait=off,id=qga0", "-device", "virtio-serial,id=qga0",
             "-device", "virtserialport,chardev=qga0,name=org.qemu.guest_agent.0", "-device", "virtio-balloon-pci",
-            "-netdev", "user,id=net0,ipv6=off", "-device", f"virtio-net-pci,netdev=net0,mac={MAC},romfile=",
+            "-netdev", "user,id=net0,ipv6=off", "-device", f"virtio-net-pci,netdev=net0,mac={extra.get('mac', MAC)},romfile=",
             *disk(0, root, "qcow2")]
     for number, path, form in extra.get("disks", ()):
         argv += disk(number, path, form)
@@ -389,11 +389,11 @@ def build(job, settings, commit, disks, drive, root):
 
 
 def clone(job, root, built_as):
-    """The sealed disk as a clone starts: a boot without cloud-init, which nothing but this has shown."""
+    """The sealed disk as a clone starts: a boot without cloud-init and with another network card, which nothing but this has shown."""
     workspace = HERE / "workspace.qcow2"
     run("qemu-img", "create", "-q", "-f", "qcow2", workspace, "2G")
     agent, failed = Agent(HERE / "clone.qga"), []
-    machine = Machine(job, "clone", command("clone", root, {"disks": [(1, workspace, "qcow2")]}), agent)
+    machine = Machine(job, "clone", command("clone", root, {"disks": [(1, workspace, "qcow2")], "mac": CLONE_MAC}), agent)
 
     def holds(what, right, found):
         say(f"{'PASS' if right else 'FAIL'}: {what}: {found or 'nothing'}")

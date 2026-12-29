@@ -10,7 +10,8 @@ No QEMU, no Docker and no image here. Pinned:
   * a failure of any kind says in one start all that there is to know;
   * the build gets the commit from the job's shallow checkout, with real git;
   * the machine has its disks where the build program looks for them;
-  * each thing that is asked of the second start can fail.
+  * each thing that is asked of the second start can fail, and that machine has a network card of its own;
+  * what a killed run left is removed by the next one.
 
     python3 -m unittest scripts.tests.test_relay_agent_vm_build_vm -v
 """
@@ -21,6 +22,7 @@ import io
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -313,6 +315,15 @@ class Clone(Over):
         self.assertNotIn("FAIL", said)
         self.assertEqual(-9, self.process.code, "no machine is left")
 
+    def test_a_clone_has_a_network_card_of_its_own(self):
+        """An image that is bound to the build machine's card has a network with that card, and none as a clone."""
+        with mock.patch.object(trial, "command", side_effect=trial.command) as asked:
+            self.start()
+        cards = [re.findall(r"\bmac=([0-9a-f:]{17})\b", " ".join(map(str, trial.command(*args))))
+                 for args in (("build", "root", {}), *(call.args for call in asked.call_args_list))]
+        self.assertEqual([[trial.MAC], [trial.CLONE_MAC]], cards)
+        self.assertNotEqual(trial.MAC, trial.CLONE_MAC)
+
     def test_an_address_may_come_after_the_boot_has_ended(self):
         """The network file says `optional`, so the boot does not wait for it."""
         asks, self.guest.asked = "/usr/sbin/ip -4 -o address show scope global dynamic", []
@@ -447,10 +458,50 @@ class Started(unittest.TestCase):
         self.assertRegex(dockerfile, r"(?m)^FROM \S+@sha256:[0-9a-f]{64}$")
         self.assertIn('ENTRYPOINT ["timeout", "--kill-after=30", "3000",', dockerfile)
 
-    def test_nobody_has_to_clean_up_after_a_cancelled_job(self):
+    def test_a_cancelled_job_leaves_nothing_that_runs(self):
         self.assertRegex(self.code, r"while kill -0 .*\n +docker exec \"\$name\" touch /trial/alive [^\n]*\n +sleep 5\n")
         self.assertEqual("/trial/alive", trial.ALIVE.as_posix())
         self.assertLess(5 * 6, trial.UNWATCHED_SECONDS)
+
+    DOCKER = """#!/bin/sh
+for last; do :; done
+case "$1" in
+  build) : >"$LEFT/image $4" ;;
+  create) [ ! -e "$LEFT/container $last" ] || exit 1; : >"$LEFT/container $last" ;;
+  cp) [ -z "${HANG:-}" ] || { : >"$TMPDIR/copying"; sleep 60; } ;;
+  start) rm "$LEFT/container $last"; echo started ;;
+  rm) rm -f "$LEFT/container $last" ;;
+  rmi) rm -f "$LEFT/image $last" ;;
+esac
+"""
+
+    @unittest.skipUnless(os.name == "posix", "needs a shell")
+    def test_what_a_killed_run_left_goes_with_the_next_one(self):
+        """The script itself, in a repository of one commit. `docker` is a stand-in that keeps what was made. The first run is killed while it
+        copies into a container that has not started: its own clean-up does not run then, and `--rm` removes no such container."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, left, script = Path(tmp) / "repo", Path(tmp) / "left", Path(tmp) / "repo" / SCRIPT.relative_to(ROOT)
+            for directory in (script.parent, left, Path(tmp) / "bin", Path(tmp) / "tmp"):
+                directory.mkdir(parents=True)
+            script.write_text(self.text.replace("-c /dev/kvm", "-c /dev/null"), encoding="utf-8")
+            (Path(tmp) / "rootfs.tar").write_text("a release", encoding="utf-8")
+            (Path(tmp) / "bin/docker").write_text(self.DOCKER, encoding="utf-8")
+            (Path(tmp) / "bin/docker").chmod(0o755)
+            for argv in (("init", "-q"), ("add", "-A"), ("-c", "user.name=x", "-c", "user.email=x@example.invalid", "commit", "-q", "-m", "x")):
+                subprocess.run(["git", "-C", str(repo), *argv], check=True, timeout=60)
+            env = {**os.environ, "PATH": f"{tmp}/bin:{os.environ['PATH']}", "LEFT": str(left), "TMPDIR": f"{tmp}/tmp",
+                   "RELAY_GUEST_ROOTFS": f"{tmp}/rootfs.tar"}
+            first = subprocess.Popen(["bash", str(script)], env={**env, "HANG": "1"}, start_new_session=True)
+            for _ in range(300):
+                if (Path(tmp) / "tmp/copying").exists():
+                    break
+                time.sleep(0.1)
+            os.killpg(first.pid, signal.SIGKILL)
+            first.wait(30)
+            self.assertEqual(["container", "image"], sorted(path.name.split()[0] for path in left.iterdir()))
+            done = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual((0, "started\n", ""), (done.returncode, done.stdout, done.stderr))
+            self.assertEqual([], list(left.iterdir()))
 
     @unittest.skipIf(os.name != "posix" or os.path.exists("/dev/kvm"), "needs a machine without /dev/kvm")
     def test_without_the_device_it_is_red_and_says_so(self):

@@ -428,7 +428,8 @@ A container has no kernel of its own, no cloud-init that ran, and no Job on the 
 for an image build, the whole build runs once in a virtual machine that is thrown away:
 `.gitea/workflows/relay-agent-vm-build-trial.yaml`, started by hand on the commit that is to be tested. It publishes nothing and
 gets no secret. QEMU runs in a container that gets `/dev/kvm` and nothing else of the runner. The job takes a runner with the
-label `vm-boot`; one without that device, or with less than 9 GiB of memory available, ends the job at once, red.
+label `vm-boot`; one without that device, or with less than 9 GiB of memory available, ends the job at once, red. While no runner has
+the label the job waits, and nothing is red.
 
 | Real | Not in it |
 | --- | --- |
@@ -437,9 +438,9 @@ label `vm-boot`; one without that device, or with less than 9 GiB of memory avai
 | The image-build Job's own code: it reads the verdict through the guest agent, acknowledges it and waits for the seal | The host: its outer filter, its disk limits, its own download of the release |
 | The pinned relay release, its signature verified, as the disk `scsi3` | The size: 6 GiB of memory instead of 8 |
 
-Then the sealed disk starts once more, as a clone does: without cloud-init and with an empty workspace disk. It must bring up the
-guest agent, an address from DHCP, swap on zram at half of the memory, `docker.service` and no failed unit, and it must have no
-user `ubuntu`, no SSH host key and a machine id of its own.
+Then the sealed disk starts once more, as a clone does: without cloud-init, with another network card and with an empty
+workspace disk. It must bring up the guest agent, an address from DHCP, swap on zram at half of the memory, `docker.service` and no
+failed unit, and it must have no user `ubuntu`, no SSH host key and a machine id of its own.
 
 A red run shows the lines of the failed checks and the end of the build's logs. What the build stops at there is repaired
 and tried again without a release of the hosts.

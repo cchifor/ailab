@@ -10,16 +10,17 @@
 #   * Proxmox: its API, the start of the VM, the seal in the VM's description, the drives taken off, the template, a clone;
 #   * the host: its outer packet filter, its limits for a disk, its own download of the relay release;
 #   * the mirror: the build gets this repository from a git server in the container, by one line in its environment that the
-#     real build does not have, because a commit under test is not on the mirror yet;
+#     real build does not have, because a commit under test may not be on the mirror yet;
 #   * the size: the machine has 6 GiB of memory, the build VM 8.
 #
 # NOTHING LEAVES IT: no image, no artifact, no ConfigMap. NO SECRET GOES IN, and the registry gives the release without one.
 # QEMU runs in a container that gets /dev/kvm and nothing else of the runner (ansible/roles/relay_agent_vm/tests/test-build-vm.sh).
 # The label `vm-boot` is for a runner that has the device and the memory. The first step asks for both, and without one of them
-# the job ends at once, red: nothing was tested then.
+# the job ends at once, red: nothing was tested then. While no runner has the label the job is not red: it waits.
 #
-# FAIL CLOSED: one job, no `if:`, no `continue-on-error`, no `|| true`, and a timeout. A cancelled job leaves no container: it
-# ends itself a minute after the job stopped asking for it.
+# FAIL CLOSED: one job, no `if:`, no `continue-on-error`, no `|| true`, and a timeout. A job that was cancelled or killed leaves
+# nothing that runs: the container ends itself a minute after nobody asks for it. What a killed one can leave is a container that was
+# not started yet, its image and two temporary directories. The next run removes the first two, and the runner's own cleanup all of it.
 name: relay-agent-vm-build-trial
 
 on:
