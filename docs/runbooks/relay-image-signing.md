@@ -170,11 +170,13 @@ The script needs this, and stops at the first that is missing:
 - a way to `registry.chifor.me` and to OpenBao, and to `ghcr.io` and Docker Hub, where the two pinned images come from
   that the signer image is built of.
 
-After a play that widened the registry's list, repeating the newest signed release (`sign v0.29.0 --execute`) is a cheap
-check: it mints a token and revokes it, finds each image `already-signed` and ends with `ok: true`. It is the live
-command and has no mode that only verifies: an image whose first check fails is signed again and pushed. Where all
-is signed it never logs in as `relay-signer`, so it proves no push, neither into the old repositories nor into the new
-ones. A second plain `just registry`, once zot serves again, logs every scoped user in; it restarts nothing.
+After a play that widened the registry's list, repeating the newest signed release is a cheap check. When this was
+written that was v0.30.0 (`sign v0.30.0 --execute`): the run mints a token and revokes it, finds all five of its line
+`already-signed`, `relay/vm-guest` among them, and ends with `ok: true`. An older line does not read every repository:
+v0.29 signs four and has no `relay/vm-guest`. It is the live command and has no mode that only verifies: an image whose
+first check fails is signed again and pushed. Where all is signed it never logs in as `relay-signer`, so it proves no
+push, neither into the old repositories nor into the new ones. A second plain `just registry`, once zot serves again,
+logs every scoped user in; it restarts nothing.
 
 Each run of the script, also a second one after a failure, reads the job logs of the release run, and Gitea keeps those
 for 14 days. After that it refuses, before it mints anything.

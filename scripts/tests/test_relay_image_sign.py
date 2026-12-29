@@ -840,6 +840,11 @@ class PlanV031Test(LinePlanTest):
         for digests in ({}, *without, DIGESTS30, DIGESTS18, more, swapped, dict(reversed(DIGESTS31.items()))):
             self.refused("in that order", digests=digests)
 
+    def test_a_made_up_release_that_names_no_image_names_none(self):
+        # With v0.17's three in the place of {}, the case above would be refused in the same words.
+        forge = FakeForge(self.TAG_, {})
+        self.assertEqual((forge.digests, json.loads(forge.asset)["signedImages"]), ({}, []))
+
     def test_each_of_the_three_needs_its_own_line_in_the_run_and_its_digest_in_the_registry(self):
         self.each_needs_its_own_line_and_digest([AGENT, INSTALLER, GUEST])
 
