@@ -269,7 +269,9 @@ spec:
       # The nightly dumps of specpulse.ai's Keycloak database (specpulse-hosted/identity-dump). The two
       # schedules above leave that namespace out, for the reasons there, and that stays. This one takes, by its label,
       # the pod that holds the dumps' volume, and with it the claim and the volume. Since 2026-12-25 also those of the
-      # workspace's data server (specpulse-hosted/data/pg-dump-cronjob.yaml). The list of kinds keeps everything
+      # workspace's data server (specpulse-hosted/data/pg-dump-cronjob.yaml), and since 2026-12-28 the encrypted copies
+      # of the registry (specpulse-hosted/registry-copy/cronjob.yaml): ciphertext only, on a claim of their own. The
+      # registry's claim `control` stays out, by its label ailab.io/velero-skip. The list of kinds keeps everything
       # else of the namespace out, whatever its labels: no Secret, not the database's volumes, not the application's.
       # Before the daily (02:00): one backup runs at a time, and the off-site copy starts at 04:00. The 7 days are the
       # daily's; the weekly's 30 are not for realm keys, encrypted or not. VeleroBackupStale leaves this schedule out
@@ -287,6 +289,7 @@ spec:
           orLabelSelectors: # one of them is enough. Velero refuses a labelSelector beside this list
             - matchLabels: { app.kubernetes.io/name: sp-identity-pg-dumps-holder }
             - matchLabels: { app.kubernetes.io/name: sp-data-pg-dumps-holder }
+            - matchLabels: { app.kubernetes.io/name: sp-registry-copies-holder }
     resources:
       # ephemeral-storage request (2026-09-27): all 13 lingering velero-594c8b58fd-* pods were evicted
       # from talos-cp1 under DiskPressure (09-09 "Container velero was using 361712Ki, request is 0";

@@ -211,6 +211,19 @@ for host in reviewer-1 reviewer-2; do
   expect "$calls" "bao write auth/approle/role/$host token_policies=$host token_period=72h token_explicit_max_ttl=720h secret_id_ttl=0 secret_id_num_uses=0"
 done
 forbid "$(grep -F 'auth/approle/role/reviewer-' <<<"$calls")" " token_max_ttl="   # reviewers: explicit cap only
+# The operator VM (owner decision 2026-12-28): ONE grant, read on its own admin document, which holds
+# exactly the fields it renders. Nothing under af/estate/* (a grant is per path: estate/proxmox also
+# holds root_password), nothing under af/dev-workers (no slot document, no codex projection), no list
+# or metadata. The policy must be exactly this one line. The reviewers' AppRole shape, cap included.
+pol="$(cat "$WORK/state/policy-dev-operator")"
+[ "$pol" = 'path "af/data/operator-hosts/dev-operator" { capabilities = ["read"] }' ] ||
+  { echo "dev-operator policy is not exactly its one grant:" >&2; echo "$pol" >&2; exit 1; }
+forbid "$pol" "estate"
+expect "$calls" "bao write auth/approle/role/dev-operator token_policies=dev-operator token_period=72h token_explicit_max_ttl=720h secret_id_ttl=0 secret_id_num_uses=0"
+[ "$(count "$calls" 'bao write auth/approle/role/dev-operator ')" = 2 ] || { echo "dev-operator role not written on both runs" >&2; exit 1; }
+forbid "$(cat "$WORK/state/policy-k8stoken-sync")" "dev-operator"   # no sync writes into the operator's paths
+forbid "$calls" "bao kv put -cas=0 -mount=af operator-hosts/"         # the Job never seeds the admin document
+forbid "$calls" "bao kv patch -mount=af operator-hosts/"
 forbid "$calls" "bao write auth/approle/role/dev-worker-1 token_policies=dev-worker-1 token_period=72h token_explicit_max_ttl"
 expect "$out1" "moved fields stripped from dev-workers/dev-worker-3: strive_test_user strive_test_password"
 expect "$out2" "moved fields stripped from dev-workers/dev-worker-3: strive_test_user strive_test_password"

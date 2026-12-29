@@ -448,7 +448,9 @@ class DataServer(unittest.TestCase):
 
     def test_the_offline_backup_s_watch_allows_what_its_preflight_allows(self):
         text = (base.REPO / "scripts/specpulse_backup/cli.py").read_text(encoding="utf-8")
-        self.assertIn("if lib.is_idle_dump_pod(p) or lib.is_data_server_pod(p))}", text)
+        allowed = re.search(r"allowed = \{.*?\}  # as the preflight saw them", text, re.S).group(0)
+        for judge in ("is_idle_dump_pod", "is_data_server_pod", "is_registry_copy_pod"):
+            self.assertIn(f"lib.{judge}(p)", allowed)
 
 
 class DumpScript(unittest.TestCase):

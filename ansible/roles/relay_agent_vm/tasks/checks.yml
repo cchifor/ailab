@@ -59,6 +59,7 @@
       excluded_packages: "{{ relay_agent_vm_excluded_packages }}"
       excluded_units: "{{ relay_agent_vm_excluded_units }}"
       excluded_commands: "{{ relay_agent_vm_excluded_commands }}"
+      excluded_users: "{{ relay_agent_vm_excluded_users }}"
       excluded_home_paths: "{{ relay_agent_vm_excluded_home_paths }}"
       excluded_system_paths: "{{ relay_agent_vm_excluded_system_paths }}"
       absent_paths: "{{ relay_agent_vm_absent_paths }}"

@@ -99,12 +99,14 @@ ONE_PACKET_MS = 500
 # How often the network rows are asked for again (Outer.rounds), and the probe's exit code for "no row failed, one did not run".
 ASK_AGAIN, ROW_NOT_RUN = 2, 2
 BUILD_STATE_LINE = "relay-build-state="
-# A VM that the applier has not made yet, or not of these inputs yet.
-NOT_THERE_YET = ("vm_not_there", "vm_not_in_pool", "marker_missing")
+# The host has not applied the release that names this run of the probe yet (Outer.release).
+EARLIER_RELEASE = "host_release_not_applied"
+# A VM that the applier has not made yet, or not of these inputs yet, and that release.
+NOT_THERE_YET = ("vm_not_there", "vm_not_in_pool", "marker_missing", EARLIER_RELEASE)
 BUILD_RESULT_KEYS = {
     "version", "state", "step", "source_commit", "relay_commit", "inputs_sha256", "manifest_sha256", "role_rc",
     "image_check_rc", "image_check_summary", "tools_parity_rc", "tools_parity_summary", "cache_disk",
-    "started_at", "finished_at",
+    "started_at", "finished_at", "failed_task", "failed_checks",
 }
 
 
@@ -1025,9 +1027,22 @@ FIREWALL_RULE = {"type": "group", "action": "relay-agent-egress", "enable": 1}
 RULE_NOISE = ("pos", "digest", "ipversion", "comment", "log")
 STARTED_FORMAT = "%Y%m%dT%H%M%SZ"
 START_SECONDS = 120  # longer than Proxmox lets the task of a start be at work: the VM's lock, the cloud-init drive, QEMU (verify)
+NAMED_CHECKS = 9  # of the failed checks of a build: eight names and "and N more" (scripts/relay-agent-vm-build-guest.sh)
 # How a build ends for good. The VM is powered off and says `failed`; new image inputs make another one.
 BUILD_ENDS = frozenset(("result_invalid", "build_failed", "source_commit_mismatch", "check_failed", "seal_failed",
                         "digest_mismatch", "vm_powered_off", "timeout"))
+
+
+def where_it_failed(result):
+    """What a failed build says of itself, for the log and the record: the step, the role's task, and the checks that failed. NAMES
+    only. The build takes them from the files of its commit; here each has to have the shape of one, or it is left out."""
+    def name(value):
+        return value if isinstance(value, str) and SUMMARY.match(value) and not CREDENTIAL_SHAPED.search(value) else None
+
+    checks = result.get("failed_checks")
+    said = {"step": name(result.get("step")), "task": name(result.get("failed_task")),
+            "checks": [one for one in map(name, checks[:NAMED_CHECKS]) if one] if isinstance(checks, list) else None}
+    return {key: value for key, value in said.items() if value or key == "step"}
 
 
 def check_build_result(result, expected_commit):
@@ -1035,7 +1050,10 @@ def check_build_result(result, expected_commit):
     if set(result) - BUILD_RESULT_KEYS or result.get("version") != 1:
         raise Failure("result_invalid")
     if result.get("state") != "done":
-        raise Failure("build_failed", step=result.get("step") if SUMMARY.match(str(result.get("step"))) else None)
+        raise Failure("build_failed", **where_it_failed(result))
+    for key in ("failed_task", "failed_checks"):  # of a build that did not fail
+        if key in result:
+            raise Failure("result_invalid", field=key)
     if result.get("source_commit") != expected_commit:
         raise Failure("source_commit_mismatch")
     for key in ("role_rc", "image_check_rc", "tools_parity_rc"):
@@ -1281,6 +1299,7 @@ def build_under_lease(config, section, site, pve, marker, template_name, lease):
         except Failure as failure:
             if failure.code in BUILD_ENDS:
                 close_build(pve, vmid, vm_config, failure, stop)
+                keep_failure(config, section["configmap"], site["seed_version"], failure)
             raise
     word, rest = build_state(vm_config)
     if word != SEALED:
@@ -1308,6 +1327,19 @@ def close_build(pve, vmid, vm_config, failure, stop):
         except Failure as problem:
             # The next scheduled run finds it off after a start, or running and watches it: neither is an image.
             emit("build_vm_not_closed", code=problem.code)
+
+
+def keep_failure(config, name, release, failure):
+    """Why there is no image, in the image's own record: the log goes with its pod, and the VM with its replacement. The next image
+    writes the record whole, without this. It is said about a build and never ends one."""
+    said = {"build_failure": json.dumps({"release": release, "code": failure.code, **failure.detail}, sort_keys=True)}
+    try:
+        refuse_secrets(config, name, said)
+        kept = patch_configmap(config, name, {"data": said})
+    except (Failure, Refusal):
+        kept = False
+    if not kept:
+        emit("build_failure_not_kept")
 
 
 def start_taken_back(pve, vmid, vm_config, heat, step, failure):
@@ -1400,7 +1432,7 @@ def attend_build(config, section, pve, vmid, vm_config, heat, commit, word, rest
 
     def sealed(seen):
         if seen.get("state") == "failed":
-            raise Failure("seal_failed", step=seen.get("step") if SUMMARY.match(str(seen.get("step"))) else None)
+            raise Failure("seal_failed", **where_it_failed(seen))
         return seen.get("state") == "done" and seen.get("step") == SEALED
 
     result = check_build_result(verdict(lambda seen: seen.get("state") in ("done", "failed"), "build_result"), commit)
@@ -1531,10 +1563,11 @@ def finish_build(pve, vmid, template_name, digest, commit, relay_commit, protect
 
 def whole_networks(network):
     """The network rows' settings with every `<network>:<port>` of the deny list as one target for each address that a machine
-    can have there, without what the allow list names. The broadcast address of its LAN is none: the host takes a packet to it
-    for its own, and another rule counts that than the one that drops the LAN. The probe knows single targets only, and it
-    tries them all at once: MAX_TARGETS is well below the 1024 files a program may have open, since a target without a socket
-    would count as one that is refused."""
+    can have there, without what the allow list names. Only the two ends of the network itself are left out. A host whose own
+    interface has a smaller network takes a packet to the end of that one for its own, and another rule counts it than the one
+    that drops the LAN: scripts/relay_agent_network_rows.py expects it there (`own_addresses`). The probe knows single targets
+    only, and it tries them all at once: MAX_TARGETS is well below the 1024 files a program may have open, since a target
+    without a socket would count as one that is refused."""
     deny = []
     for target in network["deny"]:
         net, _, port = target.rpartition(":")
@@ -1793,6 +1826,15 @@ class Outer:
         except (KeyError, TypeError, ValueError, IndexError, OverflowError):
             return None
 
+    def release(self):
+        """The number of the last host release that this host has applied, as its pull says it, or 0 when it does not say it. The
+        pull writes the number when the converge and the health check are through, and it takes no release with a lower one."""
+        rows = self.of_this_host(self.PULL, "applied_sequence")
+        try:
+            return int(float(rows[0]["value"][1])) if len(rows or []) == 1 else 0
+        except (KeyError, TypeError, ValueError, IndexError, OverflowError):
+            return 0
+
     def unguarded(self):
         """THE HOST'S GUARDS HOLD, or why they do not. Asked before any VM starts, whichever Job starts it: the committed table
         is loaded and will be after a reboot, and the timer that stops a VM when nobody watches it any more has run, worked,
@@ -2003,6 +2045,7 @@ def probe(config):
     run = run_id(config)
     configmap = _need(section, "configmap", str, "probe", NAME)
     limit = _need(section, "max_attempts", int, "probe")
+    named_in = _need(section, "host_release", int, "probe")  # the first host release whose commit names this run
     tools_seconds, poll = numbers(section, "probe", "tools_seconds", "poll_seconds")
     try:
         release, pin = probe_pin(config)
@@ -2033,6 +2076,8 @@ def probe(config):
         return int(used) if re.fullmatch(r"[0-9]{1,4}", used or "") else limit
 
     def count():
+        if outer.release() < named_in:  # asked below too, but not when Prometheus did not answer then
+            raise Failure(EARLIER_RELEASE)
         if not patch_configmap(config, configmap, {"data": {"attempts_of": run, "attempts": str(attempts() + 1)}}):
             raise Failure("configmap_write_failed", name=configmap)
 
@@ -2111,6 +2156,10 @@ def probe(config):
             return 0
         reading = outer.reading()
         not_ready = None if not outer.reachable else outer.fault(reading) or outer.estate_fault()
+        if not_ready is None and outer.reachable and outer.release() < named_in:
+            # The host's watch answers a drill only under the name of the run that its last release has, and it reports the VM
+            # and not the name. Before that release this run would wait for a drill that does not come.
+            not_ready = EARLIER_RELEASE
         if not_ready is None and reading is not None and outer.drilled(run, reading) is None and reading.get("drill_vmid") != float(vmid):
             not_ready = "drill_not_armed"
         if not_ready:

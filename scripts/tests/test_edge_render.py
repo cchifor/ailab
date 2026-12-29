@@ -1833,7 +1833,12 @@ class Rendering(unittest.TestCase):
             ("192.168.0.53", True, False),    # a free lab static: out of admin before it is allocated
             ("192.168.0.56", True, False),    # reserved for a cloud2 CI runner
             ("192.168.0.57", True, True),     # the first DHCP address
-            ("192.168.2.10", False, False),   # Lab VLAN
+            ("192.168.2.10", False, False),   # VLAN 2 (Infra, empty)
+            ("192.168.3.8", True, False),     # dev-worker-1 on Lab (VLAN 3, C1): the LAN tier, never admin
+            ("192.168.3.14", True, False),    # ci-runner-1 on Lab
+            ("192.168.3.24", True, False),    # reviewer-1 on Lab
+            ("192.168.3.1", True, False),     # Lab's gateway
+            ("192.168.3.250", True, False),   # Lab's DHCP pool
             ("192.168.60.10", False, False),  # Guest VLAN
             ("8.8.8.8", False, False),
         ]:
@@ -1898,6 +1903,85 @@ class Rendering(unittest.TestCase):
         reg = raw()
         reg["admin_sources"]["include"].append("10.1.2.0/24")
         self.assertTrue(any("not inside the LAN tier" in e for e in render.validate(reg)))
+
+    def test_a_trusted_network_is_out_of_admin_unless_it_is_an_admin_network(self):
+        import ipaddress
+        errors = lambda mutate: (lambda r: (mutate(r), render.validate(r))[1])(raw())  # noqa: E731
+        # the committed Lab network: in the LAN tier, not one address of it admin
+        lan, admin = render.source_tiers(committed())
+        lab = ipaddress.ip_network("192.168.3.0/24")
+        self.assertTrue(any(lab.subnet_of(n) for n in lan))
+        self.assertFalse(any(lab.overlaps(n) for n in admin), admin)
+        # Lab in trusted_sources.allow with no admin exclusion: refused, and the error names the overlap
+        refused = errors(lambda r: r["admin_sources"]["exclude"].remove("192.168.3.0/24"))
+        self.assertIn("trusted_sources.allow: 192.168.3.0/24 reaches the admin tier (192.168.3.0/24): add it to "
+                      "admin_sources.exclude, or list it in admin_sources.networks if people's devices sit there", refused)
+        # so is a partial exclusion, and the error names the part not excluded
+        def half(r):
+            r["admin_sources"]["exclude"].remove("192.168.3.0/24")
+            r["admin_sources"]["exclude"].append("192.168.3.0/25")
+        self.assertTrue(any("192.168.3.0/24 reaches the admin tier (192.168.3.128/25)" in e for e in errors(half)))
+        # a new trusted network, the same rule
+        self.assertTrue(any("192.168.60.0/24 reaches the admin tier" in e
+                            for e in errors(lambda r: r["trusted_sources"]["allow"].append("192.168.60.0/24"))))
+        # listing it as an admin network is the explicit way to make its addresses admin
+        def people(r):
+            r["trusted_sources"]["allow"].append("192.168.60.0/24")
+            r["admin_sources"]["networks"].append("192.168.60.0/24")
+        self.assertEqual(errors(people), [])
+        # a network wholly in trusted_sources.exclude is not in the LAN tier, so it reaches nothing
+        def dropped(r):
+            r["trusted_sources"]["allow"].append("192.168.60.0/24")
+            r["trusted_sources"]["exclude"].append("192.168.60.0/24")
+        self.assertEqual(errors(dropped), [])
+        # an address named in include is an explicit admin source, but never on Lab (test_no_lab_address_is_ever_admin)
+        self.assertIn("admin_sources.include: 192.168.3.38/32 overlaps 192.168.3.0/24 (the Lab VLAN 3, the untrusted "
+                      "guests), which is never an admin source",
+                      errors(lambda r: r["admin_sources"]["include"].append("192.168.3.38/32")))
+        # without the admin networks the existing networks are refused: the list is what makes them admin
+        self.assertTrue(any("192.168.0.0/23 reaches the admin tier" in e
+                            for e in errors(lambda r: r["admin_sources"]["networks"].remove("192.168.0.0/23"))))
+        # an admin network must be an allow entry as written, and listed once; the key is required
+        self.assertIn("admin_sources.networks: 192.168.50.0/25 is not an entry of trusted_sources.allow",
+                      errors(lambda r: r["admin_sources"]["networks"].append("192.168.50.0/25")))
+        self.assertIn("admin_sources.networks: a network is listed twice",
+                      errors(lambda r: r["admin_sources"]["networks"].append("192.168.50.0/24")))
+        self.assertIn("admin_sources: needs exactly exclude, include and networks",
+                      errors(lambda r: r["admin_sources"].pop("networks")))
+
+    def test_no_lab_address_is_ever_admin(self):
+        # No Lab address is admin (192.168.3.0/24, C1): no admin_sources.include and no admin_sources.networks entry
+        # overlaps it.
+        errors = lambda mutate: (lambda r: (mutate(r), render.validate(r))[1])(raw())  # noqa: E731
+        never = "overlaps 192.168.3.0/24 (the Lab VLAN 3, the untrusted guests), which is never an admin source"
+        for include in ("192.168.3.0/24", "192.168.3.24/32", "192.168.3.128/25", "192.168.2.0/23"):
+            with self.subTest(include=include):
+                self.assertIn(f"admin_sources.include: {include} {never}",
+                              errors(lambda r: r["admin_sources"]["include"].append(include)))
+        # Lab as an admin network: refused, and also with its admin exclusion dropped
+        self.assertIn(f"admin_sources.networks: 192.168.3.0/24 {never}",
+                      errors(lambda r: r["admin_sources"]["networks"].append("192.168.3.0/24")))
+        def lab_as_people(r):
+            r["admin_sources"]["networks"].append("192.168.3.0/24")
+            r["admin_sources"]["exclude"].remove("192.168.3.0/24")
+        self.assertIn(f"admin_sources.networks: 192.168.3.0/24 {never}", errors(lab_as_people))
+        # an admin network that holds Lab is refused too
+        def wide(r):
+            r["trusted_sources"]["allow"].append("192.168.2.0/23")
+            r["admin_sources"]["networks"].append("192.168.2.0/23")
+        self.assertIn(f"admin_sources.networks: 192.168.2.0/23 {never}", errors(wide))
+        # a rendered admin tier that reaches Lab is refused
+        real = render.source_tiers
+        try:
+            render.source_tiers = lambda reg, profile=None: (lambda lan, admin: (
+                lan, admin + [render.ipaddress.ip_network("192.168.3.64/26")]))(*real(reg, profile))
+            self.assertIn("admin_sources: the admin tier reaches 192.168.3.0/24 (the Lab VLAN 3, the untrusted guests): "
+                          "192.168.3.64/26", render.validate(raw()))
+        finally:
+            render.source_tiers = real
+        # the committed registry passes, and an include off Lab is not touched by the rule
+        self.assertEqual(render.validate(raw()), [])
+        self.assertEqual(errors(lambda r: r["admin_sources"]["include"].append("192.168.0.100/32")), [])
 
     def test_each_zone_gets_its_own_direct_site_and_certificate(self):
         reg = zoned(committed())

@@ -661,6 +661,29 @@ components:
   # Previous image (infrastructure #2724, publish run 213876, main 29c645e643b107424e818f730e8fc735389ae9fd,
   # includes #234 to #238 and #243, the release of the PostgreSQL move, schema 0038)
   # sha256:c77f6d23572867709253649f28ba25dffc65735fb2c20d52f9a34a383e6db191
+  #
+  # This release (main 40f3dcca, image digest prefix b5acfd5b, publish run 216785) adds application #264 alone:
+  # three reads behind the pages ask in a few statements what they asked row by row or key by key. The commits of a
+  # feature set's period take two statements; the cited evidence of a period's moved keys is read in batches of a
+  # fixed size, so that what is held in memory is bounded; a past snapshot of the code index answers many chunk
+  # questions of the evidence comparison at once. They are reads: nothing is repaired.
+  # No migration and no change of the schema. No new setting, dependency, environment variable or Secret key.
+  # manifests.yaml is unchanged. The digest is in components/specpulse-image. apps/specpulse-move lists no Job, so
+  # this pin runs none. Checks and rollback: docs/runbooks/specpulse.md.
+  # Previous image (infrastructure #2854, publish run 216321, main b35917db8ae4859a49ae4350f6d9d161668673f0,
+  # includes #262 and #263, schema 0038)
+  # sha256:efeb57c58fa7e421d74947b3f67d3747f585085393892bb0a18c08fe51c53380
+  #
+  # This release (main 7a9565b9, image digest prefix c44c86b9, publish run 216968) adds application #266 alone:
+  # the two secret commands of a hosted deployment (`secret-set`, `secret-check`) work on a workspace whose database
+  # is on PostgreSQL. This site is not a hosted deployment and runs neither, so nothing it does changes; the pin
+  # keeps it on the same image as specpulse.ai.
+  # No migration and no change of the schema. No new setting, dependency, environment variable or Secret key.
+  # manifests.yaml is unchanged. The digest is in components/specpulse-image. apps/specpulse-move lists no Job, so
+  # this pin runs none. Checks and rollback: docs/runbooks/specpulse.md.
+  # Previous image (infrastructure #2868, publish run 216785, main 40f3dcca6340a723cba380efbc3643db4d770341,
+  # includes #264, schema 0038)
+  # sha256:b5acfd5b753a52bb620f3cb8daf24ffbdd1ab0bf2a60280ec4f9a40ba88e8d92
 patches:
   # The private edge overwrites both forwarded headers. Keep the rendered NetworkPolicy
   # selecting the edge namespace AND edge-proxy labels, so only those pods can reach port 8000.

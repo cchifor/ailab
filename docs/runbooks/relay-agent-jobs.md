@@ -66,7 +66,7 @@ the alert (`KubeJobFailed`). The runs after it say what they found and end 0:
 
 | Last line of a run that ends 0 | It means |
 | --- | --- |
-| `build_waiting`, `probe_waiting` with `reason` | Not now; the next run asks again, without a commit. `heat`: the host is too hot to start a VM. `watched_by_another_run`. `terraform_not_there`: Flux has not made the applier's object yet, this unit runs before that of the VMs. `vm_not_there`, `vm_not_in_pool`, `marker_missing`: the applier has not made the VM of this image yet. `image_not_published`, `image_of_another_release`, `probe_not_pinned` |
+| `build_waiting`, `probe_waiting` with `reason` | Not now; the next run asks again, without a commit. `heat`: the host is too hot to start a VM. `watched_by_another_run`. `terraform_not_there`: Flux has not made the applier's object yet, this unit runs before that of the VMs. `vm_not_there`, `vm_not_in_pool`, `marker_missing`: the applier has not made the VM of this image yet. `host_release_not_applied`: the host has not applied [the release that names this run](#the-parity-probe-r0). `image_not_published`, `image_of_another_release`, `probe_not_pinned` |
 | the same, `reason` `heat_stop_open` | A heat stop waits for its commit; `stops` names it |
 | the same, `reason` `outer_…` or `deadline_stop_…` | [The host's guards](#the-hosts-guards) did not hold for three minutes. The host is what has to be put right |
 | `build_closed` with `why` | This build failed for good. A new release tag makes another build VM |
@@ -217,7 +217,39 @@ New image: a pull request pins another relay release in `ansible/relay-agent-vm-
 host release that contains it. Everything else is proposed, as for a failed build. A later host release alone builds
 nothing again.
 
-Failed build: read the Job log, or the description of the build VM.
+### The build failed: what now
+
+The last line of the run that saw it, and the key `build_failure` of ConfigMap `relay-agent-vm-image`, say the same. The record
+stays until an image is made; the log goes with its pod. The record names its host release in `release`: with another release in it, it
+is about an earlier build. Two ends write none: a record that could not be written, and then the log has `build_failure_not_kept`, and a
+stop for heat, which has a record of its own ([After a heat stop](#after-a-heat-stop)).
+
+```json
+{"event": "failed", "code": "build_failed", "step": "role", "task": "Stop on a failed image check", "checks": ["no unit ssh.service"]}
+```
+
+- `code` and `step` say how far it came; the steps are in the head of `scripts/relay-agent-vm-build-guest.sh`.
+- `task` is the task at which the role stopped, by its name in `ansible/roles/relay_agent_vm/tasks`.
+- `checks` are the names of the failed checks: of `relay-agent-vm-image-check` as it names them, and `tool <name>` of
+  `tools-parity`. Eight at most, then `and N more`. A character that is in no such name stands there as `_`.
+
+**These are names and never what a command said**, so a cause that lies in a command's output is not in them. That output is in
+`/var/log/relay-agent-vm-build/` on the disk of the build VM, which is off and is not started again. Whoever may read that disk
+reads it there; nobody changes the VM.
+
+What to do, by what they say:
+
+1. `checks` names something: the image is not what the contract asks for. The check and the list that it goes by are in the image
+   role; what changed is the base image, a package of the day, or the role.
+2. Only a `task`: a command of the role failed. A download that did not come is the same error as a digest that is not right, and the
+   name says which file it was.
+3. `step` alone: `checkout`, `inputs` and `relay` are the pins and the disk with the release; `wait-ack` is the way through the guest
+   agent; `vm_powered_off` and `timeout` have no step of the guest.
+4. Repair it on `main`, and try the commit before the next release tag: `.gitea/workflows/relay-agent-vm-build-trial.yaml` runs the same
+   build in a virtual machine that is thrown away (`docs/runbooks/relay-agent-vm-image.md`).
+5. Then the owner tags a new host release, and the rest is proposed as below.
+
+What the Job does with it:
 
 - **Outside the guest** (the API was unreachable, the pod was evicted): nothing to do. The next run goes on from what
   Proxmox shows; it recognises a build that is already a template and leaves it alone.
@@ -263,7 +295,12 @@ fourteen minutes:
 `passed` is `true`, and the exit code 0, only when every network row passed, the host's table counted what the rows asked for, and
 the host's guard stopped the VM in the drill. The Job powers the VM off in every case.
 
-A run that has its verdict is not made again. For a new run change `runs.probe` in `site.yaml`.
+A run that has its verdict is not made again. For a new run change `runs.probe` in `site.yaml`, and in the same pull request
+`probe.host_release` of `jobs.json` to the number of the next host release. The host is drilled only under the name that its last
+release has, and it does not report that name. So the Job waits (`probe_waiting`, `host_release_not_applied`) until the pull of the
+host says that it has applied a release with that number or a later one (`relay_agent_host_pull_applied_sequence`). While it waits it
+starts no VM and uses up no attempt, and a number that cannot be read is no release. Before the merge look that no release with that
+number exists yet: it would have the name of the run before.
 
 Each run also takes Proxmox's `protection` off the test VM when it is on. A clone takes it over from the template, the
 module cannot see it, and a plan that destroys or replaces the test VM would be refused.
@@ -314,10 +351,12 @@ fails the run. The log names each row that did not pass (`probe_row_did_not_pass
 `TheRealProbe` in `scripts/tests/test_relay_agent_vm_job.py` asks the program for that, with a copy of the relay repository.
 
 **What was measured before the first run, and what a difference would mean first.** On 2026-12-26 relay's own program, asked by
-this driver with this list, ran behind the committed table in network namespaces, and the table counted exactly `counted` in every
-round: with an empty neighbour table, with a filled one and with one that is full of failed entries, and with
-`bridge-nf-call-iptables` off and on. In two things a host is different. When every row passed and `short` names something all the
-same, look at them first:
+this driver with this list, but for the five targets in `192.168.3.0/24`, which are newer, ran behind the committed table in network
+namespaces, and the table counted exactly `counted` in every round: with an empty neighbour table, with a filled one and with one that
+is full of failed entries, and with `bridge-nf-call-iptables` off and on. The LAN there was a `/23` on the host too. On the host it is a
+`/24`, so `192.168.0.255` is counted by another rule than it was in that measurement (`own_addresses` in
+`scripts/relay_agent_network_rows.py`). In two more things a host is different. When every row passed and
+`short` names something all the same, look at them first:
 
 | Different on the host | What it looks like | What it means |
 | --- | --- | --- |
@@ -336,9 +375,10 @@ again at the end. Then it asks for [the drill](relay-agent-outer-filter.md#the-d
 (`docs/runbooks/relay-agent-outer-filter.md`, "The negative probe"): of the LAN `192.168.0.0/23` nothing answers but
 `192.168.0.51` on tcp 443, and `192.168.0.36` (the registry) not on any port. The list tries every address that a
 machine of the LAN can have on tcp 443 (`192.168.0.0/23:443`, which the driver writes out and takes `192.168.0.51` from; not
-the broadcast address, which the host takes for its own), the registry on 29 ports, the Proxmox hosts, the gateway, the cluster, the edge's other ports, one VM of each kind, the NAS and the consoles, and one
-address in every other private range. It is compared with the inventory, the edge's files and the host's own table by
-`scripts/tests/test_relay_agent_jobs_manifests.py`.
+the two ends of the network). One of them, `192.168.0.255`, is a machine's address for the router and the broadcast address of the
+`/24` on the host's own interface: the host takes that packet for its own, and `input_from_agent` has to count it. Then the registry on 29 ports, the Proxmox hosts, the gateway, the cluster, the edge's other ports, one VM of each kind, the NAS and the consoles, the
+gateway of every VLAN, four VMs in `192.168.3.0/24`, and one address in every other private range. It is compared with the inventory, the
+edge's files and the host's own table by `scripts/tests/test_relay_agent_jobs_manifests.py`.
 
 The build VM cannot run the probe: it is off as soon as it is built. Its network is the test VM's, the same VNet behind
 the same table of the host.

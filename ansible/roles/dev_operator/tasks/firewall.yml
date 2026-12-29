@@ -1,0 +1,30 @@
+---
+# ufw, LAN-only inbound: SSH (22) and node_exporter (9100). NOT dev_worker's firewall.yml, which also opens
+# 80/443 for the web terminal's Caddy: this VM has no web terminal (no ttyd, no Caddy, no tunnel). Allow
+# rules are declared BEFORE enabling so the LAN-side Ansible SSH connection is never locked out.
+- name: Allow LAN inbound on the operator VM's service ports
+  community.general.ufw:
+    rule: allow
+    from_ip: "{{ dev_operator_lan_cidr }}"
+    to_port: "{{ item.port }}"
+    proto: tcp
+    comment: "{{ item.comment }}"
+  loop:
+    - { port: "22", comment: "SSH from LAN" }
+    - { port: "9100", comment: "node_exporter scrape from LAN" }
+  loop_control:
+    label: "{{ item.port }} ({{ item.comment }})"
+
+- name: Default deny incoming
+  community.general.ufw:
+    direction: incoming
+    policy: deny
+
+- name: Default allow outgoing
+  community.general.ufw:
+    direction: outgoing
+    policy: allow
+
+- name: Enable ufw
+  community.general.ufw:
+    state: enabled

@@ -38,7 +38,7 @@ patches:
       - { op: add, path: /spec/destroy, value: true }
       - { op: replace, path: /spec/approvePlan, value: "" }
       - { op: replace, path: /metadata/annotations/relay-agent-iac~1approved-spec-sha256, value: "" }
-      - { op: replace, path: /metadata/annotations/relay-agent-iac~1spec-sha256, value: "19d3cb08d8458716c7ec597c9d24c148d43dbc949e2def48604c56031ad99f53" }
+      - { op: replace, path: /metadata/annotations/relay-agent-iac~1spec-sha256, value: "52f2e4933509c06bec894716aa79d49810a00e42189e484c8550a996a6337dff" }
   # ---- stage 2: the template (uncomment; keep stage 1) -----------------------------------------------
   # - target:
   #     group: infra.contrib.fluxcd.io

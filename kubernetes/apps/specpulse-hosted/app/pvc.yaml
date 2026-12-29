@@ -7,8 +7,11 @@ metadata:
   namespace: specpulse-hosted
   labels:
     app.kubernetes.io/part-of: specpulse-hosted
-    # In no Velero backup: the registry holds members and encrypted sign-in tickets and never leaves its volume. The rule is
-    # in backup/velero/volume-policy.yaml. Its backup is the offline set (docs/runbooks/specpulse-hosted.md).
+    # In no Velero backup: the registry holds members and encrypted sign-in tickets, and this volume is never copied as
+    # it is. The rule is in backup/velero/volume-policy.yaml. The registry leaves the volume as CIPHERTEXT ONLY: the
+    # nightly Job of ../registry-copy encrypts a copy of it for OpenBao's transit key and the owner's escrow key onto a
+    # claim of its own, and that claim is in Velero's schedule velero-specpulse-identity. The matched set of the whole
+    # site is the offline set (docs/runbooks/specpulse-hosted.md).
     ailab.io/velero-skip: always
   annotations:
     kustomize.toolkit.fluxcd.io/prune: disabled

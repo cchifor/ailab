@@ -63,6 +63,27 @@ pve_storage_link_watch_textfile_dir: /var/lib/prometheus/node-exporter
 pve_thin_pool: pve/data
 pve_thin_pool_zero: true
 
+# LVM thin-pool discards mode for the same pool: what the pool does with the guests' discards (a guest's
+# fstrim or `discard` mount, the nightly chunked trims) and with the discards of a deleted thin volume.
+#   passdown   (the LVM default): the pool frees the chunks AND sends the discards on to the NVMe drive.
+#   nopassdown: the pool frees the chunks (so it does not fill up, and its fill metrics stay right), but
+#               nothing reaches the drive.
+# nopassdown on all three hosts since 2026-12-29. That night ai-node2's drive stopped answering while
+# ci-runner-2's chunked trim was in a discard: the task holding the lock was the VM's discard ioctl
+# (blkdev_ioctl -> submit_bio_wait), blocked for more than 122 s, then "Device not ready; aborting reset"
+# and a halt. The drive was not hot (66-75 C, lower than the nights before). That is strongly
+# suspected, not proven: 31 nights of the same trims went well. The drives in ai-node1/2 are at 100% of
+# rated life and ai-node3's at 80%, all the same model and firmware. One setting covers every source of
+# discards on the pool, including those nobody lists.
+# The price: the drive gets no hint about freed blocks, so it wears a little faster. Fine for days or
+# weeks, not for good. It covers neither a trim of the host's own root (Debian's weekly fstrim.timer) nor
+# a discard below the pool.
+# The change reloads the pool's table ONLINE, like zeroing: one host at a time, docs/runbooks/node-maintenance.md
+# "Thin-pool discards". The full `base` tag (and `just net`) applies it too. Way back: `passdown` here. The drive then
+# gets hints for what is freed from then on; chunks freed in the meantime are mapped to no volume, so no later
+# fstrim reaches them, and they get none until they are used and freed again. Going back does not make up for the time in between.
+pve_thin_pool_discards: nopassdown
+
 # Nightly trim of the containers' volumes (tag lxc_fstrim; files/pve-lxc-fstrim.sh has the how).
 # The host's fstrim.timer never reaches an LXC's volumes, so what a container frees stays allocated in
 # pve/data: on 2026-11-20 the LLM containers held 62 GiB (5002, ai-node2) and 134 GiB (5003, ai-node3) of

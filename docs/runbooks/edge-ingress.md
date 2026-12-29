@@ -243,6 +243,36 @@ just edge-gateway-apply --only dhcp --plan-hash <hash>
   resolver forward AAAA upstream, and a dual-stack client would take Cloudflare's IPv6.
   After every apply, run `just edge-gateway-plan` again and expect `no changes`: a controller that stores
   a CNAME value normalised (a trailing dot, another case) would otherwise show as an update on every run.
+- **Guest records** (`gateway.yaml` `local_dns.guest_records`, from 2026-12-29): plain A records at a
+  guest's own address, not the VIP: `dw1.lan`..`dw6.lan` for the dev-worker VMs and `op1.lan` for the
+  operator VM `dev-operator`. Each record's address is written there once, and nowhere else in the gateway's
+  desired state. They are owned like the `lan_dns` records (the same state map, collision abort, `--adopt`,
+  `--forget`). The plan refuses a name that `vip_name` or a `lan_dns` host also has, and an address at the
+  VIP. A name is one label (at most 63 characters) under `.lan`. Never a bare label: a DHCP client's name
+  answers as one, and the collision check cannot see those. Never a public name either: `dw1.lan` neither
+  changes nor shadows `dw1.chifor.me`, which stays Cloudflare's. An address is a host in Home (`lan.subnet`)
+  or in a `local_dns.guest_networks` network (`192.168.3.1/24`, the gateway's address/prefix), and never the
+  gateway's own. After an apply, check with `nslookup dw1.lan. 192.168.0.1` (the trailing dot stops nslookup
+  adding a suffix).
+  - What the gateway answers (measured 2026-12-29): a static record under its exact key only
+    (`dev-worker-1.lan` answers, `dev-worker-1` does not), and a DHCP client's name as a bare label
+    (`unifi`; `unifi.lan` does not answer).
+  - Why `.lan` and not bare names: Windows sends no bare name to DNS on a machine without a DNS suffix (on
+    the workstation, 2026-12-29, `Resolve-DnsName unifi -DnsOnly` answered, but `ping unifi` could not find
+    the host). The owner's workstation alone has the connection suffix `lan` on its wired adapter
+    (`Set-DnsClient -InterfaceIndex <idx> -ConnectionSpecificSuffix lan`, elevated), so `dw1` is asked as
+    `dw1.lan`. Never change the network's DHCP domain, which every client gets.
+- **Renumbering a guest that has a guest record** (the dev-workers' move to `192.168.3.N` is one):
+  change its address in `local_dns.guest_records` in the same change as the guest's own edits (netplan,
+  the tofu variable, `ipconfig0`: `docs/network-plan.md`), and its backend in `hostnames.yaml` if it has
+  a web terminal (`dw1`..`dw4.chifor.me`). Then `just edge-gateway-plan --only dns`, which shows one
+  `update` per moved record, and `just edge-gateway-apply --only dns --plan-hash <hash>`. Until that
+  apply, the name points at the old address. The `ipconfig0` edit also regenerates the guest's SSH host
+  keys, so the `known_hosts` lines for the short names go stale with the ones for the IP. Re-pin both
+  after confirming the MAC (`docs/runbooks/dev-workers.md`, IP renumber).
+- **Retiring a guest record** (its guest is gone, or the name is no longer wanted): delete its line from
+  `local_dns.guest_records`; `just edge-gateway-plan --only dns` shows exactly one `delete`, then
+  `just edge-gateway-apply --only dns --plan-hash <hash>` and commit `gateway-state.yaml`.
 - **An owned ID with another identity aborts**: a record whose key, a forward whose name, or a
   network whose name no longer matches the state (renamed, or the ID reused). Inspect it in the UI;
   `--forget <recorded name>` drops it, then `--adopt` if it is in fact ours.

@@ -135,6 +135,33 @@ data:
         secret_id_num_uses=0
     done
 
+    # The operator VM (inventory/hosts.yml, group operators; ansible/dev-operator.yml; owner decision
+    # 2026-12-28: workstation-bot's Gitea login and the full admin set, through OpenBao). NOT a dev-worker
+    # slot: it is outside the `for host in dev-worker-...` list above, so the slot checks
+    # (scripts/check-slot-enumerations.py), the k8stoken-sync policy, RETIRED_SLOTS and the seed loop never
+    # name it, and its policy has nothing under af/dev-workers/ (no codex projection either: the VM keeps
+    # its own codex login). ONE read grant, on a data path, no list or metadata:
+    #   af/operator-hosts/dev-operator, exactly the seven fields the VM renders: gitea_pat (workstation-bot),
+    #     kubeconfig (admin@ai), talosconfig, sops_age_key, pve_ssh_private_key, pve_api_token and
+    #     cloudflare_api_token. Written by hand, NEVER seeded by this Job (docs/runbooks/openbao-dev-workers.md,
+    #     "The operator VM (dev-operator)").
+    # Nothing under af/estate/*: a grant is per path, and af/estate/proxmox also holds root_password, so the
+    # two tokens are COPIES in the operator's document (a rotation updates that copy too; the estate
+    # runbook's table lists it as a home). Same AppRole shape as the reviewers: periodic token, explicit
+    # 720h cap, durable secret-id, and, like every AppRole here, no CIDR binding (OpenBao sees the node's
+    # SNAT address, not the VM's: docs/runbooks/openbao-dev-workers.md, "The IP column is documentation"). The mint is the
+    # ceremony in docs/runbooks/openbao-dev-workers.md (e).
+    host=dev-operator
+    bao policy write "$host" - <<EOF
+    path "af/data/operator-hosts/${host}" { capabilities = ["read"] }
+    EOF
+    bao write "auth/approle/role/${host}" \
+      token_policies="${host}" \
+      token_period=72h \
+      token_explicit_max_ttl=720h \
+      secret_id_ttl=0 \
+      secret_id_num_uses=0
+
     # codex-hosts-publisher — the WRITE side of af/dev-workers/codex-auth (the host projection above).
     # Bound to the af-codex-refresh CronJob's own ServiceAccount (ns agentforge-broker): that CronJob
     # is the one process that ever holds a freshly rotated auth.json, so it publishes the projection
@@ -439,7 +466,7 @@ spec:
         # this Job (the force annotation above), so the new policies are live minutes after the merge
         # instead of at the next daily reap. The three syncs that share the k8stoken-sync policy
         # (k8stoken-sync, platform pg-sync, trueswarm e2e token sync) fail on a new slot until then.
-        ailab.io/provision-script-rev: "2026-12-28-slots-5-6-reused-7-8-retired"
+        ailab.io/provision-script-rev: "2026-12-28-dev-operator-approle"
       labels:
         app.kubernetes.io/name: openbao-devworker-provision
         app.kubernetes.io/component: bootstrap

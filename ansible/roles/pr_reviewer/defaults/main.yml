@@ -610,6 +610,7 @@ pr_reviewer_owner_approval_paths_by_repo:
     - .gitea/workflows/relay-agent-plan-review.yaml
     - .gitea/workflows/relay-agent-sdn.yaml
     - .gitea/workflows/relay-agent-site-render.yaml
+    - .gitea/workflows/relay-agent-vm-build-trial.yaml
     - .gitea/workflows/relay-agent-vm-image.yaml
     - .gitea/workflows/relay-agent-vnet-dns.yaml
     - scripts/relay-agent-host-run/
@@ -698,6 +699,7 @@ pr_reviewer_owner_approval_paths_by_repo:
     - scripts/tests/test_relay_agent_tofu_modules.py
     - scripts/tests/test_relay_agent_trial_check.py
     - scripts/tests/test_relay_agent_vm_build_seed.py
+    - scripts/tests/test_relay_agent_vm_build_vm.py
     - scripts/tests/test_relay_agent_vm_deadline_stop.py
     - scripts/tests/test_relay_agent_vm_image.py
     - scripts/tests/test_relay_agent_vm_job.py

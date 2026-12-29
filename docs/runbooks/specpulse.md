@@ -82,6 +82,94 @@ Keep backup retention and any separately saved copies intact.
    migration is merged only after a dump that ended with `DUMP_OK` after the last work that matters, and that was
    checked: "Run a dump by hand, before a release that carries a migration", below.
 
+### Deploy the hosted secret commands on PostgreSQL (application #266)
+
+The image (specpulse main `7a9565b9`, digest prefix `c44c86b9`, publish run 216968) is the release of the section below
+(main `40f3dcca`, digest prefix `b5acfd5b`) plus this one change, and the pin replaces that digest.
+
+- **#266 makes the two secret commands of a hosted deployment (`secret-set`, `secret-check`) work on a workspace whose
+  database is on PostgreSQL.** This site is not a hosted deployment: no container of it runs either command, and no
+  page, route or read of it changes. The pin keeps this site on the image that specpulse.ai runs, so that the two do
+  not drift apart.
+
+No migration and no change of the schema. There is no new setting, dependency, environment variable or Secret key.
+The chart's manifests are the same file, so `manifests.yaml` is unchanged: only the digest and its provenance change.
+
+**No Job and no copy before the start.** `kubernetes/apps/specpulse-move` lists no Job, so the pin runs none. A
+release without a migration does not wait for a dump.
+
+Hold the pull request with `no-automerge`. The merge restarts the site (Recreate): it answers 503 until the new pod
+is Ready.
+
+**After the merge**, all three commands read only:
+
+```sh
+kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse -o jsonpath='{range .items[*].spec.initContainers[*]}{.name} {.image}{"\n"}{end}{range .items[*].spec.containers[*]}{.name} {.image}{"\n"}{end}'
+kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse -o jsonpath='{.items[*].status.containerStatuses[?(@.name=="specpulse")].restartCount}{"\n"}'
+logs=$(kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse) && printf '%s\n' "$logs" | awk '/UnsupportedSQL/ {u++} /" 500 / {f++} END {print "UnsupportedSQL", u+0, "status 500", f+0}'
+```
+
+1. The first prints four lines, `prepare`, `migrate`, `github-token` and `specpulse` (the three init containers,
+   then the site's own), each with
+   `registry.chifor.me/specpulse/specpulse@sha256:c44c86b95d16cc17c2dd23ab745b6052567c08503845d077982539df20faa310`.
+   The second prints `0`: the container has not restarted, so the log is whole since the start. Above `0`, the log
+   of the start that failed is read with `--previous` on the third command's `kubectl logs`, before anything else.
+2. Signed in, open the dashboard and one feature set. Nothing of #266 can be seen on this site: the pages are opened
+   so that the log holds requests of this start.
+3. Only then the third command: it prints `UnsupportedSQL 0 status 500 0`. When the log cannot be read it prints
+   kubectl's error and no counts: that is no result, so ask again.
+
+**Going back is a re-pin**: put
+`sha256:b5acfd5b753a52bb620f3cb8daf24ffbdd1ab0bf2a60280ec4f9a40ba88e8d92` back in
+`kubernetes/components/specpulse-image/kustomization.yaml`. With no Job listed it runs nothing but the site's own
+Recreate. Both builds have the same schema, and this release stores nothing in a new form, so the previous build
+reads everything this one wrote.
+
+### Deploy the page reads in a few statements each (application #264)
+
+The image (specpulse main `40f3dcca`, digest prefix `b5acfd5b`, publish run 216785) is the release of the section below
+(main `b35917db`, digest prefix `efeb57c5`) plus this one change, and the pin replaces that digest.
+
+- **#264 changes how three things behind the pages are read, in a few statements each instead of one per row or per
+  key.** The commits of a feature set's period (its **Code** tab) take two statements. The cited evidence of the keys
+  that moved in a period (read for the figures that compare two runs) is read in batches of a fixed size: what is
+  held in memory is bounded, for two distant runs too. A past snapshot of the code index answers many chunk
+  questions of that comparison in one statement. These are reads: nothing is repaired.
+
+No migration and no change of the schema. There is no new setting, dependency, environment variable or Secret key.
+The chart's manifests are the same file, so `manifests.yaml` is unchanged: only the digest and its provenance change.
+
+**No Job and no copy before the start.** `kubernetes/apps/specpulse-move` lists no Job, so the pin runs none. A
+release without a migration does not wait for a dump.
+
+Hold the pull request with `no-automerge`. The merge restarts the site (Recreate): it answers 503 until the new pod
+is Ready.
+
+**After the merge**, all three commands read only:
+
+```sh
+kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse -o jsonpath='{range .items[*].spec.initContainers[*]}{.name} {.image}{"\n"}{end}{range .items[*].spec.containers[*]}{.name} {.image}{"\n"}{end}'
+kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse -o jsonpath='{.items[*].status.containerStatuses[?(@.name=="specpulse")].restartCount}{"\n"}'
+logs=$(kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse) && printf '%s\n' "$logs" | awk '/UnsupportedSQL/ {u++} /" 500 / {f++} END {print "UnsupportedSQL", u+0, "status 500", f+0}'
+```
+
+1. The first prints four lines, `prepare`, `migrate`, `github-token` and `specpulse` (the three init containers,
+   then the site's own), each with
+   `registry.chifor.me/specpulse/specpulse@sha256:b5acfd5b753a52bb620f3cb8daf24ffbdd1ab0bf2a60280ec4f9a40ba88e8d92`.
+   The second prints `0`: the container has not restarted, so the log is whole since the start.
+2. Signed in, open **Iterations**, which compares two runs, and on a feature set the **History** and **Code** tabs,
+   which show a run's metric evidence and the commits of the period. Their requests (`/api/v1/pages/iterations`,
+   `/api/v1/pages/feature` with `tab=hist` and with `tab=code`) answer 200.
+3. Only then the third command: it prints `UnsupportedSQL 0 status 500 0`. A count before the pages were opened says
+   nothing about #264. When the log cannot be read it prints kubectl's error and no counts: that is no result, so
+   ask again.
+
+**Going back is a re-pin**: put
+`sha256:efeb57c58fa7e421d74947b3f67d3747f585085393892bb0a18c08fe51c53380` back in
+`kubernetes/components/specpulse-image/kustomization.yaml`. With no Job listed it runs nothing but the site's own
+Recreate. Both builds have the same schema, and this release stores nothing in a new form, so the previous build
+reads everything this one wrote.
+
 ### Deploy the evidence of several open groups on PostgreSQL (application #263, with #262)
 
 The image (specpulse main `b35917db`, digest prefix `efeb57c5`, publish run 216321) is the release of the move to
@@ -114,13 +202,14 @@ is Ready.
 **After the merge**, all four read only:
 
 ```sh
-kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse -o jsonpath='{range .items[*].spec.containers[*]}{.name} {.image}{"\n"}{end}'
+kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse -o jsonpath='{range .items[*].spec.initContainers[*]}{.name} {.image}{"\n"}{end}{range .items[*].spec.containers[*]}{.name} {.image}{"\n"}{end}'
 kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse -o jsonpath='{.items[*].status.containerStatuses[?(@.name=="specpulse")].restartCount}{"\n"}'
 kubectl --context admin@ai -n specpulse get jobs
 logs=$(kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse) && printf '%s\n' "$logs" | awk '/UnsupportedSQL/ {u++} /" 500 / {f++} END {print "UnsupportedSQL", u+0, "status 500", f+0}'
 ```
 
-1. The first prints one line, `specpulse` with
+1. The first prints four lines, `prepare`, `migrate`, `github-token` and `specpulse` (the three init containers,
+   then the site's own), each with
    `registry.chifor.me/specpulse/specpulse@sha256:efeb57c58fa7e421d74947b3f67d3747f585085393892bb0a18c08fe51c53380`.
    The second prints `0`: the container has not restarted, so the log is whole since the start.
 2. The third lists none of `specpulse-preflight-r1`, `specpulse-source-r2`, `specpulse-move-r1`,

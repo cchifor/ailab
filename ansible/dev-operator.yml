@@ -1,0 +1,32 @@
+---
+# The operator VM (inventory group `operators`; dev-operator, 192.168.0.13, vmid 4210): the VM the operator
+# session runs on instead of the owner's workstation. A dedicated playbook (NOT site.yml, NOT
+# dev-workers.yml): it is not a dev-worker slot and gets none of the fleet features.
+#   just dev-operator --check --diff   # preview
+#   just dev-operator                  # provision/refresh
+# See docs/runbooks/dev-workers.md, "The operator VM". The AppRole pair is read from SOPS only by the role's
+# openbao.yml (tag openbao), so a run without it (-t admin-links from a fresh clone on the VM itself, whose
+# _out/age.agekey link that run creates) needs no age key.
+- name: Configure the operator VM
+  hosts: operators
+  become: true
+  gather_facts: true
+  roles:
+    # Local wall-clock time + NTP. Own tag: --tags time.
+    - role: host_time
+      tags: [dev_operator, time]
+      when: dev_operator_enabled | default(false)
+
+    # The home gateway as the resolver, so router.chifor.me and the other lan_dns hosts reach the edge
+    # proxy's VIP, not Cloudflare (ADR 0040). Own tag: --tags edge_dns.
+    - role: edge_lan_resolver
+      tags: [dev_operator, edge_dns]
+      when: dev_operator_enabled | default(false)
+
+    - role: node_exporter
+      tags: [dev_operator, monitoring]
+      when: dev_operator_enabled | default(false)
+
+    - role: dev_operator
+      tags: [dev_operator]
+      when: dev_operator_enabled | default(false)

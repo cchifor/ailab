@@ -1,0 +1,164 @@
+---
+# dev_operator: configure the operator VM (Ubuntu 24.04, inventory group `operators`) with the dev-worker
+# tool set, the operator-only tools and the admin set from OpenBao. Idempotent; safe to re-run. Gated by
+# dev-operator.yml (when: dev_operator_enabled).
+#
+# The tool set is dev_worker's own task files, imported one by one with import_role + tasks_from: they run
+# in the dev_worker role's context (its defaults, files, templates and the tool-manifest.json lookup), so the
+# operator VM gets exactly what a dev worker gets from each file, and dev_worker itself is not changed.
+# dev_worker's main.yml is never imported: its slot assert stays the fleet's gate. The fleet-only files
+# (web terminal, tunnel, jobs, the dev-worker OpenBao plumbing, the per-slot Gitea identity,
+# the registry pull login, the qwen agent, the slot's firewall with 80/443) are never imported either;
+# scripts/tests/test_dev_operator_role.py holds both lists. Order and tags follow dev_worker/tasks/main.yml.
+
+- name: Assert this is an amd64 Ubuntu host
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['architecture'] == "x86_64"
+      - ansible_facts['distribution'] == "Ubuntu"
+    fail_msg: "dev_operator targets amd64 Ubuntu (24.04 noble) VMs only."
+  tags: [always]
+
+# The fleet's identity and policies are keyed on the slot name; an operator host must never carry one, and
+# a dev worker must never get the admin set.
+- name: Assert this host is an operator host, not a dev-worker slot
+  ansible.builtin.assert:
+    that:
+      - inventory_hostname in groups['operators'] | default([])
+      - inventory_hostname not in groups['dev_workers'] | default([])
+      - inventory_hostname is not match('^dev-worker-[0-9]+$')
+      - inventory_hostname is match('^[a-z][a-z0-9-]*$')
+      - dev_operator_admin_user is match('^[a-z][a-z0-9-]*$')
+      - dev_operator_admin_user == dev_worker_admin_user
+      - dev_worker_agent_user == dev_worker_admin_user
+    fail_msg: >-
+      '{{ inventory_hostname }}' must be in inventory group operators and in no dev-worker group, and the
+      admin user must be the dev_worker task files' one user (dev_worker_admin_user = dev_worker_agent_user).
+    quiet: true
+  tags: [always]
+
+# Same reason and place as in dev_worker/tasks/main.yml: one dead apt source fails every cache update.
+- name: Remove the Cloudsmith Caddy apt repository (402 since 2026-10-09)
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/apt/sources.list.d/caddy-stable.sources
+    - /etc/apt/keyrings/caddy-stable.asc
+  tags: [always]
+
+- name: Base packages, yq, qemu-guest-agent (dev_worker)
+  ansible.builtin.import_role: { name: dev_worker, tasks_from: packages.yml }
+
+- name: Users (dev_worker; sets dev_worker_users)
+  ansible.builtin.import_role: { name: dev_worker, tasks_from: users.yml }
+
+# Before docker: docker's data-root lives on /workspace.
+- name: Mount the /workspace data disk (dev_worker)
+  ansible.builtin.import_role: { name: dev_worker, tasks_from: workspace.yml }
+
+- name: Grow the root filesystem to its disk (dev_worker)
+  ansible.builtin.import_role: { name: dev_worker, tasks_from: rootfs.yml }
+  tags: [rootfs]
+
+- name: "/tmp hygiene (dev_worker)"
+  ansible.builtin.import_role: { name: dev_worker, tasks_from: tmp_hygiene.yml }
+
+- name: Tmux config + persistence (dev_worker)
+  ansible.builtin.import_role: { name: dev_worker, tasks_from: tmux.yml }
+  tags: [tmux]
+
+- name: Docker engine + compose + oxker (dev_worker)
+  ansible.builtin.import_role: { name: dev_worker, tasks_from: docker.yml }
+
+- name: Guest swapfile (dev_worker)
+  ansible.builtin.import_role: { name: dev_worker, tasks_from: swap.yml }
+  tags: [swap]
+
+- name: The cleanup tool (dev_worker)
+  ansible.builtin.import_role: { name: dev_worker, tasks_from: cleanup.yml }
+  tags: [cleanup]
+
+- name: The disk-guard (dev_worker)
+  ansible.builtin.import_role: { name: dev_worker, tasks_from: disk_guard.yml }
+  tags: [disk_guard]
+
+- name: The disk-report (dev_worker)
+  ansible.builtin.import_role: { name: dev_worker, tasks_from: disk_report.yml }
+  tags: [disk_report]
+
+- name: Agent temp files and caches off the root disk (dev_worker)
+  ansible.builtin.import_role: { name: dev_worker, tasks_from: agent_dirs.yml }
+  tags: [agent_dirs]
+
+- name: Reboot on kernel panic (dev_worker)
+  ansible.builtin.import_role: { name: dev_worker, tasks_from: kernel_panic.yml }
+
+- name: Inotify instances for kind (dev_worker)
+  ansible.builtin.import_role: { name: dev_worker, tasks_from: inotify.yml }
+
+- name: OOM containment for interactive tmux panes (dev_worker)
+  ansible.builtin.import_role: { name: dev_worker, tasks_from: oom_containment.yml }
+  tags: [oom]
+
+- name: Node.js (dev_worker)
+  ansible.builtin.import_role: { name: dev_worker, tasks_from: node.yml }
+
+- name: Claude Code (dev_worker; per-user npm global)
+  ansible.builtin.import_role: { name: dev_worker, tasks_from: claude_code.yml }
+  tags: [claude_code]
+
+# group_vars/operators.yml turns the router provider off: this VM uses its own `codex login`.
+- name: Codex (dev_worker; version floor, model pin)
+  ansible.builtin.import_role: { name: dev_worker, tasks_from: codex.yml }
+  tags: [codex]
+
+- name: Codex sandbox prerequisites (dev_worker)
+  ansible.builtin.import_role: { name: dev_worker, tasks_from: codex_sandbox.yml }
+  tags: [codex, codex-sandbox]
+
+- name: Claude/Codex credential directories (dev_worker)
+  ansible.builtin.import_role: { name: dev_worker, tasks_from: credentials.yml }
+
+- name: Claude Code status line (dev_worker)
+  ansible.builtin.import_role: { name: dev_worker, tasks_from: claude_statusline.yml }
+  tags: [statusline]
+
+- name: Language toolchains (dev_worker; python/go/rust)
+  ansible.builtin.import_role: { name: dev_worker, tasks_from: toolchains.yml }
+
+- name: Kubernetes tooling (dev_worker; kubectl/helm/k9s)
+  ansible.builtin.import_role: { name: dev_worker, tasks_from: k8s_tools.yml }
+  tags: [k8s-tools]
+
+- name: GitHub TUI tooling (dev_worker; gh, gh-dash)
+  ansible.builtin.import_role: { name: dev_worker, tasks_from: tooling_extras.yml }
+
+# The tmux sessions a dev worker starts with (owner, 2026-12-29: the operator VM starts like a dev worker):
+# beside the auto-attach `main` session (tmux.yml), the 7-window `sessions` session (home, system, jobs,
+# github, docker, cluster, cheats), built at boot by claude-dashboard.service under c4's lingering user.
+# After tooling_extras.yml, whose gh-dash and gh-actions-fleet its github window runs. Gated by the same
+# toggle as in dev_worker/tasks/main.yml (group_vars/operators.yml sets it). Own tag: --tags dashboard.
+- name: The claude-dashboard `sessions` tmux session (dev_worker)
+  ansible.builtin.import_role: { name: dev_worker, tasks_from: dashboard.yml }
+  when: dev_worker_enable_dashboard | bool
+  tags: [dashboard]
+
+# ---- operator-only --------------------------------------------------------------------------------------
+- name: Operator tools (talosctl, tofu, sops, age; pinned with checksums)
+  ansible.builtin.import_tasks: admin_tools.yml
+  tags: [admin-tools]
+
+- name: Firewall (ufw; SSH and node_exporter only)
+  ansible.builtin.import_tasks: firewall.yml
+  tags: [firewall]
+
+- name: Where the tools find the admin set (environment, checkout links, git identity)
+  ansible.builtin.import_tasks: admin_links.yml
+  tags: [admin-links]
+
+# Last: before enrolment (no AppRole pair in the SOPS file yet) this is where the run stops, with
+# everything else already in place.
+- name: The admin set from OpenBao (bao agent, workstation-bot's Gitea login)
+  ansible.builtin.import_tasks: openbao.yml
+  tags: [openbao]

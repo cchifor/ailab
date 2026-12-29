@@ -632,7 +632,7 @@ def render_rule_sets(model: Model, nft: str, hosts: dict) -> str:
         "  same reading is equal after the load and no rule of the table has counted a packet;",
         "- **the SDN apply**, which Proxmox makes on every host. `relay-agent-sdn-guard` keeps a reading of the host's full",
         "  nftables and iptables rules, this table and the conntrack-zone rules included, and of every forwarding switch, and",
-        "  compares after the apply. The apply may add the VNet's own forwarding switch and nothing else. Anything more is",
+        "  compares after the apply. The apply may add the VNet's own two forwarding switches and nothing else. Anything more is",
         "  undone by the dead-man script and reported (docs/runbooks/relay-agent-host-pull.md, \"The SDN guard\").",
         "",
         "## What the table can judge",

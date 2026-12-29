@@ -26,4 +26,4 @@ configMapGenerator:
 images: # the digest of specpulse-hosted/app/deployment.yaml, and a test keeps the two equal
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:efeb57c58fa7e421d74947b3f67d3747f585085393892bb0a18c08fe51c53380
+    digest: sha256:c44c86b95d16cc17c2dd23ab745b6052567c08503845d077982539df20faa310

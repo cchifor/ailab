@@ -444,11 +444,15 @@ relay_agent_vm_excluded_commands:
 #     machine (it matches that machine's MAC address, so a clone would get no network from it) and its state
 #     directory (which holds the build machine's user data); and its systemd generator, which the purge does
 #     remove and which is what would read the SMBIOS serial at boot (it runs ds-identify);
+#   * the sudo rule and the home of the user that cloud-init makes (relay_agent_vm_excluded_users below);
 #   * disk swap: the plan allows zram only. The role removes neither a swap file nor an fstab line; like a user
 #     key, one in a build machine means the base was wrong, and the image check fails;
 #   * an OpenBao agent's or server's configuration directory.
 relay_agent_vm_absent_paths:
   - /etc/netplan/50-cloud-init.yaml
+  - /etc/ssh/sshd_config.d/50-cloud-init.conf
+  - /etc/sudoers.d/90-cloud-init-users
+  - /home/ubuntu
   - /var/lib/cloud
   - /usr/lib/systemd/system-generators/cloud-init-generator
   - /lib/systemd/system-generators/cloud-init-generator
@@ -457,10 +461,19 @@ relay_agent_vm_absent_paths:
   - /etc/openbao-agent
   - /etc/openbao
   - /etc/vault.d
-# What tasks/exclusions.yml removes of the list above: cloud-init's leftovers only.
+# What tasks/exclusions.yml removes of the list above: cloud-init's leftovers only. The home goes with its user.
 relay_agent_vm_cloud_init_leftovers:
   - /etc/netplan/50-cloud-init.yaml
+  - /etc/ssh/sshd_config.d/50-cloud-init.conf
+  - /etc/sudoers.d/90-cloud-init-users
   - /var/lib/cloud
+# Accounts that must not be in the image. `ubuntu` is the default user of Ubuntu's cloud image (`system_info.default_user` in
+# cloud-init's /etc/cloud/cloud.cfg): cloud-init makes it at the build machine's first boot, with a sudo rule of its own. No
+# unit and no program of the image runs as it, and the contract names one user, relay_agent_vm_user.
+relay_agent_vm_excluded_users:
+  - ubuntu
+# What is in such a home when nobody has put anything there: /etc/skel's files, and the directory that cloud-init makes for SSH.
+relay_agent_vm_untouched_home: [.bash_logout, .bashrc, .profile, .ssh]
 # Paths below a home directory (/root and each /home/<user>) that would be a user key or a credential. A name
 # ending in `*` is a prefix match in that directory. The check reports the path, never the content.
 relay_agent_vm_excluded_home_paths:
@@ -482,12 +495,13 @@ relay_agent_vm_excluded_system_paths:
   - /root/.docker/config.json
 
 # Ranges no Docker address pool may overlap. A Docker network on a range the guest must reach makes that range
-# unreachable from every container. The list is the one plan section D gives for O1: the home LAN (a /23,
-# docs/network-plan.md), the pod and service CIDRs (docs/network-plan.md) and 10.55.0.0/23 (the plan's two
+# unreachable from every container. The list is the one plan section D gives for O1, with one range wider: the
+# whole of 192.168.0.0/16 and not only the home LAN, because every VLAN of docs/network-plan.md has its range there and
+# a new one needs no change here; the pod and service CIDRs (docs/network-plan.md) and 10.55.0.0/23 (the plan's two
 # storage ranges; not in docs/network-plan.md at the time of writing). relay_agent_vm_segment_cidr
 # (defaults/main.yml) is added when it is set.
 relay_agent_vm_docker_pool_forbidden_cidrs:
-  - 192.168.0.0/23
+  - 192.168.0.0/16
   - 10.244.0.0/16
   - 10.96.0.0/12
   - 10.55.0.0/23

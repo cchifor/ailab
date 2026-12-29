@@ -1,0 +1,66 @@
+# The whole build of the Relay agent VM image, in a virtual machine that is thrown away, and the first start of what it made.
+# IT STARTS BY HAND ONLY, on the commit that is to be tested. Before a release tag that asks for an image build.
+#
+# WHAT IT PROVES. The pinned cloud image boots with its own kernel; cloud-init reads the build VM's own user-data; the
+# build program and the image role of this commit run to the sealed image; and the image-build Job's own code reads the
+# verdict through the guest agent, acknowledges it, and sees the machine go off. Then the sealed disk starts once more, as a
+# clone does, without cloud-init: the guest agent, an address, swap, Docker, and no unit that failed.
+#
+# WHAT IT DOES NOT PROVE:
+#   * Proxmox: its API, the start of the VM, the seal in the VM's description, the drives taken off, the template, a clone;
+#   * the host: its outer packet filter, its limits for a disk, its own download of the relay release;
+#   * the mirror: the build gets this repository from a git server in the container, by one line in its environment that the
+#     real build does not have, because a commit under test is not on the mirror yet;
+#   * the size: the machine has 6 GiB of memory, the build VM 8.
+#
+# NOTHING LEAVES IT: no image, no artifact, no ConfigMap. NO SECRET GOES IN, and the registry gives the release without one.
+# QEMU runs in a container that gets /dev/kvm and nothing else of the runner (ansible/roles/relay_agent_vm/tests/test-build-vm.sh).
+# The label `vm-boot` is for a runner that has the device and the memory. The first step asks for both, and without one of them
+# the job ends at once, red: nothing was tested then.
+#
+# FAIL CLOSED: one job, no `if:`, no `continue-on-error`, no `|| true`, and a timeout. A cancelled job leaves no container: it
+# ends itself a minute after the job stopped asking for it.
+name: relay-agent-vm-build-trial
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One at a time, whatever the branch: it takes 7 GiB of a runner. A second one waits and does not end the first.
+concurrency:
+  group: relay-agent-vm-build-trial
+  cancel-in-progress: false
+
+jobs:
+  relay-agent-vm-build-trial:
+    name: relay-agent-vm-build-trial
+    runs-on: vm-boot
+    timeout-minutes: 60
+    steps:
+      - name: The runner has /dev/kvm and 9 GiB of free memory
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ -c /dev/kvm ] || { echo "REFUSED: this runner has no /dev/kvm. Nothing was tested."; exit 1; }
+          free="$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)"
+          [ "${free}" -ge 9216 ] || { echo "REFUSED: this runner has ${free} MiB of memory available, and the build needs 9216. Nothing was tested."; exit 1; }
+          echo "/dev/kvm is there, and ${free} MiB of memory are available"
+          docker version --format '{{.Server.Version}}'
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false  # the commit is copied into the container, and nothing that logs in anywhere
+
+      # The release is the pinned one. Its signature is verified before anything of it is started.
+      - name: Build the image in a virtual machine, and start what came out of it
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "${work}"' EXIT
+          python3 -c 'import yaml'
+          python3 scripts/relay_agent_guest_units.py fetch --into "${work}/fetched"
+          python3 scripts/relay_agent_guest_units.py signature --artifact "${work}/fetched"
+          RELAY_GUEST_ROOTFS="${work}/fetched/rootfs.tar" bash ansible/roles/relay_agent_vm/tests/test-build-vm.sh
