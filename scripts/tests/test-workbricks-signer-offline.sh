@@ -11,7 +11,10 @@
 # key workbricks-c1-image) and the signer's python image with the cosign binary of the CronJob's init container. A
 # NET_ADMIN sidecar drops every outbound packet but loopback, as the policy does, and counts the signer user's (65532)
 # DNS queries and dropped packets per step. Each step must show none of either and succeed:
-#   1. PIN's publish_image.py `sign` launched as signer.py launches it: cosign sign, attest, verify, verify-attestation;
+#   1. PIN's publish_image.py `sign` launched as signer.py launches it, with signer.py's PUBLISH_REGISTRY (here the
+#      lab's registry): the registry and label checks, cosign sign, attest, verify, verify-attestation. Its vault token
+#      allows 50 uses; the uses it spent must be signer.py's USES_PER_UNIT (the measure the role's token_num_uses
+#      rests on, re-taken on every run);
 #   2. signer.py's signed(): cosign verify and verify-attestation with its flags and cosign_env().
 # Two controls must show an attempt (so the counters see one): cosign verify without --insecure-ignore-tlog, and
 # cosign sign with cosign 3's defaults (bundle format, TUF-provided signing config).
@@ -40,6 +43,7 @@ trap 'down; rm -rf "$D"' EXIT
 docker pull -q "$COSIGN_IMG" >/dev/null && cid=$(docker create "$COSIGN_IMG") && docker cp -q "$cid:/ko-app/cosign" "$D/bin/cosign" \
   && docker rm "$cid" >/dev/null || { echo "FAIL: cannot extract cosign from $COSIGN_IMG"; exit 1; }
 python3 -c "import importlib.util as u; s=u.spec_from_file_location('s','$REL/signer.py'); m=u.module_from_spec(s); s.loader.exec_module(m); print(m.PIN['commit']); [print(f, h) for f, h in m.PIN['files'].items()]" > "$D/pin"
+USES_PER_UNIT=$(python3 -c "import importlib.util as u; s=u.spec_from_file_location('s','$REL/signer.py'); m=u.module_from_spec(s); s.loader.exec_module(m); print(m.USES_PER_UNIT)")
 while read -r f h; do
   mkdir -p "$D/wb/$(dirname "$f")"; git -C "$WORKBRICKS_GIT" show "$(head -1 "$D/pin"):$f" > "$D/wb/$f"
   [ "$(sha256sum < "$D/wb/$f" | cut -d' ' -f1)" = "$h" ] || { echo "FAIL: $f is not PIN's"; exit 1; }
@@ -51,6 +55,9 @@ EOF
 cat > "$D/push.py" <<'EOF'
 import gzip, hashlib, io, json, sys, tarfile, urllib.request
 reg, repo = "127.0.0.1:5000", "workbricks/sandbox"
+# The build manifest's hash as the label build-push gives a release image (publish_image.py MANIFEST_LABEL): `sign`
+# refuses an image whose config lacks it.
+label = "sha256:" + hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest()
 def blob(data):
     digest = "sha256:" + hashlib.sha256(data).hexdigest()
     loc = urllib.request.urlopen(urllib.request.Request(f"http://{reg}/v2/{repo}/blobs/uploads/", b"", method="POST")).headers["Location"]
@@ -61,7 +68,7 @@ raw = io.BytesIO()
 with tarfile.open(fileobj=raw, mode="w") as t:
     info = tarfile.TarInfo("x"); info.size = 1; t.addfile(info, io.BytesIO(b"x"))
 tar = raw.getvalue(); layer = gzip.compress(tar, mtime=0)
-config = json.dumps({"architecture": "amd64", "os": "linux", "config": {},
+config = json.dumps({"architecture": "amd64", "os": "linux", "config": {"Labels": {"org.workbricks.build-manifest": label}},
                      "rootfs": {"type": "layers", "diff_ids": ["sha256:" + hashlib.sha256(tar).hexdigest()]}}).encode()
 m = json.dumps({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
                 "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": blob(config), "size": len(config)},
@@ -78,8 +85,11 @@ ref, sha, manifest = sys.argv[2], sys.argv[3], "/work/manifest.json"
 if sys.argv[1] == "verify":
     ok = s.signed("/in/bin/cosign", ref, sha, Path(manifest).read_bytes(), [Path("/work/k.pub")])
 else:
+    # As sign_plan: its environment plus the token, the transit key's name and PUBLISH_REGISTRY (the lab's registry).
+    env = {**os.environ, "VAULT_TOKEN": Path("/work/sign-token").read_text().strip(),
+           "PUBLISH_REGISTRY": ref.rpartition("@")[0].rpartition("/")[0]}
     p = subprocess.run(s.pinned_argv(Path("/in/wb/scripts/publish_image.py"), "sign", ref, manifest, sha, "run=1",
-                                     "ref=refs/heads/main"), env=dict(os.environ), capture_output=True, timeout=300)
+                                     "ref=refs/heads/main"), env=env, capture_output=True, timeout=300)
     sys.stderr.write(p.stderr.decode()[-2000:])
     ok = p.returncode == 0 and p.stdout.decode().strip() == ref
 print(sys.argv[1], "->", ok)
@@ -107,9 +117,14 @@ bao read -format=json transit/keys/workbricks-c1-image | python3 -c 'import json
 lab() { docker exec -u 65532 -e HOME=/work -e TMPDIR=/work -e TUF_ROOT=/work/tuf-empty -e PYTHONDONTWRITEBYTECODE=1 \
   -e PATH=/in/bin:/usr/local/bin:/usr/bin:/bin -e VAULT_ADDR=http://127.0.0.1:8200 -e VAULT_TOKEN=root \
   -e PUBLISH_TRANSIT_KEY=workbricks-c1-image $LAB "$@"; }
-REF=$(lab python3 -I /in/push.py) || { echo "FAIL: cannot push the test image"; exit 1; }
 SHA=$(printf 'a%.0s' {1..40})
 lab sh -c "printf '%s' '{\"build_revision\":\"$SHA\",\"set\":\"base\"}' > /work/manifest.json"
+REF=$(lab python3 -I /in/push.py /work/manifest.json) || { echo "FAIL: cannot push the test image"; exit 1; }
+# The sign step's token: a child of the dev root token allowing 50 uses; its accessor reads what is left afterwards.
+bao token create -use-limit=50 -format=json > "$D/sign-token.json" || { echo "FAIL: cannot mint the sign step's token"; exit 1; }
+python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["auth"]["client_token"])' "$D/sign-token.json" \
+  | docker exec -i -u 65532 $LAB sh -c 'umask 077; cat > /work/sign-token'
+ACCESSOR=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["auth"]["accessor"])' "$D/sign-token.json")
 echo "cosign $(docker run --rm --network none -v "$D/bin:/b:ro" --entrypoint /b/cosign "$PY" version 2>&1 | awk '/GitVersion/{print $2}') from $COSIGN_IMG; PIN $(head -1 "$D/pin"); image $REF"
 failed=0
 step() {  # step <offline|control> <name> <cmd...>
@@ -127,6 +142,10 @@ step() {  # step <offline|control> <name> <cmd...>
 }
 CO=/in/bin/cosign
 step offline "publish_image.py sign (sign, attest, verify, verify-attestation)" lab python3 -I /in/drive.py sign "$REF" "$SHA"
+left=$(bao token lookup -format=json -accessor "$ACCESSOR" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["num_uses"])')
+used=$(( 50 - left ))
+if [ "$used" = "$USES_PER_UNIT" ]; then echo "PASS vault    one unit's sign used $used token uses (signer.py USES_PER_UNIT $USES_PER_UNIT)"
+else echo "FAIL vault    one unit's sign used $used token uses, signer.py's USES_PER_UNIT is $USES_PER_UNIT"; failed=1; fi
 step offline "signer.py signed() (verify, verify-attestation)" lab python3 -I /in/drive.py verify "$REF" "$SHA"
 step control "cosign verify without --insecure-ignore-tlog" lab timeout 30 $CO verify --key /work/k.pub "$REF"
 step control "cosign sign with cosign 3's defaults" lab timeout 30 $CO sign -y --key hashivault://workbricks-c1-image "$REF"

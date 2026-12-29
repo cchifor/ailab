@@ -104,6 +104,70 @@ spec:
       # gpg's home, with the imported key. In memory, and not in a backup (podAnnotations below).
       - name: merge-key-home
         emptyDir: { medium: Memory, sizeLimit: 8Mi }
+      # The in-pod TLS listener (internal-tls.yaml): its ailab-ca certificate (a directory mount, never subPath, so a
+      # renewal swaps the pair together), its Caddyfile and reloader, and Caddy's own state, in memory and not in a backup.
+      - name: gitea-tls-certs
+        secret: { secretName: gitea-tls-cert, defaultMode: 0440 }
+      - name: gitea-tls-config
+        configMap: { name: gitea-internal-tls }
+      - name: gitea-tls-run
+        emptyDir: { medium: Memory, sizeLimit: 8Mi }
+    # The in-pod TLS listener (internal-tls.yaml): Caddy on 3443 with the ailab-ca certificate for
+    # gitea-tls.gitea.svc.cluster.local, proxying to Gitea on the pod's loopback (127.0.0.1:3000), and the reloader that
+    # loads a renewed certificate (internal-tls-reloader.sh). The same pinned image as relay-internal-tls, as uid 1000.
+    extraContainers:
+      - name: gitea-tls
+        image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+        imagePullPolicy: IfNotPresent
+        command: [caddy, run, --config, /etc/gitea-tls/Caddyfile, --adapter, caddyfile]
+        env:
+          - { name: XDG_DATA_HOME, value: /gitea-tls-run/data }
+          - { name: XDG_CONFIG_HOME, value: /gitea-tls-run/config }
+        ports:
+          - { name: https-internal, containerPort: 3443, protocol: TCP }
+        readinessProbe:
+          tcpSocket: { port: 3443 }
+          periodSeconds: 10
+        resources:
+          requests: { cpu: 10m, memory: 32Mi }
+          limits: { memory: 128Mi }
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000 # the pod's fsGroup (the chart's 1000) makes the certificate group-readable
+          runAsGroup: 1000
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          # Not for the port: the image's caddy binary carries the file capability cap_net_bind_service, and exec
+          # fails for a user whose bounding set lacks it (relay-internal-tls keeps it for the same reason).
+          capabilities: { drop: [ALL], add: [NET_BIND_SERVICE] }
+        volumeMounts:
+          - { name: gitea-tls-config, mountPath: /etc/gitea-tls, readOnly: true }
+          - { name: gitea-tls-certs, mountPath: /gitea-tls-certs, readOnly: true }
+          - { name: gitea-tls-run, mountPath: /gitea-tls-run }
+      - name: gitea-tls-reloader
+        image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+        imagePullPolicy: IfNotPresent
+        command: [sh, /etc/gitea-tls/internal-tls-reloader.sh]
+        env:
+          - { name: XDG_DATA_HOME, value: /gitea-tls-run/data }
+          - { name: XDG_CONFIG_HOME, value: /gitea-tls-run/config }
+          - { name: RELOAD_INTERVAL, value: "60" }
+        resources:
+          requests: { cpu: 5m, memory: 16Mi }
+          limits: { memory: 64Mi }
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000 # the pod's fsGroup (the chart's 1000) makes the certificate group-readable
+          runAsGroup: 1000
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          # Not for the port: the image's caddy binary carries the file capability cap_net_bind_service, and exec
+          # fails for a user whose bounding set lacks it (relay-internal-tls keeps it for the same reason).
+          capabilities: { drop: [ALL], add: [NET_BIND_SERVICE] }
+        volumeMounts:
+          - { name: gitea-tls-config, mountPath: /etc/gitea-tls, readOnly: true }
+          - { name: gitea-tls-certs, mountPath: /gitea-tls-certs, readOnly: true }
+          - { name: gitea-tls-run, mountPath: /gitea-tls-run }
     extraContainerVolumeMounts:
       - name: actions-storage
         mountPath: /data-actions
@@ -157,9 +221,12 @@ spec:
       MERGE_KEY
     gitea:
       # Velero copies the volumes of a pod unless they are named here. The other annotation of the pod, `merge-key`, is the
-      # key's fingerprint, from valuesFrom above.
+      # key's fingerprint, from valuesFrom above. `internal-tls` is the sha256 of internal-tls.Caddyfile and then
+      # internal-tls-reloader.sh: their ConfigMap keeps its name (a HelmRelease value is not rewritten to a generated
+      # hash), so a change to either restarts the forge only through this (scripts/tests/test_gitea_internal_tls.py).
       podAnnotations:
-        backup.velero.io/backup-volumes-excludes: merge-key-home
+        backup.velero.io/backup-volumes-excludes: merge-key-home,gitea-tls-run
+        internal-tls: "303e5dad2f3510d30a6c6c75aba90ecb9f7870d7bda7ffbe448b7237dab347de"
       # Break-glass local admin; OIDC is the day-to-day login. passwordMode keepUpdated re-syncs the
       # password from the secret on every start.
       admin:

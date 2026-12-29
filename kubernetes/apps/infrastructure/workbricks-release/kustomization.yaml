@@ -4,9 +4,8 @@ kind: Kustomization
 # the cell's container images with OpenBao transit key workbricks-c1-image, through the k8s-auth role
 # workbricks-c1-image-signer (security/openbao/workbricks-c1-provision-job.yaml), and only for
 # reviewed main merges. This step holds the guarded namespace, the cell image policy's negative-test
-# Jobs, and the signer CronJob with its egress. The signer's credentials (the OpenBao CA, the SecretStore
-# and the forge ExternalSecret; the registry one is held until the unsuspend PR) are credentials/, a unit
-# of their own with wait: false
+# Jobs, and the signer CronJob with its egress. The signer's credentials (the ailab CA, the SecretStore
+# and the forge and registry ExternalSecrets) are credentials/, a unit of their own with wait: false
 # (clusters/ai/workbricks-release-credentials.yaml): this unit waits for health, and an ExternalSecret
 # stays not Ready until C6 exists, so here it would fail every reconcile.
 resources:
@@ -14,8 +13,8 @@ resources:
   - serviceaccounts.yaml # workbricks-image-signer (C2) and release-secrets (C7), no automounted token
   - network-policy.yaml # default deny, both directions
   - admission-guards.yaml # who may create workloads and mint tokens here
-  - signer-network-policy.yaml # the signer's egress: DNS, OpenBao, the forge, the registry
-  - signer-cronjob.yaml # the signer, SUSPENDED until P1 is on Workbricks main and the cell's image policy is live
+  - signer-network-policy.yaml # the signer's egress: DNS, OpenBao, the forge's TLS port, the registry
+  - signer-cronjob.yaml # the signer, every 10 minutes (unsuspended: the runbook's ten conditions hold)
   # The cell image policy's negative-test Jobs, their ConfigMap, ServiceAccount, impersonation grant and API
   # egress (ADR 0051): shipped by THIS unit, because the guards above admit a Flux-written Job here only with
   # this unit's labels. The policies they test are the workbricks-c1-images unit's (clusters/ai/workbricks-release.yaml).

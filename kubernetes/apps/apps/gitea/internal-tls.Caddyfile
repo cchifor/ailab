@@ -1,0 +1,37 @@
+# The forge pod's in-cluster TLS listener (internal-tls.yaml): https://gitea-tls.gitea.svc.cluster.local:3443, an
+# ailab-ca certificate for that name alone, proxied to Gitea's own http listener over the pod's loopback. A reader that
+# verifies against the ailab CA (the Workbricks image signer, ADR 0051 condition 8) gets TLS to the forge's own pod:
+# the plain hop never leaves it. Any other SNI fails the handshake, and strict_sni_host answers 421 when Host differs.
+# Credentials never reach a log: the access log is off, and Caddy's own logs (http.log.error logs the request it was
+# serving) drop the query string and every credential header.
+{
+	admin localhost:2019
+	log default {
+		format filter {
+			wrap json
+			fields {
+				request>uri regexp `\?.*$` `?REDACTED`
+				request>headers>Authorization delete
+				request>headers>Proxy-Authorization delete
+				request>headers>Cookie delete
+			}
+		}
+	}
+	auto_https off
+	grace_period 30s
+	servers :3443 {
+		protocols h1 h2
+		strict_sni_host on
+		timeouts {
+			read_header 10s
+			idle 5m
+		}
+	}
+}
+
+https://gitea-tls.gitea.svc.cluster.local:3443 {
+	tls /gitea-tls-certs/tls.crt /gitea-tls-certs/tls.key {
+		protocols tls1.3
+	}
+	reverse_proxy 127.0.0.1:3000
+}

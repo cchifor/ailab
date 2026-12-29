@@ -1,11 +1,11 @@
 # The Workbricks image signer (ADR 0051, PR iii): every 10 minutes a Job signs the images of the oldest reviewed
 # main merge whose release.yml build is not signed yet. signer.py holds the checks; this file the identity and reach.
 #
-# SUSPENDED until all of these hold, then a reviewed change sets `suspend: false`:
-#   1. Workbricks' publish_image.py has the build-push/sign split (P1) and release.yml on main: signer.py's PIN then
-#      moves to P1's merge commit on main (its file hashes too, if review changed the files);
-#   2. the cell's ImageValidatingPolicy (PR ii) is live and refused an unsigned image;
-#   3. the runbook's other conditions hold (docs/runbooks/workbricks-cell.md), the offline cosign check among them.
+# UNSUSPENDED by the reviewed change that recorded the runbook's ten conditions (docs/runbooks/workbricks-cell.md,
+# "ADR 0051: the image signer"): signer.py's PIN is P1's merge commit on Workbricks main, the cell's
+# ImageValidatingPolicy refused an unsigned image, the offline cosign check and the end-to-end sign passed at this PIN
+# and these images, the forge is read over TLS (condition 8), and the registry password's ExternalSecret is in
+# credentials/. Suspending again is `suspend: true` in a reviewed change; nothing else stops it.
 #
 # Admission (admission-guards.yaml) admits exactly this shape: the CronJob from Flux, its Jobs from the
 # cronjob-controller (owner: this CronJob), their pods from the job-controller, and the pod's projected token from
@@ -28,7 +28,7 @@ metadata:
     app.kubernetes.io/name: workbricks-image-signer
     app.kubernetes.io/part-of: workbricks
 spec:
-  suspend: true
+  suspend: false
   schedule: "*/10 * * * *"
   concurrencyPolicy: Forbid
   startingDeadlineSeconds: 300
@@ -81,7 +81,11 @@ spec:
                 - { name: PYTHONDONTWRITEBYTECODE, value: "1" }
                 - { name: COSIGN, value: /tools/cosign }
                 - { name: SIGNER_KEYS, value: /signer/keys }
-                - { name: FORGE_URL, value: "http://gitea-http.gitea.svc.cluster.local:3000" }
+                # The forge's in-pod TLS listener (apps/gitea/internal-tls.yaml): TLS from this pod to the forge's own pod,
+                # verified against the ailab CA, so neither the C6 token nor the forge's answers cross the LAN in plain
+                # (condition 8; ADR 0051, R7). The CA is the one OpenBao's is verified against: both are ailab-ca's.
+                - { name: FORGE_URL, value: "https://gitea-tls.gitea.svc.cluster.local:3443" }
+                - { name: FORGE_CACERT, value: /openbao-ca/ca.crt }
                 - { name: FORGE_TOKEN_FILE, value: /secrets/forge/token }
                 - { name: REGISTRY_PASSWORD_FILE, value: /secrets/registry/password }
                 - { name: VAULT_ADDR, value: "https://openbao.openbao.svc:8200" }
@@ -121,8 +125,8 @@ spec:
                 items: [{ key: ca.crt, path: ca.crt }]
             - name: forge
               secret: { secretName: workbricks-release-forge }
-            # The registry password (C5): HELD. Its ExternalSecret arrives with the unsuspend PR (credentials/secrets.yaml),
-            # so until then no Secret by this name exists and a pod of this template could not start.
+            # The registry password (C5): made by the credentials unit's ExternalSecret of the same name
+            # (credentials/secrets.yaml), from the provision Job's KV copy.
             - name: registry
               secret: { secretName: workbricks-release-registry }
             # The login token: audience openbao-workbricks-image-signer only (the role demands it), 10 minutes (the

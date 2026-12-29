@@ -4,8 +4,9 @@
 It runs as the Job of CronJob workbricks-image-signer (signer-cronjob.yaml), as ServiceAccount
 workbricks-image-signer, and never builds or runs Workbricks code beyond the pinned signing command. Each run:
 
-  1. reads the forge as the reader (C6), refuses unless that credential can read cchifor/workbricks but neither push
-     to it nor administer it, and refuses unless main's protection is no weaker than PROTECTION;
+  1. reads the forge as the reader (C6), over TLS verified against the ailab CA only (FORGE_URL, FORGE_CACERT),
+     refuses unless that credential can read cchifor/workbricks but neither push to it nor administer it, and refuses
+     unless main's protection is no weaker than PROTECTION;
   2. lists the newest LOOKBACK push runs of Workbricks' release.yml on main whose job `build` succeeded, and takes
      their IMAGE/MANIFEST lines (exactly one pair per unit, in UNITS order). Every listing is read to its end (listing):
      a page shorter than asked for is not the end;
@@ -52,8 +53,11 @@ WORKBRICKS = "cchifor/workbricks"
 WORKFLOW_PATH = "release.yml@refs/heads/main"
 BUILD_JOB = "build"
 REGISTRY = "registry.chifor.me"
+# The registry directory the units live in: publish_image.py's `sign` reads it as PUBLISH_REGISTRY (required since P1's
+# review) and refuses a repository that is not directly under it.
+PUBLISH_REGISTRY = f"{REGISTRY}/workbricks"
 UNITS = ("sandbox", "sandbox-router")
-REPOSITORIES = tuple(f"{REGISTRY}/workbricks/{unit}" for unit in UNITS)
+REPOSITORIES = tuple(f"{PUBLISH_REGISTRY}/{unit}" for unit in UNITS)
 # Review bots by ACCOUNT ID (a re-created account with the same name is not the reviewer), as Relay's signer.
 BOTS = {47: "reviewer-claude", 48: "reviewer-codex"}
 MERGERS = {**BOTS, 3: "chifor"}
@@ -85,30 +89,26 @@ TRANSIT_KEY = "workbricks-c1-image"
 KEY_FILES = {"workbricks-c1-image": "workbricks-c1-image.pub",
              "workbricks-c1-image-standby": "workbricks-c1-image-standby.pub"}
 VAULT_ROLE = "workbricks-c1-image-signer"
-# The vault requests one run makes, measured with cosign 3.1.3 and PIN's publish_image.py against OpenBao 2.6 (a
-# token's num_uses read before and after each `sign`): 5 per unit (cosign sign: key read + sign; cosign attest: key
+# The vault requests one run makes, measured with cosign 3.1.3 and PIN's publish_image.py against OpenBao 2.6.6 (a
+# token's num_uses read before and after each `sign`; scripts/tests/test-workbricks-signer-offline.sh does it on every
+# run and fails when the count is not USES_PER_UNIT): 5 per unit (cosign sign: key read + sign; cosign attest: key
 # read + sign; publish_image's verify: key read), plus this script's two key reads and its revoke-self. Two units: 13,
 # the role's token_num_uses (security/openbao/workbricks-c1-provision-job.yaml). Re-measure when PIN moves.
 USES_PER_UNIT = 5
 USES_FIXED = 3
 # The Workbricks code that signs: fetched at this commit and run only when each file's sha256 matches. A change is a
-# reviewed ailab change (and a re-measure of USES_PER_UNIT). The commit is P1's local head (workbricks
-# feat/publish-image-build-push-sign, stacked on workbricks #726). It is NOT on the forge yet, so no reviewer can check
-# the six sha256 against it: the unsuspend PR re-pins to P1's merge commit on main, with the files' sha256 there
-# (docs/runbooks/workbricks-cell.md, unsuspend condition 1).
-# The files are every module publish_image.py loads at that commit (measured with `python3 -X importtime` in the
-# signer's image): it imports guards/check_vulnerabilities.py, which imports advisory_snapshot.py, check_contracts.py
-# and owner_approval.py, and advisory_snapshot.py imports workspaces.py. Modules imported only inside functions the
-# `sign` path never calls are not fetched; the load check (LAUNCH) refuses a tree that misses a module.
+# reviewed ailab change (and a re-measure of USES_PER_UNIT). The commit is the merge of P1 (Workbricks #754, the
+# publish_image.py build-push/sign split) on main's first-parent chain, 2026-12-26. No later main commit changes the
+# file, up to #763 (211c9d51), which put release.yml's unsigned build on main: the build that release.yml runs and the
+# `sign` pinned here are the same publish_image.py (`git log --first-parent origin/main -- scripts/publish_image.py`).
+# The files are every module publish_image.py loads on the `sign` path at that commit (measured with `python3 -I -X
+# importtime` and LAUNCH in the signer's image): the standard library alone. Review moved the vulnerability gate's
+# import (guards/check_vulnerabilities.py and the four modules it loads) to where a Dockerfile is read, which `sign`
+# never does, so `sign` loads publish_image.py alone. The load check (LAUNCH) refuses a tree that misses a module.
 PIN = {
-    "commit": "56be2cb19e6680e1b84596305ae83ee26c1d2e54",
+    "commit": "1a04de244ff8bc606a3b29d1420090188b7d5c59",
     "files": {
-        "scripts/publish_image.py": "9f6744619b3dfbf18fbb0f19370baa13821ee50d3299773f30eda637e72ee6b9",
-        "scripts/guards/check_vulnerabilities.py": "4b3e317b479d0f79148a2498d6ae16c8c065e48eb7d832b608a66bb76b788a0d",
-        "scripts/advisory_snapshot.py": "3ac2d71a8e8783397af28050fa997f2e10aa99428d054772e8270fa72e245ee1",
-        "scripts/workspaces.py": "2bce4ffc4c10c3815761a0a380369af10155571e694d9069c83c901d30a5ffe2",
-        "scripts/guards/check_contracts.py": "58362a0bcddf0a5147a57bf334c92c86725c7e7b0a563156cd239af54d7ccfe3",
-        "scripts/guards/owner_approval.py": "2202af76b1f7773918f5c3ef88b0e52f7842f06cdbc818ece44858123156109f",
+        "scripts/publish_image.py": "a3d25e2028aad077e47af85edd3837ef9f4e1c169d3e9f94137c44508aac0d05",
     },
 }
 # How the fetched publish_image.py runs: as `python3 <script>` would, with its own directory first on sys.path, but
@@ -181,10 +181,14 @@ class Forge:
     """Read-only Gitea access as the reader C6 (workbricks-release-reader, a token of scope read:repository only).
     The token never leaves this object."""
 
-    def __init__(self, base: str, token: str, opener=None):
+    def __init__(self, base: str, token: str, opener=None, cafile=None):
         self._api = base.rstrip("/") + "/api/v1"
         self._token = token
-        self._open = (opener or urllib.request.build_opener(_NoRedirect)).open
+        # TLS verified against `cafile` (the ailab CA, which signed the forge's in-cluster listener), the system CAs
+        # when None; an http base is for the tests' local servers only (main refuses one).
+        self._ctx = ssl.create_default_context(cafile=cafile)
+        self._open = (opener or urllib.request.build_opener(_NoRedirect,
+                                                            urllib.request.HTTPSHandler(context=self._ctx))).open
         # The repository answer carries the caller's own permissions on it (read:repository suffices; GET /user would
         # need read:user). A site admin reads admin: true on every repository, a writer push: true; both are refused.
         repo = self.api(f"/repos/{WORKBRICKS}")
@@ -595,7 +599,8 @@ def sign_plan(plan: dict, unsigned: list, vault: Vault, jwt: str, pinned: dict, 
                 reference = f"{repo}@{digest}"
                 p = run(pinned_argv(publish_image, "sign", reference, str(path), plan["commit"], f"run={plan['run']}",
                                     "ref=refs/heads/main"),
-                        env={**env, "VAULT_TOKEN": vault.token, "PUBLISH_TRANSIT_KEY": TRANSIT_KEY},
+                        env={**env, "VAULT_TOKEN": vault.token, "PUBLISH_TRANSIT_KEY": TRANSIT_KEY,
+                             "PUBLISH_REGISTRY": PUBLISH_REGISTRY},
                         capture_output=True, timeout=BUDGET.timeout(SIGN_TIMEOUT))
                 sys.stderr.write(p.stderr.decode("utf-8", "replace"))
                 require(p.returncode == 0 and p.stdout.decode("utf-8", "replace").strip() == reference,
@@ -675,7 +680,12 @@ def main() -> int:
         keys_dir = Path(e.get("SIGNER_KEYS", "/signer/keys"))
         key_paths = [keys_dir / f for f in KEY_FILES.values()]
         pinned = {k: pem_der((keys_dir / f).read_text(encoding="utf-8")) for k, f in KEY_FILES.items()}
-        forge = Forge(e["FORGE_URL"], Path(e["FORGE_TOKEN_FILE"]).read_text(encoding="utf-8").strip())
+        # The reader's token travels in every request, and what the forge answers decides what is signed: never over a
+        # channel the LAN could read or rewrite (ADR 0051, R7; docs/runbooks/workbricks-cell.md, condition 8).
+        require(e["FORGE_URL"].startswith("https://"), f"FORGE_URL {e['FORGE_URL']!r} is not https: the forge is read "
+                "over TLS only")
+        forge = Forge(e["FORGE_URL"], Path(e["FORGE_TOKEN_FILE"]).read_text(encoding="utf-8").strip(),
+                      cafile=e["FORGE_CACERT"])
 
         def sign_run(plan: dict, unsigned: list) -> list:
             publish_image = fetch_pinned(forge, home / "workbricks")
