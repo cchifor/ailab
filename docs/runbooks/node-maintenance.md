@@ -449,9 +449,13 @@ watches a change or a host-change notice stands (docs/runbooks/relay-agent-sdn.m
 ```bash
 # 0. Pool healthy; no other storage or network maintenance on that host; etcd 3/3 in-sync; no trim running:
 #    the drive's discard count (field 12 of /sys/block/nvme0n1/stat) does not move over 30 s. It is a large number;
-#    a reading of 2 means the local shell ate `\$12`.
+#    a reading of 2 means the local shell ate `\$12`. A flat count also fits a discard that is STUCK, so read too:
+#    the drive's in-flight count (/sys/block/nvme0n1/inflight, reads and writes) comes back to 0 0 at least once in
+#    those 30 s, and the host's kernel log has no `blocked for more than` since boot. No trim producer is due in the
+#    day (the nightly ones start 00:00-05:10Z); a guest's own hand-run fstrim is the one left, so ask before you start.
 python scripts/node-ssh.py <host-ip> "lvs -o lv_name,data_percent,metadata_percent,discards pve/data; dmsetup table pve-data-tpool"
 python scripts/node-ssh.py <host-ip> "awk '{print \$12}' /sys/block/nvme0n1/stat; sleep 30; awk '{print \$12}' /sys/block/nvme0n1/stat"
+python scripts/node-ssh.py <host-ip> "for i in $(seq 30); do cat /sys/block/nvme0n1/inflight; sleep 1; done | sort | uniq -c; dmesg | grep -c 'blocked for more than'"
 _out/talosctl-1142.exe -n 192.168.0.41 etcd status
 # 1. Converge ONE host (from WSL, ANSIBLE_CONFIG set):
 just thinpool --limit ai-node2
