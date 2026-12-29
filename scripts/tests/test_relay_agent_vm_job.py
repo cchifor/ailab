@@ -621,11 +621,12 @@ OUTER = {"table_id": 77, "counted": [{"rules": ["forward_from_agent one"], "pack
          "etcd_members_expected": 3}
 
 
-DEADLINE_STOP_QUERY, DISKS_QUERY = (
+DEADLINE_STOP_QUERY, DISKS_QUERY, RELEASE_QUERY = (
     f'{{__name__=~"relay_agent_{names}",job="proxmox-node"}}'
     f' and on (instance) node_uname_info{{job="proxmox-node",nodename="{NODE}"}}' for names in (
         "vm_deadline_stop_(last_run_timestamp_seconds|run_ok|dry_run|guard_mode)",
-        "host_pull_(last_run_timestamp_seconds|orphan_volumes)"))
+        "host_pull_(last_run_timestamp_seconds|orphan_volumes)",
+        "host_pull_(applied_sequence)"))
 
 
 def disks_rows(at, count):
@@ -653,7 +654,9 @@ class OuterHost:
         # What relay-agent-vm-deadline-stop writes. The run was that many seconds ago; None: it never wrote.
         self.stop = {"last_run_timestamp_seconds": 20, "run_ok": 1, "dry_run": 0, "guard_mode": 2}
         self.orphans, self.pulls_asked = 0, 0  # what relay-agent-host-pull counts, a few seconds after every question
+        self.releases = [5]  # the release it says it has applied, one for each host of that name
         self.stood_still = 0
+        self.unanswered = 0  # so many questions of any kind get no answer, then the next ones do
 
     def probed(self, network, only):
         """The probe tried the denied targets. An attempt that nobody answers sends its first packet again every second.
@@ -698,6 +701,8 @@ class OuterHost:
         if query == DISKS_QUERY:
             self.pulls_asked += 1
             return disks_rows(time.time() + 6, self.orphans)
+        if query == RELEASE_QUERY:
+            return rows(self.releases, __name__="relay_agent_host_pull_applied_sequence")
         if query != f'{{__name__=~"relay_agent_outer_filter_.+",job="proxmox-node",pve_node="{NODE}"}}':
             return None
         self.watch()
@@ -727,9 +732,11 @@ def serve_prometheus(fake, outer):
         def do_GET(self):
             split = urllib.parse.urlsplit(self.path)
             query = dict(urllib.parse.parse_qsl(split.query))["query"]
-            rows = None if fake.down else outer.answer(query)
+            down = fake.down or outer.unanswered > 0
+            outer.unanswered -= outer.unanswered > 0
+            rows = None if down else outer.answer(query)
             document = {"status": "success", "data": {"resultType": "vector", "result": rows}} if rows is not None else (
-                None if fake.down else fake.answer(query))
+                None if down else fake.answer(query))
             body = b"{}" if document is None else json.dumps(document).encode()
             self.send_response(503 if document is None else 200)
             self.send_header("Content-Length", str(len(body)))
@@ -824,7 +831,7 @@ class JobCase(unittest.TestCase):
             "build": {"template_name_prefix": "relay-agent-vm", "token_file": str(self.token_file),
                       "result_file": RESULT_FILE, "ack_file": ACK_FILE, "deadline_seconds": 5,
                       "poll_seconds": 0.01, "wait_vm_seconds": 0.05, "configmap": IMAGE_MAP},
-            "probe": {**probe, "configmap": R0_MAP, "max_attempts": 2,
+            "probe": {**probe, "configmap": R0_MAP, "max_attempts": 2, "host_release": 5,
                       "image_relay_commit_file": str(self.work / "image_relay_commit"), "tools_seconds": 5,
                       "network": {"probe_config_file": str(self.work / "network.json"), "mode": "agent",
                                   "only": ["network.internet", "network.hard-deny"]}},
@@ -1943,6 +1950,7 @@ class Probe(JobCase):
                              ({"probe__probe_config_file": str(self.work / "unset.json")}, "probe_config_incomplete"),
                              ({"probe__network__probe_config_file": str(self.work / "unset.json")}, "probe_config_incomplete"),
                              ({"probe__network": []}, "config_invalid"), ({"probe__max_attempts": 0}, "config_invalid"),
+                             ({"probe__host_release": 0}, "config_invalid"), ({"probe__host_release": "5"}, "config_invalid"),
                              ({"relay__probe_commit": "main"}, "config_invalid")):
             with self.subTest(change):
                 status, events = self.run_job("probe", self.config(**change), run_id="r0-1")
@@ -2206,6 +2214,31 @@ class OuterProof(JobCase):
                 self.assertEqual((code, events[-1]), (0, {"event": "probe_waiting", "reason": reason}), self.stdout)
                 self.assertEqual((self.power(), self.data(R0_MAP)), ([], {}))
                 outer.values, outer.host_rules, outer.etcd, outer.guards, outer.silent = kept
+
+    def assert_waits_for_the_release(self, run):
+        """The run ends 0. It started no VM, and it has all of its attempts left."""
+        code, events, _ = self.probe(run)
+        self.assertEqual((code, events[-1]), (0, {"event": "probe_waiting", "reason": "host_release_not_applied"}), self.stdout)
+        self.assertEqual((self.power(), self.data(R0_MAP)), ([], {}))
+
+    def test_a_run_waits_for_the_host_release_that_names_it(self):
+        """The host is armed for the run before: it reports this very VM, and it would never answer a drill of the new run. The runs
+        that wait are more than the attempts (2): a run that was counted would close it."""
+        self.assertEqual(self.outer.values["drill_vmid"], TEST_VMID)
+        for said in ([4], [4], [4], [], [0], ["NaN"], ["+Inf"], [5, 5]):
+            with self.subTest(said):
+                self.outer.releases = said
+                self.assert_waits_for_the_release("r0-2")
+        for number, said in enumerate(([5], [6])):
+            self.outer.releases = said
+            self.assertEqual(self.probe(f"r0-{number + 2}")[0], 0, self.stdout + self.stderr)
+
+    def test_a_prometheus_that_answers_again_meanwhile_starts_no_run_before_its_release(self):
+        """What the host says is asked first, and there a Prometheus that is silent is no wait: the heat refuses then. If it answers the
+        heat, the release is asked for again, right before the start."""
+        self.outer.releases, self.outer.unanswered = [4], 1
+        self.assert_waits_for_the_release("r0-2")
+        self.assertEqual(self.outer.unanswered, 0)
 
     def test_the_members_of_etcd_have_a_number_of_their_own(self):
         """There are as many as Proxmox hosts today. A control plane more or less changes the one number and not the other."""
@@ -3799,6 +3832,7 @@ class HostSeries(unittest.TestCase):
 
     INSTANCES = {NODE: "192.0.2.4:9100", "ai-node2": "192.0.2.3:9100"}
     ORPHANS = {NODE: 2, "ai-node2": 5}
+    RELEASES = {NODE: 4, "ai-node2": 5}  # each host applies a release at its own time
 
     def setUp(self):
         self.now, self.series = int(time.time()), []
@@ -3825,6 +3859,8 @@ class HostSeries(unittest.TestCase):
         paths.store.parent.mkdir(parents=True, exist_ok=True)
         paths.store.write_text('{"vg": "agents", "lower": 9100, "upper": 9199}', encoding="utf-8")
         paths.guests.mkdir(parents=True)
+        paths.applied.parent.mkdir(parents=True)
+        paths.applied.write_text(json.dumps({"sequence": self.RELEASES[node]}), encoding="utf-8")
         disks = " ".join(f"vm-{9100 + number}-disk-0" for number in range(self.ORPHANS[node]))
         program.write_metrics(types.SimpleNamespace(
             paths=paths, now=lambda: self.now, tool=lambda name: name, log=lambda text: None,
@@ -3884,6 +3920,7 @@ class HostSeries(unittest.TestCase):
     def test_what_the_driver_asks_of_this_host_is_what_the_host_says(self):
         outer = self.outer()
         self.assertEqual(outer.disks(), (self.now, 2))
+        self.assertEqual(outer.release(), 4)
         self.assertIsNone(outer.deadline_stop_fault())
         reading = outer.reading()
         self.assertEqual({key: reading[key] for key in ("at", "loaded", "boot_order", "drill_vmid", "rules", "drills")}, {
@@ -3903,6 +3940,7 @@ class HostSeries(unittest.TestCase):
     def test_of_two_hosts_with_one_name_neither_is_believed(self):
         self.scrape("ai-node2", f'node_uname_info{{nodename="{NODE}"}} 1')
         self.assertIsNone(self.outer().disks())
+        self.assertEqual(self.outer().release(), 0)
         self.assertEqual(self.outer().deadline_stop_fault(), "deadline_stop_not_read")
 
 

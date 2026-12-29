@@ -566,7 +566,9 @@ def network_settings(root, row, nodes, node):
     if row.get("gateway") is None:
         return {**dict.fromkeys(PROBE_KEYS), "own": ()}
     try:
-        return {**network_rows.probe_settings(root, row, nodes, registry[0]), "own": (nodes[node], row["gateway"])}
+        lan = _load(root, INVENTORY)["all"]["vars"]["lan_cidr"]
+        return {**network_rows.probe_settings(root, row, nodes, registry[0]),
+                "own": network_rows.own_addresses(nodes[node], lan, row)}
     except (network_rows.Problem, KeyError, TypeError, ValueError) as problem:
         raise Problem(f"the network rows of the probe: {problem}") from None
 

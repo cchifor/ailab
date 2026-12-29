@@ -130,9 +130,20 @@ def table_rules(root):
     return {name: chain["rules"] for name, chain in parsed.chains.items()}
 
 
+def own_addresses(address, lan, row):
+    """The addresses that the test VM's host takes for its own, so that `input` judges a packet to one and not `forward`: its
+    address, the gateway of its VNet (`row`), and the broadcast address of each of the two networks. `lan` is the network on the
+    host's own interface (`lan_cidr` of the inventory). The router's is wider, so an address that a machine could have there can
+    be the broadcast address here."""
+    lan, vnet = ipaddress.IPv4Network(lan), ipaddress.IPv4Network(row["cidr"])
+    if ipaddress.IPv4Address(address) not in lan:
+        raise Problem(f"the host's address {address} is not in its LAN {lan}")
+    return address, row["gateway"], str(lan.broadcast_address), str(vnet.broadcast_address)
+
+
 def dropped_by(target, chains, own):
     """The rules of which one must drop a connection to this target, as the host's watch names them, or None for a target
-    that never gets as far as the table. `own` are the addresses of the host itself."""
+    that never gets as far as the table. `own` are the addresses that the host takes for its own (own_addresses)."""
     address, _, port = target.rpartition(":")
     if address.startswith("["):
         return None  # no agent VM has an IPv6 address: its own system has no way there

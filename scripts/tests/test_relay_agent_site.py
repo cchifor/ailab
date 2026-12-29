@@ -105,6 +105,7 @@ class Tree(unittest.TestCase):
 
         def inventory(doc):
             self.pve_hosts(doc)[node]["ansible_host"] = ADDRESS
+            doc["all"]["vars"]["lan_cidr"] = "192.0.2.0/24"
 
         def vnets(doc):
             doc["hosts"][node].update(apply=True, zone="zagent3", vnet="vagent3", gateway="198.51.100.1")

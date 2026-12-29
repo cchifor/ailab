@@ -593,7 +593,8 @@ Is it true that a VM is stopped when this table is gone? R0 asks that of the run
    `drill_vmid` 0. The R1 gate makes no VM for its network rows before that (`drill_still_armed`). No release is needed for it; the switch
    goes back to `false` with a later one (act 42), before the first VM that holds a credential.
 
-**Another run of R0 needs another release**, if it has to make a drill: the host knows the run's name only from its release.
+**Another run of R0 needs another release**, if it has to make a drill: the host knows the run's name only from its release. The Job
+waits for that release by its number ([a new run](relay-agent-jobs.md#the-parity-probe-r0)).
 
 **During the drill the test VM has no outer filter.** It holds no secret, and it is the only VM there. Without the table
 there is no address translation either, so nothing beyond this host answers it; the ports of this host itself
