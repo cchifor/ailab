@@ -334,11 +334,12 @@ The image signer pushes signatures as the zot user `workbricks-ci`, so its passw
 | Actions secret `REGISTRY_PASSWORD` on `cchifor/workbricks` | the operator |
 | OpenBao `af/workbricks/release/registry` field `password`, readable by C7 (`workbricks-release-secrets`) | **DERIVED**: the provision Job copies it from `af/estate/registry` (section 7). Never set it by hand: the next run puts the source back |
 
-**Nothing in the cluster reads the copy yet.** Its ExternalSecret (`workbricks-release-registry`) is HELD until the
-unsuspend PR, which adds it. The copy already exists, so an ExternalSecret for it would go Ready about a minute after
-it merged and put `workbricks-ci`'s password, write on `workbricks/**`, in the cluster, against the operator's hold
-on the registry push credential. `RegistryCredentialHeld` in `scripts/tests/test_workbricks_image_signer.py` fails
-while anything in the repository makes that Secret or reads the copy; the unsuspend PR removes or flips it.
+**One object in the cluster reads the copy:** ExternalSecret `workbricks-release-registry` (unit
+`workbricks-release-credentials`), added by the signer's unsuspend change once the operator's hold on the registry push
+credential ended. It puts `workbricks-ci`'s password, write on `workbricks/**`, in Secret `workbricks-release-registry`,
+which only the signer's pod mounts. `RegistryCredentialReleased` in `scripts/tests/test_workbricks_image_signer.py`
+fails unless that ExternalSecret is the one object that makes that Secret or reads the copy, besides the provision Job
+that writes it.
 
 The copy exists because a KV policy grants a whole secret, and `af/estate/registry` also holds the global
 `ci` password: no role in `workbricks-release` may read it. To rotate: set the new password in SOPS, run
@@ -380,19 +381,23 @@ check before the runs (protection, a listing) always fails the Job.
 
 The C6 and C7 rows below are Flux unit `workbricks-release-credentials` (`workbricks-release/credentials/`,
 `wait: false`), not `workbricks-release`: the forge ExternalSecret is not Ready until C6 exists, and that unit waits
-for health. C5 is held: its ExternalSecret joins that unit in the unsuspend PR.
+for health. C5's ExternalSecret is in that unit too (the unsuspend change added it).
 
 | Credential | Where |
 | --- | --- |
-| C5, registry login `workbricks-ci` | **Held until the unsuspend PR**, which adds ExternalSecret `workbricks-release-registry`, from `af/workbricks/release/registry` `password` (the derived copy above). Until then no Secret by that name exists, and the CronJob's `registry` volume names it |
+| C5, registry login `workbricks-ci` | ExternalSecret `workbricks-release-registry`, from `af/workbricks/release/registry` `password` (the derived copy above), added by the unsuspend change; the CronJob's `registry` volume mounts its Secret |
 | C6, forge reader `workbricks-release-reader` (`read:repository` only, read collaborator on `cchifor/workbricks` only; the signer refuses a credential that can push to or administer that repository) | ExternalSecret `workbricks-release-forge`, from `af/workbricks/release/forge` `token`, which the operator writes |
 | C7, the store's login | SecretStore `workbricks-release-store`, SA `release-secrets`, audience `openbao-workbricks-release-secrets` |
 
 **It stays suspended until all of these hold. Then a reviewed change sets `suspend: false`:**
 
 1. Workbricks P1 (the `publish_image.py` build-push/sign split) and `release.yml` are on main. The unsuspend PR
-   re-pins `signer.py`'s `PIN` to P1's merge commit, with the files' sha256 at that commit. Until then `PIN` names
-   P1's local head `56be2cb1`, which is not on the forge, so a reviewer cannot check its six sha256; P1's `sign`
+   re-pins `signer.py`'s `PIN` to P1's merge commit, with the files' sha256 at that commit: `1a04de24` (#754, on main's
+   first-parent chain; no later main commit changes `publish_image.py`, up to #763's `release.yml`), and one file,
+   `scripts/publish_image.py` (`a3d25e20...`): review made `sign` load it alone, the vulnerability gate's five modules
+   only where a Dockerfile is read (`python3 -I -X importtime`). The reviewed `sign` also requires
+   `PUBLISH_REGISTRY`, which `signer.py` passes (`registry.chifor.me/workbricks`). Before, `PIN` named P1's local head
+   `56be2cb1`, which is not on the forge, so a reviewer could not check its six sha256; P1's `sign`
    subcommand signs in cosign's legacy format (`LEGACY_FORMAT`), which admission needs. When the pinned code changes,
    measure the vault requests per unit again (`USES_PER_UNIT`).
 2. The cell's ImageValidatingPolicy (PR ii) is live and refused an unsigned image.
@@ -413,16 +418,18 @@ for health. C5 is held: its ExternalSecret joins that unit in the unsuspend PR.
    `curl -sSI -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json'
    https://registry.chifor.me/v2/sigstore/cosign/cosign/manifests/sha256:3b1a2e2742351ab440255626f079a337e6c263249644800a52f5eaa389a5b730`.
 4. C6 exists and ExternalSecret `workbricks-release-forge` is `Ready` (unit `workbricks-release-credentials`). The
-   unsuspend PR adds ExternalSecret `workbricks-release-registry` to that unit and removes or flips
-   `RegistryCredentialHeld`; after it merges, that ExternalSecret is `Ready` too before the first scheduled Job.
+   unsuspend PR adds ExternalSecret `workbricks-release-registry` to that unit and flips `RegistryCredentialHeld`
+   (now `RegistryCredentialReleased`); after it merges, that ExternalSecret is `Ready` too before the first scheduled
+   Job (a Job that starts before it cannot start its pod and fails at its deadline; the next schedule is the retry).
 5. The provision Job has run with `token_num_uses=13`.
 6. `WORKBRICKS_GIT=<clone> bash scripts/tests/test-workbricks-signer-offline.sh` passes for the `PIN` and the cosign
    digest being unsuspended (its docker network is 10.251.151.0/24; on a host where something else holds that, set
    `WB_OFFLINE_SUBNET` to a free 10.251.x.0/24). The policy lets the pod reach DNS, OpenBao, the forge and the
    registry only, so a cosign call that fetched the Sigstore TUF root, Rekor or Fulcio would hang to its timeout and
    nothing would be signed. The check runs PIN's `publish_image.py sign` and `signer.py`'s verifies with every other
-   packet dropped, and fails on any DNS query or dropped packet. It passed on 2026-12-25 for PIN `56be2cb1` and
-   cosign v3.1.3 (`3b1a2e27`).
+   packet dropped, and fails on any DNS query or dropped packet, or when one unit's `sign` spends other than
+   `USES_PER_UNIT` vault token uses. It passed on 2026-12-25 for PIN `56be2cb1` and cosign v3.1.3 (`3b1a2e27`), and on
+   2026-12-29 for PIN `1a04de24` and the same cosign (5 uses per unit, measured).
 7. One end-to-end sign and one more signer pass, with egress limited to this NetworkPolicy's destinations
    (`signer-network-policy.yaml`: DNS, OpenBao, the forge, the registry) and nothing else, at the `PIN` and images
    being unsuspended: `signer.py` itself, not only cosign, lists the forge, reads the registry, logs in to the vault,
@@ -431,8 +438,12 @@ for health. C5 is held: its ExternalSecret joins that unit in the unsuspend PR.
    (sign, attest and the verifies with every other packet dropped); this one adds the signer's own forge, registry
    and vault calls and the policy's real destinations. The unsuspend PR records both JSON lines.
 8. The signer reads the forge over an authenticated, encrypted channel: TLS to the forge (`FORGE_URL` on https,
-   verified against the ailab CA), or Cilium's WireGuard encryption of pod traffic. Today it reads runs, job logs,
-   PRs, reviews and main's branch protection from `http://gitea-http.gitea.svc.cluster.local:3000` in plain HTTP,
+   verified against the ailab CA), or Cilium's WireGuard encryption of pod traffic. The unsuspend change takes TLS:
+   a Caddy sidecar in the forge's own pod (`apps/gitea/internal-tls.yaml`) serves
+   `https://gitea-tls.gitea.svc.cluster.local:3443` with an ailab-ca certificate for that name alone and proxies to
+   Gitea over the pod's loopback; `FORGE_URL` names it, `FORGE_CACERT` is the ailab CA, the egress allows port 3443
+   only, and `signer.py` refuses a `FORGE_URL` that is not https. Before it, Today it reads runs, job logs,
+   PRs, reviews and main's branch protection read from `http://gitea-http.gitea.svc.cluster.local:3000` in plain HTTP,
    with the C6 token in the request. Pod traffic between nodes crosses the LAN unencrypted, so L2 access to the
    nodes' segment (`192.168.0.0/23`, one L2 segment, `docs/network-plan.md`) is enough for a man in the middle: it
    could present an unreviewed run as reviewed, and the signer would sign it (ADR 0051, R7).
