@@ -76,7 +76,9 @@ else
 fi
 if out="$(ansible-playbook --list-tasks dev-operator.yml 2>&1)"; then
 	before=$fails
-	for want in "dev_worker : Install base packages" "dev_operator : Fetch the single-binary tools" \
+	# The dashboard: the operator VM starts its tmux sessions like a dev worker (owner, 2026-12-29).
+	for want in "dev_worker : Install base packages" "dev_worker : Enable + start claude-dashboard" \
+		"dev_operator : Fetch the single-binary tools" \
 		"openbao_agent : " "dev_operator : Lay down the bao agent config" "dev_operator : Link the admin set"; do
 		grep -qF "$want" <<<"$out" || bad "--list-tasks lacks '$want'"
 	done
@@ -86,7 +88,7 @@ if out="$(ansible-playbook --list-tasks dev-operator.yml 2>&1)"; then
 	python3 - "$ANSIBLE_DIR/roles/dev_worker/tasks" "$T/list-tasks.txt" <<'PY' || fails=$((fails + 1))
 import pathlib, sys, yaml
 tasks, listed = pathlib.Path(sys.argv[1]), open(sys.argv[2]).read()
-fleet = ["ttyd_caddy", "web_gate", "image_paste", "cloudflared", "dashboard", "cpu_priority", "jobs", "herdr", "restic",
+fleet = ["ttyd_caddy", "web_gate", "image_paste", "cloudflared", "cpu_priority", "jobs", "herdr", "restic",
          "sshd", "git_identity", "git_forge", "openbao", "openbao_switch", "openbao_rollback", "pin_gitea_username",
          "registry_login", "qwen_agent", "subagents", "firewall"]
 def names(path):

@@ -81,11 +81,31 @@ slot**:
 - Its guest configuration is `ansible/dev-operator.yml` (role `dev_operator`, `just dev-operator`), never
   `just dev-workers`. The role imports `dev_worker`'s task files one by one for the same tool set as a dev
   worker (packages, Docker, tmux, Node, Claude Code, Codex, the toolchains, kubectl/helm/k9s, gh), and
-  never its fleet files (web terminal, tunnel, jobs, dashboard, the dev-worker OpenBao plumbing, the
-  per-slot Gitea identity). `scripts/tests/test_dev_operator_role.py` holds both lists. On top, it installs
+  never its fleet files (web terminal, tunnel, jobs, the dev-worker OpenBao plumbing, the
+  per-slot Gitea identity). `scripts/tests/test_dev_operator_role.py` holds both lists. Its tmux sessions
+  are a dev worker's (owner, 2026-12-29): the auto-attach `main` session and the 7-window `sessions`
+  dashboard that `claude-dashboard.service` builds at boot (`dashboard.yml`, toggle
+  `dev_worker_enable_dashboard`, on in `group_vars/operators.yml`; `just dev-operator -t dashboard`;
+  what each window shows here is in the next point). On top, it installs
   talosctl (the cluster's version), tofu, sops, age and just, pinned with checksums in
   `ansible/roles/dev_operator/files/operator-tool-manifest.json`, and ansible for `c4` through pipx, at the
   CI converge venv's pin. The firewall opens SSH and node_exporter only.
+- What the `sessions` dashboard's windows show on this VM (`ansible/roles/dev_worker/files/claude-dashboard.sh`):
+  - `home` (a shell in `/workspace/c4`), `system` (htop), `docker` (oxker; c4 is in the docker group) and
+    `cheats` (the two cheatsheets `dashboard.yml` installs) work as on a dev worker.
+  - `jobs` follows the whole system journal. There are no `claude-job@` units here (`dev_worker_enable_jobs`
+    is off), so `journalctl -u "claude-job@*.service"` exits with no matching unit and the window falls back
+    to `sudo journalctl -f` (c4 has passwordless sudo). A dev worker whose journal holds no job yet shows
+    the same (dev-worker-1 on 2026-12-29).
+  - `github` shows nothing until c4 logs in to GitHub with `gh auth login`, the dev workers' one-time step
+    above (on 2026-12-29 `gh auth status` failed here). gh-dash has no GitHub token, and the
+    gh-actions-fleet pane prints only its `cchifor/platform` header (it sends gh's errors to /dev/null).
+  - `cluster` shows its retry probe ("k9s exited (retrying in 2s)" and kubectl's error) every 2 s. The
+    window reads `~/.kube/config`, and this VM has none: its kubeconfig is `$KUBECONFIG` (below), and the
+    role links nothing of the admin set to `~/.kube/config`.
+  - `cpu_priority.yml` is not imported, so the unit runs at the default CPU and IO weights. On a dev
+    worker it gets 10 times the default, so that it stays responsive under load. The unit's
+    `After=ttyd.service` names a unit this VM does not have, and systemd ignores that ordering.
 - Owner decision 2026-12-28: it logs in to the forge as `workstation-bot` (the operator session's login,
   moving with the session) and holds the full admin set: the cluster kubeconfig, the talosconfig, the SOPS
   age key and the tofu credentials. The VM's own bao agent (AppRole `dev-operator`) renders all of it

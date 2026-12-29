@@ -1,8 +1,9 @@
 """The operator VM's guest configuration: ansible/roles/dev_operator, ansible/dev-operator.yml, and its OpenBao identity
 in kubernetes/apps/infrastructure/security/openbao/devworker-provision-job.yaml (owner decisions 2026-12-27/28).
 
-dev-operator gets the dev-worker tool set, the operator tools and the admin set, and NONE of the fleet features (no
-shared web-terminal password, no public dwN tunnel, no Relay connector, no dev-worker OpenBao policy). These tests hold:
+dev-operator gets the dev-worker tool set, the dev workers' tmux sessions (`main` and the `sessions` dashboard, owner
+2026-12-29), the operator tools and the admin set, and NONE of the fleet features (no shared web-terminal password, no
+public dwN tunnel, no Relay connector, no dev-worker OpenBao policy). These tests hold:
 
 - the operator tool manifest's shape, and talosctl to the running cluster's version;
 - which dev_worker task files the role imports, and that every dev_worker task file is classified (a new one fails
@@ -45,14 +46,15 @@ HOST = "dev-operator"
 IMPORTED = ["packages.yml", "users.yml", "workspace.yml", "rootfs.yml", "tmp_hygiene.yml", "tmux.yml", "docker.yml",
             "swap.yml", "cleanup.yml", "disk_guard.yml", "disk_report.yml", "agent_dirs.yml", "kernel_panic.yml",
             "inotify.yml", "oom_containment.yml", "node.yml", "claude_code.yml", "codex.yml", "codex_sandbox.yml",
-            "credentials.yml", "claude_statusline.yml", "toolchains.yml", "k8s_tools.yml", "tooling_extras.yml"]
+            "credentials.yml", "claude_statusline.yml", "toolchains.yml", "k8s_tools.yml", "tooling_extras.yml",
+            "dashboard.yml"]
 IMPORTED_BY_OPENBAO = ["git_credential_helper.yml"]
 # The ones it never gets, and why (the fleet features, or the slot's identity).
 NEVER = {
     "main.yml": "the slot assert and every fleet toggle",
     "ttyd_caddy.yml": "the web terminal", "web_gate.yml": "the web terminal's shared LAN password",
     "image_paste.yml": "the web terminal's paste landing", "cloudflared.yml": "the public dwN tunnel",
-    "dashboard.yml": "the web terminal's dashboard", "cpu_priority.yml": "the dashboard's drop-in",
+    "cpu_priority.yml": "the fleet's sshd and dashboard CPU weights (contention tuning, not the session layout)",
     "jobs.yml": "the fleet's agent job framework", "herdr.yml": "a dev-worker-4 pilot",
     "restic.yml": "the fleet's backup repository", "sshd.yml": "password SSH", "fstrim.yml": "a per-slot timer",
     "git_forge.yml": "asserts the dev-worker OpenBao plumbing", "git_identity.yml": "the slot's bot identity",
@@ -167,6 +169,32 @@ class Imports(unittest.TestCase):
         self.assertEqual(sorted(known - files), [], "classified files that no longer exist")
         self.assertEqual(set(IMPORTED) & set(NEVER), set())
 
+    def test_the_dashboard_starts_like_a_dev_workers(self):
+        """The `sessions` dashboard (owner, 2026-12-29: the operator VM starts its tmux sessions like a dev worker):
+        imported under the same toggle as in dev_worker/tasks/main.yml, which group_vars/operators.yml turns on, with
+        its own tag, and after tooling_extras.yml (its github window runs gh-dash and gh-actions-fleet)."""
+        ours = [t for f, t in dev_worker_imports(ROLE / "tasks" / "main.yml") if f == "dashboard.yml"]
+        self.assertEqual(len(ours), 1)
+        fleet = next(t for t in task_list(DW_TASKS / "main.yml") if t.get("ansible.builtin.import_tasks") == "dashboard.yml")
+        self.assertEqual(ours[0].get("when"), fleet.get("when"))
+        self.assertEqual(ours[0].get("when"), "dev_worker_enable_dashboard | bool")
+        self.assertEqual(ours[0].get("tags"), ["dashboard"])
+        self.assertIs(GROUP_VARS["dev_worker_enable_dashboard"], True)
+        order = [f for f, _ in dev_worker_imports(ROLE / "tasks" / "main.yml")]
+        self.assertLess(order.index("tooling_extras.yml"), order.index("dashboard.yml"))
+
+    def test_the_runbook_says_what_each_dashboard_window_shows_here(self):
+        """Every window claude-dashboard.sh creates is named in the runbook's operator section, which says what it
+        shows on this VM (no agent jobs, no GitHub login, no ~/.kube/config, no cpu_priority drop-in)."""
+        launcher = (REPO / "ansible" / "roles" / "dev_worker" / "files" / "claude-dashboard.sh").read_text(encoding="utf-8")
+        windows = re.findall(r"(?m)^tmux new-(?:session|window)\s.*?-n (\S+)", launcher)
+        self.assertEqual(len(windows), 7, windows)
+        runbook = (REPO / "docs" / "runbooks" / "dev-workers.md").read_text(encoding="utf-8")
+        section = runbook.split("## The operator VM (`dev-operator`)", 1)[1].split("\n## ", 1)[0]
+        for window in windows:
+            self.assertIn(f"`{window}`", section, f"the runbook does not say what the {window} window shows here")
+        self.assertIn("`cpu_priority.yml` is not imported", section)
+
 
 class Playbook(unittest.TestCase):
     def setUp(self):
@@ -222,7 +250,7 @@ class Inventory(unittest.TestCase):
     def test_group_vars_switch_the_fleet_features_off(self):
         self.assertIs(GROUP_VARS["dev_operator_enabled"], True)
         for name in ("dev_worker_codex_router_enabled", "dev_worker_codex_local_models_enabled", "dev_worker_enable_openbao",
-                     "dev_worker_enable_ttyd", "dev_worker_enable_cloudflared", "dev_worker_enable_dashboard",
+                     "dev_worker_enable_ttyd", "dev_worker_enable_cloudflared",
                      "dev_worker_enable_jobs", "dev_worker_enable_herdr", "dev_worker_enable_restic",
                      "dev_worker_enable_password_auth"):
             self.assertIs(GROUP_VARS[name], False, name)
