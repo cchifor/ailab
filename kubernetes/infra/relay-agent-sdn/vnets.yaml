@@ -39,7 +39,13 @@
 # `apply: true` ON ai-node3 NEEDS ITS SWITCHES. An SDN apply reloads networking on every Proxmox host, so the row is
 # refused (scripts/tests/test_relay_agent_sdn_guard.py) unless the SDN guard is `present` on all three hosts and the
 # outer table on ai-node3. One pull request flips those switches in ansible/host_vars and this one.
+#
+# `apply_round`: a whole number from 1. One higher asks for one more SDN apply of the same rows, and for nothing else: after a
+# host's SDN guard has undone an apply, Proxmox and the Terraform state still hold the VNet, so no plan would come by itself. The
+# plan holds two replacements, terraform_data.config[0] and proxmox_sdn_applier.apply[0], and nothing of a zone, a VNet or a subnet
+# (docs/runbooks/relay-agent-sdn.md, "Apply again"). It is approved and announced as every apply is.
 version: 1
+apply_round: 2
 
 hosts:
   ai-node1:

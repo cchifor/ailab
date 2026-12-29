@@ -143,6 +143,16 @@ class Refusals(unittest.TestCase):
         spec["uplink"] = "vmbr0"
         one_error(self, spec, "unknown key 'uplink'")
 
+    def test_the_number_of_the_apply_is_there_and_is_a_whole_number_from_1(self):
+        for good in (1, 2, 30):
+            self.assertEqual([], errors({**complete(), "apply_round": good}))
+        for bad in (None, 0, -1, 2.0, "2", True, [2]):
+            with self.subTest(bad):
+                one_error(self, {**complete(), "apply_round": bad}, "apply_round")
+        spec = complete()
+        del spec["apply_round"]
+        one_error(self, spec, "missing key 'apply_round'")
+
     def test_a_host_outside_the_inventory_and_a_missing_host(self):
         spec = complete()
         spec["hosts"]["ai-node9"] = copy.deepcopy(spec["hosts"]["ai-node1"])
@@ -346,10 +356,20 @@ class Module(unittest.TestCase):
         objects = ["proxmox_sdn_zone_simple.agent", "proxmox_sdn_vnet.agent", "proxmox_sdn_subnet.agent"]
         self.assertCountEqual(["terraform_data.config", *objects], [name.strip() for name in triggers.split(",") if name.strip()])
         self.assertCountEqual(objects, [name.strip() for name in after.split(",") if name.strip()])
-        self.assertIn("triggers_replace = sha256(jsonencode({ hosts = local.sdn_rows, fixed = local.fixed }))", self.guard)
+        self.assertIn("triggers_replace = sha256(jsonencode({ hosts = local.sdn_rows, fixed = local.fixed, round = local.apply_round }))",
+                      self.guard)
+
+    def test_a_higher_apply_round_replaces_the_trigger_and_no_object_of_proxmox_takes_it(self):
+        config = resource(self.guard, "terraform_data", "config")
+        self.assertEqual(1, config.count("local.apply_round"))
+        self.assertEqual(1, self.guard.count("round = local.apply_round"))
+        for name, text in self.files.items():
+            if name != "guard.tf":
+                self.assertNotIn("apply_round", code(text), name)
 
     def test_the_guards_are_in_the_module(self):
         for needle in (
+            "local.apply_round >= 1",
             "var.apply_nodes",
             "length(local.incomplete) == 0",
             "length(distinct(local.zones)) == length(local.zones)",
