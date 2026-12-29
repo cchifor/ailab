@@ -455,7 +455,7 @@ watches a change or a host-change notice stands (docs/runbooks/relay-agent-sdn.m
 #    day (the nightly ones start 00:00-05:10Z); a guest's own hand-run fstrim is the one left, so ask before you start.
 python scripts/node-ssh.py <host-ip> "lvs -o lv_name,data_percent,metadata_percent,discards pve/data; dmsetup table pve-data-tpool"
 python scripts/node-ssh.py <host-ip> "awk '{print \$12}' /sys/block/nvme0n1/stat; sleep 30; awk '{print \$12}' /sys/block/nvme0n1/stat"
-python scripts/node-ssh.py <host-ip> "for i in $(seq 30); do cat /sys/block/nvme0n1/inflight; sleep 1; done | sort | uniq -c; dmesg | grep -c 'blocked for more than'"
+python scripts/node-ssh.py <host-ip> "for i in \$(seq 30); do cat /sys/block/nvme0n1/inflight; sleep 1; done | sort | uniq -c; dmesg | grep -c 'blocked for more than'"
 _out/talosctl-1142.exe -n 192.168.0.41 etcd status
 # 1. Converge ONE host (from WSL, ANSIBLE_CONFIG set):
 just thinpool --limit ai-node2
