@@ -1010,6 +1010,41 @@ class GuestRecords(Base):
         self.assertIn("not valid YAML", str(cm.exception))
         self.assertEqual(str(cm.exception).count(str(path)), 1, str(cm.exception))
 
+    def test_retiring_a_guest_record_deletes_exactly_it(self):
+        # beside a lan_dns host: the other guest record, the VIP's record and the CNAME stay
+        self.lan_dns("router")
+        self.guests({"dw1.lan": "192.168.0.8", "op1.lan": "192.168.0.13"})
+        self.apply(self.plan())
+        oid = self.state["static_dns"]["op1.lan"]
+        self.guests({"dw1.lan": "192.168.0.8"})
+        plan = self.plan()
+        self.assertEqual(plan["errors"], [])
+        self.assertEqual([(o["action"], o["kind"], o["key"], o["id"]) for o in plan["ops"]],
+                         [("delete", "dns", "op1.lan", oid)])
+        self.apply(plan)
+        self.assertNotIn("op1.lan", self.state["static_dns"])
+        self.assertEqual(set(self.state["static_dns"]), {"dw1.lan", "edge-vip.lan", "router.chifor.me"})
+        self.assertFalse(any(r["_id"] == oid for r in self.api.inv["static_dns"]))
+        on_disk = gateway.load_state(self.g, self.state_path)
+        self.assertEqual(set(on_disk["static_dns"]), {"dw1.lan", "edge-vip.lan", "router.chifor.me"})
+        self.assertEqual(self.plan()["ops"], [])
+
+    def test_retiring_the_last_guest_record_with_no_lan_dns_host(self):
+        self.guests({"dw1.lan": "192.168.0.8"})
+        self.apply(self.plan())
+        self.assertEqual(set(self.state["static_dns"]), {"dw1.lan"})  # no VIP record was ever made
+        oid = self.state["static_dns"]["dw1.lan"]
+        self.guests({})
+        plan = self.plan()
+        self.assertEqual(plan["errors"], [])
+        self.assertEqual([(o["action"], o["key"], o["id"]) for o in plan["ops"]], [("delete", "dw1.lan", oid)])
+        self.apply(plan)
+        self.assertEqual(self.state["static_dns"], {})
+        self.assertEqual(gateway.load_state(self.g, self.state_path)["static_dns"], {})
+        # only the hand-made records are left, untouched
+        self.assertEqual({r["key"] for r in self.api.inv["static_dns"]}, {"dev-worker-1.lan", "ai-node1.lan"})
+        self.assertEqual(self.plan()["ops"], [])
+
     def test_the_committed_records_load_and_plan_as_creates(self):
         # gateway.yaml as committed: its guest records load, and on the baseline each is one create, no other op
         committed = gateway.load_gateway()["local_dns"]["guest_records"]

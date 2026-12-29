@@ -270,6 +270,9 @@ just edge-gateway-apply --only dhcp --plan-hash <hash>
   apply, the name points at the old address. The `ipconfig0` edit also regenerates the guest's SSH host
   keys, so the `known_hosts` lines for the short names go stale with the ones for the IP. Re-pin both
   after confirming the MAC (`docs/runbooks/dev-workers.md`, IP renumber).
+- **Retiring a guest record** (its guest is gone, or the name is no longer wanted): delete its line from
+  `local_dns.guest_records`; `just edge-gateway-plan --only dns` shows exactly one `delete`, then
+  `just edge-gateway-apply --only dns --plan-hash <hash>` and commit `gateway-state.yaml`.
 - **An owned ID with another identity aborts**: a record whose key, a forward whose name, or a
   network whose name no longer matches the state (renamed, or the ID reused). Inspect it in the UI;
   `--forget <recorded name>` drops it, then `--adopt` if it is in fact ours.
