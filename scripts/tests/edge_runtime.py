@@ -561,6 +561,29 @@ def not_backend(res, status):
     return errs
 
 
+# what an answer needs for its connection; any other header is a word of the host, or of what answered
+CONNECTION_HEADERS = {"alt-svc", "connection", "content-length", "date", "keep-alive", "transfer-encoding"}
+
+
+def bare_403(res):
+    """The edge's own refusal and nothing else: a 403 with an empty body and no header but the connection's."""
+    if res.get("error"):
+        return [f"transport error {res['error']}"]
+    errs = not_backend(res, 403)
+    if res["body"]:
+        errs.append(f"a body: {res['body'][:60]!r}")
+    if extra := sorted(set(res["headers"]) - CONNECTION_HEADERS):
+        errs.append(f"headers {extra} on the 403")
+    return errs
+
+
+def refused_to_agents(reg, closed=lambda r: []):
+    """The check of an agent-tier request to a host that does not admit the tier: the bare 403, on every host alike.
+    With the tier closed (no agent source) the address is one more that nobody lists, and its 403 carries the host's own
+    headers like everybody's, which `closed` checks."""
+    return bare_403 if reg["agent_sources"] else lambda r: not_backend(r, 403) + closed(r)
+
+
 def served(res, certificate):
     """The TLS handshake presented the fixture's pair for `certificate` (SNI selection)."""
     if res.get("error"):
@@ -640,6 +663,10 @@ def suite_specpulse(reg):
         ("trusted", direct("sp-cache-edge404", SP, "/healthz"), lambda r: not_backend(r, 404) + cache_policy(r, SP)),
         ("trusted", direct("spa-cache-edge404", SPA, "/admin/"), lambda r: not_backend(r, 404) + cache_policy(r, SPA)),
         ("untrusted", direct("sp-cache-edge403", SP), lambda r: not_backend(r, 403) + cache_policy(r, SP)),
+        # ... but for the agent tier, whose refusal is the same bare 403 on every host (a 403 is stored only where a
+        # header allows it)
+        ("agent", direct("sp-cache-agent403", SP), refused_to_agents(reg, lambda r: cache_policy(r, SP))),
+        ("agent", direct("spa-cache-agent403", SPA, DISCOVERY), refused_to_agents(reg, lambda r: cache_policy(r, SPA))),
         ("trusted", direct("router-cache-none", "router.chifor.me"),
          lambda r: cached(r, "router.chifor.me", backend=reg["hosts"]["router"]["backend"]["url"])),
         ("trusted", direct("router-cache-upstream", "router.chifor.me", headers=[["X-Test-Reply", "cacheable"]]),
@@ -787,6 +814,11 @@ def suite_committed(reg):
         ("agent", {"id": "redir-agent", "port": 8081, "host": "relay.chifor.me", "target": "/"}, lambda r: expect(r, 403)),
         ("agent", direct("canary-agent", "edge-canary.chifor.me"),  # a direct host serves every source
          lambda r: [] if r.get("status") == 200 and f"peer={CLIENT_IP['agent']}" in r["body"] else [f"canary {r}"]),
+        # ... and its refusal is one and the same everywhere: the bare 403, on every host the registry has that neither
+        # admits the tier nor serves every source (a wildcard's names: apps-agent, suite_sandbox)
+        *(("agent", direct(f"bare-{n}", render.fqdn(reg, n)), refused_to_agents(reg)) for n in sorted(reg["hosts"])
+          if not (reg["hosts"][n].get("agent_access") or render.effective_mode(reg, n) == "direct"
+                  or render.is_wildcard(reg, n))),
         # the two other tiers do not widen with it: a pod is still refused on git, the gateway's NAT source on relay
         ("excluded", direct("relay-gw", "relay.chifor.me"), lambda r: expect(r, 403)),
         ("excluded", direct("git-gw", "git.chifor.me"), lambda r: expect(r, 403)),
@@ -928,7 +960,7 @@ CLEAR_SITE_DATA = '"cookies", "storage"'
 # of its own origin through a sibling frame. An answer without a policy gets APP_POLICY, the edge's own answers
 # included; an upstream's own (the echo's `X-Test-Reply: csp` OWN_POLICY, or `weak-csp` WEAK_POLICY, which allows
 # workers) arrives as sent. Either way WORKER_POLICY follows as a field of its own: a browser enforces every field, so
-# it tightens any policy and never loosens one.
+# it tightens any policy and never loosens one. One exception: the agent tier's bare 403 (refused_to_agents).
 APP_POLICY = "default-src 'none'"
 WORKER_POLICY = "worker-src 'none'"
 EDGE_POLICIES = (APP_POLICY, WORKER_POLICY)
@@ -1019,7 +1051,7 @@ def suite_sandbox(reg):
     tier only on the direct listener, with no cookie either way; nothing else under the zone is served, and the tunnel
     listener does not know it. Every answer there carries a policy (APP_POLICY or the router's own) and worker-src
     'none', the edge's 403s, 404s and redirects included (its 502 with the router down: the "fail" stage, apps-502;
-    its 503 and 504: availability's "outage" stage, apps-503 and apps-504)."""
+    its 503 and 504: availability's "outage" stage, apps-503 and apps-504), but for the agent tier's bare 403."""
     router = reg["hosts"]["sandbox-c1-apps"]["backend"]["url"]
     other = reg["hosts"]["router"]["backend"]["url"]
     T = CLIENT_IP["trusted"]
@@ -1058,8 +1090,9 @@ def suite_sandbox(reg):
         ("excluded", direct("apps-gw", APPS), lambda r: not_backend(r, 403) + policy(r)),
         ("untrusted", direct("apps-wan", APPS, headers=SPOOF), lambda r: not_backend(r, 403) + policy(r)),
         ("cluster", direct("apps-cluster", APPS), lambda r: not_backend(r, 403) + policy(r)),
-        # the agent source (a Proxmox host's address): refused here with the tier and without it, with the policy too
-        ("agent", direct("apps-agent", APPS), lambda r: not_backend(r, 403) + policy(r)),
+        # the agent source (a Proxmox host's address): refused here with the tier and without it. With it, by the bare
+        # 403 that it gets on every host, the one answer here without a policy: no App page is ever served to it
+        ("agent", direct("apps-agent", APPS), refused_to_agents(reg, policy)),
         ("tunnel", tunnel("apps-tun", APPS, headers=APPS_COOKIES), lambda r: not_backend(r, 404)),
         # one label only: two labels down, and the wildcard's own base, are unknown names on the catch-all's pair; its
         # 404, which also answers the Apps' names until their pair is active, carries the policy
@@ -1378,8 +1411,8 @@ def suite_specpulse_pinned(reg, label):
         ("untrusted", direct(f"{label}-spa-wan", SPA, DISCOVERY), lambda r: not_backend(r, 403)),
         ("excluded", direct(f"{label}-sp-gw", SP), lambda r: not_backend(r, 403)),
         # no agent_access: the agent tier is refused, published or not (`publish: false` in the flipped variant)
-        ("agent", direct(f"{label}-sp-agent", SP), lambda r: not_backend(r, 403)),
-        ("agent", direct(f"{label}-spa-agent", SPA, DISCOVERY), lambda r: not_backend(r, 403)),
+        ("agent", direct(f"{label}-sp-agent", SP), refused_to_agents(reg)),
+        ("agent", direct(f"{label}-spa-agent", SPA, DISCOVERY), refused_to_agents(reg)),
         *sp_tunnel_cases(reg, label),
         ("trusted", direct(f"{label}-sp-lan", SP), lambda r: expect(r, 200, app)),
         ("cluster", direct(f"{label}-spa-cluster", SPA, DISCOVERY), lambda r: expect(r, 200, idp)),

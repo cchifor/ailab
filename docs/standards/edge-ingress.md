@@ -179,7 +179,9 @@ and `cloudflared` in their NetworkPolicy.
   field; a browser enforces every field, so it tightens any policy and never loosens one. An upstream's own policy
   passes unchanged. An answer without one gets `default-src 'none'` as well, and so does every answer the edge writes
   itself: the 403, a reverse_proxy error (the site's error route, for every status), and the redirect listener's 404,
-  403 and 308 for every name at or under `sandbox.chifor.me`. Every `:8443` fallback 404 carries both too. Known
+  403 and 308 for every name at or under `sandbox.chifor.me`. Every `:8443` fallback 404 carries both too.
+  **One exception**: the direct listener's 403 to the agent tier (5.3) carries no header of the host, so no policy
+  either. No App page is ever served to that tier, so no App script runs there that could make use of it. Known
   gap: Go's own 431 for a head over the direct listener's 64 KB cap has no policy (ADR 0040, amendment 2026-12-26).
 - **In access logs**, redact credentials (`Authorization`, `Cookie`, `Cf-Access-Jwt-Assertion`,
   `Cf-Access-Client-*`, `Cf-Access-Authenticated-User-Email`) and replace query strings. Also drop `Referer`,
@@ -242,6 +244,8 @@ Source trust is decided by the **TCP peer only**, never by a header. There are f
   - `agent_access` is allowed only on `auth: native`, non-`access_gated`, non-admin (not private, no
     `restricted_paths`), published hosts with `lan_dns: true`: the host must authenticate every
     request itself, because the caller is a guest that runs arbitrary code as root.
+  - On the direct listener its refusal is the same on every host: a 403 with an empty body and no header of the
+    host. Where a host sets headers before it refuses, the renderer writes `respond @agent 403` ahead of them.
   - The tier is never a maintenance-window bypass, and never reaches the admin tier.
   - **The address is a host, not an agent.** Every agent VM of a Proxmox host, and the host itself,
     share it. Nothing MAY ban, rate-limit or authorize by it; a backend that receives it in
