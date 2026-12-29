@@ -16,7 +16,7 @@
 # [B] daemon.json: with no pools, exactly the template minus its pools block (= the file before this variable
 #     existed); with pools, valid JSON that differs only by default-address-pools.
 # [C] the pools check in tasks/docker.yml through ansible-playbook: dockerd's shape is accepted; a range that
-#     overlaps the LAN (192.168.0.0/23) and malformed entries are refused.
+#     overlaps the LAN (192.168.0.0/23) or the Lab VLAN (192.168.3.0/24) and malformed entries are refused.
 # [D] BASE_ROLES=<roles dir of a base tree>: the role rendered from both trees must not differ, except for added
 #     variables and added tasks that render nothing (an empty loop). NOT RUN without BASE_ROLES: CI has no base
 #     tree. Run it for a change that must not alter what the live workers get:
@@ -295,6 +295,9 @@ check_pools pass '[{"base": "10.251.0.0/16", "size": 24}]' "the fleet guest's 10
 check_pools pass '[{"base": "192.168.2.0/24", "size": 26}, {"base": "172.30.0.0/16", "size": 24}]' "ranges next to the LAN are accepted"
 check_pools fail '[{"base": "192.168.0.0/16", "size": 20}]' "dockerd's own 192.168.0.0/16 pool (it holds the LAN) is refused"
 check_pools fail '[{"base": "192.168.1.128/25", "size": 28}]' "a range inside the LAN's second /24 is refused"
+check_pools fail '[{"base": "192.168.3.0/24", "size": 26}]' "the Lab VLAN (the worker's own network since C1) is refused"
+check_pools fail '[{"base": "192.168.3.192/26", "size": 28}]' "a range inside the Lab VLAN is refused"
+check_pools fail '[{"base": "192.168.2.0/23", "size": 24}]' "a range that holds the Lab VLAN is refused"
 check_pools fail '[{"base": "10.251.0.0/16", "size": 24}, {"base": "0.0.0.0/0", "size": 24}]' "a pool covering everything is refused, after a good one"
 check_pools fail '["10.251.0.0/16"]' "a bare CIDR string (not dockerd's {base, size}) is refused"
 check_pools fail '"10.251.0.0/16"' "a CIDR string instead of a list is refused with the check's message"

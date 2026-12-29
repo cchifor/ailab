@@ -163,6 +163,12 @@ def load_yaml_text(text: str):
 # validation
 
 
+# Networks that are never an admin source: no admin_sources.include or admin_sources.networks entry overlaps
+# one, and the rendered admin tier reaches none. Guests on the Lab VLAN are not admin sources (C1, 2026-12-29;
+# docs/network-plan.md, the Lab table).
+NEVER_ADMIN = {"192.168.3.0/24": "the Lab VLAN 3, the untrusted guests"}
+
+
 def _cidr(value, where, errors):
     try:
         return ipaddress.ip_network(value, strict=True)
@@ -236,17 +242,47 @@ def validate(reg: dict) -> list[str]:
                                              if _ok_cidr(c)]):
         errors.append("vip: must not be an excluded source")
     adm = reg["admin_sources"] or {}
-    if set(adm) != {"exclude", "include"}:
-        errors.append("admin_sources: needs exactly exclude and include")
+    if set(adm) != {"exclude", "include", "networks"}:
+        errors.append("admin_sources: needs exactly exclude, include and networks")
     for c in (adm.get("exclude") or []) + (adm.get("include") or []):
         _cidr(c, "admin_sources", errors)
+    networks = adm.get("networks") or []
+    for c in networks:
+        if _cidr(c, "admin_sources.networks", errors) and c not in (ts.get("allow") or []):
+            errors.append(f"admin_sources.networks: {c} is not an entry of trusted_sources.allow")
+    if len(set(networks)) != len(networks):
+        errors.append("admin_sources.networks: a network is listed twice")
+    never = [(ipaddress.ip_network(c), why) for c, why in NEVER_ADMIN.items()]
+    for key in ("include", "networks"):
+        for c in adm.get(key) or []:
+            if _ok_cidr(c):
+                for n, why in never:
+                    if ipaddress.ip_network(c).overlaps(n):
+                        errors.append(f"admin_sources.{key}: {c} overlaps {n} ({why}), which is never an admin source")
     if not errors:
         lan, admin = source_tiers(reg)
         if not admin:
             errors.append("admin_sources: the admin tier is empty")
+        # The rendered admin tier reaches no NEVER_ADMIN network.
+        for n, why in never:
+            if reached := [str(a) for a in admin if a.overlaps(n)]:
+                errors.append(f"admin_sources: the admin tier reaches {n} ({why}): {', '.join(reached)}")
         for c in adm.get("include") or []:
             if not any(ipaddress.ip_network(c).subnet_of(n) for n in lan):
                 errors.append(f"admin_sources.include: {c} is not inside the LAN tier")
+        # A trusted_sources.allow entry that is not in admin_sources.networks is wholly out of the admin tier, an
+        # address named in admin_sources.include aside (C1, 2026-12-29).
+        before_include = _subtract(lan, [ipaddress.ip_network(c) for c in adm["exclude"]])
+        for c in ts["allow"]:
+            if c in networks:
+                continue
+            net = ipaddress.ip_network(c)
+            overlap = sorted(n if net.supernet_of(n) else net for n in before_include if n.overlaps(net))
+            if overlap:
+                errors.append(f"trusted_sources.allow: {c} reaches the admin tier ({', '.join(map(str, overlap))}): "
+                              "add it "
+                              "to admin_sources.exclude, or list it in admin_sources.networks if people's devices sit "
+                              "there")
     cs = reg["cluster_sources"]
     if not isinstance(cs, list) or not cs:
         errors.append("cluster_sources: a non-empty list of CIDRs")

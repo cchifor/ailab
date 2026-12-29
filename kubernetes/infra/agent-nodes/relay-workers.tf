@@ -11,6 +11,13 @@ variable "relay_worker_nodes" {
     cores      = number
     memory_mib = number
     disk_gb    = number
+    # Optional VLAN placement (C1), as agent_nodes in variables.tf: all three null = today's untagged
+    # mgmt LAN and no change. gateway / network_prefix are LIVE through the machine config below. The
+    # validation that follows still pins ip = .52, so moving relay-worker-1 to a new address is a
+    # reviewed edit of that validation too.
+    vlan_id        = optional(number)
+    gateway        = optional(string)
+    network_prefix = optional(number)
   }))
   default = {}
   validation {
@@ -20,6 +27,17 @@ variable "relay_worker_nodes" {
       v.cores == 12 && v.memory_mib == 24576 && v.disk_gb == 200
     ])
     error_message = "Only the measured ai-node3 pilot (4304, .52, 12 CPU/24 GiB/200 GiB) is approved by this capacity proposal; widening requires a reviewed change."
+  }
+  validation {
+    # 0 would silently mean "untagged" to bpg: omit the field for that instead.
+    condition     = alltrue([for v in values(var.relay_worker_nodes) : coalesce(v.vlan_id, 1) >= 1 && coalesce(v.vlan_id, 1) <= 4094])
+    error_message = "relay_worker_nodes[*].vlan_id must be 1-4094, or omitted for the untagged mgmt LAN."
+  }
+  validation {
+    # As agent_nodes (variables.tf): a tag without its own gateway and prefix would push the Home values into
+    # the node's machine config on another network. Reads the fields only; with no vlan_id it passes.
+    condition     = alltrue([for v in values(var.relay_worker_nodes) : v.vlan_id == null || (v.gateway != null && v.network_prefix != null)])
+    error_message = "relay_worker_nodes[*] with a vlan_id must also set gateway and network_prefix (the module-wide values are the untagged mgmt LAN's)."
   }
 }
 
@@ -31,8 +49,8 @@ locals {
     for k, v in var.relay_worker_nodes : k => templatefile("${path.module}/machine-config/relay-worker.yaml.tftpl", {
       hostname           = k
       node_ip            = v.ip
-      prefix             = var.network_prefix
-      gateway            = var.gateway
+      prefix             = coalesce(v.network_prefix, var.network_prefix) # per-node override (C1 VLANs), else module-wide
+      gateway            = coalesce(v.gateway, var.gateway)
       nameservers        = jsonencode(var.nameservers)
       host_ip            = v.host_ip
       storage_service_ip = var.storage_service_ip
@@ -65,13 +83,19 @@ resource "proxmox_virtual_environment_vm" "relay_worker" {
     iothread     = true
     discard      = "on"
   }
-  network_device { bridge = var.bridge }
+  # vlan_id null = bpg's default 0 = untagged, as in state today. A tag change plans in place.
+  network_device {
+    bridge  = var.bridge
+    vlan_id = each.value.vlan_id
+  }
   initialization {
     datastore_id = var.vm_datastore
     ip_config {
       ipv4 {
-        address = "${each.value.ip}/${var.network_prefix}"
-        gateway = var.gateway
+        # Same override and the same re-address steps as main.tf (qm set --ipconfig0 ... --name, then
+        # qm cloudinit update; CLAUDE.md, "Renumbering a guest takes THREE edits").
+        address = "${each.value.ip}/${coalesce(each.value.network_prefix, var.network_prefix)}"
+        gateway = coalesce(each.value.gateway, var.gateway)
       }
     }
   }

@@ -327,6 +327,12 @@ variable "runner_nodes" {
     # so the pressure path stops pruning hot caches (each prune re-pull/rebuild is NVMe writes). The
     # ai-node3 runners are NOT grown: node3's thin pool is 94% provisioned. The workbricks push-runner
     # label change is the other half (one event cache per runner).
+    #
+    # C1 (owner decision 2026-12-29): every runner in this map moves from Home (192.168.0.N, untagged) to the Lab VLAN
+    # (VLAN 3, 192.168.3.0/24, gateway 192.168.3.1), same host number (docs/network-plan.md, the Lab table), one at a
+    # time. The entries keep their Home values (ip = "192.168.0.N", no tag): a runner is on Lab only once its name is in
+    # lab_vlan_guests (lab-vlan.tf), which derives its Lab address from this ip. So the tree matches the VMs at every
+    # moment, and a plan changes no runner's network until its own move adds its name.
     "ci-runner-1" = { node_name = "ai-node1", vm_id = 4101, ip = "192.168.0.14", hostname = "ci-runner-1", rootfs_gb = 320, memory_floating_mib = 14336 } # floor: see ci-runner-4
     # Cost of 30 MiB/s (why D1c, #1838, raised node2 to 45 at ~19:45Z on 2026-11-17): a workbricks stack Postgres on
     # ci-runner-5 crashed into recovery (io pressure full avg10 85%, no OOM), cold workbricks jobs spend 8-14 min

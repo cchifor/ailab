@@ -8,12 +8,18 @@ again. The guard must:
 - refuse a checkout that still carries the mark of a moved state, after a copy back or a rename back;
 - let a real state through silently, whichever parser it finds;
 - run before tofu in each recipe.
+The recipes themselves (C1, docs/runbooks/dev-workers.md): with a name, the plan recipe saves and shows that one VM's
+plan, with a meta file of what it was made from (the commit, the working tree, the time); the apply recipe applies only
+that saved file, and refuses without it, without its meta, or when the plan is stale (another commit, a changed tree,
+past the age limit); there is no whole-module apply.
 """
+import hashlib
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -22,6 +28,8 @@ GUARD = REPO_ROOT / "scripts" / "require-tofu-state.sh"
 JUSTFILE = REPO_ROOT / "justfile"
 RUNBOOK = REPO_ROOT / "docs" / "runbooks" / "dev-workers.md"
 GUARDED_MODULES = ("kubernetes/infra/dev-workers", "kubernetes/infra/runners")
+DW = "kubernetes/infra/dev-workers"
+DW_GUARD = f"bash scripts/require-tofu-state.sh {DW}"
 BASH = shutil.which("bash")
 MOVED = "terraform.tfstate.moved-to-dev-worker-4-20261227"
 NOTE = "STATE-MOVED-TO-DEV-WORKER-4.txt"
@@ -202,34 +210,313 @@ class RecipeTest(unittest.TestCase):
                 for m in re.finditer(r"^([A-Za-z0-9_-]+)(?: [^:\n]*)?:(?!=)[^\n]*\n((?:    .*\n)+)", text, re.M)}
 
     def test_each_dev_workers_tofu_recipe_runs_the_guard_first(self):
+        # Script recipes: the guard is the first command, under `set -e`, so its refusal ends the script before tofu.
         recipes = self.recipes()
-        for recipe, verb in (("dev-workers-plan", "plan"), ("dev-workers-apply", "apply")):
+        for recipe in ("dev-workers-plan", "dev-workers-apply"):
             with self.subTest(recipe=recipe):
-                self.assertEqual(
-                    ["bash scripts/require-tofu-state.sh kubernetes/infra/dev-workers",
-                     f"tofu -chdir=kubernetes/infra/dev-workers {verb}"],
-                    recipes[recipe])
+                body = recipes[recipe]
+                self.assertEqual(["#!/usr/bin/env bash", "set -euo pipefail", DW_GUARD], body[:3])
+                self.assertTrue(any(re.search(rf"\btofu -chdir={DW} ", line) for line in body[3:]))
 
     def test_no_recipe_runs_tofu_on_a_moved_module_unguarded(self):
         # A tripwire for recipes added later: infra/runners has no recipe today. Any recipe line that names
-        # one of the modules and tofu, in whatever form (-chdir, cd ... &&), must follow the guard line.
+        # one of the modules and tofu, in whatever form (-chdir, cd ... &&), must come after that module's guard
+        # line in the same recipe, and a script recipe (#!) must run the guard under `set -e`.
         bad = []
         for name, body in self.recipes().items():
-            for i, line in enumerate(body):
-                for module in GUARDED_MODULES:
+            for module in GUARDED_MODULES:
+                guard = f"bash scripts/require-tofu-state.sh {module}"
+                at = body.index(guard) if guard in body else len(body)
+                for line in body[:at]:
                     if module in line and re.search(r"\btofu\b", line) and "require-tofu-state.sh" not in line:
-                        if i == 0 or body[i - 1] != f"bash scripts/require-tofu-state.sh {module}":
-                            bad.append(f"{name}: {line}")
+                        bad.append(f"{name}: {line}")
+                if at < len(body) and body[0].startswith("#!") and not any(re.match(r"set -\w*e", b) for b in body[:at]):
+                    bad.append(f"{name}: the guard runs without set -e")
         self.assertEqual([], bad)
+
+    def test_there_is_no_whole_module_apply_recipe(self):
+        # Every apply recipe of a guarded module takes a saved plan file, never a bare `apply`.
+        for name, body in self.recipes().items():
+            for line in body:
+                for module in GUARDED_MODULES:
+                    if re.search(rf"\btofu -chdir={module} apply\b", line):
+                        with self.subTest(recipe=name):
+                            self.assertRegex(line, rf'apply "\$name\.tfplan"$')
+
+    def test_the_age_limit_is_stated_once(self):
+        text = JUSTFILE.read_text(encoding="utf-8")
+        self.assertEqual(1, len(re.findall(r'(?m)^tfplan_max_age_min := "30"$', text)))
+        apply = self.recipes()["dev-workers-apply"]
+        self.assertTrue(any("{{tfplan_max_age_min}} * 60" in line for line in apply), apply)
 
     def test_the_guarded_recipes_keep_their_just_list_summary(self):
         # `just --list` shows only the comment line directly above a recipe.
         text = JUSTFILE.read_text(encoding="utf-8")
         self.assertIn("# OpenTofu: plan/apply ONLY the dev-worker VMs (separate state from runners + Talos).\n"
-                      "dev-workers-plan:\n", text)
+                      'dev-workers-plan name="":\n', text)
+        self.assertIn("# OpenTofu: apply ONE dev-worker VM's saved plan (`just dev-workers-plan <name>` first, and read it).\n"
+                      "dev-workers-apply name:\n", text)
 
     def test_the_runbook_section_the_message_names_exists(self):
         self.assertRegex(RUNBOOK.read_text(encoding="utf-8"), r"(?m)^## State and known plan lines\b")
+
+
+# Stands in for tofu in RecipeRunTest: logs each call, and emulates what the saved-plan flow touches: -chdir,
+# `plan -out=<file>` (writes it), `show <file>` and `apply <file>` (both need it).
+FAKE_TOFU = r"""#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$TOFU_LOG"
+dir=.
+args=()
+for a in "$@"; do
+  case $a in -chdir=*) dir=${a#-chdir=} ;; *) args+=("$a") ;; esac
+done
+case ${args[0]:-} in
+  plan)
+    [ "${FAKE_PLAN_RC:-0}" = 0 ] || exit "$FAKE_PLAN_RC"
+    for a in "${args[@]}"; do case $a in -out=*) echo saved > "$dir/${a#-out=}" ;; esac; done ;;
+  show|apply)
+    [ -f "$dir/${args[1]:-}" ] || { echo "fake tofu: no plan file" >&2; exit 1; }
+    [ "${args[0]}" = show ] && exit 0
+    # An interrupted apply: the recipe's shell gets the signal (as from a terminal), and this apply ends with it.
+    [ -n "${FAKE_APPLY_SIGNAL:-}" ] && { kill -s "$FAKE_APPLY_SIGNAL" "$PPID"; exit 1; }
+    exit "${FAKE_APPLY_RC:-0}" ;;
+esac
+"""
+
+
+@unittest.skipUnless(BASH and shutil.which("just") and shutil.which("git") and os.name == "posix",
+                     "needs just, git and a POSIX bash")
+class RecipeRunTest(unittest.TestCase):
+    """The two recipes, run by just on a copy of the justfile and the guard, with a program in tofu's place.
+
+    The copy is a git checkout of its own (the repo's .gitignore, one commit), as the recipes read the commit and the
+    working tree. git runs with no global or system config.
+    """
+
+    def setUp(self):
+        self.work = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.work, True)
+        (self.work / "scripts").mkdir()
+        shutil.copy(JUSTFILE, self.work / "justfile")
+        shutil.copy(GUARD, self.work / "scripts" / GUARD.name)
+        shutil.copy(REPO_ROOT / ".gitignore", self.work / ".gitignore")
+        self.module = self.work / DW
+        self.module.mkdir(parents=True)
+        (self.module / "terraform.tfstate").write_text(REAL_STATE)
+        (self.module / "main.tf").write_text("# a module file\n")
+        bindir = self.work / "bin"
+        bindir.mkdir()
+        (bindir / "tofu").write_text(FAKE_TOFU)
+        (bindir / "tofu").chmod(0o755)
+        self.log = self.work / "tofu.log"
+        self.env = {**os.environ, "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}", "TOFU_LOG": str(self.log),
+                    "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+                    "GIT_AUTHOR_NAME": "test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
+                    "GIT_COMMITTER_NAME": "test", "GIT_COMMITTER_EMAIL": "test@example.invalid"}
+        self.git("init", "-q")
+        # The test's own files, not the checkout's.
+        (self.work / ".git" / "info" / "exclude").write_text("/bin/\n/tofu.log\n")
+        self.commit("the base")
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.work), *args], capture_output=True, text=True, env=self.env,
+                              check=True).stdout
+
+    def commit(self, message):
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", message)
+
+    def just(self, *args, **env):
+        self.log.write_text("")
+        done = subprocess.run(["just", "--justfile", str(self.work / "justfile"), *args], capture_output=True,
+                              text=True, env={**self.env, **env})
+        return done, self.log.read_text().splitlines()
+
+    def plan_file(self, name):
+        return self.module / f"{name}.tfplan"
+
+    def meta_file(self, name):
+        return self.module / f"{name}.tfplan.meta"
+
+    def meta(self, name):
+        return dict(line.split("=", 1) for line in self.meta_file(name).read_text().splitlines())
+
+    def set_meta(self, name, **values):
+        meta = {**self.meta(name), **{k: str(v) for k, v in values.items()}}
+        self.meta_file(name).write_text("".join(f"{k}={v}\n" for k, v in meta.items()))
+
+    def age(self, name, minutes):
+        self.set_meta(name, planned_at=int(time.time()) - minutes * 60)
+
+    def assert_stale(self, name, why):
+        done, calls = self.just("dev-workers-apply", name)
+        self.assertEqual(2, done.returncode, done.stderr)
+        self.assertIn(f"dev-workers-apply: refusing the saved plan {DW}/{name}.tfplan: {why}", done.stderr)
+        self.assertIn(f"Run 'just dev-workers-plan {name}' again, read it, then apply it.", done.stderr)
+        self.assertEqual([], calls)
+        self.assertTrue(self.plan_file(name).is_file())
+
+    def test_plan_with_no_name_is_the_whole_module_and_saves_nothing(self):
+        done, calls = self.just("dev-workers-plan")
+        self.assertEqual((0, [f"-chdir={DW} plan"]), (done.returncode, calls), done.stderr)
+        self.assertEqual([], list(self.module.glob("*.tfplan*")))
+
+    def test_plan_with_a_name_targets_that_vm_saves_the_plan_and_shows_it(self):
+        done, calls = self.just("dev-workers-plan", "dev-worker-1")
+        self.assertEqual(0, done.returncode, done.stderr)
+        self.assertEqual([f'-chdir={DW} plan -target=proxmox_virtual_environment_vm.dev_worker["dev-worker-1"] '
+                          "-out=dev-worker-1.tfplan", f"-chdir={DW} show dev-worker-1.tfplan"], calls)
+        self.assertTrue(self.plan_file("dev-worker-1").is_file())
+
+    def test_the_plan_records_what_it_was_made_from(self):
+        before = int(time.time())
+        self.just("dev-workers-plan", "dev-worker-1")
+        meta = self.meta("dev-worker-1")
+        self.assertEqual(["commit", "clean", "tree", "planned_at", "plan_sha256"], list(meta))
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), meta["commit"])
+        self.assertEqual("yes", meta["clean"])
+        self.assertRegex(meta["tree"], r"^[0-9a-f]{64}$")
+        self.assertLessEqual(before, int(meta["planned_at"]))
+        self.assertLessEqual(int(meta["planned_at"]), int(time.time()))
+        self.assertEqual(hashlib.sha256(self.plan_file("dev-worker-1").read_bytes()).hexdigest(), meta["plan_sha256"])
+        # The plan and its meta are both out of git's view, so neither one makes the tree unclean.
+        for path in (self.plan_file("dev-worker-1"), self.meta_file("dev-worker-1")):
+            self.git("check-ignore", "-q", str(path.relative_to(self.work)))
+        self.assertEqual("", self.git("status", "--porcelain=v1", "--untracked-files=all"))
+
+    def test_apply_takes_only_the_saved_plan_and_removes_it(self):
+        self.just("dev-workers-plan", "dev-operator")
+        done, calls = self.just("dev-workers-apply", "dev-operator")
+        self.assertEqual((0, [f"-chdir={DW} apply dev-operator.tfplan"]), (done.returncode, calls), done.stderr)
+        self.assertFalse(self.plan_file("dev-operator").exists())
+        self.assertFalse(self.meta_file("dev-operator").exists())
+        done, calls = self.just("dev-workers-apply", "dev-operator")
+        self.assertNotEqual(0, done.returncode)
+        self.assertEqual([], calls)
+
+    def test_apply_without_a_saved_plan_is_refused_before_tofu(self):
+        done, calls = self.just("dev-workers-apply", "dev-worker-2")
+        self.assertNotEqual(0, done.returncode)
+        self.assertIn(f"no saved plan {DW}/dev-worker-2.tfplan: run 'just dev-workers-plan dev-worker-2'", done.stderr)
+        self.assertEqual([], calls)
+
+    def test_apply_refuses_a_plan_without_its_meta(self):
+        self.just("dev-workers-plan", "dev-worker-2")
+        self.meta_file("dev-worker-2").unlink()
+        self.assert_stale("dev-worker-2", f"it has no {DW}/dev-worker-2.tfplan.meta")
+
+    def test_apply_refuses_a_plan_the_meta_was_not_written_for(self):
+        # A plan file saved by hand over the recipe's (another -out run) does not inherit its meta.
+        self.just("dev-workers-plan", "dev-worker-2")
+        self.plan_file("dev-worker-2").write_text("another plan\n")
+        self.assert_stale("dev-worker-2", f"{DW}/dev-worker-2.tfplan.meta was written for another plan")
+
+    def test_apply_refuses_a_plan_from_another_commit(self):
+        self.just("dev-workers-plan", "dev-worker-2")
+        planned = self.meta("dev-worker-2")["commit"]
+        (self.module / "main.tf").write_text("# a module file, changed\n")
+        self.commit("a change after the plan")
+        head = self.git("rev-parse", "HEAD").strip()
+        self.assert_stale("dev-worker-2", f"it was planned at commit {planned}, and the checkout is at {head} now")
+
+    def test_apply_refuses_a_plan_past_the_age_limit(self):
+        self.just("dev-workers-plan", "dev-worker-2")
+        self.age("dev-worker-2", 31)
+        self.assert_stale("dev-worker-2", "it is 31 minutes old, and the limit is 30")
+        self.set_meta("dev-worker-2", planned_at=int(time.time()) + 600)
+        self.assert_stale("dev-worker-2", "its plan time is in the future")
+        self.set_meta("dev-worker-2", planned_at="")
+        self.assert_stale("dev-worker-2", f"{DW}/dev-worker-2.tfplan.meta has no plan time")
+        # Inside the limit it goes through.
+        self.age("dev-worker-2", 29)
+        done, calls = self.just("dev-workers-apply", "dev-worker-2")
+        self.assertEqual((0, [f"-chdir={DW} apply dev-worker-2.tfplan"]), (done.returncode, calls), done.stderr)
+
+    def test_apply_refuses_a_plan_once_the_working_tree_has_changed(self):
+        changes = {
+            "a tracked file edited": lambda: (self.module / "main.tf").write_text("# edited after the plan\n"),
+            "a file added": lambda: (self.module / "extra.tf").write_text("# new\n"),
+            "a tracked file removed": lambda: (self.module / "main.tf").unlink(),
+        }
+        for what, change in changes.items():
+            with self.subTest(what):
+                self.git("reset", "-q", "--hard")
+                self.git("clean", "-q", "-f", "--", DW)
+                self.just("dev-workers-plan", "dev-worker-2")
+                change()
+                self.assert_stale("dev-worker-2", "the working tree has changed since it was planned (it was clean then)")
+
+    def test_a_plan_from_an_unclean_tree_needs_that_same_tree(self):
+        # The undo edits the guest's entry in the checkout and plans from there: the same edit applies, a further
+        # one does not.
+        (self.module / "main.tf").write_text("# the undo's edit\n")
+        self.just("dev-workers-plan", "dev-worker-2")
+        self.assertEqual("no", self.meta("dev-worker-2")["clean"])
+        (self.module / "main.tf").write_text("# the undo's edit, edited again\n")
+        self.assert_stale("dev-worker-2", "the working tree has changed since it was planned (it was not clean then)")
+        (self.module / "main.tf").write_text("# the undo's edit\n")
+        done, calls = self.just("dev-workers-apply", "dev-worker-2")
+        self.assertEqual((0, [f"-chdir={DW} apply dev-worker-2.tfplan"]), (done.returncode, calls), done.stderr)
+
+    def test_a_failed_apply_removes_the_plan_so_a_retry_is_a_new_plan(self):
+        # The runbook (VLAN move, step 7): after a failed or interrupted apply, never apply the old plan file again.
+        self.just("dev-workers-plan", "dev-worker-3")
+        done, calls = self.just("dev-workers-apply", "dev-worker-3", FAKE_APPLY_RC="1")
+        self.assertNotEqual(0, done.returncode)
+        self.assertEqual([f"-chdir={DW} apply dev-worker-3.tfplan"], calls)
+        self.assertFalse(self.plan_file("dev-worker-3").exists())
+        self.assertFalse(self.meta_file("dev-worker-3").exists())
+        done, calls = self.just("dev-workers-apply", "dev-worker-3")
+        self.assertEqual(2, done.returncode, done.stderr)
+        self.assertIn(f"no saved plan {DW}/dev-worker-3.tfplan: run 'just dev-workers-plan dev-worker-3'", done.stderr)
+        self.assertEqual([], calls)
+
+    def test_an_interrupted_apply_removes_the_plan_too(self):
+        for signal in ("INT", "TERM", "HUP"):
+            with self.subTest(signal=signal):
+                self.just("dev-workers-plan", "dev-worker-3")
+                done, calls = self.just("dev-workers-apply", "dev-worker-3", FAKE_APPLY_SIGNAL=signal)
+                self.assertNotEqual(0, done.returncode)
+                self.assertEqual([f"-chdir={DW} apply dev-worker-3.tfplan"], calls)
+                self.assertFalse(self.plan_file("dev-worker-3").exists())
+                self.assertFalse(self.meta_file("dev-worker-3").exists())
+
+    def test_a_refused_plan_is_kept(self):
+        # Only an apply that has started spends the plan: a stale one stays for the reader, and is refused again.
+        self.just("dev-workers-plan", "dev-worker-3")
+        self.age("dev-worker-3", 31)
+        self.assert_stale("dev-worker-3", "it is 31 minutes old")
+        self.assertTrue(self.meta_file("dev-worker-3").is_file())
+        self.assert_stale("dev-worker-3", "it is 31 minutes old")
+
+    def test_a_failed_plan_leaves_no_older_plan_behind(self):
+        self.plan_file("dev-worker-4").write_text("older\n")
+        self.meta_file("dev-worker-4").write_text("commit=older\n")
+        done, calls = self.just("dev-workers-plan", "dev-worker-4", FAKE_PLAN_RC="1")
+        self.assertNotEqual(0, done.returncode)
+        self.assertEqual(1, len(calls), calls)  # the plan, and no show
+        self.assertFalse(self.plan_file("dev-worker-4").exists())
+        self.assertFalse(self.meta_file("dev-worker-4").exists())
+
+    def test_no_name_or_a_bad_one_never_reaches_tofu(self):
+        for args in (["dev-workers-apply"], ["dev-workers-apply", ""], ["dev-workers-apply", 'dev-worker-1"]'],
+                     ["dev-workers-plan", "x; touch pwned"], ["dev-workers-apply", "ci-runner-2"]):
+            with self.subTest(args=args):
+                done, calls = self.just(*args)
+                self.assertNotEqual(0, done.returncode)
+                self.assertEqual([], calls)
+        self.assertFalse((self.work / "pwned").exists())
+
+    def test_the_guard_refuses_before_any_of_it(self):
+        (self.module / "terraform.tfstate").unlink()
+        self.plan_file("dev-worker-1").write_text("saved\n")
+        for args in (["dev-workers-plan"], ["dev-workers-plan", "dev-worker-1"], ["dev-workers-apply", "dev-worker-1"]):
+            with self.subTest(args=args):
+                done, calls = self.just(*args)
+                self.assertNotEqual(0, done.returncode)
+                self.assertIn("require-tofu-state: refusing to run tofu", done.stderr)
+                self.assertEqual([], calls)
+        self.assertTrue(self.plan_file("dev-worker-1").is_file())
 
 
 if __name__ == "__main__":

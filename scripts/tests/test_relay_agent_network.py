@@ -218,9 +218,12 @@ class NoOverlap(unittest.TestCase):
     def test_the_service_cidr_the_cluster_s_releases_use(self):
         text = (ROOT / "kubernetes/apps/apps/gitea/gitea.yaml").read_text(encoding="utf-8")
         allowed = re.search(r'^\s*ALLOWED_HOST_LIST:\s*"([^"]+)"', text, re.M).group(1)
-        lan = [net for net in lan_networks() if net.prefixlen == 23][0]
+        # The list's LAN entries are webhook receivers: inside Home's /23 or a network of the plan (the
+        # reviewers on the Lab VLAN since C1). Every other entry is the service CIDR.
+        lans = lan_networks()
         services = {ipaddress.ip_network(part.strip()) for part in allowed.split(",")}
-        services = {net: "gitea.yaml ALLOWED_HOST_LIST" for net in services if not net.overlaps(lan)}
+        services = {net: "gitea.yaml ALLOWED_HOST_LIST" for net in services
+                    if not any(net.subnet_of(lan) for lan in lans)}
         self.assertEqual(set(services), cluster_networks()["service"])
         self.refuse_overlap(services)
 

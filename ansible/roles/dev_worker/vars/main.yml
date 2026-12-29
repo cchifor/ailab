@@ -15,5 +15,8 @@ dev_worker_openbao_switch_files:
 
 # Ranges no dev_worker_docker_address_pools entry may overlap (tasks/docker.yml): the home LAN, which
 # is a /23 (docs/network-plan.md). A Docker network on it makes the LAN unreachable from every container.
+# And the Lab VLAN (C1, 2026-12-29): the worker's own network and gateway once it has moved there, so a
+# Docker network on it would cut the worker's containers off their own gateway. Forbidden, never allocated.
 dev_worker_docker_pool_forbidden_cidrs:
   - 192.168.0.0/23
+  - 192.168.3.0/24

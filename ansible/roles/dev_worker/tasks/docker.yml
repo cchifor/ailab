@@ -69,7 +69,7 @@
     fail_msg: >-
       dev_worker_docker_address_pools entry {{ item }}: each entry is {base: <IPv4 CIDR>, size: <the prefix
       length of each network, from the base's own to 30>}, and no base may overlap
-      {{ dev_worker_docker_pool_forbidden_cidrs | join(', ') }} (the LAN).
+      {{ dev_worker_docker_pool_forbidden_cidrs | join(', ') }} (the LAN and the Lab VLAN).
     quiet: true
   vars:
     # How many of the forbidden ranges this entry's base overlaps (0 = none). Integer arithmetic on the

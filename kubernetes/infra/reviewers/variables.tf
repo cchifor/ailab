@@ -80,6 +80,12 @@ variable "reviewer_nodes" {
     ip        = string
     hostname  = string
   }))
+  # C1 (owner decision 2026-12-29): both move from Home (192.168.0.N, untagged) to the Lab VLAN (VLAN 3,
+  # 192.168.3.0/24, gateway 192.168.3.1), same host number (docs/network-plan.md, the Lab table). This module is
+  # declared but has no live state anywhere known (docs/network-plan.md, "VMs not managed by OpenTofu"; it was applied
+  # once, on 2026-09-02, from a session scratchpad clone): the move is by hand (`qm set`, docs/runbooks/dev-workers.md,
+  # "VLAN move (C1)"). The entries keep their Home values; a reviewer's name goes into lab_vlan_guests (lab-vlan.tf)
+  # once its hand move has passed, so the declaration stays in step with the VMs.
   default = {
     "reviewer-1" = { node_name = "ai-node3", vm_id = 4501, ip = "192.168.0.24", hostname = "reviewer-1" }
     "reviewer-2" = { node_name = "ai-node3", vm_id = 4502, ip = "192.168.0.25", hostname = "reviewer-2" }

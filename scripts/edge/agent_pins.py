@@ -107,7 +107,8 @@ DENIED_ADDRESSES = {
 # exception, and only for an `edge` row.
 DENIED_NETWORKS = {
     "192.168.0.0/23": "UniFi network Home (the lab LAN)",
-    "192.168.2.0/24": "UniFi VLAN Lab",
+    "192.168.2.0/24": "UniFi VLAN Infra (named Lab until 2026-12-29)",
+    "192.168.3.0/24": "UniFi network Lab (VLAN 3): the untrusted guests, from C1 (2026-12-29)",
     "192.168.20.0/24": "UniFi VLAN Smarthome",
     "192.168.25.0/24": "UniFi VLAN Automation",
     "192.168.30.0/24": "UniFi VLAN Appliances",

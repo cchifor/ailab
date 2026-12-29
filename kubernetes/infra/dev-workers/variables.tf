@@ -250,6 +250,12 @@ variable "dev_worker_nodes" {
     error_message = "dev_worker_nodes: every entry needs its own vm_id and its own ip."
   }
   default = {
+    # C1 (owner decision 2026-12-29): dev-worker-1..6 move from Home (192.168.0.N, untagged) to the Lab VLAN (VLAN 3,
+    # 192.168.3.0/24, gateway 192.168.3.1), same host number (docs/network-plan.md, the Lab table), one at a time.
+    # dev-operator does NOT move: it stays on Home. The entries keep their Home values (ip = "192.168.0.N", no tag): a
+    # worker is on Lab only once its name is in lab_vlan_guests (lab-vlan.tf), which derives its Lab address from this
+    # ip. So the tree matches the VMs at every moment, and a plan changes no worker's network until its own move adds
+    # its name (then `just dev-workers-plan <name>` and `just dev-workers-apply <name>`, docs/runbooks/dev-workers.md).
     # dev-worker-1's floor was raised to 16 GiB by hand outside tofu and codified on 2026-10-09 (operator
     # decision, found by the W6 root-disk plan: plans/2026-10-09-dev-worker-disk-hardening-plan.md).
     "dev-worker-1" = { node_name = "ai-node1", vm_id = 4201, ip = "192.168.0.8", hostname = "dev-worker-1", memory_floating_mib = 16384 }
