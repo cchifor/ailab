@@ -11,6 +11,7 @@
   },
   "cases": [
     {"id": "unsigned-digest", "as": "reconciler", "op": "create", "kind": "Deployment", "containers": ["unsigned"], "expect": "kyverno", "reason": "signature"},
+    {"id": "wrong-key-digest", "as": "reconciler", "op": "create", "kind": "Deployment", "containers": ["wrong-key"], "expect": "kyverno", "reason": "signature"},
     {"id": "tag", "as": "reconciler", "op": "create", "kind": "Deployment", "containers": ["tag"], "expect": "kyverno", "reason": "digest"},
     {"id": "foreign-registry", "as": "reconciler", "op": "create", "kind": "Deployment", "containers": ["foreign"], "expect": "kyverno", "reason": "digest"},
     {"id": "unlisted-repository", "as": "reconciler", "op": "create", "kind": "Deployment", "containers": ["unlisted"], "expect": "kyverno", "reason": "digest"},
