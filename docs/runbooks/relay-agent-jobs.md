@@ -314,10 +314,10 @@ fails the run. The log names each row that did not pass (`probe_row_did_not_pass
 `TheRealProbe` in `scripts/tests/test_relay_agent_vm_job.py` asks the program for that, with a copy of the relay repository.
 
 **What was measured before the first run, and what a difference would mean first.** On 2026-12-26 relay's own program, asked by
-this driver with this list, ran behind the committed table in network namespaces, and the table counted exactly `counted` in every
-round: with an empty neighbour table, with a filled one and with one that is full of failed entries, and with
-`bridge-nf-call-iptables` off and on. In two things a host is different. When every row passed and `short` names something all the
-same, look at them first:
+this driver with this list, but for the five targets in `192.168.3.0/24`, which are newer, ran behind the committed table in network
+namespaces, and the table counted exactly `counted` in every round: with an empty neighbour table, with a filled one and with one that
+is full of failed entries, and with `bridge-nf-call-iptables` off and on. In two things a host is different. When every row passed and
+`short` names something all the same, look at them first:
 
 | Different on the host | What it looks like | What it means |
 | --- | --- | --- |
@@ -336,9 +336,9 @@ again at the end. Then it asks for [the drill](relay-agent-outer-filter.md#the-d
 (`docs/runbooks/relay-agent-outer-filter.md`, "The negative probe"): of the LAN `192.168.0.0/23` nothing answers but
 `192.168.0.51` on tcp 443, and `192.168.0.36` (the registry) not on any port. The list tries every address that a
 machine of the LAN can have on tcp 443 (`192.168.0.0/23:443`, which the driver writes out and takes `192.168.0.51` from; not
-the broadcast address, which the host takes for its own), the registry on 29 ports, the Proxmox hosts, the gateway, the cluster, the edge's other ports, one VM of each kind, the NAS and the consoles, and one
-address in every other private range. It is compared with the inventory, the edge's files and the host's own table by
-`scripts/tests/test_relay_agent_jobs_manifests.py`.
+the broadcast address, which the host takes for its own), the registry on 29 ports, the Proxmox hosts, the gateway, the cluster, the edge's other ports, one VM of each kind, the NAS and the consoles, the
+gateway of every VLAN, four VMs in `192.168.3.0/24`, and one address in every other private range. It is compared with the inventory, the
+edge's files and the host's own table by `scripts/tests/test_relay_agent_jobs_manifests.py`.
 
 The build VM cannot run the probe: it is off as soon as it is built. Its network is the test VM's, the same VNet behind
 the same table of the host.
