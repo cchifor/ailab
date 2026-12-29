@@ -205,12 +205,17 @@ malformed `--require-pass`, such as an unset variable, is a usage error, exit 2)
 python3 kubernetes/apps/infrastructure/workbricks-c1-images/live_gate.py --context admin@ai --revision "$REV" --require-pass unsigned-digest,statefulset-unsigned,daemonset-unsigned
 ```
 
-Today it cannot pass: the three cases are on the `unsigned` role, which `live-images.json` declares `unserved` (the
-registry serves no unsigned `workbricks/sandbox` digest), so they are skipped until the owner decides how one gets
-served. Then set `unsigned` to that digest and drop it from `unserved`. Only a unit repository (`workbricks/sandbox`
-or `sandbox-router`) reaches the signature rule: an image in any other repository is refused by the digest rule
-first, so those cases would fail. A wrong-key signature and the admission of a signed image are proven on kind only
-(the CI artifact above), never live.
+The three cases are on the `unsigned` role. Since the owner's go (2026-12-29) it is served: busybox 1.38.0's
+linux/amd64 image manifest, `sha256:60b3536cdae28c42a469bc8291dbedbf721fee7507b4ddb0f6e1b8a79e88e339` (named by the
+index `sha256:850f8d5d…` that the kind harness pins), copied by digest and untagged into
+`registry.chifor.me/workbricks/sandbox`, where nothing signs it, and off `live-images.json`'s `unserved` list. Kyverno
+can fetch it there, so each case reaches the signature rule. While `unserved` listed it, the cases were skipped. The
+copy must answer 200 before `live-images.json` names it served, because a served role that Kyverno refuses for a
+missing image fails. The copy is one operator push as `workbricks-ci`, which can create but not delete under
+`workbricks/**`. Afterwards a manifest HEAD answers 200 and `cosign verify` under either key finds no signature. Only
+a unit repository (`workbricks/sandbox` or `sandbox-router`) reaches the signature rule: an image in any other
+repository is refused by the digest rule first, so those cases would fail.
+A wrong-key signature and the admission of a signed image are proven on kind only (the CI artifact above), never live.
 
 ```bash
 printf workbricks-ci | scripts/gitea-owner-op.sh scripts/owner-ops/actions-secret-set.ops \
