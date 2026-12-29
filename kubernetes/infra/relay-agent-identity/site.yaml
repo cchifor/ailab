@@ -86,7 +86,7 @@ template:
   root_disk_gb: 40
   # Proxmox `protection` on the build VM and the template. For a rebuild the automation proposes `false` and, once the
   # new template exists, `true` (pull request relay-agent/template-protection). A teardown sets it to false for good.
-  protection: false
+  protection: true
 
 test_vm:
   # VMID of the one test VM (R0, R1). Inside vmid.build_band of identity.yaml.
