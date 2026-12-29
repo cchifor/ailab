@@ -27,8 +27,9 @@ relay_agent_sdn_guard_tool_path: /usr/local/sbin/relay-agent-sdn-guard
 # The health reading: `<this> health --once`, the pull wrapper's own check, so both judge the host alike.
 relay_agent_sdn_guard_health_tool: "{{ relay_agent_host_pull_tool_path | default('/usr/local/sbin/relay-agent-host-pull') }}"
 
-# This host's agent VNet, from its row of vnets.yaml. That its own forwarding switch is turned on is the one thing an SDN apply may
-# change here; any other new rule or switch makes the guard undo the apply (docs/runbooks/relay-agent-host-pull.md, "The SDN guard").
+# This host's agent VNet, from its row of vnets.yaml. That its own two forwarding switches are turned on is the one thing an SDN apply
+# may change here, the IPv6 one only while the host as a whole forwards no IPv6; any other new rule or switch makes the guard undo the
+# apply (docs/runbooks/relay-agent-host-pull.md, "The SDN guard").
 relay_agent_sdn_guard_vnet: "{{ relay_agent_vnet_dns_interface | default('') }}"
 
 # true on a host whose row of kubernetes/infra/relay-agent-sdn/vnets.yaml is marked `apply` (the playbook sets
