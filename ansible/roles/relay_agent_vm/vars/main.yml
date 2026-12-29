@@ -495,12 +495,13 @@ relay_agent_vm_excluded_system_paths:
   - /root/.docker/config.json
 
 # Ranges no Docker address pool may overlap. A Docker network on a range the guest must reach makes that range
-# unreachable from every container. The list is the one plan section D gives for O1: the home LAN (a /23,
-# docs/network-plan.md), the pod and service CIDRs (docs/network-plan.md) and 10.55.0.0/23 (the plan's two
+# unreachable from every container. The list is the one plan section D gives for O1, with one range wider: the
+# whole of 192.168.0.0/16 and not only the home LAN, because every VLAN of docs/network-plan.md has its range there and
+# a new one needs no change here; the pod and service CIDRs (docs/network-plan.md) and 10.55.0.0/23 (the plan's two
 # storage ranges; not in docs/network-plan.md at the time of writing). relay_agent_vm_segment_cidr
 # (defaults/main.yml) is added when it is set.
 relay_agent_vm_docker_pool_forbidden_cidrs:
-  - 192.168.0.0/23
+  - 192.168.0.0/16
   - 10.244.0.0/16
   - 10.96.0.0/12
   - 10.55.0.0/23

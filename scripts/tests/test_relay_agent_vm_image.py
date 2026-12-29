@@ -684,10 +684,11 @@ class Renders(unittest.TestCase):
 
     def test_the_pool_check_refuses_what_a_guest_must_reach(self):
         forbidden = VARS["relay_agent_vm_docker_pool_forbidden_cidrs"]
-        self.assertEqual(sorted(forbidden), ["10.244.0.0/16", "10.55.0.0/23", "10.96.0.0/12", "192.168.0.0/23"])
+        self.assertEqual(sorted(forbidden), ["10.244.0.0/16", "10.55.0.0/23", "10.96.0.0/12", "192.168.0.0/16"])
         self.assertEqual(self.overlaps("10.251.0.0/16", forbidden), 0)
         self.assertEqual(self.overlaps("172.20.0.0/16", forbidden), 0)
         self.assertEqual(self.overlaps("192.168.0.0/20", forbidden), 1)  # dockerd's own last pool, in /20s
+        self.assertEqual(self.overlaps("192.168.64.0/20", forbidden), 1)  # no VLAN is there yet
         self.assertEqual(self.overlaps("10.100.0.0/16", forbidden), 1)  # inside the service /12
         self.assertEqual(self.overlaps("10.55.1.0/24", forbidden), 1)
         self.assertEqual(self.overlaps("10.0.0.0/8", forbidden), 3)
