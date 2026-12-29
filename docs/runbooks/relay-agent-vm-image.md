@@ -1,7 +1,7 @@
 # Runbook: the Relay agent VM image role
 
-Status: **DRAFT, nothing applied.** The role has run in a container on a workstation, never on a
-machine, and neither of its CI workflows has run. What was checked is under
+Status: **DRAFT, no image yet.** The role has run in a container on a workstation and once in the build VM,
+where the build stopped at its own check of the image. What was checked is under
 [Checks](#checks); what was not is under [What is not proved](#what-is-not-proved).
 
 This is stages S17a, S17b and D13 of the VM-per-agent provider plan (relay repository,
@@ -73,9 +73,14 @@ client or `cred` helper. It also says cloud-init is dead in the image.
 - `exclusions.yml` purges `openssh-server`, `openssh-sftp-server`, `ttyd`, `caddy`, `cloudflared`,
   `cloud-init`, `openbao` and `vault`, and removes SSH host keys.
 - cloud-init is **purged**, the first of the plan's two ways. The role also removes what cloud-init
-  generated on the build machine (`/etc/netplan/50-cloud-init.yaml`, `/var/lib/cloud`) and leaves
+  generated on the build machine (`/etc/netplan/50-cloud-init.yaml`, `/var/lib/cloud`,
+  `/etc/ssh/sshd_config.d/50-cloud-init.conf`) and leaves
   `/etc/cloud/cloud-init.disabled` and `datasource_list: [ None ]`, which keep a cloud-init that
   came back as a dependency off. Nothing is put on the kernel command line.
+- **cloud-init's default user goes too.** At its first boot it makes the user `ubuntu` with a sudo rule, and an
+  `authorized_keys` for that user and for root, which is empty when it was given no key. The role removes a file without
+  a key, then the user with its home and its sudo rule. It leaves a file that holds a key, and the user when a key or
+  anything else of somebody's is in the home, and then the image check fails the build.
 - The role removes no OpenBao client that is not a package. A `bao`, `openbao`, `vault` or `cred`
   command, an `/etc/openbao-agent`, `/etc/openbao` or `/etc/vault.d` directory, or a `.vault-token`
   in a home directory fails the image check, like a user key.
@@ -213,7 +218,7 @@ offline test keeps it above what the Jobs wait for an answer.
 | Docker's `data-root` below the cache path | `templates/daemon.json.j2`, the drop-in `10-relay-cache.conf` | image check: `data-root`; `RequiresMountsFor` with a cache disk, and none without |
 | The site file with the hub URL | **withdrawn**: nothing reads one ([The image contract](#the-image-contract)) | nothing: the role writes no such file |
 | No OpenBao client or `cred` helper | nothing installs one; `exclusions.yml` purges the two packages | image check: packages, units, commands, paths |
-| cloud-init purged | `exclusions.yml`, `network.yml` | image check: package, units, commands, generator, leftovers, the two off switches |
+| cloud-init purged | `exclusions.yml`, `network.yml` | image check: package, units, commands, generator, leftovers, its default user, the two off switches |
 
 Each row is also a case of the container converge check and of the offline test.
 
@@ -369,7 +374,8 @@ It uses Ubuntu's own `ansible-core`, the package the build VM installs. `ANSIBLE
 from PyPI instead. At the end it commits the container and boots it ([The first boot](#the-first-boot)); that
 container has no network and is not privileged, but it has `CAP_SYS_ADMIN` and no AppArmor profile.
 
-It starts from an Ubuntu 24.04 with an SSH server and cloud-init, applies the role, applies it again
+It starts from an Ubuntu 24.04 with an SSH server and what cloud-init's own first boot leaves there (`first-boot.sh` runs its
+init stage with the build VM's user-data), applies the role, applies it again
 (no change) and once more on what a run leaves that ended in the middle of an install (it is finished, and its downloads are
 gone), and asserts the exclusions, both `0 failed` lines, and that the image check fails when
 a key or the SSH server is put back. For D13 it asserts each row of
@@ -382,6 +388,28 @@ or `cred` command, an OpenBao agent directory, a swap line, a swap file, a cappe
 cloud-init's network file. Without `RELAY_GUEST_RELEASE` it makes a release up, and pins, compares and unpacks it with
 the real tool. With `PLAYWRIGHT_VERSION` it also compares the library list with that Playwright
 release.
+
+### The build in a virtual machine
+
+A container has no kernel of its own, no cloud-init that ran, and no Job on the other side. So before a release tag that asks
+for an image build, the whole build runs once in a virtual machine that is thrown away:
+`.gitea/workflows/relay-agent-vm-build-trial.yaml`, started by hand on the commit that is to be tested. It publishes nothing and
+gets no secret. QEMU runs in a container that gets `/dev/kvm` and nothing else of the runner. The job takes a runner with the
+label `vm-boot`; one without that device, or with less than 9 GiB of memory available, ends the job at once, red.
+
+| Real | Not in it |
+| --- | --- |
+| The pinned cloud image with its kernel, and cloud-init with the build VM's own user-data | The mirror: this repository comes from a git server in the container, by one line more in the build's environment |
+| The build program and the role of the commit, to the sealed image and the power-off | Proxmox: the API, the seal in the VM's description, the drives taken off, the template, a clone |
+| The image-build Job's own code: it reads the verdict through the guest agent, acknowledges it and waits for the seal | The host: its outer filter, its disk limits, its own download of the release |
+| The pinned relay release, its signature verified, as the disk `scsi3` | The size: 6 GiB of memory instead of 8 |
+
+Then the sealed disk starts once more, as a clone does: without cloud-init and with an empty workspace disk. It must bring up the
+guest agent, an address from DHCP, swap on zram at half of the memory, `docker.service` and no failed unit, and it must have no
+user `ubuntu`, no SSH host key and a machine id of its own.
+
+A red run shows the lines of the failed checks and the end of the build's logs. What the build stops at there is repaired
+and tried again without a release of the hosts.
 
 ### CI
 
@@ -471,10 +499,10 @@ No act here touches Proxmox, OpenBao, Gitea's settings or the cluster.
 - **The network without cloud-init.** That a clone gets an address from the segment's DHCP server
   with the role's netplan file, and that no service waits for one that is not there, is S22 and
   S25a. `netplan generate` is not run by the role.
-- **Purging cloud-init from the cloud image.** Which packages apt removes with it there (a
-  metapackage may depend on it) is not known; the converge check purges it from a plain container
-  image. Nothing was checked against a cloud-init release, including the marker file and the
-  datasource setting.
+- **The first build in a VM.** It ran on 2026-12-29 and stopped at its own check of the image, on what the build machine's first
+  boot makes for its user ([What the image must not hold](#what-the-image-must-not-hold)); no container check had such a boot.
+  Everything before that check was green on the cloud image and its kernel, the purge of cloud-init and the modules
+  included. The two off switches for a cloud-init that comes back were not tried with a cloud-init.
 - **`systemctl enable` without a running systemd** in a chroot build. In the container check the links it made
   were there after the boot.
 - **The AppArmor profile loaded and bubblewrap as `relay`.** Skipped in the container check

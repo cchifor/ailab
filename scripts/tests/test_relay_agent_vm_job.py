@@ -959,7 +959,7 @@ class JobCase(unittest.TestCase):
 
     def assert_no_image(self):
         self.assertNotIn(("POST", f"/nodes/{NODE}/qemu/{BUILD_VMID}/template"), self.fake.calls)
-        self.assertEqual(self.data(IMAGE_MAP), {})
+        self.assertEqual(set(self.data(IMAGE_MAP)) - {"build_failure"}, set())
 
     def word(self):
         """What the build VM's description says of its build."""
@@ -1132,11 +1132,47 @@ class Build(JobCase):
                 ({"image_check_summary": "tools-parity: 23 tools, 1 failed"}, "check_failed", "check_failed-image_check_summary"),
                 ({"tools_parity_summary": "tools-parity: 23 tools, 1 failed"}, "check_failed", "check_failed-tools_parity_summary"),
                 ({"state": "failed", "step": "role"}, "build_failed", "build_failed-role"),
+                ({"failed_checks": ["no unit ssh.service"]}, "result_invalid", "result_invalid-failed_checks"),
                 ({"output": "command output does not belong here"}, "result_invalid", "result_invalid"),
                 ({"relay_commit": "main"}, "result_invalid", "result_invalid-relay_commit")):
             with self.subTest(word):
                 self.assert_refused_build(*self.failing_result(**changes), code)
                 self.assert_closed(word)
+
+    def test_a_failed_build_says_why_in_its_last_line_and_in_the_record(self):
+        why = {"step": "role", "task": "Stop on a failed image check", "checks": ["no user key or credential file", "no user ubuntu"]}
+        failed = {"state": "failed", "step": "role", "role_rc": 2, "failed_task": why["task"], "failed_checks": why["checks"]}
+        self.assert_refused_build(*self.failing_result(**failed), "build_failed")
+        self.assertEqual({"event": "failed", "code": "build_failed", **why}, json.loads(self.stdout.splitlines()[-1]))
+        kept = {"release": SEED_VERSION, "code": "build_failed", **why}
+        self.assertEqual(kept, json.loads(self.data(IMAGE_MAP)["build_failure"]))
+        self.assert_closed("build_failed-role")
+        self.assertEqual(kept, json.loads(self.data(IMAGE_MAP)["build_failure"]), "a later run leaves it there")
+        # The next image has the record for itself.
+        self.fresh_vm()
+        self.fake.results = [dict(GOOD_RESULT)]
+        self.assertEqual(self.run_job("build", self.config())[0], 0, self.stdout + self.stderr)
+        self.assertNotIn("build_failure", self.data(IMAGE_MAP))
+
+    def test_a_failed_build_says_names_and_nothing_else(self):
+        """The guest writes them. What has not the shape of a name is left out, and the build has failed all the same."""
+        token = "s." + "A1" * 12
+        for task, checks, said in (("x" * 201, "no list", {}), ({"a": 1}, [], {}), ("a\nb", [1, None, "", "c\nd", TOKEN, token], {}),
+                                   (token, ["no user ubuntu", '"', "tool fd"], {"checks": ["no user ubuntu", "tool fd"]}),
+                                   (None, [f"check {n}" for n in range(12)], {"checks": [f"check {n}" for n in range(9)]})):
+            with self.subTest(task=task, checks=checks):
+                self.assertEqual({"step": "role", **said},
+                                 job.where_it_failed({"step": "role", "failed_task": task, "failed_checks": checks}))
+        self.assertEqual({"step": None}, job.where_it_failed({"step": "a\nb"}))
+
+    def test_a_record_that_cannot_be_written_changes_nothing_else(self):
+        self.in_process()
+        failure = job.Failure("build_failed", step="role")
+        with mock.patch.object(job, "patch_configmap", side_effect=job.Failure("kubectl_failed")):
+            job.keep_failure(self.config(), IMAGE_MAP, SEED_VERSION, failure)
+        with mock.patch.object(job, "patch_configmap", return_value=False):
+            job.keep_failure(self.config(), IMAGE_MAP, SEED_VERSION, failure)
+        self.assertEqual([{"event": "build_failure_not_kept"}] * 2, self.said)
 
     def test_a_timeout_closes_the_build(self):
         self.fake.results = [{"version": 1, "state": "running", "step": "role"}]
@@ -2547,6 +2583,7 @@ class Heat(JobCase):
         self.assertNotIn(self.START, self.fake.calls)
         self.assert_no_image()
         self.assertEqual(list(self.stops()), [key], "the record stays")
+        self.assertNotIn("build_failure", self.data(IMAGE_MAP), "and is the only one: the runbook says so")
 
     def test_the_probe_that_heat_stopped_runs_again_after_the_commit(self):
         self.stopped("probe", "r0-1")

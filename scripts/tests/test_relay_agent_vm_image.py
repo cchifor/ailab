@@ -684,10 +684,11 @@ class Renders(unittest.TestCase):
 
     def test_the_pool_check_refuses_what_a_guest_must_reach(self):
         forbidden = VARS["relay_agent_vm_docker_pool_forbidden_cidrs"]
-        self.assertEqual(sorted(forbidden), ["10.244.0.0/16", "10.55.0.0/23", "10.96.0.0/12", "192.168.0.0/23"])
+        self.assertEqual(sorted(forbidden), ["10.244.0.0/16", "10.55.0.0/23", "10.96.0.0/12", "192.168.0.0/16"])
         self.assertEqual(self.overlaps("10.251.0.0/16", forbidden), 0)
         self.assertEqual(self.overlaps("172.20.0.0/16", forbidden), 0)
         self.assertEqual(self.overlaps("192.168.0.0/20", forbidden), 1)  # dockerd's own last pool, in /20s
+        self.assertEqual(self.overlaps("192.168.64.0/20", forbidden), 1)  # no VLAN is there yet
         self.assertEqual(self.overlaps("10.100.0.0/16", forbidden), 1)  # inside the service /12
         self.assertEqual(self.overlaps("10.55.1.0/24", forbidden), 1)
         self.assertEqual(self.overlaps("10.0.0.0/8", forbidden), 3)
@@ -1004,6 +1005,7 @@ def settings(**over):
         "excluded_packages": VARS["relay_agent_vm_excluded_packages"],
         "excluded_units": VARS["relay_agent_vm_excluded_units"],
         "excluded_commands": VARS["relay_agent_vm_excluded_commands"],
+        "excluded_users": VARS["relay_agent_vm_excluded_users"],
         "excluded_home_paths": VARS["relay_agent_vm_excluded_home_paths"],
         "excluded_system_paths": VARS["relay_agent_vm_excluded_system_paths"],
         "absent_paths": VARS["relay_agent_vm_absent_paths"],
@@ -1282,7 +1284,7 @@ class ImageCheck(unittest.TestCase):
                 path.unlink()
 
     def test_a_user_key_or_credential_fails_and_is_named(self):
-        for home in ("root", "home/relay", "home/ubuntu"):
+        for home in ("root", "home/relay", "home/somebody"):
             for path in (".ssh/authorized_keys", ".ssh/id_ed25519", ".ssh/id_rsa.pub", ".claude/.credentials.json",
                          ".codex/auth.json", ".git-credentials", ".netrc", ".docker/config.json", ".kube/config",
                          ".config/gh/hosts.yml"):
@@ -1731,6 +1733,71 @@ class ImageCheck(unittest.TestCase):
         self.assertLess(imported.index("packages.yml"), imported.index("memory.yml"))
         self.assertLess(imported.index("cache.yml"), imported.index("docker.yml"))
 
+    def test_cloud_inits_default_user_is_not_in_the_image(self):
+        self.assertEqual(VARS["relay_agent_vm_excluded_users"], ["ubuntu"])
+        self.assertNotIn(DEFAULTS["relay_agent_vm_user"], VARS["relay_agent_vm_excluded_users"])
+        accounts = (self.image.root / "etc/passwd").read_text(encoding="utf-8")
+        self.image.write("etc/passwd", accounts + "ubuntu:x:1000:1000:Ubuntu:/home/ubuntu:/bin/bash\n")
+        self.fails("no user ubuntu")
+        self.image.write("etc/passwd", accounts)
+        (self.image.root / "home/ubuntu").mkdir()
+        self.fails("no /home/ubuntu")
+        (self.image.root / "home/ubuntu").rmdir()
+        self.image.write("etc/sudoers.d/90-cloud-init-users", "ubuntu ALL=(ALL) NOPASSWD:ALL\n")
+        self.fails("no /etc/sudoers.d/90-cloud-init-users")
+
+    def test_the_role_removes_what_cloud_init_made_for_a_login_and_leaves_a_key(self):
+        """The four tasks, one after the other, on what grep and find say. The files themselves: the converge check."""
+        tasks = {t["name"]: t for t in yaml.safe_load((ROLE / "tasks/exclusions.yml").read_text(encoding="utf-8"))}
+        names = ("Look for a key in the authorized_keys that cloud-init makes", "Remove an authorized_keys that holds no key",
+                 "Look for anything of somebody's in the home of cloud-init's default user", "Remove cloud-init's default user and its home")
+        look, empty, others, remove = (tasks[name] for name in names)
+        # The home is looked through when the file without a key is gone: one that is still there is somebody's, like any other file.
+        self.assertEqual([name for name in tasks if name in names], list(names))
+        self.assertEqual(others["ansible.builtin.find"]["excludes"], "{{ relay_agent_vm_untouched_home }}")
+        self.assertEqual(set(VARS["relay_agent_vm_untouched_home"]), {".bash_logout", ".bashrc", ".profile", ".ssh"})
+        e = env()
+        e.filters["regex_replace"] = lambda value, pattern, text: re.sub(pattern, text, value, count=1)
+        homes = e.compile_expression(look["loop"][2:-2].strip())(**role_context())
+        self.assertEqual(homes, ["/root", "/home/ubuntu"])
+        self.assertEqual((remove["ansible.builtin.user"]["state"], remove["ansible.builtin.user"]["remove"]), ("absent", True))
+        self.assertEqual((others["ansible.builtin.find"]["hidden"], others["ansible.builtin.find"]["recurse"],
+                          others["ansible.builtin.find"]["file_type"]), (True, True, "any"))
+
+        def files(*answers):
+            results = [{"item": home, "rc": rc} for home, rc in zip(homes, answers)]
+            return [r["item"] for r in e.compile_expression(empty["loop"][2:-2].strip())(**{look["register"]: {"results": results}})]
+
+        def users(matched):
+            results = [{"item": "ubuntu", "matched": matched}]
+            return [r["item"] for r in e.compile_expression(remove["loop"][2:-2].strip())(**{others["register"]: {"results": results}})]
+        self.assertEqual(files(1, 1), ["/root", "/home/ubuntu"], "a first boot without a key")
+        self.assertEqual(files(0, 1), ["/home/ubuntu"], "a key for root stays")
+        self.assertEqual(files(1, 0), ["/root"], "a key for the default user stays")
+        self.assertEqual(files(2, 2), [], "no such file, or one that cannot be read")
+        self.assertEqual((users(0), users(1)), (["ubuntu"], []))
+        self.assertFalse({"when", "failed_when", "ignore_errors"} & set(remove), "a user that cannot be removed ends the build")
+
+    @unittest.skipUnless(POSIX and shutil.which("grep"), "needs grep")
+    def test_what_counts_as_an_authorized_keys_without_a_key(self):
+        """What grep says of a file, by the task's own words."""
+        look = next(t for t in yaml.safe_load((ROLE / "tasks/exclusions.yml").read_text(encoding="utf-8"))
+                    if t["name"] == "Look for a key in the authorized_keys that cloud-init makes")
+        self.assertEqual(look["failed_when"], "relay_agent_vm_authorized_keys.rc not in [0, 1, 2]")
+        argv = look["ansible.builtin.command"]["argv"]
+        key = "ssh-ed25519 " + "A" * 68 + " somebody\n"
+        for text, rc in (("", 1), ("\n", 1), ("# a comment\n \t\n  # another\n", 1), ("#\r\n\r\n", 1), (key, 0), ("# why\n" + key, 0),
+                         ("  " + key, 0), ('command="/bin/true" ' + key, 0), ("x", 0), (None, 2)):
+            with self.subTest(text=text):
+                path = self.image.root / "home/ubuntu/.ssh/authorized_keys"
+                if text is None:
+                    path.unlink()
+                else:
+                    self.image.write("home/ubuntu/.ssh/authorized_keys", text)
+                done = subprocess.run([a.replace("{{ item }}", str(self.image.root / "home/ubuntu")) for a in argv], capture_output=True, text=True, timeout=30)
+                self.assertEqual(done.returncode, rc)
+                self.assertNotIn("ssh-", done.stdout, "a count, never a line of the file")
+
     def test_no_openbao_client_and_no_cred_helper(self):
         for name in ("openbao", "vault"):
             self.assertIn(name, VARS["relay_agent_vm_excluded_packages"])
@@ -2036,8 +2103,24 @@ class ImageCheck(unittest.TestCase):
         self.image.remove("etc/machine-id")
         self.assertEqual(self.image.run(sealed=True)[0], 0)
 
+    def test_the_names_of_the_failed_checks_and_nothing_of_what_was_found(self):
+        """What a build that failed may say outside its VM (scripts/relay-agent-vm-build-guest.sh, `why`)."""
+        self.assertEqual(self.image.run(names=True), (0, [], []))
+        self.image.write("home/somebody/.ssh/id_ed25519", "x")
+        self.image.write("usr/sbin/sshd", "x")
+        code, _, lines = self.image.run(names=True, sealed=True)
+        self.assertEqual((code, lines), (1, ["no command sshd", "no user key or credential file", "sealed: /etc/machine-id absent or `uninitialized`"]))
+
+    def test_the_last_task_of_a_log_is_the_one_that_failed(self):
+        """The build names it so. It holds while no task of the role goes on after a failure."""
+        for path in sorted((ROLE / "tasks").glob("*.yml")):
+            text = path.read_text(encoding="utf-8")
+            self.assertNotRegex(text, r"(?m)^ *(- )?(rescue|always|ignore_errors|notify):", path.name)
+            for name in re.findall(r"(?m)^ *- name: +(.+?) *$", text):
+                self.assertRegex(re.sub(r"\{\{.*?\}\}", "x", name), r"^[ -~]{1,120}$", path.name)
+
     def test_bad_settings_exit_2(self):
-        missing = os.path.join(self._tmp.name, "nope.json")
+        missing =os.path.join(self._tmp.name, "nope.json")
         self.assertEqual(quiet_main(["--root", self._tmp.name, "--config", missing]), 2)
         bad = self.image.write("bad.json", json.dumps(dict(settings(), excluded_packages="openssh-server")))
         self.assertEqual(quiet_main(["--root", self._tmp.name, "--config", str(bad)]), 2)

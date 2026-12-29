@@ -14,13 +14,13 @@ What it checks (relay repository, docs/plans/2026-12-25-vm-provider/plan.md, sec
 deploy/vm-guest/README.md):
 
   excluded   none of the excluded packages is installed or left half-removed (read from dpkg's status file),
-             none of the excluded units or commands exists, and no user key or credential file is in /root or
-             in a home directory, nor an SSH host key in /etc/ssh. A found path is named; its content is never
-             read, except an .npmrc, which is searched for an auth setting and never printed. The lists hold
-             the SSH server, ttyd, Caddy, cloudflared, cloud-init, and every OpenBao client and the `cred`
-             helper (plan A4, D13).
-  absent     each path that must not exist: what cloud-init generated, a swap file, an OpenBao client's
-             configuration directory.
+             none of the excluded units, commands or users exists, and no user key or credential file is in
+             /root or in a home directory, nor an SSH host key in /etc/ssh. A found path is named; its content
+             is never read, except an .npmrc, which is searched for an auth setting and never printed. The
+             lists hold the SSH server, ttyd, Caddy, cloudflared, cloud-init and its default user, and every
+             OpenBao client and the `cred` helper (plan A4, D13).
+  absent     each path that must not exist: what cloud-init generated, its default user's home, a swap file,
+             an OpenBao client's configuration directory.
   contract   the relay user and group with their fixed numbers; Docker's data-root below the cache path, its
              address pool, no TCP listener and docker.service enabled; qemu-guest-agent, not masked, and the udev
              rule that starts it; the kernel-panic setting; the bwrap AppArmor profile; no leftover build guard.
@@ -72,7 +72,7 @@ COMMAND_DIRS = ("usr/local/sbin", "usr/local/bin", "usr/sbin", "usr/bin", "sbin"
 DPKG_PRESENT = ("installed", "unpacked", "half-installed", "half-configured", "triggers-awaited", "triggers-pending",
                 "config-files")
 NPMRC_AUTH = ("_auth", "_password", ":username", ":email")
-LIST_KEYS = ("excluded_packages", "excluded_units", "excluded_commands", "excluded_home_paths",
+LIST_KEYS = ("excluded_packages", "excluded_units", "excluded_commands", "excluded_users", "excluded_home_paths",
              "excluded_system_paths", "absent_paths", "required_packages", "docker_address_pools",
              "release_not_installed", "release_drop_ins", "kernel_modules", "probe_units", "guest_programs",
              "harness_programs", "search_programs", "harness_program_dirs")
@@ -283,6 +283,8 @@ def check_excluded(root, c):
     for cmd in c["excluded_commands"]:
         hits = [d for d in COMMAND_DIRS if os.path.lexists(under(root, d + "/" + cmd))]
         out.append((not hits, "no command %s" % cmd, "in /" + ", /".join(hits)))
+    for name in c["excluded_users"]:
+        out.append((passwd_entry(root, "/etc/passwd", name) is None, "no user %s" % name, "in /etc/passwd"))
     found = []
     for h in homes(root):
         for pattern in c["excluded_home_paths"]:
@@ -771,7 +773,7 @@ def check_sealed(root):
              "it is there and holds something else (an empty file is not a first boot either)")]
 
 
-def run(root, config, sealed=False, out=None):
+def run(root, config, sealed=False, out=None, names=False):
     out = out or sys.stdout
     results = (check_excluded(root, config) + check_contract(root, config) + check_release(root, config)
                + check_programs(root, config) + check_first_boot(root, config)
@@ -779,6 +781,10 @@ def run(root, config, sealed=False, out=None):
                + check_cloud_init_off(root) + check_network(root, config))
     if sealed:
         results += check_sealed(root)
+    if names:
+        failed = [name for ok, name, _ in results if not ok]
+        print("".join(name + "\n" for name in failed), end="", file=out)
+        return 1 if failed else 0
     failed = 0
     for ok, name, detail in results:
         failed += 0 if ok else 1
@@ -792,6 +798,7 @@ def main(argv=None):
     ap.add_argument("--root", default="/", help="the image's root directory (default: /)")
     ap.add_argument("--config", default=None, help="the settings file (default: %s below --root)" % DEFAULT_CONFIG)
     ap.add_argument("--sealed", action="store_true", help="also fail unless /etc/machine-id is sealed")
+    ap.add_argument("--names", action="store_true", help="print the names of the failed checks and nothing of what they found")
     a = ap.parse_args(argv)
     try:
         config = load_config(a.config or under(a.root, DEFAULT_CONFIG))
@@ -799,7 +806,7 @@ def main(argv=None):
     except ConfigError as e:
         print("relay-agent-vm-image-check: %s" % e, file=sys.stderr)
         return 2
-    return run(a.root, config, a.sealed)
+    return run(a.root, config, a.sealed, names=a.names)
 
 
 if __name__ == "__main__":
