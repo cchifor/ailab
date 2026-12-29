@@ -10,4 +10,13 @@ gitea_runner_fstrim_window_end: "03:10"
 # ci-runner-3/-6 - so no runner switches between workbricks' push and pull_request caches (each switch
 # was a cold ~34 GiB Rust target rebuild). Why and the rollout order: docs/runbooks/ci-runners.md,
 # "workbricks push runners". Every other job keeps running on self-hosted-hv here.
-gitea_runner_extra_labels: [workbricks-pr]
+# vm-boot (2026-12-29): the one runner for a job that boots a VM image in a container with --device /dev/kvm
+# (the first user: relay's image first-boot test, .gitea/workflows/relay-agent-vm-build-trial.yaml, up to 7 GiB and
+# 4 CPUs, 60 min at most, started by hand). ci-runner-4 because it has 24 GiB and is on ai-node1: not the small cloud
+# runners (9-11 GiB), not ai-node3 (runs hot), not ci-runner-2 (the canary of the 2026-12-29 VLAN move,
+# docs/runbooks/dev-workers.md "VLAN move (C1)"). Jobs that need /dev/kvm name `vm-boot` in runs-on; nothing else
+# carries it. The runner's capacity is 1 (the role's default), so such a job never runs beside another one.
+# The label only routes: its trigger, limits and timeout are the calling workflow's, and any repository the runner
+# serves could name it. A workflow that does must refuse without /dev/kvm or 9 GiB of available memory, as the
+# first one does. The role asserts /dev/kvm on every runner that carries the label (tasks/main.yml).
+gitea_runner_extra_labels: [workbricks-pr, vm-boot]

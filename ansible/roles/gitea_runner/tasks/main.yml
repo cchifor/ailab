@@ -148,6 +148,24 @@
       gitea_runner_extra_labels must be a list of distinct lowercase names (letters, digits, inner dashes),
       none equal to gitea_runner_label ({{ gitea_runner_label }}); got {{ gitea_runner_extra_labels }}.
 
+# `vm-boot` promises /dev/kvm to a job's container (host_vars/ci-runner-4.yml). A host rebuilt without nested
+# virtualisation would declare it anyway and fail only in the first such job, so the device is checked here.
+- name: Read /dev/kvm on a runner that declares vm-boot
+  ansible.builtin.stat:
+    path: /dev/kvm
+  register: gitea_runner_kvm
+  when: "'vm-boot' in gitea_runner_extra_labels"
+
+- name: Assert /dev/kvm is a character device on a runner that declares vm-boot
+  ansible.builtin.assert:
+    that:
+      - gitea_runner_kvm.stat.exists
+      - gitea_runner_kvm.stat.ischr
+    fail_msg: >-
+      {{ inventory_hostname }} declares the label vm-boot but has no /dev/kvm character device: enable nested
+      virtualisation (Proxmox cpu type host, kvm_amd nested=1) or remove the label from its host_vars.
+  when: "'vm-boot' in gitea_runner_extra_labels"
+
 - name: Lay down act_runner config.yaml (labels, capacity, host-mode, cache)
   ansible.builtin.template:
     src: config.yaml.j2

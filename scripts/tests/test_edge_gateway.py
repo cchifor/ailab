@@ -117,6 +117,8 @@ class Base(unittest.TestCase):
         self.reg = render.load()
         for h in self.reg["hosts"].values():
             h["lan_dns"] = False
+        # the committed guest records are not on the 2026-10-27 baseline either; GuestRecords sets its own
+        self.g["local_dns"]["guest_records"] = {}
         self.g["port_forward"]["enabled"] = False
         self.tmp = tempfile.TemporaryDirectory()
         self.state_path = pathlib.Path(self.tmp.name) / "state.yaml"
@@ -581,6 +583,7 @@ class Dhcp(Base):
     def test_pool_start_change_moves_only_the_dhcp_start(self):
         self.g = gateway.load_gateway()
         self.g["port_forward"]["enabled"] = False
+        self.g["local_dns"]["guest_records"] = {}
         plan = self.plan(adopt=["Home"])
         self.assertEqual(plan["errors"], [])
         self.assertEqual(self.ops(plan), [("adopt", "dhcp", "Home"), ("update", "dhcp", "Home")])
@@ -815,6 +818,241 @@ class Binding(Base):
         plan = self.plan()
         self.assertEqual(plan["ops"], [])
         self.assertTrue(any("chifor.net" in w for w in plan["warnings"]))
+
+
+class GuestRecords(Base):
+    """local_dns.guest_records: plain A records at a guest's own address (not the VIP), owned like the rest."""
+
+    def guests(self, records):
+        self.g["local_dns"]["guest_records"] = dict(records)
+
+    def test_create_apply_then_unchanged(self):
+        self.guests({"dw1.lan": "192.168.0.8", "op1.lan": "192.168.0.13"})
+        plan = self.plan()
+        self.assertEqual(plan["errors"], [])
+        # no lan_dns host, so no VIP record: only the two A records, at the guests' own addresses
+        self.assertEqual(self.ops(plan), [("create", "dns", "dw1.lan"), ("create", "dns", "op1.lan")])
+        self.assertEqual(plan["ops"][0]["fields"], {"key": "dw1.lan", "value": "192.168.0.8", "record_type": "A",
+                                                    "enabled": True, "ttl": 60})
+        self.apply(plan)
+        self.assertEqual(set(self.state["static_dns"]), {"dw1.lan", "op1.lan"})
+        self.assertEqual(self.state["intents"], [])
+        rec = {r["key"]: r for r in self.api.inv["static_dns"]}
+        self.assertEqual((rec["op1.lan"]["record_type"], rec["op1.lan"]["value"], rec["op1.lan"]["ttl"]),
+                         ("A", "192.168.0.13", 60))
+        # unchanged: nothing to do; the hand-made dev-worker-1.lan at the same address is another record, untouched
+        self.assertEqual(self.plan()["ops"], [])
+        self.assertEqual((rec["dev-worker-1.lan"]["_id"], rec["dev-worker-1.lan"]["value"]), ("dns-lan-1", "192.168.0.8"))
+
+    def test_beside_lan_dns_hosts_and_never_the_public_name(self):
+        # the registry's dw1 is the public dw1.chifor.me (lan_dns false): dw1.lan is another name, and nothing is
+        # planned for the public one; the guest A record runs with the VIP's A record, before the CNAMEs
+        self.assertEqual(render.fqdn(self.reg, "dw1"), "dw1.chifor.me")
+        self.guests({"dw1.lan": "192.168.0.8"})
+        self.lan_dns("router")
+        self.assertEqual(gateway.desired_dns(self.reg, self.g), {
+            "edge-vip.lan": ("A", "192.168.0.51"), "router.chifor.me": ("CNAME", "edge-vip.lan"),
+            "dw1.lan": ("A", "192.168.0.8")})
+        plan = self.plan()
+        self.assertEqual(self.ops(plan), [("create", "dns", "dw1.lan"), ("create", "dns", "edge-vip.lan"),
+                                          ("create", "dns", "router.chifor.me")])
+        self.assertFalse([o for o in plan["ops"] if o["key"] == "dw1.chifor.me"])
+
+    def test_an_address_change_updates_the_record_in_place(self):
+        self.guests({"dw1.lan": "192.168.0.8"})
+        self.apply(self.plan())
+        oid = self.state["static_dns"]["dw1.lan"]
+        self.guests({"dw1.lan": "192.168.3.8"})  # the VLAN move
+        plan = self.plan()
+        self.assertEqual(plan["errors"], [])
+        self.assertEqual(self.ops(plan), [("update", "dns", "dw1.lan")])
+        self.assertEqual((plan["ops"][0]["id"], plan["ops"][0]["fields"]["value"]), (oid, "192.168.3.8"))
+        self.apply(plan)
+        self.assertEqual([(r["_id"], r["value"]) for r in self.api.inv["static_dns"] if r["key"] == "dw1.lan"],
+                         [(oid, "192.168.3.8")])
+        self.assertEqual(self.plan()["ops"], [])
+        # a record edited in the UI after the plan stops the next update before any write
+        self.guests({"dw1.lan": "192.168.3.9"})
+        plan = self.plan()
+        for r in self.api.inv["static_dns"]:
+            if r["_id"] == oid:
+                r["value"] = "10.9.9.9"
+        calls = list(self.api.calls)
+        with self.assertRaises(gateway.GatewayError):
+            self.apply(plan)
+        self.assertEqual(self.api.calls, calls)
+
+    def test_an_unowned_record_with_the_name_aborts_then_adopt(self):
+        # any case: the controller's DW1.LAN is the name dw1.lan
+        self.api.inv["static_dns"].append({"_id": "dns-hand", "key": "DW1.LAN", "value": "192.168.0.8",
+                                           "record_type": "A", "enabled": True, "ttl": 0})
+        self.guests({"dw1.lan": "192.168.0.8"})
+        plan = self.plan()
+        self.assertIn("DNS record dw1.lan exists and is not ours: inspect it, then --adopt dw1.lan", plan["errors"])
+        self.assertEqual(plan["ops"], [])
+        plan = self.plan(adopt=["dw1.lan"])
+        self.assertEqual(plan["errors"], [])
+        self.assertEqual(self.ops(plan), [("adopt", "dns", "dw1.lan"), ("update", "dns", "dw1.lan")])
+        self.apply(plan)
+        self.assertEqual(self.state["static_dns"]["dw1.lan"], "dns-hand")
+        self.assertEqual(self.plan()["ops"], [])
+
+    def test_a_hand_made_lan_record_is_a_collision_too(self):
+        # the controller's own *.lan records (dev-worker-1.lan, made by hand) are not ours: a guest record of that
+        # name aborts the plan, and the hand-made record is left as it is
+        self.guests({"dev-worker-1.lan": "192.168.3.8"})
+        plan = self.plan()
+        self.assertIn("DNS record dev-worker-1.lan exists and is not ours: inspect it, then --adopt dev-worker-1.lan",
+                      plan["errors"])
+        self.assertEqual(plan["ops"], [])
+
+    def test_an_unowned_record_appearing_after_the_plan_stops_the_create(self):
+        self.guests({"op1.lan": "192.168.0.13"})
+        plan = self.plan()
+        self.api.inv["static_dns"].append({"_id": "dns-late", "key": "op1.lan", "value": "10.0.0.1",
+                                           "record_type": "A", "enabled": True, "ttl": 0})
+        with self.assertRaises(gateway.GatewayError):
+            self.apply(plan)
+        self.assertNotIn(("create_dns", "op1.lan"), self.api.calls)
+
+    def test_a_name_a_lan_dns_host_has_is_refused(self):
+        # a lan_dns host under a registry zone "lan" is dw1.lan: the same name as a guest record is refused
+        self.reg.setdefault("zones", {})["lan"] = {"cert_dir": "/c1", "certificate": "c1"}
+        self.reg["hosts"]["x-lan"] = dict(self.reg["hosts"]["router"], zone="lan", name="dw1", lan_dns=True)
+        self.guests({"dw1.lan": "192.168.0.8"})
+        with self.assertRaises(gateway.GatewayError) as cm:
+            self.plan()
+        self.assertIn("dw1.lan", str(cm.exception))
+        self.assertEqual(self.api.calls, [])
+        # nor may a guest record point at the VIP: a name the proxy serves is a lan_dns host
+        self.guests({"dw2.lan": self.reg["vip"]})
+        with self.assertRaises(gateway.GatewayError):
+            self.plan()
+
+    KEEP = object()
+
+    def load(self, records=KEEP, networks=KEEP, drop=()):
+        """gateway.yaml as committed, with these guest records and guest networks (KEEP: as committed), loaded
+        from a temporary file; `drop` names local_dns keys to leave out."""
+        import yaml
+        doc = yaml.safe_load(gateway.GATEWAY.read_text(encoding="utf-8"))
+        if records is not self.KEEP:
+            doc["local_dns"]["guest_records"] = records
+        if networks is not self.KEEP:
+            doc["local_dns"]["guest_networks"] = networks
+        for key in drop:
+            del doc["local_dns"][key]
+        path = pathlib.Path(self.tmp.name) / "g.yaml"
+        path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+        return gateway.load_gateway(path)["local_dns"]
+
+    def test_names_are_one_label_under_lan(self):
+        good = {"dw1.lan": "192.168.0.8", "op1.lan": "192.168.3.13", "x.lan": "192.168.1.200",
+                "a" * 63 + ".lan": "192.168.0.9"}
+        self.assertEqual(self.load(good)["guest_records"], good)
+        self.assertEqual(self.load(drop=["guest_records"])["guest_records"], {})  # a file without them still loads
+        for bad in ("dw1", "op1", "x",  # bare labels: a DHCP client's name answers bare, unseen by the collision check
+                    "a" * 64 + ".lan",  # a label longer than 63 characters
+                    "dw1.chifor.me",  # a public name: never shadowed
+                    "DW1.lan", "a.b.lan", "-dw1.lan", "dw1-.lan", "*.lan", ".lan", "", "dw1.lan.",
+                    "edge-vip.lan"):  # vip_name
+            with self.assertRaises(gateway.GatewayError, msg=repr(bad)):
+                self.load({bad: "192.168.0.8"})
+        for bad in (["dw1.lan", "192.168.0.8"], "dw1.lan", None):
+            with self.assertRaises(gateway.GatewayError, msg=repr(bad)):
+                self.load(bad)
+        # a name written twice is refused, never last-one-wins
+        import yaml
+        doc = yaml.safe_load(gateway.GATEWAY.read_text(encoding="utf-8"))
+        doc["local_dns"]["guest_records"] = {"dw1.lan": "192.168.0.8"}
+        text = yaml.safe_dump(doc)
+        self.assertIn("    dw1.lan: 192.168.0.8\n", text)
+        path = pathlib.Path(self.tmp.name) / "g.yaml"
+        path.write_text(text.replace("    dw1.lan: 192.168.0.8\n", "    dw1.lan: 192.168.0.8\n    dw1.lan: 192.168.3.8\n"),
+                        encoding="utf-8")
+        with self.assertRaises(gateway.GatewayError) as cm:
+            gateway.load_gateway(path)
+        self.assertIn("duplicate key 'dw1.lan'", str(cm.exception))
+
+    def test_addresses_are_hosts_in_the_sites_networks(self):
+        # Home from lan.subnet (192.168.0.1/23) and the committed guest network 192.168.3.1/24
+        ok = {"a.lan": "192.168.0.8", "b.lan": "192.168.1.254", "c.lan": "192.168.0.255", "d.lan": "192.168.3.8"}
+        self.assertEqual(self.load(ok)["guest_records"], ok)
+        for addr in ("192.168.9.8", "203.0.113.5",  # outside both networks
+                     "10.1.2.3", "192.168.2.8", "8.8.8.8", "127.0.0.1",
+                     "192.168.0.1", "192.168.3.1",  # the gateway's own address on each network
+                     "192.168.0.0", "192.168.1.255", "192.168.3.0", "192.168.3.255",  # network and broadcast
+                     "192.168.0.300", "192.168.0.08", "2001:db8::8", "dw1", None, 3232235528):
+            with self.assertRaises(gateway.GatewayError, msg=repr(addr)) as cm:
+                self.load({"dw1.lan": addr})
+            if addr in ("192.168.9.8", "203.0.113.5"):
+                self.assertIn("192.168.0.0/23, 192.168.3.0/24", str(cm.exception))  # the allowed networks, named
+            if addr in ("192.168.0.1", "192.168.3.1"):
+                self.assertIn("the gateway's own address", str(cm.exception))
+        # without the guest network, its addresses are refused, and a guest network is the gateway's address/prefix
+        with self.assertRaises(gateway.GatewayError):
+            self.load({"d.lan": "192.168.3.8"}, drop=["guest_networks"])
+        self.assertEqual(self.load({"d.lan": "192.168.0.8"}, drop=["guest_networks"])["guest_networks"], [])
+        for bad in (["192.168.3.0/24"], ["192.168.3.1"], ["192.168.3.255/24"], ["2001:db8::1/64"], ["x"], [3232236289],
+                    "192.168.3.1/24", None):
+            with self.assertRaises(gateway.GatewayError, msg=repr(bad)):
+                self.load({"d.lan": "192.168.0.8"}, networks=bad)
+
+    def test_a_file_that_does_not_load_names_its_path_once(self):
+        path = pathlib.Path(self.tmp.name) / "missing.yaml"
+        with self.assertRaises(gateway.GatewayError) as cm:
+            gateway.load_gateway(path)
+        self.assertEqual(str(cm.exception).count(str(path)), 1, str(cm.exception))
+        path = pathlib.Path(self.tmp.name) / "bad.yaml"
+        path.write_text("version: 1\nlocal_dns: [unclosed\n", encoding="utf-8")
+        with self.assertRaises(gateway.GatewayError) as cm:
+            gateway.load_gateway(path)
+        self.assertIn("not valid YAML", str(cm.exception))
+        self.assertEqual(str(cm.exception).count(str(path)), 1, str(cm.exception))
+
+    def test_retiring_a_guest_record_deletes_exactly_it(self):
+        # beside a lan_dns host: the other guest record, the VIP's record and the CNAME stay
+        self.lan_dns("router")
+        self.guests({"dw1.lan": "192.168.0.8", "op1.lan": "192.168.0.13"})
+        self.apply(self.plan())
+        oid = self.state["static_dns"]["op1.lan"]
+        self.guests({"dw1.lan": "192.168.0.8"})
+        plan = self.plan()
+        self.assertEqual(plan["errors"], [])
+        self.assertEqual([(o["action"], o["kind"], o["key"], o["id"]) for o in plan["ops"]],
+                         [("delete", "dns", "op1.lan", oid)])
+        self.apply(plan)
+        self.assertNotIn("op1.lan", self.state["static_dns"])
+        self.assertEqual(set(self.state["static_dns"]), {"dw1.lan", "edge-vip.lan", "router.chifor.me"})
+        self.assertFalse(any(r["_id"] == oid for r in self.api.inv["static_dns"]))
+        on_disk = gateway.load_state(self.g, self.state_path)
+        self.assertEqual(set(on_disk["static_dns"]), {"dw1.lan", "edge-vip.lan", "router.chifor.me"})
+        self.assertEqual(self.plan()["ops"], [])
+
+    def test_retiring_the_last_guest_record_with_no_lan_dns_host(self):
+        self.guests({"dw1.lan": "192.168.0.8"})
+        self.apply(self.plan())
+        self.assertEqual(set(self.state["static_dns"]), {"dw1.lan"})  # no VIP record was ever made
+        oid = self.state["static_dns"]["dw1.lan"]
+        self.guests({})
+        plan = self.plan()
+        self.assertEqual(plan["errors"], [])
+        self.assertEqual([(o["action"], o["key"], o["id"]) for o in plan["ops"]], [("delete", "dw1.lan", oid)])
+        self.apply(plan)
+        self.assertEqual(self.state["static_dns"], {})
+        self.assertEqual(gateway.load_state(self.g, self.state_path)["static_dns"], {})
+        # only the hand-made records are left, untouched
+        self.assertEqual({r["key"] for r in self.api.inv["static_dns"]}, {"dev-worker-1.lan", "ai-node1.lan"})
+        self.assertEqual(self.plan()["ops"], [])
+
+    def test_the_committed_records_load_and_plan_as_creates(self):
+        # gateway.yaml as committed: its guest records load, and on the baseline each is one create, no other op
+        committed = gateway.load_gateway()["local_dns"]["guest_records"]
+        self.assertTrue(committed)
+        self.g["local_dns"]["guest_records"] = committed
+        plan = self.plan(only=["dns"])
+        self.assertEqual(plan["errors"], [])
+        self.assertEqual(self.ops(plan), [("create", "dns", n) for n in sorted(committed)])
 
 
 if __name__ == "__main__":
