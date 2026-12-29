@@ -2057,10 +2057,25 @@ job.COMMANDS["probe"], job.load_config = runs, lambda path, command: {{}}
 sys.exit(job.main(["probe", "--config", "-"]))
 """
 
-    def ends(self, body, code=1):
+    # The three ways in which the driver runs a command, here each with the words of a shell.
+    COMMANDS = """
+    import subprocess, threading, types
+    job.assert_memory_backed, job.shutil.which = lambda path: None, lambda name: "/bin/sh"
+    def cli(words, look=None):
+        run = job.Cli(["sh", "-c", words], "none", "none")
+        run.look, run.poll = look and (lambda: look(run)), 0.05
+        run.run("start")
+    def kubectl(words):
+        job.kubectl(["-c", words])
+    def proof(words):
+        job.forbidden_proof({"proof_argv": ["sh", "-c", words], "proof_env": {}, "token_file": "none"},
+                            {"origin": "none", "node": "none", "build_vmid": 1}, {"proxmox": {"ca_file": "none"}}, 2)
+"""
+
+    def ends(self, body, code=1, seconds=60):
         """The driver with this for its command, which is ended by the signal: what it printed."""
         done = subprocess.run([sys.executable, "-B", "-c", self.PROGRAM.format(body=body), str(SCRIPT.parent)],
-                              capture_output=True, text=True, timeout=60)
+                              capture_output=True, text=True, timeout=seconds)
         self.assertEqual((done.returncode, done.stderr), (code, ""), done.stdout)
         return [json.loads(line) for line in done.stdout.splitlines()]
 
@@ -2102,6 +2117,65 @@ sys.exit(job.main(["probe", "--config", "-"]))
         end()
     except job.Terminated:
         {again}""", exits), [{"event": event, "code": code}])
+
+    def test_the_wait_for_a_command_ends_also_when_the_pod_ends_inside_it(self):
+        """The signal comes once, right after Python has taken its lock for the command: in the wait for the command's end, and in the
+        question whether it still runs, which a stop for heat asks."""
+        short = "('exec >&-; sleep 0.3')"  # it closes its output first, so there is something to wait for
+        for place, call in (("_wait", "cli" + short), ("_wait", "kubectl" + short), ("_wait", "proof" + short),
+                            ("_internal_poll", "cli('exec sleep 30', job.Cli.cut)")):
+            with self.subTest(place=place, call=call):
+                self.assertEqual(self.ends(self.COMMANDS + f"""
+    class Lock:
+        def __init__(self):
+            self.lock = threading.Lock()
+        def acquire(self, *how):
+            taken = self.lock.acquire(*how)
+            if taken and places and sys._getframe(1).f_code.co_name == places[0]:
+                places.pop()
+                end()
+            return taken
+        def release(self):
+            self.lock.release()
+        def __enter__(self):
+            self.lock.acquire()
+        def __exit__(self, *_):
+            self.lock.release()
+    places, subprocess.threading = ["{place}"], types.SimpleNamespace(Lock=Lock)
+    {call}
+    job.emit("ran", signal_sent=not places)""", seconds=20), [{"event": "failed", "code": "terminated"}])
+
+    def test_a_command_that_is_just_being_made_when_the_pod_ends_is_ended_too(self):
+        for call in ("cli('exec sleep 30')", "kubectl('exec sleep 30')", "proof('exec sleep 30')"):
+            with self.subTest(call):
+                self.assertEqual(self.ends(self.COMMANDS + f"""
+    class Made(subprocess.Popen):
+        def __init__(self, *args, **settings):
+            super().__init__(*args, **settings)
+            made.append(self)
+            end()
+    made, subprocess.Popen = [], Made
+    try:
+        {call}
+    finally:
+        job.emit("command", exit=made[0].returncode)""", seconds=20),
+                                 [{"event": "command", "exit": -9}, {"event": "failed", "code": "terminated"}])
+
+    def test_a_command_that_runs_on_does_not_hold_the_end_of_the_pod_up(self):
+        for call in ("cli('exec sleep 30')", "kubectl('exec sleep 30')", "proof('exec sleep 30')"):
+            with self.subTest(call):
+                self.assertEqual(self.ends(self.COMMANDS + f"""
+    threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGTERM)).start()
+    {call}""", seconds=15), [{"event": "failed", "code": "terminated"}])
+
+    def test_a_command_gets_its_whole_input_also_when_it_reads_late_and_has_its_time_and_no_more(self):
+        with mock.patch.object(job.shutil, "which", return_value="/bin/sh"):
+            self.assertEqual(job.kubectl(["-c", "sleep 1.3; wc -c"], stdin=b"x" * 2 ** 20), (0, b"1048576\n"))
+            began = time.monotonic()
+            with self.assertRaises(job.Failure) as raised:
+                job.kubectl(["-c", "exec sleep 30"], timeout=1)
+        self.assertEqual(raised.exception.code, "kubectl_failed")
+        self.assertLess(time.monotonic() - began, 15)
 
 
 class OuterProof(JobCase):

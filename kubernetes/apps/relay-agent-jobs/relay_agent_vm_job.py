@@ -544,7 +544,80 @@ def write_guest(pve, vmid, path, payload):
                 {"file": path, "content": base64.b64encode(payload).decode("ascii"), "encode": 0})
 
 
-# --- kubectl -------------------------------------------------------------------------------------------------
+# --- commands, and the end of the pod ------------------------------------------------------------------------
+
+
+def end_of_pod():
+    """Raises it, but not where it is handled already: what ends the VM and gives the lease back is at work there, and is not disturbed."""
+    handled = sys.exc_info()[1]
+    while handled is not None:
+        if isinstance(handled, Terminated):
+            return
+        handled = handled.__context__
+    raise Terminated
+
+
+class Undisturbed:
+    """A block in which the end of the pod is only noted; it is raised behind the block. Python's own code for commands cannot be left at
+    every place: right after it has taken its lock for a command, nobody would give that lock back, and the next wait for the command
+    would have no end. And a command that is left while it is being made goes on, and nobody knows it."""
+
+    def __init__(self):
+        self.depth, self.due = 0, False
+
+    def __enter__(self):
+        self.depth += 1
+
+    def __exit__(self, *_):
+        self.depth -= 1
+        if self.due and not self.depth:
+            end_of_pod()
+
+    def pause(self, act):
+        """A place inside the block at which the end of the pod is raised, also while `act` runs."""
+        depth, self.depth = self.depth, 0
+        try:
+            if self.due:
+                end_of_pod()
+            act()
+        finally:
+            self.depth = depth
+
+
+UNDISTURBED = Undisturbed()
+
+
+class Command:
+    """What runs a command, one at a time. No command outlives the call that made it."""
+
+    def __init__(self):
+        self.child, self.cut_at = None, None  # the command that runs, and when one was last cut short
+
+    def cut(self):
+        """Ends the command that runs, so that it asks for nothing more. What it asked for already goes on."""
+        with UNDISTURBED:
+            if self.child is not None and self.child.poll() is None:
+                self.child.kill()
+                self.cut_at = time.monotonic()
+
+    def finish(self, argv, seconds, look=None, poll=1.0, stdin=subprocess.DEVNULL, env=None):
+        """(exit code, output) of a command that may take so long. Every `poll` seconds `look` is asked, and the end of the pod is raised.
+        `stdin` is a file and no pipe: in Python 3.11 a wait that is begun again does not go on with what it had to write."""
+        end = time.monotonic() + seconds
+        with UNDISTURBED, subprocess.Popen(argv, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                           env=env) as self.child:
+            try:
+                while True:
+                    try:
+                        stdout, _ = self.child.communicate(timeout=poll)
+                        return self.child.returncode, stdout
+                    except subprocess.TimeoutExpired:
+                        if time.monotonic() > end:
+                            raise
+                    UNDISTURBED.pause(look or (lambda: None))
+            except BaseException:
+                self.cut()
+                raise
 
 
 def kubectl(args, stdin=None, timeout=120):
@@ -552,10 +625,12 @@ def kubectl(args, stdin=None, timeout=120):
     if binary is None:
         raise Refusal("kubectl_missing")
     try:
-        done = subprocess.run([binary, *args], input=stdin, capture_output=True, timeout=timeout, check=False)
+        with open(os.memfd_create("stdin"), "w+b") as given:  # in memory: most of the Jobs can write no file
+            given.write(stdin or b"")
+            given.seek(0)
+            return Command().finish([binary, *args], timeout, stdin=given)
     except (OSError, subprocess.SubprocessError):
         raise Failure("kubectl_failed", verb=args[0] if args else "") from None
-    return done.returncode, done.stdout
 
 
 # A Proxmox API token wherever it appears in a text: `user@realm!id=<secret>`, with or without the
@@ -2212,22 +2287,16 @@ PROOF_SECONDS = 300  # some forty requests, one after the other
 PROBE_EXITS = (0, 1, 2, 3, "failed")  # the probe's own exit codes, and the guest's word when it did not run it
 
 
-class Cli:
+class Cli(Command):
     """The relay operator CLI (scripts/vm-provider-cli.ts), run as a child. Its token is a file path."""
 
     def __init__(self, argv, config_file, token_file):
+        super().__init__()
         if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a for a in argv):
             raise Refusal("config_invalid", path="gate.cli_argv")
         assert_memory_backed(token_file)
         self.argv, self.config_file, self.token_file = argv, config_file, token_file
         self.look, self.poll = None, 1.0  # HeatWatch.look while a VM of the CLI may run
-        self.child, self.cut_at = None, None  # the command that runs, and when one was last cut short
-
-    def cut(self):
-        """Ends the command that runs, so that it asks for nothing more. What it asked for already goes on."""
-        if self.child is not None and self.child.poll() is None:
-            self.child.kill()
-            self.cut_at = time.monotonic()
 
     def require(self, commands):
         """Refuses, before anything is made, an image whose CLI has not every command this gate needs."""
@@ -2246,28 +2315,11 @@ class Cli:
         return self._run([*verb.split(), *args, "--config", self.config_file, "--token-file", self.token_file])
 
     def _run(self, words):
-        end, verb = time.monotonic() + CLI_SECONDS, words[0]
+        events, verb = [], words[0]
         try:
-            child = subprocess.Popen([*self.argv, *words], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                     stderr=subprocess.DEVNULL)
-        except OSError:
+            code, stdout = self.finish([*self.argv, *words], CLI_SECONDS, self.look, self.poll)
+        except (OSError, subprocess.SubprocessError):
             raise Failure("cli_failed", verb=verb) from None
-        self.child = child
-        with child:
-            try:
-                while True:
-                    try:
-                        stdout, _ = child.communicate(timeout=self.poll)
-                        break
-                    except subprocess.TimeoutExpired:
-                        if time.monotonic() > end:
-                            raise Failure("cli_failed", verb=verb) from None
-                    if self.look is not None:
-                        self.look()
-            except BaseException:
-                self.cut()
-                raise
-        events = []
         for line in stdout.decode("utf-8", "replace").splitlines():
             try:
                 event = json.loads(line)
@@ -2285,7 +2337,7 @@ class Cli:
                                or isinstance(event.get(k), str) and CLI_WORD.match(event[k])})
                 events[-1].setdefault("event", "")
                 events[-1]["line"] = event
-        return child.returncode, events
+        return code, events
 
 
 class Gate:
@@ -2748,10 +2800,10 @@ def forbidden_proof(section, site, config, vmid):
         "TEMPLATE_VMID": str(site["build_vmid"]),
     }
     try:
-        done = subprocess.run(argv, env=env, capture_output=True, timeout=PROOF_SECONDS, check=False)
+        code, stdout = Command().finish(argv, PROOF_SECONDS, env=env)
     except (OSError, subprocess.SubprocessError):
         return 127, ""
-    return done.returncode, done.stdout.decode("utf-8", "replace")[:MAX_STORED_BYTES // 4]
+    return code, stdout.decode("utf-8", "replace")[:MAX_STORED_BYTES // 4]
 
 def gate_cli_config(config, site, image):
     """The CLI's configuration: what scripts/relay_agent_site.py wrote, with the template the image build published and
@@ -3142,12 +3194,9 @@ def terminated(_signal, _frame):
     is raised while an object is taken away (a connection that nobody closed), a signal's too, and before 3.13 it does not
     always say so. The end of the pod must not get lost: it is raised again every moment until something handles it."""
     signal.setitimer(signal.ITIMER_REAL, 0.05)
-    handled = sys.exc_info()[1]
-    while handled is not None:
-        if isinstance(handled, Terminated):
-            return  # what ends the VM and gives the lease back is at work, and is not disturbed
-        handled = handled.__context__
-    raise Terminated
+    UNDISTURBED.due = True
+    if not UNDISTURBED.depth:
+        end_of_pod()
 
 
 def swallowed(lost):
