@@ -77,7 +77,7 @@ def keys_rs(entries=None) -> str:
 
 
 def asset_doc(release=None, digests=None, **over) -> dict:
-    release, digests = release or TAG, digests or DIGESTS
+    release, digests = release or TAG, DIGESTS if digests is None else digests
     doc = {"version": release, "sourceCommit": SHA, "runId": RUN,
            "image": "registry.chifor.me/relay/control-plane@sha256:" + "a" * 64,
            "tag": f"registry.chifor.me/relay/control-plane:{release}-{RUN}",
@@ -97,7 +97,7 @@ def job_log(lines) -> bytes:
 
 class FakeForge(ris.Forge):
     def __init__(self, tag=TAG, digests=None):  # no network, no identity check
-        digests = digests or DIGESTS
+        digests = DIGESTS if digests is None else digests
         line = tag.rsplit(".", 1)[0]
         self.tag, self.digests = tag, digests
         self.api_map = {
@@ -753,7 +753,7 @@ class LinePlanTest(unittest.TestCase):
 
     def plan(self, digests=None, logged=None, registry=registry_ok):
         forge = FakeForge(self.TAG_, self.DIGESTS_)
-        forge.set_asset(asset_doc(self.TAG_, digests or self.DIGESTS_))
+        forge.set_asset(asset_doc(self.TAG_, self.DIGESTS_ if digests is None else digests))
         if logged is not None:
             forge.get_map[f"{ris.API}/repos/{ris.RELAY}/actions/jobs/9002/logs"] = job_log(logged)
         return ris.build_plan(forge, self.TAG_, {k: ris.normalise_pem(v) for k, v in PINNED.items()}, registry_check=registry)
@@ -836,8 +836,8 @@ class PlanV031Test(LinePlanTest):
         without = [{k: v for k, v in DIGESTS31.items() if k != repo} for repo in (AGENT, INSTALLER, GUEST)]
         more = {**DIGESTS31, "relay/vm-provider-cli": "sha256:" + "8" * 64}
         swapped = {k: DIGESTS31[k] for k in (*DIGESTS18, INSTALLER, AGENT, GUEST)}
-        # DIGESTS30: the five that a v0.31 release cut from a tree with v0.30's list would name.
-        for digests in (*without, DIGESTS30, DIGESTS18, more, swapped, dict(reversed(DIGESTS31.items()))):
+        # DIGESTS30: the five that a v0.31 release cut from a tree with v0.30's list would name. {}: a release that names none.
+        for digests in ({}, *without, DIGESTS30, DIGESTS18, more, swapped, dict(reversed(DIGESTS31.items()))):
             self.refused("in that order", digests=digests)
 
     def test_each_of_the_three_needs_its_own_line_in_the_run_and_its_digest_in_the_registry(self):

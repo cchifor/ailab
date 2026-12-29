@@ -105,22 +105,22 @@ another one. **A v0.30 release that names the seven cannot be signed, and neithe
 five** (cut from a tree whose list has not got the two of the VM agent yet). A new release takes hours: read the list at
 the release commit before the tag.
 
-**Before the first v0.30 release is signed, the operator deploys the wider scope of `relay-signer`.** The registry's
-list is the union of all lines, so one play serves v0.30 and v0.31:
+**Before the first v0.31 release is signed, the operator deploys the wider scope of `relay-signer`**, once: the two
+repositories that this line adds. The registry's list is the union of all lines, so the play takes nothing from v0.30.
 
 ```sh
 just registry --check                                          # what it would change; `mode` says reload or restart
+just registry                                                  # when `mode` is reload
 just registry -e registry_zot_config_allow_restart=true        # after the notice, when `mode` is restart
 ```
 
-Alone this is an access-control change, which zot reloads in place (then plain `just registry` is enough). The first
-play since #2688 (2026-12-26) also carries new `sync` entries, which restart zot: about 43 s without pulls and pushes,
-so it needs the operator's notice (`registry-cache.md`, "Reload or restart"; `workbricks-cell.md`, step 3).
+Alone this is an access-control change, which zot reloads in place. Something else of the registry's role that was
+merged since the last play goes with it, and may need a restart: the check says so (`registry-cache.md`, "Reload or
+restart").
 
-v0.30 needs `relay/vm-guest` in the running registry's list, and v0.31 needs `relay/vm-agent` and
-`relay/vm-agent-install` as well. If the play is forgotten, every image whose repository the running registry does not
-grant yet ends with `sign-failed`, the others are signed, and the run ends with `ok: false` and a non-zero exit. Nothing
-has to be undone: run the play, then the same `sign` command again, which skips what is signed and signs the rest.
+If the play is forgotten, every image whose repository the running registry does not grant yet ends with `sign-failed`,
+the others are signed, and the run ends with `ok: false` and a non-zero exit. Nothing has to be undone: run the play,
+then the same `sign` command again, which skips what is signed and signs the rest.
 
 The control-plane (hub) image is never signed. A tag whose line is not in the table is **refused** before any
 credential or network call. Lines are never inherited, so each new minor line is a reviewed decision. To add one,
@@ -272,5 +272,6 @@ but cannot forge a signature. Retention keeps every `relay/**` tag, signatures i
 - 2026-12-04: per-line image sets; v0.18 adds `relay/worker-runtime-pi`, last. The planner, the driver and
   `relay-signer`'s scope changed together; unlisted lines are refused.
 - 2026-12-26: v0.30 adds `relay/vm-guest`, last (#2710): five. The same day v0.31 gets its entry, with
-  `relay/vm-agent` and `relay/vm-agent-install` before the guest artifact: seven. Nothing of either line is released or
-  signed yet, and the registry has not been played with the wider `relay-signer` list.
+  `relay/vm-agent` and `relay/vm-agent-install` before the guest artifact: seven. The registry was
+  played with v0.30's list, and v0.30.0 is released, signed and pinned (its five digests, on #2124). Nothing of v0.31 is
+  released yet, and the registry has not been played with its two repositories.
