@@ -98,3 +98,11 @@ template {
   perms                = "0640"
   error_on_missing_key = true
 }
+
+// this VM's LLM-router key (/usr/local/bin/codex-router-key reads it for codex's llm-router provider)
+template {
+  source               = "/etc/openbao-agent/admin-llm-router-key.ctmpl"
+  destination          = "/var/lib/ailab-admin/llm-router-key"
+  perms                = "0640"
+  error_on_missing_key = true
+}

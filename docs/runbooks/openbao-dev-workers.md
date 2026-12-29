@@ -1004,7 +1004,7 @@ nothing under `af/estate/`. Like every AppRole on this page it has no CIDR bindi
 SNAT address, not the VM's ("The IP column is documentation, not a control", above), so the secret-id is a
 live credential from anywhere on the LAN that reaches :30820.
 
-The document holds exactly the seven fields the VM renders, and nothing else. A grant is per path, so any
+The document holds exactly the eight fields the VM renders, and nothing else. A grant is per path, so any
 other field written into it reaches the VM too:
 
 | Field of `af/operator-hosts/dev-operator` | Written from (on the workstation) | Rendered to (in `/var/lib/ailab-admin`, 0640 `root:c4`) |
@@ -1016,12 +1016,28 @@ other field written into it reaches the VM too:
 | `pve_ssh_private_key` | `~/.ssh/id_ed25519`, the file `pve_ssh_key_path` names in the workstation's `terraform.tfvars` (the key the bpg provider and `node-ssh.py` use for root on the Proxmox hosts) | `pve-ssh-key` (`~/.ssh/id_ed25519` links to it when the VM has no key of its own) |
 | `pve_api_token` | a COPY of `af/estate/proxmox` field `api_token` (the value of `pve_api_token` in the workstation's `terraform.tfvars`) | `pve-credentials.auto.tfvars` (`pve_api_token`, `pve_ssh_key_path`) |
 | `cloudflare_api_token` | a COPY of `af/estate/cloudflare` field `api_token` (the workstation's `.env` `CLOUDFLARE_API_TOKEN`) | `cloudflare-api-token` |
+| `llm_router_codex_key` | the VM's own LLM-router key, made for it with `POST /admin/v1/keys` (step 2b; the dev workers' field name) | `llm-router-key` (`/usr/local/bin/codex-router-key` prints it for codex's `llm-router` provider) |
 
 The two tokens are copies, not grants: `af/estate/proxmox` also holds `root_password`, and a grant on it
 would hand that over too. So the policy grants only what is rendered, and **rotating the Proxmox API token
 or the Cloudflare token now also means updating this copy** (the estate runbook's table lists it as one of
 their homes; "Rotation" below). `af/operator-hosts/dev-operator` is written by hand and is no seed: a vault
-wipe loses it (the estate Job restores only `af/estate/*`), so it is written again by step 3.
+wipe loses it (the estate Job restores only `af/estate/*`), so it is written again by step 3. The router key
+has no other copy (the router shows a key's value once): after a wipe, step 2b makes a new one and the old one
+is revoked.
+
+**The router key (owner, 2026-12-29: "op1 like the dev workers must use the llm router key for models access,
+not direct logins").** `key_ba5dcb3ab9e6`, prefix `lrk_Gc9y`, name `dev-operator codex per-key (ailab operator VM,
+192.168.0.13)`, routes `pool-codex`, `qwen-27b`, `pool-claude`, default route `pool-codex`, expires 2027-12-29.
+These are dev-worker-6's routes (`key_ce5256c63024`: `dw-6`, `qwen-27b`, `pool-claude`, default `dw-6`) with
+dev-worker-6's own pointer replaced by its target, `pool-codex`: sharing `dw-6` would move or break this VM
+whenever dev-worker-6's pointer is repointed or retired, and a pointer of its own is a router configuration change.
+`PATCH /admin/v1/keys/key_ba5dcb3ab9e6` with `routes` and `defaultRoute` moves it to one later, in place. It was
+made on 2026-12-29 at 17:55Z from the VM itself, by one script that read the router's administrator token and the
+breakglass token with the VM's kubeconfig, created and revealed the key, and wrote the value with
+`bao kv patch -mount=af operator-hosts/dev-operator llm_router_codex_key=-` from its stdin (no newline): the value
+was in no file, no argv and no output, and the read-back compared it in memory (equal, the other seven fields
+unchanged, document version 2).
 
 **Where the files land.** The agent renders into ONE fixed directory outside every home,
 `/var/lib/ailab-admin`. `templates/openbao-agent.hcl.j2` names each destination literally, so no host
@@ -1074,7 +1090,11 @@ printed.
 2. Mint a new `workstation-bot` token for the VM, with the same four scopes as `ws-20261007`
    (`write:repository`, `write:issue`, `read:organization`, `read:user`), into the 0600 file
    `"$MINT/gitea-pat"`. A token of its own can be revoked without touching the workstation's.
-3. Write the operator's document, the seven fields of the table and no other (`@file` reads the file and
+   Make the VM's LLM-router key the way the dev workers' keys are made (dev-workers.md, "Rotate a worker's key",
+   step 1): `POST /admin/v1/keys` with the name, routes and default route recorded above and `expiresInDays: 365`,
+   then one `POST /admin/v1/keys/reveal/<revealId>`, the value going into the 0600 file `"$MINT/llm-router-key"`
+   (no newline) and nowhere else. A key it replaces is revoked once the VM renders the new one.
+3. Write the operator's document, the eight fields of the table and no other (`@file` reads the file and
    keeps the value off argv). The two tokens are copied from their estate paths through 0600 files:
 
    ```bash
@@ -1088,12 +1108,13 @@ printed.
      bao kv put -mount=af operator-hosts/dev-operator gitea_pat=@"$MINT/gitea-pat" \
        kubeconfig=@"$O/kubeconfig" talosconfig=@"$O/talosconfig" sops_age_key=@"$O/age.agekey" \
        pve_ssh_private_key=@"$HOME/.ssh/id_ed25519" \
-       pve_api_token=@"$MINT/pve-api-token" cloudflare_api_token=@"$MINT/cloudflare-api-token"
+       pve_api_token=@"$MINT/pve-api-token" cloudflare_api_token=@"$MINT/cloudflare-api-token" \
+       llm_router_codex_key=@"$MINT/llm-router-key"
    )
-   rm -f "$MINT/gitea-pat" "$MINT/pve-api-token" "$MINT/cloudflare-api-token"
+   rm -f "$MINT/gitea-pat" "$MINT/pve-api-token" "$MINT/cloudflare-api-token" "$MINT/llm-router-key"
    ```
 
-4. With the breakglass token exported as in step 3, check the document's field names (this prints names only; the list must be exactly the table's seven):
+4. With the breakglass token exported as in step 3, check the document's field names (this prints names only; the list must be exactly the table's eight):
    `bao kv get -format=json -mount=af operator-hosts/dev-operator | python3 -c 'import json,sys; print(sorted(json.load(sys.stdin)["data"]["data"]))'`.
    The copies match their estate values when
    `cmp -s <(bao kv get -mount=af -field=api_token estate/proxmox) <(bao kv get -mount=af -field=pve_api_token operator-hosts/dev-operator) && echo same`
@@ -1114,7 +1135,7 @@ printed.
    and field, before it changes the agent.
 
 **Check on the VM:** `sudo systemctl is-active openbao-agent`,
-`ls -ld /var/lib/ailab-admin` (`drwxr-s--- root c4`), `ls -l /var/lib/ailab-admin` (seven files, all `-rw-r----- root c4`), `ls -l ~/.git-credentials` (a link into it),
+`ls -ld /var/lib/ailab-admin` (`drwxr-s--- root c4`), `ls -l /var/lib/ailab-admin` (eight files, all `-rw-r----- root c4`), `ls -l ~/.git-credentials` (a link into it),
 `kubectl get nodes`, `talosctl -n 192.168.0.41 version --short`, `bash scripts/gitea-api.sh GET /user | jq -r .login`
 (`workstation-bot`) and `sops -d ansible/secrets/dev-worker.sops.yaml >/dev/null && echo decrypts`.
 
@@ -1132,6 +1153,12 @@ rm -f "$MINT/pve-api-token"
 ```
 
 The `cmp -s` check of step 4 shows a copy that was missed.
+
+**The router key:** to change what it reaches, `PATCH /admin/v1/keys/key_ba5dcb3ab9e6` (routes and default route, in
+place: nothing changes here). Only a leaked value needs a new key: make it as in step 2 into `"$MINT/llm-router-key"`,
+`bao kv patch -mount=af operator-hosts/dev-operator llm_router_codex_key=@"$MINT/llm-router-key"`, remove the file,
+check that `codex exec` on the VM still answers, and only then `DELETE /admin/v1/keys/<old id>` (revoking first would
+answer 401 until the VM renders the new value).
 
 ## Failure modes
 

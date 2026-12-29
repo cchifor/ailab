@@ -3,8 +3,9 @@
 # AppRole (dev-operator, devworker-provision-job.yaml), keeps a periodic token alive and renders the files
 # listed in dev_operator_admin_renders, all from the one document the policy grants
 # (af/operator-hosts/<host>): workstation-bot's Gitea login, the kubeconfig, the talosconfig, the SOPS age key,
-# the Proxmox SSH key, the Proxmox API token as a tfvars file and the Cloudflare token. Nothing is copied by
-# hand onto the VM, and a change of the document reaches the files without a playbook run. They land in the
+# the Proxmox SSH key, the Proxmox API token as a tfvars file, the Cloudflare token and the VM's LLM-router key
+# (owner, 2026-12-29). Nothing is copied by hand onto the VM, and a change of the document reaches the files
+# without a playbook run. They land in the
 # fixed directory /var/lib/ailab-admin, root:<admin user> 2750, as 0640 root:<admin user> files: the admin user
 # reads them and cannot change, move or replace them, and nothing is rendered into a home directory
 # (tasks/admin_paths.yml; the home gets links, tasks/admin_links.yml).

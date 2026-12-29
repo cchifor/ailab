@@ -108,8 +108,10 @@
   ansible.builtin.import_role: { name: dev_worker, tasks_from: claude_code.yml }
   tags: [claude_code]
 
-# group_vars/operators.yml turns the router provider off: this VM uses its own `codex login`.
-- name: Codex (dev_worker; version floor, model pin)
+# Through the LLM router with this VM's own key, as on the dev workers (owner, 2026-12-29). group_vars/operators.yml
+# turns the router provider on and points its helper at the key file tasks/openbao.yml renders (last in this play:
+# until then the helper says the file is missing, and codex has no bearer).
+- name: Codex (dev_worker; version floor, model pin, router provider)
   ansible.builtin.import_role: { name: dev_worker, tasks_from: codex.yml }
   tags: [codex]
 
