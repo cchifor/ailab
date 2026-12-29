@@ -823,55 +823,59 @@ class Binding(Base):
 class GuestRecords(Base):
     """local_dns.guest_records: plain A records at a guest's own address (not the VIP), owned like the rest."""
 
-    def guests(self, **records):
+    def guests(self, records):
         self.g["local_dns"]["guest_records"] = dict(records)
 
     def test_create_apply_then_unchanged(self):
-        self.guests(dw1="192.168.0.8", op1="192.168.0.13")
+        self.guests({"dw1.lan": "192.168.0.8", "op1.lan": "192.168.0.13"})
         plan = self.plan()
         self.assertEqual(plan["errors"], [])
         # no lan_dns host, so no VIP record: only the two A records, at the guests' own addresses
-        self.assertEqual(self.ops(plan), [("create", "dns", "dw1"), ("create", "dns", "op1")])
-        self.assertEqual(plan["ops"][0]["fields"], {"key": "dw1", "value": "192.168.0.8", "record_type": "A",
+        self.assertEqual(self.ops(plan), [("create", "dns", "dw1.lan"), ("create", "dns", "op1.lan")])
+        self.assertEqual(plan["ops"][0]["fields"], {"key": "dw1.lan", "value": "192.168.0.8", "record_type": "A",
                                                     "enabled": True, "ttl": 60})
         self.apply(plan)
-        self.assertEqual(set(self.state["static_dns"]), {"dw1", "op1"})
+        self.assertEqual(set(self.state["static_dns"]), {"dw1.lan", "op1.lan"})
         self.assertEqual(self.state["intents"], [])
         rec = {r["key"]: r for r in self.api.inv["static_dns"]}
-        self.assertEqual((rec["op1"]["record_type"], rec["op1"]["value"], rec["op1"]["ttl"]), ("A", "192.168.0.13", 60))
+        self.assertEqual((rec["op1.lan"]["record_type"], rec["op1.lan"]["value"], rec["op1.lan"]["ttl"]),
+                         ("A", "192.168.0.13", 60))
         # unchanged: nothing to do; the hand-made dev-worker-1.lan at the same address is another record, untouched
         self.assertEqual(self.plan()["ops"], [])
         self.assertEqual((rec["dev-worker-1.lan"]["_id"], rec["dev-worker-1.lan"]["value"]), ("dns-lan-1", "192.168.0.8"))
+        # a bare name is planned the same way (the form the validator also accepts)
+        self.guests({"dw1.lan": "192.168.0.8", "op1.lan": "192.168.0.13", "dw2": "192.168.0.9"})
+        self.assertEqual(self.ops(self.plan()), [("create", "dns", "dw2")])
 
     def test_beside_lan_dns_hosts_and_never_the_public_name(self):
-        # the registry's dw1 is the public dw1.chifor.me (lan_dns false): the bare dw1 is another name, and nothing
-        # is planned for the public one; the guest A record runs with the VIP's A record, before the CNAMEs
-        self.assertIn("dw1", self.reg["hosts"])
-        self.guests(dw1="192.168.0.8")
+        # the registry's dw1 is the public dw1.chifor.me (lan_dns false): dw1.lan is another name, and nothing is
+        # planned for the public one; the guest A record runs with the VIP's A record, before the CNAMEs
+        self.assertEqual(render.fqdn(self.reg, "dw1"), "dw1.chifor.me")
+        self.guests({"dw1.lan": "192.168.0.8"})
         self.lan_dns("router")
         self.assertEqual(gateway.desired_dns(self.reg, self.g), {
             "edge-vip.lan": ("A", "192.168.0.51"), "router.chifor.me": ("CNAME", "edge-vip.lan"),
-            "dw1": ("A", "192.168.0.8")})
+            "dw1.lan": ("A", "192.168.0.8")})
         plan = self.plan()
-        self.assertEqual(self.ops(plan), [("create", "dns", "dw1"), ("create", "dns", "edge-vip.lan"),
+        self.assertEqual(self.ops(plan), [("create", "dns", "dw1.lan"), ("create", "dns", "edge-vip.lan"),
                                           ("create", "dns", "router.chifor.me")])
-        self.assertFalse([o for o in plan["ops"] if o["key"] == render.fqdn(self.reg, "dw1")])
+        self.assertFalse([o for o in plan["ops"] if o["key"] == "dw1.chifor.me"])
 
     def test_an_address_change_updates_the_record_in_place(self):
-        self.guests(dw1="192.168.0.8")
+        self.guests({"dw1.lan": "192.168.0.8"})
         self.apply(self.plan())
-        oid = self.state["static_dns"]["dw1"]
-        self.guests(dw1="192.168.3.8")  # the VLAN move
+        oid = self.state["static_dns"]["dw1.lan"]
+        self.guests({"dw1.lan": "192.168.3.8"})  # the VLAN move
         plan = self.plan()
         self.assertEqual(plan["errors"], [])
-        self.assertEqual(self.ops(plan), [("update", "dns", "dw1")])
+        self.assertEqual(self.ops(plan), [("update", "dns", "dw1.lan")])
         self.assertEqual((plan["ops"][0]["id"], plan["ops"][0]["fields"]["value"]), (oid, "192.168.3.8"))
         self.apply(plan)
-        self.assertEqual([(r["_id"], r["value"]) for r in self.api.inv["static_dns"] if r["key"] == "dw1"],
+        self.assertEqual([(r["_id"], r["value"]) for r in self.api.inv["static_dns"] if r["key"] == "dw1.lan"],
                          [(oid, "192.168.3.8")])
         self.assertEqual(self.plan()["ops"], [])
         # a record edited in the UI after the plan stops the next update before any write
-        self.guests(dw1="192.168.3.9")
+        self.guests({"dw1.lan": "192.168.3.9"})
         plan = self.plan()
         for r in self.api.inv["static_dns"]:
             if r["_id"] == oid:
@@ -882,28 +886,37 @@ class GuestRecords(Base):
         self.assertEqual(self.api.calls, calls)
 
     def test_an_unowned_record_with_the_name_aborts_then_adopt(self):
-        # any case: the controller's DW1 is the name dw1
-        self.api.inv["static_dns"].append({"_id": "dns-hand", "key": "DW1", "value": "192.168.0.8",
+        # any case: the controller's DW1.LAN is the name dw1.lan
+        self.api.inv["static_dns"].append({"_id": "dns-hand", "key": "DW1.LAN", "value": "192.168.0.8",
                                            "record_type": "A", "enabled": True, "ttl": 0})
-        self.guests(dw1="192.168.0.8")
+        self.guests({"dw1.lan": "192.168.0.8"})
         plan = self.plan()
-        self.assertIn("DNS record dw1 exists and is not ours: inspect it, then --adopt dw1", plan["errors"])
+        self.assertIn("DNS record dw1.lan exists and is not ours: inspect it, then --adopt dw1.lan", plan["errors"])
         self.assertEqual(plan["ops"], [])
-        plan = self.plan(adopt=["dw1"])
+        plan = self.plan(adopt=["dw1.lan"])
         self.assertEqual(plan["errors"], [])
-        self.assertEqual(self.ops(plan), [("adopt", "dns", "dw1"), ("update", "dns", "dw1")])
+        self.assertEqual(self.ops(plan), [("adopt", "dns", "dw1.lan"), ("update", "dns", "dw1.lan")])
         self.apply(plan)
-        self.assertEqual(self.state["static_dns"]["dw1"], "dns-hand")
+        self.assertEqual(self.state["static_dns"]["dw1.lan"], "dns-hand")
         self.assertEqual(self.plan()["ops"], [])
 
-    def test_an_unowned_record_appearing_after_the_plan_stops_the_create(self):
-        self.guests(op1="192.168.0.13")
+    def test_a_hand_made_lan_record_is_a_collision_too(self):
+        # the controller's own *.lan records (dev-worker-1.lan, made by hand) are not ours: a guest record of that
+        # name aborts the plan, and the hand-made record is left as it is
+        self.guests({"dev-worker-1.lan": "192.168.3.8"})
         plan = self.plan()
-        self.api.inv["static_dns"].append({"_id": "dns-late", "key": "op1", "value": "10.0.0.1",
+        self.assertIn("DNS record dev-worker-1.lan exists and is not ours: inspect it, then --adopt dev-worker-1.lan",
+                      plan["errors"])
+        self.assertEqual(plan["ops"], [])
+
+    def test_an_unowned_record_appearing_after_the_plan_stops_the_create(self):
+        self.guests({"op1.lan": "192.168.0.13"})
+        plan = self.plan()
+        self.api.inv["static_dns"].append({"_id": "dns-late", "key": "op1.lan", "value": "10.0.0.1",
                                            "record_type": "A", "enabled": True, "ttl": 0})
         with self.assertRaises(gateway.GatewayError):
             self.apply(plan)
-        self.assertNotIn(("create_dns", "op1"), self.api.calls)
+        self.assertNotIn(("create_dns", "op1.lan"), self.api.calls)
 
     def test_a_name_a_lan_dns_host_has_is_refused(self):
         # a lan_dns host under a registry zone "lan" (dw1.lan), and one at the apex of a one-label zone (op1)
@@ -913,13 +926,13 @@ class GuestRecords(Base):
         self.reg["hosts"]["x-lan"] = dict(router, zone="lan", name="dw1", lan_dns=True)
         self.reg["hosts"]["x-apex"] = dict(router, zone="op1", name="@", lan_dns=True)
         for name in ("dw1.lan", "op1"):
-            self.guests(**{name: "192.168.0.8"})
+            self.guests({name: "192.168.0.8"})
             with self.assertRaises(gateway.GatewayError) as cm:
                 self.plan()
             self.assertIn(name, str(cm.exception))
         self.assertEqual(self.api.calls, [])
         # nor may a guest record point at the VIP: a name the proxy serves is a lan_dns host
-        self.guests(dw2=self.reg["vip"])
+        self.guests({"dw2.lan": self.reg["vip"]})
         with self.assertRaises(gateway.GatewayError):
             self.plan()
 
