@@ -6,8 +6,9 @@
     python3 scripts/edge/gateway.py apply --plan-hash HASH [same options as the plan]
     python3 scripts/edge/gateway.py fingerprint      # the controller certificate's SHA-256
 
-Desired state: kubernetes/edge/gateway.yaml (the gateway contract) and kubernetes/edge/hostnames.yaml
-(the hosts with lan_dns: true, the VIP). Owned objects: kubernetes/edge/gateway-state.yaml.
+Desired state: kubernetes/edge/gateway.yaml (the gateway contract, and its guest records: plain A records at
+a guest's own address, local_dns.guest_records) and kubernetes/edge/hostnames.yaml (the hosts with lan_dns: true,
+the VIP). Owned objects: kubernetes/edge/gateway-state.yaml.
 
 Guarantees (docs/standards/edge-ingress.md section 6, plans/2026-10-27-edge-ingress-plan.md section 3):
   - Ownership: only objects whose IDs are in the state file are changed, and only while they still carry
@@ -276,16 +277,48 @@ def api_key() -> str:
 # desired state, the state file, the plan
 
 
+LABEL = r"[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+# A guest record's name: one label (dw1), or one label under .lan (dw1.lan). Never a dotted public name, so a
+# guest record cannot shadow a registry name such as dw1.chifor.me.
+GUEST_NAME = re.compile(LABEL + r"(\.lan)?")
+
+
+def guest_record_errors(records, vip_name) -> list:
+    """What is wrong with local_dns.guest_records ({name: IPv4 address}); [] when nothing is."""
+    if not isinstance(records, dict):
+        return ["must be a mapping of name: IPv4 address"]
+    errors = []
+    for name, addr in records.items():
+        if not isinstance(name, str) or not GUEST_NAME.fullmatch(name):
+            errors.append(f"{name!r} is not one lowercase label, or one label under .lan")
+        elif name == vip_name:
+            errors.append(f"{name} is vip_name, the edge VIP's own record")
+        try:
+            ip = ipaddress.IPv4Address(addr) if isinstance(addr, str) else None
+        except ValueError:
+            ip = None
+        if ip is None or not ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_unspecified:
+            errors.append(f"{name}: {addr!r} is not a private IPv4 address")
+    return errors
+
+
 def load_gateway(path=GATEWAY) -> dict:
-    with open(path, encoding="utf-8") as f:
-        g = yaml.safe_load(f)
+    try:
+        g = render.load_yaml(path)  # a repeated key (two `dw1:` entries) is an error, never last-one-wins
+    except render.RegistryError as e:
+        raise GatewayError(f"{path}: {e}") from None
     need = {"version", "vendor", "controller", "lan", "port_forward", "local_dns", "ddns"}
     if not isinstance(g, dict) or set(g) != need or g["version"] != 1 or g["vendor"] != "unifi":
         raise GatewayError(f"{path}: expected exactly {sorted(need)} with version 1, vendor unifi")
     ld = g["local_dns"]
-    if not isinstance(ld, dict) or set(ld) != {"ttl", "vip_name"} \
-            or not re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?\.lan", str(ld["vip_name"])):
-        raise GatewayError(f"{path}: local_dns needs exactly ttl and vip_name, a single label under .lan")
+    if not isinstance(ld, dict) or set(ld) - {"guest_records"} != {"ttl", "vip_name"} \
+            or not re.fullmatch(LABEL + r"\.lan", str(ld["vip_name"])):
+        raise GatewayError(f"{path}: local_dns needs exactly ttl and vip_name, a single label under .lan "
+                           "(and may have guest_records)")
+    ld.setdefault("guest_records", {})
+    errors = guest_record_errors(ld["guest_records"], ld["vip_name"])
+    if errors:
+        raise GatewayError(f"{path}: local_dns.guest_records: {'; '.join(errors)}")
     return g
 
 
@@ -327,11 +360,25 @@ def desired_dns(reg, g) -> dict:
     one A record. A name served locally as an A record only still has its AAAA forwarded upstream, so a
     dual-stack client got Cloudflare's IPv6 (seen 2026-10-27); a CNAME to an A-only name under the
     resolver's own .lan domain answers AAAA with no data. Keys lowercase, as every comparison is. A wildcard host's
-    key is its wildcard name (*.c1.sandbox.chifor.me): one CNAME for every label in that place."""
+    key is its wildcard name (*.c1.sandbox.chifor.me): one CNAME for every label in that place.
+
+    Then the guest records (gateway.yaml local_dns.guest_records): per name one A record at the guest's own address,
+    not the VIP. A name that vip_name or a lan_dns host also has is refused (one name, one record), and so is an
+    address at the VIP (a name the proxy serves is a lan_dns host)."""
     vip_name = g["local_dns"]["vip_name"]
     hosts = {render.fqdn(reg, n).lower(): ("CNAME", vip_name)
              for n, h in sorted(reg["hosts"].items()) if h["lan_dns"]}
-    return {vip_name: ("A", reg["vip"]), **hosts} if hosts else {}
+    edge = {vip_name: ("A", reg["vip"]), **hosts} if hosts else {}
+    guests = {name: ("A", addr) for name, addr in sorted(g["local_dns"]["guest_records"].items())}
+    taken = sorted(n for n in guests if n in edge or n == vip_name)
+    if taken:
+        raise GatewayError(f"local_dns.guest_records: {taken} also named by vip_name or a lan_dns host; a name has "
+                           "one record")
+    at_vip = sorted(n for n, (_, addr) in guests.items() if addr == reg["vip"])
+    if at_vip:
+        raise GatewayError(f"local_dns.guest_records: {at_vip} point at the edge VIP {reg['vip']}: a name the proxy "
+                           "serves is a lan_dns host")
+    return {**edge, **guests}
 
 
 def _dns_change(ops, key, r, fields):
