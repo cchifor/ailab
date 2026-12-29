@@ -30,6 +30,7 @@ gitea_runner_label_schema: host # HOST mode, NOT docker://: platform workflows h
 # In use: `workbricks-push` on ci-runner-3/-6, and `workbricks-pr` on every OTHER runner (ci-runner-1, -2,
 # -4, -5, -9, -10 in their host_vars, and the cloud pool in group_vars/cloud_gitea_runners.yml), so
 # workbricks' push and pull_request jobs never share a runner (those files say why).
+# And `vm-boot` on ci-runner-4 alone: hand-started jobs that boot a VM image with /dev/kvm (its host_vars).
 gitea_runner_extra_labels: []
 
 # ---- registration (ORG scope) ----
