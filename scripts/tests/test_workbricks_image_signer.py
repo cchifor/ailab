@@ -468,13 +468,13 @@ class PinnedCode(unittest.TestCase):
             signer.PIN = old
         self.assertTrue(all(f"ref={pin['commit']}" in c for c in forge.calls if "/raw/" in c))
 
-    def test_the_pin_names_a_commit_and_every_module_publish_image_loads(self):
-        self.assertRegex(signer.PIN["commit"], r"^[0-9a-f]{40}$")
-        self.assertEqual(set(signer.PIN["files"]), {
-            "scripts/publish_image.py", "scripts/guards/check_vulnerabilities.py", "scripts/advisory_snapshot.py",
-            "scripts/workspaces.py", "scripts/guards/check_contracts.py", "scripts/guards/owner_approval.py"})
-        for h in signer.PIN["files"].values():
-            self.assertRegex(h, r"^[0-9a-f]{64}$")
+    def test_the_pin_is_p1s_merge_on_main_and_every_module_sign_loads(self):
+        """P1's merge commit on Workbricks main (#754), a first-parent commit, not its pre-review local head
+        56be2cb1. Since review, publish_image.py imports the vulnerability gate only where a Dockerfile is read, so
+        `sign` loads it alone (measured with `python3 -I -X importtime`: the standard library besides)."""
+        self.assertEqual(signer.PIN["commit"], "1a04de244ff8bc606a3b29d1420090188b7d5c59")
+        self.assertEqual(signer.PIN["files"], {
+            "scripts/publish_image.py": "a3d25e2028aad077e47af85edd3837ef9f4e1c169d3e9f94137c44508aac0d05"})
 
 
 def tree(root: Path, files: dict) -> Path:
@@ -592,7 +592,9 @@ class Signing(unittest.TestCase):
         for (argv, env), (repo, digest, _) in zip(calls, self.UNSIGNED):
             self.assertEqual(argv[1:7], ["-I", "-c", signer.LAUNCH, "/w/publish_image.py", "sign", f"{repo}@{digest}"])
             self.assertEqual(argv[8:], [SHA, f"run={RUN}", "ref=refs/heads/main"])
-            self.assertEqual((env["VAULT_TOKEN"], env["PUBLISH_TRANSIT_KEY"]), ("s.tok", "workbricks-c1-image"))
+            self.assertEqual((env["VAULT_TOKEN"], env["PUBLISH_TRANSIT_KEY"], env["PUBLISH_REGISTRY"]),
+                             ("s.tok", "workbricks-c1-image", "registry.chifor.me/workbricks"))
+            self.assertEqual(repo.rpartition("/")[0], env["PUBLISH_REGISTRY"], "sign refuses a unit not directly under it")
         self.assertEqual(vault.calls[-1], ("POST", "auth/token/revoke-self"))
         self.assertEqual(vault.token, "")
 
@@ -714,9 +716,9 @@ class Manifests(unittest.TestCase):
     cron = docs["signer-cronjob.yaml"][0]
     pod = cron["spec"]["jobTemplate"]["spec"]["template"]["spec"]
 
-    def test_the_cronjob_is_suspended_and_runs_one_job_at_a_time(self):
+    def test_the_cronjob_runs_unsuspended_one_job_at_a_time(self):
         s = self.cron["spec"]
-        self.assertIs(s["suspend"], True)
+        self.assertIs(s["suspend"], False)
         self.assertEqual((s["concurrencyPolicy"], s["jobTemplate"]["spec"]["backoffLimit"]), ("Forbid", 0))
         self.assertLess(s["jobTemplate"]["spec"]["activeDeadlineSeconds"], 600)
 
@@ -768,27 +770,26 @@ class Manifests(unittest.TestCase):
             {"to": [peer("openbao", **{"app.kubernetes.io/name": "openbao", "component": "server"})],
              "ports": [{"port": 8200, "protocol": "TCP"}]},
             {"to": [peer("gitea", **{"app.kubernetes.io/name": "gitea", "app.kubernetes.io/instance": "gitea"})],
-             "ports": [{"port": 3000, "protocol": "TCP"}]},
+             "ports": [{"port": 3443, "protocol": "TCP"}]},
             {"to": [{"ipBlock": {"cidr": "192.168.0.36/32"}}], "ports": [{"port": 443, "protocol": "TCP"}]},
         ])
         # The pod's endpoints are those destinations.
         env = {e["name"]: e["value"] for e in self.pod["containers"][0]["env"]}
         self.assertEqual((env["FORGE_URL"], env["VAULT_ADDR"]),
-                         ("http://gitea-http.gitea.svc.cluster.local:3000", "https://openbao.openbao.svc:8200"))
+                         ("https://gitea-tls.gitea.svc.cluster.local:3443", "https://openbao.openbao.svc:8200"))
+        self.assertEqual(env["FORGE_CACERT"], env["VAULT_CACERT"], "the forge is verified against the ailab CA")
 
     def test_every_secret_the_signer_mounts_is_one_the_credentials_unit_makes(self):
         """Each secret volume names a Secret the credentials unit produces, and each key the pod reads is one that
-        Secret holds. The one declared exception is the registry password: its producer, ExternalSecret
-        workbricks-release-registry, arrives with the unsuspend PR (RegistryCredentialHeld), which moves it here."""
+        Secret holds; the registry password's too (RegistryCredentialReleased)."""
         made = {}
         for d in self.docs["credentials/secrets.yaml"]:
             if d["kind"] == "ExternalSecret":
                 made[d["spec"]["target"]["name"]] = {x["secretKey"] for x in d["spec"]["data"]}
             elif d["kind"] == "Certificate":
                 made[d["spec"]["secretName"]] = {"ca.crt", "tls.crt", "tls.key"}
-        later = {HELD_SECRET: {"password"}}
-        self.assertFalse(made.keys() & later.keys(), "the exception has a producer now: move it into `made`")
-        producers = {**made, **later}
+        self.assertEqual(made.get(HELD_SECRET), {"password"})
+        producers = made
         c = self.pod["containers"][0]
         env = {e["name"]: e["value"] for e in c["env"]}
         mounts = {m["name"]: m["mountPath"] for m in c["volumeMounts"]}
@@ -799,8 +800,8 @@ class Manifests(unittest.TestCase):
             keys = producers[secret["secretName"]]
             items = {i["path"]: i["key"] for i in secret.get("items") or []}
             self.assertLessEqual(set(items.values()), keys, vol)
-            files = [path[len(mounts[vol]) + 1:] for path in env.values() if path.startswith(mounts[vol] + "/")]
-            self.assertEqual(len(files), 1, f"{vol}: exactly one variable names a file in it")
+            files = sorted({path[len(mounts[vol]) + 1:] for path in env.values() if path.startswith(mounts[vol] + "/")})
+            self.assertEqual(len(files), 1, f"{vol}: the variables name exactly one file in it")
             if items:
                 self.assertIn(files[0], items, f"{vol}: the file the pod reads is projected")
             self.assertIn(items.get(files[0], files[0]), keys, vol)
@@ -834,6 +835,7 @@ class Manifests(unittest.TestCase):
         kinds = sorted((d["kind"], d["metadata"]["name"]) for d in self.docs["credentials/secrets.yaml"])
         self.assertEqual(kinds, [("Certificate", "workbricks-release-openbao-ca"),
                                  ("ExternalSecret", "workbricks-release-forge"),
+                                 ("ExternalSecret", "workbricks-release-registry"),
                                  ("SecretStore", "workbricks-release-store")])
         self.assertEqual({d["metadata"]["namespace"] for d in self.docs["credentials/secrets.yaml"]}, {"workbricks-release"})
         self.assertEqual(unit_files(RELEASE / "credentials"), {(RELEASE / "credentials" / "secrets.yaml").resolve()})
@@ -1140,31 +1142,38 @@ def release_stores(rendered) -> list:
     stores, and generators such as VaultDynamicSecret, which carry a vault provider of their own."""
     return [(unit, _ident(d)) for unit, d in _objects(rendered) if RELEASE_ROLE in _roles(d.get("spec"))]
 
-class RegistryCredentialHeld(unittest.TestCase):
-    """HELD until the unsuspend PR: merging PR (iii) must not put the zot user workbricks-ci's password (write on
-    workbricks/**) in the cluster, against the operator's hold on the registry push credential. The provision Job
-    already copies it to af/workbricks/release/registry, so any ExternalSecret for that copy would go Ready about a
-    minute after merge. Only the forge ExternalSecret ships, and it waits for C6 (#2685's owner step).
+REGISTRY_ES = ("ExternalSecret", "workbricks-release", HELD_SECRET)
+CREDENTIALS_UNIT = "kubernetes/apps/infrastructure/workbricks-release/credentials"
 
-    THE UNSUSPEND PR REMOVES THESE TESTS OR FLIPS THEM (this class and
-    RegistryCredentialHeldRendered): it adds ExternalSecret workbricks-release-registry, and then
-    requires that one producer and nothing else."""
 
-    def test_nothing_in_the_repo_makes_the_registry_secret(self):
-        cron = RELEASE / "signer-cronjob.yaml"
-        # Only the CronJob names it, once, as the secret of its `registry` volume: a consumer, not a producer.
-        self.assertEqual(holding(HELD_SECRET), {cron.relative_to(ROOT).as_posix()})
+class RegistryCredentialReleased(unittest.TestCase):
+    """The unsuspend change flipped RegistryCredentialHeld: the zot user workbricks-ci's password (write on
+    workbricks/**) reaches the cluster through exactly one object, ExternalSecret workbricks-release-registry in the
+    credentials unit, from the provision Job's copy af/workbricks/release/registry `password`. Nothing else makes that
+    Secret or reads that copy (RegistryCredentialReleasedRendered checks what Flux applies)."""
+
+    def test_only_the_credentials_unit_makes_the_registry_secret(self):
+        cron, creds = RELEASE / "signer-cronjob.yaml", RELEASE / "credentials" / "secrets.yaml"
+        self.assertEqual(holding(HELD_SECRET), {cron.relative_to(ROOT).as_posix(), creds.relative_to(ROOT).as_posix()})
+        # The CronJob names it once, as the secret of its `registry` volume: a consumer.
         self.assertEqual(cron.read_text().count(HELD_SECRET), 1)
         (pod,) = [d["spec"]["jobTemplate"]["spec"]["template"]["spec"] for d in yaml.safe_load_all(cron.read_text()) if d]
         self.assertEqual([v["name"] for v in pod["volumes"] if v.get("secret", {}).get("secretName") == HELD_SECRET],
                          ["registry"])
+        (es,) = [d for d in yaml.safe_load_all(creds.read_text()) if d and d["metadata"]["name"] == HELD_SECRET]
+        self.assertEqual((es["kind"], es["spec"]["secretStoreRef"], es["spec"]["target"]),
+                         ("ExternalSecret", {"name": "workbricks-release-store", "kind": "SecretStore"},
+                          {"name": HELD_SECRET, "creationPolicy": "Owner"}))
+        self.assertEqual(es["spec"]["data"], [{"secretKey": "password",
+                                               "remoteRef": {"key": HELD_COPY, "property": "password"}}])
 
-    def test_nothing_in_the_repo_reads_the_registry_copy(self):
-        # The provision Job writes the copy (PR i). Nothing else may name it.
-        self.assertEqual(holding(HELD_COPY), {PROVISION.relative_to(ROOT).as_posix()})
+    def test_only_the_provision_job_and_that_external_secret_name_the_registry_copy(self):
+        # The provision Job writes the copy (PR i); the credentials unit's ExternalSecret reads it. Nothing else.
+        self.assertEqual(holding(HELD_COPY), {PROVISION.relative_to(ROOT).as_posix(),
+                                              (RELEASE / "credentials" / "secrets.yaml").relative_to(ROOT).as_posix()})
         # release-secrets may read all of af/workbricks/release/*, so a dataFrom (extract, find) through any store
         # could reach the copy without naming it: every External Secrets object reads named keys, and the ones
-        # that can use release-secrets' store read the forge token alone.
+        # that can use release-secrets' store read the forge token and the registry password alone.
         objects = [(path, d) for path in repo_files()
                    if path.suffix in (".yaml", ".yml") and path.relative_to(ROOT).parts[0] == "kubernetes"
                    for d in self._docs(path)
@@ -1181,7 +1190,8 @@ class RegistryCredentialHeld(unittest.TestCase):
                 self.assertEqual(d["kind"], "ExternalSecret", path)
                 self.assertNotIn("dataFrom", spec, path)
                 release.append(sorted((x["remoteRef"]["key"], x["remoteRef"].get("property")) for x in spec["data"]))
-        self.assertEqual(release, [[("workbricks/release/forge", "token")]])
+        self.assertEqual(sorted(release), [[("workbricks/release/forge", "token")],
+                                           [("workbricks/release/registry", "password")]])
 
     @staticmethod
     def _docs(path: Path) -> list[dict]:
@@ -1191,8 +1201,8 @@ class RegistryCredentialHeld(unittest.TestCase):
             return []
 
 
-class RegistryCredentialHeldRendered(unittest.TestCase):
-    """RegistryCredentialHeld on what Flux applies, not the files.
+class RegistryCredentialReleasedRendered(unittest.TestCase):
+    """RegistryCredentialReleased on what Flux applies, not the files.
 
     The rendered checks scan what Flux applies, not the files: every local unit under kubernetes/apps/clusters/ai
     (manifest-paths.py's, the bootstrap unit, and any unit a render declares), built by manifest-lint.sh's pinned
@@ -1216,14 +1226,14 @@ class RegistryCredentialHeldRendered(unittest.TestCase):
         self.assertIn(("SecretStore", "workbricks-release", "workbricks-release-store"),
                       [_ident(d) for _, d in _objects(self.rendered)], "the scan is vacuous")
 
-    def test_no_rendered_object_makes_the_registry_secret(self):
-        self.assertEqual(held_producers(self.rendered), [])
+    def test_one_rendered_object_makes_the_registry_secret(self):
+        self.assertEqual(held_producers(self.rendered), [(CREDENTIALS_UNIT, REGISTRY_ES)])
 
-    def test_no_rendered_external_secret_reaches_the_registry_copy(self):
-        self.assertEqual(held_readers(self.rendered), [])
+    def test_one_rendered_external_secret_reaches_the_registry_copy(self):
+        self.assertEqual(held_readers(self.rendered), [(CREDENTIALS_UNIT, REGISTRY_ES)])
 
-    def test_only_the_provision_script_names_the_registry_copy_in_any_render(self):
-        self.assertEqual(copy_namers(self.rendered), [])
+    def test_only_the_provision_script_and_that_external_secret_name_the_registry_copy_in_any_render(self):
+        self.assertEqual(copy_namers(self.rendered), [(CREDENTIALS_UNIT, REGISTRY_ES)])
         self.assertIn(COPY_WRITER, [_ident(d) for _, d in _objects(self.rendered) if HELD_COPY in json.dumps(d)])
 
     def test_every_rendered_external_secrets_object_is_readable(self):
@@ -1310,7 +1320,7 @@ class HeldCheckCases(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "held").mkdir()
             Path(tmp, "held", "listed.yaml").write_text(yaml.safe_dump_all(docs))
-            return build_units(Path(tmp), ["held"]), RegistryCredentialHeld._docs(Path(tmp, "held", "listed.yaml"))
+            return build_units(Path(tmp), ["held"]), RegistryCredentialReleased._docs(Path(tmp, "held", "listed.yaml"))
 
     def test_a_list_wrapped_reader_in_a_flux_generated_unit_is_seen(self):
         """Flux builds a unit path without a kustomization file with kustomize, which applies a List's items."""
@@ -1396,6 +1406,23 @@ class Clients(unittest.TestCase):
         self.assertTrue(any(isinstance(h, signer._NoRedirect) for h in handlers))
         https = [h for h in handlers if isinstance(h, signer.urllib.request.HTTPSHandler)]
         self.assertEqual([h._context for h in https], [vault._ctx])
+
+    def test_the_forge_verifies_tls_against_the_ca_it_is_given(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ca = Path(tmp) / "ca.crt"
+            ca.write_bytes(subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
+                                           "ec_paramgen_curve:P-256", "-nodes", "-days", "1", "-subj", "/CN=test-ca",
+                                           "-keyout", str(Path(tmp) / "ca.key")], capture_output=True, check=True).stdout)
+            with unittest.mock.patch.object(signer.Forge, "api", lambda self, path: {
+                    "permissions": {"pull": True, "push": False, "admin": False}}):
+                forge = signer.Forge("https://gitea-tls.gitea.svc.cluster.local:3443", "t", cafile=str(ca))
+        handlers = forge._open.__self__.handlers
+        self.assertTrue(any(isinstance(h, signer._NoRedirect) for h in handlers))
+        https = [h for h in handlers if isinstance(h, signer.urllib.request.HTTPSHandler)]
+        self.assertEqual([h._context for h in https], [forge._ctx])
+        self.assertEqual((forge._ctx.verify_mode, forge._ctx.check_hostname), (signer.ssl.CERT_REQUIRED, True))
+        self.assertEqual([c["subject"] for c in forge._ctx.get_ca_certs()], [((("commonName", "test-ca"),),)],
+                         "the CA given, and no system CA")
 
     def test_the_registry_is_asked_for_images_and_indexes(self):
         seen = []
@@ -1551,18 +1578,34 @@ class Main(unittest.TestCase):
         """main's exit: 0 when every refusal is superseded by a newer signed run, 1 when one is not."""
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "token").write_text("t")
-            env = {"HOME": tmp, "SIGNER_KEYS": str(RELEASE / "keys"), "FORGE_URL": "http://forge.invalid",
-                   "FORGE_TOKEN_FILE": str(Path(tmp) / "token")}
+            env = {"HOME": tmp, "SIGNER_KEYS": str(RELEASE / "keys"), "FORGE_URL": "https://forge.invalid",
+                   "FORGE_TOKEN_FILE": str(Path(tmp) / "token"), "FORGE_CACERT": "/ca.crt"}
             for refused, want in (([{"run": RUN - 5, "why": "x", "supersededBy": RUN}], 0),
                                   ([{"run": RUN - 5, "why": "x", "supersededBy": RUN}, {"run": RUN, "why": "y"}], 1)):
                 def fill(forge, report, *args, refused=refused, **kw):
                     report["refused"] += copy.deepcopy(refused)
                 with self.subTest(want=want), unittest.mock.patch.dict(os.environ, env, clear=True), \
-                        unittest.mock.patch.object(signer, "Forge", lambda base, token: None), \
+                        unittest.mock.patch.object(signer, "Forge", lambda base, token, cafile: None), \
                         unittest.mock.patch.object(signer, "sign_backlog", fill), \
                         contextlib.redirect_stdout(io.StringIO()) as out:
                     code = signer.main()
                 self.assertEqual((code, json.loads(out.getvalue())["refused"]), (want, refused))
+
+    def test_a_forge_url_that_is_not_https_is_refused_before_the_token_is_sent(self):
+        """Condition 8: the reader's token and the forge's answers never cross the LAN in plain."""
+        made = []
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "token").write_text("t")
+            env = {"HOME": tmp, "SIGNER_KEYS": str(RELEASE / "keys"), "FORGE_URL": "http://gitea-http.gitea.svc:3000",
+                   "FORGE_TOKEN_FILE": str(Path(tmp) / "token"), "FORGE_CACERT": "/ca.crt"}
+            with unittest.mock.patch.dict(os.environ, env, clear=True), \
+                    unittest.mock.patch.object(signer, "Forge", lambda *a, **kw: made.append(a)), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                code = signer.main()
+        report = json.loads(out.getvalue())
+        self.assertEqual((code, made), (1, []))
+        self.assertEqual(report["refused"], [{"run": None, "why": "FORGE_URL 'http://gitea-http.gitea.svc:3000' is not "
+                                                                  "https: the forge is read over TLS only"}])
 
 
 if __name__ == "__main__":

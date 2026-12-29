@@ -96,7 +96,8 @@ class MergeKey(unittest.TestCase):
         self.assertIs(volumes["merge-key"]["secret"]["optional"], True, "the forge must start without the key")
         self.assertEqual([i["key"] for i in volumes["merge-key"]["secret"]["items"]], ["private.asc"])
         self.assertEqual(volumes["merge-key-home"]["emptyDir"]["medium"], "Memory")
-        self.assertEqual(self.values["gitea"]["podAnnotations"]["backup.velero.io/backup-volumes-excludes"], "merge-key-home")
+        self.assertIn("merge-key-home",
+                      self.values["gitea"]["podAnnotations"]["backup.velero.io/backup-volumes-excludes"].split(","))
         running = {m["name"]: m["mountPath"] for m in self.values["extraContainerVolumeMounts"]}
         starting = {m["name"]: m["mountPath"] for m in self.values["extraInitVolumeMounts"]}
         self.assertNotIn("merge-key", running)
