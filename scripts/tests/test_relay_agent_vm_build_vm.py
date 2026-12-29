@@ -7,6 +7,8 @@ No QEMU, no Docker and no image here. Pinned:
     Job reads as a 5xx;
   * the Job's own `attend_build` goes from the start to the sealed image over that stand-in, and a build that stopped is a
     failure which shows the lines that say why;
+  * a failure of any kind says in one start all that there is to know;
+  * the build gets the commit from the job's shallow checkout, with real git;
   * the machine has its disks where the build program looks for them;
   * each thing that is asked of the second start can fail.
 
@@ -131,7 +133,9 @@ class Guest:
             self.written(self.open[given["handle"]][0])
             return {}
         if command == "guest-exec":
-            return {"pid": list(self.says).index(" ".join([given["path"], *given["arg"]]))}
+            asked = " ".join([given["path"], *given["arg"]])
+            self.says[asked]  # an error when there is no such program
+            return {"pid": list(self.says).index(asked)}
         if command == "guest-exec-status":
             code, said = list(self.says.values())[given["pid"]]
             return {"exited": True, "exitcode": code, "out-data": base64.b64encode(said.encode()).decode()}
@@ -237,6 +241,44 @@ class Build(Over):
         self.assertIn("role: FAIL  no user key or credential file: /root/x\n", said, "also when the end of the log does not show it")
         self.assertIsNotNone(self.process.poll(), "no machine is left")
 
+    def test_one_failure_says_all_that_there_is_to_know(self):
+        """The role's last task whole and not the ones before it, what the guest answers, QEMU's own words and the console."""
+        self.guest.files[RESULT] = verdict("failed", "role", role_rc=2)
+        self.guest.files[trial.LOGS + "role.log"] = ("TASK [relay_agent_vm : one] ***\nok: an earlier task\nTASK [relay_agent_vm : two] ***\nfatal: why\n"
+                                                     + "".join(f"line {n}\n" for n in range(300)))
+        self.guest.says["/usr/bin/systemctl --no-pager list-jobs"] = (0, "No jobs running.")
+        (self.here / "build.qemu.log").write_text("qemu: a word\n", encoding="utf-8")
+        (self.here / "build.console.log").write_text("".join(f"console {n}\n" for n in range(3000)), encoding="utf-8")
+        _, said = self.attend()
+        for line in ("fatal: why", "line 0", "line 299", "No jobs running.", "qemu: a word", "console 0", "console 2999", "[... 500 lines are left out ...]",
+                     "(the guest agent: no such thing: '/usr/bin/df -h')"):
+            self.assertIn(f"\n{line}\n", said)
+        self.assertNotIn("an earlier task", said)
+        self.assertNotIn("--sealed", said)
+
+    def test_a_check_that_fails_after_the_seal_is_asked_again(self):
+        """The logs are gone then."""
+        self.guest.files[RESULT] = verdict("done", "wait-ack")
+        self.guest.read = lambda path: ACK in self.guest.files and self.guest.files.update({RESULT: verdict("failed", "sealed-check")})
+        self.guest.says["/usr/local/sbin/relay-agent-vm-image-check --sealed"] = (1, "  ok    one\n  FAIL  sealed: this is why")
+        (good, _), said = self.attend()
+        self.assertFalse(good)
+        self.assertIn('FAIL: seal_failed {"step": "sealed-check"}\n', said)
+        self.assertIn("\n  FAIL  sealed: this is why\n", said)
+
+    def test_a_machine_that_never_came_up_and_a_fault_of_this_check_are_told_as_well(self):
+        (self.here / "build.qga").unlink()  # nobody answers
+        (self.here / "build.qemu.log").write_text("qemu: Property 'x' not found\n", encoding="utf-8")
+        self.process.code = 1
+        (good, _), said = self.attend()
+        self.assertFalse(good)
+        for line in ("FAIL: vm_powered_off {}", "---- QEMU, which ended with 1 ----\nqemu: Property 'x' not found"):
+            self.assertIn(line + "\n", said)
+        with mock.patch.object(job, "attend_build", side_effect=ValueError("a fault")):
+            (good, _), said = self.attend()
+        self.assertFalse(good)
+        self.assertIn("ValueError: a fault\n", said)
+
     def test_a_machine_that_goes_off_without_a_word_is_a_failure(self):
         self.guest.read = lambda path: setattr(self.process, "code", 0)
         (good, _), said = self.attend()
@@ -246,13 +288,13 @@ class Build(Over):
 
 class Clone(Over):
     machine = "clone"
-    GOOD = {"/usr/bin/systemctl is-system-running --wait": (0, "running"),
-            "/usr/bin/systemctl list-units --failed --plain --no-legend --full": (0, ""),
-            "/usr/bin/systemctl is-active docker.service": (0, "active"),
+    GOOD = {"/usr/bin/systemctl --no-pager is-system-running --wait": (0, "running"),
+            "/usr/bin/systemctl --no-pager list-units --failed --plain --no-legend --full": (0, ""),
+            "/usr/bin/systemctl --no-pager is-active docker.service": (0, "active"),
             "/usr/sbin/ip -4 -o address show scope global dynamic": (0, "2: ens3    inet 10.0.2.15/24 metric 100 brd 10.0.2.255 scope global dynamic ens3"),
             "/usr/sbin/swapon --show=NAME,SIZE --noheadings --bytes": (0, "/dev/zram0 3100000000"),
             "/usr/bin/awk /^MemTotal:/ {print $2 * 1024} /proc/meminfo": (0, "6200000000"),
-            "/usr/bin/find /etc/ssh -name ssh_host_*": (0, ""),
+            "/usr/bin/find /etc -path /etc/ssh/ssh_host_*": (0, ""),
             "/usr/bin/journalctl -b --no-pager -n 40 -u x.service": (0, "why x failed")}
 
     def start(self, says=None, files=None):
@@ -267,18 +309,31 @@ class Clone(Over):
         self.assertNotIn("FAIL", said)
         self.assertEqual(-9, self.process.code, "no machine is left")
 
+    def test_an_address_may_come_after_the_boot_has_ended(self):
+        """The network file says `optional`, so the boot does not wait for it."""
+        asks, self.guest.asked = "/usr/sbin/ip -4 -o address show scope global dynamic", []
+        came = self.GOOD[asks]
+        with mock.patch.object(trial.Agent, "output", autospec=True, side_effect=self.late(asks, [(0, ""), (0, ""), came])):
+            good, said = self.start()
+        self.assertTrue(good, said)
+
+    @staticmethod
+    def late(asks, answers):
+        output, answers = trial.Agent.output, iter(answers)
+        return lambda agent, *argv, **more: next(answers) if " ".join(argv) == asks else output(agent, *argv, **more)
+
     def test_each_of_it_can_fail(self):
         failed, *_ = [key for key in self.GOOD if "--failed" in key]
         for what, says, files in (
                 ("no unit failed", {failed: (0, "x.service loaded failed failed X")}, {}),
-                ("no unit failed", {"/usr/bin/systemctl is-system-running --wait": (1, "degraded")}, {}),
-                ("docker.service is active", {"/usr/bin/systemctl is-active docker.service": (3, "failed")}, {}),
+                ("no unit failed", {"/usr/bin/systemctl --no-pager is-system-running --wait": (1, "degraded")}, {}),
+                ("docker.service is active", {"/usr/bin/systemctl --no-pager is-active docker.service": (3, "failed")}, {}),
                 ("an address from DHCP", {"/usr/sbin/ip -4 -o address show scope global dynamic": (0, "")}, {}),
                 ("swap is zram, half of the memory", {"/usr/sbin/swapon --show=NAME,SIZE --noheadings --bytes": (0, "")}, {}),
                 ("swap is zram, half of the memory", {"/usr/sbin/swapon --show=NAME,SIZE --noheadings --bytes": (0, "/swap.img 3100000000")}, {}),
                 ("swap is zram, half of the memory", {"/usr/sbin/swapon --show=NAME,SIZE --noheadings --bytes": (0, "/dev/zram0 4096")}, {}),
                 ("no user ubuntu", {}, {"/etc/passwd": "ubuntu:x:1000:1000::/home/ubuntu:/bin/bash\n"}),
-                ("no SSH host key", {"/usr/bin/find /etc/ssh -name ssh_host_*": (0, "/etc/ssh/ssh_host_ed25519_key")}, {}),
+                ("no SSH host key", {"/usr/bin/find /etc -path /etc/ssh/ssh_host_*": (0, "/etc/ssh/ssh_host_ed25519_key")}, {}),
                 ("a machine id of its own", {}, {"/etc/machine-id": "f" * 32 + "\n"}),
                 ("a machine id of its own", {}, {"/etc/machine-id": "uninitialized\n"})):
             with self.subTest(what=what, says=says, files=files):
@@ -286,6 +341,57 @@ class Clone(Over):
                 self.assertFalse(good)
                 self.assertEqual([what], re.findall(r"FAIL: ([^:]+):", said))
         self.assertIn("why x failed", self.start({failed: (0, "x.service loaded failed failed X")})[1])
+
+
+@unittest.skipUnless(os.name == "posix", "needs a shell")
+class TheRepository(unittest.TestCase):
+    def test_the_build_gets_the_commit_from_a_shallow_checkout_of_somebody_else(self):
+        """With real git, the whole way: the job's checkout has one commit, its copy in the container has another owner, and the build's own
+        `checkout` asks for the commit by its hash and at the mirror's address."""
+        with tempfile.TemporaryDirectory() as tmp, socket.socket() as free:
+            tmp = Path(tmp)
+            free.bind(("127.0.0.1", 0))
+            port = free.getsockname()[1]
+            free.close()
+            (tmp / "in").mkdir()
+            homes = [tmp / name for name in ("runner", "container", "guest")]
+            clean = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+            runner, container, guest = ({**clean, "HOME": str(home), "GIT_CONFIG_NOSYSTEM": "1"} for home in homes)
+            for home in homes:
+                home.mkdir()
+
+            def git(*argv):
+                return subprocess.run(["git", *map(str, argv)], env=runner, check=True, capture_output=True, text=True).stdout.strip()
+            who = ("-c", "user.name=x", "-c", "user.email=x@example.invalid")
+            git("init", "-q", "-b", "main", tmp / "origin")
+            for word in ("one", "two"):
+                (tmp / "origin/file").write_text(word, encoding="utf-8")
+                git("-C", tmp / "origin", "add", "file")
+                git("-C", tmp / "origin", *who, "commit", "-q", "-m", word)
+            git("clone", "-q", "--depth", "1", f"file://{tmp}/origin", tmp / "checkout")
+            commit = git("-C", tmp / "checkout", "rev-parse", "HEAD")
+            self.assertEqual("true", git("-C", tmp / "checkout", "rev-parse", "--is-shallow-repository"))
+            self.assertIn('git clone -q --bare "$ROOT" "$work/repo.git"', SCRIPT.read_text(encoding="utf-8"))
+            git("clone", "-q", "--bare", tmp / "checkout", tmp / "in/repo.git")
+
+            # git's own switch for its tests: every repository is somebody else's.
+            foreign = {**container, "GIT_TEST_ASSUME_DIFFERENT_OWNER": "1"}
+            with mock.patch.dict(os.environ, foreign, clear=True), mock.patch.object(trial, "IN", tmp / "in"), \
+                    mock.patch.object(trial, "REPO", tmp / "repo"), mock.patch.object(trial, "GIT_PORT", port), \
+                    mock.patch.object(trial, "GIT_HOST", "127.0.0.1"):
+                trial.repository(commit)
+                server = trial.served()
+                self.addCleanup(server.wait, 30)
+                self.addCleanup(server.terminate)
+                lines = trial.the_way_to_it()
+            self.assertEqual("two", (tmp / "repo/file").read_text(encoding="utf-8"))
+
+            wrapper = (ROOT / "scripts/relay-agent-vm-build-guest.sh").read_text(encoding="utf-8")
+            function = re.search(r"(?ms)^checkout\(\) \{.*?^\}\n", wrapper)[0]
+            done = subprocess.run(["bash", "-c", f'set -euo pipefail\n{function}checkout "$@"', "bash", trial.URL, commit, str(tmp / "built")],
+                                  env={**guest, **dict(line.split("=", 1) for line in lines)}, capture_output=True, text=True, timeout=60)
+            self.assertEqual((0, ""), (done.returncode, done.stderr))
+            self.assertEqual("two", (tmp / "built/file").read_text(encoding="utf-8"))
 
 
 class TheMachine(unittest.TestCase):
