@@ -144,6 +144,19 @@ class Manifest(unittest.TestCase):
         self.assertIn('checksum: "sha256:{{ item.value.sha256 }}"', text)
 
 
+class Packages(unittest.TestCase):
+    def test_node_ssh_gets_its_paramiko(self):
+        """scripts/node-ssh.py, the way CLAUDE.md gives to the Proxmox hosts, imports paramiko, and dev_worker's base
+        packages do not carry it (on 2026-12-29 the script failed on dev-operator with ModuleNotFoundError). The role
+        installs python3-paramiko itself, from the Ubuntu archive, with one apt task in admin_tools.yml."""
+        self.assertRegex((REPO / "scripts" / "node-ssh.py").read_text(encoding="utf-8"), r"(?m)^\s*import paramiko$")
+        self.assertIn("python3-paramiko", DEFAULTS["dev_operator_apt_packages"])
+        apt = [t for t in task_list(ROLE / "tasks" / "admin_tools.yml") if "ansible.builtin.apt" in t]
+        self.assertEqual(len(apt), 1)
+        self.assertEqual(apt[0]["ansible.builtin.apt"]["name"], "{{ dev_operator_apt_packages }}")
+        self.assertEqual(apt[0]["ansible.builtin.apt"]["state"], "present")
+
+
 class Imports(unittest.TestCase):
     def test_main_imports_exactly_the_allow_list_in_order(self):
         got = [f for f, _ in dev_worker_imports(ROLE / "tasks" / "main.yml")]

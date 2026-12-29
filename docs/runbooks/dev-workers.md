@@ -89,7 +89,9 @@ slot**:
   what each window shows here is in the next point). On top, it installs
   talosctl (the cluster's version), tofu, sops, age and just, pinned with checksums in
   `ansible/roles/dev_operator/files/operator-tool-manifest.json`, and ansible for `c4` through pipx, at the
-  CI converge venv's pin. The firewall opens SSH and node_exporter only.
+  CI converge venv's pin, and `python3-paramiko` from the Ubuntu archive for `scripts/node-ssh.py`
+  (`dev_operator_apt_packages`; the dev workers' base packages do not carry it). The firewall opens SSH and
+  node_exporter only.
 - What the `sessions` dashboard's windows show on this VM (`ansible/roles/dev_worker/files/claude-dashboard.sh`):
   - `home` (a shell in `/workspace/c4`), `system` (htop), `docker` (oxker; c4 is in the docker group) and
     `cheats` (the two cheatsheets `dashboard.yml` installs) work as on a dev worker.
