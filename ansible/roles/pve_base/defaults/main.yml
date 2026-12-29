@@ -79,8 +79,9 @@ pve_thin_pool_zero: true
 # weeks, not for good. It covers neither a trim of the host's own root (Debian's weekly fstrim.timer) nor
 # a discard below the pool.
 # The change reloads the pool's table ONLINE, like zeroing: one host at a time, docs/runbooks/node-maintenance.md
-# "Thin-pool discards". Way back: `passdown` here, then one fstrim per guest gives the drive the hints
-# for blocks that are still free in the pool. Blocks freed and reused meanwhile need none.
+# "Thin-pool discards". The full `base` tag (and `just net`) applies it too. Way back: `passdown` here. The drive then
+# gets hints for what is freed from then on; chunks freed in the meantime are mapped to no volume, so no later
+# fstrim reaches them, and they get none until they are used and freed again. Going back does not make up for the time in between.
 pve_thin_pool_discards: nopassdown
 
 # Nightly trim of the containers' volumes (tag lxc_fstrim; files/pve-lxc-fstrim.sh has the how).

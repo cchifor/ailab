@@ -440,13 +440,17 @@ thin volumes). It does not cover the host's own root (`fstrim.timer`) or a pool 
 `pve/data` (its discards end there).
 
 The change reloads the pool's table online, as for zeroing: every guest with a disk on `local-lvm` pauses
-I/O briefly. The CP VMs' disks are on the QNAP (only their cloud-init drive is on `local-lvm`), so etcd
+I/O briefly. The full `base` tag (and `just net`) applies it too. The suspend waits for the I/O in flight, so a discard
+stuck on the drive would hang `lvchange` while it holds the VG lock: run it in the day, outside every nightly trim
+window (about 22:00Z to 06:00Z), with no trim running on that host (step 0). The CP VMs' disks are on the QNAP (only their cloud-init drive is on `local-lvm`), so etcd
 should not pause, but read it anyway. One host at a time, ai-node2 first. Never while the SDN guard
 watches a change or a host-change notice stands (docs/runbooks/relay-agent-sdn.md):
 
 ```bash
-# 0. Pool healthy; no other storage or network maintenance on that host; etcd 3/3 in-sync.
+# 0. Pool healthy; no other storage or network maintenance on that host; etcd 3/3 in-sync; no trim running:
+#    the drive's discard count (field 12 of /sys/block/nvme0n1/stat) does not move over 30 s.
 python scripts/node-ssh.py <host-ip> "lvs -o lv_name,data_percent,metadata_percent,discards pve/data; dmsetup table pve-data-tpool"
+python scripts/node-ssh.py <host-ip> "awk '{print $12}' /sys/block/nvme0n1/stat; sleep 30; awk '{print $12}' /sys/block/nvme0n1/stat"
 _out/talosctl-1142.exe -n 192.168.0.41 etcd status
 # 1. Converge ONE host (from WSL, ANSIBLE_CONFIG set):
 just thinpool --limit ai-node2
@@ -454,14 +458,17 @@ just thinpool --limit ai-node2
 python scripts/node-ssh.py <host-ip> "lvs --noheadings -o discards pve/data; dmsetup table pve-data-tpool"
 #    expect `nopassdown` and `no_discard_passdown` among the thin-pool line's feature args
 just thinpool --limit ai-node2                              # changed=0
-# 3. etcd 3/3 and guest latency for a few minutes, then the next host.
+# 3. Proof that nothing reaches the drive: field 12 stays flat while a guest trims (e.g. that night's trim, or one
+#    `sudo fstrim -v /` in a runner); the pool's data_percent still falls.
+# 4. etcd 3/3 and guest latency for a few minutes, then the next host.
 ```
 
 If `lvchange` refuses on the active pool, it changes nothing: stop the trims one by one instead
 (the runners' stop file, the dev-workers' trim, the agent nodes' `node-fstrim` CronJobs).
 
-Rollback: `pve_thin_pool_discards: passdown`, the same converge. Then one `fstrim` per guest gives the
-drive the hints for blocks that are still free in the pool.
+Rollback: `pve_thin_pool_discards: passdown`, the same converge. The drive then gets hints for what is freed
+from then on. Chunks freed in the meantime are mapped to no volume, so no later `fstrim` reaches them: they get
+none until they are used and freed again. Going back does not make up for the time in between.
 
 ## LXC volume trim (nightly; `pve_lxc_fstrim`, ai-node3 and ai-node1)
 
