@@ -2178,6 +2178,17 @@ sys.exit(job.main(["probe", "--config", "-"]))
     threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGTERM)).start()
     {call}""", seconds=15), [{"event": "failed", "code": "terminated"}])
 
+    def test_a_command_that_is_not_gone_at_once_when_it_is_killed_does_not_hold_the_end_of_the_pod_up(self):
+        for call in ("cli('exec sleep 40')", "kubectl('exec sleep 40')", "proof('exec sleep 40')"):
+            with self.subTest(call):
+                self.assertEqual(self.ends(self.COMMANDS + f"""
+    class Held(subprocess.Popen):
+        def kill(self):
+            job.emit("killed")
+    subprocess.Popen = Held
+    threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGTERM)).start()
+    {call}""", seconds=20), [{"event": "killed"}, {"event": "failed", "code": "terminated"}])
+
     def test_a_command_gets_its_whole_input_also_when_it_reads_late_and_has_its_time_and_no_more(self):
         with mock.patch.object(job.shutil, "which", return_value="/bin/sh"):
             self.assertEqual(job.kubectl(["-c", "sleep 1.3; wc -c"], stdin=b"x" * 2 ** 20), (0, b"1048576\n"))

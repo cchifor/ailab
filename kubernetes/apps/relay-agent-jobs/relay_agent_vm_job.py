@@ -575,8 +575,9 @@ class Undisturbed:
 
     def pause(self, act):
         """A place inside the block at which the end of the pod is raised, also while `act` runs."""
-        depth, self.depth = self.depth, 0
+        depth = self.depth
         try:
+            self.depth = 0
             if self.due:
                 end_of_pod()
             act()
@@ -585,6 +586,7 @@ class Undisturbed:
 
 
 UNDISTURBED = Undisturbed()
+CUT_SECONDS = 5  # how long a command that was killed is waited for
 
 
 class Command:
@@ -604,8 +606,8 @@ class Command:
         """(exit code, output) of a command that may take so long. Every `poll` seconds `look` is asked, and the end of the pod is raised.
         `stdin` is a file and no pipe: in Python 3.11 a wait that is begun again does not go on with what it had to write."""
         end = time.monotonic() + seconds
-        with UNDISTURBED, subprocess.Popen(argv, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                           env=env) as self.child:
+        with UNDISTURBED:
+            self.child = subprocess.Popen(argv, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
             try:
                 while True:
                     try:
@@ -617,7 +619,13 @@ class Command:
                     UNDISTURBED.pause(look or (lambda: None))
             except BaseException:
                 self.cut()
+                try:
+                    self.child.wait(CUT_SECONDS)
+                except subprocess.TimeoutExpired:
+                    pass  # it is killed, and the kernel still holds it: the VMs do not wait for that
                 raise
+            finally:
+                self.child.stdout.close()
 
 
 def kubectl(args, stdin=None, timeout=120):
