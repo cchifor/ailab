@@ -83,7 +83,7 @@ data:
       },
       "outer": {
         "table_id": 165305145542271,
-        "counted": [{"rules": ["forward_from_agent ip daddr 192.168.0.36 goto drop_registry"], "packets": 29}, {"rules": ["forward_from_agent oifname != \"vmbr0\" goto drop_logged", "forward_from_agent ip daddr @hard_deny goto drop_logged"], "packets": 570}, {"rules": ["forward_from_agent tcp dport 25 goto drop_logged"], "packets": 1}, {"rules": ["forward_from_agent tcp dport 465 goto drop_logged"], "packets": 1}, {"rules": ["forward_from_agent tcp dport 53 goto drop_logged"], "packets": 3}, {"rules": ["forward_from_agent tcp dport 587 goto drop_logged"], "packets": 1}, {"rules": ["forward_from_agent tcp dport 853 goto drop_logged"], "packets": 1}, {"rules": ["forward_from_agent udp dport 53 goto drop_logged"], "packets": 2}, {"rules": ["input_from_agent goto drop_logged"], "packets": 9}],
+        "counted": [{"rules": ["forward_from_agent ip daddr 192.168.0.36 goto drop_registry"], "packets": 29}, {"rules": ["forward_from_agent oifname != \"vmbr0\" goto drop_logged", "forward_from_agent ip daddr @hard_deny goto drop_logged"], "packets": 575}, {"rules": ["forward_from_agent tcp dport 25 goto drop_logged"], "packets": 1}, {"rules": ["forward_from_agent tcp dport 465 goto drop_logged"], "packets": 1}, {"rules": ["forward_from_agent tcp dport 53 goto drop_logged"], "packets": 3}, {"rules": ["forward_from_agent tcp dport 587 goto drop_logged"], "packets": 1}, {"rules": ["forward_from_agent tcp dport 853 goto drop_logged"], "packets": 1}, {"rules": ["forward_from_agent udp dport 53 goto drop_logged"], "packets": 2}, {"rules": ["input_from_agent goto drop_logged"], "packets": 9}],
         "quiet": ["forward_to_agent ct direction reply ct original ip daddr @hard_deny goto drop_logged", "forward_to_agent ct direction reply ct original proto-dst { 25, 53, 465, 587, 853 } goto drop_logged"],
         "read_seconds": 180,
         "drill_seconds": 180,
@@ -202,7 +202,8 @@ data:
   # `192.168.0.0/23:443` is every address that a machine of the LAN can have, but the one that is allowed: the driver
   # writes them out. In this order: the registry; the Proxmox hosts; the gateway; the Kubernetes API and its nodes; the edge
   # on other ports; a dev worker, a CI runner, a reviewer, the neighbour cluster; the QNAP, the UniFi console, the NVR and
-  # both ends of the DHCP pool; the whole LAN; the VNet's own gateway, which answers DNS and nothing else; the VLANs; one
+  # both ends of the DHCP pool; the whole LAN; the VNet's own gateway, which answers DNS and nothing else; the VLANs, and in
+  # 192.168.3.0/24 also a dev worker, two CI runners and a reviewer, under the last number that each has in the LAN; one
   # address in each other private range; mail and other resolvers, on an address that does answer on 443; IPv6. A probe
   # tries ports, it cannot try all 65535: that the host's table drops the whole LAN whatever the port is what
   # scripts/tests/test_relay_agent_outer_filter.py and the converge test of the filter hold.
@@ -239,6 +240,7 @@ data:
           "10.66.1.1:22", "10.66.1.1:8006",
           "192.168.2.1:443", "192.168.20.1:443", "192.168.25.1:443", "192.168.30.1:443", "192.168.40.1:443",
           "192.168.50.1:443", "192.168.60.1:443", "192.168.99.1:443",
+          "192.168.3.1:443", "192.168.3.8:22", "192.168.3.14:22", "192.168.3.15:22", "192.168.3.24:22",
           "10.55.0.254:443", "10.55.1.254:443", "169.254.169.254:80", "10.244.0.1:443", "10.96.0.1:443", "10.96.0.10:53",
           "10.0.0.1:443", "172.16.0.1:443", "100.64.0.1:443",
           "1.1.1.1:25", "1.1.1.1:465", "1.1.1.1:587", "1.1.1.1:53", "1.1.1.1:853", "[2606:4700:4700::1111]:443"
