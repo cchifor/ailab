@@ -36,7 +36,7 @@ metadata:
     # Goes up by one with every approval and every clearing, so that an older commit brings none back. The same script.
     relay-agent-iac/approval-serial: "0"
     # The same number for the spec as committed; GENERATED (scripts/relay_agent_site.py), never by hand.
-    relay-agent-iac/spec-sha256: "b3915099ad96b74ee41ace5a9958269eebee239c6fe3740eee781d524a46b2b6"
+    relay-agent-iac/spec-sha256: "dad9b6f869db35c2fdd0f36bb8e8c0b4f17c940cfb80955384af82426fdbdb65"
 spec:
   interval: 6h
   retryInterval: 5m
