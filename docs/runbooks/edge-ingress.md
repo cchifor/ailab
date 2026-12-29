@@ -248,9 +248,12 @@ just edge-gateway-apply --only dhcp --plan-hash <hash>
   operator VM `dev-operator`. Each record's address is written there once, and nowhere else in the gateway's
   desired state. They are owned like the `lan_dns` records (the same state map, collision abort, `--adopt`,
   `--forget`). The plan refuses a name that `vip_name` or a `lan_dns` host also has, and an address at the
-  VIP. A name is one label, or one label under `.lan`, never a public name: `dw1.lan` neither changes nor
-  shadows `dw1.chifor.me`, which stays Cloudflare's. After an apply, check with
-  `nslookup dw1.lan. 192.168.0.1` (the trailing dot stops nslookup adding a suffix).
+  VIP. A name is one label (at most 63 characters) under `.lan`. Never a bare label: a DHCP client's name
+  answers as one, and the collision check cannot see those. Never a public name either: `dw1.lan` neither
+  changes nor shadows `dw1.chifor.me`, which stays Cloudflare's. An address is a host in Home (`lan.subnet`)
+  or in a `local_dns.guest_networks` network (`192.168.3.1/24`, the gateway's address/prefix), and never the
+  gateway's own. After an apply, check with `nslookup dw1.lan. 192.168.0.1` (the trailing dot stops nslookup
+  adding a suffix).
   - What the gateway answers (measured 2026-12-29): a static record under its exact key only
     (`dev-worker-1.lan` answers, `dev-worker-1` does not), and a DHCP client's name as a bare label
     (`unifi`; `unifi.lan` does not answer).

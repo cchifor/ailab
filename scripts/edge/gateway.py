@@ -277,46 +277,82 @@ def api_key() -> str:
 # desired state, the state file, the plan
 
 
-LABEL = r"[a-z0-9]([a-z0-9-]*[a-z0-9])?"
-# A guest record's name: one label (dw1), or one label under .lan (dw1.lan). Never a dotted public name, so a
-# guest record cannot shadow a registry name such as dw1.chifor.me.
-GUEST_NAME = re.compile(LABEL + r"(\.lan)?")
+LABEL = r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?"  # one DNS label: 1 to 63 characters
+NAME_MAX = 253  # a whole DNS name
+# A guest record's name: one label under .lan (dw1.lan), the resolver's local domain. Never a bare label: a DHCP
+# client's name answers as one, and the collision check cannot see those. Never a public name either, so a guest
+# record cannot shadow a registry name such as dw1.chifor.me.
+GUEST_NAME = re.compile(LABEL + r"\.lan")
 
 
-def guest_record_errors(records, vip_name) -> list:
-    """What is wrong with local_dns.guest_records ({name: IPv4 address}); [] when nothing is."""
+def guest_networks(g) -> list:
+    """[(network, the gateway's own address)] a guest record may point into: Home from lan.subnet, then each of
+    local_dns.guest_networks, all in UniFi's form, the gateway's address/prefix (192.168.0.1/23)."""
+    out = []
+    for entry in [g["lan"]["subnet"], *g["local_dns"]["guest_networks"]]:
+        try:
+            iface = ipaddress.IPv4Interface(entry) if isinstance(entry, str) else None
+        except ValueError:
+            iface = None
+        if iface is None or iface.ip in (iface.network.network_address, iface.network.broadcast_address):
+            raise GatewayError(f"network {entry!r} is not an IPv4 gateway address/prefix such as 192.168.3.1/24")
+        out.append((iface.network, iface.ip))
+    return out
+
+
+def guest_record_errors(records, vip_name, networks) -> list:
+    """What is wrong with local_dns.guest_records ({name: IPv4 address}); [] when nothing is. An address must be a
+    host in one of `networks` (guest_networks()), and not the gateway's own."""
     if not isinstance(records, dict):
         return ["must be a mapping of name: IPv4 address"]
+    allowed = ", ".join(str(net) for net, _ in networks)
     errors = []
     for name, addr in records.items():
-        if not isinstance(name, str) or not GUEST_NAME.fullmatch(name):
-            errors.append(f"{name!r} is not one lowercase label, or one label under .lan")
+        if not isinstance(name, str) or len(name) > NAME_MAX or not GUEST_NAME.fullmatch(name):
+            errors.append(f"{name!r} is not one lowercase label of at most 63 characters under .lan")
         elif name == vip_name:
             errors.append(f"{name} is vip_name, the edge VIP's own record")
         try:
             ip = ipaddress.IPv4Address(addr) if isinstance(addr, str) else None
         except ValueError:
             ip = None
-        if ip is None or not ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_unspecified:
-            errors.append(f"{name}: {addr!r} is not a private IPv4 address")
+        net = next((n for n, _ in networks if ip is not None and ip in n), None)
+        if net is None:
+            errors.append(f"{name}: {addr!r} is not an IPv4 address in {allowed}")
+        elif any(ip == gw for _, gw in networks):
+            errors.append(f"{name}: {addr} is the gateway's own address")
+        elif ip in (net.network_address, net.broadcast_address):
+            errors.append(f"{name}: {addr} is {net}'s network or broadcast address")
     return errors
 
 
 def load_gateway(path=GATEWAY) -> dict:
+    # Each error names the path once: neither message below carries it (the YAML mark says "<unicode string>").
     try:
-        g = render.load_yaml(path)  # a repeated key (two `dw1:` entries) is an error, never last-one-wins
-    except render.RegistryError as e:
+        g = render.load_yaml(path)
+    except render.RegistryError as e:  # a repeated key (two `dw1.lan:` entries): an error, never last-one-wins
         raise GatewayError(f"{path}: {e}") from None
+    except yaml.YAMLError as e:
+        raise GatewayError(f"{path}: not valid YAML: {e}") from None
+    except OSError as e:
+        raise GatewayError(f"{path}: cannot be read ({e.strerror or type(e).__name__})") from None
     need = {"version", "vendor", "controller", "lan", "port_forward", "local_dns", "ddns"}
     if not isinstance(g, dict) or set(g) != need or g["version"] != 1 or g["vendor"] != "unifi":
         raise GatewayError(f"{path}: expected exactly {sorted(need)} with version 1, vendor unifi")
     ld = g["local_dns"]
-    if not isinstance(ld, dict) or set(ld) - {"guest_records"} != {"ttl", "vip_name"} \
+    if not isinstance(ld, dict) or set(ld) - {"guest_records", "guest_networks"} != {"ttl", "vip_name"} \
             or not re.fullmatch(LABEL + r"\.lan", str(ld["vip_name"])):
         raise GatewayError(f"{path}: local_dns needs exactly ttl and vip_name, a single label under .lan "
-                           "(and may have guest_records)")
+                           "(and may have guest_records and guest_networks)")
     ld.setdefault("guest_records", {})
-    errors = guest_record_errors(ld["guest_records"], ld["vip_name"])
+    ld.setdefault("guest_networks", [])
+    if not isinstance(ld["guest_networks"], list):
+        raise GatewayError(f"{path}: local_dns.guest_networks must be a list such as [192.168.3.1/24]")
+    try:
+        networks = guest_networks(g)
+    except GatewayError as e:
+        raise GatewayError(f"{path}: {e}") from None
+    errors = guest_record_errors(ld["guest_records"], ld["vip_name"], networks)
     if errors:
         raise GatewayError(f"{path}: local_dns.guest_records: {'; '.join(errors)}")
     return g
@@ -369,12 +405,14 @@ def desired_dns(reg, g) -> dict:
     hosts = {render.fqdn(reg, n).lower(): ("CNAME", vip_name)
              for n, h in sorted(reg["hosts"].items()) if h["lan_dns"]}
     edge = {vip_name: ("A", reg["vip"]), **hosts} if hosts else {}
-    guests = {name: ("A", addr) for name, addr in sorted(g["local_dns"]["guest_records"].items())}
+    guests = {name: ("A", str(ipaddress.IPv4Address(addr)))
+              for name, addr in sorted(g["local_dns"]["guest_records"].items())}
     taken = sorted(n for n in guests if n in edge or n == vip_name)
     if taken:
         raise GatewayError(f"local_dns.guest_records: {taken} also named by vip_name or a lan_dns host; a name has "
                            "one record")
-    at_vip = sorted(n for n, (_, addr) in guests.items() if addr == reg["vip"])
+    vip = ipaddress.ip_address(str(reg["vip"]))
+    at_vip = sorted(n for n, (_, addr) in guests.items() if ipaddress.IPv4Address(addr) == vip)
     if at_vip:
         raise GatewayError(f"local_dns.guest_records: {at_vip} point at the edge VIP {reg['vip']}: a name the proxy "
                            "serves is a lan_dns host")

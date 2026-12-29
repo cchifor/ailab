@@ -57,10 +57,16 @@ local_dns:
   # DNS suffix `lan` (the owner's workstation alone; never the network's DHCP domain) asks for dw1 as dw1.lan.
   # Windows sends no bare name to DNS without a suffix, and a bare-keyed record does not answer under .lan
   # (measured 2026-12-29). Owned like the records above (gateway-state.yaml), with the same collision, adopt and
-  # forget rules. A name is one label, or one label under .lan: never a lan_dns host's name or vip_name (the plan
-  # refuses), so dw1.lan never shadows the public dw1.chifor.me. THE ONE PLACE each record's address is written: a
-  # renumber (the dev-workers' move to 192.168.3.N) changes it here, in the same change as the guest's own edits
-  # (docs/runbooks/edge-ingress.md, "Guest records"). Addresses: docs/network-plan.md.
+  # forget rules. A name is one label under .lan, never a bare label (a DHCP client's name answers bare, and the
+  # collision check cannot see those), a lan_dns host's name or vip_name (the plan refuses), so dw1.lan never
+  # shadows the public dw1.chifor.me. An address is a host in Home (lan.subnet) or a guest_networks network, never
+  # the gateway's own. THE ONE PLACE each record's address is written: a renumber (the dev-workers' move to
+  # 192.168.3.N) changes it here, in the same change as the guest's own edits (docs/runbooks/edge-ingress.md, "Guest
+  # records"). Addresses: docs/network-plan.md.
+  # The networks a guest record may point into besides Home, in lan.subnet's form: the gateway's address/prefix.
+  # Networks: docs/network-plan.md.
+  guest_networks:
+    - 192.168.3.1/24 # the dev-workers' planned VLAN (the 2026-12-29 move); not yet listed in docs/network-plan.md
   guest_records:
     dw1.lan: 192.168.0.8 # dev-worker-1, vmid 4201
     dw2.lan: 192.168.0.9 # dev-worker-2, vmid 4202
