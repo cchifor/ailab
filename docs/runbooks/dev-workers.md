@@ -1,14 +1,23 @@
 # Runbook: dev-worker VMs (Claude Code + Codex)
 
-Four interactive developer VMs (`dev-worker-1..4`) that run **Claude Code**
+Six interactive developer VMs (`dev-worker-1..6`; 5 and 6 since 2026-12-27) that run **Claude Code**
 and **Codex** inside tmux, with the homelab claude-worker feature set ported to ailab's idiom: a
-tofu module creates the VMs, the `dev_worker` Ansible role configures them. There were six until
-vmids 4206 (2026-09-21) and 4203 (2026-09-23) were retired and the survivors re-slotted, so slot ≠
-vmid: dw3 is vmid 4204 and dw4 is vmid 4205 (`plans/2026-09-21-retire-dev-workers-3-6-plan.md`).
+tofu module creates the VMs, the `dev_worker` Ansible role configures them. The first six were
+`dev-worker-1..6`; vmids 4206 (2026-09-21) and 4203 (2026-09-23) were retired and the survivors re-slotted,
+so slot ≠ vmid: dw3 is vmid 4204 and dw4 is vmid 4205 (`plans/2026-09-21-retire-dev-workers-3-6-plan.md`).
+The two added on 2026-12-27 (vmids 4207, 4208) were created as slots 7 and 8 while 5 and 6 were still retired,
+and renamed dev-worker-5 and dev-worker-6 on 2026-12-28 (owner decision; `moved.tf` in the module, and 7/8 went to
+`RETIRED_SLOTS`). The old notes below that name dev-worker-5 or dev-worker-6 before 2026-12-27 mean the first VMs
+of those slots (4205 until its re-slot, and 4206).
 
 - tofu: `kubernetes/infra/dev-workers/`
 - role: `ansible/roles/dev_worker/` · playbook: `ansible/dev-workers.yml`
-- inventory group: `dev_workers` (`.8`–`.11`) · secrets: `ansible/secrets/dev-worker.sops.yaml`
+- inventory group: `dev_workers` (`.8`–`.11`, `.45`/`.46`) · secrets: `ansible/secrets/dev-worker.sops.yaml`
+- **Until dev-worker-5/6 have their ceremonies done** (AppRole secret-id, Gitea bot account; no Access
+  app: the owner wants no public web terminal for them, LAN and SSH only, 2026-12-28), a play against the
+  whole group cannot configure them. Leave them out:
+  `cd ansible && SOPS_AGE_KEY_FILE=../kubernetes/infra/_out/age.agekey ansible-playbook dev-workers.yml --limit 'dev_workers:!dev-worker-5:!dev-worker-6'`
+  (`just dev-workers` takes no `--limit`). Drop each host from the limit once its ceremony is done.
 
 **The base spec is shared** — cores + ceiling + floor are module-wide scalars in
 `kubernetes/infra/dev-workers/variables.tf` (`dev_worker_cores`, `dev_worker_memory_mib`,
@@ -23,8 +32,10 @@ per-worker overrides: `memory_floating_mib` (12 GiB floor on dw3 and 16 GiB on d
 | dev-worker-2 | ai-node2 | 4202 | 192.168.0.9  | 8 vCPU / 16 GiB (**8**–16 balloon, node2 floor) / 60+**225** GiB |
 | dev-worker-3 | ai-node1 | 4204 | 192.168.0.10 | 8 vCPU / 16 GiB (**12**–16 balloon, node1 floor) / 60+128 GiB |
 | dev-worker-4 | ai-node2 | 4205 | 192.168.0.11 | 8 vCPU / 16 GiB (**6**–16 balloon, node2 floor) / 60+128 GiB |
+| dev-worker-5 | ai-node1 | 4207 | 192.168.0.45 | 8 vCPU / 16 GiB (4–16 balloon, the uniform floor: ai-node1 has no room for more) / 60+128 GiB (2026-12-27 as dev-worker-7; renamed 2026-12-28) |
+| dev-worker-6 | ai-node2 | 4208 | 192.168.0.46 | 8 vCPU / 16 GiB (**8**–16 balloon) / 60+128 GiB (2026-12-27 as dev-worker-8, after ci-runner-10's retirement; renamed 2026-12-28) |
 
-**Slot ≠ vmid since 2026-09-23.** **dev-worker-6** (ai-node3, 4206, 192.168.0.13) was **retired
+**Slot ≠ vmid since 2026-09-23.** The first **dev-worker-6** (ai-node3, 4206, 192.168.0.13) was **retired
 2026-09-21** and **slot 3's original VM** (ai-node3, 4203) on **2026-09-23**, both to fund the second
 testpool env node on ai-node3; the survivors were re-slotted the same day to close the numbering
 gap — vmid 4204 (ex-dw4) is `dev-worker-3`/`.10` and vmid 4205 (ex-dw5) is `dev-worker-4`/`.11`
@@ -53,6 +64,118 @@ rollbacks live there). No dev-worker runs on ai-node3 any more.
 > at boot again AND started); `start` alone would leave the unit disabled after the next reboot.
 > `systemctl mask` is not available for these units (they live in `/etc/systemd/system`);
 > `disable --now` plus the disabled daily converge is the quiesce.
+
+## The operator VM (`dev-operator`)
+
+The VM the operator session runs on instead of the owner's workstation (2026-12-27, owner decision):
+`dev-operator` (created as `operator-1`, renamed 2026-12-28), vmid 4210 on ai-node2, `192.168.0.13` (user `c4`). The same tofu module and base image
+as the dev workers (`role = "operator"` in `dev_worker_nodes`, tag `operator`), but **not a dev-worker
+slot**:
+
+- `scripts/check-slot-enumerations.py` counts only `dev-worker-N` keys, so it is outside the slot
+  lists (OpenBao dev-worker roles, platform access, helmtest, per-slot Gitea logins).
+- Inventory group `operators`, not `dev_workers`. The `dev_worker` role refuses any hostname that is
+  not `dev-worker-N`, and none of the fleet features belong on this VM: no shared LAN web-terminal
+  password, no public `dwN.chifor.me` tunnel, no platform observer, no helmtest namespace, no
+  dev-worker OpenBao policy. SSH only, with keys.
+- Its guest configuration is `ansible/dev-operator.yml` (role `dev_operator`, `just dev-operator`), never
+  `just dev-workers`. The role imports `dev_worker`'s task files one by one for the same tool set as a dev
+  worker (packages, Docker, tmux, Node, Claude Code, Codex, the toolchains, kubectl/helm/k9s, gh), and
+  never its fleet files (web terminal, tunnel, jobs, dashboard, the dev-worker OpenBao plumbing, the
+  per-slot Gitea identity). `scripts/tests/test_dev_operator_role.py` holds both lists. On top, it installs
+  talosctl (the cluster's version), tofu, sops, age and just, pinned with checksums in
+  `ansible/roles/dev_operator/files/operator-tool-manifest.json`, and ansible for `c4` through pipx, at the
+  CI converge venv's pin. The firewall opens SSH and node_exporter only.
+- Owner decision 2026-12-28: it logs in to the forge as `workstation-bot` (the operator session's login,
+  moving with the session) and holds the full admin set: the cluster kubeconfig, the talosconfig, the SOPS
+  age key and the tofu credentials. The VM's own bao agent (AppRole `dev-operator`) renders all of it
+  from its one OpenBao document, `af/operator-hosts/dev-operator`, into the fixed directory
+  `/var/lib/ailab-admin` (root:c4 2750, files 0640 root:c4: c4 reads them and can change, move or replace
+  nothing there). c4 has passwordless sudo and is in the docker group, so c4 is root-equivalent and no file
+  mode holds against c4 itself: the guarantee is against ordinary tools and processes running as c4 without
+  root (git, kubectl, talosctl, editors), which cannot write a rendered secret anywhere else or replace the
+  directory or a file, and not against c4 using sudo or docker.
+  Nothing is rendered into a home directory, and nothing is copied onto the VM by hand.
+  `~/.git-credentials` is a link to the rendered Gitea login. The admin set's paths and the enrolment ceremony are in
+  [openbao-dev-workers.md, "The operator VM (dev-operator)"](openbao-dev-workers.md#the-operator-vm-dev-operator).
+  `KUBECONFIG`, `TALOSCONFIG` and `SOPS_AGE_KEY_FILE` point at the rendered files. In each checkout listed in
+  `dev_operator_ailab_checkouts` (`host_vars/dev-operator.yml`), `kubernetes/infra/_out/` gets links to
+  them and to the talosctl client (`talosctl-1142.exe`, the name `scripts/talos-upgrade-node.sh` looks for).
+  Each VM tofu module gets `zz-pve-credentials.auto.tfvars`, which sets `pve_api_token` and
+  `pve_ssh_key_path`. The Cloudflare token is a file: `export CLOUDFLARE_API_TOKEN="$(cat /var/lib/ailab-admin/cloudflare-api-token)"`. The files are read-only for c4, so `kubectl config use-context` and the like get "permission denied": use `--context` and other flags.
+  `~/.ssh/id_ed25519` becomes a link to the Proxmox SSH key when the VM has none.
+- First converge (from a machine with the age key and ansible, after the enrolment ceremony):
+  `just dev-operator`. A `--check` run on a fresh VM stops at the first task that needs what an earlier
+  task would have installed, so `--check --diff` is the preview for later changes. Then clone ailab as `c4` into
+  `~/work/home/ailab` and run `just dev-operator -t admin-links` to link the admin set into it. Re-run it
+  after a re-clone. The run fails closed before it changes the agent if the AppRole pair is missing. If
+  the agent cannot render every file, the run stops the agent and names the file, path or field (never a value).
+- `ansible/roles/dev_operator/tests/test-dev-operator.sh` converges the tools and renders the admin set
+  through a real bao agent, under the provision Job's own policy, in a throwaway container. It is not in a
+  workflow yet: its header gives the command.
+- Sizing: 6 vCPU with a CPU weight of 400, 16 GiB ceiling with a 12 GiB floor, 60+128 GiB. On
+  2026-12-27 no VM on ai-node2 set `cpuunits`, so each ran at the cgroup-v2 default of 100, a quarter of
+  dev-operator's weight. On cgroup v2, PVE writes `cpuunits` straight into the VM's `cpu.weight` (unset = 100;
+  the 1024 default is cgroup v1's): `cat /sys/fs/cgroup/qemu.slice/<vmid>.scope/cpu.weight` on the host shows it. Check `qm config <vmid> | grep cpuunits` on the neighbours before changing it.
+  On a host at the 80% balloon target the floor is what the VM really gets.
+- `scripts/oom-protect-guests.sh` does not list vmid 4210, on purpose: it keeps the default score, so
+  a host OOM takes a runner or a dev worker before it.
+- Created on 2026-12-27 at 12:08Z by a targeted apply
+  (`-target='proxmox_virtual_environment_vm.dev_worker["operator-1"]'`, the key before the rename, from a saved plan) on dev-worker-4,
+  never from the owner's workstation (its RAM is faulty). At that point cloudlab's VM 6109 (the retired
+  `cloud-ci-9`) was stopped and nothing answered ARP for `.13`. cloudlab destroyed 6109 at 13:08Z.
+  A plan of the whole module is not a no-op yet: see the known lines below.
+
+## State and known plan lines (since 2026-12-27)
+
+The module's state is on dev-worker-4, in `~/vm-apply-20261227/ailab/kubernetes/infra/dev-workers/terraform.tfstate`.
+Copies taken before and after each 2026-12-27 apply are in `~/vm-apply-20261227/state-backup/`. The state was moved there,
+not copied. The workstation copy is renamed `terraform.tfstate.moved-to-dev-worker-4-20261227` (read-only, next to a
+`STATE-MOVED-TO-DEV-WORKER-4.txt` note), so a plan on the workstation starts from no state and would try to create
+every VM. Never rename it back: it predates the 2026-12-27 applies, so a plan from it would create dev-operator,
+dev-worker-5 and dev-worker-6 (then operator-1, dev-worker-7 and dev-worker-8) again. `just dev-workers-plan` and `just dev-workers-apply` refuse to run without a
+state they can confirm (valid JSON with a non-empty top-level `resources` list). They also refuse in a directory
+that holds a `terraform.tfstate.moved-to-*` file or a `STATE-MOVED-TO-*` note, so neither a copy back nor a rename
+back passes (`scripts/require-tofu-state.sh`). The same
+holds for `kubernetes/infra/runners` and cloudlab's `kubernetes/infra/ci-runners`, which have no such recipe in
+this repo. The 2026-12-27 runs used OpenTofu 1.12.2 in Docker on dev-worker-4, from a wrapper that is not in this repo,
+with the connection variables on the command line and bpg/proxmox 0.127.0 from the lock committed with
+dev-worker-7/8 (#2803; now dev-worker-5/6). The recipes therefore do not run there as they stand. The guard is for every other checkout.
+
+**Which copy counts.** A second copy of the three states and `state-backup/` has been on dev-operator (then operator-1) since
+2026-12-27 13:18Z, in `~/tofu-state-20261227/` (same paths, sha256 checked on both sides). Until a dated handover:
+- dev-worker-4's copy is the only one to plan and apply from.
+- dev-operator's copy is a backup. Re-sync it after every apply, and check that its serial and sha256 match.
+At the handover (after the operator session moves to dev-operator), dev-operator's copy becomes the one to use.
+dev-worker-4's copy is then renamed `terraform.tfstate.moved-to-dev-operator-<date>`, with a
+`STATE-MOVED-TO-DEV-OPERATOR.txt` note beside it, as the workstation's was, and the handover is recorded here. An apply from the copy that does not count makes the two copies diverge, and a later
+apply from the stale one would create or destroy VMs again. Both copies live on VMs that this same state manages.
+An apply that replaces dev-worker-4 or dev-operator takes that VM's copy with it, so bring the other copy up to date
+first.
+
+A whole-module plan with `-refresh=false` shows these known lines. None of them changes a VM:
+
+- `dev-worker-2`: memory `floating` 4096 -> 8192, and the workspace disk 128 -> 225. State-only drift from
+  8b601dccd; clear with a -refresh-only apply under the normal tofu credential later. The VM already has
+  both (`qm config 4202`: balloon 8192, scsi1 225G).
+- `dev-operator`, `dev-worker-5`, `dev-worker-6` (named operator-1, dev-worker-7, dev-worker-8 when measured): `+ pool_id = "ailab"` and `cpu { + flags = [] }`. Provider
+  read-back drift after create (pool_id / cpu.flags); clear under the normal tofu credential later. All
+  three are in pool `ailab` (`pvesh get /pools/ailab`). bpg 0.127 stored `pool_id = ""` and no `cpu.flags` at
+  create, where dev-worker-1..4, created by an older provider, carry `ailab` and `[]`.
+
+`dev-worker-3`'s live `cpuunits: 200` shows no diff: its entry leaves `cpu_units` null, and null leaves the weight
+to PVE. Until those lines are cleared, apply a new or changed VM by `-target`, from a saved plan checked to hold
+only that VM's change. Do not use `just dev-workers-apply` until then: it is a whole-module apply that plans again.
+
+**Renaming a VM (2026-12-28: dev-worker-7/8 -> dev-worker-5/6, operator-1 -> dev-operator).** A `moved` block
+(`moved.tf`) turns the map-key change into a move plus an in-place `name` update. One saved plan targets every
+new address (a moved instance left out of the targets is an error); apply it only if it shows the moves, 0 to
+add, 0 to destroy, and the name updates plus the known lines above. Proxmox regenerates the cloud-init drive at
+every cold start, so once the new name is applied the next start of the VM, planned or not, gives it a new
+instance-id: a new hostname, new SSH host keys, the per-instance modules again. Straight after the apply, one VM
+at a time: `qm cloudinit update <vmid>`, `qm reboot <vmid>`, check that `ip neigh show <ip>` on the host is the
+VM's `net0` MAC and `/etc/machine-id` is unchanged, then re-pin `known_hosts` (IP renumber, above). Re-sync the
+backup state copy before the VM that holds it reboots, and compare serial and sha256 after.
 
 ## Pre-flight gate (clear BEFORE `tofu apply`)
 
@@ -2419,6 +2542,119 @@ before every reviewer window, and after any change to branch protection, read
 each protection again and diff its patterns against `owner_approval_paths_by_repo`.
 Gitea may match these patterns case-insensitively while the policy matches exact
 paths, so list any case variant that exists in the tree, or keep such a PR vetoed.
+
+**A decided change of `policy.json`** goes in as one commit that the operator sends with
+`scripts/reviewer-policy-edit.py`. The policy is private, so this repository holds only the change, in the code of that
+tool. The present one takes dsh out of its three places, and adds the six paths of ADR 0052, condition 6, and
+`ansible/roles/pr_reviewer/` to the owner's paths of `cchifor/ailab`. An entry in `merge_authors_by_repo` only adds to the
+global `merge_authors`, so taking dsh's two entries out takes a right from dsh and gives nobody one. `epoch` and `v` stay: a
+reviewer that sees another epoch stops until it is restarted.
+
+The tool knows two files, the one before and the one after the change, and does nothing while another one is live. It
+finds both itself, through git in the forge's pod, so nobody copies the policy or builds a request. It starts a write only
+while `main` there is still the commit that the operator read, and the forge refuses the write when `policy.json` has changed
+since. A commit of another file in between does not stop it: the new policy is live then, and the tool names that file.
+Nobody types a token: `gitea-owner-op.sh` makes one for the one run and deletes it.
+
+1. dsh's access to the five repositories ends first: `dsh-collaborator-readout.sql`, `dsh-collaborator-remove.ops` and
+   the read-out again (`owner-credentials.md`). Until then the tool sends no write: it ends with `NOT LIVE` and names the
+   repository.
+2. Look at it. This sends nothing, and prints every line it would add or remove:
+
+   ```bash
+   python3 scripts/reviewer-policy-edit.py write
+   ```
+
+   A path that is not in the output has the owner's approval already.
+3. The same with `--execute`. It ends with `LIVE`, the digest that both reviewers must report, and the ids of the new
+   commit and file. After `NOT LIVE` its last lines say why, and what comes next: no write was sent, the forge refused it, or
+   the answer was lost. After `NOT KNOWN` run `reviewer-policy-edit.py verify` first. The same command may always run again:
+   it reads first, and never writes twice.
+4. As root on **each** reviewer host. Both must print that digest (`reviewer-policy-edit.py verify` shows it again). A
+   running reviewer reads the policy again before every step, so nothing is restarted, and `reviewer_fenced` stays 0 on
+   both.
+
+   ```bash
+   /opt/reviewer/"${SHA:?}"/bin/reviewer policy gitea -c /etc/reviewer/config.toml | jq -cS . | sha256sum
+   ```
+
+5. Put the new file into the escrow in place of the old copy.
+
+**To stop a run**, press Ctrl-C once. The tool answers at once: with `stopped`, or after `EXECUTE` with `the run is
+stopping`. If no answer comes, the signal did not arrive: send it from another window with
+`docker kill --signal INT relay-owner-op`, the name the container was started with (`docker run --name relay-owner-op
+--stop-timeout 420 ...`). The call that is under way ends first, which can take a minute, then the owner token is deleted,
+and the tool says how things stand:
+
+| Last lines | What it means |
+| --- | --- |
+| `stopped (SIGINT), nothing was sent` | The run had not begun. |
+| `NOT LIVE`, `No PUT was sent` | The old file is live. Nothing has changed. |
+| `LIVE`, `came too late` | The write had begun, and the new file is live. `undo` takes it back. |
+| `NOT LIVE` with a lost answer, or `NOT KNOWN` | Run `reviewer-policy-edit.py verify` in a minute. |
+| Exit 5 | The owner token may still exist, and in a container nobody deletes it any more: the script ends together with the tool. Delete it by the name in the output, as `owner-credentials.md` says for exit 5. List the `chifor` tokens again: the name must be gone. Then `verify`. |
+
+- Closing the window or losing the connection may not stop it: a run in a container goes on to its end, and writes.
+- Without that `--stop-timeout`, `docker stop` kills after 10 seconds, which can be too early for the token.
+- After a hard kill or a crash the token can be left. The operator looks for one of `chifor` whose name begins with
+  `owner-op-reviewer-policy-put-`, deletes it as after exit 5, and then runs `verify`.
+
+If a reviewer refuses the new file, it stops all its work. **To undo**, run `reviewer-policy-edit.py undo`, then the same
+with `--execute`: it puts back the exact bytes from before, also when other files of that `main` have changed since. Undo this
+first, and give dsh its access back only after it.
+For the next change, a reviewed pull request puts the new start and the new change into the tool.
+
+**The act that completes the list** comes after that change, and **not before the owner's yes**. It is a pull request in
+`chifor/reviewer-coord` with two files: `policy.json` with the reviewed list
+(`pr_reviewer_owner_approval_paths_by_repo`), and the record of the files below every path that the list begins to protect
+(`relay-agent-automation.md`, "The owner's act that fills the list"). `scripts/reviewer-list-complete.py` makes both files,
+opens the pull request, merges exactly the commit that was reviewed, and can take the act back. Without `--execute` it
+shows the difference and every call, and sends nothing.
+
+**The tool does not check the owner's yes.** Before every line with `--execute`, the undo included, the operator reads the
+owner's approval of this act on the forge and names in the step where it stands. Without it the operator stops. The act can
+be taken back: `undo-open` and `undo-merge` put back the exact bytes from before.
+
+1. Take the ids, each with its full 40 characters. `reviewer-policy-edit.py verify` prints the first two. The third is the
+   commit on `main` of `cchifor/ailab` with the reviewed list and files.
+
+   ```bash
+   IDS="--main ${MAIN:?} --policy ${POLICY:?} --cut ${CUT:?}"
+   ```
+
+2. Look at it. Read the owner's approval and name where it stands. Then the same line with `--execute`. The token is the one
+   for `relay_agent_final_cut.py compare`; its account reads both repositories. The output names every path that the list
+   begins to protect. It ends with `READY` and the commit to review:
+
+   ```bash
+   printf '%s\n' "$FORGE_TOKEN" | python3 scripts/reviewer-list-complete.py open $IDS
+   ```
+
+3. After the review of that commit, the same way: first without `--execute`, then the owner's approval, then with it. It ends
+   with `MERGED`, the ids of the new commit and file, and the digest:
+
+   ```bash
+   printf '%s\n' "$FORGE_TOKEN" | python3 scripts/reviewer-list-complete.py merge $IDS --head "${HEAD_COMMIT:?}"
+   ```
+
+4. Both reviewers must print that digest (step 4 above). Then `relay_agent_final_cut.py compare` without a manifest.
+
+If step 3 refuses because a file of the record has changed, look at the change. Then take a newer commit as `CUT` and begin
+again with step 1. That gives a new branch and a new pull request. The earlier one stays open and is not to be merged.
+
+**To stop a run**, press Ctrl-C once, or send the signal from another window, as above. The call that is under way ends first, then its
+owner token is deleted. No further call is sent. The last lines name the branch that is there by then: go on with the same line, or
+delete that branch on the forge. Exit 5 means the same as above, for a token whose name begins with `owner-op-reviewer-list-`.
+
+If an answer was lost or a run was cut off, run the same line again: it reads first. **To undo**, set `MAIN` and `POLICY`
+anew, to the two ids that the merge printed. It is a second pull request, which puts back the exact bytes from before. Each
+line first as it stands, then the owner's approval of the undo, then the same with `--execute`. The first one then ends with
+`READY` and the commit for `HEAD_COMMIT`:
+
+```bash
+printf '%s\n' "$FORGE_TOKEN" | python3 scripts/reviewer-list-complete.py undo-open --main "${MAIN:?}" --policy "${POLICY:?}"
+printf '%s\n' "$FORGE_TOKEN" | python3 scripts/reviewer-list-complete.py undo-merge --main "${MAIN:?}" --policy "${POLICY:?}" --head "${HEAD_COMMIT:?}"
+```
 
 #### Optional removal as a separate step after validation
 

@@ -1,0 +1,44 @@
+# The Relay agent VM applier, WORKSPACE UNIT 1 of 2: the agent VNets (relay-agent-iac.yaml describes the three units).
+# One Terraform object, with T-sdn, and its pinned source, in namespace relay-agent-sdn.
+#
+# READY MEANS WHAT THE CONTROLLER LAST SAID OF THE SDN. `healthChecks` reads the Terraform object itself: a plan that waits
+# for its approval is not Ready, a failed plan is not Ready, an applied one and a plan without changes are.
+# relay-agent-iac-vm depends on this unit, so a change of the VM workspaces waits while the SDN's plan waits or has failed,
+# without a reference between the two namespaces, which the controller refuses (ADR 0052). This unit being not Ready while a
+# plan waits for its approval is therefore the normal state and not a fault; nothing but relay-agent-iac-vm depends on it.
+#
+# WHAT IT DOES NOT COVER: a commit that moves only the pin changes the source and an annotation, and not the object's spec.
+# Until the controller has planned the SDN at the new pin, the Ready of the old one still counts, and the VM unit can be
+# applied first. That makes a VM PLAN and no more. A VM plan is applied only after its own approval is merged, and the
+# approval automation offers none while an SDN plan waits, and closes one that is open in the first run that finds the SDN's
+# plan in the report, up to about twenty minutes after that plan was made (scripts/relay_agent_plan_review.py, `decide`).
+# Who approves a VM plan right after the pin moved looks at the SDN first.
+#
+# SHIPPED SUSPENDED, and switched on by a reviewed change after the base, with every condition of ADR 0052 recorded as met
+# (docs/runbooks/relay-agent-applier.md). Once it runs, a plan is made with the T-sdn token. AN SDN APPLY RELOADS
+# NETWORKING ON EVERY PROXMOX HOST; it needs the approval commit, the ten-minute notice and every host's SDN guard.
+#
+# TEARDOWN: `path` becomes ./kubernetes/apps/relay-agent-iac/teardown/sdn, after the VM unit's two stages.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: relay-agent-iac-sdn
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 2m
+  timeout: 5m
+  dependsOn:
+    - name: relay-agent-iac
+  sourceRef:
+    kind: GitRepository
+    name: relay-agent-verified # signed by the forge: relay-agent-source.yaml
+  path: ./kubernetes/apps/relay-agent-iac/sdn
+  prune: true
+  wait: false
+  healthChecks:
+    - apiVersion: infra.contrib.fluxcd.io/v1alpha2
+      kind: Terraform
+      name: relay-agent-sdn
+      namespace: relay-agent-sdn
+  suspend: false

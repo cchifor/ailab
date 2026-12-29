@@ -30,4 +30,5 @@ set_adj -1000 4001 4002 4003
 # GHA runners (4101-4105) + dev-workers (4201, 4202, 4204, 4205; 4206 retired 2026-09-21, 4203 on
 # 2026-09-23 — vmids listed by VALUE, the slot names moved in the re-slot) — rebuildable,
 # preferred OOM victims.
-set_adj 750 4101 4102 4103 4104 4105 4201 4202 4204 4205
+# dev-worker-5/6 (4207, 4208; 2026-12-27, created as dev-worker-7/8) join them.
+set_adj 750 4101 4102 4103 4104 4105 4201 4202 4204 4205 4207 4208

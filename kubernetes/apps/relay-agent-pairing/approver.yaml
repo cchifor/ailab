@@ -1,0 +1,9 @@
+# WHO APPROVES A VM SITE BY MERGING (relay issue 1051; docs/runbooks/relay-agent-automation.md, "Pairing a site by a commit").
+# Not an object of the cluster: scripts/relay_agent_pairing.py reads it.
+#
+# approver_subject is the owner's `sub` at the hub's sign-in service (OIDC_ISSUER in kubernetes/apps/apps/relay/relay.yaml),
+# without the issuer. THE OWNER SUPPLIES IT, in the pull request that turns pairing by a commit on; nobody guesses it. The hub
+# approves a site in this person's name, and only if that person is an administrator of its tenant at that moment.
+# While it is null nothing is proposed and no entry can be merged. It is no secret.
+version: 1
+approver_subject: null

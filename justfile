@@ -72,6 +72,35 @@ nfs-disk-gate *args:
 storage-link-watch *args:
     cd {{ansible_dir}} && ansible-playbook site.yml --tags storage_link_watch {{args}}
 
+# THERE IS NO APPLY RECIPE for the relay-agent host roles (relay_agent_vm_deadline_stop, relay_agent_vnet_dns,
+# relay_agent_outer_filter, relay_agent_sdn_guard, relay_agent_vm_build_seed): each Proxmox host converges
+# itself from a signed release tag (ansible/relay-agent-host.yml, run on the host by its own pull timer), and
+# the Proxmox API objects are applied in the cluster from merged main (docs/runbooks/relay-agent-automation.md).
+# What is left for a person to run is this one recipe. It reads files: no network, no credential, no plan.
+# Every validator's `check`, every relay-agent unit test, `bash -n` and the behaviour tests of the shell files,
+# a YAML parse, and `tofu fmt -check` when tofu is installed.
+# READ-ONLY: every offline check of the Relay agent VM automation (relay VM provider, relay#1051).
+relay-agent-offline-check:
+    bash scripts/relay-agent-offline-check.sh
+
+# DRAFT, READ-ONLY: the offline checks of the SDN module for the agent VNets (relay VM provider plan S20b).
+# Reads files; no credential, no API, no `tofu init`, no plan. `tofu validate` against the locked provider is
+# CI's (.gitea/workflows/relay-agent-sdn.yaml) and the operator's (docs/runbooks/relay-agent-sdn.md).
+relay-agent-sdn-check:
+    python scripts/edge/agent_pins.py check
+    python scripts/relay_agent_sdn.py check
+    python -m unittest scripts.tests.test_relay_agent_sdn
+    bash scripts/tests/test-relay-agent-sdn-deadman.sh
+    tofu -chdir=kubernetes/infra/relay-agent-sdn fmt -check -diff
+
+# DRAFT, READ-ONLY: the offline checks of the firewall-as-code module (relay VM provider plan S21b). Reads
+# files; no credential, no API, no `tofu init`, no plan (docs/runbooks/relay-agent-vm-firewall.md).
+relay-agent-firewall-check:
+    python scripts/edge/agent_pins.py check
+    python scripts/relay_agent_firewall.py check
+    python -m unittest scripts.tests.test_relay_agent_firewall
+    tofu -chdir=kubernetes/infra/relay-agent-firewall fmt -check -diff
+
 # Ansible: start onboot LXCs whose NFS bind-mount source was late at boot (power-cut race with the QNAP)
 autostart:
     cd {{ansible_dir}} && ansible-playbook site.yml --tags autostart
@@ -104,20 +133,29 @@ gitea-runners:
 ping-gitea-runners:
     cd {{ansible_dir}} && ANSIBLE_CONFIG="$(pwd)/ansible.cfg" ansible gitea_runners -m ping
 
-# Ansible: the opportunistic Gitea runners on the CLOUDLAB cluster (cloud-ci-N, ADR 0032): base
-# toolchain (no GitHub agent) + act_runner. Create the VMs first (../cloudlab `just ci-runners-apply`).
-# Extra args pass through (`just cloud-runners --check --diff`, `-l cloud-ci-1`, `--syntax-check`).
-cloud-runners *args:
+# Ansible: configure + register the cloud-ci pool, the opportunistic Gitea runners cloud-ci-N on the
+# CLOUDLAB cluster (ADR 0032): base toolchain (no GitHub agent) + act_runner. The VMs themselves are
+# created by cloudlab's tofu first (../cloudlab `just ci-runners-apply`). The pool's one name is
+# `cloud-ci` (docs/runbooks/ci-runners.md, "Naming"); `cloud-runners` is the old name of this recipe and
+# stays as an alias. Extra args pass through (`just cloud-ci --check --diff`, `-l cloud-ci-1`, `--syntax-check`).
+cloud-ci *args:
     cd {{ansible_dir}} && ANSIBLE_CONFIG="$(pwd)/ansible.cfg" SOPS_AGE_KEY_FILE=../kubernetes/infra/_out/age.agekey       ansible-playbook cloud-runners.yml {{args}}
+alias cloud-runners := cloud-ci
 
-# Ansible: connectivity check for the cloudlab runner VMs (offline at night by design)
-ping-cloud-runners:
+# Ansible: connectivity check for the cloud-ci pool (powered off when cloud-power's Auto OFF is enabled)
+ping-cloud-ci:
     cd {{ansible_dir}} && ANSIBLE_CONFIG="$(pwd)/ansible.cfg" ansible cloud_gitea_runners -m ping
+alias ping-cloud-runners := ping-cloud-ci
 
+# The guard refuses when this checkout has no current state: since 2026-12-27 it lives on dev-worker-4
+# (docs/runbooks/dev-workers.md, "State and known plan lines").
 # OpenTofu: plan/apply ONLY the dev-worker VMs (separate state from runners + Talos).
 dev-workers-plan:
+    bash scripts/require-tofu-state.sh kubernetes/infra/dev-workers
     tofu -chdir=kubernetes/infra/dev-workers plan
+# OpenTofu: whole-module apply. Not while the runbook's known plan lines stand: apply by -target from a saved plan.
 dev-workers-apply:
+    bash scripts/require-tofu-state.sh kubernetes/infra/dev-workers
     tofu -chdir=kubernetes/infra/dev-workers apply
 
 # Ansible: provision/refresh the interactive dev-worker VMs (Claude Code + Codex).
@@ -130,6 +168,14 @@ dev-workers:
 # Ansible: connectivity check for the dev-worker VMs
 ping-dev-workers:
     cd {{ansible_dir}} && ansible dev_workers -m ping
+
+# The operator VM's own playbook, never part of `just dev-workers`: it is not a dev-worker slot and gets
+# none of the fleet features. Preview first: just dev-operator --check --diff
+# (docs/runbooks/dev-workers.md, "The operator VM").
+# Ansible: provision/refresh the operator VM (dev-operator; inventory group operators)
+dev-operator *args:
+    cd {{ansible_dir}} && ANSIBLE_CONFIG="$(pwd)/ansible.cfg" SOPS_AGE_KEY_FILE=../kubernetes/infra/_out/age.agekey \
+      ansible-playbook dev-operator.yml {{args}}
 
 # Ansible: the relay-bus agent skill (Relay v0.9.0+) for the dev-workers' agent user. Opt-in per host
 # (relay_agent_skill_enabled) and never part of `just dev-workers`. Needs the release's two skill assets
@@ -328,7 +374,7 @@ edge-smoke *args:
 
 # The renderer's and the reconciler's unit tests, and the docker runtime fixture (the pinned Caddy).
 edge-test:
-    python -m unittest scripts.tests.test_edge_render scripts.tests.test_edge_gateway scripts.tests.test_estate_provision_matrix scripts.tests.test_edge_audit_callers
+    python -m unittest scripts.tests.test_edge_render scripts.tests.test_edge_gateway scripts.tests.test_estate_provision_matrix scripts.tests.test_edge_audit_callers scripts.tests.test_agent_pins
     python scripts/tests/edge_runtime.py
 
 # The home gateway (UniFi) half: kubernetes/edge/gateway.yaml + the lan_dns hosts. `plan` prints the

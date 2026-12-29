@@ -1,0 +1,102 @@
+---
+# Where the admin set may land, checked before the agent is configured (imported first by openbao.yml).
+# The agent renders into ONE fixed directory outside every home, /var/lib/ailab-admin: templates/openbao-agent.hcl.j2
+# names each destination literally, and this file refuses any other admin directory and any render list that
+# points elsewhere. The directory is root:<admin user> 2750 (openbao.yml makes it so, and its verification checks
+# it after every start) and every parent is root-owned and writable by root alone, so the admin user cannot
+# create, rename or replace anything on the agent's paths: no later symlink, move or `git init` can send a render
+# into a work tree. Group <admin user> must have no other member, or the files would not be the admin user's
+# alone, and group openbao-agent (which reads the agent's token, and so every value) no member but the admin
+# user and no other user's primary group but its own system user's. The admin user's home holds links only
+# (~/.git-credentials, ~/.ssh/id_ed25519, the checkout links), which git stores as links, never as content.
+# The string checks run on the controller, the rest on the host; only paths are printed.
+# scripts/tests/test_dev_operator_role.py evaluates the string checks; tests/test-dev-operator.sh [F] runs both.
+
+- name: Assert the admin set's destinations are the fixed admin directory's files (strings)
+  vars:
+    renders: "{{ dev_operator_admin_renders }}"
+    home: "{{ dev_operator_admin_home }}"
+    adm: "{{ dev_operator_admin_dir }}"
+    adm_re: "^{{ dev_operator_admin_dir | regex_escape }}/[A-Za-z0-9][A-Za-z0-9._-]*$"
+    bad_part: '(^|/)\.\.?(/|$)|//|/$'
+  ansible.builtin.assert:
+    that:
+      - dev_operator_admin_user is match('^[a-z][a-z0-9-]*$')
+      - home == '/home/' ~ dev_operator_admin_user
+      - adm == '/var/lib/ailab-admin'
+      - renders | map(attribute='dest') | select('search', bad_part) | list | length == 0
+      - renders | map(attribute='dest') | reject('match', adm_re) | list | length == 0
+      - dev_operator_pve_ssh_key_path is match(adm_re)
+    fail_msg: >-
+      The admin set must land in files directly in /var/lib/ailab-admin, the directory the agent template names,
+      and the admin user's home must be {{ '/home/' ~ dev_operator_admin_user }} (now dev_operator_admin_dir={{ adm }},
+      dev_operator_admin_home={{ home }}, destinations {{ renders | map(attribute='dest') | join(', ') }}), with no
+      '.', '..' or empty component.
+    quiet: true
+
+# A walk up the tree for .git (a directory, or the file of a linked worktree) rather than `git rev-parse`: the
+# directory need not exist yet, and git run as root refuses a work tree another user owns ("dubious
+# ownership"), which would read as "not inside one".
+- name: Refuse an admin directory that the admin user could move, or that is in a work tree (on the host)
+  vars:
+    dests: "{{ dev_operator_admin_renders | map(attribute='dest') | list }}"
+  ansible.builtin.shell: |
+    set -uo pipefail
+    user={{ dev_operator_admin_user | quote }}
+    adm={{ dev_operator_admin_dir | quote }}
+    bad=0
+    no() { echo "$*" >&2; bad=1; }
+    h="$(getent passwd "$user" | cut -d: -f6)"
+    [ "$h" = {{ dev_operator_admin_home | quote }} ] || no "the home of $user is ${h:-unknown}, not {{ dev_operator_admin_home }}"
+    # The files are 0640 root:$user: group $user must be $user alone.
+    gid="$(getent group "$user" | cut -d: -f3)"
+    members="$(getent group "$user" | cut -d: -f4)"
+    [ -n "$gid" ] || no "there is no group $user"
+    [ -z "$members" ] || no "group $user has other members ($members); the admin set would not be $user's alone"
+    others="$(getent passwd | awk -F: -v g="$gid" -v u="$user" '$4 == g && $1 != u { print $1 }' | paste -sd ' ' -)"
+    [ -z "$others" ] || no "group $user is the primary group of $others; the admin set would not be $user's alone"
+    # Group openbao-agent reads the token of the agent (its file sink is 0640 root:openbao-agent), which reads all seven
+    # values. What the role itself needs there: $user as the one member (the sink reader, openbao.yml), and the
+    # openbao-agent system user (the openbao_agent role) as the one user whose primary group it is. Anything else is
+    # refused. On a first run the group does not exist yet.
+    if bgid="$(getent group openbao-agent | cut -d: -f3)" && [ -n "$bgid" ]; then
+      extra="$(getent group openbao-agent | cut -d: -f4 | tr ',' '\n' | grep -vxF -e "$user" -e '' | paste -sd ' ' -)"
+      [ -z "$extra" ] || no "group openbao-agent has members beyond $user ($extra); they could read the agent's token"
+      prim="$(getent passwd | awk -F: -v g="$bgid" '$4 == g && $1 != "openbao-agent" { print $1 }' | paste -sd ' ' -)"
+      [ -z "$prim" ] || no "group openbao-agent is the primary group of $prim (only the openbao-agent user may have it)"
+    fi
+    # Every parent: a real directory, owned by root, writable by root alone.
+    p="$(dirname -- "$adm")"
+    while :; do
+      if [ -L "$p" ] || [ ! -d "$p" ] || [ "$(realpath -m -- "$p")" != "$p" ]; then
+        no "$p (a parent of $adm) is not a real directory"
+      else
+        read -r uid mode < <(stat -c '%u %a' -- "$p")
+        [ "$uid" = 0 ] || no "$p (a parent of $adm) is not owned by root"
+        (( (8#$mode & 8#022) == 0 )) || no "$p (a parent of $adm) is writable by a group or by others (mode $mode)"
+      fi
+      [ "$p" = / ] && break
+      p="$(dirname -- "$p")"
+    done
+    # The directory itself, when it exists (openbao.yml makes it root:$user 2750 next).
+    if [ -L "$adm" ]; then
+      no "$adm is a symlink (to $(readlink -- "$adm"))"
+    elif [ -e "$adm" ]; then
+      [ -d "$adm" ] || no "$adm is not a directory"
+      [ "$(stat -c %u -- "$adm")" = 0 ] || no "$adm is not owned by root"
+    fi
+    for d in {{ dests | map('quote') | join(' ') }}; do
+      [ ! -L "$d" ] || no "$d is a symlink"
+    done
+    # No work tree around it.
+    p="$adm"
+    while :; do
+      [ ! -e "$p/.git" ] || no "$adm is inside the git work tree $p"
+      [ "$p" = / ] && break
+      p="$(dirname -- "$p")"
+    done
+    exit "$bad"
+  args:
+    executable: /bin/bash
+  changed_when: false
+  check_mode: false # read-only

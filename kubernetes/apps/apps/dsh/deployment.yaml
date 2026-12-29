@@ -21,7 +21,7 @@ spec:
       terminationGracePeriodSeconds: 30   # SIGTERM starts root disposal on a 5s budget; give it room
       serviceAccountName: dsh-k8s-admin
       # The projected token is what kubectl (install-kubectl below) and the runbook's curl fallback
-      # authenticate with. The identity it carries is cluster-admin: k8s-admin.yaml, ADR 0025.
+      # authenticate with. Its cluster-admin binding is gone: k8s-admin.yaml, ADR 0025.
       automountServiceAccountToken: true
       # runAsNonRoot is deliberately ABSENT here and set per-container instead. The
       # fix-ownership initContainer below must run as root, and a pod-level runAsNonRoot: true

@@ -1,0 +1,33 @@
+# WHERE THE RELAY AGENT VM APPLIER READS THIS REPOSITORY FROM (relay#1051; ADR 0052, condition 8). The same public mirror and
+# the same branch as `flux-system` (clusters/ai/flux-system/gotk-sync.yaml), with one difference: a commit counts only with
+# a good signature of the forge. docs/runbooks/relay-agent-applier.md, "Condition 8: the two sources".
+#
+# WHO READS IT: every unit of this work but the one that brings this file (clusters/ai/relay-agent-*.yaml). They carry the
+# approvals, the pin, the guards and the scripts that run beside a token. The module code comes through GitRepository
+# relay-agent-iac of each workspace, at the one commit this tree names, so its hash binds it to what was verified here.
+#
+# A COMMIT WITHOUT THAT SIGNATURE: source-controller reports SourceVerified=False and keeps the last artifact. The units
+# stay as they are and go on with the next signed merge; nothing else of the estate waits, and RelayAgentSourceUnverified
+# fires (monitoring/relay-agent-source-rules.yaml).
+#
+# WHAT IS CHECKED: the signature of the newest commit of `main`, at each fetch (mode HEAD, source-controller v1.8.5).
+#
+# The admission guards hold this object to exactly these fields (../relay-agent-guards/guards.yaml, `source`).
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: GitRepository
+metadata:
+  name: relay-agent-verified
+  namespace: flux-system
+  labels:
+    app.kubernetes.io/part-of: relay-agent-source
+spec:
+  interval: 1m
+  timeout: 60s
+  url: https://github.com/cchifor/ailab.git
+  ref:
+    branch: main
+  verify:
+    mode: HEAD
+    secretRef:
+      name: relay-agent-forge-key
+  suspend: false # in the file, so that Flux writes it back: a stop that has to last is a commit

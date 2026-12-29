@@ -166,7 +166,16 @@ History:
   Its step 9 PR (#2603) was not merged the same day. Every nightly snapshot from 2026-12-23 up to the first snapshot
   run that passes its envelope check on the new recipient is encrypted to the 12-19 identity, whose passphrase is
   lost, so the escrow cannot open them. The 12-22 bundle holds a
-  raft snapshot of its own. The owner has not yet test-opened the 12-22 escrow (step 10).
+  raft snapshot of its own. The owner test-opened the 12-22 escrow with its passphrase on 2026-12-26 (step 10).
+- 2026-12-28: a snapshot on the 12-22 recipient is proved, up to its copy off-site. The operator started both jobs by
+  hand, after the first run of `openbao-relay-agent-iac-provision` had ended (09:51:31Z).
+  - `openbao-snapshot-b8-0951`, 09:51:40Z to 09:51:47Z: it passed its envelope check. The file is
+    `openbao-20261228T095142Z-8c7d5df1.snap.sops`, encrypted to
+    `age19376n7gyfnrl0tfwzjwxu5mfjqr89ls53fjq5r34ewltlcrwmy5q9dnjdw`, the recipient of
+    `scripts/escrow/recipient.txt`. The ciphertext's sha256 is
+    `e7dcb0f59c303b2330b7d13dd18ef2d1c3aff1cd8c1a378c108ffdf7614f9504`.
+  - `rclone-openbao-b8-0951-1`, 09:51:51Z to 09:52:09Z: `verified and copied` for the same file with the
+    same ciphertext sha256, and `RESULT: OK` at the end.
 
 ## Recover
 

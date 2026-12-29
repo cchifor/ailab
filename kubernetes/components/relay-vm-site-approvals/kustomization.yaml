@@ -1,0 +1,25 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+# The reviewed approvals of VM sites, for the hub (relay issue 1051; docs/runbooks/relay-agent-automation.md, "Pairing a
+# site by a commit"). approvals.json is the whole input: one entry approves one installation key, and MERGING A CHANGE OF IT
+# IS THE APPROVAL. .gitea/workflows/relay-agent-pairing-review.yaml proposes one, nobody types one.
+#
+# NOT INCLUDED ANYWHERE YET. kubernetes/apps/apps/relay includes it in the change that turns VM sites on (R2), because a
+# hub refuses to start with RELAY_VM_SITE_APPROVALS_FILE and without RELAY_VM_SITES, and the hub of today (v0.29.0) knows
+# neither. Including it is a Recreate rollout of Relay; a later change of approvals.json restarts nothing.
+#
+# THE CONFIGMAP COMES WITH THE HUB, from this file alone, under a fixed name: so it exists before anything holds a right in
+# the hub's namespace. The installer of a site may CREATE ConfigMaps there (a create cannot be bound to a name), and an
+# object that is missing is one it could make, and approve itself with. For the same reason the volume is not optional.
+configMapGenerator:
+- name: relay-vm-site-approvals
+  namespace: relay
+  files:
+  - approvals.json
+  options:
+    # The pod names it, and the kubelet refreshes the mounted file when it changes.
+    disableNameSuffixHash: true
+    labels:
+      app.kubernetes.io/part-of: relay
+patches:
+- path: deployment.yaml

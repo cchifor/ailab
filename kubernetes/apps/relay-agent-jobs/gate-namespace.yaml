@@ -1,0 +1,52 @@
+# The namespace of the R1 gate (relay#1051; docs/runbooks/relay-agent-jobs.md, "The R1 gate"). It is here for one Secret:
+# the provider's TEST token, which may make and delete VMs in the AGENT pool.
+#
+# In relay-agent-vm that Secret would lie beside the runner pods, which execute module code and may list every Secret of
+# their namespace (kubernetes/apps/relay-agent-iac/namespaces.yaml, "What a runner can read"): the applier would then hold
+# rights in the agent pool that its own token does not have. Nothing here runs module code, no Role of the applier reaches
+# into it, and the gate is the only pod.
+#
+# What the gate needs from relay-agent-vm (two Terraform objects, the published template, the record of heat stops) it may
+# read there by name: rbac.yaml.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: relay-agent-gate
+  labels:
+    app.kubernetes.io/part-of: relay-agent-jobs
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+# Every pod, both ways. networkpolicy.yaml adds what the gate needs.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: relay-agent-gate
+  labels:
+    app.kubernetes.io/part-of: relay-agent-jobs
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+# The CA that signed OpenBao's server certificate: PUBLIC, the same bytes as
+# ansible/roles/openbao_agent/files/ailab-root-ca.crt, like the copies of kubernetes/apps/relay-agent-iac/openbao-ca.yaml.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: relay-agent-gate-openbao-ca
+  namespace: relay-agent-gate
+  labels:
+    app.kubernetes.io/part-of: relay-agent-jobs
+data:
+  ca.crt: |
+    -----BEGIN CERTIFICATE-----
+    MIIBdDCCARqgAwIBAgIUJQrYpVSKOXi3XStpfcHEXtpP9XYwCgYIKoZIzj0EAwIw
+    GDEWMBQGA1UEAxMNYWlsYWItcm9vdC1jYTAeFw0yNjA2MTgxNjAxMjZaFw0zNjA2
+    MTUxNjAxMjZaMBgxFjAUBgNVBAMTDWFpbGFiLXJvb3QtY2EwWTATBgcqhkjOPQIB
+    BggqhkjOPQMBBwNCAAQ5S+4Id3d76XxAMxGnNGAsx5wwTEBy7/bbDB5xNzmd1EB+
+    /3QtzTwE+UKKzwrd1tX0bt5zShY0ppiFKAIBAgqio0IwQDAOBgNVHQ8BAf8EBAMC
+    AqQwDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4EFgQUdQVfmgnDuh5At8rquET8Kvit
+    CiowCgYIKoZIzj0EAwIDSAAwRQIhANZLA7YR4GUeTHkk5CoMJ2plHbuZgKXb3mSe
+    f2OXnY3hAiA+pOE9+1E+RlQ/8nAhlqXXqOoNgo84sYR9LlGPtPvA1A==
+    -----END CERTIFICATE-----

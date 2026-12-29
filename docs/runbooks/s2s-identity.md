@@ -74,7 +74,8 @@ which defeats any owner-review gate. The split was executed on 2026-10-06.
   were proven to return 401.
 - `.12`/`.13` presented changed SSH host keys and were not touched. Resolved: the dev-worker-5 and
   dev-worker-6 slots were retired on 2026-09-23 and 2026-09-21. Those addresses now belong to the
-  cloudlab CI runners `cloud-ci-13` (6113) and `cloud-ci-9` (6109), as `docs/network-plan.md`
+  cloudlab CI runner `cloud-ci-13` (6113) and the operator VM `dev-operator` (4210, created as `operator-1`; `.13` was the
+  cloudlab runner `cloud-ci-9` until its retirement on 2026-12-27), as `docs/network-plan.md`
   records. The fleet is `dev-worker-1..4` on `.8`–`.11`.
 - Known effects, both by design: the owner-ack `approve-pin` flow on platform can no longer be
   posted as the owner by a worker, and "merge as chifor from a worker" no longer works. The owner
@@ -353,12 +354,10 @@ before its slot is cut over:
   PR author); it takes effect when both reviewer hosts are converged. There a `merge_authors_by_repo`
   entry ADDS to the global list.
 - **platform `OWNER_ACK_USERS`:** a repository variable, changed outside this repository (plan D3).
-- **Stateless reviewer (`cchifor/reviewer`): not deployed.** No coordination repository exists
-  (`cchifor/reviewer-coord` and `cchifor/reviewbot-coord` both answer 404), so there is no live
-  `policy.json` to update. Its deployment must name the four slot bots in `merge_authors` AND in every
-  `merge_authors_by_repo` override, because there an override REPLACES the global list for its repository,
-  with a transition test in that repository (`dev-worker-bot` and every slot bot eligible, an unrelated
-  author denied, per override).
+- **Stateless reviewer (`cchifor/reviewer`):** `merge_authors` in its `policy.json` has to name the four slot
+  bots. There, too, a `merge_authors_by_repo` entry ADDS to the global list, so one entry for each bot is
+  enough. It was not deployed on 2026-10-11. It is now, and its `policy.json` is in the private
+  `chifor/reviewer-coord` (`dev-workers.md`, "Protected files and the reviewer policy").
 
 **Rotation, per slot (same machine).** Mint-before-revoke, one slot at a time, never touching `common`
 or a sibling:

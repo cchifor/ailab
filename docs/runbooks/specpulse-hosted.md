@@ -10,20 +10,24 @@ Flux Kustomizations, each `dependsOn` the previous with `wait: true`: `specpulse
 CNPG, Keycloak) -> `specpulse-hosted-install` (the generated keys, Job `install-rN`; Flux waits for the Job to
 complete) -> `specpulse-hosted-app` (Google Secret, PVCs, Service, Deployment `specpulse-hosted` with `web` and
 `provision`). The only ingress is the edge proxy (phase 3, below): it reaches the app pod on 8000, and Keycloak's 8080
-is admitted to the edge proxy, the install Job and the app pod. Beside that chain, `specpulse-hosted-identity-dump` (the
-nightly dump, its volume and the restore drill) comes after the identity layer, and nothing waits for it.
+is admitted to the edge proxy, the install Job and the app pod. Beside that chain, three layers come after the identity
+layer, and nothing waits for any of them: `specpulse-hosted-identity-dump` (the nightly dump, its volume and the restore
+drill), `specpulse-hosted-registry-copy` (the nightly encrypted copy of the registry: "Nightly copy of the registry")
+and `specpulse-hosted-data` (the PostgreSQL server for the workspace's data, and its dump: "PostgreSQL server for the
+workspace data").
 The retirement commit (below) is merged by hand AFTER the Job has succeeded AND the pre-retirement checks pass.
 
 Secrets (never printed, never regenerated; names only): `specpulse-hosted-install` (`install`, identity layer),
-`specpulse-hosted-keys` (`policy`, `clients`, `root`, `provision`, install layer), `specpulse-hosted-google`
-(`google_id`, `google_secret`, app layer). All three are prune-disabled. Replacing `root` breaks encrypted data and
+`specpulse-hosted-keys` (`policy`, `clients`, `root`, `provision`, install layer), `specpulse-hosted-workspace`
+(`workspace-a`, install layer, which is no credential: the id of the workspace that moves to PostgreSQL),
+`specpulse-hosted-google` (`google_id`, `google_secret`, app layer). All four are prune-disabled. Replacing `root` breaks encrypted data and
 sessions; replacing `clients` changes derived client secrets and realm ownership markers: rotation is its own reviewed
 runbook.
 
 `specpulse-hosted-metrics-mcp` (`keyring.json`, app layer, prune-disabled; 2026-12-23) is the Metrics MCP keyring,
 projected into the `web` container only, at `/run/secrets/keyring.json` (`SPECPULSE_MCP_KEYS_FILE`). It is this deployment's own: never a copy of the standalone's
 `specpulse-metrics-mcp`. It was generated in a throwaway in-memory pod and encrypted there, so no plaintext copy exists
-outside the cluster. It is NOT in the backup records (`scripts/specpulse_backup` records the three Secrets above
+outside the cluster. It is NOT in the backup records (`scripts/specpulse_backup` records the three with keys above
 only), as SpecPulse `docs/mcp.md` requires ("keep the MCP root keys separate from database
 backups"). Its `overrides` is empty. Its one epoch was created at 20:43Z, after that evening's clone refresh had
 installed the copied workspace (#2639 run). That refresh copied no MCP keys, step-up attempts, audit rows or
@@ -1243,8 +1247,10 @@ The hosted app and the standalone specpulse.chifor.me (`docs/runbooks/specpulse.
   Restore it only with the app stopped ("Maintenance scale-down"): copy it over `/control/identity.db`, delete
   `identity.db-wal` and `identity.db-shm`, and delete every row of `tickets`, so that no sign-in from before the copy
   comes back and everyone signs in again. Delete the directory once the next roll is verified.
-- **Pins:** change the digest in `app/deployment.yaml` only, in all three places: `prepare`, `web` and `provision`. Update
-  `IMAGE` in `scripts/tests/test_specpulse_hosted_phase2.py` to match.
+- **Pins:** change the digest in `app/deployment.yaml`, in all three places: `prepare`, `web` and `provision`. Update
+  `IMAGE` in `scripts/tests/test_specpulse_hosted_phase2.py` to match, and the digest in
+  `registry-copy/kustomization.yaml` in the same commit: the nightly copy of the registry reads it with the site's own
+  image, and `scripts/tests/test_specpulse_hosted_registry_copy.py` fails while the two differ.
 - **Never the install Job.** `install/job.yaml` keeps the digest it ran with. It carries the force annotation, so a
   template edit replaces it, and a replaced Job re-runs the one-time installer against a database that no longer has
   `sp-install`. A deliberate re-run is a new Job name ("Empty-database bootstrap").
@@ -2170,7 +2176,7 @@ print("restore points in all, MiB", total >> 20)
 PY
 ```
 
-**Delete none of them without the owner's decision.** The operator reported five older ones on `/data`, about 12 GB. The
+**Delete none of them without the owner's decision** (since then there is one: "Delete the old restore points"). The operator reported five older ones on `/data`, about 12 GB. The
 PR lists them by name, as an open point for the owner. The rule above, "Delete the directory once the next roll is
 verified", waits for that decision too. Only a failed copy of this same roll may go (step 5).
 
@@ -2759,6 +2765,156 @@ specpulse: the process did not end within 20 s and was cut after the server had 
   image pinned.
 - `scripts/specpulse-clone/` still names `80bb608e`, as the entries above say.
 
+2026-12-28: moves from `586cfeb3` (specpulse `9688ba7b`, the release that can hold a workspace on PostgreSQL; its
+pin was step 1 of `docs/runbooks/specpulse-hosted-postgresql-cutover.md`) to `efeb57c5` (specpulse `b35917db`, publish
+run 216321). In between is #263 alone. The standalone takes the same build in a pull request of its own. Use
+`no-automerge` to hold the pull request. The merge restarts the site (Recreate): visitors see 503 until the new pod
+is Ready.
+
+- **What a member sees: the feature page shows the evidence again when two or more groups of a feature set are
+  open.** Since the workspace's move to PostgreSQL the page's request for the evidence of several groups answered
+  500 (`UnsupportedSQL`, "? without a type"), and the page showed no evidence for them. With one group open it
+  worked. The rows of the statement's list gave their placeholders no type on PostgreSQL, and each row now says its
+  own (`sp_text(?)`). It is a read: nothing was written, so nothing is repaired. A workspace on its file never had
+  the fault.
+- **No migration**, for a workspace or for the identity database, and no change of the schema. There is no new
+  setting, dependency, environment variable or Secret.
+- **No restore point is taken for this roll, and none is needed.** The moved workspace's data is on PostgreSQL,
+  where nothing copies it before the start: the newest copy is the nightly dump of 20:00 UTC. A release without a
+  migration does not wait for one.
+- **The same pull request takes the finished Jobs of the move out of
+  `kubernetes/apps/specpulse-hosted-move/kustomization.yaml`**
+  (`docs/runbooks/specpulse-hosted-postgresql-cutover.md`, "After the move", 4): the image is in every Job's
+  template, and Flux would have run each of them again. Flux prunes the four Job objects.
+- **Pins:** the four image lines of `app/deployment.yaml` (`prepare`, `migrate`, `web` and `provision`), the digest
+  in `kubernetes/apps/specpulse-hosted-move/kustomization.yaml`, which a test keeps equal to them, and `IMAGE` in
+  `scripts/tests/test_specpulse_hosted_phase2.py`. Never the install Job.
+
+**After the merge**, all three read only:
+
+```sh
+K get pod -l app.kubernetes.io/name=specpulse-hosted -o jsonpath='{range .items[*].spec.initContainers[*]}{.name} {.image}{"\n"}{end}{range .items[*].spec.containers[*]}{.name} {.image}{"\n"}{end}{range .items[*].status.containerStatuses[*]}{.name}={.restartCount}{"\n"}{end}'
+K get jobs
+logs=$(K logs deploy/specpulse-hosted -c web) && printf '%s\n' "$logs" | awk '/UnsupportedSQL/ {u++} /Request failed/ {r++} /Traceback/ {t++} END {print "UnsupportedSQL", u+0, "Request failed", r+0, "Traceback", t+0}'
+```
+
+- The first prints `prepare`, `migrate`, `web` and `provision`, each with
+  `registry.chifor.me/specpulse/specpulse@sha256:efeb57c58fa7e421d74947b3f67d3747f585085393892bb0a18c08fe51c53380`,
+  then `web=0` and `provision=0`. The pod stays 2/2 Ready for at least 2 minutes.
+- The second lists none of `specpulse-hosted-preflight-r2`, `specpulse-hosted-move-r1`,
+  `specpulse-hosted-compare-r1` and `specpulse-hosted-resume-r1`: Flux has pruned them. None of them has run again.
+- A member of the moved workspace signs in, opens a feature set that has two or more groups, and opens two of them.
+  The evidence of both appears. The request is `/api/v1/pages/feature` with `group=` twice, and it answers 200.
+- Only then the third command: it prints `UnsupportedSQL 0 Request failed 0 Traceback 0`. A count before the page
+  was opened says nothing about #263. When the log cannot be read it prints kubectl's error and no counts: that is
+  no result.
+
+**Going back to `586cfeb3` is a re-pin**: put
+`sha256:586cfeb35be0996349ad933df0e8043f9227c177ca920da7dad7c6b33318a255` back in the places that "Pins" names.
+With no Job listed it runs nothing but the site's own Recreate: leave the Jobs out of the list. Both builds have the
+same schema, and this release stores nothing in a new form, so `586cfeb3` reads everything that `efeb57c5` wrote.
+Under it the feature page fails again as before, for several open groups.
+
+2026-12-28: moves from `efeb57c5` (specpulse `b35917db`, publish run 216321) to `b5acfd5b` (specpulse `40f3dcca`,
+publish run 216785). In between is #264 alone. The standalone takes the same build in a pull request of its own,
+which is merged and checked first. Use `no-automerge` to hold the pull request, and do not merge it while a run is
+in progress on this site. The merge restarts the site (Recreate): visitors see 503 until the new pod is Ready.
+
+- **#264 changes how three things behind the pages are read, in a few statements each instead of one per row or per
+  key.** The commits of a feature set's period (its **Code** tab) take two statements. The cited evidence of the keys
+  that moved in a period (read for the figures that compare two runs) is read in batches of a fixed size: what is
+  held in memory is bounded, for two distant runs too. A past snapshot of the code index answers many chunk
+  questions of that comparison in one statement. These are reads: nothing is repaired.
+- **No migration**, for a workspace or for the identity database, and no change of the schema. There is no new
+  setting, dependency, environment variable or Secret.
+- **No restore point is taken for this roll, and no Job runs.** A release without a migration does not wait for a
+  dump, and `kubernetes/apps/specpulse-hosted-move` lists no Job.
+- **Pins:** the four image lines of `app/deployment.yaml` (`prepare`, `migrate`, `web` and `provision`), the digest
+  in `kubernetes/apps/specpulse-hosted-move/kustomization.yaml`, which a test keeps equal to them, `IMAGE` in
+  `scripts/tests/test_specpulse_hosted_phase2.py`, and the digest in `registry-copy/kustomization.yaml`, which the
+  nightly copy of the registry runs in and a test keeps equal to the site's. Never the install Job.
+
+**After the merge**, both read only:
+
+```sh
+K get pod -l app.kubernetes.io/name=specpulse-hosted -o jsonpath='{range .items[*].spec.initContainers[*]}{.name} {.image}{"\n"}{end}{range .items[*].spec.containers[*]}{.name} {.image}{"\n"}{end}{range .items[*].status.containerStatuses[*]}{.name}={.restartCount}{"\n"}{end}'
+logs=$(K logs deploy/specpulse-hosted -c web) && printf '%s\n' "$logs" | awk '/UnsupportedSQL/ {u++} /Request failed/ {r++} /Traceback/ {t++} END {print "UnsupportedSQL", u+0, "Request failed", r+0, "Traceback", t+0}'
+```
+
+- The first prints `prepare`, `migrate`, `web` and `provision`, each with
+  `registry.chifor.me/specpulse/specpulse@sha256:b5acfd5b753a52bb620f3cb8daf24ffbdd1ab0bf2a60280ec4f9a40ba88e8d92`,
+  then `web=0` and `provision=0`. The pod stays 2/2 Ready for at least 2 minutes.
+- A member of a workspace signs in, opens **Iterations**, which compares two runs, and on a feature set the
+  **History** and **Code** tabs, which show a run's metric evidence and the commits of the period. Their requests
+  (`/api/v1/pages/iterations`, `/api/v1/pages/feature` with `tab=hist` and with `tab=code`) answer 200.
+- Only then the second command: it prints `UnsupportedSQL 0 Request failed 0 Traceback 0`. A count before the pages
+  were opened says nothing about #264. When the log cannot be read it prints kubectl's error and no counts: that is
+  no result.
+
+**Going back to `efeb57c5` is a re-pin**: put
+`sha256:efeb57c58fa7e421d74947b3f67d3747f585085393892bb0a18c08fe51c53380` back in the places that "Pins" names.
+With no Job listed it runs nothing but the site's own Recreate. Both builds have the same schema, and this release
+stores nothing in a new form, so `efeb57c5` reads everything that `b5acfd5b` wrote.
+
+## Delete the old restore points
+
+**All but the newest two are deleted**, by the owner's decision of 2026-12-26. That replaces the earlier decision that the
+older ones stay, which an entry above still states. It is for `/data` alone: the restore points under `/control` stay. A
+one-shot Job, `prune-r1`, did it beside the running site, after it had proven that both of those open. The pull request that
+took the Job out, #2737, has these lines of its log: every restore point with the number of its files and its bytes, kept
+or deleted, and the last line. The SHA-256 of the two that were kept, before and after the deletions, were lines of the
+same log, and the operator compared them there before the Job went. The last line was:
+
+```text
+PRUNE_OK kept=2 deleted=7 freed_bytes=20551213056
+```
+
+That is 7 restore points and 20551213056 bytes.
+
+The way back to a build before those two is gone, wherever an entry above needs one of the deleted restore points for it.
+`/data/.pre-roll-20261223-80bb608e` went too: it was `BASE` of `scripts/specpulse-clone/clone.py`, so a data refresh with
+that script needs another base first.
+
+What the Job did not prove or prevent:
+
+- It moved each file into a directory of its own and compared it there before the deletion, so another file that took the name
+  was not deleted. A file that somebody wrote to in place, after that last comparison, would still have been deleted. Nothing
+  that runs on the volume writes in a restore point.
+- It compared the device of a file as well as its inode, size and time, but no test covered the device by itself.
+- Nothing but the time of the merge was there to keep it clear of 02:00 to 03:00 UTC. It had no schedule and did not look at
+  the clock.
+
+**A copy whose name begins with `pre-model-accounts-` is never selected or touched, wherever it lives.** It was saved by
+itself and is never rotated.
+
+To do it again, take the files back from the merge commit of #2736, which still has them and has the guard for that copy,
+and from no earlier one:
+
+```text
+5dc4db5d0482fda15d26d0189656a99ce01554a4
+```
+
+From it come the Job (`kubernetes/apps/specpulse-hosted/prune/`), the Flux file that applies it
+(`kubernetes/apps/clusters/ai/specpulse-hosted-prune.yaml`: without it Flux makes no Job), its tests
+(`scripts/tests/test_specpulse_hosted_prune.py`), its entry in `scripts/tests/test_manifest_paths.py`, and this section as
+it was there, with the table of the Job's last lines: that table says what a refusal or a failure means. The tests do not
+pass as they come back. They hold the image and the names of that day (`IMAGE`, `DELETE`, `KEEP`) and ask this section for
+the Job's name and the name of the branch that takes it out again: all of these are set anew, with the Job.
+
+Give the Job a name that was not used yet and the site's image of then, in a reviewed pull request. List the volume first and
+give the Job those names, to delete and to keep: with other names it deletes nothing. Merge it so that the Job is clear of
+02:00 to 03:00 UTC, and of the other backups with a fixed time. Do not restart or roll the site while it runs. Nobody deletes
+a restore point of an earlier roll by hand.
+
+| UTC | What runs then |
+|---|---|
+| 22:30 | the dump of the hosted site's identity database (`sp-identity-pg-dump`) |
+| 23:00 | the dump of the private site's database (`specpulse-pg-dump`) |
+| 23:30, Sunday | the check that the newest hosted dump opens (`sp-identity-pg-open`) |
+| 01:30 | the Velero schedule `specpulse-identity`, which copies the hosted dumps |
+| 02:00 | Velero's daily |
+| 03:00, Sunday | Velero's weekly |
+
 ## The kartra.com workspace: analyses with the standalone's keys
 
 Enabled 2026-12-15, 14:37Z to 14:39Z (owner: "Enable analysis for kartra on specpulse.ai. Use the same keys that are
@@ -3338,7 +3494,9 @@ Never put the key in OpenBao, CI, a transcript or argv.
    primary, claims and pod set; again at the end, with a watch kept from a snapshot resourceVersion): both Deployments at 0;
    applied revisions as derived; exactly the two claims bound to the recorded volumes; no pod but the CNPG instances
    (by ownership and label), the holder of the nightly dumps and dumps that have ended ("Nightly dump of the identity
-   database"), the baseline's completed installer pod and its own copy pod (admitted by UID, naming exactly
+   database"), the same pods and the instance of `sp-data-pg` ("PostgreSQL server for the workspace data"), the holder
+   of the registry's copies and copies that have ended ("Nightly copy of the registry"), the
+   baseline's completed installer pod and its own copy pod (admitted by UID, naming exactly
    the two claims); no `identity` session; the primary settled and never changed; exactly the two volume attachments, both
    on the copy pod's node. Inside the pod it checks the EFFECTIVE read-only flag of both mounts and the mount-root owner
    and mode before reading and again before publishing. It refuses a provisioned customer whose workspace database is
@@ -3532,16 +3690,18 @@ risk, as the owner accepted. The record is phase 4, step 4 ("Gates for the flip 
 `identity-dump/pg-dump-cronjob.yaml`: the CronJob `sp-identity-pg-dump` dumps every database of `sp-identity-pg` at
 22:30 UTC to the volume `sp-identity-pg-dumps` (10Gi) and keeps the newest 7 complete ones. The Deployment
 `sp-identity-pg-dumps-holder` keeps the volume mounted, read-only. Velero's schedule `velero-specpulse-identity` copies
-that volume at 01:30 and keeps it for 7 days, and `rclone-offsite` takes it off site at 04:00. Nothing else of this
-namespace is in Velero.
+that volume at 01:30 and keeps it for 7 days, and `rclone-offsite` takes it off site at 04:00. Of this namespace, only
+the dumps of `sp-data-pg` ("PostgreSQL server for the workspace data") and the encrypted copies of the registry
+("Nightly copy of the registry") are in Velero besides.
 
 It is the way back from a broken or lost identity database, with the application's volumes intact. **Not covered:**
 
 - **Up to a day.** Sign-ups, new workspaces and changes in Keycloak since the last dump are gone.
 - **A dump whose two keys are lost** (OpenBao and the owner's escrow). Nobody can open it.
 - **Sessions.** The restore ends every sign-in on purpose (step 6 below).
-- **The application's data.** `control` and `customers` are not in it. If those are lost too, only the matched set of
-  "Offline backup and restore drill" restores the site.
+- **The application's data.** `control` and `customers` are not in it. The registry on `control` has its own encrypted
+  copy every night ("Nightly copy of the registry"), taken at another time than this dump. If those volumes are lost
+  too, only the matched set of "Offline backup and restore drill" restores the site as one state.
 
 **Encrypted.** A dump holds the realms' signing keys and client secrets, so the Job pipes it through `sops` before it
 reaches the volume. No plaintext is ever in a file, not even in memory. The volume, Velero's copy and the off-site copy
@@ -3948,6 +4108,9 @@ metadata:
 spec:
   backupName: $BACKUP
   includedNamespaces: [specpulse-hosted]
+  labelSelector: # the backup also holds the data server's dumps and the registry's copies: leave those alone
+    matchLabels:
+      app.kubernetes.io/name: sp-identity-pg-dumps-holder
 YAML
 kubectl --context admin@ai -n velero get restores.velero.io
 ```
@@ -3957,6 +4120,391 @@ When the restore is `Completed`, look into the volume through the restored pod
 layer `specpulse-hosted-identity-dump` as in step 5, and Flux makes the Deployment again on
 the same claim. If the QNAP itself is lost, Velero's bucket is lost with it, and the copy is on Google Drive
 (`docs/decisions/`, ADR 0010).
+
+## Nightly copy of the registry
+
+`registry-copy/cronjob.yaml` and its program `registry-copy/copy.py` (Flux Kustomization
+`specpulse-hosted-registry-copy`): the CronJob `sp-registry-copy` copies the site's registry, `/control/identity.db`
+(customers, members, sign-in tickets), at 23:15 UTC to the volume `sp-registry-copies` (1Gi, on NFS) and keeps the
+newest 7 complete copies. The Deployment `sp-registry-copies-holder` keeps that volume mounted, read-only. Velero's
+schedule `velero-specpulse-identity` copies the volume at 01:30 and keeps it for 7 days, and `rclone-offsite` takes
+Velero's copies off site at 04:00. Until 2026-12-28 the registry had no copy off its volume at all (infrastructure
+issue #2843).
+
+**No restore of a copy has been rehearsed on the cluster.** The program was run in the Job's images against a
+throwaway registry (`scripts/tests/test-specpulse-registry-copy.sh`), and there a copy was opened with each key and
+compared row by row. On the cluster nobody has decrypted a copy or put one back. "Restore a copy of the registry" below
+is written from that test and from how SQLite, sops and the site are known to behave. Rehearse it once in a throwaway
+namespace, and correct the steps marked *(to verify in the rehearsal)*.
+
+**Nothing in the cluster ever opens a copy, and there is no drill.** The Job cannot decrypt, and it checks only the
+outside of what `sops` wrote. A green run and quiet alerts say that a file was written, not that it opens to the
+registry. Until a drill exists, the rehearsal is the only proof. Follow-up, not built yet: a scheduled drill, with the
+identity dump's decrypt ServiceAccount `sp-identity-pg-open`, that decrypts the newest copy into memory, compares it
+with the manifest's `plaintext.sha256` and runs `PRAGMA integrity_check`.
+
+It is the way back from a broken or lost registry. **Not covered:**
+
+- **Up to a day.** Workspaces and members made since 23:15 UTC are not in the newest copy.
+- **A copy whose two keys are lost** (OpenBao and the owner's escrow). Nobody can open it.
+- **Sign-ins.** A restore ends every sign-in on purpose (step 4 below).
+- **The rest of `control`.** Only the one file `identity.db` is copied. The restore points of a roll
+  (`.pre-roll-<label>`, "Updating the image") stay on the volume and nowhere else.
+- **The identity database and the workspace's data.** They have their own dumps ("Nightly dump of the identity
+  database", "PostgreSQL server for the workspace data"). The three are taken at different times of the evening, so
+  together they are no matched set: only "Offline backup and restore drill" makes one.
+
+**Encrypted, with the identity dump's two keys.** The registry holds the members and their encrypted sign-in tickets,
+so it leaves `control` as ciphertext only. The Job uses the identity dump's ServiceAccount `sp-identity-pg-dump` and
+its OpenBao role `sp-identity-dump-encrypt`, which may encrypt and nothing else: the Job cannot open what it wrote.
+Either of the two keys of "Nightly dump of the identity database" opens a copy: OpenBao's transit key
+`sp-identity-dump`, or the owner's escrow key. The layer makes no account, no role and no Secret of its own.
+
+**How it reads a registry that is in use.** `control` is a volume for one node, and the site's pod has it mounted. So
+the Job's pod runs only on the node of the site's pod (a required pod affinity) and mounts `control` **read-only**, in
+the mount only, as the Jobs of the move did beside the running site. The claim's volume does not say `readOnly`: the
+storage driver publishes the device once for each pod, and a read-only publish of a device that the site has mounted
+read-write is refused. The copy writes nothing there, and no commit of the site waits for it: the registry is in WAL
+mode, where a reader blocks no writer. It takes one consistent copy with SQLite's online backup into the pod's memory.
+When the site has the registry closed there is no log beside it, and the file is read as it is and compared before
+and after, byte for byte. SQLite then checks the copy (`PRAGMA integrity_check`). The copy in the clear is only in the
+pod's memory and is gone with the pod. The Job's image is the site's own, pinned in `registry-copy/kustomization.yaml`
+to the digest of `app/deployment.yaml`.
+
+On the volume, one directory for each copy:
+
+| File | What |
+|---|---|
+| `/copies/<time>/identity.db.sops` | The registry, encrypted by `sops` for the two keys. |
+| `/copies/<time>/MANIFEST.json` | When it was taken, how it was read, the size and SHA-256 of the registry in the clear and of the encrypted file, and the number of rows of each table. No row, no name of a customer. |
+| `/copies/<time>/SHA256SUMS` | The checksums of the two files above, for `sha256sum -c`. |
+| `/copies/<time>/COMPLETE` | The marker: only a directory with it counts as a copy, and only such a one is ever removed. |
+| `/copies/.registry-data` | Says that an earlier copy held a customer ("The copy refuses an empty registry"). |
+
+The log of a good run has this form and no more, with a line `removing <time>` for each old copy that goes. Its last
+line is `COPY_OK /copies/<time>`:
+
+```text
+=== registry copy 20261228T231502Z ===
+    registry: 262144 bytes, 4 tables, 57 rows, read as a file at rest
+    encrypted: 350012 bytes
+COPY_OK /copies/20261228T231502Z
+```
+
+So a copy also needs, at 23:15 UTC: OpenBao up and unsealed, and the site's pod on a node. If either is missing the run
+fails and the older copies stay. **The registry may have 32 MiB at most** (`LIMIT` in `copy.py`): `sops` needs many
+times the file's size in memory, and the pod has 1Gi. The program bounds it with `GOMEMLIMIT`; at 32 MiB the measured
+peak was about half of the pod's memory. A larger registry ends the run with a line that says so.
+Measure `sops` again before raising `LIMIT`, and change it together with its `GOMEMLIMIT`, the container's memory limit and the size of the volume `work`, in one pull request.
+
+**A roll of the site at 23:15 UTC** can wait for the copy: while the Job's pod has `control` mounted, the volume stays
+on that node. A copy takes seconds, and the Job is ended after 15 minutes at the latest.
+
+Never copy a decrypted registry to a workstation's disk, a pull request or a log.
+
+Alerts:
+
+- `SpecpulseRegistryCopyMissing`: the CronJob has not existed for 30 minutes. The other alerts need it, so they are
+  silent then. Look at `flux --context admin@ai get kustomizations specpulse-hosted-registry-copy`, or without the flux
+  CLI at `kubectl --context admin@ai -n flux-system get kustomization specpulse-hosted-registry-copy`.
+- `SpecpulseRegistryCopyStale`: no copy has succeeded for 26 hours.
+- `SpecpulseRegistryCopyFailed`: the newest scheduled copy failed. A failed copy by hand raises only `KubeJobFailed`.
+- `VeleroSpecpulseRegistryBackupStale`: Velero has not copied the volume `registry-copies` for 36 hours. It reads the
+  copy of the volume itself, not the schedule's success.
+
+### Check the copies
+
+This only reads:
+
+```sh
+K() { kubectl --context admin@ai -n specpulse-hosted "$@"; }
+kubectl --context admin@ai -n flux-system get kustomization specpulse-hosted-registry-copy
+K get cronjob sp-registry-copy
+K get deploy sp-registry-copies-holder
+K exec deploy/sp-registry-copies-holder -- sh -c 'cd /copies && df -h . && ls -d [0-9]*/COMPLETE'
+K exec deploy/sp-registry-copies-holder -- sh -c 'cd /copies && cd "$(ls -d [0-9]* | tail -n 1)" &&
+  sha256sum -c SHA256SUMS && cat MANIFEST.json'
+```
+
+Both files answer `OK`. The manifest's numbers of rows are those of the registry at that moment. Before the first night
+there is no copy.
+
+### Run a copy of the registry by hand
+
+Before a roll of the site or work on `control`, for example:
+
+```sh
+K() { kubectl --context admin@ai -n specpulse-hosted "$@"; }
+job=sp-registry-copy-hand-$(date -u +%Y%m%d%H%M%S)
+K create job --from=cronjob/sp-registry-copy "$job"
+K wait --for=condition=complete --timeout=20m "job/$job"
+K logs "job/$job"
+```
+
+It succeeded only if `wait` answers `condition met` **and** the last line of the log is `COPY_OK /copies/<time>`. A
+failed Job leaves `wait` standing until its timeout, so look at the log from a second terminal. It counts as one of the
+7 and so removes the oldest. Keep the name's form: the offline backup's check of the namespace's pods knows ended
+copies by it. A copy that runs or waits during an offline capture makes it refuse, so start no capture between 23:10
+and 23:35 UTC: with the site stopped the night's copy waits for a node until its 15 minutes are over. **Start no copy while another runs.** There is no lock between two runs: both would
+publish their own copy, and the one that loses the removal of an old copy ends with `FATAL`, having damaged nothing.
+
+### When a copy fails
+
+Every failure that the program sees ends the log with a line that starts with `FATAL:` and ends with what the run left:
+`nothing published, nothing removed`, or `<directory> is published and complete, the older copies were not all removed`.
+No line of the log ever holds a row of the registry, a name or a message of SQLite's. Two ends print no such line: the
+kernel ends a pod for memory, and while the registry stays locked the program waits inside SQLite's backup call, where it
+cannot end itself, so the Job's deadline ends it.
+
+| What you see | What it means, and what to do |
+|---|---|
+| The pod is `Pending` and has no log; the Job fails after 15 minutes | The site's pod is not there (the site is at 0 replicas, or it cannot start), so the copy has no node. Expected during a window with the site stopped. The alert clears with the next good night. |
+| The pod stays in `ContainerCreating`, with a `FailedMount` or `FailedAttachVolume` warning (`K describe pod <pod>`); the Job fails after 15 minutes | A volume of the pod could not be mounted. For `control`, the storage driver refused the second mount of a volume that the site has mounted. The site is not touched: check that its pod is ready. Read which volume and which error the event names. A refusal that comes again the next night is fixed by a pull request to `cronjob.yaml`, not by another run. |
+| The pod is `Failed` with the reason `OOMKilled`, or the Job failed with `DeadlineExceeded`, and no log ends with `FATAL` | Read `K describe job <job>` and `K describe pod <pod>`. The deadline removes the running pod, and its log with it: then read the Job's events, and run one by hand while you follow its log (`K logs -f "job/$job"`). `OOMKilled`: the registry, with its log, needs more memory than the pod has (see the limit above). The deadline with a log that stops after the first line: the registry stayed locked for the whole run; look at what the site is doing. A staging directory that was left is swept by a run 8 hours later. |
+| `OpenBao gave no token (the login ended with <n>)` | OpenBao is down or sealed, or the role `sp-identity-dump-encrypt` or its binding is gone: `openbao/sp-identity-dump-provision-job.yaml`. |
+| `sops ended with <n>` | OpenBao refused the encryption or went away. |
+| `the copies' volume is full or cannot be written (<name>)` | The volume `sp-registry-copies` took no more (`ENOSPC`: the NFS export is full; the claim's 1Gi is not a limit there) or cannot be written (`EROFS`, `EACCES`, `EIO`). Read `df` above and the holder's events, make room or repair the export, then run one by hand. |
+| `a step of the copy failed in the system, and not for a full volume (<name>)` | The system refused a step while the copy was staged, and not as a full or unwritable volume does. `ENOENT`: a program or a directory that the Job expects is not there (the tools of the init containers, the staging directory). Read the pod's events and its init containers' logs; a fault of the image or of `cronjob.yaml` is fixed by a pull request, not by another run. |
+| `what sops wrote is not a sops file for OpenBao and the owner` | The file was not wrapped for exactly the two keys. Nothing was published. Compare `TRANSIT_KEY` and `ESCROW` in `cronjob.yaml` with the identity dump's. |
+| `no consistent copy of the registry in 20 attempts (the last: <name>)` | For a minute or more the registry could not be read as one state. `SQLITE_BUSY`: a writer held it the whole time. `the registry changed during the copy`: the site wrote each time. `SQLITE_FULL`: the copy does not fit the memory volume `work` (128 MiB), so the registry with its log is far beyond the limit above. Run one by hand; if it repeats, look at the site. |
+| `the copy does not pass SQLite's integrity check`, or `SQLite cannot read the copy (<name>)` | **The registry on `control` is damaged**, or was read while torn. Run one by hand. If it repeats, the newest good copy is the way back: do not wait, 7 nights later it is gone. |
+| `the registry cannot be read (<name>)` | `/control/identity.db` is not there or not readable for the site's user. |
+| `the registry has <n> bytes, more than the <limit>` | See the limit above. It is checked on the main file before the copy, and again on the copy, which holds the pages of the log too. |
+| `this registry holds no customer, and earlier copies do` | Next section. |
+| `a copy of this very second is there already` | Two runs in one second. Run it again. |
+| `<name> at line <n>` | An error the program does not know, named without its message. The number is the line of `copy.py`. |
+
+### The copy refuses an empty registry
+
+A site that starts on a new, empty `control` makes an empty registry. Copied every night, it would push out every
+copy from before within a week, and each run would be a success. So the first copy that holds a customer leaves the
+file `/copies/.registry-data`. From then on, a run that finds no customer ends with this line, publishes nothing and
+removes nothing, and `SpecpulseRegistryCopyFailed` fires:
+
+```text
+FATAL: this registry holds no customer, and earlier copies do: nothing published, nothing removed
+```
+
+The answer is the restore below. **Never remove the file to make the job green:** the copies it protects are then the
+only ones, and the job would replace them with empty ones. It goes for one reason only: the owner has decided that the
+customers of the registry are given up. Only the Job's own pod has the volume writable, so it then goes by a reviewed
+change that runs the Job once with another command. This runbook has no command for it, on purpose.
+
+### Restore a copy of the registry
+
+*(All of it to verify in the rehearsal: see the top of this section.)* The copy replaces `/control/identity.db` while
+the site is stopped. **What it does not bring back:** workspaces and members made after the copy. Their realms in
+Keycloak and their data are still there, and the restored registry does not know them. Whether to go on then is the
+owner's decision. **What users see:** the maintenance page from step 3 to step 6, and everybody signs in again.
+
+With the owner present, on a Linux workstation with `escrow-identity.age`, `sops`, `age` and `sqlite3`. Everything in
+the clear stays in memory (`/dev/shm`).
+
+1. Choose the copy and check it where it is. This only reads:
+
+   ```sh
+   K() { kubectl --context admin@ai -n specpulse-hosted "$@"; }
+   K exec deploy/sp-registry-copies-holder -- sh -c 'cd /copies && ls -d [0-9]*/COMPLETE'
+   COPY='<the time of the chosen copy>'
+   K exec deploy/sp-registry-copies-holder -- sh -c "cd /copies/$COPY && sha256sum -c SHA256SUMS && cat MANIFEST.json"
+   ```
+
+   Both files answer `OK`. Take the newest copy from before the damage: the numbers of rows in the manifests show a
+   registry that lost its customers. If the volume itself is lost, "Bring the copies back from Velero" comes first.
+
+2. Open it with the owner's escrow key, and check that it is the registry that was copied:
+
+   ```sh
+   T=$(mktemp -d -p /dev/shm)
+   age -d -o "$T/escrow-identity.txt" escrow-identity.age # the owner types the passphrase
+   K exec deploy/sp-registry-copies-holder -- cat "/copies/$COPY/MANIFEST.json" > "$T/MANIFEST.json"
+   K exec deploy/sp-registry-copies-holder -- cat "/copies/$COPY/identity.db.sops" > "$T/identity.db.sops"
+   SOPS_AGE_KEY_FILE="$T/escrow-identity.txt" sops decrypt --input-type json --output-type binary \
+     "$T/identity.db.sops" > "$T/identity.db"
+   sha256sum "$T/identity.db.sops" "$T/identity.db"
+   grep sha256 "$T/MANIFEST.json"
+   sqlite3 "$T/identity.db" 'PRAGMA integrity_check'
+   ```
+
+   The first checksum is the manifest's `ciphertext`, the second its `plaintext`, and the last command prints `ok`.
+   **If one differs, stop:** take another copy. With OpenBao up, its transit key opens a copy as well, but only for the
+   ServiceAccount of the identity dump's drill and restore (`sp-identity-pg-open`): no Job that does this for the
+   registry exists yet.
+
+3. Stop the site by commits: "Maintenance scale-down", steps 1 and 3, for the app only. Keycloak may run. Wait until
+   the site's pod is gone. From here on the night's copy fails, as the table above says.
+
+4. End the sign-ins in the copy, as after a roll's restore point ("Updating the image"): a ticket that was used or
+   withdrawn after the copy would be valid again.
+
+   ```sh
+   sqlite3 "$T/identity.db" 'DELETE FROM tickets; PRAGMA integrity_check; SELECT count(*) FROM tickets'
+   ls "$T"
+   sha256sum "$T/identity.db"
+   ```
+
+   It prints `ok` and `0`, and no `identity.db-wal` or `identity.db-shm` is left in the directory. Note the checksum
+   for step 5.
+
+5. Put it back. Nothing has `control` mounted now, so a pod that does comes from a pull request: a Job in
+   `registry-copy/`, of the holder's image, as the site's user 10001, with `control` mounted writable at `/control`,
+   with no ServiceAccount token, that only waits (`sleep`) and has a deadline of an hour. The namespace's default
+   policy gives it no network. Flux reports the layer as not ready while that Job runs; that is expected. Then, with
+   `JOB` its name:
+
+   ```sh
+   K exec -i "job/$JOB" -- sh -c 'umask 077 && cat > /control/identity.db.restored' < "$T/identity.db"
+   K exec "job/$JOB" -- sha256sum /control/identity.db.restored
+   ```
+
+   The checksum is the one of step 4, or do not go on. Then the old registry steps aside, with its log if it has one,
+   and the copy takes its name:
+
+   ```sh
+   K exec "job/$JOB" -- sh -ec 'cd /control
+     for f in identity.db identity.db-wal identity.db-shm; do
+       if [ -e "$f" ]; then mv "$f" "before-restore.$f"; fi
+     done
+     mv identity.db.restored identity.db
+     ls -la'
+   rm -r "$T"
+   ```
+
+   The listing shows `identity.db`, owned by 10001, no `identity.db-wal` and no `identity.db-shm`, and the old files
+   under `before-restore.`. If such files are there from an earlier restore, the owner decides first whether they go.
+
+6. Remove the Job by its pull request **before** the site starts: its pod holds `control`, and the offline backup
+   refuses to run beside it. Then start the site by a commit and take the marker off ("Maintenance scale-down", steps 4
+   and 5). Sign in once, and open a workspace.
+
+7. Run a copy by hand (above): it ends with `COPY_OK`, and its manifest has the restored numbers of rows. Remove the
+   `before-restore.` files, by a pull request as in step 5, when the site works and the owner agrees: they are a
+   registry in the clear, on the volume where the registry is.
+
+### Bring the copies back from Velero
+
+*(All of it to verify in the rehearsal.)* Only when the volume `sp-registry-copies` itself is lost. It is "Bring the
+dumps back from Velero" of the identity dump, with these names: the CronJob `sp-registry-copy`, the layer
+`specpulse-hosted-registry-copy`, the Deployment `sp-registry-copies-holder`, the claim `sp-registry-copies`, the
+volume `registry-copies` in the list of copied volumes (where that section says `dumps`), and the path `/copies`. The
+restore's `labelSelector` is `app.kubernetes.io/name: sp-registry-copies-holder`: the same backup also holds the two
+volumes of dumps, which stay as they are.
+
+## PostgreSQL server for the workspace data
+
+`sp-data-pg` (`kubernetes/apps/specpulse-hosted/data/`, Flux Kustomization `specpulse-hosted-data`) is the server that
+holds the data of the one customer workspace since its move (`docs/runbooks/specpulse-hosted-postgresql-cutover.md`,
+application issue #168). `SP_PG_TARGETS` in `app/deployment.yaml` names it. The workspace's old `app.db` is not read any
+more, and the commands below that name that file do not reach its data. No layer waits for this one, but **without this
+server the site does not start**, because its init container `migrate` needs it.
+
+**Not to be confused with `specpulse-pg`** in namespace `specpulse`: that is the private site's server, on talos-cp2, with
+its own dumps and its own runbook. `sp-data-pg` is a copy of it for this site and shares nothing with it.
+`docs/runbooks/specpulse.md`, "PostgreSQL instance", has the reasons for the settings.
+
+| What | Where |
+|---|---|
+| Server | `Cluster` `sp-data-pg`: **one** instance, no standby, 40Gi on `qnap-iscsi`, 2Gi memory. Never raise `instances` alone. It prefers a node other than talos-cp2 and is tied to none: a drain moves it, and its volume follows. The database is down until it has started again. |
+| Database | `workspace_a`, UTF8, collation and character type C. Which workspace that is, is not in Git. |
+| Owner's role | `specpulse_owner`, for migrations and the dump. Its password is in the operator's Secret `sp-data-pg-app`, which in spite of its name is **not** the application's. |
+| Application's role | `specpulse_app`, 80 connections at most. Its password is in `sp-data-pg-role-app`, made once by external-secrets. No right on any table until the application's migration gives it. |
+| Server CA | The operator's Secret `sp-data-pg-ca`. It also holds the CA's **private key**: a client mounts the one item `ca.crt`, never the whole Secret. A test refuses anything else. |
+| Dumps | CronJob `sp-data-pg-dump`, 20:00 UTC, the newest 7 complete ones on the volume `sp-data-pg-dumps` (20Gi), **readable**, not encrypted. `velero-specpulse-identity` copies the volume at 01:30 and keeps it 7 days; `rclone-offsite` takes it off site at 04:00. |
+
+### Check that the data server is healthy
+
+This only reads:
+
+```sh
+K() { kubectl --context admin@ai -n specpulse-hosted "$@"; }
+kubectl --context admin@ai -n flux-system get kustomization specpulse-hosted-data
+K get cluster sp-data-pg
+K get cluster sp-data-pg -o jsonpath='{.status.managedRolesStatus}{"\n"}'
+K get cronjob sp-data-pg-dump
+K get deploy sp-data-pg-dumps-holder
+K exec deploy/sp-data-pg-dumps-holder -- sh -c 'cd /dumps && df -h . && ls -d [0-9]*/COMPLETE'
+```
+
+The cluster shows 1 instance, 1 ready, `Cluster in healthy state`, and `specpulse_app` is under `reconciled`. If it is
+not, look at `K describe externalsecret sp-data-pg-role-app`. Before the first night there is no dump.
+
+Alerts:
+
+- `SpecpulseDataPostgresPodCountLow`: the instance has not been Ready for 10 minutes. There is no standby.
+- `SpecpulseDataPgDumpStale`: no good dump for 26 hours. `SpecpulseDataPgDumpFailed`: the newest scheduled one failed.
+- `SpecpulseDataPgDumpMissing`: the server has a pod and the dump's CronJob has not existed for 30 minutes. The two
+  alerts above and Velero's are silent then. Look at `flux --context admin@ai get kustomizations specpulse-hosted-data`,
+  or without the flux CLI at `kubectl --context admin@ai -n flux-system get kustomization specpulse-hosted-data`.
+- `VeleroSpecpulseDataBackupStale`: Velero has not copied the volume `data-dumps` for 36 hours.
+- With the other servers: `CNPGVolumeNearlyFull`, `PostgresMetricsMissing`, `PostgresMetricsTargetDown`.
+
+`FATAL: no database here holds the application's data`: earlier dumps hold data and the server is an empty one. Nothing
+was published or removed. Leave the dumps and the file `/dumps/.application-data` alone and restore.
+
+**One workspace only, while the dump is readable.** The dump takes every database of `specpulse_owner`. A test stops a
+second workspace in Git until a person has decided: encrypt the dump, or accept the second one readable. A database made
+by hand is not seen by that test, so make none.
+
+### The offline backup beside the data server
+
+The offline backup admits the server's instance, the holder, ended dumps and the ended pod of a staged restore
+(`sp-data-pg-restore-rN`), which stays until the pull request that ends the restore. **Its set holds nothing of this
+server.**
+That is complete while nothing uses the server. Once the workspace has moved, its `app.db` is gone from `customers`, and
+the capture refuses with `workspace-missing-at-capture`, but only after the site was stopped. So the last set comes before
+the **move**, from a checkout that knows this server, and none after it. The first move was made without such a set, by the owner's decision
+(`docs/runbooks/specpulse-hosted-postgresql-cutover.md`, "No offline set for this move"). **No Job of the move may be in the namespace while a set is captured.** A
+dump that is running makes a capture refuse too: start none between 19:55 UTC and the end of that dump. A restore that
+is running does the same.
+
+### Restore a dump of the data server
+
+Always into a **new** database, never `--clean` and never into the one that the dump came from: the application would
+take the old state for the current one. `docs/runbooks/specpulse.md`, "Restore a dump into a new database", has the
+reasons, and how to find the active database and choose the dump.
+
+**In production: by pull requests, never by typed commands.** The Job is ready in
+`kubernetes/apps/specpulse-hosted/data/pg-restore-job.yaml`, and no layer applies it. It was tried on a throwaway server,
+not on the cluster.
+
+1. Stop the application by a commit ("Maintenance scale-down").
+2. In one pull request: list `pg-restore-job.yaml` in the `kustomization.yaml` beside it, and set `DUMP` to the time of a
+   complete dump. A test refuses one without the other. If the application already runs on `workspace_a_r1`, `FROM` is
+   that name, and `_r1` becomes `_r2` in the other places of the file.
+3. After the merge the operator makes the new database, and the Job checks the dump's checksums and loads it in one
+   transaction. This only reads:
+
+   ```sh
+   K get database.postgresql.cnpg.io,job
+   K logs job/sp-data-pg-restore-r1
+   ```
+
+   The last line is `LOAD_OK <time>/<from>.dump into <new>`. After any other end nothing was loaded: correct the cause in
+   Git, and the changed Job runs again. A database that is loaded already refuses a second load.
+
+   Flux waits for the Job, as for everything in the layer, but for 20 minutes only, and the Job may run for 2 hours. A
+   load that takes longer makes `specpulse-hosted-data` not Ready, with a failed health check, while the Job still
+   works. That is no failure of the restore: nothing waits for that layer, and Flux leaves the running Job as it is.
+   The layer is Ready again only when the Job has **succeeded**. A Job that ends in any other way, the limit of 2 hours
+   included, is not tried again (`backoffLimit: 0`), and the layer stays failed until the pull request that corrects
+   the restore, or the one that ends it. Judge the restore by the Job and its log, not by the layer.
+4. The load brings no rights, and the application refuses the new database until its own two steps have run as the owner
+   (`migrate` with the application's role, and the write gate's reset). **They are not written for this site yet. They
+   come with the switch, as reviewed Jobs too.** The right to connect is not among them: `migrate` never gives it to a
+   database that names its workspace, and the dump of a moved workspace does. The Job gives it itself, as the owner
+   and before the load, to the roles in `CONNECT_ROLES`; its log has the line `CONNECT on <new>: <roles>`.
+5. Check that the dumps' volume has room for two databases a night (step 8 in `docs/runbooks/specpulse.md`, whose
+   commands only read).
+6. By a commit, set the new name in the application's `SP_PG_TARGETS`, and start the application.
+7. In a last pull request, take the file out of `kustomization.yaml` and empty `DUMP`. The Job and the `Database` object
+   go, the database stays.
+
+**To look into a dump, or to prove it: local work.** Copy it from the holder to an owner-only directory, load it into a
+throwaway PostgreSQL 17 container without a network, and delete both afterwards. It holds the customer's data in readable
+form: never put it into a pull request, a log or an archive.
+
+If the volume of the dumps is lost, "Bring the dumps back from Velero" above has the way, with this server's names in
+place of the identity server's, the label in the `Restore` included.
 
 ## Keycloak administration
 

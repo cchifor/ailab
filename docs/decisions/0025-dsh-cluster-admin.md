@@ -1,6 +1,7 @@
 # ADR 0025 — The dsh harness holds `cluster-admin`
 
-**Status:** ACCEPTED (2026-09-18), operator decision. Implemented in `kubernetes/apps/apps/dsh/`
+**Status:** ENDED by the owner's decision of 2026-12-26: dsh is replaced and will be retired; the binding is removed. Before:
+ACCEPTED (2026-09-18), operator decision. Implemented in `kubernetes/apps/apps/dsh/`
 (`k8s-admin.yaml`, the `install-kubectl` init container in `deployment.yaml`).
 **Relates to:** ADR 0021 (credential tiering — this is a recorded exception to Tier A), 0018 (the
 agents this estate runs), 0007 (k8s exposure).

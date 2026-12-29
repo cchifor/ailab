@@ -49,7 +49,7 @@ a site admin, was refused the same way on 2026-10-31 until it joined the whiteli
 | --- | --- | --- |
 | `relay`, `llm-router`, `dsh-acp-plus`, `forge`, `workbricks`, `workbricks-apps`, `workbricks-old` | `false` since 2026-11-06 | `chifor` only. The whitelist is `chifor` and the two reviewers, and the reviewers have write, not admin. |
 | `trueswarm-admin` | `false` | `chifor` only: it is the whole whitelist. |
-| `ailab`, `platform` | `false`, with no merge whitelist | Every repository admin: `chifor`, `gitea_admin` and `org-ops-bot` (Owners team). This predates the change. `org-ops-bot` holds no token with `write:repository`. |
+| `ailab`, `platform` | `false`, with no merge whitelist | Every repository admin: `chifor`, `gitea_admin` and `org-ops-bot` (Owners team). This predates the change. `org-ops-bot` holds no token with `write:repository`. For `ailab` this ends with the merge rule below: then `chifor` only. |
 | `dsh-team-conductor` | `false` since 2026-11-06 | `chifor` only. `dsh` is a repository admin here but is outside the whitelist. See the note below the table. |
 | `forge`, branch `quality/probe-base` | `true`, on purpose | Nobody. A leftover probe branch with no merge whitelist, so clearing the flag would open the override to every repository admin. |
 
@@ -89,6 +89,253 @@ archived `agentforge`, `agentforge-platform` and `agentforge-playground`), befor
 `kubernetes/infra/_out/gitea-protection-20261106/` (gitignored, on the workstation only). The `after` file for `dsh-team-conductor` is
 from 08:28Z, with the flag off. To undo it on one repository,
 `PATCH` `{"block_admin_merge_override": true}` to `branch_protections/main` with a one-shot token.
+
+## The merge rule of `cchifor/ailab` `main`
+
+**Owner decisions, 2026-12-26: only the owner and the two review bots merge, and only with green tests. Only the owner pushes
+to `main` directly. Prepared, not applied yet.** One part was proposed after those decisions, so the question to the owner names
+it by itself: only an approval of these three accounts counts.
+
+Record the run (time, token name, the diff of step 4) here when it is done, and correct every place that still gives the push
+whitelist of ailab `main` as `chifor` and `gitea_admin`. `git grep -n 'push whitelist' -- docs ansible` finds them. On 2026-12-26
+they were `dsh.md` and a comment in `ansible/roles/pr_reviewer/defaults/main.yml`; ADR 0019 records an older time and stays.
+
+"Before" was read from Gitea's database on 2026-12-26, 09:08Z. The rule had not changed since 2026-09-01.
+
+| | Before | After `scripts/owner-ops/ailab-main-merge-rule.ops` |
+| --- | --- | --- |
+| Who may merge a pull request | every account with write access (merge whitelist off) | `reviewer-claude`, `reviewer-codex`, `chifor` |
+| Who may push to `main` directly, with no approval and no test | `chifor` and `gitea_admin` | `chifor` |
+| Required checks | none | `manifests`, `rules-lint` and `script-tests` must have reported and passed; every other pull-request check that reported must have passed too |
+| Who may merge over the rule (`block_admin_merge_override` `false`) | every repository admin: `chifor`, `gitea_admin`, `org-ops-bot` | `chifor` |
+| Whose approval counts | that of every account with write access | that of `reviewer-claude`, `reviewer-codex` or `chifor` |
+| One approval is enough, a new push dismisses it, no protected file patterns, no bypass list | | not in the call, so unchanged |
+
+**When it runs.** On the owner's go, and only when two things are on `main`:
+
+- **The tests of the applier path:** `test_tofu_controller.py`, `test_relay_agent_iac_manifests.py` and
+  `test_relay_agent_plan_review.py`. "Green tests" says no more than the tests on `main` do.
+- **The start of the checks for the automation's own pull requests,** in `scripts/gitea-owner-merge.sh`. Without it, that script
+  would wait for checks that never start (see "A job's own status" below).
+
+The first file is there since #2693. The rest comes with the agent-VM automation (relay#1051). This checks it:
+
+```bash
+git fetch origin
+for t in test_tofu_controller test_relay_agent_iac_manifests test_relay_agent_plan_review; do
+  git cat-file -e "origin/main:scripts/tests/$t.py" 2>/dev/null && echo "there: $t"
+done
+git grep -q '^start_checks() {' origin/main -- scripts/gitea-owner-merge.sh && echo "there: the start of the checks"
+```
+
+**It must print four lines. With fewer, do not run the act.** On 2026-12-26 it printed one, `there: test_tofu_controller`.
+
+**Why these checks.** Gitea waits without end for a required check that nothing reports.
+
+- The three named workflows have no path filter. They reported on each of the last 225 pull requests merged into `main`
+  (2026-12-18 to 2026-12-26). A pull request with a skip mark in its title or in its last commit message (`[skip ci]`,
+  `[ci skip]`, `[no ci]`, `[skip actions]` or `[actions skip]`) gets none of them (`services/actions/notifier_helper.go`,
+  line 280): take the mark away and push a commit without it. One that a job token opened gets none either (below).
+- Eleven more workflows run only when their paths change; 40 of those 225 pull requests had one or more of them. They are
+  covered by the fourth entry, the pattern `* (pull_request)`: Gitea takes every check it matches, and all of them must be
+  green. The three named checks match it on every pull request, so it never waits by itself.
+- A summary job would do the same for more. `needs:` works only inside one workflow, so the job would hold a runner while it
+  polls the others, for as long as `script-tests` takes (median 32 minutes). The pattern costs no runner time.
+- Gitea 28.4.0 posts `skipped` for a workflow that a path filter left out when its check is required, so after the act a pull
+  request also lists the eleven as skipped. Skipped counts as passed for Gitea, for `gitea-owner-merge.sh` and for the
+  packaged reviewers (0.3.5).
+
+**A job's own status is never a required check.** The agent-VM automation (relay#1051) will open pull requests with its job
+token. Gitea starts no workflow for those (`services/actions/notifier_helper.go`, line 120), so the job tests its change first and
+then posts one status itself: `relay-agent-automation / checks run before this commit was proposed`.
+
+- **That name matches none of the four entries,** because it does not end in ` (pull_request)`. Gitea's rule neither waits for it
+  nor counts it, green or red.
+- **So such a pull request waits:** its three named checks are missing. They start when an account that is not the job's closes
+  and reopens it, or pushes to it. `gitea-owner-merge.sh --execute` will close and reopen it by itself (see "When it runs"); who
+  merges in the web UI does it there. That is wanted: a job must not vouch for its own change. Do not add its status to the
+  rule or to `required-contexts-ailab.txt`, and let no job post a name that ends in ` (pull_request)`.
+- **A test holds a copy of the name above.** As soon as `scripts/relay_agent_forge.py`, which posts the status, is on `main`, the
+  same test compares the copy with the name in that file.
+- **The pattern can hold a pull request, never pass one.** A red or pending status under a name that ends in ` (pull_request)`
+  makes Gitea refuse the merge, until it turns green or the owner merges over the rule. A green one stands in for none of the
+  three. For the review bots and for `gitea-owner-merge.sh` any red or pending status holds the pull request, whatever its
+  name, the job's own too. That is so today, with or without this rule.
+- **Open the three runs behind the checks before you approve or merge a pull request of the automation.** The green marks alone
+  are no proof.
+
+**What changes for whom.** Of the 225 merges, the review bots made 136, `chifor` 83 and `workstation-bot` 6.
+
+- **The review bots:** nothing. They already wait for every reported check.
+- **Renovate:** nothing. It does not merge by itself; the bots merged 32 of its 37 pull requests and the owner 5.
+- **`workstation-bot`, the dev-worker bots and every other writer** can no longer merge. A session on the workstation uses
+  `scripts/gitea-owner-merge.sh`, which merges as `chifor`.
+- **`gitea_admin` and `org-ops-bot`** lose the merge, the merge over the rule and, for `gitea_admin`, the direct push. No commit had
+  reached `main` outside a pull request since 2026-09-26, so nothing is known to use that push.
+- **The owner** merges a green, approved pull request as before. In an emergency (CI down, a red check, no approval) the
+  owner merges from the web UI over the rule, or with `"force_merge": true`: `chifor` is on the whitelist and
+  `block_admin_merge_override` is `false`. `gitea-owner-merge.sh` is not the emergency path: it wants both bots' approval
+  and green checks. The override is `chifor`'s alone only while neither review bot is a repository admin; step 1 checks it.
+- **If `chifor` cannot log in,** run the rollback below; it does not depend on that login. If it cannot run either:
+  § "Break-glass (B0)".
+- **Approvals:** one from another account stays visible as a review and no longer counts for the merge.
+  - Gitea marks an approval as official when it is written (`models/issues/review.go`, line 485), and later counts the marks
+    (`models/issues/pull.go`, line 770). So one from before the act keeps counting until a push dismisses it, the pull request
+    gets another target branch, or the same account reviews again. After the rollback the same holds the other way round.
+  - Gitea's own signing of merges with `MERGES: approved` counts the same marks (`services/asymkey/sign.go`, line 327).
+  - Nothing is known to rest on another account's approval. Read on 2026-12-26: 20 pull requests, among them all 11 that
+    `workstation-bot` merged since 2026-11-28. Only the two review bots had approved them, and nobody else had written a review.
+
+**What the call sends, and what it must not touch.** Nine fields. Three of them are the push rule: `push_whitelist_usernames`
+is the new list, and `enable_push` and `enable_push_whitelist` go along with the value they already have. So the call cannot
+leave `main` open to every writer, even if one of the two was changed after the read-out. Gitea leaves a field alone that is
+not sent, with the exceptions below. The first five rows do not apply to these nine fields. The last five do, and are
+covered: step 1 wants the bypass lists empty and shows the lists that are replaced, step 4 looks for a dropped name, in step 3
+nobody else edits the rule, and a test holds the names of the fields. Read the table before you add a field or write another
+`PATCH` (Gitea 28.4.0; the lines are of `EditBranchProtection` in `routers/api/v1/repo/branch.go`, the fields of
+`EditBranchProtectionOption` in `modules/structs/repo_branch.go`, line 119):
+
+| Sent | What it also changes, without an error | Where |
+| --- | --- | --- |
+| `enable_push: false` | `enable_push_whitelist` and `push_whitelist_deploy_keys` become `false` | 895 to 898 |
+| `enable_push: true` with `enable_push_whitelist: false` | `push_whitelist_deploy_keys` becomes `false`, and every writer may push | 902 to 904 |
+| `enable_push_whitelist` or `push_whitelist_deploy_keys` without `enable_push: true` (the second also without `enable_push_whitelist: true`) | Nothing at all: the field is ignored, and the answer is still 200 | 894, 901, 907 |
+| `enable_force_push: false` | `enable_force_push_allowlist` and `force_push_allowlist_deploy_keys` become `false` | 916 to 919 |
+| `enable_force_push: true` with `enable_force_push_allowlist: false` | `force_push_allowlist_deploy_keys` becomes `false` | 923 to 925 |
+| `enable_bypass_allowlist: false`, or anything while it is off | `bypass_allowlist_usernames` and `bypass_allowlist_teams` become empty | 1139 to 1142 |
+| any list | The list is replaced whole. `[]` empties it; `null` counts as not sent | 952, 1005 and on |
+| a list of users that differs from today's | A name without write access is dropped; from `approvals_whitelist_username`, a name that cannot read pull requests. A name that does not exist is refused (422) | `models/git/protected_branch.go`, 497 to 545 |
+| anything | The whole row is written back as it was read at the start of the call, so a second change at the same moment is lost | the same file, 470 |
+| a field that Gitea does not know, such as `approvals_whitelist_usernames` with an `s` | Nothing at all: it is ignored, and the answer is still 200. With `enable_approvals_whitelist` on and an empty list, no approval counts | `modules/structs/repo_branch.go`, 141 |
+
+For a repository that a user owns, and not an organization, every `PATCH` also empties the team lists (line 1072). `cchifor` is an
+organization.
+
+**1. Before the act: read the rule again.** The API shows it to repository admins only, so read it from the database. From the
+main checkout on the workstation (Git Bash or WSL), on an up-to-date `main`:
+
+```bash
+OUT=kubernetes/infra/_out/ailab-merge-rule; mkdir -p "$OUT"      # gitignored
+readout() {
+  local db; db=$(kubectl --context admin@ai -n databases get pod -l cnpg.io/cluster=infra-pg,cnpg.io/instanceRole=primary -o name)
+  kubectl --context admin@ai -n databases exec -i "$db" -c postgres -- psql -U postgres -d gitea -tA -v ON_ERROR_STOP=1 -f - \
+    < scripts/owner-ops/ailab-branch-rules-readout.sql
+}
+readout > "$OUT/before.txt" && cat "$OUT/before.txt"
+```
+
+Empty means that nothing follows the second `|`. **If a line differs, stop and tell the owner:** the rule is not the one this
+act was written for. The lines marked * are not named in the record of 2026-12-26; look at them for the first time here. A line
+that is not in the table serves only the comparison of step 4.
+
+| Line | Must show | Why |
+| --- | --- | --- |
+| `branch_name` | `main`, and no second rule with a pattern that matches `main` * | The call names the rule `main`, and Gitea applies only the first rule that matches |
+| `enable_merge_whitelist`, `merge_whitelist_user_i_ds` | `false`, empty | The rollback restores exactly this |
+| `merge_whitelist_team_i_ds` | empty * | The call does not send it. A team listed there could merge as soon as the whitelist is on |
+| `enable_status_check`, `status_check_contexts` | `false`, empty | The call replaces the list whole |
+| `can_push`, `enable_whitelist`, `whitelist_user_i_ds` | `true`, `true`, the ids of `chifor` (3) and `gitea_admin` (its `account` line), in any order | The rollback restores exactly this |
+| `whitelist_team_i_ds`, `whitelist_deploy_keys`, `can_force_push` | empty, `false`, `false` * | More ways to push directly. The call does not send them, so with another value "only the owner pushes" would not be true after it |
+| `unprotected_file_patterns`, `protected_file_patterns` | empty, empty | The first lets every writer push a file that matches it |
+| `block_admin_merge_override` | `false` | With `true` the owner could not merge past a missing or red check |
+| `enable_bypass_allowlist`, `bypass_allowlist_user_i_ds`, `bypass_allowlist_team_i_ds` | `false`, empty, empty | An account on that list which may merge could skip the checks. While it is off, any `PATCH` clears both lists |
+| `required_approvals`, `dismiss_stale_approvals` | `1`, `true` | As read on 2026-12-26 |
+| `enable_approvals_whitelist`, `approvals_whitelist_user_i_ds` | `false`, empty * | The rollback restores exactly this. The switch was read on 2026-12-26, the list was not |
+| `approvals_whitelist_team_i_ds` | empty * | The call does not send it. The approvals of a team listed there would count too |
+| `block_on_rejected_reviews`, `block_on_official_review_requests`, `block_on_codeowner_reviews`, `block_on_outdated_branch`, `require_signed_commits` | `false` | As read on 2026-12-26 |
+| `account` lines of `reviewer-claude` and `reviewer-codex` | `access 2` (write), no `site admin` * | With 3 (admin) or more, that bot could merge past a red check, as the owner can. The other `account` lines are the accounts with admin, which can change the rule itself: `chifor`, `gitea_admin` and `org-ops-bot`, and no other |
+
+**2. Dry run.** It checks the files and prints the plan; it calls nothing:
+
+```bash
+scripts/gitea-owner-op.sh scripts/owner-ops/ailab-main-merge-rule.ops
+```
+
+It must print one call: `PATCH /repos/cchifor/ailab/branch_protections/main` with the keys `enable_merge_whitelist`,
+`merge_whitelist_usernames`, `enable_status_check`, `status_check_contexts`, `enable_push`, `enable_push_whitelist`,
+`push_whitelist_usernames`, `enable_approvals_whitelist` and `approvals_whitelist_username` (without an `s`: Gitea's name).
+
+**3. The act** (the owner's go, then the operator). Nobody else edits the rule in these minutes:
+
+```bash
+scripts/gitea-owner-op.sh scripts/owner-ops/ailab-main-merge-rule.ops --execute
+```
+
+HTTP 404 means that no rule is called `main`; nothing was changed.
+
+**4. After the act.**
+
+```bash
+readout > "$OUT/after.txt" && diff "$OUT/before.txt" "$OUT/after.txt"
+scripts/gitea-api.sh GET /repos/cchifor/ailab/branches/main
+```
+
+- The diff must hold eight lines and no other: `enable_merge_whitelist`, `merge_whitelist_user_i_ds`, `enable_status_check`,
+  `status_check_contexts`, `whitelist_user_i_ds`, `enable_approvals_whitelist`, `approvals_whitelist_user_i_ds` and `updated_unix`.
+  (`can_push` and `enable_whitelist` were sent with the value they had.)
+- `merge_whitelist_user_i_ds` and `approvals_whitelist_user_i_ds` must have three ids each, 47 (`reviewer-claude`), 48
+  (`reviewer-codex`) and 3 (`chifor`), and `whitelist_user_i_ds` only 3. Gitea drops a user without the access from a list
+  without an error. If 3 is missing in one of them, roll back at once. If 47 or 48 is missing, that bot has lost its access and
+  can no longer merge, or its approval no longer counts: give the access back and run the act again, or roll back.
+- The second command runs as `workstation-bot`. It must show `enable_status_check` `true`, the four contexts,
+  `required_approvals` still 1, `user_can_push` `false` and `user_can_merge` **`false`** (`true` before). Do not test a refusal
+  with a real merge or push: if the rule were wrong, it would go through.
+- Then watch the next bot merge and the next Renovate pull request go through.
+
+**Rollback.** The same nine fields as they were: merge whitelist, checks and the list of approvers off and empty, `chifor` and
+`gitea_admin` on the push whitelist. Then step 4 again: against `before.txt` only `updated_unix` may differ, and the order of the
+two ids in `whitelist_user_i_ds`. For one stuck pull request, use the owner's override instead.
+
+```bash
+scripts/gitea-owner-op.sh scripts/owner-ops/ailab-main-merge-rule-rollback.ops             # dry run
+scripts/gitea-owner-op.sh scripts/owner-ops/ailab-main-merge-rule-rollback.ops --execute
+```
+
+**Renaming, removing or splitting one of the three workflows or its job** needs this act again (a matrix gives every part its
+own name). The old name never reports on that pull request, so the bots cannot merge it. Change `ailab-main-merge-rule.json`,
+`required-contexts-ailab.txt` and the tests in the same pull request (the tests fail until you do), let the owner merge it with
+the override, then run steps 1 to 4 from `main`. Step 1 then shows the lists of the first act. Pull requests opened before the
+change must merge `main` in to report the new name. In that run step 4 shows two lines only, `status_check_contexts` and
+`updated_unix`. To go back, do not use the rollback file, which takes the whole rule away: revert the pull request that renamed
+the job, let the owner merge that with the override too (the live rule still wants the new name), and run the act again.
+
+**What the rule does not do.** It stops mistakes. It replaces neither the review nor care about who gets write access.
+
+- **The owner's direct push:** Gitea looks at the merge whitelist, the approvals and the checks only when an account may not push. So
+  what `chifor` pushes to `main` meets none of them.
+- **A repository admin can change the rule;** step 1 lists them.
+- **A green mark is a result, not its proof.** The run behind it is. If in doubt, open it.
+- **A pull request can change the tests that judge it.** The diff shows it, and the review has to catch it: look twice at a change
+  of `.gitea/workflows/` or of a test.
+- **One approval** of one of the three accounts is still enough for Gitea. The review bots and `gitea-owner-merge.sh` want both
+  bots' approval, with or without this rule.
+
+**What has been tried** (2026-12-26). Not on the forge: on a throwaway Gitea 28.4.0 with PostgreSQL 17, a rule like the one above
+and test accounts of the same names.
+
+- The act changed the eight columns above and no other, the rollback only `updated_unix`, by the read-out of step 1.
+- On a second rule with everything on (teams, deploy keys, force push, bypass list), both bodies changed only what they send.
+  The partial updates of the table did there what it says. Read from the source and not tried: a bypass list that is already
+  off, a second change at the same moment, and the team lists of a repository that a user owns.
+- After the act `gitea_admin`, `org-ops-bot` and a member of a team with write could not push, `chifor` could, and not by force. A
+  green pull request was refused (405) to `workstation-bot`, `org-ops-bot` and `gitea_admin`, also with `force_merge`, and merged
+  for a review bot. With a red check, `force_merge` was refused to a review bot and went through for `chifor`.
+- The job's own status behaved as written above; it was posted by hand there, not by a job. The agent-VM work tried the rest on
+  a throwaway Gitea 28.4.0 of its own: a pull request that a job token opened had no check; closed and reopened by another
+  account with write access, its checks started at the same commit and the approval still counted; closed and reopened with
+  the job's token, nothing started. Not yet seen on this forge.
+- The names in the rule are the ones that Gitea made of the workflow files of this repository, and it posted `skipped` for
+  two filtered ones once the rule was on.
+- The pattern `* (pull_request)` matched names with a slash. With the three named checks green, a review bot's merge was refused
+  (405) while `runner-scripts / runner-scripts (pull_request)` was pending or failed, and went through when it was skipped. A
+  failed `script-tests / script unit tests (push)` did not count.
+- The list of approvers, with green checks: an approval given after the act by `chifor` or a review bot counted, one by another
+  writer, `org-ops-bot` or `gitea_admin` did not (405). One that another writer had given before the act still counted. It no longer
+  did after a push, after another target branch and back, or after the same account had reviewed again.
+- With Gitea's signing on (`MERGES: approved`), it signed the merges with a counted approval, the one from before the act too. It
+  did not sign the merge that `chifor` forced without one.
+- `GET` on the rule gives the list back as `approvals_whitelist_username`, and `[]` where there is no team. A `PATCH` with
+  `approvals_whitelist_usernames` answered 200 and changed nothing. With the switch on and the list empty, no approval counted.
 
 ## Owner operations are automated (ruling R13)
 
@@ -145,6 +392,14 @@ when platform `owner-ack.md` requires one.
    - into a release line only: the PR is a release PR for it, and its release contexts succeeded (§ "Relay release
      PRs" below);
    - for `platform` only, the W8 fleet-pin hold (§ "The W8 fleet-pin hold" below).
+
+   A head that a workflow pushed with its own token has no pull request check at all, because Gitea starts no workflow for
+   that token: a pull request of the author `gitea-actions`, or a person's whose last commit a workflow made
+   (`scripts/relay_agent_forge.py`). With `--execute` the script closes and reopens it once, as
+   `workstation-bot`, which starts the real checks at the same head; the dry run only says so. If the pull request cannot be
+   reopened after three tries, the script says that it is CLOSED. Look first for a newer pull request of the same branch: the
+   automation opens one when it finds none open, and the forge then refuses to open the old one. Go on with the newer one;
+   without one, reopen it by hand and start again.
 
    While contexts are pending or missing, it waits (default 120 polls of 30 s) and re-runs the whole gate on
    every poll, still with no credential. A failed read is retried on the next poll; three failures in a row
@@ -217,9 +472,9 @@ Rules:
 - Around rollout windows, follow platform `owner-ack.md` (a `rollout-freeze` issue before a window's first
   merge). One gatekeeper-rolling change per day.
 - A contexts file lists the required status contexts of `main`, one glob per line (`#` comments). Update it in
-  an ailab PR when the protection changes; the drift check refuses until you do. `ailab` requires none today
-  (`enable_status_check=false`), so its file holds only comments. `relay`'s file also covers its release lines
-  (the `release/*` rule, `scripts/owner-ops/relay-release-protection.json`): on 2026-12-21 `main` and
+  an ailab PR when the protection changes; the drift check refuses until you do. `ailab`'s file lists what its merge
+  rule requires (§ "The merge rule of `cchifor/ailab` `main`"), also before that act has run. `relay`'s file also covers
+  its release lines (the `release/*` rule, `scripts/owner-ops/relay-release-protection.json`): on 2026-12-21 `main` and
   `release/v0.26` both required only `Verify / verify (pull_request)`.
 
 ### Relay release PRs
@@ -450,10 +705,16 @@ them. Never mint a token by hand for a call an ops file can make.
 | `renovate-onboard.ops`, with `--var REPO=<repository>` | **Onboards a repository for Renovate**: `renovate-bot` becomes a `write` collaborator (204), and the repository gets the `renovate` topic (204). Both need repository admin. With the repository's own `renovate.json`, that is the whole onboarding: Renovate discovers repositories by the `renovate` topic (`kubernetes/apps/apps/renovate/config-configmap.yaml`), and a repository generated from `cchifor/repository-template` already carries it. | `write:repository` |
 | `reviewer-onboard.ops`, with `--var REPO=<repository>` | **Admits a repository to the review bots**: `reviewer-claude` and `reviewer-codex` become `write` collaborators (204 each), and `main` gets the bots-only rule of `cchifor/workbricks-apps` (201): no push or force push, 2 approvals whitelisted to the two reviewers, merge whitelist the two reviewers and `chifor`, stale approvals dismissed, rejected reviews and an outdated branch block the merge, admin override open for the owner, required context `CI / verify (pull_request)`. That context is fixed: a `--var` value allows only `[A-Za-z0-9._-]`, so it cannot carry `CI / verify (pull_request)`. The preset therefore fits only a repository whose CI is workflow `CI` with job `verify`, the repository template's layout; another layout needs its own body (relay's context is `Verify / verify (pull_request)`). The repository also needs that CI workflow, the `pr_reviewer_repos` entry and a reviewer-host converge (`docs/runbooks/specpulse-reviewer-onboarding.md`). | `write:repository` |
 | `reviewer-onboard-check.ops`, with `--var REPO=<repository>` | **The same admission for a repository on repository template v2**: the same two `write` grants (204 each) and the same bots-only `main` rule (201), with the required context `CI / check (pull_request)`, the gate job of the template's template-owned `.gitea/workflows/ci.yml`. Only that context differs from `reviewer-onboard.ops`'s body (`scripts/tests/test_gitea_owner_op.py` holds them to it). First used for `cchifor/home` (`docs/runbooks/home-reviewer-onboarding.md`). | `write:repository` |
+| `ailab-main-merge-rule.ops` | **Limits who merges into `cchifor/ailab` `main`, on what, and who pushes to it** (owner decisions 2026-12-26): one `PATCH` (200) that turns on the merge whitelist (`reviewer-claude`, `reviewer-codex`, `chifor`) and the required checks, leaves only `chifor` on the push whitelist, and counts only the approvals of the same three accounts (this last part was proposed later; the question to the owner names it). When it may run, and what to read first: § "The merge rule of `cchifor/ailab` `main`". | `write:repository` |
+| `ailab-main-merge-rule-rollback.ops` | The inverse of the row above: the same nine fields back to what they were on 2026-12-26 (200). | `write:repository` |
 | `reviewer-release-read.ops` | **Lets the reviewer hosts download their own release wheel** (owner-approved 2026-12-20): `reviewer-claude` and `reviewer-codex` become `read` collaborators of the private `cchifor/reviewer` (204 each), so the `pr_reviewer` role's wheel helper can fetch the release asset with each host's packaged PAT. Read only, on that repository only; no `--var`. It does not admit `cchifor/reviewer` for review (that is `pr_reviewer_repos`). | `write:repository` |
+| `dsh-collaborator-remove.ops` | **dsh's access to the five repositories ends** (owner decision 2026-12-26: dsh is replaced and will be retired). One `DELETE .../collaborators/dsh` (204) for each, then a `GET` that must answer 404. A second run changes nothing. Run `dsh-collaborator-readout.sql` right before it and right after it; its header says what each must show. The account and its tokens stay; they are a later step. | `write:repository` |
+| `reviewer-policy-put.ops`, run by `scripts/reviewer-policy-edit.py` and not by hand | **Writes a decided change of the review bots' `policy.json`** to `main` of the private `chifor/reviewer-coord`, in one commit, and its undo. The request holds the private policy, so it is not here: the tool builds it, shows the difference, and reads the live file before and after. First five `GET`s that must answer 404 (dsh is no collaborator any more), then one `PUT` (200) that names the blob id of the file it replaces; the forge answers 422 when another file is live. The whole procedure: `dev-workers.md`, "Protected files and the reviewer policy". | `write:repository` |
+| `reviewer-list-branch.ops`, `reviewer-list-pull.ops`, `reviewer-list-merge.ops`, run by `scripts/reviewer-list-complete.py` and not by hand | **Completes the review bots' list, by a pull request in the private `chifor/reviewer-coord`**, and its undo. **Not before the owner's yes.** One call each: a commit with exactly two files on a new branch (201; each file that it replaces is named with its blob id), the pull request (201), and the merge of the reviewed commit with a merge commit (200; another head is refused). The tool reads the repository before and after each call. The whole procedure: `dev-workers.md`, "The act that completes the list". | `write:repository` |
 | `specpulse-main-require-verify-pg.ops` | **Makes `cchifor/specpulse` `main` require `CI / verify-pg (pull_request)`** too (2026-12-25, specpulse #168): one `PATCH` of the rule's status checks (200), naming the two contexts already required as well, since Gitea replaces the list whole. `required-contexts-specpulse.txt` must list it on `main` before the run, and the live rule must still require exactly the other two (the header's pre-read). | `write:repository` |
 | `ailab-old-accounts-remove.ops` | **Takes the write access to `cchifor/ailab` from nine unused accounts** (owner decision 2026-12-26): `conductor-bot` and the eight accounts of the AgentForge time that could still write. One `DELETE .../collaborators/<login>` (204) for each, then a `GET` that must answer 404. **Ran on 2026-12-26 at 12:05Z, 18 of 18 calls as expected**; afterwards the API listed none of the nine as a collaborator. The file is the record of that run, byte for byte (sha256 `68c423516d65409bf46a6914fc1784938284d30e749e7f5169b10cf9cc9d8952`): do not change it, comments included. Another run needs `ailab-old-accounts-readout.sql` right before it and right after it. Before: of `conductor-bot` and the accounts of the AgentForge time, exactly the nine names of the ops file have mode 2 or more; collaborators from elsewhere (`dsh`, `renovate-bot`, `reviewer-claude`, `reviewer-codex`) are listed too and are no reason to stop. After: each of the nine has `entry`, `team_code`, `team_pulls`, `access` and `approvals_open` 0. The removal does not touch approvals the nine gave earlier, and Gitea 28.4.0 still counts them: somebody must dismiss by hand any that is left on an open pull request. The accounts and their access to other repositories stay; open issues lose the assignee `planner-bot`. This also settles the ailab half of the later decision on `conductor-bot` in `plans/2026-10-30-retire-playground-plan.md`. The inverse, one account per run: `ailab-old-accounts-restore.ops`, with `--var ACCOUNT=<one of the nine>`; it refuses any other name. | `write:repository` |
 | `repository-template-settings.ops` | The IaC record of `cchifor/repository-template`'s settings as applied on 2026-11-08: a public template, squash merges only, the branch deleted after the merge. One `PATCH` (200); re-run it to restore them. Its branch protection is recorded in that repository's `.gitea/branch-protection.json`, not here. | `write:repository` |
+| `ailab-merge-styles.ops` | **`cchifor/ailab` merges by merge or squash only, and updates a branch by merge only**: one `PATCH` of the repository (200) that takes rebase, rebase-merge, fast-forward-only and "Update branch by rebase" away, for administrators too. The rule behind the forge's signature: Gitea also signs what a rebase writes, merged or not (`docs/runbooks/gitea-merge-signing.md`). When to run it, the check and the inverse are in its header. | `write:repository` |
 
 The re-apply in `s2s-identity.md` § "Re-apply procedure" is not an ops file yet: it reads the live rule and
 merges the documented patterns into it, which a fixed body cannot do. That block still reads `$OWNER_TOKEN` from

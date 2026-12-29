@@ -1,0 +1,176 @@
+# Work goes on, on PostgreSQL. Merging this is the owner's word and THE POINT OF NO RETURN: from the first write on, the
+# way back loses data. It reads the pages once more, against the move's digests, and that nobody wrote yet; only then the
+# application may write, its older sessions are ended, a new one is seen to write, and work goes on. RESUME_OK.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: specpulse-hosted-resume-r1
+  namespace: specpulse-hosted
+  annotations:
+    # The repository's guard for every Job that Flux applies: an edited template replaces the Job, and so runs it again.
+    kustomize.toolkit.fluxcd.io/force: "enabled"
+  labels:
+    app.kubernetes.io/name: specpulse-hosted-move
+    app.kubernetes.io/part-of: specpulse-hosted
+spec:
+  backoffLimit: 0 # one try; a repeat is a new Job in a reviewed pull request
+  activeDeadlineSeconds: 1800
+  # Flux makes this Job as soon as this file is merged, whatever the Jobs before it said: nothing in the tree orders
+  # them, and the Jobs' layer waits for none of them. What keeps an early resume from harm is the script. Before its
+  # first change it refuses a database that is not opened, a move without its MOVE_OK or with the old file not set
+  # aside, pages that differ from the move's, and a write since the move (`mode_resume` in move.sh). The order of the
+  # merges is the operator's, by the gate lines of the runbook. (Here and not in the header: the runbook names the
+  # line of the deadline above.)
+  template:
+    metadata:
+      labels:
+        # Not the site's label: its Service and its NetworkPolicies select by it.
+        app.kubernetes.io/name: specpulse-hosted-move
+        app.kubernetes.io/part-of: specpulse-hosted
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      affinity:
+        # The volume is ReadWriteOnce and the site's pod holds it, so this pod has to be on that node.
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: specpulse-hosted
+              topologyKey: kubernetes.io/hostname
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # The workspace's key, made from the hosted root secret by the application's own function, as the gateway does. Only
+        # this container sees the root secret, and nothing is printed. The key goes into memory, for the container below.
+        - name: key
+          image: REGISTRY_PLACEHOLDER/specpulse/specpulse
+          command: ["python", "-c"]
+          args:
+            - |
+              import os
+              from specpulse.hosted.__main__ import secret
+              from specpulse.hosted.runtime import workspace_key
+              os.umask(0o077)
+              with open("/key/secret-key", "wb") as file:
+                  file.write(workspace_key(secret("root").encode(), os.environ["REALM"]))
+          env:
+            - { name: HOME, value: /tmp }
+            - name: REALM # the workspace's id, not written here: the repository's mirror is public
+              valueFrom: { secretKeyRef: { name: specpulse-hosted-workspace, key: workspace-a } }
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests: { cpu: 10m, memory: 128Mi }
+            limits: { memory: 512Mi }
+          volumeMounts:
+            - { name: root, mountPath: /run/secrets, readOnly: true }
+            - { name: key, mountPath: /key }
+            - { name: tmp, mountPath: /tmp }
+      containers:
+        - name: move
+          image: REGISTRY_PLACEHOLDER/specpulse/specpulse # kustomization.yaml pins it, as the site's
+          command: ["bash", "/opt/specpulse-move/move.sh"]
+          args: ["resume"]
+          env:
+            - { name: HOME, value: /tmp }
+            - name: REALM # the workspace's id, not written here: the repository's mirror is public
+              valueFrom: { secretKeyRef: { name: specpulse-hosted-workspace, key: workspace-a } }
+            - { name: MOVE_DATA, value: /data/workspace }
+            - { name: MOVE_FILE, value: app.db }
+            - { name: TENANT, value: "$(REALM):1" } # as which the database is marked; 1: its first database
+            - { name: MOVE_ID, value: m1 }
+            - { name: PG_HOST, value: sp-data-pg-rw.specpulse-hosted.svc }
+            - { name: PG_PORT, value: "5432" }
+            - { name: PG_DATABASE, value: workspace_a }
+            - { name: OWNER_ROLE, value: specpulse_owner }
+            - { name: APPLICATION_ROLE, value: specpulse_app }
+            # Roles that the server's operator makes: `server` gives nothing, `connect` the right to connect alone. NEVER
+            # `monitor`, whose rights stay when the role is named again, and never `postgres`: both are refused.
+            - { name: OTHER_ROLES, value: "streaming_replica=server cnpg_metrics_exporter=connect" }
+            - { name: SPECPULSE_PG_PREVIEW, value: "1" }
+            - { name: PGSSLMODE, value: verify-full }
+            - { name: PGSSLROOTCERT, value: /run/specpulse-move/ca/ca.crt }
+            # The script ends itself two minutes below the Job's deadline, so that the pod and its last line stay.
+            - { name: MOVE_ENDS_AFTER, value: "1680" }
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests: { cpu: 100m, memory: 512Mi }
+            limits: { memory: 2Gi }
+          volumeMounts:
+            - { name: script, mountPath: /opt/specpulse-move, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+            # This one workspace of the volume, by the id above.
+            - { name: customers, mountPath: /data/workspace, subPathExpr: workspaces/$(REALM), readOnly: true }
+            - { name: owner, mountPath: /run/specpulse-move/owner, readOnly: true }
+            - { name: application, mountPath: /run/specpulse-move/application, readOnly: true }
+            - { name: ca, mountPath: /run/specpulse-move/ca, readOnly: true }
+            - { name: key, mountPath: /run/specpulse-move/key, readOnly: true }
+      volumes:
+        - name: script
+          configMap:
+            name: specpulse-move-script
+            defaultMode: 292 # 0444
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: customers
+          persistentVolumeClaim:
+            claimName: customers
+        # The owner's, in spite of the Secret's name.
+        - name: owner
+          secret:
+            secretName: sp-data-pg-app
+            defaultMode: 288 # 0440: the pod's fsGroup reads it
+            items:
+              - { key: password, path: password }
+        - name: application
+          secret:
+            secretName: sp-data-pg-role-app
+            defaultMode: 288 # 0440: the pod's fsGroup reads it
+            items:
+              - { key: password, path: password }
+        # ONLY the certificate: this Secret also holds the private key of the CA.
+        - name: ca
+          secret:
+            secretName: sp-data-pg-ca
+            defaultMode: 288 # 0440: the pod's fsGroup reads it
+            items:
+              - { key: ca.crt, path: ca.crt }
+        - name: root
+          secret:
+            secretName: specpulse-hosted-keys
+            defaultMode: 288 # 0440: the pod's fsGroup reads it
+            items:
+              - { key: root, path: root }
+        - name: key
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi

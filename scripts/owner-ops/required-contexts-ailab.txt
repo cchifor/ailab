@@ -1,6 +1,12 @@
 # Required status contexts on cchifor/ailab `main`, one glob pattern per line; `#` starts a comment.
 # Read by scripts/gitea-owner-merge.sh, whose gate runs with NO owner credential.
-# NONE today: GET /repos/cchifor/ailab/branches/main (readable by the non-admin workstation-bot) answered
-# enable_status_check=false and no status_check_contexts on 2026-10-07. The gate still requires every
-# context reported at the head to have passed, and refuses if the live protection starts requiring a
-# context that is not listed here.
+# The list scripts/owner-ops/ailab-main-merge-rule.ops makes the live rule require (owner decision 2026-12-26). It is
+# listed here before the act, so the gate never meets a required context it does not know. Whether the act has run:
+# GET /repos/cchifor/ailab/branches/main (readable by the non-admin workstation-bot), enable_status_check.
+# The first three reported on each of the last 225 merged pull requests (2026-12-18 to 2026-12-26). The last line is a
+# pattern: every other pull-request check that reported must have passed too.
+# The gate also refuses if the live protection starts requiring a context that is not listed here.
+manifests / kustomize build + kubeconform (pull_request)
+rules-lint / promtool check rules (pull_request)
+script-tests / script unit tests (pull_request)
+* (pull_request)

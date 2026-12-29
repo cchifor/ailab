@@ -1,5 +1,5 @@
 ###############################################################################
-# Interactive dev-worker VMs — one per Proxmox node.
+# Interactive dev-worker VMs, plus the operator VM (dev-operator, role "operator").
 # Ubuntu 24.04 boxes that run Claude Code + Codex inside tmux for interactive,
 # persistent agent development (the ailab port of the homelab "claude-worker" VMs).
 # Guest config is applied by the ansible role `dev_worker` (just dev-workers).
@@ -25,7 +25,9 @@ resource "proxmox_virtual_environment_vm" "dev_worker" {
   vm_id     = each.value.vm_id
   node_name = each.value.node_name
   pool_id   = "ailab"
-  tags      = ["vm", "dev", "agent", "claude-code", "ailab"]
+  # `role` is "dev" unless the entry says otherwise (dev-operator is "operator"), so the four original
+  # workers keep exactly the tags they were created with.
+  tags = ["vm", each.value.role, "agent", "claude-code", "ailab"]
 
   # The minimal Ubuntu cloud image does NOT ship qemu-guest-agent, so leave the agent disabled:
   # with it enabled, bpg would block `apply` waiting for an agent that never reports, then time out.
@@ -36,8 +38,12 @@ resource "proxmox_virtual_environment_vm" "dev_worker" {
   }
   stop_on_destroy = true
 
+  # cores: the module scalar unless the entry overrides it. units: the PVE CPU weight (cpuunits),
+  # set only where an entry asks for it; null leaves the attribute to the provider/PVE default, so
+  # the original workers see no change.
   cpu {
-    cores = var.dev_worker_cores
+    cores = coalesce(each.value.cores, var.dev_worker_cores)
+    units = each.value.cpu_units
     type  = "host" # homogeneous CPUs; no live migration (dev workers are rebuildable)
   }
 

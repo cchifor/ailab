@@ -1,0 +1,16 @@
+# Managed by ansible (role: relay_agent_vm). Only in an image built with relay_agent_vm_cache_disk: the cache
+# disk (the template's scsi2, plan A4), found by its label and by nothing else. It holds Docker's data-root.
+# systemd waits for the labelled device (a mount unit is bound to the device of its What=) and the unit fails
+# when it does not appear; docker.service requires this mount, so it then does not start. Nothing in the image
+# formats a disk: a disk without the label stays unmounted.
+[Unit]
+Description=Relay agent cache disk (Docker's data-root)
+
+[Mount]
+What=/dev/disk/by-label/{{ relay_agent_vm_cache_label }}
+Where={{ relay_agent_vm_cache_mount }}
+Type={{ relay_agent_vm_cache_fstype }}
+Options={{ relay_agent_vm_cache_mount_options }}
+
+[Install]
+WantedBy=multi-user.target

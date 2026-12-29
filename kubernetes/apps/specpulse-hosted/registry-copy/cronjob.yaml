@@ -1,0 +1,253 @@
+# Nightly copy of the hosted site's registry off its volume (infrastructure issue #2843). The registry is the SQLite
+# file /control/identity.db on the claim `control` (../app/pvc.yaml): customers, members and encrypted sign-in tickets.
+# That claim is in no Velero backup, and until this Job the registry had no copy anywhere else: a lost volume lost who
+# is a member of which workspace.
+#
+# The pattern is ../identity-dump/pg-dump-cronjob.yaml's, which has the reasons for what is the same here: the two
+# keys, the staging and the one rename, the marker COMPLETE, the newest 7, the holder for Velero. The program is
+# copy.py (kustomization.yaml makes the ConfigMap), not a script in this file. Different here:
+#
+# THE SOURCE IS A FILE THAT THE RUNNING SITE HAS OPEN, on a ReadWriteOnce iSCSI volume.
+#   - A second pod can mount such a volume only on the node of the first. So the pod is tied to the site's pod
+#     (podAffinity, required). With the site at 0 replicas it has no node: the run fails after its deadline, and says
+#     so by its alert. A registry that nobody writes has not changed since the last copy.
+#   - It mounts `control` READ ONLY, in the mount and NOT in the claim's volume (the volume list below says why). The
+#     pod has the site's own fsGroup and OnRootMismatch, so the kubelet finds the volume's root as the site's pod left
+#     it and changes nothing. The program opens the file with a connection that cannot write (copy.py has how, and
+#     what it does when the site has closed the file).
+#   - While this pod runs, the volume cannot leave the node: a roll of the site that starts in these seconds waits for
+#     it, at most activeDeadlineSeconds.
+#
+# CIPHERTEXT ONLY LEAVES THE POD. The copy in the clear is in `work`, a volume in memory that goes with the pod. sops
+# encrypts it from there straight onto the claim below, for the SAME two keys as the identity dump: OpenBao's transit
+# key `sp-identity-dump`, with that dump's ServiceAccount and its role, which may only encrypt, and the owner's escrow
+# key (docs/runbooks/owner-escrow.md). So this Job cannot open what it wrote. Beside the ciphertext: a manifest (time,
+# sizes, SHA-256 of both, rows by table), checksums and the marker. No name, id or domain of a customer is in a file
+# name, the manifest or a log line: the mirror of this repository is public, and many read logs.
+#
+# THE CLAIM IS ON NFS (ReadWriteMany), new and small, and holds nothing else. Its files are readable by every user on
+# purpose: it holds ciphertext, and over NFS its holder and Velero's reader may come as another user. The class
+# deletes the directory with the claim (reclaimPolicy Delete), so the claim carries prune: disabled and is never
+# deleted by hand without the owner. NFS does not hold a claim to its size: the size says what it is expected to hold.
+#
+# How the copies leave the cluster: as the identity dumps. The schedule velero-specpulse-identity (01:30,
+# backup/velero/helmrelease.yaml) takes the holder's pod, this claim and its volume by the label
+# app.kubernetes.io/name below; rclone-offsite (04:00) mirrors Velero's bucket. The claim `control` itself stays out of
+# every backup (its label ailab.io/velero-skip).
+#
+# This is NOT the matched set of the offline backup (docs/runbooks/specpulse-hosted.md): it is the registry alone, of
+# another minute than the dumps of the two databases. That recipe knows the holder and the ended copies by name
+# (scripts/specpulse_backup/lib.py).
+#
+# Alerts: SpecpulseRegistryCopyStale, SpecpulseRegistryCopyMissing, SpecpulseRegistryCopyFailed and
+# VeleroSpecpulseRegistryBackupStale (monitoring/backup-rules.yaml).
+# NO RESTORE OF A COPY HAS BEEN REHEARSED on the cluster: docs/runbooks/specpulse-hosted.md, "Nightly copy of the
+# registry".
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sp-registry-copies
+  namespace: specpulse-hosted
+  labels:
+    app.kubernetes.io/name: sp-registry-copies-holder # as the pod: Velero's schedule selects by it
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled # a Git change must never delete the copies
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: nfs-csi
+  resources:
+    requests:
+      # 7 copies and the one being written, each at most 1.4 times the program's limit for the registry (32 MiB, and
+      # sops's JSON is about a third larger): 0.35 GiB. The registry is expected to be a few MiB. CHECK against the
+      # first real copy. One-way, never lower.
+      storage: 1Gi
+---
+# Keeps the copies mounted for Velero, read-only, and is where a person reads them from. It has no credential.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sp-registry-copies-holder
+  namespace: specpulse-hosted
+  labels:
+    app.kubernetes.io/name: sp-registry-copies-holder
+spec:
+  replicas: 1
+  progressDeadlineSeconds: 900
+  strategy:
+    type: Recreate # one pod at any time, so Velero finds the volume through exactly one
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sp-registry-copies-holder
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sp-registry-copies-holder
+      annotations:
+        backup.velero.io/backup-volumes: registry-copies
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 5
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001 # the copy's user
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: holder
+          image: mirror.gcr.io/library/busybox:1.38.0
+          command: ["sh", "-c", "trap 'exit 0' TERM; while :; do sleep 3600 & wait $!; done"]
+          resources:
+            requests: { cpu: 5m, memory: 16Mi }
+            limits: { memory: 32Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - name: registry-copies
+              mountPath: /copies
+              readOnly: true
+      volumes:
+        # Not `dumps` nor `data-dumps`: the alerts on Velero's copies tell the three volumes apart by this name.
+        - name: registry-copies
+          persistentVolumeClaim:
+            claimName: sp-registry-copies
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: sp-registry-copy
+  namespace: specpulse-hosted
+spec:
+  # 23:15 UTC: after the identity dump (22:30), clear of the private site's dump (23:00) and of the Sunday drill
+  # (23:30), and before this volume's Velero schedule (01:30), which must find the night's copy on it.
+  schedule: "15 23 * * *"
+  concurrencyPolicy: Forbid
+  # Over long before Velero comes at 01:30: a start is at most 30 minutes late (23:45), and a run, its retry included,
+  # ends after 15 minutes: 00:00 at the latest. The copy itself takes seconds; the deadline is for a pod that waits for
+  # its node or its images.
+  startingDeadlineSeconds: 1800
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 900 # see above, and the header: a roll of the site waits no longer than this
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: sp-registry-copy # networkpolicies.yaml selects this label
+          annotations:
+            backup.velero.io/backup-volumes-excludes: registry-copies,control # Velero reads the copies through the holder
+        spec:
+          restartPolicy: Never
+          serviceAccountName: sp-identity-pg-dump # ../identity-dump: OpenBao's role sp-identity-dump-encrypt admits it
+          automountServiceAccountToken: false # one projected token, below, for the login to OpenBao only
+          enableServiceLinks: false
+          affinity:
+            podAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - labelSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: specpulse-hosted # the site's pod, which has `control` on its node
+                  topologyKey: kubernetes.io/hostname
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001 # the site's user: the registry is its file
+            runAsGroup: 10001
+            fsGroup: 10001
+            fsGroupChangePolicy: OnRootMismatch
+            seccompProfile: { type: RuntimeDefault }
+          initContainers:
+            # The site's image has Python and the SQLite that writes the registry, and no sops. The two programs are
+            # the identity dump's, copied the same way: a test compares them.
+            - name: sops
+              image: ghcr.io/getsops/sops@sha256:c004663671f8443f08bcff4ee2f292468c7ce0faff3098aa3955028cc0d66672
+              command: ["cp", "/usr/local/bin/sops", "/tools/sops"]
+              resources:
+                requests: { cpu: 10m, memory: 16Mi }
+                limits: { memory: 64Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: { drop: ["ALL"] }
+              volumeMounts:
+                - { name: tools, mountPath: /tools }
+            - name: bao
+              image: quay.io/openbao/openbao:2.6.6 # the provision Jobs' pin
+              command: ["/bin/sh", "-ec", 'cp "$(command -v bao)" /tools/bao'] # wherever the image has it
+              resources:
+                requests: { cpu: 10m, memory: 16Mi }
+                limits: { memory: 64Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: { drop: ["ALL"] }
+              volumeMounts:
+                - { name: tools, mountPath: /tools }
+          containers:
+            - name: copy
+              # The site's own build, so that the registry is read by the SQLite that writes it. kustomization.yaml
+              # pins it to the digest of ../app/deployment.yaml, and a test keeps the two equal.
+              image: REGISTRY_PLACEHOLDER/specpulse/specpulse
+              command: ["python", "-I", "-B", "/opt/registry-copy/copy.py"]
+              env:
+                # Both are written into every copy: a later change here counts for new copies only. The identity dump's
+                # values, and a test compares them.
+                - name: TRANSIT_KEY
+                  value: https://openbao.openbao.svc.cluster.local:8200/v1/transit/keys/sp-identity-dump
+                # scripts/escrow/recipient.txt; a test compares them.
+                - { name: ESCROW, value: age19376n7gyfnrl0tfwzjwxu5mfjqr89ls53fjq5r34ewltlcrwmy5q9dnjdw }
+                - { name: BAO_ADDR, value: "https://openbao.openbao.svc.cluster.local:8200" }
+                - { name: BAO_CACERT, value: /openbao-ca/ca.crt }
+                - { name: HOME, value: /work }
+              resources:
+                requests: { cpu: 50m, memory: 128Mi }
+                # The copy in `work` counts here, and sops takes many times the registry's size while it encrypts. copy.py
+                # bounds sops (GOMEMLIMIT) and the registry (LIMIT, 32 MiB): at that size the whole container peaked at
+                # 508 MiB in 12 measured runs. scripts/tests/test-specpulse-registry-copy.sh runs a case near the limit
+                # inside this one. Measure again before raising LIMIT, and raise it together with this and `work`.
+                limits: { memory: 1Gi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: { drop: ["ALL"] }
+              volumeMounts:
+                - { name: control, mountPath: /control, readOnly: true }
+                - { name: registry-copies, mountPath: /copies }
+                - { name: work, mountPath: /work }
+                - { name: script, mountPath: /opt/registry-copy, readOnly: true }
+                - { name: tools, mountPath: /tools, readOnly: true }
+                - { name: openbao-ca, mountPath: /openbao-ca, readOnly: true }
+                - { name: sa-token, mountPath: /var/run/secrets/openbao, readOnly: true }
+          volumes:
+            # No `readOnly: true` on the claim, only on the mount above. The storage driver publishes the device once
+            # for each pod, and a read-only publish of a device that the site's pod has mounted read-write is refused:
+            # this pod would never start. The move's Jobs mounted `customers` beside the running site the same way.
+            - name: control
+              persistentVolumeClaim:
+                claimName: control
+            - name: registry-copies
+              persistentVolumeClaim:
+                claimName: sp-registry-copies
+            - name: work # the only place that holds the registry in the clear
+              emptyDir:
+                medium: Memory
+                sizeLimit: 128Mi
+            - name: script
+              configMap:
+                name: sp-registry-copy-script
+            - name: tools
+              emptyDir: {}
+            - name: openbao-ca # ../identity-dump/openbao-ca.yaml
+              configMap:
+                name: openbao-ca
+            - name: sa-token
+              projected:
+                sources:
+                  - serviceAccountToken:
+                      path: token
+                      expirationSeconds: 600

@@ -32,6 +32,14 @@
 #      Release PRs normally merge through the review bots; this script is the fallback when they have not.
 #    While contexts are pending or missing it waits, still without a credential, re-running the whole gate
 #    on every poll (OWNER_MERGE_MAX_POLLS x OWNER_MERGE_POLL_SECONDS, default 120 x 30 s).
+#    - a PR that a workflow opened with its own token (author gitea-actions), or whose head commit a workflow made (the
+#      author is the automation's, below), has no check at all: Gitea starts no workflow for that token. With
+#      --execute the script starts them itself, once: it closes and reopens the PR as workstation-bot, whose events do
+#      start them at the same head, and then waits for the real results. It posts no status: anybody who may write can
+#      post any name, so a posted one proves nothing. A dry run only says so.
+#    - ailab only, a PR that approves a plan (branch relay-agent/approve-*): the last run of relay-agent-plan-review on
+#      main succeeded and started at most 20 minutes ago. That run closes or replaces an approval whose plan is no longer
+#      the one that waits, so without a fresh one nobody knows. Until then the script waits, as for a check.
 #    - platform only, in every mode: the W8 fleet-pin hold (scripts/fleet_pin_hold.py, ailab#2191), read from
 #      scripts/owner-ops/w8-fleet-pin-hold.json on ailab main. Armed or released, it logs one line and changes
 #      nothing. Active, it refuses a PR that moves a fleet pin to an image built after the frozen point unless the
@@ -138,10 +146,13 @@ WORK=$(mktemp -d) || stop 2 "mktemp failed"
 NAME=""   # the live owner token's name, set BEFORE the mint so the trap can always delete it
 TOKEN=""  # its value: never printed, never an argument
 DB_POD=""
+STARTED="" # the checks of a workflow's PR were started, which is done once
+CLOSED=""  # this script may have closed the PR and has not opened it again yet
 on_exit() {
   local rc=$?
   # A second INT/TERM/HUP must not abort the revocation (its kubectl children inherit the ignore).
   trap '' INT TERM HUP
+  [ -z "$CLOSED" ] || set_state open || rc=3
   revoke || rc=5
   rm -rf "$WORK"
   exit "$rc"
@@ -247,13 +258,19 @@ hold_or_stop() {
 }
 
 # The gate's judgement, from the files the reads above saved. One verdict line:
-#   OK <summary> | WAIT <summary> | REFUSE <reason> | PIN <run id> <owner-ack status ids> <summary>
+#   OK <summary> | WAIT <summary> | START <summary> | REFUSE <reason> | PIN <run id> <owner-ack status ids> <summary>
+# START: a workflow made the PR or its head, and no pull request check has reported, so none runs until somebody else's event.
 # PIN (pin mode only): everything else passed, owner-ack failed (and ci-gate, which aggregates it).
 # Modes: drift (a branch's protection), strict|pin (the gate), fresh (right before a merge POST), readback (after).
 cat > "$WORK/gate.py" <<'PY'
-import fnmatch, json, re, sys
+import datetime, fnmatch, json, re, sys
 
 BOTS = ("reviewer-claude", "reviewer-codex")
+ACTIONS_USER = "gitea-actions"  # whose events Gitea ignores: the user of every workflow's own token
+# The author of a commit that a workflow makes (scripts/relay_agent_forge.py). Anybody can
+# write this name into a commit: all it does here is that the real checks are started.
+AUTOMATION = "relay-agent-automation@noreply.invalid"
+REVIEW_MINUTES = 20  # relay-agent-plan-review starts every 15 minutes
 ACK = "CI / owner-ack*"
 PIN_TOLERATED = (ACK, "CI / ci-gate*")
 # Relay cuts a release as a PR from prepare/vX.Y.Z into its protected release line (relay-release-protection.ops);
@@ -323,6 +340,24 @@ def required(path):
 
 def matches(ctx, patterns):
     return any(fnmatch.fnmatchcase(ctx, p) for p in patterns)
+
+
+def review_not_fresh(answer):
+    """Why the runs of relay-agent-plan-review on main do not say that this approval's plan still waits, or None."""
+    runs = sorted(answer.get("workflow_runs") or [], key=lambda run: run.get("id") or 0)
+    if not runs:
+        return "relay-agent-plan-review has never run on main"
+    run = runs[-1]
+    if run.get("status") != "completed" or run.get("conclusion") != "success":
+        return f"the last relay-agent-plan-review (run {run.get('id')}) is {run.get('conclusion') or run.get('status')}, not success"
+    try:
+        started = datetime.datetime.fromisoformat(str(run.get("started_at")).replace("Z", "+00:00"))
+        age = (datetime.datetime.now(datetime.timezone.utc) - started).total_seconds() / 60
+    except (TypeError, ValueError):
+        return f"relay-agent-plan-review (run {run.get('id')}) does not say when it started"
+    if not -5 <= age <= REVIEW_MINUTES:
+        return f"the last relay-agent-plan-review (run {run.get('id')}) started {age:.0f} minutes ago, at most {REVIEW_MINUTES} are allowed"
+    return None
 
 
 mode = sys.argv[1]
@@ -442,8 +477,16 @@ if failed:
     hint = " (owner-ack failed: pass --approve-pin if the acknowledgement is intended)" \
         if ack == "failed" and mode != "pin" else ""
     verdict("REFUSE", "failed: " + ", ".join(failed) + hint + " | " + summary)
+by_workflow = (pr.get("user") or {}).get("login") == ACTIONS_USER \
+    or ((load(sys.argv[10]).get("commit") or {}).get("author") or {}).get("email") == AUTOMATION
+if by_workflow and not any(c.endswith(" (pull_request)") for c in latest):
+    verdict("START", "no pull request check has started: a workflow made this PR or its last commit | " + summary)
 if pending or missing:
     verdict("WAIT", summary + (" | missing: " + ", ".join(missing) if missing else ""))
+if len(sys.argv) > 11:
+    why = review_not_fresh(load(sys.argv[11]))
+    if why:
+        verdict("WAIT", f"{why} | {summary}")
 if mode == "pin" and ack == "absent":
     verdict("REFUSE", "--approve-pin given, but the head has no CI / owner-ack context | " + summary)
 verdict("OK", summary)
@@ -451,14 +494,57 @@ PY
 
 # gate MODE: one credential-free pass; sets VERDICT (READFAIL when a read failed, so no verdict was reached).
 gate() {
+  local runs=() ref=""
   if get "/repos/$ORG/$REPO/pulls/$PR" "$WORK/pr.json" \
     && get_pages "/repos/$ORG/$REPO/pulls/$PR/reviews" "$WORK/reviews.jsonl" \
-    && get_pages "/repos/$ORG/$REPO/commits/$HEAD_SHA/status" "$WORK/status.jsonl"; then
+    && get_pages "/repos/$ORG/$REPO/commits/$HEAD_SHA/status" "$WORK/status.jsonl" \
+    && { [ -s "$WORK/commit.json" ] || get "/repos/$ORG/$REPO/git/commits/$HEAD_SHA" "$WORK/commit.json"; } \
+    && ref=$(py -c 'import json, sys
+print((json.load(open(sys.argv[1], encoding="utf-8")).get("head") or {}).get("ref") or "")' "$WORK/pr.json") \
+    && case $REPO/$ref in
+      ailab/relay-agent/approve-*)
+        runs=("$WORK/runs.json")
+        get "/repos/$ORG/$REPO/actions/workflows/relay-agent-plan-review.yaml/runs?branch=main&limit=5" "$WORK/runs.json" ;;
+    esac; then
     VERDICT=$(py "$WORK/gate.py" "$1" "$CONTEXTS" "$REPO" "$BASE" "$HEAD_SHA" "$WORK/pr.json" \
-      "$WORK/reviews.jsonl" "$WORK/status.jsonl" "$RELEASE_CONTEXTS") || VERDICT="REFUSE the gate evaluation failed"
+      "$WORK/reviews.jsonl" "$WORK/status.jsonl" "$RELEASE_CONTEXTS" "$WORK/commit.json" ${runs[@]+"${runs[@]}"}) \
+      || VERDICT="REFUSE the gate evaluation failed"
   else
     VERDICT="READFAIL a gate read failed"
   fi
+}
+
+# set_state closed|open: close or open the PR as workstation-bot. The answer of the call proves nothing (a redirect counts
+# as one, and a call without an answer may have been done), so the PR is read back. Both have the deadline of get_held: a forge
+# that hangs must not leave the PR closed. Opening is tried three times: a PR that stays closed would look like a decision.
+set_state() {
+  local i r now
+  printf '{"state":"%s"}' "$1" > "$WORK/state.json"
+  [ "$1" = open ] || CLOSED=1 # before the call: an answer that is lost may be of a close that happened
+  for i in 1 2 3; do
+    r=$(timeout -k 5 "$HELD_READ_SECONDS" bash "$HERE/gitea-api.sh" PATCH "/repos/$ORG/$REPO/pulls/$PR" "$WORK/state.json" 2>&1)
+    now=""
+    get_held "/repos/$ORG/$REPO/pulls/$PR" "$WORK/now.json" && now=$(py -c 'import json, sys
+print(json.load(open(sys.argv[1], encoding="utf-8")).get("state"))' "$WORK/now.json")
+    if [ "$now" = "$1" ]; then
+      [ "$1" != open ] || CLOSED=""
+      return 0
+    fi
+    [ "$1" = open ] || break
+    [ "$i" = 3 ] || sleep "$POLL_SECONDS"
+  done
+  log "the PR could not be set to $1: $(printf '%s\n' "${r:-no answer}" | head -1); it reads as ${now:-unreadable}"
+  return 1
+}
+
+# start_checks: the event that starts the checks of a workflow's PR, once per run of this script.
+start_checks() {
+  [ -z "$STARTED" ] || return 0
+  [ -n "$EXECUTE" ] || stop 4 "internal error: start_checks without --execute"
+  STARTED=1
+  log "a workflow made this PR or its last commit and Gitea started no check for it: closing and reopening it as workstation-bot"
+  set_state closed || stop 3 "the checks of this PR could not be started; nothing minted"
+  set_state open || { CLOSED=""; stop 3 "THE PR IS CLOSED and could not be reopened. Look for a newer PR of the same branch: go on with that one. Without one, reopen it and run this again; nothing minted"; }
 }
 
 # wait_gate MODE [STALE_ACK_IDS]: run the gate until it passes, holding NO owner token. After a pin, PIN with the
@@ -478,6 +564,7 @@ wait_gate() {
         [ -z "$stale" ] && return 0
         [ "$(printf '%s' "$VERDICT" | cut -d' ' -f3)" = "$stale" ] \
           || stop 3 "owner-ack failed again after the approve-pin: ${VERDICT#PIN }" ;;
+      START\ *) start_checks ;;
       WAIT\ *) ;;
       *) stop 3 "${VERDICT#REFUSE }" ;;
     esac
@@ -578,6 +665,9 @@ if [ -z "$EXECUTE" ]; then
       log "DRY RUN: the gate passes except owner-ack: ${VERDICT#PIN * * }"
       log "DRY RUN: would mint an owner token, post 'approve-pin $HEAD_SHA', re-run the failed jobs of run $RUN, and delete the token"
       log "DRY RUN: would then wait with no token until every context passes, and merge: $merge_plan" ;;
+    START\ *)
+      log "DRY RUN: would close and reopen the PR as workstation-bot, once, so that its checks start, and wait for them: ${VERDICT#START }"
+      exit 6 ;;
     WAIT\ *)
       log "DRY RUN: would wait (up to $MAX_POLLS polls of ${POLL_SECONDS}s, no credential) for: ${VERDICT#WAIT }"
       exit 6 ;;

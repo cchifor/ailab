@@ -1,0 +1,81 @@
+# The verified source of the Relay agent VM applier (relay#1051; ADR 0052, condition 8). Its units read `main` of the public
+# mirror only while the newest commit has the forge's signature. A commit without it stops these units and nothing else of
+# the estate. Three alerts look at that source: is its commit verified, is it Ready, does anything say whether it is verified.
+# What to do: docs/runbooks/relay-agent-applier.md, "When the source stops". Fixtures: relay-agent-source-rules.test.yaml.
+#
+# RelayAgentSourceUnverified (critical): the source was refused, at any moment of the last 15 minutes, so a commit that was
+# there for one poll is heard of too. The commit is a forgery, or no merge of the forge (a direct push, a forced merge), or
+# the forge lost or changed its key, or the Secret with the key is missing in the cluster. If nobody of the estate made the
+# commit, it is urgent. After a refused commit is taken away again, the alert can go on until the next merge.
+#
+# RelayAgentSourceNotReady (warning): for 1h the source fetches nothing, or is suspended while its unit is on, or the unit
+# that brings it or the guards is refused.
+#
+# RelayAgentSourceNotChecked (warning, on the phone by day): the unit is on and for 30m nothing says whether the source is
+# verified: the object is gone, or it has no check, or the metric lost its label (`verified`, kube-prometheus-stack.yaml).
+#
+# WHERE THEY GO (the routes are in kube-prometheus-stack.yaml): RelayAgentSourceUnverified rings the phone at any hour.
+# RelayAgentSourceNotChecked is no sign of a bad commit and can wait: it rings the phone from 06:00 to 20:00 UTC only, and goes
+# to the operators' stream at any hour. RelayAgentSourceNotReady goes to the operators' stream.
+# The phone shows the summary and nothing else, cut at 240 bytes (ntfy.yaml). So the summary of the two that ring it says what
+# the owner tells the operator, and whether at night. No step is the owner's.
+#
+# THE DAY IT IS SWITCHED ON is quiet: one unit brings the key and the source, and Flux writes a Secret before a source
+# (measured with kustomize-controller 1.8.5). RelayAgentSourceUnverified has no `for` on purpose: a source that is read without
+# its key rings at once, and for 15 minutes.
+#
+# All three read gotk_resource_info, which kube-state-metrics makes of the Flux objects.
+#
+# None of them fires while kubernetes/apps/clusters/ai/relay-agent-source.yaml is suspended and its objects are not there, or
+# are suspended too.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: relay-agent-source
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: relay-agent-source
+      rules:
+        - alert: RelayAgentSourceUnverified
+          expr: |
+            max by (name) (
+              max_over_time(gotk_resource_info{customresource_kind="GitRepository", exported_namespace="flux-system", name="relay-agent-verified", verified="False"}[15m])
+            ) == 1
+          labels:
+            severity: critical
+          annotations:
+            summary: "Tell the operator now, also at night: the code mirror had a commit that our forge did not sign, or the key to check it is missing. If none of us made it, it is urgent. The Relay agent VMs take no change meanwhile."
+            description: "source-controller refused main of the public mirror for the Relay agent VM applier: a commit had no good signature of the forge's key, or the Secret with the key is missing. The applier stays at the last verified commit until the next good one. Look first which commit it was and why: the condition SourceVerified of GitRepository flux-system/relay-agent-verified says it, or the log of source-controller when the commit is gone already. Then compare main of the forge with main of the mirror: a commit that the forge never had was written to the mirror by somebody else. Runbook: docs/runbooks/relay-agent-applier.md \"When the source stops\"."
+        - alert: RelayAgentSourceNotReady
+          expr: |
+            max by (customresource_kind, name) (
+              gotk_resource_info{customresource_kind="GitRepository", exported_namespace="flux-system", name="relay-agent-verified", ready!="True", suspended!="true"}
+              or
+              gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name=~"relay-agent-(source|guards)", ready!="True", suspended!="true"}
+              or
+              (
+                gotk_resource_info{customresource_kind="GitRepository", exported_namespace="flux-system", name="relay-agent-verified", suspended="true"}
+                  and on ()
+                gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-source", suspended!="true"}
+              )
+            ) == 1
+          for: 1h
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.customresource_kind }} {{ $labels.name }} is not Ready, or suspended, for an hour"
+            description: "{{ $labels.customresource_kind }} flux-system/{{ $labels.name }} belongs to the verified source of the Relay agent VM applier and has not been Ready, or was suspended, for 1h. The applier stays at the last commit it has. A mirror that cannot be reached, an object that an admission rule refuses, or a source that somebody suspended looks like this; its Ready condition or its spec.suspend says which. Runbook: docs/runbooks/relay-agent-applier.md \"When the source stops\"."
+        - alert: RelayAgentSourceNotChecked
+          expr: |
+            max by (name) (gotk_resource_info{customresource_kind="Kustomization", exported_namespace="flux-system", name="relay-agent-source", suspended!="true"})
+              unless on ()
+            gotk_resource_info{customresource_kind="GitRepository", exported_namespace="flux-system", name="relay-agent-verified", verified=~"True|False"}
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: "No hurry, and nothing to do at night. By day, tell the operator: the check on the code for the Relay agent VMs has said nothing for 30 minutes. Until it does again, this check has nothing to report."
+            description: "The unit relay-agent-source is on, and for 30m no series of GitRepository flux-system/relay-agent-verified says whether its commit is verified: the object is gone, it has no check, or kube-state-metrics lost the label `verified`. Read the object first: if it is gone, the Ready condition of the unit says why; if it has no spec.verify, revert the merge that took it out; if both are there, look for the label in kube-prometheus-stack.yaml and in the metric itself. Runbook: docs/runbooks/relay-agent-applier.md \"When the source stops\"."

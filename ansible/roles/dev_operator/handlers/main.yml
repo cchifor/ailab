@@ -1,0 +1,21 @@
+---
+# The shared openbao_agent role notifies TOPICS, and each consumer answers them with its own uniquely named
+# handlers (openbao_agent/handlers/main.yml says why). The dev_worker task files this role imports bring
+# dev_worker's listeners too; these are the operator's own, so the topics never depend on that import.
+# Running both is harmless (a second CA rebuild, a second daemon-reload).
+- name: Update CA trust (operator)
+  ansible.builtin.command: update-ca-certificates
+  changed_when: true
+  listen: "openbao-agent: ca changed"
+
+- name: Reload systemd for openbao-agent (operator)
+  ansible.builtin.systemd:
+    daemon_reload: true
+  listen: "openbao-agent: unit changed"
+
+# NOT a restart: tasks/openbao.yml restarts the agent inside its verified block, from the shared role's
+# registered results, so a failed restart is caught there (a handler's failure is not rescued).
+- name: Leave the openbao-agent restart to the verified block (operator)
+  ansible.builtin.debug:
+    msg: openbao-agent inputs changed; tasks/openbao.yml restarts it and verifies the render
+  listen: "openbao-agent: config changed"

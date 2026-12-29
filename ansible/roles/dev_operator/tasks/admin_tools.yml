@@ -1,0 +1,110 @@
+---
+# The operator-only tools: talosctl, tofu, sops, age (files/operator-tool-manifest.json, read through
+# defaults/main.yml). kubectl/helm/k9s come from dev_worker's k8s_tools.yml and bao from openbao_agent.
+#
+# Each tool lives in a versioned directory (dev_operator_tool_root/<tool>-<version>/) and /usr/local/bin
+# carries a stable symlink to it, so a bump installs beside the old version and moves the link in one step.
+# Every download is checksum-verified by get_url, also on a rerun (the file in place is re-hashed instead of
+# fetched again). Own tag: --tags admin-tools.
+
+- name: Versioned install directories for the operator tools
+  ansible.builtin.file:
+    path: "{{ dev_operator_tool_root }}/{{ item.key }}-{{ item.value.version }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop: "{{ dev_operator_tools | dict2items }}"
+  loop_control:
+    label: "{{ item.key }} {{ item.value.version }}"
+
+- name: Fetch the single-binary tools (sha256 verified)
+  ansible.builtin.get_url:
+    url: "{{ item.value.url | replace('{version}', item.value.version) }}"
+    dest: "{{ dev_operator_tool_root }}/{{ item.key }}-{{ item.value.version }}/{{ (item.value.bins | first).path }}"
+    checksum: "sha256:{{ item.value.sha256 }}"
+    owner: root
+    group: root
+    mode: "0755"
+  loop: "{{ dev_operator_tools | dict2items | selectattr('value.install', 'eq', 'binary') | list }}"
+  loop_control:
+    label: "{{ item.key }} {{ item.value.version }}"
+
+# Kept under /usr/local/src, like openbao_agent's bao tarball, so a rerun re-verifies the local file instead
+# of fetching it again.
+- name: Fetch the tarball tools (sha256 verified)
+  ansible.builtin.get_url:
+    url: "{{ item.value.url | replace('{version}', item.value.version) }}"
+    dest: "/usr/local/src/{{ item.value.url | replace('{version}', item.value.version) | basename }}"
+    checksum: "sha256:{{ item.value.sha256 }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: "{{ dev_operator_tools | dict2items | selectattr('value.install', 'eq', 'tarball') | list }}"
+  loop_control:
+    label: "{{ item.key }} {{ item.value.version }}"
+
+# Only the named members: the rest of each archive (licences, readmes) stays out.
+- name: Unpack the named members of each tarball
+  ansible.builtin.unarchive:
+    src: "/usr/local/src/{{ item.value.url | replace('{version}', item.value.version) | basename }}"
+    dest: "{{ dev_operator_tool_root }}/{{ item.key }}-{{ item.value.version }}"
+    remote_src: true
+    include: "{{ item.value.bins | map(attribute='path') | list }}"
+    owner: root
+    group: root
+    creates: "{{ dev_operator_tool_root }}/{{ item.key }}-{{ item.value.version }}/{{ (item.value.bins | first).path }}"
+  loop: "{{ dev_operator_tools | dict2items | selectattr('value.install', 'eq', 'tarball') | list }}"
+  loop_control:
+    label: "{{ item.key }} {{ item.value.version }}"
+
+- name: Stable names in /usr/local/bin for the pinned versions
+  ansible.builtin.file:
+    src: "{{ dev_operator_tool_root }}/{{ item.0.key }}-{{ item.0.value.version }}/{{ item.1.path }}"
+    dest: "/usr/local/bin/{{ item.1.name }}"
+    state: link
+    force: true
+    owner: root
+    group: root
+  loop: "{{ dev_operator_tools | dict2items | subelements('value.bins') }}"
+  loop_control:
+    label: "{{ item.1.name }} -> {{ item.0.key }} {{ item.0.value.version }}"
+
+# A bump must reach the tool a shell actually runs: each stable name answers with the pinned version.
+- name: Check that each tool reports the pinned version
+  ansible.builtin.command:
+    argv: "{{ item.value.probe.command }}"
+  environment:
+    PATH: "/usr/local/bin:/usr/bin:/bin"
+  register: dev_operator_tool_probe
+  changed_when: false
+  failed_when: >-
+    dev_operator_tool_probe.rc != 0
+    or (item.value.probe.expect | replace('{version}', item.value.version)) not in (dev_operator_tool_probe.stdout ~ dev_operator_tool_probe.stderr)
+  when: not ansible_check_mode # in check mode nothing was installed
+  loop: "{{ dev_operator_tools | dict2items }}"
+  loop_control:
+    label: "{{ item.key }} {{ item.value.version }}"
+
+# Ansible for the repo's own recipes (just dev-operator, just dev-workers, just runners), for the admin user
+# through pipx (dev_worker's packages.yml installs pipx), at the pin of the CI converge venv
+# (.gitea/workflows/dev-worker-scripts.yaml; scripts/tests/test_dev_operator_role.py holds the two together).
+# The ansible package carries the collections the playbooks use (community.general, community.sops,
+# ansible.posix). A version pin, not a checksum: pip resolves it from PyPI, as CI does.
+- name: Ansible for the admin user (pipx, pinned)
+  become: true
+  become_user: "{{ dev_operator_admin_user }}"
+  ansible.builtin.shell: |
+    set -euo pipefail
+    want={{ dev_operator_ansible_version | quote }}
+    bin="$HOME/.local/bin/ansible-community"
+    version() { "$bin" --version | sed -n 's/^Ansible community version //p'; }
+    if [ -x "$bin" ] && [ "$(version)" = "$want" ]; then exit 0; fi
+    pipx install --force --include-deps "ansible==$want" >/dev/null
+    [ "$(version)" = "$want" ] || { echo "ansible-community does not report $want after the install" >&2; exit 1; }
+    echo changed
+  args:
+    executable: /bin/bash
+  register: dev_operator_ansible_install
+  changed_when: "'changed' in dev_operator_ansible_install.stdout"
+  when: not ansible_check_mode

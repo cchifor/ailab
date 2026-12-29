@@ -1,0 +1,35 @@
+# The release signer of the Proxmox host tier and the read-only report (relay issue 1051;
+# docs/runbooks/relay-agent-automation.md). Path and picture: kubernetes/apps/relay-agent-release.
+#
+# IT SIGNS NOTHING UNTIL THE SITE IS DECIDED: with an empty key name or tag pattern the signer ends before it logs
+# in, and until the provision Job of relay-agent-iac has made the key and the role, the login is refused.
+#
+# wait:false: a refused release tag fails the signer's run, which is a verdict to read and never a gate.
+#
+# dependsOn: infrastructure (the estate convention), openbao (the signer's one API), cert-manager-config
+# (ClusterIssuer ailab-ca signs the report's certificate). NOT relay-agent-iac: a release has to be signed
+# before the applier's site values are complete.
+#
+# SHIPPED SUSPENDED, with the applier's units, and switched on in one change with relay-agent-iac, whose provision Job makes the
+# signing key and the signer's role.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: relay-agent-release
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 2m
+  timeout: 5m
+  dependsOn:
+    - name: relay-agent-guards # first of all: that file says why
+    - name: infrastructure
+    - name: openbao
+    - name: cert-manager-config
+  sourceRef:
+    kind: GitRepository
+    name: relay-agent-verified # signed by the forge: relay-agent-source.yaml
+  path: ./kubernetes/apps/relay-agent-release
+  prune: true
+  wait: false
+  suspend: false

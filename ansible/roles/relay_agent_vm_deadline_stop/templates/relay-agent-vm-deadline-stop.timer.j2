@@ -1,0 +1,11 @@
+# Managed by ansible (role: relay_agent_vm_deadline_stop). docs/runbooks/relay-agent-vm-deadline-stop.md.
+[Unit]
+Description=Check Relay agent VMs against their marker deadline every {{ relay_agent_vm_deadline_stop_interval_s | int }} s
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec={{ relay_agent_vm_deadline_stop_interval_s | int }}s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

@@ -740,3 +740,87 @@ tests:
       - eval_time: 12m
         alertname: SpecpulsePostgresPodCountLow
         exp_alerts: *specpulse_pg_down
+
+  - interval: 1m
+    name: sp-data-pg pod count - a pod that is not ready fires, recovery resolves
+    input_series:
+      - series: 'kube_pod_status_ready{condition="true", namespace="specpulse-hosted", pod="sp-data-pg-1"}'
+        values: "1+0x9 0+0x24 1+0x20"
+    alert_rule_test:
+      - eval_time: 18m
+        alertname: SpecpulseDataPostgresPodCountLow
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SpecpulseDataPostgresPodCountLow
+        exp_alerts: &sp_data_pg_down
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "sp-data-pg has no ready POD"
+              description: >-
+                The one sp-data-pg instance in namespace specpulse-hosted has not been Ready for >10m, or is gone. It
+                has no standby, so its database is down. Check `kubectl get cluster,pod -n specpulse-hosted`; see
+                docs/runbooks/specpulse-hosted.md, "PostgreSQL server for the workspace data".
+      - eval_time: 45m
+        alertname: SpecpulseDataPostgresPodCountLow
+        exp_alerts: []
+
+  - interval: 1m
+    name: sp-data-pg pod count - the dump's pods and the identity server in the same namespace do not hide it
+    input_series:
+      - series: 'kube_pod_status_ready{condition="true", namespace="specpulse-hosted", pod="sp-data-pg-dumps-holder-7c9d-abcde"}'
+        values: "1+0x30"
+      - series: 'kube_pod_status_ready{condition="true", namespace="specpulse-hosted", pod="sp-identity-pg-1"}'
+        values: "1+0x30"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: SpecpulseDataPostgresPodCountLow
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: SpecpulseDataPostgresPodCountLow
+        exp_alerts: *sp_data_pg_down
+
+  # sp-data-pg (hosted SpecPulse's data, one instance): the coverage checks.
+  - interval: 1m
+    name: sp-data-pg - a Ready pod with no CNPG metrics is caught; a failing target pages
+    input_series:
+      - series: 'kube_pod_status_ready{condition="true", namespace="specpulse-hosted", pod="sp-data-pg-1"}'
+        values: "1+0x40"
+      # Not instances of the cluster: the dump's Job and the holder of its volume.
+      - series: 'kube_pod_status_ready{condition="true", namespace="specpulse-hosted", pod="sp-data-pg-dump-29000000-abcde"}'
+        values: "1+0x40"
+      - series: 'kube_pod_status_ready{condition="true", namespace="specpulse-hosted", pod="sp-data-pg-dumps-holder-7c9d-abcde"}'
+        values: "1+0x40"
+      - series: 'up{job="specpulse-hosted/sp-data-pg-metrics", instance="10.244.1.7:9187"}'
+        values: "0+0x40"
+    alert_rule_test:
+      - eval_time: 16m
+        alertname: PostgresMetricsMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              condition: "true"
+              namespace: specpulse-hosted
+              pod: sp-data-pg-1
+            exp_annotations:
+              summary: "sp-data-pg-1 is Ready but exports no CNPG metrics"
+              description: >-
+                specpulse-hosted/sp-data-pg-1 has been Ready for >15m with no cnpg_collector_up series, so
+                PostgresReplicaNotStreaming, PostgresReplicationLagHigh and PostgresMetricsTargetDown
+                are all BLIND for it -- and blind here looks exactly like healthy. Check that the
+                PodMonitor in specpulse-hosted for this cluster still selects this pod and still carries the
+                release label Prometheus selects on; a monitor whose labels stop matching
+                podMonitorSelector disappears silently.
+      - eval_time: 11m
+        alertname: PostgresMetricsTargetDown
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: specpulse-hosted/sp-data-pg-metrics
+              instance: "10.244.1.7:9187"
+            exp_annotations:
+              summary: "CNPG metrics target 10.244.1.7:9187 (job specpulse-hosted/sp-data-pg-metrics) is down"
+              description: >-
+                The CNPG exporter on 10.244.1.7:9187 (job specpulse-hosted/sp-data-pg-metrics) has been unscrapeable for >10m, so
+                PostgresReplicaNotStreaming and PostgresReplicationLagHigh are BLIND for that pod. Treat
+                this as loss of replication coverage, not as a metrics nuisance.

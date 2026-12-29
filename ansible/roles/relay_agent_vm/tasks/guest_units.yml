@@ -1,0 +1,91 @@
+---
+# The relay release: what its own list names, with the owner, the mode and the link it says (relay repository,
+# deploy/vm-guest/README.md, "Guest artifact"; tasks/preflight.yml read the list). The units, the programs below
+# /opt/relay, the tmpfiles rule and the preset are the release's, and so are the links that enable its units. The user
+# and group are tasks/user.yml's. A test VM may have no workspace, so docker.service waits for the cache disk at most, when
+# there is one (tasks/docker.yml).
+#
+# Nothing is started and systemd is not reloaded: this is an image, the units run in the guest. In particular
+# relay-identity-reset.service must never start on the build machine (it asserts a first boot).
+#
+# The bytes are the pinned release's: `relay_agent_guest_units.py unpack` compared them with the one digest. What is
+# INSTALLED is compared with the same list once more, at the end of this role and of the build, by the image check.
+- name: The release's directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop: "{{ relay_agent_vm_release.entries | selectattr('type', 'eq', 'directory') | list }}"
+  loop_control:
+    label: "{{ item.path }}"
+
+- name: The release's files
+  ansible.builtin.copy:
+    src: "{{ relay_agent_vm_release_dir }}/files{{ item.path }}"
+    dest: "{{ item.path }}"
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop: "{{ relay_agent_vm_release_files_taken }}"
+  loop_control:
+    label: "{{ item.path }}"
+
+# The commands in /opt/relay/bin, and the links by which the release enables its units: what `systemctl enable` would
+# make of their own [Install] sections, which the pin tool has compared with them.
+- name: The release's links
+  ansible.builtin.file:
+    src: "{{ item.target }}"
+    dest: "{{ item.path }}"
+    state: link
+    owner: root
+    group: root
+  when: not ansible_check_mode
+  loop: "{{ relay_agent_vm_release.entries | selectattr('type', 'eq', 'link') | list }}"
+  loop_control:
+    label: "{{ item.path }}"
+
+- name: The directory of the image check's data
+  ansible.builtin.file:
+    path: "{{ relay_agent_vm_release_record | dirname }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: The release's own list, for the image check
+  ansible.builtin.copy:
+    src: "{{ relay_agent_vm_release_dir }}/release.json"
+    dest: "{{ relay_agent_vm_release_record }}"
+    owner: root
+    group: root
+    mode: "0644"
+
+# ---- what the release leaves to the site ----
+- name: The hub's CA
+  ansible.builtin.copy:
+    src: "{{ relay_agent_vm_hub_ca_source }}"
+    dest: "{{ relay_agent_vm_guest_site_content['hub-ca'].path }}"
+    owner: root
+    group: root
+    mode: "0644"
+
+# ---- the tool PATH of the units the harness runs below ----
+- name: Drop-in directories of the harness units
+  ansible.builtin.file:
+    path: "/etc/systemd/system/{{ item }}.d"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop: "{{ relay_agent_vm_harness_units }}"
+
+- name: Tool PATH for the harness units
+  ansible.builtin.template:
+    src: relay-toolchain-env.conf.j2
+    dest: "/etc/systemd/system/{{ item }}.d/{{ relay_agent_vm_toolchain_drop_in }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: "{{ relay_agent_vm_harness_units }}"

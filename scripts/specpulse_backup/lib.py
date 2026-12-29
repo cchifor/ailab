@@ -19,9 +19,10 @@ OUTAGE_BUDGET = 90 * 60
 RESUME_RESERVE = 15 * 60
 CAPTURE_FLOOR = 20 * 60
 # The layers whose applied revision must be the stop commit's. Only compared: nothing here suspends a layer. NOT
-# `specpulse-hosted-identity-dump`: nothing of it is captured or stopped, its pods are judged one by one
-# (is_idle_dump_pod), and a dump layer that is stuck must not make this backup impossible. All four layers have the same
-# source, so a commit merged meanwhile shows as drift in these three.
+# `specpulse-hosted-identity-dump`, `specpulse-hosted-registry-copy` and `specpulse-hosted-data`: nothing of them is
+# captured or stopped, their pods are judged one by one (is_idle_dump_pod, is_registry_copy_pod, is_data_server_pod), and
+# one of these layers that is stuck must not make this backup impossible. All six layers have the same source, so a
+# commit merged meanwhile shows as drift in these three.
 FLUX_KUSTOMIZATIONS = ("specpulse-hosted-identity", "specpulse-hosted-install", "specpulse-hosted-app")
 PG_POD_RE = re.compile(r"^sp-identity-pg-[0-9]+$")
 COPY_LABEL = {"ailab.io/purpose": "specpulse-backup-copy"}
@@ -30,6 +31,19 @@ CLAIMS = ("control", "customers")
 DUMP_CLAIM = "sp-identity-pg-dumps"
 DUMP_HOLDER_RE = re.compile(r"^sp-identity-pg-dumps-holder-[0-9a-z]+$")
 DUMP_JOB_RE = re.compile(r"^sp-identity-pg-dump-(hand-)?[0-9]+$")
+# The PostgreSQL server for the workspace's data (specpulse-hosted/data): its one instance, and its dumps as above.
+DATA_CLUSTER = "sp-data-pg"
+DATA_PG_POD_RE = re.compile(r"^sp-data-pg-[0-9]+$")
+DATA_DUMP_CLAIM = "sp-data-pg-dumps"
+DATA_DUMP_HOLDER_RE = re.compile(r"^sp-data-pg-dumps-holder-[0-9a-z]+$")
+DATA_DUMP_JOB_RE = re.compile(r"^sp-data-pg-dump-(hand-)?[0-9]+$")
+# The nightly encrypted copy of the registry (specpulse-hosted/registry-copy/cronjob.yaml): its volume and pods. A copy's
+# pod names `control` too, which it mounts read-only.
+REGISTRY_COPY_CLAIM = "sp-registry-copies"
+REGISTRY_COPY_HOLDER_RE = re.compile(r"^sp-registry-copies-holder-[0-9a-z]+$")
+REGISTRY_COPY_JOB_RE = re.compile(r"^sp-registry-copy-(hand-)?[0-9]+$")
+# The staged restore (specpulse-hosted/data/pg-restore-job.yaml): its Job has no TTL and stays until a pull request ends it.
+DATA_RESTORE_JOB_RE = re.compile(r"^sp-data-pg-restore-r[0-9]+$")
 # The two stop commits may change exactly these Deployments' replica counts, in this order.
 STOP_FILES = ("kubernetes/apps/specpulse-hosted/app/deployment.yaml", "kubernetes/apps/specpulse-hosted/identity/keycloak.yaml")
 CALLBACK = "https://specpulse.ai/auth/callback"
@@ -193,6 +207,40 @@ def is_idle_dump_pod(pod):
     return kind == "Job" and bool(DUMP_JOB_RE.match(name)) and pod["phase"] in ("Succeeded", "Failed")
 
 
+def is_data_server_pod(pod):
+    """A pod of the PostgreSQL server for the workspace's data: its instance, the holder of its dumps, or a dump or a
+    staged restore that has ENDED. Each has one volume, its own, so none can write anything of the set.
+
+    THE SET HAS NOTHING OF THAT SERVER. Today it needs nothing: no program uses the server. Once a workspace has moved
+    there, its app.db is gone from `customers`, and the capture refuses with workspace-missing-at-capture."""
+    claims, refs = pod.get("claims", []), pod.get("owner_refs", [])
+    if len(claims) != 1 or len(refs) != 1:
+        return False
+    kind, name = refs[0][:2]
+    if kind == "Cluster":
+        return name == DATA_CLUSTER and claims == [pod["name"]] and bool(DATA_PG_POD_RE.match(pod["name"]))
+    if claims != [DATA_DUMP_CLAIM]:
+        return False
+    if kind == "ReplicaSet":
+        return bool(DATA_DUMP_HOLDER_RE.match(name))
+    return (kind == "Job" and bool(DATA_DUMP_JOB_RE.match(name) or DATA_RESTORE_JOB_RE.match(name))
+            and pod["phase"] in ("Succeeded", "Failed"))
+
+
+def is_registry_copy_pod(pod):
+    """The pod that holds the volume of the registry's copies, or the pod of a copy that has ENDED. The holder has that one
+    volume. A copy names `control` beside it, which it mounts read-only, and an ended pod writes nothing. A copy that still
+    runs or waits is no exception: it reads the registry, and it keeps `control` on its node."""
+    claims, refs = pod.get("claims", []), pod.get("owner_refs", [])
+    if len(refs) != 1:
+        return False
+    kind, name = refs[0][:2]
+    if kind == "ReplicaSet":
+        return claims == [REGISTRY_COPY_CLAIM] and bool(REGISTRY_COPY_HOLDER_RE.match(name))
+    return (kind == "Job" and sorted(claims) == sorted((CLAIMS[0], REGISTRY_COPY_CLAIM))
+            and bool(REGISTRY_COPY_JOB_RE.match(name)) and pod["phase"] in ("Succeeded", "Failed"))
+
+
 def check_quiesced(snap, baseline, run, expected_revs):
     """Violation codes for a cluster snapshot; empty means quiesced.
 
@@ -237,6 +285,8 @@ def check_quiesced(snap, baseline, run, expected_revs):
             if pod["phase"] != "Running":
                 bad.append("copy-pod-not-running")
             continue
+        if is_registry_copy_pod(pod):  # before the next line: an ended copy names `control`, which it only read
+            continue
         if names & claims:
             bad.append("writer-names-claim")
         refs = pod.get("owner_refs", [])
@@ -248,7 +298,7 @@ def check_quiesced(snap, baseline, run, expected_revs):
                 and ("Job", baseline["installer_job"], job.get("uid")) in [tuple(r) for r in refs]
                 and uid in baseline.get("installer_pod_uids", [])):
             continue
-        if is_idle_dump_pod(pod):
+        if is_idle_dump_pod(pod) or is_data_server_pod(pod):
             continue
         bad.append("unexpected-pod")
     pg = snap["primary"]

@@ -1,0 +1,32 @@
+# The Relay agent VM applier, WORKSPACE UNIT 2 of 2: the image template and the pool (relay-agent-iac.yaml describes the
+# three units). Two Terraform objects, with T-vm, and their pinned source, in namespace relay-agent-vm.
+#
+# dependsOn relay-agent-iac-sdn, which is Ready only while the SDN workspace is: no VM names a VNet that does not exist. Right
+# after the pin moved that Ready can still be the one of the old pin (relay-agent-iac-sdn.yaml says what holds then).
+# Between the two objects here the order is their own dependsOn (one namespace).
+#
+# wait: false and no health check: a plan that waits for its approval is the normal state, and nothing depends on this
+# unit. The Jobs of kubernetes/apps/relay-agent-jobs read the objects and depend on the base only: the change notice has
+# to run while the SDN plan still waits, because the plan is offered for approval only after the notice.
+#
+# SHIPPED SUSPENDED, and switched on in one change with relay-agent-iac-sdn. Until the SDN is applied, `dependsOn` holds it.
+#
+# TEARDOWN: `path` becomes ./kubernetes/apps/relay-agent-iac/teardown/vm, one reviewed commit per workspace.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: relay-agent-iac-vm
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 2m
+  timeout: 5m
+  dependsOn:
+    - name: relay-agent-iac-sdn
+  sourceRef:
+    kind: GitRepository
+    name: relay-agent-verified # signed by the forge: relay-agent-source.yaml
+  path: ./kubernetes/apps/relay-agent-iac/vm
+  prune: true
+  wait: false
+  suspend: false

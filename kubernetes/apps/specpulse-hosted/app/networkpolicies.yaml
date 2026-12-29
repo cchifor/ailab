@@ -1,6 +1,6 @@
 # The app pod's grants on top of the identity layer's default deny. Ingress: NOBODY in this policy; the edge proxy is
 # admitted by specpulse-hosted-from-edge below (phase 3).
-# Egress: DNS, Keycloak's private Service, and the Internet for tenant-set repositories and model endpoints, with the
+# Egress: DNS, Keycloak's private Service, the workspace's database, and the Internet for tenant-set repositories and model endpoints, with the
 # private, link-local, tailnet and special-purpose ranges excepted (as the identity pods; apps/dsh/networkpolicy.yaml
 # has the reasoning). IPv4 only on purpose: v6 egress stays default-denied. Port 443 only.
 apiVersion: networking.k8s.io/v1
@@ -30,6 +30,12 @@ spec:
               app.kubernetes.io/name: identity
       ports:
         - { protocol: TCP, port: 8080 }
+    - to: # the workspace's database (specpulse-hosted/data), which admits this pod
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: sp-data-pg
+      ports:
+        - { protocol: TCP, port: 5432 }
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0

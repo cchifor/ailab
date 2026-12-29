@@ -1,0 +1,25 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# The move of specpulse.chifor.me to PostgreSQL (application issue #168): reviewed Jobs, applied by Flux and by nobody's
+# hand. docs/runbooks/specpulse-postgresql-cutover.md. Reconciled by clusters/ai/specpulse-move.yaml, after `apps`.
+#
+# Each step of the runbook adds or replaces one Job here. All of it goes when the move is done.
+# A Job is run again when its template changes, and the name of the generated ConfigMap is in it. So move.sh and
+# checks.py are not edited while a Job that has run is listed; the script refuses a second run of a finished move too.
+#
+# NO JOB IS LISTED since the pin of application #263: the image is in every Job's template, so the new digest would have
+# run each finished Job again (the runbook, "A pin during the move"). The move ended with MOVE_OK, COMPARE_OK and
+# RESUME_OK on 2026-12-27; Flux prunes the five Job objects (preflight, source, move, compare, resume). Their files stay
+# beside this one until the tidying, and so does backup.yaml in this list ("The days after", 3). A test keeps the list
+# without a Job; a pull request that lists one again changes that test, and holds the pin for as long as it is listed.
+resources:
+  - networkpolicies.yaml
+  - backup.yaml
+components:
+  - ../../components/specpulse-image
+configMapGenerator:
+  - name: specpulse-move-script
+    namespace: specpulse
+    files:
+      - move.sh
+      - checks.py

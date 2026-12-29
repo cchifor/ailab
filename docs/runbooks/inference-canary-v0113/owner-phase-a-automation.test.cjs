@@ -166,6 +166,19 @@ function deployment() {
     hubSource: a.RUN_SOURCE,
   };
 }
+// The Runner hashes the original report on a worker thread before its first
+// checkpoint, so the number of event loop turns until then is not fixed. Wait for
+// the checkpoint itself. The bound is real time: callers mock setTimeout.
+async function until(condition, message) {
+  const end = performance.now() + 10000;
+  while (!condition()) {
+    assert.ok(performance.now() < end, message);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+// For runs that end by their own limit after the first checkpoint: the limit
+// starts before that hash, so it has to leave time for it on a busy machine.
+const RUN_LIMIT_MS = 1000;
 
 test("exclusive store preserves original bytes and refuses reuse or partial directories", (t) => {
   const dir = fixture(t),
@@ -377,7 +390,7 @@ test("execution timeout aborts collector and permits no late confirmation or HTT
     collectorSignal,
     answer;
   const o = setup(t, {
-    maxDurationMs: 30,
+    maxDurationMs: RUN_LIMIT_MS,
     authenticatedFetch: async () => {
       calls++;
     },
@@ -421,7 +434,7 @@ test("abort drains cooperative authenticated request before returning", async (t
 test("uncooperative transport ends bounded with retained unresolved cleanup and no retry", async (t) => {
   let calls = 0;
   const o = setup(t, {
-    maxDurationMs: 30,
+    maxDurationMs: RUN_LIMIT_MS,
     cleanupTimeoutMs: 30,
     collectCheckpoint: async () => deployment(),
     authenticatedFetch: () => {
@@ -446,7 +459,7 @@ test("response body is part of auth drain; hung body is explicitly unresolved", 
   let calls = 0,
     bodyStarted = false;
   const o = setup(t, {
-    maxDurationMs: 30,
+    maxDurationMs: RUN_LIMIT_MS,
     cleanupTimeoutMs: 30,
     collectCheckpoint: async () => deployment(),
     authenticatedFetch: async () => {
@@ -479,7 +492,7 @@ test("uncooperative collector is retained as unresolved; late value cannot dispa
   let answer,
     calls = 0;
   const o = setup(t, {
-    maxDurationMs: 30,
+    maxDurationMs: RUN_LIMIT_MS,
     cleanupTimeoutMs: 30,
     collectCheckpoint: () =>
       new Promise((resolve) => {
@@ -529,7 +542,7 @@ test("heartbeat rejection aborts actual Runner checkpoint and clears future rene
   });
   const host = createAutomation(o);
   const rejected = assert.rejects(host.run(), /preserve store/);
-  await new Promise((resolve) => setImmediate(resolve));
+  await until(() => collectorSignal, "Runner did not ask for its checkpoint");
   assert.equal(collectorSignal.aborted, false);
   t.mock.timers.tick(19999);
   assert.equal(renew.mock.callCount(), 0);
@@ -643,7 +656,7 @@ test("actual Runner pre-lease heartbeat is a no-op during pending checkpoint", a
       settled = true;
     },
   );
-  await new Promise((resolve) => setImmediate(resolve));
+  await until(() => checkpointSignal, "Runner did not ask for its checkpoint");
   t.mock.timers.tick(20000);
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(checkpointSignal.aborted, false);

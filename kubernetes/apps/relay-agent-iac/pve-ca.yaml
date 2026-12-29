@@ -1,0 +1,28 @@
+# The CA certificate that signs the API certificates of the Proxmox hosts, once per applier namespace: PUBLIC, the
+# same on the three hosts (/etc/pve/pve-root-ca.pem). The runner pods mount it and verify the API with it; there is no
+# insecure mode. kustomization.yaml copies it in from site/site-values.yaml.
+#
+# NOBODY COPIES A CERTIFICATE. The owner bootstrap's preflight reads it on the host, checks that the node's API answers
+# with a certificate it signed, and records it with the link networks in OpenBao (public facts); the cluster's report
+# serves them, and .gitea/workflows/relay-agent-plan-review.yaml opens the pull request that commits them to
+# kubernetes/infra/relay-agent-identity/host-facts.yaml. While it is empty no plan can reach the API: every run fails
+# the certificate check, which is the closed side.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: relay-agent-iac-pve-ca
+  namespace: relay-agent-sdn
+  labels:
+    app.kubernetes.io/part-of: relay-agent-iac
+data:
+  pve-ca: ""
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: relay-agent-iac-pve-ca
+  namespace: relay-agent-vm
+  labels:
+    app.kubernetes.io/part-of: relay-agent-iac
+data:
+  pve-ca: ""

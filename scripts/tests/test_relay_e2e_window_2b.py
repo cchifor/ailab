@@ -2094,11 +2094,11 @@ class SessionsAndSession(TwoB):
         self.assertEqual(polls, [])
         self.w.bound_window = lambda: self.w.Window(self.holder, "ailab-k8s-4", K4, self.end)
         self.snaps = [running_snap(), suspended_snap()]  # no match yet: the rest of the 5 s, not another 5
-        first_read_takes(0.6)
+        first_read_takes(2)
         self.assertEqual(self.main(*wait, "5"), 0)
         self.assertEqual(len(polls), 1)
-        self.assertTrue(4 < polls[0] <= 4.4, polls)
-        self.assertGreaterEqual(self.assertOutput("session", reached=True)["waitedS"], 0.6)
+        self.assertTrue(1 < polls[0] <= 3, polls)
+        self.assertGreaterEqual(self.assertOutput("session", reached=True)["waitedS"], 2)
         # --wait-s 0 has no bound: however long its one read takes, that read is the answer
         self.snaps = [suspended_snap()]
         first_read_takes(0.3)

@@ -1,0 +1,71 @@
+# DRAFT (relay VM-per-agent provider, relay issue 1051). This workflow has never run.
+#
+# The relay release the agent VM image is built from, VERIFIED FOR EVERY COMMIT OF MAIN:
+#
+#   ansible/relay-agent-vm-image-inputs.yml   the release, its commit, and the digest and size of its root filesystem
+#   kubernetes/apps/relay-agent-jobs/probe-config.yaml   `relay`: the commit, the path and the sha256 of its parity probe
+#
+# ONE value is decided by a person, in a reviewed pull request: `relay_artifact` in that file, the digest of the
+# release's guest artifact (docs/runbooks/relay-agent-vm-image.md, "The relay release"). In that pull request
+# relay-agent-site-render.yaml verifies the artifact and writes the block that follows from it. This job reads the
+# artifact from the estate's registry, by the digest and by nothing else (scripts/relay_agent_guest_units.py), verifies its
+# signature with docs/keys/relay-image-signing.pub, else with the standby key, and compares the block with it.
+#
+# EVERY PUSH TO MAIN RUNS IT, whatever it changed: a release of the hosts' tree is published only for a commit that
+# has this job's success (relay-agent-host-release.yaml), so no host ever gets a digest that this job has not verified.
+#
+# FAIL CLOSED. The job fails when the registry cannot be read, when a digest does not match, when neither key verifies,
+# when the block is not what the artifact says, and when what the release holds, or asks of the image, is not what the
+# image role takes and provides (ansible/roles/relay_agent_vm/vars/main.yml). It writes nothing and pushes nothing. While
+# `relay_artifact` is null nothing is fetched, and the whole block must be null.
+#
+# NO SECRET IS READ. No `secrets` context appears below. The registry lets anyone read (ansible/roles/registry_zot),
+# and it is read without a credential. Nothing of the artifact is run, and its unpack program is not even fetched.
+#
+# ONE job, no `needs:`, no matrix, no `continue-on-error`, no `|| true`, and a timeout.
+#
+# UNPROVED until the first run: that a runner reaches the registry, that its Docker can pull the pinned cosign image
+# (scripts/relay-image-sign.py, COSIGN_IMAGE) and reach the registry from a container, and that a relay release has
+# published and the operator has signed a guest artifact. Each of them fails the job when it is not so, and none is asked
+# while nothing is pinned.
+name: relay-agent-guest-units
+
+on:
+  push:
+    # No `paths`: the release gate asks for this status on the commit it publishes, whatever that commit changed.
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A run of its own for each commit: a cancelled run is reported as a failure, and the next merge would then take the
+# release tag away from the commit before it.
+concurrency:
+  group: relay-agent-guest-units-${{ github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  relay-agent-guest-units:
+    name: relay-agent-guest-units
+    runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: The pinned relay release is signed, and its block is current
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -c 'import yaml, jinja2'
+          # Outside the checkout, and removed whatever happens.
+          work="$(mktemp -d)"
+          trap 'rm -rf "${work}"' EXIT
+          # Fails when the registry cannot be read. Fetches nothing while no digest is pinned, and there is then no
+          # directory to verify or to compare with.
+          python3 scripts/relay_agent_guest_units.py fetch --into "${work}/release"
+          ARTIFACT=()
+          if [ -d "${work}/release" ]; then
+            ARTIFACT=(--artifact "${work}/release")
+            python3 scripts/relay_agent_guest_units.py signature "${ARTIFACT[@]}"
+          fi
+          python3 scripts/relay_agent_guest_units.py check "${ARTIFACT[@]}"

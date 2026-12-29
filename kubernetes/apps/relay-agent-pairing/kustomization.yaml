@@ -1,0 +1,29 @@
+# What a VM site asks to be approved with, on its way to a pull request (relay issue 1051;
+# docs/runbooks/relay-agent-automation.md, "Pairing a site by a commit"). Reconciled by
+# clusters/ai/relay-agent-pairing.yaml, which ships SUSPENDED.
+#
+#   installer of the site -> ConfigMap relay-vm-site-approval-request (the agent's namespace)
+#     -> collector (this tree) -> report (relay-agent-release) -> relay-agent-pairing-review workflow -> pull request
+#     -> a person merges -> ConfigMap relay-vm-site-approvals (kubernetes/components/relay-vm-site-approvals) -> hub
+#
+# The collector runs in the namespace of the report, relay-agent-release, and writes one ConfigMap there.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - rbac.yaml
+  - networkpolicy.yaml
+  - results.yaml
+  - collector-cronjob.yaml
+configMapGenerator:
+  # A byte-identical COPY of scripts/, as in ../relay-agent-release; scripts/tests/test_relay_agent_pairing.py compares.
+  - name: relay-agent-pairing-scripts
+    namespace: relay-agent-release
+    files:
+      - relay_agent_pairing_collector.py
+replacements:
+  # The agent's namespace has one home: the Role in rbac.yaml.
+  - source: { kind: Role, name: relay-agent-pairing-collector, fieldPath: metadata.namespace }
+    targets:
+      - select: { kind: CronJob, name: relay-agent-pairing-collector }
+        fieldPaths:
+          - spec.jobTemplate.spec.template.spec.containers.[name=collect].env.[name=REQUEST_NAMESPACE].value
