@@ -42,9 +42,10 @@ node-exporter:
 perf:
     cd {{ansible_dir}} && ansible-playbook site.yml --tags performance
 
-# Ansible: converge LVM thin-pool zeroing on the Proxmox hosts (pve_thin_pool_zero; OFF on node1/2 only).
-# The change reloads the pool online (a brief guest I/O pause): ONE host at a time, e.g.
-# `just thinpool --limit ai-node1` (docs/runbooks/node-maintenance.md "Thin-pool zeroing").
+# Ansible: converge the LVM thin pool's zeroing (pve_thin_pool_zero; OFF on node1/2 only) and discards mode
+# (pve_thin_pool_discards; nopassdown on all three) on the Proxmox hosts. A change reloads the pool online (a brief
+# guest I/O pause): ONE host at a time, e.g. `just thinpool --limit ai-node2` (docs/runbooks/node-maintenance.md
+# "Thin-pool zeroing" and "Thin-pool discards").
 thinpool *args:
     cd {{ansible_dir}} && ansible-playbook site.yml --tags thinpool {{args}}
 
