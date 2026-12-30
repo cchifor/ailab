@@ -14,6 +14,9 @@
     python scripts/relay-operator.py batch-delete-hosts --list FILE --list-sha256 HEX --out NEW_FILE
                                      # a reviewed list of delete-host items, one `call` each, stop at the first
                                      # surprise, one JSON line per item in NEW_FILE
+    python scripts/relay-operator.py read-report BUS THREAD [--message ID] --out NEW_FILE
+                                     # one agent's answer with its report into NEW_FILE, as one JSON object. It opens
+                                     # message text on that bus for two reads and closes it again (relay-admin-call.py)
 
 `call` OPs are relay-admin-call.py's allowlist (me, list-installations, get-installation ID, list-fleets, fleet-options,
 enrollment-token ID [--ttl S], list-agent-keys [--match TEXT], revoke-agent-key ID --expect-name NAME
@@ -33,7 +36,7 @@ approve-host is the ONLY approval `call` can make: a waiting host that an owner 
 relay-admin-call.py), and no host without one. A host's approval stays valid after the membership is gone.
 
 Requires kubectl context admin@ai (cluster admin is the real gate) and docker. Secrets travel only
-through stdin pipes: the OpenBao breakglass token, the password. Nothing is written to disk.
+through stdin pipes: the OpenBao breakglass token, the password. No secret is written to disk.
 """
 from __future__ import annotations
 
@@ -516,6 +519,46 @@ def _batch(decision: str | None, items: list[dict], out_path: str, held: dict) -
     return 0
 
 
+REPORT_KEYS = {"version", "kind", "threadId", "messageId", "sentAt", "scope", "summary", "report"}
+
+
+def read_report(bus: str, thread: str, message: str | None, out_path: str) -> int:
+    """One agent's answer with its report, into a new file that only this user can read. The text is on no terminal and
+    in no log: stdout has the ids, the size and the SHA-256."""
+    for v in (bus, thread, message):
+        if v is not None and not re.fullmatch(UUID, v):
+            raise SystemExit("relay-operator: BUS, THREAD and --message must be lowercase UUIDs")
+    try:  # before anything is granted or opened
+        fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError as e:
+        raise SystemExit(f"relay-operator: --out must be a new file: {type(e).__name__}")
+    done = False
+    try:
+        with os.fdopen(fd, "wb") as out:
+            buf = io.BytesIO()
+            rc = call(["read-report", bus, thread, *(["--message", message] if message else [])], sink=buf)
+            if rc != 0:  # also when the text was read: a revoke that is not confirmed comes first
+                return rc
+            try:
+                doc = json.loads(buf.getvalue().decode("utf-8"))
+            except ValueError:
+                doc = None
+            if not isinstance(doc, dict) or set(doc) != REPORT_KEYS or not isinstance(doc["report"], str):
+                print("relay-operator: read-report: the answer has another shape; nothing is kept", file=sys.stderr)
+                return 2
+            out.write(buf.getvalue())
+            out.flush()
+            os.fsync(out.fileno())
+            raw = doc["report"].encode("utf-8")
+            print(json.dumps({"threadId": doc["threadId"], "messageId": doc["messageId"], "reportBytes": len(raw),
+                              "reportSha256": hashlib.sha256(raw).hexdigest(), "file": out_path}))
+            done = True
+            return 0
+    finally:
+        if not done:
+            Path(out_path).unlink(missing_ok=True)
+
+
 def session(a) -> int:
     ros, o = ops()
     subprocess.run(["git", "-C", str(REPO), "fetch", "-q", "gitea", "main"], timeout=60, check=False)
@@ -553,6 +596,10 @@ def main() -> int:
     bd.add_argument("--list", required=True, help="the reviewed list (JSON, see load_batch)")
     bd.add_argument("--list-sha256", required=True, help="the reviewed list's sha256")
     bd.add_argument("--out", required=True, help="a NEW file for one JSON line per item")
+    rr = sub.add_parser("read-report")
+    rr.add_argument("bus"); rr.add_argument("thread")
+    rr.add_argument("--message", help="the answer, when the thread has more than one")
+    rr.add_argument("--out", required=True, help="a NEW file for the answer and its report")
     a = p.parse_args()
     if a.cmd == "provision":
         provision(a.rotate)
@@ -566,7 +613,11 @@ def main() -> int:
     if a.cmd == "call":
         if not a.op:
             p.error("call needs an OP")
+        if "read-report" in a.op:
+            p.error("read-report has its own command, which writes the text into a file and not to the terminal")
         return call(a.op)
+    if a.cmd == "read-report":
+        return read_report(a.bus, a.thread, a.message, a.out)
     subject = creds()["subject"]
     if a.cmd == "revoke":
         rc = cleanup(subject, subject.rsplit("|", 1)[1], 0)

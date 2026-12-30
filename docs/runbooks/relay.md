@@ -1101,7 +1101,8 @@ account with **no Relay membership at rest**:
    `remove-cluster-agent WORKER --expect-name NAME --installation ID --owner-decision KEY` (see below),
    `approve-host ID --expect-name NAME --expect-revision N --expect-account ACCOUNT --expect-sockets default
    --owner-decision KEY` (see below), the only approval there is, and none without an owner decision. There is no
-   grant, no policy, no delegation, no key creation and no key reveal;
+   grant, no policy, no delegation, no key creation and no key reveal. `read-report` is not called this way: it has a
+   command of its own (see below), because its text belongs into a file;
 4. `POST /api/auth/logout` with `Origin` (without it the 403 would leave the session alive for 8 h),
    then `/api/auth/me` must answer 401;
 5. in a `finally` that already covers the grant (`member.js` can commit and still report a transport
@@ -1199,6 +1200,27 @@ python scripts/relay-operator.py call enrollment-token <installation-id> --ttl 9
 
 (On Windows, `kubectl.exe` has no `/dev/stdin`. Build the Secret JSON in memory and pipe it to
 `kubectl create -f -` instead.)
+
+**Reading an agent's report.** An agent in a VM has no login for the forge, so it answers a task with a patch as
+its report. This puts one answer with its report into a file, for `scripts/report-to-pr.mjs` of the relay repository:
+
+```bash
+python scripts/relay-operator.py read-report <bus-uuid> <thread-uuid> --out <new-file>
+```
+
+THREAD is the last part of the thread's address in the console. The tool first reads the thread without its text.
+When not exactly one answer fits, it lists the answers' ids and times, opens nothing and ends; then add
+`--message <uuid>`. The rest is one `call`, with its grant and its revoke:
+
+1. It opens message text, as the console's **Show message text** does. Relay opens it for one person, one view and one
+   whole bus, for ten minutes. The view here is a new random id that is written nowhere but in Relay's own event.
+2. It reads the text of that one message, and its report. A task's brief is not read.
+3. It closes the text again and asks for the report once more. Only when Relay refuses that is the report handed out.
+
+Relay records the opening in Activity ("Showed message text on bus ..."), with the bus and the view. It does not record
+which message was read, nor the closing. The tool prints the ids, the size and the SHA-256 of the report, never its
+text, and Docker keeps no log of the container. The file is readable for you alone (on Windows, for whoever may read its
+directory). Put it outside of every repository, and delete it when the pull request is open. On any failure no file is left.
 
 **Revoking an unused agent (bus) key.** This is the console's Revoke (`DELETE /api/agent-keys/:id`,
 admin only). It closes the key's session and keeps its identity for history. Revoking removes

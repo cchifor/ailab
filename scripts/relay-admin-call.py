@@ -17,6 +17,16 @@ OPs (the allowlist; nothing else is reachable):
                                         task, an instruction or a message)
     fleet-options                       GET  /api/fleets/options: where a new fleet can be made now. Each
                                         installation's id, name, free places and the ids and names of its templates
+    read-report BUS THREAD [--message ID]
+                                        one agent's answer in that thread with its report, as one JSON object on
+                                        stdout. Only relay-operator.py's own `read-report` starts it, which puts
+                                        that into a file. GET /api/conversations/buses/BUS/threads/THREAD (no text):
+                                        exactly one answer must fit, else nothing is opened. Then POST
+                                        .../buses/BUS/disclosure under a new random view id ("Show message text":
+                                        one event in Activity), POST /api/conversations/messages/records for that one
+                                        message, GET its attachment when it is a report; then DELETE .../disclosure,
+                                        and the attachment again: the report is handed out only when Relay now
+                                        refuses it (disclosure_required)
     enrollment-token ID [--ttl S]       POST /api/infrastructure/installations/ID/enrollment-token
                                         (new operationId each time; ONLY the raw token goes to stdout)
     list-agent-keys [--match TEXT]      GET  /api/agent-keys, each key reduced to KEY_FIELDS (the list
@@ -212,10 +222,10 @@ class Client:
     def has_session(self) -> bool:
         return any(c.name == "relay_session" for c in self.jar)
 
-    def api(self, method: str, path: str, payload: dict | None = None):
+    def api(self, method: str, path: str, payload: dict | None = None, headers: dict | None = None):
         body = None if payload is None else json.dumps(payload).encode()
         hdr = {"Content-Type": "application/json"} if body is not None else {}
-        status, _, raw = self.request(method, self.relay + path, body, hdr)
+        status, _, raw = self.request(method, self.relay + path, body, {**hdr, **(headers or {})})
         try:
             data = json.loads(raw) if raw else None
         except ValueError:
@@ -327,6 +337,93 @@ def fleet_options(c: Client) -> list[dict]:
         raise Fail(f"GET /api/fleets/options: HTTP {st}, or not a list of installations with their templates")
     return [{**some(s, ("id", "name", "available", "capacity")), "templates": [some(t, ("id", "name")) for t in s["templates"]]}
             for s in sites]
+
+
+def _coded(status, out) -> str:
+    """What may be told of a hub's answer about a message: its status and its error code, never a word of its text."""
+    code = out.get("code") if isinstance(out, dict) else None
+    return f"HTTP {status}" + (f", {code}" if isinstance(code, str) and re.fullmatch(r"[a-z_]{1,60}", code) else "")
+
+
+def find_answer(c: Client, bus: str, thread: str, message: str | None) -> dict:
+    """The one answer of a thread on this bus, by what Relay tells of every message without its text: nothing is
+    opened for it. An answer is a readable message to another one, and not a person's."""
+    st, out = c.api("GET", f"/api/conversations/buses/{bus}/threads/{thread}")
+    rows = out.get("messages") if isinstance(out, dict) else None
+    if st != 200 or not isinstance(rows, list) or not all(isinstance(m, dict) for m in rows):
+        raise Fail(f"read-report: the thread's messages: {_coded(st, out)}. Nothing was opened")
+    found = [m for m in rows
+             if m.get("status") == "current" and m.get("channelId") == bus and m.get("threadId") == thread
+             and isinstance(m.get("replyTo"), str) and isinstance(m.get("sender"), dict)
+             and m["sender"].get("kind") != "person" and UUID_RE.fullmatch(str(m.get("id"))) and epoch_s(m.get("createdAt"))]
+    hits = [m for m in found if message in (None, m["id"])]
+    if len(hits) != 1:
+        listed = "; ".join(f"{m['id']} at {m['createdAt']}, {m.get('size')} bytes" for m in found) or "none"
+        older = ", and the thread has older messages" if out.get("nextCursor") else ""
+        raise Fail(f"read-report: {len(hits)} answers fit, one is needed (--message ID). The thread's answers: {listed}"
+                   f"{older}. Nothing was opened")
+    return hits[0]
+
+
+def _opened(c: Client, bus: str, message: dict, view: dict) -> dict:
+    """Opens the bus's text for this one view, and reads this one message and its report."""
+    st, out = c.api("POST", f"/api/conversations/buses/{bus}/disclosure", {}, view)
+    if st != 200 or not isinstance(out, dict) or out.get("text") is not True:
+        raise Fail(f"read-report: the text was not opened: {_coded(st, out)}")
+    print(f"relay-admin-call: read-report: opened bus {bus}, at the latest until {_show(out.get('textUntil'))}",
+          file=sys.stderr)
+    st, out = c.api("POST", "/api/conversations/messages/records", {"channelId": bus, "ids": [message["id"]], "text": True}, view)
+    rows = out.get("records") if isinstance(out, dict) else None
+    row = rows[0] if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict) else {}
+    if st != 200 or row.get("id") != message["id"] or not isinstance(row.get("body"), str):
+        raise Fail(f"read-report: the answer's text: {_coded(st, out)}, or it is not there")
+    if row.get("attachment") != "report":  # a task's brief is not read, and an answer may have no report
+        raise Fail("read-report: the answer has no report")
+    st, out = c.api("GET", f"/api/conversations/buses/{bus}/messages/{message['id']}/attachment", None, view)
+    if (st != 200 or not isinstance(out, dict) or out.get("kind") != "report"
+            or not isinstance(out.get("text"), str) or not isinstance(out.get("scope"), str)):
+        raise Fail(f"read-report: the report: {_coded(st, out)}, or it is of another shape")
+    return {"version": 1, "kind": "relay-task-report", "threadId": message["threadId"], "messageId": message["id"],
+            "sentAt": round(epoch_s(message["createdAt"]) * 1000), "scope": out["scope"], "summary": row["body"],
+            "report": out["text"]}
+
+
+def close_text(c: Client, bus: str, message: str, view: dict) -> str | None:
+    """Hides the bus's text again for this view, then asks for the report once more: only Relay's refusal for want of
+    an opening shows that it is closed. None when it is, else what was seen. Never raises."""
+    seen = "nothing"
+    for _ in range(2):  # hiding twice does no harm
+        try:
+            c.api("DELETE", f"/api/conversations/buses/{bus}/disclosure", None, view)
+        except (OSError, http.client.HTTPException):
+            pass  # what the next read shows decides
+        try:
+            st, out = c.api("GET", f"/api/conversations/buses/{bus}/messages/{message}/attachment", None, view)
+        except (OSError, http.client.HTTPException) as e:
+            seen = _failure(e)
+            continue
+        if st == 403 and isinstance(out, dict) and out.get("code") == "disclosure_required":
+            return None
+        seen = _coded(st, out)
+    return seen
+
+
+def read_report(c: Client, bus: str, thread: str, message: str | None) -> dict:
+    """One answer with its report. Relay opens message text for a whole bus, one person and one view, for ten minutes
+    (server/conversations/disclosure.ts). Here the view is a new random id that nobody else has, two reads use it, and
+    it is closed before anything is handed out."""
+    found = find_answer(c, bus, thread, message)
+    view = {"x-relay-view": str(uuid.uuid4())}
+    try:  # from here on the text may be open, also when the opening's own answer was lost
+        report = _opened(c, bus, found, view)
+    finally:
+        still = close_text(c, bus, found["id"], view)
+        print("relay-admin-call: read-report: " + ("closed again" if still is None else
+              f"NOT CONFIRMED CLOSED ({still}): it ends with this identity's membership, which is taken away next"),
+              file=sys.stderr)
+    if still is not None:
+        raise Fail("read-report: the report is not handed out, because its opening was not confirmed closed")
+    return report
 
 
 def key_view(k) -> dict:
@@ -1413,6 +1510,7 @@ def main() -> int:
     sub.add_parser("list-installations")
     sub.add_parser("list-fleets")
     sub.add_parser("fleet-options")
+    rr = sub.add_parser("read-report"); rr.add_argument("bus"); rr.add_argument("thread"); rr.add_argument("--message")
     g = sub.add_parser("get-installation"); g.add_argument("id")
     t = sub.add_parser("enrollment-token"); t.add_argument("id"); t.add_argument("--ttl", type=int, default=900)
     lk = sub.add_parser("list-agent-keys"); lk.add_argument("--match")
@@ -1450,6 +1548,8 @@ def main() -> int:
     a = p.parse_args()
     if getattr(a, "id", None) is not None and not UUID_RE.fullmatch(a.id):
         p.error("ID must be a lowercase UUID")
+    if a.op == "read-report" and not all(UUID_RE.fullmatch(v) for v in (a.bus, a.thread, a.message) if v is not None):
+        p.error("BUS, THREAD and --message must be lowercase UUIDs")
     for opt in ("holder", "operation_id", "expect_host", "installation"):
         v = getattr(a, opt, None)
         if v is not None and a.op != "revoke-agent-key" and not UUID_RE.fullmatch(v):
@@ -1508,6 +1608,8 @@ def main() -> int:
             print(json.dumps({"status": 200, "fleets": list_fleets(c)}, indent=1))
         elif a.op == "fleet-options":
             print(json.dumps({"status": 200, "installations": fleet_options(c)}, indent=1))
+        elif a.op == "read-report":
+            print(json.dumps(read_report(c, a.bus, a.thread, a.message)))
         elif a.op == "list-agent-keys":
             keys = [k for k in list_keys(c) if not a.match or key_matches(k, a.match)]
             print(json.dumps({"status": 200, "count": len(keys), "keys": keys}, indent=1))

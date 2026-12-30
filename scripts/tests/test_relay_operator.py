@@ -341,13 +341,10 @@ class BatchDeleteHosts(unittest.TestCase):
         self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
 
 
-class BatchThroughCall(unittest.TestCase):
-    """The batch through the real `call` (grant, container, cleanup, Lease), with docker, kubectl and the Lease
-    faked: each item's cleanup runs, and an interrupt or an unconfirmed Lease release ends the batch."""
-    H1, H2 = BatchDeleteHosts.H1, BatchDeleteHosts.H2
+class ThroughCall(unittest.TestCase):
+    """The real `call` (grant, container, cleanup, Lease), with docker, kubectl and the Lease faked."""
 
     def setUp(self):
-        import hashlib
         import json
         import tempfile
         self.json = json
@@ -362,16 +359,26 @@ class BatchThroughCall(unittest.TestCase):
         mock.patch.object(ros, "lease_secure", return_value=True).start()
         self.release = mock.patch.object(ros, "lease_release", return_value=True).start()
         mock.patch.object(ro, "run", return_value=b"").start()
+        self.docker = mock.patch.object(ro.subprocess, "run").start()
         self.addCleanup(mock.patch.stopall)
         self.dir = pathlib.Path(tempfile.mkdtemp())
+
+
+class BatchThroughCall(ThroughCall):
+    """The batch: each item's cleanup runs, and an interrupt or an unconfirmed Lease release ends the batch."""
+    H1, H2 = BatchDeleteHosts.H1, BatchDeleteHosts.H2
+
+    def setUp(self):
+        import hashlib
+        super().setUp()
         self.its = [{"id": self.H1, "name": "Worker a", "revision": 3, "lastSeen": None},
                     {"id": self.H2, "name": "verify-7a", "revision": 5, "lastSeen": "2026-12-16T17:14:00.000Z"}]
-        raw = json.dumps({"ownerDecision": None, "items": self.its}).encode()
+        raw = self.json.dumps({"ownerDecision": None, "items": self.its}).encode()
         (self.dir / "list.json").write_bytes(raw)
         self.digest = hashlib.sha256(raw).hexdigest()
         reports = [BatchDeleteHosts.ok(it) for it in self.its]
-        self.docker = mock.patch.object(ro.subprocess, "run", side_effect=[
-            subprocess.CompletedProcess([], 0, stdout=json.dumps(r).encode(), stderr=b"") for r in reports]).start()
+        self.docker.side_effect = [
+            subprocess.CompletedProcess([], 0, stdout=self.json.dumps(r).encode(), stderr=b"") for r in reports]
 
     def batch(self):
         return ro.batch_delete_hosts(str(self.dir / "list.json"), self.digest, str(self.dir / "out.jsonl"))
@@ -442,6 +449,82 @@ class BatchThroughCall(unittest.TestCase):
         self.release.return_value = False
         self.assertEqual(self.batch(), 7)
         self.assertEqual(self.docker.call_count, 1)
+
+
+class ReadReport(ThroughCall):
+    """An agent's report through the real `call`: it goes into a new file, and nowhere else."""
+    IDS = [c * 8 + "-0000-4000-8000-000000000001" for c in "abc"]
+    TEXT = "diff --git \u00fc SECRETIVE\n"
+
+    def setUp(self):
+        super().setUp()
+        self.path = self.dir / "answer.json"
+        self.out = mock.patch.object(sys, "stdout", io.TextIOWrapper(io.BytesIO(), encoding="utf-8")).start()
+        self.doc = {"version": 1, "kind": "relay-task-report", "threadId": self.IDS[1], "messageId": self.IDS[2],
+                    "sentAt": 5, "scope": "SECRETIVE", "summary": "SECRETIVE", "report": self.TEXT}
+        self.answers(0, self.json.dumps(self.doc).encode() + b"\n")
+
+    def answers(self, rc, stdout):
+        self.docker.side_effect = [subprocess.CompletedProcess([], rc, stdout=stdout, stderr=b"")]
+
+    def read(self, *more):
+        with mock.patch.object(sys, "argv", ["relay-operator.py", "read-report", *self.IDS[:2], "--out", str(self.path), *more]):
+            return ro.main()
+
+    def printed(self):
+        self.out.flush()
+        return self.out.buffer.getvalue().decode() + sys.stderr.getvalue()
+
+    def test_the_text_is_in_the_file_alone(self):
+        import hashlib
+        self.assertEqual(self.read("--message", self.IDS[2]), 0)
+        self.assertEqual(self.json.loads(self.path.read_bytes()), self.doc)
+        if sys.platform != "win32":
+            self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        printed = self.printed()
+        self.assertNotIn("SECRETIVE", printed)
+        self.assertEqual(self.json.loads(printed.splitlines()[0]), {
+            "threadId": self.IDS[1], "messageId": self.IDS[2], "reportBytes": len(self.TEXT.encode()),
+            "reportSha256": hashlib.sha256(self.TEXT.encode()).hexdigest(), "file": str(self.path)})
+        argv = self.docker.call_args.args[0]
+        self.assertEqual(argv[-5:], ["read-report", self.IDS[0], self.IDS[1], "--message", self.IDS[2]])
+        # Docker keeps no log of what the container prints.
+        self.assertEqual(argv[argv.index("--log-driver") + 1], "none")
+        self.assertLess(argv.index("--log-driver"), argv.index(ro.IMAGE))
+        self.assertEqual(self.revoke.call_count, 2)
+
+    def test_nothing_is_kept_when_anything_is_not_as_it_should_be(self):
+        good = self.json.dumps(self.doc).encode()
+        for name, rc, stdout in (("the read failed", 2, b""), ("the logout failed after the read", 4, good), ("no JSON", 0, b"SECRETIVE"),
+                                 ("less", 0, b'{"report": "SECRETIVE"}'), ("another report", 0, good.replace(b'"diff', b'["diff').replace(b'\\n"', b'\\n"]')),
+                                 ("nothing", 0, b"")):
+            with self.subTest(name):
+                self.answers(rc, stdout)
+                self.assertEqual(self.read(), rc or 2)
+                self.assertFalse(self.path.exists())
+                self.assertNotIn("SECRETIVE", self.printed())
+        self.answers(0, good)
+        self.revoke.side_effect = [ro.REVOKED, "1 memberships, 0 sessions"]
+        self.assertEqual(self.read(), 3)
+        self.assertFalse(self.path.exists())
+
+    def test_a_file_that_is_there_stays_and_nothing_starts(self):
+        self.path.write_text("mine")
+        with self.assertRaises(SystemExit):
+            self.read()
+        self.assertEqual(self.path.read_text(), "mine")
+        self.path = self.dir / "new.json"
+        with self.assertRaises(SystemExit):
+            self.read("--message", "x")
+        self.assertFalse(self.path.exists())
+        self.assertEqual((self.docker.call_count, self.revoke.call_count), (0, 0))
+
+    def test_call_does_not_print_it_to_the_terminal(self):
+        for op in (["read-report", *self.IDS[:2]], ["--", "--relay", "https://relay.example", "read-report", *self.IDS[:2]]):
+            with mock.patch.object(sys, "argv", ["relay-operator.py", "call", *op]), self.assertRaises(SystemExit):
+                ro.main()
+        self.assertEqual((self.docker.call_count, self.revoke.call_count), (0, 0))
+
 
 if __name__ == "__main__":
     unittest.main()
