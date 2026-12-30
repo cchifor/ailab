@@ -14,7 +14,7 @@
 #
 # Rules, enforced by scripts/edge/agent_pins.py and scripts/tests/test_agent_pins.py (CI: script-tests):
 #   - two kinds of row and no third: `vnet-gateway` (one per Proxmox host) and `edge` (one per edge host name);
-#   - an `edge` row's address is the edge VIP (`vip` in hostnames.yaml), tcp/443 only, tier `agent`;
+#   - an `edge` row's address is `edge_vip` below, tcp/443 only, tier `agent`;
 #   - the `edge` rows are exactly relay, git and router. Adding a host is an owner decision (OA3, O17): change
 #     AGENT_EDGE_HOSTS in agent_pins.py in the same pull request, so the addition is visible in review;
 #   - a `vnet-gateway` row carries DNS (udp and tcp 53) and DHCP (udp 67) only. DHCP is not a firewall rule:
@@ -28,7 +28,10 @@
 # and every reader that turns this table into a rule (S21b, D14) must use the complete form.
 version: 1
 
-# Must equal `vip` in kubernetes/edge/hostnames.yaml (192.168.0.51, the MetalLB pool `edge`).
+# The edge's address in the packet table that the hosts have loaded. It is the `vip` of kubernetes/edge/hostnames.yaml
+# or, until the next host release, the same last number in the other network of docs/network-plan.md. Do NOT change it
+# together with `vip`: the hosts compare their table by its hash, so this line and the three `edge` rows below change
+# only in the pull request of that host release.
 edge_vip: 192.168.0.51
 
 pins:

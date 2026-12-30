@@ -151,7 +151,8 @@ def token_of(account=ACCOUNT, seconds=600, **other):
     return f"{head}.{body}." + "CANARYsignature" * 5
 
 
-CLUSTER = {"server": "https://192.168.0.40:6443", "certificate-authority-data": "DATA+OMITTED"}
+API = places.CLUSTER[0]  # test_the_four_are_what_the_repository_says holds it against the cluster's own files
+CLUSTER = {"server": f"https://{API}:6443", "certificate-authority-data": "DATA+OMITTED"}
 USER = {"client-certificate-data": "DATA+OMITTED", "client-key-data": "DATA+OMITTED"}
 
 
@@ -564,7 +565,9 @@ class FourPlaces(Base):
                                        ["host_pull"]["mirror_url"])
         self.assertEqual(("https", None, "", (mirror.hostname, 443)), (mirror.scheme, mirror.port, mirror.query, places.GITHUB))
         vip = re.search(r'variable "cluster_vip" \{.*?default\s+= "([\d.]+)"', (REPO / "kubernetes/infra/variables.tf").read_text(encoding="utf-8"), re.S)
-        self.assertEqual((vip[1], 6443), places.CLUSTER)
+        self.assertEqual((vip[1], 6443), places.CLUSTER, "`cluster_vip` and the one address that the program asks change together: "
+                         "CLUSTER in places.py, the head of compose.yaml beside it, and the table in docs/runbooks/relay-agent-bootstrap.md")
+        self.assertIn(f"The API of the cluster, `{API}`, port 6443", (REPO / "docs/runbooks/relay-agent-bootstrap.md").read_text(encoding="utf-8"))
         self.assertEqual(22, places.SSH)
         self.assertEqual(("git.chifor.me", 443), places.FORGE)
 
@@ -578,7 +581,7 @@ class FourPlaces(Base):
                 self.assertEqual([("a step", name, f"{address}:{port}")], record(places.line(entries[-1])))
         with mock.patch.object(places, "look_up", side_effect=AssertionError("looked up")):
             for name, port in (("example.org", 443), ("github.com", 80), ("github.com.evil.invalid", 443), ("192.168.0.4", 2222),
-                               ("192.168.0.3", 22), ("192.168.0.36", 443), ("192.168.0.40", 22), ("127.0.0.1", 443)):
+                               ("192.168.0.3", 22), ("192.168.0.36", 443), (API, 22), ("127.0.0.1", 443)):
                 with self.subTest(name, port=port), self.assertRaisesRegex(places.Refused, "is not connected to: it is none of github.com:443, "):
                     known.connection("a step", name, port)
                 (step, said, rest), = record(places.line(entries[-1]))
@@ -591,7 +594,7 @@ class FourPlaces(Base):
         with mock.patch.object(places, "look_up", side_effect=OSError("no such name")), self.assertRaises(places.Refused):
             places.Places(self.ALL, entries.append).connection("read main", *places.GITHUB)
         self.assertIn("REFUSED: the name has no address: no such name", places.line(entries[0]))
-        self.assertEqual("192.168.0.40", LOOK_UP(*places.CLUSTER), "an address is its own, and nobody is asked")
+        self.assertEqual(API, LOOK_UP(*places.CLUSTER), "an address is its own, and nobody is asked")
 
     def test_each_command_knows_only_its_own_places(self):
         made = []
@@ -708,7 +711,7 @@ class TokenService(Base):
         got, said, code, out = self.both(token=token)
         self.assertEqual((token, 0), (got, code), out)
         self.assertEqual(["config view --minify", self.CREATE], asked_of(self.beside))
-        self.assertEqual([("ask the cluster for a token", "192.168.0.40", "192.168.0.40:6443")], record(said))
+        self.assertEqual([("ask the cluster for a token", API, f"{API}:6443")], record(said))
         self.assertEqual(record(said), record(out))
         self.assertRegex(said, rf"(?m)^token of {ACCOUNT} for relay-agent-bootstrap, good for 600 s, until \d{{4}}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
 
@@ -730,8 +733,8 @@ class TokenService(Base):
 
     def test_a_kubeconfig_that_leads_elsewhere_is_refused_before_it_connects(self):
         for change, needle in (({"server": "https://192.0.2.66:6443"}, "192.0.2.66:6443 is not connected to"),
-                               ({"server": "https://192.168.0.40"}, "is not connected to"),
-                               ({"server": "http://192.168.0.40:6443"}, "is not connected to"),
+                               ({"server": f"https://{API}"}, "is not connected to"),
+                               ({"server": f"http://{API}:6443"}, "is not connected to"),
                                ({"proxy-url": "http://192.0.2.66:1"}, "says more than this program knows: proxy-url"),
                                ({"tls-server-name": "x"}, "says more than this program knows: tls-server-name"),
                                ({"insecure-skip-tls-verify": True}, "says more than this program knows: insecure-skip-tls-verify")):
@@ -860,7 +863,7 @@ class TokenService(Base):
         (self.beside / "ask/ready").touch()
         self.until(lambda: self.CREATE in asked_of(self.beside))
         service.kill()
-        self.assertEqual([("ask the cluster for a token", "192.168.0.40", "192.168.0.40:6443")], record(service.communicate(timeout=60)[0]))
+        self.assertEqual([("ask the cluster for a token", API, f"{API}:6443")], record(service.communicate(timeout=60)[0]))
 
     def look(self, *more, **answers):
         """-> how `look` ended, and what it said. It waits for nobody, and asks kubectl one question, for which that connects to nothing."""
@@ -873,10 +876,10 @@ class TokenService(Base):
         return child.returncode, out
 
     def test_look_says_yes_or_which_word_is_wrong_and_never_a_value(self):
-        self.assertEqual((0, "yes: the kubeconfig has the context admin@ai, the server https://192.168.0.40:6443, and no word that this program "
+        self.assertEqual((0, f"yes: the kubeconfig has the context admin@ai, the server https://{API}:6443, and no word that this program "
                              "does not know\n"), self.look())
-        for changed, said in (({"cluster": {**CLUSTER, "server": "https://canary.invalid:6443"}}, "its server is not https://192.168.0.40:6443"),
-                              ({"cluster": {**CLUSTER, "server": "https://192.168.0.40"}}, "its server is not https://192.168.0.40:6443"),
+        for changed, said in (({"cluster": {**CLUSTER, "server": "https://canary.invalid:6443"}}, f"its server is not https://{API}:6443"),
+                              ({"cluster": {**CLUSTER, "server": f"https://{API}"}}, f"its server is not https://{API}:6443"),
                               ({"cluster": {**CLUSTER, "proxy-url": "http://canary.invalid"}}, "the kubeconfig says more than this program knows: proxy-url"),
                               ({"user": {**USER, "token": "canary"}}, "the kubeconfig says more than this program knows: token"),
                               ({"cluster": {"server": CLUSTER["server"]}}, "the kubeconfig does not say: certificate-authority-data"),
@@ -1105,7 +1108,7 @@ class ForgeToken(Base):
                                r"--token-name relay-agent-host-run-\d{14}-[0-9a-f]{8} --scopes read:repository --raw$")
         self.assertRegex(err, r"(?m)^forge token (\S+) made for this run$(.|\n)*^the run itself ended with 0$(.|\n)*"
                               r"^forge token \1 deleted, and refused at its next use$")
-        cluster = "192.168.0.40", "192.168.0.40:6443"
+        cluster = API, f"{API}:6443"
         self.assertEqual(["GET /api/v1/repos/cchifor/ailab/branch_protections/main HTTP/1.1"], self.asked_forge)
         self.assertEqual([("read main", "github.com", "192.0.2.1:443"), ("look for the forge", *cluster),
                           *[("delete the forge tokens of earlier runs", *cluster)] * 2, ("make the forge token", *cluster),
@@ -1274,7 +1277,7 @@ class ForgeToken(Base):
         """The operator's line for a token that is there after the last run. It counts for it neither whether a token is approved, nor what a
         run and the container beside it have said to each other, and it does not touch that."""
         (old, older, young), foreign = self.names_from(3700, 90000, 60), ["another", "relay-agent-host", "relay-agent-host-ran-20200101000000-0123abcd"]
-        cluster, gone = "192.168.0.40", "forge token(s) of earlier runs deleted,"
+        cluster, gone = API, "forge token(s) of earlier runs deleted,"
         for has, stays, code, said in (([old, *foreign, older], foreign, 0, f"2 {gone} and the database has none of this program any more\n"),
                                        (foreign, foreign, 0, f"0 {gone} and the database has none of this program any more\n"),
                                        ([old, young, *foreign], [young, *foreign], 5, f"1 {gone} 1 STILL THERE. One of less than an hour ago stays")):
@@ -1325,7 +1328,7 @@ class ForgeToken(Base):
                 self.has(view={"clusters": [{"cluster": {**CLUSTER, "server": server}}], "users": [{"user": USER}]})
                 code, err = self.identity()
                 self.assertEqual((2, 2, [], []), (code, self.code, self.sent, self.asked_forge), err)
-                self.assertRegex(err, r"(?m)^connection \S+ look for the forge: \S+ -:\d+ REFUSED: it is none of 192\.168\.0\.40:6443$")
+                self.assertRegex(err, rf"(?m)^connection \S+ look for the forge: \S+ -:\d+ REFUSED: it is none of {re.escape(API)}:6443$")
 
     def test_it_takes_no_word_and_ends_when_nobody_asks(self):
         for words in (("sh",), ("sweep", "all"), ("", "sweep"), ("--sweep",)):
@@ -2116,7 +2119,7 @@ class RealSshd(Base):
         with mock.patch.dict(os.environ, {**elsewhere, "GIT_SSH_COMMAND": "false", "GIT_PROXY_COMMAND": "false"}):
             code, _, err = self.done("host")
         self.assertEqual(0, code, err)
-        self.assertEqual([("read main", "github.com", "192.0.2.1:443"), ("ask the cluster for a token", "192.168.0.40", "192.168.0.40:6443"),
+        self.assertEqual([("read main", "github.com", "192.0.2.1:443"), ("ask the cluster for a token", API, f"{API}:6443"),
                           ("log in to the host", "127.0.0.1", f"127.0.0.1:{self.port}")], record(err))
         self.assertEqual(1, (self.dir / "sshd.log").read_text(errors="replace").count("Accepted publickey for root"))
 

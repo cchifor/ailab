@@ -47,6 +47,10 @@ name which of its hosts an agent reaches. `scripts/edge/agent_pins.py` gives eac
   and their storage links from `inventory/hosts.yml`, so an address added there later is covered;
 - a row that names OpenBao in any field, or carries port 8200 or 30820. No agent VM reaches
   OpenBao: the plan's decisions O6 and O11 are removed;
+- an `edge_vip` that is neither the `vip` of `hostnames.yaml` nor that address with the same last number in the
+  other of the networks `Home` and `Infra`. The edge moves from one to the other, and the LAN's DNS follows the
+  registry at once. This table does not: its address is in the packet table that the hosts have loaded, so it
+  changes only in the pull request that goes with a host release. Between the two an agent VM reaches no edge host;
 - an `edge` row that is not the VIP on tcp/443 with tier `agent`, or whose host is not public,
   `auth: native`, not Access-gated, published, without `restricted_paths` and with `lan_dns: true`;
 - any set of `edge` hosts other than `relay`, `git` and `router`;
@@ -85,9 +89,10 @@ For merging this stage:
 
 1. The pull request shows `script-tests` green. On this forge a run that never started shows no
    check at all: if there is none, re-trigger it before merging.
-2. `vip` in `kubernetes/edge/hostnames.yaml` is still `192.168.0.51`, and `relay`, `git` and
-   `router` are still public, `auth: native`, not Access-gated, with `lan_dns: true`. The test
-   fails otherwise; a failure here means the edge changed, not that the test is wrong.
+2. `vip` in `kubernetes/edge/hostnames.yaml` is `192.168.0.51` or, once the edge has moved,
+   `192.168.2.51`, and `relay`, `git` and `router` are still public, `auth: native`, not Access-gated,
+   with `lan_dns: true`. The test fails otherwise; a failure here means the edge changed, not that the
+   test is wrong.
 
 For changing a gateway address (step 2 below), additionally:
 

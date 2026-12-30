@@ -370,7 +370,7 @@ class Rendered(unittest.TestCase):
 
     def test_the_registrys_address_is_the_inventorys_and_cannot_be_missing_a_guest_or_a_pin(self):
         inventory = agent_pins.load_yaml(agent_pins.INVENTORY)["all"]["children"]["registry"]["hosts"]
-        self.assertEqual(REGISTRY, [row["ansible_host"] for row in inventory.values()])
+        self.assertEqual(REGISTRY, [row["relay_agent_lan_address"] for row in inventory.values()])
         self.assertEqual(tuple(REGISTRY), rof.load_model().registry)
         self.assertIn(REGISTRY[0], agent_pins.DENIED_ADDRESSES, "nor can it become a pin (scripts/edge/agent_pins.py)")
         for registry in ([], [None], ["registry.example"]):
@@ -383,47 +383,53 @@ class Rendered(unittest.TestCase):
 
 
 class LanAddress(unittest.TestCase):
-    """The address with which a host's agents leave it has a key of its own in the inventory. The hosts compare the table by its
-    hash, so a host that gets another `ansible_host` must not make another table."""
+    """The address with which a host's agents leave it has a key of its own in the inventory, and so has the registry's, which they may
+    not reach. The hosts compare the table by its hash, so a machine that gets another `ansible_host` must not make another table."""
 
-    HOSTS = ("ai-node1", "ai-node2", "ai-node3")
+    HOSTS, REGISTRY = ("ai-node1", "ai-node2", "ai-node3"), "ai-registry"
 
     @staticmethod
-    def inventory_with(change):
-        """The committed inventory, with `change(node, row)` made to the row of each Proxmox host."""
+    def rows(inventory):
+        """[(name, row)] of the machines whose address is in the table."""
+        return [item for group in ("pve_nodes", "registry") for item in inventory["all"]["children"][group]["hosts"].items()]
+
+    @classmethod
+    def inventory_with(cls, change):
+        """The committed inventory, with `change(name, row)` made to the row of each of these machines."""
         real, inventory = agent_pins.load_yaml, agent_pins.load_yaml(agent_pins.INVENTORY)
-        for node, row in inventory["all"]["children"]["pve_nodes"]["hosts"].items():
-            change(node, row)
+        for name, row in cls.rows(inventory):
+            change(name, row)
         return mock.patch.object(agent_pins, "load_yaml", lambda path: inventory if path == agent_pins.INVENTORY else real(path))
 
     def test_ansible_host_alone_does_not_move_the_table(self):
-        for moved in (("ai-node2",), self.HOSTS):
+        for moved in (("ai-node2",), (self.REGISTRY,), (*self.HOSTS, self.REGISTRY)):
             def move(node, row, moved=moved):
                 if node in moved:
                     row["ansible_host"] = "192.0.2." + row["ansible_host"].rpartition(".")[2]
 
             with self.subTest(moved), self.inventory_with(move):
-                self.assertEqual("192.0.2.3", agent_pins.load_yaml(agent_pins.INVENTORY)["all"]["children"]["pve_nodes"]["hosts"][
-                    "ai-node2"]["ansible_host"])
+                self.assertEqual(set(moved), {name for name, row in self.rows(agent_pins.load_yaml(agent_pins.INVENTORY))
+                                              if row["ansible_host"].startswith("192.0.2.")})
                 for path, text in rof.render_files(rof.load_model()).items():
                     self.assertEqual(path.read_bytes(), text.encode("utf-8"), path.name)
                 self.assertEqual(0, rof.check()[0])
                 self.assertEqual([row["address"] for row in rof.host_rules().values()], [v.address for v in rof.load_model().vnets])
 
     def test_the_key_moves_it(self):
-        def change(node, row):
-            if node == "ai-node2":
-                row["relay_agent_lan_address"] = "192.0.2.3"
-
         committed = {v.node: v for v in rof.load_model().vnets}
-        with self.inventory_with(change):
-            files = rof.render_files(rof.load_model())
-            self.assertEqual(1, rof.check()[0])
-        before, after = rof.NFT_FILE.read_text(encoding="utf-8").splitlines(), files[rof.NFT_FILE].splitlines()
-        self.assertEqual([(old, new) for old, new in zip(before, after, strict=True) if old != new],
-                         [tuple(f'\t\tip saddr {committed["ai-node2"].cidr} oifname "vmbr0" counter snat ip to {address}'
-                                for address in (committed["ai-node2"].address, "192.0.2.3"))])
-        self.assertNotEqual(rof.HASH_FILE.read_text(encoding="utf-8"), files[rof.HASH_FILE])
+        for moved, old, line in (
+                ("ai-node2", committed["ai-node2"].address, f'\t\tip saddr {committed["ai-node2"].cidr} oifname "vmbr0" counter snat ip to %s'),
+                (self.REGISTRY, REGISTRY[0], "\t\tip daddr %s counter goto drop_registry")):
+            def change(name, row, moved=moved):
+                if name == moved:
+                    row["relay_agent_lan_address"] = "192.0.2.3"
+
+            with self.subTest(moved), self.inventory_with(change):
+                files = rof.render_files(rof.load_model())
+                self.assertEqual(1, rof.check()[0])
+                before, after = rof.NFT_FILE.read_text(encoding="utf-8").splitlines(), files[rof.NFT_FILE].splitlines()
+                self.assertEqual([(a, b) for a, b in zip(before, after, strict=True) if a != b], [(line % old, line % "192.0.2.3")])
+                self.assertNotEqual(rof.HASH_FILE.read_text(encoding="utf-8"), files[rof.HASH_FILE])
 
     def test_a_host_without_the_key_is_an_error_and_not_its_ansible_host(self):
         for gone in self.HOSTS:
@@ -433,6 +439,14 @@ class LanAddress(unittest.TestCase):
                 self.assertEqual([f"hosts.{gone}: inventory/hosts.yml names no IPv4 address of this host for its agents to leave with "
                                   "(relay_agent_lan_address)"], caught.exception.errors)
                 self.assertEqual(1, rof.check()[0])
+
+    def test_a_registry_without_the_key_is_an_error_and_not_its_ansible_host(self):
+        with self.inventory_with(lambda name, row: name == self.REGISTRY and row.pop("relay_agent_lan_address")):
+            with self.assertRaises(rof.OuterFilterError) as caught:
+                rof.load_model()
+            self.assertEqual(["inventory/hosts.yml names no IPv4 address of the LAN registry (group `registry`, relay_agent_lan_address)"],
+                             caught.exception.errors)
+            self.assertEqual(1, rof.check()[0])
 
     def test_the_rule_sets_page_refuses_such_a_host_with_the_same_words(self):
         """host_rules() reads the inventory by itself. A row without the key, with a value that is no address, and an empty row."""
@@ -449,13 +463,13 @@ class LanAddress(unittest.TestCase):
                     self.assertEqual([f"hosts.{gone}: inventory/hosts.yml names no IPv4 address of this host for its agents to leave "
                                       "with (relay_agent_lan_address)"], caught.exception.errors)
 
-    def test_the_key_is_the_hosts_address_or_its_counterpart_in_the_other_network(self):
-        """A host moves from one of the two networks to the other and keeps its last number (docs/network-plan.md). The key follows
-        with the host release. Which of the two it is, is not held here: a host that has moved and waits for its release is no fault."""
-        hosts = agent_pins.load_yaml(agent_pins.INVENTORY)["all"]["children"]["pve_nodes"]["hosts"]
-        self.assertEqual(self.HOSTS, tuple(sorted(hosts)))
-        for node, row in hosts.items():
-            with self.subTest(node):
+    def test_the_key_is_the_machines_address_or_its_counterpart_in_the_other_network(self):
+        """A host and the registry move from one of the two networks to the other and keep their last number. The key follows with the
+        host release. Which of the two it is, is not held here: a machine that has moved and waits for the release is no fault."""
+        machines = dict(self.rows(agent_pins.load_yaml(agent_pins.INVENTORY)))
+        self.assertEqual([*self.HOSTS, self.REGISTRY], sorted(machines))
+        for name, row in machines.items():
+            with self.subTest(name):
                 network, _, number = row["ansible_host"].rpartition(".")
                 self.assertIn(network, ("192.168.0", "192.168.2"))
                 self.assertIn(row["relay_agent_lan_address"], (f"192.168.0.{number}", f"192.168.2.{number}"))
