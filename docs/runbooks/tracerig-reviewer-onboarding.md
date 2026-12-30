@@ -66,6 +66,11 @@ reviewer-host converge after this change merges, not only the one in step 4: the
 (`scripts/fleet-converge-daily.sh`) runs `reviewers.yml` from `main` every morning. The repository is private, so if
 the entry is live before the reviewers have access, both personas poll a repository they cannot see.
 
+The bots cannot merge this change ahead of step 1: it touches `ansible/roles/pr_reviewer/`, `scripts/owner-ops/`,
+`scripts/tests/test_reviewbot.py` and `scripts/tests/test_gitea_owner_merge.py`, owner paths of `cchifor/ailab` in the
+live policy (read 2026-12-30), so it merges only with the owner's Approve or by the owner. Step 1 was done before any
+merge (below).
+
 1. **Access and protection**, before this change merges. An owner operation from the workstation, from a checkout of
    current `gitea/main`:
 
@@ -161,6 +166,10 @@ In this order:
    DELETE /repos/cchifor/tracerig/collaborators/reviewer-claude - 204
    DELETE /repos/cchifor/tracerig/collaborators/reviewer-codex - 204
    ```
+
+4. **Then remove the owner-merge contexts file through review:** `scripts/owner-ops/required-contexts-tracerig.txt` and
+   its `required-contexts-tracerig` expectation in `scripts/tests/test_gitea_owner_merge.py`. Not earlier: while the rule
+   exists, `scripts/gitea-owner-merge.sh tracerig ...` needs the file.
 
 Posted reviews stay.
 
