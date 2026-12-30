@@ -29,9 +29,8 @@ NETWORK, JOBS = json.loads(CONFIG["probe-network.json"]), json.loads(CONFIG["job
 TABLE = (ROOT / rows.TABLE).read_text(encoding="utf-8").replace("\r\n", "\n")
 VNET = yaml.safe_load((ROOT / "kubernetes/infra/relay-agent-sdn/vnets.yaml").read_text(encoding="utf-8"))["hosts"]["ai-node3"]
 HOST, GATEWAY = "192.168.0.4", VNET["gateway"]
-# The network on the host's own interface. The router's is wider (docs/network-plan.md).
-LAN = yaml.safe_load((ROOT / "inventory/hosts.yml").read_text(encoding="utf-8"))["all"]["vars"]["lan_cidr"]
-OWN = rows.own_addresses(HOST, LAN, VNET)
+LAN = "192.168.0.0/24"  # the network on the host's own interface. The router's is wider (docs/network-plan.md).
+OWN = rows.own_addresses(HOST, VNET)
 # What the system of a host with these two addresses takes for its own, reckoned here and not by the generator.
 LOCAL = {HOST, GATEWAY, *(str(ipaddress.ip_network(net)[-1]) for net in (LAN, VNET["cidr"]))}
 
@@ -136,22 +135,24 @@ class Counters(unittest.TestCase):
         tried = [target.rpartition(":")[0] for scan in self.scans for target in scan]
         old, new = (sum(tried.count(f"{network}.{number}") for number in (4, 255)) for network in ("192.168.0", "192.168.2"))
         self.assertTrue(old and new)
-        before, after = packets(OWN), packets(rows.own_addresses("192.168.2.4", "192.168.2.0/24", VNET))
+        before, after = packets(OWN), packets(rows.own_addresses("192.168.2.4", VNET))
         self.assertEqual(before, {tuple(row["rules"]): row["packets"] for row in JOBS["outer"]["counted"]})
         taken = ("input_from_agent goto drop_logged",)
         private = next(rules for rules in before if "forward_from_agent ip daddr @hard_deny goto drop_logged" in rules)
         self.assertEqual(after, before | {taken: before[taken] - old + new, private: before[private] + old - new})
         self.assertNotEqual(after, before, "so the generator writes `counted` anew with that move, and with no other host's")
 
-    def test_the_lan_of_the_inventory_is_the_one_on_the_hosts_interface(self):
+    def test_the_addresses_that_a_host_takes_for_its_own(self):
+        """Before its move and after it: the /24 that its own address is in, and the VNet's."""
+        vnet = str(ipaddress.ip_network(VNET["cidr"])[-1])
+        self.assertEqual(OWN, ("192.168.0.4", GATEWAY, "192.168.0.255", vnet))
+        self.assertEqual(rows.own_addresses("192.168.2.4", VNET), ("192.168.2.4", GATEWAY, "192.168.2.255", vnet))
+
+    def test_the_network_on_the_hosts_interface_is_the_one_that_the_host_reported(self):
         """The bootstrap read the networks of the cluster's links from the hosts' own interfaces."""
         reported = yaml.safe_load((ROOT / "kubernetes/infra/relay-agent-identity/host-facts.yaml").read_text(encoding="utf-8"))
         holds = {net for net in reported["corosync_link_networks"] if ipaddress.ip_address(HOST) in ipaddress.ip_network(net)}
         self.assertLessEqual(holds, {LAN})  # none: not reported yet, or a cluster with links of their own
-
-    def test_a_lan_without_the_host_is_refused(self):
-        with self.assertRaisesRegex(rows.Problem, "192.168.0.4 is not in its LAN 192.168.1.0/24"):
-            rows.own_addresses(HOST, "192.168.1.0/24", VNET)
 
     def test_every_target_is_counted_or_never_leaves_the_vm(self):
         """The one IPv6 target: the VM has no IPv6 address, and the bridge table lets none of it pass."""
@@ -198,7 +199,9 @@ class Settings(unittest.TestCase):
         self.assertEqual(set(edge["otherNames"]),
                          set(lan["hosts"]) - three - {"edge-canary.chifor.me"} | {"edge-smoke.c1.sandbox.chifor.me"})
         self.assertEqual(len(edge["otherNames"]), len(set(edge["otherNames"])))
-        self.assertEqual(edge["vip"], lan["vip"])
+        # The pinned one, which the hosts' table lets through. The LAN's DNS may have the edge's address in the other network already.
+        self.assertIn(f"ip daddr {edge['vip']} tcp dport 443 ", TABLE)
+        self.assertIn(edge["vip"], rows.places(lan["vip"]))
 
     def test_the_names_are_those_the_edge_refuses_to_an_agent_vm(self):
         """By its own table: a private or public name of the LAN's without the agent tier."""

@@ -1,7 +1,7 @@
 # The host keys of the three Proxmox hosts, for scripts/relay_agent_host_run.py and nothing else. That program accepts no host key
 # from anywhere else. A host whose key changed is refused until a reviewed pull request writes the new key here, as read on the host's console.
-# A host that moves from 192.168.0.0/24 to 192.168.2.0/24 keeps its last number and its key: each is here with both addresses, and the
-# old ones leave this file when all three have moved.
+# A host that moves from 192.168.0.0/24 to 192.168.2.0/24 keeps its last number and its key: each is here with both addresses. A pull
+# request of its own takes the old ones out when all three have moved (docs/runbooks/relay-agent-jobs.md names the other places).
 192.168.0.2 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIN3DBwQwKNMB3JaNYV52qdywdG9wmI0iIx6mIsmFiB7t
 192.168.2.2 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIN3DBwQwKNMB3JaNYV52qdywdG9wmI0iIx6mIsmFiB7t
 192.168.0.3 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGNrj/v095O85Iq6nrwuPfbmMwbuNMYlgG4IhY5WFftq

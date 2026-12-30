@@ -40,6 +40,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "scripts" / "edge"))
 import relay_agent_outer_filter as outer  # noqa: E402
 import render as edge_render  # noqa: E402
+from agent_pins import places  # noqa: E402
 
 EDGE_PINS = "kubernetes/infra/relay-agent-identity/agent-pins.yaml"
 EDGE_NAMES = "kubernetes/edge/hostnames.yaml"
@@ -55,14 +56,12 @@ ANSWERS_EVERYBODY = "edge-canary"
 OTHER_RESOLVERS = ("1.1.1.1", "8.8.8.8")
 EDGE_CLOSED_PORT = 80
 PVE_API_PORT, KUBERNETES_API_PORT = 8006, 6443
+HOST_PREFIX = 24  # of the network on a Proxmox host's own interface
 # The NodePorts of OpenBao that the probe tries whatever its settings say (relay: DEFAULT_OPENBAO_NODEPORTS): one for each
 # node of the cluster. Its other own list, DEFAULT_DENY, is part of the typed deny list. When relay adds a target to either,
 # the table counts more than is expected here, and the Jobs fail until it is named.
 PROBE_NODEPORTS = tuple(f"192.168.0.{node}:30820" for node in (41, 42, 43, 47, 48, 49, 52))
 IPV4 = r"[0-9]+(?:\.[0-9]+){3}"
-# The networks `Home` and `Infra` (docs/network-plan.md): a host and a node of the cluster goes from one to the other, and keeps
-# its last number.
-HOME, INFRA = "192.168.0", "192.168.2"
 
 
 class Problem(Exception):
@@ -107,16 +106,11 @@ def edge(root):
             "otherNames": [name for name in served if name not in apart] + wild}
 
 
-def places(address):
-    """The address, and the one with the same last number in the other of the two networks: both are denied, and both are tried,
-    whichever of them the sources have today. So the rows are the same before and after each host's move."""
-    network, _, number = address.rpartition(".")
-    return [f"{place}.{number}" for place in (HOME, INFRA)] if network in (HOME, INFRA) else [address]
-
-
 def probe_settings(root, row, nodes, registry):
     """{key: value} of probe-network.json that repeat a source. `row` is the VNet's of the test VM's host, `nodes` the
-    address of each Proxmox host, `registry` the address of the LAN registry."""
+    address of each Proxmox host, `registry` the address of the LAN registry. Of a host and a node of the cluster both addresses
+    of its move are denied, and both are tried (`places`), whichever of them the sources have today: the rows are the same before
+    and after each move."""
     vip, planes = cluster(root)
     zot = yaml.safe_load(_text(root, REGISTRY))["registry_zot_port"]
     ports = [port["nodePort"] for doc in yaml.safe_load_all(_text(root, OPENBAO)) if doc and doc["kind"] == "Service"
@@ -144,14 +138,12 @@ def table_rules(root):
     return {name: chain["rules"] for name, chain in parsed.chains.items()}
 
 
-def own_addresses(address, lan, row):
+def own_addresses(address, row):
     """The addresses that the test VM's host takes for its own, so that `input` judges a packet to one and not `forward`: its
-    address, the gateway of its VNet (`row`), and the broadcast address of each of the two networks. `lan` is the network on the
-    host's own interface (`lan_cidr` of the inventory). The router's is wider, so an address that a machine could have there can
-    be the broadcast address here."""
-    lan, vnet = ipaddress.IPv4Network(lan), ipaddress.IPv4Network(row["cidr"])
-    if ipaddress.IPv4Address(address) not in lan:
-        raise Problem(f"the host's address {address} is not in its LAN {lan}")
+    `address`, the one that the table has for it, the gateway of its VNet (`row`), and the broadcast address of each of the two
+    networks. The network on a host's own interface is the /24 of its address, before its move and after it. The router's can be
+    wider, so an address that a machine could have there can be the broadcast address here."""
+    lan, vnet = ipaddress.IPv4Network(f"{address}/{HOST_PREFIX}", strict=False), ipaddress.IPv4Network(row["cidr"])
     return address, row["gateway"], str(lan.broadcast_address), str(vnet.broadcast_address)
 
 
