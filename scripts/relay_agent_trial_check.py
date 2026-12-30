@@ -36,8 +36,12 @@ import urllib.request
 import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import relay_agent_network_rows  # noqa: E402
+
 IDENTITY = ROOT / "kubernetes/infra/relay-agent-identity"
-PROMETHEUS, LOKI = "http://192.168.0.41:30090", "http://192.168.0.41:30310"  # monitoring/prometheus-lan.yaml, loki-lan.yaml
+NODE = relay_agent_network_rows.cluster(ROOT)[1][0]  # the first control plane, where kubernetes/infra/variables.tf has it
+PROMETHEUS, LOKI = f"http://{NODE}:30090", f"http://{NODE}:30310"  # monitoring/prometheus-lan.yaml, loki-lan.yaml
 AGENT_LOG = '{namespace="relay-vm-agent",app="relay-vm-agent"}'
 # relay-operator.py: the revoke, the hub's logout or the end of its SSO sessions was not confirmed.
 AUTHORITY_LEFT = (3, 4, 5)
