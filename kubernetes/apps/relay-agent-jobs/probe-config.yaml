@@ -45,10 +45,10 @@ data:
   pve_api_cidr: "192.168.0.4/32"
   # site.yaml runs.probe: the R0 run. A new value runs the probe again.
   probe_run: "r0-2"
-  # site.yaml runs.gate: the R1 run. `unset` until R1: the gate Job is committed suspended.
-  gate_run: unset
-  # site.yaml runs.gate_image. `.invalid` never resolves (RFC 2606): no such image is released yet.
-  gate_image: registry.invalid/relay-vm-provider-cli:unset
+  # site.yaml runs.gate: the R1 run. `unset` = no run, and the gate Job is then committed suspended.
+  gate_run: "r1-1"
+  # site.yaml runs.gate_image, by digest. The `.invalid` name of the unset state never resolves (RFC 2606).
+  gate_image: "registry.chifor.me/relay/vm-provider-cli@sha256:966717b550d9067dca427196d3281444cf9ab1cbdf98e2466cb3e990383af6f3"
   # END GENERATED
 ---
 apiVersion: v1

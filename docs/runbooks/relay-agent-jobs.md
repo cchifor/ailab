@@ -389,7 +389,7 @@ carries, so nothing has to be prepared in the test VM.
 ## The R1 gate
 
 Job `relay-agent-vm-gate-r1-<gate_run>` in namespace `relay-agent-gate`, result ConfigMap `relay-agent-vm-gate-r1` there.
-Committed suspended.
+Committed suspended while `runs.gate` is `unset`.
 
 It answers the six clauses of R1 (relay repository, `docs/plans/2026-12-25-vm-provider/releases.md`) with relay's operator
 CLI and the provider's TEST token, and has no other credential. In this order:
@@ -433,15 +433,15 @@ verdict only once the Job has ended. The same run id does nothing as long as tha
 nothing else keeps the same id from running again. **No new `runs.gate` and no change of the three programs
 while a run is on**: Flux starts a second gate beside the first, and each removes the VMs of the other.
 
-To run R1, one pull request with `site.yaml` and one line of the Job. It may be merged right before or right after the pool's
-plan is approved: the gate waits for R0 for an hour, so nobody has to come back between the two. **An R0 that did not pass within that
-hour takes a new `runs.gate`.**
+To run R1, one pull request with `site.yaml` and, for the first run, one line of the Job. It may be merged right before or right
+after the pool's plan is approved: the gate waits for R0 for an hour, so nobody has to come back between the two. **An R0 that did not
+pass within that hour takes a new `runs.gate`.**
 
 1. `runs.gate_image`: `publication.image` of the receipt that relay's worker images workflow writes for
    `vm-provider-cli`, a name with a digest and never a tag ([below](#where-the-image-comes-from)).
    The render refuses an image while the hosts' CA certificate is not recorded, because the CLI could not connect.
 2. `runs.gate`: the run id. A new one runs the gate again.
-3. Remove `suspend: true` from `r1-gate-job.yaml`.
+3. For the first run only: remove `suspend: true` from `r1-gate-job.yaml`.
 
 The CLI's configuration is not part of it: `scripts/relay_agent_site.py` writes it. The gate's VMs have the VMIDs from
 `relay.gate_from` of `site.yaml` to the end of the agent band, which no agent gets, and the site id `relay.gate_site_id`,

@@ -131,7 +131,7 @@ runs:
   # same pull request sets `probe.host_release` of kubernetes/apps/relay-agent-jobs/probe-config.yaml to the number of the
   # next one, and no VM starts for the run before that one is applied (docs/runbooks/relay-agent-jobs.md).
   probe: r0-2
-  # The R1 run and the image of its gate (digest-pinned). NOT PART OF R0: these two literal values mean "no R1 run",
-  # the gate Job is committed suspended with them, and `.invalid` never resolves (RFC 2606).
-  gate: unset
-  gate_image: registry.invalid/relay-vm-provider-cli:unset
+  # The R1 run and the image of its gate (digest-pinned). NOT PART OF R0. `unset` and the `registry.invalid` name mean "no R1
+  # run": the gate Job is committed suspended with them, and `.invalid` never resolves (RFC 2606).
+  gate: r1-1
+  gate_image: registry.chifor.me/relay/vm-provider-cli@sha256:966717b550d9067dca427196d3281444cf9ab1cbdf98e2466cb3e990383af6f3
