@@ -534,10 +534,12 @@ spec:
         - {protocol: TCP, port: 1234}
         - {protocol: TCP, port: 8000}
     # C2: the three cloudlab model servers move to Infra (VLAN 2) with the same host numbers
-    # (docs/network-plan.md). Each /32 gets only the port its server serves; nothing else on Infra is
-    # opened. This rule is ahead of ROUTER_PLUGIN_CONFIG on purpose: that list only names the hosts a
-    # discovery scan checks (the accounts reach their servers by their own baseUrl), and it moves to the
-    # Infra addresses at the next router roll, since changing it restarts the router.
+    # (docs/network-plan.md). Each /32 gets only the port its server serves (the servers listen on
+    # nothing else the Home rule's ports cover); nothing else on Infra is opened. This rule is ahead of
+    # ROUTER_PLUGIN_CONFIG on purpose: that list only names the hosts a discovery scan checks (the
+    # accounts reach their servers by their own baseUrl). At the next router roll, since changing it
+    # restarts the router, the three move into its `servers` list, which a scan probes on each URL's own
+    # port only; Infra is not added to its `networks`.
     - to:
         - ipBlock: {cidr: 192.168.2.26/32}  # cloud-llm-3 (CT 5101, cloud3), llama-swap
         - ipBlock: {cidr: 192.168.2.27/32}  # cloud-exec-1 (CT 5102, cloud1), llama-swap
