@@ -2424,6 +2424,12 @@ class AgentTier(unittest.TestCase):
         nodes = inventory["all"]["children"]["pve_nodes"]["hosts"]
         self.assertEqual(sorted(h["ansible_host"] for h in nodes.values()), list(AGENT_IPS))
 
+    def test_the_moved_addresses_are_the_same_hosts(self):
+        # C2: a host keeps its host number on the Infra VLAN (docs/runbooks/infra-zone-move.md), so AGENT_IPS_MOVED names
+        # the same three hosts as AGENT_IPS, in the same order.
+        self.assertEqual([ip.rsplit(".", 1)[1] for ip in AGENT_IPS_MOVED], [ip.rsplit(".", 1)[1] for ip in AGENT_IPS])
+        self.assertTrue(all(ip.startswith("192.168.2.") for ip in AGENT_IPS_MOVED), AGENT_IPS_MOVED)
+
     def test_admitted_on_the_three_hosts(self):
         reg = with_agent_tier("whole")
         for ip in AGENT_SOURCES:
