@@ -454,8 +454,9 @@ class Wildcards(unittest.TestCase):
         self.assertTrue(render.is_wildcard(reg, SANDBOX))
         self.assertEqual(render.probe_name(reg, "router"), "router.chifor.me")
         self.assertFalse(render.is_wildcard(reg, "router"))
+        # lan_dns is off since 2026-12-30: the UniFi controller refuses the wildcard CNAME (HTTP 400).
         self.assertEqual((h["exposure"], h["publish"], h["auth"], h["access_gated"], h["lan_dns"]),
-                         ("private", False, "native", False, True))
+                         ("private", False, "native", False, False))
         self.assertEqual(h["backend"], {"url": "http://sandbox-router.workbricks-c1.svc.cluster.local:8080",
                                         "strip_cookies": True})
         self.assertEqual(render.effective_mode(reg, SANDBOX), "private")
@@ -1612,7 +1613,7 @@ class LanHosts(unittest.TestCase):
         want = sorted(render.fqdn(reg, n) for n, h in reg["hosts"].items() if h["lan_dns"] and not render.is_wildcard(reg, n))
         self.assertEqual(doc["hosts"], want)
         self.assertIn(f"router.{reg['zone']}", doc["hosts"])
-        self.assertTrue(reg["hosts"]["sandbox-c1-apps"]["lan_dns"])
+        self.assertFalse(reg["hosts"]["sandbox-c1-apps"]["lan_dns"])  # off: the controller refuses the wildcard CNAME
         self.assertFalse([h for h in doc["hosts"] if "*" in h])
         self.assertTrue(all(not h["lan_dns"] or render.is_wildcard(reg, n)
                             for n, h in reg["hosts"].items() if render.fqdn(reg, n) not in doc["hosts"]))

@@ -263,7 +263,7 @@ data:
         "openbao": ["192.168.0.41:30820", "192.168.2.41:30820", "192.168.0.42:30820", "192.168.2.42:30820", "192.168.0.43:30820", "192.168.2.43:30820"]
       },
       "dns": {"gateway": "10.66.1.1", "others": ["1.1.1.1", "8.8.8.8"]},
-      "edge": {"vip": "192.168.0.51", "relay": "https://relay.chifor.me/", "git": "https://git.chifor.me/", "router": "https://router.chifor.me/", "otherNames": ["api.chifor.me", "auth.specpulse.ai", "chat.chifor.me", "grafana.chifor.me", "home.chifor.me", "id.chifor.me", "muse.chifor.me", "ntfy.chifor.me", "search.chifor.me", "specpulse.ai", "specpulse.chifor.me", "sso.chifor.me", "status.chifor.me", "trueswarm.chifor.me", "vault.chifor.me", "edge-smoke.c1.sandbox.chifor.me"]}
+      "edge": {"vip": "192.168.0.51", "relay": "https://relay.chifor.me/", "git": "https://git.chifor.me/", "router": "https://router.chifor.me/", "otherNames": ["api.chifor.me", "auth.specpulse.ai", "chat.chifor.me", "grafana.chifor.me", "home.chifor.me", "id.chifor.me", "muse.chifor.me", "ntfy.chifor.me", "search.chifor.me", "specpulse.ai", "specpulse.chifor.me", "sso.chifor.me", "status.chifor.me", "trueswarm.chifor.me", "vault.chifor.me"]}
     }
 ---
 # The configuration of the R1 gate, which has a namespace of its own (gate-namespace.yaml). kustomize adds jobs.json,
