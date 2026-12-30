@@ -577,16 +577,24 @@ class Undisturbed:
         """A place inside the block at which the end of the pod is raised, also while `act` runs."""
         depth = self.depth
         try:
-            self.depth = 0
-            if self.due:
-                end_of_pod()
-            act()
+            try:
+                self.depth = 0
+                if self.due:
+                    end_of_pod()
+                act()
+            finally:
+                self.depth = depth
         finally:
+            # Again, because the end may be raised right before the line above. Here it is handled already and not raised once more.
             self.depth = depth
 
 
 UNDISTURBED = Undisturbed()
 CUT_SECONDS = 5  # how long a command that was killed is waited for
+
+
+class NotDone(Exception):
+    """A command could not be started, or took too long."""
 
 
 class Command:
@@ -603,19 +611,26 @@ class Command:
                 self.cut_at = time.monotonic()
 
     def finish(self, argv, seconds, look=None, poll=1.0, stdin=subprocess.DEVNULL, env=None):
-        """(exit code, output) of a command that may take so long. Every `poll` seconds `look` is asked, and the end of the pod is raised.
-        `stdin` is a file and no pipe: in Python 3.11 a wait that is begun again does not go on with what it had to write."""
+        """(exit code, output) of a command that may take so long, else NotDone. Every `poll` seconds `look` is asked, whose errors come
+        out as they are, and the end of the pod is raised. `stdin` is a file and no pipe: in Python 3.11 a wait that is begun again does
+        not go on with what it had to write."""
         end = time.monotonic() + seconds
         with UNDISTURBED:
-            self.child = subprocess.Popen(argv, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+            try:
+                self.child = subprocess.Popen(argv, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+            except OSError:
+                raise NotDone from None
             try:
                 while True:
                     try:
-                        stdout, _ = self.child.communicate(timeout=poll)
+                        # With no time left it is asked once more all the same: it may have ended while `look` was at work.
+                        stdout, _ = self.child.communicate(timeout=min(poll, max(0.1, end - time.monotonic())))
                         return self.child.returncode, stdout
                     except subprocess.TimeoutExpired:
-                        if time.monotonic() > end:
-                            raise
+                        if time.monotonic() >= end:
+                            raise NotDone from None
+                    except OSError:
+                        raise NotDone from None
                     UNDISTURBED.pause(look or (lambda: None))
             except BaseException:
                 self.cut()
@@ -628,16 +643,28 @@ class Command:
                 self.child.stdout.close()
 
 
+def memory_file(content):
+    """A file in memory that holds it, for a command to read: most of the Jobs can write no file. When the system refuses one, that is no
+    fault of the command, and has a code of its own."""
+    try:
+        handle = open(os.memfd_create("stdin"), "w+b")
+        handle.write(content)
+        handle.seek(0)
+    except (AttributeError, OSError):  # the first: a system without this call
+        raise Failure("memory_file_refused") from None
+    return handle
+
+
 def kubectl(args, stdin=None, timeout=120):
     binary = shutil.which("kubectl")
     if binary is None:
         raise Refusal("kubectl_missing")
     try:
-        with open(os.memfd_create("stdin"), "w+b") as given:  # in memory: most of the Jobs can write no file
-            given.write(stdin or b"")
-            given.seek(0)
+        if stdin is None:
+            return Command().finish([binary, *args], timeout)
+        with memory_file(stdin) as given:
             return Command().finish([binary, *args], timeout, stdin=given)
-    except (OSError, subprocess.SubprocessError):
+    except NotDone:
         raise Failure("kubectl_failed", verb=args[0] if args else "") from None
 
 
@@ -1008,7 +1035,8 @@ class HeatWatch:
         """Returns when the VM may start now. `wait`: a host that is only hot is asked again, for `wait_start_seconds`."""
         self.refuse_open_stop()
         self.unguarded_since = None
-        # No VM whose stop could not be recorded.
+        # No VM whose verdict could not be recorded (it is given to kubectl in memory), and none whose stop could not.
+        memory_file(b"").close()
         if not patch_configmap(self.config, self.configmap, {"data": {"heat-test": "never stored"}}, dry_run=True):
             raise Failure("heat_record_not_writable", name=self.configmap)
         clock, said = Clock(self.wait_start, self.poll), None
@@ -2326,7 +2354,7 @@ class Cli(Command):
         events, verb = [], words[0]
         try:
             code, stdout = self.finish([*self.argv, *words], CLI_SECONDS, self.look, self.poll)
-        except (OSError, subprocess.SubprocessError):
+        except NotDone:
             raise Failure("cli_failed", verb=verb) from None
         for line in stdout.decode("utf-8", "replace").splitlines():
             try:
@@ -2809,7 +2837,7 @@ def forbidden_proof(section, site, config, vmid):
     }
     try:
         code, stdout = Command().finish(argv, PROOF_SECONDS, env=env)
-    except (OSError, subprocess.SubprocessError):
+    except NotDone:
         return 127, ""
     return code, stdout.decode("utf-8", "replace")[:MAX_STORED_BYTES // 4]
 
@@ -2894,6 +2922,8 @@ def gate_r1(config):
             record(False, ended_by="not_ended")
             gate.all()
             # In here, so that the record names what ended the run also when that comes while the verdict is written.
+            # A `true` is never undeserved: it is written only when every step is good and nothing is left. The later record wins, and
+            # when that one does not land, a `true` that stands beside a failed exit is acceptable.
             passed = gate.passed()
             record(passed)
         except BaseException as ended:

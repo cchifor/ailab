@@ -2203,6 +2203,83 @@ sys.exit(job.main(["probe", "--config", "-"]))
         self.assertEqual(raised.exception.code, "kubectl_failed")
         self.assertLess(time.monotonic() - began, 15)
 
+    def test_the_time_of_a_command_ends_when_it_ends_and_not_with_the_next_look(self):
+        cli, began = self.cli("exec sleep 30"), time.monotonic()
+        cli.poll = 10
+        with mock.patch.object(job, "CLI_SECONDS", 0.3), self.assertRaises(job.Failure) as raised:
+            cli.run("start")
+        self.assertEqual((raised.exception.code, cli.child.returncode), ("cli_failed", -signal.SIGKILL))
+        self.assertLess(time.monotonic() - began, 5)
+        cli = self.cli("sleep 0.2")
+        cli.poll, cli.look = 0.05, lambda: time.sleep(1)
+        with mock.patch.object(job, "CLI_SECONDS", 0.5):
+            self.assertEqual(cli.run("start"), (0, []), "it ended while the look went past its time")
+
+    def cli(self, words):
+        with mock.patch.object(job, "assert_memory_backed"):
+            return job.Cli(["sh", "-c", words], "none", "none")
+
+    def the_three(self, program):
+        """What each of the driver's three ways to run a command makes of this one."""
+        with mock.patch.object(job, "assert_memory_backed"), mock.patch.object(job.shutil, "which", return_value=program):
+            for call in (lambda: job.Cli([program], "none", "none").run("start"), lambda: job.kubectl(["get"]),
+                         lambda: job.forbidden_proof({"proof_argv": [program], "proof_env": {}, "token_file": "none"},
+                                                     {"origin": "none", "node": "none", "build_vmid": 1},
+                                                     {"proxmox": {"ca_file": "none"}}, 2)):
+                try:
+                    yield call()
+                except job.Failure as failure:
+                    yield failure.code
+
+    def test_a_command_that_cannot_be_started_or_heard_is_named(self):
+        named = ["cli_failed", "kubectl_failed", (127, "")]
+        self.assertEqual(list(self.the_three("/none")), named)
+        with mock.patch.object(subprocess.Popen, "communicate", side_effect=OSError):
+            self.assertEqual(list(self.the_three(shutil.which("true"))), named)
+
+    def test_what_a_look_raises_ends_the_command_and_comes_out_as_itself(self):
+        cli = self.cli("exec sleep 30")
+        cli.poll = 0.05
+        for fault in (ConnectionResetError("x"), subprocess.TimeoutExpired("x", 1), job.Failure("x")):
+            with self.subTest(fault=type(fault).__name__):
+                cli.look = mock.Mock(side_effect=fault)
+                with self.assertRaises(type(fault)) as raised:
+                    cli.run("start")
+                self.assertIs(raised.exception, fault)
+                self.assertEqual(cli.child.returncode, -signal.SIGKILL)
+
+    def test_a_file_in_memory_is_asked_for_only_for_an_input_and_its_refusal_is_named(self):
+        for refusal in (PermissionError, AttributeError):  # by the profile of the pod, and by a system that has no such call
+            with self.subTest(refusal.__name__), mock.patch.object(job.shutil, "which", return_value="/bin/sh"), \
+                    mock.patch.object(job.os, "memfd_create", side_effect=refusal, create=True):
+                self.assertEqual(job.kubectl(["-c", "cat; echo read"]), (0, b"read\n"))
+                with self.assertRaises(job.Failure) as raised:
+                    job.kubectl(["-c", "cat"], stdin=b"x")
+                self.assertEqual(raised.exception.code, "memory_file_refused")
+
+    def test_the_end_that_comes_right_before_the_block_is_closed_again_leaves_nothing_open(self):
+        class Late(job.Undisturbed):
+            late = False
+
+            @property
+            def depth(self):
+                return self.now
+
+            @depth.setter
+            def depth(self, value):
+                if self.late and value:
+                    self.late, self.due = False, True
+                    job.end_of_pod()
+                self.now = value
+
+        block, seen = Late(), []
+        with self.assertRaises(job.Terminated), block:
+            try:
+                block.pause(lambda: setattr(block, "late", True))
+            finally:
+                seen.append(block.depth)
+        self.assertEqual((seen, block.depth), ([1], 0))
+
 
 class OuterProof(JobCase):
     """R0: a refused connection counts when the host's table dropped it, and the guard stops a VM without that table."""
@@ -2790,6 +2867,17 @@ class Heat(JobCase):
                 code, events = self.run_job(command, self.config(build__scheduled=True), run_id=run)
                 self.assertEqual((code, events[-1]["code"]), (1, "heat_record_not_writable"))
         self.assertEqual(self.starts(), [])
+
+    def test_no_vm_starts_whose_verdict_could_not_be_recorded(self):
+        """The verdict is given to kubectl in memory, and the system refuses that. Nothing is used up: no attempt, and no run."""
+        python, *flags, program, directory = self.driver()
+        driver = [python, *flags, "import os; del os.memfd_create; " + program, directory]
+        for command, run in (("build", "img-1"), ("probe", "r0-1"), ("gate-r1", "r1-1")):
+            with self.subTest(command), mock.patch.object(self, "driver", return_value=driver):
+                code, events = self.run_job(command, self.config(build__scheduled=True), run_id=run)
+                self.assertEqual((code, events[-1]["code"]), (1, "memory_file_refused"), self.stdout + self.stderr)
+        self.assertEqual((self.starts(), list(self.fake.gate_vms.iterdir())), ([], []))
+        self.assertEqual((self.data(R0_MAP), self.data(R1_MAP)), ({}, {}))
 
     def test_a_record_that_cannot_be_written_does_not_hold_the_power_off_back_and_is_tried_again(self):
         self.fake.vms[BUILD_VMID]["status"] = "running"
