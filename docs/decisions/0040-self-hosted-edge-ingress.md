@@ -307,3 +307,8 @@ Authelia's buffers are sized to it, so that Authelia never refuses a head the ed
 never call Authelia, a listener of their own at 1 MiB, or sizes Authelia's buffers and memory for 1 MiB. Beyond any
 cap, Go's own 431, and its 400 for a malformed request, have no policy. The tunnel listener's 404 for an App's name
 has none either. Only cloudflared reaches that listener, and it has no route for an unpublished name.
+
+## Amendment 2026-12-30: the VIP on the Infra VLAN
+
+The VIP is `192.168.2.51`, no longer `192.168.0.51`: MetalLB announces it only from a node on its own network, and the
+control planes move to Infra (`docs/runbooks/infra-zone-move.md`; `docs/runbooks/edge-ingress.md`, "Where things are").

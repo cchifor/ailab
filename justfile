@@ -430,7 +430,7 @@ edge-dns-guards-test:
 edge-callers-audit *args:
     python scripts/edge/audit-cluster-callers.py {{args}}
 
-# Smoke every registry host through the VIP 192.168.0.51 with SNI/Host set, from a LAN host.
+# Smoke every registry host through the VIP (the registry's `vip`) with SNI/Host set, from a LAN host.
 # `just edge-smoke --as untrusted` from a pod or other non-trusted source expects 403 for every
 # host that is not direct.
 edge-smoke *args:

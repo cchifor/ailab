@@ -18,7 +18,7 @@ Treat it like a dev-worker shell.
 ```
 browser ─▶ Cloudflare Access (allow_me, 8h) ─▶ cloudflared ─▶ Service pi-web:80 ─▶ pod :30141
                                                                    │
-              router.chifor.me (edge VIP .51 → edge-proxy :8443) ◀─┤
+              router.chifor.me (edge VIP → edge-proxy :8443) ◀─────┤
               the internet on 443/80, minus private ranges and Anthropic ◀─┘
 ```
 

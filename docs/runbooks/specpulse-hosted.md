@@ -216,7 +216,7 @@ and then checks the worker's grant. Verify each independently. None of these pri
 ## Phase 3: the edge for the LAN and cluster tiers (live verification, in this order)
 
 Phase 3 serves `specpulse.ai` (to the app, 8000) and `auth.specpulse.ai` (to Keycloak, 8080) on the edge VIP
-192.168.0.51. Only the LAN tier and the cluster tier reach them. Both hosts are `publish: false`, which means:
+192.168.2.51. Only the LAN tier and the cluster tier reach them. Both hosts are `publish: false`, which means:
 - no Cloudflare record;
 - no tunnel route (the tunnel listener answers 404);
 - the WAN gets 403 on the direct listener.
@@ -257,7 +257,7 @@ The routes are in `kubernetes/edge/hostnames.yaml` (`specpulse-ai`, `specpulse-a
    `staged specpulse-ai` and then `activated the site of specpulse-ai`:
    `kubectl --context admin@ai -n edge logs <pod> -c cert-reloader`, for each pod of `ds/edge-proxy`.
    - Check the pair from the LAN for both names:
-     `openssl s_client -connect 192.168.0.51:443 -servername specpulse.ai </dev/null 2>/dev/null | openssl x509 -noout -issuer -ext subjectAltName -enddate`.
+     `openssl s_client -connect 192.168.2.51:443 -servername specpulse.ai </dev/null 2>/dev/null | openssl x509 -noout -issuer -ext subjectAltName -enddate`.
      Expect Let's Encrypt as the issuer and both names in the SAN.
    - `-servername edge-canary.chifor.me` must still get `*.chifor.me`.
    - In Prometheus, `edge_cert_probe_success{sni=~"(auth[.])?specpulse[.]ai"}` must be 1 for both.
@@ -281,7 +281,7 @@ The routes are in `kubernetes/edge/hostnames.yaml` (`specpulse-ai`, `specpulse-a
      K exec -i deploy/specpulse-hosted -c web -- python - <<'PY'
      import json, socket, urllib.error, urllib.request
      for n in ("specpulse.ai", "auth.specpulse.ai"):
-         print(n, socket.gethostbyname(n))                                  # 192.168.0.51
+         print(n, socket.gethostbyname(n))                                  # 192.168.2.51
      d = json.load(urllib.request.urlopen("https://auth.specpulse.ai/realms/sp-login/.well-known/openid-configuration"))
      print(d["issuer"], urllib.request.urlopen(d["jwks_uri"]).status)     # .../realms/sp-login 200
      for u in ("https://auth.specpulse.ai/realms/master/.well-known/openid-configuration",
@@ -306,7 +306,7 @@ The routes are in `kubernetes/edge/hostnames.yaml` (`specpulse-ai`, `specpulse-a
        `K logs deploy/identity -c keycloak --since=1h | grep -iE 'pkix|sslhandshake'` must be empty.
    - **Audit.** `just edge-callers-audit` lists `specpulse-hosted/identity` and `specpulse-hosted/specpulse-hosted`
      as OK, with 0 blocked.
-6. **Refusals through the VIP**, from the LAN. With `R="--resolve auth.specpulse.ai:443:192.168.0.51"`,
+6. **Refusals through the VIP**, from the LAN. With `R="--resolve auth.specpulse.ai:443:192.168.2.51"`,
    `curl -s -o /dev/null -w '%{http_code}\n' $R <url>` gets 404 for each of these:
    - `https://auth.specpulse.ai/realms/master/.well-known/openid-configuration`;
    - `.../admin/master/console/`;
@@ -318,7 +318,7 @@ The routes are in `kubernetes/edge/hostnames.yaml` (`specpulse-ai`, `specpulse-a
    `curl -s -o /dev/null -w '%{http_code}\n' --resolve specpulse.ai:443:$(dig +short chifor.me @1.1.1.1) https://specpulse.ai/`.
    Run it again from a phone hotspot (a WAN source); both answer 403.
 7. **The form POST callback**, before any real login. Send
-   `curl -s -o /dev/null -w '%{http_code}\n' --resolve specpulse.ai:443:192.168.0.51 -X POST -d 'state=p3check&code=p3check&iss=https%3A%2F%2Fauth.specpulse.ai%2Frealms%2Fsp-login' https://specpulse.ai/auth/callback`.
+   `curl -s -o /dev/null -w '%{http_code}\n' --resolve specpulse.ai:443:192.168.2.51 -X POST -d 'state=p3check&code=p3check&iss=https%3A%2F%2Fauth.specpulse.ai%2Frealms%2Fsp-login' https://specpulse.ai/auth/callback`.
    - The answer must be the app's own refusal of an unknown state, not the edge's 403 or 404.
    - `kubectl --context admin@ai -n edge logs -l app.kubernetes.io/name=edge-proxy -c caddy --since=10m --tail=-1 | grep -c p3check`
      must print 0.
