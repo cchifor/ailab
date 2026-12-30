@@ -180,12 +180,23 @@ sha256sum $B/* > $B/SHA256SUMS
 The moved host leaves the corosync membership at step 1: its old address is gone, and the peers still know it by
 that address. It stays out until step 5, about 3-6 minutes. The other two hold quorum (2 of 3); `/etc/pve` on the
 moved host is read-only in that time and its guests keep running (no HA resources: `ha-manager status` shows none,
-so nothing fences). Not a member, it never receives the corosync file the peer writes in step 4: pmxcfs only writes
-`/etc/corosync/corosync.conf` on the quorate members. Its local copy still names its old address, which no
-local interface has, so a restart with it cannot bring it back. Step 5 therefore puts the peer's file in place
-on the moved host by hand. That is the Proxmox VE procedure for a node that cannot rejoin ("Write Configuration
-When Not Quorate", pvecm chapter of the admin guide: edit the local copy `/etc/corosync/corosync.conf` so that
-corosync can start again, with the same content on all nodes).
+so nothing fences).
+
+**corosync does not change a known node's address on reload.** Rehearsed 2026-12-30 (corosync 3.1.9 in docker,
+three nodes, two routed networks, no NAT; production runs 3.1.10-pve2). The peers refuse the edited file:
+`new config has different address for link 0 (addr changed from A to B). Internal value was NOT changed`, and
+`To reconfigure an interface it must be deleted and recreated`. They keep the old address in memory and reject
+the moved host's packets (`Packet rejected from B:5405`), whatever file the moved host has. Restarting the peers one
+at a time to force it is worse: with a partial mesh, no node had quorum for 64 s. That would leave `/etc/pve`
+read-only on all three hosts. So the address changes in two reloads, never with a peer restart. First the
+nodelist WITHOUT the moved host, then the nodelist with it at its new address. Only then does the moved host get
+that file and restart. The rehearsal: the peers stayed quorate on every 1-second reading (votes 2 or 3), and the
+moved host joined 1-3 s after its restart, both ways. The moved host is not a member while this runs, so pmxcfs
+never writes the file there: step 5 copies it by hand. That is the admin guide's procedure for a node that
+cannot rejoin ("Write Configuration When Not Quorate", pvecm chapter): edit the local copy
+`/etc/corosync/corosync.conf` so corosync can start again, with the same content on all nodes. Taking a node out
+of the corosync nodelist for a minute leaves `/etc/pve/nodes/<host>` alone. Only an explicit removal deletes
+files there, and `pvecm delnode` does not delete them either.
 
 1. **On the host**, one script: arm the dead-man timer, then install the new files and apply them **detached**
    (the dropped SSH session cannot cut the apply off):
@@ -201,24 +212,57 @@ corosync can start again, with the same content on all nodes).
 2. From the workstation, within 2 minutes, a NEW session to `192.168.2.N`: `ping -c 3 192.168.2.1`; `ip -br addr`
    shows `192.168.2.N` on `vmbr0v2` and no `192.168.0.N`; `systemctl status c2-apply` ended with status 0.
 3. Only then, in that session: `systemctl stop c2-revert.timer`.
-4. **On a quorate PEER** (still on Home), one script with its own directory and the literal values (`N` the
-   moved host's number, `V` the current `config_version`):
+4. **On a quorate PEER** (still on Home): the two reloads. One script with its own directory. The generator
+   writes both files from the live one and refuses unless the host has exactly one node block:
 
    ```bash
    P=/root/c2-corosync-<host>-<HHMMSS>   # literal, new, on the peer
    set -e
    mkdir $P && cp /etc/pve/corosync.conf $P/before.conf
-   cp /etc/pve/corosync.conf /etc/pve/corosync.conf.new
-   sed -i -e 's/ring0_addr: 192\.168\.0\.N$/ring0_addr: 192.168.2.N/' -e 's/config_version: V$/config_version: V+1/' /etc/pve/corosync.conf.new
-   test "$(diff $P/before.conf /etc/pve/corosync.conf.new | grep -c '^>')" = 2   # exactly the two lines
-   mv /etc/pve/corosync.conf.new /etc/pve/corosync.conf
-   sleep 10; cmp /etc/pve/corosync.conf /etc/corosync/corosync.conf && sha256sum /etc/corosync/corosync.conf
+   python3 - $P <host> 192.168.0.N 192.168.2.N <<'PY'
+   import re, sys
+   P, name, old, new = sys.argv[1:]
+   lines = open(f"{P}/before.conf").read().split("\n")
+   v = int(next(re.search(r"config_version: (\d+)", l).group(1) for l in lines if "config_version:" in l))
+   def build(drop, addr, ver):
+       out, buf, seen = [], None, 0
+       for l in lines:
+           s = l.strip()
+           if buf is None and s == "node {":
+               buf = [l]; continue
+           if buf is not None:
+               buf.append(l)
+               if s == "}":
+                   mine = any(x.strip() == f"name: {name}" for x in buf)
+                   seen += mine
+                   if not (mine and drop):
+                       out += [x.replace(f"ring0_addr: {old}", f"ring0_addr: {addr}") if mine else x for x in buf]
+                   buf = None
+               continue
+           out.append(re.sub(r"config_version: \d+$", f"config_version: {ver}", l))
+       assert seen == 1, f"{name}: {seen} node blocks"
+       return "\n".join(out)
+   open(f"{P}/v1-without.conf", "w").write(build(True, None, v + 1))
+   open(f"{P}/v2-readded.conf", "w").write(build(False, new, v + 2))
+   PY
+   diff $P/before.conf $P/v2-readded.conf | grep -c '^>' | grep -qx 2      # the address and the version only
+   # 4a: without the host. pmxcfs writes /etc/corosync/corosync.conf on both peers and reloads corosync.
+   cp $P/v1-without.conf /etc/pve/corosync.conf.new && mv /etc/pve/corosync.conf.new /etc/pve/corosync.conf
+   sleep 10; cmp $P/v1-without.conf /etc/corosync/corosync.conf
+   corosync-cmapctl -g totem.config_version; corosync-cmapctl nodelist. | grep -c '\.name ' ; pvecm status | grep -E 'Quorate|Expected votes'
+   # 4b: the host back, at its new address.
+   cp $P/v2-readded.conf /etc/pve/corosync.conf.new && mv /etc/pve/corosync.conf.new /etc/pve/corosync.conf
+   sleep 10; cmp $P/v2-readded.conf /etc/corosync/corosync.conf
+   corosync-cmapctl nodelist. | grep ring0_addr; pvecm status | grep -E 'Quorate|Expected votes|Total votes'
+   sha256sum /etc/corosync/corosync.conf
    ```
 
-   Then on the other peer: `sha256sum /etc/corosync/corosync.conf` is the same. Both peers reload corosync
-   themselves (pmxcfs runs the reload when the version goes up).
+   After 4a: config_version V+1, two nodes in the runtime nodelist, quorate, expected votes 2. After 4b: V+2, the
+   host's `ring0_addr` is `192.168.2.N` in the RUNTIME nodelist (`corosync-cmapctl`), quorate (2 of 3). Check the
+   same on the other peer (`corosync-cmapctl -g totem.config_version`, the `sha256sum`). If a peer did not reload,
+   run `corosync-cfgtool -R` on it. Never restart a peer's corosync.
 5. **On the moved host: the peer's file, by hand, then the restart.** From the workstation, copy the peer's
-   `/etc/corosync/corosync.conf` to the moved host as `/etc/corosync/corosync.conf.c2` (the file holds no key;
+   `/etc/corosync/corosync.conf` (V+2) to the moved host as `/etc/corosync/corosync.conf.c2` (the file holds no key;
    `/etc/corosync/authkey` does not change). Then on the moved host, one script, with the peer's sha256 written in:
 
    ```bash
@@ -233,10 +277,13 @@ corosync can start again, with the same content on all nodes).
    pvecm status | grep -E 'Quorate|Total votes'
    ```
 
-   On each peer, `corosync-cfgtool -n` must show node N `connected` at `192.168.2.N`. If a peer does not (its
-   reload did not take the changed address), restart corosync on that peer, one peer at a time, and only while
-   the other two are linked to each other, so quorum holds. Last resort, if a second host drops during H:
-   `pvecm expected 1` on the host that must act.
+   Then `pvecm status` (Config Version V+2, quorate, 3 votes) and `corosync-cfgtool -s` (link 0 connected to both
+   other nodes) on all three. **If the moved host has not joined 3 minutes after its restart**, read without
+   changing anything: `corosync-cmapctl nodelist. | grep ring0_addr` on both peers (the new address must be there),
+   `journalctl -u corosync -n 30` on both sides (`Packet rejected` = a peer still holds the old address: run 4b's
+   check again), and `tcpdump -ni vmbr0v2 udp port 5405 -c 10` on the moved host (packets both ways). Not solved
+   within 10 minutes: the rollback below. All of it is remote, and none of it needs the console: the host stays
+   reachable at `192.168.2.N`, and after the revert at `192.168.0.N`.
 6. `pvecm updatecerts --force && systemctl restart pveproxy`. Then check:
    - `iptables -t nat -S | grep 10.55.0.254` carries both `192.168.0.0/24` and `192.168.2.0/24`;
    - `pvesm status` shows `qnap-nfs` active;
@@ -255,9 +302,9 @@ link1, later drop link0), where this order changes one entry per host.
 
 Rollback:
 - Before step 3: the timer fires, or run `sh $B/revert.sh $B`.
-- After step 4: on a quorate peer, put `ring0_addr` back to `192.168.0.N` with `config_version` + 1 more (the
-  same script as step 4, the other way round). Run `sh $B/revert.sh $B` on the host. Then step 5 again with
-  that file: copy it to the host, check the sha256, move it into place, restart corosync and pve-cluster.
+- After step 4: run step 4 again on a quorate peer, the other way round (`192.168.2.N` -> `192.168.0.N`,
+  versions V+3 and V+4). Run `sh $B/revert.sh $B` on the host. Then step 5 with that file: copy, check the
+  sha256, move it into place, restart corosync, then pve-cluster.
 ## The bundle, in order
 
 The details (times, verification commands) are in the C2 plan. The order is fixed:
