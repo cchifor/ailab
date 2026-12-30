@@ -174,7 +174,46 @@ variable "agent_nodes" {
     vlan_id        = optional(number)
     gateway        = optional(string)
     network_prefix = optional(number)
+    # C2 (docs/runbooks/infra-zone-move.md): edge_vip = the edge VIP this node's pods reach the cluster_access
+    # hosts at (extraHostEntries), else the one in kubernetes/edge/lan-hosts.json; net_zone = the node label
+    # ailab.io/net-zone, "home" (untagged 192.168.0.0/24) or "infra" (VLAN 2, 192.168.2.0/24). Both LIVE.
+    edge_vip = optional(string)
+    net_zone = optional(string, "home")
   }))
+  validation {
+    condition     = alltrue([for v in values(var.agent_nodes) : contains(["home", "infra"], v.net_zone)])
+    error_message = "agent_nodes[*].net_zone must be \"home\" or \"infra\"."
+  }
+  validation {
+    # Dotted quad, each octet 0-255 (the regex alone let 999.1.1.1 through; cidrhost refuses it).
+    condition = alltrue([for v in values(var.agent_nodes) : alltrue([
+      for a in compact([v.ip, v.host_ip, v.gateway, v.edge_vip]) :
+      can(regex("^([0-9]{1,3}[.]){3}[0-9]{1,3}$", a)) && can(cidrhost("${a}/32", 0))
+    ])])
+    error_message = "agent_nodes[*].ip, host_ip, gateway and edge_vip must be IPv4 addresses."
+  }
+  validation {
+    # The zone follows the placement: untagged = Home, VLAN 2 = Infra (docs/network-plan.md). A moved node
+    # cannot keep the Home label, and a Home node cannot carry the Infra one.
+    condition     = alltrue([for v in values(var.agent_nodes) : v.vlan_id == null ? v.net_zone == "home" : (v.vlan_id == 2 && v.net_zone == "infra")])
+    error_message = "agent_nodes[*]: untagged means net_zone \"home\"; vlan_id 2 (Infra) means net_zone \"infra\". No other vlan_id."
+  }
+  validation {
+    # A moved node names its own subnet's addresses: the Infra edge VIP (no rule lets Infra reach
+    # 192.168.0.51), and the gateway and the host's next-hop on-link. The checks run only where the address
+    # fields are valid (the rule above reports the rest).
+    condition = alltrue([for v in values(var.agent_nodes) : v.vlan_id == null || (
+      v.edge_vip != null && v.network_prefix != null && v.gateway != null &&
+      alltrue([for a in [v.host_ip, v.gateway, coalesce(v.edge_vip, v.ip)] :
+        try(cidrhost("${a}/${v.network_prefix}", 0) == cidrhost("${v.ip}/${v.network_prefix}", 0), false)
+      ])
+    )])
+    error_message = "agent_nodes[*] with a vlan_id must set edge_vip (the edge VIP of its subnet, 192.168.2.51 on Infra), and its host_ip, gateway and edge_vip must be inside its own subnet (ip/network_prefix)."
+  }
+  validation {
+    condition     = alltrue([for v in values(var.agent_nodes) : v.network_prefix == null || (coalesce(v.network_prefix, 24) >= 16 && coalesce(v.network_prefix, 24) <= 30)])
+    error_message = "agent_nodes[*].network_prefix must be 16-30."
+  }
   validation {
     # 0 would silently mean "untagged" to bpg: omit the field for that instead.
     condition     = alltrue([for v in values(var.agent_nodes) : coalesce(v.vlan_id, 1) >= 1 && coalesce(v.vlan_id, 1) <= 4094])
