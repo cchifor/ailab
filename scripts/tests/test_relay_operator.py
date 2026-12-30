@@ -383,6 +383,15 @@ class BatchThroughCall(unittest.TestCase):
         self.assertEqual(self.release.call_count, 2)
         self.assertNotIsInstance(sys.stdout, ro._SafeStream)  # the streams are restored after each call
 
+    def test_no_output_of_the_container_is_kept_in_dockers_log(self):
+        self.assertEqual(self.batch(), 0)
+        self.assertEqual(self.docker.call_count, 2)
+        for started in self.docker.call_args_list:
+            argv = started.args[0]
+            options = argv[:argv.index(ro.IMAGE)]  # what stands behind the image is the program's, not Docker's
+            self.assertEqual(options[:2], ["docker", "run"])
+            self.assertEqual(options[options.index("--log-driver") + 1], "none")
+
     def test_an_interrupt_during_cleanup_ends_the_batch(self):
         import signal
 

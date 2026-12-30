@@ -306,6 +306,7 @@ def call(op_args: list[str], sink=None, pending=None, on_deferred=None) -> int:
             print(f"relay-operator: granted admin ({counts(subject)})", file=sys.stderr)
             try:
                 p = subprocess.run(["docker", "run", "--rm", "-i", "--name", container, "--network", "bridge",
+                                    "--log-driver", "none",  # no output of the container is kept in Docker's log
                                     "-v", f"{tool}:/tool:ro", IMAGE, "python3", "-I", "/tool/relay-admin-call.py",
                                     "--username", username, *op_args],
                                    input=(pw + "\n").encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
