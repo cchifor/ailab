@@ -496,8 +496,10 @@ dev_worker_openbao_credentials: {}
 
 # The API server every agent-rendered kubeconfig must point at — the KV pre-flight in
 # tasks/openbao.yml asserts it. (Was dev_worker_tep_server until the test-env pool and its `tep`
-# CLI were retired, ADR 0037; tasks/tep.yml now only removes them.)
-dev_worker_kube_server: "https://192.168.0.40:6443"
+# CLI were retired, ADR 0037; tasks/tep.yml now only removes them.) The Infra API VIP since the zone
+# move: the Home one, 192.168.0.40, goes dark when cp1 leaves Home. Must equal KUBE_PUBLIC_SERVER in
+# kubernetes/apps/infrastructure/security/openbao/k8stoken-sync.yaml.
+dev_worker_kube_server: "https://192.168.2.40:6443"
 
 # ---- kubeconfig cutover (ADR 0021) ---------------------------------------------------------------
 # Flip to true FOR ONE HOST AT A TIME to have openbao-agent render that worker's

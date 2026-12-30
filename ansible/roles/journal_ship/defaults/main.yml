@@ -20,9 +20,10 @@ journal_ship_service: alloy
 journal_ship_apt_key_url: https://apt.grafana.com/gpg.key
 journal_ship_apt_repo_uri: https://apt.grafana.com
 # Where to push. The LAN NodePort in front of Loki (monitoring/loki-lan.yaml) — Loki itself is a
-# ClusterIP and these hosts are outside the cluster. Any control-plane node IP works; .41 is
-# chosen over the .40 VIP because .40 is the API-server VIP only and serves nothing on 30310.
-journal_ship_loki_url: "http://192.168.0.41:30310/loki/api/v1/push"
+# ClusterIP and these hosts are outside the cluster. Any control-plane node IP works; a node's own
+# address is chosen over the API VIP because the VIP serves nothing on 30310. cp2's Infra address
+# since the zone move: cp1's Home address, 192.168.0.41, goes dark when cp1 leaves Home (S4).
+journal_ship_loki_url: "http://192.168.2.42:30310/loki/api/v1/push"
 # Static labels applied to every stream. Kept SMALL on purpose: Loki indexes labels, and one
 # high-cardinality label (a PR number, a job id) would cost far more than it is worth. The PR
 # and the reason live in the log LINE, which `|=` filters at query time.

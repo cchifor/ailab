@@ -388,11 +388,13 @@ hosts:
   proxmox:
     exposure: public
     edge: tunnel
-    auth: native # Proxmox login; recovery surface, kept off Authelia (also https://192.168.0.2:8006)
+    auth: native # Proxmox login; recovery surface, kept off Authelia (also https://<any host>:8006)
     access_gated: true
     lan_dns: false
     # Self-signed origin; the ADR 0007 CA-pinning item is still open.
-    backend: { url: "https://192.168.0.2:8006", tls_insecure_skip_verify: true }
+    # ai-node2 on the Infra VLAN: any cluster member serves the whole cluster's UI, and ai-node1's Home
+    # address goes away when it moves (C2 S4).
+    backend: { url: "https://192.168.2.3:8006", tls_insecure_skip_verify: true }
     smoke: { status: 200 }
   qnap:
     exposure: public
@@ -431,7 +433,7 @@ hosts:
     auth: native
     access_gated: true
     lan_dns: false
-    backend: { url: "https://192.168.0.9", tls_insecure_skip_verify: true, tls_server_name: dw2.chifor.me }
+    backend: { url: "https://192.168.3.9", tls_insecure_skip_verify: true, tls_server_name: dw2.chifor.me }
     smoke: { status: 401 }
   dw3:
     exposure: public
