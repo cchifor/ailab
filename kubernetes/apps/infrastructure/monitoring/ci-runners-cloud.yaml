@@ -12,6 +12,10 @@
 # Addresses are added ONLY after a VM exists, is registered and answers on :9100: an address without
 # a VM is `up == 0` while the host is up — a firing alert for a runner that was never built (codex
 # review of the 2026-09-23 plan). IPAM: docs/network-plan.md.
+#
+# Since 2026-12-30 (C1) every cloud runner is on the Lab VLAN 3 (192.168.3.0/24) at its old host number,
+# so these scrapes cross the gateway from Home to Lab on tcp/9100. An address changes here only after that
+# runner's move is checked.
 apiVersion: v1
 kind: Service
 metadata:
