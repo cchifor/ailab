@@ -136,9 +136,17 @@ it. Security matters here: the factory `/etc/config/snmpd.conf` ships **`rwcommu
 writable agent — so it was rewritten before the service was started:
 
 - `rwcommunity` removed entirely; a single random read-only community
-- source-restricted to `192.168.0.0/23` + `10.55.0.0/24` + `10.55.1.0/24`
+- source-restricted to `192.168.0.0/23` + `10.55.0.0/24` + `10.55.1.0/24`, plus `192.168.2.41/32`,
+  `192.168.2.42/32` and `192.168.2.43/32` (added 2026-12-30): the Talos control planes on Infra. The exporter runs
+  on a control plane, and Cilium masquerades its SNMP requests to that node's address.
 - community lives in the SOPS secret `qnap-snmp-auth` (monitoring ns); original config saved as
-  `/etc/config/snmpd.conf.bak.audit`
+  `/etc/config/snmpd.conf.bak.audit`, the config before the 2026-12-30 change as
+  `/etc/config/snmpd.conf.bak-c2-20261230`
+- the file also carries a bare `rocommunity6` line (no community, no source), left as found
+
+To add a source, copy an existing `rocommunity` line in the file and change only its source, so the community
+never leaves the NAS. Then restart only the agent: `/etc/init.d/snmp restart` (it starts `snmpd -c
+/etc/config/snmpd.conf` and does not regenerate that file), and check it listens: `netstat -anu | grep ':161 '`.
 
 **If you ever re-enable SNMP from the QNAP UI, re-check that `rwcommunity` did not come back.**
 
