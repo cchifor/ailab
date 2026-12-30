@@ -476,8 +476,8 @@ esac
         self.assertGreater(seen, 30)
 
     def test_the_image_check_in_a_container_is_started_by_hand(self):
-        """It holds a runner for up to an hour, downloads from ten hosts and boots a container with CAP_SYS_ADMIN and no
-        AppArmor profile. Its two triggers come back in a pull request of their own, after the operator's word (its header)."""
+        """The merge rule of main waits for every check that reports on a pull request. This one needs what other hosts serve on that
+        day, and boots a container with CAP_SYS_ADMIN and no AppArmor profile. So no request starts it by itself (its header)."""
         doc = yaml.safe_load((WORKFLOWS / "relay-agent-vm-image.yaml").read_text(encoding="utf-8"))
         self.assertEqual(doc.get("on", doc.get(True)), {"workflow_dispatch": None})
 

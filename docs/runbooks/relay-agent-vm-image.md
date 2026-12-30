@@ -1,7 +1,7 @@
 # Runbook: the Relay agent VM image role
 
-Status: **DRAFT, no image yet.** The role has run in a container on a workstation and once in the build VM,
-where the build stopped at its own check of the image. What was checked is under
+Status: **an image is built from it since 2026-12-29.** A later change of the role is in no VM until another image is built
+([How old an image gets](#how-old-an-image-gets)). What was checked is under
 [Checks](#checks); what was not is under [What is not proved](#what-is-not-proved).
 
 This is stages S17a, S17b and D13 of the VM-per-agent provider plan (relay repository,
@@ -448,23 +448,26 @@ and tried again without a release of the hosts.
 ### CI
 
 `.gitea/workflows/relay-agent-vm-image.yaml` runs the lint and the container converge. **It starts by hand only**
-(`workflow_dispatch`, on main): it holds a runner for up to an hour, downloads from ten hosts and starts a container with
-more rights than the other checks have. Before its first run the operator confirms:
+(`workflow_dispatch`): somebody starts it on the branch of a request that changes the role or what the role reads, before that
+request is merged. The paths are in the file. The first run that passed as a whole was on 2026-12-30 (run 218374, on `9d2e2f819`,
+with relay v0.30.0). It took 14 minutes.
 
-- the runners may reach the hosts the converge downloads from (the workflow's header lists them) and
-  `registry.chifor.me`;
-- a runner's Docker starts a container with `CAP_SYS_ADMIN` and without an AppArmor profile, for the boot;
-- the `ansible-lint` and `yamllint` versions, which this repository pins nowhere else;
-- the repository variable `RELAY_AGENT_VM_UBUNTU_IMAGE`, `ubuntu:24.04` by digest.
+**Why no request starts it by itself.** The merge rule of `main` waits for every check that reports on a pull request, so with
+a trigger this one would be required. It installs from Ubuntu's archive and the other hosts that the workflow's header lists, as they
+are on that day, so it can be red without a fault of the request, and then it would hold up a request that has none. It also
+starts a container with more rights than the other checks have. The role's offline tests run on every request, in
+`script-tests`. What only an install shows is the reason to start this one by hand.
 
-After a green run, a pull request of its own gives the workflow its two triggers, a pull request and a push to `main` that
-touch the role or what it reads. The paths are in the file.
+That run also answered what had to be confirmed before a first one: the runner reached those hosts and `registry.chifor.me`, its
+Docker started a container with `CAP_SYS_ADMIN` and without an AppArmor profile, and `ansible-lint` and `yamllint` in the versions
+of the file found nothing. **Open:** the repository variable `RELAY_AGENT_VM_UBUNTU_IMAGE`, `ubuntu:24.04` by digest. The run took
+the tag, so a later one can start from another image.
 
 ## Operator acts
 
 1. Owner: the rows of [Proposed values](#proposed-values-not-decisions), the uid and gid first.
-2. Operator: the CI points above, then the first run by hand, and with it green the pull request that adds the two
-   triggers. That run is the plan's success measure for S17a and S17b, and the first time the role runs in CI.
+2. Operator: the repository variable of [CI](#ci). The first run there, the plan's success measure for S17a and S17b, passed on
+   2026-12-30.
 3. Operator: a pull request that sets `relay_artifact` to the digest of the relay release the image is built for
    ([The relay release](#the-relay-release)). A release that names a version of Codex, Pi or Claude Code without a
    lock in the role needs that lock in the same pull request: `scripts/relay-agent-vm-npm-lock.sh`. CI prints everything else
@@ -483,21 +486,16 @@ No act here touches Proxmox, OpenBao, Gitea's settings or the cluster.
 
 ## What is not proved
 
-- **The role on a machine.** It ran on 2026-12-26 in an unprivileged Ubuntu 24.04 container on a
-  workstation, with Ubuntu's ansible-core 2.16.3: the converge check above, then the boot of its result
-  under systemd 255, all cases passed. A container has no kernel of its own, so what needs one was skipped or
-  only read as a file. **Later than that run** are the marks of the npm and Rust installs, the start of `fd` in the
-  role's checks, and the cases of both in the converge check. ansible-core 2.16.3 has run those tasks with stand-ins for
-  npm, rustup's installer and `fd`; the converge check has not run since.
-- **The role with a real relay release.** That run had the release the test makes up. An earlier one, before the image
-  took a whole release by one digest, had the guest units and programs of relay commit `3c7e1e0ef` with the
-  `/run/relay/router` rule added; the connector, the holder and the proxy bundle in it were stand-ins. Only that one tried
-  the chain from an enrolment to `relay-turn-driver.service`.
-- **`ansible-lint` in CI.** `yamllint` 1.38.0, the syntax check and `ansible-lint` 26.9.0 (with
-  ansible-core 2.20.0, `--offline`) were run on a workstation with the workflow's own command lines
-  on 2026-12-25 and ended clean. That run is not the CI run: the workflow has never run on a runner.
-  `meta/main.yml` got an `author` and a `license` because the linter's schema requires them; both are
-  placeholders.
+- **The role on Proxmox, as it is now.** Two runs of 2026-12-30 show it elsewhere, both with the real relay release v0.30.0:
+  - in a container, the whole converge check and the boot of its result (run 218374, Ubuntu's ansible-core 2.16.3). The second and
+    the third apply changed nothing, and the chain from an enrolment to `relay-turn-driver.service` ran with the release's own
+    units. A container has no kernel of its own, so what needs one was skipped or only read as a file;
+  - on the pinned cloud image with its own kernel, the whole [build in a virtual machine](#the-build-in-a-virtual-machine) (run
+    218356, on `c48039e4e`, which has the same role): 171 checks of the image and 41 of its tools, none failed. Its
+    clone had an address from DHCP, zram of half of its memory, `docker.service` and no failed unit.
+
+  Where S22 is named below, it is still the first look at these in a VM that Proxmox made, with 8 GiB of memory.
+- **`author` and `license` in `meta/main.yml`** are placeholders. The linter's schema requires them.
 - **Idempotence on a real build machine.** In the container a second apply changed nothing. The first such
   run found one task that did: purging the SSH server removes empty directories below
   `/etc/systemd/system`, and the role made one again each time. It is now made only when it holds a file.
@@ -540,27 +538,21 @@ No act here touches Proxmox, OpenBao, Gitea's settings or the cluster.
 - **The first build in a VM.** It ran on 2026-12-29 and stopped at its own check of the image, on what the build machine's first
   boot makes for its user ([What the image must not hold](#what-the-image-must-not-hold)); no container check had such a boot.
   Everything before that check was green on the cloud image and its kernel, the purge of cloud-init and the modules
-  included. The two off switches for a cloud-init that comes back were not tried with a cloud-init.
+  included. The second build, on the same day, became the template. The two off switches for a cloud-init that comes back were not
+  tried with a cloud-init.
 - **`systemctl enable` without a running systemd** in a chroot build. In the container check the links it made
   were there after the boot.
 - **The AppArmor profiles loaded, and bubblewrap and a user namespace as `relay`.** Skipped in the container check
-  (`relay_agent_vm_kernel_checks: false`); they run only in a real build.
+  (`relay_agent_vm_kernel_checks: false`). They run in a real build and in the one in a virtual machine, and the role stops when one
+  fails. A green run's log does not name them: it has the role's output only when the build fails.
 - **Ubuntu's packages and those of the three added repositories** are what the archives have on the build day, signed.
   They are the part of the image that differs between two builds of one commit
   ([What is fixed, and how it moves](#what-is-fixed-and-how-it-moves)). `dpkg -l` in the image says which.
 - **A session of the npm tools.** The converge check of 2026-12-26 installed `claude`, `codex` and `pi` from their locks
   with Node 22, and each printed its version. The tree of the first two is file for file what `npm install -g` of the same
   versions makes, but for the role's mark, and the registry's own signatures of the packages verified. No session was started.
-- **The pin workflow with a release.** Its first run with one is the pull request that pins v0.30.0. That a runner reaches
-  `registry.chifor.me`, that it may read `relay/vm-guest` there without a credential, and that its Docker can pull the
-  pinned cosign image were not checked before it. If any of them is not so, the job fails and nothing can be
-  pinned. An earlier form of the script read from the registry's own version (v2.1.24) on a workstation, with the access
-  rules `ansible/roles/registry_zot` renders and without a credential; the present form read v0.30.0 from the estate's registry
-  on 2026-12-27, on a workstation and without a credential, and did not verify the signature there.
-- **The release's disk.** That the Proxmox host reaches the registry, that it accepts the tar as a raw image, and
-  that the guest sees the disk as `scsi-0QEMU_QEMU_HARDDISK_drive-scsi3` were not tried.
-- **An image with a pinned relay release.** v0.30.0 is the first release with a guest artifact, and the first one pinned. The
-  pin tool compared it with the role, and it fits. No image has been built from it.
+- **An image with another relay release.** v0.30.0 is the first release with a guest artifact, and the only one an image was
+  built from.
 - **A guest boot.** The boot test has no kernel, workspace disk, network or hub, and its redemption, connector,
   holder and turn driver are stand-ins; the units, their order and their sandboxes are the image's. S22 is the
   first boot of a VM.
