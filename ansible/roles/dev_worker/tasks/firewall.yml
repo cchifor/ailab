@@ -33,6 +33,16 @@
   loop_control:
     label: "{{ item.1.port }} from {{ item.0 }} ({{ item.1.comment }})"
 
+# The operator VM on Infra (dev_worker_operator_cidrs, /32s) on SSH only.
+- name: Allow the operator VM inbound on SSH
+  community.general.ufw:
+    rule: allow
+    from_ip: "{{ item }}"
+    to_port: "22"
+    proto: tcp
+    comment: SSH from the operator VM
+  loop: "{{ dev_worker_operator_cidrs }}"
+
 - name: Default deny incoming
   community.general.ufw:
     direction: incoming

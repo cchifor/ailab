@@ -419,6 +419,9 @@ dev_worker_web_lan_cookie_secret: ""
 # node_exporter (Prometheus). Nothing in the cluster opens SSH or the HTTP redirect. scripts/tests/test_guest_firewall_sources.py.
 dev_worker_lan_cidr: "192.168.0.0/24"
 dev_worker_cluster_cidrs: ["192.168.2.0/24"]
+# The operator VM on Infra (dev-operator 192.168.2.13, C2): SSH only, the same reach it has from Home (the Ansible
+# converges and the operator's own sessions). /32s only; the rest of Infra never reaches SSH.
+dev_worker_operator_cidrs: ["192.168.2.13/32"]
 
 # ---- restic (QNAP backend; off by default — see docs/runbooks/dev-workers.md) ----
 dev_worker_restic_backend: rest # rest | nfs | none
