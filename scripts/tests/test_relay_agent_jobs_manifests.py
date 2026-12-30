@@ -426,6 +426,17 @@ class Pods(unittest.TestCase):
                 self.assertRegex(re.sub(r"\n#?\s*", " ", text), rf"`ended_by: {word}` stands there while the run is on, .*"
                                                                 r"it is a verdict only once the Job has ended\.")
 
+    def test_the_runbook_says_how_a_run_without_its_rights_or_beside_the_test_vm_ends(self):
+        """Such a run ends in the wait, before `read`. Its two words stand where the rights are, and where the stops are."""
+        page = (ROOT / "docs/runbooks/relay-agent-jobs.md").read_text(encoding="utf-8")
+        for title, words in (("### The rights on the template", {job.TEMPLATE_NOT_GRANTED, job.OTHER_VM_SEEN}),
+                             ("### Before a run of the gate", {job.OTHER_VM_SEEN})):
+            with self.subTest(title):
+                (section,) = re.findall(rf"^{re.escape(title)}$\n(.*?)(?=^#)", page, re.M | re.S)
+                text = " ".join(section.split())
+                self.assertEqual({word for word in words if f"`{word}`" in text}, words)
+                self.assertNotRegex(text, r"ends at `read`|fails at `read`|has `read` before it would see|the gate refuses at `read` when a VM")
+
     def test_the_gate_waits_for_a_cooler_host_for_longer_than_one_warm_moment_counts(self):
         """The APU is judged by its mean of five minutes: a wait below that fails a run for a peak that is over."""
         self.assertGreaterEqual(JOBS["gate"]["wait_start_seconds"], job.host_heat.WINDOW_SECONDS + 60)

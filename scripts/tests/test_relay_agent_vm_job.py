@@ -3443,6 +3443,40 @@ class GateNetwork(GateCase):
         code, events = self.gate("read-fails", run_id="r1-never")
         self.assertEqual((code, events[-1]["event"], self.cli_calls()[-1:]), (1, "gate_done", ["gate read"]), "`read` says what is wrong")
 
+    def test_a_proxmox_that_stays_away_after_the_wait_ends_the_run_with_a_code_and_without_a_step(self):
+        """As the runbook says it, in the row of the wait."""
+        handle, away = self.fake.handle, []
+        for status, said in ((0, "transport"), (500, "api_status")):
+            with self.subTest(status=status):
+                def gone(method, path, *rest, status=status):
+                    if path == "/access/permissions":
+                        away.append(path)
+                    return (status, None) if away else handle(method, path, *rest)
+
+                away.clear()
+                self.fake.handle = gone
+                code, events = self.gate(run_id=f"r1-{status}")
+                self.assertEqual([event["reason"] for event in events if event["event"] == "gate_waiting"], ["proxmox_does_not_answer"])
+                kept = self.data(R1_MAP)
+                self.assertEqual((code, events[-1]["code"], kept["passed"], kept["ended_by"]), (1, said, "false", said), self.stdout)
+                self.assertEqual((self.steps(), self.cli_calls()), ({}, []))
+
+    def test_with_the_drill_on_or_the_host_not_read_at_the_last_look_proxmox_is_first_asked_by_read(self):
+        """As the runbook says it, in the row of the wait. What the rights or the test VM do to `read`, the stand-in of the CLI does here."""
+        for number, (reason, drill, silent, fault, steps, ended_by) in enumerate((
+                ("drill_still_armed", TEST_VMID, False, "read-fails", {"read": False}, None),
+                ("outer_not_read", 0, True, "read-fails", {"read": False}, None),
+                ("drill_still_armed", TEST_VMID, False, "", {"read": True, "outer": False}, None),
+                ("outer_not_read", 0, True, "", {"read": True}, "host_guards_refused"))):
+            with self.subTest(reason, fault=fault):
+                (self.state / "cli-calls").unlink(missing_ok=True)
+                self.outer.values["drill_vmid"], self.outer.silent, self.fake.granted, self.fake.shown = drill, silent, {}, [TEST_VMID]
+                code, events = self.gate(fault, run_id=f"r1-{number}")
+                self.assertEqual([event["reason"] for event in events if event["event"] == "gate_waiting"], [reason])
+                self.assertFalse({"/access/permissions", "/cluster/resources"} & {path for _, path in self.fake.calls})
+                self.assertEqual((code, {name: step["ok"] for name, step in self.steps().items() if name != "nothing_left"}), (1, steps))
+                self.assertEqual((self.data(R1_MAP).get("ended_by"), self.cli_calls()), (ended_by, ["gate read"]), self.stdout)
+
     def test_nothing_but_r0s_own_verdict_for_this_run_image_table_and_probe_lets_the_gate_begin(self):
         good = self.outer.r0[0][0]
         for name, r0 in {

@@ -122,22 +122,28 @@ esac
 
 # ---- the probes: "label|METHOD|path|form data" ----
 # The form data are pairs name=value, joined by "&". A value stands here as Proxmox shall read it, never encoded: `status`
-# encodes it. A query in a path is sent as it stands. `add` ends the script, also with --list, on a row that would not arrive as
-# it is written: a pair without "=", a "|" or a line break anywhere, a query with a value that needs encoding. What it cannot
+# encodes it. A path and the query in it are sent as they stand. `add` ends the script, also with --list, on a row that would
+# arrive differently from how it is written: a pair without "=", a "|" or a line break anywhere, a "#", a brace, a bracket, white
+# space or a character outside ASCII in a path, and in a query everything but the characters that QUERY names. What it cannot
 # see is an "&" inside a value when the rest of that value reads as another pair.
 FORM='^[^=&;%+]+=[^&]*(&[^=&;%+]+=[^&]*)*$'
-QUERY='^[^=&;%+]+=[^=&;%+]*(&[^=&;%+]+=[^=&;%+]*)*$'
+QUERY='^[A-Za-z0-9_-]+=[A-Za-z0-9._~/:,-]*(&[A-Za-z0-9_-]+=[A-Za-z0-9._~/:,-]*)*$'
 PROBES=()
 add() {
-  local wrong=""
+  local wrong="" LC_ALL=C # a range of characters is then one of ASCII, in every environment
   case "$1$2$3${4:-}" in
     *'|'* | *$'\n'*) wrong='holds a "|" or a line break' ;;
   esac
   if [ -n "${4:-}" ] && ! [[ "$4" =~ $FORM ]]; then
     wrong='has a form that is not name=value, joined by "&"'
   fi
+  case "$3" in
+    *[!!-~]* | *'#'* | *'{'* | *'}'* | *'['* | *']'*)
+      wrong='has a path that holds a "#", a brace, a bracket, white space or a character outside ASCII'
+      ;;
+  esac
   if [[ "$3" == *'?'* ]] && ! [[ "${3#*\?}" =~ $QUERY ]]; then
-    wrong='has a query that is not name=value, joined by "&", or a value in it with "=", ";", "%" or "+"'
+    wrong='has a query that is not name=value, joined by "&", of letters, digits, "_" and "-", in a value also ".", "~", "/", ":" and ","'
   fi
   if [ -n "$wrong" ]; then
     echo "pve-403-proof: the probe \"$1\" $wrong" >&2

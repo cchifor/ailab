@@ -2653,9 +2653,11 @@ class Gate:
 
     def wait_to_begin(self):
         """The pull request of a run may be merged before the last of what it needs is there: R0's verdict in Prometheus, the end of
-        the drill on the host, the token's rights on the template, the removal of the test VM. Nothing is started meanwhile. Without
-        R0's verdict or the rights, or beside the test VM, no run can pass, so it ends here and its record says which. What is wrong
-        with the host after the wait, `verbs` says, and what Proxmox did not answer, `read`."""
+        the drill on the host, the token's rights on the template, the removal of the test VM. Nothing is started meanwhile. When the
+        last look finds no verdict of R0, a right that is missing or the test VM, no run can pass, so it ends here and its record says
+        which. That look asks Proxmox only when R0 is over. With the drill still on, or the host not read, the run goes on: `read` fails
+        without the rights or beside the test VM, and else `verbs` judges the host. When Proxmox did not answer, it goes on too: `read`
+        judges, and while Proxmox is still away `host` ends the run before that step, with the failure's code in the record."""
         seconds, = numbers(self.section, "gate", "r0_wait_seconds")
         clock, said = Clock(seconds, self.poll), None
         while True:

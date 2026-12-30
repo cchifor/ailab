@@ -171,10 +171,10 @@ class Proof(unittest.TestCase):
         (self.work / "token").write_text("sample@pve!sample=" + "0f" * 16 + "\n")
         (self.work / "ca.crt").write_text("no certificate")
 
-    packages, script = "installed", SCRIPT
+    packages, script, locale = "installed", SCRIPT, {}
 
     def start(self, *arguments, **changes):
-        env = {**ENV, "PATH": str(self.work / "bin") + os.pathsep + os.environ["PATH"],
+        env = {**ENV, **self.locale, "PATH": str(self.work / "bin") + os.pathsep + os.environ["PATH"],
                "RIGHTS": json.dumps({**rights_of("provider-test"), **changes}), "PACKAGES": self.packages,
                "PVE_CA_FILE": str(self.work / "ca.crt"), "PVE_TOKEN_FILE": str(self.work / "token"),
                "CURL_LOG": str(self.work / "calls")}
@@ -234,16 +234,30 @@ class Proof(unittest.TestCase):
                 ('"sample" POST "/version" "one=1|2"', 'a "|"'), ('"one|two" POST "/version" "one=1"', 'a "|"'),
                 ('"sample" GET "/ver|sion"', 'a "|"'), ('"sample" POST "/version" $\'one=1\\ntwo=2\'', "a line break"),
                 *((f'"sample" GET "/version?{query}"', "a query that is not") for query in (
-                    "one=1=2", "one=1;two=2", "one=%31", "one=1+2", "one=1&two", "one", ""))):
-            for arguments in ((), ("--list",)):
-                with self.subTest(row, arguments=arguments):
-                    self.changed_script(first, "\nadd " + row + first)
-                    done = self.start(*arguments)
-                    self.assertEqual((done.returncode, done.stdout), (2, ""), done.stderr)
-                    self.assertIn(said, done.stderr)
+                    "one=1=2", "one=1;two=2", "one=%31", "one=1+2", "one=1&two", "one", "",
+                    "one=1#x", "one=1#", "one=a b", "one={a}", "one={a,b}", "one=[1]", "one=1]", "one=\u00e9", "one=\u20ac", "one=a@b",
+                    "one='a'", "one=1&two={a}", "one=1&two#=2", "a b=1", "o{n}e=1", "one[]=1", "\u00f6ne=1")),
+                ("\"sample\" GET $'/version?one=1\\t'", "a query that is not"),
+                *((f'"sample" GET "{path}"', "a path that") for path in (
+                    "/version#x", "/version#", "/ver sion", " /version", "/version ", "/{version}", "/version/{1,2}", "/version{",
+                    "/version}", "/version[1]", "/version[", "/version]", "/versi\u00f6n", "/version\u00a0",
+                    "/version#x?one=1", "/{version}?one=1", "/[1]?one=1", "/ver sion?one=1", "/versi\u00f6n?one=1")),
+                *((f"\"sample\" GET $'/version{end}'", "a path that") for end in ("\\t", "\\r", "\\t?one=1")),
+                *((f'"sample" POST "{path}" "one=1"', "a path that") for path in ("/version#x", "/ver sion", "/{version}", "/versi\u00f6n"))):
+            # A letter of the check is one of a to z in every locale: the image of the Jobs may have another than this environment.
+            for self.locale in ({}, {"LC_ALL": "C.UTF-8"}):
+                for arguments in ((), ("--list",)):
+                    with self.subTest(row, arguments=arguments, locale=self.locale):
+                        self.changed_script(first, "\nadd " + row + first)
+                        done = self.start(*arguments)
+                        self.assertEqual((done.returncode, done.stdout), (2, ""), done.stderr)
+                        self.assertIn(said, done.stderr)
         self.assertFalse((self.work / "calls").exists(), "something was sent")
-        self.changed_script(first, '\nadd "sample" POST "/version" "one=a=b;c&two="' + first)
-        self.assertIn("[one=a=b;c&two=]", self.start("--list").stdout, "a form may hold what is encoded")
+        for row, shown in (('POST "/version" "one=a=b;c&two="', "/version  [one=a=b;c&two=]"),
+                           ('POST "/version" "one=#{a} [1]"', "/version  [one=#{a} [1]]"),
+                           ('GET "/version?a_b-1=aZ09._~/:,-&two="', "/version?a_b-1=aZ09._~/:,-&two=")):
+            self.changed_script(first, '\nadd "sample" ' + row + first)
+            self.assertIn(shown + "\n", self.start("--list").stdout, "a form may hold what is encoded, and a query what is not")
 
     def test_the_stand_in_says_what_it_has_no_answer_to(self):
         """The proof itself only shows an empty answer. curl sends a pair without "=" as a value without a name."""
