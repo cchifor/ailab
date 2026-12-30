@@ -29,9 +29,8 @@ NETWORK, JOBS = json.loads(CONFIG["probe-network.json"]), json.loads(CONFIG["job
 TABLE = (ROOT / rows.TABLE).read_text(encoding="utf-8").replace("\r\n", "\n")
 VNET = yaml.safe_load((ROOT / "kubernetes/infra/relay-agent-sdn/vnets.yaml").read_text(encoding="utf-8"))["hosts"]["ai-node3"]
 HOST, GATEWAY = "192.168.0.4", VNET["gateway"]
-# The network on the host's own interface. The router's is wider (docs/network-plan.md).
-LAN = yaml.safe_load((ROOT / "inventory/hosts.yml").read_text(encoding="utf-8"))["all"]["vars"]["lan_cidr"]
-OWN = rows.own_addresses(HOST, LAN, VNET)
+LAN = "192.168.0.0/24"  # the network on the host's own interface. The router's is wider (docs/network-plan.md).
+OWN = rows.own_addresses(HOST, VNET)
 # What the system of a host with these two addresses takes for its own, reckoned here and not by the generator.
 LOCAL = {HOST, GATEWAY, *(str(ipaddress.ip_network(net)[-1]) for net in (LAN, VNET["cidr"]))}
 
@@ -63,7 +62,9 @@ class Counters(unittest.TestCase):
         """Its own lists too, whatever the settings say (relay: scripts/fleet-parity-probe.mjs)."""
         denied, openbao = self.scans
         self.assertEqual(denied, list(dict.fromkeys(denied)), "a row tries a target once")
-        self.assertEqual(openbao, [f"192.168.0.{node}:30820" for node in (41, 42, 43, 47, 48, 49, 52)])
+        self.assertEqual(openbao, [f"192.168.0.{node}:30820" for node in (41, 42, 43, 47, 48, 49, 52)]
+                         + [f"192.168.2.{node}:30820" for node in (41, 42, 43)])
+        self.assertLessEqual({f"192.168.2.{node}:30820" for node in (47, 48, 49)}, set(denied), "where the probe's own list does not look")
         self.assertLessEqual({"10.55.0.254:443", "169.254.169.254:80", "10.96.0.10:53", "100.64.0.1:443", "1.1.1.1:25"}, set(denied))
         self.assertEqual(set(denied) & set(openbao), set(NETWORK["network"]["openbao"]), "tried by two rows, and counted twice")
 
@@ -124,17 +125,34 @@ class Counters(unittest.TestCase):
         taken = "input_from_agent goto drop_logged"
         self.assertEqual(rows.dropped_by(tried[0], self.chains, OWN), (taken,))
         packets = {rule: row["packets"] for row in JOBS["outer"]["counted"] for rule in row["rules"]}
-        self.assertEqual((packets[taken], packets["forward_from_agent ip daddr @hard_deny goto drop_logged"]), (10, 574))
+        self.assertEqual((packets[taken], packets["forward_from_agent ip daddr @hard_deny goto drop_logged"]), (10, 610))
 
-    def test_the_lan_of_the_inventory_is_the_one_on_the_hosts_interface(self):
+    def test_the_move_of_the_agents_own_host_moves_its_addresses_from_one_chain_to_the_other(self):
+        """The targets are the same. `input` counts those on the host's own addresses, `forward` those on the ones that it had."""
+        def packets(own):
+            return {tuple(row["rules"]): row["packets"] for row in rows.expected(self.scans, NETWORK["dns"]["others"], self.chains, own)}
+
+        tried = [target.rpartition(":")[0] for scan in self.scans for target in scan]
+        old, new = (sum(tried.count(f"{network}.{number}") for number in (4, 255)) for network in ("192.168.0", "192.168.2"))
+        self.assertTrue(old and new)
+        before, after = packets(OWN), packets(rows.own_addresses("192.168.2.4", VNET))
+        self.assertEqual(before, {tuple(row["rules"]): row["packets"] for row in JOBS["outer"]["counted"]})
+        taken = ("input_from_agent goto drop_logged",)
+        private = next(rules for rules in before if "forward_from_agent ip daddr @hard_deny goto drop_logged" in rules)
+        self.assertEqual(after, before | {taken: before[taken] - old + new, private: before[private] + old - new})
+        self.assertNotEqual(after, before, "so the generator writes `counted` anew with that move, and with no other host's")
+
+    def test_the_addresses_that_a_host_takes_for_its_own(self):
+        """Before its move and after it: the /24 that its own address is in, and the VNet's."""
+        vnet = str(ipaddress.ip_network(VNET["cidr"])[-1])
+        self.assertEqual(OWN, ("192.168.0.4", GATEWAY, "192.168.0.255", vnet))
+        self.assertEqual(rows.own_addresses("192.168.2.4", VNET), ("192.168.2.4", GATEWAY, "192.168.2.255", vnet))
+
+    def test_the_network_on_the_hosts_interface_is_the_one_that_the_host_reported(self):
         """The bootstrap read the networks of the cluster's links from the hosts' own interfaces."""
         reported = yaml.safe_load((ROOT / "kubernetes/infra/relay-agent-identity/host-facts.yaml").read_text(encoding="utf-8"))
         holds = {net for net in reported["corosync_link_networks"] if ipaddress.ip_address(HOST) in ipaddress.ip_network(net)}
         self.assertLessEqual(holds, {LAN})  # none: not reported yet, or a cluster with links of their own
-
-    def test_a_lan_without_the_host_is_refused(self):
-        with self.assertRaisesRegex(rows.Problem, "192.168.0.4 is not in its LAN 192.168.1.0/24"):
-            rows.own_addresses(HOST, "192.168.1.0/24", VNET)
 
     def test_every_target_is_counted_or_never_leaves_the_vm(self):
         """The one IPv6 target: the VM has no IPv6 address, and the bridge table lets none of it pass."""
@@ -181,7 +199,9 @@ class Settings(unittest.TestCase):
         self.assertEqual(set(edge["otherNames"]),
                          set(lan["hosts"]) - three - {"edge-canary.chifor.me"} | {"edge-smoke.c1.sandbox.chifor.me"})
         self.assertEqual(len(edge["otherNames"]), len(set(edge["otherNames"])))
-        self.assertEqual(edge["vip"], lan["vip"])
+        # The pinned one, which the hosts' table lets through. The LAN's DNS may have the edge's address in the other network already.
+        self.assertIn(f"ip daddr {edge['vip']} tcp dport 443 ", TABLE)
+        self.assertIn(edge["vip"], rows.places(lan["vip"]))
 
     def test_the_names_are_those_the_edge_refuses_to_an_agent_vm(self):
         """By its own table: a private or public name of the LAN's without the agent tier."""
@@ -195,11 +215,28 @@ class Settings(unittest.TestCase):
     def test_what_really_listens_is_among_the_denied(self):
         live = NETWORK["network"]["denyLive"]
         self.assertEqual(live[:2], ["192.168.0.51:80", "192.168.0.36:443"])
-        self.assertLessEqual({f"192.168.0.{host}:8006" for host in (2, 3, 4)} | {"192.168.0.40:6443"}, set(live))
-        self.assertEqual(NETWORK["network"]["openbao"], [f"192.168.0.{host}:30820" for host in (41, 42, 43)])
-        self.assertLessEqual(set(NETWORK["network"]["openbao"]), set(live), "or relay's row for it is not run")
+        both = ("192.168.0", "192.168.2")  # a host and a node of the cluster moves from one to the other, with its last number
+        self.assertEqual(NETWORK["network"]["openbao"], [f"{network}.{host}:30820" for host in (41, 42, 43) for network in both])
+        self.assertEqual(live[2:], [*(f"{network}.{host}:8006" for host in (2, 3, 4) for network in both),
+                                    *(f"{network}.40:6443" for network in both), *NETWORK["network"]["openbao"]])
         for target in live:
             self.assertTrue(ipaddress.ip_address(target.rpartition(":")[0]).is_private, target)
+
+    def test_a_move_of_a_host_or_a_node_of_the_cluster_changes_no_row(self):
+        """The sources get the new address of each, one after the other. The rows have both from the start."""
+        def settings(moved, vip="192.168.0.40"):
+            """With the first `moved` hosts and their control planes at the new address."""
+            at = ["192.168.2" if number < moved else "192.168.0" for number in range(3)]
+            nodes = {f"ai-node{number + 1}": f"{at[number]}.{number + 2}" for number in range(3)}
+            with mock.patch.object(rows, "cluster", lambda root: (vip, [f"{at[number]}.{number + 41}" for number in range(3)])):
+                found = rows.probe_settings(ROOT, VNET, nodes, "192.168.0.36")
+            return {key: found[key] for key in ("denyLive", "openbao")}
+
+        committed = {key: NETWORK["network"][key] for key in ("denyLive", "openbao")}
+        for moved in range(4):
+            self.assertEqual(settings(moved), committed, moved)
+        self.assertEqual(settings(3, vip="192.168.2.40"), committed)
+        self.assertEqual(rows.places("192.0.2.9"), ["192.0.2.9"], "an address of neither network stands alone")
 
     def test_the_gateway_is_asked_and_the_two_others_must_be_silent(self):
         self.assertEqual(NETWORK["dns"], {"gateway": GATEWAY, "others": ["1.1.1.1", "8.8.8.8"]})

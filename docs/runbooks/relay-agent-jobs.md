@@ -367,6 +367,17 @@ as failed:
 The names and the addresses of the last five rows are generated from the edge's files, the inventory and the cluster's
 (`scripts/relay_agent_network_rows.py`), so a new name at the edge is asked for without anybody's thinking of it.
 
+**A host and a node of the cluster stand in the list with two addresses while they move**, one after the other, from
+`192.168.0.0/24` to `192.168.2.0/24` with their last number (`places` in that module): the list is the same before and after each
+move. On the address where nobody lives, a row shows only that the host's table dropped the attempt, because the table has to
+have counted it. That something would have answered shows the other address.
+`counted` stays too, but for the host of the agent VMs: a packet to one of its own addresses is counted by the chain `input`, and
+one to its other address by `forward`. These numbers follow the address that the packet table has for this host
+(`relay_agent_lan_address` in `inventory/hosts.yml`), so they change with the host release that moves it there, and not with `ansible_host`.
+**Nothing takes the old addresses out by itself.** When the last one has moved, a pull request of its own does: from `deny` in
+`probe-config.yaml`; from `places` in `scripts/edge/agent_pins.py`, which `denyLive` and `openbao` are generated with; from the
+endpoints in `kubernetes/infra/relay-agent-firewall/variables.tf`; and from `scripts/relay_agent_host_run.known_hosts`.
+
 **A row alone proves nothing about the table.** So the Job reads the counters of the host's table through Prometheus
 before and after (`outer` in `jobs.json`; [the watch](relay-agent-outer-filter.md#the-watch)). `counted` names the rules
 and how many packets each group must have dropped, `quiet` the rules that must have counted nothing.
@@ -376,7 +387,7 @@ and how many packets each group must have dropped, `quiet` the rules that must h
 in a request of their own, in which an attempt gives up after half a second (`ONE_PACKET_MS`). An unanswered
 connection sends its first packet again only after one second, so an attempt is one packet, and a sum that is right means that
 each attempt was dropped here. `2 of 3` in `short`: one never reached the table. `4 of 3`: one sent twice, or something else
-in the VM asked for a denied address, and then the sum shows nothing. The numbers count attempts: the three OpenBao NodePorts
+in the VM asked for a denied address, and then the sum shows nothing. The numbers count attempts: the OpenBao NodePorts
 that both rows try stand in them twice, and so do the NodePorts that the probe tries by itself
 (`PROBE_NODEPORTS` in `scripts/relay_agent_network_rows.py`). The other rows wait as long as the probe does by itself, because
 they need an answer.
@@ -396,12 +407,17 @@ fails the run. The log names each row that did not pass (`probe_row_did_not_pass
 `TheRealProbe` in `scripts/tests/test_relay_agent_vm_job.py` asks the program for that, with a copy of the relay repository.
 
 **What was measured before the first run, and what a difference would mean first.** On 2026-12-26 relay's own program, asked by
-this driver with this list, but for the five targets in `192.168.3.0/24`, which are newer, ran behind the committed table in network
-namespaces, and the table counted exactly `counted` in every round: with an empty neighbour table, with a filled one and with one that
-is full of failed entries, and with `bridge-nf-call-iptables` off and on. The LAN there was a `/23` on the host too. On the host it is a
-`/24`, so `192.168.0.255` is counted by another rule than it was in that measurement (`own_addresses` in
-`scripts/relay_agent_network_rows.py`). In two more things a host is different. When every row passed and
-`short` names something all the same, look at them first:
+this driver with the list of that day, ran behind the committed table in network namespaces, and the table counted exactly the
+`counted` of that list in every round: with an empty neighbour table, with a filled one and with one that is full of failed entries,
+and with `bridge-nf-call-iptables` off and on. The numbers of today are reckoned from the same rules and were not measured there.
+They differ in the group of `@hard_deny`, which had 570 packets then and has 610 now:
+
+- five targets in `192.168.3.0/24` came later, one attempt each;
+- so did the second address of each host and node that moves, 33 targets in `192.168.2.0/24` with 36 attempts;
+- `192.168.0.255` is counted by `input_from_agent` instead. The LAN there was a `/23` on the host too, and on the host it is a `/24`
+  (`own_addresses` in `scripts/relay_agent_network_rows.py`).
+
+In two more things a host is different. When every row passed and `short` names something all the same, look at them first:
 
 | Different on the host | What it looks like | What it means |
 | --- | --- | --- |

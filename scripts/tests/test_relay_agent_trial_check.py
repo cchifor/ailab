@@ -6,11 +6,14 @@ import copy
 import io
 import json
 import pathlib
+import re
 import signal
 import sys
 import tempfile
 import unittest
 from unittest import mock
+
+import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -218,6 +221,14 @@ class Reading(unittest.TestCase):
             return [{"metric": {}, "values": [[1, "4"]]}]
         got = trial.sources(0, 9, 'local "x"', get)
         self.assertEqual(got, {"unread": {"log": "OSError"}, "log": None, "vms": [[VM, [1.0]]], "requests": [[[1.0, 4.0]]]})
+
+    def test_the_two_sources_are_where_the_cluster_has_them(self):
+        """The control planes move to another network, one after the other: the address is the one in the cluster's own file."""
+        node = re.search(r'\n    cp1 = \{[^}]*? ip = "([\d.]+)"', (ROOT / "kubernetes/infra/variables.tf").read_text(encoding="utf-8"))[1]
+        for base, name in ((trial.PROMETHEUS, "prometheus"), (trial.LOKI, "loki")):
+            text = (ROOT / f"kubernetes/apps/infrastructure/monitoring/{name}-lan.yaml").read_text(encoding="utf-8")
+            (port,) = [port["nodePort"] for doc in yaml.safe_load_all(text) if doc["kind"] == "Service" for port in doc["spec"]["ports"]]
+            self.assertEqual(f"http://{node}:{port}", base)
 
     def test_the_band_of_the_agents_ends_where_the_holders_of_their_disks_begin(self):
         band = trial.agent_band()

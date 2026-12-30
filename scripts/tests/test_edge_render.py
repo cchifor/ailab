@@ -2413,7 +2413,8 @@ class AgentTier(unittest.TestCase):
     def test_agent_sources_are_the_proxmox_hosts(self):
         inventory = yaml.safe_load((ROOT / "inventory/hosts.yml").read_text(encoding="utf-8"))
         nodes = inventory["all"]["children"]["pve_nodes"]["hosts"]
-        self.assertEqual(sorted(h["ansible_host"] for h in nodes.values()), list(AGENT_IPS))
+        # What the hosts' table gives an agent's packet, not `ansible_host` (scripts/relay_agent_outer_filter.py, LAN_ADDRESS).
+        self.assertEqual(sorted(h["relay_agent_lan_address"] for h in nodes.values()), list(AGENT_IPS))
 
     def test_admitted_on_the_three_hosts(self):
         reg = with_agent_tier("whole")

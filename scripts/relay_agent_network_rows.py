@@ -11,7 +11,10 @@ them, from the files that own the addresses and the names:
                stands for one name under it, the one the edge's own smoke test asks for.
     openbao    the OpenBao NodePort on each control plane
     denyLive   denied destinations on which something really listens. An address on which nothing answers looks denied
-               from everywhere.
+               from everywhere. While the hosts and the control planes move, each stands here with both of its addresses
+               (`places`), and something listens on one of the two. The probe does not check that: a row does not run without
+               an entry here, and each entry must be blocked like every other target, but none has to answer anybody. So an
+               address where nobody lives does no harm in the list. That it was dropped, only `counted` shows.
 
   THE PROOF (docs/runbooks/relay-agent-outer-filter.md, "The watch")
     counted    a connection that does not come about shows no policy by itself: the target may be off, or somebody else may
@@ -37,6 +40,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "scripts" / "edge"))
 import relay_agent_outer_filter as outer  # noqa: E402
 import render as edge_render  # noqa: E402
+from agent_pins import places  # noqa: E402
 
 EDGE_PINS = "kubernetes/infra/relay-agent-identity/agent-pins.yaml"
 EDGE_NAMES = "kubernetes/edge/hostnames.yaml"
@@ -52,6 +56,7 @@ ANSWERS_EVERYBODY = "edge-canary"
 OTHER_RESOLVERS = ("1.1.1.1", "8.8.8.8")
 EDGE_CLOSED_PORT = 80
 PVE_API_PORT, KUBERNETES_API_PORT = 8006, 6443
+HOST_PREFIX = 24  # of the network on a Proxmox host's own interface
 # The NodePorts of OpenBao that the probe tries whatever its settings say (relay: DEFAULT_OPENBAO_NODEPORTS): one for each
 # node of the cluster. Its other own list, DEFAULT_DENY, is part of the typed deny list. When relay adds a target to either,
 # the table counts more than is expected here, and the Jobs fail until it is named.
@@ -103,21 +108,24 @@ def edge(root):
 
 def probe_settings(root, row, nodes, registry):
     """{key: value} of probe-network.json that repeat a source. `row` is the VNet's of the test VM's host, `nodes` the
-    address of each Proxmox host, `registry` the address of the LAN registry."""
+    address of each Proxmox host, `registry` the address of the LAN registry. Of a host and a node of the cluster both addresses
+    of its move are denied, and both are tried (`places`), whichever of them the sources have today: the rows are the same before
+    and after each move."""
     vip, planes = cluster(root)
     zot = yaml.safe_load(_text(root, REGISTRY))["registry_zot_port"]
     ports = [port["nodePort"] for doc in yaml.safe_load_all(_text(root, OPENBAO)) if doc and doc["kind"] == "Service"
              for port in doc["spec"]["ports"]]
     if len(ports) != 1:
         raise Problem(f"{OPENBAO}: expected one NodePort")
-    openbao = [f"{address}:{ports[0]}" for address in planes]
+    openbao = [f"{address}:{ports[0]}" for plane in planes for address in places(plane)]
     names = edge(root)
     return {
         "dns": {"gateway": row["gateway"], "others": list(OTHER_RESOLVERS)},
         "edge": names,
         "openbao": openbao,
         "denyLive": [f"{names['vip']}:{EDGE_CLOSED_PORT}", f"{registry}:{zot}",
-                     *(f"{nodes[name]}:{PVE_API_PORT}" for name in sorted(nodes)), f"{vip}:{KUBERNETES_API_PORT}", *openbao],
+                     *(f"{address}:{PVE_API_PORT}" for name in sorted(nodes) for address in places(nodes[name])),
+                     *(f"{address}:{KUBERNETES_API_PORT}" for address in places(vip)), *openbao],
     }
 
 
@@ -130,14 +138,12 @@ def table_rules(root):
     return {name: chain["rules"] for name, chain in parsed.chains.items()}
 
 
-def own_addresses(address, lan, row):
+def own_addresses(address, row):
     """The addresses that the test VM's host takes for its own, so that `input` judges a packet to one and not `forward`: its
-    address, the gateway of its VNet (`row`), and the broadcast address of each of the two networks. `lan` is the network on the
-    host's own interface (`lan_cidr` of the inventory). The router's is wider, so an address that a machine could have there can
-    be the broadcast address here."""
-    lan, vnet = ipaddress.IPv4Network(lan), ipaddress.IPv4Network(row["cidr"])
-    if ipaddress.IPv4Address(address) not in lan:
-        raise Problem(f"the host's address {address} is not in its LAN {lan}")
+    `address`, the one that the table has for it, the gateway of its VNet (`row`), and the broadcast address of each of the two
+    networks. The network on a host's own interface is the /24 of its address, before its move and after it. The router's can be
+    wider, so an address that a machine could have there can be the broadcast address here."""
+    lan, vnet = ipaddress.IPv4Network(f"{address}/{HOST_PREFIX}", strict=False), ipaddress.IPv4Network(row["cidr"])
     return address, row["gateway"], str(lan.broadcast_address), str(vnet.broadcast_address)
 
 
