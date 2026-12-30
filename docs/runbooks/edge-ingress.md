@@ -301,9 +301,10 @@ just edge-gateway-apply --only dhcp --plan-hash <hash>
     deletes the record ID that the hand-made record re-uses. The plan then shows no operation for the name.
     - It is one change, not a row removal plus a separate `--forget` apply: between the two, an apply would
       delete the record.
-    - No `edge-gateway-apply` (`--only dns` or a full one) runs from the hand edit on the controller until
-      the change is merged. An apply from a tree that still has the row sets the record back to the old
-      address. An apply from a tree without the row but with the state key deletes it.
+    - No `edge-gateway-apply` (`--only dns` or a full one) runs from before the guest's move until the change
+      is merged: through the move, the hand edit on the controller, and the merge. Tell whoever applies the
+      gateway when the window opens and when it closes. An apply from a tree that still has the row sets the
+      record back to the old address. An apply from a tree without the row but with the state key deletes it.
     - After the merge, `just edge-gateway-plan --only dns` must show `no changes` before anyone applies.
 - **An owned ID with another identity aborts**: a record whose key, a forward whose name, or a
   network whose name no longer matches the state (renamed, or the ID reused). Inspect it in the UI;
