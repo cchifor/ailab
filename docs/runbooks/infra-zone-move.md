@@ -354,7 +354,14 @@ The details (times, verification commands) are in the C2 plan. The order is fixe
    - the node's InternalIP is the new address and `ailab.io/net-zone` is `infra`;
    - Cilium health, the VolumeAttachments and Flux are clean.
    Then uncordon, and merge the bundle's values PR.
-
+10. **The OpenBao rows**, in the same session. `openbao.lan.chifor.me` has no DNS record: five copies pin it to the CPs'
+    addresses, live ones first (`openbao_agent` and `dev_worker` defaults, `dsh_codex_publisher`, `unifi_key.py`,
+    `relay-image-sign.py`; `scripts/tests/test_openbao_rows_agree.py` holds them together). The moved CP's Home address
+    is dead now and must go, and its Infra address must join the live ones at the top. A client walks the rows in
+    order, and relay's report waits 15 s on each dead one. One PR changes all five. Then converge each host class that
+    pins them: the dev workers and op1 (`dev-workers.yml`), the reviewers (`dsh_codex_publisher`). Both roles rewrite
+    a marked block, so a dropped row disappears from `/etc/hosts` and the cloud-init template. After S4, only the
+    three Infra addresses are left.
 The move patches are rendered by one generator, so the rehearsal and production use the same files. They are a
 **strategic merge pair, not JSON 6902**: the CP configs are multi-document (`NetworkDefaultActionConfig`,
 `NetworkRuleConfig`), and `talosctl patch` refuses JSON 6902 on a multi-document config. A strategic merge appends
