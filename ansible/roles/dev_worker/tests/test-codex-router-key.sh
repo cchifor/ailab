@@ -66,7 +66,9 @@ if grep -q '{{' "$work/codex-router-key-file"; then bad "the file template has J
 grep -q 'file="${CODEX_ROUTER_KEY_FILE:-/var/lib/ailab-admin/llm-router-key}"' "$work/codex-router-key-file" ||
   bad "the file helper does not default to the rendered key file"
 grep -qw cred "$ROLE/templates/codex-router-key-file.j2" && bad "the file helper must not call cred (the operator VM has none)"
-rm -rf "$HOME/.config"
+# HOME was redirected to $work/home above. Refuse to delete anything if that ever stops being so.
+case "$HOME" in "$work"/*) ;; *) echo "FAIL: HOME is not under the temp dir, not deleting: '$HOME'" >&2; exit 1 ;; esac
+rm -rf "$HOME/.config/llm-router"
 keyfile="$work/llm-router-key"
 runf() { CODEX_ROUTER_KEY_FILE="$keyfile" "$work/codex-router-key-file" 2>"$work/err"; }
 printf 'lrk_fromfile\n' > "$keyfile"

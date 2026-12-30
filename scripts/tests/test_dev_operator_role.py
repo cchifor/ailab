@@ -286,7 +286,7 @@ class Inventory(unittest.TestCase):
         self.assertEqual(dw_defaults["dev_worker_codex_router_key_field"], "llm_router_codex_key", "the dev workers' field name")
         task = next(t for t in task_list(DW_TASKS / "codex.yml") if t.get("name") == "Install the router-key helper codex's provider auth runs")
         self.assertEqual(task["ansible.builtin.template"]["src"],
-                         "{{ 'codex-router-key-file.j2' if dev_worker_codex_router_key_file | length > 0 else 'codex-router-key.j2' }}")
+                         "{{ 'codex-router-key-file.j2' if dev_worker_codex_router_key_file | default('', true) | length > 0 else 'codex-router-key.j2' }}")
         helper = (REPO / "ansible" / "roles" / "dev_worker" / "templates" / "codex-router-key-file.j2").read_text(encoding="utf-8")
         self.assertIn('file="${CODEX_ROUTER_KEY_FILE:-{{ dev_worker_codex_router_key_file }}}"', helper)
         self.assertNotRegex(helper, r"\bcred\b", "the operator VM has no cred")

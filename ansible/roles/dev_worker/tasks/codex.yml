@@ -150,7 +150,7 @@
 # helper that reads that file instead. Same path, same contract: the key on stdout and nothing else.
 - name: Install the router-key helper codex's provider auth runs
   ansible.builtin.template:
-    src: "{{ 'codex-router-key-file.j2' if dev_worker_codex_router_key_file | length > 0 else 'codex-router-key.j2' }}"
+    src: "{{ 'codex-router-key-file.j2' if dev_worker_codex_router_key_file | default('', true) | length > 0 else 'codex-router-key.j2' }}"
     dest: /usr/local/bin/codex-router-key
     owner: root
     group: root

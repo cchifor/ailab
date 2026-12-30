@@ -857,6 +857,10 @@ The router's console (Activity, API keys) shows each worker's requests under its
 subscription, Codex-native, conversation placement). To roll the workers back, repoint `dw-N` → `fallback-codex`.
 It is a plain `usage` route over all five Codex accounts (`*` targets, Codex-native, conversation placement) and does
 not need the `smart-pools` plugin. See `llm-router.md` § "Codex fallback route (2026-10-11)".
+The dev-operator key names `pool-codex` itself, not a pointer, so repointing `dw-N` does not move that VM: to follow a
+rollback, `PATCH /admin/v1/keys/key_ba5dcb3ab9e6` with `routes: ["fallback-codex", "qwen-27b", "pool-claude"]` and
+`defaultRoute: "fallback-codex"`, and back again afterwards. Its key expires on **2027-12-29**; replace it by
+2027-12-15 ([openbao-dev-workers.md, "The router key"](openbao-dev-workers.md#the-operator-vm-dev-operator)).
 
 **Change what a worker's key can reach.** Ask the router's Assistant ("add pool-claude-api to dev-worker-1's key") and
 apply its card, or use Edit routes on the console's API keys page. `PATCH /admin/v1/keys/<id>` with the whole `routes`

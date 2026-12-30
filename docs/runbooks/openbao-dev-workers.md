@@ -1032,7 +1032,11 @@ not direct logins").** `key_ba5dcb3ab9e6`, prefix `lrk_Gc9y`, name `dev-operator
 These are dev-worker-6's routes (`key_ce5256c63024`: `dw-6`, `qwen-27b`, `pool-claude`, default `dw-6`) with
 dev-worker-6's own pointer replaced by its target, `pool-codex`: sharing `dw-6` would move or break this VM
 whenever dev-worker-6's pointer is repointed or retired, and a pointer of its own is a router configuration change.
-`PATCH /admin/v1/keys/key_ba5dcb3ab9e6` with `routes` and `defaultRoute` moves it to one later, in place. It was
+Nothing on the VM uses `qwen-27b` or `pool-claude` today (local-model agents are off there, and Claude Code cannot
+use `pool-claude` yet, [dev-workers.md](dev-workers.md#the-operator-vm-dev-operator)). The key holds them because it
+follows the dev workers' keys, so a client that starts to work needs no key change.
+`PATCH /admin/v1/keys/key_ba5dcb3ab9e6` with `routes` and `defaultRoute` narrows it to `pool-codex`, or moves it to a
+pointer of its own, later and in place. It was
 made on 2026-12-29 at 17:55Z from the VM itself, by one script that read the router's administrator token and the
 breakglass token with the VM's kubeconfig, created and revealed the key, and wrote the value with
 `bao kv patch -mount=af operator-hosts/dev-operator llm_router_codex_key=-` from its stdin (no newline): the value
@@ -1090,10 +1094,13 @@ printed.
 2. Mint a new `workstation-bot` token for the VM, with the same four scopes as `ws-20261007`
    (`write:repository`, `write:issue`, `read:organization`, `read:user`), into the 0600 file
    `"$MINT/gitea-pat"`. A token of its own can be revoked without touching the workstation's.
-   Make the VM's LLM-router key the way the dev workers' keys are made (dev-workers.md, "Rotate a worker's key",
-   step 1): `POST /admin/v1/keys` with the name, routes and default route recorded above and `expiresInDays: 365`,
-   then one `POST /admin/v1/keys/reveal/<revealId>`, the value going into the 0600 file `"$MINT/llm-router-key"`
-   (no newline) and nowhere else. A key it replaces is revoked once the VM renders the new one.
+
+   **2b. The VM's LLM-router key.** Make it the way the dev workers' keys are made (dev-workers.md, "Rotate a
+   worker's key", step 1): `POST /admin/v1/keys` with the name, routes and default route recorded above and
+   `expiresInDays: 365`, then one `POST /admin/v1/keys/reveal/<revealId>`, the value going into the 0600 file
+   `"$MINT/llm-router-key"` (no newline) and nowhere else. Do not print the `POST` reply: to an administrator's
+   bearer token it can carry the value too. A key it replaces is revoked only by the cut-over under "The router
+   key" below.
 3. Write the operator's document, the eight fields of the table and no other (`@file` reads the file and
    keeps the value off argv). The two tokens are copied from their estate paths through 0600 files:
 
@@ -1154,11 +1161,44 @@ rm -f "$MINT/pve-api-token"
 
 The `cmp -s` check of step 4 shows a copy that was missed.
 
-**The router key:** to change what it reaches, `PATCH /admin/v1/keys/key_ba5dcb3ab9e6` (routes and default route, in
-place: nothing changes here). Only a leaked value needs a new key: make it as in step 2 into `"$MINT/llm-router-key"`,
-`bao kv patch -mount=af operator-hosts/dev-operator llm_router_codex_key=@"$MINT/llm-router-key"`, remove the file,
-check that `codex exec` on the VM still answers, and only then `DELETE /admin/v1/keys/<old id>` (revoking first would
-answer 401 until the VM renders the new value).
+**The router key.** To change what it reaches, `PATCH /admin/v1/keys/key_ba5dcb3ab9e6` (routes and default route, in
+place: nothing changes here). A new key is needed in two cases:
+
+- **The value leaked:** at once.
+- **It is about to expire:** the key lives 365 days, and the current one expires on **2027-12-29**. Replace it **by
+  2027-12-15**. `PATCH` cannot extend it (it changes routes and default route only, and refuses an expired key). From
+  the expiry on, codex on the VM gets `401`. No alert watches this date: this line is its record.
+
+To read the expiry and, below, the new key's use, call the router's admin API (the token stays off argv):
+
+```bash
+kubectl --context admin@ai -n llm-router port-forward svc/llm-router 8787:80 >/dev/null & PF=$!
+ADMIN="$(kubectl --context admin@ai -n llm-router get secret llm-router-auth -o jsonpath='{.data.admin-token}' | base64 -d)"
+api() { curl -sS --fail -K <(printf 'header = "Authorization: Bearer %s"\n' "$ADMIN") "http://127.0.0.1:8787$1" "${@:2}"; }
+api /admin/v1/keys | jq -r '.keys[] | select(.name | startswith("dev-operator ")) |
+  "\(.id) \(.prefix) active=\(.active) expires=\(.expiresAt / 1000 | floor | todate)"'
+```
+
+The cut-over. Revoke nothing until step 5 has shown the new key in use:
+
+1. Make the new key as in enrolment step 2b and note its `id` and `prefix` (neither is secret). Then
+   `bao kv patch -mount=af operator-hosts/dev-operator llm_router_codex_key=@"$MINT/llm-router-key"` (breakglass token
+   exported as in step 3) and `rm -f "$MINT/llm-router-key"`.
+2. On the VM, wait until the helper prints the new key: `codex-router-key | cut -c1-8; echo` must show the new
+   `prefix`. The bao agent re-reads the document on its own interval (5 minutes by default), and until then the helper
+   prints the old key, with which `codex exec` still answers.
+3. On the VM, if an app-server daemon is running, it may still hold the old bearer: restart it
+   (`codex app-server daemon restart`, after the attached-TUI check in dev-workers.md, "After any change to the
+   provider settings").
+4. On the VM, as c4: `codex exec --skip-git-repo-check -s read-only "Reply OK"`.
+5. The router's own record must show that turn under the new key's id:
+   `api "/admin/v1/keys/<new id>/usage?days=1" | jq '.usage | {requests, completed, lastAt: ((.lastAt // 0) / 1000 | floor | todate)}'`
+   shows `requests` and `completed` of at least 1 and a `lastAt` at step 4's time
+   (`GET /admin/v1/trajectories?principal=key:<new id>` lists the turn itself). If it shows none, stop: the old key
+   stays.
+6. Only now revoke the old one: `api /admin/v1/keys/<old id> -X DELETE` (revoking first would answer 401 until the VM
+   renders the new value). Run step 4 once more, then `kill $PF; unset ADMIN`.
+7. Record the new id, prefix and expiry, and the new replace-by date, here and in the key table of dev-workers.md.
 
 ## Failure modes
 
