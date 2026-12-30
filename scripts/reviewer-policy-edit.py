@@ -3,7 +3,7 @@
 
 The policy is private (`main` of chifor/reviewer-coord). This file holds only the change:
   - the logins in NEW_AUTHORS join the global merge authors, as the slots before them did (the role's
-    pr_reviewer_merge_authors); one that is there already stays as it is.
+    pr_reviewer_merge_authors); one that is there already stays as it is, and one in another letter case is refused.
 The change before it (live 2026-12-28, chifor/reviewer-coord d20966384a79) took dsh out and gave cchifor/ailab seven owner
 paths; a reviewed pull request gives this file each new start and change.
 It knows two files: `before`, the one the operator read (BEFORE_BLOB), and `after`, the same with the change. It gets the
@@ -68,8 +68,11 @@ def need(ok, why):
 def workers_join(policy):
     authors = policy["merge_authors"]
     need(isinstance(authors, list) and all(isinstance(a, str) for a in authors), "merge_authors is not a list of logins")
-    have = {a.lower() for a in authors}  # Gitea logins are case-insensitive: a case variant is the same account
-    new = [a for a in NEW_AUTHORS if a.lower() not in have]
+    # Only an exact entry counts as there. A case variant is refused, not taken as done: whether the reviewer matches the
+    # author's login exactly or not, such a file is not the one this change was decided on, and a person looks at it.
+    variants = [a for a in authors if a not in NEW_AUTHORS and a.lower() in {n.lower() for n in NEW_AUTHORS}]
+    need(not variants, f"merge_authors holds {', '.join(variants)} in another letter case: decide that file by hand")
+    new = [a for a in NEW_AUTHORS if a not in authors]
     need(new, f"{', '.join(NEW_AUTHORS)} are merge authors already: there is nothing to change")
     authors.extend(new)
 

@@ -701,18 +701,18 @@ class ReviewerPolicyEditTest(unittest.TestCase):
         return module
 
     def test_an_author_who_is_there_already_stays_where_it_is(self):
-        for there, added in ((["dev-worker-6-bot", "chifor"], ["dev-worker-5-bot"]),
-                             (["chifor", "Dev-Worker-5-Bot"], ["dev-worker-6-bot"])):  # a login is one account in any case
-            with self.subTest(there):
-                self.start_from(compact(policy(merge_authors=there)))
-                out = self.run_tool("write", "--execute")
-                self.assertEqual(json.loads(self.live())["merge_authors"], [*there, *added])
-                self.assertEqual(re.findall(r"^[-+] .*", out, re.M), [f'+ merge_authors: "{a}"' for a in added], out)
+        there = ["dev-worker-6-bot", "chifor"]
+        self.start_from(compact(policy(merge_authors=there)))
+        out = self.run_tool("write", "--execute")
+        self.assertEqual(json.loads(self.live())["merge_authors"], [*there, "dev-worker-5-bot"])
+        self.assertEqual(re.findall(r"^[-+] .*", out, re.M), ['+ merge_authors: "dev-worker-5-bot"'], out)
 
     def test_it_refuses_a_file_in_which_the_change_is_not_the_one_that_was_decided(self):
         for why, raw in (
                 ("merge authors already", compact(policy(merge_authors=["chifor", *NEW]))),
-                ("merge authors already", compact(policy(merge_authors=["DEV-WORKER-6-BOT", "dev-worker-5-bot"]))),
+                # A case variant is neither taken as there nor added beside: a person decides that file.
+                ("Dev-Worker-5-Bot in another letter case", compact(policy(merge_authors=["chifor", "Dev-Worker-5-Bot"]))),
+                ("DEV-WORKER-6-BOT in another letter case", compact(policy(merge_authors=["DEV-WORKER-6-BOT", "dev-worker-5-bot"]))),
                 ("merge_authors is not a list", compact(policy(merge_authors="chifor"))),
                 ("merge_authors is not a list", compact(policy(merge_authors=["chifor", 7]))),
                 ("merge_authors", compact({k: v for k, v in policy().items() if k != "merge_authors"})),
@@ -734,11 +734,22 @@ class ReviewerPolicyEditTest(unittest.TestCase):
 
     def test_the_authors_are_the_ones_of_the_decision(self):
         # The role's list is the decided set (owner decision 2026-12-27, slots 5 and 6); the policy gets the two it lacked.
+        # What the decision means is that both are in the role's list, wherever they stand in it.
         with open(ROLE, encoding="utf-8") as f:
-            block = re.search(r"^pr_reviewer_merge_authors:\n((?:  - \S+\n)+)", f.read(), re.M).group(1)
-        role = re.findall(r"^  - (\S+)$", block, re.M)
+            block = re.search(r"^pr_reviewer_merge_authors:\n((?:[ \t]*(?:-.*|#.*)?\n)+)", f.read(), re.M)
+        self.assertIsNotNone(block, f"no pr_reviewer_merge_authors list in {ROLE}")
+        role = {m.strip("'\"") for m in re.findall(r"^\s*-\s*(\S+)", block.group(1), re.M)}
         self.assertEqual(self.module().NEW_AUTHORS, NEW)
-        self.assertEqual(role[-2:], NEW)
+        self.assertLessEqual(set(NEW), role, f"pr_reviewer_merge_authors in {ROLE} lacks one of {NEW}: {sorted(role)}")
+
+    def test_the_difference_shows_nested_values_removals_and_empty_containers(self):
+        # The printer as a change needs it that removes, empties or nests (the dsh change did all three).
+        tool = self.module()
+        old = compact({"by_repo": {"o/a": ["x"], "o/b": ["y"]}, "list": ["z"], "flat": ["k"]})
+        new = compact({"by_repo": {"o/b": ["y"]}, "list": [], "flat": ["k", "n"]})
+        self.assertEqual(sorted(tool.difference(old, new)), sorted(['- by_repo > o/a: "x"', '- list: "z"', "+ list: []",
+                                                                    '+ flat: "n"']))
+        self.assertEqual(tool.difference(compact({"m": {"r": ["x"]}}), compact({"m": {}})), ['- m > r: "x"', "+ m: {}"])
 
     def test_the_request_is_not_in_the_repository(self):
         self.assertFalse(os.path.exists(os.path.join(REPO, "scripts", "owner-ops", "reviewer-policy-put.json")))
