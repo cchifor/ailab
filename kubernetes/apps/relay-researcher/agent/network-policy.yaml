@@ -43,10 +43,6 @@ spec:
     - ipBlock: {cidr: "192.168.0.41/32"}
     - ipBlock: {cidr: "192.168.0.42/32"}
     - ipBlock: {cidr: "192.168.0.43/32"}
-    # C2 (ailab docs/runbooks/infra-zone-move.md): the CPs' Infra addresses, beside the Home ones while they move.
-    - ipBlock: {cidr: "192.168.2.41/32"}
-    - ipBlock: {cidr: "192.168.2.42/32"}
-    - ipBlock: {cidr: "192.168.2.43/32"}
     ports:
     - {protocol: TCP, port: 6443}
   - to:
