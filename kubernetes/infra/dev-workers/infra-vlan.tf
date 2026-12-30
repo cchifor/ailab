@@ -12,8 +12,9 @@
 # module's plan then shows no change for it. Before that hand step, a plan with the name listed shows the NIC
 # update (vlan 0 -> 2): never apply it.
 #
-# The undo is the same in reverse: the hand retag back to Home (net0 without the tag, the Home ipconfig0), and the
-# same change takes the name out of infra_vlan_guests. Otherwise a full apply retags the NIC to VLAN 2.
+# The undo is by hand, in the move's order (docs/runbooks/dev-workers.md): the guest's netplan and the Home ipconfig0,
+# a graceful stop, net0 without the tag, a start. The same change takes the name out of infra_vlan_guests. Otherwise
+# a full apply retags the NIC to VLAN 2.
 ###############################################################################
 
 variable "infra_vlan_guests" {
