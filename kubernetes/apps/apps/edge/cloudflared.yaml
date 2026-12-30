@@ -105,8 +105,8 @@ data:
         service: https://192.168.3.10
         originRequest: { noTLSVerify: true, httpHostHeader: "192.168.3.10" }
       - hostname: dw4.chifor.me
-        service: https://192.168.0.11
-        originRequest: { noTLSVerify: true, httpHostHeader: "192.168.0.11" }
+        service: https://192.168.3.11
+        originRequest: { noTLSVerify: true, httpHostHeader: "192.168.3.11" }
       # In-cluster k8s tools: Headlamp (read-only cluster explorer) + Hubble UI (Cilium L3/L4/L7
       # network flows). GATED by Cloudflare Access (kubernetes/infra/cloudflare/access.tf k8s_tools).
       - hostname: k8s.chifor.me
@@ -221,7 +221,7 @@ spec:
         # routes until something restarts them. A new hostname then looks deployed but 404s at the
         # edge. Bump this whenever the ingress list changes -- it is the rollout trigger. (Same trap
         # cloud-power's kustomization documents for app code.)
-        chifor.me/config-revision: "2026-12-30-c2-proxmox-infra"
+        chifor.me/config-revision: "2026-12-30-c1-dw4-lab"
       labels:
         app.kubernetes.io/name: cloudflared
     spec:
