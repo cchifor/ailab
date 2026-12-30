@@ -50,7 +50,10 @@ name which of its hosts an agent reaches. `scripts/edge/agent_pins.py` gives eac
 - an `edge_vip` that is neither the `vip` of `hostnames.yaml` nor that address with the same last number in the
   other of the networks `Home` and `Infra`. The edge moves from one to the other, and the LAN's DNS follows the
   registry at once. This table does not: its address is in the packet table that the hosts have loaded, so it
-  changes only in the pull request that goes with a host release. Between the two an agent VM reaches no edge host;
+  changes only in the pull request that goes with a host release. Between the two an agent VM reaches no edge host, and
+  `check` prints a line that says so and passes. Until that release nobody else gets an address that the edge or a Proxmox
+  host has left: the packet table still lets agent VMs through to the first, and still sends them out under the second. All of them are
+  fixed addresses outside the DHCP range of `Home` (`lan.dhcp_start` in `kubernetes/edge/gateway.yaml`);
 - an `edge` row that is not the VIP on tcp/443 with tier `agent`, or whose host is not public,
   `auth: native`, not Access-gated, published, without `restricted_paths` and with `lan_dns: true`;
 - any set of `edge` hosts other than `relay`, `git` and `router`;
@@ -138,7 +141,7 @@ validator refuses a difference in either direction once any host carries that fl
 
 | After | Command | Expected |
 | --- | --- | --- |
-| Step 1 | `python scripts/edge/agent_pins.py check` | exit 0; `agent pin table OK: 6 rows; edge hosts git, relay, router; every VNet gateway address set` |
+| Step 1 | `python scripts/edge/agent_pins.py check` | exit 0; `agent pin table OK: 6 rows; edge hosts git, relay, router; every VNet gateway address set`. A second line only while the edge has moved and the hosts' packet table has not |
 | Step 1 | `python scripts/edge/agent_pins.py show` | six lines: three `vnet-gateway` rows with the gateways of `vnets.yaml`, three `edge` rows with `192.168.0.51` and `tcp/443` |
 | Step 1 | the `script-tests` run on the pull request | green, with `test_agent_pins` in its log |
 | Step 2 | `python scripts/edge/agent_pins.py check --complete` | exit 0; `every VNet gateway address set` |

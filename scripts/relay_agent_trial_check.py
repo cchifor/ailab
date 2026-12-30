@@ -36,12 +36,8 @@ import urllib.request
 import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
-import relay_agent_network_rows  # noqa: E402
-
 IDENTITY = ROOT / "kubernetes/infra/relay-agent-identity"
-NODE = relay_agent_network_rows.cluster(ROOT)[1][0]  # the first control plane, where kubernetes/infra/variables.tf has it
-PROMETHEUS, LOKI = f"http://{NODE}:30090", f"http://{NODE}:30310"  # monitoring/prometheus-lan.yaml, loki-lan.yaml
+PROMETHEUS_PORT, LOKI_PORT = 30090, 30310  # monitoring/prometheus-lan.yaml, loki-lan.yaml
 AGENT_LOG = '{namespace="relay-vm-agent",app="relay-vm-agent"}'
 # relay-operator.py: the revoke, the hub's logout or the end of its SSO sessions was not confirmed.
 AUTHORITY_LEFT = (3, 4, 5)
@@ -109,18 +105,29 @@ def get(base, path, **query):
     return body["data"]["result"]
 
 
+def where():
+    """The addresses of Prometheus and Loki: their LAN ports on the first control plane, where kubernetes/infra/variables.tf has it."""
+    import relay_agent_network_rows as rows  # not at the top: only `record` needs that module and the files that it reads
+    try:
+        node = rows.cluster(ROOT)[1][0]
+    except rows.Problem as problem:
+        raise ValueError(f"where Prometheus and Loki are: {problem}") from None
+    return f"http://{node}:{PROMETHEUS_PORT}", f"http://{node}:{LOKI_PORT}"
+
+
 def sources(start, end, route, get=get):
     """The log and the metrics from `start` to `end`. What could not be read is None, and is said."""
+    prometheus, loki = where()
     out = {"unread": {}}
     asked = {
         "vms": lambda: [[row["metric"]["id"], [float(at) for at, _ in row["values"]]] for row in get(
-            PROMETHEUS, "/api/v1/query_range", query='pve_guest_info{job="pve-exporter",id=~"qemu/.*"}',
+            prometheus, "/api/v1/query_range", query='pve_guest_info{job="pve-exporter",id=~"qemu/.*"}',
             start=start, end=end, step=STEP)],
         # The counter itself: how far it rose between two times is computed here, so a reset is seen.
         "requests": lambda: [[[float(at), float(n)] for at, n in row["values"]] for row in get(
-            PROMETHEUS, "/api/v1/query_range", start=start, end=end, step=STEP,
+            prometheus, "/api/v1/query_range", start=start, end=end, step=STEP,
             query=f'llm_router_requests_total{{job="llm-router",status="complete",route={json.dumps(route)}}}')],
-        "log": lambda: log_lines(get(LOKI, "/loki/api/v1/query_range", query=AGENT_LOG, start=int(start * 1e9),
+        "log": lambda: log_lines(get(loki, "/loki/api/v1/query_range", query=AGENT_LOG, start=int(start * 1e9),
                                      end=int(end * 1e9), limit=LOG_LIMIT, direction="forward"))}
     for name, ask in asked.items():
         try:
