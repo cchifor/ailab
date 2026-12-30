@@ -29,4 +29,6 @@ spec:
       ports: [{ port: 3000, protocol: TCP }]
     - to:
         - ipBlock: { cidr: 192.168.0.36/32 }
+        # C2 (docs/runbooks/infra-zone-move.md): the registry LXC's Infra address, beside the Home one while it moves.
+        - ipBlock: { cidr: 192.168.2.36/32 }
       ports: [{ port: 443, protocol: TCP }]

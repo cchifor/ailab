@@ -155,9 +155,9 @@ Rules:
 |---|---|---|---|
 | `.1` | Lab gateway and DNS (the UXG). Its local DNS records are site-wide, so `*.chifor.me` still answers the edge VIP `192.168.0.51` (to verify on the first guest: `getent hosts git.chifor.me`) | — | UniFi controller (`cchifor/home`) |
 | `.2 / .3 / .4` | reserved: Proxmox hosts `ai-node1/2/3` stay on `Home` | — | — |
-| `.5 / .6 / .7` | reserved for 🔒 **cloudlab** `cloud-ci-7/8/12` (same host number; their move is a cloudlab change) | 6107, 6108, 6112 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
+| `.5 / .6 / .7` | 🔒 **cloudlab** `cloud-ci-7/8/12` (cloud3) — on `Lab` since 2026-12-30 (C1, cloud3's batch, cloudlab #81); their Home addresses are held for the undo until released | 6107, 6108, 6112 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
 | `.8`–`.11` | Dev-worker VMs `dev-worker-1..4` — **moving in C1 (2026-12-29)**; slot ≠ vmid as on `Home` | 4201, 4202, 4204, 4205 | `kubernetes/infra/dev-workers/variables.tf` |
-| `.12` | reserved for 🔒 **cloudlab** `cloud-ci-13` | 6113 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
+| `.12` | 🔒 **cloudlab** `cloud-ci-13` (cloud3) — on `Lab` since 2026-12-30 (C1, cloudlab #81); its Home `.12` is held for the undo until released | 6113 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
 | `.13` | reserved: `dev-operator` stays on `Home` (decision 2026-12-29) | — | — |
 | `.14`–`.18` | CI runner VMs `ci-runner-1..5` — **moving in C1 (2026-12-29)**; the ailab canary is `ci-runner-2` (`.15`, 4102), not `ci-runner-1`: `.14` is the dsh validator pin (`ansible/roles/dsh_validator_pin` asserts `192.168.0.14`), so `ci-runner-1` moves together with a change to that pin (`docs/runbooks/dev-workers.md`, "VLAN move (C1)") | 4101–4105 | `kubernetes/infra/runners/variables.tf` |
 | `.19` | CI runner VM `ci-runner-6` — **moving in C1 (2026-12-29)** | 4106 | `kubernetes/infra/runners/variables.tf` |
@@ -165,13 +165,13 @@ Rules:
 | `.23` | **free** (free on `Home` too) | — | — |
 | `.24 / .25` | Reviewer VMs `reviewer-1/2` — **moving in C1 (2026-12-29)**; not in any tofu state (see "VMs not managed by OpenTofu") | 4501–4502 | ⚠️ unmanaged; `kubernetes/infra/reviewers/variables.tf` declares them |
 | `.26 / .27 / .28` | reserved: 🔒 **cloudlab** LXCs `cloud-llm-3`, `cloud-exec-1/2` stay on `Home` (model servers: infrastructure, C2) | — | — |
-| `.29 / .30` | reserved for 🔒 **cloudlab** `cloud-ci-6/5` | 6106, 6105 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
+| `.29 / .30` | 🔒 **cloudlab** `cloud-ci-6/5` (cloud1 / cloud3) — on `Lab` since 2026-12-30 (C1: `.30` cloudlab #81, `.29` cloudlab #82); their Home addresses are held for the undo until released | 6106, 6105 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
 | `.31` | CI runner VM `ci-runner-9` — **moving in C1 (2026-12-29)** | 4109 | `kubernetes/infra/runners/variables.tf` |
-| `.32`–`.35` | reserved for 🔒 **cloudlab** `cloud-ci-1/2/3/4` | 6101–6104 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
+| `.32`–`.35` | 🔒 **cloudlab** `cloud-ci-1/2/3/4` — on `Lab` since 2026-12-30 (C1: `.32` cloudlab #82 and `.33` cloudlab #80, cloud1; `.34 / .35` cloudlab #81, cloud3); their Home addresses are held for the undo until released | 6101–6104 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
 | `.36` | reserved: the OCI registry LXC `ai-registry` stays on `Home` | — | — |
-| `.37` | reserved for 🔒 **cloudlab** `cloud-ci-14` | 6114 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
+| `.37` | 🔒 **cloudlab** `cloud-ci-14` (cloud1) — on `Lab` since 2026-12-30 (C1, cloud1's first step, cloudlab #80); its Home `.37` is held for the undo until released | 6114 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
 | `.38` | reserved: `constantin-win-01` stays on `Home` (decision 2026-12-29) | — | — |
-| `.39` | reserved for 🔒 **cloudlab** `cloud-ci-15` | 6115 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
+| `.39` | 🔒 **cloudlab** `cloud-ci-15` (cloud1) — on `Lab` since 2026-12-30 (C1, cloudlab #80); its Home `.39` is held for the undo until released | 6115 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
 | `.40`–`.43` | reserved: the Talos VIP and control planes stay on `Home` | — | — |
 | `.44` | 🔒 **cloudlab** `cloud-ci-10` (cloud2) — on `Lab` since 2026-12-30 (C1, cloud2's batch, cloudlab #79); its Home `.44` is held for the undo until released | 6110 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
 | `.45 / .46` | Dev-worker VMs `dev-worker-5` / `dev-worker-6` — **moving in C1 (2026-12-29)** | 4207 / 4208 | `kubernetes/infra/dev-workers/variables.tf` |
