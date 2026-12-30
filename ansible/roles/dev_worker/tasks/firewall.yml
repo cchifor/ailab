@@ -42,6 +42,7 @@
     proto: tcp
     comment: SSH from the operator VM
   loop: "{{ dev_worker_operator_cidrs }}"
+  tags: [firewall]
 
 - name: Default deny incoming
   community.general.ufw:
