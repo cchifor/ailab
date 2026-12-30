@@ -301,10 +301,13 @@ relay_agent_vm_playwright_packages:
   - libx264-164
   - libavif16
 
-# Where Playwright puts the browsers it downloads for the relay user: .cache/ms-playwright of the home a program is given.
-# That is the user's own home for the parity probe (templates/relay-toolchain-env.conf.j2), and the directory the guest
-# launcher gives a harness (relay repository, packages/worker-runtime/vm-guest-launch.mjs, launchPaths.home). The AppArmor
-# profile of Playwright's Chromium names both (templates/apparmor-relay-agent-chromium.j2).
+# Where Playwright puts the browsers it downloads for the relay user. The AppArmor profile of its Chromium names each of
+# these directories (templates/apparmor-relay-agent-chromium.j2).
+# The first is in the user's own home, on the root disk. The parity probe's browsers go there (templates/relay-toolchain-env.conf.j2),
+# and a harness's with a relay release whose guest launcher sets PLAYWRIGHT_BROWSERS_PATH to it (relay repository,
+# packages/worker-runtime/vm-guest-launch.mjs; planned for v0.31.1).
+# The second is for an older release only: there the browsers go below the home that the launcher gives a harness, in memory.
+# Take it out once the image has a release that sets the variable (relay-agent-vm-image-inputs.yml has the pin).
 relay_agent_vm_browser_dirs:
   - "{{ relay_agent_vm_home }}/.cache/ms-playwright"
   - /run/relay/harness/.cache/ms-playwright

@@ -505,7 +505,8 @@ No act here touches Proxmox, OpenBao, Gitea's settings or the cluster.
   `PLAYWRIGHT_VERSION`, or when a browser fails to start.
 - **The Chromium sandbox.** Chromium's sandbox needs an unprivileged user namespace, which Ubuntu
   24.04's AppArmor restricts. The `relay-agent-chromium` profile allows it for the paths Playwright gives
-  the browser in the two homes of the `relay` user. Those directories are that user's own, so the profile
+  the browser in the home of the `relay` user, and in the one an older relay release gives a harness below
+  `/run` (`relay_agent_vm_browser_dirs`). Those directories are that user's own, so the profile
   is no wall between the user and the kernel; the wall is the VM. The build tries the profile on its own
   kernel with a stand-in for the browser, and that the same program is refused elsewhere. Not covered: a
   browser that another tool downloads, and a repository that sets `PLAYWRIGHT_BROWSERS_PATH`. Whether Chromium

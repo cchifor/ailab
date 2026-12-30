@@ -1037,8 +1037,11 @@ class GuestContractInTheTasks(unittest.TestCase):
         self.assertEqual(sorted(used - {p["path"] for p in PROGRAMS}), [])
         launcher = (files / "opt/relay/runtime/vm-guest-launch.mjs").read_text(encoding="utf-8")
         self.assertIn(":".join(VARS["relay_agent_vm_harness_program_dirs"]), launcher)
-        # The home the launcher gives a harness, below which its browsers go.
-        self.assertIn('"%s"' % VARS["relay_agent_vm_browser_dirs"][1][:-len("/.cache/ms-playwright")], launcher)
+        # A harness's browsers: in the user's own home when the launcher says so, and else below the home that it gives the harness.
+        own, below = "PLAYWRIGHT_BROWSERS_PATH" in launcher, "/.cache/ms-playwright"
+        home = DEFAULTS["relay_agent_vm_home"] if own else "/run/relay/harness"
+        self.assertIn('"%s"' % home, launcher)
+        self.assertIn(home + below, role_context()["relay_agent_vm_browser_dirs"])
         for unit in (files / "usr/lib/systemd/system").iterdir():
             for line in unit.read_text(encoding="utf-8").splitlines():
                 if line.startswith("User="):
