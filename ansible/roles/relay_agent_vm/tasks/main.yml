@@ -60,8 +60,8 @@
   ansible.builtin.import_tasks: kernel_panic.yml
   tags: [relay_agent_vm_kernel_panic]
 
-# Needs user.yml: bubblewrap is exercised as the relay user.
-- name: Codex sandbox prerequisites (bubblewrap and the bwrap-userns AppArmor profile)
+# Needs user.yml: bubblewrap and the right to a user namespace are exercised as the relay user.
+- name: Sandbox prerequisites (bubblewrap for Codex, the AppArmor profiles of bubblewrap and of Playwright's Chromium)
   ansible.builtin.import_tasks: sandbox.yml
   tags: [relay_agent_vm_sandbox]
 

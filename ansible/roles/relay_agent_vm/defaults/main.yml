@@ -9,8 +9,8 @@
 #
 # It installs: the base packages, Docker CE with buildx and Compose (data-root below the cache path, the address
 # pool pinned), tmux, Node, Claude Code, Codex, Pi, the language toolchains and Kubernetes clients of the
-# manifest, the bwrap-userns AppArmor profile, Playwright's OS libraries, qemu-guest-agent, the kernel-panic
-# reboot setting, the guest units and the guest side of the parity probe (a path unit and its runner).
+# manifest, the AppArmor profiles of bubblewrap and of Playwright's Chromium, Playwright's OS libraries,
+# qemu-guest-agent, the kernel-panic reboot setting, the guest units and the guest side of the parity probe (a path unit and its runner).
 # D13 (the adopted design of 2026-12-25) adds: zram swap at half of memory and no disk swap, the cache path
 # (and, for an image with a cache disk, its mount by label), the hub's CA, and a network configuration of the
 # role's own, because cloud-init is purged.
@@ -155,6 +155,6 @@ relay_agent_vm_probe_timeout_s: 4800
 
 # ---- steps that need the machine's own kernel ----
 # true on a build VM. false in the containerised converge check, which has neither the host's AppArmor nor its
-# own sysctl: the bwrap profile is then parsed but not loaded, bubblewrap is not exercised and the sysctl file
-# is written but not applied. Never false for a real image build.
+# own sysctl: the two AppArmor profiles are then parsed but not loaded, neither they nor bubblewrap are exercised, and
+# the sysctl file is written but not applied. Never false for a real image build.
 relay_agent_vm_kernel_checks: true

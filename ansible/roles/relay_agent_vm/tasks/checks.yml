@@ -93,6 +93,7 @@
       harness_programs: "{{ relay_agent_vm_harness_programs + (relay_agent_vm_search_programs | map(attribute='name') | list) }}"
       search_programs: "{{ relay_agent_vm_search_programs }}"
       harness_program_dirs: "{{ relay_agent_vm_harness_program_dirs }}"
+      browser_dirs: "{{ relay_agent_vm_browser_dirs }}"
 
 # Before the checks: the build is over, so the guard that kept package installs from starting services goes.
 # The image check fails on an image that still has it (no service would start from a later package install). On every

@@ -23,8 +23,9 @@ deploy/vm-guest/README.md):
              an OpenBao client's configuration directory.
   contract   the relay user and group with their fixed numbers; Docker's data-root below the cache path, its
              address pool, no TCP listener and docker.service enabled; qemu-guest-agent, not masked, and the udev
-             rule that starts it; the kernel-panic setting; the bwrap AppArmor profile; no leftover build guard; and
-             each unit of Ubuntu's own upgrades off: the first file of its name that systemd finds is a link to /dev/null.
+             rule that starts it; the kernel-panic setting; the bwrap AppArmor profile, and the one of Playwright's
+             Chromium with each directory it is for; no leftover build guard; and each unit of Ubuntu's own upgrades
+             off: the first file of its name that systemd finds is a link to /dev/null.
   release    the relay release, against its own list, which the image role left in the image: each directory, file
              and link with its owner and mode, a file's sha256, a link's target; nothing else in the release's
              directories below /opt but the hub's CA; each unit enabled where the release enables it and nowhere
@@ -76,12 +77,13 @@ NPMRC_AUTH = ("_auth", "_password", ":username", ":email")
 LIST_KEYS = ("excluded_packages", "excluded_units", "units_off", "excluded_commands", "excluded_users", "excluded_home_paths",
              "excluded_system_paths", "absent_paths", "required_packages", "docker_address_pools",
              "release_not_installed", "release_drop_ins", "kernel_modules", "probe_units", "guest_programs",
-             "harness_programs", "search_programs", "harness_program_dirs")
+             "harness_programs", "search_programs", "harness_program_dirs", "browser_dirs")
 TEXT_KEYS = ("user", "group", "release_record", "hub_ca_file", "cache_mount", "cache_mount_unit", "cache_label",
              "zram_size", "netplan_file", "probe_dir", "probe_root_prefix")
 BOOL_KEYS = ("kernel_checks", "cache_disk")
 PROBE_RUNNER = "/usr/local/sbin/relay-agent-vm-probe-run"
 PROBE_TMPFILES = "/etc/tmpfiles.d/relay-agent-vm-probe.conf"
+BROWSER_PROFILE = "/etc/apparmor.d/relay-agent-chromium"
 MODPROBE_DIRS = ("etc/modprobe.d", "usr/lib/modprobe.d", "lib/modprobe.d", "run/modprobe.d")
 MODULE_DIRS = ("usr/lib/modules", "lib/modules")
 # In the order systemd reads them: a file hides the one of the same name in a later directory.
@@ -362,6 +364,8 @@ def check_contract(root, c):
                 "kernel.panic is %s in /etc/sysctl.d/99-kernel-panic.conf" % ("not set" if panic is None else panic)))
     out.append((os.path.isfile(under(root, "/etc/apparmor.d/bwrap-userns")), "bwrap-userns AppArmor profile",
                 "no /etc/apparmor.d/bwrap-userns"))
+    problem = browser_profile_problem(root, c)
+    out.append((not problem, "relay-agent-chromium AppArmor profile", problem))
     out.append((not os.path.lexists(under(root, "/usr/sbin/policy-rc.d")), "no leftover build guard",
                 "/usr/sbin/policy-rc.d is still there: no package's service would start"))
     for u in c["units_off"]:
@@ -369,6 +373,19 @@ def check_contract(root, c):
         out.append((bool(files) and link_target(under(root, files[0])) == "/dev/null", "unit %s is off" % u,
                     "%s is no link to /dev/null" % files[0] if files else "nothing masks it"))
     return out
+
+
+def browser_profile_problem(root, c):
+    """Why Playwright's Chromium could not build its sandbox from one of the directories it is put in, or ''. That the
+    profile parses is the image role's check, and that it works is its other one, on the build machine's kernel."""
+    text = read_text(under(root, BROWSER_PROFILE))
+    if text is None:
+        return "no " + BROWSER_PROFILE
+    words = [w for line in text.splitlines() if not line.lstrip().startswith("#") for w in line.split()]
+    if "userns," not in words:
+        return "%s does not allow a user namespace" % BROWSER_PROFILE
+    left_out = [d for d in c["browser_dirs"] if d not in words]
+    return "%s does not name %s" % (BROWSER_PROFILE, ", ".join(left_out)) if left_out else ""
 
 
 def owner_of(root):

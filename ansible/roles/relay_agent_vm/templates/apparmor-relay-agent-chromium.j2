@@ -1,0 +1,21 @@
+# Managed by ansible (relay_agent_vm role, tasks/sandbox.yml) -- do not edit by hand.
+#
+# Ubuntu 24.04 sets kernel.apparmor_restrict_unprivileged_userns=1: an unconfined program may make a user namespace
+# and gets no capability in it. Chromium builds its sandbox in such a namespace, so with the sandbox on it ends before
+# it opens a page ("No usable sandbox!"). This lets Playwright's Chromium make its namespace, in the form Ubuntu
+# has for the browsers it knows itself (/etc/apparmor.d/chrome), and leaves the kernel's setting as it is for every
+# other path.
+#
+# It confines nothing. The directories are the relay user's own, because that is where Playwright puts a browser, so
+# this is no wall between that user and the kernel: the wall of an agent VM is the VM.
+abi <abi/4.0>,
+include <tunables/global>
+
+@{relay_browsers} = {{ relay_agent_vm_browser_dirs | join(' ') }}
+
+# Both builds of it, the full one and the headless shell, by the names of today's and of earlier versions.
+profile relay-agent-chromium @{relay_browsers}/chromium{,_headless_shell}-[0-9]*/chrome*-linux*/{chrome,chrome-headless-shell,headless_shell} flags=(unconfined) {
+  userns,
+
+  include if exists <local/relay-agent-chromium>
+}

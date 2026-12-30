@@ -301,6 +301,14 @@ relay_agent_vm_playwright_packages:
   - libx264-164
   - libavif16
 
+# Where Playwright puts the browsers it downloads for the relay user: .cache/ms-playwright of the home a program is given.
+# That is the user's own home for the parity probe (templates/relay-toolchain-env.conf.j2), and the directory the guest
+# launcher gives a harness (relay repository, packages/worker-runtime/vm-guest-launch.mjs, launchPaths.home). The AppArmor
+# profile of Playwright's Chromium names both (templates/apparmor-relay-agent-chromium.j2).
+relay_agent_vm_browser_dirs:
+  - "{{ relay_agent_vm_home }}/.cache/ms-playwright"
+  - /run/relay/harness/.cache/ms-playwright
+
 # ==== the image contract: a relay release, and what it needs in the image ====
 # WHAT A RELEASE HOLDS IS NOT LISTED HERE. Its guest artifact says it: every unit, program, link and mode
 # (relay repository, deploy/vm-guest/README.md, "Guest artifact"). The estate pins the artifact by one digest

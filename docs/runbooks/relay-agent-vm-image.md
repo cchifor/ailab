@@ -34,6 +34,7 @@ the role's files ([What is fixed, and how it moves](#what-is-fixed-and-how-it-mo
 | Docker CE, buildx, Compose; `data-root` `/cache/docker`; `default-address-pools` `10.251.0.0/16` in /24s; enabled, not started. Only with `relay_agent_vm_cache_disk`: `docker.service` requires the `/cache` mount | the manifest's `docker.yml` tools, less `oxker` | `docker.yml` |
 | `kernel.panic=10` | the dev_worker role's value | `kernel_panic.yml` |
 | bubblewrap and the `bwrap-userns` AppArmor profile | the dev_worker role's profile file, read from that role | `sandbox.yml` |
+| The `relay-agent-chromium` AppArmor profile: Playwright's Chromium, which is not in the image, may build its own sandbox | the role | `sandbox.yml` |
 | Node 22 (NodeSource) | the major the relay release's programs are tested on | `manifest.yml`, `node.yml` |
 | Claude Code and Codex in `~relay/.npm-global`; Pi on its own Node in `/opt/qwen-pi`; `claude`, `codex` and `pi` in `/usr/local/bin`, where the guest launcher looks | the manifest; the versions of Codex and Pi: the relay release | `manifest.yml`, `harness.yml` |
 | Python, Go | the manifest's `toolchains.yml` tools | `toolchains.yml` |
@@ -356,8 +357,8 @@ disk still holds the old release. Nothing is damaged; apply, and tag again.
 ## How the build job applies it (for S18a)
 
 1. Start from the Ubuntu 24.04 cloud image, on a machine with its own kernel (a KVM guest), so that
-   `relay_agent_vm_kernel_checks` stays `true`: the AppArmor profile is loaded, bubblewrap is
-   exercised as `relay`, and the kernel is asked for `zram` and `virtio_balloon`. The cloud image has
+   `relay_agent_vm_kernel_checks` stays `true`: the two AppArmor profiles are loaded, bubblewrap and
+   the right to a user namespace are exercised as `relay`, and the kernel is asked for `zram` and `virtio_balloon`. The cloud image has
    no `zram` module; the role installs the package that carries it for the kernel that runs
    (`relay_agent_vm_kernel_extra_packages`, `linux-modules-extra-<kernel>`), and stops if `modinfo`
    finds none after that. Size the root disk before the first boot
@@ -502,10 +503,13 @@ No act here touches Proxmox, OpenBao, Gitea's settings or the cluster.
 - **Playwright's library list.** Written from memory of Playwright's table for Ubuntu 24.04, not read
   from a release. A wrong name fails the converge; a missing one shows only in the comparison with
   `PLAYWRIGHT_VERSION`, or when a browser fails to start.
-- **The Chromium sandbox.** Playwright's Chromium needs an unprivileged user namespace, which Ubuntu
-  24.04's AppArmor restricts, and its binary is in the user's cache, where a profile cannot safely
-  attach. The role adds the bubblewrap profile only. Whether Chromium starts with its sandbox on in a
-  guest is the parity probe's row (S52b on a dev-worker, S53 on an agent VM).
+- **The Chromium sandbox.** Chromium's sandbox needs an unprivileged user namespace, which Ubuntu
+  24.04's AppArmor restricts. The `relay-agent-chromium` profile allows it for the paths Playwright gives
+  the browser in the two homes of the `relay` user. Those directories are that user's own, so the profile
+  is no wall between the user and the kernel; the wall is the VM. The build tries the profile on its own
+  kernel with a stand-in for the browser, and that the same program is refused elsewhere. Not covered: a
+  browser that another tool downloads, and a repository that sets `PLAYWRIGHT_BROWSERS_PATH`. Whether Chromium
+  itself starts with its sandbox on in a guest is the parity probe's row (S52b on a dev-worker, S53 on an agent VM).
 - **Docker's image store.** The role writes `containerd-snapshotter: false` so that images stay
   below `data-root` on the cache path. That a new installation of the Docker version the build gets
   would otherwise use the containerd image store on the root disk is from general knowledge, not
@@ -537,7 +541,7 @@ No act here touches Proxmox, OpenBao, Gitea's settings or the cluster.
   included. The two off switches for a cloud-init that comes back were not tried with a cloud-init.
 - **`systemctl enable` without a running systemd** in a chroot build. In the container check the links it made
   were there after the boot.
-- **The AppArmor profile loaded and bubblewrap as `relay`.** Skipped in the container check
+- **The AppArmor profiles loaded, and bubblewrap and a user namespace as `relay`.** Skipped in the container check
   (`relay_agent_vm_kernel_checks: false`); they run only in a real build.
 - **Ubuntu's packages and those of the three added repositories** are what the archives have on the build day, signed.
   They are the part of the image that differs between two builds of one commit

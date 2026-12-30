@@ -248,7 +248,9 @@ eq "the build guard is gone" absent "$(exists /usr/sbin/policy-rc.d)"
 for u in sysinit.target.wants/relay-identity-reset.service multi-user.target.wants/workspace.mount multi-user.target.wants/relay-bootstrap.path multi-user.target.wants/docker.service multi-user.target.wants/relay-agent-vm-probe.path; do
   eq "enabled: $u" present "$(exists "/etc/systemd/system/$u")"
 done
-eq "the bwrap profile parses" 0 "$(apparmor_parser --skip-kernel-load -Q /etc/apparmor.d/bwrap-userns > /dev/null 2>&1; echo $?)"
+for profile in bwrap-userns relay-agent-chromium; do
+  eq "the profile $profile parses" 0 "$(apparmor_parser --skip-kernel-load -Q "/etc/apparmor.d/$profile" > /dev/null 2>&1; echo $?)"
+done
 # The relay release, from its own list.
 while read -r kind path mode what; do
   case "$kind" in

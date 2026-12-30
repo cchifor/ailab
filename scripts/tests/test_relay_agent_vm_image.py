@@ -97,6 +97,7 @@ A4_EXCLUDED_PACKAGES = ["openssh-server", "ttyd", "caddy", "cloudflared", "cloud
 PROGRAMS, SEARCH = VARS["relay_agent_vm_guest_programs"], VARS["relay_agent_vm_search_programs"]
 HUB_CA = VARS["relay_agent_vm_guest_site_content"]["hub-ca"]["path"]
 RECORD = VARS["relay_agent_vm_release_record"]
+BROWSER_PROFILE = "etc/apparmor.d/relay-agent-chromium"
 PRESET = "/usr/lib/systemd/system-preset/00-relay-guest.preset"
 CERTIFICATE = "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n"
 sys.path[:0] = [str(ROOT / "scripts"), str(JOB_SCRIPT.parent), str(Path(__file__).parent)]  # for what the Job's driver imports, and the made-up release
@@ -239,7 +240,18 @@ def role_context(**over):
     context.update(relay_agent_vm_download_digests=DIGESTS, relay_agent_vm_rust=RUST)
     context["relay_agent_vm_tools"] = TOOLS
     context.update(over)
+    context["relay_agent_vm_browser_dirs"] = [env().from_string(d).render(**context) for d in context["relay_agent_vm_browser_dirs"]]
     return context
+
+
+def profile_attaches(text):
+    """The pattern of the paths that the one profile of an AppArmor file attaches to. There `*` is any characters but a slash,
+    `{a,b}` one of the two, `[0-9]` one character, and a variable one of its values."""
+    path, = re.findall(r"^profile \S+ (\S+) flags=\(unconfined\) \{$", text, re.M)
+    for name, words in re.findall(r"^(@\{\w+\}) = (.+)$", text, re.M):
+        path = path.replace(name, "{%s}" % ",".join(words.split()))
+    meaning = {"*": "[^/]*", "{": "(?:", ",": "|", "}": ")"}
+    return re.compile(r"\A" + re.sub(r"\[[^]]+\]|.", lambda m: meaning.get(m[0], m[0] if m[0][1:] else re.escape(m[0])), path) + r"\Z")
 
 
 class RoleShape(unittest.TestCase):
@@ -746,6 +758,55 @@ class Renders(unittest.TestCase):
         self.assertEqual(DEFAULTS["relay_agent_vm_npm_dir"], ".npm-global")
         self.assertEqual(DEFAULTS["relay_agent_vm_pi_root"], "/opt/qwen-pi")
 
+    def test_the_browser_profile_attaches_to_playwrights_chromium_and_to_nothing_beside_it(self):
+        text = render("apparmor-relay-agent-chromium.j2", **role_context())
+        attaches = profile_attaches(text)
+        caches = ["/home/relay/.cache/ms-playwright", "/run/relay/harness/.cache/ms-playwright"]
+        self.assertEqual(role_context()["relay_agent_vm_browser_dirs"], caches)
+        for cache in caches:
+            for browser in ("chromium-1260/chrome-linux64/chrome", "chromium_headless_shell-1260/chrome-headless-shell-linux64/chrome-headless-shell",
+                            "chromium-1148/chrome-linux/chrome", "chromium_headless_shell-1148/chrome-linux/headless_shell"):
+                self.assertRegex(cache + "/" + browser, attaches)
+            for other in ("chromium-1260/chrome-linux64/chrome_crashpad_handler", "chromium-1260/chrome", "chromium-1260/chrome-linux64/x/chrome",
+                          "chromium/chrome-linux64/chrome", "firefox-1589/firefox/firefox", "webkit-2413/pw_run.sh", "chrome"):
+                self.assertNotRegex(cache + "/" + other, attaches)
+        for path in ("/usr/bin/unshare", "/usr/bin/chrome", "/home/other/.cache/ms-playwright/chromium-1260/chrome-linux64/chrome",
+                     "/workspace/home/relay/.cache/ms-playwright/chromium-1260/chrome-linux64/chrome"):
+            self.assertNotRegex(path, attaches)
+        # The namespace is all it gives: no rule beside it, and Ubuntu's own switch is not touched.
+        body = text[text.index(" {\n") + 3:]
+        self.assertEqual([line.strip() for line in body.splitlines() if line.strip()], ["userns,", "include if exists <local/relay-agent-chromium>", "}"])
+        for path in role_files(".yml", ".j2"):
+            self.assertNotIn("apparmor_restrict_unprivileged_userns", "\n".join(code_lines(path)), path.name)
+
+    def test_the_browser_profile_is_tried_on_the_build_machines_kernel(self):
+        tasks = [t for name, t in all_tasks() if name == "sandbox.yml"]
+        profile = next(t for t in tasks if "ansible.builtin.template" in t)["ansible.builtin.template"]
+        self.assertEqual((profile["src"], profile["dest"]), ("apparmor-relay-agent-chromium.j2", "/" + BROWSER_PROFILE))
+        self.assertEqual(profile["validate"], "apparmor_parser --skip-kernel-load -Q %s")
+        load = next(t for t in tasks if t.get("ansible.builtin.command") == "apparmor_parser -r /" + BROWSER_PROFILE)
+        self.assertIn("relay_agent_vm_kernel_checks | bool", load["when"])
+        block = next(t for t in yaml.safe_load((ROLE / "tasks/sandbox.yml").read_text(encoding="utf-8")) if "block" in t)
+        self.assertIn("relay_agent_vm_kernel_checks | bool", block["when"])
+        context = role_context()
+        context["relay_agent_vm_browser_check"] = env().from_string(block["vars"]["relay_agent_vm_browser_check"]).render(**context)
+        copy = next(t for t in block["block"] if "ansible.builtin.copy" in t)["ansible.builtin.copy"]
+        tried = [[env().from_string(a).render(**context) for a in t["ansible.builtin.command"]["argv"]]
+                 for t in block["block"] if "ansible.builtin.command" in t]
+        browser = env().from_string(copy["dest"]).render(**context)
+        self.assertRegex(browser, profile_attaches(render("apparmor-relay-agent-chromium.j2", **role_context())))
+        # Twice the same program with the same words, as the relay user without new privileges: only its path differs.
+        start = ["runuser", "-u", "relay", "--", "setpriv", "--no-new-privs"]
+        self.assertEqual(tried, [start + [program, "--user", "--map-root-user", "/bin/true"] for program in (browser, copy["src"])])
+        may, may_not = (t for t in block["block"] if "ansible.builtin.command" in t)
+        self.assertNotIn("failed_when", may)
+        for rc, stderr, failed in ((1, "unshare: write failed /proc/self/uid_map: Operation not permitted", False), (0, "", True), (127, "setpriv: not found", True)):
+            told = {may_not["register"]: {"rc": rc, "stderr": stderr}}
+            self.assertIs(env().compile_expression(may_not["failed_when"])(**told), failed, stderr)
+        # The image keeps no browser that is none.
+        gone = block["block"][-1]["ansible.builtin.file"]
+        self.assertEqual((gone["state"], env().from_string(gone["path"]).render(**context)), ("absent", browser[:-len("/chrome-linux64/chrome")]))
+
 
 class GuestContractInTheTasks(unittest.TestCase):
     def test_nothing_is_started(self):
@@ -974,8 +1035,10 @@ class GuestContractInTheTasks(unittest.TestCase):
         used = set(re.findall(r"/usr/s?bin/[A-Za-z0-9._-]+", re.sub(r"\A#!.*\n", "", program)))
         self.assertTrue({"/usr/sbin/blkid", "/usr/sbin/wipefs", "/usr/sbin/mkfs.ext4"} <= used, used)
         self.assertEqual(sorted(used - {p["path"] for p in PROGRAMS}), [])
-        self.assertIn(":".join(VARS["relay_agent_vm_harness_program_dirs"]),
-                      (files / "opt/relay/runtime/vm-guest-launch.mjs").read_text(encoding="utf-8"))
+        launcher = (files / "opt/relay/runtime/vm-guest-launch.mjs").read_text(encoding="utf-8")
+        self.assertIn(":".join(VARS["relay_agent_vm_harness_program_dirs"]), launcher)
+        # The home the launcher gives a harness, below which its browsers go.
+        self.assertIn('"%s"' % VARS["relay_agent_vm_browser_dirs"][1][:-len("/.cache/ms-playwright")], launcher)
         for unit in (files / "usr/lib/systemd/system").iterdir():
             for line in unit.read_text(encoding="utf-8").splitlines():
                 if line.startswith("User="):
@@ -1066,6 +1129,7 @@ def settings(**over):
         "harness_programs": VARS["relay_agent_vm_harness_programs"] + [p["name"] for p in SEARCH],
         "search_programs": SEARCH,
         "harness_program_dirs": VARS["relay_agent_vm_harness_program_dirs"],
+        "browser_dirs": role_context()["relay_agent_vm_browser_dirs"],
     }
     c.update(over)
     return c
@@ -1165,6 +1229,7 @@ class FakeImage:
                    '  TAG+="systemd", ENV{SYSTEMD_WANTS}="qemu-guest-agent.service"\n')
         self.write("etc/sysctl.d/99-kernel-panic.conf", "# managed\nkernel.panic=10\nkernel.panic_on_oops=0\n")
         self.write("etc/apparmor.d/bwrap-userns", "profile\n")
+        self.write(BROWSER_PROFILE, render("apparmor-relay-agent-chromium.j2", **context))
         self.write("etc/machine-id", "0123456789abcdef0123456789abcdef\n")
         self.write("usr/lib/systemd/system-preset/90-systemd.preset", "enable getty@.service\ndisable *\n")
 
@@ -1557,6 +1622,22 @@ class ImageCheck(unittest.TestCase):
         self.image.write("usr/lib/systemd/system/qemu-guest-agent.service", "[Unit]\n")
         self.image.write("usr/sbin/policy-rc.d", "#!/bin/sh\nexit 101\n")
         self.fails("no leftover build guard")
+
+    def test_the_browser_profile(self):
+        """The file is there, allows the namespace, and is for each directory that Playwright puts a browser in."""
+        name = "relay-agent-chromium AppArmor profile"
+        text = (self.image.root / BROWSER_PROFILE).read_text(encoding="utf-8")
+        for broken, said in ((text.replace("  userns,\n", ""), "does not allow a user namespace"),
+                             (text.replace("  userns,\n", "  # userns,\n"), "does not allow a user namespace"),
+                             (text.replace("/home/relay/.cache/ms-playwright ", ""), "does not name /home/relay/.cache/ms-playwright"),
+                             (text.replace(" /run/relay/harness/", " /run/relay/"), "does not name /run/relay/harness/.cache/ms-playwright"),
+                             (text.replace("@{relay_browsers} =", "# @{relay_browsers} ="), "does not name /home/relay"), ("", "does not allow")):
+            with self.subTest(said=said):
+                self.assertNotEqual(broken, text)
+                self.image.write(BROWSER_PROFILE, broken)
+                self.assertIn(said, self.fails(name))
+        self.image.remove(BROWSER_PROFILE)
+        self.assertIn("no /" + BROWSER_PROFILE, self.fails(name))
 
     def test_something_starts_the_guest_agent(self):
         """No link enables it. Its package's udev rule does it, so the image needs that rule, and nothing may stand before it."""
