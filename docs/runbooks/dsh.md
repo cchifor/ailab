@@ -659,17 +659,29 @@ verify that the mounted credential authenticates, and then remove the previous p
 
 ---
 
-## The conductor validator image pin on ci-runner-1 (removed 2026-12-30)
+## The conductor validator image pin on ci-runner-1 (removed in C1, 2026-12-30)
 
-`ci-runner-1` ran a sleeping container, `dsh-conductor-image-pin`, from 2026-09 to 2026-12-30. It kept the
+`ci-runner-1` ran a sleeping container, `dsh-conductor-image-pin`, from 2026-09. It kept the
 conductor's validation image `sha256:318b8ae52ecf3656a602ba9edcc29d2130728a5f2ea9ac5ece2658df77fda39d`
 referenced, so neither runner cleanup pruned it. dsh is retired (owner decision 2026-12-26), and the pin
-was removed when `ci-runner-1` moved to the Lab VLAN 3 (C1):
+goes with `ci-runner-1`'s move to the Lab VLAN 3 (C1):
 - `ansible/dsh-validator-pin-remove.yml` stops and removes the timer, the unit, the container and the
   script;
 - `host_vars/ci-runner-1.yml` no longer extends the cleanup exclusion or the GitHub reclaim keep-list;
 - the pin role, its playbook and `scripts/tests/test_dsh_validator_pin.py` are deleted. Git history has
-  them, for a restore.
+  them, for a restore. The reclaim keep-list tests that file also held, for roles that stay, are now in
+  `scripts/tests/test_runner_reclaim_keep_list.py`.
+
+Apply, while `ci-runner-1` is disabled in Gitea and idle (from WSL, `ansible/` dir, `ANSIBLE_CONFIG` explicit):
+
+```bash
+ansible-playbook dsh-validator-pin-remove.yml
+ansible-playbook gitea-runners.yml -l ci-runner-1      # writes the fleet default exclusion again
+ssh ubuntu@<ci-runner-1> 'sudo docker ps -a --filter name=dsh-conductor-image-pin --format "{{.Names}}";
+  systemctl list-unit-files "dsh-conductor-image-pin*" --no-legend; grep INFRA_EXCLUDE /etc/gitea-runner-cleanup.env'
+```
+
+Done when the first two print nothing and the env line reads `"buildkit|buildx"`.
 
 With the pin gone, the image is no longer kept from the runners' prunes: the Gitea cleanup removes it
 once it is unused for a day. Still on the host, for the dsh retirement to take item by item with the

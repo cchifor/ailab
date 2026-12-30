@@ -8,7 +8,7 @@
 #   exclusion, because host_vars/ci-runner-1.yml no longer extends it.
 # Left on the host on purpose: the hand-installed dsh-validation helper, its policy and the image
 # archive under /var/lib/dsh-validation. The dsh retirement takes those item by item with the owner.
-# A second run changes nothing.
+# A second run changes nothing on the host: only the systemd reload runs again.
 - name: Remove the dsh conductor validator image pin from ci-runner-1
   hosts: ci-runner-1
   become: true
@@ -32,17 +32,21 @@
         label: "{{ item.item }}"
       when: item.stat.exists
 
-    # `docker rm -f` exits 0 for a missing name too, so look first: the change is reported only
-    # when a container was there.
+    # Look first, so the change is reported only when a container was there. The absent case is matched
+    # case-insensitively: Docker CLI versions word it `No such` or `no such`.
     - name: Look for the pin container
       ansible.builtin.command: docker container inspect dsh-conductor-image-pin
       register: pin_container
       changed_when: false
       check_mode: false # read-only; the next task needs its rc in --check too
-      failed_when: pin_container.rc != 0 and 'No such' not in pin_container.stderr
+      failed_when: pin_container.rc != 0 and 'no such' not in (pin_container.stderr | lower)
 
+    # A container that went between the look and this task is not a failure either.
     - name: Remove the pin container (the image is no longer kept from the prunes)
       ansible.builtin.command: docker rm -f dsh-conductor-image-pin
+      register: pin_rm
+      changed_when: true
+      failed_when: pin_rm.rc != 0 and 'no such' not in (pin_rm.stderr | lower)
       when: pin_container.rc == 0
 
     - name: Remove the unit files and the script
@@ -53,9 +57,9 @@
         - /etc/systemd/system/dsh-conductor-image-pin.timer
         - /etc/systemd/system/dsh-conductor-image-pin.service
         - /usr/local/libexec/dsh-conductor-image-pin.py
-      register: pin_files
 
-    - name: Reload systemd once the unit files are gone
+    # Every run, not only when this run removed a file: a run that dies after the removal must not leave
+    # the stale units loaded for the next one.
+    - name: Reload systemd so the removed units are gone from it
       ansible.builtin.systemd_service:
         daemon_reload: true
-      when: pin_files is changed

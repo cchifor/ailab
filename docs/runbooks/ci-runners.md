@@ -1017,8 +1017,8 @@ stop/start for each.
 - **Rebuild a VM (DR):** that runner's saved plan and its apply (§3; it recreates the VM) → `just runners`.
   Stateless/ephemeral — no data loss. During C1 a runner in `lab_vlan_guests` is recreated on `Lab`, and any other on
   `Home` (`docs/runbooks/dev-workers.md`, "VLAN move (C1)").
-  ci-runner-1's dsh validator image pin was removed on 2026-12-30 (dsh is retired; `dsh.md` § "The conductor
-  validator image pin on ci-runner-1"), so ci-runner-1 rebuilds like the others.
+  ci-runner-1's dsh validator image pin is removed in C1 (dsh is retired; `dsh.md` § "The conductor
+  validator image pin on ci-runner-1" has the play and its check), so ci-runner-1 rebuilds like the others.
 - **Teardown:** `tofu -chdir=kubernetes/infra/runners destroy`, then remove the offline runners in the
   GitHub UI.
 

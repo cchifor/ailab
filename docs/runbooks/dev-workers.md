@@ -238,7 +238,7 @@ tree ("Cloud runners (cloudlab)", below), and `cloud-ci-18`, never started, goes
 then the other cloudlab runners, per host, each drained first; then one canary ailab runner, then the other ailab
 runners, then the reviewers, then the dev-workers. Not
 `ci-runner-1` as the canary: it was the dsh validator pin (`ansible/roles/dsh_validator_pin` asserted
-`ansible_host == '192.168.0.14'`), so it moved with the pin's removal (dsh is retired; `dsh.md` § "The conductor
+`ansible_host == '192.168.0.14'`), so it moves with the pin's removal (dsh is retired; `dsh.md` § "The conductor
 validator image pin on ci-runner-1"). `kubernetes/apps/apps/dsh/conductor.runtime.json` still names `192.168.0.14`:
 dsh's own config goes with the dsh retirement. `ci-runner-2` (4102, ai-node2) is a plain one. The first tagged guest on each
 Proxmox host is a first for that host (step 8), so take the first guest of ai-node1 and ai-node3 as slowly as the
