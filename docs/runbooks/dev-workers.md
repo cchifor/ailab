@@ -31,7 +31,7 @@ per-worker overrides: `memory_floating_mib` (12 GiB floor on dw3 and 16 GiB on d
 | dev-worker-1 | ai-node1 | 4201 | 192.168.3.8 (Lab VLAN 3 since 2026-12-30, C1; was 192.168.0.8) | 8 vCPU / 16 GiB (**16** floor = ceiling, node1) / 60+128 GiB |
 | dev-worker-2 | ai-node2 | 4202 | 192.168.3.9 (Lab VLAN 3 since 2026-12-30, C1; was 192.168.0.9) | 8 vCPU / 16 GiB (**8**–16 balloon, node2 floor) / 60+**225** GiB |
 | dev-worker-3 | ai-node1 | 4204 | 192.168.3.10 (Lab VLAN 3 since 2026-12-30, C1; was 192.168.0.10) | 8 vCPU / 16 GiB (**12**–16 balloon, node1 floor) / 60+128 GiB |
-| dev-worker-4 | ai-node2 | 4205 | 192.168.0.11 | 8 vCPU / 16 GiB (**6**–16 balloon, node2 floor) / 60+128 GiB |
+| dev-worker-4 | ai-node2 | 4205 | 192.168.3.11 (Lab VLAN 3 since 2026-12-30, C1; was 192.168.0.11) | 8 vCPU / 16 GiB (**6**–16 balloon, node2 floor) / 60+128 GiB |
 | dev-worker-5 | ai-node1 | 4207 | 192.168.3.45 (Lab VLAN 3 since 2026-12-30, C1; was 192.168.0.45) | 8 vCPU / 16 GiB (4–16 balloon, the uniform floor: ai-node1 has no room for more) / 60+128 GiB (2026-12-27 as dev-worker-7; renamed 2026-12-28) |
 | dev-worker-6 | ai-node2 | 4208 | 192.168.0.46 | 8 vCPU / 16 GiB (**8**–16 balloon) / 60+128 GiB (2026-12-27 as dev-worker-8, after ci-runner-10's retirement; renamed 2026-12-28) |
 
@@ -3922,7 +3922,7 @@ one-person company — so it gets one host, a memory cap, and a kill switch.
   secrets; agent-resume on: the point of the pilot), the `herdr.service` system unit (runs
   `herdr server` headless as c4, memory-capped like agentforge), and the `herdr-pilot-reset` hatch.
 - **Attach:** SSH in (you land in tmux `main` via the auto-attach) and run `herdr` in a pane — or
-  bypass tmux entirely with `ssh -t c4@192.168.0.11 herdr` (a remote command runs a non-login
+  bypass tmux entirely with `ssh -t c4@192.168.3.11 herdr` (a remote command runs a non-login
   shell, so the `/etc/profile.d` hook is never sourced; the hook itself fires for login shells
   with an SSH tty). **Prefix collision:** tmux and herdr both use `ctrl+b`; inside a tmux pane,
   `ctrl+b ctrl+b <key>` reaches herdr.
@@ -4030,7 +4030,7 @@ change with `-t tmux`).
 
 **herdr remote attach (dev-worker-4).** Install herdr ≥ 0.8.2 on the workstation
 (`powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex"` — 0.8.2 is the
-first stable with Windows `--remote`), attach with `herdr --remote ssh://c4@192.168.0.11`, copy a
+first stable with Windows `--remote`), attach with `herdr --remote ssh://c4@192.168.3.11`, copy a
 screenshot, focus the agent's pane, press `ctrl+v`: herdr ships the PNG over the SSH connection
 (16 MiB cap), stages it under `/tmp/herdr-clipboard-images-<uid>/` (0600; deleted when the client
 disconnects and after 24 h — have the agent read it before detaching) and bracket-pastes the path. If
