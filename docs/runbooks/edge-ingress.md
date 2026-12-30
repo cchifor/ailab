@@ -240,8 +240,13 @@ just edge-gateway-apply --only dhcp --plan-hash <hash>
 - **The VIP's network**: the plan takes a VIP in Home (`lan.subnet`) or in the one other network that
   `gateway.yaml` names, `vip_network` (Infra, `192.168.2.1/24`, the gateway's address/prefix). It refuses any
   other, the gateway's own address, and Home's DHCP range. Infra's DHCP range is the home network's
-  (`cchifor/home`): when the range the controller serves there covers the VIP, the plan prints a `WARN` line;
-  take the address out of that range before the apply.
+  (`cchifor/home`), and the plan reads it from the controller:
+  - `ERROR  vip ... lies inside the DHCP range ...`: the plan stops. Change the range on the home network's side,
+    then plan again. There is no flag to pass it.
+  - `WARN   the DHCP range of 192.168.2.0/24 was NOT checked ...`: the controller has no such network, has it with
+    another gateway address or prefix, or its DHCP settings cannot be read. The apply would go on: look at the
+    network on the controller first.
+  - no such line: the range is clear of the VIP, or DHCP is off there.
 - **Local records**: each `lan_dns` host is a CNAME to `edge-vip.lan`, whose one A record is the VIP
   (`gateway.yaml` `local_dns.vip_name`). Check a host with `nslookup -type=A <host> 192.168.0.1` (the
   alias, then 192.168.0.51) and `-type=AAAA` (a name, no addresses). An A record per host would let the

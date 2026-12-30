@@ -33,8 +33,10 @@ lan:
 
 # The one other network the VIP may live in, in lan.subnet's form: the gateway's address/prefix. A VIP in
 # neither is refused, and so is the gateway's own, the network's or the broadcast address. It is no place for
-# a guest record (local_dns.guest_networks), nor a guest network one for the VIP. The network itself and its
-# DHCP range are not the reconciler's: the plan warns when the range the controller serves there covers the VIP.
+# a guest record, nor a guest network one for the VIP: a network that overlaps lan.subnet or an entry of
+# local_dns.guest_networks is refused here. The network itself and its DHCP range are not the reconciler's. It
+# reads the range from the controller: one that covers the VIP is an error and is changed there first, one
+# that could not be checked is a WARN line of the plan.
 vip_network: 192.168.2.1/24 # Infra, VLAN 2 (docs/network-plan.md, docs/runbooks/infra-zone-move.md)
 
 # WAN TCP 443 -> the VIP. Created only once the VIP answers (the reconciler checks it), and only while

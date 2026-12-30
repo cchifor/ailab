@@ -306,8 +306,16 @@ def guest_networks(g) -> list:
 
 def vip_networks(g) -> list:
     """Where the VIP may live: Home from lan.subnet, then vip_network when gateway.yaml names it. A guest network is none
-    of them, and vip_network is none for a guest record: each key says one thing."""
-    return gateway_networks([g["lan"]["subnet"], *([g["vip_network"]] if "vip_network" in g else [])])
+    of them, and vip_network is none for a guest record: one that shares an address with Home or a guest network is
+    refused, so no address is in two of them."""
+    others = guest_networks(g)
+    if "vip_network" not in g:
+        return others[:1]
+    [(net, own)] = gateway_networks([g["vip_network"]])
+    for i, (other, _) in enumerate(others):
+        if net.overlaps(other):
+            raise GatewayError(f"vip_network {net} overlaps {'local_dns.guest_networks' if i else 'lan.subnet'} {other}")
+    return [others[0], (net, own)]
 
 
 def vip_errors(vip, networks) -> list:
@@ -320,21 +328,40 @@ def vip_errors(vip, networks) -> list:
     return [f"vip {vip} is not on {' or '.join(str(net) for net, _ in networks)}"]
 
 
-def vip_in_a_pool(g, vip, rows) -> list:
-    """The controller's own DHCP ranges of vip_network that cover the VIP. Home's range is gateway.yaml's (`lan`) and is
-    refused there; this network and its range are not the reconciler's, so the plan says it and goes on."""
-    out = []
+def vip_dhcp(g, vip, rows) -> tuple:
+    """([errors], [warnings]) on the DHCP range that the controller (`rows`, its networks) serves where the VIP lives, when
+    that is vip_network; Home's range is gateway.yaml's own (`lan`). A range that covers the VIP is an error, as in Home:
+    a client may be given it. The reconciler does not own this network, so the range is changed on the network's side. A
+    range that was not checked is a warning. No word means: clear of the VIP, or DHCP is off there."""
+    net, own = vip_networks(g)[-1]
+    if "vip_network" not in g or vip not in net:
+        return [], []
+    errors, unchecked, known = [], [], False
     for n in rows:
-        if "vip_network" not in g or n.get("ip_subnet") != g["vip_network"] or not n.get("dhcpd_enabled"):
-            continue
         try:
-            start, stop = (ipaddress.IPv4Address(n.get(k)) for k in ("dhcpd_start", "dhcpd_stop"))
+            iface = ipaddress.IPv4Interface(str(n.get("ip_subnet")))
         except ValueError:
             continue
-        if start <= vip <= stop:
-            out.append(f"vip {vip} lies inside the DHCP range {start}-{stop} that the controller serves on {n.get('name')}: "
-                       "a client may be given it")
-    return out
+        if vip not in iface.network:
+            continue
+        known = True
+        if (iface.network, iface.ip) != (net, own):
+            unchecked.append(f"the controller has {iface} there ({n.get('name')}), not {g['vip_network']}")
+        if n.get("dhcpd_enabled") is False:
+            continue
+        try:
+            start, stop = (ipaddress.IPv4Address(str(n.get(k))) for k in ("dhcpd_start", "dhcpd_stop"))
+        except ValueError:
+            start = stop = None
+        if n.get("dhcpd_enabled") is not True or start is None or start > stop or start not in iface.network \
+                or stop not in iface.network:
+            unchecked.append(f"the DHCP settings of {n.get('name')} cannot be read")
+        elif start <= vip <= stop:
+            errors.append(f"vip {vip} lies inside the DHCP range {start}-{stop} that the controller serves on {n.get('name')}: "
+                          "change it there first")
+    if not known:
+        unchecked.append("the controller has no such network")
+    return errors, [f"the DHCP range of {net} was NOT checked for vip {vip}: {why}" for why in unchecked]
 
 
 def guest_record_errors(records, vip_name, networks) -> list:
@@ -580,7 +607,8 @@ def make_plan(g, reg, state, inv, only=None, adopt=(), forget=(), skip_vip_check
     errors.extend(vip_errors(vip, vip_networks(g)))
     if start <= vip <= stop:
         errors.append(f"vip {vip} lies inside the desired DHCP range {start}-{stop}")
-    warnings.extend(vip_in_a_pool(g, vip, inv["networkconf"]))
+    for said, found in zip((errors, warnings), vip_dhcp(g, vip, inv["networkconf"])):
+        said.extend(found)
 
     # ---- dhcp: the network named in gateway.yaml, owned through the state file like everything else
     if "dhcp" in only:
