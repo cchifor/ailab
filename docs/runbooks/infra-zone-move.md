@@ -446,6 +446,20 @@ projected token fails until the kubelet rotates it, up to an hour. So, in this o
    kube-apiserver-<cp> -o jsonpath='{.spec.containers[0].args}'`, those two flags only).
 2. Then `cluster.controlPlane.endpoint: https://192.168.2.40:6443` on every node (no reboot; the rehearsal applied it
    on CPs and workers without one).
+   **The VIP holder goes last, and its apply opens a ~45 s gap on the VIP.** On a CP the endpoint change rewrites the
+   kube-apiserver static pod, so its kube-apiserver restarts about 40 s after the patch, with identical flags.
+   (Step 1's pins change nothing: they equal what Talos already generates.) The VIP stays on its holder while that
+   happens. In production (2026-12-30) `192.168.2.40:6443` refused every client from 22:09:29Z to ~22:10:15Z,
+   including the dev workers' kubeconfigs, the workstation and k8stoken-sync.
+   - Find the holder: `talosctl -n <cp> get addresses | grep 192.168.2.40/32`. Patch the other two CPs first.
+   - Announce the gap before the holder's apply. `etcd forfeit-leadership` does not move the VIP: the VIP has its
+     own election, separate from the etcd leader. In production the leader was cp3 and the VIP stayed on cp2.
+     The holder gives the VIP up only on shutdown or reboot, or when its vip config is removed. That is not
+     worth it for a no-reboot change.
+   - Watch each CP at least 75 s after its apply, and go on only once `kube-apiserver-<cp>`'s container
+     `startedAt` has moved and the pod is Ready. A 45 s watch closed before the restart.
+   - Workers restart nothing: their KubePrism endpoints drop `192.168.0.40`, and no pod restarts.
+   - A client that must not see the gap needs more than one endpoint (as KubePrism has), not the VIP alone.
 3. The C7 gate: a token minted before passes TokenReview; every node's `get kubeprismstatuses` is healthy and
    `get kubeprismendpoints` lists `192.168.2.40`; OpenBao's Kubernetes login works; a freshly minted kubeconfig works;
    nodes Ready.
