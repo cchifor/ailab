@@ -96,13 +96,26 @@ resource "talos_cluster_kubeconfig" "this" {
   node                 = var.control_planes["cp1"].ip
   endpoint             = var.control_planes["cp1"].ip
 
-  # C2: the same reason as talos_machine_bootstrap. The kubeconfig's server is the cluster endpoint
-  # (the VIP), not this node; the node/endpoint pair is only where it is fetched from.
+  # C2. node/endpoint are only where the kubeconfig is fetched from: its server is the cluster endpoint.
+  # Provider 0.12 changes them IN PLACE, with no fetch. It fetches again only on create, or when the
+  # client certificate is inside certificate_renewal_duration (720h) of its expiry, and then it dials the
+  # PLANNED endpoint. So they follow cp1's current address: no ignore_changes. With ignore_changes, that
+  # renewal would dial cp1's old Home address after the move and fail.
+  # The server inside the kubeconfig is the cluster endpoint at fetch time. Nothing in the provider
+  # fetches again when the endpoint changes (S5, docs/runbooks/infra-zone-move.md), so the
+  # terraform_data below replaces this resource when it does. The replace runs after the machine-config
+  # apply (depends_on chain), so the new kubeconfig names the new endpoint.
   lifecycle {
-    ignore_changes = [node, endpoint]
+    replace_triggered_by = [terraform_data.cluster_endpoint]
   }
 
   depends_on = [talos_machine_bootstrap.this]
+}
+
+# The cluster endpoint as a resource, for replace_triggered_by above (a variable cannot be referenced
+# there). Its first plan creates it, which changes nothing outside the state.
+resource "terraform_data" "cluster_endpoint" {
+  input = "https://${var.cluster_vip}:6443"
 }
 
 # Note: talos_cluster_health is intentionally omitted here — nodes stay NotReady until Cilium

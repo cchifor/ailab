@@ -110,10 +110,15 @@ No IaC holds a Proxmox host's `/etc/network/interfaces` or corosync. H is by han
 Infra address at the same time. There is no BMC: a lockout is a walk to the box, so the owner stays at home and
 reachable for the whole of H.
 
+**Every step is one self-contained script, run in its own session.** Step 0 prints its directory
+(`/root/c2-<host>-<HHMM>`); every later script names that directory LITERALLY in its first line, never through a
+variable from an earlier session: step 1 drops the SSH session, and the peer of step 4 has no such directory at
+all (its own copies go to a directory it names itself). Below, `$B` stands for that literal path.
+
 ### Step 0: checks and backups (nothing changes yet)
 
 ```bash
-B=/root/c2-$(hostname)-$(date -u +%H%M); mkdir -p $B
+B=/root/c2-$(hostname)-$(date -u +%H%M); mkdir -p $B; echo "B=$B"   # note it: later steps write it out
 test ! -e /etc/network/interfaces.new                   # MUST be absent: pvenetcommit applies it at the next boot
 ifquery -a -c                                           # running state == config, exit 0
 cat /sys/class/net/vmbr0/bridge/vlan_filtering          # 0: tag=N guests make PVE build <uplink>.N + vmbr0vN
@@ -167,34 +172,92 @@ sha256sum $B/* > $B/SHA256SUMS
   **Dry-run it once with identical files**: `mkdir $B/same && cp /etc/network/interfaces $B/same/interfaces.revert
   && cp /etc/hosts /etc/resolv.conf $B/same/ && sh $B/revert.sh $B/same`. It must exit 0, and `ip -br addr`
   must be unchanged.
-- **Arm the dead-man timer**: `systemd-run --on-active=600 --unit=c2-revert /bin/sh $B/revert.sh $B`. Then
-  `systemctl list-timers 'c2-revert*'` must show it.
+- The dead-man timer is NOT armed here: step 1 arms it, in the same script as the change, so its 600 s start
+  counting at the change and not during the checks before it.
 
 ### Steps 1-6, in this order (the network first, corosync only after it is confirmed)
 
-1. Install the new files and apply them **detached**, so the dropped SSH session cannot cut the apply off:
-   `cp $B/interfaces.c2 /etc/network/interfaces && cp $B/hosts.c2 /etc/hosts && cp $B/resolv.c2 /etc/resolv.conf
-   && systemd-run --unit=c2-apply ifreload -a`.
-2. From the workstation, within 2 minutes: SSH to `192.168.2.N`; `ping -c 3 192.168.2.1`; `ip -br addr` shows
-   `192.168.2.N` on `vmbr0v2` and no `192.168.0.N`.
-3. Only then: `systemctl stop c2-revert.timer`.
-4. On a quorate PEER (still on Home): `cp /etc/pve/corosync.conf $B-peer.conf` (a unique, timestamped name),
-   then `cp /etc/pve/corosync.conf /etc/pve/corosync.conf.new`, edit `.new` (this host's `ring0_addr` ->
-   `192.168.2.N`, `config_version` + 1), `mv /etc/pve/corosync.conf.new /etc/pve/corosync.conf`.
-5. On the moved host: `systemctl restart corosync pve-cluster`. Then `pvecm status` (quorate, 3 votes) on all
-   three. On each peer, `corosync-cfgtool -n` must show the link to `192.168.2.N` connected. If it does not, restart
-   corosync on that peer, one peer at a time (no HA: safe). Known last resort, if a second host drops during H:
+The moved host leaves the corosync membership at step 1: its old address is gone, and the peers still know it by
+that address. It stays out until step 5, about 3-6 minutes. The other two hold quorum (2 of 3); `/etc/pve` on the
+moved host is read-only in that time and its guests keep running (no HA resources: `ha-manager status` shows none,
+so nothing fences). Not a member, it never receives the corosync file the peer writes in step 4: pmxcfs only writes
+`/etc/corosync/corosync.conf` on the quorate members. Its local copy still names its old address, which no
+local interface has, so a restart with it cannot bring it back. Step 5 therefore puts the peer's file in place
+on the moved host by hand. That is the Proxmox VE procedure for a node that cannot rejoin ("Write Configuration
+When Not Quorate", pvecm chapter of the admin guide: edit the local copy `/etc/corosync/corosync.conf` so that
+corosync can start again, with the same content on all nodes).
+
+1. **On the host**, one script: arm the dead-man timer, then install the new files and apply them **detached**
+   (the dropped SSH session cannot cut the apply off):
+
+   ```bash
+   B=/root/c2-<host>-<HHMM>          # literal, from step 0
+   set -e
+   systemd-run --on-active=600 --unit=c2-revert /bin/sh $B/revert.sh $B
+   systemctl list-timers 'c2-revert*' --no-pager | grep -q c2-revert
+   cp $B/interfaces.c2 /etc/network/interfaces && cp $B/hosts.c2 /etc/hosts && cp $B/resolv.c2 /etc/resolv.conf
+   systemd-run --unit=c2-apply ifreload -a
+   ```
+2. From the workstation, within 2 minutes, a NEW session to `192.168.2.N`: `ping -c 3 192.168.2.1`; `ip -br addr`
+   shows `192.168.2.N` on `vmbr0v2` and no `192.168.0.N`; `systemctl status c2-apply` ended with status 0.
+3. Only then, in that session: `systemctl stop c2-revert.timer`.
+4. **On a quorate PEER** (still on Home), one script with its own directory and the literal values (`N` the
+   moved host's number, `V` the current `config_version`):
+
+   ```bash
+   P=/root/c2-corosync-<host>-<HHMMSS>   # literal, new, on the peer
+   set -e
+   mkdir $P && cp /etc/pve/corosync.conf $P/before.conf
+   cp /etc/pve/corosync.conf /etc/pve/corosync.conf.new
+   sed -i -e 's/ring0_addr: 192\.168\.0\.N$/ring0_addr: 192.168.2.N/' -e 's/config_version: V$/config_version: V+1/' /etc/pve/corosync.conf.new
+   test "$(diff $P/before.conf /etc/pve/corosync.conf.new | grep -c '^>')" = 2   # exactly the two lines
+   mv /etc/pve/corosync.conf.new /etc/pve/corosync.conf
+   sleep 10; cmp /etc/pve/corosync.conf /etc/corosync/corosync.conf && sha256sum /etc/corosync/corosync.conf
+   ```
+
+   Then on the other peer: `sha256sum /etc/corosync/corosync.conf` is the same. Both peers reload corosync
+   themselves (pmxcfs runs the reload when the version goes up).
+5. **On the moved host: the peer's file, by hand, then the restart.** From the workstation, copy the peer's
+   `/etc/corosync/corosync.conf` to the moved host as `/etc/corosync/corosync.conf.c2` (the file holds no key;
+   `/etc/corosync/authkey` does not change). Then on the moved host, one script, with the peer's sha256 written in:
+
+   ```bash
+   B=/root/c2-<host>-<HHMM>          # literal
+   set -e
+   test "$(sha256sum < /etc/corosync/corosync.conf.c2 | cut -d' ' -f1)" = "<the peer's sha256>"
+   cp /etc/corosync/corosync.conf $B/corosync.local.before
+   mv /etc/corosync/corosync.conf.c2 /etc/corosync/corosync.conf
+   systemctl restart corosync
+   sleep 15; corosync-quorumtool -s | grep -E 'Quorate|Total votes'   # Yes, 3
+   systemctl restart pve-cluster
+   pvecm status | grep -E 'Quorate|Total votes'
+   ```
+
+   On each peer, `corosync-cfgtool -n` must show node N `connected` at `192.168.2.N`. If a peer does not (its
+   reload did not take the changed address), restart corosync on that peer, one peer at a time, and only while
+   the other two are linked to each other, so quorum holds. Last resort, if a second host drops during H:
    `pvecm expected 1` on the host that must act.
 6. `pvecm updatecerts --force && systemctl restart pveproxy`. Then check:
    - `iptables -t nat -S | grep 10.55.0.254` carries both `192.168.0.0/24` and `192.168.2.0/24`;
    - `pvesm status` shows `qnap-nfs` active;
    - `mount | grep nfs`.
 
+The relay SDN guard (`relay-agent-sdn-guard.path`, on hosts with `relay_agent_host_sdn_guard_state: present`)
+watches `/etc/network/interfaces`. A change to that file alone, with the SDN file unchanged, is somebody's own
+network edit: the guard judges it by the host's health, adopts it when green, and never undoes it
+(`relay-agent-sdn-guard.py`, class `Change`). It does not undo H.
+
+Why not a second corosync link on the Infra addresses first: a knet link needs a local address at both ends.
+The Infra addresses do not exist on a host until it moves, and a host never holds a Home and an Infra address
+at once (above). So a link1 on `192.168.2.x` has no two live ends until two hosts are on Infra, and it does not
+keep the first moved host in the membership. It would also change corosync on all three hosts live, twice (add
+link1, later drop link0), where this order changes one entry per host.
+
 Rollback:
 - Before step 3: the timer fires, or run `sh $B/revert.sh $B`.
-- After step 4: restore the corosync file on a quorate peer with `config_version` + 1 more, run
-  `sh $B/revert.sh $B` on the host, then `systemctl restart corosync pve-cluster` on it.
-
+- After step 4: on a quorate peer, put `ring0_addr` back to `192.168.0.N` with `config_version` + 1 more (the
+  same script as step 4, the other way round). Run `sh $B/revert.sh $B` on the host. Then step 5 again with
+  that file: copy it to the host, check the sha256, move it into place, restart corosync and pve-cluster.
 ## The bundle, in order
 
 The details (times, verification commands) are in the C2 plan. The order is fixed:
@@ -310,3 +373,13 @@ projected token fails until the kubelet rotates it, up to an hour. So, in this o
    nodes Ready.
 
 The cluster keeps `https://192.168.0.40:6443` as its token identity. It is a string; nothing has to answer there.
+
+In tofu (`kubernetes/infra`), S5's values PR sets `cluster_vip = "192.168.2.40"` and adds the two pins as an
+`apiServer.extraArgs` patch, so the next CP plan matches what is live. That plan also replaces
+`talos_cluster_kubeconfig.this`: `terraform_data.cluster_endpoint` changes with the endpoint and
+`replace_triggered_by` re-fetches the kubeconfig. The provider fetches again only on create or near the client
+certificate's expiry, never on an endpoint change, so without this `_out/kubeconfig` would keep naming
+`192.168.0.40`. The fetch runs after the machine-config apply and dials cp1's current address: the resource no
+longer ignores changes to `node`/`endpoint`, which an address change updates in place with no fetch. Until that
+apply, the kubeconfig and talosconfig in use are edited by hand (`kubectl config set-cluster ... --server
+https://192.168.2.40:6443`; talosctl endpoints are the CPs' own addresses).

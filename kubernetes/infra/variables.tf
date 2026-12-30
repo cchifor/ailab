@@ -146,10 +146,36 @@ variable "control_planes" {
     error_message = "control_planes[*].net_zone must be \"home\" or \"infra\"."
   }
   validation {
+    # The zone follows the placement: untagged = Home, VLAN 2 = Infra (docs/network-plan.md). A CP lives on
+    # nothing else, so a moved CP cannot keep the Home label (which would keep it in the Home MetalLB
+    # advertisement), and a Home CP cannot carry the Infra one.
+    condition     = alltrue([for v in values(var.control_planes) : v.vlan_id == null ? v.net_zone == "home" : (v.vlan_id == 2 && v.net_zone == "infra")])
+    error_message = "control_planes[*]: untagged means net_zone \"home\"; vlan_id 2 (Infra) means net_zone \"infra\". No other vlan_id."
+  }
+  validation {
+    # Dotted quad, each octet 0-255 (the regex alone let 999.1.1.1 through; cidrhost refuses it).
     condition = alltrue([for v in values(var.control_planes) : alltrue([
-      for a in compact([v.gateway, v.vip, v.edge_vip]) : can(regex("^([0-9]{1,3}[.]){3}[0-9]{1,3}$", a))
+      for a in compact([v.ip, v.host_ip, v.gateway, v.vip, v.edge_vip]) :
+      can(regex("^([0-9]{1,3}[.]){3}[0-9]{1,3}$", a)) && can(cidrhost("${a}/32", 0))
     ])])
-    error_message = "control_planes[*].gateway, vip and edge_vip must be IPv4 addresses."
+    error_message = "control_planes[*].ip, host_ip, gateway, vip and edge_vip must be IPv4 addresses."
+  }
+  validation {
+    # A moved CP names its own subnet's addresses: the Infra edge VIP (its pods cannot reach the Home one:
+    # no rule lets Infra reach 192.168.0.51), and the gateway, its VIP and the host's next-hop on-link.
+    # The checks run only where the address fields are valid (the rule above reports the rest).
+    condition = alltrue([for v in values(var.control_planes) : v.vlan_id == null || (
+      v.edge_vip != null && v.network_prefix != null && v.gateway != null && v.vip != null &&
+      alltrue([for a in [v.ip, v.host_ip, v.gateway, v.vip, coalesce(v.edge_vip, v.ip)] : can(cidrhost("${a}/32", 0))]) &&
+      alltrue([for a in [v.host_ip, v.gateway, v.vip, coalesce(v.edge_vip, v.ip)] :
+        try(cidrhost("${a}/${v.network_prefix}", 0) == cidrhost("${v.ip}/${v.network_prefix}", 0), false)
+      ])
+    )])
+    error_message = "control_planes[*] with a vlan_id must set edge_vip (the edge VIP of its subnet, 192.168.2.51 on Infra), and its host_ip, gateway, vip and edge_vip must be inside its own subnet (ip/network_prefix)."
+  }
+  validation {
+    condition     = alltrue([for v in values(var.control_planes) : v.network_prefix == null || (coalesce(v.network_prefix, 24) >= 16 && coalesce(v.network_prefix, 24) <= 30)])
+    error_message = "control_planes[*].network_prefix must be 16-30."
   }
   # Per-node memory (MiB). cp2 32->24 / cp3 32->28 GiB (2026-07-02), then cp1 32->24 GiB (2026-07-03),
   # all downsized to free host RAM for the co-located dev-worker VMs (which OOM-thrashed at their 2 GiB
