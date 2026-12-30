@@ -20,3 +20,4 @@ resources:
   - relay-search # SearXNG for Relay agents; the hub is its only client (ADR 0045)
   - keycloak # ailab Keycloak at id.chifor.me: Relay's identity provider, realm `relay` (ADR 0038)
   - specpulse # private app at specpulse.chifor.me (own login; cchifor/specpulse, digest-pinned)
+  - tracerig # preview console at tracerig.chifor.me (LAN admin tier, Authelia admins)

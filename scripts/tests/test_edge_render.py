@@ -45,6 +45,8 @@ INTENDED = {
     # new (2026-12-25): the Workbricks cell c1's Apps, *.c1.sandbox.chifor.me, LAN admin tier only, straight to the
     # cell's sandbox-router (an interim shortcut until a cell Gateway); never in the tunnel.
     "sandbox-c1-apps": "new",
+    # new (2026-12-30): Tracerig's demo console, private LAN admin tier behind Authelia; never in the tunnel.
+    "tracerig": "new",
 }
 # cloudflared hostnames the registry deliberately does not carry.
 DROPPED = {

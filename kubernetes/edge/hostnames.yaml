@@ -503,6 +503,16 @@ hosts:
     backend: { url: "http://specpulse.specpulse.svc.cluster.local:8000" }
     smoke: { status: 303, location_contains: "/login" } # anonymous / redirects to the sign-in page
 
+  # ---- private LAN admin preview, Authelia admins only --------------------
+  tracerig:
+    exposure: private
+    auth: authelia
+    authelia_group: admins
+    access_gated: false
+    lan_dns: false
+    backend: { url: "http://tracerig.tracerig.svc.cluster.local:80" }
+    smoke: { status: 302, location_contains: "sso.chifor.me" }
+
   # ---- private, zone sandbox.chifor.me: the Workbricks cell c1's Apps (the router decides what it serves) --------
   # Every <label>.c1.sandbox.chifor.me (cell c1's APPS_DOMAIN; the router serves one label under it) goes straight to
   # the cell's sandbox-router. An interim shortcut until a cell Gateway replaces it (docs/runbooks/workbricks-cell.md):
