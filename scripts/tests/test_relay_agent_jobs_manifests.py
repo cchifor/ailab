@@ -557,8 +557,9 @@ class NetworkRows(unittest.TestCase):
 
     def test_no_machine_of_the_new_network_has_an_address_that_is_not_tried(self):
         """The driver cannot try the whole /24 beside the LAN (MAX_TARGETS). So the part that it tries has to be the one where the machines
-        are: every address there that the inventory, the cluster's files or the edge's name."""
-        files = [path for top in ("inventory", "kubernetes/infra", "kubernetes/edge") for path in sorted((ROOT / top).rglob("*"))
+        are: every address there that a settings file names, of the inventory, the cluster with its workloads and the edge, or the hosts'
+        roles. Scripts are left out, because the roles' own tests name addresses there that no machine has."""
+        files = [path for top in ("inventory", "kubernetes", "ansible") for path in sorted((ROOT / top).rglob("*"))
                  if path.suffix in (".yml", ".yaml", ".json", ".tf", ".tftpl")
                  and not any(part[0] in "._" for part in path.relative_to(ROOT).parts)]
         named = {address for path in files for address in
@@ -605,6 +606,7 @@ class NetworkRows(unittest.TestCase):
             'variable "cluster_vip"')[-1])
         wanted |= {f"{address}:{port}" for address in places(api[1], "192.168.2") for port in (22, 443, 6443, 50000)}
         wanted |= {f"{network}.41:{port}" for network in ("192.168.0", "192.168.2") for port in (10250, 50000)}
+        wanted |= {f"{network}.26:8080" for network in ("192.168.0", "192.168.2")}  # the neighbour cluster's server; no inventory has it
         wanted |= {f"{self.LAN[1]}:443", f"{self.LAN[-2]}:443"}
         self.assertLessEqual(wanted, set(self.deny))
 

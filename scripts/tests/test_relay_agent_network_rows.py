@@ -126,7 +126,7 @@ class Counters(unittest.TestCase):
         self.assertIn("192.168.0.255:443", self.targets)
         self.assertNotIn(taken, rows.dropped_by("192.168.0.255:443", self.chains, OWN))
         packets = {rule: row["packets"] for row in JOBS["outer"]["counted"] for rule in row["rules"]}
-        self.assertEqual((packets[taken], packets["forward_from_agent ip daddr @hard_deny goto drop_logged"]), (9, 674))
+        self.assertEqual((packets[taken], packets["forward_from_agent ip daddr @hard_deny goto drop_logged"]), (9, 675))
 
     def test_the_move_of_the_agents_own_host_moves_its_addresses_from_one_chain_to_the_other(self):
         """The targets are the same. `input` counts those on the host's own addresses, `forward` those on the ones that it had. Reckoned

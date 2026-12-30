@@ -1250,14 +1250,15 @@ class Bridges(unittest.TestCase):
         self.assertEqual(("lo", *rof.LAN_BRIDGES), ast.literal_eval(re.search(r"(?m)^EXCLUDED_INTERFACES = (\(.*\))$", check)[1]))
         conf = (dns / "templates/dnsmasq.conf.j2").read_text(encoding="utf-8")
         self.assertEqual(["lo", *rof.LAN_BRIDGES], re.findall(r"(?m)^except-interface=(\S+)$", conf))
+        config = (ROOT / "kubernetes/apps/relay-agent-jobs/probe-config.yaml").read_text(encoding="utf-8")
+        self.assertEqual([" ".join(rof.LAN_BRIDGES)], re.findall(r'"LAN_BRIDGES": "([^"]+)"', config),
+                         "where the proof tries to move a VM's card to")
 
     def test_the_bridge_with_the_hosts_address_is_the_one_way_out_everywhere(self):
         self.assertEqual("vmbr0v2", rof.UPLINK)
         self.assertEqual(("vmbr0", "vmbr0v2"), rof.LAN_BRIDGES)
         table = (rof.GENERATED / rof.NFT_FILE.name).read_text(encoding="utf-8")
         self.assertEqual({rof.UPLINK}, set(re.findall(r'"(vmbr[^"]*)"', table)))
-        config = (ROOT / "kubernetes/apps/relay-agent-jobs/probe-config.yaml").read_text(encoding="utf-8")
-        self.assertEqual([rof.UPLINK], re.findall(r'"LAN_BRIDGE": "([^"]+)"', config), "where the proof tries to move a VM's card to")
         lab = (ROOT / "ansible/roles/relay_agent_outer_filter/tests/lab/gateway.sh").read_text(encoding="utf-8")
         self.assertEqual({rof.UPLINK}, set(re.findall(r"\bvmbr\w*", lab)))
 
