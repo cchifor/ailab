@@ -525,7 +525,9 @@ class Report(unittest.TestCase):
 class Source(unittest.TestCase):
     def test_the_address_the_port_and_the_name_are_read_from_the_files_that_own_them(self):
         addresses, port, name, ca_file = report.endpoint()
-        self.assertEqual(len(addresses), 3)
+        # Every control plane at least, none twice: while C2 moves the CPs, each has a Home and an Infra row.
+        self.assertGreaterEqual(len(addresses), 3)
+        self.assertEqual(len(addresses), len(set(addresses)))
         self.assertTrue(30000 <= port <= 32767)
         self.assertTrue(name.endswith(".relay-agent-release.svc"))
         self.assertTrue(ca_file.is_file())
