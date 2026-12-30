@@ -163,6 +163,12 @@ def load_yaml_text(text: str):
 # validation
 
 
+# Networks that are never an admin source: no admin_sources.include or admin_sources.networks entry overlaps
+# one, and the rendered admin tier reaches none. Guests on the Lab VLAN are not admin sources (C1, 2026-12-29;
+# docs/network-plan.md, the Lab table).
+NEVER_ADMIN = {"192.168.3.0/24": "the Lab VLAN 3, the untrusted guests"}
+
+
 def _cidr(value, where, errors):
     try:
         return ipaddress.ip_network(value, strict=True)
@@ -236,17 +242,47 @@ def validate(reg: dict) -> list[str]:
                                              if _ok_cidr(c)]):
         errors.append("vip: must not be an excluded source")
     adm = reg["admin_sources"] or {}
-    if set(adm) != {"exclude", "include"}:
-        errors.append("admin_sources: needs exactly exclude and include")
+    if set(adm) != {"exclude", "include", "networks"}:
+        errors.append("admin_sources: needs exactly exclude, include and networks")
     for c in (adm.get("exclude") or []) + (adm.get("include") or []):
         _cidr(c, "admin_sources", errors)
+    networks = adm.get("networks") or []
+    for c in networks:
+        if _cidr(c, "admin_sources.networks", errors) and c not in (ts.get("allow") or []):
+            errors.append(f"admin_sources.networks: {c} is not an entry of trusted_sources.allow")
+    if len(set(networks)) != len(networks):
+        errors.append("admin_sources.networks: a network is listed twice")
+    never = [(ipaddress.ip_network(c), why) for c, why in NEVER_ADMIN.items()]
+    for key in ("include", "networks"):
+        for c in adm.get(key) or []:
+            if _ok_cidr(c):
+                for n, why in never:
+                    if ipaddress.ip_network(c).overlaps(n):
+                        errors.append(f"admin_sources.{key}: {c} overlaps {n} ({why}), which is never an admin source")
     if not errors:
         lan, admin = source_tiers(reg)
         if not admin:
             errors.append("admin_sources: the admin tier is empty")
+        # The rendered admin tier reaches no NEVER_ADMIN network.
+        for n, why in never:
+            if reached := [str(a) for a in admin if a.overlaps(n)]:
+                errors.append(f"admin_sources: the admin tier reaches {n} ({why}): {', '.join(reached)}")
         for c in adm.get("include") or []:
             if not any(ipaddress.ip_network(c).subnet_of(n) for n in lan):
                 errors.append(f"admin_sources.include: {c} is not inside the LAN tier")
+        # A trusted_sources.allow entry that is not in admin_sources.networks is wholly out of the admin tier, an
+        # address named in admin_sources.include aside (C1, 2026-12-29).
+        before_include = _subtract(lan, [ipaddress.ip_network(c) for c in adm["exclude"]])
+        for c in ts["allow"]:
+            if c in networks:
+                continue
+            net = ipaddress.ip_network(c)
+            overlap = sorted(n if net.supernet_of(n) else net for n in before_include if n.overlaps(net))
+            if overlap:
+                errors.append(f"trusted_sources.allow: {c} reaches the admin tier ({', '.join(map(str, overlap))}): "
+                              "add it "
+                              "to admin_sources.exclude, or list it in admin_sources.networks if people's devices sit "
+                              "there")
     cs = reg["cluster_sources"]
     if not isinstance(cs, list) or not cs:
         errors.append("cluster_sources: a non-empty list of CIDRs")
@@ -766,7 +802,10 @@ def cluster_tier(reg, profile=None):
 
 def agent_tier(reg, profile=None):
     """The agent tier: the SNAT addresses of Relay agent VMs, admitted, with the LAN, to hosts with agent_access
-    (direct listener). Listed one by one, as the registry has them: a reviewer reads three addresses, not a /31."""
+    (direct listener). Listed one by one, as the registry has them: a reviewer reads three addresses, not a /31.
+    Empty while the registry's is (the tier is closed), whatever addresses a fixture has for it."""
+    if not reg["agent_sources"]:
+        return []
     src = profile["agent"] if profile and "agent" in profile else reg["agent_sources"]
     return sorted({ipaddress.ip_network(c) for c in src})
 
@@ -778,14 +817,21 @@ def tier_matcher(host: dict) -> str:
             + ("_or_agent" if host.get("agent_access") else ""))
 
 
-def _peer_matchers(lan, admin, widened=()):
-    """`widened`: (matcher, extra networks) for each tier combination a host of the site uses (tier_matcher)."""
+# the agent tier's own refusal on a host that sets headers before it refuses anybody (_host_body)
+AGENT_REFUSAL = "\t\t\t\trespond @agent 403"
+
+
+def _peer_matchers(lan, admin, widened=(), agents=()):
+    """`widened`: (matcher, extra networks) for each tier combination a host of the site uses (tier_matcher).
+    `agents`: the agent tier, on a site where a host has AGENT_REFUSAL; none elsewhere, and none while it is closed."""
     lines = [
         "\t@not_lan not remote_ip " + " ".join(str(n) for n in lan),
         "\t@not_admin not remote_ip " + " ".join(str(n) for n in admin),
     ]
     for matcher, extra in widened:
         lines.append(f"\t{matcher} not remote_ip " + " ".join(str(n) for n in [*lan, *extra]))
+    if agents:
+        lines.append("\t@agent remote_ip " + " ".join(str(n) for n in agents))
     return lines
 
 
@@ -1007,12 +1053,22 @@ def _host_body(reg, name, listener, profile):
         add("\t\t\t\t\tdefer")
         add("\t\t\t\t}")
         add(f'\t\t\t\theader ?Content-Security-Policy "{APP_POLICY}"')
+    headers_first = len(out) > 1
     # 1. who may reach the host at all on this listener: admin surfaces (private hosts, Access-gated
     #    hosts still in the tunnel) the admin tier; other tunnel-mode hosts the LAN tier
+    refusal = None
     if listener == "direct" and (mode == "private" or (mode == "tunnel" and h["access_gated"])):
-        add("\t\t\t\trespond @not_admin 403")
+        refusal = "@not_admin"
     elif listener == "direct" and mode == "tunnel":
-        add(f"\t\t\t\trespond {tier_matcher(h)} 403")  # the LAN, and each tier the host admits
+        refusal = tier_matcher(h)  # the LAN, and each tier the host admits
+    if refusal:
+        add(f"\t\t\t\trespond {refusal} 403")
+    # 1b. the agent tier is refused by the same bare 403 on every host that does not admit it: where the host's own
+    #     header directives (0 to 0c) stand before the refusal, one more line stands before them, for that tier alone.
+    #     Everybody else's refusal keeps the host's headers. On an App host this is the one answer without a policy,
+    #     and it only goes to addresses that no App page is ever served to
+    if refusal and headers_first and not h.get("agent_access") and agent_tier(reg, profile):
+        out.insert(1, AGENT_REFUSAL)
     # 2. the raw-URI guard
     if h.get("uri_guard"):
         add("\t\t\t\trespond @uri_unsafe 404")
@@ -1060,8 +1116,8 @@ def _ident(name):
     return name.replace("-", "_")
 
 
-def _site_matchers(reg, names, lan, admin, widened=()):
-    lines = _peer_matchers(lan, admin, widened)
+def _site_matchers(reg, names, lan, admin, widened=(), agents=()):
+    lines = _peer_matchers(lan, admin, widened, agents)
     lines.append(f"\t@uri_unsafe vars_regexp {{http.request.orig_uri}} `{URI_GUARD}`")
     for name in names:
         h = reg["hosts"][name]
@@ -1092,7 +1148,9 @@ def _direct_site(reg, address, pair, names, lan, admin, profile):
         extra = [*(cluster_tier(reg, profile) if "_or_cluster" in matcher else []),
                  *(agent_tier(reg, profile) if "_or_agent" in matcher else [])]
         widened.append((matcher, extra))
-    o.extend(_site_matchers(reg, names, lan, admin, widened))
+    bodies = {n: _host_body(reg, n, "direct", profile) for n in names}
+    agents = agent_tier(reg, profile) if any(AGENT_REFUSAL in body for body in bodies.values()) else []
+    o.extend(_site_matchers(reg, names, lan, admin, widened, agents))
     o.extend(_availability(reg, names, "direct", profile))
     if apps:
         o.extend(_app_errors())
@@ -1102,7 +1160,7 @@ def _direct_site(reg, address, pair, names, lan, admin, profile):
     o.append("\t\theader -Server")
     for name in names:
         o.append(f"\t\thandle @h_{_ident(name)} {{")
-        o.extend(_host_body(reg, name, "direct", profile))
+        o.extend(bodies[name])
         o.append("\t\t}")
     # a name the site does not serve: on the catch-all, also every App host's name until its zone's pair is active, and
     # every other name at or under the apps domain

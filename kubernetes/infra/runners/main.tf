@@ -20,7 +20,8 @@ resource "proxmox_virtual_environment_download_file" "ubuntu_cloud" {
 }
 
 resource "proxmox_virtual_environment_vm" "runner" {
-  for_each = var.runner_nodes
+  # runner_nodes with each runner's effective network (lab-vlan.tf, C1): the same keys, so the same addresses.
+  for_each = local.runner_nodes
 
   name      = each.value.hostname
   vm_id     = each.value.vm_id
@@ -97,8 +98,11 @@ resource "proxmox_virtual_environment_vm" "runner" {
     }
   }
 
+  # vlan_id null (a runner not in lab_vlan_guests, lab-vlan.tf) = bpg's default 0 = untagged, as in state today: no
+  # change. A tag change is NOT hidden by ignore_changes: it plans as an in-place update of this block.
   network_device {
-    bridge = var.bridge
+    bridge  = var.bridge
+    vlan_id = each.value.vlan_id
   }
 
   # Static IP + the ansible SSH key, both via cloud-init on first boot. Seeding the key here is
@@ -107,8 +111,12 @@ resource "proxmox_virtual_environment_vm" "runner" {
     datastore_id = var.vm_datastore
     ip_config {
       ipv4 {
-        address = "${each.value.ip}/${var.network_prefix}"
-        gateway = var.gateway
+        # The Lab gateway / prefix for a runner in lab_vlan_guests (lab-vlan.tf), else the module-wide value.
+        # initialization is in ignore_changes, so on a live runner these change nothing and never show in a plan. A re-address
+        # also needs the guest's netplan and `qm set <vmid> --ipconfig0 ip=<ip>/<prefix>,gw=<gw> --name <hostname>`
+        # + `qm cloudinit update <vmid>` (CLAUDE.md, "Renumbering a guest takes THREE edits").
+        address = "${each.value.ip}/${coalesce(each.value.network_prefix, var.network_prefix)}"
+        gateway = coalesce(each.value.gateway, var.gateway)
       }
     }
     dns {
@@ -144,6 +152,16 @@ resource "proxmox_virtual_environment_vm" "runner" {
     precondition {
       condition     = coalesce(each.value.memory_floating_mib, var.runner_memory_floating_mib) <= coalesce(each.value.memory_mib, var.runner_memory_mib)
       error_message = "runner_nodes[\"${each.key}\"]: effective balloon floor (memory_floating_mib, else runner_memory_floating_mib) exceeds the effective ceiling (memory_mib, else runner_memory_mib)."
+    }
+    # C1 (lab-vlan.tf): every name in lab_vlan_guests is a runner of this map, and a listed runner's entry still has
+    # its Home address (192.168.0.N), the host number its Lab address keeps.
+    precondition {
+      condition     = length(setsubtract(var.lab_vlan_guests, keys(var.runner_nodes))) == 0
+      error_message = "lab_vlan_guests names ${jsonencode(setsubtract(var.lab_vlan_guests, keys(var.runner_nodes)))}, not in runner_nodes."
+    }
+    precondition {
+      condition     = !contains(var.lab_vlan_guests, each.key) || can(regex("^192\\.168\\.0\\.[0-9]+$", var.runner_nodes[each.key].ip))
+      error_message = "runner_nodes[\"${each.key}\"].ip must stay its Home address (192.168.0.N): lab_vlan_guests derives the Lab address from it."
     }
   }
 }

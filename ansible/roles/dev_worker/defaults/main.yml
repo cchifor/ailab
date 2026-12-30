@@ -391,6 +391,10 @@ dev_worker_web_lan_password_bcrypt: ""
 dev_worker_web_lan_cookie_secret: ""
 
 # ---- firewall (LAN allowed to reach SSH / Caddy HTTPS / node_exporter) ----
+# Home only, never the Lab VLAN 192.168.3.0/24 (C1, 2026-12-29), where the dev-workers and the CI runners live: no
+# Lab source is admitted to a worker's SSH, web terminal or node_exporter. The sources a worker needs stay on Home:
+# the workstation, dev-operator .13, and the Kubernetes nodes (edge-proxy, cloudflared, Gatus and Prometheus egress
+# as the node). scripts/tests/test_guest_firewall_sources.py.
 dev_worker_lan_cidr: "192.168.0.0/24"
 
 # ---- restic (QNAP backend; off by default — see docs/runbooks/dev-workers.md) ----
@@ -513,7 +517,8 @@ dev_worker_buildkit_gc_reserved: "2GB"
 # not written, and daemon.json stays what the live workers have: dockerd's built-in pools, whose last one
 # is 192.168.0.0/16 in /20s. The LAN (192.168.0.0/23) is inside it, and once the 172.17-31 pool is used up
 # a network can get 192.168.0.0/20, which cuts every container on the host off the LAN (seen on a
-# workstation on 2026-12-14). The fleet guest image sets [{base: 10.251.0.0/16, size: 24}]. tasks/docker.yml
+# workstation on 2026-12-14). That /20 also holds the Lab VLAN 192.168.3.0/24, a moved worker's own network
+# and gateway (C1). The fleet guest image sets [{base: 10.251.0.0/16, size: 24}]. tasks/docker.yml
 # refuses a pool that overlaps dev_worker_docker_pool_forbidden_cidrs (vars/main.yml).
 dev_worker_docker_address_pools: []
 

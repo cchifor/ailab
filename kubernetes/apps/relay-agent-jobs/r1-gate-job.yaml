@@ -41,9 +41,10 @@
 # them over: when the pod dies, the host stops a VM at its deadline, at most `vm_deadline_seconds` after it was made
 # (30 minutes), and the next run of the gate removes it. The host's temperature alerts are there the whole time.
 #
-# SUSPENDED until R1: no released image holds the CLI yet (`gate_image` of probe-config.yaml is a name that never
-# resolves). The R1 pull request sets `runs.gate_image` and `runs.gate` in site.yaml and removes the `suspend` line below,
-# nothing else. The manifest test refuses a gate that is not suspended while its image is the placeholder.
+# WHILE NO RUN IS NAMED (`runs.gate` of site.yaml is `unset`) this Job is committed with `suspend: true`, and `gate_image` of
+# probe-config.yaml is a name that never resolves. The pull request of the first run sets `runs.gate_image` and `runs.gate` in
+# site.yaml and removes the `suspend` line; a later run needs no change here. The manifest test refuses a gate that is not
+# suspended while its run or its image is the placeholder.
 #
 # The main container is the gate image, so it is the one container here that is not a stock python: it must
 # run as a non-root user with a read-only root file system, like the others.
@@ -64,7 +65,6 @@ metadata:
     app.kubernetes.io/name: relay-agent-vm-gate-r1
     app.kubernetes.io/part-of: relay-agent-jobs
 spec:
-  suspend: true
   backoffLimit: 0
   # The wait for R0 and for a cooler host, the run, a sweep before and after, a stop, and the host's next count of the disks
   # that are left (gate.volumes_wait_seconds): test_relay_agent_jobs_manifests adds
