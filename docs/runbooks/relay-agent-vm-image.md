@@ -407,7 +407,7 @@ It uses Ubuntu's own `ansible-core`, the package the build VM installs. `ANSIBLE
 from PyPI instead. At the end it commits the container and boots it ([The first boot](#the-first-boot)); that
 container has no network and is not privileged, but it has `CAP_SYS_ADMIN` and no AppArmor profile.
 
-It starts from an Ubuntu 24.04 with an SSH server and what cloud-init's own first boot leaves there (`first-boot.sh` runs its
+It starts from an Ubuntu 24.04 with an SSH server and what cloud-init's own first boot leaves on its disk (`first-boot.sh` runs its
 init stage with the build VM's user-data), applies the role, applies it again
 (no change) and once more on what a run leaves that ended in the middle of an install (it is finished, and its downloads are
 gone), and asserts the exclusions, both `0 failed` lines, and that the image check fails when

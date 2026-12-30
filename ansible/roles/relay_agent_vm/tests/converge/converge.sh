@@ -67,6 +67,7 @@ eq "precondition: cloud-init made an empty authorized_keys, for root and for its
 eq "precondition: cloud-init made its default user, with a sudo rule" "/home/ubuntu 1" \
   "$(getent passwd ubuntu | cut -d: -f6) $(grep -c '^ubuntu ' /etc/sudoers.d/90-cloud-init-users 2> /dev/null)"
 eq "precondition: cloud-init's network file and state directory" "present present" "$(exists /etc/netplan/50-cloud-init.yaml) $(exists /var/lib/cloud/instance)"
+eq "precondition: nothing says that systemd runs in this container" absent "$(exists /run/systemd/system)"
 [ "$fail" -eq 0 ] || tail -40 /tmp/first-boot.log
 # Ubuntu's own ansible-core, as the build VM installs it (the build seed's packages); another version on request.
 if [ -z "${ANSIBLE_CORE:-}" ]; then
