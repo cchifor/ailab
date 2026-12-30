@@ -10,7 +10,7 @@
 #            A record the home gateway's DDNS keeps on the WAN address (that A record must stay
 #            DNS-only). Resolvers see the CNAME and the apex's A record (Cloudflare flattens only the
 #            apex by default). The gateway forwards 443 to the edge proxy's VIP.
-#   private  DNS-only A -> the VIP 192.168.0.51 (resolves anywhere, reachable only on the LAN/VPN)
+#   private  DNS-only A -> the VIP, the registry's `vip` (resolves anywhere, reachable only on the LAN/VPN)
 #
 # ZONES: a record lives in its host's zone (`zone` in the record, else the registry's default zone
 # chifor.me) and is named by its `fqdn` (else <id>.chifor.me), so the records of hosts that declare

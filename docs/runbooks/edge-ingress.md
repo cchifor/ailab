@@ -13,7 +13,7 @@ delivers; until then the step does not exist yet.
 | Host list, modes, auth, backends | `kubernetes/edge/hostnames.yaml` |
 | Generated proxy config | `kubernetes/apps/apps/edge/proxy/Caddyfile` (never edit by hand: `just edge-render`) |
 | Proxy workload | `kubernetes/apps/apps/edge/proxy/` (namespace `edge`, DaemonSet `edge-proxy`) |
-| VIP | 192.168.0.51 (MetalLB pool `edge`, `kubernetes/apps/infrastructure/metallb-config/`) |
+| VIP | 192.168.2.51 on the Infra VLAN (Service `edge-proxy-infra`, MetalLB pool `edge-infra`, `kubernetes/apps/infrastructure/metallb-config/`). The former one, 192.168.0.51 on Home (Service `edge-proxy`, pool `edge`), answers beside it only until the last control plane has left Home (C2, `docs/runbooks/infra-zone-move.md`): use it for nothing |
 | Gateway desired state / owned IDs | `kubernetes/edge/gateway.yaml` / `kubernetes/edge/gateway-state.yaml` |
 | Cloudflare DNS | `kubernetes/infra/cloudflare` (local state in the operator's checkout) |
 | Tunnel connector | `kubernetes/apps/apps/edge/cloudflared.yaml` |
@@ -33,7 +33,7 @@ delivers; until then the step does not exist yet.
 ```bash
 just edge-smoke                      # every registry host through the VIP, against its `smoke` outcome
 kubectl --context admin@ai -n edge get ds edge-proxy
-kubectl --context admin@ai -n edge get svc edge-proxy -o jsonpath='{.status.loadBalancer.ingress[0].ip}'   # must be 192.168.0.51
+kubectl --context admin@ai -n edge get svc edge-proxy-infra -o jsonpath='{.status.loadBalancer.ingress[0].ip}'   # must be 192.168.2.51
 kubectl --context admin@ai -n edge logs ds/edge-proxy -c caddy --tail=50
 ```
 
@@ -44,8 +44,11 @@ kubectl --context admin@ai -n edge logs ds/edge-proxy -c caddy --tail=50
 reviewed program for the hosts runs them; nobody logs in there for it. The agent tier, why the Proxmox hosts are
 outside the LAN tier, and what is read instead are in `docs/runbooks/relay-agent-vm-edge-tier.md`.
 
-To find which node announces the VIP, check `ip neigh show 192.168.0.51` on a LAN host and match
-the MAC to a control-plane VM, or read the speaker logs in `metallb-system`.
+Only a control plane on the Infra VLAN announces the VIP, and only while its `edge-proxy` pod is ready:
+`kubectl --context admin@ai get nodes -L ailab.io/net-zone` shows `infra` for it. To find which one does, connect to
+the VIP from a machine on that VLAN, check `ip neigh show 192.168.2.51` there and match the MAC to a control-plane
+VM, or read the speaker logs in `metallb-system`. A machine on another network reaches the VIP through the gateway
+and has no such entry.
 
 **Every registry edit is followed by `just edge-render`**, and the registry is committed together with everything it
 renders:
@@ -76,7 +79,10 @@ Steps 1-3 work from P2; step 4 needs the gateway reconciler (P3) and the registr
      A zone may nest in another (`sandbox.chifor.me` in `chifor.me`); every name then belongs to the inner zone.
    - **A wildcard.** `name: "*.<labels>"` serves every single label in place of the `*`. Only on a private,
      `publish: false` host outside the default zone, and never covering another host's name. The smoke and the
-     cert-probe send `edge-smoke.<rest>`; the gateway gets one wildcard CNAME; `lan-hosts.json` leaves it out.
+     cert-probe send `edge-smoke.<rest>`; `lan-hosts.json` leaves it out. It keeps `lan_dns: false` until a form of
+     the record is known that the gateway's controller accepts: the controller refuses a wildcard CNAME (HTTP 400,
+     2026-12-30), and the refused create stays in `gateway-state.yaml` as an intent that stops every later plan until
+     `--forget '*.<labels>'` (see the "interrupted create" abort in "The gateway").
    - **Staged, `publish: false`.** The host gets no record and no tunnel route: Caddy's tunnel listener refuses
      it. CI refuses a `cloudflared.yaml` rule that routes its name past the proxy. Such a rule may only answer a
      fixed status, or go to the proxy's tunnel listener (`edge-proxy-tunnel:8080`), which refuses the name.
@@ -249,7 +255,7 @@ just edge-gateway-apply --only dhcp --plan-hash <hash>
   - no such line: the range is clear of the VIP, or DHCP is off there.
 - **Local records**: each `lan_dns` host is a CNAME to `edge-vip.lan`, whose one A record is the VIP
   (`gateway.yaml` `local_dns.vip_name`). Check a host with `nslookup -type=A <host> 192.168.0.1` (the
-  alias, then 192.168.0.51) and `-type=AAAA` (a name, no addresses). An A record per host would let the
+  alias, then 192.168.2.51) and `-type=AAAA` (a name, no addresses). An A record per host would let the
   resolver forward AAAA upstream, and a dual-stack client would take Cloudflare's IPv6.
   After every apply, run `just edge-gateway-plan` again and expect `no changes`: a controller that stores
   a CNAME value normalised (a trailing dot, another case) would otherwise show as an update on every run.
@@ -447,7 +453,7 @@ the registry zones' certificates).
    does not need.
 3. **Verify the rollout**, before anything else:
    - `just edge-smoke` passes for every remaining host;
-   - `openssl s_client -connect 192.168.0.51:443 -servername edge-canary.chifor.me </dev/null 2>/dev/null | openssl x509 -noout -subject`
+   - `openssl s_client -connect 192.168.2.51:443 -servername edge-canary.chifor.me </dev/null 2>/dev/null | openssl x509 -noout -subject`
      names `*.chifor.me`;
    - `edge_cert_files_not_loaded{certificate="edge-wildcard"}` is 0 on every pod;
    - no pod mounts the zone's Secret:
@@ -468,7 +474,7 @@ renewed. The fixture does not run the commit sequence itself.
   so there is no WAN failover. DDNS for `chifor.me` and `chifor.net` runs on the gateway.
 - **WAN forwards**:
   - 9443 -> 192.168.0.160:443 and 80 -> 192.168.0.160:80 (Nextcloud, not ours);
-  - 443 -> 192.168.0.51:443 (`ailab-edge-https`, from P3).
+  - 443 -> 192.168.2.51:443 (`ailab-edge-https`, from P3).
 - **Removed 2026-10-27**: the dead 443 -> .250 (`k8s`) and 22 -> .68 (`git`) forwards. The DHCP pool
   then started at .50 (cloud-ci-11's static address) and now starts at .52.
 
@@ -499,16 +505,16 @@ ones. Hence never published and LAN admin tier only, which the registry enforces
 `sandbox.chifor.me`, until a dedicated registrable domain with its public-suffix entry exists.
 
 Every answer on these hosts carries a policy and `worker-src 'none'` (ADR 0040, amendment 2026-12-26). To check it on
-the live edge (VIP 192.168.0.51), look for two lines in each answer below, `content-security-policy: default-src
+the live edge (VIP 192.168.2.51), look for two lines in each answer below, `content-security-policy: default-src
 'none'` and then `content-security-policy: worker-src 'none'` (a router answer: its own policy, then the second one):
 - the 403, from a LAN device outside the admin tier:
-  `curl -sS -o /dev/null -D - --resolve app1.c1.sandbox.chifor.me:443:192.168.0.51 https://app1.c1.sandbox.chifor.me/`;
+  `curl -sS -o /dev/null -D - --resolve app1.c1.sandbox.chifor.me:443:192.168.2.51 https://app1.c1.sandbox.chifor.me/`;
 - the 502, from the admin tier while the router has no ready endpoint: the same command without `-o /dev/null`. The
   body is `502` and there is no `server:` line;
 - the redirect:
-  `curl -sS -o /dev/null -D - --resolve app1.c1.sandbox.chifor.me:80:192.168.0.51 http://app1.c1.sandbox.chifor.me/x`;
+  `curl -sS -o /dev/null -D - --resolve app1.c1.sandbox.chifor.me:80:192.168.2.51 http://app1.c1.sandbox.chifor.me/x`;
 - the redirect listener's 404 for a name no host serves, the base and two labels down:
-  `curl -sS -o /dev/null -D - --resolve c1.sandbox.chifor.me:80:192.168.0.51 http://c1.sandbox.chifor.me/x`, and the
+  `curl -sS -o /dev/null -D - --resolve c1.sandbox.chifor.me:80:192.168.2.51 http://c1.sandbox.chifor.me/x`, and the
   same for `a.b.c1.sandbox.chifor.me`.
 
 Known gap: the direct listener refuses request heads over 64 KB with Go's own 431, before any cookie is dropped and

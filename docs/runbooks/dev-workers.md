@@ -397,7 +397,7 @@ saying `192.168.3.N`. What the modules (`kubernetes/infra/{runners,dev-workers}/
     192.168.3.N` in the same places.
 11. **Checks, in the guest.** Every one must pass, or undo (step 12).
     - `ip -br addr` shows `192.168.3.N/24` and no `192.168.0.N`; `ip route` has `default via 192.168.3.1`.
-    - `getent hosts git.chifor.me` → `192.168.0.51`. Runners read it from `/etc/hosts` (`lan_direct_dns`). Dev workers
+    - `getent hosts git.chifor.me` → `192.168.2.51`. Runners read it from `/etc/hosts` (`lan_direct_dns`). Dev workers
       and reviewers ask the `edge_lan_resolver` drop-in, which still names `192.168.0.1`: if that does not answer from
       `Lab`, point the drop-in at `192.168.3.1` (`resolvectl status` shows the server in use).
     - The forge over HTTPS, through the edge's LAN tier: `curl -sS https://git.chifor.me/api/healthz` answers Gitea's
@@ -545,10 +545,10 @@ registration from VLAN 3 before anything else moves. Before it: "Before the firs
    the guest (`ssh ubuntu@192.168.3.56`):
    - `ip -br addr` → `192.168.3.56/24`; `ip route` → `default via 192.168.3.1`;
    - DNS: `resolvectl query github.com` answers (the public resolvers, through `Lab`'s Internet), and
-     `dig +short git.chifor.me @192.168.3.1` ends in `192.168.0.51` (the gateway's `edge-vip.lan` record answers on
+     `dig +short git.chifor.me @192.168.3.1` ends in `192.168.2.51` (the gateway's `edge-vip.lan` record answers on
      `Lab`: the spec's open DNS question);
    - the forge through the edge's LAN tier, before the converge pins `/etc/hosts`:
-     `curl -sS --resolve git.chifor.me:443:192.168.0.51 https://git.chifor.me/api/healthz` → Gitea's `"status":
+     `curl -sS --resolve git.chifor.me:443:192.168.2.51 https://git.chifor.me/api/healthz` → Gitea's `"status":
      "pass"`, not the edge's 403 page;
    - the registry: `curl -sS -o /dev/null -w '%{http_code}\n' https://registry.chifor.me/v2/` → `200` (its public A
      record is `192.168.0.36`).
@@ -556,7 +556,7 @@ registration from VLAN 3 before anything else moves. Before it: "Before the firs
    in-guest RAM scan (8 x `memtester 1200M`, one full loop, 0 failures). Then one ailab PR uncomments cloud-ci-18's
    inventory entry (prepared at `192.168.3.56`) and adds `192.168.3.56` to the `ci-runner-cloud` Endpoints; then
    `just cloud-runners -l cloud-ci-18`. Passed when it is `online` in Gitea, its first job ends green, and
-   `getent hosts git.chifor.me` → `192.168.0.51` from `/etc/hosts` (`lan_direct_dns`).
+   `getent hosts git.chifor.me` → `192.168.2.51` from `/etc/hosts` (`lan_direct_dns`).
 7. **Undo** (a failed check). It has no `Home` life to go back to, so the way back is two applies: first stop it,
    then untag it.
    1. **Stop first, still tagged on `Lab`.** Put `started = false` on its entry (it keeps `lab_only = true`) in the
