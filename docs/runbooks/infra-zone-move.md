@@ -1,0 +1,258 @@
+# Runbook: C2, moving the lab's infrastructure to the Infra VLAN
+
+C2 moves the hypervisors, the Talos nodes, the registry, the model servers and the operator VM from Home
+(`192.168.0.N`, untagged) to the `Infra` zone (VLAN 2, `192.168.2.N`, same host number). The network side
+(the zone, its rules, the transition pairs, the switch ports) belongs to the networking change. This runbook
+covers the host side: what is done before anything moves, how one ai-node's **bundle** (the hypervisor, its
+control plane and its agent node) moves, and how to recover when a step fails.
+
+Why bundles: each Talos node reaches the QNAP storage service (`10.55.0.254`, all iSCSI, most NFS PVs and
+Trident's API) through `10.55.0.254/32 via <its own hypervisor>`, which must be on-link, and the hypervisor
+SNATs only the VM subnets it is told about (`ansible/roles/storage_router`). A node and its host therefore
+change subnet in the same sitting.
+
+Why leave-and-rejoin: Talos v1.14.2 never updates a stored etcd peer URL. `internal/app/machined/pkg/system/
+services/etcd.go` starts a member that has data with `initial-cluster-state existing` and calls no
+MemberUpdate. A plain re-IP keeps the old URL, and after the second CP moves, two members dial each other at
+dead addresses. Each CP therefore leaves etcd, has EPHEMERAL (`/var`, including etcd's data) wiped, boots on its new
+address from a staged config and joins again as a learner. The join removes a member of the same name first
+(`addMember`). Promotion is retried for **10 minutes only**: a learner left after that stays a learner
+until rung i below.
+
+## Rules for the whole move
+
+- **Never end a sitting below etcd 3/3.** A stop is allowed only before a host's network change (H), or after its
+  CP has rejoined and passed verification. If any rung past i of the recovery ladder was needed, the next
+  bundle does not start that day.
+- **tofu freeze**: no `tofu plan`/`apply` on `kubernetes/infra` or `kubernetes/infra/agent-nodes` while the
+  cluster is mixed, until the per-node values of every moved node (this module's `control_planes[*]` and
+  `agent_nodes[*]` fields `vlan_id`, `gateway`, `network_prefix`, `vip`, `edge_vip`, `net_zone`, the new `ip`
+  and `host_ip`) are merged and the first plan has been read. Put a `STATE-FROZEN-C2.txt` beside each state copy.
+  The moves themselves are `talosctl patch` (staged) and `qm set`: the talos provider's `apply_mode` is
+  `no_reboot`, and a move needs `staged`.
+- Every `talosctl` call names its endpoint and node (`-e <ip> -n <ip>`): the talosconfig's endpoints go stale
+  during the move. Use `kubernetes/infra/_out/talosctl-1142.exe` (v1.14.2), never the system v1.6.2.
+- No controller or UniFi write while etcd is at 2/2.
+- The owner says yes to each bundle immediately before it starts, naming its actions: drain cpN, stop
+  agent-node-N, re-address ai-nodeN, reset cpN.
+
+## Before any move: the additive changes (live, no reboot)
+
+These are applied while every node is still on Home. They only add.
+
+1. **This module's certSANs, the etcd ingress list and the zone labels**, one CP at a time, cp2 last. For each
+   CP, check the etcd gate (below), then:
+
+   ```bash
+   T=kubernetes/infra/_out/talosctl-1142.exe; IP=192.168.0.41
+   cat > c2-s02-cp.yaml <<'EOF'
+   machine:
+     nodeLabels:
+       ailab.io/net-zone: home
+     certSANs: ["192.168.0.40", "192.168.2.40", "192.168.0.41", "192.168.0.42", "192.168.0.43", "192.168.2.41", "192.168.2.42", "192.168.2.43"]
+   cluster:
+     apiServer:
+       certSANs: ["192.168.0.40", "192.168.2.40", "192.168.0.41", "192.168.0.42", "192.168.0.43", "192.168.2.41", "192.168.2.42", "192.168.2.43"]
+   ---
+   apiVersion: v1alpha1
+   kind: NetworkRuleConfig
+   name: etcd-ingress
+   portSelector:
+     ports:
+       - 2379-2380
+       - 2383
+     protocol: tcp
+   ingress:
+     - subnet: 192.168.0.41/32
+     - subnet: 192.168.0.42/32
+     - subnet: 192.168.0.43/32
+     - subnet: 192.168.2.41/32
+     - subnet: 192.168.2.42/32
+     - subnet: 192.168.2.43/32
+   EOF
+   $T -e $IP -n $IP patch mc --mode=no-reboot -p @c2-s02-cp.yaml --dry-run
+   ```
+
+   The patch carries the whole rule document (what `controlplane.yaml.tftpl` renders with this module's
+   `etcd_peer_extra_ips`), so the result is the same whether Talos merges the document or replaces it. The
+   dry-run must show exactly the six /32s, each once, the ports unchanged, and no other change than the label
+   and the certSANs. If a /32 shows twice (the list appended), stop and drop the three `192.168.0.4x` lines from
+   the patch. Then apply it without `--dry-run`. Check:
+   `get certsans k8s` lists `192.168.2.40`; `kubectl --context admin@ai get --raw /readyz` answers through the
+   VIP; the kube-apiserver static pod on that CP restarted once; the etcd gate passes again.
+2. **The agent nodes**: the label only (`machine.nodeLabels.ailab.io/net-zone: home`), `--mode=no-reboot`.
+3. Verify every node: `kubectl --context admin@ai get nodes -L ailab.io/net-zone` shows `home` on all seven
+   (relay-worker-1 excepted: it is not in this template). The MetalLB change that selects by the label
+   merges only after this check.
+
+## The etcd gate
+
+From a CP that is not the target:
+
+```bash
+$T -e <other> -n 192.168.0.41,192.168.0.42,192.168.0.43 etcd status   # three rows, one leader (not the target), no errors, applied indexes equal
+$T -e <other> -n <other> etcd members                                 # three members, LEARNER false on all
+```
+
+If the target leads: `$T -e <target> -n <target> etcd forfeit-leadership`. Take a snapshot, and copy it to two
+failure domains other than the bundle's host, with sha256 on both sides. Use dev-operator plus a dev worker on
+another host, or the in-cluster talos-backup job. Never take a snapshot onto the workstation as the only copy.
+
+## H: a hypervisor's address move
+
+No IaC holds a Proxmox host's `/etc/network/interfaces` or corosync. H is by hand, through
+`scripts/node-ssh.py`, and `inventory/hosts.yml` follows in the bundle's PR. A host never holds a Home and an
+Infra address at the same time. There is no BMC: a lockout is a walk to the box, so the owner stays at home and
+reachable for the whole of H.
+
+### Step 0: checks and backups (nothing changes yet)
+
+```bash
+B=/root/c2-$(hostname)-$(date -u +%H%M); mkdir -p $B
+test ! -e /etc/network/interfaces.new                   # MUST be absent: pvenetcommit applies it at the next boot
+ifquery -a -c                                           # running state == config, exit 0
+cat /sys/class/net/vmbr0/bridge/vlan_filtering          # 0: tag=N guests make PVE build <uplink>.N + vmbr0vN
+cp -a /etc/network/interfaces /etc/hosts /etc/resolv.conf $B/
+cp /etc/pve/corosync.conf $B/corosync.conf
+sha256sum $B/* > $B/SHA256SUMS
+```
+
+- **VLAN 2 reaches this port**: run an active check, not a passive one. A NIC can filter tags until a VLAN device exists. Use a
+  transient VLAN link with NO address: `ip link add link <nic0|bond0> name c2t0 type vlan id 2 && ip link set c2t0
+  up && arping -0 -c 3 -I c2t0 192.168.2.1; ip link del c2t0`. If `vmbr0v2` already exists (a `tag=2` guest
+  runs here), use `arping -0 -c 3 -I vmbr0v2 192.168.2.1` instead. No reply: stop, the trunk is not ready.
+  Without `arping`, read the port profile in the controller.
+- **The new files**, written beside the backups, never as `/etc/network/interfaces.new`:
+  - `$B/interfaces.c2`: `vmbr0` keeps `bridge-ports <nic0|bond0>` and loses `address`/`gateway`. Add:
+
+    ```
+    auto <nic0|bond0>.2
+    iface <nic0|bond0>.2 inet manual
+    auto vmbr0v2
+    iface vmbr0v2 inet static
+        address 192.168.2.N/<24 or the host's prefix>
+        gateway 192.168.2.1
+        bridge-ports <nic0|bond0>.2
+        bridge-stp off
+        bridge-fd 0
+    ```
+  - `$B/hosts.c2`: `192.168.2.N <name>.internal <name>`, or `.localdomain` on the cloud hosts.
+  - `$B/resolv.c2`: `nameserver 192.168.2.1`.
+  - Then check the syntax with `ifup -a -s -i $B/interfaces.c2` (exit 0).
+- **The revert** `$B/revert.sh` restores interfaces, hosts and resolv.conf from the directory it is given, then
+  runs `ifreload -a`. Its interfaces source is the backup PLUS a `vmbr0v2 inet manual` stanza with its
+  `<uplink>.2` port, so a revert does not tear down a bridge a `tag=2` guest already uses (the registry CT on
+  ai-node3, for example):
+
+  ```bash
+  cat > $B/revert.sh <<'EOF'
+  #!/bin/sh
+  set -e
+  S=$1
+  cp "$S/interfaces.revert" /etc/network/interfaces
+  cp "$S/hosts" /etc/hosts
+  cp "$S/resolv.conf" /etc/resolv.conf
+  ifreload -a
+  EOF
+  chmod 700 $B/revert.sh
+  { cat $B/interfaces; printf '\nauto <uplink>.2\niface <uplink>.2 inet manual\nauto vmbr0v2\niface vmbr0v2 inet manual\n    bridge-ports <uplink>.2\n    bridge-stp off\n    bridge-fd 0\n'; } > $B/interfaces.revert
+  ifup -a -s -i $B/interfaces.revert
+  ```
+
+  **Dry-run it once with identical files**: `mkdir $B/same && cp /etc/network/interfaces $B/same/interfaces.revert
+  && cp /etc/hosts /etc/resolv.conf $B/same/ && sh $B/revert.sh $B/same`. It must exit 0, and `ip -br addr`
+  must be unchanged.
+- **Arm the dead-man timer**: `systemd-run --on-active=600 --unit=c2-revert /bin/sh $B/revert.sh $B`. Then
+  `systemctl list-timers 'c2-revert*'` must show it.
+
+### Steps 1-6, in this order (the network first, corosync only after it is confirmed)
+
+1. Install the new files and apply them **detached**, so the dropped SSH session cannot cut the apply off:
+   `cp $B/interfaces.c2 /etc/network/interfaces && cp $B/hosts.c2 /etc/hosts && cp $B/resolv.c2 /etc/resolv.conf
+   && systemd-run --unit=c2-apply ifreload -a`.
+2. From the workstation, within 2 minutes: SSH to `192.168.2.N`; `ping -c 3 192.168.2.1`; `ip -br addr` shows
+   `192.168.2.N` on `vmbr0v2` and no `192.168.0.N`.
+3. Only then: `systemctl stop c2-revert.timer`.
+4. On a quorate PEER (still on Home): `cp /etc/pve/corosync.conf $B-peer.conf` (a unique, timestamped name),
+   then `cp /etc/pve/corosync.conf /etc/pve/corosync.conf.new`, edit `.new` (this host's `ring0_addr` ->
+   `192.168.2.N`, `config_version` + 1), `mv /etc/pve/corosync.conf.new /etc/pve/corosync.conf`.
+5. On the moved host: `systemctl restart corosync pve-cluster`. Then `pvecm status` (quorate, 3 votes) on all
+   three. On each peer, `corosync-cfgtool -n` must show the link to `192.168.2.N` connected. If it does not, restart
+   corosync on that peer, one peer at a time (no HA: safe). Known last resort, if a second host drops during H:
+   `pvecm expected 1` on the host that must act.
+6. `pvecm updatecerts --force && systemctl restart pveproxy`. Then check:
+   - `iptables -t nat -S | grep 10.55.0.254` carries both `192.168.0.0/24` and `192.168.2.0/24`;
+   - `pvesm status` shows `qnap-nfs` active;
+   - `mount | grep nfs`.
+
+Rollback:
+- Before step 3: the timer fires, or run `sh $B/revert.sh $B`.
+- After step 4: restore the corosync file on a quorate peer with `config_version` + 1 more, run
+  `sh $B/revert.sh $B` on the host, then `systemctl restart corosync pve-cluster` on it.
+
+## The bundle, in order
+
+The details (times, verification commands) are in the C2 plan. The order is fixed:
+
+1. Pre-gates:
+   - the owner's yes;
+   - the etcd gate (forfeit, snapshot in two domains);
+   - CNPG primaries off this CP and this agent node, with replication healthy;
+   - capacity on the remaining nodes (list what will go Pending and tell its owners; `cnpg-operator`
+     Pending = stop);
+   - no local-path PV on this CP, or the PV backed up with sha256 and its owner's disposition;
+   - silences; relay told.
+2. **The agent node**: stage its move patch (`patch mc --mode=staged`, after `--dry-run`), drain it, then
+   `talosctl shutdown`, then poll until `qm status` says stopped.
+3. **The CP, drain only.** It stays an etcd member on Home.
+4. **No storage left on either**: `kubectl get volumeattachments -o wide | grep -E '<cp>|<agent>'` is empty,
+   `talosctl -e <ip> -n <ip> mounts | grep -c 10.55.0.254` is 0, and there are no `read-only` events. The wait is
+   open-ended (Trident detaches take 2-5 min per volume).
+5. **H** for the host.
+6. **The agent node first, as the canary**: `qm set <vmid> --net0 virtio=<MAC>,bridge=vmbr0,firewall=0,tag=2
+   --ipconfig0 ip=192.168.2.N/24,gw=192.168.2.1`, `qm cloudinit update <vmid>`, `qm start <vmid>`. Verify:
+   - Ready with InternalIP `192.168.2.N`;
+   - `get routes` shows `10.55.0.254` via the host's `192.168.2.N`;
+   - a VolumeAttachment attaches;
+   - no read-only events;
+   - `kubectl get node <name> -L ailab.io/net-zone` shows `infra`.
+7. **The CP**: the etcd gate, then stage its move patch (after `--dry-run`), then
+   `$T -e <other> -n <cp> reset --graceful --system-labels-to-wipe EPHEMERAL --reboot=false`, then poll until stopped.
+   **etcd is 2/2 from here.** Then the same `qm set` / `cloudinit update` / `qm start` as step 6.
+8. **Promotion within 10 minutes** of apid answering on the new address. Within the window, `etcd members`
+   must show `https://192.168.2.4N:2380` with LEARNER false. Past 10 minutes, go to rung i at once.
+9. Verify:
+   - the etcd gate passes, 3/3;
+   - the node's InternalIP is the new address and `ailab.io/net-zone` is `infra`;
+   - Cilium health, the VolumeAttachments and Flux are clean.
+   Then uncordon, and merge the bundle's values PR.
+
+The move patches are rendered by one generator, so the rehearsal and production use the same op list. It
+replaces `interfaces/0` addresses and routes (the storage `/32` via the host's new address), `vip.ip` on a CP,
+the etcd `listen-metrics-urls` on a CP, `extraHostEntries/0` ip, and the `ailab.io/net-zone` label.
+
+## The recovery ladder (no tofu)
+
+Use the lowest rung that applies. Rung iii is the eyes for all of them.
+
+- **i. A learner is not promoted within 10 minutes** (or `etcd members` shows the node missing):
+  `$T -e <other> -n <other> etcd members`, then `etcd remove-member <id>`, then `$T -e <other> -n <new-ip> reset
+  --graceful=false --system-labels-to-wipe EPHEMERAL --reboot`. It joins again. Give it another 10 minutes.
+- **ii. The node is in maintenance mode** (STATE lost; apid answers only `--insecure`). Before the bundle, save
+  the CP's running config on dev-operator and render its moved config there:
+  `talosctl -e <cp> -n <cp> get machineconfig -o yaml` into a mode-600 file, then
+  `talosctl machineconfig patch <saved> -p @<move patch> -o <new>`.
+  Both files carry cluster secrets: keep them on dev-operator only, never on the workstation or in a
+  transcript, and delete them after the last CP. Recovery: `talosctl apply-config --insecure -n 192.168.2.4N
+  -f <new>` (nocloud's `ipconfig0` already gives the node its new address).
+- **iii. See what the VM is doing**: `qm terminal <vmid>` on the host (the CP VMs have a serial device,
+  `vms.tf`), or the Proxmox UI's noVNC console. "No BMC" is about the hypervisors, not the Talos VMs.
+- **iv. Back to Home**: only with the host back on Home too. Revert H first (the rollback above), then stage
+  the reverse patch, or `qm set` the node back to untagged `192.168.0.4N`. The etcd ingress list carries both
+  address sets, so it can rejoin on either. A CP on `192.168.0.4N` while its host is on `192.168.2.N` has etcd
+  but no storage: keep it cordoned until H is undone.
+- **v. Rebuild the VM from tofu**: only if the CP state was moved off the workstation beforehand (the plan's D3)
+  and the freeze above is lifted for that one target. Not available otherwise.
+- **vi. Quorum lost** (a second CP fails during a 2/2 window): etcd disaster recovery from the latest snapshot
+  (`talosctl bootstrap --recover-from=<snapshot>` on one CP, the Talos procedure), with the owner. This is why the
+  snapshots exist in two failure domains.

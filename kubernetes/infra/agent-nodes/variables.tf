@@ -174,7 +174,20 @@ variable "agent_nodes" {
     vlan_id        = optional(number)
     gateway        = optional(string)
     network_prefix = optional(number)
+    # C2 (docs/runbooks/infra-zone-move.md): edge_vip = the edge VIP this node's pods reach the cluster_access
+    # hosts at (extraHostEntries), else the one in kubernetes/edge/lan-hosts.json; net_zone = the node label
+    # ailab.io/net-zone, "home" (untagged 192.168.0.0/24) or "infra" (VLAN 2, 192.168.2.0/24). Both LIVE.
+    edge_vip = optional(string)
+    net_zone = optional(string, "home")
   }))
+  validation {
+    condition     = alltrue([for v in values(var.agent_nodes) : contains(["home", "infra"], v.net_zone)])
+    error_message = "agent_nodes[*].net_zone must be \"home\" or \"infra\"."
+  }
+  validation {
+    condition     = alltrue([for v in values(var.agent_nodes) : v.edge_vip == null || can(regex("^([0-9]{1,3}[.]){3}[0-9]{1,3}$", coalesce(v.edge_vip, "x")))])
+    error_message = "agent_nodes[*].edge_vip must be an IPv4 address."
+  }
   validation {
     # 0 would silently mean "untagged" to bpg: omit the field for that instead.
     condition     = alltrue([for v in values(var.agent_nodes) : coalesce(v.vlan_id, 1) >= 1 && coalesce(v.vlan_id, 1) <= 4094])

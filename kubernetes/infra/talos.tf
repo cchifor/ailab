@@ -14,19 +14,24 @@ data "talos_machine_configuration" "cp" {
 locals {
   # The edge registry's LAN view (scripts/edge/render.py): the VIP and the cluster_access hosts.
   edge_lan = jsondecode(file("${path.module}/../edge/lan-hosts.json"))
+  # The etcd ingress allow-list: every CP's current address plus both C2 address sets (variables.tf), sorted so
+  # that moving one CP renders the same list on the other two.
+  etcd_peer_ips = sort(distinct(concat([for _, c in var.control_planes : c.ip], var.etcd_peer_extra_ips)))
   cp_patches = {
     for k, v in var.control_planes : k => templatefile("${path.module}/machine-config/controlplane.yaml.tftpl", {
       node_ip            = v.ip
-      prefix             = var.network_prefix
-      gateway            = var.gateway
-      vip                = var.cluster_vip
+      prefix             = coalesce(v.network_prefix, var.network_prefix) # per-CP override (C2), else module-wide
+      gateway            = coalesce(v.gateway, var.gateway)
+      vip                = coalesce(v.vip, var.cluster_vip) # this CP's Talos VIP; cluster_endpoint stays var.cluster_vip
       nameservers        = jsonencode(var.nameservers)
       host_ip            = v.host_ip # WS2: next-hop for the TB storage /32 route
       storage_service_ip = var.storage_service_ip
-      storage_tier       = v.storage_tier                          # WS2: node label for fast-storage workload affinity
-      cp_ips             = [for _, c in var.control_planes : c.ip] # etcd ingress allow-list
+      storage_tier       = v.storage_tier      # WS2: node label for fast-storage workload affinity
+      net_zone           = v.net_zone          # C2: node label ailab.io/net-zone (the MetalLB advertisements select by it)
+      cp_ips             = local.etcd_peer_ips # etcd ingress allow-list
+      cert_sans          = var.api_cert_sans   # C2: both API VIPs and every CP address of both subnets
       install_image      = "factory.talos.dev/nocloud-installer/${talos_image_factory_schematic.this.id}:${var.talos_version}"
-      edge_vip           = local.edge_lan.vip
+      edge_vip           = coalesce(v.edge_vip, local.edge_lan.vip)
       cluster_hosts      = local.edge_lan.cluster_hosts
     })
   }
@@ -69,6 +74,13 @@ resource "talos_machine_bootstrap" "this" {
   node                 = var.control_planes["cp1"].ip
   endpoint             = var.control_planes["cp1"].ip
 
+  # C2: cp1's address changes when it moves to the Infra VLAN. A new node/endpoint here would REPLACE
+  # this resource, i.e. bootstrap etcd again on a cluster that has been running since 2026-06. The
+  # bootstrap happened once; its arguments only matter at create.
+  lifecycle {
+    ignore_changes = [node, endpoint]
+  }
+
   depends_on = [talos_machine_configuration_apply.cp]
 }
 
@@ -83,6 +95,12 @@ resource "talos_cluster_kubeconfig" "this" {
   client_configuration = talos_machine_secrets.this.client_configuration
   node                 = var.control_planes["cp1"].ip
   endpoint             = var.control_planes["cp1"].ip
+
+  # C2: the same reason as talos_machine_bootstrap. The kubeconfig's server is the cluster endpoint
+  # (the VIP), not this node; the node/endpoint pair is only where it is fetched from.
+  lifecycle {
+    ignore_changes = [node, endpoint]
+  }
 
   depends_on = [talos_machine_bootstrap.this]
 }
