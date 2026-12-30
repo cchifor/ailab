@@ -544,8 +544,12 @@ class BeforeItConnects(Base):
 
         walk(inventory)
         rows = [line.split() for line in tool.KNOWN_HOSTS.read_text(encoding="utf-8").splitlines() if line and not line.startswith("#")]
-        self.assertEqual(sorted(set(found)), sorted(row[0] for row in rows))
-        self.assertEqual(3, len({row[2] for row in rows}))
+        # A host moves with its last number and its key from one of the two networks to the other (docs/network-plan.md). Each is there
+        # with both addresses, whichever the inventory has.
+        numbers = {host.rpartition(".")[2] for host in found}
+        self.assertEqual(sorted(f"{network}.{number}" for network in ("192.168.0", "192.168.2") for number in numbers), sorted(row[0] for row in rows))
+        self.assertEqual((3, 3), (len(numbers), len({row[2] for row in rows})))
+        self.assertEqual(3, len({(row[0].rpartition(".")[2], row[2]) for row in rows}), "one key for one host, at both addresses")
         for host in found:
             tool.pinned(host)
 
