@@ -403,12 +403,17 @@ fails the run. The log names each row that did not pass (`probe_row_did_not_pass
 `TheRealProbe` in `scripts/tests/test_relay_agent_vm_job.py` asks the program for that, with a copy of the relay repository.
 
 **What was measured before the first run, and what a difference would mean first.** On 2026-12-26 relay's own program, asked by
-this driver with this list, but for the five targets in `192.168.3.0/24`, which are newer, ran behind the committed table in network
-namespaces, and the table counted exactly `counted` in every round: with an empty neighbour table, with a filled one and with one that
-is full of failed entries, and with `bridge-nf-call-iptables` off and on. The LAN there was a `/23` on the host too. On the host it is a
-`/24`, so `192.168.0.255` is counted by another rule than it was in that measurement (`own_addresses` in
-`scripts/relay_agent_network_rows.py`). In two more things a host is different. When every row passed and
-`short` names something all the same, look at them first:
+this driver with the list of that day, ran behind the committed table in network namespaces, and the table counted exactly the
+`counted` of that list in every round: with an empty neighbour table, with a filled one and with one that is full of failed entries,
+and with `bridge-nf-call-iptables` off and on. The numbers of today are reckoned from the same rules and were not measured there.
+They differ in the group of `@hard_deny`, which had 570 packets then and has 610 now:
+
+- five targets in `192.168.3.0/24` came later, one attempt each;
+- so did the second address of each host and node that moves, 33 targets in `192.168.2.0/24` with 36 attempts;
+- `192.168.0.255` is counted by `input_from_agent` instead. The LAN there was a `/23` on the host too, and on the host it is a `/24`
+  (`own_addresses` in `scripts/relay_agent_network_rows.py`).
+
+In two more things a host is different. When every row passed and `short` names something all the same, look at them first:
 
 | Different on the host | What it looks like | What it means |
 | --- | --- | --- |
