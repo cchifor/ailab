@@ -1,7 +1,6 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
-# Edge / internet exposure (both halves live 2026-06-14): Cloudflare Tunnel (public, SSO-gated)
-# + Tailscale operator/subnet-router (private mesh). See docs/runbooks/internet-exposure.md.
+# Edge / internet exposure (live 2026-06-14): Cloudflare Tunnel (public, SSO-gated). See docs/runbooks/internet-exposure.md.
 resources:
   - namespace.yaml
   - limitrange.yaml
@@ -11,7 +10,5 @@ resources:
   # applies both in one reconcile and a pending mount only stalls the rollout — it never drops the tunnel.
   - openbao-ca-cert.yaml
   - cloudflared.yaml
-  - tailscale-oauth.sops.yaml
-  - tailscale.yaml
   # NOT here: the edge proxy (./proxy) has its own Flux Kustomization, clusters/ai/edge-proxy.yaml,
   # which applies it only after this layer (Authelia's rules) is healthy.
