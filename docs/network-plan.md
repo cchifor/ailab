@@ -165,9 +165,9 @@ Rules:
 | `.23` | **free** (free on `Home` too) | — | — |
 | `.24 / .25` | Reviewer VMs `reviewer-1/2` — **moving in C1 (2026-12-29)**; not in any tofu state (see "VMs not managed by OpenTofu") | 4501–4502 | ⚠️ unmanaged; `kubernetes/infra/reviewers/variables.tf` declares them |
 | `.26 / .27 / .28` | reserved: 🔒 **cloudlab** LXCs `cloud-llm-3`, `cloud-exec-1/2` stay on `Home` (model servers: infrastructure, C2) | — | — |
-| `.29 / .30` | 🔒 **cloudlab** `cloud-ci-6/5`: `.30` (`cloud-ci-5`, cloud3) on `Lab` since 2026-12-30 (C1, cloudlab #81), its Home `.30` held for the undo until released; `.29` (`cloud-ci-6`, cloud1) reserved, it moves in cloud1's second step | 6106, 6105 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
+| `.29 / .30` | 🔒 **cloudlab** `cloud-ci-6/5` (cloud1 / cloud3) — on `Lab` since 2026-12-30 (C1: `.30` cloudlab #81, `.29` cloudlab #82); their Home addresses are held for the undo until released | 6106, 6105 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
 | `.31` | CI runner VM `ci-runner-9` — **moving in C1 (2026-12-29)** | 4109 | `kubernetes/infra/runners/variables.tf` |
-| `.32`–`.35` | 🔒 **cloudlab** `cloud-ci-1/2/3/4`: `.33` (`cloud-ci-2`, cloud1, cloudlab #80) and `.34 / .35` (`cloud-ci-3/4`, cloud3, cloudlab #81) on `Lab` since 2026-12-30, their Home addresses held for the undo until released; `.32` (`cloud-ci-1`, cloud1) reserved, it moves in cloud1's second step | 6101–6104 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
+| `.32`–`.35` | 🔒 **cloudlab** `cloud-ci-1/2/3/4` — on `Lab` since 2026-12-30 (C1: `.32` cloudlab #82 and `.33` cloudlab #80, cloud1; `.34 / .35` cloudlab #81, cloud3); their Home addresses are held for the undo until released | 6101–6104 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
 | `.36` | reserved: the OCI registry LXC `ai-registry` stays on `Home` | — | — |
 | `.37` | 🔒 **cloudlab** `cloud-ci-14` (cloud1) — on `Lab` since 2026-12-30 (C1, cloud1's first step, cloudlab #80); its Home `.37` is held for the undo until released | 6114 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
 | `.38` | reserved: `constantin-win-01` stays on `Home` (decision 2026-12-29) | — | — |

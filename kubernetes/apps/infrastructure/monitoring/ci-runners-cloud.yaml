@@ -36,11 +36,11 @@ metadata:
 # cloud-ci-1/2 built 2026-09-23 (cloudlab #20), registered + online in Gitea the same evening.
 subsets:
   - addresses:
-      - { ip: 192.168.0.32, hostname: cloud-ci-1 } # vmid 6101
+      - { ip: 192.168.3.32, hostname: cloud-ci-1 } # vmid 6101, Lab VLAN 3 (C1) since 2026-12-30
       - { ip: 192.168.3.33, hostname: cloud-ci-2 } # vmid 6102, Lab VLAN 3 (C1) since 2026-12-30
       # cloud-ci-6 was quarantined 2026-09-24 (#848, cloud1's bad RAM). Rebuilt 2026-10-12 on a fresh disk
       # (cloudlab #42) after its host's 8 bad pages were retired at every boot (cloudlab #41).
-      - { ip: 192.168.0.29, hostname: cloud-ci-6 } # vmid 6106, 12 GiB / 6 vCPU
+      - { ip: 192.168.3.29, hostname: cloud-ci-6 } # vmid 6106, 12 GiB / 6 vCPU, Lab VLAN 3 (C1) since 2026-12-30
       - { ip: 192.168.3.37, hostname: cloud-ci-14 } # vmid 6114, 12 GiB / 6 vCPU, added 2026-10-12, Lab VLAN 3 (C1) since 2026-12-30
       - { ip: 192.168.3.39, hostname: cloud-ci-15 } # vmid 6115, 12 GiB / 6 vCPU, added 2026-10-12, Lab VLAN 3 (C1) since 2026-12-30
     ports:
