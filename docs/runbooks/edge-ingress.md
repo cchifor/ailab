@@ -237,6 +237,11 @@ just edge-gateway-apply --only dhcp --plan-hash <hash>
   does not know yet, take the network over first: `just edge-gateway-plan --adopt Home`, then apply
   that plan (bookkeeping only; the range changes only if it differs). Until then a range difference
   aborts.
+- **The VIP's network**: the plan takes a VIP in Home (`lan.subnet`) or in the one other network that
+  `gateway.yaml` names, `vip_network` (Infra, `192.168.2.1/24`, the gateway's address/prefix). It refuses any
+  other, the gateway's own address, and Home's DHCP range. Infra's DHCP range is the home network's
+  (`cchifor/home`): when the range the controller serves there covers the VIP, the plan prints a `WARN` line;
+  take the address out of that range before the apply.
 - **Local records**: each `lan_dns` host is a CNAME to `edge-vip.lan`, whose one A record is the VIP
   (`gateway.yaml` `local_dns.vip_name`). Check a host with `nslookup -type=A <host> 192.168.0.1` (the
   alias, then 192.168.0.51) and `-type=AAAA` (a name, no addresses). An A record per host would let the

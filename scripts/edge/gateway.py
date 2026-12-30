@@ -285,11 +285,10 @@ NAME_MAX = 253  # a whole DNS name
 GUEST_NAME = re.compile(LABEL + r"\.lan")
 
 
-def guest_networks(g) -> list:
-    """[(network, the gateway's own address)] a guest record may point into: Home from lan.subnet, then each of
-    local_dns.guest_networks, all in UniFi's form, the gateway's address/prefix (192.168.0.1/23)."""
+def gateway_networks(entries) -> list:
+    """[(network, the gateway's own address)] of entries in UniFi's form, the gateway's address/prefix (192.168.0.1/23)."""
     out = []
-    for entry in [g["lan"]["subnet"], *g["local_dns"]["guest_networks"]]:
+    for entry in entries:
         try:
             iface = ipaddress.IPv4Interface(entry) if isinstance(entry, str) else None
         except ValueError:
@@ -297,6 +296,44 @@ def guest_networks(g) -> list:
         if iface is None or iface.ip in (iface.network.network_address, iface.network.broadcast_address):
             raise GatewayError(f"network {entry!r} is not an IPv4 gateway address/prefix such as 192.168.3.1/24")
         out.append((iface.network, iface.ip))
+    return out
+
+
+def guest_networks(g) -> list:
+    """Where a guest record may point: Home from lan.subnet, then each of local_dns.guest_networks."""
+    return gateway_networks([g["lan"]["subnet"], *g["local_dns"]["guest_networks"]])
+
+
+def vip_networks(g) -> list:
+    """Where the VIP may live: Home from lan.subnet, then vip_network when gateway.yaml names it. A guest network is none
+    of them, and vip_network is none for a guest record: each key says one thing."""
+    return gateway_networks([g["lan"]["subnet"], *([g["vip_network"]] if "vip_network" in g else [])])
+
+
+def vip_errors(vip, networks) -> list:
+    """What is wrong with the VIP's place; [] when nothing is. It is a host in one of `networks` (vip_networks()), and not
+    the gateway."""
+    for net, own in networks:
+        if vip in net:
+            taken = vip in (own, net.network_address, net.broadcast_address)
+            return [f"vip {vip} is the gateway's, the network or the broadcast address of {net}"] if taken else []
+    return [f"vip {vip} is not on {' or '.join(str(net) for net, _ in networks)}"]
+
+
+def vip_in_a_pool(g, vip, rows) -> list:
+    """The controller's own DHCP ranges of vip_network that cover the VIP. Home's range is gateway.yaml's (`lan`) and is
+    refused there; this network and its range are not the reconciler's, so the plan says it and goes on."""
+    out = []
+    for n in rows:
+        if "vip_network" not in g or n.get("ip_subnet") != g["vip_network"] or not n.get("dhcpd_enabled"):
+            continue
+        try:
+            start, stop = (ipaddress.IPv4Address(n.get(k)) for k in ("dhcpd_start", "dhcpd_stop"))
+        except ValueError:
+            continue
+        if start <= vip <= stop:
+            out.append(f"vip {vip} lies inside the DHCP range {start}-{stop} that the controller serves on {n.get('name')}: "
+                       "a client may be given it")
     return out
 
 
@@ -337,8 +374,8 @@ def load_gateway(path=GATEWAY) -> dict:
     except OSError as e:
         raise GatewayError(f"{path}: cannot be read ({e.strerror or type(e).__name__})") from None
     need = {"version", "vendor", "controller", "lan", "port_forward", "local_dns", "ddns"}
-    if not isinstance(g, dict) or set(g) != need or g["version"] != 1 or g["vendor"] != "unifi":
-        raise GatewayError(f"{path}: expected exactly {sorted(need)} with version 1, vendor unifi")
+    if not isinstance(g, dict) or set(g) - {"vip_network"} != need or g["version"] != 1 or g["vendor"] != "unifi":
+        raise GatewayError(f"{path}: expected exactly {sorted(need)} (and may have vip_network) with version 1, vendor unifi")
     ld = g["local_dns"]
     if not isinstance(ld, dict) or set(ld) - {"guest_records", "guest_networks"} != {"ttl", "vip_name"} \
             or not re.fullmatch(LABEL + r"\.lan", str(ld["vip_name"])):
@@ -350,6 +387,7 @@ def load_gateway(path=GATEWAY) -> dict:
         raise GatewayError(f"{path}: local_dns.guest_networks must be a list such as [192.168.3.1/24]")
     try:
         networks = guest_networks(g)
+        vip_networks(g)
     except GatewayError as e:
         raise GatewayError(f"{path}: {e}") from None
     errors = guest_record_errors(ld["guest_records"], ld["vip_name"], networks)
@@ -538,12 +576,11 @@ def make_plan(g, reg, state, inv, only=None, adopt=(), forget=(), skip_vip_check
     intents = {(i["kind"], i["key"]): i for i in state["intents"]}
     vip = ipaddress.ip_address(reg["vip"])
     lan = g["lan"]
-    net = ipaddress.ip_interface(lan["subnet"]).network
     start, stop = ipaddress.ip_address(lan["dhcp_start"]), ipaddress.ip_address(lan["dhcp_stop"])
-    if vip not in net:
-        errors.append(f"vip {vip} is not on {net}")
+    errors.extend(vip_errors(vip, vip_networks(g)))
     if start <= vip <= stop:
         errors.append(f"vip {vip} lies inside the desired DHCP range {start}-{stop}")
+    warnings.extend(vip_in_a_pool(g, vip, inv["networkconf"]))
 
     # ---- dhcp: the network named in gateway.yaml, owned through the state file like everything else
     if "dhcp" in only:
