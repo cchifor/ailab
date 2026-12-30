@@ -2977,7 +2977,8 @@ Nobody types a token: `gitea-owner-op.sh` makes one for the one run and deletes 
    python3 scripts/reviewer-policy-edit.py write
    ```
 
-   A login that is not in the output is a merge author already.
+   A login that is not in the output is a merge author already. A login in another letter case (`Dev-Worker-5-Bot`) is
+   refused, not taken as there: the tool stops with "in another letter case: decide that file by hand", and nothing is sent.
 3. The same with `--execute`. It ends with `LIVE`, the digest that both reviewers must report, and the ids of the new
    commit and file. After `NOT LIVE` its last lines say why, and what comes next: no write was sent, the forge refused it, or
    the answer was lost. After `NOT KNOWN` run `reviewer-policy-edit.py verify` first. The same command may always run again:
