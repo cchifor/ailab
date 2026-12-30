@@ -11,8 +11,9 @@
   become: true
   gather_facts: true
   vars:
-    # Home and Infra, as dev_worker_lan_cidrs: Prometheus scrapes from its node, which C2 moves to Infra.
-    reviewer_lan_cidrs: ["192.168.0.0/24", "192.168.2.0/24"]
+    reviewer_lan_cidr: "{{ lan_cidr | default('192.168.0.0/24') }}"
+    # The Kubernetes nodes' zone, Infra (C2), on node_exporter only: Prometheus scrapes from its node.
+    reviewer_cluster_cidrs: ["192.168.2.0/24"]
     reviewer_node_major: 20
     # Codex CLI floor (bump deliberately; owner directive: codex runs the latest Astra). Measured
     # 2026-12-13 on the workstation's ChatGPT login: Codex 0.172.0 was refused gpt-6.3-astra with
@@ -95,18 +96,24 @@
     - name: Allow LAN inbound on reviewer service ports
       community.general.ufw:
         rule: allow
-        from_ip: "{{ item.0 }}"
-        to_port: "{{ item.1.port }}"
+        from_ip: "{{ reviewer_lan_cidr }}"
+        to_port: "{{ item.port }}"
         proto: tcp
-        comment: "{{ item.1.comment }}"
-      vars:
-        reviewer_ufw_ports:
-          - { port: "22", comment: "SSH from LAN" }
-          - { port: "9100", comment: "node_exporter scrape from LAN" }
-          # The pr_reviewer role owns 8477, including its removal after cutover.
-      loop: "{{ reviewer_lan_cidrs | product(reviewer_ufw_ports) | list }}"
-      loop_control:
-        label: "{{ item.1.port }} from {{ item.0 }} ({{ item.1.comment }})"
+        comment: "{{ item.comment }}"
+      loop:
+        - { port: "22", comment: "SSH from LAN" }
+        - { port: "9100", comment: "node_exporter scrape from LAN" }
+        # The pr_reviewer role owns 8477, including its removal after cutover.
+      tags: [firewall]
+
+    - name: Allow the Kubernetes nodes inbound on node_exporter
+      community.general.ufw:
+        rule: allow
+        from_ip: "{{ item }}"
+        to_port: "9100"
+        proto: tcp
+        comment: node_exporter scrape from the cluster
+      loop: "{{ reviewer_cluster_cidrs }}"
       tags: [firewall]
 
     - name: Default deny incoming

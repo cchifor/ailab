@@ -106,10 +106,18 @@
   community.general.ufw:
     delete: true
     rule: allow
+    from_ip: "{{ pr_reviewer_allow_cidr }}"
+    to_port: "{{ pr_reviewer_port }}"
+    proto: tcp
+
+- name: Close the legacy webhook port to the Kubernetes nodes
+  community.general.ufw:
+    delete: true
+    rule: allow
     from_ip: "{{ item }}"
     to_port: "{{ pr_reviewer_port }}"
     proto: tcp
-  loop: "{{ pr_reviewer_allow_cidrs }}"
+  loop: "{{ pr_reviewer_cluster_cidrs }}"
 
 - name: Remove the legacy service, helpers, credentials and stale metrics
   ansible.builtin.file:

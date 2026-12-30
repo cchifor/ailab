@@ -37,5 +37,6 @@ journal_ship_max_age: 12h
 # Bound to the LAN and scraped as job="reviewer-alloy" by monitoring/reviewers-node.yaml.
 journal_ship_metrics_port: 12345
 journal_ship_metrics_listen: "0.0.0.0:{{ journal_ship_metrics_port }}"
-# Home and Infra, as dev_worker_lan_cidrs: Prometheus scrapes from its node, which C2 moves to Infra.
-journal_ship_allow_cidrs: ["192.168.0.0/24", "192.168.2.0/24"]
+journal_ship_allow_cidr: "{{ lan_cidr | default('192.168.0.0/24') }}"
+# The Kubernetes nodes' zone, Infra (C2): Prometheus scrapes from its node.
+journal_ship_cluster_cidrs: ["192.168.2.0/24"]
