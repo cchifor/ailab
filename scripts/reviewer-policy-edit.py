@@ -2,8 +2,10 @@
 """reviewer-policy-edit.py write|undo [--execute] | verify - one decided change of the review bots' policy.json.
 
 The policy is private (`main` of chifor/reviewer-coord). This file holds only the change:
-  - dsh leaves the merge authors (two repositories) and the unattended authors;
-  - the paths in OWNER_PATHS need the owner's approval in cchifor/ailab; one that has it already stays as it is.
+  - the logins in NEW_AUTHORS join the global merge authors, as the slots before them did (the role's
+    pr_reviewer_merge_authors); one that is there already stays as it is, and one in another letter case is refused.
+The change before it (live 2026-12-28, chifor/reviewer-coord d20966384a79) took dsh out and gave cchifor/ailab seven owner
+paths; a reviewed pull request gives this file each new start and change.
 It knows two files: `before`, the one the operator read (BEFORE_BLOB), and `after`, the same with the change. It gets the
 first from the forge's git repository, which keeps it, and makes the second itself. While any other policy.json is live, it
 refuses to do anything.
@@ -39,18 +41,15 @@ import tempfile
 from collections import Counter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-# `before`, as the operator read it on 2026-12-26: `git rev-parse main`, then `git rev-parse main:policy.json`. The first is the
+# `before`, as the operator read it on 2026-12-30: `git rev-parse main`, then `git rev-parse main:policy.json`. The first is the
 # id of the COMMIT, the second that of the FILE. They look the same, and neither is accepted in the other's place.
-BEFORE_COMMIT = "e3a4009e3614a6afbf66158b1b94d515add364dd"
-BEFORE_BLOB = "398c8563b98b218106c7a106939363bf763e08de"
-BEFORE_SHA256 = "6e3fbb61cec95f2d54fce8b476ec5e856e5ac97a4830d658f1a6678d0c1ec4d6"
-OWNER_PATHS = [  # the six of ADR 0052, condition 6, and the role that installs the review bots
-    "kubernetes/apps/tofu-controller/", "kubernetes/apps/tofu-controller-proof/",
-    "kubernetes/apps/clusters/ai/tofu-controller.yaml", "kubernetes/apps/clusters/ai/tofu-controller-proof.yaml",
-    "kubernetes/infra/tofu-controller-proof/", "scripts/tests/test_tofu_controller.py",
-    "ansible/roles/pr_reviewer/",
-]
-MESSAGE = "dsh leaves; the applier's paths and the reviewers' role need the owner in cchifor/ailab"
+BEFORE_COMMIT = "2f2f185d31ba3584f80ae76c524f8668bb224042"
+BEFORE_BLOB = "e6ef7cba8cd940dad9a10f8dd81f94d273980c01"
+BEFORE_SHA256 = "e5f2b508beca33714aeef7d6a0a19418577b43d3e124a5381e3a8af4f2f3b1c5"
+# Slots 5 and 6 (owner decision 2026-12-27: the new slots' bots become merge authors, same as slots 1-4). The role's
+# pr_reviewer_merge_authors has named both since; this policy, which the packaged reviewers read, did not.
+NEW_AUTHORS = ["dev-worker-5-bot", "dev-worker-6-bot"]
+MESSAGE = "dev-worker-5-bot and dev-worker-6-bot join the merge authors, as slots 1 to 4"
 REPOSITORY = "/data/git/gitea-repositories/chifor/reviewer-coord.git"  # in the forge's pod
 STOPS = [getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, name)]
 STOP_BOUND = 400  # seconds: the longest call and the deletion, with every call at the time limit it has in gitea-owner-op.sh
@@ -66,20 +65,16 @@ def need(ok, why):
 
 
 # -- the change ----------------------------------------------------------------------------------------------
-def dsh_leaves(policy):
-    grants = policy["merge_authors_by_repo"]
-    for repo in ("cchifor/ailab", "cchifor/dsh-team-conductor"):
-        need(grants.get(repo) == ["dsh"], f"merge_authors_by_repo[{repo}] is not exactly [dsh]")
-        del grants[repo]  # this takes a right from dsh and gives nobody one: an entry only adds to the global merge_authors
-    need(policy["unattended_authors"] == ["dsh"], "unattended_authors is not exactly [dsh]")
-    policy["unattended_authors"] = []  # the reader takes an empty list, as it does for pin_authors
-    left = [key for key, value in policy.items() if '"dsh"' in json.dumps(value).lower()]
-    need(not left, f"dsh would still be named in {', '.join(left)}")
-
-
-def owner_paths(policy):
-    paths = policy["owner_approval_paths_by_repo"].setdefault("cchifor/ailab", [])
-    paths.extend([path for path in OWNER_PATHS if path not in paths])
+def workers_join(policy):
+    authors = policy["merge_authors"]
+    need(isinstance(authors, list) and all(isinstance(a, str) for a in authors), "merge_authors is not a list of logins")
+    # Only an exact entry counts as there. A case variant is refused, not taken as done: whether the reviewer matches the
+    # author's login exactly or not, such a file is not the one this change was decided on, and a person looks at it.
+    variants = [a for a in authors if a not in NEW_AUTHORS and a.lower() in {n.lower() for n in NEW_AUTHORS}]
+    need(not variants, f"merge_authors holds {', '.join(variants)} in another letter case: decide that file by hand")
+    new = [a for a in NEW_AUTHORS if a not in authors]
+    need(new, f"{', '.join(NEW_AUTHORS)} are merge authors already: there is nothing to change")
+    authors.extend(new)
 
 
 def parse(raw):
@@ -94,12 +89,11 @@ def changed(raw):
     old = parse(raw)
     new = copy.deepcopy(old)
     try:
-        dsh_leaves(new)
-        owner_paths(new)
+        workers_join(new)
     except KeyError as e:
         raise Refused(f"the file has no {e}") from e
     # `epoch` above all: another value stops both reviewers until each is restarted. `v` and the rest stay as well.
-    allowed = {"merge_authors_by_repo", "unattended_authors", "owner_approval_paths_by_repo"}
+    allowed = {"merge_authors"}
     other = {key for key in old.keys() | new.keys() if old.get(key) != new.get(key)} - allowed
     need(not other, f"the change would also touch {', '.join(sorted(other))}")
     return (json.dumps(new, indent=2) + "\n").encode()  # the layout the reviewer's own command writes
