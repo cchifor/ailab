@@ -1,7 +1,7 @@
 {
   "_generated": "by scripts/edge/render.py from kubernetes/edge/hostnames.yaml; do not edit, run `just edge-render`",
-  "registry_sha256": "b5e081f946d546aedbcfa53e71270ce1baac11a9e5313433ab32e2291428b9e4",
-  "binding_sha256": "6632055cd06ec91415a3c00a7952f86da8835c71b33687d8854daae6e9730be7",
+  "registry_sha256": "580624ce0560407650e062247029ae5147c2c9d18fd56e4afe8ce5c7a8bdf1ca",
+  "binding_sha256": "33954a9a5004c084622d6804639def1eca6ee8bebdd6446f25834cb14f74a41c",
   "zone": "chifor.me",
   "tunnel_id": "f93d9a6a-5172-43d3-8bef-13460ea7607b",
   "vip": "192.168.2.51",
