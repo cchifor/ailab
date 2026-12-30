@@ -207,7 +207,7 @@ The details (times, verification commands) are in the C2 plan. The order is fixe
      Pending = stop);
    - no local-path PV on this CP, or the PV backed up with sha256 and its owner's disposition;
    - silences; relay told.
-2. **The agent node**: stage its move patch (`patch mc --mode=staged`, after `--dry-run`), drain it, then
+2. **The agent node**: stage its move patch pair (below; `--dry-run` first, filtered), drain it, then
    `talosctl shutdown`, then poll until `qm status` says stopped.
 3. **The CP, drain only.** It stays an etcd member on Home.
 4. **No storage left on either**: `kubectl get volumeattachments -o wide | grep -E '<cp>|<agent>'` is empty,
@@ -221,7 +221,10 @@ The details (times, verification commands) are in the C2 plan. The order is fixe
    - a VolumeAttachment attaches;
    - no read-only events;
    - `kubectl get node <name> -L ailab.io/net-zone` shows `infra`.
-7. **The CP**: the etcd gate, then stage its move patch (after `--dry-run`), then
+   It stays **cordoned until the Infra edge VIP answers** (`curl --resolve relay.chifor.me:443:192.168.2.51` = 200,
+   after the CP of the first bundle has rejoined): its edge hosts point at `192.168.2.51`, and no rule lets Infra
+   reach `192.168.0.51`.
+7. **The CP**: the etcd gate, then stage its move patch pair (after the filtered `--dry-run`), then
    `$T -e <other> -n <cp> reset --graceful --system-labels-to-wipe EPHEMERAL --reboot=false`, then poll until stopped.
    **etcd is 2/2 from here.** Then the same `qm set` / `cloudinit update` / `qm start` as step 6.
 8. **Promotion within 10 minutes** of apid answering on the new address. Within the window, `etcd members`
@@ -232,10 +235,25 @@ The details (times, verification commands) are in the C2 plan. The order is fixe
    - Cilium health, the VolumeAttachments and Flux are clean.
    Then uncordon, and merge the bundle's values PR.
 
-The move patches are rendered by one generator, so the rehearsal and production use the same op list. It
-replaces `interfaces/0` addresses and routes (the storage `/32` via the host's new address), `vip.ip` on a CP,
-the etcd `listen-metrics-urls` on a CP, `extraHostEntries/0` ip, and the `ailab.io/net-zone` label.
+The move patches are rendered by one generator, so the rehearsal and production use the same files. They are a
+**strategic merge pair, not JSON 6902**: the CP configs are multi-document (`NetworkDefaultActionConfig`,
+`NetworkRuleConfig`), and `talosctl patch` refuses JSON 6902 on a multi-document config. A strategic merge appends
+to lists, so `<node>-del.yaml` first deletes `machine.network.interfaces` and `machine.network.extraHostEntries`
+(`$patch: delete`), and `<node>-set.yaml` writes them back whole: the template's interface with the new address,
+the routes (the storage `/32` via the host's new address) and `vip.ip` on a CP; `extraHostEntries` with the new
+edge VIP and the `cluster_hosts` aliases from `kubernetes/edge/lan-hosts.json`; the `ailab.io/net-zone` label; and
+the etcd `listen-metrics-urls` on a CP. Both go in one call, the delete first:
 
+```sh
+$T -e $IP -n $IP patch mc --mode=staged -p @<node>-del.yaml -p @<node>-set.yaml --dry-run 2>&1 \
+  | grep -E '^[-+]' | grep -vE '(key|crt|token|secret)'
+$T -e $IP -n $IP patch mc --mode=staged -p @<node>-del.yaml -p @<node>-set.yaml
+```
+
+**Filter the dry run, always**: its context lines can sit next to the etcd CA key. Every `-` line in the filtered
+diff must be one the move means to change (the old address, gateways, VIP, edge VIP, zone, metrics URL). Any other
+`-` line is a key in the live interface that the template does not have (the rehearsal's showed `dhcpOptions`):
+stop, and add it to the set file or decide it may go.
 ## The recovery ladder (no tofu)
 
 Use the lowest rung that applies. Rung iii is the eyes for all of them.
