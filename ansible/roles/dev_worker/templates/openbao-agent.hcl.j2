@@ -128,13 +128,14 @@ template {
 // as the platform stanzas, a stanza for a field that is not there EXITS the agent and takes
 // ~/.git-credentials with it. The token is the owner's GitHub login ({{ dev_worker_github_user }}), hence
 // 0600 for the file and 0700 for ~/.config/gh, which tasks/openbao.yml makes user-owned before the agent
-// starts (the agent would create a missing directory as root).
+// starts (the agent would create a missing directory as root). `chown -h`: the file sits in a directory
+// the user owns, so the user could swap it for a symlink after the render; root must not follow it.
 {% for user in dev_worker_users %}
 template {
   source      = "/etc/openbao-agent/github-hosts.ctmpl"
   destination = "{{ user.home }}/.config/gh/hosts.yml"
   perms       = "0600"
-  command     = "chown {{ user.name }}:{{ user.name }} {{ user.home }}/.config/gh/hosts.yml"
+  command     = "chown -h {{ user.name }}:{{ user.name }} {{ user.home }}/.config/gh/hosts.yml"
   error_on_missing_key = true
 }
 {% endfor %}

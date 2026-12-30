@@ -246,7 +246,8 @@ switch = task(SW, "Switch the agent onto")
 inside = [str(t.get("name", "")) for t in switch["block"]]
 order = ["Keep the current version of each managed file", "On a fresh host, keep the shared login",
          "Lay down the kubeconfig and platform render templates", "Lay down the GitHub login render template",
-         "Lay down the bao agent config", "Lay down the git-credentials render template",
+         "Record that the agent renders the GitHub login here", "Lay down the bao agent config",
+         "Lay down the git-credentials render template",
          "Find credential files that are missing", "Remove the ones that name another login", "Enable + start openbao-agent",
          "Restart openbao-agent onto", "Verify the agent restarted", "Pre-flight this slot's Gitea tokens now that the agent runs",
          "Pin the git.chifor.me credential username", "Record every managed file as the last verified version"]

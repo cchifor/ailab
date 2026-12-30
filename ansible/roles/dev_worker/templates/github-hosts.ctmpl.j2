@@ -9,16 +9,18 @@
     gh takes the host-level one (after GH_TOKEN/GITHUB_TOKEN) before it asks any keyring. The first line is
     the marker tasks/github_credential.yml looks for before it removes a rendered login. The user is
     substituted unescaped: tasks/main.yml asserts it against GitHub's login syntax on every run. The
-    token is too: the probe in tasks/openbao.yml lets only [A-Za-z0-9_] through, which is every GitHub
-    token format (ghp_, gho_, github_pat_), so a value cannot break out of its YAML scalar. Plain field
-    access, so a missing field fails the render CLOSED under error_on_missing_key instead of writing
-    "<no value>" over a login. -#}
+    token goes through toJSON, a quoted and escaped JSON string, which is a YAML double-quoted scalar: the
+    agent re-renders this file whenever the KV value changes, with no converge (and so no probe), and
+    whatever the value holds it stays one scalar. The probe in tasks/openbao.yml still refuses a value
+    that is not [A-Za-z0-9_] (every GitHub token format: ghp_, gho_, github_pat_). Plain field access
+    before the filter, so a missing field fails the render CLOSED under error_on_missing_key instead of
+    writing "<no value>" over a login. -#}
 {{ dev_worker_github_hosts_marker }}
 {% raw %}{{ with secret "af/data/dev-workers/{% endraw %}{{ inventory_hostname }}{% raw %}" }}github.com:
     git_protocol: https
     users:
         {% endraw %}{{ dev_worker_github_user }}{% raw %}:
-            oauth_token: {{ .Data.data.github_token }}
-    oauth_token: {{ .Data.data.github_token }}
+            oauth_token: {{ .Data.data.github_token | toJSON }}
+    oauth_token: {{ .Data.data.github_token | toJSON }}
     user: {% endraw %}{{ dev_worker_github_user }}
 {% raw %}{{ end }}{% endraw %}

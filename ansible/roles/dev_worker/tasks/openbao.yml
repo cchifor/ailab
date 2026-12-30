@@ -180,11 +180,12 @@
 # The owner's GitHub token in this slot's own document, rendered as each user's ~/.config/gh/hosts.yml
 # (templates/github-hosts.ctmpl.j2). The same question as the platform probe above, asked only where
 # host_vars turn the login on, and with the same answers: readable => the stanza renders; the vault
-# answers but the field is not there => no stanza this run, and a converge after the seed lands renders
-# it; vault unreachable => stop. Deferred on a host whose agent has never been verified, like the platform
-# probe. One more refusal: a value that is not token-shaped (exit 92) stops the play, as it would be
-# substituted into hosts.yml unescaped. The value never leaves this shell: `cred get` prints it, and
-# ansible registers stdout.
+# answers but the field is not there => no stanza this run (and github_credential.yml removes a login the
+# agent rendered before), and a converge after the seed lands renders it; vault unreachable => stop.
+# Deferred on a host whose agent has never been verified, like the platform probe. One more refusal: a
+# value that is not token-shaped (exit 92) stops the play; the template escapes the value anyway (toJSON),
+# this keeps a value that is no GitHub token off the host. The value never leaves this shell: `cred get`
+# prints it into a variable, and ansible registers only what the script echoes.
 - name: Probe this host's github_token KV field (shape checked, value never printed)
   ansible.builtin.shell: |
     host="$(hostname -s)"
@@ -231,8 +232,8 @@
       {% else %}
       af/dev-workers/{{ inventory_hostname }} has no github_token yet
       ({{ dev_worker_github_probe.stdout | default('probe skipped') }}); the agent renders no
-      ~/.config/gh/hosts.yml this run. Seed it (docs/runbooks/openbao-dev-workers.md, "GitHub login (per
-      host)"), then re-run with -t openbao.
+      ~/.config/gh/hosts.yml this run, and one it rendered before is removed. Seed it
+      (docs/runbooks/openbao-dev-workers.md, "GitHub login (per host)"), then re-run with -t openbao.
       {% endif %}
   when:
     - dev_worker_github_token_from_openbao | bool
@@ -412,7 +413,7 @@
   ansible.builtin.import_tasks: git_credential_helper.yml
 
 # After the switch, so the agent already runs this run's config: git's github.com helper where the
-# GitHub login is on, and removing a hosts.yml the agent rendered where it has been turned off.
+# agent renders the GitHub login, and removing a hosts.yml it rendered where it renders none any more.
 - name: GitHub login for git, and its removal where it is off
   ansible.builtin.import_tasks: github_credential.yml
 

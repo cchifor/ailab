@@ -152,6 +152,19 @@
         mode: "0640"
       register: dev_worker_github_ctmpl
 
+    # The record that this host's agent renders the GitHub login, written before the agent.hcl that names
+    # it. Where the login is not rendered any more, github_credential.yml removes each user's hosts.yml
+    # while this record exists, whatever gh has since made of the file (its own rewrites need not keep the
+    # marker line), and then the record.
+    - name: Record that the agent renders the GitHub login here
+      ansible.builtin.copy:
+        content: "{{ dev_worker_github_hosts_marker }}\n"
+        dest: /etc/openbao-agent/github-hosts.rendered
+        owner: root
+        group: root
+        mode: "0644"
+      when: dev_worker_github_token_present | default(false) | bool
+
     - name: Lay down the bao agent config
       ansible.builtin.template:
         src: openbao-agent.hcl.j2
@@ -185,11 +198,15 @@
         elif [ "$(sed -n 's#^https://\([^:/@]*\):.*@git\.chifor\.me$#\1#p' "$f")" != "$want" ]; then echo "other $f"; fi
         {% endfor %}
         {% if dev_worker_github_token_present | default(false) | bool %}
-        # The GitHub login too (`gh auth logout` deletes it): the agent writes it when it starts and when
-        # the value changes, not when it goes missing, so a missing one needs the restart.
+        # The GitHub login too, by the same test as the health check below: the agent writes the file when it
+        # starts and when the value changes, not when gh deletes it (`gh auth logout`) or rewrites it (another
+        # account, another mode), so a missing one needs the restart, and one that fails the check is
+        # removed first ("other"), so the restart renders it from scratch with its perms and owner.
         {% for user in dev_worker_users %}
         f={{ (user.home ~ '/.config/gh/hosts.yml') | quote }}
-        [ -e "$f" ] || echo "absent $f"
+        if [ ! -e "$f" ]; then echo "absent $f"
+        elif [ ! -s "$f" ] || [ "$(stat -c '%a %U' "$f")" != "600 {{ user.name }}" ] \
+          || ! grep -qx {{ ('[[:space:]]*user: ' ~ dev_worker_github_user) | quote }} "$f"; then echo "other $f"; fi
         {% endfor %}
         {% endif %}
         exit 0

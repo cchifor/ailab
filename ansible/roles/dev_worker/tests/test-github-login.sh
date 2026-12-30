@@ -4,15 +4,18 @@
 # python3 program, in the style of test-gitea-identity.sh: the role's own templates and task scripts, cut out of
 # the shipped files and run against fixtures. No vault, no network, no gh.
 #   [A] the render chain: github-hosts.ctmpl.j2 through Jinja (as the template module renders it) and then the
-#       agent's KV substitution gives gh's multi-account hosts.yml, marker first;
+#       agent's KV substitution (toJSON as consul-template does it) gives gh's multi-account hosts.yml, marker
+#       first, and any value stays one YAML scalar;
 #   [B] agent.hcl: no GitHub stanza unless the probe's fact is true; then one per user, 0600, chowned, fail-closed;
 #   [C] the probe (tasks/openbao.yml) against a stub cred: present, absent, vault gone, a value that is not
 #       token-shaped, and never the value in its output;
 #   [D] git's github.com pair (tasks/github_credential.yml) with real git: written, idempotent, repaired, refused
-#       when set by hand, and in use: github.com asks gh and not the read-only store, git.chifor.me still the store;
-#   [E] the removal where the login is off: only a file the agent rendered (its marker on line 1);
+#       when set by hand or with no gh, and in use: github.com asks gh and not the read-only store, git.chifor.me
+#       still the store; only where the login is rendered;
+#   [E] the removal where no login is rendered: with the switch's record every hosts.yml and then the record,
+#       without it only a file the agent rendered (its marker on line 1);
 #   [F] wiring: off by default, on only in host_vars/dev-worker-6.yml, the login name assert, the order of the
-#       tasks around the switch, the managed-file list, the health check.
+#       tasks around the switch, the managed-file list, the record, the drift test, the health check.
 # CI: .gitea/workflows/dev-worker-scripts.yaml. Linux only. Needs python3 with jinja2 and PyYAML, and git; a
 # missing one FAILS the suite, it never skips.
 #
@@ -26,7 +29,7 @@ trap 'rm -rf "$WORK"' EXIT
 cd "$WORK" || exit 2 # never inside a repository: git below must not discover one
 
 python3 - "$ROLE" "$WORK" <<'PY'
-import os, re, shlex, subprocess, sys
+import json, os, pwd, re, shlex, subprocess, sys
 
 try:
     import jinja2, yaml
@@ -94,29 +97,49 @@ print("[A] the render chain gives gh's multi-account hosts.yml")
 CTMPL = read("templates/github-hosts.ctmpl.j2")
 
 
+def go_to_json(value):
+    """consul-template's toJSON on a string: Go's json.Marshal, which also escapes <, > and &."""
+    return json.dumps(value).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+
+
+FIELD = r"\{\{ \.Data\.data\.([a-z_]+)((?: \| toJSON)?) \}\}"
+
+
 def agent_render(ctmpl_out, host, fields):
-    """The bao agent's pass: one `with secret` block over this slot's KV-v2 path, plain field access."""
+    """The bao agent's pass: one `with secret` block over this slot's KV-v2 path, field access, toJSON."""
     lines = ctmpl_out.split("\n", 1)
     m = re.fullmatch(r'\{\{ with secret "af/data/dev-workers/([^"]+)" \}\}(.*)\{\{ end \}\}', lines[1], re.S)
     if not m:
         raise SystemExit("FATAL: not the marker line then a single `with secret` block: %r" % ctmpl_out)
-    used = re.findall(r"\{\{ \.Data\.data\.([a-z_]+) \}\}", m.group(2))
-    body = re.sub(r"\{\{ \.Data\.data\.([a-z_]+) \}\}", lambda f: fields[f.group(1)], m.group(2))
-    return lines[0], m.group(1), set(used), body
+    used = re.findall(FIELD, m.group(2))
+    body = re.sub(FIELD, lambda f: go_to_json(fields[f.group(1)]) if f.group(2) else fields[f.group(1)], m.group(2))
+    return lines[0], m.group(1), used, body
 
 
 for user in ("cchifor", "a-b"):
     out = render(CTMPL, inventory_hostname=HOST, dev_worker_github_user=user, dev_worker_github_hosts_marker=MARKER)
     first, path, used, body = agent_render(out, HOST, {"github_token": TOKEN})
     check(first == MARKER, "A1: the first line is the marker (%s)" % user, first)
-    check(path == HOST and used == {"github_token"}, "A2: it reads github_token from this slot's own document only",
-          (path, used))
+    check(path == HOST and used == [("github_token", " | toJSON")] * 2,
+          "A2: it reads github_token from this slot's own document only, both times through toJSON", (path, used))
     check("{{" not in body and "{%" not in body, "A3: no template markup is left after both passes", body)
     doc = yaml.safe_load(first + "\n" + body)
     want = {"github.com": {"git_protocol": "https", "users": {user: {"oauth_token": TOKEN}},
                            "oauth_token": TOKEN, "user": user}}
     check(doc == want, "A4: gh's layout, the token under users.%s and for the active account" % user, doc)
     check(body.endswith("user: %s\n" % user), "A5: the file ends with one newline")
+# The agent re-renders on a changed KV value with no converge, so no probe: whatever the value, it stays one
+# scalar, and the rest of the file is unchanged.
+for hostile in ("ghp_x: y # z", "ghp_x\nuser: someone-else", 'q"uote\\back', "<&>\ttab", "'single'", "- [a, {b: c}]"):
+    first, path, used, body = agent_render(render(CTMPL, inventory_hostname=HOST, dev_worker_github_user="cchifor",
+                                                  dev_worker_github_hosts_marker=MARKER), HOST, {"github_token": hostile})
+    try:
+        doc = yaml.safe_load(first + "\n" + body)
+    except yaml.YAMLError as e:
+        doc = e
+    want = {"github.com": {"git_protocol": "https", "users": {"cchifor": {"oauth_token": hostile}},
+                           "oauth_token": hostile, "user": "cchifor"}}
+    check(doc == want, "A6: a value of %r stays one scalar" % hostile, doc)
 
 print("[B] agent.hcl renders the stanza only when the probe's fact is true")
 HCL = read("templates/openbao-agent.hcl.j2")
@@ -137,9 +160,10 @@ for user, s in zip(USERS, stanzas):
     dest = user["home"] + "/.config/gh/hosts.yml"
     kv = dict(re.findall(r'^\s*(\w+)\s*=\s*(.*?)\s*$', s, re.M))
     check(kv.get("source") == '"/etc/openbao-agent/github-hosts.ctmpl"' and kv.get("destination") == '"%s"' % dest
-          and kv.get("perms") == '"0600"' and kv.get("command") == '"chown %s:%s %s"' % (user["name"], user["name"], dest)
+          and kv.get("perms") == '"0600"' and kv.get("command") == '"chown -h %s:%s %s"' % (user["name"], user["name"], dest)
           and kv.get("error_on_missing_key") == "true",
-          "B3: %s: hosts.yml from the template, 0600, chowned to the user, fail-closed" % user["name"], kv)
+          "B3: %s: hosts.yml from the template, 0600, chowned to the user (not through a symlink), fail-closed"
+          % user["name"], kv)
 
 print("[C] the probe, against a stub cred and hostname")
 probe_task = task("tasks/openbao.yml", "Probe this host's github_token KV field")
@@ -206,7 +230,17 @@ GITENV = {k: v for k, v in os.environ.items()
 GITENV.update(HOME=home, XDG_CONFIG_HOME=os.path.join(home, ".config"), GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
 CFG = os.path.join(home, ".gitconfig")
 KEY = "credential.https://github.com.helper"
-WANT = "!/usr/bin/gh auth git-credential"
+# A stub gh where the task expects it (git runs an absolute-path helper directly).
+bindir = os.path.join(WORK, "bin")
+os.makedirs(bindir)
+gh = os.path.join(bindir, "gh")
+with open(gh, "w") as f:
+    f.write('#!/bin/sh\n[ "$1 $2" = "auth git-credential" ] || exit 2\ncat >/dev/null\n'
+            '[ "$3" = get ] && printf "protocol=https\\nhost=github.com\\nusername=cchifor\\npassword=stub-gh-token\\n"\nexit 0\n')
+os.chmod(gh, 0o755)
+WANT = "!%s auth git-credential" % gh
+check(VARS.get("dev_worker_github_gh_bin") == "/usr/bin/gh", "D0: gh is the cli.github.com package's /usr/bin/gh",
+      VARS.get("dev_worker_github_gh_bin"))
 
 
 def git(*args, stdin=None):
@@ -217,7 +251,7 @@ def pair():
     return git("config", "--file", CFG, "--get-all", KEY).stdout
 
 
-helper_sh = render(helper_task["ansible.builtin.shell"], item={"name": "c4", "home": home})
+helper_sh = render(helper_task["ansible.builtin.shell"], item={"name": "c4", "home": home}, dev_worker_github_gh_bin=gh)
 
 
 def migrate(script=helper_sh):
@@ -262,23 +296,23 @@ check(git("config", "--file", CFG, "--get-all", "credential.helper").stdout == "
       and git("config", "--file", CFG, "credential.https://git.chifor.me.username").stdout == "dev-worker-6-bot\n",
       "D6: the global read-only helper and the git.chifor.me username pin are untouched")
 
-# In use: the pair with a stub gh (git runs an absolute-path helper directly), the role's read-only store as the
-# global helper, and a ~/.git-credentials holding a github.com line too, which the reset must keep git from using.
-bindir = os.path.join(WORK, "bin")
-os.makedirs(bindir)
-gh = os.path.join(bindir, "gh")
-with open(gh, "w") as f:
-    f.write('#!/bin/sh\n[ "$1 $2" = "auth git-credential" ] || exit 2\ncat >/dev/null\n'
-            '[ "$3" = get ] && printf "protocol=https\\nhost=github.com\\nusername=cchifor\\npassword=stub-gh-token\\n"\nexit 0\n')
+# No gh where the task expects it: nothing is written, since after the reset github.com would have no helper.
+reset()
+r = migrate(render(helper_task["ansible.builtin.shell"], item={"name": "c4", "home": home},
+                   dev_worker_github_gh_bin=os.path.join(bindir, "no-gh")))
+check(r.returncode != 0 and r.stdout == "" and "not installed" in r.stderr and pair() == "",
+      "D11: with no gh installed the task stops and writes nothing", (r.returncode, r.stdout, r.stderr, pair()))
+
+# In use: the pair with the stub gh, the role's read-only store as the global helper, and a ~/.git-credentials
+# holding a github.com line too, which the reset must keep git from using.
 store = os.path.join(bindir, "git-credential-store-readonly")
 with open(store, "w") as f:
     f.write(read("files/git-credential-store-readonly"))
-for p in (gh, store):
-    os.chmod(p, 0o755)
+os.chmod(store, 0o755)
 os.remove(CFG)
 git("config", "--file", CFG, "credential.helper", store)
 git("config", "--file", CFG, "credential.https://git.chifor.me.username", "dev-worker-6-bot")
-r = migrate(helper_sh.replace("/usr/bin/gh", gh))
+r = migrate()
 check(r.returncode == 0 and r.stdout.strip() == "changed", "D7: the pair goes in next to the read-only helper", (r.returncode, r.stderr))
 with open(os.path.join(home, ".git-credentials"), "w") as f:
     f.write("https://dev-worker-6-bot:tok_gitea@git.chifor.me\nhttps://someone:tok_store@github.com\n")
@@ -294,12 +328,15 @@ check("password=stub-gh-token" in out.splitlines() and "tok_store" not in out,
 out = fill("git.chifor.me")
 check("username=dev-worker-6-bot" in out.splitlines() and "password=tok_gitea" in out.splitlines(),
       "D9: git.chifor.me still gets the read-only store's line", out)
-check(helper_task.get("when") == "dev_worker_github_token_from_openbao | bool",
-      "D10: the pair is written only where the login is on", helper_task.get("when"))
+check(helper_task.get("when") == "dev_worker_github_token_present | default(false) | bool",
+      "D10: the pair is written only where the agent renders the login this run (not on, field absent)",
+      helper_task.get("when"))
 
-print("[E] the removal where the login is off takes only a file the agent rendered")
+print("[E] the removal where no login is rendered: the switch's record, else only a file the agent rendered")
 find_task = task("tasks/github_credential.yml", "Find GitHub logins the agent rendered")
 remove_task = task("tasks/github_credential.yml", "Remove the GitHub logins the agent rendered")
+STAMP = "/etc/openbao-agent/github-hosts.rendered"
+stamp = os.path.join(WORK, "github-hosts.rendered")
 homes = {u: os.path.join(WORK, "homes", u) for u in ("rendered", "byhand", "none", "later")}
 for h in homes.values():
     os.makedirs(os.path.join(h, ".config", "gh"))
@@ -312,16 +349,26 @@ with open(os.path.join(homes["later"], ".config/gh/hosts.yml"), "w") as f:
     f.write("github.com:\n" + MARKER + "\n")
 find_sh = render(find_task["ansible.builtin.shell"], dev_worker_github_hosts_marker=MARKER,
                  dev_worker_users=[{"name": u, "home": h} for u, h in homes.items()])
+check(find_sh.count(STAMP) == 1, "E0: the search reads the record the switch writes", STAMP)
+find_sh = find_sh.replace(STAMP, stamp)
 r = subprocess.run(["bash", "-c", find_sh], capture_output=True, text=True)
 check(r.returncode == 0 and r.stdout.splitlines() == [os.path.join(homes["rendered"], ".config/gh/hosts.yml")],
-      "E1: only the rendered file is listed (not a hand login, not a missing file, not a marker below line 1)",
+      "E1: no record: only the rendered file is listed (not a hand login, not a missing file, not a marker below line 1)",
       (r.returncode, r.stdout, r.stderr))
 check("tok_hand" not in r.stdout + r.stderr, "E2: no token is read out")
-off = "not dev_worker_github_token_from_openbao | bool"
+with open(stamp, "w") as f:
+    f.write(MARKER + "\n")
+r = subprocess.run(["bash", "-c", find_sh], capture_output=True, text=True)
+want_all = [os.path.join(homes[u], ".config/gh/hosts.yml") for u in ("rendered", "byhand", "later")] + [stamp]
+check(r.returncode == 0 and r.stdout.splitlines() == want_all,
+      "E4: with the record: every user's hosts.yml, whatever gh made of it, and the record LAST",
+      (r.returncode, r.stdout, r.stderr))
+os.remove(stamp)
+off = "not (dev_worker_github_token_present | default(false) | bool)"
 check(find_task.get("when") == off and remove_task.get("when") == off and find_task.get("check_mode") is False
       and "dev_worker_github_rendered_logins.stdout_lines" in str(remove_task.get("loop"))
       and remove_task["ansible.builtin.file"].get("state") == "absent",
-      "E3: both run only where the login is off, and remove exactly what the read-only search listed")
+      "E3: both run only where no login is rendered this run, and remove exactly what the read-only search listed, in order")
 
 print("[F] wiring")
 check(DEFAULTS.get("dev_worker_github_token_from_openbao") is False and DEFAULTS.get("dev_worker_github_user") == "cchifor",
@@ -374,6 +421,14 @@ laid = next(t for t in switch["block"] if str(t.get("name", "")).startswith("Lay
 check(laid["ansible.builtin.template"].get("dest") == "/etc/openbao-agent/github-hosts.ctmpl" and not laid.get("when")
       and "github-hosts.ctmpl" in VARS["dev_worker_openbao_switch_files"],
       "F9: every host gets github-hosts.ctmpl, a managed file the rollback restores")
+inside = [str(t.get("name", "")) for t in switch["block"]]
+rec_at = next((i for i, n in enumerate(inside) if n.startswith("Record that the agent renders the GitHub login")), -1)
+hcl_at = next((i for i, n in enumerate(inside) if n.startswith("Lay down the bao agent config")), -1)
+rec = switch["block"][rec_at] if rec_at > -1 else {}
+check(-1 < rec_at < hcl_at and rec.get("ansible.builtin.copy", {}).get("dest") == STAMP
+      and rec.get("ansible.builtin.copy", {}).get("mode") == "0644"
+      and rec.get("when") == "dev_worker_github_token_present | default(false) | bool",
+      "F9c: the switch writes the record, only where it renders the login, before the agent.hcl that names it", rec)
 restart_when = str(next(t for t in switch["block"] if str(t.get("name", "")).startswith("Restart openbao-agent onto")).get("when"))
 check("(dev_worker_github_ctmpl is changed and dev_worker_github_token_present | default(false) | bool)" in restart_when
       and "dev_worker_render_ctmpls is changed" in restart_when,
@@ -384,11 +439,36 @@ vf = render(verify, dev_worker_users=USERS, dev_worker_github_token_present=True
 check(all("/.config/gh/hosts.yml" in vf and '"600 %s"' % u["name"] in vf for u in USERS) and "'[[:space:]]*user: cchifor'" in vf
       and "hosts.yml" not in render(verify, dev_worker_users=USERS, dev_worker_codex_host_owned_login=True),
       "F10: the health check requires each user's hosts.yml (0600, the user's, naming the account) only when rendered")
+# The drift search, run: it must flag what the health check above would refuse, "absent" (the restart renders
+# it) or "other" (removed first, then rendered from scratch), and leave a good file alone, in any indentation.
 drift = next(t for t in switch["block"] if str(t.get("name", "")).startswith("Find credential files that are missing"))
-dr = render(drift["ansible.builtin.shell"], dev_worker_users=USERS, dev_worker_github_token_present=True, dev_worker_gitea_user="x")
-check('[ -e "$f" ] || echo "absent $f"' in dr and all(u["home"] + "/.config/gh/hosts.yml" in dr for u in USERS)
-      and "hosts.yml" not in render(drift["ansible.builtin.shell"], dev_worker_users=USERS, dev_worker_gitea_user="x"),
-      "F11: where it is rendered, a missing hosts.yml forces the restart that renders it")
+me = pwd.getpwuid(os.getuid()).pw_name
+cases = {"good": ("github.com:\n    user: cchifor\n", 0o600, None),
+         "reindented": ("github.com:\n  user: cchifor\n", 0o600, None),
+         "missing": (None, None, "absent"), "empty": ("", 0o600, "other"),
+         "loose": ("github.com:\n    user: cchifor\n", 0o644, "other"),
+         "foreign": ("github.com:\n    user: someone\n", 0o600, "other")}
+dusers = []
+for name, (text, mode, _) in cases.items():
+    h = os.path.join(WORK, "drift", name)
+    os.makedirs(os.path.join(h, ".config", "gh"))
+    if text is not None:
+        p = os.path.join(h, ".config/gh/hosts.yml")
+        with open(p, "w") as f:
+            f.write(text)
+        os.chmod(p, mode)
+    dusers.append({"name": me, "home": h})
+dr = render(drift["ansible.builtin.shell"], dev_worker_users=dusers, dev_worker_github_token_present=True,
+            dev_worker_github_user="cchifor", dev_worker_gitea_user="x")
+r = subprocess.run(["bash", "-c", dr], capture_output=True, text=True)
+got = sorted(l for l in r.stdout.splitlines() if "/.config/gh/" in l)
+want = sorted("%s %s" % (v[2], os.path.join(WORK, "drift", k, ".config/gh/hosts.yml")) for k, v in cases.items() if v[2])
+check(r.returncode == 0 and got == want, "F11: where it is rendered, a missing, empty, loose or foreign hosts.yml is drift",
+      (r.returncode, got, r.stderr))
+check("hosts.yml" not in render(drift["ansible.builtin.shell"], dev_worker_users=USERS, dev_worker_gitea_user="x"),
+      "F11b: ...and where it is not, hosts.yml is not looked at")
+rm_other = next(t for t in switch["block"] if str(t.get("name", "")).startswith("Remove the ones that name another login"))
+check("'^other '" in str(rm_other.get("loop")), "F11c: an 'other' line is removed before the restart", rm_other.get("loop"))
 guide = task(OB, "Publish the credential instructions")["ansible.builtin.blockinfile"]["block"]
 check("dev_worker_github_token_present" in guide and "gh auth login" in guide,
       "F12: the agents are told about the login only where it is rendered")
