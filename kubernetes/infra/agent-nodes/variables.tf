@@ -113,7 +113,9 @@ variable "cluster_name" {
 variable "cluster_vip" {
   description = "Shared control-plane VIP (k8s API endpoint) the worker registers against."
   type        = string
-  default     = "192.168.0.40"
+  # The Infra VLAN's API VIP since C2 S5 (2026-12-30), as kubernetes/infra/variables.tf's cluster_vip. Change
+  # both together: talos.tf builds every worker's cluster endpoint from this one.
+  default     = "192.168.2.40"
 }
 
 # WS2 (Thunderbolt CSI, ADR 0011): the QNAP storage service IP on the TB/storage fabric. Each agent

@@ -177,6 +177,13 @@ cluster:
     # node's own addresses and the endpoint host itself. A change reissues the certificate and restarts
     # kube-apiserver on this CP only (static pod, no reboot): one CP at a time, etcd 3/3 between.
     certSANs: ${jsonencode(cert_sans)}
+    # C2 S5 (2026-12-30): the endpoint moved to https://192.168.2.40:6443, and the cluster keeps the former one as
+    # its token identity. Both flags default to the endpoint; without these pins every token minted before is
+    # refused ("token audiences ... is invalid") until the kubelet rotates it, up to an hour. It is a string:
+    # nothing has to answer at that address. docs/runbooks/infra-zone-move.md, "The API endpoint (S5)".
+    extraArgs:
+      service-account-issuer: https://192.168.0.40:6443
+      api-audiences: https://192.168.0.40:6443
     auditPolicy:
       apiVersion: audit.k8s.io/v1
       kind: Policy
