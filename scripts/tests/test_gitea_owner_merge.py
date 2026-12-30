@@ -594,12 +594,14 @@ class GiteaOwnerMergeTest(unittest.TestCase):
         d = os.path.join(REPO, "scripts", "owner-ops")
         # workbricks: GET /branches/main on 2026-11-27 (enable_status_check, one required context).
         # home: the rule scripts/owner-ops/reviewer-onboard-check.ops applies (2026-12-20).
+        # tracerig: the rule scripts/owner-ops/reviewer-onboard.ops applies (2026-12-30).
         # ailab: the rule scripts/owner-ops/ailab-main-merge-rule.ops applies (owner decision 2026-12-26).
         # relay: GET /branches/main and /branches/release/v0.26 on 2026-12-21 (the same one context; the file covers both).
         # release-contexts-relay: the release workflow's context as relay#1010's head reported it on 2026-12-21.
         expected = {"required-contexts-platform": REQUIRED_PLATFORM, "required-contexts-ailab": REQUIRED_AILAB,
                     "required-contexts-workbricks": ["CI / verify (pull_request)"],
                     "required-contexts-home": ["CI / check (pull_request)"], "required-contexts-relay": [RELAY_CTX],
+                    "required-contexts-tracerig": ["CI / verify (pull_request)"],
                     "release-contexts-relay": [PUBLISH]}
         for repo, want in expected.items():
             with open(os.path.join(d, f"{repo}.txt"), "rb") as f:
