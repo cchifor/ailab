@@ -173,14 +173,14 @@ Rules:
 | `.38` | reserved: `constantin-win-01` stays on `Home` (decision 2026-12-29) | — | — |
 | `.39` | reserved for 🔒 **cloudlab** `cloud-ci-15` | 6115 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
 | `.40`–`.43` | reserved: the Talos VIP and control planes stay on `Home` | — | — |
-| `.44` | reserved for 🔒 **cloudlab** `cloud-ci-10` | 6110 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
+| `.44` | 🔒 **cloudlab** `cloud-ci-10` (cloud2) — on `Lab` since 2026-12-30 (C1, cloud2's batch, cloudlab #79); its Home `.44` is held for the undo until released | 6110 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
 | `.45 / .46` | Dev-worker VMs `dev-worker-5` / `dev-worker-6` — **moving in C1 (2026-12-29)** | 4207 / 4208 | `kubernetes/infra/dev-workers/variables.tf` |
 | `.47 / .48 / .49` | reserved: the Talos agent nodes stay on `Home` | — | — |
-| `.50` | reserved for 🔒 **cloudlab** `cloud-ci-11` | 6111 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
+| `.50` | 🔒 **cloudlab** `cloud-ci-11` (cloud2) — on `Lab` since 2026-12-30 (C1, cloudlab #79); its Home `.50` is held for the undo until released | 6111 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
 | `.51` | reserved: the edge VIP stays on `Home` | — | — |
 | `.52` | reserved: `relay-worker-1` stays on `Home` (decision 2026-12-29) | — | — |
 | `.53` | **free** (free on `Home` too) | — | — |
-| `.54 / .55 / .56` | reserved for 🔒 **cloudlab** `cloud-ci-16/17/18` | 6116–6118 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
+| `.54 / .55 / .56` | 🔒 **cloudlab** `cloud-ci-16/17/18` (cloud2) — on `Lab`: `.56` since 2026-12-29 (its first boot, cloudlab #78), `.54` and `.55` since 2026-12-30 (cloudlab #79); their Home addresses are held for the undo until released | 6116–6118 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
 | `.57`–`.199` | **free**, except `.141`–`.143` and `.190`: reserved for the `home-lab` claude workers if they move (the `homelab` repo; owner open) | — | — |
 | `.200`–`.239` | **free** statics | — | — |
 | `.240`–`.250` | Lab DHCP pool, for a test VM and for recovery. No moved guest uses it | — | UniFi controller (`cchifor/home`) |

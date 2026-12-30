@@ -72,10 +72,10 @@ metadata:
 subsets:
   - addresses:
       # cloud-ci-9 (vmid 6109) RETIRED 2026-12-27 after its 2026-11-17 quarantine; .13 is dev-operator now.
-      - { ip: 192.168.0.44, hostname: cloud-ci-10 } # vmid 6110, 24 -> 12 GiB at its next start (2026-12-26)
-      - { ip: 192.168.0.50, hostname: cloud-ci-11 } # vmid 6111, 24 -> 12 GiB at its next start (2026-12-26)
-      - { ip: 192.168.0.54, hostname: cloud-ci-16 } # vmid 6116, 12 GiB / 8 vCPU / 300 GB, registered 2026-12-26
-      - { ip: 192.168.0.55, hostname: cloud-ci-17 } # vmid 6117, 12 GiB / 8 vCPU / 300 GB, registered 2026-12-26
+      - { ip: 192.168.3.44, hostname: cloud-ci-10 } # vmid 6110, 12 GiB since 2026-12-27, Lab VLAN 3 (C1) since 2026-12-30
+      - { ip: 192.168.3.50, hostname: cloud-ci-11 } # vmid 6111, 12 GiB since 2026-12-27, Lab VLAN 3 (C1) since 2026-12-30
+      - { ip: 192.168.3.54, hostname: cloud-ci-16 } # vmid 6116, 12 GiB / 8 vCPU / 300 GB, registered 2026-12-26, Lab VLAN 3 (C1) since 2026-12-30
+      - { ip: 192.168.3.55, hostname: cloud-ci-17 } # vmid 6117, 12 GiB / 8 vCPU / 300 GB, registered 2026-12-26, Lab VLAN 3 (C1) since 2026-12-30
       - { ip: 192.168.3.56, hostname: cloud-ci-18 } # vmid 6118, 12 GiB / 8 vCPU / 300 GB, Lab VLAN 3 (C1) since 2026-12-29
     ports:
       - { name: metrics, port: 9100, protocol: TCP }
