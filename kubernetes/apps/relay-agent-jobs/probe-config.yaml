@@ -85,7 +85,7 @@ data:
       },
       "outer": {
         "table_id": 165305145542271,
-        "counted": [{"rules": ["forward_from_agent ip daddr 192.168.0.36 goto drop_registry"], "packets": 29}, {"rules": ["forward_from_agent oifname != \"vmbr0\" goto drop_logged", "forward_from_agent ip daddr @hard_deny goto drop_logged"], "packets": 610}, {"rules": ["forward_from_agent tcp dport 25 goto drop_logged"], "packets": 1}, {"rules": ["forward_from_agent tcp dport 465 goto drop_logged"], "packets": 1}, {"rules": ["forward_from_agent tcp dport 53 goto drop_logged"], "packets": 3}, {"rules": ["forward_from_agent tcp dport 587 goto drop_logged"], "packets": 1}, {"rules": ["forward_from_agent tcp dport 853 goto drop_logged"], "packets": 1}, {"rules": ["forward_from_agent udp dport 53 goto drop_logged"], "packets": 2}, {"rules": ["input_from_agent goto drop_logged"], "packets": 10}],
+        "counted": [{"rules": ["forward_from_agent ip daddr 192.168.0.36 goto drop_registry"], "packets": 29}, {"rules": ["forward_from_agent oifname != \"vmbr0\" goto drop_logged", "forward_from_agent ip daddr @hard_deny goto drop_logged"], "packets": 611}, {"rules": ["forward_from_agent tcp dport 25 goto drop_logged"], "packets": 1}, {"rules": ["forward_from_agent tcp dport 465 goto drop_logged"], "packets": 1}, {"rules": ["forward_from_agent tcp dport 53 goto drop_logged"], "packets": 3}, {"rules": ["forward_from_agent tcp dport 587 goto drop_logged"], "packets": 1}, {"rules": ["forward_from_agent tcp dport 853 goto drop_logged"], "packets": 1}, {"rules": ["forward_from_agent udp dport 53 goto drop_logged"], "packets": 2}, {"rules": ["input_from_agent goto drop_logged"], "packets": 10}],
         "quiet": ["forward_to_agent ct direction reply ct original ip daddr @hard_deny goto drop_logged", "forward_to_agent ct direction reply ct original proto-dst { 25, 53, 465, 587, 853 } goto drop_logged"],
         "read_seconds": 180,
         "drill_seconds": 180,
@@ -215,7 +215,8 @@ data:
   # THE HOSTS AND THE CLUSTER MOVE, one after the other, from 192.168.0.0/24 to 192.168.2.0/24 and keep their last numbers. So
   # each is here with both addresses. A pull request of its own takes the old ones out when the last has moved (which places:
   # docs/runbooks/relay-agent-jobs.md). .47 to .49 of the new network are here with OpenBao's port, which the probe's own list
-  # tries on the old network only; .52 stays there (docs/network-plan.md).
+  # tries on the old network only; .52 stays there (docs/network-plan.md). The registry moves too: its port 443 is in `denyLive`
+  # with both addresses, its other ports are here with the one that the hosts' table has.
   # `allow` and `deny` are typed here. `denyLive`, `openbao`, `dns`, `edge` and the three lines of `outer` that name rules
   # are generated (scripts/relay_agent_network_rows.py).
   probe-network.json: |
@@ -259,7 +260,7 @@ data:
           "10.0.0.1:443", "172.16.0.1:443", "100.64.0.1:443",
           "1.1.1.1:25", "1.1.1.1:465", "1.1.1.1:587", "1.1.1.1:53", "1.1.1.1:853", "[2606:4700:4700::1111]:443"
         ],
-        "denyLive": ["192.168.0.51:80", "192.168.0.36:443", "192.168.0.2:8006", "192.168.2.2:8006", "192.168.0.3:8006", "192.168.2.3:8006", "192.168.0.4:8006", "192.168.2.4:8006", "192.168.0.40:6443", "192.168.2.40:6443", "192.168.0.41:30820", "192.168.2.41:30820", "192.168.0.42:30820", "192.168.2.42:30820", "192.168.0.43:30820", "192.168.2.43:30820"],
+        "denyLive": ["192.168.0.51:80", "192.168.0.36:443", "192.168.2.36:443", "192.168.0.2:8006", "192.168.2.2:8006", "192.168.0.3:8006", "192.168.2.3:8006", "192.168.0.4:8006", "192.168.2.4:8006", "192.168.0.40:6443", "192.168.2.40:6443", "192.168.0.41:30820", "192.168.2.41:30820", "192.168.0.42:30820", "192.168.2.42:30820", "192.168.0.43:30820", "192.168.2.43:30820"],
         "openbao": ["192.168.0.41:30820", "192.168.2.41:30820", "192.168.0.42:30820", "192.168.2.42:30820", "192.168.0.43:30820", "192.168.2.43:30820"]
       },
       "dns": {"gateway": "10.66.1.1", "others": ["1.1.1.1", "8.8.8.8"]},

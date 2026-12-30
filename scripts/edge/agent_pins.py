@@ -4,7 +4,8 @@
 Stage S20a of the VM-per-agent provider plan (relay repository, docs/plans/2026-12-25-vm-provider/plan.md,
 section A5). The table is kubernetes/infra/relay-agent-identity/agent-pins.yaml; the runbook is docs/runbooks/relay-agent-vm-pins.md.
 
-    python scripts/edge/agent_pins.py check              # the committed table is well formed (nulls allowed)
+    python scripts/edge/agent_pins.py check              # the committed table is well formed (nulls allowed); one more line
+                                                         # while the edge has moved and the hosts' packet table has not
     python scripts/edge/agent_pins.py check --complete   # ... and every VNet gateway address is set
     python scripts/edge/agent_pins.py show               # the table, one row per line
 
@@ -437,6 +438,17 @@ def load(*, complete=False, table_path=TABLE, registry_path=REGISTRY, inventory_
     return table
 
 
+def edge_moves(table, registry) -> str | None:
+    """What `check` says while the pinned address of the edge is not the one that the LAN's DNS gives, or None when it is. Both are
+    right in that time (`validate`), so it is a line and no error."""
+    pinned, vip = table["edge_vip"], registry.get("vip")
+    if pinned == vip:
+        return None
+    return (f"the edge moves: edge_vip is {pinned}, and the registry's vip is {vip}. The packet table of the Proxmox hosts lets agent VMs "
+            "through to the first only, and the LAN's DNS gives the second, so none of them reaches the edge. The host release that brings "
+            "both to one address ends this. Until then nobody else gets the first (docs/runbooks/relay-agent-vm-pins.md)")
+
+
 def agent_hosts(table) -> list[str]:
     """S20d: the edge host ids admitted to the agent tier, sorted. Needs no gateway address."""
     return sorted(row["host"] for row in table["pins"] if row["kind"] == "edge")
@@ -487,6 +499,9 @@ def main(argv=None) -> int:
     print(f"agent pin table OK: {len(table['pins'])} rows; edge hosts {', '.join(agent_hosts(table))}; "
           + (f"VNet gateway address UNSET for {', '.join(unset)} (vnets.yaml holds them)" if unset
              else "every VNet gateway address set"))
+    moves = edge_moves(table, load_yaml(REGISTRY))
+    if moves:
+        print(moves)
     return 0
 
 
