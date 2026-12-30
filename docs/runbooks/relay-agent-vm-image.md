@@ -168,7 +168,8 @@ and the three added repositories hold on its day.
   `relay-agent-vm-image`. No alert and no check reads it.
 - **What builds a new one**: a pull request that pins another relay release, and a host release that contains it
   (`docs/runbooks/relay-agent-jobs.md`, "The image build"). An old image alone leads to none, because the automation compares the relay
-  releases and not the days. Before a build the clones of the old template go: Proxmox does not replace a template that has some.
+  releases and not the days. Before a build the test VM goes, a clone of the old template (`docs/runbooks/relay-agent-automation.md`,
+  act 39).
 
 What else a clone does by itself stays as Ubuntu has it. Read from the packages of the pinned cloud image; the packages of the
 three added repositories were not read for this:
@@ -494,7 +495,9 @@ No act here touches Proxmox, OpenBao, Gitea's settings or the cluster.
     218356, on `c48039e4e`, which has the same role): 171 checks of the image and 41 of its tools, none failed. Its
     clone had an address from DHCP, zram of half of its memory, `docker.service` and no failed unit.
 
-  Where S22 is named below, it is still the first look at these in a VM that Proxmox made, with 8 GiB of memory.
+  VMs that Proxmox cloned from the image of 2026-12-29 have started since: the test VM of R0, and the VMs of the gate R1, whose run
+  `r1-3` passed on 2026-12-30 (`docs/runbooks/relay-agent-jobs.md`). What they showed stands below. None of them had the role as it
+  is now, and where S22 is named, their runs do not judge it.
 - **`author` and `license` in `meta/main.yml`** are placeholders. The linter's schema requires them.
 - **Idempotence on a real build machine.** In the container a second apply changed nothing. The first such
   run found one task that did: purging the SSH server removes empty directories below
@@ -518,10 +521,9 @@ No act here touches Proxmox, OpenBao, Gitea's settings or the cluster.
 - **dockerd.** Never started in the build or in the converge check. That it starts in a clone without a
   cache disk is S22. With one, that it waits for the mount and starts on a fresh, labelled disk, and
   that it stays down when the label is missing, waits for the first template that has a cache disk.
-- **The parity probe in a guest.** The rendered units ran under a user manager of systemd 255 on a
-  workstation on 2026-12-25, with the Job's own code on the other side, and without what needs root:
-  the root steps' capability set and the change to the agent user. The guest agent's file writes and
-  reads against these directories, and the units at boot, are the first R0 run.
+- **The parity probe in a guest: shown since.** The rendered units had run under a user manager on a workstation only, without
+  what needs root. In R0 and in the gate they came up with the VM, took their requests through the guest agent and answered.
+  What the browser's row says of this role is open, see "The Chromium sandbox" above.
 - **zram.** `systemd-zram-generator` and its `zram-size = ram / 2` expression are from general
   knowledge of the generator, not read on Ubuntu 24.04's version. The converge check proves the
   package name and the file; no device is made in a container. A zram device of half of `MemTotal`
@@ -532,9 +534,9 @@ No act here touches Proxmox, OpenBao, Gitea's settings or the cluster.
 - **Installing `systemd-zram-generator` on the build machine.** The role starts nothing, but whether
   the package's own scripts turn a zram device on in the build machine was not seen. It would not be
   in the image either way.
-- **The network without cloud-init.** That a clone gets an address from the segment's DHCP server
-  with the role's netplan file, and that no service waits for one that is not there, is S22 and
-  S25a. `netplan generate` is not run by the role.
+- **The network without cloud-init.** A clone gets its address from the segment's DHCP server with the role's netplan file: the
+  network rows of R0 (`r0-2`) and of the gate (`r1-3`) held in their VMs. That no service waits for an address that is not there is
+  S22 and S25a. `netplan generate` is not run by the role.
 - **The first build in a VM.** It ran on 2026-12-29 and stopped at its own check of the image, on what the build machine's first
   boot makes for its user ([What the image must not hold](#what-the-image-must-not-hold)); no container check had such a boot.
   Everything before that check was green on the cloud image and its kernel, the purge of cloud-init and the modules
@@ -554,5 +556,5 @@ No act here touches Proxmox, OpenBao, Gitea's settings or the cluster.
 - **An image with another relay release.** v0.30.0 is the first release with a guest artifact, and the only one an image was
   built from.
 - **A guest boot.** The boot test has no kernel, workspace disk, network or hub, and its redemption, connector,
-  holder and turn driver are stand-ins; the units, their order and their sandboxes are the image's. S22 is the
-  first boot of a VM.
+  holder and turn driver are stand-ins; the units, their order and their sandboxes are the image's. The VMs of R0 and of the gate
+  had a kernel, a workspace disk and the network. None was enrolled, so none has been connected to a hub.
