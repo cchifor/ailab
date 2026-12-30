@@ -486,9 +486,12 @@ After the merge:
    activated `sandbox-c1` (see "Certificates"). `EdgeCertProbeFailing` for `edge-smoke.c1.sandbox.chifor.me` clears.
 2. `just edge-smoke --host sandbox-c1-apps` from an admin-tier LAN device: 502 until the cell runs the router, then
    404 (a label it does not route). Narrow `smoke` to 404 once the cell serves.
-3. `just edge-gateway-plan --only dns` shows one create, `*.c1.sandbox.chifor.me` CNAME `edge-vip.lan`; then
-   `just edge-gateway-apply --only dns --plan-hash <hash>`, commit `gateway-state.yaml`, and check
-   `dig +short app1.c1.sandbox.chifor.me @192.168.0.1`. No `tofu apply`: the host has no record.
+3. No LAN record yet: the UniFi controller refuses a wildcard static-DNS CNAME (HTTP 400 on
+   `*.c1.sandbox.chifor.me` -> `edge-vip.lan`, 2026-12-30), so the host has `lan_dns: false` and the gateway plans
+   nothing for it. Once the form the controller accepts is known: set `lan_dns: true`, render, then
+   `just edge-gateway-plan --only dns` shows one create; `just edge-gateway-apply --only dns --plan-hash <hash>`,
+   commit `gateway-state.yaml`, and check `dig +short app1.c1.sandbox.chifor.me @192.168.0.1`. No `tofu apply`: the
+   host has no Cloudflare record.
 
 Accepted risk (standard §10; the owner, Workbricks decision 0073): the Apps share `chifor.me`'s registrable domain with
 the admin services, so script on an App page could read non-HttpOnly `chifor.me` cookies and set `Domain=chifor.me`

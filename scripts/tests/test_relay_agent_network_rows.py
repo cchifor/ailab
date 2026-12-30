@@ -225,7 +225,7 @@ class Settings(unittest.TestCase):
         self.assertEqual(three, {"relay.chifor.me", "git.chifor.me", "router.chifor.me"})
         # A wildcard is one name under it, and edge-canary answers whoever asks.
         self.assertEqual(set(edge["otherNames"]),
-                         set(lan["hosts"]) - three - {"edge-canary.chifor.me"} | {"edge-smoke.c1.sandbox.chifor.me"})
+                         set(lan["hosts"]) - three - {"edge-canary.chifor.me"})
         self.assertEqual(len(edge["otherNames"]), len(set(edge["otherNames"])))
         # The pinned one, which the hosts' table lets through. The LAN's DNS may have the edge's address in the other network already.
         self.assertIn(f"ip daddr {edge['vip']} tcp dport 443 ", TABLE)

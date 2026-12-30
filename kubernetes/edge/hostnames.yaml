@@ -73,7 +73,10 @@ direct_target: chifor.me
 edge_default: tunnel
 # Emergency switch: true sends every public host back to the tunnel, whatever its own pin.
 force_tunnel: false
-vip: 192.168.0.51
+# C2's edge cutover: the VIP on the Infra VLAN (MetalLB pool edge-infra, Service edge-proxy-infra). The Home one,
+# 192.168.0.51 (edge-proxy), is announced only by the control planes still in Home: it answers until S4 (the last
+# control plane leaves Home), then goes dark; its Service goes in the cleanup.
+vip: 192.168.2.51
 tunnel_id: f93d9a6a-5172-43d3-8bef-13460ea7607b
 # Source trust is the TCP peer, never a forwarded header, in tiers (standard 5.3):
 #   LAN   = trusted_sources.allow - trusted_sources.exclude: tunnel-mode hosts on the direct
@@ -546,7 +549,9 @@ hosts:
     publish: false
     auth: native
     access_gated: false
-    lan_dns: true # the gateway's wildcard CNAME *.c1.sandbox.chifor.me -> edge-vip.lan
+    # The UniFi controller refuses a wildcard static-DNS CNAME (HTTP 400 on *.c1.sandbox.chifor.me -> edge-vip.lan,
+    # 2026-12-30), so the record was never created. Turn this back on once the form the controller accepts is known.
+    lan_dns: false
     backend: { url: "http://sandbox-router.workbricks-c1.svc.cluster.local:8080", strip_cookies: true }
     # edge-smoke.c1.sandbox.chifor.me: 404 is the router's answer to a label it does not route, 502 the edge's own
     # while the router does not exist yet (the cell is not deployed). Narrow it to 404 once the cell serves.

@@ -15,6 +15,12 @@ static_dns:
   api.chifor.me: 8c17c6d1-b4e9-49fe-82be-3e5622d631d2
   auth.specpulse.ai: 74234d6e-c79a-4ed4-bf11-3d1018c728d7
   chat.chifor.me: eef7e3a4-1141-4846-8fdc-4e7dc974fe27
+  dw1.lan: 5153e149-4a55-41e9-9c97-9d4fb99ea937
+  dw2.lan: b3358055-8553-4b2e-b8e2-f6064c567f75
+  dw3.lan: 5e99bec2-0806-487c-9536-5a8cca85dbff
+  dw4.lan: 529f1590-488a-4cf0-a6fd-7a6d03355569
+  dw5.lan: 0cfe0079-eba5-427d-96e9-0ad107e3c440
+  dw6.lan: 99f51f4c-9b74-4384-9b18-11ce7a780937
   edge-canary.chifor.me: 832b510d-6bf0-4868-ab36-8d529a2d1e2b
   edge-vip.lan: d7d2eeb6-020e-4cb4-a39c-69399e998fe2
   git.chifor.me: 91f6cbe4-b797-4b96-afdd-da2b7d775e04
@@ -23,6 +29,7 @@ static_dns:
   id.chifor.me: 94ae2d3a-5dd3-4470-a216-b1dafa50b8f5
   muse.chifor.me: ca3575c3-4832-4955-a62f-dd64fd5438e7
   ntfy.chifor.me: f400a8ad-a828-47fe-851e-d8144ffd6ff3
+  op1.lan: c1385827-cdac-4d44-89ea-ff0e210cb02d
   relay.chifor.me: 726b1140-ac35-4b54-85b3-1ebe5d11fdab
   router.chifor.me: c2b98e89-c5cd-4217-a75a-280fc017f37f
   search.chifor.me: e3acdd0e-a9ea-4f08-b9d9-30f18fa56ebd
