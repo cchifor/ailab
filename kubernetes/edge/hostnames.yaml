@@ -423,7 +423,7 @@ hosts:
     auth: native
     access_gated: true
     lan_dns: false
-    backend: { url: "https://192.168.0.8", tls_insecure_skip_verify: true, tls_server_name: dw1.chifor.me }
+    backend: { url: "https://192.168.3.8", tls_insecure_skip_verify: true, tls_server_name: dw1.chifor.me }
     smoke: { status: 401 }
   dw2:
     exposure: public
@@ -439,7 +439,7 @@ hosts:
     auth: native
     access_gated: true
     lan_dns: false
-    backend: { url: "https://192.168.0.10", tls_insecure_skip_verify: true, tls_server_name: dw3.chifor.me }
+    backend: { url: "https://192.168.3.10", tls_insecure_skip_verify: true, tls_server_name: dw3.chifor.me }
     smoke: { status: 401 }
   dw4:
     exposure: public

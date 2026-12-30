@@ -397,7 +397,7 @@ https://:8443 {
 		handle @h_dw1 {
 			route {
 				respond @not_admin 403
-				reverse_proxy https://192.168.0.8 {
+				reverse_proxy https://192.168.3.8 {
 					import edge_upstream
 					header_up Host {host}
 					transport http {
@@ -423,7 +423,7 @@ https://:8443 {
 		handle @h_dw3 {
 			route {
 				respond @not_admin 403
-				reverse_proxy https://192.168.0.10 {
+				reverse_proxy https://192.168.3.10 {
 					import edge_upstream
 					header_up Host {host}
 					transport http {
@@ -846,7 +846,7 @@ http://:8080 {
 		}
 		handle @h_dw1 {
 			route {
-				reverse_proxy https://192.168.0.8 {
+				reverse_proxy https://192.168.3.8 {
 					import edge_upstream
 					header_up Host {host}
 					transport http {
@@ -870,7 +870,7 @@ http://:8080 {
 		}
 		handle @h_dw3 {
 			route {
-				reverse_proxy https://192.168.0.10 {
+				reverse_proxy https://192.168.3.10 {
 					import edge_upstream
 					header_up Host {host}
 					transport http {

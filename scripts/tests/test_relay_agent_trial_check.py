@@ -8,6 +8,7 @@ import json
 import pathlib
 import re
 import signal
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -213,7 +214,7 @@ class Reading(unittest.TestCase):
 
     def test_a_source_that_does_not_answer_is_named_and_the_others_are_read(self):
         def get(base, path, **query):
-            if base == trial.LOKI:
+            if base == trial.where()[1]:
                 raise OSError("down")
             if "pve_guest_info" in query["query"]:
                 return [{"metric": {"id": VM}, "values": [[1, "1"]]}]
@@ -225,7 +226,7 @@ class Reading(unittest.TestCase):
     def test_the_two_sources_are_where_the_cluster_has_them(self):
         """The control planes move to another network, one after the other: the address is the one in the cluster's own file."""
         node = re.search(r'\n    cp1 = \{[^}]*? ip = "([\d.]+)"', (ROOT / "kubernetes/infra/variables.tf").read_text(encoding="utf-8"))[1]
-        for base, name in ((trial.PROMETHEUS, "prometheus"), (trial.LOKI, "loki")):
+        for base, name in zip(trial.where(), ("prometheus", "loki"), strict=True):
             text = (ROOT / f"kubernetes/apps/infrastructure/monitoring/{name}-lan.yaml").read_text(encoding="utf-8")
             (port,) = [port["nodePort"] for doc in yaml.safe_load_all(text) if doc["kind"] == "Service" for port in doc["spec"]["ports"]]
             self.assertEqual(f"http://{node}:{port}", base)
@@ -342,6 +343,21 @@ class Commands(unittest.TestCase):
             with self.subTest(last):
                 code, said, left = self.record(self.HEAD, first, last)
                 self.assertEqual((code, said, left), (1, "", True))
+
+    def test_only_a_record_asks_where_the_cluster_is(self):
+        """The import, `--help` and the watch do without that file. A record without it ends with 2 and names it."""
+        alone = subprocess.run([sys.executable, "-B", "-c", "import sys, relay_agent_trial_check; "
+                                "sys.exit(any(name in sys.modules for name in ('relay_agent_network_rows', 'agent_pins')))"],
+                               cwd=ROOT / "scripts", check=False)
+        self.assertEqual(alone.returncode, 0)
+        with mock.patch("relay_agent_network_rows.CLUSTER", "kubernetes/infra/not-there.tf"):
+            with self.assertRaises(SystemExit) as ended:
+                trial.main(["--help"])
+            self.assertEqual(ended.exception.code, 0)
+            self.assertEqual(self.watch([look(m) for m in range(9)], minutes=5), 1)
+            code, said, left = self.record(self.HEAD, look(0), read=trial.sources)
+        self.assertEqual((code, left, len(said.splitlines())), (2, False, 1), said)
+        self.assertIn("where Prometheus and Loki are: kubernetes/infra/not-there.tf: cannot be read", said)
 
     def test_a_fault_while_the_sources_are_read_is_no_wrong_file(self):
         for fault in (TypeError, OverflowError):

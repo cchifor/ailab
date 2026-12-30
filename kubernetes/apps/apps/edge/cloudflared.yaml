@@ -96,14 +96,14 @@ data:
       # Access app + DNS record go with the cloudflare module's apply AFTER this ingress change
       # has rolled out.
       - hostname: dw1.chifor.me
-        service: https://192.168.0.8
-        originRequest: { noTLSVerify: true, httpHostHeader: "192.168.0.8" }
+        service: https://192.168.3.8
+        originRequest: { noTLSVerify: true, httpHostHeader: "192.168.3.8" }
       - hostname: dw2.chifor.me
         service: https://192.168.0.9
         originRequest: { noTLSVerify: true, httpHostHeader: "192.168.0.9" }
       - hostname: dw3.chifor.me
-        service: https://192.168.0.10
-        originRequest: { noTLSVerify: true, httpHostHeader: "192.168.0.10" }
+        service: https://192.168.3.10
+        originRequest: { noTLSVerify: true, httpHostHeader: "192.168.3.10" }
       - hostname: dw4.chifor.me
         service: https://192.168.0.11
         originRequest: { noTLSVerify: true, httpHostHeader: "192.168.0.11" }

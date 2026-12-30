@@ -585,10 +585,10 @@ class Refusals(Tree):
             with self.subTest(wrong), self.assertRaisesRegex(site.Problem, "(relay_agent_lan_address|ansible_host) of ai-registry is "):
                 site.stale(self.root, FakeGit())
         before = tried()
-        self.assertIn("192.168.0.36:443", before)
+        self.assertLessEqual({"192.168.0.36:443", "192.168.2.36:443"}, set(before))
         says(ansible_host="192.168.2.36", relay_agent_lan_address="192.168.2.36")
         site.render(self.root, FakeGit())
-        self.assertEqual(tried(), [target.replace("192.168.0.36:", "192.168.2.36:") for target in before])
+        self.assertEqual(tried(), before, "both are tried from the start")
 
     def test_missing_markers_are_refused(self):
         self.decide()
