@@ -207,7 +207,7 @@ variable "control_planes" {
   default = {
     cp1 = { host_node = "ai-node1", vm_id = 4001, ip = "192.168.0.41", host_ip = "192.168.0.2", storage_tier = "thunderbolt", cores = 10, memory = 32768, disk_gb = 80 }
     cp2 = { host_node = "ai-node2", vm_id = 4002, ip = "192.168.2.42", host_ip = "192.168.2.3", storage_tier = "thunderbolt", cores = 10, memory = 32768, disk_gb = 80, vlan_id = 2, gateway = "192.168.2.1", network_prefix = 24, vip = "192.168.2.40", edge_vip = "192.168.2.51", net_zone = "infra" } # C2 S2, 2026-12-30
-    cp3 = { host_node = "ai-node3", vm_id = 4003, ip = "192.168.0.43", host_ip = "192.168.0.4", storage_tier = "ethernet", cores = 10, memory = 32768, disk_gb = 80 }
+    cp3 = { host_node = "ai-node3", vm_id = 4003, ip = "192.168.2.43", host_ip = "192.168.2.4", storage_tier = "ethernet", cores = 10, memory = 32768, disk_gb = 80, vlan_id = 2, gateway = "192.168.2.1", network_prefix = 24, vip = "192.168.2.40", edge_vip = "192.168.2.51", net_zone = "infra" } # C2 S3, 2026-12-30
   }
 }
 
