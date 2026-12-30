@@ -2541,7 +2541,7 @@ class AgentTier(unittest.TestCase):
     def test_the_matchers_list_the_agent_addresses_after_the_lan(self):
         text = render.render(with_agent_tier("whole"))
         direct = text[text.index("https://:8443 {"):text.index("http://:8080 {")]
-        tail = " 192.168.0.2/32 192.168.0.3/32 192.168.0.4/32"
+        tail = "".join(f" {ip}/32" for ip in AGENT_SOURCES)  # the registry's order: Home, then (C2) Infra
         line = lambda m: next(ln for ln in direct.splitlines() if ln.startswith(f"\t{m} not remote_ip "))  # noqa: E731
         lan = line("@not_lan").removeprefix("\t@not_lan not remote_ip ")
         self.assertEqual(line("@not_lan_or_agent"), f"\t@not_lan_or_agent not remote_ip {lan}{tail}")
