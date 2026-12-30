@@ -91,6 +91,17 @@ jobs:
           set -euo pipefail
           bash ansible/roles/dev_worker/tests/test-git-credential-readonly.sh
 
+      # The per-host GitHub login (dev_worker_github_token_from_openbao): gh's hosts.yml rendered from the
+      # slot's KV through the role's own templates, the probe against a stub cred (never the value in its
+      # output), git's github.com pair against real git next to the read-only store, the removal where the
+      # login is off, and that only host_vars/dev-worker-6.yml turns it on. Needs python3 with jinja2 +
+      # PyYAML, like the step below; a missing library FAILS the step.
+      - name: per-host GitHub login (gh hosts.yml, probe, git github.com helper)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash ansible/roles/dev_worker/tests/test-github-login.sh
+
       # The per-slot Gitea identity (plan 2026-10-11 worker identities): with the cut-over gate off the
       # credential line, username pin and agent instructions render exactly as before; on, all three
       # move together; a switch removes the other login's file and the health check reads the login;
