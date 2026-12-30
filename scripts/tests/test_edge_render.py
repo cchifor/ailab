@@ -46,6 +46,10 @@ INTENDED = {
     # cell's sandbox-router (an interim shortcut until a cell Gateway); never in the tunnel.
     "sandbox-c1-apps": "new",
 }
+# Backends renumbered after the frozen routing: C1 (2026-12-30) moves dev-worker-1..4 to the Lab VLAN 3 at the same
+# host number, one batch at a time, so each dw terminal's backend is its frozen Home address until its worker moves,
+# then its Lab address, and nothing else (docs/runbooks/edge-ingress.md, "Renumbering a guest").
+RENUMBERED = {f"dw{i}": f"https://192.168.3.{i + 7}" for i in range(1, 5)}
 # cloudflared hostnames the registry deliberately does not carry.
 DROPPED = {
     "strive.place": "vestigial: strive.place rides cloudflared-strive on another Cloudflare account",
@@ -1681,7 +1685,8 @@ class Parity(unittest.TestCase):
             if want.startswith("http_status:404"):
                 self.assertEqual(h.get("routes_default"), "404", f"{host}: cloudflared answered 404 by default")
             else:
-                self.assertEqual(h["backend"]["url"], want, f"{host}: backend")
+                allowed = [want] + ([RENUMBERED[name]] if name in RENUMBERED else [])
+                self.assertIn(h["backend"]["url"], allowed, f"{host}: backend")
             origin = default[0].get("originRequest") or {}
             self.assertEqual(bool(origin.get("noTLSVerify")), bool(h["backend"].get("tls_insecure_skip_verify")),
                              f"{host}: TLS verification")
