@@ -353,12 +353,12 @@ Secret.
 
 | Worker | IP | vmid | role + policy |
 |---|---|---|---|
-| dev-worker-1 | 192.168.0.8  | 4201 | `dev-worker-1` |
-| dev-worker-2 | 192.168.0.9  | 4202 | `dev-worker-2` |
-| dev-worker-3 | 192.168.0.10 | 4204 | `dev-worker-3` |
-| dev-worker-4 | 192.168.0.11 | 4205 | `dev-worker-4` |
-| dev-worker-5 | 192.168.0.45 | 4207 | `dev-worker-5` (2026-12-27 as dev-worker-7; renamed 2026-12-28) |
-| dev-worker-6 | 192.168.0.46 | 4208 | `dev-worker-6` (2026-12-27 as dev-worker-8; renamed 2026-12-28) |
+| dev-worker-1 | 192.168.3.8 (Lab VLAN 3 since 2026-12-30, C1) | 4201 | `dev-worker-1` |
+| dev-worker-2 | 192.168.3.9 (Lab VLAN 3 since 2026-12-30, C1) | 4202 | `dev-worker-2` |
+| dev-worker-3 | 192.168.3.10 (Lab VLAN 3 since 2026-12-30, C1) | 4204 | `dev-worker-3` |
+| dev-worker-4 | 192.168.3.11 (Lab VLAN 3 since 2026-12-30, C1) | 4205 | `dev-worker-4` |
+| dev-worker-5 | 192.168.3.45 (Lab VLAN 3 since 2026-12-30, C1) | 4207 | `dev-worker-5` (2026-12-27 as dev-worker-7; renamed 2026-12-28) |
+| dev-worker-6 | 192.168.3.46 (Lab VLAN 3 since 2026-12-30, C1) | 4208 | `dev-worker-6` (2026-12-27 as dev-worker-8; renamed 2026-12-28) |
 
 Slot ≠ vmid since the 2026-09-23 re-slot (`plans/2026-09-21-retire-dev-workers-3-6-plan.md`):
 vmid 4204 (ex-dev-worker-4) holds slot 3 and vmid 4205 (ex-dev-worker-5) holds slot 4. Role names
@@ -645,7 +645,7 @@ Run it twice — the second run should report near-zero `changed` (the role's id
 ### (g) Verify on a worker
 
 ```bash
-ssh c4@192.168.0.8
+ssh c4@192.168.3.8
 
 systemctl status openbao-agent                 # active (running), no restart loop
 sudo journalctl -u openbao-agent -n 30         # "authentication successful" / "renewed auth token"
@@ -707,7 +707,7 @@ The role does the gating itself — you do not have to run a checklist:
 Verify by hand before moving to the next host, then repeat for `-l dev-worker-2` … `-6`.
 
 ```bash
-ssh c4@192.168.0.8
+ssh c4@192.168.3.8
 helm --kubeconfig ~/.helmtest/kubeconfig upgrade --install smoke \
   ~/ailab/kubernetes/apps/infrastructure/helmtest/hack/smoke-chart \
   -f ~/ailab/kubernetes/apps/infrastructure/helmtest/hack/values-restricted.yaml --wait --history-max 3

@@ -28,12 +28,12 @@ per-worker overrides: `memory_floating_mib` (12 GiB floor on dw3 and 16 GiB on d
 
 | Host | Node | vmid | IP | Sizing |
 |---|---|---|---|---|
-| dev-worker-1 | ai-node1 | 4201 | 192.168.0.8  | 8 vCPU / 16 GiB (**16** floor = ceiling, node1) / 60+128 GiB |
-| dev-worker-2 | ai-node2 | 4202 | 192.168.0.9  | 8 vCPU / 16 GiB (**8**–16 balloon, node2 floor) / 60+**225** GiB |
-| dev-worker-3 | ai-node1 | 4204 | 192.168.0.10 | 8 vCPU / 16 GiB (**12**–16 balloon, node1 floor) / 60+128 GiB |
-| dev-worker-4 | ai-node2 | 4205 | 192.168.0.11 | 8 vCPU / 16 GiB (**6**–16 balloon, node2 floor) / 60+128 GiB |
-| dev-worker-5 | ai-node1 | 4207 | 192.168.0.45 | 8 vCPU / 16 GiB (4–16 balloon, the uniform floor: ai-node1 has no room for more) / 60+128 GiB (2026-12-27 as dev-worker-7; renamed 2026-12-28) |
-| dev-worker-6 | ai-node2 | 4208 | 192.168.0.46 | 8 vCPU / 16 GiB (**8**–16 balloon) / 60+128 GiB (2026-12-27 as dev-worker-8, after ci-runner-10's retirement; renamed 2026-12-28) |
+| dev-worker-1 | ai-node1 | 4201 | 192.168.3.8 (Lab VLAN 3 since 2026-12-30, C1; was 192.168.0.8) | 8 vCPU / 16 GiB (**16** floor = ceiling, node1) / 60+128 GiB |
+| dev-worker-2 | ai-node2 | 4202 | 192.168.3.9 (Lab VLAN 3 since 2026-12-30, C1; was 192.168.0.9) | 8 vCPU / 16 GiB (**8**–16 balloon, node2 floor) / 60+**225** GiB |
+| dev-worker-3 | ai-node1 | 4204 | 192.168.3.10 (Lab VLAN 3 since 2026-12-30, C1; was 192.168.0.10) | 8 vCPU / 16 GiB (**12**–16 balloon, node1 floor) / 60+128 GiB |
+| dev-worker-4 | ai-node2 | 4205 | 192.168.3.11 (Lab VLAN 3 since 2026-12-30, C1; was 192.168.0.11) | 8 vCPU / 16 GiB (**6**–16 balloon, node2 floor) / 60+128 GiB |
+| dev-worker-5 | ai-node1 | 4207 | 192.168.3.45 (Lab VLAN 3 since 2026-12-30, C1; was 192.168.0.45) | 8 vCPU / 16 GiB (4–16 balloon, the uniform floor: ai-node1 has no room for more) / 60+128 GiB (2026-12-27 as dev-worker-7; renamed 2026-12-28) |
+| dev-worker-6 | ai-node2 | 4208 | 192.168.3.46 (Lab VLAN 3 since 2026-12-30, C1; was 192.168.0.46) | 8 vCPU / 16 GiB (**8**–16 balloon) / 60+128 GiB (2026-12-27 as dev-worker-8, after ci-runner-10's retirement; renamed 2026-12-28) |
 
 **Slot ≠ vmid since 2026-09-23.** The first **dev-worker-6** (ai-node3, 4206, 192.168.0.13) was **retired
 2026-09-21** and **slot 3's original VM** (ai-node3, 4203) on **2026-09-23**, both to fund the second
@@ -666,7 +666,7 @@ just dev-workers-plan dev-worker-1    # one VM: saves kubernetes/infra/dev-worke
 just dev-workers-apply dev-worker-1   # applies only that saved plan; then the next VM, the same two steps
 
 # 2. reach the guests (c4 is created by cloud-init on first boot)
-just ping-dev-workers      # or: ssh c4@192.168.0.8
+just ping-dev-workers      # or: ssh c4@192.168.3.8
 
 # 3. ansible — configure (Claude Code + Codex + docker + tmux + ttyd/Caddy + dashboard …)
 just dev-workers
@@ -686,7 +686,7 @@ By default **everything runs as `c4`**
 so you log in **once as `c4`** and both the console and the web UI are authenticated:
 
 ```bash
-ssh c4@192.168.0.8           # (.9/.10/.11) — the ttyd web UI is the SAME c4 session
+ssh c4@192.168.3.8           # (.9/.10/.11) — the ttyd web UI is the SAME c4 session
 claude                       # Claude (Max/Pro) OAuth login  → ~/.claude
 codex login                  # Codex (ChatGPT) login         → ~/.codex
 gh auth login                # for the dashboard 'github' window (gh-dash)
@@ -698,7 +698,7 @@ started in one continues seamlessly in the other.
 
 Verify:
 ```bash
-ssh c4@192.168.0.8 'claude --version && codex --version'   # both resolve from ~/.npm-global/bin
+ssh c4@192.168.3.8 'claude --version && codex --version'   # both resolve from ~/.npm-global/bin
 ```
 
 **Codex version + model are ansible-managed** (role `dev_worker`, `tasks/codex.yml`, tag `codex`):
@@ -3922,7 +3922,7 @@ one-person company — so it gets one host, a memory cap, and a kill switch.
   secrets; agent-resume on: the point of the pilot), the `herdr.service` system unit (runs
   `herdr server` headless as c4, memory-capped like agentforge), and the `herdr-pilot-reset` hatch.
 - **Attach:** SSH in (you land in tmux `main` via the auto-attach) and run `herdr` in a pane — or
-  bypass tmux entirely with `ssh -t c4@192.168.0.11 herdr` (a remote command runs a non-login
+  bypass tmux entirely with `ssh -t c4@192.168.3.11 herdr` (a remote command runs a non-login
   shell, so the `/etc/profile.d` hook is never sourced; the hook itself fires for login shells
   with an SSH tty). **Prefix collision:** tmux and herdr both use `ctrl+b`; inside a tmux pane,
   `ctrl+b ctrl+b <key>` reaches herdr.
@@ -4030,7 +4030,7 @@ change with `-t tmux`).
 
 **herdr remote attach (dev-worker-4).** Install herdr ≥ 0.8.2 on the workstation
 (`powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex"` — 0.8.2 is the
-first stable with Windows `--remote`), attach with `herdr --remote ssh://c4@192.168.0.11`, copy a
+first stable with Windows `--remote`), attach with `herdr --remote ssh://c4@192.168.3.11`, copy a
 screenshot, focus the agent's pane, press `ctrl+v`: herdr ships the PNG over the SSH connection
 (16 MiB cap), stages it under `/tmp/herdr-clipboard-images-<uid>/` (0600; deleted when the client
 disconnects and after 24 h — have the agent read it before detaching) and bracket-pastes the path. If
@@ -4360,9 +4360,9 @@ worker at a time:
 cd ansible && export ANSIBLE_CONFIG="$(pwd)/ansible.cfg"
 ansible-playbook dev-workers.yml -l dev-worker-2 -t fstrim --check --diff   # fstab diff, units, the stock timer masked
 ansible-playbook dev-workers.yml -l dev-worker-2 -t fstrim                  # then again: changed=0
-ssh c4@192.168.0.9 'systemctl list-timers dev-worker-fstrim.timer fstrim.timer; findmnt -no OPTIONS /'
+ssh c4@192.168.3.9 'systemctl list-timers dev-worker-fstrim.timer fstrim.timer; findmnt -no OPTIONS /'
 # after its first night:
-ssh c4@192.168.0.9 'journalctl -u dev-worker-fstrim --since -1d --no-pager | tail; cat /var/lib/prometheus/node-exporter/node_fstrim.prom'
+ssh c4@192.168.3.9 'journalctl -u dev-worker-fstrim --since -1d --no-pager | tail; cat /var/lib/prometheus/node-exporter/node_fstrim.prom'
 ```
 
 Kill switch: set `dev_worker_fstrim_enabled: false` in the worker's host_vars and converge with `--tags fstrim`.
