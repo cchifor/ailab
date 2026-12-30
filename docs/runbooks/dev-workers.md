@@ -29,7 +29,7 @@ per-worker overrides: `memory_floating_mib` (12 GiB floor on dw3 and 16 GiB on d
 | Host | Node | vmid | IP | Sizing |
 |---|---|---|---|---|
 | dev-worker-1 | ai-node1 | 4201 | 192.168.3.8 (Lab VLAN 3 since 2026-12-30, C1; was 192.168.0.8) | 8 vCPU / 16 GiB (**16** floor = ceiling, node1) / 60+128 GiB |
-| dev-worker-2 | ai-node2 | 4202 | 192.168.0.9  | 8 vCPU / 16 GiB (**8**–16 balloon, node2 floor) / 60+**225** GiB |
+| dev-worker-2 | ai-node2 | 4202 | 192.168.3.9 (Lab VLAN 3 since 2026-12-30, C1; was 192.168.0.9) | 8 vCPU / 16 GiB (**8**–16 balloon, node2 floor) / 60+**225** GiB |
 | dev-worker-3 | ai-node1 | 4204 | 192.168.3.10 (Lab VLAN 3 since 2026-12-30, C1; was 192.168.0.10) | 8 vCPU / 16 GiB (**12**–16 balloon, node1 floor) / 60+128 GiB |
 | dev-worker-4 | ai-node2 | 4205 | 192.168.0.11 | 8 vCPU / 16 GiB (**6**–16 balloon, node2 floor) / 60+128 GiB |
 | dev-worker-5 | ai-node1 | 4207 | 192.168.3.45 (Lab VLAN 3 since 2026-12-30, C1; was 192.168.0.45) | 8 vCPU / 16 GiB (4–16 balloon, the uniform floor: ai-node1 has no room for more) / 60+128 GiB (2026-12-27 as dev-worker-7; renamed 2026-12-28) |
