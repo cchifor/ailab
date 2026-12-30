@@ -24,7 +24,7 @@ metadata:
     app.kubernetes.io/name: proxmox-node
 subsets:
   - addresses:
-      - { ip: 192.168.0.2 }
+      - { ip: 192.168.2.2 } # ai-node1, Infra since C2 S4
       - { ip: 192.168.2.3 } # ai-node2, Infra since C2 S2
       - { ip: 192.168.2.4 } # ai-node3, Infra since C2 S3
     ports:
