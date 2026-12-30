@@ -357,7 +357,7 @@ Secret.
 | dev-worker-2 | 192.168.0.9  | 4202 | `dev-worker-2` |
 | dev-worker-3 | 192.168.0.10 | 4204 | `dev-worker-3` |
 | dev-worker-4 | 192.168.0.11 | 4205 | `dev-worker-4` |
-| dev-worker-5 | 192.168.0.45 | 4207 | `dev-worker-5` (2026-12-27 as dev-worker-7; renamed 2026-12-28) |
+| dev-worker-5 | 192.168.3.45 (Lab VLAN 3 since 2026-12-30, C1) | 4207 | `dev-worker-5` (2026-12-27 as dev-worker-7; renamed 2026-12-28) |
 | dev-worker-6 | 192.168.0.46 | 4208 | `dev-worker-6` (2026-12-27 as dev-worker-8; renamed 2026-12-28) |
 
 Slot ≠ vmid since the 2026-09-23 re-slot (`plans/2026-09-21-retire-dev-workers-3-6-plan.md`):
