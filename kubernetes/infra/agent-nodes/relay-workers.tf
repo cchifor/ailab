@@ -18,6 +18,13 @@ variable "relay_worker_nodes" {
     vlan_id        = optional(number)
     gateway        = optional(string)
     network_prefix = optional(number)
+    # Power (C2, docs/runbooks/infra-zone-move.md): started = the VM runs, on_boot = Proxmox starts it when the host
+    # boots. Both default to true, bpg's own defaults and what state holds, so leaving them out plans nothing. To take
+    # the worker out for a while: drain it, `talosctl shutdown` (an ACPI stop does not stop Talos), then set both to
+    # false in relay-workers.auto.tfvars and apply with -target on this VM only. Back: set both to true (or remove
+    # them) and apply the same target.
+    started = optional(bool, true)
+    on_boot = optional(bool, true)
   }))
   default = {}
   validation {
@@ -68,6 +75,8 @@ resource "proxmox_virtual_environment_vm" "relay_worker" {
   tags      = ["talos", "k8s", "worker", "relay-worker"]
   agent { enabled = true }
   stop_on_destroy = true
+  started         = each.value.started
+  on_boot         = each.value.on_boot
   cpu {
     cores = each.value.cores
     type  = "host"
