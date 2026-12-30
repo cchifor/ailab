@@ -247,6 +247,7 @@
 
 - name: Firewall (ufw)
   ansible.builtin.import_tasks: firewall.yml
+  tags: [firewall]
 
 - name: Agent job framework (claude-job@ + claude-run)
   ansible.builtin.import_tasks: jobs.yml
