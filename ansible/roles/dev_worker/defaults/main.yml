@@ -411,12 +411,13 @@ dev_worker_web_lan_password: ""
 dev_worker_web_lan_password_bcrypt: ""
 dev_worker_web_lan_cookie_secret: ""
 
-# ---- firewall (LAN allowed to reach SSH / Caddy HTTPS / node_exporter) ----
-# Home only, never the Lab VLAN 192.168.3.0/24 (C1, 2026-12-29), where the dev-workers and the CI runners live: no
-# Lab source is admitted to a worker's SSH, web terminal or node_exporter. The sources a worker needs stay on Home:
-# the workstation, dev-operator .13, and the Kubernetes nodes (edge-proxy, cloudflared, Gatus and Prometheus egress
-# as the node). scripts/tests/test_guest_firewall_sources.py.
-dev_worker_lan_cidr: "192.168.0.0/24"
+# ---- firewall (the sources allowed to reach SSH / Caddy HTTPS / node_exporter) ----
+# Home and Infra, never the Lab VLAN 192.168.3.0/24 (C1, 2026-12-29), where the dev-workers and the CI runners live: no
+# Lab source is admitted to a worker's SSH, web terminal or node_exporter. The sources a worker needs: the workstation
+# and dev-operator .13 on Home, and the Kubernetes nodes (edge-proxy, cloudflared, Gatus and Prometheus egress as the
+# node), which C2 moves to Infra 192.168.2.0/24. Infra is the nodes' zone and no broader than Home; Home stays while
+# nodes are still on it (C2's transition). scripts/tests/test_guest_firewall_sources.py.
+dev_worker_lan_cidrs: ["192.168.0.0/24", "192.168.2.0/24"]
 
 # ---- restic (QNAP backend; off by default — see docs/runbooks/dev-workers.md) ----
 dev_worker_restic_backend: rest # rest | nfs | none

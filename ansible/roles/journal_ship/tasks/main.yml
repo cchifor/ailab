@@ -74,10 +74,11 @@
 - name: Allow LAN inbound on the Alloy metrics port
   community.general.ufw:
     rule: allow
-    from_ip: "{{ journal_ship_allow_cidr }}"
+    from_ip: "{{ item }}"
     to_port: "{{ journal_ship_metrics_port }}"
     proto: tcp
     comment: alloy metrics scrape from LAN
+  loop: "{{ journal_ship_allow_cidrs }}"
   when: journal_ship_enabled
 
 - name: Enable + start Alloy

@@ -106,9 +106,10 @@
   community.general.ufw:
     delete: true
     rule: allow
-    from_ip: "{{ pr_reviewer_allow_cidr }}"
+    from_ip: "{{ item }}"
     to_port: "{{ pr_reviewer_port }}"
     proto: tcp
+  loop: "{{ pr_reviewer_allow_cidrs }}"
 
 - name: Remove the legacy service, helpers, credentials and stale metrics
   ansible.builtin.file:

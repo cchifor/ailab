@@ -2,20 +2,24 @@
 # Sections 8 + 8.5 (homelab): ufw — LAN-only inbound. SSH (22), Caddy HTTP/HTTPS (80/443), and
 # node_exporter (9100) are reachable from the LAN; everything else inbound is denied. Allow rules are
 # declared BEFORE enabling so we never lock out the (LAN-side) Ansible SSH connection.
+# One rule per source and port: every source in dev_worker_lan_cidrs (Home and Infra) on every port. The comments
+# stay as they were, so the Home rules a worker already has are unchanged.
 - name: Allow LAN inbound on the dev-worker service ports
   community.general.ufw:
     rule: allow
-    from_ip: "{{ dev_worker_lan_cidr }}"
-    to_port: "{{ item.port }}"
+    from_ip: "{{ item.0 }}"
+    to_port: "{{ item.1.port }}"
     proto: tcp
-    comment: "{{ item.comment }}"
-  loop:
-    - { port: "22", comment: "SSH from LAN" }
-    - { port: "80", comment: "Caddy HTTP redirect from LAN" }
-    - { port: "443", comment: "Caddy HTTPS from LAN" }
-    - { port: "9100", comment: "node_exporter scrape from LAN" }
+    comment: "{{ item.1.comment }}"
+  vars:
+    dev_worker_ufw_ports:
+      - { port: "22", comment: "SSH from LAN" }
+      - { port: "80", comment: "Caddy HTTP redirect from LAN" }
+      - { port: "443", comment: "Caddy HTTPS from LAN" }
+      - { port: "9100", comment: "node_exporter scrape from LAN" }
+  loop: "{{ dev_worker_lan_cidrs | product(dev_worker_ufw_ports) | list }}"
   loop_control:
-    label: "{{ item.port }} ({{ item.comment }})"
+    label: "{{ item.1.port }} from {{ item.0 }} ({{ item.1.comment }})"
 
 - name: Default deny incoming
   community.general.ufw:
