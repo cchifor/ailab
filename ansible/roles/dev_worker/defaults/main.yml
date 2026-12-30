@@ -206,6 +206,11 @@ dev_worker_codex_router_enabled: false
 dev_worker_codex_router_provider: "llm-router"
 dev_worker_codex_router_base_url: "https://router.chifor.me/v1"
 dev_worker_codex_router_key_field: "llm_router_codex_key"
+# Where the helper takes the key from. "" (the fleet) = `cred get <hostname> <field>` above, with its cache
+# (templates/codex-router-key.j2). A path = a file the host's own bao agent renders, read on every call and
+# never cached (templates/codex-router-key-file.j2): the operator VM, which has no `cred`
+# (group_vars/operators.yml).
+dev_worker_codex_router_key_file: ""
 # Codex retry budget for the router provider, so a router restart is ridden out instead of failing the
 # turn. Codex 0.162 defaults are 5 (stream) and 4 (request); with them it gave up after ~10-25 s.
 # Measured values and when they take effect (daemon restart): docs/runbooks/dev-workers.md, "Retry budget".

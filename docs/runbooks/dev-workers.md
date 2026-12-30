@@ -126,6 +126,24 @@ slot**:
   Each VM tofu module gets `zz-pve-credentials.auto.tfvars`, which sets `pve_api_token` and
   `pve_ssh_key_path`. The Cloudflare token is a file: `export CLOUDFLARE_API_TOKEN="$(cat /var/lib/ailab-admin/cloudflare-api-token)"`. The files are read-only for c4, so `kubectl config use-context` and the like get "permission denied": use `--context` and other flags.
   `~/.ssh/id_ed25519` becomes a link to the Proxmox SSH key when the VM has none.
+- Models (owner, 2026-12-29: "op1 like the dev workers must use the llm router key for models access, not direct
+  logins"): no `claude /login` and no `codex login` on this VM. Codex runs on the LLM router as on the dev workers
+  ("Codex through the router" below; `dev_worker_codex_router_enabled: true` in `group_vars/operators.yml`), with the
+  VM's own key `key_ba5dcb3ab9e6`. The key is field `llm_router_codex_key` of the operator's document, which the bao
+  agent renders to `/var/lib/ailab-admin/llm-router-key`. There is no `cred` here, so
+  `dev_worker_codex_router_key_file` selects the helper that reads that file (`codex-router-key-file.j2`, no cache:
+  the file keeps its last render through an OpenBao outage). `just dev-operator -t openbao,codex`.
+  Claude Code has no model access here yet, because the router refuses unmodified Claude Code (2.1.358). Probed on
+  2026-12-29 with this key through `pool-claude`
+  (`ANTHROPIC_BASE_URL=https://router.chifor.me`, `X-Router-Route: pool-claude`, `apiKeyHelper`):
+  - Its request is refused with `400 UNSUPPORTED_MESSAGES_REQUEST` ("thinking, context_management", then its
+    mid-conversation environment block), and its full model ids with `MODEL_NOT_SUPPORTED`.
+  - With thinking, experimental betas and the full model ids switched off on the client, the seat still refuses
+    with `UNSUPPORTED_SEAT_REQUEST`: provider-claude accepts Claude Code's `anthropic-beta` header and `metadata` only
+    with `clientHints: keep`, and that needs `promptCache`; the explicit controls need `thinking` and
+    `contextManagement` on.
+  - Those four provider-claude settings are a router change for every `pool-claude` client, an owner decision. The
+    dev workers' Claude Code still uses their own claude.ai logins.
 - First converge (from a machine with the age key and ansible, after the enrolment ceremony):
   `just dev-operator`. A `--check` run on a fresh VM stops at the first task that needs what an earlier
   task would have installed, so `--check --diff` is the preview for later changes. Then clone ailab as `c4` into
@@ -831,11 +849,18 @@ The router's console (Activity, API keys) shows each worker's requests under its
 | dev-worker-2 | `key_f68566fbf013` | `lrk_zhVO` | `dw-2` |
 | dev-worker-3 | `key_23f0823b6934` | `lrk_C3bB` | `dw-3` |
 | dev-worker-4 | `key_dc874b9d0a75` | `lrk_UNcf` | `dw-4` |
+| dev-worker-5 | `key_f68810a256f5` | `lrk_Kcw6` | `dw-5` |
+| dev-worker-6 | `key_ce5256c63024` | `lrk_dDUG` | `dw-6` |
+| dev-operator (not a slot) | `key_ba5dcb3ab9e6` | `lrk_Gc9y` | `pool-codex` (dw-6's routes with its pointer's target; "The operator VM") |
 
 **Routing.** Each key is limited to its pointer `dw-N`, which points at the smart pool `pool-codex` (every Codex
 subscription, Codex-native, conversation placement). To roll the workers back, repoint `dw-N` → `fallback-codex`.
 It is a plain `usage` route over all five Codex accounts (`*` targets, Codex-native, conversation placement) and does
 not need the `smart-pools` plugin. See `llm-router.md` § "Codex fallback route (2026-10-11)".
+The dev-operator key names `pool-codex` itself, not a pointer, so repointing `dw-N` does not move that VM: to follow a
+rollback, `PATCH /admin/v1/keys/key_ba5dcb3ab9e6` with `routes: ["fallback-codex", "qwen-27b", "pool-claude"]` and
+`defaultRoute: "fallback-codex"`, and back again afterwards. Its key expires on **2027-12-29**; replace it by
+2027-12-15 ([openbao-dev-workers.md, "The router key"](openbao-dev-workers.md#the-operator-vm-dev-operator)).
 
 **Change what a worker's key can reach.** Ask the router's Assistant ("add pool-claude-api to dev-worker-1's key") and
 apply its card, or use Edit routes on the console's API keys page. `PATCH /admin/v1/keys/<id>` with the whole `routes`

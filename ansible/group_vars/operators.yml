@@ -8,9 +8,13 @@ dev_operator_enabled: true
 # - one user, c4, for SSH, tmux and the agents (the dev_operator role asserts it);
 dev_worker_admin_user: c4
 dev_worker_agent_user: c4
-# - codex without the router provider: no router key on this VM; it uses its own `codex login --device-auth`
-#   (the dev workers' host-owned login, docs/runbooks/openbao-dev-workers.md "Host-owned codex logins");
-dev_worker_codex_router_enabled: false
+# - codex through the LLM router, as on the dev workers, with this VM's own router key (owner, 2026-12-29: "op1
+#   like the dev workers must use the llm router key for models access, not direct logins"). The key is the field
+#   llm_router_codex_key of the operator's own OpenBao document, which the role's bao agent renders into the admin
+#   directory (dev_operator_admin_renders); the helper reads that file, as this VM has no `cred`;
+dev_worker_codex_router_enabled: true
+dev_worker_codex_router_key_file: /var/lib/ailab-admin/llm-router-key
+# - no local-model agents: their `local-agent` comes from qwen_agent.yml, a fleet file dev_operator never imports;
 dev_worker_codex_local_models_enabled: false
 # - none of the toggles whose task files dev_operator never imports (held by scripts/tests/test_dev_operator_role.py;
 #   set here as well, so a dev_worker task that reads one sees the operator's answer).

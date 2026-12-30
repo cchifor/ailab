@@ -106,6 +106,15 @@ dev_operator_admin_renders:
     field: cloudflare_api_token
     dest: "{{ dev_operator_admin_dir }}/cloudflare-api-token"
     check: token
+  # Owner, 2026-12-29: the VM reaches the models through the LLM router with its own key, as the dev workers do.
+  # group_vars/operators.yml points dev_worker_codex_router_key_file (the helper codex's provider runs) at this dest.
+  - what: "this VM's LLM-router key (codex's llm-router provider, through /usr/local/bin/codex-router-key)"
+    template: admin-token.ctmpl.j2
+    ctmpl: admin-llm-router-key.ctmpl
+    path: "{{ dev_operator_kv_doc }}"
+    field: llm_router_codex_key
+    dest: "{{ dev_operator_admin_dir }}/llm-router-key"
+    check: token
 
 # ---- where the tools look for the admin set (tasks/admin_links.yml) ----
 # ailab checkouts on this VM. For each one that exists (has .git), kubernetes/infra/_out/ gets links to the
