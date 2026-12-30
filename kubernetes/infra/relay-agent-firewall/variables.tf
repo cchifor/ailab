@@ -14,12 +14,17 @@ variable "pve_endpoint" {
   type        = string
 
   # The `ansible_host` of each host of `pve_nodes` in inventory/hosts.yml, and nothing else: the provider sends its
-  # credential to this address. A test holds the list equal to the inventory.
+  # credential to this address, and only when the certificate there is from the hosts' CA and names it (providers.tf). The hosts
+  # go one by one from 192.168.0.0/24 to 192.168.2.0/24 and keep their last numbers, so each is here with both addresses until
+  # the last has moved. A test holds the list equal to that.
   validation {
     condition = contains([
       "https://192.168.0.2:8006/",
+      "https://192.168.2.2:8006/",
       "https://192.168.0.3:8006/",
+      "https://192.168.2.3:8006/",
       "https://192.168.0.4:8006/",
+      "https://192.168.2.4:8006/",
     ], var.pve_endpoint)
     error_message = "pve_endpoint must be https://<ansible_host of a Proxmox host in inventory/hosts.yml>:8006/, written exactly like this."
   }

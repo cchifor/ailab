@@ -766,8 +766,14 @@ class ModuleFiles(unittest.TestCase):
         block = re.search(r'(?ms)^variable "pve_endpoint" \{\n(.*?)^\}', self.variables).group(1)
         listed = re.search(r"(?s)condition = contains\(\[(.*?)\], var\.pve_endpoint\)\n", block)
         self.assertIsNotNone(listed, "pve_endpoint has no list of the endpoints it accepts")
+        # A host moves with its last number from one of the two networks to the other (docs/network-plan.md). Each is there with both
+        # addresses, whichever the inventory has, and with no third.
+        self.assertEqual(len(hosts), 3)
+        for row in hosts.values():
+            self.assertIn(row["ansible_host"].rpartition(".")[0], ("192.168.0", "192.168.2"))
         self.assertEqual(re.findall(r'"([^"]*)"', listed.group(1)),
-                         [f"https://{hosts[name]['ansible_host']}:8006/" for name in sorted(hosts)])
+                         [f"https://{network}.{hosts[name]['ansible_host'].rpartition('.')[2]}:8006/" for name in sorted(hosts)
+                          for network in ("192.168.0", "192.168.2")])
 
     def test_resources(self):
         kinds = re.findall(r'^resource "([a-z_]+)" "([a-z_]+)"', self.main, re.M)

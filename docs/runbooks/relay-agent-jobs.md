@@ -367,6 +367,11 @@ as failed:
 The names and the addresses of the last five rows are generated from the edge's files, the inventory and the cluster's
 (`scripts/relay_agent_network_rows.py`), so a new name at the edge is asked for without anybody's thinking of it.
 
+**A host and a node of the cluster stand in the list with two addresses while they move**, one after the other, from
+`192.168.0.0/24` to `192.168.2.0/24` with their last number (`places` in that module): the row is the same before and after each
+move. On the address where nobody lives, a row shows only that the host's table dropped the attempt, because the table has to
+have counted it. That something would have answered shows the other address. The old ones leave the list when the last has moved.
+
 **A row alone proves nothing about the table.** So the Job reads the counters of the host's table through Prometheus
 before and after (`outer` in `jobs.json`; [the watch](relay-agent-outer-filter.md#the-watch)). `counted` names the rules
 and how many packets each group must have dropped, `quiet` the rules that must have counted nothing.
@@ -376,7 +381,7 @@ and how many packets each group must have dropped, `quiet` the rules that must h
 in a request of their own, in which an attempt gives up after half a second (`ONE_PACKET_MS`). An unanswered
 connection sends its first packet again only after one second, so an attempt is one packet, and a sum that is right means that
 each attempt was dropped here. `2 of 3` in `short`: one never reached the table. `4 of 3`: one sent twice, or something else
-in the VM asked for a denied address, and then the sum shows nothing. The numbers count attempts: the three OpenBao NodePorts
+in the VM asked for a denied address, and then the sum shows nothing. The numbers count attempts: the OpenBao NodePorts
 that both rows try stand in them twice, and so do the NodePorts that the probe tries by itself
 (`PROBE_NODEPORTS` in `scripts/relay_agent_network_rows.py`). The other rows wait as long as the probe does by itself, because
 they need an answer.

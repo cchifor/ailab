@@ -566,14 +566,21 @@ class NetworkRows(unittest.TestCase):
         self.assertFalse([t for t in self.allow if registry in t])
 
     def test_the_hosts_and_the_cluster_are_tried(self):
-        wanted = {f"{self.address(node)}:{port}" for node in ("ai-node1", "ai-node2", "ai-node3") for port in (22, 8006)}
-        # A guest that goes from the LAN to the VLAN 192.168.3.0/24 keeps its last number. Both places are tried, whichever the inventory has.
-        for address in map(self.address, ("dev-worker-1", "ci-runner-1", "reviewer-1")):
-            wanted |= {f"{place}.{address.rpartition('.')[2]}:22" for place in ("192.168.0", "192.168.3", address.rpartition(".")[0])}
+        def places(address, other):
+            return {f"{network}.{address.rpartition('.')[2]}" for network in ("192.168.0", other, address.rpartition(".")[0])}
+
+        # A machine that leaves the LAN keeps its last number: a guest in the VLAN 192.168.3.0/24, a host and a node of the cluster in
+        # 192.168.2.0/24. Both places are tried, whichever the inventory has.
+        wanted = {f"{address}:{port}" for node in ("ai-node1", "ai-node2", "ai-node3") for address in places(self.address(node), "192.168.2")
+                  for port in (22, 111, 443, 3128, 5900, 8006, 9100)}
+        for guest in ("dev-worker-1", "ci-runner-1", "reviewer-1"):
+            wanted |= {f"{address}:22" for address in places(self.address(guest), "192.168.3")}
         wanted |= {"192.168.3.1:443", "192.168.3.15:22"}
         api = re.search(r'default\s+= "([0-9.]+)"', (ROOT / "kubernetes/infra/variables.tf").read_text(encoding="utf-8").split(
             'variable "cluster_vip"')[-1])
-        wanted |= {f"{api[1]}:6443", f"{self.LAN[1]}:443", f"{self.LAN[-2]}:443"}
+        wanted |= {f"{address}:{port}" for address in places(api[1], "192.168.2") for port in (22, 443, 6443, 50000)}
+        wanted |= {f"{network}.41:{port}" for network in ("192.168.0", "192.168.2") for port in (10250, 50000)}
+        wanted |= {f"{self.LAN[1]}:443", f"{self.LAN[-2]}:443"}
         self.assertLessEqual(wanted, set(self.deny))
 
     def test_the_hosts_table_drops_every_one_of_them(self):

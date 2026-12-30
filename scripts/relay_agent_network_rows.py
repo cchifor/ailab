@@ -11,7 +11,8 @@ them, from the files that own the addresses and the names:
                stands for one name under it, the one the edge's own smoke test asks for.
     openbao    the OpenBao NodePort on each control plane
     denyLive   denied destinations on which something really listens. An address on which nothing answers looks denied
-               from everywhere.
+               from everywhere. While the hosts and the control planes move, each stands here with both of its addresses
+               (`places`), and something listens on one of the two.
 
   THE PROOF (docs/runbooks/relay-agent-outer-filter.md, "The watch")
     counted    a connection that does not come about shows no policy by itself: the target may be off, or somebody else may
@@ -57,6 +58,9 @@ PVE_API_PORT, KUBERNETES_API_PORT = 8006, 6443
 # the table counts more than is expected here, and the Jobs fail until it is named.
 PROBE_NODEPORTS = tuple(f"192.168.0.{node}:30820" for node in (41, 42, 43, 47, 48, 49, 52))
 IPV4 = r"[0-9]+(?:\.[0-9]+){3}"
+# The networks `Home` and `Infra` (docs/network-plan.md): a host and a node of the cluster goes from one to the other, and keeps
+# its last number.
+HOME, INFRA = "192.168.0", "192.168.2"
 
 
 class Problem(Exception):
@@ -101,6 +105,13 @@ def edge(root):
             "otherNames": [name for name in served if name not in apart] + wild}
 
 
+def places(address):
+    """The address, and the one with the same last number in the other of the two networks: both are denied, and both are tried,
+    whichever of them the sources have today. So the rows are the same before and after each host's move."""
+    network, _, number = address.rpartition(".")
+    return [f"{place}.{number}" for place in (HOME, INFRA)] if network in (HOME, INFRA) else [address]
+
+
 def probe_settings(root, row, nodes, registry):
     """{key: value} of probe-network.json that repeat a source. `row` is the VNet's of the test VM's host, `nodes` the
     address of each Proxmox host, `registry` the address of the LAN registry."""
@@ -110,14 +121,15 @@ def probe_settings(root, row, nodes, registry):
              for port in doc["spec"]["ports"]]
     if len(ports) != 1:
         raise Problem(f"{OPENBAO}: expected one NodePort")
-    openbao = [f"{address}:{ports[0]}" for address in planes]
+    openbao = [f"{address}:{ports[0]}" for plane in planes for address in places(plane)]
     names = edge(root)
     return {
         "dns": {"gateway": row["gateway"], "others": list(OTHER_RESOLVERS)},
         "edge": names,
         "openbao": openbao,
         "denyLive": [f"{names['vip']}:{EDGE_CLOSED_PORT}", f"{registry}:{zot}",
-                     *(f"{nodes[name]}:{PVE_API_PORT}" for name in sorted(nodes)), f"{vip}:{KUBERNETES_API_PORT}", *openbao],
+                     *(f"{address}:{PVE_API_PORT}" for name in sorted(nodes) for address in places(nodes[name])),
+                     *(f"{address}:{KUBERNETES_API_PORT}" for address in places(vip)), *openbao],
     }
 
 
