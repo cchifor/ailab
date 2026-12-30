@@ -639,7 +639,7 @@ spec:
               seat's login may be gone, the vault unreachable, or the AppRole secret-id revoked.
               The consumer keeps its LAST projected token and fails only when that token
               expires, days later, so this fires while the fix is still cheap.
-              `journalctl -u dsh-codex-publisher.service` on 192.168.0.25 names the reason
+              `journalctl -u dsh-codex-publisher.service` on 192.168.3.25 names the reason
               without the secret. A projection marked optional (a staged seat awaiting its
               login) never fires this.
         # THE TOKEN IS AGEING OUT, and ok cannot see it. expires_at is the JWT exp of the last
@@ -686,7 +686,7 @@ spec:
               (LiteLLM's chatgpt/ route for litellm/chatgpt) is answering 401. The seat's renewal timer
               runs the seat's probe every 5 min, which renews an expired token, so this is a renewal
               that failed. `systemctl status codex-seat-renew@<seat user>.timer` and `journalctl -u
-              codex-seat-renew@<seat user>` on 192.168.0.25: a fresh expiry there means the publisher
+              codex-seat-renew@<seat user>` on 192.168.3.25: a fresh expiry there means the publisher
               has yet to pick it up (`journalctl -u dsh-codex-publisher.service`); a 401 means the
               seat's login is dead - log the seat in again (docs/runbooks/dsh.md).
         # THE PUBLISHER HAS STOPPED, and neither rule above can see it (codex, plan round 2): a
@@ -709,7 +709,7 @@ spec:
               describes the last run that completed, not now. Every consumer keeps its last
               projected token and fails only when it expires. `systemctl status
               dsh-codex-publisher.timer` and `journalctl -u dsh-codex-publisher.service` on
-              192.168.0.25.
+              192.168.3.25.
         # THE TEXTFILE IS GONE -- never written, or removed -- which is not "healthy": an expression
         # over an absent series never fires (the trap this group's header names). absent() is the one
         # correct tool here because the heartbeat series carries no varying label, so the unlabelled
@@ -727,5 +727,5 @@ spec:
               No dsh_codex_publisher_last_run_timestamp_seconds series has reached Prometheus from
               job=reviewer-node for 30 minutes: the publisher has never written its textfile, the
               file was removed, or the unit cannot write /var/lib/prometheus/node-exporter. If
-              ReviewerNodeDown is firing too, that is the cause; otherwise on 192.168.0.25 check
+              ReviewerNodeDown is firing too, that is the cause; otherwise on 192.168.3.25 check
               `ls -l /var/lib/prometheus/node-exporter/dsh-codex-publisher.prom` and the journal.

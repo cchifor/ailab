@@ -516,7 +516,7 @@ with Codex access (device login is what the CLI offers a headless host). The log
 refresh-token family can ever exist:
 
 ```
-ssh c4@192.168.0.25
+ssh c4@192.168.3.25
 sudo -n -u codexrun4 HOME=/home/codexrun4 setsid nohup /usr/bin/codex login --device-auth \
     > /tmp/seat-d-login.log 2>&1 < /dev/null &
 sleep 10 && cat /tmp/seat-d-login.log          # URL + one-time code; sign in as realjaynesage@gmail.com
@@ -536,8 +536,8 @@ seat b. No seat is staged any more; `pr_reviewer_llm_seats_staged` is `[]`.
 Check without showing tokens:
 
 ```bash
-ssh c4@192.168.0.25 'sudo systemctl status dsh-codex-publisher.timer --no-pager'
-ssh c4@192.168.0.25 'sudo journalctl -u dsh-codex-publisher.service -n 10 --no-pager'
+ssh c4@192.168.3.25 'sudo systemctl status dsh-codex-publisher.timer --no-pager'
+ssh c4@192.168.3.25 'sudo journalctl -u dsh-codex-publisher.service -n 10 --no-pager'
 kubectl --context admin@ai -n dsh get externalsecret dsh-credentials
 kubectl --context admin@ai -n ai get externalsecret litellm-chatgpt-auth
 # the textfile, through Prometheus (labels and numbers only, never a value):
@@ -581,8 +581,8 @@ Provisioned on 2026-09-17 in the existing **`af/dsh/credentials`** KV-v2 documen
 | `DSH_OPERATOR_SSH_KNOWN_HOSTS` | Verified host keys; trust provenance below |
 
 The public-key fingerprint is `SHA256:JXbAxiKLrZeKEbqHOHFTNV1cAIsdJLPcrt5WVZNPHSs`.
-The public key is authorized on **reviewer-1 (`192.168.0.24`)**, **reviewer-2
-(`192.168.0.25`)**, and all eight active runner hosts, explicitly selected by the operator:
+The public key is authorized on **reviewer-1 (`192.168.3.24`)**, **reviewer-2
+(`192.168.3.25`)**, and all eight active runner hosts, explicitly selected by the operator:
 
 | Runner | Address |
 |---|---|
@@ -646,7 +646,7 @@ variables, so shell commands must read the mounted files. For example, inside DS
   cp /dsh-credentials/DSH_OPERATOR_SSH_KNOWN_HOSTS "$sshdir/known_hosts"
   ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$sshdir/known_hosts" -i "$sshdir/key" \
-    "$(cat /dsh-credentials/DSH_OPERATOR_SSH_USER)@192.168.0.24" id
+    "$(cat /dsh-credentials/DSH_OPERATOR_SSH_USER)@192.168.3.24" id
 )
 ```
 
