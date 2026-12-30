@@ -444,3 +444,56 @@ certificate's expiry, never on an endpoint change, so without this `_out/kubecon
 longer ignores changes to `node`/`endpoint`, which an address change updates in place with no fetch. Until that
 apply, the kubeconfig and talosconfig in use are edited by hand (`kubectl config set-cluster ... --server
 https://192.168.2.40:6443`; talosctl endpoints are the CPs' own addresses).
+
+## The nodes' flows to Home and to the hypervisors (for the final zone rules)
+
+A pod leaves the cluster with its node's address, so every flow below comes from a Talos node's address. The
+networking change opened two temporary rules during S2 (2026-12-30): T1, `Infra` cluster nodes -> Home
+`192.168.0.0/23`, all; and T2, Home cluster nodes -> the `Infra` hypervisors `.2.2-.4`, all. Both are deleted after
+S4. Each line below is one flow that a final rule must carry, or that moves into `Infra` with its target. Read from
+main at `058e3062c`, 2026-12-30. What it found in S2: with no rule, cp2 at `.2.42` could not pull from
+`registry.chifor.me` (`dial tcp 192.168.0.36:443: i/o timeout`) until 15:17:59Z, and two relay-agent-vm jobs on cp2
+failed `transport` before T1.
+
+Sources: **CP** means the pods that can run on the control planes (most workloads); **AG** means the agent nodes
+(tainted `dedicated=agent`: llm-router, relay); **all** means every Talos node itself (containerd, kubelet, the
+DaemonSets).
+
+| # | From | To | Port | Used by (path at main) |
+| --- | --- | --- | --- | --- |
+| F1 | all | registry `.0.36` (`.2.36` after its move) | tcp/443 | containerd pulls from `registry.chifor.me`; `infrastructure/workbricks-release/signer-network-policy.yaml`; `apps/renovate/config-configmap.yaml` |
+| F2 | CP | NAS `.1.225` | tcp/7070 | versitygw S3: `backup/velero/helmrelease.yaml:186`, `backup/talos-backup/{cronjob,prune-cronjob,versitygw-probe}.yaml`, `backup/backup-offsite/rclone-{openbao,specpulse}-cronjob.yaml`, `infrastructure/security/openbao/raft-snapshot.yaml` |
+| F3 | CP | NAS `.1.225` | tcp/443 | the QNAP UI behind `apps/edge/cloudflared.yaml:124` and `apps/edge/proxy/Caddyfile:582,1015`; gatus `apps/gatus/configmap.yaml:472` |
+| F4 | CP | NAS `.1.225` | udp/161 | `infrastructure/monitoring/qnap-snmp-exporter.yaml:242` |
+| F5 | CP | NAS HTTP API (the `storageAddress` in `qnap-storage/backend-secret.sops.yaml`, documented as `.1.225`) | the API's port (in that secret) | trident-controller, `qnap-storage/backend.yaml`. The iSCSI data path is the fabric `10.55.0.254` via the node's own hypervisor; `.1.225:3260` is the documented fallback portal |
+| F6 | AG, CP | model servers `.0.26` / `.0.27` (`.2.27` / `.2.28` after their move) | tcp/8080, and `.0.28` tcp/18020 (the router's policy also opens 8081, 11434, 1234, 8000) | `apps/llm-router/router.yaml:349-350,528` (discovery network `192.168.0.0/24` and the egress policy, both change with the move), `apps/ai/litellm.yaml`, `apps/ai/litellm-local.yaml`, gatus `apps/gatus/configmap.yaml:149,325` |
+| F7 | CP | model servers `.0.26` / `.0.27` | tcp/9100 | Prometheus, `infrastructure/monitoring/cloud-vllm-lxc.yaml` |
+| F8 | CP | Proxmox hosts `.0.2` / `.0.4` (`.2.2`-`.2.4` after S4) | tcp/9100 | Prometheus, `infrastructure/monitoring/proxmox-node.yaml` |
+| F9 | CP | Proxmox host `.0.2` | tcp/8006 | `infrastructure/monitoring/pve-exporter.yaml:77`; the Proxmox UI behind `apps/edge/cloudflared.yaml:121` and the Caddyfile; gatus `configmap.yaml:467` |
+| F10 | CP | Proxmox host `.0.4` (ai-node3) | tcp/8006 | relay-agent-iac's tofu runners, `relay-agent-iac/site/site-values.yaml:57,61`, `relay-agent-iac/networkpolicy.yaml:40,93` |
+| F11 | CP | ai-node3 and its relay agent VMs | relay names the ports | relay-agent-vm jobs (parity probe, image build); `relay-agent-jobs/probe-config.yaml` lists `.0.4`, `.0.36` and `.0.51:443` ports, and relay says which of them are meant to answer |
+| F12 | CP | cloudlab hosts `.0.20`-`.0.22` | tcp/8006 | cloud-power, `apps/cloud-power/app.py:63-65,198,226` |
+| F13 | CP | cloudlab hosts, Wake-on-LAN | udp broadcast to `255.255.255.255`, `.0.255`, `.1.255` | cloud-power-wol, `apps/cloud-power/app.py:144,171`. A broadcast does not leave its VLAN, so no zone rule carries it: the pod must stay on a node with an interface on Home, or WoL needs a relay on Home (before S4) |
+| F14 | CP | dev-workers `.0.8`-`.0.11` (Lab after C1) | tcp/443 | `apps/edge/cloudflared.yaml:99-109`, the Caddyfile, gatus `configmap.yaml:484-505` |
+| F15 | CP | dev-workers `.0.8`-`.0.11`, CI runners `.0.14`-`.0.19` and `.0.31`, reviewers `.0.24` / `.0.25` (Lab after C1) | tcp/9100 | Prometheus: `infrastructure/monitoring/{dev-workers-node,ci-runners-node,reviewers-node}.yaml` |
+| F16 | CP | reviewers `.0.24` / `.0.25` | tcp/12345 | Prometheus (alloy), `infrastructure/monitoring/reviewers-node.yaml` |
+| F17 | CP | reviewers `.0.24` / `.0.25` | tcp/8477 | Gitea's org webhooks, `apps/gitea/gitea.yaml:250-255` (`ALLOWED_HOST_LIST` names `192.168.0.0/24`; it needs the reviewers' new subnet when they move) |
+| F18 | CP | CI runner `.0.14` | tcp/22 | the dsh conductor's validation host, `apps/dsh/conductor.runtime.json:27` |
+| F19 | CP | cloud CI runners (`192.168.3.x`, Lab) | tcp/9100 | Prometheus, `infrastructure/monitoring/ci-runners-cloud.yaml` (the C1 copies, T3) |
+| F20 | (route) | `192.168.0.0/24` | | `edge-connector/connector.yaml:13` advertises the Home /24 (nodes, the API VIP, the CPs) to the tunnel: it needs the `Infra` subnet once the nodes are there |
+
+The other direction, Home and Lab clients to the nodes, which the final rules must also carry:
+
+| # | From | To | Port | Used by |
+| --- | --- | --- | --- | --- |
+| R1 | dev-workers, dev-operator, reviewers, the relay agent hosts | the CPs | tcp/30820 | OpenBao's LAN NodePort: the `openbao.lan.chifor.me` rows of `ansible/roles/{dev_worker,openbao_agent}/defaults/main.yml` and `ansible/roles/dsh_codex_publisher/tasks/main.yml`; `scripts/relay_agent_bootstrap_lib.py` reads the same rows |
+| R2 | the workstation (I1), runners for platform's load CI | the CPs | tcp/30090 | prometheus-lan: `scripts/check-router-rollout.py:17`, `scripts/dashboard-preview.py:43`, `scripts/relay_agent_trial_check.py:40`; platform's `LOAD_PROM_URL` / `LOAD_PROM_RW_URL` repo variables |
+| R3 | reviewers (alloy) | the CPs | tcp/30310 | loki-lan, `infrastructure/monitoring/loki-lan.yaml`; `scripts/relay_agent_trial_check.py:40` |
+| R4 | the workstation, the relay hosts | the CPs | the relay report's NodePort (`relay-agent-release`) | `scripts/relay_agent_report.py` (reads the CP rows of `openbao_agent`) |
+| R5 | dev-workers, CI runners, every LAN client of `git.chifor.me` and the other edge names | edge VIP `.0.51` (`.2.51` after the cutover) | tcp/443 | the LAN-direct records (`kubernetes/edge/hostnames.yaml`, `docs/standards/edge-ingress.md`) |
+| R6 | dev-workers, CI runners | registry `.2.36` after its move | tcp/443 | Docker logins and pulls (`dev_worker_registry_host`, the runners' pulls) |
+| R7 | the workstation (I1), dev-operator | API VIP `.0.40` (`.2.40` after S5) | tcp/6443 | kubectl, Flux tooling, `scripts/talos-upgrade-node.sh` |
+
+Hypervisor to hypervisor, only while the hosts are mixed (intra-`Infra` after S4): corosync knet link0 udp/5405
+(the H steps above), ssh tcp/22 and the API tcp/8006 between hosts (`pvecm updatecerts`, pveproxy forwarding).
+Each hypervisor's NFS mount of `qnap-nfs` is I3 of the networking draft.
