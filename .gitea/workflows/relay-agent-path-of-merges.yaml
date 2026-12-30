@@ -1,4 +1,4 @@
-# DRAFT (relay VM-per-agent provider, relay issue 1051). This workflow has never run.
+# The relay VM-per-agent provider, relay issue 1051.
 #
 # THE WHOLE PATH OF MERGES, from an empty estate to the gate of R1 and back, on a scratch copy: after each merge every
 # relay-agent test and every generator has to be green (scripts/tests/relay_agent_path_of_merges.py). A test that takes
@@ -10,6 +10,12 @@
 # program deals the tests out by the time that each takes, so that the five jobs have about the same to do: half an hour.
 # A job may take 90 minutes, and one test 20: a runner with other work beside this is slower. That is longer than
 # scripts/gitea-owner-merge.sh waits by itself, 120 polls of 30 seconds: a merge of this work takes OWNER_MERGE_MAX_POLLS=200.
+#
+# A PULL REQUEST OF OTHERS IS SHORT. Five entries of the filter below are files that this work shares with the rest of the
+# repository (`COMMON` in the program). When only those changed, and no line of this work in them, each job makes every merge and
+# runs its tests after the last one alone, and its log says what it left out. The program decides that itself, by git, so the
+# jobs are the same five every time. Whatever it cannot read is tested whole. MAIN ALWAYS IS: a push ends the run of the push
+# before it (`concurrency`), so its run speaks for both.
 #
 # NO SECRET IS READ and nothing is reached: no `secrets` context below. The tests run without a proxy that answers.
 name: relay-agent-path-of-merges

@@ -872,6 +872,13 @@ reality, and runs every test and every generator of this work after each one. A 
 off fails there, and not on `main`. It takes minutes, so `.gitea/workflows/relay-agent-path-of-merges.yaml` runs it, in
 parts, when a file of this work changes. `--list` shows the merges, `--only <pattern>` runs one test along the path.
 
+A pull request can also change only files that this work shares with the rest of the repository: `inventory/hosts.yml`,
+`ansible/site.yml`, the `justfile`, a Proxmox host's `ansible/host_vars/`, the reviewers' defaults. When no line of this work
+is among the changes, every merge is still made, and the tests run after the last one alone. The log of each part begins with
+`SHORT` or `whole`, and why. A green part that says `SHORT` has tested nothing after the merges before the last. On the tree as
+it is, the offline check and `script-tests` run the same tests for the same pull request. A commit of `main` is always tested
+whole, and so is every change that the program cannot read.
+
 ## The pages behind this one
 
 | Page | Holds |
