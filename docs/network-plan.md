@@ -81,7 +81,7 @@ start is asserted by `kubernetes/edge/gateway.yaml` (`just edge-gateway-plan`).
 | `.19` | CI runner VM `ci-runner-6` — **moving in C1 (2026-12-29)** to the same host number on `Lab` (table below); this row keeps the address until the move is verified | 4106 | `kubernetes/infra/runners/variables.tf` |
 | `.20 / .21 / .22` | 🔒 **cloudlab** GPU hosts `cloud1/2/3` (bare metal, static) | — | `../cloudlab/inventory/hosts.yml` |
 | `.23` | **free** — was CI runner VM `ci-runner-10` (4110, ai-node2), retired by owner decision on 2026-12-27 to make room on ai-node2 for `dev-worker-8` (now `dev-worker-6`). VM 4110 was destroyed on 2026-12-27 at 12:50Z, and its Gitea registration (id 17) was deleted at 12:50Z. At 12:50:17Z nothing answered ping or ARP on `.23`. Not yet checked on the UniFi controller's client list: do that, and the ping and ARP check again, before allocating it. Inside `kubernetes/edge/hostnames.yaml` `admin_sources.exclude` (`.0/27`) | — | — |
-| `.24 / .25` | Reviewer VMs `reviewer-1/2` — **moving in C1 (2026-12-29)** to the same host number on `Lab` (table below); this row keeps the address until the move is verified | 4501–4502 | ⚠️ unmanaged — see note below |
+| `.24 / .25` | Reviewer VMs `reviewer-1/2` — **on `Lab` since 2026-12-30** (C1, the same host number, table below); this row holds the Home address for the undo until it is released | 4501–4502 | ⚠️ unmanaged — see note below |
 | `.26` | 🔒 **cloudlab** LXC `cloud-llm-3` | 5101 | `../cloudlab/README.md` |
 | `.27 / .28` | 🔒 **cloudlab** LXCs `cloud-exec-1/2` | 5102–5103 | `../cloudlab/kubernetes/infra/executor-lxc/variables.tf` |
 | `.29` | 🔒 **cloudlab** CI runner VM `cloud-ci-6` (cloud1; quarantined 2026-09-24 for cloud1's bad RAM, #848; REBUILT 2026-10-12 at 12 GiB / 6 vCPU after its 8 bad pages were retired) — was `ci-runner-7`, retired 2026-09-16 | 6106 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
@@ -163,7 +163,7 @@ Rules:
 | `.19` | CI runner VM `ci-runner-6` — **moving in C1 (2026-12-29)** | 4106 | `kubernetes/infra/runners/variables.tf` |
 | `.20 / .21 / .22` | reserved: 🔒 **cloudlab** GPU hosts `cloud1/2/3` stay on `Home` | — | — |
 | `.23` | **free** (free on `Home` too) | — | — |
-| `.24 / .25` | Reviewer VMs `reviewer-1/2` — **moving in C1 (2026-12-29)**; not in any tofu state (see "VMs not managed by OpenTofu") | 4501–4502 | ⚠️ unmanaged; `kubernetes/infra/reviewers/variables.tf` declares them |
+| `.24 / .25` | Reviewer VMs `reviewer-1/2` — on `Lab` since 2026-12-30 (C1: `reviewer-2` 21:43Z, `reviewer-1` 21:45Z; net0 `tag=3` set by hand, as they are in no tofu state, see "VMs not managed by OpenTofu") | 4501–4502 | ⚠️ unmanaged; `kubernetes/infra/reviewers/variables.tf` declares them, `lab-vlan.tf` lists both |
 | `.26 / .27 / .28` | reserved: 🔒 **cloudlab** LXCs `cloud-llm-3`, `cloud-exec-1/2` stay on `Home` (model servers: infrastructure, C2) | — | — |
 | `.29 / .30` | 🔒 **cloudlab** `cloud-ci-6/5` (cloud1 / cloud3) — on `Lab` since 2026-12-30 (C1: `.30` cloudlab #81, `.29` cloudlab #82); their Home addresses are held for the undo until released | 6106, 6105 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
 | `.31` | CI runner VM `ci-runner-9` — **moving in C1 (2026-12-29)** | 4109 | `kubernetes/infra/runners/variables.tf` |
