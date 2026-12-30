@@ -634,12 +634,22 @@ WORKFLOW = ".gitea/workflows/relay-agent-path-of-merges.yaml"
 COMMON = ("ansible/host_vars/ai-node*.yml", "ansible/roles/pr_reviewer/defaults/main.yml", "ansible/site.yml", "inventory/hosts.yml",
           "justfile")
 OURS = re.compile(r"relay[-_]agent", re.IGNORECASE)
+# A string that ends on its line. An apostrophe in a word does not begin one.
+STRING = re.compile(r"""(?<!\w)(?:"(?:\\.|[^"\\])*"|'[^']*')""")
+
+
+def goes_on(text):
+    """Whether TEXT, a line, leaves a bracket or a quote open, or begins a block string (| or >). In doubt it does."""
+    text = STRING.sub("", re.split(r"\s#", text)[0])
+    return bool(re.search(r"""["']|[|>][-+\d]*\s*$""", text)) or sum(map(text.count, "[{(")) != sum(map(text.count, "]})"))
 
 
 def named_line(diff):
     """The first line in DIFF, which holds one whole file, that changed and has our name in it or in a line that it stands under: a
-    key, an entry of a list, a recipe. Or that did not change, and by the change of another one came under the name or out of it.
-    None when there is none."""
+    key, an entry of a list, a recipe. Or that did not change, and by the change of another one came under the name or out of it; a
+    comment and an empty line do not count there. None when there is none.
+    What a line stands under is told by how far in it stands. In a value that goes on over several lines that need not be so: with
+    such a one under our name the file counts as one that cannot be read."""
     _, shown, lines = diff.partition("\n@@")
     if not shown:
         raise ValueError("git shows no changed line of a changed file")
@@ -660,6 +670,8 @@ def named_line(diff):
             named.append(bool(OURS.search(text) or keys and keys[-1][1]))
         if any(named) and (sign != "=" or key and not all(named)):
             return line
+        if key and any(named) and goes_on(text):
+            raise ValueError("a line with relay_agent in it or above it goes on in the next one")
     return None
 
 

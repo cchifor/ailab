@@ -624,6 +624,39 @@ class ShortWay(unittest.TestCase):
                 self.assertEqual(ours.count(old), 1)
                 self.assertEqual(self.way({rel: ours.replace(old, new)}), (True, f"only {rel} changed, {self.UNNAMED}"))
 
+    def test_what_goes_on_in_the_next_lines_wherever_they_stand_is_tested_whole(self):
+        """YAML does not look at how far in a line stands inside of a bracket or a quote. No file has this below the name today."""
+        rel, said = self.HOST, "what changed cannot be read: ValueError: a line with relay_agent in it or above it goes on in the next one"
+        for name, ours, old, new in (
+                ("a list", "relay_agent_a: [\n/mnt/a,\n/mnt/b\n]\n", "/mnt/b", "/mnt/c"),
+                ("a mapping", "relay_agent_a: {\nx: 1,\ny: 2\n}\n", "y: 2", "y: 3"),
+                ("under a key with the name", "relay_agent_a:\n  b: [\n/mnt/a,\n/mnt/b\n]\n", "/mnt/b", "/mnt/c"),
+                ("with a comment behind it", "relay_agent_a: [  # not ]\n/mnt/a,\n/mnt/b\n]\n", "/mnt/b", "/mnt/c"),
+                ("with a bracket in a string", "relay_agent_a: [\"]\",\n/mnt/a,\n/mnt/b\n]\n", "/mnt/b", "/mnt/c"),
+                ("with an apostrophe in a word", "relay_agent_a: [it's, [b's],\nc,\nd\n]\n", "d\n", "e\n"),
+                ("a string", "relay_agent_a: \"a\nb\nc\"\n", "c\"", "d\""),
+                ("a string in single quotes", "relay_agent_a: 'a\nb\nc'\n", "c'", "d'"),
+                ("a string with a quote and a # in it", "relay_agent_a: \"a\\\" # b\nc\nd\"\n", "d\"", "e\""),
+                # What looks like a comment is a line of the string.
+                ("a block string", "relay_agent_a: |\n  a\nother: |\n  # b\n", "other: |\n", ""),
+                ("a folded one", "relay_agent_a: >-  # folded\n  a\nother: |\n  # b\n", "other: |\n", "")):
+            with self.subTest(name):
+                before = "swap: 1\n" + ours
+                after = before.replace(old, new)
+                self.assertEqual(before.count(old), 1)
+                self.assertNotEqual(yaml.safe_load(before)["relay_agent_a"], yaml.safe_load(after)["relay_agent_a"])
+                self.on_main({rel: before})
+                self.assertEqual(self.way({rel: after}), (False, said))
+        self.on_main({"justfile": "relay-agent-args := (\n'a' +\n'b'\n)\n"})
+        self.assertEqual(self.way({"justfile": "relay-agent-args := (\n'a' +\n'c'\n)\n"}), (False, said))
+        # What ends on its own line, and what others have over several.
+        before = ("swap: 1\npaths: [\n/mnt/c\n]\n"
+                  "relay_agent_a: \"{{ relay_agent_b == 'present' }}\"\nrelay_agent_b: \"present\" # the host's (one\n"
+                  "# it's a comment [\nrelay_agent_c: [/mnt/a]\nrelay_agent_d:\n  - {a: 'b', c: \"d\"}\n  - a > b\nzfs: 1\n")
+        self.on_main({rel: before})
+        for old, new in (("swap: 1", "swap: 2"), ("zfs: 1", "zfs: 2")):
+            self.assertEqual(self.way({rel: before.replace(old, new)}), (True, f"only {rel} changed, {self.UNNAMED}"))
+
     def test_a_common_file_that_git_does_not_show_as_text_is_read_all_the_same(self):
         rel, state = self.HOST, '-relay_agent_host_outer_filter_state: "present"'
         off, swap = self.edited(rel, '"present"', '"off"'), self.edited(rel, "swap: 1", "swap: 2")
