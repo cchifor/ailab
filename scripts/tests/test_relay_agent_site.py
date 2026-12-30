@@ -120,10 +120,10 @@ class Tree(unittest.TestCase):
         (self.root / site.HOST_FACTS).write_bytes(site.host_facts.text({**FACTS, **over}).encode("utf-8"))
 
     @staticmethod
-    def pve_hosts(doc):
+    def pve_hosts(doc, group="pve_nodes"):
         def find(node):
             for key, value in ((node or {}).get("children") or {}).items():
-                found = value["hosts"] if key == "pve_nodes" else find(value)
+                found = value["hosts"] if key == group else find(value)
                 if found:
                     return found
         return find(doc["all"])
@@ -563,6 +563,32 @@ class Refusals(Tree):
         self.assertEqual(self.data(site.SITE_VALUES, "relay-agent-iac-site")["pve_api_cidr"], "192.168.2.4/32")
         self.assertEqual({rules for rules in before if before[rules] != counted()[rules]},
                          {rules for rules in before if rules[0].startswith("input_from_agent") or any("@hard_deny" in rule for rule in rules)})
+
+    def test_the_registry_moves_as_the_hosts_do(self):
+        self.decide()
+        site.render(self.root, FakeGit())
+        committed = (self.root / site.INVENTORY).read_bytes()
+
+        def says(**values):
+            """The registry's row of the committed inventory, with these values."""
+            (self.root / site.INVENTORY).write_bytes(committed)
+            self.edit(site.INVENTORY, lambda doc: self.pve_hosts(doc, "registry")["ai-registry"].update(values))
+
+        def tried():
+            return json.loads(self.data(site.PROBE_CONFIG, "relay-agent-jobs-config")["probe-network.json"])["network"]["denyLive"]
+
+        says(ansible_host="192.168.2.36")
+        self.assertEqual(site.stale(self.root, FakeGit()), ([], []), "it has moved, and the key has not")
+        for wrong in ({"ansible_host": "192.168.3.36"}, {"ansible_host": "192.168.2.37"}, {"relay_agent_lan_address": "192.168.0.37"},
+                      {"relay_agent_lan_address": "a-name"}, {"relay_agent_lan_address": None}):
+            says(**wrong)
+            with self.subTest(wrong), self.assertRaisesRegex(site.Problem, "(relay_agent_lan_address|ansible_host) of ai-registry is "):
+                site.stale(self.root, FakeGit())
+        before = tried()
+        self.assertIn("192.168.0.36:443", before)
+        says(ansible_host="192.168.2.36", relay_agent_lan_address="192.168.2.36")
+        site.render(self.root, FakeGit())
+        self.assertEqual(tried(), [target.replace("192.168.0.36:", "192.168.2.36:") for target in before])
 
     def test_missing_markers_are_refused(self):
         self.decide()

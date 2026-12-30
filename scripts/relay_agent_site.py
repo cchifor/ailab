@@ -24,7 +24,7 @@ THE RULE IT HOLDS: a value is typed in ONE file. The sources are
     ansible/roles/relay_agent_skill/defaults/main.yml     the hub's public origin
     inventory/hosts.yml                                   the Proxmox hosts (group pve_nodes) and the address
                                                           of identity.yaml's node: the API endpoint and its /32
-                                                          (relay_agent_lan_address, see _pve_nodes)
+                                                          (relay_agent_lan_address, see _lan_addresses); the registry
     ansible/roles/relay_agent_vm_build_seed/defaults/main.yml (and the node's host_vars)   the seed's file name
     kubernetes/apps/relay-agent-source/forge.asc          the forge's public key, for the guard of the verified source
     the Git history                                       `plan_commit`, `source_commit`
@@ -499,22 +499,23 @@ def _group(root, name):
     return (group(_load(root, INVENTORY).get("all")) or {}).get("hosts") or {}
 
 
-def _pve_nodes(root):
-    """{Proxmox host: its address in these files} of the inventory: the one in the packet table that the hosts have loaded
-    (LAN_ADDRESS). A host that moves gets its new `ansible_host` first, and these files follow with the host release that brings the
-    new table: what the network rows count, and where the applier, the Jobs and the hub ask the Proxmox API, change together and
-    once. In between an agent VM has no way out of that host. `ansible_host` at a third address is a mistake."""
-    hosts = _group(root, "pve_nodes")
-    if not hosts:
-        raise Problem(f"{INVENTORY}: no host in group pve_nodes")
+def _lan_addresses(root, group):
+    """{machine: its address in these files} of one group of the inventory, the Proxmox hosts or the registry: the one in the packet
+    table that the hosts have loaded (LAN_ADDRESS). A machine that moves gets its new `ansible_host` first, and these files follow
+    with the host release that brings the new table: what the network rows try and count, and where the applier, the Jobs and the
+    hub ask the Proxmox API, change together and once. In between an agent VM has no way out of a host that has moved.
+    `ansible_host` at a third address is a mistake."""
+    machines = _group(root, group)
+    if not machines:
+        raise Problem(f"{INVENTORY}: no host in group {group}")
     out = {}
-    for name in sorted(hosts):
-        row = hosts[name] or {}
+    for name in sorted(machines):
+        row = machines[name] or {}
         try:
             out[name] = str(ipaddress.IPv4Address(row.get(LAN_ADDRESS)))
         except ValueError:
-            raise Problem(f"{INVENTORY}: {LAN_ADDRESS} of {name} is not an IPv4 address: the Proxmox API of a host "
-                          "is reached at it") from None
+            raise Problem(f"{INVENTORY}: {LAN_ADDRESS} of {name} is not an IPv4 address: it is the one in the hosts' packet "
+                          "table") from None
         if row.get("ansible_host") not in network_rows.places(out[name]):
             raise Problem(f"{INVENTORY}: ansible_host of {name} is {row.get('ansible_host')!r}: neither its {LAN_ADDRESS} "
                           f"{out[name]} nor that address in the other network of its move")
@@ -567,8 +568,8 @@ def foreign_guest(root, node):
 
 def network_settings(root, row, nodes, node):
     """What the probe's network rows ask for. `null` while the host's VNet row is open: the driver refuses a null."""
-    registry = [host.get("ansible_host") for host in _group(root, "registry").values()]
-    if len(registry) != 1 or registry[0] is None:
+    registry = list(_lan_addresses(root, "registry").values())
+    if len(registry) != 1:
         raise Problem(f"{INVENTORY}: expected one registry with its address")
     if row.get("gateway") is None:
         return {**dict.fromkeys(PROBE_KEYS), "own": ()}
@@ -719,7 +720,7 @@ def values(root=ROOT, git=None):
     problems = []
     identity, vnets = _load(root, IDENTITY), _load(root, VNETS)
     inputs = _inputs(root, problems)
-    nodes = _pve_nodes(root)
+    nodes = _lan_addresses(root, "pve_nodes")
     node = identity.get("node")
     pools, storage, vmid = (identity.get(key) or {} for key in ("pools", "storage", "vmid"))
     rows = vnets.get("hosts") or {}

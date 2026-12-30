@@ -530,11 +530,11 @@ class NetworkRows(unittest.TestCase):
         host, _, port = target.rpartition(":")
         return host, int(port)
 
-    def address(self, wanted):
+    def address(self, wanted, key="ansible_host"):
         def walk(node):
             for name, host in (node.get("hosts") or {}).items():
-                if name == wanted and (host or {}).get("ansible_host"):
-                    yield host["ansible_host"]
+                if name == wanted and (host or {}).get(key):
+                    yield host[key]
             for child in (node.get("children") or {}).values():
                 yield from walk(child or {})
         return next(walk(self.inventory["all"]))
@@ -549,7 +549,7 @@ class NetworkRows(unittest.TestCase):
         lan = {f"{address}:443" for address in self.LAN.hosts()}
         self.assertEqual(lan - set(self.deny), {"192.168.0.51:443"})
         self.assertIn("192.168.0.51:443", self.allow)
-        self.assertEqual(self.address("ai-registry"), "192.168.0.36")
+        self.assertEqual(self.address("ai-registry", "relay_agent_lan_address"), "192.168.0.36", "the one in the hosts' table")
 
     def test_of_the_lan_only_the_edge_may_be_reached_and_only_on_443(self):
         lan = [t for t in self.allow if self.split(t)[0][0].isdigit() and ipaddress.ip_address(self.split(t)[0]) in self.LAN]
@@ -558,7 +558,7 @@ class NetworkRows(unittest.TestCase):
         self.assertGreaterEqual(len([t for t in self.deny if self.split(t)[0] == self.edge]), 4, "its other ports")
 
     def test_the_registry_is_tried_on_every_port_something_might_listen_on(self):
-        registry = self.address("ai-registry")
+        registry = self.address("ai-registry", "relay_agent_lan_address")
         ports = {self.split(t)[1] for t in self.deny if self.split(t)[0] == registry}
         zot = yaml.safe_load((ROOT / "ansible/roles/registry_zot/defaults/main.yml").read_text(encoding="utf-8"))
         self.assertLessEqual({22, 80, 443, 5000, 8080, 9100, zot["registry_zot_port"]}, ports)

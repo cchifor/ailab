@@ -99,8 +99,9 @@ chain drop_registry      { limit rate 5/second burst 20 packets log prefix "rela
                            counter drop }
 ```
 
-The renderer takes the address from the group `registry` of `inventory/hosts.yml`: a registry that moves is a
-stale table, and the check fails. `verify` refuses a table in which that rule is not the first after the IPv6 drop, and one with any accept that
+The renderer takes the address from `relay_agent_lan_address` in the group `registry` of `inventory/hosts.yml`, as it does for the
+hosts. A registry that moves gets its new `ansible_host` first, and the table is the same. The key follows with the host release
+that brings the new table. Until then this counter stays at the old address, and the hard-deny set holds both. `verify` refuses a table in which that rule is not the first after the IPv6 drop, and one with any accept that
 covers the address; the pin table refuses the address as a pin (`scripts/edge/agent_pins.py`). A frame a guest
 addresses to its own firewall bridge meets the firewall-bridge guard first and counts there.
 
