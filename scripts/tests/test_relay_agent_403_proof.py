@@ -39,12 +39,21 @@ method, target = value("--request") or "GET", args[-1]
 path, _, query = target.split("/api2/json", 1)[1].partition("?")
 
 
+def stop(text):
+    """The proof discards what curl says and shows a row without an answer, so the reason is written down for the test."""
+    with open(os.environ["CURL_LOG"] + ".stop", "a") as log:
+        log.write(text + "\n")
+    raise SystemExit(text)
+
+
 def sent():
     """The form as curl sends it: --data as it is, of --data-urlencode "name=content" the content encoded, joined by "&"."""
     parts = []
     for option, text in zip(args, args[1:]):
         if option == "--data-urlencode":
-            name, _, content = text.partition("=")
+            name, equals, content = text.partition("=")
+            if not name or not equals:
+                stop("--data-urlencode without a name: curl would send " + text + " as a value of nothing")
             parts.append(name + "=" + urllib.parse.quote(content, safe=""))
         elif option == "--data":
             parts.append(text)
@@ -73,8 +82,8 @@ def vm(vmid):
 
 
 def changed(vmid, options):
-    """The options of a configuration write or a create: the format of each, before the right for any of them is looked at; then
-    check_storage_access, then check_vm_modify_config_perm."""
+    """The options of a configuration write or a create, after the permission of the path: the format of each, before the right
+    for any of them is looked at; then check_storage_access, then check_vm_modify_config_perm."""
     if any(re.match(r"net\d+$", name) and not NIC.fullmatch(option) for name, option in options.items()):
         return 400
     for name, option in options.items():
@@ -128,7 +137,7 @@ def answer():
         return 500 if "VM.Allocate" in held else 403
     if rest.startswith("firewall/"):
         return 200 if "VM.Config.Network" in held else 403
-    raise SystemExit("the model does not know " + method + " " + path)
+    stop("the model does not know " + method + " " + path)
 
 
 status = answer()
@@ -164,16 +173,18 @@ class Proof(unittest.TestCase):
 
     packages, script = "installed", SCRIPT
 
-    def run_proof(self, **changes):
-        rights = rights_of("provider-test")
-        rights.update(changes)
-        env = {**ENV, "PATH": str(self.work / "bin") + os.pathsep + os.environ["PATH"], "RIGHTS": json.dumps(rights),
-               "PACKAGES": self.packages,
+    def start(self, *arguments, **changes):
+        env = {**ENV, "PATH": str(self.work / "bin") + os.pathsep + os.environ["PATH"],
+               "RIGHTS": json.dumps({**rights_of("provider-test"), **changes}), "PACKAGES": self.packages,
                "PVE_CA_FILE": str(self.work / "ca.crt"), "PVE_TOKEN_FILE": str(self.work / "token"),
                "CURL_LOG": str(self.work / "calls")}
         self.assertEqual(shutil.which("curl", path=env["PATH"]), str(self.work / "bin/curl"), "ABORT: curl is not the stand-in")
-        done = subprocess.run(["bash", str(self.script)], env=env, capture_output=True, text=True, timeout=120)
-        self.assertNotIn("does not know", done.stderr)
+        return subprocess.run(["bash", str(self.script), *arguments], env=env, capture_output=True, text=True, timeout=120)
+
+    def run_proof(self, **changes):
+        done, stopped = self.start(**changes), self.work / "calls.stop"
+        if stopped.exists():
+            self.fail("the stand-in of curl has no answer: " + stopped.read_text())
         self.calls = [json.loads(line) for line in (self.work / "calls").read_text().splitlines()]
         return done.returncode, [line for line in done.stdout.splitlines() if "FAIL" in line], done.stdout
 
@@ -206,13 +217,47 @@ class Proof(unittest.TestCase):
             path, _, query = target.partition("?")
             written = dict(pair.split("=", 1) for pair in (form or query).split("&") if pair)
             self.assertIn([method, path, written], self.calls)
+            for value in written.values():
+                self.assertNotRegex(value, "[%+]", "a value is written as it is meant: an encoded one would be encoded twice")
+
+    def changed_script(self, old, new):
+        text = SCRIPT.read_text(encoding="utf-8")
+        self.assertEqual(text.count(old), 1, old)
+        self.script = self.work / "changed.sh"
+        self.script.write_text(text.replace(old, new), encoding="utf-8")
+
+    def test_a_row_that_would_not_arrive_as_it_is_written_ends_the_script(self):
+        first = '\nadd "VM outside the pool: read config"'
+        for row, said in (
+                ('"sample" POST "/version" "one=1&two"', "a form that is not"), ('"sample" POST "/version" "one"', "a form that is not"),
+                ('"sample" POST "/version" "=1"', "a form that is not"), ('"sample" POST "/version" "a%62=1"', "a form that is not"),
+                ('"sample" POST "/version" "one=1|2"', 'a "|"'), ('"one|two" POST "/version" "one=1"', 'a "|"'),
+                ('"sample" GET "/ver|sion"', 'a "|"'), ('"sample" POST "/version" $\'one=1\\ntwo=2\'', "a line break"),
+                *((f'"sample" GET "/version?{query}"', "a query that is not") for query in (
+                    "one=1=2", "one=1;two=2", "one=%31", "one=1+2", "one=1&two", "one", ""))):
+            for arguments in ((), ("--list",)):
+                with self.subTest(row, arguments=arguments):
+                    self.changed_script(first, "\nadd " + row + first)
+                    done = self.start(*arguments)
+                    self.assertEqual((done.returncode, done.stdout), (2, ""), done.stderr)
+                    self.assertIn(said, done.stderr)
+        self.assertFalse((self.work / "calls").exists(), "something was sent")
+        self.changed_script(first, '\nadd "sample" POST "/version" "one=a=b;c&two="' + first)
+        self.assertIn("[one=a=b;c&two=]", self.start("--list").stdout, "a form may hold what is encoded")
+
+    def test_the_stand_in_says_what_it_has_no_answer_to(self):
+        """The proof itself only shows an empty answer. curl sends a pair without "=" as a value without a name."""
+        for old, new, said in (('--data-urlencode "$pair"', '--data-urlencode "${pair##*=}"', "without a name"),
+                               ('"$vm/vncproxy"', '"$vm/sample"', "does not know POST")):
+            with self.subTest(said):
+                self.changed_script(old, new)
+                with self.assertRaisesRegex(AssertionError, said):
+                    self.run_proof()
+                (self.work / "calls.stop").unlink()
 
     def test_a_value_that_is_cut_at_its_first_equals_sign_is_a_row_that_fails(self):
         """The same script with bare values: three of the NIC rows are no NIC any more, and are answered before a right is asked."""
-        text = SCRIPT.read_text(encoding="utf-8")
-        self.assertEqual(text.count('--data-urlencode "$pair"'), 1)
-        self.script = self.work / "bare.sh"
-        self.script.write_text(text.replace('--data-urlencode "$pair"', '--data "$pair"'), encoding="utf-8")
+        self.changed_script('--data-urlencode "$pair"', '--data "$pair"')
         code, failed, _ = self.run_proof()
         self.assertEqual((code, [(line.split(" | ")[0], line.split(" | ")[3]) for line in failed]), (1, [
             ("| NIC: move net0 to vmbr0", "400"), ("| NIC: clear the tag", "400"), ("| NIC: firewall=0", "400")]))

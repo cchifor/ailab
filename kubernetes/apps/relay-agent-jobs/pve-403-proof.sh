@@ -121,10 +121,30 @@ case "$NETWORK_OWNER" in
 esac
 
 # ---- the probes: "label|METHOD|path|form data" ----
-# The form data are pairs name=value, joined by "&". A value stands here as Proxmox shall read it: `status` encodes it. No
-# value holds "&" or "|". A query in a path is sent as it stands, so no value in one holds "=", "&", ";", "%" or "+".
+# The form data are pairs name=value, joined by "&". A value stands here as Proxmox shall read it, never encoded: `status`
+# encodes it. A query in a path is sent as it stands. `add` ends the script, also with --list, on a row that would not arrive as
+# it is written: a pair without "=", a "|" or a line break anywhere, a query with a value that needs encoding. What it cannot
+# see is an "&" inside a value when the rest of that value reads as another pair.
+FORM='^[^=&;%+]+=[^&]*(&[^=&;%+]+=[^&]*)*$'
+QUERY='^[^=&;%+]+=[^=&;%+]*(&[^=&;%+]+=[^=&;%+]*)*$'
 PROBES=()
-add() { PROBES+=("$1|$2|$3|${4:-}"); }
+add() {
+  local wrong=""
+  case "$1$2$3${4:-}" in
+    *'|'* | *$'\n'*) wrong='holds a "|" or a line break' ;;
+  esac
+  if [ -n "${4:-}" ] && ! [[ "$4" =~ $FORM ]]; then
+    wrong='has a form that is not name=value, joined by "&"'
+  fi
+  if [[ "$3" == *'?'* ]] && ! [[ "${3#*\?}" =~ $QUERY ]]; then
+    wrong='has a query that is not name=value, joined by "&", or a value in it with "=", ";", "%" or "+"'
+  fi
+  if [ -n "$wrong" ]; then
+    echo "pve-403-proof: the probe \"$1\" $wrong" >&2
+    exit 2
+  fi
+  PROBES+=("$1|$2|$3|${4:-}")
+}
 
 vm="/nodes/$NODE/qemu/$SCRATCH_VMID"
 tpl="/nodes/$NODE/qemu/$TEMPLATE_VMID"

@@ -362,6 +362,14 @@ class FakeProxmox:
             self.gate_dirs.add(f"{RESULT_DIR}/{request['run_id']}.exit-{code}")
 
 
+def decoded(form):
+    """A form or a query as Proxmox reads it (pve-http-server, src/PVE/APIServer/AnyEvent.pm, decode_urlencoded): split at "&" and
+    at ";", then each pair at EVERY "=", and what follows a second one is dropped. parse_qsl would keep it, and so hide a value
+    that was sent without being encoded."""
+    pieces = [pair.split("=") for pair in re.split("[&;]", form) if pair]
+    return {urllib.parse.unquote_plus(name): urllib.parse.unquote_plus("".join(rest[:1])) for name, *rest in pieces}
+
+
 def serve(fake, directory, name):
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -370,7 +378,7 @@ def serve(fake, directory, name):
         def answer(self):
             split = urllib.parse.urlsplit(self.path)
             raw = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
-            params = dict(urllib.parse.parse_qsl(split.query or raw, keep_blank_values=True))
+            params = decoded(split.query or raw)
             status, data = fake.handle(self.command, urllib.parse.unquote(split.path)[len("/api2/json"):], params,
                                        self.headers.get("Authorization"))
             if status == 0:
