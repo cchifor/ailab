@@ -113,8 +113,9 @@ variable "control_planes" {
     memory       = number # MiB
     disk_gb      = number
     # The C2 move to the Infra VLAN (docs/runbooks/infra-zone-move.md), one CP at a time. Every field below
-    # left out = today's untagged Home LAN: the module-wide gateway / network_prefix / cluster_vip, the
-    # edge VIP from kubernetes/edge/lan-hosts.json, zone "home", and the plan shows no change.
+    # left out = the untagged Home LAN: the module-wide gateway / network_prefix / cluster_vip, the
+    # edge VIP from kubernetes/edge/lan-hosts.json (the Infra one, 192.168.2.51, since the cutover), zone
+    # "home". Since S4 every CP sets them all.
     # - vlan_id: the 802.1Q tag on the VM's NIC (vms.tf network_device). bpg reads an untagged NIC back as
     #   0, which is what state holds; an unset value is that 0.
     # - gateway / network_prefix: LIVE, like agent-nodes': they render into the node's machine config.
@@ -205,7 +206,7 @@ variable "control_planes" {
   # config resource first: it depends on ALL three VMs, so targeting it pulls every pending resize
   # in), start, then check `talosctl get volumestatus EPHEMERAL` and etcd 3/3.
   default = {
-    cp1 = { host_node = "ai-node1", vm_id = 4001, ip = "192.168.0.41", host_ip = "192.168.0.2", storage_tier = "thunderbolt", cores = 10, memory = 32768, disk_gb = 80 }
+    cp1 = { host_node = "ai-node1", vm_id = 4001, ip = "192.168.2.41", host_ip = "192.168.2.2", storage_tier = "thunderbolt", cores = 10, memory = 32768, disk_gb = 80, vlan_id = 2, gateway = "192.168.2.1", network_prefix = 24, vip = "192.168.2.40", edge_vip = "192.168.2.51", net_zone = "infra" } # C2 S4, 2026-12-30
     cp2 = { host_node = "ai-node2", vm_id = 4002, ip = "192.168.2.42", host_ip = "192.168.2.3", storage_tier = "thunderbolt", cores = 10, memory = 32768, disk_gb = 80, vlan_id = 2, gateway = "192.168.2.1", network_prefix = 24, vip = "192.168.2.40", edge_vip = "192.168.2.51", net_zone = "infra" } # C2 S2, 2026-12-30
     cp3 = { host_node = "ai-node3", vm_id = 4003, ip = "192.168.2.43", host_ip = "192.168.2.4", storage_tier = "ethernet", cores = 10, memory = 32768, disk_gb = 80, vlan_id = 2, gateway = "192.168.2.1", network_prefix = 24, vip = "192.168.2.40", edge_vip = "192.168.2.51", net_zone = "infra" } # C2 S3, 2026-12-30
   }

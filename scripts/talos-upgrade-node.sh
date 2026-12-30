@@ -54,7 +54,7 @@ is_ipv4 "$NODE" || usage
 [[ "$TARGET" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || usage
 t_maj=${BASH_REMATCH[1]}; t_min=${BASH_REMATCH[2]}; t_pat=${BASH_REMATCH[3]}
 [ -z "$DRY" ] || [ "$DRY" = "--dry-run" ] || usage
-CP_IPS="${TALOS_CP_IPS:-192.168.0.41 192.168.2.42 192.168.2.43}"
+CP_IPS="${TALOS_CP_IPS:-192.168.2.41 192.168.2.42 192.168.2.43}"
 for cp in $CP_IPS; do is_ipv4 "$cp" || { echo "TALOS_CP_IPS entry '$cp' is not an IPv4 address"; exit 2; }; done
 cp_csv="$(printf '%s,' $CP_IPS)"; cp_csv="${cp_csv%,}"
 

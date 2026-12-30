@@ -449,7 +449,7 @@ hosts:
     auth: native
     access_gated: true
     lan_dns: false
-    backend: { url: "https://192.168.0.11", tls_insecure_skip_verify: true, tls_server_name: dw4.chifor.me }
+    backend: { url: "https://192.168.3.11", tls_insecure_skip_verify: true, tls_server_name: dw4.chifor.me }
     smoke: { status: 401 }
 
   # ---- the canary: the first direct host, and the outside probe's target ----------------------
