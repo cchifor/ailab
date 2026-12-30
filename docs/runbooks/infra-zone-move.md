@@ -284,3 +284,29 @@ Use the lowest rung that applies. Rung iii is the eyes for all of them.
 - **vi. Quorum lost** (a second CP fails during a 2/2 window): etcd disaster recovery from the latest snapshot
   (`talosctl bootstrap --recover-from=<snapshot>` on one CP, the Talos procedure), with the owner. This is why the
   snapshots exist in two failure domains.
+
+## The API endpoint (S5): pin the issuer AND the audiences first
+
+`cluster.controlPlane.endpoint` feeds two kube-apiserver flags, and production sets both to it today:
+`--service-account-issuer=https://192.168.0.40:6443` and `--api-audiences=https://192.168.0.40:6443`. Moving the
+endpoint to `192.168.2.40` with only the issuer pinned changes the audiences, and every token minted before is then
+refused ("token audiences [old] is invalid for the target audiences [new]", rehearsal 2026-12-30): each pod's
+projected token fails until the kubelet rotates it, up to an hour. So, in this order:
+
+1. On each CP in turn, no reboot, the etcd gate between:
+   ```yaml
+   cluster:
+     apiServer:
+       extraArgs:
+         service-account-issuer: https://192.168.0.40:6443
+         api-audiences: https://192.168.0.40:6443
+   ```
+   Check after each: the two flags in `kube-apiserver-<cp>`'s args are unchanged (`kubectl -n kube-system get pod
+   kube-apiserver-<cp> -o jsonpath='{.spec.containers[0].args}'`, those two flags only).
+2. Then `cluster.controlPlane.endpoint: https://192.168.2.40:6443` on every node (no reboot; the rehearsal applied it
+   on CPs and workers without one).
+3. The C7 gate: a token minted before passes TokenReview; every node's `get kubeprismstatuses` is healthy and
+   `get kubeprismendpoints` lists `192.168.2.40`; OpenBao's Kubernetes login works; a freshly minted kubeconfig works;
+   nodes Ready.
+
+The cluster keeps `https://192.168.0.40:6443` as its token identity. It is a string; nothing has to answer there.
