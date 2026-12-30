@@ -1328,7 +1328,7 @@ class ForgeToken(Base):
                 self.has(view={"clusters": [{"cluster": {**CLUSTER, "server": server}}], "users": [{"user": USER}]})
                 code, err = self.identity()
                 self.assertEqual((2, 2, [], []), (code, self.code, self.sent, self.asked_forge), err)
-                self.assertRegex(err, r"(?m)^connection \S+ look for the forge: \S+ -:\d+ REFUSED: it is none of 192\.168\.0\.40:6443$")
+                self.assertRegex(err, rf"(?m)^connection \S+ look for the forge: \S+ -:\d+ REFUSED: it is none of {re.escape(API)}:6443$")
 
     def test_it_takes_no_word_and_ends_when_nobody_asks(self):
         for words in (("sh",), ("sweep", "all"), ("", "sweep"), ("--sweep",)):
