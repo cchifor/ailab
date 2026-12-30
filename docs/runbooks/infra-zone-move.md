@@ -220,13 +220,18 @@ The details (times, verification commands) are in the C2 plan. The order is fixe
    - `get routes` shows `10.55.0.254` via the host's `192.168.2.N`;
    - a VolumeAttachment attaches;
    - no read-only events;
-   - `kubectl get node <name> -L ailab.io/net-zone` shows `infra`.
+   - `kubectl get node <name> -L ailab.io/net-zone` shows `infra`;
+   - ` -e <new> -n <new> get hostnamestatus` still names `talos-<node>` (it comes from the VM name through nocloud;
+     a changed name registers a second Node object), and no new Node object appeared.
    It stays **cordoned until the Infra edge VIP answers** (`curl --resolve relay.chifor.me:443:192.168.2.51` = 200,
    after the CP of the first bundle has rejoined): its edge hosts point at `192.168.2.51`, and no rule lets Infra
    reach `192.168.0.51`.
 7. **The CP**: the etcd gate, then stage its move patch pair (after the filtered `--dry-run`), then
    `$T -e <other> -n <cp> reset --graceful --system-labels-to-wipe EPHEMERAL --reboot=false`, then poll until stopped.
    **etcd is 2/2 from here.** Then the same `qm set` / `cloudinit update` / `qm start` as step 6.
+   **No source NAT between the zones**: the etcd-ingress rule drops 2379-2380 from any source not in its list, so
+   SNAT on the way Home<->Infra leaves the learner unable to sync (rehearsal 2026-12-30: 5 min stuck, promoted 6 s
+   after the NAT was removed).
 8. **Promotion within 10 minutes** of apid answering on the new address. Within the window, `etcd members`
    must show `https://192.168.2.4N:2380` with LEARNER false. Past 10 minutes, go to rung i at once.
 9. Verify:
