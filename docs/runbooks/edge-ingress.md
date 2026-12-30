@@ -261,8 +261,11 @@ just edge-gateway-apply --only dhcp --plan-hash <hash>
   After every apply, run `just edge-gateway-plan` again and expect `no changes`: a controller that stores
   a CNAME value normalised (a trailing dot, another case) would otherwise show as an update on every run.
 - **Guest records** (`gateway.yaml` `local_dns.guest_records`, from 2026-12-29): plain A records at a
-  guest's own address, not the VIP: `dw1.lan`..`dw6.lan` for the dev-worker VMs and `op1.lan` for the
-  operator VM `dev-operator`. Each record's address is written there once, and nowhere else in the gateway's
+  guest's own address, not the VIP: `dw1.lan`..`dw6.lan` for the dev-worker VMs. `op1.lan`, the operator VM
+  `dev-operator`, left this map for its move to `Infra` (C2): a guest record may not point into `vip_network`,
+  so the gateway keeps that name, like `registry.lan`, as a record this tool does not own, made by hand,
+  until the plan admits a host there (not the VIP, not the gateway) and `--adopt` takes both back. Each
+  record's address is written there once, and nowhere else in the gateway's
   desired state. They are owned like the `lan_dns` records (the same state map, collision abort, `--adopt`,
   `--forget`). The plan refuses a name that `vip_name` or a `lan_dns` host also has, and an address at the
   VIP. A name is one label (at most 63 characters) under `.lan`. Never a bare label: a DHCP client's name
@@ -290,6 +293,9 @@ just edge-gateway-apply --only dhcp --plan-hash <hash>
 - **Retiring a guest record** (its guest is gone, or the name is no longer wanted): delete its line from
   `local_dns.guest_records`; `just edge-gateway-plan --only dns` shows exactly one `delete`, then
   `just edge-gateway-apply --only dns --plan-hash <hash>` and commit `gateway-state.yaml`.
+  - **When the name stays on the gateway as a hand-made record** (`op1.lan` in C2), the same change also drops
+    its key from `gateway-state.yaml` `static_dns`, which is what `--forget` writes. Otherwise the next apply
+    deletes the record ID that the hand-made record re-uses. The plan then shows no operation for the name.
 - **An owned ID with another identity aborts**: a record whose key, a forward whose name, or a
   network whose name no longer matches the state (renamed, or the ID reused). Inspect it in the UI;
   `--forget <recorded name>` drops it, then `--adopt` if it is in fact ours.
