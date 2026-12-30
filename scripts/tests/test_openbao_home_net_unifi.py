@@ -669,8 +669,8 @@ class Client(unittest.TestCase):
         c._context.wrap_socket.assert_called_once_with("raw", server_hostname="openbao.lan.chifor.me")
 
     def test_each_control_plane_ip_is_tried_in_turn(self):
-        # The order is the contract (C2, after S3): the live addresses first, cp1's Infra one last.
-        expected = ["192.168.2.42", "192.168.2.43", "192.168.0.41", "192.168.2.41"]
+        # The order is the contract, the same in every copy (test_openbao_rows_agree.py).
+        expected = ["192.168.2.42", "192.168.2.43", "192.168.2.41"]
         tried = []
 
         def connect(self):

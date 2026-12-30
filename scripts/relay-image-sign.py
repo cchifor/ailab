@@ -101,8 +101,8 @@ TRANSIT_KEYS = {"active": "relay-image-signing", "standby": "relay-image-signing
 # to a pinned IP and verifies TLS for the name (the SAN on openbao-tls). The container gets --add-host.
 OPENBAO_NAME = "openbao.lan.chifor.me"
 OPENBAO_PORT = 30820
-# C2 (docs/runbooks/infra-zone-move.md, "The bundle", step 10): the live addresses first, cp1's Infra one last (live after S4).
-OPENBAO_IPS = ("192.168.2.42", "192.168.2.43", "192.168.0.41", "192.168.2.41")
+# One address per control plane, in the order every copy holds (scripts/tests/test_openbao_rows_agree.py).
+OPENBAO_IPS = ("192.168.2.42", "192.168.2.43", "192.168.2.41")
 OPENBAO = f"https://{OPENBAO_NAME}:{OPENBAO_PORT}"
 OPENBAO_CA = REPO_ROOT / "ansible" / "roles" / "openbao_agent" / "files" / "ailab-root-ca.crt"
 TOKEN_ROLE = "relay-image-signer"
