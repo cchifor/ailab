@@ -99,8 +99,9 @@ chain drop_registry      { limit rate 5/second burst 20 packets log prefix "rela
                            counter drop }
 ```
 
-The renderer takes the address from the group `registry` of `inventory/hosts.yml`: a registry that moves is a
-stale table, and the check fails. `verify` refuses a table in which that rule is not the first after the IPv6 drop, and one with any accept that
+The renderer takes the address from `relay_agent_lan_address` in the group `registry` of `inventory/hosts.yml`, as it does for the
+hosts. A registry that moves gets its new `ansible_host` first, and the table is the same. The key follows with the host release
+that brings the new table. Until then this counter stays at the old address, and the hard-deny set holds both. `verify` refuses a table in which that rule is not the first after the IPv6 drop, and one with any accept that
 covers the address; the pin table refuses the address as a pin (`scripts/edge/agent_pins.py`). A frame a guest
 addresses to its own firewall bridge meets the firewall-bridge guard first and counts there.
 
@@ -112,6 +113,13 @@ the firewall bridge of an **agent** VM in zone 1, so that their bridged pass doe
 translation of the routed one. Proxmox's SDN would write both itself, the second for every guest of the
 host (`-i fwbr+`), so its `snat` is off in `kubernetes/infra/relay-agent-sdn`. A host whose table is gone
 has no translation either: its agents get no answer from the LAN, and nothing else changes.
+
+That address is `relay_agent_lan_address` of the host in `inventory/hosts.yml`, and not `ansible_host`. The hosts compare the
+table by its hash, so an address in it changes only in the pull request whose host release brings the new table to the hosts.
+A host that gets another address before that keeps the old one here: its agents get no answer from outside until the release.
+Nothing is opened by it. So a host whose two addresses differ in the inventory waits for a host release. The bridge `vmbr0` is in
+the table too (`UPLINK` in `scripts/relay_agent_outer_filter.py`): when the new address is on another bridge of the host, that
+release changes both.
 
 ### The agents' share of the connection table
 

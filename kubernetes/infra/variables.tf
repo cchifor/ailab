@@ -112,7 +112,71 @@ variable "control_planes" {
     cores        = number
     memory       = number # MiB
     disk_gb      = number
+    # The C2 move to the Infra VLAN (docs/runbooks/infra-zone-move.md), one CP at a time. Every field below
+    # left out = today's untagged Home LAN: the module-wide gateway / network_prefix / cluster_vip, the
+    # edge VIP from kubernetes/edge/lan-hosts.json, zone "home", and the plan shows no change.
+    # - vlan_id: the 802.1Q tag on the VM's NIC (vms.tf network_device). bpg reads an untagged NIC back as
+    #   0, which is what state holds; an unset value is that 0.
+    # - gateway / network_prefix: LIVE, like agent-nodes': they render into the node's machine config.
+    #   host_ip must stay on-link from the node's subnet, or the storage /32 route breaks.
+    # - vip: this CP's Talos VIP. A moved CP campaigns for the VIP of ITS subnet (192.168.2.40) while
+    #   the Home CPs keep 192.168.0.40: the election is keyed by the address (Talos vip.go), so both are
+    #   held at once. It does NOT change cluster_endpoint (= the SA issuer), which stays var.cluster_vip.
+    # - edge_vip: the edge VIP this node's pods reach the cluster_access hosts at (extraHostEntries).
+    # - net_zone: the node label ailab.io/net-zone. The MetalLB L2 advertisements select by it, so a CP
+    #   only ever answers ARP for the edge VIP of the subnet it is on.
+    vlan_id        = optional(number)
+    gateway        = optional(string)
+    network_prefix = optional(number)
+    vip            = optional(string)
+    edge_vip       = optional(string)
+    net_zone       = optional(string, "home")
   }))
+  validation {
+    condition     = alltrue([for v in values(var.control_planes) : coalesce(v.vlan_id, 1) >= 1 && coalesce(v.vlan_id, 1) <= 4094])
+    error_message = "control_planes[*].vlan_id must be 1-4094, or omitted for the untagged Home LAN."
+  }
+  validation {
+    # The module-wide gateway and prefix are the untagged Home LAN's: a tagged CP spells out its own.
+    condition     = alltrue([for v in values(var.control_planes) : v.vlan_id == null || (v.gateway != null && v.network_prefix != null && v.vip != null)])
+    error_message = "control_planes[*] with a vlan_id must also set gateway, network_prefix and vip."
+  }
+  validation {
+    condition     = alltrue([for v in values(var.control_planes) : contains(["home", "infra"], v.net_zone)])
+    error_message = "control_planes[*].net_zone must be \"home\" or \"infra\"."
+  }
+  validation {
+    # The zone follows the placement: untagged = Home, VLAN 2 = Infra (docs/network-plan.md). A CP lives on
+    # nothing else, so a moved CP cannot keep the Home label (which would keep it in the Home MetalLB
+    # advertisement), and a Home CP cannot carry the Infra one.
+    condition     = alltrue([for v in values(var.control_planes) : v.vlan_id == null ? v.net_zone == "home" : (v.vlan_id == 2 && v.net_zone == "infra")])
+    error_message = "control_planes[*]: untagged means net_zone \"home\"; vlan_id 2 (Infra) means net_zone \"infra\". No other vlan_id."
+  }
+  validation {
+    # Dotted quad, each octet 0-255 (the regex alone let 999.1.1.1 through; cidrhost refuses it).
+    condition = alltrue([for v in values(var.control_planes) : alltrue([
+      for a in compact([v.ip, v.host_ip, v.gateway, v.vip, v.edge_vip]) :
+      can(regex("^([0-9]{1,3}[.]){3}[0-9]{1,3}$", a)) && can(cidrhost("${a}/32", 0))
+    ])])
+    error_message = "control_planes[*].ip, host_ip, gateway, vip and edge_vip must be IPv4 addresses."
+  }
+  validation {
+    # A moved CP names its own subnet's addresses: the Infra edge VIP (its pods cannot reach the Home one:
+    # no rule lets Infra reach 192.168.0.51), and the gateway, its VIP and the host's next-hop on-link.
+    # The checks run only where the address fields are valid (the rule above reports the rest).
+    condition = alltrue([for v in values(var.control_planes) : v.vlan_id == null || (
+      v.edge_vip != null && v.network_prefix != null && v.gateway != null && v.vip != null &&
+      alltrue([for a in [v.ip, v.host_ip, v.gateway, v.vip, coalesce(v.edge_vip, v.ip)] : can(cidrhost("${a}/32", 0))]) &&
+      alltrue([for a in [v.host_ip, v.gateway, v.vip, coalesce(v.edge_vip, v.ip)] :
+        try(cidrhost("${a}/${v.network_prefix}", 0) == cidrhost("${v.ip}/${v.network_prefix}", 0), false)
+      ])
+    )])
+    error_message = "control_planes[*] with a vlan_id must set edge_vip (the edge VIP of its subnet, 192.168.2.51 on Infra), and its host_ip, gateway, vip and edge_vip must be inside its own subnet (ip/network_prefix)."
+  }
+  validation {
+    condition     = alltrue([for v in values(var.control_planes) : v.network_prefix == null || (coalesce(v.network_prefix, 24) >= 16 && coalesce(v.network_prefix, 24) <= 30)])
+    error_message = "control_planes[*].network_prefix must be 16-30."
+  }
   # Per-node memory (MiB). cp2 32->24 / cp3 32->28 GiB (2026-07-02), then cp1 32->24 GiB (2026-07-03),
   # all downsized to free host RAM for the co-located dev-worker VMs (which OOM-thrashed at their 2 GiB
   # balloon floor under host oversubscription; node1 needed the same once its dev-worker floor was
@@ -142,8 +206,44 @@ variable "control_planes" {
   # in), start, then check `talosctl get volumestatus EPHEMERAL` and etcd 3/3.
   default = {
     cp1 = { host_node = "ai-node1", vm_id = 4001, ip = "192.168.0.41", host_ip = "192.168.0.2", storage_tier = "thunderbolt", cores = 10, memory = 32768, disk_gb = 80 }
-    cp2 = { host_node = "ai-node2", vm_id = 4002, ip = "192.168.0.42", host_ip = "192.168.0.3", storage_tier = "thunderbolt", cores = 10, memory = 32768, disk_gb = 80 }
-    cp3 = { host_node = "ai-node3", vm_id = 4003, ip = "192.168.0.43", host_ip = "192.168.0.4", storage_tier = "ethernet", cores = 10, memory = 32768, disk_gb = 80 }
+    cp2 = { host_node = "ai-node2", vm_id = 4002, ip = "192.168.2.42", host_ip = "192.168.2.3", storage_tier = "thunderbolt", cores = 10, memory = 32768, disk_gb = 80, vlan_id = 2, gateway = "192.168.2.1", network_prefix = 24, vip = "192.168.2.40", edge_vip = "192.168.2.51", net_zone = "infra" } # C2 S2, 2026-12-30
+    cp3 = { host_node = "ai-node3", vm_id = 4003, ip = "192.168.2.43", host_ip = "192.168.2.4", storage_tier = "ethernet", cores = 10, memory = 32768, disk_gb = 80, vlan_id = 2, gateway = "192.168.2.1", network_prefix = 24, vip = "192.168.2.40", edge_vip = "192.168.2.51", net_zone = "infra" } # C2 S3, 2026-12-30
+  }
+}
+
+# C2 (docs/runbooks/infra-zone-move.md): BOTH address sets of the CPs, Home and Infra, ADDED to the etcd ingress
+# allow-list beside control_planes[*].ip (talos.tf local.etcd_peer_ips) before the first move. The moved CP and
+# the two still on Home then accept each other's etcd peer and client traffic in the mixed state, a CP can
+# rejoin on either address (the recovery ladder's rung iv), and moving one CP (its ip in control_planes)
+# renders the same list on the other two. Drop the three Home addresses in the cleanup change, after the last
+# CP has moved.
+variable "etcd_peer_extra_ips" {
+  type = list(string)
+  default = [
+    "192.168.0.41", "192.168.0.42", "192.168.0.43",
+    "192.168.2.41", "192.168.2.42", "192.168.2.43",
+  ]
+  validation {
+    condition     = alltrue([for a in var.etcd_peer_extra_ips : can(regex("^([0-9]{1,3}[.]){3}[0-9]{1,3}$", a)) && can(cidrhost("${a}/32", 0))])
+    error_message = "etcd_peer_extra_ips must be IPv4 addresses."
+  }
+}
+
+# C2: the IP SANs of the API server and Talos API certificates (cluster.apiServer.certSANs and
+# machine.certSANs). Talos adds each node's own addresses and the endpoint host by itself; this list adds
+# both API VIPs and every CP address of both subnets, so a client reaches any CP and either VIP with a
+# valid certificate in the mixed state. Applying a change reissues the API server certificate and restarts
+# kube-apiserver on that CP (a static pod, no reboot): roll it one CP at a time with etcd 3/3 between.
+variable "api_cert_sans" {
+  type = list(string)
+  default = [
+    "192.168.0.40", "192.168.2.40",
+    "192.168.0.41", "192.168.0.42", "192.168.0.43",
+    "192.168.2.41", "192.168.2.42", "192.168.2.43",
+  ]
+  validation {
+    condition     = alltrue([for a in var.api_cert_sans : can(regex("^([0-9]{1,3}[.]){3}[0-9]{1,3}$", a)) && can(cidrhost("${a}/32", 0))])
+    error_message = "api_cert_sans must be IPv4 addresses."
   }
 }
 

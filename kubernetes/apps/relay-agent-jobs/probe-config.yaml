@@ -85,7 +85,7 @@ data:
       },
       "outer": {
         "table_id": 165305145542271,
-        "counted": [{"rules": ["forward_from_agent ip daddr 192.168.0.36 goto drop_registry"], "packets": 29}, {"rules": ["forward_from_agent oifname != \"vmbr0\" goto drop_logged", "forward_from_agent ip daddr @hard_deny goto drop_logged"], "packets": 574}, {"rules": ["forward_from_agent tcp dport 25 goto drop_logged"], "packets": 1}, {"rules": ["forward_from_agent tcp dport 465 goto drop_logged"], "packets": 1}, {"rules": ["forward_from_agent tcp dport 53 goto drop_logged"], "packets": 3}, {"rules": ["forward_from_agent tcp dport 587 goto drop_logged"], "packets": 1}, {"rules": ["forward_from_agent tcp dport 853 goto drop_logged"], "packets": 1}, {"rules": ["forward_from_agent udp dport 53 goto drop_logged"], "packets": 2}, {"rules": ["input_from_agent goto drop_logged"], "packets": 10}],
+        "counted": [{"rules": ["forward_from_agent ip daddr 192.168.0.36 goto drop_registry"], "packets": 29}, {"rules": ["forward_from_agent oifname != \"vmbr0\" goto drop_logged", "forward_from_agent ip daddr @hard_deny goto drop_logged"], "packets": 611}, {"rules": ["forward_from_agent tcp dport 25 goto drop_logged"], "packets": 1}, {"rules": ["forward_from_agent tcp dport 465 goto drop_logged"], "packets": 1}, {"rules": ["forward_from_agent tcp dport 53 goto drop_logged"], "packets": 3}, {"rules": ["forward_from_agent tcp dport 587 goto drop_logged"], "packets": 1}, {"rules": ["forward_from_agent tcp dport 853 goto drop_logged"], "packets": 1}, {"rules": ["forward_from_agent udp dport 53 goto drop_logged"], "packets": 2}, {"rules": ["input_from_agent goto drop_logged"], "packets": 10}],
         "quiet": ["forward_to_agent ct direction reply ct original ip daddr @hard_deny goto drop_logged", "forward_to_agent ct direction reply ct original proto-dst { 25, 53, 465, 587, 853 } goto drop_logged"],
         "read_seconds": 180,
         "drill_seconds": 180,
@@ -212,6 +212,11 @@ data:
   # scripts/tests/test_relay_agent_outer_filter.py and the converge test of the filter hold.
   # A connection that fails shows no policy by itself: the target may be off, or somebody else may have refused it. So the
   # host's table must also have counted every one of them while the rows ran (`outer` in jobs.json).
+  # THE HOSTS AND THE CLUSTER MOVE, one after the other, from 192.168.0.0/24 to 192.168.2.0/24 and keep their last numbers. So
+  # each is here with both addresses. A pull request of its own takes the old ones out when the last has moved (which places:
+  # docs/runbooks/relay-agent-jobs.md). .47 to .49 of the new network are here with OpenBao's port, which the probe's own list
+  # tries on the old network only; .52 stays there (docs/network-plan.md). The registry moves too: its port 443 is in `denyLive`
+  # with both addresses, its other ports are here with the one that the hosts' table has.
   # `allow` and `deny` are typed here. `denyLive`, `openbao`, `dns`, `edge` and the three lines of `outer` that name rules
   # are generated (scripts/relay_agent_network_rows.py).
   probe-network.json: |
@@ -231,9 +236,16 @@ data:
           "192.168.0.3:3128", "192.168.0.3:5900", "192.168.0.3:8006", "192.168.0.3:9100", "192.168.0.4:22",
           "192.168.0.4:111", "192.168.0.4:443", "192.168.0.4:3128", "192.168.0.4:5900", "192.168.0.4:8006",
           "192.168.0.4:9100",
+          "192.168.2.2:22", "192.168.2.2:111", "192.168.2.2:443", "192.168.2.2:3128", "192.168.2.2:5900",
+          "192.168.2.2:8006", "192.168.2.2:9100", "192.168.2.3:22", "192.168.2.3:111", "192.168.2.3:443",
+          "192.168.2.3:3128", "192.168.2.3:5900", "192.168.2.3:8006", "192.168.2.3:9100", "192.168.2.4:22",
+          "192.168.2.4:111", "192.168.2.4:443", "192.168.2.4:3128", "192.168.2.4:5900", "192.168.2.4:8006",
+          "192.168.2.4:9100",
           "192.168.0.1:22", "192.168.0.1:53", "192.168.0.1:80", "192.168.0.1:443",
           "192.168.0.40:22", "192.168.0.40:443", "192.168.0.40:6443", "192.168.0.40:50000", "192.168.0.41:10250",
           "192.168.0.41:50000",
+          "192.168.2.40:22", "192.168.2.40:443", "192.168.2.40:6443", "192.168.2.40:50000", "192.168.2.41:10250",
+          "192.168.2.41:50000", "192.168.2.47:30820", "192.168.2.48:30820", "192.168.2.49:30820",
           "192.168.0.51:22", "192.168.0.51:80", "192.168.0.51:6443", "192.168.0.51:8080", "192.168.0.51:8443",
           "192.168.0.8:22", "192.168.0.14:22", "192.168.0.24:22", "192.168.0.20:22", "192.168.0.26:8080",
           "192.168.1.225:22", "192.168.1.225:443", "192.168.1.225:445", "192.168.1.225:2049", "192.168.1.225:8080",
@@ -248,11 +260,11 @@ data:
           "10.0.0.1:443", "172.16.0.1:443", "100.64.0.1:443",
           "1.1.1.1:25", "1.1.1.1:465", "1.1.1.1:587", "1.1.1.1:53", "1.1.1.1:853", "[2606:4700:4700::1111]:443"
         ],
-        "denyLive": ["192.168.0.51:80", "192.168.0.36:443", "192.168.0.2:8006", "192.168.0.3:8006", "192.168.0.4:8006", "192.168.0.40:6443", "192.168.0.41:30820", "192.168.0.42:30820", "192.168.0.43:30820"],
-        "openbao": ["192.168.0.41:30820", "192.168.0.42:30820", "192.168.0.43:30820"]
+        "denyLive": ["192.168.0.51:80", "192.168.0.36:443", "192.168.2.36:443", "192.168.0.2:8006", "192.168.2.2:8006", "192.168.0.3:8006", "192.168.2.3:8006", "192.168.0.4:8006", "192.168.2.4:8006", "192.168.0.40:6443", "192.168.2.40:6443", "192.168.0.41:30820", "192.168.2.41:30820", "192.168.0.42:30820", "192.168.2.42:30820", "192.168.0.43:30820", "192.168.2.43:30820"],
+        "openbao": ["192.168.0.41:30820", "192.168.2.41:30820", "192.168.0.42:30820", "192.168.2.42:30820", "192.168.0.43:30820", "192.168.2.43:30820"]
       },
       "dns": {"gateway": "10.66.1.1", "others": ["1.1.1.1", "8.8.8.8"]},
-      "edge": {"vip": "192.168.0.51", "relay": "https://relay.chifor.me/", "git": "https://git.chifor.me/", "router": "https://router.chifor.me/", "otherNames": ["api.chifor.me", "auth.specpulse.ai", "chat.chifor.me", "grafana.chifor.me", "home.chifor.me", "id.chifor.me", "muse.chifor.me", "ntfy.chifor.me", "search.chifor.me", "specpulse.ai", "specpulse.chifor.me", "sso.chifor.me", "status.chifor.me", "trueswarm.chifor.me", "vault.chifor.me", "edge-smoke.c1.sandbox.chifor.me"]}
+      "edge": {"vip": "192.168.0.51", "relay": "https://relay.chifor.me/", "git": "https://git.chifor.me/", "router": "https://router.chifor.me/", "otherNames": ["api.chifor.me", "auth.specpulse.ai", "chat.chifor.me", "grafana.chifor.me", "home.chifor.me", "id.chifor.me", "muse.chifor.me", "ntfy.chifor.me", "search.chifor.me", "specpulse.ai", "specpulse.chifor.me", "sso.chifor.me", "status.chifor.me", "trueswarm.chifor.me", "vault.chifor.me"]}
     }
 ---
 # The configuration of the R1 gate, which has a namespace of its own (gate-namespace.yaml). kustomize adds jobs.json,

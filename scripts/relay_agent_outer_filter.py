@@ -19,8 +19,8 @@ keeps the host from taking ARP from an agent VM's tap device (TAP_RULE below). F
   * kubernetes/infra/relay-agent-identity/agent-pins.yaml, through scripts/edge/agent_pins.py (S20a): the edge pin (the VIP, tcp/443);
   * kubernetes/infra/relay-agent-identity/identity.yaml, through scripts/relay_agent_identity.py: the VMID bands
     and the template. They name the firewall bridges that are an agent's, and so every other guest's is left out;
-  * inventory/hosts.yml: each host's LAN address, which its agents' traffic leaves with (SNAT), and the address of
-    the LAN registry, which no agent may reach (REGISTRY_CHAIN below);
+  * inventory/hosts.yml: each host's LAN address, which its agents' traffic leaves with (SNAT), in a key of its own
+    (LAN_ADDRESS below), and in the same key the address of the LAN registry, which no agent may reach (REGISTRY_CHAIN below);
   * scripts/relay_agent_firewall.py: the ports that no agent may ask of the internet (BLOCKED_PORTS below).
 
 and writes, under ansible/roles/relay_agent_outer_filter/files/generated/:
@@ -93,6 +93,11 @@ FAMILY = "inet"
 TABLE = "relay_agent_outer"
 # The LAN bridge of every host: the only interface agent traffic may leave through (plan A5 "Outer layer").
 UPLINK = "vmbr0"
+# The inventory's key for the address that this table has of a machine: of each host, with which its agents leave it, and of the
+# LAN registry, which they may not reach. Not `ansible_host`: the hosts compare the table by its hash, so an address in it changes
+# only with the host release that brings the new table. A machine of the two groups without the key is an error.
+LAN_ADDRESS = "relay_agent_lan_address"
+NO_LAN_ADDRESS = f"inventory/hosts.yml names no IPv4 address of this host for its agents to leave with ({LAN_ADDRESS})"
 # After the filter chains of iptables and of pve-firewall (priority 0). A drop is final in whichever base chain
 # it happens, so the order changes no outcome; it only means this table counts what the inner layer let through.
 PRIORITY = 10
@@ -331,7 +336,7 @@ def build_model(subnets: dict, pins: dict, vmids, addresses: dict, registry) -> 
         try:
             address = str(ipaddress.IPv4Address(addresses.get(node)))
         except ValueError:
-            errors.append(f"{where}: inventory/hosts.yml names no IPv4 address of this host for its agents to leave with")
+            errors.append(f"{where}: {NO_LAN_ADDRESS}")
             continue
         vnets.append(Vnet(node, row["vnet"], str(net), str(gateway), address, str(first)))
     if len({v.name for v in vnets}) != len(vnets):
@@ -344,7 +349,7 @@ def build_model(subnets: dict, pins: dict, vmids, addresses: dict, registry) -> 
     except ValueError:
         registry = []
     if not registry:
-        errors.append("inventory/hosts.yml names no IPv4 address of the LAN registry (group `registry`)")
+        errors.append(f"inventory/hosts.yml names no IPv4 address of the LAN registry (group `registry`, {LAN_ADDRESS})")
     for address in registry:
         if any(ipaddress.IPv4Address(address) in ipaddress.IPv4Network(vnet.cidr) for vnet in vnets):
             errors.append(f"the registry {address} is inside an agent VNet")
@@ -581,6 +586,11 @@ def host_rules(inventory=None) -> dict:
     script = (STORAGE_ROUTER / "templates/storage-router.sh.j2").read_text(encoding="utf-8")
     out = {}
     for node, row in sorted(group["hosts"].items()):
+        row = row or {}
+        try:
+            address = str(ipaddress.IPv4Address(row.get(LAN_ADDRESS)))
+        except ValueError:
+            raise OuterFilterError([f"hosts.{node}: {NO_LAN_ADDRESS}"]) from None
         host_vars = ROOT / f"ansible/host_vars/{node}.yml"
         # Ansible's own order, lowest first: role default, inventory all, inventory group, inventory host, host_vars.
         values = {**defaults, **(inventory["all"].get("vars") or {}), **(group.get("vars") or {}), **row,
@@ -595,7 +605,7 @@ def host_rules(inventory=None) -> dict:
                     rules.append(f"iptables -t {found[1] or 'filter'} -A {rule}")
             if not rules or any("$" in rule or "{" in rule for rule in rules):
                 raise OuterFilterError([f"the rules of {STORAGE_ROUTER.name} cannot be read from its script: {rules}"])
-        out[node] = {"address": row["ansible_host"], "rules": rules, "forwarding": bool(rules)}
+        out[node] = {"address": address, "rules": rules, "forwarding": bool(rules)}
     return out
 
 
@@ -985,7 +995,7 @@ def load_model() -> Model:
     except relay_agent_identity.IdentityError as err:
         raise OuterFilterError(err.errors) from err
     groups = agent_pins.load_yaml(agent_pins.INVENTORY)["all"]["children"]
-    addresses, registry = ({name: (row or {}).get("ansible_host") for name, row in groups[group]["hosts"].items()}
+    addresses, registry = ({name: (row or {}).get(LAN_ADDRESS) for name, row in groups[group]["hosts"].items()}
                            for group in ("pve_nodes", "registry"))
     return build_model(relay_agent_sdn.subnets(spec), pins, agent_vmids(identity), addresses, registry.values())
 

@@ -237,6 +237,16 @@ just edge-gateway-apply --only dhcp --plan-hash <hash>
   does not know yet, take the network over first: `just edge-gateway-plan --adopt Home`, then apply
   that plan (bookkeeping only; the range changes only if it differs). Until then a range difference
   aborts.
+- **The VIP's network**: the plan takes a VIP in Home (`lan.subnet`) or in the one other network that
+  `gateway.yaml` names, `vip_network` (Infra, `192.168.2.1/24`, the gateway's address/prefix). It refuses any
+  other, the gateway's own address, and Home's DHCP range. Infra's DHCP range is the home network's
+  (`cchifor/home`), and the plan reads it from the controller:
+  - `ERROR  vip ... lies inside the DHCP range ...`: the plan stops. Change the range on the home network's side,
+    then plan again. There is no flag to pass it.
+  - `WARN   the DHCP range of 192.168.2.0/24 was NOT checked ...`: the controller has no such network, has it with
+    another gateway address or prefix, or its DHCP settings cannot be read. The apply would go on: look at the
+    network on the controller first.
+  - no such line: the range is clear of the VIP, or DHCP is off there.
 - **Local records**: each `lan_dns` host is a CNAME to `edge-vip.lan`, whose one A record is the VIP
   (`gateway.yaml` `local_dns.vip_name`). Check a host with `nslookup -type=A <host> 192.168.0.1` (the
   alias, then 192.168.0.51) and `-type=AAAA` (a name, no addresses). An A record per host would let the
@@ -476,9 +486,12 @@ After the merge:
    activated `sandbox-c1` (see "Certificates"). `EdgeCertProbeFailing` for `edge-smoke.c1.sandbox.chifor.me` clears.
 2. `just edge-smoke --host sandbox-c1-apps` from an admin-tier LAN device: 502 until the cell runs the router, then
    404 (a label it does not route). Narrow `smoke` to 404 once the cell serves.
-3. `just edge-gateway-plan --only dns` shows one create, `*.c1.sandbox.chifor.me` CNAME `edge-vip.lan`; then
-   `just edge-gateway-apply --only dns --plan-hash <hash>`, commit `gateway-state.yaml`, and check
-   `dig +short app1.c1.sandbox.chifor.me @192.168.0.1`. No `tofu apply`: the host has no record.
+3. No LAN record yet: the UniFi controller refuses a wildcard static-DNS CNAME (HTTP 400 on
+   `*.c1.sandbox.chifor.me` -> `edge-vip.lan`, 2026-12-30), so the host has `lan_dns: false` and the gateway plans
+   nothing for it. Once the form the controller accepts is known: set `lan_dns: true`, render, then
+   `just edge-gateway-plan --only dns` shows one create; `just edge-gateway-apply --only dns --plan-hash <hash>`,
+   commit `gateway-state.yaml`, and check `dig +short app1.c1.sandbox.chifor.me @192.168.0.1`. No `tofu apply`: the
+   host has no Cloudflare record.
 
 Accepted risk (standard §10; the owner, Workbricks decision 0073): the Apps share `chifor.me`'s registrable domain with
 the admin services, so script on an App page could read non-HttpOnly `chifor.me` cookies and set `Domain=chifor.me`

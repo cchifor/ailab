@@ -50,3 +50,11 @@ relay_agent_host_pull_health_control_plane_vmid: 4001
 # The mount points whose answer proves this host's storage links: the QNAP share, which holds the disk of the
 # control-plane VM above (docs/decisions/0043-talos-control-plane-disks-on-qnap-nfs.md records the mount).
 relay_agent_host_pull_health_storage_paths: [/mnt/pve/qnap-nfs]
+
+# The storage-fabric SNAT (role storage_router, tag router). It has run on this host since 2026-06-15, installed
+# outside this repository: the live storage-router.sh and its 30 s timer SNAT 192.168.0.0/24 -> 10.55.0.254 out of
+# thunderbolt0 to this host's storage_ip (inventory/hosts.yml), which is what the role renders. Managed from here
+# since C2 (docs/runbooks/infra-zone-move.md), which adds the Infra VLAN 192.168.2.0/24 (vm_subnet_infra). Converge
+# with `ansible-playbook site.yml --tags router --limit <host> --check --diff` first: the diff must be the added
+# subnet only.
+storage_router_enabled: true

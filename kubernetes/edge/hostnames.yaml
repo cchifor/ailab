@@ -73,7 +73,10 @@ direct_target: chifor.me
 edge_default: tunnel
 # Emergency switch: true sends every public host back to the tunnel, whatever its own pin.
 force_tunnel: false
-vip: 192.168.0.51
+# C2's edge cutover: the VIP on the Infra VLAN (MetalLB pool edge-infra, Service edge-proxy-infra). The Home one,
+# 192.168.0.51 (edge-proxy), is announced only by the control planes still in Home: it answers until S4 (the last
+# control plane leaves Home), then goes dark; its Service goes in the cleanup.
+vip: 192.168.2.51
 tunnel_id: f93d9a6a-5172-43d3-8bef-13460ea7607b
 # Source trust is the TCP peer, never a forwarded header, in tiers (standard 5.3):
 #   LAN   = trusted_sources.allow - trusted_sources.exclude: tunnel-mode hosts on the direct
@@ -159,9 +162,18 @@ cluster_sources:
 # never one agent, so nothing may ban, rate-limit or authorize by it. (Relay and the router still limit by it: an open
 # item for the first agent VM, docs/runbooks/relay-agent-vm-edge-tier.md.)
 agent_sources:
-  - 192.168.0.2/32  # ai-node1 (the SNAT address of its agent VNet)
+  # The Home addresses: each host's own traffic until it moves to Infra (C2), and the SNAT address of its agent VNet
+  # until relay's host release after the last move re-points it.
+  - 192.168.0.2/32  # ai-node1
   - 192.168.0.3/32  # ai-node2
   - 192.168.0.4/32  # ai-node3
+  # C2 (docs/runbooks/infra-zone-move.md): the same hosts' Infra addresses (VLAN 2, same host numbers), beside the Home
+  # ones while the hosts move one bundle at a time. Each host's own traffic arrives from its 192.168.2.N once it has
+  # moved; the SNAT address of its agent VNet after relay's host release. Each is in trusted_sources.exclude. The three
+  # Home addresses go in the cleanup after that release.
+  - 192.168.2.2/32  # ai-node1
+  - 192.168.2.3/32  # ai-node2
+  - 192.168.2.4/32  # ai-node3
 # The tunnel listener trusts CF-Connecting-IP only from these peers; its NetworkPolicy admits only
 # the cloudflared pods.
 tunnel_trusted_proxies:
@@ -411,7 +423,7 @@ hosts:
     auth: native
     access_gated: true
     lan_dns: false
-    backend: { url: "https://192.168.0.8", tls_insecure_skip_verify: true, tls_server_name: dw1.chifor.me }
+    backend: { url: "https://192.168.3.8", tls_insecure_skip_verify: true, tls_server_name: dw1.chifor.me }
     smoke: { status: 401 }
   dw2:
     exposure: public
@@ -419,7 +431,7 @@ hosts:
     auth: native
     access_gated: true
     lan_dns: false
-    backend: { url: "https://192.168.0.9", tls_insecure_skip_verify: true, tls_server_name: dw2.chifor.me }
+    backend: { url: "https://192.168.3.9", tls_insecure_skip_verify: true, tls_server_name: dw2.chifor.me }
     smoke: { status: 401 }
   dw3:
     exposure: public
@@ -427,7 +439,7 @@ hosts:
     auth: native
     access_gated: true
     lan_dns: false
-    backend: { url: "https://192.168.0.10", tls_insecure_skip_verify: true, tls_server_name: dw3.chifor.me }
+    backend: { url: "https://192.168.3.10", tls_insecure_skip_verify: true, tls_server_name: dw3.chifor.me }
     smoke: { status: 401 }
   dw4:
     exposure: public
@@ -547,7 +559,9 @@ hosts:
     publish: false
     auth: native
     access_gated: false
-    lan_dns: true # the gateway's wildcard CNAME *.c1.sandbox.chifor.me -> edge-vip.lan
+    # The UniFi controller refuses a wildcard static-DNS CNAME (HTTP 400 on *.c1.sandbox.chifor.me -> edge-vip.lan,
+    # 2026-12-30), so the record was never created. Turn this back on once the form the controller accepts is known.
+    lan_dns: false
     backend: { url: "http://sandbox-router.workbricks-c1.svc.cluster.local:8080", strip_cookies: true }
     # edge-smoke.c1.sandbox.chifor.me: 404 is the router's answer to a label it does not route, 502 the edge's own
     # while the router does not exist yet (the cell is not deployed). Narrow it to 404 once the cell serves.

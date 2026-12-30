@@ -109,8 +109,8 @@ alone. `tofu init` is the one command without it: it asks the registry, which ha
 - It runs on **Linux** with `bash`, `tofu`, and `python3` with PyYAML. On a Windows machine that is its
   WSL distribution: a Windows program may ask the Windows certificate store and read neither variable.
 - The endpoint is `https://<ansible_host of the node in inventory/hosts.yml>:8006/`, written exactly like
-  this. `variables.tf` refuses every other value, `http` too, before anything is sent. The certificate has to
-  name that address.
+  this. `variables.tf` refuses every other value, `http` too, before anything is sent. While the hosts move from
+  `192.168.0.0/24` to `192.168.2.0/24` it knows both addresses of each. The certificate has to name the one that is used.
 - An `x509` error stops the command before the token is sent. The error says which check failed: the date
   (look at the clock of this machine too), the address, or the signer. An unknown signer means that the
   hosts' CA is not the one reported, or that something else answers. Find out which; if the hosts' CA was
