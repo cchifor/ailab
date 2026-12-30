@@ -137,7 +137,7 @@ spec:
           'relay-agent-sdn-controller': ['tofu-controller'],
           'relay-agent-vm-controller': ['tofu-controller'],
           'relay-agent-release': ['relay-agent-host-signer', 'relay-agent-pairing-collector', 'relay-agent-report'],
-          'relay-agent-gate': ['relay-agent-vm-gate-r1-unset'],
+          'relay-agent-gate': ['relay-agent-vm-gate-r1-r1-1'],
           'relay-agent-bootstrap': []
         }
     # The images of each service account, by digest.
@@ -191,7 +191,7 @@ spec:
             'relay-agent-gate-r1': [
               'docker.io/alpine/k8s:1.34.13@sha256:4011c68d73de6803987509ad1ab9520124a27e31484e3f0e45f95a74ecac7a45',
               'mirror.gcr.io/library/python:3.14-slim@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170',
-              'registry.invalid/relay-vm-provider-cli:unset'
+              'registry.chifor.me/relay/vm-provider-cli@sha256:966717b550d9067dca427196d3281444cf9ab1cbdf98e2466cb3e990383af6f3'
             ]
           },
           'relay-agent-bootstrap': {
