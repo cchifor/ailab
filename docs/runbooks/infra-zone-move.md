@@ -443,8 +443,12 @@ projected token fails until the kubelet rotates it, up to an hour. So, in this o
 
 The cluster keeps `https://192.168.0.40:6443` as its token identity. It is a string; nothing has to answer there.
 
-In tofu (`kubernetes/infra`), S5's values PR sets `cluster_vip = "192.168.2.40"` and adds the two pins as an
-`apiServer.extraArgs` patch, so the next CP plan matches what is live. That plan also replaces
+In tofu, S5's values PR sets `cluster_vip = "192.168.2.40"` in BOTH modules, `kubernetes/infra/variables.tf` and
+`kubernetes/infra/agent-nodes/variables.tf` (the workers' cluster endpoint, `agent-nodes/talos.tf`, is built from
+the second; with only the first, the next agent-nodes plan puts `192.168.0.40` back on every worker), and adds the
+two pins as an `apiServer.extraArgs` patch, so the next CP plan matches what is live. The same PR carries the relay
+host-run places that name the endpoint (`scripts/relay-agent-host-run/`): `test_relay_agent_host_run` is red with
+either half alone. That plan also replaces
 `talos_cluster_kubeconfig.this`: `terraform_data.cluster_endpoint` changes with the endpoint and
 `replace_triggered_by` re-fetches the kubeconfig. The provider fetches again only on create or near the client
 certificate's expiry, never on an endpoint change, so without this `_out/kubeconfig` would keep naming

@@ -53,7 +53,10 @@ variable "cluster_name" {
 variable "cluster_vip" {
   description = "Shared control-plane VIP (k8s API endpoint)"
   type        = string
-  default     = "192.168.0.40"
+  # The Infra VLAN's API VIP since C2 S5 (2026-12-30). The service-account issuer and the API audiences stay the
+  # former string https://192.168.0.40:6443 (machine-config/controlplane.yaml.tftpl, apiServer.extraArgs). Keep it
+  # equal to agent-nodes/variables.tf's cluster_vip: the workers' cluster endpoint is built from that one.
+  default     = "192.168.2.40"
 }
 variable "gateway" {
   type    = string
@@ -122,7 +125,8 @@ variable "control_planes" {
     #   host_ip must stay on-link from the node's subnet, or the storage /32 route breaks.
     # - vip: this CP's Talos VIP. A moved CP campaigns for the VIP of ITS subnet (192.168.2.40) while
     #   the Home CPs keep 192.168.0.40: the election is keyed by the address (Talos vip.go), so both are
-    #   held at once. It does NOT change cluster_endpoint (= the SA issuer), which stays var.cluster_vip.
+    #   held at once. It does NOT change cluster_endpoint, which stays var.cluster_vip (the SA issuer and
+    #   audiences are pinned apart from it since S5: controlplane.yaml.tftpl).
     # - edge_vip: the edge VIP this node's pods reach the cluster_access hosts at (extraHostEntries).
     # - net_zone: the node label ailab.io/net-zone. The MetalLB L2 advertisements select by it, so a CP
     #   only ever answers ARP for the edge VIP of the subnet it is on.
