@@ -11,8 +11,8 @@ This is stage S20d of the VM-per-agent provider plan (relay repository,
 ## Why
 
 A Relay agent VM sits on a Proxmox SDN VNet with no LAN address. Its host SNATs its traffic, so the
-edge proxy sees an agent on `ai-node1` as `192.168.0.2`, on `ai-node2` as `.3` and on `ai-node3` as
-`.4`. Before this change those three addresses were in the LAN tier, so an agent VM would have been served
+edge proxy sees an agent on `ai-node1` as `192.168.2.2`, on `ai-node2` as `.3` and on `ai-node3` as
+`.4` (`192.168.0.2` to `.4` before the hosts moved). Before this change those three addresses were in the LAN tier, so an agent VM would have been served
 every tunnel-mode host the LAN is served: `sso`, `grafana`, `ntfy`, `vault`, `api`, `chat` and the rest.
 The guest is root and runs code we did not write.
 
@@ -41,7 +41,7 @@ pairing from one side: an `agent_sources` address that is still inside the LAN t
 
 ## What each source gets, before and after
 
-On the direct listener (the VIP `192.168.0.51`, port 443). The tunnel listener answers as before. Its
+On the direct listener (the VIP `192.168.2.51`, port 443). The tunnel listener answers as before. Its
 text changes in one line, the list of LAN addresses, and nothing on that listener refuses by it. The
 HTTP redirect (port 80) does refuse by that list, so the three addresses get 403 there, where they got
 308. A unit test holds that the flags and `agent_sources` change neither of the two blocks; the
@@ -52,7 +52,7 @@ exclusion does.
 | A person's device, the owner's Windows VM (admin tier) | everything | unchanged |
 | Dev-workers, CI runners, reviewers, cloudlab runners (LAN tier) | every tunnel-mode host that is not Access-gated | unchanged |
 | Pods (cluster tier) | `relay`, `router`, the two specpulse.ai names | unchanged |
-| `192.168.0.2`, `.3`, `.4`: a Proxmox host, **and every agent VM on it** | every tunnel-mode host that is not Access-gated (LAN tier) | `relay`, `git`, `router` only. 403 on every other tunnel-mode host, on every private and Access-gated host, on restricted paths, and on the HTTP redirect (port 80) |
+| `192.168.2.2`, `.3`, `.4`: a Proxmox host, **and every agent VM on it** | every tunnel-mode host that is not Access-gated (LAN tier) | `relay`, `git`, `router` only. 403 on every other tunnel-mode host, on every private and Access-gated host, on restricted paths, and on the HTTP redirect (port 80) |
 | Anyone else | 403, except direct-mode hosts | unchanged |
 
 Three consequences to read before approving:

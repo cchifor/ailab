@@ -217,7 +217,7 @@ back and revokes its token. No token is shown, stored in a file or passed as an 
 4. It runs `ansible/relay-agent-host.yml` on itself with a local connection, in this order:
    the preflight asserts; the outer nftables table under its own local dead-man
    (`ansible/roles/relay_agent_outer_filter/`); the SDN guard
-   (`ansible/roles/relay_agent_sdn_guard/`); DHCP and DNS for the VNet, never on `vmbr0`
+   (`ansible/roles/relay_agent_sdn_guard/`); DHCP and DNS for the VNet, never on a bridge of the LAN
    (`ansible/roles/relay_agent_vnet_dns/`), whose service needs the table; the deadline stop
    (`ansible/roles/relay_agent_vm_deadline_stop/`); the build seed
    (`ansible/roles/relay_agent_vm_build_seed/`).
@@ -285,8 +285,8 @@ The Jobs are applied by `kubernetes/apps/clusters/ai/relay-agent-jobs.yaml`; run
 `docs/runbooks/relay-agent-jobs.md`.
 
 **Acceptance of R0, the network.** From the R0 test VM (the probe VM) and the build VM, and later from every
-agent VM: no connection to `192.168.0.36` (the LAN registry) on any port, and none to the LAN
-`192.168.0.0/23` other than `192.168.0.51` tcp 443. How it is proved and where an attempt shows:
+agent VM: no connection to `192.168.2.36` (the LAN registry) on any port, and none to the LAN,
+`192.168.0.0/23` and `192.168.2.0/24`, other than `192.168.2.51` tcp 443. How it is proved and where an attempt shows:
 `docs/runbooks/relay-agent-outer-filter.md`, "The negative probe".
 
 **Heat stops all of it.** No Job starts a VM while `ai-node3`'s five-minute average is at 88 C or its fans

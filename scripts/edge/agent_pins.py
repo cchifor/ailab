@@ -95,6 +95,7 @@ DENIED_ADDRESSES = {
     "192.168.0.21": "cloudlab host cloud2",
     "192.168.0.22": "cloudlab host cloud3",
     "192.168.0.36": "the registry LXC",
+    "192.168.2.36": "the registry LXC in the network Infra",
     "192.168.0.40": "the Kubernetes API VIP",
     "192.168.0.41": "control plane talos-cp1",
     "192.168.0.42": "control plane talos-cp2",

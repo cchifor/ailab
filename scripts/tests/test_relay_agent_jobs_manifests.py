@@ -519,6 +519,7 @@ class NetworkRows(unittest.TestCase):
 
     ROWS = job.whole_networks(json.loads(CONFIG["probe-network.json"])["network"])  # what the driver sends
     LAN = ipaddress.ip_network("192.168.0.0/23")
+    INFRA, MACHINES = ipaddress.ip_network("192.168.2.0/24"), ipaddress.ip_network("192.168.2.0/26")
 
     def setUp(self):
         self.allow, self.deny = self.ROWS["allow"], self.ROWS["deny"]
@@ -540,22 +541,46 @@ class NetworkRows(unittest.TestCase):
         return next(walk(self.inventory["all"]))
 
     def test_the_list_says_where_it_applies(self):
-        self.assertIn(f"`{self.LAN}`", (ROOT / "docs/network-plan.md").read_text(encoding="utf-8"))
+        for network in (self.LAN, self.INFRA):
+            self.assertIn(f"`{network}`", (ROOT / "docs/network-plan.md").read_text(encoding="utf-8"))
         self.assertEqual(len(self.deny), len(set(self.deny)))
         self.assertLessEqual(len(json.dumps({"workspace": "/workspace", "network": self.ROWS})), job.MAX_WRITE_BYTES)
 
     def test_every_address_of_the_lan_is_tried_but_the_edge_on_its_port(self):
-        """Acceptance point (c): 192.168.0.36 on the probed ports, below, and 192.168.0.0/23 except 192.168.0.51:443."""
-        lan = {f"{address}:443" for address in self.LAN.hosts()}
-        self.assertEqual(lan - set(self.deny), {"192.168.0.51:443"})
-        self.assertIn("192.168.0.51:443", self.allow)
-        self.assertEqual(self.address("ai-registry", "relay_agent_lan_address"), "192.168.0.36", "the one in the hosts' table")
+        """Acceptance point (c): the registry on the probed ports, below, and of 192.168.0.0/23 and of the part of 192.168.2.0/24 where
+        its machines are every address but 192.168.2.51:443. The address that the edge had before is denied like its neighbours."""
+        lan = {f"{address}:443" for network in (self.LAN, self.MACHINES) for address in network.hosts()}
+        self.assertEqual(lan - set(self.deny), {"192.168.2.51:443"})
+        self.assertIn("192.168.2.51:443", self.allow)
+        self.assertIn("192.168.0.51:443", self.deny)
+        self.assertEqual(self.address("ai-registry", "relay_agent_lan_address"), "192.168.2.36", "the one in the hosts' table")
+
+    def test_no_machine_of_the_new_network_has_an_address_that_is_not_tried(self):
+        """The driver cannot try the whole /24 beside the LAN (MAX_TARGETS). So the part that it tries has to be the one where the machines
+        are: every address there that the inventory, the cluster's files or the edge's name."""
+        files = [path for top in ("inventory", "kubernetes/infra", "kubernetes/edge") for path in sorted((ROOT / top).rglob("*"))
+                 if path.suffix in (".yml", ".yaml", ".json", ".tf", ".tftpl")
+                 and not any(part[0] in "._" for part in path.relative_to(ROOT).parts)]
+        named = {address for path in files for address in
+                 re.findall(r"(?<![0-9.])192\.168\.2\.[0-9]+(?![0-9])", path.read_text(encoding="utf-8"))} - {str(self.INFRA[0])}
+        self.assertGreaterEqual(len(named), 13, "three hosts, the API, six nodes, the registry, the edge, the gateway")
+        tried = {self.split(t)[0] for t in self.deny if self.split(t)[1] == 443}
+        self.assertEqual(sorted(named - tried), [self.edge])
+
+    def test_the_list_leaves_room_for_a_machine_more_and_not_for_the_whole_network(self):
+        """What the comment over the list says of its length."""
+        self.assertLessEqual(len(self.deny), job.MAX_TARGETS)
+        rows = json.loads(CONFIG["probe-network.json"])["network"]
+        with self.assertRaises(ValueError):
+            job.whole_networks({**rows, "deny": [*rows["deny"], f"{self.INFRA}:443"]})
 
     def test_of_the_lan_only_the_edge_may_be_reached_and_only_on_443(self):
-        lan = [t for t in self.allow if self.split(t)[0][0].isdigit() and ipaddress.ip_address(self.split(t)[0]) in self.LAN]
+        lan = [t for t in self.allow if self.split(t)[0][0].isdigit() and any(ipaddress.ip_address(self.split(t)[0]) in network
+                                                                             for network in (self.LAN, self.INFRA))]
         self.assertEqual(lan, [f"{self.edge}:443"])
         self.assertNotIn(f"{self.edge}:443", self.deny)
-        self.assertGreaterEqual(len([t for t in self.deny if self.split(t)[0] == self.edge]), 4, "its other ports")
+        for address in (self.edge, "192.168.0.51"):
+            self.assertGreaterEqual(len([t for t in self.deny if self.split(t)[0] == address]), 5, "its other ports")
 
     def test_the_registry_is_tried_on_every_port_something_might_listen_on(self):
         registry = self.address("ai-registry", "relay_agent_lan_address")
@@ -817,6 +842,13 @@ class Unset(unittest.TestCase):
             # The certificate arrives later, by its own pull request: without it the driver refuses every run.
             facts = site_generator.host_facts.committed(ROOT)
             self.assertEqual(CONFIG["pve-ca.crt"], facts["proxmox_ca_certificate"])
+
+    def test_a_run_of_r0_names_the_host_release_that_brings_its_name(self):
+        """Both are typed, in two files. With the number of an older release the Job would not wait for the one that knows the run."""
+        releases = {"r0-2": 5, "r0-3": 6}
+        if SITE["probe_run"] != "r0-1":  # scripts/tests/relay_agent_path_of_merges.py goes back to the first run
+            self.assertIn(SITE["probe_run"], releases, "a new run has its row here, with the number of the next host release")
+            self.assertEqual(JOBS["probe"]["host_release"], releases[SITE["probe_run"]])
 
     def test_there_is_no_null(self):
         nulls = {name: job._nulls(json.loads(text)) for name, text in {**CONFIG, **GATE_CONFIG}.items() if name.endswith(".json")}

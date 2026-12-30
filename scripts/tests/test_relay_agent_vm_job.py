@@ -3203,6 +3203,28 @@ class Gate(GateCase):
         self.assertEqual((code, events[-1]["event"]), (0, "already_recorded"))
         self.assertEqual(len(self.cli_calls()), before)
 
+    def test_a_job_made_anew_for_the_next_r0_run_ends_at_its_record_and_asks_nobody_else(self):
+        """The Job carries the name of the R0 run, so a new one makes it anew under the old name of its own. The record is all it reads."""
+        for passed, status in (("true", 0), ("false", 1)):
+            with self.subTest(passed=passed):
+                record = {"run_id": "r1-1", "passed": passed}
+                self.make_configmap(R1_MAP, record)
+                self.prometheus.queries.clear()
+                code, events = self.gate(RELAY_AGENT_JOB_R0_RUN_ID="r0-2")
+                self.assertEqual((code, events), (status, [{"event": "already_recorded", "run_id": "r1-1", "passed": passed == "true"}]))
+                self.assertEqual((self.fake.calls, self.prometheus.queries, self.cli_calls(), self.cli_calls(asked=True)), ([], [], [], []))
+                self.assertEqual(self.data(R1_MAP), record)
+
+    def test_only_a_whole_record_of_the_same_run_ends_it(self):
+        """With the record of another run, or with none, the same Job is a run: it asks Proxmox and writes a verdict of its own."""
+        for record in ({"run_id": "r1-0", "passed": "true"}, {"run_id": "r1-1"}, {"run_id": "r1-1", "passed": "yes"}, {}):
+            with self.subTest(record):
+                self.make_configmap(R1_MAP, record)
+                code, events = self.gate("read-fails", RELAY_AGENT_JOB_R0_RUN_ID="r0-1")
+                self.assertEqual((code, [e["event"] for e in events if e["event"] in ("already_recorded", "gate_started")]), (1, ["gate_started"]))
+                self.assertTrue(self.fake.calls)
+                self.assertEqual((self.data(R1_MAP)["run_id"], self.data(R1_MAP)["passed"]), ("r1-1", "false"))
+
     def test_a_missing_deadline_stop_fails_the_gate_and_starts_no_other_vm(self):
         self.assertEqual(self.gate("no-deadline-stop", config=self.config(gate__deadline_grace_seconds=0.5))[0], 1)
         steps = self.steps()

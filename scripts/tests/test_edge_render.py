@@ -2467,7 +2467,7 @@ class AgentTier(unittest.TestCase):
         inventory = yaml.safe_load((ROOT / "inventory/hosts.yml").read_text(encoding="utf-8"))
         nodes = inventory["all"]["children"]["pve_nodes"]["hosts"]
         # What the hosts' table gives an agent's packet, not `ansible_host` (scripts/relay_agent_outer_filter.py, LAN_ADDRESS).
-        self.assertEqual(sorted(h["relay_agent_lan_address"] for h in nodes.values()), list(AGENT_IPS))
+        self.assertEqual(sorted(h["relay_agent_lan_address"] for h in nodes.values()), list(AGENT_IPS_MOVED))
 
     def test_the_moved_addresses_are_the_same_hosts(self):
         # C2: a host keeps its host number on the Infra VLAN (docs/runbooks/infra-zone-move.md), so AGENT_IPS_MOVED names

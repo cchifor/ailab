@@ -28,7 +28,7 @@ relay_agent_vnet_dns_state: "off"
 relay_agent_vnet_dns_vnets: []
 
 # rebind-domain-ok: the one zone whose names may resolve to a private address. relay, git and router.chifor.me
-# answer 192.168.0.51 on the LAN, which stop-dns-rebind would otherwise strip. The estate zone only (plan A5,
+# answer 192.168.2.51 on the LAN, which stop-dns-rebind would otherwise strip. The estate zone only (plan A5,
 # "DNS"): the same value as `zone` in kubernetes/edge/hostnames.yaml (the test compares them).
 relay_agent_vnet_dns_rebind_ok_domains:
   - chifor.me
