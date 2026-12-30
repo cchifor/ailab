@@ -252,7 +252,7 @@ variable "dev_worker_nodes" {
   default = {
     # C1 (owner decision 2026-12-29): dev-worker-1..6 move from Home (192.168.0.N, untagged) to the Lab VLAN (VLAN 3,
     # 192.168.3.0/24, gateway 192.168.3.1), same host number (docs/network-plan.md, the Lab table), one at a time.
-    # dev-operator does NOT move: it stays on Home. The entries keep their Home values (ip = "192.168.0.N", no tag): a
+    # dev-operator is placed on Infra the same way in C2 (infra_vlan_guests, infra-vlan.tf). The entries keep their Home values (ip = "192.168.0.N", no tag): a
     # worker is on Lab only once its name is in lab_vlan_guests (lab-vlan.tf), which derives its Lab address from this
     # ip. So the tree matches the VMs at every moment, and a plan changes no worker's network until its own move adds
     # its name (then `just dev-workers-plan <name>` and `just dev-workers-apply <name>`, docs/runbooks/dev-workers.md).

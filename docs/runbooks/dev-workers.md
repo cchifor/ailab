@@ -68,7 +68,7 @@ rollbacks live there). No dev-worker runs on ai-node3 any more.
 ## The operator VM (`dev-operator`)
 
 The VM the operator session runs on instead of the owner's workstation (2026-12-27, owner decision):
-`dev-operator` (created as `operator-1`, renamed 2026-12-28), vmid 4210 on ai-node2, `192.168.0.13` (user `c4`). The same tofu module and base image
+`dev-operator` (created as `operator-1`, renamed 2026-12-28), vmid 4210 on ai-node2, `192.168.2.13` on the Infra VLAN 2 since C2 (user `c4`). The same tofu module and base image
 as the dev workers (`role = "operator"` in `dev_worker_nodes`, tag `operator`), but **not a dev-worker
 slot**:
 
