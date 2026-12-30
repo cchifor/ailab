@@ -135,5 +135,5 @@ runs:
   # run": the gate Job is committed suspended with them, and `.invalid` never resolves (RFC 2606).
   # AFTER A NEW IMAGE `identity` HAS RUN BEFORE A NEW VALUE IS MERGED HERE: Proxmox deletes the rights on a VM with the VM, so the
   # rows of identity.yaml on the template's VMID are gone (docs/runbooks/relay-agent-jobs.md, "The rights on a new template").
-  gate: r1-2
+  gate: r1-3
   gate_image: registry.chifor.me/relay/vm-provider-cli@sha256:966717b550d9067dca427196d3281444cf9ab1cbdf98e2466cb3e990383af6f3
