@@ -1,6 +1,7 @@
-# Host-level node_exporter on the 2 dedicated PR-reviewer VMs (192.168.3.24/.25:9100 on the Lab VLAN 3 since C1, 2026-12-30;
-# provisioned by ansible/reviewers.yml; its ufw admits the nodes' Infra zone, #2996). Carries the reviewbot_* textfile metrics that feed
-# the "PR Reviewers" row on the AI Lab Fleet dashboard. relabel forces job="reviewer-node".
+# Host-level node_exporter on the 2 dedicated PR-reviewer VMs (192.168.3.24/.25:9100, on the Lab
+# VLAN 3 since C1, 2026-12-30; provisioned by ansible/reviewers.yml; its ufw admits the nodes'
+# Infra zone, #2996). Carries the reviewbot_* textfile metrics that feed the "PR Reviewers" row
+# on the AI Lab Fleet dashboard. relabel forces job="reviewer-node".
 # Mirror of dev-workers-node.yaml.
 apiVersion: v1
 kind: Service
