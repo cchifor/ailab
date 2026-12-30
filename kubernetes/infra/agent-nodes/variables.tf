@@ -163,7 +163,31 @@ variable "agent_nodes" {
     ip        = string
     host_ip   = string # the Proxmox host's vmbr0 IP — next-hop for the TB storage /32 route (WS2/ADR 0011)
     hostname  = string
+    # Optional VLAN placement (C1). All three null = today's untagged mgmt LAN, and the plan shows no
+    # change. vlan_id: the 802.1Q tag on the VM's NIC (main.tf network_device); bpg 0.127 defaults an
+    # unset vlan_id to 0 (= no tag) and reads an untagged NIC back as 0, which is what state holds.
+    # gateway / network_prefix: this node's override of var.gateway / var.network_prefix. UNLIKE the
+    # Ubuntu VM modules they are LIVE here: besides cloud-init (ignored after create) they render into
+    # the node's Talos machine config (talos.tf worker_patches), so a plan shows them and an apply
+    # pushes them to the running node, together with a changed ip. host_ip must stay on-link from the
+    # new subnet, or the storage /32 route breaks.
+    vlan_id        = optional(number)
+    gateway        = optional(string)
+    network_prefix = optional(number)
   }))
+  validation {
+    # 0 would silently mean "untagged" to bpg: omit the field for that instead.
+    condition     = alltrue([for v in values(var.agent_nodes) : coalesce(v.vlan_id, 1) >= 1 && coalesce(v.vlan_id, 1) <= 4094])
+    error_message = "agent_nodes[*].vlan_id must be 1-4094, or omitted for the untagged mgmt LAN."
+  }
+  validation {
+    # A tagged node on the module-wide gateway / prefix is the Home addressing on another network, and here
+    # that is LIVE: talos.tf renders the effective gateway and prefix into the running node's machine config.
+    # Spell out both for a node with a tag (as cloudlab's ci-runners module does). The check only reads the
+    # fields and renders nothing: with no vlan_id (every node today) it passes and the machine config is unchanged.
+    condition     = alltrue([for v in values(var.agent_nodes) : v.vlan_id == null || (v.gateway != null && v.network_prefix != null)])
+    error_message = "agent_nodes[*] with a vlan_id must also set gateway and network_prefix (the module-wide values are the untagged mgmt LAN's)."
+  }
   default = {
     "agent-node-1" = { node_name = "ai-node1", vm_id = 4301, ip = "192.168.0.47", host_ip = "192.168.0.2", hostname = "agent-node-1" }
     "agent-node-2" = { node_name = "ai-node2", vm_id = 4302, ip = "192.168.0.48", host_ip = "192.168.0.3", hostname = "agent-node-2" }

@@ -61,8 +61,7 @@ secret has a default.
 One value of R0 comes from outside. **The relay release** (`relay_artifact` of the image inputs, the digest
 of the release's guest artifact) is supplied by the maintainers of the relay repository, by the pull
 request that names it. Everything else R0 needs is recorded. Later releases have open values of their own: the
-image of the R1 gate's CLI ([Open](#open)), the approver of a VM site ([Pairing a site by a
-commit](#pairing-a-site-by-a-commit), R2) and the firewall's inventory
+approver of a VM site ([Pairing a site by a commit](#pairing-a-site-by-a-commit), R2) and the firewall's inventory
 (`kubernetes/infra/relay-agent-firewall/inputs.yaml`, R3).
 
 ### Host facts
@@ -562,7 +561,7 @@ password and deleting the owner's own data stay the owner's.
 | 4 | Record the site values that are recorded nowhere else: the cloud image and its hash, the VM profile | Owner merges; operator proposes | A pull request to `site.yaml` | field: `kubernetes/infra/relay-agent-identity/site.yaml` `file_name` | A decision |
 | 5 | Merge the pull request that records the hosts' public facts: the CA certificate of the Proxmox cluster and its link networks | Owner | Merge `relay-agent/host-facts`, after comparing the certificate's fingerprint with the one the bootstrap printed | field: `kubernetes/infra/relay-agent-identity/host-facts.yaml` `proxmox_ca_certificate` | It is the root of trust for every API call. Nobody copies it; accepting it is a decision |
 | 6 | Switch the host roles on, with the health inputs: the SDN guard on all three hosts (for the two others it is part of what the owner approves with the bootstrap: this act, and the run of `host` there in act 12; the one switch for them is `host_pull.other_hosts` in `identity.yaml`), the rest on `ai-node3` | Owner merges; operator proposes | A pull request to the hosts' `host_vars`, together with `apply: true` | field: `ansible/host_vars/ai-node3.yml` `relay_agent_host_outer_filter_state` | A decision to change a host's network |
-| 7 | Ask for a new run of the R0 probe, or name the R1 run with its image | Owner merges; delegable to the operator by the owner's recorded word; operator proposes | A pull request that changes `runs` in `site.yaml`, for R1 also the `suspend` line of the gate Job. Merged with act 17 or beside it: the gate waits for R0 | field: `kubernetes/infra/relay-agent-identity/site.yaml` `probe` | A decision to repeat a gate. A run of R0 that was cut off repeats itself, one of R1 has failed and takes a new `runs.gate`; not while a run of R1 is on. A verdict is never retried into a pass |
+| 7 | Ask for a new run of the R0 probe, or name the R1 run with its image | Owner merges; delegable to the operator by the owner's recorded word; operator proposes | A pull request that changes `runs` in `site.yaml`, for the first run of R1 also the `suspend` line of the gate Job. Merged with act 17 or beside it: the gate waits for R0 | field: `kubernetes/infra/relay-agent-identity/site.yaml` `probe` | A decision to repeat a gate. A run of R0 that was cut off repeats itself, one of R1 has failed and takes a new `runs.gate`; not while a run of R1 is on. A verdict is never retried into a pass |
 | 8 | Merge the pull request that moves the plan commit and the generated site files | Owner; delegable to the operator by the owner's recorded word | Merge `relay-agent/site-values`, with its label `no-automerge` on | workflow: `.gitea/workflows/relay-agent-site-render.yaml` | `main` is protected and nothing here may write to it. A machine that could merge this could merge an approval |
 | 9 | Protect the host tier's release tags, so that only the owner can create one, once | Owner; delegable to the operator by the owner's recorded word | `scripts/gitea-owner-op.sh scripts/owner-ops/relay-agent-host-tag-protection.ops --execute`, after a dry run without `--execute`. The way back waits for the owner's own yes: `relay-agent-host-tag-protection-rollback.ops`, and only after the stop that its head names: no host takes releases any more, or the signer's CronJob itself is suspended and no Job of it is active. To suspend its Flux unit is no stop | script: `scripts/gitea-owner-op.sh` `scripts/owner-ops/relay-agent-host-tag-protection.ops` | It needs the forge's admin right. A stored credential that can make the rule can remove it |
 | 10 | Merge the pull request that adds the release public key | Owner | Merge `relay-agent/host-release-key` | workflow: `.gitea/workflows/relay-agent-plan-review.yaml` | The hosts will trust what the cluster signs with this key: that trust is given by the owner, not claimed by the signer |
@@ -959,9 +958,9 @@ as a gap.
   (`docs/runbooks/relay-agent-vm-deadline-stop.md`, "The D14 success measure"). They belong to a gate of
   R3, which is not written; those three are off before it. The fourth, the outer table, is armed by the
   release that loads the table.
-- **The image of the R1 gate has no pin** (`runs.gate_image` of `site.yaml`). No relay release carries it: a dispatched
+- **The image of the R1 gate is named by hand** (`runs.gate_image` of `site.yaml`). No relay release carries it: a dispatched
   run in the relay repository builds it, and its receipt has the digest (act 38). What would propose it here, and why nothing
-  does yet, is in [the gate's page](relay-agent-jobs.md#where-the-image-comes-from). The pull request that names it also sets `runs.gate` and removes `suspend`
+  does yet, is in [the gate's page](relay-agent-jobs.md#where-the-image-comes-from). The pull request of the first run also sets `runs.gate` and removes `suspend`
   from the gate Job; the CLI's configuration is generated. The gate refuses an image that lacks a command it
   needs, and names the command.
 - **A VM whose Job's pod was killed runs up to eight minutes before the next run looks at the heat**, not
