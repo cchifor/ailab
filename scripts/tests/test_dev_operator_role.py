@@ -61,6 +61,7 @@ NEVER = {
     "git_forge.yml": "asserts the dev-worker OpenBao plumbing", "git_identity.yml": "the slot's bot identity",
     "openbao.yml": "the dev-worker policy and renders", "openbao_switch.yml": "the dev-worker renders",
     "openbao_rollback.yml": "the dev-worker renders", "openbao_gitea_preflight.yml": "the slot's Gitea login",
+    "github_credential.yml": "the owner's GitHub login, per dev-worker host",
     "pin_gitea_username.yml": "the slot's Gitea login", "registry_login.yml": "the fleet's pull login from cred",
     "tep.yml": "a retired fleet cleanup", "qwen_agent.yml": "the fleet's local-model agent", "subagents.yml": "the fleet's routing",
     "firewall.yml": "opens 80/443 for the web terminal's Caddy",

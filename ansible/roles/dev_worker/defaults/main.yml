@@ -43,6 +43,19 @@ dev_worker_gitea_user: "{{ dev_worker_gitea_slot_user if (dev_worker_gitea_ident
 # gitea_package_pat for that user.
 dev_worker_gitea_cred_name: "{{ inventory_hostname if (dev_worker_gitea_identity_cutover | bool) else 'common' }}"
 
+# ---- GitHub login for gh and git on https://github.com (per host; tasks/openbao.yml, tasks/github_credential.yml) ----
+# true, set ONLY in host_vars/<slot>.yml for a host the owner names: the bao agent renders each user's
+# ~/.config/gh/hosts.yml from the field `github_token` of the slot's own document af/dev-workers/<slot> (seeded
+# from <slot>.json in devworker-seeds.sops.yaml), and git asks gh for github.com (credential.https://github.com.helper).
+# The token is the OWNER's own GitHub login (dev_worker_github_user) with broad scopes, so this is never a fleet
+# switch: never in group_vars. The stanza renders only when this run read the field under the host's own AppRole
+# (a stanza for an absent field would stop the agent); setting it back to false, or the field going from the
+# vault, removes the hosts.yml the agent rendered. Runbook: docs/runbooks/openbao-dev-workers.md § "GitHub login
+# (per host)".
+dev_worker_github_token_from_openbao: false
+# The GitHub account the token belongs to, written into hosts.yml as gh's user (validated in tasks/main.yml).
+dev_worker_github_user: cchifor
+
 # ---- git commit identity (tasks/git_identity.yml; NOT governed by the cut-over gate) ----
 # Every commit names the slot that made it, whichever token pushes it. The address is the slot
 # login at Gitea's [service] NO_REPLY_ADDRESS, which Gitea maps to that account — not inferred: the
