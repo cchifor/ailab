@@ -523,7 +523,7 @@ class NetworkRows(unittest.TestCase):
     def setUp(self):
         self.allow, self.deny = self.ROWS["allow"], self.ROWS["deny"]
         self.inventory = yaml.safe_load((ROOT / "inventory/hosts.yml").read_text(encoding="utf-8"))
-        self.edge = yaml.safe_load((ROOT / "kubernetes/edge/hostnames.yaml").read_text(encoding="utf-8"))["vip"]
+        self.edge = yaml.safe_load((ROOT / "kubernetes/infra/relay-agent-identity/agent-pins.yaml").read_text(encoding="utf-8"))["edge_vip"]
 
     @staticmethod
     def split(target):

@@ -106,7 +106,8 @@ class CommittedTable(unittest.TestCase):
 
     def test_every_edge_row_is_the_vip_on_tcp_443(self):
         self.assertEqual(COMMITTED["edge_vip"], "192.168.0.51")
-        self.assertEqual(REGISTRY["vip"], "192.168.0.51")
+        # The registry's address moves with the LAN's DNS, this one with the hosts' packet table.
+        self.assertIn(REGISTRY["vip"], ("192.168.0.51", "192.168.2.51"))
         for row in rows(COMMITTED, "edge"):
             self.assertEqual(row["address"], "192.168.0.51")
             self.assertEqual(row["edge_tier"], "agent")
@@ -198,6 +199,30 @@ class DeniedAddresses(unittest.TestCase):
         t = complete_table()
         t["edge_vip"] = "192.168.0.53"
         self.assertTrue(any("not the registry's vip" in e for e in errors(t)))
+
+    def test_while_the_edge_moves_edge_vip_is_one_of_its_two_addresses_and_no_third(self):
+        def moved(pinned, registered, rowed=None):
+            """The errors of a table that pins one address, against a registry with another."""
+            t = complete_table()
+            t["edge_vip"] = pinned
+            for row in rows(t, "edge"):
+                row["address"] = rowed or pinned
+            return errors(t, registry={**REGISTRY, "vip": registered}, extra_denied=estate_addresses())
+
+        home, infra = both = "192.168.0.51", "192.168.2.51"
+        for pinned in both:
+            for registered in both:
+                self.assertEqual(moved(pinned, registered), [], (pinned, registered))
+            for third in ("192.168.0.53", "192.168.2.53", "192.168.1.51", "192.168.3.51", "192.0.2.51", None):
+                with self.subTest(pinned, registered=third):
+                    self.assertTrue(any("not the registry's vip" in e for e in moved(pinned, third)))
+                    if third:
+                        self.assertTrue(any("not the registry's vip" in e for e in moved(third, pinned)))
+        # One table has one address: a row at the other of the two is refused, whichever the registry has.
+        for registered in both:
+            self.assertEqual(sum("an edge row is the edge VIP" in e for e in moved(home, registered, rowed=infra)), 3)
+            self.assertEqual(sum("an edge row is the edge VIP" in e for e in moved(infra, registered, rowed=home)), 3)
+        self.assertEqual(moved("192.0.2.51", "192.0.2.51"), [], "an address of neither network stands alone")
 
     def test_ipv6_a_prefix_and_a_name_are_refused(self):
         for bad in ("fe80::1", "fd00::51", "192.168.0.51/32", "0.0.0.0/0", "relay.chifor.me", "192.168.000.051", 51):

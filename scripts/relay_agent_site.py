@@ -24,6 +24,7 @@ THE RULE IT HOLDS: a value is typed in ONE file. The sources are
     ansible/roles/relay_agent_skill/defaults/main.yml     the hub's public origin
     inventory/hosts.yml                                   the Proxmox hosts (group pve_nodes) and the address
                                                           of identity.yaml's node: the API endpoint and its /32
+                                                          (relay_agent_lan_address, see _pve_nodes)
     ansible/roles/relay_agent_vm_build_seed/defaults/main.yml (and the node's host_vars)   the seed's file name
     kubernetes/apps/relay-agent-source/forge.asc          the forge's public key, for the guard of the verified source
     the Git history                                       `plan_commit`, `source_commit`
@@ -101,7 +102,7 @@ import relay_agent_host_facts as host_facts  # noqa: E402
 import relay_agent_network_rows as network_rows  # noqa: E402
 import relay_agent_source as source  # noqa: E402
 from relay_agent_firewall import EXCEPT_PORTS, GROUP  # noqa: E402
-from relay_agent_outer_filter import HARD_DENY  # noqa: E402
+from relay_agent_outer_filter import HARD_DENY, LAN_ADDRESS  # noqa: E402
 
 IDENTITY = "kubernetes/infra/relay-agent-identity/identity.yaml"
 INPUTS = "kubernetes/infra/relay-agent-identity/site.yaml"
@@ -499,18 +500,24 @@ def _group(root, name):
 
 
 def _pve_nodes(root):
-    """{Proxmox host: its address} of the inventory."""
+    """{Proxmox host: its address in these files} of the inventory: the one in the packet table that the hosts have loaded
+    (LAN_ADDRESS). A host that moves gets its new `ansible_host` first, and these files follow with the host release that brings the
+    new table: what the network rows count, and where the applier, the Jobs and the hub ask the Proxmox API, change together and
+    once. In between an agent VM has no way out of that host. `ansible_host` at a third address is a mistake."""
     hosts = _group(root, "pve_nodes")
     if not hosts:
         raise Problem(f"{INVENTORY}: no host in group pve_nodes")
     out = {}
     for name in sorted(hosts):
-        address = (hosts[name] or {}).get("ansible_host")
+        row = hosts[name] or {}
         try:
-            out[name] = str(ipaddress.IPv4Address(address))
+            out[name] = str(ipaddress.IPv4Address(row.get(LAN_ADDRESS)))
         except ValueError:
-            raise Problem(f"{INVENTORY}: ansible_host of {name} is not an IPv4 address: the Proxmox API of a host "
+            raise Problem(f"{INVENTORY}: {LAN_ADDRESS} of {name} is not an IPv4 address: the Proxmox API of a host "
                           "is reached at it") from None
+        if row.get("ansible_host") not in network_rows.places(out[name]):
+            raise Problem(f"{INVENTORY}: ansible_host of {name} is {row.get('ansible_host')!r}: neither its {LAN_ADDRESS} "
+                          f"{out[name]} nor that address in the other network of its move")
     return out
 
 
@@ -566,9 +573,7 @@ def network_settings(root, row, nodes, node):
     if row.get("gateway") is None:
         return {**dict.fromkeys(PROBE_KEYS), "own": ()}
     try:
-        lan = _load(root, INVENTORY)["all"]["vars"]["lan_cidr"]
-        return {**network_rows.probe_settings(root, row, nodes, registry[0]),
-                "own": network_rows.own_addresses(nodes[node], lan, row)}
+        return {**network_rows.probe_settings(root, row, nodes, registry[0]), "own": network_rows.own_addresses(nodes[node], row)}
     except (network_rows.Problem, KeyError, TypeError, ValueError) as problem:
         raise Problem(f"the network rows of the probe: {problem}") from None
 

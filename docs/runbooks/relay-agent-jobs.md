@@ -372,7 +372,8 @@ The names and the addresses of the last five rows are generated from the edge's 
 move. On the address where nobody lives, a row shows only that the host's table dropped the attempt, because the table has to
 have counted it. That something would have answered shows the other address. The old ones leave the list when the last has moved.
 `counted` stays too, but for the host of the agent VMs: a packet to one of its own addresses is counted by the chain `input`, and
-one to its other address by `forward`. So the change that gives this host its new address here generates `counted` anew.
+one to its other address by `forward`. These numbers follow the address that the packet table has for this host
+(`relay_agent_lan_address` in `inventory/hosts.yml`), so they change with the host release that moves it there, and not with `ansible_host`.
 
 **A row alone proves nothing about the table.** So the Job reads the counters of the host's table through Prometheus
 before and after (`outer` in `jobs.json`; [the watch](relay-agent-outer-filter.md#the-watch)). `counted` names the rules
