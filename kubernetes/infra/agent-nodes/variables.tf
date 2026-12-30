@@ -229,7 +229,7 @@ variable "agent_nodes" {
   }
   default = {
     "agent-node-1" = { node_name = "ai-node1", vm_id = 4301, ip = "192.168.0.47", host_ip = "192.168.0.2", hostname = "agent-node-1" }
-    "agent-node-2" = { node_name = "ai-node2", vm_id = 4302, ip = "192.168.0.48", host_ip = "192.168.0.3", hostname = "agent-node-2" }
+    "agent-node-2" = { node_name = "ai-node2", vm_id = 4302, ip = "192.168.2.48", host_ip = "192.168.2.3", hostname = "agent-node-2", vlan_id = 2, gateway = "192.168.2.1", network_prefix = 24, edge_vip = "192.168.2.51", net_zone = "infra" } # C2 S2
     "agent-node-3" = { node_name = "ai-node3", vm_id = 4303, ip = "192.168.0.49", host_ip = "192.168.0.4", hostname = "agent-node-3" }
   }
 }
