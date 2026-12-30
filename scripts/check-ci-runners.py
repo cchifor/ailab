@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 # ---- pool definition (single source of truth: inventory/hosts.yml + infra/runners/variables.tf) ----
 DEFAULT_RUNNERS = [
     ("192.168.0.14", "ci-runner-1"),
-    ("192.168.0.15", "ci-runner-2"),
+    ("192.168.3.15", "ci-runner-2"),  # Lab VLAN 3 since 2026-12-30 (C1)
     ("192.168.0.16", "ci-runner-3"),
     ("192.168.0.17", "ci-runner-4"),
     ("192.168.0.18", "ci-runner-5"),
