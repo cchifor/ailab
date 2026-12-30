@@ -428,8 +428,8 @@ A container has no kernel of its own, no cloud-init that ran, and no Job on the 
 for an image build, the whole build runs once in a virtual machine that is thrown away:
 `.gitea/workflows/relay-agent-vm-build-trial.yaml`, started by hand on the commit that is to be tested. It publishes nothing and
 gets no secret. QEMU runs in a container that gets `/dev/kvm` and nothing else of the runner. The job takes a runner with the
-label `vm-boot`; one without that device, or with less than 9 GiB of memory available, ends the job at once, red. While no runner has
-the label the job waits, and nothing is red.
+label `vm-boot`; one without that device, with less than 9 GiB of memory available or with less than 20 GiB of disk free where Docker
+keeps its data ends the job at once, red. While no runner has the label the job waits, and nothing is red.
 
 | Real | Not in it |
 | --- | --- |

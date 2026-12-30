@@ -559,16 +559,19 @@ esac
         self.assertEqual({}, {label: files for label, files in asked.items() if label not in given})
 
     @unittest.skipUnless(os.name == "posix" and os.path.exists("/dev/null"), "needs a shell and a character device")
-    def test_the_first_step_refuses_a_runner_without_the_device_or_the_memory(self):
-        """The step's own words, with /dev/null in the place of the device and a file in that of /proc/meminfo."""
+    def test_the_first_step_refuses_a_runner_without_the_device_the_memory_or_the_disk(self):
+        """The step's own words, with /dev/null in the place of the device, a file in that of /proc/meminfo, and a `df` that knows one
+        directory: the one that Docker names."""
         (one,) = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"].values()
         step = one["steps"][0]["run"]
         with tempfile.TemporaryDirectory() as tmp:
-            (Path(tmp) / "docker").write_text("#!/bin/sh\necho 29.0.0\n")
-            (Path(tmp) / "docker").chmod(0o755)
             memory = Path(tmp) / "meminfo"
 
-            def said(device, available):
+            def said(device, available, disk="20480"):
+                for name, says in (("docker", '[ "$1" = info ] && echo /srv/docker || echo 29.0.0'),
+                                   ("df", f'[ "$*" = "--output=avail --block-size=1M /srv/docker" ] && printf "  Avail\\n%7s\\n" "{disk}"')):
+                    (Path(tmp) / name).write_text(f"#!/bin/sh\n{says}\n")
+                    (Path(tmp) / name).chmod(0o755)
                 memory.write_text(f"MemTotal:  25000000 kB\nMemFree:  99999999 kB\n{available}")
                 run = step.replace("/proc/meminfo", str(memory)).replace("-c /dev/kvm", f"-c {device}")
                 done = subprocess.run(["bash", "-c", run], env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}"},
@@ -578,6 +581,8 @@ esac
             self.assertEqual((1, True, True), said("/dev/null", f"MemAvailable: {9 * 1024 ** 2 - 1024} kB\n"))
             self.assertEqual((1, True, True), said("/dev/null", ""), "a machine that does not say it")
             self.assertEqual((1, True, True), said(f"{tmp}/kvm", f"MemAvailable: {20 * 1024 ** 2} kB\n"))
+            for disk in ("20479", "0", ""):
+                self.assertEqual((1, True, True), said("/dev/null", f"MemAvailable: {9 * 1024 ** 2} kB\n", disk), disk)
 
 
 if __name__ == "__main__":
