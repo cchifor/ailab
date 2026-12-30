@@ -155,19 +155,27 @@ sha256sum $B/* > $B/SHA256SUMS
   - `$B/resolv.c2`: `nameserver 192.168.2.1`.
   - Then check the syntax with `ifup -a -s -i $B/interfaces.c2` (exit 0).
 - **The revert** `$B/revert.sh` restores interfaces, hosts and resolv.conf from the directory it is given, then
-  runs `ifreload -a`. Its interfaces source is the backup PLUS a `vmbr0v2 inet manual` stanza with its
+  runs `ifreload -a`, retried while the ifupdown lock is held (see step 1), and writes the exit code to
+  `revert.rc` in that directory. Its interfaces source is the backup PLUS a `vmbr0v2 inet manual` stanza with its
   `<uplink>.2` port, so a revert does not tear down a bridge a `tag=2` guest already uses (the registry CT on
   ai-node3, for example):
 
   ```bash
   cat > $B/revert.sh <<'EOF'
   #!/bin/sh
-  set -e
+  # no set -e: ifreload's exit code is read below
   S=$1
-  cp "$S/interfaces.revert" /etc/network/interfaces
-  cp "$S/hosts" /etc/hosts
-  cp "$S/resolv.conf" /etc/resolv.conf
-  ifreload -a
+  cp "$S/interfaces.revert" /etc/network/interfaces || exit 1
+  cp "$S/hosts" /etc/hosts || exit 1
+  cp "$S/resolv.conf" /etc/resolv.conf || exit 1
+  n=0
+  while :; do
+    ifreload -a; rc=$?
+    [ $rc -ne 89 ] && break               # 89 = the ifupdown lock is held; anything else is final
+    n=$((n+1)); [ $n -ge 30 ] && break
+    echo "ifupdown lock held, retry $n"; sleep 2
+  done
+  echo $rc > "$S/revert.rc"; exit $rc
   EOF
   chmod 700 $B/revert.sh
   { cat $B/interfaces; printf '\nauto <uplink>.2\niface <uplink>.2 inet manual\nauto vmbr0v2\niface vmbr0v2 inet manual\n    bridge-ports <uplink>.2\n    bridge-stp off\n    bridge-fd 0\n'; } > $B/interfaces.revert
@@ -175,8 +183,26 @@ sha256sum $B/* > $B/SHA256SUMS
   ```
 
   **Dry-run it once with identical files**: `mkdir $B/same && cp /etc/network/interfaces $B/same/interfaces.revert
-  && cp /etc/hosts /etc/resolv.conf $B/same/ && sh $B/revert.sh $B/same`. It must exit 0, and `ip -br addr`
-  must be unchanged.
+  && cp /etc/hosts /etc/resolv.conf $B/same/ && sh $B/revert.sh $B/same`. It must exit 0, `ip -br addr` must
+  be unchanged, and `$B/same/revert.rc` must say `0`.
+- **The apply** `$B/apply.sh` is the same retry for the change itself. It writes the exit code to `$B/<name>.rc`,
+  so step 2 can wait for it however the session ends:
+
+  ```bash
+  cat > $B/apply.sh <<'EOF'
+  #!/bin/sh
+  # apply.sh <dir> <name>: ifreload -a, retried only while the ifupdown lock is held (exit 89); keeps its exit code
+  n=0
+  while :; do
+    ifreload -a; rc=$?
+    [ $rc -ne 89 ] && break
+    n=$((n+1)); [ $n -ge 10 ] && break
+    echo "ifupdown lock held, retry $n"; sleep 2
+  done
+  echo $rc > "$1/$2.rc"; exit $rc
+  EOF
+  chmod 700 $B/apply.sh
+  ```
 - The dead-man timer is NOT armed here: step 1 arms it, in the same script as the change, so its 600 s start
   counting at the change and not during the checks before it.
 
@@ -209,23 +235,40 @@ files there, and `pvecm delnode` does not delete them either.
    ```bash
    B=/root/c2-<host>-<HHMM>          # literal, from step 0
    set -e
-   systemd-run --on-active=600 --unit=c2-revert /bin/sh $B/revert.sh $B
+   systemd-run --on-active=600 --timer-property=AccuracySec=1s --unit=c2-revert /bin/sh $B/revert.sh $B
    systemctl list-timers 'c2-revert*' --no-pager | grep -q c2-revert
    cp $B/interfaces.c2 /etc/network/interfaces && cp $B/hosts.c2 /etc/hosts && cp $B/resolv.c2 /etc/resolv.conf
-   systemd-run --unit=c2-apply /bin/sh -c 'for i in 1 2 3 4 5 6; do ifreload -a && exit 0; echo retry; sleep 2; done; exit 1'
+   systemd-run --unit=c2-apply /bin/sh $B/apply.sh $B apply
    ```
    The retry is for the ifupdown lock. A host's `tb-link.timer` runs `ifup` every 30 s (at `:00` and `:30`) and
    holds `/run/network/.lock` while it does. An `ifreload -a` that starts in that moment fails at once with
    "Another instance of this program is already running" (exit 89) and changes nothing (S4, 2026-12-30: step 1
-   at 21:08:00Z on ai-node1). Start step 1 away from `:00` and `:30` as well.
-2. From the workstation, within 2 minutes, a NEW session to `192.168.2.N`: `ping -c 3 192.168.2.1`; `ip -br addr`
-   shows `192.168.2.N` on `vmbr0v2` and no `192.168.0.N`; `systemctl status c2-apply` ended with status 0.
-   If `192.168.2.N` does not answer, the old address still does: read `systemctl show c2-apply -p Result -p
-   ExecMainStatus` and `journalctl -u c2-apply` over a session to `192.168.0.N`. On a failed apply the new files are
-   already in place and the timer is still armed, so run the apply again under a new unit name
-   (`systemd-run --unit=c2-apply2 ...`, the same command); a failed transient unit keeps its name until
-   `systemctl reset-failed`.
-3. Only then, in that session: `systemctl stop c2-revert.timer`.
+   at 21:08:00Z on ai-node1). `apply.sh` and `revert.sh` retry only that exit code. Any other code is final and
+   is kept, so `$B/apply.rc` says what really happened. Start step 1 away from `:00` and `:30` as well. The revert
+   can fire at any second, so its retry is what protects it.
+2. From the workstation, within 2 minutes, a NEW session to `192.168.2.N`. First wait for the apply to finish
+   (`systemd-run` returned as soon as it started it), then check:
+
+   ```bash
+   B=/root/c2-<host>-<HHMM>
+   until [ -e $B/apply.rc ]; do sleep 1; done; cat $B/apply.rc     # 0
+   ping -c 3 192.168.2.1; ip -br addr      # 192.168.2.N on vmbr0v2, and no 192.168.0.N
+   ```
+   If `192.168.2.N` does not answer, try the old address:
+   - **`192.168.0.N` answers**: the apply changed nothing. In that session run the same `until` line, then read
+     `cat $B/apply.rc` and `journalctl -u c2-apply --no-pager | tail -20`. The new files are already in place.
+     Check how long the revert has left: `systemctl list-timers 'c2-revert*' --no-pager` (column LEFT).
+     - With 4 minutes or more left, apply again under a new unit and result name, then do step 2 with
+       `apply2.rc`: `systemd-run --unit=c2-apply2 /bin/sh $B/apply.sh $B apply2`.
+     - With less, do not apply again: a revert in the middle of the checks would undo them. Let the revert
+       fire, wait for `$B/revert.rc` (`0`), confirm `ip -br addr` shows `192.168.0.N` again, and start over at
+       step 1 with new unit names (`c2-revert2`, `c2-apply3`) after `rm -f $B/apply*.rc $B/revert.rc`, so the
+       `until` line waits for the new run. A failed transient unit keeps its name until `systemctl reset-failed`.
+   - **Neither address answers**: the apply failed partway, or the new address does not work. Do nothing on the
+     host. The revert fires 600 s after step 1 and restores the old files. Then reconnect to `192.168.0.N` and read `$B/revert.rc` and
+     `journalctl -u c2-revert --no-pager | tail -20`. If the old address does not come back either, the way in
+     is the host's local console.
+3. Only then, in that session: `systemctl stop c2-revert.timer` (`c2-revert2.timer` after a start-over).
 4. **On a quorate PEER** (still on Home): the two reloads. One script with its own directory. The generator
    writes both files from the live one and refuses unless the host has exactly one node block:
 
