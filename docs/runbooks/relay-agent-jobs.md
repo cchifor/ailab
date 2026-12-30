@@ -385,14 +385,16 @@ table has, so in that time none of them gets as far as a VM.
 `probe-config.yaml`; from `places` in `scripts/edge/agent_pins.py`, which `denyLive` and `openbao` are generated with; from the
 endpoints in `kubernetes/infra/relay-agent-firewall/variables.tf`; and from `scripts/relay_agent_host_run.known_hosts`. Without
 `places` the checks of `edge_vip` (`scripts/edge/agent_pins.py`) and of `ansible_host` (`scripts/relay_agent_site.py`) accept one
-address again. The tests with both networks typed change in the same pull request, all in `scripts/tests`: `test_agent_pins`, and of
-`test_relay_agent_…` the modules `firewall`, `host_run`, `jobs_manifests`, `network_rows`, `outer_filter` and `site`. That pull
-request also corrects two comments that describe the state of before, the one on `LAN_BRIDGE` in
+address again. The tests with both networks typed change in the same pull request, all in `scripts/tests`: `test_agent_pins`,
+`test_edge_render`, and of `test_relay_agent_…` the modules `firewall`, `host_run`, `jobs_manifests`, `network_rows`, `outer_filter`
+and `site`. That pull request also corrects two comments that describe the state of before, the one on `LAN_BRIDGE` in
 `kubernetes/apps/relay-agent-jobs/pve-403-proof.sh` and the one on `snat` in `kubernetes/infra/relay-agent-sdn/main.tf`, and the
-hosts' former addresses in the commands to copy: in `docs/runbooks`, those of `relay-agent-bootstrap.md`, `relay-agent-automation.md`
-and `relay-agent-vm-firewall.md`, and the heads of `scripts/relay_agent_host_run.py` and `scripts/relay-agent-host-run/compose.yaml`.
+hosts' former addresses in the commands to copy: in `docs/runbooks`, those of `relay-agent-bootstrap.md`, `relay-agent-automation.md`,
+`relay-agent-vm-firewall.md` and `relay-agent-vm-edge-tier.md`, and the heads of `scripts/relay_agent_host_run.py` and
+`scripts/relay-agent-host-run/compose.yaml`.
 The line with `talosctl` in `relay-agent-vm-firewall.md` and the one in `relay-agent-outer-filter.md` have the former address of a
-control plane, and change with them.
+control plane, and change with them. At the edge the hosts' former addresses go out of `agent_sources` in
+`kubernetes/edge/hostnames.yaml`, and out of the sentence on it in `docs/standards/edge-ingress.md` (5.3, "Agent").
 
 **A row alone proves nothing about the table.** So the Job reads the counters of the host's table through Prometheus
 before and after (`outer` in `jobs.json`; [the watch](relay-agent-outer-filter.md#the-watch)). `counted` names the rules

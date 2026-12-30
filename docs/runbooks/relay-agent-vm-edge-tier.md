@@ -139,7 +139,8 @@ Nobody logs in on a host for this. The edge's access log names the peer of every
 ```logql
 sum by (request_remote_ip, request_host, status) (
   count_over_time({namespace="edge", container="caddy"} | json
-    | request_remote_ip="192.168.0.2" or request_remote_ip="192.168.0.3" or request_remote_ip="192.168.0.4" [7d]))
+    | request_remote_ip="192.168.0.2" or request_remote_ip="192.168.0.3" or request_remote_ip="192.168.0.4"
+      or request_remote_ip="192.168.2.2" or request_remote_ip="192.168.2.3" or request_remote_ip="192.168.2.4" [7d]))
 ```
 
 Compare for equality, as here, and not with a regular expression: one with alternatives matched parts of other addresses.
@@ -316,7 +317,7 @@ Read it at the end of the window that the operator names; for the first rollout 
 
 ```bash
 # read-only; [220m] is the time from "Live" to the end of the window. In Git Bash put MSYS_NO_PATHCONV=1 in front of kubectl
-Q='sum by (request_remote_ip, request_host, request_tls_version, status) (count_over_time({namespace="edge", container="caddy"} | json | msg="handled request" | request_remote_ip="192.168.0.2" or request_remote_ip="192.168.0.3" or request_remote_ip="192.168.0.4" [220m]))'
+Q='sum by (request_remote_ip, request_host, request_tls_version, status) (count_over_time({namespace="edge", container="caddy"} | json | msg="handled request" | request_remote_ip="192.168.0.2" or request_remote_ip="192.168.0.3" or request_remote_ip="192.168.0.4" or request_remote_ip="192.168.2.2" or request_remote_ip="192.168.2.3" or request_remote_ip="192.168.2.4" [220m]))'
 kubectl --context admin@ai get --raw "/api/v1/namespaces/monitoring/services/loki:3100/proxy/loki/api/v1/query?time=2026-12-27T17:00:00Z&query=$(jq -rn --arg q "$Q" '$q|@uri')" |
   jq -r '.data.result[] | [.metric.request_remote_ip, .metric.request_host, .metric.request_tls_version // "-", .metric.status, .value[1]] | @tsv'
 ```

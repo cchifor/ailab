@@ -2243,10 +2243,10 @@ class AvailabilityTests(unittest.TestCase):
             render.check_markers(committed(), {"binaryData": {"unknown": "eA=="}})
 
 
-AGENT_IPS = ("192.168.0.2", "192.168.0.3", "192.168.0.4")  # ai-node1..3: what an agent VM arrives as (SNAT)
-# C2 (the Infra VLAN move, docs/runbooks/infra-zone-move.md): the same three hosts' Infra addresses, an agent source
-# beside the Home ones while the hosts move (kubernetes/edge/hostnames.yaml agent_sources, the registry's order). The
-# inventory check below stays on AGENT_IPS until the hosts' ansible_host moves.
+AGENT_IPS = ("192.168.0.2", "192.168.0.3", "192.168.0.4")  # ai-node1..3's former addresses, listed until the clean-up
+# C2 (the Infra VLAN move, docs/runbooks/infra-zone-move.md): the same three hosts' Infra addresses, what an agent VM
+# arrives as (SNAT) since host release 6. Both sets are agent sources (kubernetes/edge/hostnames.yaml agent_sources, the
+# registry's order). The inventory check below compares with these.
 AGENT_IPS_MOVED = ("192.168.2.2", "192.168.2.3", "192.168.2.4")
 AGENT_SOURCES = AGENT_IPS + AGENT_IPS_MOVED
 AGENT_HOSTS = ("git", "relay", "router")
