@@ -19,7 +19,7 @@
 variable "lab_vlan_guests" {
   description = "C1: the dev_worker_nodes names on the Lab VLAN 3 (192.168.3.<host number>/24). Every other VM stays on Home, untagged; dev-operator never moves. Add one name per move (docs/runbooks/dev-workers.md, \"VLAN move (C1)\")."
   type        = list(string)
-  default     = ["dev-worker-5"]
+  default     = ["dev-worker-5", "dev-worker-1", "dev-worker-3"]
   validation {
     condition     = length(distinct(var.lab_vlan_guests)) == length(var.lab_vlan_guests) && alltrue([for n in var.lab_vlan_guests : can(regex("^dev-worker-[0-9]+$", n))])
     error_message = "lab_vlan_guests: each entry is a dev worker name (dev-worker-N), at most once; dev-operator stays on Home."
