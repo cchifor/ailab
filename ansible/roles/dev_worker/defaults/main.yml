@@ -163,6 +163,9 @@ dev_worker_agent_usage_report_path: /usr/local/bin/agent-usage-report
 # supported when using Codex with a ChatGPT account") and 0.177.4 accepted. This floor reaches `codex exec`
 # (it runs its own app server). A TUI's model requests come from the managed app-server daemon, whose
 # package codex updates itself and the role does not manage (tasks/codex.yml, runbook dev-workers.md).
+# 0.180.0: the owner's upgrade (2026-12-29), not a model gate. Tested on dev-worker-6 through the router before
+# the bump: `codex exec` on gpt-6.3-astra answered with no model-metadata warning, as 0.177.4 does, and the
+# router lists gpt-6.3-astra for client_version 0.180.0.
 dev_worker_codex_version: "{{ dev_worker_tools.codex.version }}"
 # Written as TOP-LEVEL keys into each user's ~/.codex/config.toml (edit-in-place, see codex.yml).
 # Empty string = leave that key unmanaged. The latest Astra (owner, 2026-12-13): bump it with each new Astra,

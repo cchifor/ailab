@@ -916,8 +916,8 @@ ss -xp | awk -v i="$(ss -xp | grep -F "$s" | grep -v LISTEN | awk '{print $8}' |
 ```
 
 `scripts/validate-codex-fleet.sh` reports `daemon=<version>` next to `codex=` and marks
-`SKEW(cli!=daemon)`. `dev_worker_codex_version` is 0.177.4 (gpt-6.3-astra's floor, 2026-12-13). The
-`auth` command was measured on 0.160.0.
+`SKEW(cli!=daemon)`. `dev_worker_codex_version` is 0.180.0 (2026-12-29; gpt-6.3-astra's own floor is
+0.177.4, 2026-12-13). The `auth` command was measured on 0.160.0.
 
 **Codex upgrades and the app-server daemon.** A CLI upgrade (a `dev_worker_codex_version` bump) does not
 reach everything at once:
