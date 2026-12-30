@@ -2622,7 +2622,7 @@ class SmokeRoles(unittest.TestCase):
         # a wildcard host is asked by its probe name, as main() asks it: curl refuses a URL with a `*`
         self.assertIn("chk edge-smoke.c1.sandbox.chifor.me / 403 ''", checks)
         self.assertEqual([ln for ln in checks if "*" in ln], [])
-        self.assertIn('--resolve "$1:443:192.168.0.51"', text)
+        self.assertIn(f'--resolve "$1:443:{reg["vip"]}"', text)
         # the one curl call reads no curlrc (-q counts only as the first option) and uses no proxy
         (call,) = [ln[ln.index("curl "):] for ln in lines if "curl " in ln and not ln.startswith("#")]
         self.assertTrue(call.startswith("curl -q --noproxy '*' -sS "), call)

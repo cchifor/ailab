@@ -73,7 +73,7 @@ IDENTITY_INGRESS = [
     ((EDGE, EDGE_PROXY[1]), 8080),
 ]
 APP_INGRESS = [((EDGE, EDGE_PROXY[1]), 8000)]
-VIP = "192.168.0.51"
+VIP = "192.168.2.51"  # kubernetes/edge/hostnames.yaml `vip`, on the Infra VLAN since C2's edge cutover
 HOST_ALIASES = {"identity": {"auth.specpulse.ai": VIP}, "app": {"specpulse.ai": VIP, "auth.specpulse.ai": VIP}}
 PRIVATE_EXCEPT = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "127.0.0.0/8",
                   "100.64.0.0/10", "0.0.0.0/8", "224.0.0.0/4", "240.0.0.0/4", "198.18.0.0/15")
