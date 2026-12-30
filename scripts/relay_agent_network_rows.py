@@ -12,7 +12,9 @@ them, from the files that own the addresses and the names:
     openbao    the OpenBao NodePort on each control plane
     denyLive   denied destinations on which something really listens. An address on which nothing answers looks denied
                from everywhere. While the hosts and the control planes move, each stands here with both of its addresses
-               (`places`), and something listens on one of the two.
+               (`places`), and something listens on one of the two. The probe does not check that: a row does not run without
+               an entry here, and each entry must be blocked like every other target, but none has to answer anybody. So an
+               address where nobody lives does no harm in the list. That it was dropped, only `counted` shows.
 
   THE PROOF (docs/runbooks/relay-agent-outer-filter.md, "The watch")
     counted    a connection that does not come about shows no policy by itself: the target may be off, or somebody else may

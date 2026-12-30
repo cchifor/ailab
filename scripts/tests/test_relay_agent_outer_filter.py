@@ -20,6 +20,7 @@ Offline: no host, no Proxmox, no Ansible, and no `nft`. Pinned here:
     runbook carrying the role.
 """
 import ast
+import copy
 import fnmatch
 import hashlib
 import importlib.util
@@ -432,6 +433,32 @@ class LanAddress(unittest.TestCase):
                 self.assertEqual([f"hosts.{gone}: inventory/hosts.yml names no IPv4 address of this host for its agents to leave with "
                                   "(relay_agent_lan_address)"], caught.exception.errors)
                 self.assertEqual(1, rof.check()[0])
+
+    def test_the_rule_sets_page_refuses_such_a_host_with_the_same_words(self):
+        """host_rules() reads the inventory by itself. A row without the key, with a value that is no address, and an empty row."""
+        real = agent_pins.load_yaml(agent_pins.INVENTORY)
+        rows = real["all"]["children"]["pve_nodes"]["hosts"]
+        for gone in self.HOSTS:
+            without = {key: value for key, value in rows[gone].items() if key != "relay_agent_lan_address"}
+            for row in (without, without | {"relay_agent_lan_address": "ai-node.example"}, {}, None):
+                inventory = copy.deepcopy(real)
+                inventory["all"]["children"]["pve_nodes"]["hosts"][gone] = row
+                with self.subTest(host=gone, row=row):
+                    with self.assertRaises(rof.OuterFilterError) as caught:
+                        rof.host_rules(inventory)
+                    self.assertEqual([f"hosts.{gone}: inventory/hosts.yml names no IPv4 address of this host for its agents to leave "
+                                      "with (relay_agent_lan_address)"], caught.exception.errors)
+
+    def test_the_key_is_the_hosts_address_or_its_counterpart_in_the_other_network(self):
+        """A host moves from one of the two networks to the other and keeps its last number (docs/network-plan.md). The key follows
+        with the host release. Which of the two it is, is not held here: a host that has moved and waits for its release is no fault."""
+        hosts = agent_pins.load_yaml(agent_pins.INVENTORY)["all"]["children"]["pve_nodes"]["hosts"]
+        self.assertEqual(self.HOSTS, tuple(sorted(hosts)))
+        for node, row in hosts.items():
+            with self.subTest(node):
+                network, _, number = row["ansible_host"].rpartition(".")
+                self.assertIn(network, ("192.168.0", "192.168.2"))
+                self.assertIn(row["relay_agent_lan_address"], (f"192.168.0.{number}", f"192.168.2.{number}"))
 
 
 class Verify(unittest.TestCase):

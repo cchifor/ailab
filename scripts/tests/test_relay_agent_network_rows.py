@@ -128,6 +128,21 @@ class Counters(unittest.TestCase):
         packets = {rule: row["packets"] for row in JOBS["outer"]["counted"] for rule in row["rules"]}
         self.assertEqual((packets[taken], packets["forward_from_agent ip daddr @hard_deny goto drop_logged"]), (10, 610))
 
+    def test_the_move_of_the_agents_own_host_moves_its_addresses_from_one_chain_to_the_other(self):
+        """The targets are the same. `input` counts those on the host's own addresses, `forward` those on the ones that it had."""
+        def packets(own):
+            return {tuple(row["rules"]): row["packets"] for row in rows.expected(self.scans, NETWORK["dns"]["others"], self.chains, own)}
+
+        tried = [target.rpartition(":")[0] for scan in self.scans for target in scan]
+        old, new = (sum(tried.count(f"{network}.{number}") for number in (4, 255)) for network in ("192.168.0", "192.168.2"))
+        self.assertTrue(old and new)
+        before, after = packets(OWN), packets(rows.own_addresses("192.168.2.4", "192.168.2.0/24", VNET))
+        self.assertEqual(before, {tuple(row["rules"]): row["packets"] for row in JOBS["outer"]["counted"]})
+        taken = ("input_from_agent goto drop_logged",)
+        private = next(rules for rules in before if "forward_from_agent ip daddr @hard_deny goto drop_logged" in rules)
+        self.assertEqual(after, before | {taken: before[taken] - old + new, private: before[private] + old - new})
+        self.assertNotEqual(after, before, "so the generator writes `counted` anew with that move, and with no other host's")
+
     def test_the_lan_of_the_inventory_is_the_one_on_the_hosts_interface(self):
         """The bootstrap read the networks of the cluster's links from the hosts' own interfaces."""
         reported = yaml.safe_load((ROOT / "kubernetes/infra/relay-agent-identity/host-facts.yaml").read_text(encoding="utf-8"))
