@@ -215,7 +215,24 @@ kube-state-metrics exports them, and the change notice puts them into its report
 
 New image: a pull request pins another relay release in `ansible/relay-agent-vm-image-inputs.yml`, and the owner tags a
 host release that contains it. Everything else is proposed, as for a failed build. A later host release alone builds
-nothing again.
+nothing again. When the new template exists, [its rights](#the-rights-on-a-new-template) are set again.
+
+### The rights on a new template
+
+`identity.yaml` gives each of the provider's two tokens, the gate's test token and the VM agent's, a row on the template:
+`VM.Clone` and `VM.Audit` on `/vms/<template VMID>`. **Proxmox deletes the rights on a VM when it destroys the VM.** A new image
+replaces the VM under the same VMID, so these rows are gone after it. Nothing sets them again by itself, and no alert says so.
+Before the next run of [the R1 gate](#the-r1-gate), and before an agent VM is made:
+
+1. The operator runs `identity` on `ai-node3` ([from another machine](relay-agent-bootstrap.md#from-another-machine), act 13), with an
+   approval of its own. **The dry run comes first and names exactly four changes**, `pveum acl modify /vms/<template VMID> … --roles
+   RelayAgentVmTemplate --propagate 0`: for each of the two users and for each of their tokens. It says of all four tokens of
+   `identity.yaml` that they exist. With any other change in it nobody goes on.
+2. The real run makes these four changes and reads back: `verify: ok`. For that it asks Proxmox for the effective permissions of
+   every token, the ones on the template among them.
+
+No Proxmox token is made in such a run, so [the two logins](relay-agent-bootstrap.md#the-two-logins) of the bootstrap stay closed.
+Without the rights the gate makes no VM: it fails at `read`, where `template-image` says `forbidden`.
 
 ### The build failed: what now
 
@@ -266,7 +283,8 @@ What the Job does with it:
   3. `relay-agent/template-protection` again, once the new template exists: the protection comes back. Its plan is
      approved and the approval cleared.
 
-  While one of them has to wait, the run of `.gitea/workflows/relay-agent-plan-review.yaml` says for what.
+  While one of them has to wait, the run of `.gitea/workflows/relay-agent-plan-review.yaml` says for what. After the third
+  comes what the automation does not propose: [the rights on the new template](#the-rights-on-a-new-template).
 
 **A template that has clones cannot be replaced**: Proxmox refuses it. Before a new image, `test_vm.enabled` of `site.yaml`
 is set to `false` and the pool's plan applied.
@@ -442,6 +460,10 @@ pass within that hour takes a new `runs.gate`.**
    The render refuses an image while the hosts' CA certificate is not recorded, because the CLI could not connect.
 2. `runs.gate`: the run id. A new one runs the gate again.
 3. For the first run only: remove `suspend: true` from `r1-gate-job.yaml`.
+
+**Before the merge, when the template was made anew since the last `identity`**: [its rights](#the-rights-on-a-new-template) are set
+again and read back. **Before every merge its protection is on**: `qm config <template VMID>` shows `protection: 1`. Without it
+the proof does not send the delete of the template and counts that row as failed, so the run cannot pass. The merge starts the run.
 
 The CLI's configuration is not part of it: `scripts/relay_agent_site.py` writes it. The gate's VMs have the VMIDs from
 `relay.gate_from` of `site.yaml` to the end of the agent band, which no agent gets, and the site id `relay.gate_site_id`,

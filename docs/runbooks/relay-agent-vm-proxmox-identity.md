@@ -127,6 +127,10 @@ VNet even though it can never change a NIC. It is granted on the VNet's own path
 **The template is in the build pool, never the agent pool.** The runtime tokens hold `VM.Allocate`
 on the agent pool, which is the right to delete a member.
 
+**The template's row goes with the template.** Proxmox deletes the rights on a VM when it destroys the
+VM. After every new image the bootstrap's `identity` sets this row again
+([relay-agent-jobs.md](relay-agent-jobs.md#the-rights-on-a-new-template)).
+
 **The band is not enforced by Proxmox.** `VM.Allocate` on the pool lets the token create a VM with
 any free VMID, as long as it goes into the pool. The band is enforced by the client's scope check
 and by the `next-id` reservation. The ACL confines the token to pool members, whatever their id.
