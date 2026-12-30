@@ -44,12 +44,13 @@ no_outcome() { [ ! -e "$R/outcome" ] || die "an outcome is recorded ($(cat "$R/o
 mkdir -p -m 700 "$R"
 
 kj() { local out; out=$("${K[@]}" "$@" -o json) || die "kubectl $*"; printf '%s' "$out"; }
-# the edge's VIP: from a checkout the registry's rendered `vip`, from a scratch copy (no registry beside it) the address
-# written here, which test_specpulse_hosted_phase2.py holds to the registry's
+# the edge's VIP: from a checkout the registry's rendered `vip` (no such file: an error), from a scratch copy, which has no
+# registry folder beside it, the address written here, which test_specpulse_hosted_phase2.py holds to the registry's
 EDGE_VIP=192.168.2.51
 edge_vip() {
-  local f=$D/../../kubernetes/edge/lan-hosts.json
-  if [ -e "$f" ]; then python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["vip"])' "$f"; else echo "$EDGE_VIP"; fi
+  local reg=$D/../../kubernetes/edge
+  if [ -d "$reg" ]; then python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["vip"])' "$reg/lan-hosts.json"
+  else echo "$EDGE_VIP"; fi
 }
 # one pod by label: Running, not deleting, every listed container ready (restarts noted), all on podcheck.py's WANT -> "name uid"
 one_pod() {

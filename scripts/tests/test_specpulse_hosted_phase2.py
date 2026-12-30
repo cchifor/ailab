@@ -320,6 +320,13 @@ class Phase2(unittest.TestCase):
         text = (base.REPO / "scripts/specpulse-clone/run.sh").read_text(encoding="utf-8")
         part = re.search(r"^EDGE_VIP=\S+\nedge_vip\(\) \{\n.*?^\}\n", text, re.M | re.S)
         self.assertIsNotNone(part, "run.sh has no EDGE_VIP with edge_vip() below it")
+        self.assertIn('vip=$(edge_vip) || die', text)
+        self.assertEqual(re.findall(r'--resolve\s+(\S+)', text), ['"specpulse.ai:443:$vip"'])  # no address of its own
+
+        def ask(folder):
+            return subprocess.run(["bash", "-c", f'set -euo pipefail\nD=$1\n{part[0]}edge_vip', "-", str(folder)],
+                                  capture_output=True, text=True, check=False)
+
         with tempfile.TemporaryDirectory() as tmp:
             scratch, checkout = pathlib.Path(tmp, "scratch"), pathlib.Path(tmp, "checkout")
             other, edge = checkout / "scripts/specpulse-clone", checkout / "kubernetes/edge"
@@ -327,9 +334,16 @@ class Phase2(unittest.TestCase):
                 d.mkdir(parents=True)
             (edge / "lan-hosts.json").write_text('{"vip": "192.0.2.1"}', encoding="utf-8")  # another address: it is read
             for d, want in ((base.REPO / "scripts/specpulse-clone", VIP), (scratch, VIP), (other, "192.0.2.1")):
-                r = subprocess.run(["bash", "-c", f'set -euo pipefail\nD=$1\n{part[0]}edge_vip', "-", str(d)],
-                                   capture_output=True, text=True, check=False)
+                r = ask(d)
                 self.assertEqual((r.returncode, r.stdout.strip()), (0, want), f"{d}: {r.stderr}")
+            for broken in ("", "{}", None):  # a checkout whose rendered file is empty, has no `vip`, or is not there
+                if broken is None:
+                    (edge / "lan-hosts.json").unlink()
+                else:
+                    (edge / "lan-hosts.json").write_text(broken, encoding="utf-8")
+                r = ask(other)
+                self.assertNotEqual(r.returncode, 0, repr(broken))
+                self.assertEqual(r.stdout, "", repr(broken))
 
     def test_the_edge_grants_negative_fixtures(self):
         ident = self.labels(self.find("Deployment", "identity"))
