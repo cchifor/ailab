@@ -275,7 +275,7 @@ Each is a default in `defaults/main.yml`. None has been agreed with the plan own
 | --- | --- | --- |
 | How old an image may get | 30 days | Security updates reach an agent VM with a new image only ([How old an image gets](#how-old-an-image-gets)). |
 | uid and gid of `relay` | 2000 | Files on a workspace volume outlive the instance. Once a volume exists the numbers cannot change. |
-| `relay` in the `docker` group | yes | Compose parity needs the socket. It is root in the guest, which the contract already assumes. |
+| `relay` in the `docker` group | yes | Compose parity needs the socket. It is root in the guest, which the contract already assumes. The profile for Playwright's Chromium depends on it: with `no` the role stops before that profile (`tasks/sandbox.yml`), because it would then be a real grant and has to be decided again. |
 | `relay` has no sudo rule | none | The contract says guest code is root; whether the harness also gets `sudo` is not stated anywhere. |
 | PATH for the harness | a drop-in on `relay-holder.service` and `relay-turn-driver.service` | systemd reads no `profile.d` file, so without it the harness finds no `claude`, `codex`, `pi` or `cargo`. The units are the relay repository's; it may prefer to carry the PATH in `holder.env`. |
 | Claude Code's version | exactly the manifest's | On a dev-worker it is a floor and the role installs `@latest`. An image must build the same twice. The CLI can still update itself in a running guest. |

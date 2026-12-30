@@ -779,6 +779,28 @@ class Renders(unittest.TestCase):
         for path in role_files(".yml", ".j2"):
             self.assertNotIn("apparmor_restrict_unprivileged_userns", "\n".join(code_lines(path)), path.name)
 
+    def test_the_browser_profile_is_refused_when_the_relay_user_cannot_use_docker(self):
+        tasks = yaml.safe_load((ROLE / "tasks/sandbox.yml").read_text(encoding="utf-8"))
+        at = next(i for i, t in enumerate(tasks) if t.get("ansible.builtin.template", {}).get("src") == "apparmor-relay-agent-chromium.j2")
+        # Right before the profile, so nothing of it is there when the role stops, and in every run: with nothing that skips it.
+        guard = tasks[at - 1]
+        self.assertEqual(sorted(guard), ["ansible.builtin.assert", "name"])
+        rule = guard["ansible.builtin.assert"]
+
+        def passes(**over):
+            return all(env().compile_expression(c, undefined_to_none=False)(**role_context(**over)) for c in rule["that"])
+
+        self.assertTrue(passes())
+        self.assertFalse(passes(relay_agent_vm_user_in_docker_group=False))
+        self.assertFalse(passes(relay_agent_vm_user_in_docker_group="no"))
+        self.assertIn("decided again", rule["fail_msg"])
+        # It is the setting that puts the user into the group.
+        group = next(t for name, t in all_tasks() if name == "docker.yml" and t.get("ansible.builtin.user", {}).get("groups") == "docker")
+        self.assertEqual([group["when"]], rule["that"])
+        sandbox, = [t for t in yaml.safe_load((ROLE / "tasks/main.yml").read_text(encoding="utf-8"))
+                    if t.get("ansible.builtin.import_tasks") == "sandbox.yml"]
+        self.assertNotIn("when", sandbox)
+
     def test_the_browser_profile_is_tried_on_the_build_machines_kernel(self):
         tasks = [t for name, t in all_tasks() if name == "sandbox.yml"]
         profile = next(t for t in tasks if "ansible.builtin.template" in t)["ansible.builtin.template"]

@@ -85,6 +85,15 @@
     - relay_agent_vm_kernel_checks | bool
     - not ansible_check_mode
 
+# Without a `when`, so that the containerised check asks it too: the profile below stands on this setting.
+- name: Refuse the browser profile when the relay user cannot use Docker
+  ansible.builtin.assert:
+    that:
+      - relay_agent_vm_user_in_docker_group | bool
+    fail_msg: >-
+      The browser profile gives the relay user nothing new only while that user can use Docker
+      (relay_agent_vm_user_in_docker_group): without Docker it would be a real grant and has to be decided again.
+
 # The same restriction ends Playwright's Chromium when a program starts it with its sandbox on, as the parity probe does.
 # The profile's own header explains its form. No browser is in the image: it attaches to the ones an agent downloads.
 - name: AppArmor profile letting Playwright's Chromium create its user namespace

@@ -8,6 +8,10 @@
 #
 # It confines nothing. The directories are the relay user's own, because that is where Playwright puts a browser, so
 # this is no wall between that user and the kernel: the wall of an agent VM is the VM.
+#
+# On purpose it departs from the rule of the dev-workers, a profile only on a program that root owns (dev_worker role,
+# tasks/codex_sandbox.yml), because an agent VM has one user, is thrown away, and that user already has the whole
+# machine through Docker.
 abi <abi/4.0>,
 include <tunables/global>
 
