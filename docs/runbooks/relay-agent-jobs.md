@@ -367,16 +367,25 @@ as failed:
 The names and the addresses of the last five rows are generated from the edge's files, the inventory and the cluster's
 (`scripts/relay_agent_network_rows.py`), so a new name at the edge is asked for without anybody's thinking of it.
 
-**A host and a node of the cluster stand in the list with two addresses while they move**, one after the other, from
+**A host, a node of the cluster and the registry stand in the list with two addresses while they move**, one after the other, from
 `192.168.0.0/24` to `192.168.2.0/24` with their last number (`places` in that module): the list is the same before and after each
 move. On the address where nobody lives, a row shows only that the host's table dropped the attempt, because the table has to
-have counted it. That something would have answered shows the other address.
-`counted` stays too, but for the host of the agent VMs: a packet to one of its own addresses is counted by the chain `input`, and
-one to its other address by `forward`. These numbers follow the address that the packet table has for this host
-(`relay_agent_lan_address` in `inventory/hosts.yml`), so they change with the host release that moves it there, and not with `ansible_host`.
+have counted it. That something would have answered shows the other address. The registry's new address is there with the port on
+which it listens; its other ports are tried on the address that the packet table has, where they have a counter of their own.
+`counted` stays too, but for the host of the agent VMs and for the registry: a packet to one of the host's own addresses is counted by
+the chain `input`, and one to its other address by `forward`; one to the registry by the rule that names it, and one to its other
+address by `@hard_deny`. These numbers follow the address that the packet table has for the machine (`relay_agent_lan_address` in
+`inventory/hosts.yml`), so they change with the host release that moves it there, and not with `ansible_host`.
+**Between the move of the agents' own host and that release the numbers of `input` do not fit**, because its kernel goes by the
+address that the host has. A `short` from that time is no fault of the table. The Jobs ask the Proxmox API at the address that the
+table has, so in that time none of them gets as far as a VM.
+
 **Nothing takes the old addresses out by itself.** When the last one has moved, a pull request of its own does: from `deny` in
 `probe-config.yaml`; from `places` in `scripts/edge/agent_pins.py`, which `denyLive` and `openbao` are generated with; from the
-endpoints in `kubernetes/infra/relay-agent-firewall/variables.tf`; and from `scripts/relay_agent_host_run.known_hosts`.
+endpoints in `kubernetes/infra/relay-agent-firewall/variables.tf`; and from `scripts/relay_agent_host_run.known_hosts`. Without
+`places` the checks of `edge_vip` (`scripts/edge/agent_pins.py`) and of `ansible_host` (`scripts/relay_agent_site.py`) accept one
+address again. The tests with both networks typed change in the same pull request, all in `scripts/tests`: `test_agent_pins`, and of
+`test_relay_agent_…` the modules `firewall`, `host_run`, `jobs_manifests`, `network_rows`, `outer_filter` and `site`.
 
 **A row alone proves nothing about the table.** So the Job reads the counters of the host's table through Prometheus
 before and after (`outer` in `jobs.json`; [the watch](relay-agent-outer-filter.md#the-watch)). `counted` names the rules
@@ -410,10 +419,10 @@ fails the run. The log names each row that did not pass (`probe_row_did_not_pass
 this driver with the list of that day, ran behind the committed table in network namespaces, and the table counted exactly the
 `counted` of that list in every round: with an empty neighbour table, with a filled one and with one that is full of failed entries,
 and with `bridge-nf-call-iptables` off and on. The numbers of today are reckoned from the same rules and were not measured there.
-They differ in the group of `@hard_deny`, which had 570 packets then and has 610 now:
+They differ in the group of `@hard_deny`, which had 570 packets then and has 611 now:
 
 - five targets in `192.168.3.0/24` came later, one attempt each;
-- so did the second address of each host and node that moves, 33 targets in `192.168.2.0/24` with 36 attempts;
+- so did the second address of each machine that moves, 34 targets in `192.168.2.0/24` with 37 attempts;
 - `192.168.0.255` is counted by `input_from_agent` instead. The LAN there was a `/23` on the host too, and on the host it is a `/24`
   (`own_addresses` in `scripts/relay_agent_network_rows.py`).
 
