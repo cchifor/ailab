@@ -212,10 +212,19 @@ files there, and `pvecm delnode` does not delete them either.
    systemd-run --on-active=600 --unit=c2-revert /bin/sh $B/revert.sh $B
    systemctl list-timers 'c2-revert*' --no-pager | grep -q c2-revert
    cp $B/interfaces.c2 /etc/network/interfaces && cp $B/hosts.c2 /etc/hosts && cp $B/resolv.c2 /etc/resolv.conf
-   systemd-run --unit=c2-apply ifreload -a
+   systemd-run --unit=c2-apply /bin/sh -c 'for i in 1 2 3 4 5 6; do ifreload -a && exit 0; echo retry; sleep 2; done; exit 1'
    ```
+   The retry is for the ifupdown lock. A host's `tb-link.timer` runs `ifup` every 30 s (at `:00` and `:30`) and
+   holds `/run/network/.lock` while it does. An `ifreload -a` that starts in that moment fails at once with
+   "Another instance of this program is already running" (exit 89) and changes nothing (S4, 2026-12-30: step 1
+   at 21:08:00Z on ai-node1). Start step 1 away from `:00` and `:30` as well.
 2. From the workstation, within 2 minutes, a NEW session to `192.168.2.N`: `ping -c 3 192.168.2.1`; `ip -br addr`
    shows `192.168.2.N` on `vmbr0v2` and no `192.168.0.N`; `systemctl status c2-apply` ended with status 0.
+   If `192.168.2.N` does not answer, the old address still does: read `systemctl show c2-apply -p Result -p
+   ExecMainStatus` and `journalctl -u c2-apply` over a session to `192.168.0.N`. On a failed apply the new files are
+   already in place and the timer is still armed, so run the apply again under a new unit name
+   (`systemd-run --unit=c2-apply2 ...`, the same command); a failed transient unit keeps its name until
+   `systemctl reset-failed`.
 3. Only then, in that session: `systemctl stop c2-revert.timer`.
 4. **On a quorate PEER** (still on Home): the two reloads. One script with its own directory. The generator
    writes both files from the live one and refuses unless the host has exactly one node block:
