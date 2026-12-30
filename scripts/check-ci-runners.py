@@ -37,7 +37,7 @@ from dataclasses import dataclass, field
 DEFAULT_RUNNERS = [
     ("192.168.3.14", "ci-runner-1"),  # Lab VLAN 3 since 2026-12-30 (C1)
     ("192.168.3.15", "ci-runner-2"),  # Lab VLAN 3 since 2026-12-30 (C1)
-    ("192.168.0.16", "ci-runner-3"),
+    ("192.168.3.16", "ci-runner-3"),  # Lab VLAN 3 since 2026-12-30 (C1)
     ("192.168.3.17", "ci-runner-4"),  # Lab VLAN 3 since 2026-12-30 (C1)
     ("192.168.3.18", "ci-runner-5"),  # Lab VLAN 3 since 2026-12-30 (C1)
 ]
