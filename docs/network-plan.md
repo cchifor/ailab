@@ -9,11 +9,14 @@ Keep them in sync.
 | Network | Purpose | Notes |
 |---|---|---|
 | `192.168.0.0/23` | UniFi network `Home` (gateway `.0.1`, a UniFi UXG) | ONE /23, verified on the UniFi controller 2026-10-27. The lower half is the Proxmox management LAN (nodes `.2/.3/.4`, UI `https://192.168.0.2:8006`) and this file's static registry; the upper half holds the QNAP (`ai-storage` = `192.168.1.225`), the UniFi Cloud Key (`192.168.1.152`) and DHCP clients. Same L2 segment, not routed |
-| `192.168.2.0/24`, `.20`, `.25`, `.30`, `.40`, `.50`, `.60`, `.99` | UniFi VLANs Lab, Smarthome, Automation, Appliances, Cameras, Trusted, Guest, Mgmt | Routed through the UXG. Trusted (`.50`) and Mgmt (`.99`) are trusted sources for the edge's private hosts (`docs/standards/edge-ingress.md`) |
+| `192.168.2.0/24`, `.20`, `.25`, `.30`, `.40`, `.50`, `.60`, `.99` | UniFi VLANs Infra (VLAN 2, empty; it was named Lab until the owner's 2026-12-29 naming, which C1 applies on the controller first), Smarthome, Automation, Appliances, Cameras, Trusted, Guest, Mgmt | Routed through the UXG. Trusted (`.50`) and Mgmt (`.99`) are trusted sources for the edge's private hosts (`docs/standards/edge-ingress.md`) |
+| `192.168.3.0/24` | UniFi network `Lab` (VLAN 3, gateway and DNS `192.168.3.1`, the UXG; a zone of its own): the untrusted guests, which run agent- and PR-written code | New for C1 (owner decision 2026-12-29). Every guest on it is static, with the host number it had on `Home` (`192.168.0.N` → `192.168.3.N`); DHCP only `.240`–`.250`. ailab allocates its statics in the table "Lab (VLAN 3)" below. In the edge's LAN tier, never its admin tier (`kubernetes/edge/hostnames.yaml`) |
 
-The eight VLANs (`192.168.2.0/24`, `.20`, `.25`, `.30`, `.40`, `.50`, `.60` and `.99`, each a `/24`; the UniFi
-controller's network list, 2026-12-25) all lie outside ailab's `/23`. The home network owns them (the
-`cchifor/home` repo): ailab tooling must not allocate addresses in them.
+The eight VLANs of the second row (`192.168.2.0/24`, `.20`, `.25`, `.30`, `.40`, `.50`, `.60` and `.99`, each a `/24`;
+the UniFi controller's network list, 2026-12-25) all lie outside ailab's `/23`. The home network owns them (the
+`cchifor/home` repo): ailab tooling must not allocate addresses in them. `Lab` (VLAN 3) is the exception: the home
+network owns the network, its zone and its rules, and ailab and cloudlab allocate their guests' statics in it, in the
+table below.
 
 ### Lab statics in the lower half of `192.168.0.0/23` — static allocations (IPAM registry)
 
@@ -71,19 +74,19 @@ lease cloud-ci-11's static `.50`; the edge work moved it to `.52` and took `.51`
 | `.2 / .3 / .4` | Proxmox hosts `ai-node1/2/3` | — | `inventory/hosts.yml` |
 | `.5 / .6` | 🔒 **cloudlab** CI runner VMs `cloud-ci-7/8` (cloud3, fourth and fifth; placed on measured load 2026-09-30, disks on `local-nvme`) | 6107–6108 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
 | `.7` | 🔒 **cloudlab** CI runner VM `cloud-ci-12` (cloud3, sixth; placed on measured load 2026-10-04, disk on `local-nvme`) | 6112 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
-| `.8`–`.11` | Dev-worker VMs `dev-worker-1..4` — **slot ≠ vmid** since the 2026-09-23 re-slot: `.10` = `dev-worker-3` = vmid 4204, `.11` = `dev-worker-4` = vmid 4205 | 4201, 4202, 4204, 4205 | `kubernetes/infra/dev-workers/variables.tf` |
+| `.8`–`.11` | Dev-worker VMs `dev-worker-1..4` — **slot ≠ vmid** since the 2026-09-23 re-slot: `.10` = `dev-worker-3` = vmid 4204, `.11` = `dev-worker-4` = vmid 4205 — **moving in C1 (2026-12-29)** to the same host number on `Lab` (table below); this row keeps the address until the move is verified | 4201, 4202, 4204, 4205 | `kubernetes/infra/dev-workers/variables.tf` |
 | `.12` | 🔒 **cloudlab** CI runner VM `cloud-ci-13` (cloud3, seventh; 2026-10-04, disk on `local-nvme`) — was `dev-worker-5` until the 2026-09-23 re-slot | 6113 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
 | `.13` | Operator VM `dev-operator` (created as `operator-1`, renamed 2026-12-28 by owner decision; ai-node2; the VM the operator session runs on instead of the owner's workstation). Owner decisions 2026-12-27: this address, vmid 4210 on ai-node2, and retiring the 🔒 **cloudlab** CI runner VM `cloud-ci-9` (6109, cloud2) that held it. `cloud-ci-9` had been quarantined since 2026-11-17 (cloud2's bad RAM), stopped with onboot off, so the address was silent before its destroy. operator-1 was created on 2026-12-27 at 12:08Z, with 6109 stopped and nothing answering ARP for `.13`. cloudlab's apply destroyed VM 6109 at 13:08Z, and since then only operator-1's MAC answers for `.13`. Earlier `dev-worker-6`, retired 2026-09-21. Not a Kubernetes node; inside `kubernetes/edge/hostnames.yaml` `admin_sources.exclude` (`.0/27`) like every lab static, and admitting it to the admin tier is a separate owner decision | 4210 | `kubernetes/infra/dev-workers/variables.tf` |
-| `.14`–`.18` | CI runner VMs `ci-runner-1..5` (GitHub + Gitea Actions) | 4101–4105 | `kubernetes/infra/runners/variables.tf` |
-| `.19` | CI runner VM `ci-runner-6` | 4106 | `kubernetes/infra/runners/variables.tf` |
+| `.14`–`.18` | CI runner VMs `ci-runner-1..5` (GitHub + Gitea Actions) — **moving in C1 (2026-12-29)** to the same host number on `Lab` (table below); this row keeps the address until the move is verified | 4101–4105 | `kubernetes/infra/runners/variables.tf` |
+| `.19` | CI runner VM `ci-runner-6` — **moving in C1 (2026-12-29)** to the same host number on `Lab` (table below); this row keeps the address until the move is verified | 4106 | `kubernetes/infra/runners/variables.tf` |
 | `.20 / .21 / .22` | 🔒 **cloudlab** GPU hosts `cloud1/2/3` (bare metal, static) | — | `../cloudlab/inventory/hosts.yml` |
 | `.23` | **free** — was CI runner VM `ci-runner-10` (4110, ai-node2), retired by owner decision on 2026-12-27 to make room on ai-node2 for `dev-worker-8` (now `dev-worker-6`). VM 4110 was destroyed on 2026-12-27 at 12:50Z, and its Gitea registration (id 17) was deleted at 12:50Z. At 12:50:17Z nothing answered ping or ARP on `.23`. Not yet checked on the UniFi controller's client list: do that, and the ping and ARP check again, before allocating it. Inside `kubernetes/edge/hostnames.yaml` `admin_sources.exclude` (`.0/27`) | — | — |
-| `.24 / .25` | Reviewer VMs `reviewer-1/2` | 4501–4502 | ⚠️ unmanaged — see note below |
+| `.24 / .25` | Reviewer VMs `reviewer-1/2` — **moving in C1 (2026-12-29)** to the same host number on `Lab` (table below); this row keeps the address until the move is verified | 4501–4502 | ⚠️ unmanaged — see note below |
 | `.26` | 🔒 **cloudlab** LXC `cloud-llm-3` | 5101 | `../cloudlab/README.md` |
 | `.27 / .28` | 🔒 **cloudlab** LXCs `cloud-exec-1/2` | 5102–5103 | `../cloudlab/kubernetes/infra/executor-lxc/variables.tf` |
 | `.29` | 🔒 **cloudlab** CI runner VM `cloud-ci-6` (cloud1; quarantined 2026-09-24 for cloud1's bad RAM, #848; REBUILT 2026-10-12 at 12 GiB / 6 vCPU after its 8 bad pages were retired) — was `ci-runner-7`, retired 2026-09-16 | 6106 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
 | `.30` | 🔒 **cloudlab** CI runner VM `cloud-ci-5` (cloud3, third; the sizing gate was met 2026-09-23: 195 GiB available with two runners at ceiling) — was `ci-runner-8`, retired 2026-09-12 | 6105 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
-| `.31` | CI runner VM `ci-runner-9` (moved off `.22` on 2026-09-03; moved ai-node2→ai-node1 on 2026-09-07; moved ai-node1→ai-node3 on 2026-11-26; pinned 14 GiB, 60 MiB/s write cap) | 4109 | `kubernetes/infra/runners/variables.tf` |
+| `.31` | CI runner VM `ci-runner-9` (moved off `.22` on 2026-09-03; moved ai-node2→ai-node1 on 2026-09-07; moved ai-node1→ai-node3 on 2026-11-26; pinned 14 GiB, 60 MiB/s write cap) — **moving in C1 (2026-12-29)** to the same host number on `Lab` (table below); this row keeps the address until the move is verified | 4109 | `kubernetes/infra/runners/variables.tf` |
 | `.32 / .33` | 🔒 **cloudlab** CI runner VMs `cloud-ci-1/2` (cloud1, opportunistic Gitea Actions runners — online only while the cloud cluster is up; ADR 0032) | 6101–6102 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
 | `.34 / .35` | 🔒 **cloudlab** CI runner VMs `cloud-ci-3/4` (cloud3, same) — cloudlab's unbuilt Talos-GPU-worker spec had pencilled `.32`–`.34`; it re-reserves elsewhere when built | 6103–6104 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
 | `.36` | OCI registry LXC `ai-registry` | 5005 (ai-node3, since 2026-11-21; the old CT 5004 was destroyed 2026-11-22) | `kubernetes/infra/registry-lxc/variables.tf` (`registry_lxc_n3`) |
@@ -93,7 +96,7 @@ lease cloud-ci-11's static `.50`; the edge work moved it to `.52` and took `.51`
 | `.40` | Talos control-plane VIP (k8s API `:6443`) | — | `kubernetes/infra/variables.tf` |
 | `.41 / .42 / .43` | Talos control-plane VMs `talos-cp1/2/3` | 4001–4003 | `kubernetes/infra/variables.tf` |
 | `.44` | 🔒 **cloudlab** CI runner VM `cloud-ci-10` (cloud2, second; 2026-10-04; 12 GiB since its drained restart on 2026-12-27) — was AI LLM LXC `ai-llm-1` (5001), destroyed 2026-10-02 | 6110 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
-| `.45 / .46` | Dev-worker VMs `dev-worker-5` / `dev-worker-6` (2026-12-27, created as `dev-worker-7` / `dev-worker-8` and renamed 2026-12-28 by owner decision; vmids 4207 / 4208, ai-node1 / ai-node2). Until then they were the AI LLM LXCs `ai-llm-2/3` (5002–5003), **released 2026-12-08** (ADR 0044) and reserved until 2027-01-07 for a rollback rebuild; **the owner ended that window on 2026-12-27**, and `dev-worker-8` was created only after `ci-runner-10` left ai-node2 (dev-worker-7 at 13:01Z, dev-worker-8 at 13:02Z). Both were already in `kubernetes/edge/hostnames.yaml` `admin_sources.exclude` (`.32/28`) | 4207, 4208 | `kubernetes/infra/dev-workers/variables.tf` |
+| `.45 / .46` | Dev-worker VMs `dev-worker-5` / `dev-worker-6` (2026-12-27, created as `dev-worker-7` / `dev-worker-8` and renamed 2026-12-28 by owner decision; vmids 4207 / 4208, ai-node1 / ai-node2). Until then they were the AI LLM LXCs `ai-llm-2/3` (5002–5003), **released 2026-12-08** (ADR 0044) and reserved until 2027-01-07 for a rollback rebuild; **the owner ended that window on 2026-12-27**, and `dev-worker-8` was created only after `ci-runner-10` left ai-node2 (dev-worker-7 at 13:01Z, dev-worker-8 at 13:02Z). Both were already in `kubernetes/edge/hostnames.yaml` `admin_sources.exclude` (`.32/28`) — **moving in C1 (2026-12-29)** to the same host number on `Lab` (table below); this row keeps the address until the move is verified | 4207, 4208 | `kubernetes/infra/dev-workers/variables.tf` |
 | `.47 / .48 / .49` | Talos agent-node VMs `agent-node-1/2/3` (ADR 0019) | 4301–4303 | `kubernetes/infra/agent-nodes/variables.tf` |
 | `.50` | 🔒 **cloudlab** CI runner VM `cloud-ci-11` (cloud2, third; 2026-10-04, disk on `local-nvme`; 12 GiB since its drained restart on 2026-12-27) | 6111 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
 | `.51` | **Edge ingress VIP** — reserved 2026-10-27 for MetalLB pool `edge`, the `edge-proxy` front door for `*.chifor.me` (ADR 0040; deployed in its P2, and the gateway's WAN 443 forward points here from P3) | — | `kubernetes/apps/infrastructure/metallb-config/`, `kubernetes/edge/hostnames.yaml` |
@@ -122,6 +125,65 @@ into `admin_sources.exclude` in the same change, for the same reason.
 > **Keep all lab static IPs inside `.2`–`.56`.** The DHCP pool starts at `.57` (applied 2026-12-21), so anything `.57`+
 > can be leased to a random client — exactly the collision that pushed the AI LXCs off `.51`–`.53`
 > into the static block (the retired `kubernetes/infra/ai-lxc/variables.tf`).
+
+### Lab (VLAN 3) `192.168.3.0/24` — static allocations (IPAM registry)
+
+**This table is the IPAM registry for `Lab`.** Written 2026-12-29 for C1, from the Home table above and the C1
+decisions; nothing in it is verified on the live network yet. Allocate from the `free` rows ONLY, and update this
+table in the SAME change that allocates the address.
+
+Rules:
+
+- **Same host number.** A guest that moves from `Home` keeps its host number: `192.168.0.N` → `192.168.3.N`. So a
+  host number that belongs to a machine staying on `Home` stays **unused** here (`reserved`), and C2 later takes the
+  infrastructure among them to `192.168.2.N` on `Infra`.
+- **The Home row keeps its address until the move is verified.** A guest marked "moving in C1" holds both rows
+  until its per-guest check passes (`docs/runbooks/dev-workers.md`, "VLAN move (C1)"); then its Home row goes back
+  to free, in its own change. The undo is the guest's old NIC tag, `ipconfig0` and netplan, which needs the Home
+  address still free.
+- **Three edits per guest** (the `ipconfig0` drift note below): the guest's netplan, the tofu variable (the guest's
+  name added to its module's `lab_vlan_guests`, `lab-vlan.tf`, by its own PR; the entry keeps its Home address, from
+  which the module takes the host number), and the
+  Proxmox `ipconfig0` with `--name`, plus the NIC tag `tag=3`, which comes from a `tofu apply -target` on that one
+  guest with the guest stopped (by hand only on the reviewers, which are in no state). Prefix `/24`, gateway `192.168.3.1`: never the
+  `/23` of `Home` (on `192.168.3.N` a `/23` makes `192.168.2.0/24`, `Infra`, look on-link).
+- **Every Lab address is out of the edge admin tier**: `192.168.3.0/24` is in `admin_sources.exclude` as a whole,
+  and `scripts/edge/render.py` refuses the registry if it is not. Nothing per address is needed there.
+- No Proxmox host gets an address on `Lab`.
+
+| Range / IP | Owner | vmid | Source of truth |
+|---|---|---|---|
+| `.1` | Lab gateway and DNS (the UXG). Its local DNS records are site-wide, so `*.chifor.me` still answers the edge VIP `192.168.0.51` (to verify on the first guest: `getent hosts git.chifor.me`) | — | UniFi controller (`cchifor/home`) |
+| `.2 / .3 / .4` | reserved: Proxmox hosts `ai-node1/2/3` stay on `Home` | — | — |
+| `.5 / .6 / .7` | reserved for 🔒 **cloudlab** `cloud-ci-7/8/12` (same host number; their move is a cloudlab change) | 6107, 6108, 6112 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
+| `.8`–`.11` | Dev-worker VMs `dev-worker-1..4` — **moving in C1 (2026-12-29)**; slot ≠ vmid as on `Home` | 4201, 4202, 4204, 4205 | `kubernetes/infra/dev-workers/variables.tf` |
+| `.12` | reserved for 🔒 **cloudlab** `cloud-ci-13` | 6113 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
+| `.13` | reserved: `dev-operator` stays on `Home` (decision 2026-12-29) | — | — |
+| `.14`–`.18` | CI runner VMs `ci-runner-1..5` — **moving in C1 (2026-12-29)**; the ailab canary is `ci-runner-2` (`.15`, 4102), not `ci-runner-1`: `.14` is the dsh validator pin (`ansible/roles/dsh_validator_pin` asserts `192.168.0.14`), so `ci-runner-1` moves together with a change to that pin (`docs/runbooks/dev-workers.md`, "VLAN move (C1)") | 4101–4105 | `kubernetes/infra/runners/variables.tf` |
+| `.19` | CI runner VM `ci-runner-6` — **moving in C1 (2026-12-29)** | 4106 | `kubernetes/infra/runners/variables.tf` |
+| `.20 / .21 / .22` | reserved: 🔒 **cloudlab** GPU hosts `cloud1/2/3` stay on `Home` | — | — |
+| `.23` | **free** (free on `Home` too) | — | — |
+| `.24 / .25` | Reviewer VMs `reviewer-1/2` — **moving in C1 (2026-12-29)**; not in any tofu state (see "VMs not managed by OpenTofu") | 4501–4502 | ⚠️ unmanaged; `kubernetes/infra/reviewers/variables.tf` declares them |
+| `.26 / .27 / .28` | reserved: 🔒 **cloudlab** LXCs `cloud-llm-3`, `cloud-exec-1/2` stay on `Home` (model servers: infrastructure, C2) | — | — |
+| `.29 / .30` | reserved for 🔒 **cloudlab** `cloud-ci-6/5` | 6106, 6105 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
+| `.31` | CI runner VM `ci-runner-9` — **moving in C1 (2026-12-29)** | 4109 | `kubernetes/infra/runners/variables.tf` |
+| `.32`–`.35` | reserved for 🔒 **cloudlab** `cloud-ci-1/2/3/4` | 6101–6104 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
+| `.36` | reserved: the OCI registry LXC `ai-registry` stays on `Home` | — | — |
+| `.37` | reserved for 🔒 **cloudlab** `cloud-ci-14` | 6114 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
+| `.38` | reserved: `constantin-win-01` stays on `Home` (decision 2026-12-29) | — | — |
+| `.39` | reserved for 🔒 **cloudlab** `cloud-ci-15` | 6115 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
+| `.40`–`.43` | reserved: the Talos VIP and control planes stay on `Home` | — | — |
+| `.44` | reserved for 🔒 **cloudlab** `cloud-ci-10` | 6110 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
+| `.45 / .46` | Dev-worker VMs `dev-worker-5` / `dev-worker-6` — **moving in C1 (2026-12-29)** | 4207 / 4208 | `kubernetes/infra/dev-workers/variables.tf` |
+| `.47 / .48 / .49` | reserved: the Talos agent nodes stay on `Home` | — | — |
+| `.50` | reserved for 🔒 **cloudlab** `cloud-ci-11` | 6111 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
+| `.51` | reserved: the edge VIP stays on `Home` | — | — |
+| `.52` | reserved: `relay-worker-1` stays on `Home` (decision 2026-12-29) | — | — |
+| `.53` | **free** (free on `Home` too) | — | — |
+| `.54 / .55 / .56` | reserved for 🔒 **cloudlab** `cloud-ci-16/17/18` | 6116–6118 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
+| `.57`–`.199` | **free**, except `.141`–`.143` and `.190`: reserved for the `home-lab` claude workers if they move (the `homelab` repo; owner open) | — | — |
+| `.200`–`.239` | **free** statics | — | — |
+| `.240`–`.250` | Lab DHCP pool, for a test VM and for recovery. No moved guest uses it | — | UniFi controller (`cchifor/home`) |
 
 ### WAN port forwards (UniFi UXG)
 

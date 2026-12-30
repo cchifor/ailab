@@ -9,6 +9,8 @@ dev_operator_enabled: false # opt-in; group_vars/operators.yml flips it
 # dev_worker_admin_user, which defaults to the same c4.
 dev_operator_admin_user: c4
 dev_operator_admin_home: "/home/{{ dev_operator_admin_user }}"
+# Home only: no guest of the Lab VLAN 192.168.3.0/24 (C1, 2026-12-29) is admitted to this VM
+# (scripts/tests/test_guest_firewall_sources.py).
 dev_operator_lan_cidr: "192.168.0.0/24"
 
 # ---- operator-only tools: files/operator-tool-manifest.json (bump THERE) ----
@@ -18,6 +20,11 @@ dev_operator_tools: "{{ dev_operator_tool_manifest.tools }}"
 dev_operator_tool_root: /usr/local/lib/dev-operator
 # Ansible for the admin user (tasks/admin_tools.yml, pipx): the CI converge venv's pin.
 dev_operator_ansible_version: "14.0.0"
+# Distro packages the repo's operator scripts import, on top of dev_worker's base packages (tasks/admin_tools.yml,
+# from the Ubuntu archive): python3-paramiko for scripts/node-ssh.py, root SSH to the Proxmox hosts with the
+# rendered key (dev_operator_pve_ssh_key_path, linked as ~/.ssh/id_ed25519).
+dev_operator_apt_packages:
+  - python3-paramiko
 
 # ---- the admin set from OpenBao (tasks/openbao.yml) ----
 # The AppRole pair comes from this file, entry dev_worker_openbao_credentials.<inventory_hostname> ONLY

@@ -86,7 +86,7 @@ template:
   root_disk_gb: 40
   # Proxmox `protection` on the build VM and the template. For a rebuild the automation proposes `false` and, once the
   # new template exists, `true` (pull request relay-agent/template-protection). A teardown sets it to false for good.
-  protection: false
+  protection: true
 
 test_vm:
   # VMID of the one test VM (R0, R1). Inside vmid.build_band of identity.yaml.
@@ -127,9 +127,11 @@ relay:
   # The site id that is written into every VM of the gate. No real site has it, and the gate deletes what bears it.
   gate_site_id: 330f5bde-125b-45f4-a28d-9b47b8e9d254
 runs:
-  # The R0 run. A new value runs the probe again.
-  probe: r0-1
-  # The R1 run and the image of its gate (digest-pinned). NOT PART OF R0: these two literal values mean "no R1 run",
-  # the gate Job is committed suspended with them, and `.invalid` never resolves (RFC 2606).
-  gate: unset
-  gate_image: registry.invalid/relay-vm-provider-cli:unset
+  # The R0 run. A new value runs the probe again. The host that is drilled knows the name only from a host release, so the
+  # same pull request sets `probe.host_release` of kubernetes/apps/relay-agent-jobs/probe-config.yaml to the number of the
+  # next one, and no VM starts for the run before that one is applied (docs/runbooks/relay-agent-jobs.md).
+  probe: r0-2
+  # The R1 run and the image of its gate (digest-pinned). NOT PART OF R0. `unset` and the `registry.invalid` name mean "no R1
+  # run": the gate Job is committed suspended with them, and `.invalid` never resolves (RFC 2606).
+  gate: r1-1
+  gate_image: registry.chifor.me/relay/vm-provider-cli@sha256:966717b550d9067dca427196d3281444cf9ab1cbdf98e2466cb3e990383af6f3

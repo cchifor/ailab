@@ -81,9 +81,9 @@ def read(rel):
 
 
 def documents(tree):
-    """Every object of a tree, as the files that its kustomization.yaml lists hold them."""
+    """Every object of a tree, as the files that its kustomization.yaml lists hold them, and the gate's Job with its run and its image."""
     listed = yaml.safe_load(read(f"{tree}/kustomization.yaml"))["resources"]
-    return [doc for name in listed if name.endswith(".yaml") for doc in yaml.safe_load_all(read(f"{tree}/{name}")) if doc]
+    return guards.objects(read, [f"{tree}/{name}" for name in listed if name.endswith(".yaml")])
 
 
 def workspace(rel):
@@ -396,7 +396,7 @@ def cases(m, trees, units):
             m.create(f"the CronJob controller starts {namespace}/{name}", None, job, KUBE + "cronjob-controller")
             m.create(f"the Job controller starts a pod of {namespace}/{name}", None,
                      pod_from(job["spec"]["template"], namespace, name + "-1-x"), KUBE + "job-controller")
-    gate = found["Job", GATE, guards.GATE_JOB]
+    gate, = [doc for (kind, namespace, _), doc in found.items() if (kind, namespace) == ("Job", GATE)]
     m.create("the Job controller starts the pod of the gate", None, pod_from(gate["spec"]["template"], GATE, "gate-x"),
              KUBE + "job-controller")
     report = found["Deployment", RELEASE, "relay-agent-report"]
@@ -507,6 +507,14 @@ def cases(m, trees, units):
     m.create("a known name with another account", WORKLOADS, labelled(cron(account="tf-runner"), "relay-agent-jobs"), KUSTOMIZE)
     m.create("a known name with another image", WORKLOADS, labelled(cron(image="docker.io/library/alpine:3"), "relay-agent-jobs"),
              KUSTOMIZE)
+    other = copy.deepcopy(gate)
+    for run in ("another", guards.GATE_JOB.rpartition("-")[2]):  # the second is the name in the file, and right while no run is named
+        other["metadata"]["name"] = f"{guards.GATE_JOB.rpartition('-')[0]}-{run}"
+        if other["metadata"]["name"] != gate["metadata"]["name"]:
+            m.create(f"the gate's Job with the run {run}", WORKLOADS, labelled(other, "relay-agent-jobs"), KUSTOMIZE)
+    other = copy.deepcopy(gate)
+    other["spec"]["template"]["spec"]["containers"][0]["image"] = "docker.io/library/alpine:3"
+    m.create("the gate's Job with another image", WORKLOADS, labelled(other, "relay-agent-jobs"), KUSTOMIZE)
     m.create("a known CronJob, from a person", WORKLOADS, cron(), OWNER)
     m.create("a known CronJob, from the unit that owns it", None, labelled(cron(), "relay-agent-jobs"), KUSTOMIZE)
     m.patch("a person changes its command", WORKLOADS, cron(), {"spec": {"jobTemplate": {"spec": {"template": {"spec": {

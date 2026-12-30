@@ -670,9 +670,20 @@ components:
   # No migration and no change of the schema. No new setting, dependency, environment variable or Secret key.
   # manifests.yaml is unchanged. The digest is in components/specpulse-image. apps/specpulse-move lists no Job, so
   # this pin runs none. Checks and rollback: docs/runbooks/specpulse.md.
-  # Previous image (ailab #2854, publish run 216321, main b35917db8ae4859a49ae4350f6d9d161668673f0,
+  # Previous image (infrastructure #2854, publish run 216321, main b35917db8ae4859a49ae4350f6d9d161668673f0,
   # includes #262 and #263, schema 0038)
   # sha256:efeb57c58fa7e421d74947b3f67d3747f585085393892bb0a18c08fe51c53380
+  #
+  # This release (main 7a9565b9, image digest prefix c44c86b9, publish run 216968) adds application #266 alone:
+  # the two secret commands of a hosted deployment (`secret-set`, `secret-check`) work on a workspace whose database
+  # is on PostgreSQL. This site is not a hosted deployment and runs neither, so nothing it does changes; the pin
+  # keeps it on the same image as specpulse.ai.
+  # No migration and no change of the schema. No new setting, dependency, environment variable or Secret key.
+  # manifests.yaml is unchanged. The digest is in components/specpulse-image. apps/specpulse-move lists no Job, so
+  # this pin runs none. Checks and rollback: docs/runbooks/specpulse.md.
+  # Previous image (infrastructure #2868, publish run 216785, main 40f3dcca6340a723cba380efbc3643db4d770341,
+  # includes #264, schema 0038)
+  # sha256:b5acfd5b753a52bb620f3cb8daf24ffbdd1ab0bf2a60280ec4f9a40ba88e8d92
 patches:
   # The private edge overwrites both forwarded headers. Keep the rendered NetworkPolicy
   # selecting the edge namespace AND edge-proxy labels, so only those pods can reach port 8000.

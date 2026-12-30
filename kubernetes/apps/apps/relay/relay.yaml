@@ -32,8 +32,8 @@ spec:
       labels:
         app: relay
       annotations:
-        chifor.me/release: relay-0.30.0-release-215257
-        chifor.me/source-commit: 7ac12a18709fd359801b62cd7c80c24575e5bb97
+        chifor.me/release: relay-0.31.0-release-218213
+        chifor.me/source-commit: 992a251f7f652cdead8801a8f2bbb9107edf19ea
         backup.velero.io/backup-volumes: data,dumps,archive-backup
     spec:
       automountServiceAccountToken: false
@@ -134,6 +134,43 @@ spec:
           mountPath: /tmp
       # Earlier schema history: 080-088 by v0.11.1, 089 by v0.11.4, 090-091 by v0.12.0, 092 by v0.12.1.
       # See relay-researcher-hub-upgrade.md H11/H12/H15/H16 for schema-matching recovery releases.
+      # Rollback from v0.31.0: NOT a hub-only revert. v0.31.0's migrate init applies 143..149 (schema 149), and the
+      #   session-release-floor init refuses v0.30.0 from 143 on (candidate 142 < installed,
+      #   server/session-release-floor.ts:12), so a bare re-pin never starts. A fault of the hub alone is repaired
+      #   with a newer v0.31. For damaged data the way back is a restore, and its target is v0.30.0 (run 215257,
+      #   ailab #2830/c0aca602, sha256:d99d893a64d96ced556c6077b71b1b0ddc28b5dd20a0b325f1525cc9261b63bc,
+      #   source 7ac12a18709fd359801b62cd7c80c24575e5bb97).
+      #   One exception needs no restore: schema_migrations still ends at 142 (migrate never ran, or 143 failed and was
+      #   rolled back), so the database is unchanged. Hold the hub down FIRST (step 1), and read schema_migrations only
+      #   when no hub Pod runs: the kubelet retries a failed init container, and that retry can apply 143 before the
+      #   revert lands. If it still ends at 142, go on with steps 5 and 6.
+      #   After the roll, name this roll's EARLIEST backup-database generation (schema 142, written before migrate) on
+      #   the request of the branch relay-pin-v0.31.0 and keep a .keep- copy of it: the 7-generation rotation prunes
+      #   it, and every new hub Pod adds a generation. If there is no copy and it is gone, restore from the pre-roll
+      #   backup SET below (or its Velero copy) instead.
+      #   Restore in ONE window with the hub held down. Any hub Pod start (a crash, a drain, a Flux resync) runs
+      #   backup-database and then v0.31.0's migrate, which would re-apply 143..149 to the restored database:
+      #     1. kubectl --context admin@ai -n relay annotate --overwrite deployment relay
+      #        kustomize.toolkit.fluxcd.io/reconcile=disabled, then scale it to 0 and wait until no hub Pod runs;
+      #     2. COPY the .keep- directory back to its backup directory name (never rename) and check its tree sha, or
+      #        take the pre-roll set;
+      #     3. restore the database from it (schema 142);
+      #     4. recovery:fence with a FRESH recovery generation (relay-restore-fencing carries it), run offline with
+      #        the v0.30.0 image (v0.31.0's fence demands exactly 1..149), without starting the hub;
+      #     5. merge a reviewed PR that reverts the three CP image pins, both hub annotations (chifor.me/release,
+      #        chifor.me/source-commit) and the observer hub.receipts entry together, with the hub still at 0;
+      #     6. lift the hold only once Flux has the revert: flux-system/apps (source: the GitHub mirror) reports the
+      #        revert's merge commit, or a later main commit, as its applied revision (kubectl --context admin@ai
+      #        -n flux-system get kustomization apps -o jsonpath='{.status.lastAppliedRevision}'). Then remove the
+      #        annotation (reconcile-): Flux applies the v0.30.0 pins and replicas 1 together. Lifted earlier, Flux
+      #        would apply the v0.31.0 pins it still holds, and that Pod's migrate would re-apply 143..149.
+      #   Its cost is the fence's (H11's, see FORWARD-ONLY below): every connector and agent key is revoked, every
+      #   session ends, and writes after the backup are lost. Never revert an image alone.
+      # Pre-roll backup SET for v0.31.0: REQUIRED, because this roll migrates. A coordinated set with its Velero copy,
+      #   VERIFIED, taken before this pin merges; its ID, completedAt and Velero backup name are recorded on the
+      #   request of the branch relay-pin-v0.31.0. Every hub Pod start also runs the backup-database init
+      #   (backup.yaml), and migrate runs only on its marker.
+      # The older v0.30.0 rollback below applies only when going further back.
       # Rollback from v0.30.0: a HUB-ONLY revert, without a restore. Settle pending final uploads, seals and
       #   transitions, then revert the three CP image pins, both hub annotations (chifor.me/release,
       #   chifor.me/source-commit) and the observer hub.receipts entry together to v0.29.0: run 210513,
@@ -772,11 +809,15 @@ spec:
       # (H16 to v0.12.0, H15 to v0.11.6, H12 to v0.11.3, H11 to v0.10.25); below v0.10.2 restore the v0.10.2 rollout's
       # pre-migration generation 20261115T162747Z-119fcc01-b84d-4be5-a80c-ac5196caaf73 (else H1's), fence,
       # then a reviewed PR re-pins v0.9.1 (runbook "Rollback", the H2 mechanics).
-      # Relay v0.30.0, source 7ac12a18709fd359801b62cd7c80c24575e5bb97.
-      # release v0.30.0 / run 215257; HUB; no migration, the schema stays 142.
-      # New in v0.30.0: the parts of a provider that runs each fleet agent in a VM of its own (relay #1051). They are
-      # DORMANT here: the hub loads none of them, no provider is installed, and nothing starts a VM until a site is
-      # set up.
+      # Relay v0.31.0, source 992a251f7f652cdead8801a8f2bbb9107edf19ea.
+      # release v0.31.0 / run 218213; HUB; schema 143..149 (seven migrations), applied by the migrate init after
+      # backup-database.
+      # New in v0.31.0: VM sites, on which every agent runs in a virtual machine of its own (relay #1091 for #1051).
+      # They are OFF here: RELAY_VM_SITES is not set, so no site can be paired and nothing starts a VM. In every hub:
+      # a message that a managed agent took says so in its receipt, and an unknown path below /infrastructure/ answers
+      # 404. In the console (#1075): Fleet shows environments, fleets, templates and agents, and Projects > Team
+      # creates or assigns the agents of a project after a review.
+      # Carried from v0.30.0 (relay #1051): the parts of the VM provider. The hub loads none of them.
       # Carried from v0.29.0 (schema 126..142): the Projects plugin and fleet-backed collaboration (relay #1027:
       # #1034 schema, #1035 packages, #1036 hub, #1037 console, #1042, #1053). Fleets stay DORMANT here: no
       # RELAY_FLEET_* setting is pinned, so there is no fleet policy and no fleet Assistant (#1042), and asking the
@@ -805,9 +846,9 @@ spec:
       # End-event retention unchanged: no retention env is pinned, approved default 30 days.
       # chifor.me/release names this hub (control-plane) release only. The release file and all four signed
       # worker images remain v0.26.0's (run 200142); nothing to sign or accept in part 1.
-      # v0.30.0's five images (vm-guest is the new one) are signed after publication (receipt: ailab #2124), and a
-      # second host verifies all five before this pin merges (results on the request of the branch
-      # relay-pin-v0.30.0). They are not pinned; v0.26.0's stay (fleets are dormant).
+      # v0.31.0's seven images (vm-agent and vm-agent-install are the new ones) are signed after publication (receipt:
+      # ailab #2124), and a second host verifies all seven before this pin merges (results on the request of the
+      # branch relay-pin-v0.31.0). They are not pinned; v0.26.0's stay (fleets are dormant).
       # Renderer 6 and instructions revision 4 stay; minClusterTool 0.23.0 is the operator's choice.
       # Durable starts remains ON; retain the exact activation block and release-floor wiring.
       # Capture recovery only on ailab-k8s-4 until GRACE, CAP and FULL pass (operator-approved revisions only).
@@ -819,10 +860,10 @@ spec:
       # egress-proxy, worker-runtime-pi) SIGNED 2026-12-20 20:34Z at v0.26.0 (relay #1000#issuecomment-191346); all four independently verified with the active key (cosign v2.6.5), not with standby: registry.chifor.me/relay/worker-runtime@sha256:26617ce7dba8112fb62909ef56b47052b6f3b3223f831edeee8ae8d240642b26, registry.chifor.me/relay/infrastructure-agent@sha256:9f181eae446139aae439e9503456bd2f79b1fe16962d46f5639533f5dcb232ba, registry.chifor.me/relay/egress-proxy@sha256:e888e0cf026d3e94e294bbe0ad99fea94a99b7bd08dba9b5631191a0dd8f1985, registry.chifor.me/relay/worker-runtime-pi@sha256:91dfea4f0b721e0a6c1f9ac59a9d3f3492e78281993459726a844037aeca7e34; Acceptance part 1 PASS on worker-runtime-pi sha256:91dfea4f0b721e0a6c1f9ac59a9d3f3492e78281993459726a844037aeca7e34, runsc on relay-worker-1, run 200142, 10 checks true and protected_identity observational under runsc, report.jsonl sha256 7d666fafa299c397cd969dcd67de56978031a2fa4ee82cab085650d21a4a2d63 (operator, 2026-12-20 20:40Z, receipt relay #1000 comment 191555);
       # The control plane is not signed.
       # Init 1, session-release-floor: refuses any image whose own schema is below the installed one, and anything
-      # below 122 once the installed schema is 118 or later (server/session-release-floor.ts): v0.29.0 (142) starts
-      # on 142, v0.28.0 (125) is refused. Init 2, migrate: the pinned image's migrations and bootstrap, gated on the
-      # backup marker.
-      - image: registry.chifor.me/relay/control-plane@sha256:d99d893a64d96ced556c6077b71b1b0ddc28b5dd20a0b325f1525cc9261b63bc
+      # below 122 once the installed schema is 118 or later (server/session-release-floor.ts): v0.31.0 (149) starts
+      # on 142 and on 149, v0.30.0 (142) is refused from 143 on. Init 2, migrate: the pinned image's migrations and
+      # bootstrap, gated on the backup marker.
+      - image: registry.chifor.me/relay/control-plane@sha256:00539feec4f04da6fe9fa6621a9c6156c4e94631e642415215d135a2a28c0d96
         workingDir: /app
         envFrom:
         - secretRef:
@@ -866,7 +907,7 @@ spec:
           limits:
             cpu: '1'
             memory: 512Mi
-      - image: registry.chifor.me/relay/control-plane@sha256:d99d893a64d96ced556c6077b71b1b0ddc28b5dd20a0b325f1525cc9261b63bc
+      - image: registry.chifor.me/relay/control-plane@sha256:00539feec4f04da6fe9fa6621a9c6156c4e94631e642415215d135a2a28c0d96
         workingDir: /app
         envFrom:
         - secretRef:
@@ -918,11 +959,15 @@ spec:
             cpu: '1'
             memory: 512Mi
       containers:
-      # Relay v0.30.0, source 7ac12a18709fd359801b62cd7c80c24575e5bb97.
-      # release v0.30.0 / run 215257; HUB; no migration, the schema stays 142.
-      # New in v0.30.0: the parts of a provider that runs each fleet agent in a VM of its own (relay #1051). They are
-      # DORMANT here: the hub loads none of them, no provider is installed, and nothing starts a VM until a site is
-      # set up.
+      # Relay v0.31.0, source 992a251f7f652cdead8801a8f2bbb9107edf19ea.
+      # release v0.31.0 / run 218213; HUB; schema 143..149 (seven migrations), applied by the migrate init after
+      # backup-database.
+      # New in v0.31.0: VM sites, on which every agent runs in a virtual machine of its own (relay #1091 for #1051).
+      # They are OFF here: RELAY_VM_SITES is not set, so no site can be paired and nothing starts a VM. In every hub:
+      # a message that a managed agent took says so in its receipt, and an unknown path below /infrastructure/ answers
+      # 404. In the console (#1075): Fleet shows environments, fleets, templates and agents, and Projects > Team
+      # creates or assigns the agents of a project after a review.
+      # Carried from v0.30.0 (relay #1051): the parts of the VM provider. The hub loads none of them.
       # Carried from v0.29.0 (schema 126..142): the Projects plugin and fleet-backed collaboration (relay #1027:
       # #1034 schema, #1035 packages, #1036 hub, #1037 console, #1042, #1053). Fleets stay DORMANT here: no
       # RELAY_FLEET_* setting is pinned, so there is no fleet policy and no fleet Assistant (#1042), and asking the
@@ -951,9 +996,9 @@ spec:
       # End-event retention unchanged: no retention env is pinned, approved default 30 days.
       # chifor.me/release names this hub (control-plane) release only. The release file and all four signed
       # worker images remain v0.26.0's (run 200142); nothing to sign or accept in part 1.
-      # v0.30.0's five images (vm-guest is the new one) are signed after publication (receipt: ailab #2124), and a
-      # second host verifies all five before this pin merges (results on the request of the branch
-      # relay-pin-v0.30.0). They are not pinned; v0.26.0's stay (fleets are dormant).
+      # v0.31.0's seven images (vm-agent and vm-agent-install are the new ones) are signed after publication (receipt:
+      # ailab #2124), and a second host verifies all seven before this pin merges (results on the request of the
+      # branch relay-pin-v0.31.0). They are not pinned; v0.26.0's stay (fleets are dormant).
       # Renderer 6 and instructions revision 4 stay; minClusterTool 0.23.0 is the operator's choice.
       # Durable starts remains ON; retain the exact activation block and release-floor wiring.
       # Capture recovery only on ailab-k8s-4 until GRACE, CAP and FULL pass (operator-approved revisions only).
@@ -963,7 +1008,7 @@ spec:
       # on, Pi only: RELAY_CLUSTER_RELEASE_FILE from components/relay-cluster-release (M1-prod). Worker images
       # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) SIGNED 2026-12-20 20:34Z at v0.26.0 (relay #1000#issuecomment-191346); all four independently verified with the active key (cosign v2.6.5), not with standby: registry.chifor.me/relay/worker-runtime@sha256:26617ce7dba8112fb62909ef56b47052b6f3b3223f831edeee8ae8d240642b26, registry.chifor.me/relay/infrastructure-agent@sha256:9f181eae446139aae439e9503456bd2f79b1fe16962d46f5639533f5dcb232ba, registry.chifor.me/relay/egress-proxy@sha256:e888e0cf026d3e94e294bbe0ad99fea94a99b7bd08dba9b5631191a0dd8f1985, registry.chifor.me/relay/worker-runtime-pi@sha256:91dfea4f0b721e0a6c1f9ac59a9d3f3492e78281993459726a844037aeca7e34; Acceptance part 1 PASS on worker-runtime-pi sha256:91dfea4f0b721e0a6c1f9ac59a9d3f3492e78281993459726a844037aeca7e34, runsc on relay-worker-1, run 200142, 10 checks true and protected_identity observational under runsc, report.jsonl sha256 7d666fafa299c397cd969dcd67de56978031a2fa4ee82cab085650d21a4a2d63 (operator, 2026-12-20 20:40Z, receipt relay #1000 comment 191555);
       # The control plane is not signed.
-      - image: registry.chifor.me/relay/control-plane@sha256:d99d893a64d96ced556c6077b71b1b0ddc28b5dd20a0b325f1525cc9261b63bc
+      - image: registry.chifor.me/relay/control-plane@sha256:00539feec4f04da6fe9fa6621a9c6156c4e94631e642415215d135a2a28c0d96
         workingDir: /app
         envFrom:
         - secretRef:

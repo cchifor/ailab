@@ -585,6 +585,22 @@ class CaseList(unittest.TestCase):
                 self.assertIn(role, live, c["id"])
                 self.assertIn(role, kind_roles, c["id"])
 
+    def test_a_wrongly_signed_digest_is_refused_for_its_signature(self):
+        # The checklist's "unsigned or wrongly signed": `wrong-key` is a unit image (workbricks/sandbox, so it reaches the
+        # [signature] rule) with a valid signature from a key that is neither attestor. Only kind makes one
+        # (KindHarness pins how); live has none, so the case is skipped there and never stands in for anything.
+        by = {c["id"]: c for c in self.cases}
+        self.assertEqual(by["wrong-key-digest"], {"id": "wrong-key-digest", "as": "reconciler", "op": "create",
+                                                  "kind": "Deployment", "containers": ["wrong-key"],
+                                                  "expect": "kyverno", "reason": "signature"})
+        self.assertEqual([c["id"] for c in self.cases if "wrong-key" in self.runner.case_roles(c)], ["wrong-key-digest"])
+        self.assertNotIn("wrong-key", self.runner.HELPER_ROLES)
+        live = self.runner.load_images(str(TREE / "live-images.json"))
+        self.assertEqual(live["wrong-key"], "")
+        self.assertNotIn("wrong-key", live["unserved"])
+        self.assertEqual(self.runner.resolve(by["wrong-key-digest"], live), (None, "no wrong-key image on this runner",
+                                                                             True))
+
     def test_a_missing_image_case_and_isolated_reasons(self):
         by = {c["id"]: c for c in self.cases}
         self.assertEqual({k: by["missing-digest"][k] for k in ("as", "op", "containers", "expect", "reason")},
@@ -1360,6 +1376,27 @@ class KindHarness(unittest.TestCase):
     def test_every_fine_grained_webhook_selects_the_cell_only(self):
         self.assertIn('for h in mine + eph:\n    assert (h.get("namespaceSelector") or {}).get("matchLabels") == '
                       '{"workbricks/cell": "c1"}, ', self.kind)
+
+    def test_a_third_key_signs_the_wrong_key_image_and_is_never_an_attestor(self):
+        # The wrong-key-digest case's subject: a unit image signed, in the signer's format and path, by a third transit
+        # key. Its signature verifies under that key and under neither pinned one, so the refusal is for the key alone,
+        # never for a missing or broken signature; and that key's public half is never one of the policies' attestors.
+        for want in ("for key in throwaway-active throwaway-standby throwaway-unpinned; do\n",
+                     'cos public-key --key hashivault://throwaway-unpinned >"$WORK/unpinned.pem"\n',
+                     '"127.0.0.1:$ZPORT/workbricks/sandbox:wrong-key"',
+                     'WRONGKEY="$(push workbricks/sandbox wrong-key)"\n',
+                     'sign throwaway-unpinned "$WRONGKEY"\n',
+                     'verify throwaway-unpinned "$WRONGKEY" || { cat "$WORK/verify.log" >&2; fail ',
+                     'if verify throwaway-active "$WRONGKEY" || verify throwaway-standby "$WRONGKEY"; then fail ',
+                     '"wrong-key": "$WRONGKEY"',
+                     '    assert open(f"{work}/unpinned.pem").read() not in [a["cosign"]["key"]["data"] for a in '
+                     'spec["attestors"]], "the third key is an attestor"\n'):
+            self.assertIn(want, self.kind)
+        self.assertEqual(re.findall(r'^sign throwaway-unpinned "\$(\w+)"$', self.kind, re.M), ["WRONGKEY"])
+        # The public keys are read before the policy is written, and the third key's is checked after the substitution.
+        self.assertLess(self.kind.index('"$WORK/unpinned.pem"'), self.kind.index('a["cosign"]["key"]["data"] = open('))
+        self.assertLess(self.kind.index('a["cosign"]["key"]["data"] = open('),
+                        self.kind.index('assert open(f"{work}/unpinned.pem").read() not in'))
 
     def test_the_cnpg_exception_runs_through_the_real_controllers(self):
         # The operator's ruling: the real job, replicaset and deployment controllers, not only hand-made patches.

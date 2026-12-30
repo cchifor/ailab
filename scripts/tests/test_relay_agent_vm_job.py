@@ -25,6 +25,7 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import ssl
 import subprocess
 import sys
@@ -400,7 +401,7 @@ MADE_AT = "2026-12-25T09:00:00Z"
 KUBECTL_STUB = """#!/usr/bin/env python3
 # Test stub. Records its arguments. A ConfigMap is a file: `get`, `replace` and a merge `patch` do to it what the API
 # server does, a wrong resourceVersion and an object that is not there are refused, and a dry run stores nothing.
-import json, os, pathlib, sys
+import json, os, pathlib, signal, sys, time
 state, args = pathlib.Path(os.environ["STUB_STATE"]), sys.argv[1:]
 with open(state / "kubectl-calls", "a") as calls:
     calls.write(" ".join(args) + "\\n")
@@ -444,7 +445,12 @@ elif verb == "patch" and what[0] == "configmap" and path(what[1]).exists() \\
     if "--dry-run=server" not in what:
         store(held)
 elif verb == "replace" and not (state / "replace-fails").exists():
-    document = json.loads(sys.stdin.read())
+    document, at_the_verdict = json.loads(sys.stdin.read()), state / "at-the-verdict"
+    if document["data"].get("passed") == "true" and at_the_verdict.exists():
+        if at_the_verdict.read_text() == "it is refused":
+            sys.exit(1)
+        os.kill(os.getppid(), signal.SIGTERM)  # the pod ends while its last word is written
+        time.sleep(0.5)
     (state / "replaced.json").write_text(json.dumps(document))
     held = json.loads(path(document["metadata"]["name"]).read_text())["metadata"]
     document["metadata"].update({key: held[key] for key in ("creationTimestamp", "resourceVersion")})
@@ -621,11 +627,12 @@ OUTER = {"table_id": 77, "counted": [{"rules": ["forward_from_agent one"], "pack
          "etcd_members_expected": 3}
 
 
-DEADLINE_STOP_QUERY, DISKS_QUERY = (
+DEADLINE_STOP_QUERY, DISKS_QUERY, RELEASE_QUERY = (
     f'{{__name__=~"relay_agent_{names}",job="proxmox-node"}}'
     f' and on (instance) node_uname_info{{job="proxmox-node",nodename="{NODE}"}}' for names in (
         "vm_deadline_stop_(last_run_timestamp_seconds|run_ok|dry_run|guard_mode)",
-        "host_pull_(last_run_timestamp_seconds|orphan_volumes)"))
+        "host_pull_(last_run_timestamp_seconds|orphan_volumes)",
+        "host_pull_(applied_sequence)"))
 
 
 def disks_rows(at, count):
@@ -653,7 +660,9 @@ class OuterHost:
         # What relay-agent-vm-deadline-stop writes. The run was that many seconds ago; None: it never wrote.
         self.stop = {"last_run_timestamp_seconds": 20, "run_ok": 1, "dry_run": 0, "guard_mode": 2}
         self.orphans, self.pulls_asked = 0, 0  # what relay-agent-host-pull counts, a few seconds after every question
+        self.releases = [5]  # the release it says it has applied, one for each host of that name
         self.stood_still = 0
+        self.unanswered = 0  # so many questions of any kind get no answer, then the next ones do
 
     def probed(self, network, only):
         """The probe tried the denied targets. An attempt that nobody answers sends its first packet again every second.
@@ -698,6 +707,8 @@ class OuterHost:
         if query == DISKS_QUERY:
             self.pulls_asked += 1
             return disks_rows(time.time() + 6, self.orphans)
+        if query == RELEASE_QUERY:
+            return rows(self.releases, __name__="relay_agent_host_pull_applied_sequence")
         if query != f'{{__name__=~"relay_agent_outer_filter_.+",job="proxmox-node",pve_node="{NODE}"}}':
             return None
         self.watch()
@@ -727,9 +738,11 @@ def serve_prometheus(fake, outer):
         def do_GET(self):
             split = urllib.parse.urlsplit(self.path)
             query = dict(urllib.parse.parse_qsl(split.query))["query"]
-            rows = None if fake.down else outer.answer(query)
+            down = fake.down or outer.unanswered > 0
+            outer.unanswered -= outer.unanswered > 0
+            rows = None if down else outer.answer(query)
             document = {"status": "success", "data": {"resultType": "vector", "result": rows}} if rows is not None else (
-                None if fake.down else fake.answer(query))
+                None if down else fake.answer(query))
             body = b"{}" if document is None else json.dumps(document).encode()
             self.send_response(503 if document is None else 200)
             self.send_header("Content-Length", str(len(body)))
@@ -824,7 +837,7 @@ class JobCase(unittest.TestCase):
             "build": {"template_name_prefix": "relay-agent-vm", "token_file": str(self.token_file),
                       "result_file": RESULT_FILE, "ack_file": ACK_FILE, "deadline_seconds": 5,
                       "poll_seconds": 0.01, "wait_vm_seconds": 0.05, "configmap": IMAGE_MAP},
-            "probe": {**probe, "configmap": R0_MAP, "max_attempts": 2,
+            "probe": {**probe, "configmap": R0_MAP, "max_attempts": 2, "host_release": 5,
                       "image_relay_commit_file": str(self.work / "image_relay_commit"), "tools_seconds": 5,
                       "network": {"probe_config_file": str(self.work / "network.json"), "mode": "agent",
                                   "only": ["network.internet", "network.hard-deny"]}},
@@ -928,10 +941,21 @@ class JobCase(unittest.TestCase):
         config_file = self.work / "spawned.json"
         config_file.write_text(json.dumps(config))
         child = subprocess.Popen([*self.driver(), command, "--config", str(config_file)],
-                                 env={"PATH": path, "STUB_STATE": str(self.state), "RELAY_AGENT_JOB_RUN_ID": run_id, **env},
+                                 env={"PATH": path, "STUB_STATE": str(self.state), "RELAY_AGENT_JOB_RUN_ID": run_id,
+                                      "PYTHONFAULTHANDLER": "1", **env},
                                  stdout=subprocess.PIPE, text=True)
         self.addCleanup(child.kill)
         return child
+
+    def ended(self, child, seconds=30):
+        """What the driver printed, which is told to end. When it does not end, its stack is written into this test's log."""
+        child.terminate()
+        try:
+            return child.communicate(timeout=seconds)[0]
+        except subprocess.TimeoutExpired:
+            child.send_signal(signal.SIGABRT)
+            child.wait(timeout=30)
+            raise
 
     def until(self, true, what):
         end = time.monotonic() + 30
@@ -1069,8 +1093,7 @@ class Build(JobCase):
         self.fake.results = [{"version": 1, "state": "running", "step": "role"}] * 3000
         self.until(lambda: self.image_state()[0], "no state was written")
         self.assertEqual(self.image_state(), ("building", SEED_VERSION))
-        child.terminate()
-        child.wait(timeout=30)
+        self.ended(child)
         # A label that cannot be written ends no build: the image is made all the same, and the next run says it.
         self.fresh_vm()
         self.make_configmap(IMAGE_MAP)
@@ -1943,6 +1966,7 @@ class Probe(JobCase):
                              ({"probe__probe_config_file": str(self.work / "unset.json")}, "probe_config_incomplete"),
                              ({"probe__network__probe_config_file": str(self.work / "unset.json")}, "probe_config_incomplete"),
                              ({"probe__network": []}, "config_invalid"), ({"probe__max_attempts": 0}, "config_invalid"),
+                             ({"probe__host_release": 0}, "config_invalid"), ({"probe__host_release": "5"}, "config_invalid"),
                              ({"relay__probe_commit": "main"}, "config_invalid")):
             with self.subTest(change):
                 status, events = self.run_job("probe", self.config(**change), run_id="r0-1")
@@ -2015,8 +2039,7 @@ class Probe(JobCase):
         self.fake.probe_answers = None
         child = self.spawn("probe", self.config(probe__deadline_seconds=60), "r0-1")
         self.until(lambda: any(name.endswith("/request.json") for name, _ in self.fake.writes), "no request")
-        child.terminate()
-        stdout, _ = child.communicate(timeout=30)
+        stdout = self.ended(child)
         self.assertEqual((child.returncode, json.loads(stdout.splitlines()[-1])["code"]), (1, "terminated"), stdout)
         self.assertEqual((self.fake.vms[TEST_VMID]["status"], self.data(WATCH)), ("stopped", {}))
 
@@ -2049,10 +2072,25 @@ job.COMMANDS["probe"], job.load_config = runs, lambda path, command: {{}}
 sys.exit(job.main(["probe", "--config", "-"]))
 """
 
-    def ends(self, body, code=1):
+    # The three ways in which the driver runs a command, here each with the words of a shell.
+    COMMANDS = """
+    import subprocess, threading, types
+    job.assert_memory_backed, job.shutil.which = lambda path: None, lambda name: "/bin/sh"
+    def cli(words, look=None):
+        run = job.Cli(["sh", "-c", words], "none", "none")
+        run.look, run.poll = look and (lambda: look(run)), 0.05
+        run.run("start")
+    def kubectl(words):
+        job.kubectl(["-c", words])
+    def proof(words):
+        job.forbidden_proof({"proof_argv": ["sh", "-c", words], "proof_env": {}, "token_file": "none"},
+                            {"origin": "none", "node": "none", "build_vmid": 1}, {"proxmox": {"ca_file": "none"}}, 2)
+"""
+
+    def ends(self, body, code=1, seconds=60):
         """The driver with this for its command, which is ended by the signal: what it printed."""
         done = subprocess.run([sys.executable, "-B", "-c", self.PROGRAM.format(body=body), str(SCRIPT.parent)],
-                              capture_output=True, text=True, timeout=60)
+                              capture_output=True, text=True, timeout=seconds)
         self.assertEqual((done.returncode, done.stderr), (code, ""), done.stdout)
         return [json.loads(line) for line in done.stdout.splitlines()]
 
@@ -2094,6 +2132,153 @@ sys.exit(job.main(["probe", "--config", "-"]))
         end()
     except job.Terminated:
         {again}""", exits), [{"event": event, "code": code}])
+
+    def test_the_wait_for_a_command_ends_also_when_the_pod_ends_inside_it(self):
+        """The signal comes once, right after Python has taken its lock for the command: in the wait for the command's end, and in the
+        question whether it still runs, which a stop for heat asks."""
+        short = "('exec >&-; sleep 0.3')"  # it closes its output first, so there is something to wait for
+        for place, call in (("_wait", "cli" + short), ("_wait", "kubectl" + short), ("_wait", "proof" + short),
+                            ("_internal_poll", "cli('exec sleep 30', job.Cli.cut)")):
+            with self.subTest(place=place, call=call):
+                self.assertEqual(self.ends(self.COMMANDS + f"""
+    class Lock:
+        def __init__(self):
+            self.lock = threading.Lock()
+        def acquire(self, *how):
+            taken = self.lock.acquire(*how)
+            if taken and places and sys._getframe(1).f_code.co_name == places[0]:
+                places.pop()
+                end()
+            return taken
+        def release(self):
+            self.lock.release()
+        def __enter__(self):
+            self.lock.acquire()
+        def __exit__(self, *_):
+            self.lock.release()
+    places, subprocess.threading = ["{place}"], types.SimpleNamespace(Lock=Lock)
+    {call}
+    job.emit("ran", signal_sent=not places)""", seconds=20), [{"event": "failed", "code": "terminated"}])
+
+    def test_a_command_that_is_just_being_made_when_the_pod_ends_is_ended_too(self):
+        for call in ("cli('exec sleep 30')", "kubectl('exec sleep 30')", "proof('exec sleep 30')"):
+            with self.subTest(call):
+                self.assertEqual(self.ends(self.COMMANDS + f"""
+    class Made(subprocess.Popen):
+        def __init__(self, *args, **settings):
+            super().__init__(*args, **settings)
+            made.append(self)
+            end()
+    made, subprocess.Popen = [], Made
+    try:
+        {call}
+    finally:
+        job.emit("command", exit=made[0].returncode)""", seconds=20),
+                                 [{"event": "command", "exit": -9}, {"event": "failed", "code": "terminated"}])
+
+    def test_a_command_that_runs_on_does_not_hold_the_end_of_the_pod_up(self):
+        for call in ("cli('exec sleep 30')", "kubectl('exec sleep 30')", "proof('exec sleep 30')"):
+            with self.subTest(call):
+                self.assertEqual(self.ends(self.COMMANDS + f"""
+    threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGTERM)).start()
+    {call}""", seconds=15), [{"event": "failed", "code": "terminated"}])
+
+    def test_a_command_that_is_not_gone_at_once_when_it_is_killed_does_not_hold_the_end_of_the_pod_up(self):
+        for call in ("cli('exec sleep 40')", "kubectl('exec sleep 40')", "proof('exec sleep 40')"):
+            with self.subTest(call):
+                self.assertEqual(self.ends(self.COMMANDS + f"""
+    class Held(subprocess.Popen):
+        def kill(self):
+            job.emit("killed")
+    subprocess.Popen = Held
+    threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGTERM)).start()
+    {call}""", seconds=20), [{"event": "killed"}, {"event": "failed", "code": "terminated"}])
+
+    def test_a_command_gets_its_whole_input_also_when_it_reads_late_and_has_its_time_and_no_more(self):
+        with mock.patch.object(job.shutil, "which", return_value="/bin/sh"):
+            self.assertEqual(job.kubectl(["-c", "sleep 1.3; wc -c"], stdin=b"x" * 2 ** 20), (0, b"1048576\n"))
+            began = time.monotonic()
+            with self.assertRaises(job.Failure) as raised:
+                job.kubectl(["-c", "exec sleep 30"], timeout=1)
+        self.assertEqual(raised.exception.code, "kubectl_failed")
+        self.assertLess(time.monotonic() - began, 15)
+
+    def test_the_time_of_a_command_ends_when_it_ends_and_not_with_the_next_look(self):
+        cli, began = self.cli("exec sleep 30"), time.monotonic()
+        cli.poll = 10
+        with mock.patch.object(job, "CLI_SECONDS", 0.3), self.assertRaises(job.Failure) as raised:
+            cli.run("start")
+        self.assertEqual((raised.exception.code, cli.child.returncode), ("cli_failed", -signal.SIGKILL))
+        self.assertLess(time.monotonic() - began, 5)
+        cli = self.cli("sleep 0.2")
+        cli.poll, cli.look = 0.05, lambda: time.sleep(1)
+        with mock.patch.object(job, "CLI_SECONDS", 0.5):
+            self.assertEqual(cli.run("start"), (0, []), "it ended while the look went past its time")
+
+    def cli(self, words):
+        with mock.patch.object(job, "assert_memory_backed"):
+            return job.Cli(["sh", "-c", words], "none", "none")
+
+    def the_three(self, program):
+        """What each of the driver's three ways to run a command makes of this one."""
+        with mock.patch.object(job, "assert_memory_backed"), mock.patch.object(job.shutil, "which", return_value=program):
+            for call in (lambda: job.Cli([program], "none", "none").run("start"), lambda: job.kubectl(["get"]),
+                         lambda: job.forbidden_proof({"proof_argv": [program], "proof_env": {}, "token_file": "none"},
+                                                     {"origin": "none", "node": "none", "build_vmid": 1},
+                                                     {"proxmox": {"ca_file": "none"}}, 2)):
+                try:
+                    yield call()
+                except job.Failure as failure:
+                    yield failure.code
+
+    def test_a_command_that_cannot_be_started_or_heard_is_named(self):
+        named = ["cli_failed", "kubectl_failed", (127, "")]
+        self.assertEqual(list(self.the_three("/none")), named)
+        with mock.patch.object(subprocess.Popen, "communicate", side_effect=OSError):
+            self.assertEqual(list(self.the_three(shutil.which("true"))), named)
+
+    def test_what_a_look_raises_ends_the_command_and_comes_out_as_itself(self):
+        cli = self.cli("exec sleep 30")
+        cli.poll = 0.05
+        for fault in (ConnectionResetError("x"), subprocess.TimeoutExpired("x", 1), job.Failure("x")):
+            with self.subTest(fault=type(fault).__name__):
+                cli.look = mock.Mock(side_effect=fault)
+                with self.assertRaises(type(fault)) as raised:
+                    cli.run("start")
+                self.assertIs(raised.exception, fault)
+                self.assertEqual(cli.child.returncode, -signal.SIGKILL)
+
+    def test_a_file_in_memory_is_asked_for_only_for_an_input_and_its_refusal_is_named(self):
+        for refusal in (PermissionError, AttributeError):  # by the profile of the pod, and by a system that has no such call
+            with self.subTest(refusal.__name__), mock.patch.object(job.shutil, "which", return_value="/bin/sh"), \
+                    mock.patch.object(job.os, "memfd_create", side_effect=refusal, create=True):
+                self.assertEqual(job.kubectl(["-c", "cat; echo read"]), (0, b"read\n"))
+                with self.assertRaises(job.Failure) as raised:
+                    job.kubectl(["-c", "cat"], stdin=b"x")
+                self.assertEqual(raised.exception.code, "memory_file_refused")
+
+    def test_the_end_that_comes_right_before_the_block_is_closed_again_leaves_nothing_open(self):
+        class Late(job.Undisturbed):
+            late = False
+
+            @property
+            def depth(self):
+                return self.now
+
+            @depth.setter
+            def depth(self, value):
+                if self.late and value:
+                    self.late, self.due = False, True
+                    job.end_of_pod()
+                self.now = value
+
+        block, seen = Late(), []
+        with self.assertRaises(job.Terminated), block:
+            try:
+                block.pause(lambda: setattr(block, "late", True))
+            finally:
+                seen.append(block.depth)
+        self.assertEqual((seen, block.depth), ([1], 0))
 
 
 class OuterProof(JobCase):
@@ -2206,6 +2391,31 @@ class OuterProof(JobCase):
                 self.assertEqual((code, events[-1]), (0, {"event": "probe_waiting", "reason": reason}), self.stdout)
                 self.assertEqual((self.power(), self.data(R0_MAP)), ([], {}))
                 outer.values, outer.host_rules, outer.etcd, outer.guards, outer.silent = kept
+
+    def assert_waits_for_the_release(self, run):
+        """The run ends 0. It started no VM, and it has all of its attempts left."""
+        code, events, _ = self.probe(run)
+        self.assertEqual((code, events[-1]), (0, {"event": "probe_waiting", "reason": "host_release_not_applied"}), self.stdout)
+        self.assertEqual((self.power(), self.data(R0_MAP)), ([], {}))
+
+    def test_a_run_waits_for_the_host_release_that_names_it(self):
+        """The host is armed for the run before: it reports this very VM, and it would never answer a drill of the new run. The runs
+        that wait are more than the attempts (2): a run that was counted would close it."""
+        self.assertEqual(self.outer.values["drill_vmid"], TEST_VMID)
+        for said in ([4], [4], [4], [], [0], ["NaN"], ["+Inf"], [5, 5]):
+            with self.subTest(said):
+                self.outer.releases = said
+                self.assert_waits_for_the_release("r0-2")
+        for number, said in enumerate(([5], [6])):
+            self.outer.releases = said
+            self.assertEqual(self.probe(f"r0-{number + 2}")[0], 0, self.stdout + self.stderr)
+
+    def test_a_prometheus_that_answers_again_meanwhile_starts_no_run_before_its_release(self):
+        """What the host says is asked first, and there a Prometheus that is silent is no wait: the heat refuses then. If it answers the
+        heat, the release is asked for again, right before the start."""
+        self.outer.releases, self.outer.unanswered = [4], 1
+        self.assert_waits_for_the_release("r0-2")
+        self.assertEqual(self.outer.unanswered, 0)
 
     def test_the_members_of_etcd_have_a_number_of_their_own(self):
         """There are as many as Proxmox hosts today. A control plane more or less changes the one number and not the other."""
@@ -2657,6 +2867,17 @@ class Heat(JobCase):
                 code, events = self.run_job(command, self.config(build__scheduled=True), run_id=run)
                 self.assertEqual((code, events[-1]["code"]), (1, "heat_record_not_writable"))
         self.assertEqual(self.starts(), [])
+
+    def test_no_vm_starts_whose_verdict_could_not_be_recorded(self):
+        """The verdict is given to kubectl in memory, and the system refuses that. Nothing is used up: no attempt, and no run."""
+        python, *flags, program, directory = self.driver()
+        driver = [python, *flags, "import os; del os.memfd_create; " + program, directory]
+        for command, run in (("build", "img-1"), ("probe", "r0-1"), ("gate-r1", "r1-1")):
+            with self.subTest(command), mock.patch.object(self, "driver", return_value=driver):
+                code, events = self.run_job(command, self.config(build__scheduled=True), run_id=run)
+                self.assertEqual((code, events[-1]["code"]), (1, "memory_file_refused"), self.stdout + self.stderr)
+        self.assertEqual((self.starts(), list(self.fake.gate_vms.iterdir())), ([], []))
+        self.assertEqual((self.data(R0_MAP), self.data(R1_MAP)), ({}, {}))
 
     def test_a_record_that_cannot_be_written_does_not_hold_the_power_off_back_and_is_tried_again(self):
         self.fake.vms[BUILD_VMID]["status"] = "running"
@@ -3363,8 +3584,7 @@ class GateSweep(GateCase):
         config = self.config(gate__deadline_seconds=60)
         child = self.spawn("gate-r1", config, run_id="r1-1", RELAY_AGENT_JOB_R0_RUN_ID="r0-1")
         self.until(lambda: (self.fake.load(CREATED) or {}).get("status") == "running", "the VM does not run")
-        child.terminate()
-        said = [json.loads(line) for line in child.communicate(timeout=60)[0].splitlines()]
+        said = [json.loads(line) for line in self.ended(child, 60).splitlines()]
         self.assertEqual((child.returncode, said[-1]["code"], self.left()), (1, "terminated", []))
         self.assertEqual((self.data(R1_MAP)["passed"], self.data(R1_MAP)["ended_by"]), ("false", "terminated"), "a cut-off gate is over")
 
@@ -3799,6 +4019,7 @@ class HostSeries(unittest.TestCase):
 
     INSTANCES = {NODE: "192.0.2.4:9100", "ai-node2": "192.0.2.3:9100"}
     ORPHANS = {NODE: 2, "ai-node2": 5}
+    RELEASES = {NODE: 4, "ai-node2": 5}  # each host applies a release at its own time
 
     def setUp(self):
         self.now, self.series = int(time.time()), []
@@ -3825,6 +4046,8 @@ class HostSeries(unittest.TestCase):
         paths.store.parent.mkdir(parents=True, exist_ok=True)
         paths.store.write_text('{"vg": "agents", "lower": 9100, "upper": 9199}', encoding="utf-8")
         paths.guests.mkdir(parents=True)
+        paths.applied.parent.mkdir(parents=True)
+        paths.applied.write_text(json.dumps({"sequence": self.RELEASES[node]}), encoding="utf-8")
         disks = " ".join(f"vm-{9100 + number}-disk-0" for number in range(self.ORPHANS[node]))
         program.write_metrics(types.SimpleNamespace(
             paths=paths, now=lambda: self.now, tool=lambda name: name, log=lambda text: None,
@@ -3884,6 +4107,7 @@ class HostSeries(unittest.TestCase):
     def test_what_the_driver_asks_of_this_host_is_what_the_host_says(self):
         outer = self.outer()
         self.assertEqual(outer.disks(), (self.now, 2))
+        self.assertEqual(outer.release(), 4)
         self.assertIsNone(outer.deadline_stop_fault())
         reading = outer.reading()
         self.assertEqual({key: reading[key] for key in ("at", "loaded", "boot_order", "drill_vmid", "rules", "drills")}, {
@@ -3903,6 +4127,7 @@ class HostSeries(unittest.TestCase):
     def test_of_two_hosts_with_one_name_neither_is_believed(self):
         self.scrape("ai-node2", f'node_uname_info{{nodename="{NODE}"}} 1')
         self.assertIsNone(self.outer().disks())
+        self.assertEqual(self.outer().release(), 0)
         self.assertEqual(self.outer().deadline_stop_fault(), "deadline_stop_not_read")
 
 
@@ -4098,6 +4323,17 @@ class KilledGate(GateCase):
         code, events = self.gate(config=config)
         self.assertEqual((code, events[-1]), (1, {"event": "already_recorded", "run_id": "r1-1", "passed": False}))
         self.assertEqual((self.cli_calls(), self.fake.calls), (calls, []))
+
+    def test_what_ends_a_run_while_its_verdict_is_written_is_in_the_record(self):
+        """Every step passed and no VM is left. The record says why it is no pass, and not that the run never came to its end."""
+        for run_id, happens, code in (("r1-1", "the pod ends", "terminated"), ("r1-2", "it is refused", "configmap_write_failed")):
+            with self.subTest(happens):
+                (self.state / "at-the-verdict").write_text(happens)
+                exits, events = self.gate(run_id=run_id)
+                kept = self.data(R1_MAP)
+                self.assertEqual([kept.get(key) for key in ("passed", "run_id", "ended_by")], ["false", run_id, code])
+                self.assertEqual((exits, events[-1]["code"], self.left()), (1, code, []))
+                self.assertEqual({name for name, step in self.steps().items() if step["ok"]}, set(job.GATE_CLAUSES))
 
     def test_a_run_whose_first_verdict_cannot_be_written_makes_no_vm(self):
         (self.state / "replace-fails").touch()

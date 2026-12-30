@@ -88,6 +88,11 @@ trusted_sources:
     - 192.168.0.0/23   # UniFi network Home (lab LAN, workstation, QNAP)
     - 192.168.50.0/24  # UniFi VLAN Trusted
     - 192.168.99.0/24  # UniFi VLAN Mgmt
+    # UniFi network Lab (VLAN 3): the untrusted guests (dev-workers, CI runners, reviewers), moving from Home in C1
+    # (2026-12-29, docs/network-plan.md). They clone, register and call the router and relay at the VIP: the LAN tier.
+    # The Lab network is never in the admin tier: guests on it are not admin sources (admin_sources.exclude;
+    # render.py NEVER_ADMIN).
+    - 192.168.3.0/24
   exclude:
     - 192.168.0.1/32   # the UXG: source address of NAT-loopback traffic
     # The Proxmox hosts: Relay agent VMs leave each host SNATed to its address (docs/runbooks/relay-agent-vm-edge-tier.md),
@@ -110,6 +115,14 @@ admin_sources:
   # admin surfaces. People's devices take DHCP addresses (.57 and up since 2026-12-21) or sit on the Trusted/Mgmt VLANs.
   # .52 (relay-worker-1) is already out of the LAN tier (trusted_sources.exclude), so every address in .0-.56 is out of
   # admin but the include below. A free lab static is excluded too, before anything is allocated on it.
+  # networks: the trusted_sources.allow entries where people's devices sit; their addresses are admin unless
+  # excluded. Every other allow entry is wholly in exclude (an include aside); render.py checks it.
+  # The Lab network 192.168.3.0/24 is excluded from the admin tier: guests on it are never admin sources, with no
+  # include and no networks entry for it (render.py NEVER_ADMIN).
+  networks:
+    - 192.168.0.0/23   # Home: house DHCP .57 and up (the lab statics block is excluded below)
+    - 192.168.50.0/24  # Trusted
+    - 192.168.99.0/24  # Mgmt
   exclude:
     - 192.168.0.0/27   # .0-.31
     - 192.168.0.32/28  # .32-.47
@@ -117,6 +130,7 @@ admin_sources:
     - 192.168.0.53/32  # .53, a free lab static (verified free 2026-12-25), excluded before it is allocated
     - 192.168.0.54/31  # .54-.55, reserved for cloud2 CI runners (cloud-ci-16/17), excluded before they exist
     - 192.168.0.56/32  # .56, reserved for cloud2 CI runner cloud-ci-18
+    - 192.168.3.0/24   # Lab (VLAN 3): every address runs agent- or PR-written code (C1, 2026-12-29)
   include:
     - 192.168.0.38/32  # constantin-win-01, the owner's Windows VM
 # The cluster tier: pods, admitted besides the LAN only on hosts with cluster_access: true.
