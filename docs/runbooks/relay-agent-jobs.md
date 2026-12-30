@@ -462,7 +462,8 @@ pass within that hour takes a new `runs.gate`.**
 3. For the first run only: remove `suspend: true` from `r1-gate-job.yaml`.
 
 **Before the merge, when the template was made anew since the last `identity`**: [its rights](#the-rights-on-a-new-template) are set
-again and read back. The merge starts the run.
+again and read back. **Before every merge its protection is on**: `qm config <template VMID>` shows `protection: 1`. Without it
+the proof does not send the delete of the template and counts that row as failed, so the run cannot pass. The merge starts the run.
 
 The CLI's configuration is not part of it: `scripts/relay_agent_site.py` writes it. The gate's VMs have the VMIDs from
 `relay.gate_from` of `site.yaml` to the end of the agent band, which no agent gets, and the site id `relay.gate_site_id`,
