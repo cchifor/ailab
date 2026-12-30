@@ -113,7 +113,9 @@ resource "talos_cluster_kubeconfig" "this" {
 }
 
 # The cluster endpoint as a resource, for replace_triggered_by above (a variable cannot be referenced
-# there). Its first plan creates it, which changes nothing outside the state.
+# there). The first apply after it lands creates it, and the create triggers the rule once: that apply
+# also fetches a fresh admin kubeconfig from cp1 and rewrites _out/kubeconfig (the old one stays valid,
+# same CA). Plan 2026-12-30 at the defaults: these two plus the three pending cp config updates, no VM.
 resource "terraform_data" "cluster_endpoint" {
   input = "https://${var.cluster_vip}:6443"
 }
