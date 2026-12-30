@@ -160,8 +160,10 @@ How to read its report:
 - The fourth control must show the VM together with its pool. A token without `VM.Audit` or
   `Pool.Audit` is refused nothing there: Proxmox leaves out what it may not see, and relay's provider
   would take a site full of VMs for an empty one. `relay_agent_identity.py check` refuses such a role.
-- A probe passes on 403 only. 401 means the token is dead. 500 or 200 means Proxmox did not refuse
-  on permission; the probes are built so that such a call still changes nothing (a wrong digest, a
+- A probe passes on 403 only. 401 means the token is dead. 400 means that the parameters were refused
+  before the right was looked at, so the row says nothing; only in a row `Network of <host>` it comes
+  after the right, for an interface that does not exist. 500 or 200 means Proxmox did not refuse on
+  permission; the probes are built so that such a call still changes nothing (a wrong digest, a
   VMID that exists, a protected template), but read the row before anything else is done.
 - Every row was read against the public source of Proxmox VE 9.2.2, and
   `scripts/tests/test_relay_agent_403_proof.py` holds the script against a model of those checks, with

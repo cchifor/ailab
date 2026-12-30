@@ -46,7 +46,7 @@ data:
   # site.yaml runs.probe: the R0 run. A new value runs the probe again.
   probe_run: "r0-2"
   # site.yaml runs.gate: the R1 run. `unset` = no run, and the gate Job is then committed suspended.
-  gate_run: "r1-2"
+  gate_run: "r1-3"
   # site.yaml runs.gate_image, by digest. The `.invalid` name of the unset state never resolves (RFC 2606).
   gate_image: "registry.chifor.me/relay/vm-provider-cli@sha256:966717b550d9067dca427196d3281444cf9ab1cbdf98e2466cb3e990383af6f3"
   # END GENERATED
