@@ -159,9 +159,18 @@ cluster_sources:
 # never one agent, so nothing may ban, rate-limit or authorize by it. (Relay and the router still limit by it: an open
 # item for the first agent VM, docs/runbooks/relay-agent-vm-edge-tier.md.)
 agent_sources:
-  - 192.168.0.2/32  # ai-node1 (the SNAT address of its agent VNet)
+  # The Home addresses: each host's own traffic until it moves to Infra (C2), and the SNAT address of its agent VNet
+  # until relay's host release after the last move re-points it.
+  - 192.168.0.2/32  # ai-node1
   - 192.168.0.3/32  # ai-node2
   - 192.168.0.4/32  # ai-node3
+  # C2 (docs/runbooks/infra-zone-move.md): the same hosts' Infra addresses (VLAN 2, same host numbers), beside the Home
+  # ones while the hosts move one bundle at a time. Each host's own traffic arrives from its 192.168.2.N once it has
+  # moved; the SNAT address of its agent VNet after relay's host release. Each is in trusted_sources.exclude. The three
+  # Home addresses go in the cleanup after that release.
+  - 192.168.2.2/32  # ai-node1
+  - 192.168.2.3/32  # ai-node2
+  - 192.168.2.4/32  # ai-node3
 # The tunnel listener trusts CF-Connecting-IP only from these peers; its NetworkPolicy admits only
 # the cloudflared pods.
 tunnel_trusted_proxies:
