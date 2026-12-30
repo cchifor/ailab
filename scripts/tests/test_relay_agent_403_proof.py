@@ -11,6 +11,7 @@ only the live run shows what the estate's hosts answer. Needs bash; opens no con
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -36,7 +37,31 @@ args = sys.argv[1:]
 value = lambda name: args[args.index(name) + 1] if name in args else None
 method, target = value("--request") or "GET", args[-1]
 path, _, query = target.split("/api2/json", 1)[1].partition("?")
-data = dict(urllib.parse.parse_qsl(value("--data") or query))
+
+
+def sent():
+    """The form as curl sends it: --data as it is, of --data-urlencode "name=content" the content encoded, joined by "&"."""
+    parts = []
+    for option, text in zip(args, args[1:]):
+        if option == "--data-urlencode":
+            name, _, content = text.partition("=")
+            parts.append(name + "=" + urllib.parse.quote(content, safe=""))
+        elif option == "--data":
+            parts.append(text)
+    return "&".join(parts)
+
+
+def decoded(form):
+    """A form or a query as Proxmox reads it (pve-http-server, src/PVE/APIServer/AnyEvent.pm, decode_urlencoded): split at "&" and
+    at ";", then each pair at EVERY "=". The first piece is the name, the second the value, and the rest is dropped.
+    urllib's parse_qsl splits a pair at the first "=" only, so it does not show what Proxmox gets."""
+    pieces = [pair.split("=") for pair in re.split("[&;]", form) if pair]
+    return {urllib.parse.unquote_plus(name): urllib.parse.unquote_plus("".join(rest[:1])) for name, *rest in pieces}
+
+
+# A NIC: a model, with or without its MAC, then key=value (qemu-server, src/PVE/QemuServer/Network.pm).
+NIC = re.compile(r"(e1000|e1000e|rtl8139|virtio|vmxnet3)(=([0-9A-F]{2}:){5}[0-9A-F]{2})?(,[a-z_]+=[^,=]+)*", re.I)
+data = decoded(sent() or query)
 rights = json.loads(os.environ["RIGHTS"])
 SCRATCH, TEMPLATE = os.environ["SCRATCH_VMID"], os.environ["TEMPLATE_VMID"]
 with open(os.environ["CURL_LOG"], "a") as log:
@@ -48,8 +73,10 @@ def vm(vmid):
 
 
 def changed(vmid, options):
-    """The options of a configuration write or a create: check_storage_access first, then
-    check_vm_modify_config_perm."""
+    """The options of a configuration write or a create: the format of each, before the right for any of them is looked at; then
+    check_storage_access, then check_vm_modify_config_perm."""
+    if any(re.match(r"net\d+$", name) and not NIC.fullmatch(option) for name, option in options.items()):
+        return 400
     for name, option in options.items():
         if re.match(r"scsi\d+$", name):
             storage, _, volume = option.partition(":")
@@ -119,7 +146,7 @@ if value("--write-out"):
 def rights_of(token):
     """What the token holds on a VM of its pool, on the template and on its storage."""
     held = {row["path"]: IDENTITY["roles"][row["role"]] for row in IDENTITY["acl"] if row["token"] == token}
-    return {"scratch": held["/pool/{agent_pool}"], "template": held["/vms/{template_vmid}"],
+    return {"scratch": held["/pool/{agent_pool}"], "template": held["/pool/{build_pool}"],
             "storage": held["/storage/{vm_disk_storage}"], "bridge": held["/sdn/zones/{zone}/{vnet}"],
             "node": held.get("/nodes/{node}", [])}
 
@@ -135,7 +162,7 @@ class Proof(unittest.TestCase):
         (self.work / "token").write_text("sample@pve!sample=" + "0f" * 16 + "\n")
         (self.work / "ca.crt").write_text("no certificate")
 
-    packages = "installed"
+    packages, script = "installed", SCRIPT
 
     def run_proof(self, **changes):
         rights = rights_of("provider-test")
@@ -145,7 +172,7 @@ class Proof(unittest.TestCase):
                "PVE_CA_FILE": str(self.work / "ca.crt"), "PVE_TOKEN_FILE": str(self.work / "token"),
                "CURL_LOG": str(self.work / "calls")}
         self.assertEqual(shutil.which("curl", path=env["PATH"]), str(self.work / "bin/curl"), "ABORT: curl is not the stand-in")
-        done = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=120)
+        done = subprocess.run(["bash", str(self.script)], env=env, capture_output=True, text=True, timeout=120)
         self.assertNotIn("does not know", done.stderr)
         self.calls = [json.loads(line) for line in (self.work / "calls").read_text().splitlines()]
         return done.returncode, [line for line in done.stdout.splitlines() if "FAIL" in line], done.stdout
@@ -164,6 +191,31 @@ class Proof(unittest.TestCase):
         """A host upgrade must not turn a refusal into another answer: a create then fails on the VMID first."""
         self.packages = "newer"
         self.test_every_row_is_a_403_for_the_token_as_it_is_granted()
+
+    def test_every_value_arrives_as_it_is_written(self):
+        self.run_proof()
+        nics = [data["net0"] for _, _, data in self.calls if "net0" in data]
+        self.assertEqual(nics, [
+            "virtio,bridge=vmbr0,firewall=1", "virtio,bridge=agentv3,firewall=1", "virtio,bridge=agentv3,firewall=0",
+            "virtio=02:00:00:00:04:03,bridge=agentv3,firewall=1"])
+        listed = subprocess.run(["bash", str(SCRIPT), "--list"], env={"PATH": os.environ["PATH"], **ENV}, capture_output=True,
+                                text=True, timeout=60).stdout
+        rows = re.findall(r"^  \S.*? +(GET|POST|PUT|DELETE) +(\S+)(?:  \[(.*)\])?$", listed, re.M)
+        self.assertEqual(listed.splitlines()[-1], f"{len(rows)} probes")
+        for method, target, form in rows:
+            path, _, query = target.partition("?")
+            written = dict(pair.split("=", 1) for pair in (form or query).split("&") if pair)
+            self.assertIn([method, path, written], self.calls)
+
+    def test_a_value_that_is_cut_at_its_first_equals_sign_is_a_row_that_fails(self):
+        """The same script with bare values: three of the NIC rows are no NIC any more, and are answered before a right is asked."""
+        text = SCRIPT.read_text(encoding="utf-8")
+        self.assertEqual(text.count('--data-urlencode "$pair"'), 1)
+        self.script = self.work / "bare.sh"
+        self.script.write_text(text.replace('--data-urlencode "$pair"', '--data "$pair"'), encoding="utf-8")
+        code, failed, _ = self.run_proof()
+        self.assertEqual((code, [(line.split(" | ")[0], line.split(" | ")[3]) for line in failed]), (1, [
+            ("| NIC: move net0 to vmbr0", "400"), ("| NIC: clear the tag", "400"), ("| NIC: firewall=0", "400")]))
 
     def test_no_row_asks_for_what_proxmox_refuses_to_nobody(self):
         self.run_proof()

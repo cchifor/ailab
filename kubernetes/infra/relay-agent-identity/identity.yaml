@@ -30,6 +30,7 @@
 #     created below it) and the zone path of the VM token (it reaches the zone's VNet);
 #   - the guest-agent file READ is held on the build pool only; the agent pool has the file write and the audit
 #     (owner decision D22). VM.GuestAgent.Unrestricted is held nowhere;
+#   - each role on a pool holds Pool.Audit, except the two provider tokens' rows on the build pool, by name;
 #   - VM disks are on a storage of their own with a hard size cap: never local, local-lvm or a network storage.
 #
 # The privilege names are those of the Proxmox VE 9.2.2 schema as recorded in the relay repository,
@@ -43,7 +44,9 @@ node: ai-node3
 pools:
   # Agent VMs and their holder VMs. The template is never a member.
   agent: relay-agent-vms
-  # The build VM, the template it becomes, and the R0/R1 test VM. Never the agent pool.
+  # The build VM, the template it becomes, and the R0/R1 test VM. Never the agent pool. The provider tokens may clone what
+  # is in here (`acl` below), from the first minute of a build and not only the finished image. So a credential for a build or
+  # for a test must not go into these VMs: it would be within the reach of those tokens.
   build: relay-agent-vms-build
 
 template:
@@ -131,12 +134,14 @@ roles:
     - VM.GuestAgent.Audit
     - VM.GuestAgent.FileWrite
     - Pool.Audit
+  # On the build pool, for the template. Without Pool.Audit, on purpose, and the only role on a pool that may lack it: this
+  # is not the provider's own pool, so there is no list of its VMs here that could read as empty.
   RelayAgentVmTemplate: [VM.Clone, VM.Audit]
   RelayAgentVmStorage: [Datastore.AllocateSpace, Datastore.Audit]
   RelayAgentVmBridge: [SDN.Use]
 
-# `path` placeholders, resolved by `plan`: {agent_pool} {build_pool} {template_vmid} {vm_disk_storage}
-# {image_storage} {node}, and {zone} {vnet} from the node's row of kubernetes/infra/relay-agent-sdn/vnets.yaml.
+# `path` placeholders, resolved by `plan`: {agent_pool} {build_pool} {vm_disk_storage} {image_storage}
+# {node}, and {zone} {vnet} from the node's row of kubernetes/infra/relay-agent-sdn/vnets.yaml.
 acl:
   # The applier's VM token holds NOTHING on the agent pool: neither module creates a guest there (the pool
   # module refuses a test VM in it), and agent VMs are the provider's.
@@ -151,13 +156,15 @@ acl:
   # that right would let the token write the network configuration of every host itself.
   - { token: iac-sdn, path: "/sdn", role: RelayIacSdn, propagate: true }
 
+  # The template is granted by its pool and not by its VMID: when a VM is destroyed, Proxmox deletes the rows on its VMID
+  # with it (qemu-server, `destroy_vm`), and every new image replaces the VM. A row on the pool stays.
   - { token: provider-test, path: "/pool/{agent_pool}", role: RelayAgentVmPool, propagate: false }
-  - { token: provider-test, path: "/vms/{template_vmid}", role: RelayAgentVmTemplate, propagate: false }
+  - { token: provider-test, path: "/pool/{build_pool}", role: RelayAgentVmTemplate, propagate: false }
   - { token: provider-test, path: "/storage/{vm_disk_storage}", role: RelayAgentVmStorage, propagate: false }
   - { token: provider-test, path: "/sdn/zones/{zone}/{vnet}", role: RelayAgentVmBridge, propagate: false }
 
   - { token: provider, path: "/pool/{agent_pool}", role: RelayAgentVmPool, propagate: false }
-  - { token: provider, path: "/vms/{template_vmid}", role: RelayAgentVmTemplate, propagate: false }
+  - { token: provider, path: "/pool/{build_pool}", role: RelayAgentVmTemplate, propagate: false }
   - { token: provider, path: "/storage/{vm_disk_storage}", role: RelayAgentVmStorage, propagate: false }
   - { token: provider, path: "/sdn/zones/{zone}/{vnet}", role: RelayAgentVmBridge, propagate: false }
 

@@ -113,6 +113,13 @@ translation of the routed one. Proxmox's SDN would write both itself, the second
 host (`-i fwbr+`), so its `snat` is off in `kubernetes/infra/relay-agent-sdn`. A host whose table is gone
 has no translation either: its agents get no answer from the LAN, and nothing else changes.
 
+That address is `relay_agent_lan_address` of the host in `inventory/hosts.yml`, and not `ansible_host`. The hosts compare the
+table by its hash, so an address in it changes only in the pull request whose host release brings the new table to the hosts.
+A host that gets another address before that keeps the old one here: its agents get no answer from outside until the release.
+Nothing is opened by it. So a host whose two addresses differ in the inventory waits for a host release. The bridge `vmbr0` is in
+the table too (`UPLINK` in `scripts/relay_agent_outer_filter.py`): when the new address is on another bridge of the host, that
+release changes both.
+
 ### The agents' share of the connection table
 
 A host has one connection table for all its guests. When it is full, nobody gets a new connection: not

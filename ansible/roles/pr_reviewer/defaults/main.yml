@@ -147,6 +147,15 @@ pr_reviewer_repos:
   # entry merges (its template-owned CI reports `CI / check (pull_request)`, not `verify`). Its PRs come from
   # workstation-bot, already a merge author. Record: docs/runbooks/home-reviewer-onboarding.md.
   - cchifor/home
+  # Tracerig (owner request, 2026-12-30: "Add https://git.chifor.me/cchifor/tracerig to reviewers list"): a private
+  # product-analytics repository, not from the template. The request covers review. The rest are choices made at
+  # onboarding (operator, mirroring the latest onboardings, under the owner's standing approval of ailab changes):
+  # reviewer merges as for cchifor/home, and the bots-only main rule of cchifor/specpulse, applied by
+  # scripts/owner-ops/reviewer-onboard.ops before this entry merges (its CI is workflow `CI`, job `verify`, and
+  # reports `CI / verify (pull_request)`). Its PRs come from dev-worker-5-bot (pr_reviewer_merge_authors below; the
+  # packaged reviewers read the coordination policy's list); most are stacked onto feature branches, which the rule
+  # does not protect. Record: docs/runbooks/tracerig-reviewer-onboarding.md.
+  - cchifor/tracerig
 # PRs authored by the reviewer identities are never reviewed (no bot->bot trigger loops).
 pr_reviewer_ignore_authors:
   - reviewer-claude

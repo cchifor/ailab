@@ -120,7 +120,9 @@ case "$NETWORK_OWNER" in
     ;;
 esac
 
-# ---- the probes: "label|METHOD|path|form data (&-joined, already URL-safe)" ----
+# ---- the probes: "label|METHOD|path|form data" ----
+# The form data are pairs name=value, joined by "&". A value stands here as Proxmox shall read it: `status` encodes it. No
+# value holds "&" or "|". A query in a path is sent as it stands, so no value in one holds "=", "&", ";", "%" or "+".
 PROBES=()
 add() { PROBES+=("$1|$2|$3|${4:-}"); }
 
@@ -213,13 +215,19 @@ printf 'Authorization: PVEAPIToken=%s\n' "$token_line" >"$HEADER_FILE"
 unset token_line
 
 # status METHOD PATH [DATA] -> the HTTP status, or 000 when there was no response.
+# Every value is sent encoded: Proxmox splits a form at "&" and ";" and each pair at EVERY "=", and of the pieces it takes two
+# (pve-http-server, src/PVE/APIServer/AnyEvent.pm, decode_urlencoded). A bare "=" inside a value ends the value there.
 status() {
-  local method="$1" path="$2" data="${3:-}"
+  local method="$1" path="$2" data="${3:-}" pair
+  local pairs=()
   local args=(--silent --show-error --output /dev/null --write-out '%{http_code}'
     --proto '=https' --max-redirs 0 --max-time 30 --cacert "$PVE_CA_FILE"
     --header "@$HEADER_FILE" --request "$method")
   if [ -n "$data" ]; then
-    args+=(--data "$data")
+    IFS='&' read -r -a pairs <<<"$data"
+    for pair in "${pairs[@]}"; do
+      args+=(--data-urlencode "$pair") # curl encodes what follows the first "=", and joins the pairs by "&"
+    done
   fi
   curl "${args[@]}" "$PVE_ORIGIN/api2/json$path" 2>/dev/null || true
 }
