@@ -159,7 +159,7 @@ Rules:
 | `.8`–`.11` | Dev-worker VMs `dev-worker-1..4` — **moving in C1 (2026-12-29)**; slot ≠ vmid as on `Home` | 4201, 4202, 4204, 4205 | `kubernetes/infra/dev-workers/variables.tf` |
 | `.12` | reserved for 🔒 **cloudlab** `cloud-ci-13` | 6113 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
 | `.13` | reserved: `dev-operator` stays on `Home` (decision 2026-12-29) | — | — |
-| `.14`–`.18` | CI runner VMs `ci-runner-1..5` — **moving in C1 (2026-12-29)**; the ailab canary is `ci-runner-2` (`.15`, 4102), not `ci-runner-1`: `.14` is the dsh validator pin (`ansible/roles/dsh_validator_pin` asserts `192.168.0.14`), so `ci-runner-1` moves together with a change to that pin (`docs/runbooks/dev-workers.md`, "VLAN move (C1)") | 4101–4105 | `kubernetes/infra/runners/variables.tf` |
+| `.14`–`.18` | CI runner VMs `ci-runner-1..5` — **moving in C1 (2026-12-29)**; the ailab canary is `ci-runner-2` (`.15`, 4102), not `ci-runner-1`: `.14` was the dsh validator pin (its role asserted `192.168.0.14`), so `ci-runner-1` moves together with the pin's removal (`docs/runbooks/dev-workers.md`, "VLAN move (C1)") | 4101–4105 | `kubernetes/infra/runners/variables.tf` |
 | `.19` | CI runner VM `ci-runner-6` — **moving in C1 (2026-12-29)** | 4106 | `kubernetes/infra/runners/variables.tf` |
 | `.20 / .21 / .22` | reserved: 🔒 **cloudlab** GPU hosts `cloud1/2/3` stay on `Home` | — | — |
 | `.23` | **free** (free on `Home` too) | — | — |
