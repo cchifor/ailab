@@ -7,6 +7,15 @@
 # Every download is checksum-verified by get_url, also on a rerun (the file in place is re-hashed instead of
 # fetched again). Own tag: --tags admin-tools.
 
+# The distro packages the repo's operator scripts import (defaults/main.yml, dev_operator_apt_packages):
+# python3-paramiko for scripts/node-ssh.py. From the Ubuntu archive, like dev_worker's base packages.
+- name: Distro packages of the operator scripts (python3-paramiko for scripts/node-ssh.py)
+  ansible.builtin.apt:
+    name: "{{ dev_operator_apt_packages }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
 - name: Versioned install directories for the operator tools
   ansible.builtin.file:
     path: "{{ dev_operator_tool_root }}/{{ item.key }}-{{ item.value.version }}"
