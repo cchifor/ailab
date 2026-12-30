@@ -51,8 +51,13 @@ IPv4 rule, with its own counter and the log prefix `relay-agent-outer registry:`
 Before, from this repository:
 
 ```text
-(no packet-filter rule)
-net.ipv4.ip_forward = not set by this repository
+iptables -t nat -A POSTROUTING -s 192.168.0.0/24 -d 10.55.0.254 -o thunderbolt0 -j SNAT --to-source 10.55.0.1
+iptables -t filter -A FORWARD -s 192.168.0.0/24 -d 10.55.0.254 -o thunderbolt0 -j ACCEPT
+iptables -t filter -A FORWARD -d 192.168.0.0/24 -i thunderbolt0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+iptables -t nat -A POSTROUTING -s 192.168.2.0/24 -d 10.55.0.254 -o thunderbolt0 -j SNAT --to-source 10.55.0.1
+iptables -t filter -A FORWARD -s 192.168.2.0/24 -d 10.55.0.254 -o thunderbolt0 -j ACCEPT
+iptables -t filter -A FORWARD -d 192.168.2.0/24 -i thunderbolt0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+net.ipv4.ip_forward = 1 (role storage_router)
 ```
 
 Added:
@@ -66,16 +71,18 @@ net.ipv4.conf.agentv1.forwarding = 1              (Proxmox, with the VNet; the S
 
 What the table does for `10.66.2.0/24` on this host, beside the filter: `vmbr0` traffic leaves with 192.168.0.2.
 
-Nothing in this repository turns forwarding on for `vmbr0` of ai-node1, and an answer from the LAN needs it to reach
-a guest. It is no part of this change: read it before a VNet is applied on this host.
-
 ## ai-node2
 
 Before, from this repository:
 
 ```text
-(no packet-filter rule)
-net.ipv4.ip_forward = not set by this repository
+iptables -t nat -A POSTROUTING -s 192.168.0.0/24 -d 10.55.0.254 -o thunderbolt0 -j SNAT --to-source 10.55.0.2
+iptables -t filter -A FORWARD -s 192.168.0.0/24 -d 10.55.0.254 -o thunderbolt0 -j ACCEPT
+iptables -t filter -A FORWARD -d 192.168.0.0/24 -i thunderbolt0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+iptables -t nat -A POSTROUTING -s 192.168.2.0/24 -d 10.55.0.254 -o thunderbolt0 -j SNAT --to-source 10.55.0.2
+iptables -t filter -A FORWARD -s 192.168.2.0/24 -d 10.55.0.254 -o thunderbolt0 -j ACCEPT
+iptables -t filter -A FORWARD -d 192.168.2.0/24 -i thunderbolt0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+net.ipv4.ip_forward = 1 (role storage_router)
 ```
 
 Added:
@@ -89,9 +96,6 @@ net.ipv4.conf.agentv2.forwarding = 1              (Proxmox, with the VNet; the S
 
 What the table does for `10.66.3.0/24` on this host, beside the filter: `vmbr0` traffic leaves with 192.168.0.3.
 
-Nothing in this repository turns forwarding on for `vmbr0` of ai-node2, and an answer from the LAN needs it to reach
-a guest. It is no part of this change: read it before a VNet is applied on this host.
-
 ## ai-node3
 
 Before, from this repository:
@@ -100,6 +104,9 @@ Before, from this repository:
 iptables -t nat -A POSTROUTING -s 192.168.0.0/24 -d 10.55.0.254 -o enp99s0 -j SNAT --to-source 10.55.1.9
 iptables -t filter -A FORWARD -s 192.168.0.0/24 -d 10.55.0.254 -o enp99s0 -j ACCEPT
 iptables -t filter -A FORWARD -d 192.168.0.0/24 -i enp99s0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+iptables -t nat -A POSTROUTING -s 192.168.2.0/24 -d 10.55.0.254 -o enp99s0 -j SNAT --to-source 10.55.1.9
+iptables -t filter -A FORWARD -s 192.168.2.0/24 -d 10.55.0.254 -o enp99s0 -j ACCEPT
+iptables -t filter -A FORWARD -d 192.168.2.0/24 -i enp99s0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
 net.ipv4.ip_forward = 1 (role storage_router)
 ```
 

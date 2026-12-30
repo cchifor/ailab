@@ -93,6 +93,11 @@ trusted_sources:
     # The Lab network is never in the admin tier: guests on it are not admin sources (admin_sources.exclude;
     # render.py NEVER_ADMIN).
     - 192.168.3.0/24
+    # UniFi network Infra (VLAN 2, 192.168.2.0/24): the lab's infrastructure moves there from Home in C2
+    # (docs/runbooks/infra-zone-move.md), same host numbers. Only the operator VM keeps the LAN tier it has on Home
+    # (.13); the rest of Infra is not admitted (Proxmox hosts, Talos nodes, registry, model servers). Never admin
+    # (admin_sources.exclude).
+    - 192.168.2.13/32  # dev-operator
   exclude:
     - 192.168.0.1/32   # the UXG: source address of NAT-loopback traffic
     # The Proxmox hosts: Relay agent VMs leave each host SNATed to its address (docs/runbooks/relay-agent-vm-edge-tier.md),
@@ -109,6 +114,17 @@ trusted_sources:
     - 192.168.0.48/32  # talos-agent-node-2
     - 192.168.0.49/32  # talos-agent-node-3
     - 192.168.0.52/32  # relay-worker-1: block SNATed worker/VM traffic before provisioning
+    # C2: the same hosts' Infra addresses. Not inside trusted_sources.allow today; listed so that no later widening
+    # of the Infra entry can admit them to the LAN tier.
+    - 192.168.2.2/32   # ai-node1
+    - 192.168.2.3/32   # ai-node2
+    - 192.168.2.4/32   # ai-node3
+    - 192.168.2.41/32  # talos-cp1
+    - 192.168.2.42/32  # talos-cp2
+    - 192.168.2.43/32  # talos-cp3
+    - 192.168.2.47/32  # talos-agent-node-1
+    - 192.168.2.48/32  # talos-agent-node-2
+    - 192.168.2.49/32  # talos-agent-node-3
 admin_sources:
   # The lab statics block .0-.56 (docs/network-plan.md) is infrastructure and automation: dev-workers,
   # CI runners, reviewers and cloudlab runners run agent- and PR-written code, so none of it reaches
@@ -131,6 +147,7 @@ admin_sources:
     - 192.168.0.54/31  # .54-.55, reserved for cloud2 CI runners (cloud-ci-16/17), excluded before they exist
     - 192.168.0.56/32  # .56, reserved for cloud2 CI runner cloud-ci-18
     - 192.168.3.0/24   # Lab (VLAN 3): every address runs agent- or PR-written code (C1, 2026-12-29)
+    - 192.168.2.0/24   # Infra (VLAN 2, C2): infrastructure and automation, as the lab statics block on Home
   include:
     - 192.168.0.38/32  # constantin-win-01, the owner's Windows VM
 # The cluster tier: pods, admitted besides the LAN only on hosts with cluster_access: true.

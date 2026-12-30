@@ -2353,12 +2353,19 @@ class RuleSets(unittest.TestCase):
     def test_the_rules_before_are_the_storage_routers_with_the_inventorys_values(self):
         hosts = rof.host_rules()
         # Typed by hand from ansible/roles/storage_router/templates/storage-router.sh.j2 and inventory/hosts.yml.
-        self.assertEqual({"address": "192.168.0.4", "forwarding": True, "rules": [
-            "iptables -t nat -A POSTROUTING -s 192.168.0.0/24 -d 10.55.0.254 -o enp99s0 -j SNAT --to-source 10.55.1.9",
-            "iptables -t filter -A FORWARD -s 192.168.0.0/24 -d 10.55.0.254 -o enp99s0 -j ACCEPT",
-            "iptables -t filter -A FORWARD -d 192.168.0.0/24 -i enp99s0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
-        ]}, hosts["ai-node3"])
-        self.assertEqual([], hosts["ai-node1"]["rules"] + hosts["ai-node2"]["rules"])
+        # All three hosts run the role (ai-node1/2 since C2 put the live reconcile in their host_vars), each for the
+        # Home subnet and the Infra VLAN the nodes move to (vm_subnet, vm_subnet_infra).
+        for node, address, iface, source in (("ai-node1", "192.168.0.2", "thunderbolt0", "10.55.0.1"),
+                                              ("ai-node2", "192.168.0.3", "thunderbolt0", "10.55.0.2"),
+                                              ("ai-node3", "192.168.0.4", "enp99s0", "10.55.1.9")):
+            rules = []
+            for net in ("192.168.0.0/24", "192.168.2.0/24"):
+                rules += [
+                    f"iptables -t nat -A POSTROUTING -s {net} -d 10.55.0.254 -o {iface} -j SNAT --to-source {source}",
+                    f"iptables -t filter -A FORWARD -s {net} -d 10.55.0.254 -o {iface} -j ACCEPT",
+                    f"iptables -t filter -A FORWARD -d {net} -i {iface} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+                ]
+            self.assertEqual({"address": address, "forwarding": True, "rules": rules}, hosts[node], node)
 
     def test_no_other_role_of_the_repository_writes_a_rule_on_a_proxmox_host(self):
         # If one appears, "before" is no longer complete and host_rules must learn it.
