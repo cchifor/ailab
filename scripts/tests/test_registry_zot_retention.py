@@ -390,12 +390,14 @@ class RegistryZotScopedPushAccessTest(unittest.TestCase):
             self.assertEqual(_effective_actions(self.access, repo, "relay-signer"), {"read", "create", "update"}, repo)
         for repo in ("relay/relay", "relay/router", "relay/worker-runtime-next", "relay/worker-runtime/sub",
                      "relay/worker-runtime-pi-next", "relay/worker-runtime-pi/sub", "relay/control-plane",
+                     "relay/vm-agent-next", "relay/vm-agent/sub", "relay/vm-agent-install/sub", "relay/vm-provider-cli",
                      "strive/ci/x", "specpulse/specpulse", "library/alpine"):
             self.assertEqual(_effective_actions(self.access, repo, "relay-signer"), set(), repo)
 
 
 # Every repository any Relay release line signs, in first-seen order: v0.17's three, then v0.18's Pi
-# runtime. Read from the signer itself so the zot scope cannot drift from it.
+# runtime, v0.30's guest artifact, and v0.31's VM site agent and its installer. Read from the signer itself so the zot
+# scope cannot drift from it.
 def _signed_relay_repos() -> tuple:
     import importlib.util
     spec = importlib.util.spec_from_file_location(

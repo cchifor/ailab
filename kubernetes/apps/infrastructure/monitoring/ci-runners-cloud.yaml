@@ -76,7 +76,7 @@ subsets:
       - { ip: 192.168.0.50, hostname: cloud-ci-11 } # vmid 6111, 24 -> 12 GiB at its next start (2026-12-26)
       - { ip: 192.168.0.54, hostname: cloud-ci-16 } # vmid 6116, 12 GiB / 8 vCPU / 300 GB, registered 2026-12-26
       - { ip: 192.168.0.55, hostname: cloud-ci-17 } # vmid 6117, 12 GiB / 8 vCPU / 300 GB, registered 2026-12-26
-      # - { ip: 192.168.0.56, hostname: cloud-ci-18 } # vmid 6118, created stopped 2026-12-26; add once it runs
+      # - { ip: 192.168.3.56, hostname: cloud-ci-18 } # vmid 6118, created stopped 2026-12-26; add once it runs (Lab VLAN 3, C1)
     ports:
       - { name: metrics, port: 9100, protocol: TCP }
 ---

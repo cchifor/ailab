@@ -16,8 +16,9 @@
 #
 # IT RUNS ON A SCHEDULE, every 5 minutes, SO THAT
 #   * a start that the heat of the host forbids needs no commit: the run ends 0 (`probe_waiting`) and the next one asks
-#     again. The same for an image, a plan or a VM that is not there yet. A heat STOP is another matter: nothing starts
-#     again before a reviewed commit acknowledges it;
+#     again. The same for an image, a plan or a VM that is not there yet, and for a host that has not applied the release
+#     that names this run (`probe.host_release`). None of them uses up one of the run's attempts. A heat STOP is another
+#     matter: nothing starts again before a reviewed commit acknowledges it;
 #   * NO TEST VM RUNS UNWATCHED FOR MORE THAN EIGHT MINUTES. The run that probes holds the lease `test` in ConfigMap
 #     relay-agent-vm-watch (the R1 gate too). A run that gets the lease and finds the VM up knows that nobody watches it,
 #     and powers it off before anything else.
