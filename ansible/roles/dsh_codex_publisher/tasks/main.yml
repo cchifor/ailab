@@ -10,10 +10,9 @@
     marker: "# {mark} DSH CODEX OPENBAO"
     block: |
       192.168.0.41 openbao.lan.chifor.me
-      192.168.0.42 openbao.lan.chifor.me
       192.168.0.43 openbao.lan.chifor.me
-      192.168.2.41 openbao.lan.chifor.me
       192.168.2.42 openbao.lan.chifor.me
+      192.168.2.41 openbao.lan.chifor.me
       192.168.2.43 openbao.lan.chifor.me
     create: false # the Ubuntu cloud image ships the template; a host without cloud-init is not one of ours
   loop:

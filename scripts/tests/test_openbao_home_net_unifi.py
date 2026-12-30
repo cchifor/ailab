@@ -669,16 +669,17 @@ class Client(unittest.TestCase):
         c._context.wrap_socket.assert_called_once_with("raw", server_hostname="openbao.lan.chifor.me")
 
     def test_each_control_plane_ip_is_tried_in_turn(self):
-        tried = []
+        tried, last = [], unifi_key.OPENBAO_IPS[-1]
 
         def connect(self):
             tried.append(self._ip)
-            if self._ip != "192.168.0.43":
+            if self._ip != last:
                 raise ssl.SSLError("certificate verify failed")
 
         with mock.patch.object(unifi_key._PinnedHTTPS, "connect", connect):
-            self.assertEqual(unifi_key.openbao_ip(), "192.168.0.43")
-        self.assertEqual(tried, ["192.168.0.41", "192.168.0.42", "192.168.0.43"])
+            self.assertEqual(unifi_key.openbao_ip(), last)
+        self.assertEqual(tried, list(unifi_key.OPENBAO_IPS))
+        self.assertGreaterEqual(len(tried), 3)
         with mock.patch.object(unifi_key._PinnedHTTPS, "connect", side_effect=OSError("unreachable")):
             with self.assertRaises(unifi_key.UnifiKeyError):
                 unifi_key.openbao_ip()

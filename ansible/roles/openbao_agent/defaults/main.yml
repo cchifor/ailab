@@ -15,14 +15,14 @@ openbao_agent_addr: "https://openbao.lan.chifor.me:30820" # openbao-lan NodePort
 # /etc/hosts rows for the LAN name — the workers resolve via the LAN resolver cloud-init gave them
 # and the name has no public record, so it is pinned host-side. Every control-plane address: the Go dialer
 # walks the resolved addresses in turn, so a drained or moved node is a retry, not an outage.
-# C2 (docs/runbooks/infra-zone-move.md): each control plane's Infra address sits beside its Home one while
-# the CPs move; the Home rows go once the last CP has left Home.
+# C2 (docs/runbooks/infra-zone-move.md): the live addresses first (a client tries the rows top to bottom, and
+# relay's report waits 15 s on a dead one), then the CPs' Infra addresses that go live in S3 and S5. cp2's Home
+# address is gone for good; each Home row goes when its CP moves.
 openbao_agent_hosts_entries:
   - "192.168.0.41 openbao.lan.chifor.me"
-  - "192.168.0.42 openbao.lan.chifor.me"
   - "192.168.0.43 openbao.lan.chifor.me"
-  - "192.168.2.41 openbao.lan.chifor.me"
   - "192.168.2.42 openbao.lan.chifor.me"
+  - "192.168.2.41 openbao.lan.chifor.me"
   - "192.168.2.43 openbao.lan.chifor.me"
 
 # Pinned like herdr, but upstream DOES publish per-release checksums: this is the sha256 of
