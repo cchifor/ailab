@@ -309,8 +309,9 @@ cut off while apt installed a package: see `host`). A token whose record is stil
 in OpenBao: the next run removes it and makes it again, and it touches no token whose end date is not the recorded
 one. One run at a time: a second one on the same host refuses.
 
-**After every new image `identity` runs again**: the rights on the template went with the VM that was replaced
-([what this run must show](relay-agent-jobs.md#the-rights-on-a-new-template)).
+**`identity` runs again when a merge changes the pools, the roles or the rows of `identity.yaml`**, and not after a new
+image: the rights on the template are on its pool, which stays
+([the run that moved them there, and what it must show](relay-agent-jobs.md#the-rights-on-the-template)).
 
 **A rotation** has two halves. `rotate <token>` makes the token with the new `token_id` and leaves the one before it.
 `rotate <token> --retire-old` removes that one, and refuses while the new one has no confirmed delivery, has expired or
@@ -523,14 +524,14 @@ name. To change it, tear the store down (no guest may be left) and run `identity
 
 | | Template | Test VM | Agent VM | Together |
 | --- | --- | --- | --- | --- |
-| R0 and R1: the template, the test VM and one more VM of its size (what the preflight counts) | 40 | 40 + 20 | 40 + 20 | 160 |
+| R0: the template and the test VM, and one more VM of its size, which the preflight counts | 40 | 40 + 20 | 40 + 20 | 160 |
 | R2: the test VM is gone | 40 | | 40 + 40 | 120 |
 | An agent VM while the test VM is there | 40 | 40 + 20 | 40 + 40 | 180: too much |
 
-So the test VM goes (`test_vm.enabled: false`, applied) before the first agent VM comes. The gate of R1 makes two VMs and a
-disk of 4 GiB while the test VM is there, at full size 184 GiB together. It does not count on that: its first step, `read` of
-relay's gate program (`scripts/vm-provider-gate.ts`), refuses with less than 84 GiB free, which is two root disks of 40 and that
-disk. No VM is made before it.
+So the test VM goes (`test_vm.enabled: false`, applied) before the first agent VM comes, and before the gate of R1
+([its stops](relay-agent-jobs.md#before-a-run-of-the-gate)). The gate makes two VMs and a disk of 4 GiB beside the template, at full
+size 124 GiB together. Its first step, `read` of relay's gate program (`scripts/vm-provider-gate.ts`), refuses with less than 84 GiB
+free, which is two root disks of 40 and that disk. No VM is made before it.
 
 ### What relay's provider asks of the host
 

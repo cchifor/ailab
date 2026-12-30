@@ -172,18 +172,66 @@ class CommittedFile(unittest.TestCase):
                     "VM.Config.Memory", "VM.Config.Disk", "VM.GuestAgent.Audit", "VM.GuestAgent.FileWrite",
                     "Pool.Audit",
                 ]),
-                "/vms/{template_vmid}": ["VM.Audit", "VM.Clone"],
+                "/pool/{build_pool}": ["VM.Audit", "VM.Clone"],
                 "/storage/{vm_disk_storage}": ["Datastore.AllocateSpace", "Datastore.Audit"],
                 "/sdn/zones/{zone}/{vnet}": ["SDN.Use"],
             })
 
-    def test_every_token_with_a_pool_sees_which_vms_are_in_it(self):
+    def test_no_row_stands_on_a_vmid(self):
+        """Proxmox deletes the rows on a VM's id together with the VM, and an image replaces the VM."""
+        for paths in ([r["path"] for r in COMMITTED["acl"]], *identity.TOKEN_PATHS.values()):
+            self.assertEqual([path for path in paths if path.startswith("/vms")], [])
+        spec = complete()
+        row(spec, "provider", "/pool/{build_pool}")["path"] = "/vms/{template_vmid}"
+        one_error(self, spec, "not an ACL path of this token")
+
+    def test_the_provider_tokens_change_nothing_in_the_build_pool(self):
+        """They clone there and look. What starts, stops, configures or deletes a VM, or enters its guest, no row may give them."""
+        for name in ("provider-test", "provider"):
+            self.assertEqual(identity.TOKEN_PATHS[name]["/pool/{build_pool}"], ({"VM.Clone", "VM.Audit"}, False))
+        wrong = set().union(*COMMITTED["roles"].values()) - {"VM.Clone", "VM.Audit"}
+        self.assertLessEqual({"VM.Allocate", "VM.PowerMgmt", "VM.Config.Disk", "VM.Config.Options", "VM.GuestAgent.FileRead",
+                              "VM.GuestAgent.FileWrite"}, wrong)
+        for priv in sorted(wrong):
+            with self.subTest(priv):
+                spec = complete()
+                spec["roles"]["RelayAgentVmTemplate"].append(priv)
+                self.assertEqual(len(errors(spec)), 2)
+                self.assertTrue(all(f"role RelayAgentVmTemplate holds {priv}, which this token may not have on this path" in line
+                                    for line in errors(spec)), errors(spec))
+
+    def test_every_token_with_a_pool_of_its_own_sees_which_vms_are_in_it(self):
         # Proxmox drops `pool` from an entry of /cluster/resources, and hides the pool from /pools, without
-        # Pool.Audit on that pool. The provider and the Jobs' driver both find their VMs by it.
+        # Pool.Audit on that pool. The provider and the Jobs' driver both find their VMs by it. The build pool is not the
+        # provider's own: that row of the two provider tokens, by name, and no other.
         rows = [r for r in COMMITTED["acl"] if r["path"].startswith("/pool/")]
         self.assertEqual({r["token"] for r in rows}, {"iac-vm", "provider-test", "provider"})
-        for r in rows:
-            self.assertIn("Pool.Audit", COMMITTED["roles"][r["role"]], r)
+        without = {(r["token"], r["path"], r["role"]) for r in rows if "Pool.Audit" not in COMMITTED["roles"][r["role"]]}
+        self.assertEqual(without, {("provider-test", "/pool/{build_pool}", "RelayAgentVmTemplate"),
+                                   ("provider", "/pool/{build_pool}", "RelayAgentVmTemplate")})
+        self.assertEqual(identity.READS_NO_POOL, without)
+
+    def test_a_second_row_without_the_pool_s_audit_is_refused(self):
+        """Another token, another pool, another role with the same two rights: none is the row that is excepted."""
+        needle = "lacks Pool.Audit: without it the pool reads as empty"
+        for token, path in (("provider", "/pool/{agent_pool}"), ("provider-test", "/pool/{agent_pool}"),
+                            ("iac-vm", "/pool/{build_pool}")):
+            with self.subTest(token=token, path=path):
+                spec = complete()
+                row(spec, token, path)["role"] = "RelayAgentVmTemplate"
+                self.assertEqual([line for line in errors(spec) if "lacks" in line and needle not in line], [])
+                self.assertEqual(len([line for line in errors(spec) if f"({token} on {path})" in line and needle in line]), 1)
+        for token in ("provider", "provider-test"):
+            with self.subTest(token=token, role="another"):
+                spec = complete()
+                spec["roles"]["RelayAnother"] = ["VM.Clone", "VM.Audit"]
+                row(spec, token, "/pool/{build_pool}")["role"] = "RelayAnother"
+                one_error(self, spec, f"({token} on /pool/{{build_pool}}): role RelayAnother {needle}")
+        # The row itself needs the audit of the VM.
+        spec = complete()
+        spec["roles"]["RelayAgentVmTemplate"] = ["VM.Clone"]
+        self.assertEqual(len(errors(spec)), 2)
+        self.assertTrue(all("role RelayAgentVmTemplate lacks VM.Audit" in line for line in errors(spec)), errors(spec))
 
     def test_only_two_rows_propagate(self):
         self.assertEqual(
@@ -342,7 +390,7 @@ class CompleteSample(unittest.TestCase):
     def test_a_token_takes_no_path_of_another_token(self):
         for token, path in (("iac-vm", "/sdn"), ("iac-vm", "/nodes/ai-node1"), ("iac-sdn", "/pool/{agent_pool}"),
                             ("iac-vm", "/pool/{agent_pool}"),
-                            ("provider", "/pool/{build_pool}"), ("provider", "/storage/{image_storage}"),
+                            ("provider", "/vms/{template_vmid}"), ("provider", "/storage/{image_storage}"),
                             ("provider-test", "/nodes/{node}"), ("iac-sdn", "/nodes/{node}"),
                             ("iac-sdn", "/nodes/ai-node2")):
             spec = complete()
@@ -353,7 +401,7 @@ class CompleteSample(unittest.TestCase):
 
     def test_propagate_is_refused_where_it_is_not_allowed(self):
         for token, path in (("iac-vm", "/pool/{build_pool}"), ("iac-vm", "/nodes/{node}"),
-                            ("provider", "/sdn/zones/{zone}/{vnet}")):
+                            ("provider", "/pool/{build_pool}"), ("provider", "/sdn/zones/{zone}/{vnet}")):
             spec = complete()
             row(spec, token, path)["propagate"] = True
             one_error(self, spec, "propagate must be false on this path")
@@ -470,7 +518,7 @@ class Plan(unittest.TestCase):
             "/nodes/ai-node3",
             "/pool/relay-agent-vms", "/pool/relay-agent-vms-build",
             "/sdn", "/sdn/zones/agentz3", "/sdn/zones/agentz3/agentv3",
-            "/storage/sample-dir", "/storage/sample-thin", "/vms/102000",
+            "/storage/sample-dir", "/storage/sample-thin",
         ])
         self.assertNotIn("{", "".join(r["path"] for r in self.plan["acls"]))
 
