@@ -261,8 +261,8 @@ just edge-gateway-apply --only dhcp --plan-hash <hash>
   After every apply, run `just edge-gateway-plan` again and expect `no changes`: a controller that stores
   a CNAME value normalised (a trailing dot, another case) would otherwise show as an update on every run.
 - **Guest records** (`gateway.yaml` `local_dns.guest_records`, from 2026-12-29): plain A records at a
-  guest's own address, not the VIP: `dw1.lan`..`dw6.lan` for the dev-worker VMs and `op1.lan` for the
-  operator VM `dev-operator`. Each record's address is written there once, and nowhere else in the gateway's
+  guest's own address, not the VIP: `dw1.lan`..`dw6.lan` for the dev-worker VMs. Each
+  record's address is written there once, and nowhere else in the gateway's
   desired state. They are owned like the `lan_dns` records (the same state map, collision abort, `--adopt`,
   `--forget`). The plan refuses a name that `vip_name` or a `lan_dns` host also has, and an address at the
   VIP. A name is one label (at most 63 characters) under `.lan`. Never a bare label: a DHCP client's name
@@ -271,6 +271,12 @@ just edge-gateway-apply --only dhcp --plan-hash <hash>
   or in a `local_dns.guest_networks` network (`192.168.3.1/24`, the gateway's address/prefix), and never the
   gateway's own. After an apply, check with `nslookup dw1.lan. 192.168.0.1` (the trailing dot stops nslookup
   adding a suffix).
+  - `op1.lan`, the operator VM `dev-operator`, left this map for its move to `Infra` (C2): a guest record may
+    not point into `vip_network`. The gateway keeps that name, like `registry.lan`, as a hand-made record this
+    tool does not own. To bring both back once the plan admits a host there (not the VIP, not the gateway):
+    re-add each row at the address the controller holds, then `just edge-gateway-plan --only dns --adopt
+    op1.lan --adopt registry.lan`, and expect `adopt` and no other operation. Adopting without the row is a
+    collision abort, and a row at another address is an `update`.
   - What the gateway answers (measured 2026-12-29): a static record under its exact key only
     (`dev-worker-1.lan` answers, `dev-worker-1` does not), and a DHCP client's name as a bare label
     (`unifi`; `unifi.lan` does not answer).
@@ -290,6 +296,16 @@ just edge-gateway-apply --only dhcp --plan-hash <hash>
 - **Retiring a guest record** (its guest is gone, or the name is no longer wanted): delete its line from
   `local_dns.guest_records`; `just edge-gateway-plan --only dns` shows exactly one `delete`, then
   `just edge-gateway-apply --only dns --plan-hash <hash>` and commit `gateway-state.yaml`.
+  - **When the name stays on the gateway as a hand-made record** (`op1.lan` in C2), the same change also drops
+    its key from `gateway-state.yaml` `static_dns`, which is what `--forget` writes. Otherwise the next apply
+    deletes the record ID that the hand-made record re-uses. The plan then shows no operation for the name.
+    - It is one change, not a row removal plus a separate `--forget` apply: between the two, an apply would
+      delete the record.
+    - No `edge-gateway-apply` (`--only dns` or a full one) runs from before the guest's move until the change
+      is merged: through the move, the hand edit on the controller, and the merge. Tell whoever applies the
+      gateway when the window opens and when it closes. An apply from a tree that still has the row sets the
+      record back to the old address. An apply from a tree without the row but with the state key deletes it.
+    - After the merge, `just edge-gateway-plan --only dns` must show `no changes` before anyone applies.
 - **An owned ID with another identity aborts**: a record whose key, a forward whose name, or a
   network whose name no longer matches the state (renamed, or the ID reused). Inspect it in the UI;
   `--forget <recorded name>` drops it, then `--adopt` if it is in fact ours.
