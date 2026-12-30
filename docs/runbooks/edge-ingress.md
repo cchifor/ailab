@@ -48,7 +48,8 @@ Only a control plane on the Infra VLAN announces the VIP, and only while its `ed
 `kubectl --context admin@ai get nodes -L ailab.io/net-zone` shows `infra` for it. To find which one does, connect to
 the VIP from a machine on that VLAN, check `ip neigh show 192.168.2.51` there and match the MAC to a control-plane
 VM, or read the speaker logs in `metallb-system`. A machine on another network reaches the VIP through the gateway
-and has no such entry.
+and has no such entry. As long as the former address answers, those logs also name a control plane on Home: it
+announces that address, and it is no fault.
 
 **Every registry edit is followed by `just edge-render`**, and the registry is committed together with everything it
 renders:

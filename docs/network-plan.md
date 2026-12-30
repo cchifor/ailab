@@ -9,7 +9,7 @@ Keep them in sync.
 | Network | Purpose | Notes |
 |---|---|---|
 | `192.168.0.0/23` | UniFi network `Home` (gateway `.0.1`, a UniFi UXG) | ONE /23, verified on the UniFi controller 2026-10-27. The lower half is the Proxmox management LAN (nodes `.2/.3/.4`, UI `https://192.168.0.2:8006`) and this file's static registry; the upper half holds the QNAP (`ai-storage` = `192.168.1.225`), the UniFi Cloud Key (`192.168.1.152`) and DHCP clients. Same L2 segment, not routed |
-| `192.168.2.0/24`, `.20`, `.25`, `.30`, `.40`, `.50`, `.60`, `.99` | UniFi VLANs Infra (VLAN 2; the edge VIP is `192.168.2.51` there, and C2 moves the cluster's control planes into it, `docs/runbooks/infra-zone-move.md`; it was named Lab until the owner's 2026-12-29 naming, which C1 applies on the controller first), Smarthome, Automation, Appliances, Cameras, Trusted, Guest, Mgmt | Routed through the UXG. Trusted (`.50`) and Mgmt (`.99`) are trusted sources for the edge's private hosts (`docs/standards/edge-ingress.md`) |
+| `192.168.2.0/24`, `.20`, `.25`, `.30`, `.40`, `.50`, `.60`, `.99` | UniFi VLANs Infra (VLAN 2; the edge VIP is `192.168.2.51` there, reserved for it: no guest and no DHCP range may take it; C2 moves the cluster's control planes into it, `docs/runbooks/infra-zone-move.md`; it was named Lab until the owner's 2026-12-29 naming, which C1 applies on the controller first), Smarthome, Automation, Appliances, Cameras, Trusted, Guest, Mgmt | Routed through the UXG. Trusted (`.50`) and Mgmt (`.99`) are trusted sources for the edge's private hosts (`docs/standards/edge-ingress.md`) |
 | `192.168.3.0/24` | UniFi network `Lab` (VLAN 3, gateway and DNS `192.168.3.1`, the UXG; a zone of its own): the untrusted guests, which run agent- and PR-written code | New for C1 (owner decision 2026-12-29). Every guest on it is static, with the host number it had on `Home` (`192.168.0.N` → `192.168.3.N`); DHCP only `.240`–`.250`. ailab allocates its statics in the table "Lab (VLAN 3)" below. In the edge's LAN tier, never its admin tier (`kubernetes/edge/hostnames.yaml`) |
 
 The eight VLANs of the second row (`192.168.2.0/24`, `.20`, `.25`, `.30`, `.40`, `.50`, `.60` and `.99`, each a `/24`;
@@ -187,9 +187,9 @@ Rules:
 
 ### WAN port forwards (UniFi UXG)
 
-The two Nextcloud forwards were verified on the controller 2026-10-27. The 443 forward is the edge
-reconciler's (`just edge-gateway-plan`, ADR 0040; its ID is recorded in `kubernetes/edge/gateway-state.yaml`);
-it never touches the others, which are not ailab's.
+The two Nextcloud forwards were verified on the controller 2026-10-27, the 443 forward with its present target
+2026-12-30. The 443 forward is the edge reconciler's (`just edge-gateway-plan`, ADR 0040; its ID is recorded in
+`kubernetes/edge/gateway-state.yaml`). The reconciler never touches the other two, which are not ailab's.
 
 | WAN port | Target | Owner |
 |---|---|---|
