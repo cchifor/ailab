@@ -465,7 +465,7 @@ data:
         conditions: ["[STATUS] == 200", "[CERTIFICATE_EXPIRATION] > 168h"]
       - name: Proxmox node1
         group: Infrastructure
-        url: tcp://192.168.0.2:8006
+        url: tcp://192.168.2.2:8006 # ai-node1, Infra since C2 S4
         interval: 120s
         conditions: ["[CONNECTED] == true"]
       - name: QNAP (mgmt)

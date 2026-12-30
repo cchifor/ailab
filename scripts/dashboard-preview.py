@@ -40,7 +40,7 @@ import zipfile
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 DEFAULT_DASHBOARD = ROOT / "kubernetes/apps/infrastructure/monitoring/reporting-dashboard.yaml"
 DEFAULT_HOME = pathlib.Path.home() / ".ailab-grafana-preview"
-PROM_LAN = "http://192.168.0.41:30090"       # prometheus-lan NodePort (CLAUDE.md inventory)
+PROM_LAN = "http://192.168.2.41:30090"       # prometheus-lan NodePort (CLAUDE.md inventory)
 GRAFANA_VERSION = "13.0.2"                   # docker.io/grafana/grafana tag in kube-prometheus-stack.yaml
 
 

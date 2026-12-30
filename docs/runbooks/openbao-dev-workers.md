@@ -417,7 +417,7 @@ kubectl --context admin@ai -n openbao delete pod openbao-0
 kubectl --context admin@ai -n openbao wait --for=condition=Ready pod/openbao-0 --timeout=5m
 
 # 3. prove the SAN is actually served on the NodePort
-openssl s_client -connect 192.168.0.41:30820 -servername openbao.lan.chifor.me </dev/null 2>/dev/null \
+openssl s_client -connect 192.168.2.41:30820 -servername openbao.lan.chifor.me </dev/null 2>/dev/null \
   | openssl x509 -noout -ext subjectAltName
 #    must list DNS:openbao.lan.chifor.me alongside the existing svc names
 ```

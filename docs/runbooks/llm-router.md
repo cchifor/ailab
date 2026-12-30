@@ -349,7 +349,7 @@ would recreate the Job and repeat the calls. The script has its own 240-second
 request deadline and 15-second cleanup timeout. Its success/failure is recorded
 in Prometheus and sanitized request/cleanup receipts in Loki under
 `{namespace="llm-router", container="canary"}`. Existing LAN endpoints are
-Prometheus `http://192.168.0.41:30090` and Loki `http://192.168.0.41:30310`.
+Prometheus `http://192.168.2.41:30090` and Loki `http://192.168.2.41:30310`.
 A process killed without cleanup can leave a key active for at most one day;
 revoke its `shared-route-canary-` name prefix through the admin UI if needed.
 
