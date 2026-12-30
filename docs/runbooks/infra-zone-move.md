@@ -30,6 +30,11 @@ until rung i below.
   and `host_ip`) are merged and the first plan has been read. Put a `STATE-FROZEN-C2.txt` beside each state copy.
   The moves themselves are `talosctl patch` (staged) and `qm set`: the talos provider's `apply_mode` is
   `no_reboot`, and a move needs `staged`.
+- **Every agent-nodes apply in C2 is `-target`ed**, and its plan read first. On 2026-12-30 the module carries relay's own
+  `talos_machine_configuration_apply.relay_worker["relay-worker-1"]` drift since the 12-08 apply (the pool's v1.15.0
+  install image, 06eadedeb): an untargeted apply would push it. The relay-worker power change (`started`/`on_boot`)
+  is `-target='proxmox_virtual_environment_vm.relay_worker["relay-worker-1"]'`. The states for C2 are the copies on
+  dev-operator, `~/tofu-state-c2-20261230/` (mode 600); the workstation's stay as they were.
 - Every `talosctl` call names its endpoint and node (`-e <ip> -n <ip>`): the talosconfig's endpoints go stale
   during the move. Use `kubernetes/infra/_out/talosctl-1142.exe` (v1.14.2), never the system v1.6.2.
 - No controller or UniFi write while etcd is at 2/2.
