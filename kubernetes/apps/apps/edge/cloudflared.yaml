@@ -99,8 +99,8 @@ data:
         service: https://192.168.3.8
         originRequest: { noTLSVerify: true, httpHostHeader: "192.168.3.8" }
       - hostname: dw2.chifor.me
-        service: https://192.168.0.9
-        originRequest: { noTLSVerify: true, httpHostHeader: "192.168.0.9" }
+        service: https://192.168.3.9
+        originRequest: { noTLSVerify: true, httpHostHeader: "192.168.3.9" }
       - hostname: dw3.chifor.me
         service: https://192.168.3.10
         originRequest: { noTLSVerify: true, httpHostHeader: "192.168.3.10" }

@@ -431,7 +431,7 @@ hosts:
     auth: native
     access_gated: true
     lan_dns: false
-    backend: { url: "https://192.168.0.9", tls_insecure_skip_verify: true, tls_server_name: dw2.chifor.me }
+    backend: { url: "https://192.168.3.9", tls_insecure_skip_verify: true, tls_server_name: dw2.chifor.me }
     smoke: { status: 401 }
   dw3:
     exposure: public
