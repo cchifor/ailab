@@ -6,7 +6,6 @@ network calls because registry availability belongs to the deployment smoke.
 from __future__ import annotations
 
 import pathlib
-import re
 import unittest
 
 import yaml
