@@ -61,7 +61,7 @@ Free static space: **only the rows marked free in `docs/network-plan.md`** (`.53
 |---|---|---|
 | Proxmox hosts (Infra VLAN 2, `192.168.2.0/24`, since C2 2026-12-30) | ai-node1/2/3 = .2.2 / .2.3 / .2.4 | — |
 | Talos CPs (disks on `qnap-nfs`, ADR 0043; Infra VLAN 2) | .2.41 / .2.42 / .2.43 (API VIP .2.40:6443; the cluster's token issuer stays the string `https://192.168.0.40:6443`) | 4001–4003 |
-| GHA / Gitea CI runners (`ci-runner-2` on the Lab VLAN 3 at `192.168.3.15` since 2026-12-30, C1) | .14 / 192.168.3.15 / .16 / .17 / .18 | 4101–4105 |
+| GHA / Gitea CI runners (`ci-runner-2`, `-4` and `-5` on the Lab VLAN 3 at `192.168.3.N` since 2026-12-30, C1) | .14 / 192.168.3.15 / .16 / 192.168.3.17 / 192.168.3.18 | 4101–4105 |
 | CI runners (ci-runner-6 / ci-runner-9; ci-runner-10 at .23 retired 2026-12-27) | .19 / .31 | 4106, 4109 |
 | dev-workers `dev-worker-1..4` (**slot ≠ vmid**: dw3 = vmid 4204, dw4 = vmid 4205; all four on the Lab VLAN 3 at `192.168.3.N` since 2026-12-30, C1) | 192.168.3.8 / 192.168.3.9 / 192.168.3.10 / 192.168.3.11 (user `c4`) | 4201, 4202, 4204, 4205 |
 | Operator VM `dev-operator` (created as `operator-1`, renamed 2026-12-28; ai-node2; where the operator session runs instead of the owner's workstation, 2026-12-27; `infra/dev-workers` module, role `operator`, not a dev-worker slot; inventory group `operators`) | .13 (user `c4`) | 4210 |
