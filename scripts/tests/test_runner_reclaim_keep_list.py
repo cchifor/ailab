@@ -4,7 +4,8 @@ roles). No Docker/SSH/live cluster: docker, systemctl and logger are stubs.
 
 These cases came from scripts/tests/test_dsh_validator_pin.py, which also covered the dsh validator pin on
 ci-runner-1. The pin was removed on 2026-12-30 (dsh is retired); the roles it relied on stay, so their tests stay
-here, with a generic fixture container in place of the pin."""
+here, with a generic fixture container in place of the pin. CI runs this file in script-tests (.gitea/workflows/script-tests.yaml
+runs every scripts/tests/test_*.py), so no workflow names it."""
 
 import os
 import re
