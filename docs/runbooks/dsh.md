@@ -571,6 +571,11 @@ credential at all.
 
 > **dsh's SSH path is closed (owner decision of 2026-12-26).** Carry out "To revoke access", at the end of this section, on
 > each host listed there before this runbook is deleted.
+>
+> The reviewers moved to the Lab VLAN 3 on 2026-12-30 (`192.168.3.24` / `.25`, C1), and the move gave them new host keys.
+> `DSH_OPERATOR_SSH_KNOWN_HOSTS` was not migrated to those addresses, and will not be: the path is closed, and the
+> reviewers' ufw admits no SSH from the cluster's zone (#2996). The example below therefore fails host-key verification,
+> by design. Its address is updated only as a record. Removing the example and the field is a follow-up.
 
 Provisioned on 2026-09-17 in the existing **`af/dsh/credentials`** KV-v2 document:
 
