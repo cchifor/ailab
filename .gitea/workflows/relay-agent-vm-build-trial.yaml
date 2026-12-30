@@ -4,7 +4,7 @@
 # WHAT IT PROVES. The pinned cloud image boots with its own kernel; cloud-init reads the build VM's own user-data; the
 # build program and the image role of this commit run to the sealed image; and the image-build Job's own code reads the
 # verdict through the guest agent, acknowledges it, and sees the machine go off. Then the sealed disk starts once more, as a
-# clone does, without cloud-init: the guest agent, an address, swap, Docker, and no unit that failed.
+# clone does, without cloud-init: the guest agent, an address, swap, Docker, the role's AppArmor profiles, and no unit that failed.
 #
 # WHAT IT DOES NOT PROVE:
 #   * Proxmox: its API, the start of the VM, the seal in the VM's description, the drives taken off, the template, a clone;
@@ -17,7 +17,7 @@
 # QEMU runs in a container that gets /dev/kvm and nothing else of the runner (ansible/roles/relay_agent_vm/tests/test-build-vm.sh).
 # The label `vm-boot` is for a runner that has the device and the memory. The first step asks for both and for free disk where Docker
 # keeps its data, and without one of the three the job ends at once, red: nothing was tested then. While no runner has the label the
-# job is not red: it waits.
+# job is not red: it waits. The question for the disk is newer than run 218356 of 2026-12-30, so that run does not show it on a runner.
 #
 # FAIL CLOSED: one job, no `if:`, no `continue-on-error`, no `|| true`, and a timeout. A job that was cancelled or killed leaves
 # nothing that runs: the container ends itself a minute after nobody asks for it. What a killed one can leave is a container that was

@@ -7,6 +7,7 @@ No QEMU, no Docker and no image here. Pinned:
     Job reads as a 5xx;
   * the Job's own `attend_build` goes from the start to the sealed image over that stand-in, and a build that stopped is a
     failure which shows the lines that say why;
+  * a machine that was killed or that started again after the seal is not one that switched itself off;
   * a failure of any kind says in one start all that there is to know;
   * the build gets the commit from the job's shallow checkout, with real git;
   * the machine has its disks where the build program looks for them;
@@ -68,10 +69,13 @@ def verdict(state, step, **more):
 
 
 class Process:
-    """A machine that is up until it is off."""
-    code = None
+    """A machine that is up until it is off. `end` is what happens on its way down, before anybody sees that it is off."""
+    code = end = None
 
     def poll(self):
+        if self.end:
+            end, self.end = self.end, None
+            end()
         return self.code
 
     def kill(self):
@@ -208,32 +212,57 @@ class Build(Over):
     def attend(self):
         return self.call(trial.build, job, SETTINGS, COMMIT, [], self.here / "seed.iso", self.here / "root.qcow2")
 
-    def sealed(self, code):
-        """The build to its sealed end, and QEMU's exit code after it."""
-        reads = iter(range(1000))
+    OFF, AGAIN = "[  512.345678] reboot: Power down\r\n", "[  512.345678] reboot: Restarting system\r\n"
+    PANIC = "[  512.345678] Kernel panic - not syncing: why\r\n[  512.345679] Rebooting in 10 seconds..\r\n"
+
+    def sealed(self, code, end=OFF, before=""):
+        """The build to its sealed end, QEMU's exit code after it, and what the console gets while the build runs and after the seal was read."""
+        reads, console = iter(range(1000)), self.here / "build.console.log"
+        self.guest.files[RESULT] = verdict("running", "role", role_rc=-1)
+        self.guest.files.pop(ACK, None)
+        console.write_bytes(b"[    0.000000] Linux version 6.8.0\r\n")
+        self.process.code = None
+
+        def goes_off():
+            console.write_bytes(console.read_bytes() + b"[  512.300000] systemd-shutdown[1]: Syncing filesystems.\r\n" + end.encode())
+            self.process.code = code
 
         def read(path):
             if path != RESULT:
                 return
             number = next(reads)
             if number == 3:
+                console.write_bytes(console.read_bytes() + before.encode())
                 self.guest.files[RESULT] = verdict("done", "wait-ack")
             if ACK in self.guest.files:
                 self.guest.files[RESULT] = verdict("done", "sealed")
 
         def written(path):
             if path == RESULT and json.loads(self.guest.files[RESULT])["step"] == "sealed":
-                self.process.code = code  # it was read, and the machine goes off
+                self.process.end = goes_off  # it was read
 
         self.guest.read, self.guest.written = read, written
         return self.attend()
 
     def test_a_machine_that_was_killed_after_the_seal_did_not_switch_itself_off(self):
         """The Job sees one like the other."""
-        (good, _), said = self.sealed(-9)
+        (good, _), said = self.sealed(-9, end="")
         self.assertEqual("build_vm_stopped", self.events[-1])
         self.assertFalse(good)
-        self.assertIn("FAIL: the machine is not sealed and off by itself: QEMU ended with -9\n", said)
+        self.assertIn("FAIL: the machine is not sealed and off by itself: QEMU ended with -9, and the kernel's last word on the console is: none\n", said)
+        self.assertFalse(self.sealed(-9)[0][0], "the one proof does not stand for the other")
+
+    def test_a_machine_that_started_again_after_the_seal_did_not_switch_itself_off(self):
+        """QEMU has `-no-reboot`, so it ends with 0 then as well, and the console tells the two apart. What stood there before the seal is
+        no word on the machine's end."""
+        for before, end, word in (("", self.AGAIN, "Restarting system"), ("", self.PANIC, "none"), ("", "", "none"),
+                                  (self.OFF, self.AGAIN, "Restarting system"), (self.OFF, self.PANIC, "none"), (self.OFF, "", "none"),
+                                  ("", self.OFF + self.AGAIN, "Power down, Restarting system")):
+            with self.subTest(before=before, end=end):
+                (good, _), said = self.sealed(0, end, before)
+                self.assertFalse(good)
+                self.assertIn(f"by itself: QEMU ended with 0, and the kernel's last word on the console is: {word}\n", said)
+                self.assertIn("\n[  512.300000] systemd-shutdown[1]: Syncing filesystems.\n", said, "the console is in the log")
 
     def test_the_jobs_own_code_goes_from_the_start_to_the_sealed_image(self):
         (good, built_as), said = self.sealed(0)
@@ -314,11 +343,15 @@ class Clone(Over):
                 0, "LoadState=masked\nActiveState=inactive\n\nLoadState=masked\nActiveState=inactive"),
             "/usr/bin/systemctl --no-pager list-timers": (0, "NEXT LEFT LAST PASSED UNIT ACTIVATES\n- - - - fstrim.timer fstrim.service"),
             "/usr/bin/journalctl -b --no-pager -n 40 -u x.service": (0, "why x failed")}
+    # As the kernel writes it, with others that are there too.
+    LOADED = ("relay-agent-chromium (unconfined)\nunpriv_bwrap (enforce)\nbwrap-userns (enforce)\nchrome (unconfined)\n"
+              "unprivileged_userns (enforce)\n/usr/lib/snapd/snap-confine (enforce)\ndocker-default (enforce)\n")
 
     def start(self, says=None, files=None):
         self.guest.says = {**self.GOOD, **(says or {})}
         self.guest.files = {"/etc/passwd": "root:x:0:0::/root:/bin/bash\n", "/etc/machine-id": "e" * 32 + "\n",
-                            trial.CHECK_SETTINGS: '{"units_off": ["a.timer", "a.service"]}', **(files or {})}
+                            trial.CHECK_SETTINGS: '{"units_off": ["a.timer", "a.service"]}', trial.LOADED_PROFILES: self.LOADED, **(files or {})}
+        self.guest.files = {path: text for path, text in self.guest.files.items() if text is not None}
         self.process.code = None
         return self.call(trial.clone, job, self.here / "root.qcow2", "f" * 32)
 
@@ -374,12 +407,30 @@ class Clone(Over):
                 ("Ubuntu's own upgrades are off", {upgrades: (0, "LoadState=masked\nActiveState=active\n\nLoadState=masked\nActiveState=inactive")}, {}),
                 ("Ubuntu's own upgrades are off", {upgrades: (0, "LoadState=masked\nActiveState=inactive")}, {}),
                 ("Ubuntu's own upgrades are off", {"/usr/bin/systemctl --no-pager show --property=LoadState,ActiveState": (0, "")},
-                 {trial.CHECK_SETTINGS: '{"units_off": []}'})):
+                 {trial.CHECK_SETTINGS: '{"units_off": []}'}),
+                *(("the role's AppArmor profiles are loaded", {}, {trial.LOADED_PROFILES: loaded}) for loaded in (
+                    "", "chrome (unconfined)\n", self.LOADED.replace("relay-agent-chromium (unconfined)\n", ""),
+                    self.LOADED.replace("relay-agent-chromium", "relay-agent-chromium-old"), self.LOADED.replace("\nbwrap-userns (enforce)", ""),
+                    self.LOADED.replace("bwrap-userns (enforce)", "bwrap-userns (complain)"), self.LOADED.replace("unpriv_bwrap (enforce)", ""),
+                    self.LOADED.replace("bwrap (enforce)", "bwrap (unconfined)"))),
+                ("the clone", {}, {trial.LOADED_PROFILES: None})):  # it cannot be read
             with self.subTest(what=what, says=says, files=files):
                 good, said = self.start(says, files)
                 self.assertFalse(good)
                 self.assertEqual([what], re.findall(r"FAIL: ([^:]+):", said))
         self.assertIn("why x failed", self.start({failed: (0, "x.service loaded failed failed X")})[1])
+
+    def test_the_profiles_of_a_clone_are_those_of_the_role(self):
+        """Every profile of the two files, in the mode that its flags give it: without a word on it a profile is enforced."""
+        role = TESTS.parent
+        source = yaml.safe_load((role / "defaults/main.yml").read_text(encoding="utf-8"))["relay_agent_vm_bwrap_profile_source"]
+        files = (Path(source.replace("{{ role_path }}", str(role))), role / "templates/apparmor-relay-agent-chromium.j2")
+        found = []
+        for name, rest in re.findall(r"(?m)^profile (\S+)(.*) \{$", "".join(path.read_text(encoding="utf-8") for path in files)):
+            flags = re.search(r"flags=\(([^)]*)\)", rest)
+            modes = [flag.strip() for flag in (flags[1] if flags else "").split(",") if flag.strip() in ("unconfined", "complain", "kill", "prompt")]
+            found.append(f"{name} ({modes[0] if modes else 'enforce'})")
+        self.assertEqual(sorted(found), sorted(trial.PROFILES))
 
 
 @unittest.skipUnless(os.name == "posix", "needs a shell")

@@ -385,7 +385,12 @@ def browser_profile_problem(root, c):
     if "userns," not in words:
         return "%s does not allow a user namespace" % BROWSER_PROFILE
     left_out = [d for d in c["browser_dirs"] if d not in words]
-    return "%s does not name %s" % (BROWSER_PROFILE, ", ".join(left_out)) if left_out else ""
+    if left_out:
+        return "%s does not name %s" % (BROWSER_PROFILE, ", ".join(left_out))
+    places = [w for line in text.splitlines() if line.startswith("profile ") for w in line.split()[2:3]]
+    if [w.split("/chromium")[0] for w in places] != ["@{relay_browsers}"]:
+        return "%s is for other programs than Playwright's Chromium" % BROWSER_PROFILE
+    return ""
 
 
 def owner_of(root):

@@ -374,7 +374,7 @@ disk still holds the old release. Nothing is damaged; apply, and tag again.
 5. On the sealed image run both checks and keep their output with the image's digest:
 
    ```bash
-   relay-agent-vm-image-check --root <mount> --require-release-content --sealed
+   relay-agent-vm-image-check --root <mount> --sealed
    runuser -u relay -- env HOME=/home/relay tools-parity --check    # in a boot of the image
    ```
 
@@ -439,9 +439,13 @@ keeps its data ends the job at once, red. While no runner has the label the job 
 | The image-build Job's own code: it reads the verdict through the guest agent, acknowledges it and waits for the seal | The host: its outer filter, its disk limits, its own download of the release |
 | The pinned relay release, its signature verified, as the disk `scsi3` | The size: 6 GiB of memory instead of 8 |
 
+The build machine has to switch itself off. That QEMU ended with 0 does not show it, because it also does that for a machine that
+started again. So the kernel's own line, `reboot: Power down`, has to be on the serial console after the Job has read `sealed`.
+
 Then the sealed disk starts once more, as a clone does: without cloud-init, with another network card and with an empty
 workspace disk. It must bring up the guest agent, an address from DHCP, swap on zram at half of the memory, `docker.service` and no
-failed unit, and it must have no user `ubuntu`, no SSH host key and a machine id of its own.
+failed unit, and it must have no user `ubuntu`, no SSH host key and a machine id of its own. The five units of Ubuntu's upgrades must
+be masked and inactive, and the kernel's list must have the role's AppArmor profiles, each in its own mode.
 
 A red run shows the lines of the failed checks and the end of the build's logs. What the build stops at there is repaired
 and tried again without a release of the hosts.
@@ -487,13 +491,24 @@ No act here touches Proxmox, OpenBao, Gitea's settings or the cluster.
 
 ## What is not proved
 
-- **The role on Proxmox, as it is now.** Two runs of 2026-12-30 show it elsewhere, both with the real relay release v0.30.0:
-  - in a container, the whole converge check and the boot of its result (run 218374, Ubuntu's ansible-core 2.16.3). The second and
-    the third apply changed nothing, and the chain from an enrolment to `relay-turn-driver.service` ran with the release's own
-    units. A container has no kernel of its own, so what needs one was skipped or only read as a file;
+- **The role on Proxmox, as it is now.** Two runs of 2026-12-30 show it elsewhere, both with the real relay release v0.30.0 and both
+  before the last changes, which the list below names:
+  - in a container, the whole converge check and the boot of its result (run 218374, on `9d2e2f819`, Ubuntu's ansible-core 2.16.3).
+    The second and the third apply changed nothing, and the chain from an enrolment to `relay-turn-driver.service` ran with the
+    release's own units. A container has no kernel of its own, so what needs one was skipped or only read as a file;
   - on the pinned cloud image with its own kernel, the whole [build in a virtual machine](#the-build-in-a-virtual-machine) (run
-    218356, on `c48039e4e`, which has the same role): 171 checks of the image and 41 of its tools, none failed. Its
+    218356, on `c48039e4e`, which had the same role): 171 checks of the image and 41 of its tools, none failed. Its
     clone had an address from DHCP, zram of half of its memory, `docker.service` and no failed unit.
+
+  **Newer than both runs,** and tried by offline tests only:
+  - in the role (`8e7c46701`): it stops before the browser profile when the `relay` user cannot use Docker (`tasks/sandbox.yml`). The
+    profile's text has four more lines of comment;
+  - in the image check: it also reads which programs the browser profile is for;
+  - in the build in a virtual machine: the kernel's line on the power-off, and the loaded AppArmor profiles of the clone. Its question for
+    20 GiB of free disk (`9d2e2f819`) is newer than run 218356 too.
+
+  What shows them is a start of `.gitea/workflows/relay-agent-vm-build-trial.yaml` on a commit that has them, and nothing starts it by
+  itself. Of the role's stop it shows only that today's setting passes.
 
   VMs that Proxmox cloned from the image of 2026-12-29 have started since: the test VM of R0, and the VMs of the gate R1, whose run
   `r1-3` passed on 2026-12-30 (`docs/runbooks/relay-agent-jobs.md`). What they showed stands below. None of them had the role as it
@@ -546,7 +561,8 @@ No act here touches Proxmox, OpenBao, Gitea's settings or the cluster.
   were there after the boot.
 - **The AppArmor profiles loaded, and bubblewrap and a user namespace as `relay`.** Skipped in the container check
   (`relay_agent_vm_kernel_checks: false`). They run in a real build and in the one in a virtual machine, and the role stops when one
-  fails. A green run's log does not name them: it has the role's output only when the build fails.
+  fails. A green run's log does not name them: it has the role's output only when the build fails. That a clone loads the profiles at
+  its own boot, without a command, is a question of the build in a virtual machine that is newer than run 218356.
 - **Ubuntu's packages and those of the three added repositories** are what the archives have on the build day, signed.
   They are the part of the image that differs between two builds of one commit
   ([What is fixed, and how it moves](#what-is-fixed-and-how-it-moves)). `dpkg -l` in the image says which.

@@ -1656,7 +1656,10 @@ class ImageCheck(unittest.TestCase):
                              (text.replace("  userns,\n", "  # userns,\n"), "does not allow a user namespace"),
                              (text.replace("/home/relay/.cache/ms-playwright ", ""), "does not name /home/relay/.cache/ms-playwright"),
                              (text.replace(" /run/relay/harness/", " /run/relay/"), "does not name /run/relay/harness/.cache/ms-playwright"),
-                             (text.replace("@{relay_browsers} =", "# @{relay_browsers} ="), "does not name /home/relay"), ("", "does not allow")):
+                             (text.replace("@{relay_browsers} =", "# @{relay_browsers} ="), "does not name /home/relay"), ("", "does not allow"),
+                             (text.replace(" @{relay_browsers}/chromium", " /usr/bin/chromium"), "is for other programs"),
+                             (text.replace(" @{relay_browsers}/chromium", " @{relay_browsers}/firefox"), "is for other programs"),
+                             (text + "\nprofile other /usr/bin/unshare flags=(unconfined) {\n  userns,\n}\n", "is for other programs")):
             with self.subTest(said=said):
                 self.assertNotEqual(broken, text)
                 self.image.write(BROWSER_PROFILE, broken)
@@ -3004,6 +3007,17 @@ class Wiring(unittest.TestCase):
         run_line = text[text.index("docker run"):]
         for flag in ("--privileged", "--cap-add", "--network host", "--pid", "docker.sock"):
             self.assertNotIn(flag, run_line)
+
+    def test_the_runbooks_commands_have_options_that_the_image_check_knows(self):
+        """Each command goes to the program's own `main`: an option that it does not know ends there, before any settings are read."""
+        runbook = (ROOT / "docs/runbooks/relay-agent-vm-image.md").read_text(encoding="utf-8")
+        commands = re.findall(r"(?m)^ *relay-agent-vm-image-check( .*)?$", runbook.replace("<mount>", "/mnt"))
+        self.assertTrue(commands)
+        for command in commands:
+            with self.subTest(command=command), mock.patch.object(check, "load_config", side_effect=check.ConfigError("no image here")) as asked:
+                with contextlib.suppress(SystemExit):
+                    quiet_main(shlex.split(command))
+                asked.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -45,6 +45,10 @@ BUILD_SECONDS, CLONE_SECONDS = 2400, 300
 MAC, CLONE_MAC = "bc:24:11:00:00:01", "bc:24:11:00:00:02"  # a clone gets a card with an address of its own
 LOGS = "/var/log/relay-agent-vm-build/"
 CHECK_SETTINGS = "/usr/local/lib/relay-agent-vm/image-check.json"  # the role's lists, as the image has them
+# The kernel's list of the AppArmor profiles that are loaded, each with its mode, and those of the role (tasks/sandbox.yml). The browser's
+# has `flags=(unconfined)`, and that is the mode the kernel lists it with.
+LOADED_PROFILES = "/sys/kernel/security/apparmor/profiles"
+PROFILES = ("bwrap-userns (enforce)", "unpriv_bwrap (enforce)", "relay-agent-chromium (unconfined)")
 SYSTEMCTL = ("/usr/bin/systemctl", "--no-pager")
 BEGAN = time.monotonic()
 
@@ -355,8 +359,8 @@ def told(job, problem):
 
 def build(job, settings, commit, disks, drive, root):
     """The build, as the Job attends it. -> (whether it is sealed and off, the build machine's own id)."""
-    facts = {"step": None, "machine-id": None}
-    agent = Agent(HERE / "build.qga")
+    facts = {"step": None, "machine-id": None, "console": None}
+    agent, console = Agent(HERE / "build.qga"), HERE / "build.console.log"
 
     def seen(path, content):
         try:
@@ -365,6 +369,8 @@ def build(job, settings, commit, disks, drive, root):
             return
         if step != facts["step"]:
             facts["step"] = step
+            if step == job.SEALED:
+                facts["console"] = len(file_text(console))  # what comes after this is the machine's end
             say(f"the build is at: {step}")
         if facts["machine-id"] is None:
             facts["machine-id"] = agent.read("/etc/machine-id")[0].strip()
@@ -375,9 +381,15 @@ def build(job, settings, commit, disks, drive, root):
     try:
         result = job.attend_build({}, section, machine, 1, vm_config, Watch(5), commit, "", "", False, lambda: None)
         word, rest = job.build_state(machine.request("GET", "config"))
-        code = machine.process.poll()  # 0 when the guest switched itself off, and not when QEMU was killed or broke
-        if code != 0 or word != job.SEALED or rest != f"{result['manifest_sha256']}:{result['relay_commit']}":
-            say(f"FAIL: the machine is not sealed and off by itself: QEMU {'still runs' if code is None else f'ended with {code}'}")
+        # QEMU ends with 0 when the guest switched itself off, and with `-no-reboot` also when it started again or its kernel panicked. So the
+        # kernel's own line is asked for too, `reboot: Power down`. The kernel writes it at its highest level, which no log level holds back,
+        # and Ubuntu's cloud images have the serial port as a console. The build changes neither. Without that console this is red.
+        code = machine.process.poll()
+        ends = [] if facts["console"] is None else re.findall(r"(?m)\] reboot: (.+?)\s*$", file_text(console)[facts["console"]:])
+        if code != 0 or ends != ["Power down"] or word != job.SEALED or rest != f"{result['manifest_sha256']}:{result['relay_commit']}":
+            say(f"FAIL: the machine is not sealed and off by itself: QEMU {'still runs' if code is None else f'ended with {code}'}, and the "
+                f"kernel's last word on the console is: {', '.join(ends) or 'none'}")
+            tell_why(machine)
             return False, facts["machine-id"]
         say(f"PASS: sealed and off; {result['image_check_summary']}; {result['tools_parity_summary']}")
         return True, facts["machine-id"]
@@ -435,6 +447,10 @@ def clone(job, root, built_as):
         said = agent.output(*SYSTEMCTL, "show", "--property=LoadState,ActiveState", *off)[1].split()
         quiet = bool(off) and sorted(said) == ["ActiveState=inactive"] * len(off) + ["LoadState=masked"] * len(off)
         holds("Ubuntu's own upgrades are off", quiet, f"{len(off)} units, masked and inactive" if quiet else " ".join(said))
+        # The build machine loaded them by a command. Here only the boot can have done it.
+        names = [one.split()[0] for one in PROFILES]
+        loaded = [line for line in agent.read(LOADED_PROFILES)[0].splitlines() if line.split(" (")[0] in names]
+        holds("the role's AppArmor profiles are loaded", sorted(loaded) == sorted(PROFILES), ", ".join(loaded))
         # What a clone still does by itself, and when: to read, and no limit.
         shown("systemctl list-timers", agent.output(*SYSTEMCTL, "list-timers")[1])
         if failed:
