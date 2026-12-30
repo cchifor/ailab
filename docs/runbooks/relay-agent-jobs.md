@@ -233,15 +233,31 @@ credential, and none may be put into them. And the gate cannot run while the tes
 It is [act 13](relay-agent-automation.md#human-acts), which is the owner's: **the operator runs it only after the owner's own yes for this
 one run.** That yes is a comment with a new line of `archive`, for a commit that has the new rows; the line of an earlier run names an
 earlier commit. In that commit `APPROVED` of `scripts/relay-agent-host-run/forge_token.py` is `True`, or there is a dry run only. A pull
-request of its own sets it, and one that has merged counts for later runs too.
+request of its own sets it, and one that has merged counts for later runs too. **The operator asks for the yes in these words: for this run
+and its repeats with the same line, until one says `verify: ok`.** A repeat with that line is then the same run. A yes that does not say so
+covers one run, and a repeat waits for the next yes.
 
 1. **Stop: not before the last run of the gate has ended and its verdict is read.** The operator reads the ConfigMap
    `relay-agent-vm-gate-r1`: its run is the one of `runs.gate`, and the Job of that run has ended. While that does not hold, nobody
    starts `identity`, not the dry run either. A run that still has `read` before it would see the test VM and fail there.
-2. **The dry run names exactly eight changes**: four `pveum acl modify /pool/<build pool> … --roles RelayAgentVmTemplate --propagate 0`
-   and four `pveum acl delete /vms/<template VMID> … --roles RelayAgentVmTemplate`, each for the two users and for their two tokens. It
+2. **Stop: no new image from the start of `identity` until `verify: ok`.** The operator starts it only while the template's protection is
+   on, on `main` and on the host (read as [before a run of the gate](#before-a-run-of-the-gate)). Until a run has said `verify: ok` nobody
+   merges the pull request that takes it off ([act 37](relay-agent-automation.md#human-acts)), and no run of the gate begins.
+3. **The dry run of the first run names exactly eight changes**: four
+   `pveum acl modify /pool/<build pool> … --roles RelayAgentVmTemplate --propagate 0` and four
+   `pveum acl delete /vms/<template VMID> … --roles RelayAgentVmTemplate`, each for the two users and for their two tokens. It
    says of all four tokens of `identity.yaml` that they exist. With any other change in it nobody goes on.
-3. The real run makes them, the new rows before it takes the old ones, and reads back: `verify: ok`.
+4. The real run makes them, the new rows before it takes the old ones, and reads back: `verify: ok`.
+
+**A run that stopped is repeated**, its dry run first. At a step that failed it ends with exit 3, names the step and has not read back.
+The rights hold meanwhile: no old row goes before all four new ones are there. The dry run of the repeat names what is left of the eight
+and nothing else: fewer than eight, once one was made. With any other change in it nobody goes on.
+
+**When a new image came before `verify: ok` all the same**, Proxmox has deleted the rows on the VMID with the VM. The dry run then names the
+rows that the pool still lacks, at most four `pveum acl modify`, and no `pveum acl delete`; `verify` fails until they are there, and names
+each. Repeat `identity`: it sets them and nothing else. Until then this fails closed. A token that lacks its own row on the pool or its
+user's has no right on the new template, and none gets a right beyond those of the move. Nothing makes a VM from that template with such
+a token: a run of the gate ends at `read`, and what is lost is its run id.
 
 No Proxmox token is made in such a run, so [the two logins](relay-agent-bootstrap.md#the-two-logins) of the bootstrap stay closed.
 Without the rights the gate makes no VM: it fails at `read`, where `template-image` says `forbidden`.

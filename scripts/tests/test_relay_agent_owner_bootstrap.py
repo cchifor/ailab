@@ -289,6 +289,24 @@ def with_permissions(answers, plan):
     return answers
 
 
+def permissions_of_the_rows(answers, plan):
+    """Add the effective permissions Proxmox computes for each token from the rows that are there: on a guest those on its VMID and those
+    on its pool together, and of a token's no more than its user has."""
+    answers = copy.deepcopy(answers)
+    roles = {role["roleid"]: set(role["privs"].split(",")) for role in answers["roles"]}
+    guests = {f"/vms/{guest['vmid']}": f"/pool/{guest['pool']}" for guest in answers["resources"]}
+
+    def held(kind, who, path):
+        return {privilege for row in answers["acl"] if (row["type"], row["ugid"]) == (kind, who)
+                and row["path"] in (path, guests.get(path)) for privilege in roles[row["roleid"]]}
+
+    for token in plan["tokens"]:
+        found = {path: held("user", token["user"], path) & held("token", lib.token_full_id(token), path)
+                 for path in {row["path"] for row in answers["acl"]} | set(guests)}
+        answers[f"permissions.{token['name']}"] = {path: dict.fromkeys(sorted(rights), 1) for path, rights in found.items() if rights}
+    return answers
+
+
 def stub_key(argv):
     """The file name the shell test's stand-in pvesh/pveum looks an answer up by: its arguments, flattened."""
     return "".join(c if c.isalnum() else "_" for c in " ".join(argv))
@@ -641,6 +659,50 @@ class StepsTest(unittest.TestCase):
                 self.assertEqual(verbs, sorted(verbs, reverse=True), "the new rows are there before an old one goes")
                 after = with_permissions(apply(answers, self.plan, steps), self.plan)
                 self.assertEqual(lib.verify(self.plan, state_of(after, self.plan), NOW), [])
+
+    def test_a_move_that_stopped_is_finished_by_a_repeat_and_after_a_new_image_too(self):
+        """The same move with only its first changes made, from none to seven. Each token still has its rights on the template, `verify`
+        is not empty, and the next run makes the rest and nothing else. Then a new image: Proxmox deletes the rows on the VMID with the
+        VM. A token without both of its rows on the pool has no right on the new one, no token has another right, and the next run sets
+        the missing rows and does nothing else."""
+        old, new, rights = "/vms/9300", "/pool/relay-agent-vms-build", {"VM.Clone", "VM.Audit"}
+        before = copy.deepcopy(self.plan)
+        before["acls"] = [{**row, "path": old} if row["role"] == "RelayAgentVmTemplate" else row for row in before["acls"]]
+        providers = {"provider-test": "relay-vm-test@pve", "provider": "relay-vm@pve"}
+
+        def left(answers):
+            return [step for step in self.identity(answers) if step[0] != "note"]
+
+        def problems(answers):
+            return lib.verify(self.plan, state_of(answers, self.plan), NOW)
+
+        for guests in ((9300,), (9300, 9200)):
+            host = applied_answers(before)
+            host["resources"] += [{"type": "qemu", "vmid": vmid, "node": "ai-node3", "pool": "relay-agent-vms-build"} for vmid in guests]
+            steps = left(host)
+            self.assertEqual(len(steps), 8)
+            for made in range(8):
+                with self.subTest(guests=guests, made=made):
+                    stopped = permissions_of_the_rows(apply(host, self.plan, steps[:made]), self.plan)
+                    for token in providers:
+                        self.assertEqual(set(stopped[f"permissions.{token}"].get(old, ())), rights)
+                    self.assertEqual(lib.preflight(self.plan, state_of(stopped, self.plan)), [])
+                    self.assertNotEqual(problems(stopped), [])
+                    self.assertEqual(left(stopped), steps[made:])
+
+                    replaced = {**stopped, "acl": [row for row in stopped["acl"] if row["path"] != old]}
+                    replaced = permissions_of_the_rows(replaced, self.plan)
+                    missing = [step for step in steps[made:] if step[3] == "modify"]
+                    self.assertEqual({step[4] for step in missing}, {new} if made < 4 else set())
+                    for token, user in providers.items():
+                        lacks = any(step[6] in (user, f"{user}!agent") for step in missing)
+                        self.assertEqual(set(replaced[f"permissions.{token}"].get(old, ())), set() if lacks else rights)
+                    self.assertEqual(left(replaced), missing)
+                    said = problems(replaced)
+                    self.assertEqual(bool(said), bool(missing))
+                    self.assertCountEqual([text for text in said if ": no ACL " in text], [
+                        f"{step[5][2:-1]} {step[6]}: no ACL RelayAgentVmTemplate on {new}" for step in missing])
+                    self.assertEqual(problems(permissions_of_the_rows(apply(replaced, self.plan, missing), self.plan)), [])
 
     def test_a_row_with_the_wrong_propagate_is_set_again(self):
         answers = applied_answers(self.plan)
