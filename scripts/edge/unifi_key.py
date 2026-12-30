@@ -56,8 +56,8 @@ TOKEN_TTL = 900  # seconds: the role's token_ttl and token_max_ttl
 # The LAN NodePort (openbao-lan.yaml).
 OPENBAO_NAME = "openbao.lan.chifor.me"
 OPENBAO_PORT = 30820
-# C2 (docs/runbooks/infra-zone-move.md, "The bundle", step 10): the live addresses first, cp1's Infra one last (live after S4).
-OPENBAO_IPS = ("192.168.2.42", "192.168.2.43", "192.168.0.41", "192.168.2.41")
+# One address per control plane, in the order every copy holds (scripts/tests/test_openbao_rows_agree.py).
+OPENBAO_IPS = ("192.168.2.42", "192.168.2.43", "192.168.2.41")
 OPENBAO_CA = ROOT / "ansible" / "roles" / "openbao_agent" / "files" / "ailab-root-ca.crt"
 
 # What the check expects the token to be refused (403). Neither probe that is not a read can change anything, even

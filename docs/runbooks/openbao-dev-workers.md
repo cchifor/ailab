@@ -149,7 +149,7 @@ Secret.
   token on all four. The shared copy stays until the worker-identities plan's Phase 5 strips it.
 
   `litellm_diag_*` (added 2026-09-22) is the fleet's **LiteLLM diagnostic credential**: a per-org
-  VIRTUAL key on the `litellm-local` gateway (LAN NodePort `http://192.168.0.41:30400/v1`, the value
+  VIRTUAL key on the `litellm-local` gateway (LAN NodePort `http://192.168.2.41:30400/v1`, the value
   of `litellm_diag_base`), org `dev-workers-diag` in `kubernetes/apps/apps/ai/litellm-vkeys.yaml`,
   whitelisted to exactly the models in `litellm_diag_models` (`qwen3.8-27b-vllm-cloud`, the route the
   production platform calls on the main gateway, mirrored verbatim onto litellm-local for this
@@ -1189,7 +1189,7 @@ printed.
 
 **Check on the VM:** `sudo systemctl is-active openbao-agent`,
 `ls -ld /var/lib/ailab-admin` (`drwxr-s--- root c4`), `ls -l /var/lib/ailab-admin` (eight files, all `-rw-r----- root c4`), `ls -l ~/.git-credentials` (a link into it),
-`kubectl get nodes`, `talosctl -n 192.168.0.41 version --short`, `bash scripts/gitea-api.sh GET /user | jq -r .login`
+`kubectl get nodes`, `talosctl -n 192.168.2.41 version --short`, `bash scripts/gitea-api.sh GET /user | jq -r .login`
 (`workstation-bot`) and `sops -d ansible/secrets/dev-worker.sops.yaml >/dev/null && echo decrypts`.
 
 **Rotation.** Write the changed field with `bao kv patch -mount=af operator-hosts/dev-operator <field>=@<file>`.
@@ -1253,7 +1253,7 @@ The cut-over. Revoke nothing until step 5 has shown the new key in use:
 | `cred: /run/openbao-agent/token not readable` | The user is not in the `openbao-agent` group, or the agent is not running. | `id <user>`; log out/in after the first playbook run (group membership is per-session). Else `systemctl status openbao-agent`. |
 | Agent logs `invalid role or secret ID` (400) | The secret-id was destroyed/rotated, or the vault was wiped (all secret-ids die with it), or `/etc/openbao-agent/secret-id` never got the real value. | Re-mint (e) for that host and re-run the playbook. Check the role still exists: `bao read auth/approle/role/dev-worker-N`. |
 | Agent logs TLS/x509 errors | The server has not restarted since the SAN was added, or `ailab-root-ca.crt` is missing on the host. | Re-run activation (b); check `/usr/local/share/ca-certificates/ailab-root-ca.crt` + `update-ca-certificates`. |
-| Agent logs `lookup openbao.lan.chifor.me ... no such host` (every ~4 min, sink token never written, `cred` dead) | The worker **rebooted**: the Proxmox cloud-init user-data has `manage_etc_hosts: true`, so cloud-init rewrites `/etc/hosts` from `/etc/cloud/templates/hosts.debian.tmpl` on every boot and drops the pinned block (2026-09-11: all six workers at once). | Re-run the playbook (`just dev-workers`) — since 2026-09-12 it pins the block in the template too, so it survives reboots. Hand fix on one box: append the three `192.168.0.4{1,2,3} openbao.lan.chifor.me` lines to BOTH files, `systemctl restart openbao-agent`, `cred list`. |
+| Agent logs `lookup openbao.lan.chifor.me ... no such host` (every ~4 min, sink token never written, `cred` dead) | The worker **rebooted**: the Proxmox cloud-init user-data has `manage_etc_hosts: true`, so cloud-init rewrites `/etc/hosts` from `/etc/cloud/templates/hosts.debian.tmpl` on every boot and drops the pinned block (2026-09-11: all six workers at once). | Re-run the playbook (`just dev-workers`) — since 2026-09-12 it pins the block in the template too, so it survives reboots. Hand fix on one box: append the three `192.168.2.4{1,2,3} openbao.lan.chifor.me` lines to BOTH files, `systemctl restart openbao-agent`, `cred list`. |
 | Connection refused / timeout to `openbao.lan.chifor.me:30820` | `/etc/hosts` block missing (see the row above), or all three nodes down, or the Service was removed. | `getent hosts openbao.lan.chifor.me`; `kubectl --context admin@ai -n openbao get svc openbao-lan`. |
 | `openbao-lan` has **no endpoints** | The vault is **sealed** — the `openbao-active` label is absent, by design (a sealed vault is unreachable rather than answering 503s). | Unseal: check the unsealer Deployment (`docs/runbooks/openbao-recovery.md`). |
 | Agent dies and stays dead | `exit_on_retry_failure = true` on template rendering — a missing KV path is fatal by design. | `journalctl -u openbao-agent`; usually `af/dev-workers/common` is missing its field → check the provision Job ran. A 404 on `af/data/dev-workers/codex-auth` means the host still renders the RETIRED shared codex login (deleted 2026-10-31, § "The shared codex login"): drop the `codex-auth` template from that host's agent config rather than recreating the document. |

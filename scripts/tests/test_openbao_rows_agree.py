@@ -1,8 +1,7 @@
 """The OpenBao LAN name's addresses are written in five places; they must agree, address for address and in order.
 
-C2 (docs/runbooks/infra-zone-move.md, "The bundle", step 10) changes them after each control plane's move, and a copy
-left behind sends its clients to a dead address first. After S3: cp2 and cp3 on Infra, cp1 on Home, then cp1's Infra
-address, which goes live in S4.
+C2 (docs/runbooks/infra-zone-move.md, "The bundle", step 10) changed them after each control plane's move, and a copy
+left behind sends its clients to a dead address. Since S4 all three control planes are on Infra.
 """
 
 import importlib.util
@@ -14,8 +13,8 @@ import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 NAME = "openbao.lan.chifor.me"
-EXPECTED = ["192.168.2.42", "192.168.2.43", "192.168.0.41", "192.168.2.41"]
-GONE = {"192.168.0.42", "192.168.0.43"}  # cp2's and cp3's Home addresses, dead since S2 and S3
+EXPECTED = ["192.168.2.42", "192.168.2.43", "192.168.2.41"]
+GONE = {"192.168.0.41", "192.168.0.42", "192.168.0.43"}  # the control planes' Home addresses, dead since S4, S2 and S3
 
 
 def _rows(rows):
