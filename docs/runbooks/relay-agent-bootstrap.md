@@ -309,6 +309,9 @@ cut off while apt installed a package: see `host`). A token whose record is stil
 in OpenBao: the next run removes it and makes it again, and it touches no token whose end date is not the recorded
 one. One run at a time: a second one on the same host refuses.
 
+**After every new image `identity` runs again**: the rights on the template went with the VM that was replaced
+([what this run must show](relay-agent-jobs.md#the-rights-on-a-new-template)).
+
 **A rotation** has two halves. `rotate <token>` makes the token with the new `token_id` and leaves the one before it.
 `rotate <token> --retire-old` removes that one, and refuses while the new one has no confirmed delivery, has expired or
 lacks a right.
