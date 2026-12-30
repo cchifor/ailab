@@ -46,6 +46,19 @@ INTENDED = {
     # cell's sandbox-router (an interim shortcut until a cell Gateway); never in the tunnel.
     "sandbox-c1-apps": "new",
 }
+# Backends renumbered after the frozen routing: C1 (2026-12-30) moves dev-worker-1..4 to the Lab VLAN 3 at the same
+# host number, one batch at a time, so each dw terminal's backend is its frozen Home address until its worker moves,
+# then its Lab address, and nothing else (docs/runbooks/edge-ingress.md, "Renumbering a guest that has a guest
+# record"). Which of the two it is follows the worker's guest record in gateway.yaml (Parity.test_renumbered_backend_
+# follows_its_guest_record), so a backend cannot go back to Home while the record says Lab. After C1's last batch,
+# the frozen fixture's four addresses become these and RENUMBERED goes.
+RENUMBERED = {
+    "dw1": "https://192.168.3.8",
+    "dw2": "https://192.168.3.9",
+    "dw3": "https://192.168.3.10",
+    "dw4": "https://192.168.3.11",
+}
+GATEWAY = ROOT / "kubernetes/edge/gateway.yaml"
 # cloudflared hostnames the registry deliberately does not carry.
 DROPPED = {
     "strive.place": "vestigial: strive.place rides cloudflared-strive on another Cloudflare account",
@@ -1669,11 +1682,27 @@ class Parity(unittest.TestCase):
         self.assertEqual(sorted(new - {k for k, v in INTENDED.items() if v == "new"}), [],
                          "registry hosts with no cloudflared counterpart")
 
+    def test_renumbered_hosts_are_the_dw_terminals_at_the_same_host_number(self):
+        frozen = self.by_host()
+        for name, lab in RENUMBERED.items():
+            self.assertIn(name, self.reg["hosts"], f"RENUMBERED names {name}, which is not a registry host")
+            default = [r for r in frozen[render.fqdn(self.reg, name)] if "path" not in r]
+            home = default[0]["service"]
+            self.assertTrue(home.startswith("https://192.168.0."), f"{name}: frozen backend {home}")
+            self.assertEqual(lab, home.replace("https://192.168.0.", "https://192.168.3.", 1), f"{name}: not the same host number")
+
+    def test_renumbered_backend_follows_its_guest_record(self):
+        with open(GATEWAY, encoding="utf-8") as f:
+            records = yaml.safe_load(f)["local_dns"]["guest_records"]
+        for name in RENUMBERED:
+            url = self.reg["hosts"][name]["backend"]["url"]
+            self.assertEqual(url, f"https://{records[name + '.lan']}", f"{name}: backend and {name}.lan disagree")
+
     def test_backends_match(self):
         for host, rules in self.by_host().items():
             if host in DROPPED:
                 continue
-            name = {render.fqdn(self.reg, n): n for n in self.reg["hosts"]}[host]
+            name = {render.fqdn(self.reg, n): n for n in self.reg["hosts"]}[host]  # the registry key, e.g. dw1
             h = self.reg["hosts"][name]
             default = [r for r in rules if "path" not in r]
             self.assertEqual(len(default), 1, host)
@@ -1681,7 +1710,8 @@ class Parity(unittest.TestCase):
             if want.startswith("http_status:404"):
                 self.assertEqual(h.get("routes_default"), "404", f"{host}: cloudflared answered 404 by default")
             else:
-                self.assertEqual(h["backend"]["url"], want, f"{host}: backend")
+                allowed = [want] + ([RENUMBERED[name]] if name in RENUMBERED else [])
+                self.assertIn(h["backend"]["url"], allowed, f"{host}: backend")
             origin = default[0].get("originRequest") or {}
             self.assertEqual(bool(origin.get("noTLSVerify")), bool(h["backend"].get("tls_insecure_skip_verify")),
                              f"{host}: TLS verification")
