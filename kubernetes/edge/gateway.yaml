@@ -76,9 +76,9 @@ local_dns:
   guest_networks:
     - 192.168.3.1/24 # the dev-workers' planned VLAN (the 2026-12-29 move); not yet listed in docs/network-plan.md
   guest_records:
-    dw1.lan: 192.168.0.8 # dev-worker-1, vmid 4201
+    dw1.lan: 192.168.3.8 # Lab VLAN 3 since 2026-12-30 (C1); dev-worker-1, vmid 4201
     dw2.lan: 192.168.0.9 # dev-worker-2, vmid 4202
-    dw3.lan: 192.168.0.10 # dev-worker-3, vmid 4204
+    dw3.lan: 192.168.3.10 # Lab VLAN 3 since 2026-12-30 (C1); dev-worker-3, vmid 4204
     dw4.lan: 192.168.0.11 # dev-worker-4, vmid 4205
     dw5.lan: 192.168.3.45 # Lab VLAN 3 since 2026-12-30 (C1); dev-worker-5, vmid 4207
     dw6.lan: 192.168.0.46 # dev-worker-6, vmid 4208
