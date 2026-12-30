@@ -59,6 +59,11 @@ RENUMBERED = {
     "dw4": "https://192.168.3.11",
 }
 GATEWAY = ROOT / "kubernetes/edge/gateway.yaml"
+# Backends that moved to the Infra VLAN (C2, docs/runbooks/infra-zone-move.md): the frozen Home backend
+# and the Infra one that replaced it. Not a renumber: another host on another subnet.
+MOVED_TO_INFRA = {
+    "proxmox": ("https://192.168.0.2:8006", "https://192.168.2.3:8006"),  # any cluster member serves the UI
+}
 # cloudflared hostnames the registry deliberately does not carry.
 DROPPED = {
     "strive.place": "vestigial: strive.place rides cloudflared-strive on another Cloudflare account",
@@ -1699,6 +1704,12 @@ class Parity(unittest.TestCase):
             url = self.reg["hosts"][name]["backend"]["url"]
             self.assertEqual(url, f"https://{records[name + '.lan']}", f"{name}: backend and {name}.lan disagree")
 
+    def test_moved_backends_are_on_infra(self):
+        for name, (home, infra) in MOVED_TO_INFRA.items():
+            self.assertIn(name, self.reg["hosts"], f"MOVED_TO_INFRA names {name}, which is not a registry host")
+            self.assertTrue(home.startswith("https://192.168.0."), f"{name}: frozen backend {home}")
+            self.assertTrue(infra.startswith("https://192.168.2."), f"{name}: {infra} is not on the Infra VLAN")
+
     def test_backends_match(self):
         for host, rules in self.by_host().items():
             if host in DROPPED:
@@ -1712,6 +1723,8 @@ class Parity(unittest.TestCase):
                 self.assertEqual(h.get("routes_default"), "404", f"{host}: cloudflared answered 404 by default")
             else:
                 allowed = [want] + ([RENUMBERED[name]] if name in RENUMBERED else [])
+                if name in MOVED_TO_INFRA and MOVED_TO_INFRA[name][0] == want:
+                    allowed.append(MOVED_TO_INFRA[name][1])
                 self.assertIn(h["backend"]["url"], allowed, f"{host}: backend")
             origin = default[0].get("originRequest") or {}
             self.assertEqual(bool(origin.get("noTLSVerify")), bool(h["backend"].get("tls_insecure_skip_verify")),
