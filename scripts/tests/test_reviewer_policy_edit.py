@@ -20,12 +20,9 @@ import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TOOL = os.path.join(REPO, "scripts", "reviewer-policy-edit.py")
-ADR = os.path.join(REPO, "docs", "decisions", "0052-in-cluster-pull-applier.md")
+ROLE = os.path.join(REPO, "ansible", "roles", "pr_reviewer", "defaults", "main.yml")
 FIVE = ["ailab", "llm-router", "dsh-team-conductor", "cloudlab", "platform"]
-SIX = ["kubernetes/apps/tofu-controller/", "kubernetes/apps/tofu-controller-proof/",
-       "kubernetes/apps/clusters/ai/tofu-controller.yaml", "kubernetes/apps/clusters/ai/tofu-controller-proof.yaml",
-       "kubernetes/infra/tofu-controller-proof/", "scripts/tests/test_tofu_controller.py"]
-SEVEN = [*SIX, "ansible/roles/pr_reviewer/"]
+NEW = ["dev-worker-5-bot", "dev-worker-6-bot"]
 
 # The stand-in for both programs. State is files in FAKE: policy.git, token (the live owner token), dsh (the repositories
 # that still have dsh), mode (what goes wrong), calls (one line per call that matters), slow (seconds that a delete takes).
@@ -136,10 +133,9 @@ else:
 def policy(**changes):
     p = {"v": 2, "epoch": "00000000-0000-4000-8000-000000000000", "automerge": True, "merge_method": "merge",
          "merge_personas": ["claude", "codex"], "multipart_strict_repos": ["cchifor/forge"],
-         "merge_authors": ["chifor", "renovate-bot"],
-         "merge_authors_by_repo": {"cchifor/dsh-team-conductor": ["dsh"], "cchifor/ailab": ["dsh"]},
+         "merge_authors": ["chifor", "renovate-bot", "dev-worker-1-bot"], "merge_authors_by_repo": {},
          "owner_approval_paths_by_repo": {"cchifor/ailab": [".gitea/workflows/"], "cchifor/other": ["mise.toml"]},
-         "unattended_authors": ["dsh"], "guarded_paths": [".gitea/workflows/"], "pin_authors": []}
+         "unattended_authors": [], "guarded_paths": [".gitea/workflows/"], "pin_authors": []}
     p.update(changes)
     return p
 
@@ -159,8 +155,7 @@ def tool_for(raw, commit, blob=None):
     return code
 
 
-AFTER = policy(merge_authors_by_repo={}, unattended_authors=[],
-               owner_approval_paths_by_repo={"cchifor/ailab": [".gitea/workflows/", *SEVEN], "cchifor/other": ["mise.toml"]})
+AFTER = policy(merge_authors=["chifor", "renovate-bot", "dev-worker-1-bot", *NEW])
 
 
 @unittest.skipUnless(os.name == "posix", "the stand-ins are POSIX programs")
@@ -262,10 +257,8 @@ class ReviewerPolicyEditTest(unittest.TestCase):
     # -- write -----------------------------------------------------------------------------------------------
     def test_a_dry_run_shows_exactly_the_change_and_sends_nothing(self):
         out = self.run_tool("write")
-        self.assertEqual(sorted(l for l in out.splitlines() if re.match(r"[-+] ", l)), sorted([
-            '- merge_authors_by_repo > cchifor/ailab: "dsh"', '- merge_authors_by_repo > cchifor/dsh-team-conductor: "dsh"',
-            '- unattended_authors: "dsh"', "+ merge_authors_by_repo: {}", "+ unattended_authors: []",
-            *(f'+ owner_approval_paths_by_repo > cchifor/ailab: "{p}"' for p in SEVEN)]))
+        self.assertEqual(sorted(l for l in out.splitlines() if re.match(r"[-+] ", l)),
+                         [f'+ merge_authors: "{a}"' for a in NEW])
         self.assertNotIn("mise.toml", out, "nothing else of the private policy is printed")
         self.assertIn("DRY RUN", out)
         self.assertEqual((self.calls(), self.live()), ([], self.before))
@@ -345,7 +338,7 @@ class ReviewerPolicyEditTest(unittest.TestCase):
 
     def test_the_tool_that_ships_refuses_the_file_of_these_tests(self):
         out = self.run_tool("write", "--execute", code=2, tool=TOOL)
-        self.assertIn("no file with the blob id 398c8563b98b218106c7a106939363bf763e08de", out)
+        self.assertIn("no file with the blob id e6ef7cba8cd940dad9a10f8dd81f94d273980c01", out)
         self.assertEqual((self.calls(), self.live()), ([], self.before))
 
     def test_only_the_blob_id_of_the_file_before_is_accepted(self):
@@ -656,7 +649,7 @@ class ReviewerPolicyEditTest(unittest.TestCase):
         self.assertIn("nothing to do", self.run_tool("undo", "--execute"))
         self.run_tool("write", "--execute")
         out = self.run_tool("undo")
-        self.assertIn('+ unattended_authors: "dsh"', out)
+        self.assertEqual(sorted(l for l in out.splitlines() if re.match(r"[-+] ", l)), [f'- merge_authors: "{a}"' for a in NEW])
         self.assertEqual((self.calls(), json.loads(self.live())), ([], AFTER))
         self.run_tool("undo", "--execute")
         self.assert_sent(1)
@@ -707,23 +700,22 @@ class ReviewerPolicyEditTest(unittest.TestCase):
         spec.loader.exec_module(module)
         return module
 
-    def test_a_path_that_is_there_already_stays_where_it_is(self):
-        there = [SEVEN[-1], SEVEN[1], ".gitea/workflows/"]
-        self.start_from(compact(policy(owner_approval_paths_by_repo={"cchifor/ailab": there})))
-        out = self.run_tool("write", "--execute")
-        self.assertEqual(json.loads(self.live())["owner_approval_paths_by_repo"],
-                         {"cchifor/ailab": [*there, *(p for p in SEVEN if p not in there)]})
-        self.assertEqual(len(re.findall(r"^\+ owner_approval_paths_by_repo", out, re.M)), 5, out)
+    def test_an_author_who_is_there_already_stays_where_it_is(self):
+        for there, added in ((["dev-worker-6-bot", "chifor"], ["dev-worker-5-bot"]),
+                             (["chifor", "Dev-Worker-5-Bot"], ["dev-worker-6-bot"])):  # a login is one account in any case
+            with self.subTest(there):
+                self.start_from(compact(policy(merge_authors=there)))
+                out = self.run_tool("write", "--execute")
+                self.assertEqual(json.loads(self.live())["merge_authors"], [*there, *added])
+                self.assertEqual(re.findall(r"^[-+] .*", out, re.M), [f'+ merge_authors: "{a}"' for a in added], out)
 
     def test_it_refuses_a_file_in_which_the_change_is_not_the_one_that_was_decided(self):
-        ailab, own = {"cchifor/ailab": ["dsh"]}, {"cchifor/dsh-team-conductor": ["dsh"]}
         for why, raw in (
-                ("merge_authors_by_repo", compact(policy(merge_authors_by_repo=ailab))),
-                ("merge_authors_by_repo", compact(policy(merge_authors_by_repo={**own, "cchifor/ailab": ["dsh", "chifor"]}))),
-                ("unattended_authors", compact(policy(unattended_authors=["dsh", "renovate-bot"]))),
-                ("merge_authors", compact(policy(merge_authors=["chifor", "DSH"]))),
-                ("merge_authors_by_repo", compact(policy(merge_authors_by_repo={**own, **ailab, "cchifor/other": ["dsh"]}))),
-                ("unattended_authors", compact({k: v for k, v in policy().items() if k != "unattended_authors"})),
+                ("merge authors already", compact(policy(merge_authors=["chifor", *NEW]))),
+                ("merge authors already", compact(policy(merge_authors=["DEV-WORKER-6-BOT", "dev-worker-5-bot"]))),
+                ("merge_authors is not a list", compact(policy(merge_authors="chifor"))),
+                ("merge_authors is not a list", compact(policy(merge_authors=["chifor", 7]))),
+                ("merge_authors", compact({k: v for k, v in policy().items() if k != "merge_authors"})),
                 ("twice", compact(policy())[:-1] + b', "epoch": "another"}')):
             with self.subTest(raw):
                 self.start_from(raw)
@@ -732,18 +724,21 @@ class ReviewerPolicyEditTest(unittest.TestCase):
 
     def test_it_refuses_a_change_of_anything_else(self):
         tool = self.module()
-        decided = tool.dsh_leaves
-        for key, value in (("epoch", "another"), ("v", 3), ("automerge", False), ("surplus", [])):
+        decided = tool.workers_join
+        for key, value in (("epoch", "another"), ("v", 3), ("automerge", False), ("merge_authors_by_repo", {"o/r": ["x"]}),
+                           ("surplus", [])):
             with self.subTest(key):
-                tool.dsh_leaves = lambda p, k=key, v=value: (decided(p), p.update({k: v}))
+                tool.workers_join = lambda p, k=key, v=value: (decided(p), p.update({k: v}))
                 with self.assertRaisesRegex(tool.Refused, key):
                     tool.changed(self.before)
 
-    def test_the_paths_are_the_ones_of_the_decision(self):
-        with open(ADR, encoding="utf-8") as f:
-            block = re.search(r"```json\n(\s+\"kubernetes/apps/tofu-controller/\".*?)```", f.read(), re.S).group(1)
-        self.assertEqual(json.loads(f"[{block}]"), SIX)
-        self.assertEqual(self.module().OWNER_PATHS, SEVEN)
+    def test_the_authors_are_the_ones_of_the_decision(self):
+        # The role's list is the decided set (owner decision 2026-12-27, slots 5 and 6); the policy gets the two it lacked.
+        with open(ROLE, encoding="utf-8") as f:
+            block = re.search(r"^pr_reviewer_merge_authors:\n((?:  - \S+\n)+)", f.read(), re.M).group(1)
+        role = re.findall(r"^  - (\S+)$", block, re.M)
+        self.assertEqual(self.module().NEW_AUTHORS, NEW)
+        self.assertEqual(role[-2:], NEW)
 
     def test_the_request_is_not_in_the_repository(self):
         self.assertFalse(os.path.exists(os.path.join(REPO, "scripts", "owner-ops", "reviewer-policy-put.json")))
