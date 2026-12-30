@@ -140,15 +140,17 @@ spec:
       #   with a newer v0.31. For damaged data the way back is a restore, and its target is v0.30.0 (run 215257,
       #   ailab #2830/c0aca602, sha256:d99d893a64d96ced556c6077b71b1b0ddc28b5dd20a0b325f1525cc9261b63bc,
       #   source 7ac12a18709fd359801b62cd7c80c24575e5bb97).
-      #   One exception: while schema_migrations still ends at 142 (migrate never ran, or 143 failed and was rolled
-      #   back), the database is unchanged, and a reviewed PR with the revert of step 5 is enough, without a restore.
+      #   One exception needs no restore: schema_migrations still ends at 142 (migrate never ran, or 143 failed and was
+      #   rolled back), so the database is unchanged. Hold the hub down FIRST (step 1), and read schema_migrations only
+      #   when no hub Pod runs: the kubelet retries a failed init container, and that retry can apply 143 before the
+      #   revert lands. If it still ends at 142, go on with steps 5 and 6.
       #   After the roll, name this roll's EARLIEST backup-database generation (schema 142, written before migrate) on
       #   the request of the branch relay-pin-v0.31.0 and keep a .keep- copy of it: the 7-generation rotation prunes
       #   it, and every new hub Pod adds a generation. If there is no copy and it is gone, restore from the pre-roll
       #   backup SET below (or its Velero copy) instead.
       #   Restore in ONE window with the hub held down. Any hub Pod start (a crash, a drain, a Flux resync) runs
       #   backup-database and then v0.31.0's migrate, which would re-apply 143..149 to the restored database:
-      #     1. kubectl --context admin@ai -n relay annotate deployment relay
+      #     1. kubectl --context admin@ai -n relay annotate --overwrite deployment relay
       #        kustomize.toolkit.fluxcd.io/reconcile=disabled, then scale it to 0 and wait until no hub Pod runs;
       #     2. COPY the .keep- directory back to its backup directory name (never rename) and check its tree sha, or
       #        take the pre-roll set;
