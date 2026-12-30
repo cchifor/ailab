@@ -247,12 +247,14 @@ spec:
         # off and not set here); those two now reach the private ranges below too. Push/pull mirrors and
         # migrations use the separate [migrations] list, which stays empty: our only mirror targets are on
         # github.com.
-        # 192.168.0.0/24 = the reviewer VMs' org webhooks (.24/.25:8477). 10.96.0.0/12 = the Talos
+        # 192.168.0.0/24 = the reviewer VMs' org webhooks (.24/.25:8477) while they are on Home;
+        # 192.168.3.24/32 and 192.168.3.25/32 = the same two on the Lab VLAN 3 (C1, docs/runbooks/dev-workers.md,
+        # "VLAN move (C1)"; this allow lands before the first reviewer moves). 10.96.0.0/12 = the Talos
         # service subnet, kept from the AgentForge v2 receivers (in-cluster Services; a CIDR is the
         # only form that matches a resolved ClusterIP); no webhook targets it as of 2026-11-16.
         security:
           EGRESS_MODE: lax
-          ALLOWED_HOST_LIST: "192.168.0.0/24, 10.96.0.0/12"
+          ALLOWED_HOST_LIST: "192.168.0.0/24, 192.168.3.24/32, 192.168.3.25/32, 10.96.0.0/12"
         # Periodic `git gc` on every repository. OFF by default in Gitea, and the cost of leaving it
         # off is paid on every clone: CI fetches this forge constantly (5 runners, many jobs each), and
         # each fetch runs git-upload-pack, which must search every pack and loose object in the repo.
