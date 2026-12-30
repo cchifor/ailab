@@ -476,7 +476,8 @@ def namespaces_go(estate):
 
 
 # (title, the change). The commit relay-agent/site-values follows by itself wherever a merge moved the pin.
-# R0 and R1 are one run, so the approvals of the network, the template and the pool stand together until it is over.
+# The build and R0 are one run, so the approvals of the network, the template and the pool stand together until it is over.
+# R1 comes after the test VM has gone: the gate refuses to work beside a VM that is neither its own nor the template.
 # A build that failed comes after the run here; it can come at any time, once the approval of the template is cleared.
 PATH = (
     ("the applier and its no-op proof are switched on", proof_on),
@@ -493,11 +494,11 @@ PATH = (
     ("approve the SDN plan", both(release_with_image, approve("sdn"))),
     ("the host release the image is built from", image_release),
     ("approve the template plan", approve("template")),
-    ("approve the pool plan, with the run in it", both(approve("pool"), r1_run)),
+    ("approve the pool plan", approve("pool")),
     ("the three approvals are cleared, and the test VM goes", both(clear_all, test_vm_off)),
     ("approve the pool plan: its removal", approve("pool")),
     ("clear the approval of the removal", clear("pool")),
-    ("the drill is over", drill("false")),
+    ("the drill is over, and the run of the gate", both(drill("false"), r1_run)),
     ("the build failed: the template's protection off", protection_off_after_a_failure),
     ("approve that", approve("template")),
     ("clear that", clear("template")),

@@ -146,7 +146,7 @@ if value("--write-out"):
 def rights_of(token):
     """What the token holds on a VM of its pool, on the template and on its storage."""
     held = {row["path"]: IDENTITY["roles"][row["role"]] for row in IDENTITY["acl"] if row["token"] == token}
-    return {"scratch": held["/pool/{agent_pool}"], "template": held["/vms/{template_vmid}"],
+    return {"scratch": held["/pool/{agent_pool}"], "template": held["/pool/{build_pool}"],
             "storage": held["/storage/{vm_disk_storage}"], "bridge": held["/sdn/zones/{zone}/{vnet}"],
             "node": held.get("/nodes/{node}", [])}
 
