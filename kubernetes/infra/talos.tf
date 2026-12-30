@@ -105,8 +105,14 @@ resource "talos_cluster_kubeconfig" "this" {
   # fetches again when the endpoint changes (S5, docs/runbooks/infra-zone-move.md), so the
   # terraform_data below replaces this resource when it does. The replace runs after the machine-config
   # apply (depends_on chain), so the new kubeconfig names the new endpoint.
+  # create_before_destroy: a replace fetches the new kubeconfig FIRST. If that fetch fails, nothing is
+  # destroyed: state and _out/kubeconfig keep the old one. Destroying this resource only drops it from
+  # state; the old client certificate stays valid until it expires (same cluster CA). Nothing else reads
+  # the resource: agent-nodes takes machine_secrets, client_configuration, schematic_id and the PATH
+  # kubeconfig_path from this state, and its kubernetes provider reads the file at that path.
   lifecycle {
-    replace_triggered_by = [terraform_data.cluster_endpoint]
+    replace_triggered_by  = [terraform_data.cluster_endpoint]
+    create_before_destroy = true
   }
 
   depends_on = [talos_machine_bootstrap.this]

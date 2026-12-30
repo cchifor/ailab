@@ -224,7 +224,7 @@ variable "etcd_peer_extra_ips" {
     "192.168.2.41", "192.168.2.42", "192.168.2.43",
   ]
   validation {
-    condition     = alltrue([for a in var.etcd_peer_extra_ips : can(regex("^([0-9]{1,3}[.]){3}[0-9]{1,3}$", a))])
+    condition     = alltrue([for a in var.etcd_peer_extra_ips : can(regex("^([0-9]{1,3}[.]){3}[0-9]{1,3}$", a)) && can(cidrhost("${a}/32", 0))])
     error_message = "etcd_peer_extra_ips must be IPv4 addresses."
   }
 }
@@ -242,7 +242,7 @@ variable "api_cert_sans" {
     "192.168.2.41", "192.168.2.42", "192.168.2.43",
   ]
   validation {
-    condition     = alltrue([for a in var.api_cert_sans : can(regex("^([0-9]{1,3}[.]){3}[0-9]{1,3}$", a))])
+    condition     = alltrue([for a in var.api_cert_sans : can(regex("^([0-9]{1,3}[.]){3}[0-9]{1,3}$", a)) && can(cidrhost("${a}/32", 0))])
     error_message = "api_cert_sans must be IPv4 addresses."
   }
 }

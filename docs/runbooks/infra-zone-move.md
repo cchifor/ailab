@@ -28,6 +28,11 @@ until rung i below.
   cluster is mixed, until the per-node values of every moved node (this module's `control_planes[*]` and
   `agent_nodes[*]` fields `vlan_id`, `gateway`, `network_prefix`, `vip`, `edge_vip`, `net_zone`, the new `ip`
   and `host_ip`) are merged and the first plan has been read. Put a `STATE-FROZEN-C2.txt` beside each state copy.
+  The first CP plan after #2937 (read 2026-12-30 at the defaults, -refresh=false) is: the three pending cp
+  config updates, `terraform_data.cluster_endpoint` created, and `talos_cluster_kubeconfig.this` plus
+  `local_sensitive_file.kubeconfig` replaced (the create triggers `replace_triggered_by` once: a fresh admin
+  kubeconfig from cp1, fetched before the old one is dropped, `create_before_destroy`). No VM. Copy
+  `_out/kubeconfig` aside before that apply.
   The moves themselves are `talosctl patch` (staged) and `qm set`: the talos provider's `apply_mode` is
   `no_reboot`, and a move needs `staged`.
 - **Every agent-nodes apply in C2 is `-target`ed**, and its plan read first. On 2026-12-30 the module carries relay's own
@@ -377,12 +382,21 @@ Use the lowest rung that applies. Rung iii is the eyes for all of them.
   `$T -e <other> -n <other> etcd members`, then `etcd remove-member <id>`, then `$T -e <other> -n <new-ip> reset
   --graceful=false --system-labels-to-wipe EPHEMERAL --reboot`. It joins again. Give it another 10 minutes.
 - **ii. The node is in maintenance mode** (STATE lost; apid answers only `--insecure`). Before the bundle, save
-  the CP's running config on dev-operator and render its moved config there:
-  `talosctl -e <cp> -n <cp> get machineconfig -o yaml` into a mode-600 file, then
-  `talosctl machineconfig patch <saved> -p @<move patch> -o <new>`.
-  Both files carry cluster secrets: keep them on dev-operator only, never on the workstation or in a
-  transcript, and delete them after the last CP. Recovery: `talosctl apply-config --insecure -n 192.168.2.4N
-  -f <new>` (nocloud's `ipconfig0` already gives the node its new address).
+  the CP's running config on dev-operator, render its moved config there and validate it, printing nothing:
+
+  ```bash
+  umask 077
+  talosctl -e <cp> -n <cp> get mc v1alpha1 -o jsonpath='{.spec}' > <saved>   # the raw multi-document config
+  talosctl machineconfig patch <saved> -p @<node>-del.yaml -p @<node>-set.yaml -o <new>   # the pair, del first
+  talosctl validate -m cloud --strict -c <new>
+  ```
+
+  Not `get machineconfig -o yaml`: that prints the resource wrapper (`metadata`/`spec`, and more than one
+  resource), which `machineconfig patch` and `apply-config` do not read. `/system/state/config.yaml` is not
+  readable on v1.14. Rehearsed 2026-12-30 on the throwaway cluster: 12.7 kB saved with three documents, the
+  patch rc 0, "valid for cloud mode". Both files carry cluster secrets: keep them on dev-operator only, never
+  on the workstation or in a transcript, and delete them after the last CP. Recovery: `talosctl apply-config
+  --insecure -n 192.168.2.4N -f <new>` (nocloud's `ipconfig0` already gives the node its new address).
 - **iii. See what the VM is doing**: `qm terminal <vmid>` on the host (the CP VMs have a serial device,
   `vms.tf`), or the Proxmox UI's noVNC console. "No BMC" is about the hypervisors, not the Talos VMs.
 - **iv. Back to Home**: only with the host back on Home too. Revert H first (the rollback above), then stage
