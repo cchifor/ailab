@@ -1,4 +1,4 @@
-# Host-level node_exporter on the 5 CI runner VMs (.14-.18:9100), installed via the github_runner +
+# Host-level node_exporter on the CI runner VMs (:9100), installed via the github_runner +
 # gitea_runner ansible roles (both reuse the node_exporter role). The VMs run Gitea Actions (act_runner),
 # plus the GitHub agent co-located during the bake-in (ADR 0017). Gives true CPU/mem/disk/network
 # for the runner pool so heavy CI load (compose e2e + buildx) is visible on the dashboards alongside
@@ -13,6 +13,11 @@
 # guards in ci-runners-rules.yaml compare the two. A new address without a hostname fires
 # CIRunnerTargetUnnamed. .23 (ci-runner-10) was the one address left unnamed: the owner retired it on
 # 2026-12-27, and it left this list in the retirement change.
+#
+# LAB (C1, 2026-12-30): every runner here moves to the Lab VLAN 3 at the same host number (192.168.0.N ->
+# 192.168.3.N; docs/network-plan.md, the Lab table), so each address below is its Lab one. Prometheus scrapes
+# them from its node on Home across to Lab tcp/9100, as it does cloud-ci-N in ci-runners-cloud.yaml. A runner
+# still stopped for its move reads down here until it boots on Lab.
 apiVersion: v1
 kind: Service
 metadata:
@@ -34,11 +39,11 @@ metadata:
     app.kubernetes.io/name: ci-runner-node
 subsets:
   - addresses:
-      - { ip: 192.168.0.14, hostname: ci-runner-1 } # ai-node1, vmid 4101
-      - { ip: 192.168.0.15, hostname: ci-runner-2 } # ai-node2, vmid 4102
-      - { ip: 192.168.0.16, hostname: ci-runner-3 } # ai-node3, vmid 4103
-      - { ip: 192.168.0.17, hostname: ci-runner-4 } # ai-node1, vmid 4104
-      - { ip: 192.168.0.18, hostname: ci-runner-5 } # ai-node2, vmid 4105
+      - { ip: 192.168.3.14, hostname: ci-runner-1 } # ai-node1, vmid 4101, Lab VLAN 3 (C1) since 2026-12-30
+      - { ip: 192.168.3.15, hostname: ci-runner-2 } # ai-node2, vmid 4102, Lab VLAN 3 (C1) since 2026-12-30
+      - { ip: 192.168.3.16, hostname: ci-runner-3 } # ai-node3, vmid 4103, Lab VLAN 3 (C1) since 2026-12-30
+      - { ip: 192.168.3.17, hostname: ci-runner-4 } # ai-node1, vmid 4104, Lab VLAN 3 (C1) since 2026-12-30
+      - { ip: 192.168.3.18, hostname: ci-runner-5 } # ai-node2, vmid 4105, Lab VLAN 3 (C1) since 2026-12-30
       # .19 and .31: the runners outside the .14-.18 block (.23, .29 and .30 are retired, below). All are in
       # the runners module (kubernetes/infra/runners/variables.tf); addresses in docs/network-plan.md, the IPAM
       # registry. A target is dropped in the change that retires its runner, so between that merge and the
@@ -49,7 +54,7 @@ subsets:
       # three real runners had NO alerting at all, and every job="ci-runner-node" rule was being
       # evaluated against another cluster's hypervisors, so a cloudlab problem would have paged
       # as a CI-runner problem. Verified by node_exporter nodename on each address.
-      - { ip: 192.168.0.19, hostname: ci-runner-6 } # ai-node3, vmid 4106
+      - { ip: 192.168.3.19, hostname: ci-runner-6 } # ai-node3, vmid 4106, Lab VLAN 3 (C1) since 2026-12-30
       # .23 / ci-runner-10 (ai-node2, vmid 4110) RETIRED 2026-12-27 (owner decision: room for
       # dev-worker-8, now dev-worker-6). Dropped in the same change that removes it from tofu, like ci-runner-7/8 below.
       # .29 / ci-runner-7 (ai-node3, vmid 4107) RETIRED 2026-09-16 to free ~10.4 GiB on ai-node3
@@ -62,7 +67,7 @@ subsets:
       # is the failure this list already carries a long comment about in the other direction.
       # ci-runner-9 was wrongly declared .22 (= cloud3) until 2026-09-07; it moved node2 -> node1 on 2026-09-07
       # and node1 -> node3 on 2026-11-26 (kubernetes/infra/runners/variables.tf).
-      - { ip: 192.168.0.31, hostname: ci-runner-9 } # ai-node3, vmid 4109
+      - { ip: 192.168.3.31, hostname: ci-runner-9 } # ai-node3, vmid 4109, Lab VLAN 3 (C1) since 2026-12-30
     ports:
       - { name: metrics, port: 9100, protocol: TCP }
 ---
