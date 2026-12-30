@@ -443,7 +443,7 @@ CLI and the provider's TEST token, and has no other credential. In this order:
 | --- | --- | --- |
 | (commands) | | Every command and every `gate` step this Job uses is asked for without an option, which changes nothing. An image that lacks one ends the run before any VM: exit 2, `gate_image_lacks_command`, and `missing` names them |
 | (sweep) | | What an earlier run left is removed |
-| (wait) | | For at most an hour (`gate_waiting`), until Prometheus shows the label `relay-agent-jobs/r0-passed` of R0's record with the value of this R0 run, image, table and probe, and until the host says that [the drill](relay-agent-outer-filter.md#the-drill) is off. Nothing runs meanwhile. Without R0's verdict the run ends with `r0_not_passed`; with the drill still on it fails at `outer` |
+| (wait) | | For at most an hour in all (`gate_waiting`, with the reason), until Prometheus shows the label `relay-agent-jobs/r0-passed` of R0's record with the value of this R0 run, image, table and probe; until the host says that [the drill](relay-agent-outer-filter.md#the-drill) is off; until the token has [its rights on the template](#the-rights-on-the-template) (`template_not_granted`, with what is `missing`); and until it sees no VM but the gate's, an agent's and the template, which means that the test VM is gone (`other_vm_seen`, with its `vmids`). Nothing runs meanwhile. After the hour the run ends with that reason; with the drill still on it fails at `outer`, and with a Proxmox that did not answer (`proxmox_does_not_answer`) at `read` |
 | `read` | | Proxmox VE is 9.2.2 or a later 9 (`OLDEST_PVE` of the script: the versions whose source was read for this gate). The version is read from the host and stands in the record; the listing, the template and the storage are as the provider expects. A VM that the token sees and that is neither the gate's nor the template ends the run here |
 | (host) | | A host whose table is another, whose other rules changed or whose drill is still on gets no VM: the run ends here, as `outer` |
 | `create` | 1 | **The first VM** is made, and stays stopped |
@@ -475,7 +475,10 @@ of the table is there and passed.
 `ended_by: not_ended` stands there while the run is on, and it stays when the pod was killed or the last write failed: it is a
 verdict only once the Job has ended. The same run id does nothing as long as that verdict is stored, and another try is a new
 `runs.gate`. When the log says `gate_record_not_written`, or the record was lost, another try needs a new `runs.gate` too:
-nothing else keeps the same id from running again. **No new `runs.gate` and no change of the three programs
+nothing else keeps the same id from running again. **A merge that changes one of the three programs, the gate's image or `runs.probe`
+replaces the Job of the last run**: a Job cannot be changed, so Flux deletes it and makes it again, as its annotation `force` says. The new
+one finds the verdict, says `already_recorded` and ends; it asks nothing of Proxmox and writes nothing. The pod's log goes with the old Job.
+The record stays, and Loki has the log for seven days. **No new `runs.gate` and no change of the three programs
 while a run is on**: Flux starts a second gate beside the first, and each removes the VMs of the other.
 
 To run R1, one pull request with `site.yaml` and, for the first run, one line of the Job. It is merged after R0 is judged and the test
@@ -505,8 +508,8 @@ is right for R1, which comes before the first agent.
 **Two stops, before every merge of a new `runs.gate`.** The operator reads both from the Proxmox API of `ai-node3` right before the
 merge and puts what the two answers say on these points into the pull request. **That is no command on a host:** it is a `GET` with a
 token that may audit and change nothing (`Pool.Audit` on the build pool, `VM.Audit` on its VMs). While one does not hold, or nobody has
-read it, the pull request is not merged. No program asks for them before the run, and a run that begins without them has failed and is
-used up.
+read it, the pull request is not merged. The gate itself waits an hour for the end of the test VM; for the protection no program asks
+before the run. A run that has waited in vain, or that begins without the protection, has failed and is used up.
 
 1. **The test VM is gone, on the host and not only in the commit.** `test_vm.enabled` is `false`, that plan is applied, and
    `GET /pools?poolid=<build pool>` names one member, the VMID of the template. An answer that does not name the template says nothing

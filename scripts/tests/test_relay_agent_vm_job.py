@@ -165,6 +165,9 @@ class FakeProxmox:
         self.gate_dirs = set()  # what then exists there
         self.gate_blind = False  # a guest that takes a file wherever it goes
         self.of_gate = False  # whether the last call was for a VM of the gate: a task belongs to the call that made it
+        # The test token's rights on the template. They come from its pool, so none is handed down: Proxmox says 0 and not 1.
+        self.granted = {"VM.Audit": 0, "VM.Clone": 0}
+        self.shown = []  # what that token sees beside the template and the agent pool: the applier's test VM, while it is there
 
     def add_vm(self, vmid, description, **config):
         self.vms[vmid] = {"status": "stopped", "config": {"name": "sample", "description": description, **config}}
@@ -174,7 +177,8 @@ class FakeProxmox:
         """The provider's test token is for the agent pool, and the applier's for the build pool: neither for the other."""
         of = re.match(r"/nodes/[^/]+/qemu/([0-9]+)", path)
         if "/tasks/" not in path:
-            self.of_gate = params.get("poolid") == AGENT_POOL or bool(of) and GATE_BAND[0] <= int(of[1]) <= GATE_BAND[1]
+            self.of_gate = path in ("/access/permissions", "/cluster/resources") or params.get("poolid") == AGENT_POOL \
+                or bool(of) and GATE_BAND[0] <= int(of[1]) <= GATE_BAND[1]
         return self.test_token if self.of_gate else self.token
 
     def load(self, vmid):
@@ -247,6 +251,15 @@ class FakeProxmox:
             if hiccup[0] == method and path.endswith(hiccup[1]) and hiccup[2] in str(params) and hiccup[3] > 0:
                 hiccup[3] -= 1
                 return hiccup[4], None
+        if path == "/access/permissions":  # for the token itself, so it takes no right
+            return 200, {params.get("path"): self.granted if params == {"path": f"/vms/{BUILD_VMID}"} else {}}
+        if path == "/cluster/resources":  # without VM.Audit a VM is left out, and without a right on it a pool is not named
+            return 200, [
+                *([{"vmid": BUILD_VMID, "type": "qemu", "template": 1}] if "VM.Audit" in self.granted else []),
+                *({"vmid": vmid, "type": "qemu", "template": 0} for vmid in self.shown),
+                *({"vmid": int(file.stem), "type": "qemu", "pool": AGENT_POOL} for file in sorted(self.gate_vms.glob("*.json"))),
+                *({**member, "pool": AGENT_POOL} for member in self.agent_members),
+                *([] if params == {"type": "vm"} else [{"type": "storage", "storage": "local"}])]
         if path.startswith(f"/nodes/{NODE}/tasks/"):
             return 200, {"status": "running"} if self.at_work() else {"status": "stopped", "exitstatus": self.exitstatus}
         prefix = f"/nodes/{NODE}/qemu/"
@@ -3205,11 +3218,17 @@ class Gate(GateCase):
         self.assertEqual(self.data(R1_MAP)["passed"], "false")
 
     def test_a_recorded_gate_is_not_run_again(self):
+        """Flux makes the Job of a run again when a merge changes the programs or the image: a Job cannot be changed, and its
+        annotation says to replace it. The record stops the new one, whatever the estate looks like by then."""
         self.assertEqual(self.gate()[0], 0)
-        before = len(self.cli_calls())
-        code, events = self.gate()
-        self.assertEqual((code, events[-1]["event"]), (0, "already_recorded"))
-        self.assertEqual(len(self.cli_calls()), before)
+        before, kept = [len(self.cli_calls(asked)) for asked in (False, True)], self.data(R1_MAP)
+        self.outer.r0, self.fake.granted, self.fake.shown = [], {}, [TEST_VMID]
+        self.token_file.unlink()
+        self.test_token_file.unlink()
+        code, events = self.gate(config=self.config(gate__r0_wait_seconds=30, outer__table_id=78))
+        self.assertEqual((code, events), (0, [{"event": "already_recorded", "run_id": "r1-1", "passed": True}]))
+        self.assertEqual([len(self.cli_calls(asked)) for asked in (False, True)], before)
+        self.assertEqual((self.fake.calls, self.data(R1_MAP)), ([], kept), "nothing was asked of Proxmox, and the record is the same")
 
     def test_a_missing_deadline_stop_fails_the_gate_and_starts_no_other_vm(self):
         self.assertEqual(self.gate("no-deadline-stop", config=self.config(gate__deadline_grace_seconds=0.5))[0], 1)
@@ -3363,6 +3382,66 @@ class GateNetwork(GateCase):
         self.assertEqual([event["reason"] for event in events if event["event"] == "gate_waiting"],
                          ["r0_not_passed", "drill_still_armed", "outer_not_read", "drill_still_armed"])
         self.assertEqual(begun, [([], [])] * 6, "nothing is asked of the CLI and nothing changes before R0 is over")
+
+    def test_the_gate_waits_for_its_rights_and_for_the_end_of_the_test_vm(self):
+        """Its pull request may be merged before `identity` has run and before the plan that removes the test VM is applied."""
+        handle, begun = self.fake.handle, []
+
+        def later(method, path, params, authorization):
+            if path == "/access/permissions":
+                begun.append((self.cli_calls(), [call for call in self.fake.calls if call[0] != "GET"]))
+                self.fake.granted = dict(list({"VM.Audit": 0, "VM.Clone": 0}.items())[:len(begun) - 1])
+                self.fake.shown = [TEST_VMID] if len(begun) in (3, 4, 5) else []
+            return handle(method, path, params, authorization)
+
+        self.fake.handle = later
+        code, events = self.gate(config=self.config(gate__r0_wait_seconds=30))
+        self.assertEqual(code, 0, self.stdout + self.stderr)
+        self.assertEqual([event for event in events if event["event"] == "gate_waiting"], [
+            {"event": "gate_waiting", "reason": reason, "seconds": 30, **detail} for reason, detail in (
+                ("template_not_granted", {"missing": ["VM.Audit", "VM.Clone"]}), ("template_not_granted", {"missing": ["VM.Clone"]}),
+                ("other_vm_seen", {"vmids": [TEST_VMID]}))])
+        self.assertEqual(begun, [([], [])] * 6, "nothing is asked of the CLI and nothing changes before both hold")
+
+    def test_a_run_that_waited_for_them_in_vain_says_so_and_begins_nothing(self):
+        for number, (granted, shown, said, detail) in enumerate((
+                ({}, [], "template_not_granted", {"missing": ["VM.Audit", "VM.Clone"]}),
+                ({"VM.Audit": 1}, [], "template_not_granted", {"missing": ["VM.Clone"]}),
+                ({"VM.Audit": 1, "VM.Clone": 1}, [TEST_VMID], "other_vm_seen", {"vmids": [TEST_VMID]}))):
+            with self.subTest(granted=granted, shown=shown):
+                self.fake.granted, self.fake.shown = granted, shown
+                code, events = self.gate(run_id=f"r1-{number}")
+                self.assertEqual((code, events[-1]), (1, {"event": "failed", "code": said, **detail}), self.stdout)
+                self.assertEqual((self.data(R1_MAP)["passed"], self.data(R1_MAP)["ended_by"]), ("false", said))
+                self.assertEqual((self.cli_calls(), [call for call in self.fake.calls if call[0] != "GET"]), ([], []))
+
+    def test_what_no_waiting_ends_is_left_to_the_step_read(self):
+        """An agent's VM, and a question that Proxmox refuses or answers in another form: the run goes on at once, and `read` judges."""
+        handle, agent = self.fake.handle, {"vmid": 990060, "type": "qemu", "node": NODE}
+        other_forms = {"/access/permissions": [], "/cluster/resources": {}}
+        for number, (name, change) in enumerate({
+            "an agent's VM": {"agent_members": [agent]},
+            "a refused question for the rights": {"granted": {}, "forbidden_paths": {"/access/permissions"}},
+            "a refused question for the VMs": {"shown": [TEST_VMID], "forbidden_paths": {"/cluster/resources"}},
+            "answers in another form": {"granted": {}, "handle": lambda method, path, *rest: (
+                200, other_forms[path]) if path in other_forms else handle(method, path, *rest)},
+        }.items()):
+            with self.subTest(name), mock.patch.multiple(self.fake, **change):
+                code, events = self.gate("read-fails", run_id=f"r1-{number}", config=self.config(gate__r0_wait_seconds=30))
+                self.assertEqual((code, events[-1]["event"], self.cli_calls()[-1:]), (1, "gate_done", ["gate read"]), self.stdout)
+                self.assertEqual([event for event in events if event["event"] == "gate_waiting"], [])
+
+    def test_a_proxmox_that_does_not_answer_for_a_moment_is_asked_again(self):
+        for path in ("/access/permissions", "/cluster/resources"):
+            for status in (0, 500):
+                with self.subTest(path, status=status):
+                    self.fake.hiccups = [["GET", path, "", 3, status]]
+                    code, events = self.gate("read-fails", run_id=f"r1-{path[1:7]}-{status}", config=self.config(gate__r0_wait_seconds=30))
+                    self.assertEqual((code, events[-1]["event"], self.fake.hiccups[0][3]), (1, "gate_done", 0), self.stdout)
+                    self.assertEqual([event["reason"] for event in events if event["event"] == "gate_waiting"], ["proxmox_does_not_answer"])
+        self.fake.hiccups = [["GET", "/access/permissions", "", 10**6, 500]]
+        code, events = self.gate("read-fails", run_id="r1-never")
+        self.assertEqual((code, events[-1]["event"], self.cli_calls()[-1:]), (1, "gate_done", ["gate read"]), "`read` says what is wrong")
 
     def test_nothing_but_r0s_own_verdict_for_this_run_image_table_and_probe_lets_the_gate_begin(self):
         good = self.outer.r0[0][0]

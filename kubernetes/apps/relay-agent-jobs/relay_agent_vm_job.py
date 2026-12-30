@@ -32,8 +32,9 @@ API and the guest agent, never through SSH and never through a host. Rules it ke
 Exit status: 0 done; 1 the substrate, the guest or a check failed; 2 refused before any request (usage,
 configuration, token source, a VMID outside the set).
 
-Nothing here has run against a real Proxmox VE. What is marked "(verify)" below is read from the public 9.2
-schema or from the relay provider's README and must be proved by the first live run.
+The build, R0 and the gate R1 have run with it on the estate: the first template on 29 December 2026, R1 passed on the 30th.
+What is marked "(verify)" below was read from the public 9.2 schema or from the relay provider's README; nobody has gone
+through these marks with the records of those runs yet.
 """
 from __future__ import annotations
 
@@ -2319,6 +2320,8 @@ GATE_CLAUSES = {
 REBOOT_WATCH_SECONDS = 180  # how long the VM that rebooted itself must stay stopped
 SHORT_WATCH_SECONDS = 20  # how much of it the CLI watches itself; the driver watches from then on, beside the disk step
 OUT_OF_TIME, CAME_BACK = "out_of_time", "vm_came_back"
+TEMPLATE_RIGHTS = ("VM.Audit", "VM.Clone")  # what identity.yaml gives the token on the template
+TEMPLATE_NOT_GRANTED, OTHER_VM_SEEN = "template_not_granted", "other_vm_seen"
 PROOF_SECONDS = 300  # some forty requests, one after the other
 PROBE_EXITS = (0, 1, 2, 3, "failed")  # the probe's own exit codes, and the guest's word when it did not run it
 
@@ -2385,7 +2388,7 @@ class Gate:
         self.config, self.section, self.cli, self.proof = config, config["gate"], cli, proof
         scope = cli_config["proxmox"]["scope"]
         low, high = scope["vmidBand"]["min"], scope["vmidBand"]["max"]
-        self.pool, self.site_id = scope["pool"], cli_config["siteId"]
+        self.pool, self.site_id, self.template = scope["pool"], cli_config["siteId"], scope["nodes"][site["node"]]["template"]
         self.slot = f"relay-{self.site_id[:8]}-s01"  # `gate disk` takes the slot number 2 by itself
         self.pve = Pve(site["origin"], config["proxmox"]["ca_file"], cli.token_file, site["node"], range(low, high + 1))
         self.off, self.poll = numbers(config["heat"], "heat", "power_off_seconds", "poll_seconds")
@@ -2405,7 +2408,7 @@ class Gate:
     # --- its time ---
 
     def begin(self):
-        """The run's time, for its steps. The waits for R0 and for a host that is cool enough for the first VM come before it."""
+        """The run's time, for its steps. `wait_to_begin`, and the wait for a host that is cool enough for the first VM, come before it."""
         self.began, self.end = time.time(), time.monotonic() + self.seconds
 
     def on_time(self):
@@ -2621,24 +2624,54 @@ class Gate:
             return "outer_not_read"
         return "drill_still_armed" if reading.get("drill_vmid") != 0.0 else None
 
-    def wait_for_r0(self):
-        """R1's pull request may be merged before the last of R0 has arrived: its verdict in Prometheus, and the end of the
-        drill on the host. Nothing is started meanwhile. Without R0's verdict the run ends here; what is wrong with the
-        host after the wait, `verbs` says."""
+    def proxmox_is_not_ready(self):
+        """What `read` or `create` would fail for and what other work ends: (a word, what belongs to it), or (None, {}). The token has not
+        its rights on the template yet: a run of `identity` sets them. Or it sees a VM that is neither the gate's nor an agent's nor the
+        template, the applier's test VM above all: the pool's plan removes it. An agent's VM stays, so nobody waits for it: `read` ends
+        the run. A question that Proxmox refuses, or answers in another form, is none to wait for either."""
+        def ask(path, params):
+            try:
+                return self.pve.request("GET", path, params)
+            except Failure as failure:
+                if passing(failure, busy=True):
+                    raise
+                return None
+
+        template = f"/vms/{self.template}"
+        try:
+            held, seen = ask("/access/permissions", {"path": template}), ask("/cluster/resources", {"type": "vm"})
+        except Failure:
+            return "proxmox_does_not_answer", {}
+        if isinstance(held, dict) and isinstance(held.get(template, {}), dict):
+            # A token may always ask for itself. A right that comes from the pool has the value 0 here: what counts is its name.
+            missing = [right for right in TEMPLATE_RIGHTS if right not in held.get(template, {})]
+            if missing:
+                return TEMPLATE_NOT_GRANTED, {"missing": missing}
+        others = {row["vmid"] for row in (seen if isinstance(seen, list) else []) if isinstance(row, dict)
+                  and type(row.get("vmid")) is int and row.get("pool") != self.pool} - {self.template, *self.pve.vmids}
+        return (OTHER_VM_SEEN, {"vmids": sorted(others)[:20]}) if others else (None, {})
+
+    def wait_to_begin(self):
+        """The pull request of a run may be merged before the last of what it needs is there: R0's verdict in Prometheus, the end of
+        the drill on the host, the token's rights on the template, the removal of the test VM. Nothing is started meanwhile. Without
+        R0's verdict or the rights, or beside the test VM, no run can pass, so it ends here and its record says which. What is wrong
+        with the host after the wait, `verbs` says, and what Proxmox did not answer, `read`."""
         seconds, = numbers(self.section, "gate", "r0_wait_seconds")
         clock, said = Clock(seconds, self.poll), None
         while True:
-            reason = self.r0_is_not_over()
+            reason, detail = self.r0_is_not_over(), {}
+            if reason is None:
+                reason, detail = self.proxmox_is_not_ready()
             if reason is None:
                 return
-            if reason != said:
-                emit("gate_waiting", reason=reason, seconds=seconds)
-            said = reason
+            if (reason, detail) != said:
+                emit("gate_waiting", reason=reason, seconds=seconds, **detail)
+            said = reason, detail
             try:
                 clock.wait(reason)
             except Failure:
-                if reason == "r0_not_passed":
-                    raise Failure(reason) from None
+                if reason in ("r0_not_passed", TEMPLATE_NOT_GRANTED, OTHER_VM_SEEN):
+                    raise Failure(reason, **detail) from None
                 return
 
     def kept(self):
@@ -2769,7 +2802,7 @@ class Gate:
     def all(self):
         """Nothing is started after a step that shows that the host, the CLI or the template is not as it must be."""
         self.sweep()
-        self.wait_for_r0()
+        self.wait_to_begin()
         self.begin()
         self.cli.look, late = self.on_time, {}
         try:
