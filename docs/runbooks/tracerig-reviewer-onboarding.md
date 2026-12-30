@@ -27,9 +27,11 @@ standing approval of ailab changes. Any pull request can still be held with `no-
   additions. The rule sets no `protected_file_patterns`, so nothing needs mirroring into
   `owner_approval_paths_by_repo`. There is no new persona, author exception or merge-gate exception.
 - **The author.** Every tracerig pull request so far comes from `dev-worker-5-bot`. It is in the role's
-  `pr_reviewer_merge_authors` (slot 5, owner decisions 2026-12-27/28). The packaged reviewers read the policy's
-  `merge_authors` instead, which this repository cannot see: read it before step 3 (below). If `dev-worker-5-bot` is
-  not in it, the bots review tracerig's pull requests but never merge them.
+  `pr_reviewer_merge_authors` (slot 5, owner decision 2026-12-27). The packaged reviewers read the policy's
+  `merge_authors` instead. Read on 2026-12-30 at about 10:05Z (git in the forge's pod, the read path of
+  `scripts/reviewer-policy-edit.py`), they stop at `dev-worker-4-bot`: slots 5 and 6 are missing. Until ailab#2935 is
+  merged and its write is live, the bots review tracerig's pull requests but never merge them. The policy has no
+  repository list, and no per-repository entry is needed for tracerig.
 
 ## State before (2026-12-30, read as `workstation-bot` from 09:55Z to 09:58Z)
 
@@ -55,6 +57,7 @@ standing approval of ailab changes. Any pull request can still be held with `no-
   - #9, #2 and #3 were merged by their author into their feature bases at 09:45Z, 09:56Z and 09:57Z.
   - At 09:58Z eleven were open: #4 to #8 and #10 to #15. All are stacked onto feature branches; none targets
     `main`. None was a draft, and none had labels or reviews.
+  - The author went on merging them into their feature bases; at 10:07Z three were open: #4, #7 and #8.
 
 ## Activation
 
@@ -74,6 +77,9 @@ the entry is live before the reviewers have access, both personas poll a reposit
    - The dry run (2026-12-30 09:56Z, at `gitea/main` `102d36a80`) plans exactly three calls with one owner token
      (scopes `write:repository`): `PUT .../collaborators/reviewer-claude` (204), `PUT .../collaborators/reviewer-codex`
      (204), `POST .../branch_protections` with `reviewer-onboard-protection.json` (201).
+   - **Done** at 10:04:09Z by the operator: 204, 204, 201. Read back as `workstation-bot` at 10:07Z: `protected=true`,
+     `required_approvals=2`, `status_check_contexts=["CI / verify (pull_request)"]`, `user_can_push=false`,
+     `user_can_merge=false`; collaborators `reviewer-claude` and `reviewer-codex`, and no one else.
    - The collaborators come first: Gitea silently drops a whitelisted user without write access.
    - Read the rule back with `GET /repos/cchifor/tracerig/branches/main`, as `workstation-bot`. Expect
      `protected=true`, `enable_status_check=true`, `status_check_contexts=["CI / verify (pull_request)"]`,
@@ -87,9 +93,9 @@ the entry is live before the reviewers have access, both personas poll a reposit
    `cchifor/home`'s name, colour and description: `{"name": "no-automerge", "color": "b60205", "description": "Review
    bots review this PR but never merge it (remove to let them merge)."}`. Without it nothing can hold a pull request.
 3. **The allowlist entry** (this change).
-   - First read the policy's `merge_authors` for `dev-worker-5-bot` (an owner read of `chifor/reviewer-coord`). If it
-     is missing and bot merges are wanted, that is a policy write of its own (`docs/runbooks/dev-workers.md`, "A
-     decided change of `policy.json`"), not part of this change.
+   - The policy's `merge_authors` lack `dev-worker-5-bot` (above). Adding it is a policy write of its own, ailab#2935
+     (`docs/runbooks/dev-workers.md`, "A decided change of `policy.json`"), not part of this change. This entry does not
+     wait for it: without it the bots review and do not merge.
    - Then merge this change, from a checkout of current `gitea/main`, and check that it is merged and that the converge
      in step 4 runs from a `gitea/main` that holds it.
 4. **A converge of both reviewer hosts**, from `ansible/`, through the container controller:
@@ -103,8 +109,8 @@ the entry is live before the reviewers have access, both personas poll a reposit
 - That window runs from the owner operation to the first converge of both reviewer hosts from a `main` that holds this
   change. Meanwhile only the owner can merge into `main`, with the admin override (a force merge).
 - No open pull request targets `main` today, so the window holds nothing that exists now.
-- The reviewers pick up every open pull request on their first sweep after the converge, including the eleven opened
-  before it: a burst of large stacked reviews on both personas. The fair queue keeps the other repositories served.
+- The reviewers pick up every open pull request on their first sweep after the converge, including those opened before
+  it. The fair queue keeps the other repositories served.
 - The bots merge an eligible pull request once every policy and protection check passes: an allowed author, no
   `no-automerge`, both personas clean at the head, a combined status of success, the switch on, and, for `main`, the
   branch up to date with `main`.
