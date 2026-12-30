@@ -82,6 +82,63 @@ Keep backup retention and any separately saved copies intact.
    migration is merged only after a dump that ended with `DUMP_OK` after the last work that matters, and that was
    checked: "Run a dump by hand, before a release that carries a migration", below.
 
+### Deploy the data layer on SQLAlchemy constructs (application #265, #274 to #279)
+
+The image (specpulse main `7982e610`, digest prefix `679ecf76`, publish run 219477) is the release of the section
+below (main `7a9565b9`, digest prefix `c44c86b9`) plus the conversion of the data layer, and the pin replaces that
+digest.
+
+- **The statements of the data layer are SQLAlchemy 2.1 Core constructs** (#265, #274 to #279), where they were SQL
+  texts: one place in the store compiles a construct into the text that a connection sends. Every page and every run
+  reads and writes through them, so this roll is checked on the pages and on a run, not on one feature. #271 and #272
+  change tests and CI alone.
+- **Nothing is prepared on the server, as before.** Every connection of the store is opened with psycopg's
+  prepared statements off, and has been since the site moved to PostgreSQL. The constructs now depend on it: a
+  construct binds a constant that a text wrote out (`state = 'pending'`), and only a statement that is planned for
+  the values it is sent with meets the condition of a partial index with such a value. A prepared statement goes
+  over to a generic plan, which does not. The cost is a plan for every statement, so the times of the pages and of a
+  run are compared with those before the roll.
+- **A process loads SQLAlchemy and every table's model when it starts, and refuses another release of the library**
+  than the one the application pins (`sqlalchemy==2.1.10`), with a message that names both numbers. The image of the
+  publish workflow is built from the repository's own Dockerfile, which installs that pin. An image built another way
+  does not start: `specpulse` ends at its import.
+
+No migration and no change of the schema. One new dependency (above); no new setting, environment variable or Secret
+key. The chart's manifests are the same file, so `manifests.yaml` is unchanged: only the digest and its provenance
+change.
+
+**No Job and no copy before the start.** `kubernetes/apps/specpulse-move` lists no Job, so the pin runs none. A
+release without a migration does not wait for a dump.
+
+The merge restarts the site (Recreate): it answers 503 until the new pod is Ready. It is not merged while an analysis
+is running.
+
+**After the merge**, all three commands read only:
+
+```sh
+kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse -o jsonpath='{range .items[*].spec.initContainers[*]}{.name} {.image}{"\n"}{end}{range .items[*].spec.containers[*]}{.name} {.image}{"\n"}{end}'
+kubectl --context admin@ai -n specpulse get pod -l app.kubernetes.io/name=specpulse,app.kubernetes.io/instance=specpulse -o jsonpath='{.items[*].status.containerStatuses[?(@.name=="specpulse")].restartCount}{"\n"}'
+logs=$(kubectl --context admin@ai -n specpulse logs deploy/specpulse -c specpulse) && printf '%s\n' "$logs" | awk '/UnsupportedSQL/ {u++} /NotAvailable/ {n++} /" 500 / {f++} END {print "UnsupportedSQL", u+0, "NotAvailable", n+0, "status 500", f+0}'
+```
+
+1. The first prints four lines, `prepare`, `migrate`, `github-token` and `specpulse` (the three init containers,
+   then the site's own), each with
+   `registry.chifor.me/specpulse/specpulse@sha256:679ecf765c9cbd48750177225745f4009a23ea8ceda19a432e102c5a904530c7`.
+   The second prints `0`: the container has not restarted, so the log is whole since the start. Above `0`, the log
+   of the start that failed is read with `--previous` on the third command's `kubectl logs`, before anything else.
+   The pod is Ready, which is the answer of `/healthz`.
+2. Signed in, a person opens the dashboard, **Iterations**, one feature set with its **History** and **Code** tabs,
+   **Runs** and **Settings**, so that the log holds requests of this start. The sign-in itself writes a session.
+3. Only then the third command: it prints `UnsupportedSQL 0 NotAvailable 0 status 500 0`. When the log cannot be
+   read it prints kubectl's error and no counts: that is no result, so ask again.
+4. The next run of the site ends as the runs before it did, and takes about as long.
+
+**Going back is a re-pin**: put
+`sha256:c44c86b95d16cc17c2dd23ab745b6052567c08503845d077982539df20faa310` back in
+`kubernetes/components/specpulse-image/kustomization.yaml`. With no Job listed it runs nothing but the site's own
+Recreate. Both builds have the same schema, and the conversion changes how a statement is made, not what it stores,
+so the previous build reads everything this one wrote.
+
 ### Deploy the hosted secret commands on PostgreSQL (application #266)
 
 The image (specpulse main `7a9565b9`, digest prefix `c44c86b9`, publish run 216968) is the release of the section below

@@ -684,6 +684,18 @@ components:
   # Previous image (infrastructure #2868, publish run 216785, main 40f3dcca6340a723cba380efbc3643db4d770341,
   # includes #264, schema 0038)
   # sha256:b5acfd5b753a52bb620f3cb8daf24ffbdd1ab0bf2a60280ec4f9a40ba88e8d92
+  #
+  # This release (main 7982e610, image digest prefix 679ecf76, publish run 219477) adds application #265 and
+  # #274 to #279: the statements of the data layer are SQLAlchemy Core constructs, compiled at one place in the store,
+  # where they were SQL texts (#271 and #272 change tests and CI alone). Every page and every run reads and writes
+  # through them.
+  # No migration and no change of the schema. One new dependency, sqlalchemy==2.1.10, which the image's own build
+  # installs from pyproject.toml: a process refuses to start on any other release. No new setting, environment
+  # variable or Secret key. manifests.yaml is unchanged. The digest is in components/specpulse-image.
+  # apps/specpulse-move lists no Job, so this pin runs none. Checks and rollback: docs/runbooks/specpulse.md.
+  # Previous image (infrastructure #2874, publish run 216968, main 7a9565b974b51f45ee22a6893a2371295d2f3086,
+  # includes #266, schema 0038)
+  # sha256:c44c86b95d16cc17c2dd23ab745b6052567c08503845d077982539df20faa310
 patches:
   # The private edge overwrites both forwarded headers. Keep the rendered NetworkPolicy
   # selecting the edge namespace AND edge-proxy labels, so only those pods can reach port 8000.
