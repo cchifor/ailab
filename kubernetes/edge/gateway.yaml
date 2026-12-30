@@ -82,9 +82,10 @@ local_dns:
     dw4.lan: 192.168.3.11 # Lab VLAN 3 since 2026-12-30 (C1); dev-worker-4, vmid 4205
     dw5.lan: 192.168.3.45 # Lab VLAN 3 since 2026-12-30 (C1); dev-worker-5, vmid 4207
     dw6.lan: 192.168.3.46 # Lab VLAN 3 since 2026-12-30 (C1); dev-worker-6, vmid 4208
-    # op1.lan (dev-operator, vmid 4210) is retired from this map for its move to Infra, 192.168.2.13 (C2): a guest record
-    # may not point into vip_network. The gateway keeps the name as a record this tool does not own, made by hand at the
-    # move, until a guest record may point into vip_network (any host but the VIP and the gateway); then --adopt.
+    # op1.lan (dev-operator, vmid 4210) left this map for its move to Infra, 192.168.2.13 (C2): a guest record
+    # may not point into vip_network. The gateway keeps the name as a hand-made record this tool does not own.
+    # It comes back when gateway.py admits a guest record there (any host but the VIP and the gateway): re-add
+    # this row at the hand-made record's address, then plan with --adopt op1.lan and expect no other operation.
 
 # Read-only: the gateway's DDNS must keep these apex records on the WAN address. Reported if missing,
 # never created or edited by the reconciler (its credential lives on the gateway, and the token scope
