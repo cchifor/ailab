@@ -96,12 +96,13 @@ PINNED_KEYS = {
     "standby": REPO_ROOT / "docs" / "keys" / "relay-image-signing-standby.pub",
 }
 TRANSIT_KEYS = {"active": "relay-image-signing", "standby": "relay-image-signing-standby"}
-# The LAN NodePort (openbao-lan.yaml). Its name is NOT in the LAN DNS: dev-workers pin it in /etc/hosts to the three
+# The LAN NodePort (openbao-lan.yaml). Its name is NOT in the LAN DNS: dev-workers pin it in /etc/hosts to the
 # control-plane IPs (ansible/roles/dev_worker/defaults/main.yml), and this script does the same in-process: it connects
 # to a pinned IP and verifies TLS for the name (the SAN on openbao-tls). The container gets --add-host.
 OPENBAO_NAME = "openbao.lan.chifor.me"
 OPENBAO_PORT = 30820
-OPENBAO_IPS = ("192.168.0.41", "192.168.0.42", "192.168.0.43")
+# Home first, then Infra (C2, docs/runbooks/infra-zone-move.md): the Home ones go once the last CP has left Home.
+OPENBAO_IPS = ("192.168.0.41", "192.168.0.42", "192.168.0.43", "192.168.2.41", "192.168.2.42", "192.168.2.43")
 OPENBAO = f"https://{OPENBAO_NAME}:{OPENBAO_PORT}"
 OPENBAO_CA = REPO_ROOT / "ansible" / "roles" / "openbao_agent" / "files" / "ailab-root-ca.crt"
 TOKEN_ROLE = "relay-image-signer"

@@ -13,12 +13,17 @@ openbao_agent_secret_id: ""
 
 openbao_agent_addr: "https://openbao.lan.chifor.me:30820" # openbao-lan NodePort (SAN on openbao-tls)
 # /etc/hosts rows for the LAN name — the workers resolve via the LAN resolver cloud-init gave them
-# and the name has no public record, so it is pinned host-side. All three node IPs: the Go dialer
-# walks the resolved addresses in turn, so a drained node is a retry, not an outage.
+# and the name has no public record, so it is pinned host-side. Every control-plane address: the Go dialer
+# walks the resolved addresses in turn, so a drained or moved node is a retry, not an outage.
+# C2 (docs/runbooks/infra-zone-move.md): each control plane's Infra address sits beside its Home one while
+# the CPs move; the Home rows go once the last CP has left Home.
 openbao_agent_hosts_entries:
   - "192.168.0.41 openbao.lan.chifor.me"
   - "192.168.0.42 openbao.lan.chifor.me"
   - "192.168.0.43 openbao.lan.chifor.me"
+  - "192.168.2.41 openbao.lan.chifor.me"
+  - "192.168.2.42 openbao.lan.chifor.me"
+  - "192.168.2.43 openbao.lan.chifor.me"
 
 # Pinned like herdr, but upstream DOES publish per-release checksums: this is the sha256 of
 # bao_<version>_Linux_x86_64.tar.gz from the release's checksums-linux.txt. Re-read it on a bump.

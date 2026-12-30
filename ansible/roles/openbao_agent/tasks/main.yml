@@ -39,9 +39,9 @@
     - "openbao-agent: config changed"
 
 # openbao.lan.chifor.me is a cluster-internal name with no public DNS record, and the hosts resolve
-# through the LAN resolver cloud-init gave them, so it is pinned host-side. All three control-plane
-# node IPs: the Go dialer walks the resolved addresses in turn, so a node that is down or drained
-# costs a connect retry instead of the credential path.
+# through the LAN resolver cloud-init gave them, so it is pinned host-side. Every control-plane
+# address (Home and Infra while C2 moves the CPs): the Go dialer walks the resolved addresses in turn,
+# so a node that is down, drained or moved costs a connect retry instead of the credential path.
 #
 # Pinned in TWO files. The Proxmox cloud-init user-data carries `manage_etc_hosts: true`, so cloud-init
 # REWRITES /etc/hosts from /etc/cloud/templates/hosts.debian.tmpl on EVERY boot (cc_update_etc_hosts is a
