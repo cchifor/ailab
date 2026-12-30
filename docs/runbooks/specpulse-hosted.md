@@ -2917,6 +2917,66 @@ With no Job listed it runs nothing but the site's own Recreate. Both builds have
 stores nothing in a new form, so `b5acfd5b` reads everything that `c44c86b9` wrote. Under `b5acfd5b` the two
 commands end with `UnsupportedSQL` again.
 
+2026-12-30: moves from `c44c86b9` (specpulse `7a9565b9`, publish run 216968) to
+`679ecf76` (specpulse `7982e610`, publish run 219477). In
+between are #265 and #274 to #279, the conversion of the data layer, and #271 and #272, which change tests and CI
+alone. The standalone takes the same build in a pull request of its own, which is merged and checked first. This one
+is not merged while a run is in progress on this site. The merge restarts the site (Recreate): visitors see 503 until
+the new pod is Ready.
+
+- **The statements of the data layer are SQLAlchemy 2.1 Core constructs**, where they were SQL texts: one place in
+  the store compiles a construct into the text that a connection sends. Every page, every run and the commands of a
+  hosted deployment read and write through them, so the roll is checked on the pages and on a run, not on one feature.
+- **Nothing is prepared on the server, as before, and the query times are watched after the roll.** Every connection
+  of the store is opened with psycopg's prepared statements off, and has been since the workspace moved to
+  PostgreSQL. The constructs now depend on it: a construct binds a constant that a text wrote out
+  (`state = 'pending'`), and only a statement that is planned for the values it is sent with meets the condition of
+  a partial index with such a value. A prepared statement goes over to a generic plan, which does not. The cost is a
+  plan for every statement. So for the day after the roll the times of the pages and of a run, and the load of the
+  data server, are compared with the readings taken before it.
+- **A process loads SQLAlchemy and every table's model when it starts, and refuses another release of the library**
+  than the one the application pins (`sqlalchemy==2.1.10`), with a message that names both numbers. That holds for
+  `web` and `provision`, and for every command of a hosted deployment. The image of the publish workflow is
+  built from the repository's own Dockerfile, which installs that pin; an image built another way does not start.
+- **No migration**, for a workspace or for the identity database, and no change of the schema. One new dependency
+  (above); no new setting, environment variable or Secret.
+- **No restore point is taken for this roll, and no Job runs.** A release without a migration does not wait for a
+  dump, and `kubernetes/apps/specpulse-hosted-move` lists no Job.
+- **Pins:** the four image lines of `app/deployment.yaml` (`prepare`, `migrate`, `web` and `provision`), the digest
+  in `kubernetes/apps/specpulse-hosted-move/kustomization.yaml`, which a test keeps equal to them, `IMAGE` in
+  `scripts/tests/test_specpulse_hosted_phase2.py`, and the digest in `registry-copy/kustomization.yaml`, which the
+  nightly copy of the registry runs in and a test keeps equal to the site's. Never the install Job.
+
+**Before the merge**, the readings that the times after it are compared with: how long the dashboard, **Iterations**
+and one feature set take to open for a signed-in member, how long the last run took, and the CPU of the data
+server's pod over the last day.
+
+**After the merge**, both read only, from outside the container:
+
+```sh
+K get pod -l app.kubernetes.io/name=specpulse-hosted -o jsonpath='{range .items[*].spec.initContainers[*]}{.name} {.image}{"\n"}{end}{range .items[*].spec.containers[*]}{.name} {.image}{"\n"}{end}{range .items[*].status.containerStatuses[*]}{.name}={.restartCount}{"\n"}{end}'
+K get pod -l app.kubernetes.io/name=specpulse-hosted -o jsonpath='{range .items[*].status.containerStatuses[*]}{.name}={.restartCount}{"\n"}{end}' && logs=$(K logs deploy/specpulse-hosted -c web) && printf '%s\n' "$logs" | awk '/UnsupportedSQL/ {u++} /NotAvailable/ {n++} /Request failed/ {r++} /Traceback/ {t++} END {print "UnsupportedSQL", u+0, "NotAvailable", n+0, "Request failed", r+0, "Traceback", t+0}'
+```
+
+- The first prints `prepare`, `migrate`, `web` and `provision`, each with
+  `registry.chifor.me/specpulse/specpulse@sha256:679ecf765c9cbd48750177225745f4009a23ea8ceda19a432e102c5a904530c7`,
+  then `web=0` and `provision=0`. The pod stays 2/2 Ready for at least 2 minutes: Ready is the answer of `/healthz`.
+- A member of a workspace signs in and opens the dashboard, **Iterations**, and one feature set with its **History**
+  and **Code** tabs, so that the log holds requests of this start.
+- Only then the second command: it prints `web=0` and `provision=0` again, then
+  `UnsupportedSQL 0 NotAvailable 0 Request failed 0 Traceback 0`. When the log cannot be read it prints kubectl's
+  error and no counts: that is no result. The log is of the latest start alone: when `web` is above 0, the start
+  before it is counted the same way with `--previous` on `K logs`, and what stopped it is read there first.
+- The query times: the same pages take about as long as before the merge, the next run ends as the runs before it
+  did and in about the same time, and the CPU of the data server's pod stays where it was. The second command is run
+  again after that run.
+
+**Going back to `c44c86b9` is a re-pin**: put
+`sha256:c44c86b95d16cc17c2dd23ab745b6052567c08503845d077982539df20faa310` back in the places that "Pins" names.
+With no Job listed it runs nothing but the site's own Recreate. Both builds have the same schema, and the conversion
+changes how a statement is made, not what it stores, so `c44c86b9` reads everything that
+`679ecf76` wrote.
+
 ## Delete the old restore points
 
 **All but the newest two are deleted**, by the owner's decision of 2026-12-26. That replaces the earlier decision that the
