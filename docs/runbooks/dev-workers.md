@@ -68,9 +68,9 @@ rollbacks live there). No dev-worker runs on ai-node3 any more.
 ## The operator VM (`dev-operator`)
 
 The VM the operator session runs on instead of the owner's workstation (2026-12-27, owner decision):
-`dev-operator` (created as `operator-1`, renamed 2026-12-28), vmid 4210 on ai-node2, `192.168.2.13` on the Infra VLAN 2 since C2 (user `c4`). The same tofu module and base image
-as the dev workers (`role = "operator"` in `dev_worker_nodes`, tag `operator`), but **not a dev-worker
-slot**:
+`dev-operator` (created as `operator-1`, renamed 2026-12-28), vmid 4210 on ai-node2, `192.168.2.13` on the
+Infra VLAN 2 since C2 (user `c4`). The same tofu module and base image as the dev workers
+(`role = "operator"` in `dev_worker_nodes`, tag `operator`), but **not a dev-worker slot**:
 
 - `scripts/check-slot-enumerations.py` counts only `dev-worker-N` keys, so it is outside the slot
   lists (OpenBao dev-worker roles, platform access, helmtest, per-slot Gitea logins).
@@ -78,6 +78,11 @@ slot**:
   not `dev-worker-N`, and none of the fleet features belong on this VM: no shared LAN web-terminal
   password, no public `dwN.chifor.me` tunnel, no platform observer, no helmtest namespace, no
   dev-worker OpenBao policy. SSH only, with keys.
+- On `Infra` by a hand retag (`infra_vlan_guests`, `kubernetes/infra/dev-workers/infra-vlan.tf`). The
+  undo is by hand too: a graceful stop, `qm set 4210 --net0 virtio=BC:24:11:A9:3E:2E,bridge=vmbr0,firewall=0
+  --ipconfig0 ip=192.168.0.13/24,gw=192.168.0.1 --name dev-operator`, `qm cloudinit update 4210`, a start.
+  The same change takes `dev-operator` out of `infra_vlan_guests`: otherwise a full apply of the module
+  retags the NIC to VLAN 2.
 - Its guest configuration is `ansible/dev-operator.yml` (role `dev_operator`, `just dev-operator`), never
   `just dev-workers`. The role imports `dev_worker`'s task files one by one for the same tool set as a dev
   worker (packages, Docker, tmux, Node, Claude Code, Codex, the toolchains, kubectl/helm/k9s, gh), and
