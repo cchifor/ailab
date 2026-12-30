@@ -666,7 +666,7 @@ just dev-workers-plan dev-worker-1    # one VM: saves kubernetes/infra/dev-worke
 just dev-workers-apply dev-worker-1   # applies only that saved plan; then the next VM, the same two steps
 
 # 2. reach the guests (c4 is created by cloud-init on first boot)
-just ping-dev-workers      # or: ssh c4@192.168.0.8
+just ping-dev-workers      # or: ssh c4@192.168.3.8
 
 # 3. ansible — configure (Claude Code + Codex + docker + tmux + ttyd/Caddy + dashboard …)
 just dev-workers
@@ -686,7 +686,7 @@ By default **everything runs as `c4`**
 so you log in **once as `c4`** and both the console and the web UI are authenticated:
 
 ```bash
-ssh c4@192.168.0.8           # (.9/.10/.11) — the ttyd web UI is the SAME c4 session
+ssh c4@192.168.3.8           # (.9/.10/.11) — the ttyd web UI is the SAME c4 session
 claude                       # Claude (Max/Pro) OAuth login  → ~/.claude
 codex login                  # Codex (ChatGPT) login         → ~/.codex
 gh auth login                # for the dashboard 'github' window (gh-dash)
@@ -698,7 +698,7 @@ started in one continues seamlessly in the other.
 
 Verify:
 ```bash
-ssh c4@192.168.0.8 'claude --version && codex --version'   # both resolve from ~/.npm-global/bin
+ssh c4@192.168.3.8 'claude --version && codex --version'   # both resolve from ~/.npm-global/bin
 ```
 
 **Codex version + model are ansible-managed** (role `dev_worker`, `tasks/codex.yml`, tag `codex`):
@@ -4360,9 +4360,9 @@ worker at a time:
 cd ansible && export ANSIBLE_CONFIG="$(pwd)/ansible.cfg"
 ansible-playbook dev-workers.yml -l dev-worker-2 -t fstrim --check --diff   # fstab diff, units, the stock timer masked
 ansible-playbook dev-workers.yml -l dev-worker-2 -t fstrim                  # then again: changed=0
-ssh c4@192.168.0.9 'systemctl list-timers dev-worker-fstrim.timer fstrim.timer; findmnt -no OPTIONS /'
+ssh c4@192.168.3.9 'systemctl list-timers dev-worker-fstrim.timer fstrim.timer; findmnt -no OPTIONS /'
 # after its first night:
-ssh c4@192.168.0.9 'journalctl -u dev-worker-fstrim --since -1d --no-pager | tail; cat /var/lib/prometheus/node-exporter/node_fstrim.prom'
+ssh c4@192.168.3.9 'journalctl -u dev-worker-fstrim --since -1d --no-pager | tail; cat /var/lib/prometheus/node-exporter/node_fstrim.prom'
 ```
 
 Kill switch: set `dev_worker_fstrim_enabled: false` in the worker's host_vars and converge with `--tags fstrim`.

@@ -645,7 +645,7 @@ Run it twice — the second run should report near-zero `changed` (the role's id
 ### (g) Verify on a worker
 
 ```bash
-ssh c4@192.168.0.8
+ssh c4@192.168.3.8
 
 systemctl status openbao-agent                 # active (running), no restart loop
 sudo journalctl -u openbao-agent -n 30         # "authentication successful" / "renewed auth token"
@@ -707,7 +707,7 @@ The role does the gating itself — you do not have to run a checklist:
 Verify by hand before moving to the next host, then repeat for `-l dev-worker-2` … `-6`.
 
 ```bash
-ssh c4@192.168.0.8
+ssh c4@192.168.3.8
 helm --kubeconfig ~/.helmtest/kubeconfig upgrade --install smoke \
   ~/ailab/kubernetes/apps/infrastructure/helmtest/hack/smoke-chart \
   -f ~/ailab/kubernetes/apps/infrastructure/helmtest/hack/values-restricted.yaml --wait --history-max 3
