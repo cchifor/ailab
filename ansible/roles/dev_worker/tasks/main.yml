@@ -30,6 +30,22 @@
     quiet: true
   tags: [always]
 
+# The GitHub login is substituted unescaped into gh's hosts.yml (templates/github-hosts.ctmpl.j2) and into
+# agent.hcl, so it is held to GitHub's own login syntax: 1-39 letters, digits or single inner hyphens. The
+# trim check refuses the trailing newline that `match`'s `$` would let through.
+- name: Assert the GitHub login name rendered into gh's hosts.yml
+  ansible.builtin.assert:
+    that:
+      - dev_worker_github_user is string
+      - dev_worker_github_user is match('^[A-Za-z0-9](-?[A-Za-z0-9])*$')
+      - dev_worker_github_user | length <= 39
+      - dev_worker_github_user == (dev_worker_github_user | trim)
+    fail_msg: >-
+      dev_worker_github_user is not a GitHub login name (letters, digits and single inner hyphens, at most
+      39 characters); nothing that substitutes it has run.
+    quiet: true
+  tags: [always]
+
 # BEFORE the first `update_cache: true` (packages.yml), unconditionally and on every tag: Caddy's
 # Cloudsmith apt repo answers 402 Payment Required since 2026-10-09 (caddyserver/caddy#8184), and one
 # dead source in sources.list.d fails every apt cache update in this role. Caddy now comes from its

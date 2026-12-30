@@ -812,6 +812,52 @@ the `common` instructions; verify with step 4 — the rendered credential's `/us
 `dev-worker-bot False`. It needs `common`'s shared tokens, so it is available only until Phase 5
 revokes them.
 
+## GitHub login (per host)
+
+`gh`, and `git` on `https://github.com`, logged in as the owner's own GitHub account `cchifor` on the
+hosts the owner names. Today that is `dev-worker-6` only.
+
+- **The token is the owner's.** It is the `cchifor` login, with broad scopes: whatever the owner's
+  GitHub account can do, an agent on that host can do too, the `github.com/cchifor/*` mirrors included.
+  So it goes only to a host the owner names, by one line in that host's `ansible/host_vars/<slot>.yml`
+  (`dev_worker_github_token_from_openbao: true`), never in `group_vars`. `test-github-login.sh` pins
+  the list, so adding a host also changes that test.
+- **Where it lives.** Field `github_token` of the slot's own document `af/dev-workers/<slot>`, seeded
+  from the `<slot>.json` key of `devworker-seeds.sops.yaml` (dev-worker-6: #2947). Only that slot's
+  AppRole policy reads it. On the slot, `cred get <slot> github_token | wc -c` (length only).
+- **What the converge does.** `-t openbao` (the command in (f), `-l <slot>`) probes the field under the
+  slot's own AppRole, without printing it. A value that is not `[A-Za-z0-9_]` stops the play. If the
+  field is readable, the agent gets a `template` stanza that renders each user's
+  `~/.config/gh/hosts.yml` (0600, in a 0700 `~/.config/gh`), gh's multi-account layout naming
+  `dev_worker_github_user`, the token JSON-quoted. git gets `credential.https://github.com.helper` as the
+  pair that `gh auth setup-git` writes: an empty reset, then `!/usr/bin/gh auth git-credential`.
+  git.chifor.me keeps the read-only store and its pinned username. If the field is not there (yet, or
+  any more), nothing renders, a `hosts.yml` the agent rendered before is removed, and the converge says
+  so; run it again once the seed has landed. The health check requires each file (0600, the user's,
+  naming the account). One that is missing (`gh auth logout`) or rewritten (another account or mode)
+  makes the converge remove it and restart the agent, which renders it again. Turning a host on replaces
+  a gh login made there by hand.
+- **Verify** (on the slot): `gh auth status 2>&1 | grep -i 'logged in'` names `cchifor`, and
+  `printf 'protocol=https\nhost=github.com\n\n' | git credential fill | sed -n 's/^username=//p'`
+  prints `cchifor` (the username only, never the password line).
+- **Rotation.** Write the new token to the vault AND re-encrypt it into the seed (`<slot>.json` in
+  `devworker-seeds.sops.yaml`) in the same change. A vault-only write is reverted by the next daily
+  provision run (seed wins), and a seed-only change reaches the host only when the Job next runs. The
+  agent re-renders `hosts.yml` when the value changes, with no converge. OVERWRITE the field, never
+  delete it and add it again: while the stanza is live, a missing field stops the agent
+  (`error_on_missing_key`), and it takes `~/.git-credentials` with it until the next converge drops the
+  stanza. Then revoke the old token on GitHub.
+- **Switch a host off, in this order.** (1) Drop its host_vars line and converge it. The stanza goes, and
+  so does every `hosts.yml` the agent rendered: while the switch's record
+  `/etc/openbao-agent/github-hosts.rendered` exists, each user's file whatever gh has made of it since;
+  without the record, only a file whose first line is the role's marker (`dev_worker_github_hosts_marker`).
+  Then the record goes. A gh login made by hand after that is left alone, and so is git's github.com pair,
+  which holds no secret. (2) Only then delete the field from the vault, for the reason under Rotation.
+  Dropping it from the seed does not delete it from live KV (seed-wins never removes a key, see the
+  precedence note above): add `<slot> github_token` to `MOVED_FIELDS` in `devworker-provision-job.yaml`
+  in the same change that drops it from the seed (its JSON merge patch nulls the key on every run).
+  (3) Revoke the token if no host needs it.
+
 ## Host-owned codex logins (dev workers, since 2026-09-29)
 
 > **Since 2026-10-09 the dev workers' Codex runs on the LLM router**, not on these logins
