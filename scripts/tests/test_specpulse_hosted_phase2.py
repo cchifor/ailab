@@ -315,6 +315,22 @@ class Phase2(unittest.TestCase):
                 self.assertFalse(reg["hosts"][key].get("cluster_dns"), name)
         self.assertNotIn("hostAliases", self.installer()["spec"]["template"]["spec"])
 
+    def test_the_clone_script_asks_the_registrys_vip_also_from_a_scratch_copy(self):
+        """scripts/specpulse-clone/run.sh: the rendered `vip` beside a checkout's script, its own copy of it elsewhere."""
+        text = (base.REPO / "scripts/specpulse-clone/run.sh").read_text(encoding="utf-8")
+        part = re.search(r"^EDGE_VIP=\S+\nedge_vip\(\) \{\n.*?^\}\n", text, re.M | re.S)
+        self.assertIsNotNone(part, "run.sh has no EDGE_VIP with edge_vip() below it")
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch, checkout = pathlib.Path(tmp, "scratch"), pathlib.Path(tmp, "checkout")
+            other, edge = checkout / "scripts/specpulse-clone", checkout / "kubernetes/edge"
+            for d in (scratch, other, edge):
+                d.mkdir(parents=True)
+            (edge / "lan-hosts.json").write_text('{"vip": "192.0.2.1"}', encoding="utf-8")  # another address: it is read
+            for d, want in ((base.REPO / "scripts/specpulse-clone", VIP), (scratch, VIP), (other, "192.0.2.1")):
+                r = subprocess.run(["bash", "-c", f'set -euo pipefail\nD=$1\n{part[0]}edge_vip', "-", str(d)],
+                                   capture_output=True, text=True, check=False)
+                self.assertEqual((r.returncode, r.stdout.strip()), (0, want), f"{d}: {r.stderr}")
+
     def test_the_edge_grants_negative_fixtures(self):
         ident = self.labels(self.find("Deployment", "identity"))
         for name, labels, expected, mutate in (
