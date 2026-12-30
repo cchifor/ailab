@@ -120,3 +120,22 @@ template {
 }
 {% endfor %}
 {% endif %}
+{% if dev_worker_github_token_present | default(false) | bool %}
+
+// ---- GitHub login for gh and git (dev_worker_github_token_from_openbao, per host) -------------------
+// EMITTED ONLY on a host whose host_vars turn the login on, and only when this run read github_token in
+// af/dev-workers/{{ inventory_hostname }} under this host's own AppRole (tasks/openbao.yml): the same hazard
+// as the platform stanzas, a stanza for a field that is not there EXITS the agent and takes
+// ~/.git-credentials with it. The token is the owner's GitHub login ({{ dev_worker_github_user }}), hence
+// 0600 for the file and 0700 for ~/.config/gh, which tasks/openbao.yml makes user-owned before the agent
+// starts (the agent would create a missing directory as root).
+{% for user in dev_worker_users %}
+template {
+  source      = "/etc/openbao-agent/github-hosts.ctmpl"
+  destination = "{{ user.home }}/.config/gh/hosts.yml"
+  perms       = "0600"
+  command     = "chown {{ user.name }}:{{ user.name }} {{ user.home }}/.config/gh/hosts.yml"
+  error_on_missing_key = true
+}
+{% endfor %}
+{% endif %}

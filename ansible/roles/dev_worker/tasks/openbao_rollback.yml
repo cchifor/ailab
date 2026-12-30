@@ -2,7 +2,7 @@
 # Roll the agent's config and the Gitea credential back to the last VERIFIED state, then CHECK it.
 # Imported by both rescues in openbao_switch.yml: a failed switch, and a failed pre-flight that found
 # an unfinished one. EVERY file the switch manages (dev_worker_openbao_switch_files: agent.hcl, the
-# credential template, the kubeconfig/platform render templates) goes back to its <file>.last-good,
+# credential template, the kubeconfig/platform/GitHub render templates) goes back to its <file>.last-good,
 # the version that last passed verification — restoring agent.hcl alone would leave it pointing at
 # a replacement template that cannot render, and the restart would fail again. A file that is
 # already its last verified version is left alone, so on an already-cut-over host a routine

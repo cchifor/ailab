@@ -12,6 +12,12 @@ dev_worker_openbao_switch_files:
   - helmtest-kubeconfig.ctmpl
   - platform-kubeconfig.ctmpl
   - platform-pgpass.ctmpl
+  - github-hosts.ctmpl
+
+# The first line of every ~/.config/gh/hosts.yml the agent renders (templates/github-hosts.ctmpl.j2). It is how
+# tasks/github_credential.yml tells that file from a login made by hand with `gh auth login`, which has no such
+# line: only a file carrying it is removed when a host stops rendering the GitHub login.
+dev_worker_github_hosts_marker: "# Rendered by the OpenBao agent (ansible role dev_worker) from af/dev-workers: do not edit"
 
 # Ranges no dev_worker_docker_address_pools entry may overlap (tasks/docker.yml): the home LAN, which
 # is a /23 (docs/network-plan.md). A Docker network on it makes the LAN unreachable from every container.

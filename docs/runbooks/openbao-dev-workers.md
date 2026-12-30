@@ -812,6 +812,42 @@ the `common` instructions; verify with step 4 — the rendered credential's `/us
 `dev-worker-bot False`. It needs `common`'s shared tokens, so it is available only until Phase 5
 revokes them.
 
+## GitHub login (per host)
+
+`gh`, and `git` on `https://github.com`, logged in as the owner's own GitHub account `cchifor` on the
+hosts the owner names. Today that is `dev-worker-6` only.
+
+- **The token is the owner's.** It is the `cchifor` login, with broad scopes: whatever the owner's
+  GitHub account can do, an agent on that host can do too, the `github.com/cchifor/*` mirrors included.
+  So it goes only to a host the owner names, by one line in that host's `ansible/host_vars/<slot>.yml`
+  (`dev_worker_github_token_from_openbao: true`), never in `group_vars`. `test-github-login.sh` pins
+  the list, so adding a host also changes that test.
+- **Where it lives.** Field `github_token` of the slot's own document `af/dev-workers/<slot>`, seeded
+  from the `<slot>.json` key of `devworker-seeds.sops.yaml` (dev-worker-6: #2947). Only that slot's
+  AppRole policy reads it. On the slot, `cred get <slot> github_token | wc -c` (length only).
+- **What the converge does.** `-t openbao` (the command in (f), `-l <slot>`) probes the field under the
+  slot's own AppRole, without printing it. A value that is not `[A-Za-z0-9_]` stops the play. If the
+  field is readable, the agent gets a `template` stanza that renders each user's
+  `~/.config/gh/hosts.yml` (0600, in a 0700 `~/.config/gh`), gh's multi-account layout naming
+  `dev_worker_github_user`. git gets `credential.https://github.com.helper` as the pair that
+  `gh auth setup-git` writes: an empty reset, then `!/usr/bin/gh auth git-credential`. git.chifor.me
+  keeps the read-only store and its pinned username. If the field is not there yet, nothing renders
+  and the converge says so; run it again once the seed has landed. The health check requires the file,
+  and a missing one (`gh auth logout` deletes it) forces the restart that renders it again.
+- **Verify** (on the slot): `gh auth status 2>&1 | grep -i 'logged in'` names `cchifor`, and
+  `printf 'protocol=https\nhost=github.com\n\n' | git credential fill | sed -n 's/^username=//p'`
+  prints `cchifor` (the username only, never the password line).
+- **Rotation.** Write the new token to the vault AND re-encrypt it into the seed (`<slot>.json` in
+  `devworker-seeds.sops.yaml`) in the same change. A vault-only write is reverted by the next daily
+  provision run (seed wins), and a seed-only change reaches the host only when the Job next runs. The
+  agent re-renders `hosts.yml` when the value changes, with no converge. Then revoke the old token on
+  GitHub.
+- **Switch a host off.** Drop its host_vars line and converge it. The stanza goes, and so does the
+  `hosts.yml` the agent rendered (its first line is the role's marker, `dev_worker_github_hosts_marker`).
+  A gh login made by hand is left alone, and so is git's github.com pair, which holds no secret.
+  Dropping the field from the seed does not delete it from live KV (seed-wins never removes a key, see
+  the precedence note above): delete it in the vault as well, and revoke the token if no host needs it.
+
 ## Host-owned codex logins (dev workers, since 2026-09-29)
 
 > **Since 2026-10-09 the dev workers' Codex runs on the LLM router**, not on these logins
