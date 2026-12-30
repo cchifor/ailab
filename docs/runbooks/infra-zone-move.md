@@ -362,6 +362,7 @@ The details (times, verification commands) are in the C2 plan. The order is fixe
     pins them: the dev workers and op1 (`dev-workers.yml`), the reviewers (`dsh_codex_publisher`). Both roles rewrite
     a marked block, so a dropped row disappears from `/etc/hosts` and the cloud-init template. After S4, only the
     three Infra addresses are left.
+
 The move patches are rendered by one generator, so the rehearsal and production use the same files. They are a
 **strategic merge pair, not JSON 6902**: the CP configs are multi-document (`NetworkDefaultActionConfig`,
 `NetworkRuleConfig`), and `talosctl patch` refuses JSON 6902 on a multi-document config. A strategic merge appends
