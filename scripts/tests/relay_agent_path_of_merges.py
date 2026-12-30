@@ -21,10 +21,13 @@ the history. A file that came or went concerns a test that listed the directory,
 file which has the name in it. Where the file system keeps no access times every test runs after every step.
 `--part N/M` takes the Nth of M shares of the tests, along the whole path.
 
-THE SHORT WAY. A pull request that changes nothing of this work, but a file that it shares with the rest of the repository
-(`COMMON`), has no part of the path in it: the path changes only its own lines of these files. Then every merge is still
-made, and each part runs its share of the tests after the last one alone. On the tree as it is they run for the same pull
+THE SHORT WAY. Some files this work shares with the rest of the repository (`COMMON`), and the path changes only lines there
+that have its name, relay_agent or relay-agent. So a pull request has no part of the path in it when it changes no other file of
+this work, and touches no line of those with the name in it or in a key, a list entry or a recipe above it. Then every merge is
+still made, and each part runs its share of the tests after the last one alone. On the tree as it is they run for the same pull
 request in the offline check, and those of `NEIGHBOURS` in script-tests. The log of each part says what it left out.
+It is the name that counts, and not whose line it is. The reviewers' owner-only list has entries for this work without it, and a
+change of one is tested the short way. The tests that ask whether that list is complete run on the last commit too.
 `short_way` decides by the changed files, and everything that it cannot read or does not know is tested whole. A commit of
 main always is: a push to main ends the run of the one before it, so its run is the only one that speaks for both. So is a
 run without `--part`.
@@ -633,6 +636,33 @@ COMMON = ("ansible/host_vars/ai-node*.yml", "ansible/roles/pr_reviewer/defaults/
 OURS = re.compile(r"relay[-_]agent", re.IGNORECASE)
 
 
+def named_line(diff):
+    """The first line in DIFF, which holds one whole file, that changed and has our name in it or in a line that it stands under: a
+    key, an entry of a list, a recipe. Or that did not change, and by the change of another one came under the name or out of it.
+    None when there is none."""
+    _, shown, lines = diff.partition("\n@@")
+    if not shown:
+        raise ValueError("git shows no changed line of a changed file")
+    # In the old file and in the new one, what the next line can stand under: (how far in, whether the name is in it or above it).
+    above = {"-": [], "+": []}
+    for line in lines.split("\n")[1:]:
+        sign, text = line[:1], line[1:].strip()
+        if sign not in ("=", "-", "+", "\\"):
+            raise ValueError("git shows a line without a sign")
+        key = text and not text.startswith("#")  # a comment and an empty line belong to what stands before them
+        named = []
+        for keys in (above[side] for side in "-+" if sign in ("=", side)):
+            if key:
+                depth = 2 * (len(line) - len(line[1:].lstrip())) + text.startswith("-")  # a list may stand as far in as its key
+                while keys and keys[-1][0] >= depth:
+                    keys.pop()
+                keys.append((depth, bool(OURS.search(text) or keys and keys[-1][1])))
+            named.append(bool(OURS.search(text) or keys and keys[-1][1]))
+        if any(named) and (sign != "=" or key and not all(named)):
+            return line
+    return None
+
+
 def short_way(root):
     """-> (whether the tests after the last merge are enough for the commit that is checked out in ROOT, why)."""
     try:
@@ -650,12 +680,15 @@ def short_way(root):
         common = [rel for rel in changed if any(fnmatch.fnmatchcase(rel, path) for path in COMMON)]
         if not common:
             return False, "no changed file is one that starts this check"
-        # The head of a hunk (@@) names the key or the recipe that its lines stand under.
-        for line in command(root, "git", "diff", "--unified=0", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", base,
-                            "HEAD", "--", *common).split("\n"):
-            if line.startswith(("+", "-", "@@")) and OURS.search(line):
-                return False, f"a changed line of a common file is one of this work: {line[:120]}"
-        return True, f"only {', '.join(common)} changed, no line of ours"
+        attributes = [rel for rel in changed if rel.split("/")[-1] == ".gitattributes"]
+        if attributes:
+            return False, f"{attributes[0]} says how git shows a file and checks it out"
+        for rel in common:
+            line = named_line(command(root, "git", "diff", "--text", "--unified=1000000", "--output-indicator-context==", "--no-renames",
+                                      "--no-color", "--no-ext-diff", "--no-textconv", base, "HEAD", "--", rel))
+            if line:
+                return False, f"{rel} is changed at a line with relay_agent in it or above it: {line[:120]}"
+        return True, f"only {', '.join(common)} changed, at no line with relay_agent in it or above it"
     except Exception as error:  # noqa: BLE001 - whatever it was, nobody knows what changed
         return False, f"what changed cannot be read: {type(error).__name__}: {' '.join(str(error).split())[:300]}"
 

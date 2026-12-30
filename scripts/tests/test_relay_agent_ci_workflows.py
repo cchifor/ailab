@@ -496,10 +496,11 @@ esac
 
 @unittest.skipUnless(shutil.which("git"), "git")
 class ShortWay(unittest.TestCase):
-    """Which change is tested after the last merge of the path alone (`short_way`): one that has nothing of this work in it. A
-    repository made here, with the real filter of the workflow."""
+    """Which change is tested after the last merge of the path alone (`short_way`): one that touches no line with the name of this
+    work in it or in what it stands under. A repository made here, with the real filter of the workflow."""
     HOST = "ansible/host_vars/ai-node3.yml"
     WORKFLOW = path_of_merges.WORKFLOW
+    UNNAMED = "at no line with relay_agent in it or above it"
     BEFORE = {
         "inventory/hosts.yml": "all:\n  a-runner: 192.0.2.1\n", "ansible/site.yml": "- hosts: all\n",
         "ansible/roles/pr_reviewer/defaults/main.yml": "paths:\n  - scripts/relay_agent_site.py\n  - scripts/another.py\n",
@@ -544,38 +545,102 @@ class ShortWay(unittest.TestCase):
         self.commit(files)
         return path_of_merges.short_way(self.root)
 
+    def on_main(self, files):
+        self.git("checkout", "--quiet", "--force", "-B", "before", "refs/remotes/origin/main")
+        self.commit(files)
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+
+    def assertNamed(self, files, rel, line):
+        """The change is tested whole, for LINE of REL."""
+        self.assertEqual(self.way(files), (False, f"{rel} is changed at a line with relay_agent in it or above it: {line}"))
+
     def test_a_common_file_alone_is_short_and_the_log_names_it(self):
         inventory = self.edited("inventory/hosts.yml", "192.0.2.1", "192.0.2.2")
-        self.assertEqual(self.way(inventory), (True, "only inventory/hosts.yml changed, no line of ours"))
+        self.assertEqual(self.way(inventory), (True, f"only inventory/hosts.yml changed, {self.UNNAMED}"))
         for files in (self.edited("ansible/site.yml", "all", "some"), self.edited("justfile", "true", "false"),
                       self.edited(self.HOST, "swap: 1", "swap: 2"), self.edited(self.HOST, "arc: 1", "arc: 2"),
-                      self.edited("ansible/roles/pr_reviewer/defaults/main.yml", "another.py", "one-more.py"),
+                      self.edited(self.HOST, "zfs: 1", "zfs: 2"),  # right below a key of this work, and not under it
+                      # An entry of the list that does not have the name, whoever it is for.
+                      self.edited("ansible/roles/pr_reviewer/defaults/main.yml", "  - scripts/another.py\n", ""),
                       {**inventory, **self.edited("justfile", "true", "false")}):
             with self.subTest(files=files):
-                self.assertEqual(self.way(files), (True, f"only {', '.join(sorted(files))} changed, no line of ours"))
+                self.assertEqual(self.way(files), (True, f"only {', '.join(sorted(files))} changed, {self.UNNAMED}"))
 
     def test_a_file_that_does_not_start_the_check_changes_nothing(self):
         inventory = self.edited("inventory/hosts.yml", "192.0.2.1", "192.0.2.2")
         self.assertEqual(self.way({**inventory, "docs/another.md": "2\n", "scripts/new.py": "2\n"}),
-                         (True, "only inventory/hosts.yml changed, no line of ours"))
+                         (True, f"only inventory/hosts.yml changed, {self.UNNAMED}"))
         self.assertEqual(self.way({"docs/another.md": "2\n"}), (False, "no changed file is one that starts this check"))
 
-    def test_a_line_of_this_work_in_a_common_file_is_tested_whole(self):
-        for name, files in (
-                ("added", self.edited("ansible/site.yml", "all\n", "all\n  roles: [relay_agent_vnet_dns]\n")),
-                ("removed", self.edited("ansible/roles/pr_reviewer/defaults/main.yml", "  - scripts/relay_agent_site.py\n", "")),
-                ("removed with the whole file", {"justfile": None}),
-                ("changed", self.edited(self.HOST, '"present"', '"off"')),
-                ("with a hyphen", self.edited("justfile", "relay-agent-check:", "relay-agent-checks:")),
+    def test_a_line_with_the_name_in_a_common_file_is_tested_whole(self):
+        reviewers = "ansible/roles/pr_reviewer/defaults/main.yml"
+        for name, files, rel, line in (
+                ("added", self.edited("ansible/site.yml", "all\n", "all\n  roles: [relay_agent_vnet_dns]\n"), "ansible/site.yml",
+                 "+  roles: [relay_agent_vnet_dns]"),
+                ("removed", self.edited(reviewers, "  - scripts/relay_agent_site.py\n", ""), reviewers, "-  - scripts/relay_agent_site.py"),
+                ("removed with the whole file", {"justfile": None}, "justfile", "-relay-agent-check:"),
+                ("changed", self.edited(self.HOST, '"present"', '"off"'), self.HOST, '-relay_agent_host_outer_filter_state: "present"'),
+                ("with a hyphen", self.edited("justfile", "relay-agent-check:", "relay-agent-look:"), "justfile", "-relay-agent-check:"),
+                ("in a comment", self.edited("justfile", "another:", "# no relay-agent\nanother:"), "justfile", "+# no relay-agent"),
                 # These lines do not have the name in them, but stand under it.
-                ("under our key", self.edited(self.HOST, "  - /mnt/b\n", "")),
-                ("under our recipe", self.edited("justfile", "    python scripts/edge/agent_pins.py check\n", "    true\n")),
+                ("under our key", self.edited(self.HOST, "  - /mnt/b\n", ""), self.HOST, "-  - /mnt/b"),
+                ("under our recipe", self.edited("justfile", "    python scripts/edge/agent_pins.py check\n", "    true\n"), "justfile",
+                 "-    python scripts/edge/agent_pins.py check"),
                 ("beside a change of another", {**self.edited("inventory/hosts.yml", "192.0.2.1", "192.0.2.2"),
-                                                **self.edited(self.HOST, '"present"', '"absent"')})):
+                                                **self.edited(self.HOST, '"present"', '"absent"')}, self.HOST,
+                 '-relay_agent_host_outer_filter_state: "present"')):
             with self.subTest(name):
-                short, why = self.way(files)
-                self.assertFalse(short, why)
-                self.assertTrue(why.startswith("a changed line of a common file is one of this work: "), why)
+                self.assertNamed(files, rel, line)
+
+    def test_a_line_stands_under_every_key_above_it_that_is_less_indented(self):
+        """No file has such a key today. Whoever writes the first one has it right from the start."""
+        rel = "inventory/hosts.yml"
+        ours = ("all:\n  children:\n    relay_agent_hosts:\n      hosts:\n# a comment in the first column\n\n        ai-node3: {}\n"
+                "    others:\n      hosts:\n        a-runner: {}\n  vars:\n    relay_agent_paths:\n    - /mnt/a\n\n    # of others\n"
+                "    paths:\n    - /mnt/c\n    more: 1\n"
+                "  plays:\n  - name: relay_agent_play\n    tags: a\n  - name: another\n    tags: b\n")
+        self.on_main({rel: ours})
+        for name, old, new, line in (
+                ("added below it", "ai-node3: {}\n", "ai-node3: {}\n        ai-node2: {}\n", "+        ai-node2: {}"),
+                ("taken away below it", "        ai-node3: {}\n", "", "-        ai-node3: {}"),
+                ("moved out of it", "        ai-node3: {}\n    others:\n      hosts:\n",
+                 "    others:\n      hosts:\n        ai-node3: {}\n", "-        ai-node3: {}"),
+                ("moved into it", "    others:\n      hosts:\n        a-runner: {}\n", "        a-runner: {}\n    others:\n      hosts:\n",
+                 "+        a-runner: {}"),
+                ("an entry as far in as its key", "    - /mnt/a\n", "    - /mnt/b\n", "-    - /mnt/a"),
+                ("in the same entry of a list", "tags: a", "tags: c", "-    tags: a"),
+                ("an empty line", "column\n\n", "column\n", "-"),
+                ("a comment", "# a comment in", "# this is in", "-# a comment in the first column"),
+                # The changed line is one of others, and the next one, which did not change, gets another key by it.
+                ("a line that stayed comes under it", "    paths:\n", "", "=    - /mnt/c"),
+                ("a line that stayed goes out of it", "    - /mnt/a\n", "    these:\n    - /mnt/a\n", "=    - /mnt/a")):
+            with self.subTest(name):
+                self.assertEqual(ours.count(old), 1)
+                self.assertNamed({rel: ours.replace(old, new)}, rel, line)
+        for name, old, new in (("under the next key", "a-runner: {}", "b-runner: {}"), ("the next key", "more: 1", "more: 2"),
+                               ("in the next entry of a list", "tags: b", "tags: c"),
+                               ("a new key after it, before an empty line and a comment", "- /mnt/a\n", "- /mnt/a\n    less: 1\n")):
+            with self.subTest(name):
+                self.assertEqual(ours.count(old), 1)
+                self.assertEqual(self.way({rel: ours.replace(old, new)}), (True, f"only {rel} changed, {self.UNNAMED}"))
+
+    def test_a_common_file_that_git_does_not_show_as_text_is_read_all_the_same(self):
+        rel, state = self.HOST, '-relay_agent_host_outer_filter_state: "present"'
+        off, swap = self.edited(rel, '"present"', '"off"'), self.edited(rel, "swap: 1", "swap: 2")
+        self.on_main({".gitattributes": f"{rel} -diff\n"})
+        self.assertNamed(off, rel, state)
+        self.assertEqual(self.way(swap), (True, f"only {rel} changed, {self.UNNAMED}"))
+        self.on_main({".gitattributes": None, rel: self.BEFORE[rel] + "nul: \"\0\"\n"})
+        self.assertNamed({rel: off[rel] + "nul: \"\0\"\n"}, rel, state)
+        self.assertEqual(self.way({rel: swap[rel] + "nul: \"\0\"\n"}), (True, f"only {rel} changed, {self.UNNAMED}"))
+
+    def test_a_change_of_how_git_reads_the_files_is_tested_whole(self):
+        inventory = self.edited("inventory/hosts.yml", "192.0.2.1", "192.0.2.2")
+        for rel in (".gitattributes", "ansible/.gitattributes"):
+            for files in ({}, inventory):
+                with self.subTest(rel=rel, files=files):
+                    self.assertFalse(self.way({rel: "*.yml -diff\n", **files})[0])
+            self.assertEqual(self.way({rel: "*.yml -diff\n", **inventory}), (False, f"{rel} says how git shows a file and checks it out"))
 
     def test_a_file_of_this_work_is_tested_whole(self):
         """Every entry of the real filter that is not one of the common files, alone and beside one of them."""
@@ -638,8 +703,17 @@ class ShortWay(unittest.TestCase):
                 self.commit(inventory)
             return on_main
 
+        def the_mode_alone():
+            self.git("update-index", "--chmod=+x", "justfile")
+            self.git("commit", "--quiet", "--message", "a mode")
+            self.git("checkout", "--quiet", "--force")
+
+        def a_line_without_a_sign():  # a carriage return in the middle of it
+            self.commit({"ansible/site.yml": "- hosts: all\n  tags: a\r  roles: [relay_agent_vnet_dns]\n"})
+
         unread, uncommitted = "what changed cannot be read: ", "there is a change that no commit holds"
         for name, spoil, said in (
+                ("the mode of a file alone", the_mode_alone, unread), ("a line without a sign", a_line_without_a_sign, unread),
                 ("no origin/main", no_main, unread), ("no shared history", no_shared_history, unread),
                 ("no workflow on main", no_filter(None), unread), ("a filter that is no YAML", no_filter("on: [\n"), unread),
                 ("a workflow without a filter", no_filter("on:\n  pull_request:\n"), unread),
@@ -688,7 +762,7 @@ class ShortWay(unittest.TestCase):
             (one,) = asked
             return (*one, said.getvalue())
 
-        for short, commits in (((True, "only inventory/hosts.yml changed, no line of ours"), ["c2"]),
+        for short, commits in (((True, f"only inventory/hosts.yml changed, {self.UNNAMED}"), ["c2"]),
                                ((False, "scripts/relay_agent_site.py is a file of this work"), ["c0", "c1", "c2"])):
             tested = []
             for part in range(1, 6):
