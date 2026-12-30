@@ -525,7 +525,8 @@ class Report(unittest.TestCase):
 class Source(unittest.TestCase):
     def test_the_address_the_port_and_the_name_are_read_from_the_files_that_own_them(self):
         addresses, port, name, ca_file = report.endpoint()
-        self.assertEqual(len(addresses), 3)
+        # The rows of openbao_agent's defaults, in their order (C2, after S3: the live addresses first).
+        self.assertEqual(addresses, ["192.168.2.42", "192.168.2.43", "192.168.0.41", "192.168.2.41"])
         self.assertTrue(30000 <= port <= 32767)
         self.assertTrue(name.endswith(".relay-agent-release.svc"))
         self.assertTrue(ca_file.is_file())
