@@ -43,7 +43,10 @@ def in_ubuntus(version):
 def left_behind(packages, held, compare):
     """What could still be upgraded to a version of Ubuntu's, without the kernel and without what Ubuntu is still handing out in phases. A
     phased version can lie above a security update, so each newer version is looked at and not only the newest: all that apt gives the same
-    priority, which leaves noble-backports out."""
+    priority, which leaves noble-backports out.
+
+    It is asked AFTER the upgrade. A package whose candidate was taken, from whatever source, is no longer upgradable. One that still is,
+    and is older than Ubuntu's version of this state, was left behind, also when the candidate is another source's of the same priority."""
     return sorted(one.name for one in packages if one.is_upgradable and one.name not in held and any(
         in_ubuntus(version) and for_everyone(version) and version.policy_priority >= one.candidate.policy_priority
         and compare(version.version, one.installed.version) > 0 for version in one.versions))
@@ -52,7 +55,8 @@ def left_behind(packages, held, compare):
 def newer(packages, compare):
     """The installed packages that are newer than the newest that Ubuntu's lists have, in a version that no list has. A version that another
     source lists is from there (NodeSource's nodejs is newer than Ubuntu's). A package that Ubuntu does not list at all is not among them
-    either: it is of another source, or of a kernel that was replaced, whose packages Ubuntu takes away."""
+    either: it is of another source, or of a kernel that was replaced, whose packages Ubuntu takes away. One that another source has listed
+    and lists no longer is among them when Ubuntu lists it older. A build has none: the role adds other sources after this check."""
     found = []
     for one in packages:
         if one.installed is None:

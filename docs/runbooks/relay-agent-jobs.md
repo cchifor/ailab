@@ -204,8 +204,9 @@ ConfigMap `relay-agent-vm-image`.
    `relay_commit` and `build_result`.
 
 **Off is not finished.** A build VM becomes a template only with the word `sealed` in its description, which the Job
-writes when the guest itself said so. One that is off with the word `started` was switched off by a hand, by the host or
-by the heat: it is closed (`vm_powered_off`), and it is not started again, because its build cannot be repeated in it.
+writes when the guest itself said so. One that is off with the word `started` was switched off by a hand, by the host, by
+the heat, or by its own build program while no run was there to see why: it is closed (`vm_powered_off`), and it is not
+started again, because its build cannot be repeated in it.
 
 The pool object reads `template_vmid` and `image_digest` from that ConfigMap, so no VM can be cloned before a
 verified build.
@@ -312,8 +313,8 @@ What to do, by what they say:
    - `apt_snapshot_failed`: the archive did not answer for the time in `apt_snapshot`, or the VM was given something that is no such time;
    - `no_guest_agent`: the VM went off before its guest agent ever answered. cloud-init installs that agent from Ubuntu's archives before
      anything else, so with a time in `apt_snapshot` look at the archive first. With `none` it is the archives of the day. Only the run that
-     started the VM says this. One that took over a running VM does not know whether the agent had answered before, and says
-     `vm_powered_off`: its log has `build_vm_taken_over` and no `guest_agent_up`, and the archive may be the cause there too;
+     started the VM says this. One that took over a running VM, or found it off already, does not know whether the agent had answered
+     before, and says `vm_powered_off`: its log has no `guest_agent_up`, and the archive may be the cause there too;
    - `apt_snapshot_differs`: the build used `used` and the site asks for `wanted`. The host release it is built from is from before there
      was such a time, or the disk that brings it had another one.
 

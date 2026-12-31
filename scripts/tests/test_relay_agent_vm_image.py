@@ -1372,9 +1372,14 @@ class AptSnapshot(unittest.TestCase):
                             ("Ubuntu does not list it", package("docker-ce", "5:28.3", ("5:28.2", *docker), upgradable=False))):
             with self.subTest(what=what):
                 self.assertIsNone(said(*fine, other))
-        # ... and it hides none: a package of Ubuntu's that is behind the state, and one that is newer.
-        self.assertIn("left packages behind that are not the kernel's: containerd",
-                      said(*fine, package("containerd", "1.7-1", ("1.7-9", *docker), "1.7-2")))
+        # ... and it hides none. apt's candidate is the other source's, newer than Ubuntu's and of the same priority. The upgrade has taken
+        # it, and then nothing is left behind; or it has not, and then the package is older than Ubuntu's version of the state.
+        taken, left = (package("containerd", has, ("1.7-9", *docker), "1.7-2") for has in ("1.7-9", "1.7-1"))
+        self.assertEqual([(one.candidate.version, one.candidate.policy_priority, one.is_upgradable) for one in (taken, left)],
+                         [("1.7-9", 500, False), ("1.7-9", 500, True)])
+        self.assertIsNone(said(*fine, taken))
+        self.assertIn("left packages behind that are not the kernel's: containerd", said(*fine, left))
+        # Nor one that is newer than the state.
         self.assertIn("newer than the state 20261224T000000Z, so they are from somewhere else: containerd",
                       said(*fine, package("containerd", "1.7-3", ("1.7-9", *docker), "1.7-2")))
 
