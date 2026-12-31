@@ -195,6 +195,27 @@ class Committed(unittest.TestCase):
         # Of site.yaml the play takes the one file that the comparison takes too.
         self.assertEqual(set(re.findall(r"relay_agent_vm_site\.([a-z_.]+)", text(f"ansible/{play}"))), {"hub.ca_file"})
 
+    def test_a_variable_of_the_build_is_set_only_where_the_comparison_looks(self):
+        """Beside the files of the two roles: in the values of all hosts and in those of a Proxmox host. The play of the hosts gives the seed
+        role four, and none of them hides a difference: the first and the second are compared, and the others are the release itself."""
+        found = {}
+        for path in (ROOT / site.INVENTORY, *sorted((ROOT / "ansible").rglob("*.yml")), *sorted((ROOT / "ansible").rglob("*.yaml"))):
+            rel = path.relative_to(ROOT).as_posix()
+            if any(rel == own or rel.startswith(own + "/") for own in site.BUILD_FILES):
+                continue
+            for name, value in re.findall(r"(?m)^[ -]*([a-z0-9_]+): *(.*?)\s*$", path.read_text(encoding="utf-8")):
+                if site.ROLE_VARIABLE.fullmatch(name):
+                    found.setdefault(rel, {})[name] = value
+        nodes = sorted(site._pve_nodes(ROOT))
+        self.assertEqual(found.pop("ansible/relay-agent-host.yml"), {
+            "relay_agent_vm_build_seed_state": '"{{ relay_agent_host_want.build_seed }}"',
+            "relay_agent_vm_build_seed_storage": '"{{ relay_agent_host_identity.storage.image }}"',
+            "relay_agent_vm_build_seed_commit": "\"{{ (relay_agent_host_release | default({})).commit | default('') }}\"",
+            "relay_agent_vm_build_seed_release": "\"{{ (relay_agent_host_release | default({})).tag | default('') }}\""})
+        self.assertLessEqual(set(found), {site.GROUP_VARS, *(site.HOST_VARS.format(node=node) for node in nodes)})
+        own = found[site.HOST_VARS.format(node=yaml.safe_load((ROOT / site.IDENTITY).read_text(encoding="utf-8"))["node"])]
+        self.assertIn("relay_agent_host_build_seed_state", own)
+
     def test_the_hubs_ca_is_a_file_of_this_repository_with_certificates_and_no_key(self):
         text = (ROOT / yaml.safe_load((ROOT / site.INPUTS).read_text(encoding="utf-8"))["hub"]["ca_file"]).read_text(encoding="utf-8")
         self.assertIn("-----BEGIN CERTIFICATE-----", text)
@@ -851,6 +872,10 @@ class RealGit(Tree):
         ca = INPUTS["hub"]["ca_file"]
         for rel in (*inside.values(), ca, "ansible/roles/relay_agent_vm/tests/x.sh"):
             write(rel, "of the release\n")
+        host = site.HOST_VARS.format(node=yaml.safe_load((self.root / site.IDENTITY).read_text(encoding="utf-8"))["node"])
+        present, seed = "relay_agent_host_build_seed_state: present\n", "relay_agent_vm_build_seed_manage_content: false\n"
+        write(host, present + seed)
+        write(site.GROUP_VARS, "sample: 1\n")
         self.commit("the role")
         self.git("tag", "sample-host-8")
         self.facts(image_release_tag="sample-host-8")
@@ -880,6 +905,22 @@ class RealGit(Tree):
         (said,) = refused()
         self.assertIn(f"{site.INPUTS} (hub)", said)
         self.git("checkout", "-q", "--", ".")
+        # So is what stands beside those files: the storage of the seed, and a variable of the two roles. Another one is not.
+        self.edit(site.IDENTITY, lambda doc: doc["storage"].update(image="store-c"))
+        self.assertIn(f"differs from this branch in {site.IDENTITY} (storage.image). ", refused()[0])
+        self.git("checkout", "-q", "--", ".")
+        for rel, text, name in ((host, present + seed + "relay_agent_vm_build_seed_snippet_prefix: other\n", "relay_agent_vm_build_seed_snippet_prefix"),
+                                (host, "relay_agent_host_build_seed_state: 'off'\n" + seed, "relay_agent_host_build_seed_state"),
+                                (host, present, "relay_agent_vm_build_seed_manage_content"),
+                                (site.GROUP_VARS, "sample: 1\nrelay_agent_vm_sample: [1]\n", "relay_agent_vm_sample"),
+                                (host, present + seed + "relay_agent_vm_deadline_stop_sample: 1\nsample: 2\n", None),
+                                (site.GROUP_VARS, "sample: 2\n", None)):
+            with self.subTest(rel, name=name):
+                write(rel, text)
+                said = refused()
+                self.assertEqual(len(said), 1 if name else 0)
+                self.assertTrue(not name or f"differs from this branch in {rel} ({name}). " in said[0], said)
+                self.git("checkout", "-q", "--", ".")
         for rel in inside.values():
             write(rel, "of the request\n")
         self.assertRegex(refused()[0], r" and [0-9]+ more\. A trial")
@@ -985,7 +1026,7 @@ class RealGit(Tree):
         merged("failed")
         moves_on("six", "sample-host-12")
         self.assertEqual(ask("repaired", release="sample-host-12"), [])
-        merged("repaired")
+        repaired = merged("repaired")
         moves_on("seven", "sample-host-13")
         self.assertEqual(ask("another", {"sha256": "f" * 64}, "sample-host-13"), [])
         merged("another")
@@ -994,6 +1035,12 @@ class RealGit(Tree):
         self.assertEqual(ask("back-to-the-first", first, "sample-host-10"), [])
         self.assertIn(refused.format(11), ask("the-first-from-11", first, "sample-host-11")[0], "its own commit has these lines")
         self.assertEqual(ask("only-a-release", release="sample-host-12"), [], "and that is no other Ubuntu image")
+        # A record that git cannot read is no other Ubuntu image: without the one of 12 that of 11 would look like one to go back to.
+        blob = self.git("rev-parse", f"{repaired}:{site.SITE_VALUES}")
+        (self.root / ".git/objects" / blob[:2] / blob[2:]).unlink()
+        self.assertEqual(ask("the-failed-over-a-gap", {"sha256": "e" * 64}, "sample-host-11"),
+                         [f"git cannot read {site.SITE_VALUES} at {repaired[:10]}"])
+        self.assertEqual(real.text(repaired, "sample/no-such-file"), "", "and a file that was never there is empty")
 
     def test_a_tag_that_is_missing_or_not_on_main_is_refused(self):
         real = site.Git(self.root)

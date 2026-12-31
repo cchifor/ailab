@@ -199,8 +199,10 @@ says nothing about the real build. And the plan removes the old template before 
 build that fails then leaves no template, and another one needs another host release. So:
 
 - **The request of step 2 names a release with the same files.** `scripts/relay_agent_site.py check` refuses the request while one of them
-  differs and names it (`BUILD_FILES` there; the tests of the role do not count). Then the same request also sets `image_release_tag` to a
-  host release that has them, `relay-agent-host-<number>`. When there is none, a host release comes first.
+  differs and names it (`BUILD_FILES` there; the tests of the role do not count). It compares the storage of the seed as well, and each
+  variable of the image role and of the seed role in `ansible/group_vars/all.yml` and in the `host_vars` of the host with the seed. Then
+  the same request also sets `image_release_tag` to a host release that has them, `relay-agent-host-<number>`. When there is none, a
+  host release comes first.
 - **The host with the build seed must have applied that release**, because its seed file is on the host only from then on. Read the number
   before the merge: `relay_agent_host_pull_applied_sequence` in Prometheus, for the node that `identity.yaml` names. The automation
   offers that release by itself only for another relay release or a failed build.
@@ -213,8 +215,8 @@ same request, and the plans are offered, approved and cleared like every other o
    `enabled: false` under `test_vm` when the test VM is there (act 39). Both plans are applied and cleared before step 2: a plan that
    replaces a protected VM fails. From then on the automation offers `relay-agent/template-protection`, which puts the protection back.
    **Leave that request alone until step 3.** While a plan of the template waits or is approved, it closes the request by itself, and it
-   offers it again afterwards. Until step 3 the template is without its protection. So the plan of step 2 is approved, or step 2 is taken
-   back, and neither is left for later.
+   offers it again afterwards; after the plan of step 2 not before a run has written the day of the new image. Until step 3 the template
+   is without its protection. So the plan of step 2 is approved, or step 2 is taken back, and neither is left for later.
 2. **The new image is asked for.** In the same file, under `image`, the three lines `url`, `sha256` and `file_name` name the newest dated
    release of Ubuntu's cloud image; the comment above them says where the hash comes from and how it is checked. Before the merge run
    `ansible/roles/relay_agent_vm/tests/base-image-kernel.py`, and start
@@ -255,6 +257,8 @@ run (`kubectl -n relay-agent-vm logs -l app.kubernetes.io/name=relay-agent-vm-im
   address under `image` of `site.yaml` is none of a dated directory, `…/releases/noble/release-<day>/…`. The program takes such an address
   and writes `unknown`. A test in CI is red for one, so look also whether the test or the program's pattern (`UBUNTU_IMAGE`) was changed.
   The next run after the repair writes the day.
+- **It ends with `build_done`**, and that label is not there: the run could not write it and said `image_state_not_written` before its
+  end. The next run writes it.
 - **It ends with `build_waiting`**, and that label is not there. Either there is no template yet, and then there is nothing whose age could
   be said. Or there is one, and `main` already names another image than the one that it was built from, and then nobody can say its day.
   In both cases the build that it waits for brings the day.

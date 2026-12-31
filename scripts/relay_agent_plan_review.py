@@ -353,7 +353,8 @@ def image_wanted(root, report, releases):
     if not isinstance(image, dict) or image.get("state") not in (None, *IMAGE_STATES):
         return None, ["image: the report does not say what the image is"]
     state, about = image.get("state"), image.get("release")
-    protected = yaml.safe_load((root / site.INPUTS).read_text(encoding="utf-8"))["template"]["protection"] is not False
+    inputs = yaml.safe_load((root / site.INPUTS).read_text(encoding="utf-8"))
+    protected = inputs["template"]["protection"] is not False
     pinned, tag, why = guest_units.pinned(root), releases.get(image.get("applied_sequence")), None
     if tag is None:
         why = "the host has applied no release the signer signed"
@@ -366,6 +367,8 @@ def image_wanted(root, report, releases):
     rebuild = pinned is not None and guest_units.named(root, have) != pinned
     if state is None:
         return None, ["image: what it is cannot be read now"]
+    # `building` does not stay: the next runs follow that build to its end, unless main asks for another VM by then, and that one is
+    # waited for here too, with its plan.
     if state == "building" or (about not in (None, have)):
         return {}, [f"image: {'a build runs' if state == 'building' else f'{have} is recorded and its build VM is awaited'}"]
     planned = (TEMPLATE_WORKSPACE in [row.get("name") for row in report["plans"] if isinstance(row, dict)]
@@ -375,6 +378,11 @@ def image_wanted(root, report, releases):
             return {}, []
         if planned:  # the plan that takes it off, or one that replaces the template: the protection would change what is approved
             return {}, ["image: the template's protection comes back when no plan of it waits and no approval stands"]
+        # The report says what the last run of the CronJob found. Right after the plan for another Ubuntu image that is still the template
+        # that is gone, and its day tells the two apart. While no day is reported this is not asked.
+        if image.get("ubuntu") not in (None, day := site.job.image_day({"image_url": inputs["image"]["url"]})):
+            return {}, [f"image: main names the Ubuntu image of {day}, the last report is of a template with another one, and the new "
+                        "one is awaited"]
         return {"protection": True}, []
     if state == "none" and not rebuild:
         return {}, []

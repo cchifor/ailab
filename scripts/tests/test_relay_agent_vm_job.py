@@ -3872,20 +3872,22 @@ class Notice(unittest.TestCase):
         """From Prometheus: this Job may not read the image's ConfigMap, and reaches no host."""
         def said():
             job.notice(self.config)
-            return tuple(self.reported["image"][key] for key in ("state", "release", "applied_sequence"))
+            return tuple(self.reported["image"][key] for key in ("state", "release", "ubuntu", "applied_sequence"))
 
-        self.assertEqual(said(), ("none", None, None))
+        self.assertEqual(said(), ("none", None, None, None))
         exported = {"label_relay_agent_jobs_image_state": "failed", "label_relay_agent_jobs_image_release": "sample-host-3"}
         self.image[0]["metric"].update(exported)
         self.applied = [{"metric": {}, "value": [0, "4"]}]
-        self.assertEqual(said(), ("failed", "sample-host-3", 4))
+        self.assertEqual(said(), ("failed", "sample-host-3", None, 4))
+        self.image[0]["metric"][job.exported(job.IMAGE_UBUNTU)] = "2026-12-13"
+        self.assertEqual(said(), ("failed", "sample-host-3", "2026-12-13", 4))
         # What cannot be read is said to be unknown, never taken for "nothing is there".
         for image, applied in (([], []), (self.image * 2, self.applied * 2), ([{}], [{"value": [0, "NaN"]}]),
                                (None, [{"value": [0, "0"]}])):
             self.image, self.applied = image, applied
-            self.assertEqual(said(), (None, None, None), (image, applied))
-        self.assertEqual({job.IMAGE_STATE, job.IMAGE_RELEASE},
-                         {"relay-agent-jobs/image-state", "relay-agent-jobs/image-release"})
+            self.assertEqual(said(), (None, None, None, None), (image, applied))
+        self.assertEqual((job.IMAGE_STATE, job.IMAGE_RELEASE, job.IMAGE_UBUNTU),
+                         ("relay-agent-jobs/image-state", "relay-agent-jobs/image-release", "relay-agent-jobs/image-ubuntu"))
 
     def test_an_object_that_is_not_there_has_no_plan_yet(self):
         """The VM objects are made only after the SDN is applied, and the SDN is applied only after its notice. At a

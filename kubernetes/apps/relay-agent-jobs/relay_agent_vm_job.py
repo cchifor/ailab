@@ -712,12 +712,13 @@ def image_age(day, max_age_days):
 
 def say_age(config, name, max_age_days):
     """Writes that word when it changes. Every run that ends well does it, also one that only waits: a new Ubuntu image that main
-    names and nobody has built yet makes the image that is there no younger. A run that cannot say it ends red, because the alert
+    names and nobody has built yet makes the image that is there no younger. While no run has said the day there is no word either, and
+    the run ends well: the alert goes by the state then. A run that has the day and cannot say the word ends red, because the alert
     counts the runs that ended well."""
     try:
         labels = read_object(config, name)["metadata"].get("labels") or {}
         if IMAGE_UBUNTU not in labels:
-            return  # no image yet, or one of which no run has said the day: the alert knows the two apart by the state
+            return  # no image yet, or one of which no run has said the day; only the second one is `template`, and the alert comes
         word = image_age(labels[IMAGE_UBUNTU], max_age_days)
         done = labels.get(IMAGE_AGE) == word or patch_configmap(config, name, {"metadata": {"labels": {IMAGE_AGE: word}}})
     except Failure:
@@ -3031,16 +3032,16 @@ def guard_count(result):
 
 
 def image_reading(section):
-    """What the review has to know about the image: {"state", "release", "applied_sequence"}. `state` is `none` while no
-    build was started, and None when it cannot be read; `applied_sequence` is the release that the host which writes the
-    build seed has applied, or None."""
-    out = {"state": None, "release": None, "applied_sequence": None}
+    """What the review has to know about the image: {"state", "release", "ubuntu", "applied_sequence"}. `state` is `none` while no
+    build was started, and None when it cannot be read; `ubuntu` is the day of the Ubuntu image in the last template, None while no
+    run has said it; `applied_sequence` is the release that the host which writes the build seed has applied, or None."""
+    out = {"state": None, "release": None, "ubuntu": None, "applied_sequence": None}
     rows = prometheus(section, section["image_query"])
     try:
         if rows is not None and len(rows) == 1:
             said = {key: rows[0]["metric"].get(exported(key)) or None
-                    for key in (IMAGE_STATE, IMAGE_RELEASE)}
-            out["state"], out["release"] = said[IMAGE_STATE] or "none", said[IMAGE_RELEASE]
+                    for key in (IMAGE_STATE, IMAGE_RELEASE, IMAGE_UBUNTU)}
+            out["state"], out["release"], out["ubuntu"] = said[IMAGE_STATE] or "none", said[IMAGE_RELEASE], said[IMAGE_UBUNTU]
         rows = prometheus(section, section["applied_query"])
         if rows is not None and len(rows) == 1 and float(rows[0]["value"][1]) >= 1:
             out["applied_sequence"] = int(float(rows[0]["value"][1]))

@@ -1032,8 +1032,8 @@ class Image(Case):
         self.signed[tag] = review.release.encode_signature_message(document, "vault:v1:" + base64.b64encode(b"0" * 9).decode())
         return tag
 
-    def run_with(self, state=None, about=None, applied=None, *rows, **over):
-        code, out = self.run_main(self.report(*rows, image={"state": state, "release": about, "applied_sequence": applied},
+    def run_with(self, state=None, about=None, applied=None, *rows, ubuntu=None, **over):
+        code, out = self.run_main(self.report(*rows, image={"state": state, "release": about, "ubuntu": ubuntu, "applied_sequence": applied},
                                               **over), facts=FACTS, signatures=self.signed)
         self.assertEqual(code, 0, out)
         return self.forge.open_branches(), out
@@ -1048,6 +1048,10 @@ class Image(Case):
     def recorded(self):
         return host_facts.committed(self.root)["image_release_tag"], \
             yaml.safe_load((self.root / site.INPUTS).read_text(encoding="utf-8"))["template"]["protection"]
+
+    def ubuntu(self):
+        """The day of the Ubuntu image that main names, as the record of an image built from it says it."""
+        return site.job.image_day({"image_url": yaml.safe_load((self.root / site.INPUTS).read_text(encoding="utf-8"))["image"]["url"]})
 
     def built_from(self, sequence):
         """main as it is once a first image was built from that release."""
@@ -1143,12 +1147,12 @@ class Image(Case):
 
         def planned():
             """A plan of the template waits, is approved, applied and cleared. The protection waits for all of that, and nothing is red."""
-            branches, out = self.run_with(*there, 1, self.row(TEMPLATE))
+            branches, out = self.run_with(*there, 1, self.row(TEMPLATE), ubuntu=day)
             self.assertEqual(branches, [approve])
             self.assertIn("the template's protection comes back when no plan of it waits and no approval stands", out)
             self.merge(approve)
-            self.assertEqual(self.run_with(*there, 1)[0], [], "approved, and being applied")
-            self.assertEqual(self.run_with(*there, 1, clear=[f"relay-agent-vm/{TEMPLATE}"])[0], [clear])
+            self.assertEqual(self.run_with(*there, 1, ubuntu=day)[0], [], "approved, and being applied")
+            self.assertEqual(self.run_with(*there, 1, ubuntu=day, clear=[f"relay-agent-vm/{TEMPLATE}"])[0], [clear])
             self.merge(clear)
 
         def sources(change):
@@ -1161,14 +1165,15 @@ class Image(Case):
             return yaml.safe_load((self.root / site.SITE_VALUES).read_text(encoding="utf-8"))["data"]
 
         self.built_from(1)
-        there = ("template", "relay-agent-host-1")
+        there, day = ("template", "relay-agent-host-1"), self.ubuntu()
         # 1. the protection goes. The automation offers it back once that plan is cleared: this request waits for the new template
         before = rendered()
         sources(lambda text: review.PROTECTION.subn(r"\1false", text))
         self.pull("a person takes the protection off")
         self.assertEqual({key for key, value in rendered().items() if value != before[key]}, {"protection"})
         planned()
-        self.assertEqual(self.run_with(*there, 1)[0], [review.PROTECTION_BRANCH])
+        self.assertEqual(self.run_with(*there, 1)[0], [review.PROTECTION_BRANCH], "a report that says no day yet")
+        self.assertEqual(self.run_with(*there, 1, ubuntu=day)[0], [review.PROTECTION_BRANCH])
         # 2. the three lines of the Ubuntu image: an input of the build VM changes, and its release does not
         before = rendered()
         newer = {"url": "https://cloud-images.ubuntu.com/releases/noble/release-20270131/ubuntu-24.04-server-cloudimg-amd64.img",
@@ -1183,9 +1188,14 @@ class Image(Case):
         planned()
         self.assertTrue([text for text in self.forge.comments
                          if "or something else goes before it." in text and "protection comes back when no plan of it waits" in text])
-        # 3. nothing while it is built; then the protection comes back by the automation's request
-        self.assertEqual(self.run_with("building", "relay-agent-host-1", 1)[0], [])
-        self.assertEqual(self.run_with(*there, 1)[0], [review.PROTECTION_BRANCH])
+        # 3. nothing while it is built, also before a run has seen the new VM: the report still says `template`, with the old day
+        branches, out = self.run_with(*there, 1, ubuntu=day)
+        self.assertEqual(branches, [])
+        self.assertIn("image: main names the Ubuntu image of 2027-01-31, the last report is of a template with another one", out)
+        self.assertEqual(self.run_with("building", "relay-agent-host-1", 1, ubuntu=day)[0], [])
+        # Then the protection comes back by the automation's request.
+        self.assertEqual(self.ubuntu(), "2027-01-31")
+        self.assertEqual(self.run_with(*there, 1, ubuntu=self.ubuntu())[0], [review.PROTECTION_BRANCH])
         self.merge(review.PROTECTION_BRANCH)
         self.assertEqual(self.recorded(), ("relay-agent-host-1", True))
 
@@ -1195,6 +1205,7 @@ class Image(Case):
         test_relay_agent_site.py."""
         self.built_from(1)
         there, approve, path = ("template", "relay-agent-host-1"), f"relay-agent/approve-{TEMPLATE}", self.root / site.INPUTS
+        day = self.ubuntu()
         path.write_bytes(review.PROTECTION.sub(r"\1false", path.read_text(encoding="utf-8")).encode())
         self.pull("a person takes the protection off")
         before = self.git("rev-parse", "HEAD")
@@ -1202,18 +1213,18 @@ class Image(Case):
             with self.subTest(release=release):
                 if release:
                     self.set_facts(**FACTS, image_release_tag=self.host_release(release))
-                line = re.compile(r"(?m)^(image:\n(?:(?:  .*)?\n)*?  sha256: ).*$")
-                text, count = line.subn(rf"\g<1>{'c' * 64}", path.read_text(encoding="utf-8"))
-                self.assertEqual(count, 1)
+                line = re.compile(r"(?m)^(image:\n(?:(?:  .*)?\n)*?  url: .*/release-)[0-9]{8}/")
+                text, count = line.subn(r"\g<1>20270131/", path.read_text(encoding="utf-8"))
+                self.assertEqual((count, day != "2027-01-31"), (1, True))
                 path.write_bytes(text.encode())
                 self.pull("a person names a newer Ubuntu image")
-                branches, out = self.run_with(*there, release or 1, self.row(TEMPLATE))
+                branches, out = self.run_with(*there, release or 1, self.row(TEMPLATE), ubuntu=day)
                 self.assertEqual(branches, [approve])
                 self.assertIn("its build VM is awaited" if release else "protection comes back when no plan of it waits", out)
                 self.git("checkout", "-q", before, "--", ".")
                 self.pull("taken back")
                 self.assertEqual(self.git("diff", "--name-only", before), "")
-                self.assertEqual(self.run_with(*there, release or 1)[0], [review.PROTECTION_BRANCH])
+                self.assertEqual(self.run_with(*there, release or 1, ubuntu=day)[0], [review.PROTECTION_BRANCH])
 
     def test_what_is_not_known_proposes_nothing_and_closes_nothing(self):
         self.built_from(1)
