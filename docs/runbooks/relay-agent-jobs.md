@@ -213,6 +213,15 @@ verified build.
 `template`; no label, no build was started) and `relay-agent-jobs/image-release`, the host release it is said of.
 kube-state-metrics exports them, and the change notice puts them into its report.
 
+**How old it is** stands in two more, for the alerts: `relay-agent-jobs/image-ubuntu`, the day of the Ubuntu image in the template, and
+`relay-agent-jobs/image-age`, which each run that ends well sets from that day and `build.max_age_days` of `jobs.json`
+([How old an image gets](relay-agent-vm-image.md#how-old-an-image-gets)). A run that finds the day and cannot write the word ends with
+`image_age_not_written`, also after a build that went well. While no run has written the day there is no word, and no run is red for
+that. The day stays as it is through a new build, until that is an image. It is in the report of the change notice too: while it is
+another day than that of the Ubuntu image that `main` names, the automation does not offer the template's protection. For an image that is
+only old a person asks for the next one:
+[A new image of the same relay release](relay-agent-vm-image.md#a-new-image-of-the-same-relay-release).
+
 New image: a pull request pins another relay release in `ansible/relay-agent-vm-image-inputs.yml`, and the owner tags a
 host release that contains it. Everything else is proposed, as for a failed build. A later host release alone builds
 nothing again. [The rights on the template](#the-rights-on-the-template) are there for the new one as well.
@@ -319,7 +328,8 @@ What the Job does with it:
   While one of them has to wait, the run of `.gitea/workflows/relay-agent-plan-review.yaml` says for what.
 
 **A template that has clones cannot be replaced**: Proxmox refuses it. Before a new image, `test_vm.enabled` of `site.yaml`
-is set to `false` and the pool's plan applied.
+is set to `false` and the pool's plan applied. Nobody has tried the refusal, and there is a reason to doubt it: "Open" in
+[A new image of the same relay release](relay-agent-vm-image.md#a-new-image-of-the-same-relay-release).
 
 **A later host release does not touch a running build.** Every release writes a seed file of its own, and the build VM
 names the one of its release.

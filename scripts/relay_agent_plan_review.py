@@ -353,7 +353,8 @@ def image_wanted(root, report, releases):
     if not isinstance(image, dict) or image.get("state") not in (None, *IMAGE_STATES):
         return None, ["image: the report does not say what the image is"]
     state, about = image.get("state"), image.get("release")
-    protected = yaml.safe_load((root / site.INPUTS).read_text(encoding="utf-8"))["template"]["protection"] is not False
+    inputs = yaml.safe_load((root / site.INPUTS).read_text(encoding="utf-8"))
+    protected = inputs["template"]["protection"] is not False
     pinned, tag, why = guest_units.pinned(root), releases.get(image.get("applied_sequence")), None
     if tag is None:
         why = "the host has applied no release the signer signed"
@@ -366,18 +367,30 @@ def image_wanted(root, report, releases):
     rebuild = pinned is not None and guest_units.named(root, have) != pinned
     if state is None:
         return None, ["image: what it is cannot be read now"]
+    # `building` is the word of the last run that saw the build VM. The next ones follow the build to its end and say so. While they find
+    # no VM of what main names in the pool, the word stays and this waits too: that VM comes with its plan, or it was there and is gone.
     if state == "building" or (about not in (None, have)):
         return {}, [f"image: {'a build runs' if state == 'building' else f'{have} is recorded and its build VM is awaited'}"]
+    planned = (TEMPLATE_WORKSPACE in [row.get("name") for row in report["plans"] if isinstance(row, dict)]
+               or bool(committed_state(root)[TEMPLATE_WORKSPACE][0]["approve"]))
     if state == "template" and not rebuild:
-        return ({} if protected else {"protection": True}), []
+        if protected:
+            return {}, []
+        if planned:  # the plan that takes it off, or one that replaces the template: the protection would change what is approved
+            return {}, ["image: the template's protection comes back when no plan of it waits and no approval stands"]
+        # The report says what the last run of the CronJob found. Right after the plan for another Ubuntu image that is still the template
+        # that is gone, and its day tells the two apart. While no day is reported this is not asked.
+        if image.get("ubuntu") not in (None, day := site.job.image_day({"image_url": inputs["image"]["url"]})):
+            return {}, [f"image: main names the Ubuntu image of {day}, the last report is of a template with another one, and the new "
+                        "one is awaited"]
+        return {"protection": True}, []
     if state == "none" and not rebuild:
         return {}, []
     if state != "failed" and why:
         return {}, [f"image: another relay release is pinned and no new image can be built yet: {why}"]
     if protected:
         return {"protection": False}, []
-    busy = [row.get("name") for row in report["plans"] if isinstance(row, dict)]
-    if TEMPLATE_WORKSPACE in busy or committed_state(root)[TEMPLATE_WORKSPACE][0]["approve"]:
+    if planned:
         return {}, ["image: the plan that takes the protection off is not applied and cleared yet"]
     return ({}, [f"image: the build of {have} is over without an image: {why}"]) if why else ({"tag": tag}, [])
 
@@ -580,7 +593,7 @@ def main(argv=None, stdin=None, opener=None, root=ROOT, now=None, where=None):
         forge = None
         if not args.dry_run:
             forge = forge_api.Forge(args.api, args.repo, (stdin or sys.stdin).readline().rstrip("\r\n"), opener)
-        kept, read, wanted, notes, unknown, failed = {}, [], {}, [], None, None
+        kept, read, wanted, notes, waits, unknown, failed = {}, [], {}, [], [], None, None
         try:
             key, facts, releases = signer_report(where)
             kept = records(root, key, facts)
@@ -625,7 +638,7 @@ def main(argv=None, stdin=None, opener=None, root=ROOT, now=None, where=None):
                     print(f"relay_agent_plan_review: {line}")
 
             carry(wanted, reason, about)
-            carry(kept, "main holds it.", "|".join(read) or r"(?!)")
+            carry(kept, " ".join(["main holds it, or something else goes before it.", *waits]), "|".join(read) or r"(?!)")
             # Last: a forge without a usable key holds back no plan.
             carry(forge_key(root, forge.signing_key()), "main holds the forge's key, or the forge has none.", FORGE_KEY_BRANCH)
         if unknown is not None:
