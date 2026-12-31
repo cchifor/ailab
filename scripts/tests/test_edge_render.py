@@ -45,6 +45,8 @@ INTENDED = {
     # new (2026-12-25): the Workbricks cell c1's Apps, *.c1.sandbox.chifor.me, LAN admin tier only, straight to the
     # cell's sandbox-router (an interim shortcut until a cell Gateway); never in the tunnel.
     "sandbox-c1-apps": "new",
+    # new (2026-12-30): Tracerig's demo console, private LAN admin tier behind Authelia; never in the tunnel.
+    "tracerig": "new",
 }
 # Backends renumbered after the frozen routing: C1 (2026-12-30) moves dev-worker-1..4 to the Lab VLAN 3 at the same
 # host number, one batch at a time, so each dw terminal's backend is its frozen Home address until its worker moves,
