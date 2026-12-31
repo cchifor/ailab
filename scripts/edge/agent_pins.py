@@ -427,16 +427,21 @@ def fill_gateways(table, vnets) -> list[str]:
     return errors
 
 
-def load(*, complete=False, table_path=TABLE, registry_path=REGISTRY, inventory_path=INVENTORY,
-         vnets_path=VNETS) -> dict:
-    """The validated table, with the gateway addresses of vnets.yaml. Raises PinTableError listing every broken
-    rule."""
-    table = load_yaml(table_path)
+def load_both(*, complete=False, table_path=TABLE, registry_path=REGISTRY, inventory_path=INVENTORY,
+              vnets_path=VNETS) -> tuple[dict, dict]:
+    """The validated table, with the gateway addresses of vnets.yaml, and the edge registry that it was validated against. Raises
+    PinTableError listing every broken rule."""
+    table, registry = load_yaml(table_path), load_yaml(registry_path)
     errors = fill_gateways(table, load_yaml(vnets_path))
-    errors += validate(table, load_yaml(registry_path), pve_nodes(load_yaml(inventory_path)), complete=complete)
+    errors += validate(table, registry, pve_nodes(load_yaml(inventory_path)), complete=complete)
     if errors:
         raise PinTableError(errors)
-    return table
+    return table, registry
+
+
+def load(**where) -> dict:
+    """The table alone, which is what every reader needs (`load_both`)."""
+    return load_both(**where)[0]
 
 
 def edge_moves(table, registry) -> str | None:
@@ -485,7 +490,7 @@ def main(argv=None) -> int:
     sub.add_parser("show", help="print the table, one row per line")
     args = ap.parse_args(argv)
     try:
-        table = load(complete=getattr(args, "complete", False))
+        table, registry = load_both(complete=getattr(args, "complete", False))
     except PinTableError as exc:
         for line in exc.errors:
             print(f"REFUSED: {line}", file=sys.stderr)
@@ -500,7 +505,7 @@ def main(argv=None) -> int:
     print(f"agent pin table OK: {len(table['pins'])} rows; edge hosts {', '.join(agent_hosts(table))}; "
           + (f"VNet gateway address UNSET for {', '.join(unset)} (vnets.yaml holds them)" if unset
              else "every VNet gateway address set"))
-    moves = edge_moves(table, load_yaml(REGISTRY))
+    moves = edge_moves(table, registry)
     if moves:
         print(moves)
     return 0

@@ -229,15 +229,18 @@ class DeniedAddresses(unittest.TestCase):
 
     def test_check_says_that_the_edge_has_moved_and_the_table_has_not(self):
         """It is planned, so the check passes. The line is there as long as the two differ, and names both."""
-        load_yaml = agent_pins.load_yaml
+        def read(path, load_yaml=agent_pins.load_yaml):
+            return load_yaml(path) | ({"vip": vip} if path == agent_pins.REGISTRY else {})
+
         (other,) = set(agent_pins.places(COMMITTED["edge_vip"])) - {COMMITTED["edge_vip"]}
-        for vip, said in ((COMMITTED["edge_vip"], False), (other, True)):
-            with self.subTest(vip), contextlib.redirect_stdout(io.StringIO()) as out, mock.patch.object(
-                    agent_pins, "load_yaml", lambda path, vip=vip: load_yaml(path) | ({"vip": vip} if path == agent_pins.REGISTRY else {})):
+        for vip, lines in ((COMMITTED["edge_vip"], 0), (other, 1)):
+            with (self.subTest(vip), contextlib.redirect_stdout(io.StringIO()) as out,
+                  mock.patch.object(agent_pins, "load_yaml", side_effect=read) as asked):
                 self.assertEqual(agent_pins.main(["check", "--complete"]), 0)
+                self.assertEqual(asked.mock_calls.count(mock.call(agent_pins.REGISTRY)), 1, "it speaks of the registry that it checked")
                 first, *more = out.getvalue().splitlines()
                 self.assertTrue(first.startswith("agent pin table OK: "), first)
-                self.assertEqual(len(more), said, more)
+                self.assertEqual(len(more), lines, more)
                 for line in more:
                     self.assertIn(f"edge_vip is {COMMITTED['edge_vip']}, and the registry's vip is {vip}.", line)
                     self.assertIn("host release", line)
