@@ -27,7 +27,7 @@
       "sha256": "0bf73249670056ba4949b8b0edcfe8d8a4c8516d83baafa889584ad07e8b194e",
       "checksum_source": "the release's tofu_1.12.15_SHA256SUMS (2026-12-28); equal to GitHub's asset digest",
       "bins": [{"name": "tofu", "path": "tofu"}],
-      "purpose": "The same minor as the CI pin (tofu_version 1.12.2 in .gitea/workflows/relay-agent-*.yaml), newest patch, so state stays readable by both.",
+      "purpose": "The same minor as the CI pin (tofu_version in .gitea/workflows/relay-agent-*.yaml), so state stays readable by both.",
       "probe": {"command": ["tofu", "version"], "expect": "OpenTofu v{version}"}
     },
     "sops": {
