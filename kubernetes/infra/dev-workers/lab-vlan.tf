@@ -17,12 +17,12 @@
 ###############################################################################
 
 variable "lab_vlan_guests" {
-  description = "C1: the dev_worker_nodes names on the Lab VLAN 3 (192.168.3.<host number>/24). Every other VM stays on Home, untagged; dev-operator never moves. Add one name per move (docs/runbooks/dev-workers.md, \"VLAN move (C1)\")."
+  description = "C1: the dev_worker_nodes names on the Lab VLAN 3 (192.168.3.<host number>/24). Every other VM stays on Home, untagged; dev-operator is never a Lab guest (its Infra placement: infra_vlan_guests, infra-vlan.tf). Add one name per move (docs/runbooks/dev-workers.md, \"VLAN move (C1)\")."
   type        = list(string)
   default     = ["dev-worker-5", "dev-worker-1", "dev-worker-3", "dev-worker-2", "dev-worker-4", "dev-worker-6"]
   validation {
     condition     = length(distinct(var.lab_vlan_guests)) == length(var.lab_vlan_guests) && alltrue([for n in var.lab_vlan_guests : can(regex("^dev-worker-[0-9]+$", n))])
-    error_message = "lab_vlan_guests: each entry is a dev worker name (dev-worker-N), at most once; dev-operator stays on Home."
+    error_message = "lab_vlan_guests: each entry is a dev worker name (dev-worker-N), at most once; dev-operator is placed by infra_vlan_guests (infra-vlan.tf)."
   }
 }
 
@@ -31,7 +31,7 @@ locals {
   lab_vlan = { vlan_id = 3, subnet = "192.168.3.0/24", gateway = "192.168.3.1", network_prefix = 24 }
 
   # dev_worker_nodes with the effective network of each VM: a listed one gets the Lab tag, gateway, prefix and
-  # its host number on the Lab subnet; any other keeps its entry's ip and no tag (bpg reads an unset vlan_id as
+  # its host number on the Lab subnet; an operator in infra_vlan_guests (infra-vlan.tf) the same on Infra; any other keeps its entry's ip and no tag (bpg reads an unset vlan_id as
   # 0, the untagged NIC state holds), and the module-wide gateway and prefix (main.tf's coalesce).
   dev_worker_nodes = {
     for k, v in var.dev_worker_nodes : k => merge(v, contains(var.lab_vlan_guests, k) ? {
@@ -39,6 +39,11 @@ locals {
       vlan_id        = local.lab_vlan.vlan_id
       gateway        = local.lab_vlan.gateway
       network_prefix = local.lab_vlan.network_prefix
+      } : contains(var.infra_vlan_guests, k) ? {
+      ip             = cidrhost(local.infra_vlan.subnet, tonumber(split(".", v.ip)[3]))
+      vlan_id        = local.infra_vlan.vlan_id
+      gateway        = local.infra_vlan.gateway
+      network_prefix = local.infra_vlan.network_prefix
       } : {
       ip             = v.ip
       vlan_id        = null

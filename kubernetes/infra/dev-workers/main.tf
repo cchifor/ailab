@@ -88,7 +88,7 @@ resource "proxmox_virtual_environment_vm" "dev_worker" {
     discard      = "on"
   }
 
-  # vlan_id null (a VM not in lab_vlan_guests, lab-vlan.tf) = bpg's default 0 = untagged, as in state today: no
+  # vlan_id null (a VM in neither lab_vlan_guests nor infra_vlan_guests) = bpg's default 0 = untagged, as in state today: no
   # change. A tag change is NOT hidden by ignore_changes: it plans as an in-place update of this block.
   network_device {
     bridge  = var.bridge
@@ -152,6 +152,15 @@ resource "proxmox_virtual_environment_vm" "dev_worker" {
     precondition {
       condition     = !contains(var.lab_vlan_guests, each.key) || can(regex("^192\\.168\\.0\\.[0-9]+$", var.dev_worker_nodes[each.key].ip))
       error_message = "dev_worker_nodes[\"${each.key}\"].ip must stay its Home address (192.168.0.N): lab_vlan_guests derives the Lab address from it."
+    }
+    # C2 (infra-vlan.tf): the same for infra_vlan_guests, the operator VMs on Infra.
+    precondition {
+      condition     = length(setsubtract(var.infra_vlan_guests, keys(var.dev_worker_nodes))) == 0
+      error_message = "infra_vlan_guests names ${jsonencode(setsubtract(var.infra_vlan_guests, keys(var.dev_worker_nodes)))}, not in dev_worker_nodes."
+    }
+    precondition {
+      condition     = !contains(var.infra_vlan_guests, each.key) || can(regex("^192\\.168\\.0\\.[0-9]+$", var.dev_worker_nodes[each.key].ip))
+      error_message = "dev_worker_nodes[\"${each.key}\"].ip must stay its Home address (192.168.0.N): infra_vlan_guests derives the Infra address from it."
     }
   }
 }

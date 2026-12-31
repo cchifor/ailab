@@ -68,9 +68,9 @@ rollbacks live there). No dev-worker runs on ai-node3 any more.
 ## The operator VM (`dev-operator`)
 
 The VM the operator session runs on instead of the owner's workstation (2026-12-27, owner decision):
-`dev-operator` (created as `operator-1`, renamed 2026-12-28), vmid 4210 on ai-node2, `192.168.0.13` (user `c4`). The same tofu module and base image
-as the dev workers (`role = "operator"` in `dev_worker_nodes`, tag `operator`), but **not a dev-worker
-slot**:
+`dev-operator` (created as `operator-1`, renamed 2026-12-28), vmid 4210 on ai-node2, `192.168.2.13` on the
+Infra VLAN 2 since C2 (user `c4`). The same tofu module and base image as the dev workers
+(`role = "operator"` in `dev_worker_nodes`, tag `operator`), but **not a dev-worker slot**:
 
 - `scripts/check-slot-enumerations.py` counts only `dev-worker-N` keys, so it is outside the slot
   lists (OpenBao dev-worker roles, platform access, helmtest, per-slot Gitea logins).
@@ -78,6 +78,19 @@ slot**:
   not `dev-worker-N`, and none of the fleet features belong on this VM: no shared LAN web-terminal
   password, no public `dwN.chifor.me` tunnel, no platform observer, no helmtest namespace, no
   dev-worker OpenBao policy. SSH only, with keys.
+- On `Infra` by a hand retag (`infra_vlan_guests`, `kubernetes/infra/dev-workers/infra-vlan.tf`). The
+  undo is by hand too, in the move's order:
+  1. On the guest, still running: the netplan back to Home, not applied:
+     `sudo sed -i -e 's#"192\.168\.2\.13/24"#"192.168.0.13/24"#' -e 's#via: "192\.168\.2\.1"#via: "192.168.0.1"#' /etc/netplan/50-cloud-init.yaml && sudo netplan generate`.
+     Then `sudo grep -rn '192\.168\.' /etc/netplan/` shows only `"192.168.0.13/24"` and `via: "192.168.0.1"`.
+  2. On ai-node2: `qm set 4210 --ipconfig0 ip=192.168.0.13/24,gw=192.168.0.1 --name dev-operator`, then
+     `qm cloudinit update 4210`.
+  3. A graceful stop: `qm shutdown 4210 --timeout 180`, until `qm status 4210` says `stopped`.
+  4. While it is stopped: `qm set 4210 --net0 virtio=BC:24:11:A9:3E:2E,bridge=vmbr0,firewall=0` (no tag),
+     then `qm start 4210`.
+
+  The same change takes `dev-operator` out of `infra_vlan_guests`: otherwise a full apply of the module
+  retags the NIC to VLAN 2.
 - Its guest configuration is `ansible/dev-operator.yml` (role `dev_operator`, `just dev-operator`), never
   `just dev-workers`. The role imports `dev_worker`'s task files one by one for the same tool set as a dev
   worker (packages, Docker, tmux, Node, Claude Code, Codex, the toolchains, kubectl/helm/k9s, gh), and
