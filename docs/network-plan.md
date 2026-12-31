@@ -68,9 +68,10 @@ start is asserted by `kubernetes/edge/gateway.yaml` (`just edge-gateway-plan`).
 > numbers on `Home` before), its CI runner VMs are on `Lab`, and its Windows VM holds `.38` here. An ailab-only scan
 > can report such an address as free. It is NOT. Check both repos before allocating.
 
-> **Released 2026-12-31.** Every Home address whose machine moved to `Lab` (C1) or `Infra` (C2, C3) is released as of
-> 13:00Z that day, when the last transition rule was gone: the UniFi controller held no fixed IP, no live client and no DNS
-> record on any of them. Their rows below say **free** and keep the last holder. Before one is allocated again, search
+> **Released 2026-12-31.** Every Home address whose machine moved to `Lab` (C1) or `Infra` (C2, C3) is released, except
+> `.40` (see its row): by 13:00Z that day at the latest, when the last transition rule was gone; a row gives an earlier time
+> where there is one. The UniFi controller held no fixed IP, no live client and no DNS record on any of them. Their rows
+> below say **free** and keep the last holder. Before one is allocated again, search
 > both repositories for the address (a variable, a pin or a rule of its last holder may still name it), and repeat the check on the
 > controller's client list and by ping and ARP.
 
@@ -99,7 +100,7 @@ start is asserted by `kubernetes/edge/gateway.yaml` (`just edge-gateway-plan`).
 | `.37` | **free** — was 🔒 **cloudlab** CI runner VM `cloud-ci-14` (6114, cloud1), on `Lab` since 2026-12-30 (C1, cloudlab #80), and Talos env-node `talos-env-node-1` (4401) until the test-env pool was retired (ADR 0037); released 2026-12-31 | — | — |
 | `.38` | 🔒 **cloudlab** Windows 11 Pro VM `constantin-win-01` (renamed from `cloud-win-1` 2026-09-30; cloud3; RDP + key-only SSH; admin credential `af/estate/cloudlab-win11`; allocated 2026-09-30). The guest sets the address itself — no cloud-init — from `guest.json` | 6201 | `../cloudlab/kubernetes/infra/windows-vm/guest.json` |
 | `.39` | **free** — was 🔒 **cloudlab** CI runner VM `cloud-ci-15` (6115, cloud1), on `Lab` since 2026-12-30 (C1, cloudlab #80); released 2026-12-31 | — | — |
-| `.40` | **free** — was the Talos control-plane VIP (k8s API `:6443`), on `Infra` as `192.168.2.40` since 2026-12-30 (C2); released 2026-12-31. The service-account issuer and the API audiences keep the former string `https://192.168.0.40:6443` (`kubernetes/infra/variables.tf`, `cluster_vip`): a name there, not a use of the address | — | — |
+| `.40` | reserved: the former address of the Talos control-plane VIP (k8s API `:6443`), which is `192.168.2.40` on `Infra` since 2026-12-30 (C2). Nothing answers here, but the service-account issuer and the API audiences keep the string `https://192.168.0.40:6443`, so no other machine takes the address while they name it. This row goes free only with the change that gives the cluster another issuer | — | `kubernetes/infra/machine-config/controlplane.yaml.tftpl` (`service-account-issuer`, `api-audiences`) |
 | `.41 / .42 / .43` | **free** — were the Talos control-plane VMs `talos-cp1/2/3` (4001–4003), on `Infra` as `192.168.2.41` / `.42` / `.43` since 2026-12-30 (C2); released 2026-12-31 | — | — |
 | `.44` | **free** — was 🔒 **cloudlab** CI runner VM `cloud-ci-10` (6110, cloud2), on `Lab` since 2026-12-30 (C1, cloudlab #79), and AI LLM LXC `ai-llm-1` (5001) until 2026-10-02; released 2026-12-31 | — | — |
 | `.45 / .46` | **free** — were the dev-worker VMs `dev-worker-5` / `dev-worker-6` (4207 / 4208; created 2026-12-27 as `dev-worker-7` / `dev-worker-8`, renamed 2026-12-28), on `Lab` at the same host number since 2026-12-30 (C1, #2968, #2993), and before that the AI LLM LXCs `ai-llm-2/3` (5002–5003, ADR 0044; the owner ended their rollback window on 2026-12-27); released 2026-12-31 | — | — |
@@ -135,8 +136,9 @@ into `admin_sources.exclude` in the same change, for the same reason.
 ### Lab (VLAN 3) `192.168.3.0/24` — static allocations (IPAM registry)
 
 **This table is the IPAM registry for `Lab`.** Written 2026-12-29 for C1, from the Home table above and the C1
-decisions; every guest named in it is on `Lab` since 2026-12-30. Allocate from the `free` rows ONLY, and update this
-table in the SAME change that allocates the address.
+decisions. All guests of C1 are on `Lab`, the last of them since 2026-12-30; a `reserved` row names a machine that is on
+`Home` or `Infra` and keeps its host number unused here. Allocate from the `free` rows ONLY, and update this table in the
+SAME change that allocates the address.
 
 Rules:
 
@@ -236,7 +238,8 @@ Rules:
 | `.52` | reserved: `relay-worker-1` stays on `Home` | — | — |
 | `.53` | not allocated (free on `Home` and `Lab` too) | — | — |
 | `.54`–`.56` | reserved: the host numbers of guests on `Lab` | — | — |
-| `.57`–`.254` | not allocated. The controller still stores a DHCP range, `.101`–`.254`, for this network; DHCP is off, so the range is unused | — | UniFi controller (`cchifor/home`) |
+| `.57`–`.100` | not allocated | — | — |
+| `.101`–`.254` | not allocated, and no static goes here while the controller stores this range as the network's DHCP range. DHCP is off, so the range is unused; a static in it would collide as soon as somebody turned DHCP on | — | UniFi controller (`cchifor/home`) |
 
 Before the first use of an address marked "not allocated", check it on the UniFi controller's client list and by ping and
 ARP: this table records what the two repositories allocated.
@@ -484,7 +487,9 @@ and a `thunderbolt-net` netdev already exists — so Linux↔QNAP T2E is viable;
 - Keep NFS/iSCSI bound to the storage interfaces on the QNAP where possible.
 - Management (SSH/API) of the Proxmox hosts is on `Infra` `192.168.2.x`: ai-node1–3 since 2026-12-30 (C2), cloud1–3 since
   2026-12-31 (C3).
-- Wake-on-LAN for `cloud1/2/3`: cloud-power's sender (`cloud-power-wol`, hostNetwork on a Talos node on `Infra`)
-  broadcasts to `255.255.255.255` and `192.168.2.255` (ailab #3035); from `Infra`, `192.168.0.255` / `192.168.1.255` are
-  not on-link. From `Home`, cloudlab `scripts/wol.py` (`192.168.0.255`, `192.168.1.255`, `255.255.255.255`). The `Infra`
-  path is untested until the first wake after #3035.
+  The QNAP (`192.168.1.225`) and the UniFi Cloud Key (`192.168.1.152`) are still managed on `Home`.
+- Wake-on-LAN for `cloud1/2/3`: cloud-power's sender (`cloud-power-wol`) is hostNetwork on a Talos node, so it sends from
+  `Infra`. Before ailab #3035 it broadcasts to `255.255.255.255` and to Home's `192.168.0.255` / `192.168.1.255`, which are
+  not on-link from `Infra`; #3035 adds `192.168.2.255`. The fallback is cloudlab `scripts/wol.py` from `Home`
+  (`192.168.0.255`, `192.168.1.255`, `255.255.255.255`). The hosts have run without a break since before they moved, so
+  neither path has been tried since; the one from `Infra` is untested until the first wake after #3035.
