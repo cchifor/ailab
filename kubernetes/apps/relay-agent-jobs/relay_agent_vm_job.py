@@ -2320,8 +2320,8 @@ GATE_CLAUSES = {
 REBOOT_WATCH_SECONDS = 180  # how long the VM that rebooted itself must stay stopped
 SHORT_WATCH_SECONDS = 20  # how much of it the CLI watches itself; the driver watches from then on, beside the disk step
 OUT_OF_TIME, CAME_BACK = "out_of_time", "vm_came_back"
-TEMPLATE_RIGHTS = ("VM.Audit", "VM.Clone")  # what identity.yaml gives the token on the template
-TEMPLATE_NOT_GRANTED, OTHER_VM_SEEN = "template_not_granted", "other_vm_seen"
+TEMPLATE_RIGHTS = ("VM.Audit", "VM.Clone")  # what identity.yaml gives the token on the template; a test holds the two together
+R0_NOT_PASSED, TEMPLATE_NOT_GRANTED, OTHER_VM_SEEN = "r0_not_passed", "template_not_granted", "other_vm_seen"
 PROOF_SECONDS = 300  # some forty requests, one after the other
 PROBE_EXITS = (0, 1, 2, 3, "failed")  # the probe's own exit codes, and the guest's word when it did not run it
 
@@ -2618,7 +2618,7 @@ class Gate:
         except (KeyError, TypeError, ValueError, IndexError, AttributeError):
             passed = False
         if not passed:
-            return "r0_not_passed"
+            return R0_NOT_PASSED
         reading = self.outer.reading()
         if reading is None:
             return "outer_not_read"
@@ -2628,7 +2628,10 @@ class Gate:
         """What `read` or `create` would fail for and what other work ends: (a word, what belongs to it), or (None, {}). The token has not
         its rights on the template yet: a run of `identity` sets them. Or it sees a VM that is neither the gate's nor an agent's nor the
         template, the applier's test VM above all: the pool's plan removes it. An agent's VM stays, so nobody waits for it: `read` ends
-        the run. A question that Proxmox refuses, or answers in another form, is none to wait for either."""
+        the run.
+
+        Each of the two questions counts for itself: one that Proxmox refuses, or answers in another form, is nothing to wait for, and
+        leaves the other one as it is. Beside the test VM `read` fails, whatever became of the question for the rights."""
         def ask(path, params):
             try:
                 return self.pve.request("GET", path, params)
@@ -2653,11 +2656,13 @@ class Gate:
 
     def wait_to_begin(self):
         """The pull request of a run may be merged before the last of what it needs is there: R0's verdict in Prometheus, the end of
-        the drill on the host, the token's rights on the template, the removal of the test VM. Nothing is started meanwhile. When the
-        last look finds no verdict of R0, a right that is missing or the test VM, no run can pass, so it ends here and its record says
-        which. That look asks Proxmox only when R0 is over. With the drill still on, or the host not read, the run goes on: `read` fails
-        without the rights or beside the test VM, and else `verbs` judges the host. When Proxmox did not answer, it goes on too: `read`
-        judges, and while Proxmox is still away `host` ends the run before that step, with the failure's code in the record."""
+        the drill on the host, the token's rights on the template, the removal of the test VM. Nothing is started meanwhile.
+
+        ONLY R0'S VERDICT CAN END THE RUN HERE: no later step asks for it. After every other vain wait the run goes on, and the steps
+        judge: `read` fails without VM.Audit on the template or beside the test VM, `verbs` looks at the host and its drill, and without
+        VM.Clone Proxmox refuses the clone of `create`. So an answer of Proxmox that is taken for something else than it is costs the
+        wait and not the run. What it waited for is in the log. While Proxmox is still away `host` ends the run before `read`, with the
+        failure's code in the record. A look asks Proxmox only when R0 and the drill are over."""
         seconds, = numbers(self.section, "gate", "r0_wait_seconds")
         clock, said = Clock(seconds, self.poll), None
         while True:
@@ -2672,8 +2677,8 @@ class Gate:
             try:
                 clock.wait(reason)
             except Failure:
-                if reason in ("r0_not_passed", TEMPLATE_NOT_GRANTED, OTHER_VM_SEEN):
-                    raise Failure(reason, **detail) from None
+                if reason == R0_NOT_PASSED:
+                    raise Failure(reason) from None
                 return
 
     def kept(self):

@@ -124,9 +124,10 @@ esac
 # The form data are pairs name=value, joined by "&". A value stands here as Proxmox shall read it, never encoded: `status`
 # encodes it. A path and the query in it are sent as they stand. `add` ends the script, also with --list, on a row that would
 # arrive differently from how it is written: a pair without "=", a "|" or a line break anywhere, a "#", a brace, a bracket, white
-# space or a character outside ASCII in a path, and in a query everything but the characters that QUERY names. What it cannot
-# see is an "&" inside a value when the rest of that value reads as another pair.
-FORM='^[^=&;%+]+=[^&]*(&[^=&;%+]+=[^&]*)*$'
+# space or a character outside ASCII in a path, in a query everything but the characters that QUERY names, and in the name of a
+# form's pair everything but those of a name there: `status` encodes the value and not the name. What it cannot see is an "&"
+# inside a value when the rest of that value reads as another pair.
+FORM='^[A-Za-z0-9_-]+=[^&]*(&[A-Za-z0-9_-]+=[^&]*)*$'
 QUERY='^[A-Za-z0-9_-]+=[A-Za-z0-9._~/:,-]*(&[A-Za-z0-9_-]+=[A-Za-z0-9._~/:,-]*)*$'
 PROBES=()
 add() {
@@ -135,7 +136,7 @@ add() {
     *'|'* | *$'\n'*) wrong='holds a "|" or a line break' ;;
   esac
   if [ -n "${4:-}" ] && ! [[ "$4" =~ $FORM ]]; then
-    wrong='has a form that is not name=value, joined by "&"'
+    wrong='has a form that is not name=value, joined by "&", with names of letters, digits, "_" and "-"'
   fi
   case "$3" in
     *[!!-~]* | *'#'* | *'{'* | *'}'* | *'['* | *']'*)

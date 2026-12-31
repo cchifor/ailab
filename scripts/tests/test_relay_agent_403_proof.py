@@ -229,8 +229,9 @@ class Proof(unittest.TestCase):
     def test_a_row_that_would_not_arrive_as_it_is_written_ends_the_script(self):
         first = '\nadd "VM outside the pool: read config"'
         for row, said in (
-                ('"sample" POST "/version" "one=1&two"', "a form that is not"), ('"sample" POST "/version" "one"', "a form that is not"),
-                ('"sample" POST "/version" "=1"', "a form that is not"), ('"sample" POST "/version" "a%62=1"', "a form that is not"),
+                *((f'"sample" POST "/version" "{form}"', "a form that is not") for form in (
+                    "one=1&two", "one", "=1", "a%62=1", "a b=1", " one=1", "one?=1", "one#=1", "one[]=1", "o{n}e=1", "one.=1", "one:x=1",
+                    "\u00f6ne=1", "one=1&t wo=2", "one=1&two#=2", "one=1&\u00f6ne=2")),
                 ('"sample" POST "/version" "one=1|2"', 'a "|"'), ('"one|two" POST "/version" "one=1"', 'a "|"'),
                 ('"sample" GET "/ver|sion"', 'a "|"'), ('"sample" POST "/version" $\'one=1\\ntwo=2\'', "a line break"),
                 *((f'"sample" GET "/version?{query}"', "a query that is not") for query in (
@@ -255,6 +256,7 @@ class Proof(unittest.TestCase):
         self.assertFalse((self.work / "calls").exists(), "something was sent")
         for row, shown in (('POST "/version" "one=a=b;c&two="', "/version  [one=a=b;c&two=]"),
                            ('POST "/version" "one=#{a} [1]"', "/version  [one=#{a} [1]]"),
+                           ('POST "/version" "a_b-1=\u00f6?&Two=%+"', "/version  [a_b-1=\u00f6?&Two=%+]"),
                            ('GET "/version?a_b-1=aZ09._~/:,-&two="', "/version?a_b-1=aZ09._~/:,-&two=")):
             self.changed_script(first, '\nadd "sample" ' + row + first)
             self.assertIn(shown + "\n", self.start("--list").stdout, "a form may hold what is encoded, and a query what is not")
