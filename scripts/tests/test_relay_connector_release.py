@@ -17,7 +17,11 @@ PIN = yaml.safe_load(DEFAULTS)["relay_connector_release"]
 RUNBOOK = (REPO / "docs/runbooks/relay-connectors.md").read_text(encoding="utf-8")
 # From the heading to the next release: the workers' release, and then the one to go back to.
 CURRENT, PREVIOUS = re.split(r"(?m)^\*\*Relay v", RUNBOOK.split("## Release and inventory", 1)[1])[1:3]
-FIELDS = {"Source": r"[0-9a-f]{40}", "Linux amd64 SHA-256": r"[0-9a-f]{64}", "Linux arm64 SHA-256": r"[0-9a-f]{64}"}
+# The release to go back to, value by value, as the defaults pinned it until this release. The next pin moves this one there.
+ROLLBACK = {"version": "0.10.11",
+            "Source": "12ea8d52cda75fe67519ffd700c5e43ea9116ef0",
+            "Linux amd64 SHA-256": "a2a0b34104440a421781b43affbadee91db0a514c500fac429282b1269870a48",
+            "Linux arm64 SHA-256": "13e9e4da9b4e5f6ea713d8933ad97d134b7c9b41c9ec078b8a7bc401bfa70d55"}
 
 
 def table(text):
@@ -49,16 +53,14 @@ class Release(unittest.TestCase):
                                            "Linux arm64 SHA-256": PIN["sha256"]["arm64"]})
         self.assertIn(f"relay-connector/v{PIN['version']}/relay-connector-linux-amd64", found[0])
 
-    def test_the_release_to_go_back_to_is_whole(self):
-        """A rollback repins these values, so they have to be there: the defaults no longer hold them."""
-        self.assertIn("rollback target", PREVIOUS.split("\n\n", 1)[0])
-        self.assertNotEqual(PREVIOUS.split("*", 1)[0], CURRENT.split("*", 1)[0])
-        pins = table(PREVIOUS)
-        self.assertEqual(set(pins), set(FIELDS))
-        for field, shape in FIELDS.items():
-            with self.subTest(field=field):
-                self.assertRegex(pins[field], rf"^{shape}$")
-                self.assertNotEqual(pins[field], table(CURRENT)[field])
+    def test_the_release_to_go_back_to_has_its_own_values(self):
+        """A rollback repins the runbook's values, and the defaults no longer hold them. A wrong one would show only at the
+        moment when somebody needs the way back."""
+        head = PREVIOUS.split("\n\n", 1)[0]
+        self.assertIn("rollback target", head)
+        self.assertIn(f"`{ROLLBACK['Source']}`", head)
+        self.assertEqual({"version": PREVIOUS.split("*", 1)[0], **table(PREVIOUS)}, ROLLBACK)
+        self.assertNotEqual(CURRENT.split("*", 1)[0], ROLLBACK["version"])
 
 
 if __name__ == "__main__":

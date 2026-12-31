@@ -292,7 +292,7 @@ if failures.get('lock-claude-dir', 0) > 0:  # The hook write that follows this c
             if f.is_file(): self.assertNotIn(TOKEN.encode(), f.read_bytes())
         unit = self.unit_path.read_text()
         self.assertNotIn(TOKEN, unit)
-        self.assertIn(' --state '+str(self.identity)+' serve', unit)
+        self.assertIn(' --state "'+str(self.identity)+'" serve', unit)
         self.assertIn('KillMode=control-group', unit)
         self.assertNotIn('control-plane', unit)
         runtime = self.root/'systemd-runtime'
@@ -875,14 +875,14 @@ if failures.get('lock-claude-dir', 0) > 0:  # The hook write that follows this c
         self.state_update(active='active', enabled=True)  # A worker's connector is running.
         runtime = self.root/'systemd-runtime-24'
         runtime.mkdir(mode=0o700)
-        for version, mode in [('0.10.11', 'control-group'), ('0.31.2', 'control-group'), ('0.31.3', 'mixed'),
-                              ('0.100.0', 'mixed'), ('0.10.11', 'control-group')]:
+        for version, own in [('0.10.11', '0.10.11'), ('0.31.2', '0.10.11'), ('0.31.3', '0.31.3'),
+                             ('0.100.0', '0.31.3'), ('0.10.11', '0.10.11')]:
             with self.subTest(version=version):
                 artifact, pin = self.release(version)
                 managed = {**pin, 'relay_connector_manage_service': True}
                 self.role(managed)
-                self.assertEqual(self.unit_path.read_text(), SERVICE_INSTALL_UNIT.format(
-                    binary=self.connector_path(artifact), state=self.identity, mode=mode))
+                self.assertEqual(self.unit_path.read_text(), service_install_unit(
+                    own, self.connector_path(artifact), self.identity))
                 # systemd has the new unit before the restart, so the connector that ran until now stops the way
                 # the new unit says (docs/runbooks/relay-connectors.md: a worker's panes are closed first).
                 self.assertEqual([c for c in self.commands if c[0] in ('daemon-reload', 'restart', 'start')],
@@ -894,32 +894,57 @@ if failures.get('lock-claude-dir', 0) > 0:  # The hook write that follows this c
                 self.assertEqual((verified.returncode, verified.stderr), (0, ''))
                 self.assertEqual(self.identity.read_bytes(), self.original_identity)
 
+    def test_25_a_host_that_service_install_set_up_keeps_its_unit_and_restarts_once(self):
+        # A new host asks for access with `service install`, and its pin comes later. The role then finds the binary and
+        # the unit as it would write them. It has no receipt of its own yet, so it cannot know what the running
+        # connector was started with: it restarts it once, and never again.
+        self.seed_claude()
+        self.state_update(active='active', enabled=True)
+        artifact, pin = self.release('0.31.3')
+        managed = {**pin, 'relay_connector_manage_service': True}
+        installed = Path(self.connector_path(artifact))
+        installed.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        installed.write_bytes(Path(artifact).read_bytes())
+        installed.chmod(0o755)
+        self.unit_path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        self.unit_path.write_text(service_install_unit('0.31.3', installed, self.identity))
+        self.unit_path.chmod(0o644)
+        self.receipt.unlink(missing_ok=True)
+        before = self.unit_path.stat()
+        self.assertRegex(self.role(managed, check=True), r'changed=0\s')
+        self.role(managed)
+        after = self.unit_path.stat()
+        self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+        self.assertEqual([c for c in self.commands if c[0] in ('restart', 'start')], [['restart', self.unit]])
+        self.assertEqual(json.loads(self.receipt.read_text())['version'], '0.31.3')
+        self.assertRegex(self.role(managed), r'changed=0\s')
+        self.assertFalse(any(c[0] in ('restart', 'start') for c in self.commands))
+        self.assertEqual(self.identity.read_bytes(), self.original_identity)
 
-# What `relay-connector service install` writes from 0.9.0 on for a host without a proxy or a CA of its own
-# (Relay, connector/src/service.rs, unit()). It quotes the two paths; the role takes only paths that need no quotes.
-SERVICE_INSTALL_UNIT = '''[Unit]
-Description=Relay persistent tmux connector
-After=network-online.target
-Wants=network-online.target
 
-[Service]
-Type=notify
-NotifyAccess=main
-ExecStart={binary} --state {state} serve
-Restart=always
-RestartSec=10
-WatchdogSec=60
-UMask=0077
-NoNewPrivileges=true
-KillMode={mode}
-TimeoutStopSec=15
-MemoryMax=1G
-TasksMax=1024
-LimitNOFILE=8192
+# The unit that `relay-connector service install` writes: the format string of unit() in Relay's connector/src/service.rs,
+# copied from the release's source. The one of v0.10.11 is that of v0.9.0 too, and up to v0.31.2 the text is the same on a
+# host without a proxy or a CA of its own.
+SERVICE_INSTALL = {
+    '0.10.11': (
+        '[Unit]\nDescription=Relay persistent tmux connector\nAfter=network-online.target\nWants=network-online.target\n\n'
+        '[Service]\nType=notify\nNotifyAccess=main\nExecStart={} --state {} serve\nRestart=always\nRestartSec=10\n'
+        'WatchdogSec=60\nUMask=0077\nNoNewPrivileges=true\nKillMode=control-group\nTimeoutStopSec=15\n'
+        'MemoryMax={MEMORY_MAX}\nTasksMax={TASKS_MAX}\nLimitNOFILE={LIMIT_NOFILE}\n\n[Install]\nWantedBy=default.target\n'),
+    '0.31.3': (
+        '[Unit]\nDescription=Relay persistent tmux connector\nAfter=network-online.target\nWants=network-online.target\n\n'
+        '[Service]\nType=notify\nNotifyAccess=main\n{variables}ExecStart={exec}\nRestart=always\nRestartSec=10\n'
+        'WatchdogSec=60\nUMask=0077\nNoNewPrivileges=true\nKillMode=mixed\nTimeoutStopSec=15\n'
+        'MemoryMax={MEMORY_MAX}\nTasksMax={TASKS_MAX}\nLimitNOFILE={LIMIT_NOFILE}\n\n[Install]\nWantedBy=default.target\n'),
+}
 
-[Install]
-WantedBy=default.target
-'''
+
+def service_install_unit(release, binary, state):
+    """That string filled in as the release does it: each path through quote(), which adds the quotes and would escape what
+    the role refuses in a path, and no variables without a proxy."""
+    paths = f'"{binary}"', f'"{state}"'
+    return SERVICE_INSTALL[release].format(*paths, variables='', exec='{} --state {} serve'.format(*paths),
+                                           MEMORY_MAX='1G', TASKS_MAX=1024, LIMIT_NOFILE=8192)
 
 
 def set_acl(test, path, name='system.posix_acl_access'):

@@ -4,7 +4,8 @@
    network-online ordering matches service.rs; a user manager has no such target, so it orders nothing,
    and the connector's own reconnect backoff with Restart=always covers a network that is not up yet.
    0.31.3 and later end their tmux clients themselves, in turn, when they stop: `mixed` sends the stop
-   signal to the connector only and leaves it the time (Relay #1109). An older pin keeps its own unit. #}
+   signal to the connector only and leaves it the time (Relay #1109). An older pin keeps its own unit.
+   Every release puts both paths in quotes; what it would escape in them, validate.yml refuses. #}
 {% set relay_connector_notify = relay_connector_release.version is version('0.9.0', '>=') %}
 {% set relay_connector_ends_clients = relay_connector_release.version is version('0.31.3', '>=') %}
 [Unit]
@@ -21,7 +22,7 @@ NotifyAccess=main
 {% else %}
 Type=simple
 {% endif %}
-ExecStart={{ relay_connector_artifact_dir }}/{{ relay_connector_sha }}/relay-connector --state {{ relay_connector_state_file }} serve
+ExecStart="{{ relay_connector_artifact_dir }}/{{ relay_connector_sha }}/relay-connector" --state "{{ relay_connector_state_file }}" serve
 {% if relay_connector_notify %}
 Restart=always
 RestartSec=10
