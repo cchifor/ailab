@@ -96,9 +96,9 @@ data:
         "etcd_members_expected": 3
       },
       "relay": {
-        "probe_commit": "7ac12a18709fd359801b62cd7c80c24575e5bb97",
+        "probe_commit": "45ff4081d1155bf2960bd1c3cb9d2a5a13a3eda9",
         "probe_path": "/opt/relay/guest/fleet-parity-probe.mjs",
-        "probe_sha256": "ab40f76b43ac315117f167b6825d1d9c8213293296e0993649bd6eb935f906b4"
+        "probe_sha256": "12253d07baf9938b39549b26f4c7e4b4d9d3f54c2f622aea8d823cf84c3a4fcc"
       },
       "build": {
         "token_file": "/run/relay-agent-token/pve-vm",
