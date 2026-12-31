@@ -38,12 +38,11 @@
     validate: apparmor_parser --skip-kernel-load -Q %s
   register: relay_agent_vm_bwrap_apparmor
 
+# Every time, not only when the file changed: a run that was stopped between the two leaves the file and no profile.
 - name: Load the bwrap AppArmor profile on the build machine
   ansible.builtin.command: apparmor_parser -r /etc/apparmor.d/bwrap-userns
-  changed_when: true
-  when:
-    - relay_agent_vm_kernel_checks | bool
-    - relay_agent_vm_bwrap_apparmor is changed
+  changed_when: relay_agent_vm_bwrap_apparmor is changed
+  when: relay_agent_vm_kernel_checks | bool
 
 # The two checks of the dev_worker role, as the relay user: bubblewrap builds its sandbox, and what it runs
 # cannot use the capabilities it is handed. runuser, not become: it needs neither sudo nor a temporary file
@@ -108,10 +107,8 @@
 
 - name: Load the Chromium AppArmor profile on the build machine
   ansible.builtin.command: apparmor_parser -r /etc/apparmor.d/relay-agent-chromium
-  changed_when: true
-  when:
-    - relay_agent_vm_kernel_checks | bool
-    - relay_agent_vm_chromium_apparmor is changed
+  changed_when: relay_agent_vm_chromium_apparmor is changed
+  when: relay_agent_vm_kernel_checks | bool
 
 # Without a browser: unshare does the part of it that the restriction stops, a user namespace with capabilities in it.
 # A copy of it at the place of a browser may, and the same program at its own place may not. As the relay user and without

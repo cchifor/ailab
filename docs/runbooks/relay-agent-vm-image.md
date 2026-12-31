@@ -465,14 +465,14 @@ starts a container with more rights than the other checks have. The role's offli
 
 That run also answered what had to be confirmed before a first one: the runner reached those hosts and `registry.chifor.me`, its
 Docker started a container with `CAP_SYS_ADMIN` and without an AppArmor profile, and `ansible-lint` and `yamllint` in the versions
-of the file found nothing. **Open:** the repository variable `RELAY_AGENT_VM_UBUNTU_IMAGE`, `ubuntu:24.04` by digest. The run took
-the tag, so a later one can start from another image.
+of the file found nothing. It took the tag `ubuntu:24.04`, which can be another image on another day. Since 2026-12-31 the
+repository variable `RELAY_AGENT_VM_UBUNTU_IMAGE` holds that image by digest, and a run that starts now takes it from there.
 
 ## Operator acts
 
 1. Owner: the rows of [Proposed values](#proposed-values-not-decisions), the uid and gid first.
-2. Operator: the repository variable of [CI](#ci). The first run there, the plan's success measure for S17a and S17b, passed on
-   2026-12-30.
+2. Operator: the repository variable of [CI](#ci), set on 2026-12-31. The first run there, the plan's success measure for S17a and
+   S17b, passed on 2026-12-30.
 3. Operator: a pull request that sets `relay_artifact` to the digest of the relay release the image is built for
    ([The relay release](#the-relay-release)). A release that names a version of Codex, Pi or Claude Code without a
    lock in the role needs that lock in the same pull request: `scripts/relay-agent-vm-npm-lock.sh`. CI prints everything else
@@ -503,7 +503,8 @@ No act here touches Proxmox, OpenBao, Gitea's settings or the cluster.
   **Newer than both runs,** and tried by offline tests only:
   - in the role (`8e7c46701`): it stops before the browser profile when the `relay` user cannot use Docker (`tasks/sandbox.yml`). The
     profile's text has four more lines of comment;
-  - in the image check: it also reads which programs the browser profile is for;
+  - in the image check: it also compares which programs the browser profile is for, and refuses one that is for any other;
+  - in the role: it loads the two AppArmor profiles on every run, and no longer only when their file changed;
   - in the build in a virtual machine: the kernel's line on the power-off, and the loaded AppArmor profiles of the clone. Its question for
     20 GiB of free disk (`9d2e2f819`) is newer than run 218356 too.
 
@@ -525,7 +526,9 @@ No act here touches Proxmox, OpenBao, Gitea's settings or the cluster.
   the browser in the home of the `relay` user, and in the one an older relay release gives a harness below
   `/run` (`relay_agent_vm_browser_dirs`). Those directories are that user's own, so the profile
   is no wall between the user and the kernel; the wall is the VM. The build tries the profile on its own
-  kernel with a stand-in for the browser, and that the same program is refused elsewhere. Not covered: a
+  kernel with a stand-in for the browser, and that the same program is refused elsewhere. It tries the directory in
+  the home only. The one below `/run` is made by the launcher, in a VM: that the profile names it is compared, and
+  that a program may be started there at all has not been tried. Not covered: a
   browser that another tool downloads, and a repository that sets `PLAYWRIGHT_BROWSERS_PATH`. Whether Chromium
   itself starts with its sandbox on in a guest is the parity probe's row (S52b on a dev-worker, S53 on an agent VM).
 - **Docker's image store.** The role writes `containerd-snapshotter: false` so that images stay

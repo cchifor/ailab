@@ -48,7 +48,8 @@ jobs:
           [ -c /dev/kvm ] || { echo "REFUSED: this runner has no /dev/kvm. Nothing was tested."; exit 1; }
           free="$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)"
           [ "${free}" -ge 9216 ] || { echo "REFUSED: this runner has ${free} MiB of memory available, and the build needs 9216. Nothing was tested."; exit 1; }
-          disk="$(df --output=avail --block-size=1M "$(docker info --format '{{.DockerRootDir}}')" | tail -n 1 | tr -d ' ')"
+          root="$(docker info --format '{{.DockerRootDir}}')" && [ -d "${root}" ] || { echo "REFUSED: this job does not see the directory in which Docker keeps its data ('${root}'). Nothing was tested."; exit 1; }
+          disk="$(df --output=avail --block-size=1M "${root}" | tail -n 1 | tr -d ' ')"
           [ "${disk}" -ge 20480 ] || { echo "REFUSED: this runner has ${disk} MiB of disk free for Docker, and the build needs 20480. Nothing was tested."; exit 1; }
           echo "/dev/kvm is there, and ${free} MiB of memory and ${disk} MiB of disk are available"
           docker version --format '{{.Server.Version}}'

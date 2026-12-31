@@ -84,6 +84,8 @@ BOOL_KEYS = ("kernel_checks", "cache_disk")
 PROBE_RUNNER = "/usr/local/sbin/relay-agent-vm-probe-run"
 PROBE_TMPFILES = "/etc/tmpfiles.d/relay-agent-vm-probe.conf"
 BROWSER_PROFILE = "/etc/apparmor.d/relay-agent-chromium"
+BROWSER_PROFILE_HEAD = ("profile relay-agent-chromium @{relay_browsers}/chromium{,_headless_shell}-[0-9]*/chrome*-linux*/"
+                        "{chrome,chrome-headless-shell,headless_shell} flags=(unconfined) {")
 MODPROBE_DIRS = ("etc/modprobe.d", "usr/lib/modprobe.d", "lib/modprobe.d", "run/modprobe.d")
 MODULE_DIRS = ("usr/lib/modules", "lib/modules")
 # In the order systemd reads them: a file hides the one of the same name in a later directory.
@@ -376,19 +378,22 @@ def check_contract(root, c):
 
 
 def browser_profile_problem(root, c):
-    """Why Playwright's Chromium could not build its sandbox from one of the directories it is put in, or ''. That the
-    profile parses is the image role's check, and that it works is its other one, on the build machine's kernel."""
+    """Why Playwright's Chromium could not build its sandbox from one of the directories it is put in, or that the profile is
+    for more than these, or ''. That the profile parses is the image role's check, and that it works is its other one, on the
+    build machine's kernel."""
     text = read_text(under(root, BROWSER_PROFILE))
     if text is None:
         return "no " + BROWSER_PROFILE
-    words = [w for line in text.splitlines() if not line.lstrip().startswith("#") for w in line.split()]
-    if "userns," not in words:
+    lines = [line.split() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    if ["userns,"] not in lines:
         return "%s does not allow a user namespace" % BROWSER_PROFILE
-    left_out = [d for d in c["browser_dirs"] if d not in words]
+    dirs = [words for words in lines if words[0].startswith("@{relay_browsers}")]
+    left_out = [d for d in c["browser_dirs"] if not any(d in words for words in dirs)]
     if left_out:
         return "%s does not name %s" % (BROWSER_PROFILE, ", ".join(left_out))
-    places = [w for line in text.splitlines() if line.startswith("profile ") for w in line.split()[2:3]]
-    if [w.split("/chromium")[0] for w in places] != ["@{relay_browsers}"]:
+    # A line that opens a block has a word that ends in the bracket, with the keyword `profile` or without it.
+    heads = [words for words in lines if any(w.endswith("{") for w in words)]
+    if dirs != [["@{relay_browsers}", "="] + c["browser_dirs"]] or heads != [BROWSER_PROFILE_HEAD.split()]:
         return "%s is for other programs than Playwright's Chromium" % BROWSER_PROFILE
     return ""
 

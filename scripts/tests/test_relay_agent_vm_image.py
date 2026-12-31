@@ -806,8 +806,12 @@ class Renders(unittest.TestCase):
         profile = next(t for t in tasks if "ansible.builtin.template" in t)["ansible.builtin.template"]
         self.assertEqual((profile["src"], profile["dest"]), ("apparmor-relay-agent-chromium.j2", "/" + BROWSER_PROFILE))
         self.assertEqual(profile["validate"], "apparmor_parser --skip-kernel-load -Q %s")
-        load = next(t for t in tasks if t.get("ansible.builtin.command") == "apparmor_parser -r /" + BROWSER_PROFILE)
-        self.assertIn("relay_agent_vm_kernel_checks | bool", load["when"])
+        loads = [t for t in tasks if str(t.get("ansible.builtin.command")).startswith("apparmor_parser -r ")]
+        self.assertEqual([t["ansible.builtin.command"].rpartition(" ")[2] for t in loads],
+                         ["/etc/apparmor.d/bwrap-userns", "/" + BROWSER_PROFILE])
+        for load in loads:  # Every time: a run that was stopped before it left the file, and the next one finds it unchanged.
+            self.assertEqual(load["when"], "relay_agent_vm_kernel_checks | bool")
+            self.assertRegex(load["changed_when"], r"^relay_agent_vm_\w+_apparmor is changed$")
         block = next(t for t in yaml.safe_load((ROLE / "tasks/sandbox.yml").read_text(encoding="utf-8")) if "block" in t)
         self.assertIn("relay_agent_vm_kernel_checks | bool", block["when"])
         context = role_context()
@@ -1649,7 +1653,7 @@ class ImageCheck(unittest.TestCase):
         self.fails("no leftover build guard")
 
     def test_the_browser_profile(self):
-        """The file is there, allows the namespace, and is for each directory that Playwright puts a browser in."""
+        """The file is there, allows the namespace, and is for each directory that Playwright puts a browser in and nothing else."""
         name = "relay-agent-chromium AppArmor profile"
         text = (self.image.root / BROWSER_PROFILE).read_text(encoding="utf-8")
         for broken, said in ((text.replace("  userns,\n", ""), "does not allow a user namespace"),
@@ -1659,7 +1663,13 @@ class ImageCheck(unittest.TestCase):
                              (text.replace("@{relay_browsers} =", "# @{relay_browsers} ="), "does not name /home/relay"), ("", "does not allow"),
                              (text.replace(" @{relay_browsers}/chromium", " /usr/bin/chromium"), "is for other programs"),
                              (text.replace(" @{relay_browsers}/chromium", " @{relay_browsers}/firefox"), "is for other programs"),
-                             (text + "\nprofile other /usr/bin/unshare flags=(unconfined) {\n  userns,\n}\n", "is for other programs")):
+                             (text + "\nprofile other /usr/bin/unshare flags=(unconfined) {\n  userns,\n}\n", "is for other programs"),
+                             (text + "\n/usr/bin/unshare flags=(unconfined) {\n  userns,\n}\n", "is for other programs"),
+                             (text + "\n  profile other /usr/bin/unshare flags=(unconfined) {\n  userns,\n}\n", "is for other programs"),
+                             (text + "\n/usr/bin/unshare flags=(unconfined) { userns, }\n", "is for other programs"),
+                             (text.replace("@{relay_browsers} = ", "@{relay_browsers} = /usr/bin "), "is for other programs"),
+                             (text.replace("\nprofile ", "\n@{relay_browsers} += /usr/bin\nprofile "), "is for other programs"),
+                             (text.replace("-[0-9]*/chrome*-linux*/{chrome,chrome-headless-shell,headless_shell} ", "*/** "), "is for other programs")):
             with self.subTest(said=said):
                 self.assertNotEqual(broken, text)
                 self.image.write(BROWSER_PROFILE, broken)

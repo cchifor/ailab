@@ -581,7 +581,8 @@ esac
         doc = yaml.safe_load(text)
         self.assertEqual({"workflow_dispatch": None}, doc.get("on", doc.get(True)))
         self.assertEqual({"contents": "read"}, doc["permissions"])
-        self.assertIs(False, doc["concurrency"]["cancel-in-progress"])
+        # One at a time for every branch, and the second one waits: the script has one name for its container.
+        self.assertEqual({"group": "relay-agent-vm-build-trial", "cancel-in-progress": False}, doc["concurrency"])
         (one,) = doc["jobs"].values()
         self.assertLess(3000 / 60, one["timeout-minutes"], "the container's own end comes first")
         self.assertEqual("vm-boot", one["runs-on"], "the runners of the shared label have not all of them the memory")
@@ -616,11 +617,12 @@ esac
         (one,) = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"].values()
         step = one["steps"][0]["run"]
         with tempfile.TemporaryDirectory() as tmp:
-            memory = Path(tmp) / "meminfo"
+            memory, data = Path(tmp) / "meminfo", Path(tmp) / "data"
+            data.mkdir()
 
             def said(device, available, disk="20480"):
-                for name, says in (("docker", '[ "$1" = info ] && echo /srv/docker || echo 29.0.0'),
-                                   ("df", f'[ "$*" = "--output=avail --block-size=1M /srv/docker" ] && printf "  Avail\\n%7s\\n" "{disk}"')):
+                for name, says in (("docker", f'[ "$1" = info ] || exec echo 29.0.0; echo {data}; [ -e {data} ]'),
+                                   ("df", f'[ "$*" = "--output=avail --block-size=1M {data}" ] && printf "  Avail\\n%7s\\n" "{disk}"')):
                     (Path(tmp) / name).write_text(f"#!/bin/sh\n{says}\n")
                     (Path(tmp) / name).chmod(0o755)
                 memory.write_text(f"MemTotal:  25000000 kB\nMemFree:  99999999 kB\n{available}")
@@ -634,6 +636,11 @@ esac
             self.assertEqual((1, True, True), said(f"{tmp}/kvm", f"MemAvailable: {20 * 1024 ** 2} kB\n"))
             for disk in ("20479", "0", ""):
                 self.assertEqual((1, True, True), said("/dev/null", f"MemAvailable: {9 * 1024 ** 2} kB\n", disk), disk)
+            data.rmdir()  # a job that talks to the Docker of another machine, or of the one around its own container
+            data.write_text("", encoding="utf-8")
+            self.assertEqual((1, True, True), said("/dev/null", f"MemAvailable: {9 * 1024 ** 2} kB\n"))
+            data.unlink()  # and a Docker that does not answer: here `docker info` ends with 1
+            self.assertEqual((1, True, True), said("/dev/null", f"MemAvailable: {9 * 1024 ** 2} kB\n"))
 
 
 if __name__ == "__main__":
