@@ -490,7 +490,8 @@ module also sets `reboot_after_update = false`. What differs:
 - **The first tag per host.** cloud1, cloud2 and cloud3 each get `vmbr0v3` and the bond's `bond0.3` at their first
   tagged start: `cloud-ci-18` makes cloud2's, and the first runner moved on cloud1 and on cloud3 makes theirs. On
   each, read the bridge first as above (`vlan_filtering` → `0`; the C1 spec read it on 2026-12-29), then step 8: `ip
-  -br link | grep -E 'vmbr0v3|\.3@'`, and `ip -br addr show vmbr0` still `192.168.0.20/23`, `.21/23` or `.22/23`. After a
+  -br link | grep -E 'vmbr0v3|\.3@'`, and the host's own address unchanged (`ip -br addr show vmbr0v2` = `192.168.2.20/24`, `.21/24` or `.22/24` since C3,
+  2026-12-31; before it, `vmbr0` held `192.168.0.2N/23`). After a
   later `just network <host>` (cloudlab's `converge-network.sh`) on a host with tagged guests, check that `vmbr0v3`
   is still there.
 - **The MAC check and the keys.** Steps 9 and 10 as above, on the cloud host (`tap<vmid>i0`) and the UniFi client list,
@@ -549,7 +550,7 @@ registration from VLAN 3 before anything else moves. Before it: "Before the firs
    any other line, do not apply. Never apply the old plan file again. Until step 6 has installed the agent, a
    whole-module plan or a plan of cloud-ci-18 waits the same 15 minutes on it. After the apply: `qm config 6118 |
    grep ^net0` shows step 1's MAC and `tag=3`, and `qm status 6118` → `running`. It is cloud2's first tagged guest:
-   step 8 of "Per guest" on cloud2 (`vmbr0v3`, `bond0.3`, the host's `192.168.0.21/23` unchanged). *Undo:* step 7.
+   step 8 of "Per guest" on cloud2 (`vmbr0v3`, `bond0.3`, the host's address unchanged: `192.168.0.21/23` on `vmbr0` then, `192.168.2.21/24` on `vmbr0v2` since 2026-12-31). *Undo:* step 7.
 5. **Checks.** The MAC check (step 9: `bridge fdb show dev tap6118i0 | grep -i <MAC>` on cloud2, and the UniFi client
    list shows `192.168.3.56` with that MAC). Then pin the key, a first one with no stale line:
    `ssh-keyscan -t ed25519 192.168.3.56 >> ~/.ssh/known_hosts` on the workstation and in the WSL converge clone. In
