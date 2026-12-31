@@ -283,6 +283,40 @@ dev_worker_qwen_node_version: "{{ dev_worker_tools['qwen-node'].version }}"
 dev_worker_qwen_node_sha256: "{{ dev_worker_tools['qwen-node'].sha256 }}"
 dev_worker_qwen_node_url: "https://nodejs.org/dist/v{{ dev_worker_qwen_node_version }}/node-v{{ dev_worker_qwen_node_version }}-linux-x64.tar.gz"
 
+# ---- `pi` on PATH, on the LLM router (tasks/pi.yml, tag `pi`; owner, 2026-12-31: "add pi in the command path on all dev
+# workers and operator") ----
+# The Pi of the runtime above (tasks/pi_runtime.yml) as dev_worker_pi_command, and each user's ~/.pi/agent wired to the
+# router the way codex is (tasks/codex.yml): provider dev_worker_codex_router_provider at dev_worker_codex_router_base_url,
+# the OpenAI Responses API (codex's `wire_api = "responses"`), the key from codex's `auth` command
+# /usr/local/bin/codex-router-key (Pi runs a `!command` apiKey on every request), no route header (the key's own route,
+# as for codex). On while dev_worker_codex_router_enabled AND this are true; false removes the command, the provider and
+# the defaults that name it, and keeps the runtime. The operator VM sets it in group_vars/operators.yml.
+dev_worker_pi_enabled: true
+dev_worker_pi_command: /usr/local/bin/pi
+# The codex model, and the default: Pi lists only the model codex uses through the router, with the router catalog's
+# metadata for it (codex's ~/.codex/models_cache.json, 2026-12-31: context_window 272000; input text and image; reasoning
+# efforts low to max). 128000 output tokens is what pi-web seeds for the Astra models (kubernetes/apps/apps/pi-web/seed).
+# thinkingLevelMap: Pi's levels to the efforts the model takes (it has no `off` and no `minimal`; xhigh and max are
+# opt-in in Pi). Bumping dev_worker_codex_model moves this entry with it: check the new model's window in the catalog.
+dev_worker_pi_router_models:
+  - id: "{{ dev_worker_codex_model }}"
+    name: "{{ dev_worker_codex_model }} (LLM router)"
+    reasoning: true
+    input: [text, image]
+    contextWindow: 272000
+    maxTokens: 128000
+    thinkingLevelMap: {"off": null, "minimal": "low", "xhigh": "xhigh", "max": "max"}
+dev_worker_pi_router_provider:
+  name: LLM router
+  baseUrl: "{{ dev_worker_codex_router_base_url }}"
+  api: openai-responses
+  apiKey: "!/usr/local/bin/codex-router-key"
+  models: "{{ dev_worker_pi_router_models }}"
+# Pinned in each user's ~/.pi/agent/settings.json as defaultProvider/defaultModel/defaultThinkingLevel, in place, like
+# codex's `model` and `model_reasoning_effort`. "" leaves the thinking level unmanaged.
+dev_worker_pi_default_model: "{{ dev_worker_codex_model }}"
+dev_worker_pi_thinking_level: "{{ dev_worker_codex_reasoning_effort }}"
+
 # ---- feature toggles ----
 dev_worker_install_docker: true
 dev_worker_install_toolchains: true

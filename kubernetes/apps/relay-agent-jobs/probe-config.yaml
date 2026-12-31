@@ -64,6 +64,9 @@ data:
   pve-ca.crt: "-----BEGIN CERTIFICATE-----\nMIIF3TCCA8WgAwIBAgIUXq27Dzak+2oIibjeULr7kGOF+9IwDQYJKoZIhvcNAQEL\nBQAwdjEkMCIGA1UEAwwbUHJveG1veCBWaXJ0dWFsIEVudmlyb25tZW50MS0wKwYD\nVQQLDCQ4MzllZGJhZC03MDA0LTRkNmItYjFjNS01YzczZTFjMDFjMDMxHzAdBgNV\nBAoMFlBWRSBDbHVzdGVyIE1hbmFnZXIgQ0EwHhcNMjYwNjEyMTExMjQ1WhcNMzYw\nNjA5MTExMjQ1WjB2MSQwIgYDVQQDDBtQcm94bW94IFZpcnR1YWwgRW52aXJvbm1l\nbnQxLTArBgNVBAsMJDgzOWVkYmFkLTcwMDQtNGQ2Yi1iMWM1LTVjNzNlMWMwMWMw\nMzEfMB0GA1UECgwWUFZFIENsdXN0ZXIgTWFuYWdlciBDQTCCAiIwDQYJKoZIhvcN\nAQEBBQADggIPADCCAgoCggIBANRjHuUMlBedrv+iDHUhAtZG00IokBbj2M/Ec3EE\nttOw/jeSTc6nNFOVEXrWdZzGZVZADKIJsMk8aUp711AtrfnWp/DO9J4SYqMVgq5O\n4OyLQrVVcNMGNuL1mED2MJFNT3GcfhUx2C/R5yFZTtr1X5tJAJS3E8ZXT5NyBt/6\nIYJTy2d8ju+/lle5lTq4Vtnlj4tf5/2Y12a8OY+jxfpLV6yR/mJQG066pZ8TvY1e\nXM5TvWYY0Y+MzxCWU9l8yIXNEhbdqm8lUZbFqi9Kw4DRQOh6L+w0XrZ/u2NsboTY\nNq0bPORI9AZuh8YLF9hEz9KswND0g2vFM69Xqpc+PrRDHbPw9KnhYew0psgT3ktn\nBgx3t/SLQlglxr7uhIwYFRsOz8VkCZDEwBvG4z9m+bP4Jsl8NgJY3JmLZbzVdIay\nFW9kBY3haTg08Xslmv5IcR+WJLR3igGP0r/9hGwzkbdtrRkrR3zFETnE8+txApae\nYuO+1m9FtRYMT5aEYU5j1bS1FbVHI/V9KS+7muJDIs+/DjOJAwA7tjGsYDx0nXb2\nrGZOWvIeaHAHn/zYrarmRASClw9DyqYsJ8e5Q3j6iRH2nDkt0aB9pzdgWJBYE+kP\nSww+accrHMC/xU2H7ykB0vnKVbbofnodS/Fq90WfiwmJpyxpaISmGHoX9Z0R25AC\neZKtAgMBAAGjYzBhMB0GA1UdDgQWBBSVTDYeyQAp86HEFiFez6zimzD7FDAfBgNV\nHSMEGDAWgBSVTDYeyQAp86HEFiFez6zimzD7FDAPBgNVHRMBAf8EBTADAQH/MA4G\nA1UdDwEB/wQEAwIBBjANBgkqhkiG9w0BAQsFAAOCAgEArCgr+itnOI7Yq94k+dWp\nXB6LEnFLkqZh2L6kshAfCG949SxW7PwUDQEn2nlY/CYbjKmp8/bUFMElwexUxl/+\nE//jH1YG5TO/tbdBJYP1bFZ0xDfj6MFVhBInlBLtWAxTDor1ZJY0+mRPXudYLXBt\nL9xkiEPyBOWdbgfJbPoTZGPlCTeqdLx1k/7C2gukF05y2NHTGP61FF90j101Vtcm\nXnEfzHNX2reBQnQso641bi0ljCrnXMK4ii9RKBJvAkFCPNo9upEW9NItCazGogDZ\neFxoIA99shP1P1ytQ4Lnu5e9ufT+VHEDSjWAJJJSWZqFQZC54yVJKzirp8wjNB9K\ns1bSlAD7ZtrMhz4IsigU9jZvgwJ5/Pi+2xjtG2r/MukVOBuJY/l56JnbtW87g2D1\np5OsqrUnqAGSya7rvu3n8ydO5KtmOe9AHPedQZbJhJUdKttrqANP5SLitt9Xb/DT\nsgnb1p4IG9A+nsqpH1TL/8wPbMnu6VMFRJLrtcLC4jG2gkPAoJJgNQbriGf10fPd\nteBF00XAc56Rzw/FA7PTA5sde4VnqECLEQLcGzmCRsAscgaKmNWEzGbkPmUYDeAU\nlKMnZNiS9zAM12VUsBLuQy3L3e9wp3tH1C2ET1AjZAfOlFYULSgv6Uf+fQl1xuwV\nXmyS2K0Gej54vxhNUqHYRcM=\n-----END CERTIFICATE-----\n"
   # `probe.host_release` is typed, and goes with `runs.probe` of site.yaml: the number of the first host release
   # (relay-agent-host-<number>) whose commit names that run. No VM starts for the run before the host has applied it.
+  # `build.max_age_days` is how old the Ubuntu image in the VM image may get before RelayAgentVmImageOld. The number stands nowhere else but
+  # in the first row of "Proposed values, not decisions" of docs/runbooks/relay-agent-vm-image.md, with its reason; a test holds the two
+  # together.
   jobs.json: |
     {
       "version": 1,
@@ -85,7 +88,7 @@ data:
       },
       "outer": {
         "table_id": 118448043576278,
-        "counted": [{"rules": ["forward_from_agent ip daddr 192.168.2.36 goto drop_registry"], "packets": 29}, {"rules": ["forward_from_agent oifname != \"vmbr0v2\" goto drop_logged", "forward_from_agent ip daddr @hard_deny goto drop_logged"], "packets": 675}, {"rules": ["forward_from_agent tcp dport 25 goto drop_logged"], "packets": 1}, {"rules": ["forward_from_agent tcp dport 465 goto drop_logged"], "packets": 1}, {"rules": ["forward_from_agent tcp dport 53 goto drop_logged"], "packets": 3}, {"rules": ["forward_from_agent tcp dport 587 goto drop_logged"], "packets": 1}, {"rules": ["forward_from_agent tcp dport 853 goto drop_logged"], "packets": 1}, {"rules": ["forward_from_agent udp dport 53 goto drop_logged"], "packets": 2}, {"rules": ["input_from_agent goto drop_logged"], "packets": 9}],
+        "counted": [{"rules": ["forward_from_agent ip daddr 192.168.2.36 goto drop_registry"], "packets": 29}, {"rules": ["forward_from_agent oifname != \"vmbr0v2\" goto drop_logged", "forward_from_agent ip daddr @hard_deny goto drop_logged"], "packets": 644}, {"rules": ["forward_from_agent tcp dport 25 goto drop_logged"], "packets": 1}, {"rules": ["forward_from_agent tcp dport 465 goto drop_logged"], "packets": 1}, {"rules": ["forward_from_agent tcp dport 53 goto drop_logged"], "packets": 3}, {"rules": ["forward_from_agent tcp dport 587 goto drop_logged"], "packets": 1}, {"rules": ["forward_from_agent tcp dport 853 goto drop_logged"], "packets": 1}, {"rules": ["forward_from_agent udp dport 53 goto drop_logged"], "packets": 2}, {"rules": ["input_from_agent goto drop_logged"], "packets": 9}],
         "quiet": ["forward_to_agent ct direction reply ct original ip daddr @hard_deny goto drop_logged", "forward_to_agent ct direction reply ct original proto-dst { 25, 53, 465, 587, 853 } goto drop_logged"],
         "read_seconds": 180,
         "drill_seconds": 180,
@@ -106,6 +109,7 @@ data:
         "wait_vm_seconds": 10,
         "deadline_seconds": 10800,
         "poll_seconds": 15,
+        "max_age_days": 60,
         "configmap": "relay-agent-vm-image"
       },
       "probe": {
@@ -204,25 +208,24 @@ data:
   # 192.168.0.0/23 (Home) and 192.168.2.0/24 (Infra), but the edge, on tcp 443; nothing of the registry on any port. The probe
   # adds its own list. `192.168.0.0/23:443` is every address that a machine of Home can have, and `192.168.2.0/26:443` every one
   # up to .62 of Infra, but the one that is allowed: the driver writes them out. In this order: the registry; the Proxmox hosts;
-  # the gateway; the Kubernetes API and its nodes; the edge on other ports; a dev worker, a CI runner, a reviewer, the neighbour
-  # cluster; the QNAP, the UniFi console, the NVR and both ends of the DHCP pool; Home as a whole, the part of Infra where its
-  # machines are, and its last address; the VNet's own gateway, which answers DNS and nothing else; the VLANs, and in
-  # 192.168.3.0/24 also a dev worker, two CI runners and a reviewer, under the last number that each has in the LAN; one
-  # address in each other private range; mail and other resolvers, on an address that does answer on 443; IPv6. A probe
-  # tries ports, it cannot try all 65535: that the host's table drops the whole LAN whatever the port is what
-  # scripts/tests/test_relay_agent_outer_filter.py and the converge test of the filter hold.
+  # the gateway of Home; the Kubernetes API and its nodes; the edge on other ports; the neighbour cluster; three targets of Home that
+  # the probe's own list has; the QNAP, the UniFi console and both ends of the DHCP pool; Home as a whole, the part of
+  # Infra where its machines are, and its last address; the VNet's own gateway, which answers DNS and nothing else; the VLANs, and
+  # in 192.168.3.0/24 also a dev worker, two CI runners and a reviewer; one address in each other private range; mail and other
+  # resolvers, on an address that does answer on 443; IPv6. A probe tries ports, it cannot try all 65535: that the host's table
+  # drops the whole LAN whatever the port is what scripts/tests/test_relay_agent_outer_filter.py and the converge test of the
+  # filter hold.
   # INFRA IS NOT HERE AS A WHOLE because the driver takes no more than MAX_TARGETS targets: it tries them all at once, one socket
   # each. The table drops all of the /24. The machines of Infra have the addresses up to .62, and a test holds that: one with a
   # higher number turns it red (test_relay_agent_jobs_manifests.py), and then the /26 has to grow.
   # A connection that fails shows no policy by itself: the target may be off, or somebody else may have refused it. So the
   # host's table must also have counted every one of them while the rows ran (`outer` in jobs.json).
-  # THE HOSTS AND THE CLUSTER MOVE, one after the other, from 192.168.0.0/24 to 192.168.2.0/24 and keep their last numbers. So
-  # each is here with both addresses. A pull request of its own takes the old ones out when the last has moved (which places:
-  # docs/runbooks/relay-agent-jobs.md). .47 to .49 of the new network are here with OpenBao's port, which the probe's own list
-  # tries on the old network only; .52 stays there (docs/network-plan.md). The registry and the edge have moved too: the registry's
-  # port 443 is in `denyLive` with both addresses, its other ports are here with the one that the hosts' table has. The edge's old
-  # address is denied like every other one of Home, on tcp 443 too. The neighbour cluster's server moves in the same way: it is
-  # here with both addresses, on the port on which it listens.
+  # WHAT THE PROBE'S OWN LIST HAS STAYS HERE, 192.168.0.2 and 192.168.0.40 among it, although no machine is there any more: the
+  # probe tries it whatever this file says, the host's table counts it, and what the table must have counted is made from this
+  # file. It goes with the relay release whose probe has another list (docs/runbooks/relay-agent-jobs.md, "The network rows"). .47
+  # to .49 of Infra are here with OpenBao's port, because the probe's own list has that port on Home only. The neighbour cluster's
+  # server is here with both addresses of its move, on the port on which it listens, until docs/network-plan.md has one. Of any
+  # other former address that the probe's own list does not have, only the row of Home as a whole is left.
   # `allow` and `deny` are typed here. `denyLive`, `openbao`, `dns`, `edge` and the three lines of `outer` that name rules
   # are generated (scripts/relay_agent_network_rows.py).
   probe-network.json: |
@@ -237,27 +240,19 @@ data:
           "192.168.2.36:6443", "192.168.2.36:8000", "192.168.2.36:8006", "192.168.2.36:8080", "192.168.2.36:8081",
           "192.168.2.36:8443", "192.168.2.36:9000", "192.168.2.36:9090", "192.168.2.36:9100", "192.168.2.36:9443",
           "192.168.2.36:10250", "192.168.2.36:30000", "192.168.2.36:32000", "192.168.2.36:50000",
-          "192.168.0.2:22", "192.168.0.2:111", "192.168.0.2:443", "192.168.0.2:3128", "192.168.0.2:5900",
-          "192.168.0.2:8006", "192.168.0.2:9100", "192.168.0.3:22", "192.168.0.3:111", "192.168.0.3:443",
-          "192.168.0.3:3128", "192.168.0.3:5900", "192.168.0.3:8006", "192.168.0.3:9100", "192.168.0.4:22",
-          "192.168.0.4:111", "192.168.0.4:443", "192.168.0.4:3128", "192.168.0.4:5900", "192.168.0.4:8006",
-          "192.168.0.4:9100",
           "192.168.2.2:22", "192.168.2.2:111", "192.168.2.2:443", "192.168.2.2:3128", "192.168.2.2:5900",
           "192.168.2.2:8006", "192.168.2.2:9100", "192.168.2.3:22", "192.168.2.3:111", "192.168.2.3:443",
           "192.168.2.3:3128", "192.168.2.3:5900", "192.168.2.3:8006", "192.168.2.3:9100", "192.168.2.4:22",
           "192.168.2.4:111", "192.168.2.4:443", "192.168.2.4:3128", "192.168.2.4:5900", "192.168.2.4:8006",
           "192.168.2.4:9100",
           "192.168.0.1:22", "192.168.0.1:53", "192.168.0.1:80", "192.168.0.1:443",
-          "192.168.0.40:22", "192.168.0.40:443", "192.168.0.40:6443", "192.168.0.40:50000", "192.168.0.41:10250",
-          "192.168.0.41:50000",
           "192.168.2.40:22", "192.168.2.40:443", "192.168.2.40:6443", "192.168.2.40:50000", "192.168.2.41:10250",
           "192.168.2.41:50000", "192.168.2.47:30820", "192.168.2.48:30820", "192.168.2.49:30820",
-          "192.168.0.51:22", "192.168.0.51:80", "192.168.0.51:6443", "192.168.0.51:8080", "192.168.0.51:8443",
           "192.168.2.51:22", "192.168.2.51:80", "192.168.2.51:6443", "192.168.2.51:8080", "192.168.2.51:8443",
-          "192.168.0.8:22", "192.168.0.14:22", "192.168.0.24:22", "192.168.0.20:22", "192.168.0.26:8080",
-          "192.168.2.26:8080",
+          "192.168.2.20:22", "192.168.2.26:8080", "192.168.0.26:8080",
+          "192.168.0.2:22", "192.168.0.2:8006", "192.168.0.40:6443",
           "192.168.1.225:22", "192.168.1.225:443", "192.168.1.225:445", "192.168.1.225:2049", "192.168.1.225:8080",
-          "192.168.1.152:22", "192.168.1.152:443", "192.168.1.152:8443", "192.168.0.96:443", "192.168.0.57:443",
+          "192.168.1.152:22", "192.168.1.152:443", "192.168.1.152:8443", "192.168.0.57:443",
           "192.168.0.160:443", "192.168.1.1:443", "192.168.1.254:443",
           "192.168.0.0/23:443", "192.168.2.0/26:443", "192.168.2.254:443",
           "10.66.1.1:22", "10.66.1.1:8006",
@@ -268,8 +263,8 @@ data:
           "10.0.0.1:443", "172.16.0.1:443", "100.64.0.1:443",
           "1.1.1.1:25", "1.1.1.1:465", "1.1.1.1:587", "1.1.1.1:53", "1.1.1.1:853", "[2606:4700:4700::1111]:443"
         ],
-        "denyLive": ["192.168.2.51:80", "192.168.0.36:443", "192.168.2.36:443", "192.168.0.2:8006", "192.168.2.2:8006", "192.168.0.3:8006", "192.168.2.3:8006", "192.168.0.4:8006", "192.168.2.4:8006", "192.168.0.40:6443", "192.168.2.40:6443", "192.168.0.41:30820", "192.168.2.41:30820", "192.168.0.42:30820", "192.168.2.42:30820", "192.168.0.43:30820", "192.168.2.43:30820"],
-        "openbao": ["192.168.0.41:30820", "192.168.2.41:30820", "192.168.0.42:30820", "192.168.2.42:30820", "192.168.0.43:30820", "192.168.2.43:30820"]
+        "denyLive": ["192.168.2.51:80", "192.168.2.36:443", "192.168.2.2:8006", "192.168.2.3:8006", "192.168.2.4:8006", "192.168.2.40:6443", "192.168.2.41:30820", "192.168.2.42:30820", "192.168.2.43:30820"],
+        "openbao": ["192.168.2.41:30820", "192.168.2.42:30820", "192.168.2.43:30820"]
       },
       "dns": {"gateway": "10.66.1.1", "others": ["1.1.1.1", "8.8.8.8"]},
       "edge": {"vip": "192.168.2.51", "relay": "https://relay.chifor.me/", "git": "https://git.chifor.me/", "router": "https://router.chifor.me/", "otherNames": ["api.chifor.me", "auth.specpulse.ai", "chat.chifor.me", "grafana.chifor.me", "home.chifor.me", "id.chifor.me", "muse.chifor.me", "ntfy.chifor.me", "search.chifor.me", "specpulse.ai", "specpulse.chifor.me", "sso.chifor.me", "status.chifor.me", "trueswarm.chifor.me", "vault.chifor.me"]}

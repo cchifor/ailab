@@ -462,8 +462,9 @@ so everything under [If a timer fired](#if-a-timer-fired) applies.
 - `relay-agent-sdn` runs `tofu fmt -check`, `tofu init -backend=false -lockfile=readonly`,
   `tofu validate` and the dead-man behaviour test, and the same three `tofu` commands plus
   `scripts/relay_agent_firewall.py check` for the sibling module `kubernetes/infra/relay-agent-firewall`
-  (S21b), in one job. It uses no credential and never plans. Its setup action and
-  OpenTofu version have no precedent in this repository: confirm them before merging. It fails for a
+  (S21b), in one job. It uses no credential and never plans. Before merging, confirm that the setup
+  action's commit is that of the release named beside it, and that the OpenTofu version is a patch of the
+  series that the applier's runner has (the header of the workflow says which, and why). It fails for a
   module without its lock file (above).
 - No workflow holds a Proxmox credential and no workflow applies.
 - `just relay-agent-offline-check` runs the offline part of the same checks locally. It reads

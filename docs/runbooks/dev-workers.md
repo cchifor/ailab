@@ -146,6 +146,8 @@ Infra VLAN 2 since C2 (user `c4`). The same tofu module and base image as the de
   agent renders to `/var/lib/ailab-admin/llm-router-key`. There is no `cred` here, so
   `dev_worker_codex_router_key_file` selects the helper that reads that file (`codex-router-key-file.j2`, no cache:
   the file keeps its last render through an OpenBao outage). `just dev-operator -t openbao,codex`.
+  `pi` runs on the same key and route ("Pi on PATH" below; the Pi runtime only, no `local-agent`):
+  `just dev-operator -t pi`.
   Claude Code has no model access here yet, because the router refuses unmodified Claude Code (2.1.358). Probed on
   2026-12-29 with this key through `pool-claude`
   (`ANTHROPIC_BASE_URL=https://router.chifor.me`, `X-Router-Route: pool-claude`, `apiKeyHelper`):
@@ -490,9 +492,10 @@ module also sets `reboot_after_update = false`. What differs:
 - **The first tag per host.** cloud1, cloud2 and cloud3 each get `vmbr0v3` and the bond's `bond0.3` at their first
   tagged start: `cloud-ci-18` makes cloud2's, and the first runner moved on cloud1 and on cloud3 makes theirs. On
   each, read the bridge first as above (`vlan_filtering` → `0`; the C1 spec read it on 2026-12-29), then step 8: `ip
-  -br link | grep -E 'vmbr0v3|\.3@'`, and `ip -br addr show vmbr0` still `192.168.0.20/23`, `.21/23` or `.22/23`. After a
-  later `just network <host>` (cloudlab's `converge-network.sh`) on a host with tagged guests, check that `vmbr0v3`
-  is still there.
+  -br link | grep -E 'vmbr0v3|\.3@'`, and the host's own address unchanged: since C3 (2026-12-31), `ip -br addr
+  show vmbr0` shows no IPv4 address and `ip -br addr show vmbr0v2` shows `192.168.2.20/24`, `.21/24` or `.22/24`
+  (before C3, `vmbr0` held `192.168.0.2N/23`). After a later `just network <host> <primary> <mac>` (cloudlab's
+  `converge-network.sh`) on a host with tagged guests, check that `vmbr0v3` is still there.
 - **The MAC check and the keys.** Steps 9 and 10 as above, on the cloud host (`tap<vmid>i0`) and the UniFi client list,
   then re-pin `192.168.3.N` on the workstation and in the WSL converge clone, from which ailab's `just cloud-runners`
   configures the pool. Remove the `192.168.0.N` line when the Home row is released.
@@ -549,7 +552,7 @@ registration from VLAN 3 before anything else moves. Before it: "Before the firs
    any other line, do not apply. Never apply the old plan file again. Until step 6 has installed the agent, a
    whole-module plan or a plan of cloud-ci-18 waits the same 15 minutes on it. After the apply: `qm config 6118 |
    grep ^net0` shows step 1's MAC and `tag=3`, and `qm status 6118` → `running`. It is cloud2's first tagged guest:
-   step 8 of "Per guest" on cloud2 (`vmbr0v3`, `bond0.3`, the host's `192.168.0.21/23` unchanged). *Undo:* step 7.
+   step 8 of "Per guest" on cloud2 (`vmbr0v3`, `bond0.3`, the host's address unchanged: `192.168.0.21/23` on `vmbr0` then, `192.168.2.21/24` on `vmbr0v2` since 2026-12-31). *Undo:* step 7.
 5. **Checks.** The MAC check (step 9: `bridge fdb show dev tap6118i0 | grep -i <MAC>` on cloud2, and the UniFi client
    list shows `192.168.3.56` with that MAC). Then pin the key, a first one with no stale line:
    `ssh-keyscan -t ed25519 192.168.3.56 >> ~/.ssh/known_hosts` on the workstation and in the WSL converge clone. In
@@ -1170,8 +1173,9 @@ skill (each user's `~/.claude/skills/`) and a block in `~/.claude/CLAUDE.md` tel
 - the AGENTS.md and CLAUDE.md blocks (marker `local models`);
 - the skill;
 - `/usr/local/bin/local-agent` (`files/local-agent`), `/etc/qwen-agent.env` and `/etc/tmpfiles.d/qwen-agent.conf`
-  (`tasks/qwen_agent.yml`, tag `qwen-agent`). The same tasks install the Pi runtime and the recipe under
-  `/opt/qwen-pi`, which are kept when the local models are off.
+  (`tasks/qwen_agent.yml`, tag `qwen-agent`). The same file installs the recipe, and imports `tasks/pi_runtime.yml`
+  (tag `pi`), which installs the Pi runtime under `/opt/qwen-pi`. Both are kept when the local models are off; the
+  runtime is also installed while `pi` on PATH is on (next section).
 
 All are removed when either is false. `dev_worker_codex_local_models_enabled: false` retires only the local models
 and keeps the router and `dw-N`. List: `dev_worker_codex_local_profiles` in `defaults/main.yml`; a profile dropped
@@ -1195,6 +1199,45 @@ from it is removed too. Apply with `ansible-playbook dev-workers.yml -t codex`.
 | `400 UNSUPPORTED_INPUT: custom_tool_call …` | the conversation started on a GPT model with custom tools; start a new one on the local model |
 | `429 ... busy` on `qwen-27b` | both boxes are at their concurrency (4 each); with one box down, its sibling's queue holds the request up to 80 s first. Retry later |
 | `413 PAYLOAD_TOO_LARGE … Responses subset` | the 2 MiB cap; start a fresh session (or `/compact`) |
+
+#### Pi on PATH (since 2026-12-31)
+Owner, 2026-12-31: "add pi in the command path on all dev workers and operator". On every dev worker and on the
+operator VM, `pi` runs the Pi coding agent (`@earendil-works/pi-coding-agent`, the version pinned in
+`files/tool-manifest.json`) on the LLM router, with the host's own router key, the way codex does:
+- `/usr/local/bin/pi` is a small wrapper (`templates/pi-command.j2`) that runs `/opt/qwen-pi/current/bin/pi`. It is
+  not a symlink, because `bin/pi` finds its release, and that release's own Node, from its own path.
+- Each user's `~/.pi/agent/models.json` gets one provider, `llm-router`: `https://router.chifor.me/v1`, the Responses
+  API, and `apiKey: "!/usr/local/bin/codex-router-key"`. That is codex's key command; Pi runs it on every request and
+  caches nothing. Its one model is codex's (`dev_worker_codex_model`, `gpt-6.3-astra`). There is no route header, so
+  the key's own route applies (`dw-N`, the codex pool), as for codex.
+- `~/.pi/agent/settings.json` gets `defaultProvider: llm-router`, `defaultModel: <codex's model>` and
+  `defaultThinkingLevel: <codex's effort>` (`xhigh`). A level Pi does not know (`ultra`) is left unset.
+- Everything else in both files is the user's own and stays: other providers, other settings. The role rewrites a
+  file only when its own part differs, so Pi's own rewrites cause no churn. The files are 0600, `~/.pi` and
+  `~/.pi/agent` are 0700. All of this runs as the user (`become_user`), and a link among these paths is never
+  followed. Its output names files only, never their content.
+- A path the role cannot use (a link, not a JSON object, or the user may not read or write it) is left as it is. The
+  rest of the converge goes on, and the run fails at its end, naming it (the last task of the role).
+- On the operator VM: the Pi runtime and these files only (`roles/dev_operator` imports `pi_runtime.yml` and `pi.yml`).
+  It gets no `local-agent`, no recipe and no Qwen model, following its no local-model agents decision.
+
+Use: `pi` (interactive), `pi -p "<prompt>"` (one answer, then exit). `pi --model llm-router/<id>` needs the id in
+`dev_worker_pi_router_models`.
+
+**Managed by** role `dev_worker`, `tasks/pi_runtime.yml` and `tasks/pi.yml`, tag `pi`, while
+`dev_worker_codex_router_enabled` and `dev_worker_pi_enabled` are both true (`defaults/main.yml`; the operator VM sets
+it in `group_vars/operators.yml`). The router-key helper's two tasks in `tasks/codex.yml` carry the tag too, so
+`-t pi` alone gives a host the key command and changes nothing else of codex's. Turn either off and the command, the
+`llm-router` provider and the two defaults that name it go. The runtime is never removed, as before.
+- Dev workers: `ansible-playbook dev-workers.yml -l dev-worker-N -t pi` (first with `--check --diff`).
+- Operator VM: `just dev-operator -t pi`.
+
+| symptom | cause / fix |
+|---|---|
+| `pi: command not found` | the host has not converged since 2026-12-31: `-t pi` as above |
+| a missing-key error or `401` from `llm-router` | `/usr/local/bin/codex-router-key` fails: run it as the user (it prints the key, so pipe it to `wc -c`); see "Codex through the router" |
+| the converge fails at its end, `Pi files left as they were: <path>: <reason>` | that path is a link, is not a JSON object, or the user may not read or write it: replace the link with a real file or directory, or fix or remove the file, as the user; then `-t pi` again |
+| `pi` runs an older version | the runtime follows the manifest's pin; `-t pi` installs the new release and switches `current` |
 
 ### Optional: sandboxed separate agent account
 To isolate the headless agent from `c4`'s sudo, set `dev_worker_agent_user: claude-agent` in
@@ -2967,13 +3010,11 @@ paths, so list any case variant that exists in the tree, or keep such a PR vetoe
 
 **A decided change of `policy.json`** goes in as one commit that the operator sends with
 `scripts/reviewer-policy-edit.py`. The policy is private, so this repository holds only the change, in the code of that
-tool. The present one (2026-12-30) adds `dev-worker-5-bot` and `dev-worker-6-bot` to the global `merge_authors`, as
-`dev-worker-1-bot` to `-4-bot` are: the role's `pr_reviewer_merge_authors` has named them since the owner's decision of
-2026-12-27, but the live policy did not, so the packaged reviewers reviewed slot 5's and 6's pull requests and never merged
-them. It starts from `chifor/reviewer-coord` `main` `2f2f185d`, the list merge of 2026-12-28 (below). The one before it
-(live 2026-12-28, `d20966384a79`) took dsh out of its three places, and added the six paths of ADR 0052, condition 6, and
-`ansible/roles/pr_reviewer/` to the owner's paths of `cchifor/ailab`. `epoch` and `v` stay: a reviewer that sees another
-epoch stops until it is restarted.
+tool. The present one adds two more paths to the owner's paths of `cchifor/ailab` (`owner_approval_paths_by_repo`):
+`scripts/relay-operator.py` and `scripts/relay-admin-call.py`, as the role's `pr_reviewer_owner_approval_paths_by_repo`
+names them. It starts from the commit of `chifor/reviewer-coord` `main` that the tool names (`BEFORE_COMMIT`). The one
+before it, which that commit holds, added `kubernetes/apps/infrastructure/monitoring/relay-agent-image-rules.yaml` to the
+same list. `epoch` and `v` stay: a reviewer that sees another epoch stops until it is restarted.
 
 The tool knows two files, the one before and the one after the change, and does nothing while another one is live. It
 finds both itself, through git in the forge's pod, so nobody copies the policy or builds a request. It starts a write only
@@ -2990,8 +3031,9 @@ Nobody types a token: `gitea-owner-op.sh` makes one for the one run and deletes 
    python3 scripts/reviewer-policy-edit.py write
    ```
 
-   A login that is not in the output is a merge author already. A login in another letter case (`Dev-Worker-5-Bot`) is
-   refused, not taken as there: the tool stops with "in another letter case: decide that file by hand", and nothing is sent.
+   It prints exactly two lines with `+` and none with `-`: `+ owner_approval_paths_by_repo > cchifor/ailab: "…"`, one for
+   each path above. If the list has one of them already, or in another spelling (another letter case, a `/` in front), the
+   tool refuses and says which, and nothing is sent.
 3. The same with `--execute`. It ends with `LIVE`, the digest that both reviewers must report, and the ids of the new
    commit and file. After `NOT LIVE` its last lines say why, and what comes next: no write was sent, the forge refused it, or
    the answer was lost. After `NOT KNOWN` run `reviewer-policy-edit.py verify` first. The same command may always run again:
@@ -3029,12 +3071,12 @@ If a reviewer refuses the new file, it stops all its work. **To undo**, run `rev
 with `--execute`: it puts back the exact bytes from before, also when other files of that `main` have changed since.
 For the next change, a reviewed pull request puts the new start and the new change into the tool.
 
-**The act that completes the list** comes after that change, and **not before the owner's yes**. It is a pull request in
-`chifor/reviewer-coord` with two files: `policy.json` with the reviewed list
-(`pr_reviewer_owner_approval_paths_by_repo`), and the record of the files below every path that the list begins to protect
-(`relay-agent-automation.md`, "The owner's act that fills the list"). `scripts/reviewer-list-complete.py` makes both files,
-opens the pull request, merges exactly the commit that was reviewed, and can take the act back. Without `--execute` it
-shows the difference and every call, and sends nothing.
+**The act that completes the list** comes after that change, and **not before the owner's yes**. It was done on 2026-12-28
+(`2f2f185d`); a later entry goes in as a decided change, as above. The act is a pull request in `chifor/reviewer-coord` with
+two files: `policy.json` with the reviewed list (`pr_reviewer_owner_approval_paths_by_repo`), and the record of the files
+below every path that the list begins to protect (`relay-agent-automation.md`, "The owner's act that fills the list").
+`scripts/reviewer-list-complete.py` makes both files, opens the pull request, merges exactly the commit that was reviewed,
+and can take the act back. Without `--execute` it shows the difference and every call, and sends nothing.
 
 **The tool does not check the owner's yes.** Before every line with `--execute`, the undo included, the operator reads the
 owner's approval of this act on the forge and names in the step where it stands. Without it the operator stops. The act can

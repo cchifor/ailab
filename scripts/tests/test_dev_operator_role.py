@@ -7,7 +7,8 @@ public dwN tunnel, no Relay connector, no dev-worker OpenBao policy). These test
 
 - the operator tool manifest's shape, and talosctl to the running cluster's version;
 - which dev_worker task files the role imports, and that every dev_worker task file is classified (a new one fails
-  here until someone decides whether the operator VM gets it);
+  here until someone decides whether the operator VM gets it); `pi` on PATH (owner, 2026-12-31) comes with the Pi
+  runtime alone, never the local-model agent;
 - the playbook targets only `operators`, applies neither dev_worker nor pr_reviewer, and reads only this host's AppRole
   pair from the SOPS file, never the whole file;
 - dev-operator is in no dev-worker group, and group_vars/operators.yml switches the fleet features off and puts codex
@@ -46,9 +47,9 @@ HOST = "dev-operator"
 # (git_credential_helper.yml is imported by tasks/openbao.yml, after the bao agent).
 IMPORTED = ["packages.yml", "users.yml", "workspace.yml", "rootfs.yml", "tmp_hygiene.yml", "tmux.yml", "docker.yml",
             "swap.yml", "cleanup.yml", "disk_guard.yml", "disk_report.yml", "agent_dirs.yml", "kernel_panic.yml",
-            "inotify.yml", "oom_containment.yml", "node.yml", "claude_code.yml", "codex.yml", "codex_sandbox.yml",
-            "credentials.yml", "claude_statusline.yml", "toolchains.yml", "k8s_tools.yml", "tooling_extras.yml",
-            "dashboard.yml"]
+            "inotify.yml", "oom_containment.yml", "node.yml", "claude_code.yml", "codex.yml", "pi_runtime.yml", "pi.yml",
+            "codex_sandbox.yml", "credentials.yml", "claude_statusline.yml", "toolchains.yml", "k8s_tools.yml",
+            "tooling_extras.yml", "dashboard.yml"]
 IMPORTED_BY_OPENBAO = ["git_credential_helper.yml"]
 # The ones it never gets, and why (the fleet features, or the slot's identity).
 NEVER = {
@@ -197,6 +198,29 @@ class Imports(unittest.TestCase):
         self.assertIs(GROUP_VARS["dev_worker_enable_dashboard"], True)
         order = [f for f, _ in dev_worker_imports(ROLE / "tasks" / "main.yml")]
         self.assertLess(order.index("tooling_extras.yml"), order.index("dashboard.yml"))
+
+    def test_pi_comes_without_the_local_model_agent(self):
+        """Owner, 2026-12-31: `pi` on PATH on the operator VM too, while the VM keeps no local-model agents. The role
+        imports the Pi runtime (pi_runtime.yml) and the command with its router provider (pi.yml), both with tag `pi`,
+        never qwen_agent.yml (the recipe and local-agent); the runtime file writes neither of those; group_vars turns
+        pi on and the local models off; and the router-key helper Pi's provider runs is installed under `pi` too."""
+        imports = {f: t for f, t in dev_worker_imports(ROLE / "tasks" / "main.yml")}
+        for f in ("pi_runtime.yml", "pi.yml"):
+            self.assertEqual(imports[f].get("tags"), ["pi"], f)
+        self.assertNotIn("qwen_agent.yml", imports)
+        order = [f for f, _ in dev_worker_imports(ROLE / "tasks" / "main.yml")]
+        self.assertLess(order.index("codex.yml"), order.index("pi_runtime.yml"))
+        self.assertLess(order.index("pi_runtime.yml"), order.index("pi.yml"))
+        runtime = "\n".join(line for line in (DW_TASKS / "pi_runtime.yml").read_text(encoding="utf-8").splitlines()
+                            if not line.lstrip().startswith("#"))
+        for fleet_only in ("local-agent", "qwen-agent.env", "dev_worker_qwen_agent_recipe_dir", "scripts/qwen-subagent"):
+            self.assertNotIn(fleet_only, runtime)
+        self.assertIs(GROUP_VARS["dev_worker_pi_enabled"], True)
+        self.assertIs(GROUP_VARS["dev_worker_codex_local_models_enabled"], False)
+        helper = [t for t in task_list(DW_TASKS / "codex.yml")
+                  if t.get("name") in ("Install the router-key helper codex's provider auth runs",
+                                       "Remove the router-key helper (router provider off)")]
+        self.assertEqual([t.get("tags") for t in helper], [["pi"], ["pi"]])
 
     def test_the_runbook_says_what_each_dashboard_window_shows_here(self):
         """Every window claude-dashboard.sh creates is named in the runbook's operator section, which says what it

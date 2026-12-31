@@ -351,7 +351,7 @@ it.
   token via the vault provider, scripts via a helper) is the second half of this work.
 - The Proxmox api_token exists in five tfvars copies; collapsing those to one sourced location
   would shrink the rotation surface from six edits to two.
-- The pve/cloud GPU cluster (cloud1–3, 192.168.0.20–.22) has no credential here — it is outside the
+- The pve/cloud GPU cluster (cloud1–3, 192.168.2.20–.22 on Infra since 2026-12-31) has no credential here — it is outside the
   estate's IaC entirely (no tofu root, no ansible group); onboarding it is its own task.
 - `.env` `SSO_PASSWORD` has zero consumers in the repo and is not in `.env.example` — confirm and
   delete rather than escrow.

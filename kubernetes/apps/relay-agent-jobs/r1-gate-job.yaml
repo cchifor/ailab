@@ -6,9 +6,12 @@
 #                      changes nothing. An image that lacks one is refused here: `gate_image_lacks_command`, with
 #                      their names
 #   sweep              what an earlier run left is removed: VMs of the gate's part of the band with the gate's site id
-#   wait               at most an hour, until Prometheus shows that R0 passed with this run, image, table and probe, and
-#                      the host says that the drill is off. Nothing runs meanwhile; without R0's verdict it ends here
-#   read               the CLI reads the version, the listing, the template and the storage
+#   wait               at most an hour, until Prometheus shows that R0 passed with this run, image, table and probe, the host says
+#                      that the drill is off, and Proxmox that the token has its rights on the template and sees no VM but the
+#                      gate's, an agent's and the template. Nothing runs meanwhile; without R0's verdict it ends here, and after
+#                      every other vain wait it goes on and the steps judge
+#   read               the CLI reads the version, the listing, the template and the storage; it fails here without VM.Audit on
+#                      the template or beside a VM that is neither the gate's nor the template
 #   create             the CLI, with the provider's TEST token, in the gate's part of the agent band (clause 1)
 #   forbidden proof    pve-403-proof.sh with the same token, the created (stopped) VM as its scratch
 #                      VM: every probe must be refused with exactly 403 (clause 4)
@@ -35,7 +38,7 @@
 # NO NEW `runs.gate` AND NO CHANGE OF THE SCRIPTS WHILE A RUN IS ON: Flux then starts a second gate beside the first, and
 # each removes the VMs of the other.
 # AND NONE WHILE THE APPLIER'S TEST VM EXISTS: the test token sees it, and `read` refuses a VM that is neither the gate's nor the
-# template (docs/runbooks/relay-agent-jobs.md, "Before a run of the gate").
+# template. The run waits for its end for an hour and is used up then (docs/runbooks/relay-agent-jobs.md, "Before a run of the gate").
 #
 # IT HAS THE TEST TOKEN AND NO OTHER, in a namespace of its own (gate-namespace.yaml).
 #

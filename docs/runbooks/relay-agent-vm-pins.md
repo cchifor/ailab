@@ -47,13 +47,8 @@ name which of its hosts an agent reaches. `scripts/edge/agent_pins.py` gives eac
   and their storage links from `inventory/hosts.yml`, so an address added there later is covered;
 - a row that names OpenBao in any field, or carries port 8200 or 30820. No agent VM reaches
   OpenBao: the plan's decisions O6 and O11 are removed;
-- an `edge_vip` that is neither the `vip` of `hostnames.yaml` nor that address with the same last number in the
-  other of the networks `Home` and `Infra`. The edge moves from one to the other, and the LAN's DNS follows the
-  registry at once. This table does not: its address is in the packet table that the hosts have loaded, so it
-  changes only in the pull request that goes with a host release. Between the two an agent VM reaches no edge host, and
-  `check` prints a line that says so and passes. Until that release nobody else gets an address that the edge or a Proxmox
-  host has left: the packet table still lets agent VMs through to the first, and still sends them out under the second. All of them are
-  fixed addresses outside the DHCP range of `Home` (`lan.dhcp_start` in `kubernetes/edge/gateway.yaml`);
+- an `edge_vip` that is not the `vip` of `hostnames.yaml`. This address is in the packet table that the hosts have loaded, so it
+  changes only in the pull request that goes with a host release, and the `vip` with it;
 - an `edge` row that is not the VIP on tcp/443 with tier `agent`, or whose host is not public,
   `auth: native`, not Access-gated, published, without `restricted_paths` and with `lan_dns: true`;
 - any set of `edge` hosts other than `relay`, `git` and `router`;
@@ -81,7 +76,7 @@ existence (S21c).
 | Value | Who decides | Where it goes | State in the draft |
 | --- | --- | --- | --- |
 | The VNet gateway address of each host | Operator, by review of the allocation in `docs/network-plan.md` | `gateway` in `kubernetes/infra/relay-agent-sdn/vnets.yaml` | set |
-| The corosync networks, live addresses and routes | Nobody: the owner bootstrap's preflight reads them on the hosts and refuses an overlap before any token exists | `kubernetes/infra/relay-agent-identity/host-facts.yaml`, by the automation's pull request; `scripts/edge/agent_pins.py` reads it, so a later /24 is checked in CI too | not reported yet |
+| The corosync networks, live addresses and routes | Nobody: the owner bootstrap's preflight reads them on the hosts and refuses an overlap before any token exists | `kubernetes/infra/relay-agent-identity/host-facts.yaml`, by the automation's pull request; `scripts/edge/agent_pins.py` reads it, so a later /24 is checked in CI too | reported, with the networks of before the hosts' move until `identity` runs again |
 | A fourth edge host (a forge gateway) | Owner, O17 | `AGENT_EDGE_HOSTS` and one `edge` row, in one pull request | not present |
 
 None is a secret. The table, the validator and the test hold no credential.
@@ -92,10 +87,9 @@ For merging this stage:
 
 1. The pull request shows `script-tests` green. On this forge a run that never started shows no
    check at all: if there is none, re-trigger it before merging.
-2. `vip` in `kubernetes/edge/hostnames.yaml` is `192.168.2.51` (the check takes `192.168.0.51`
-   too, until nothing has the old addresses any more), and `relay`, `git` and `router` are still public, `auth: native`, not Access-gated,
-   with `lan_dns: true`. The test fails otherwise; a failure here means the edge changed, not that the
-   test is wrong.
+2. `vip` in `kubernetes/edge/hostnames.yaml` is `192.168.2.51`, and `relay`, `git` and `router` are still
+   public, `auth: native`, not Access-gated, with `lan_dns: true`. The test fails otherwise; a failure here
+   means the edge changed, not that the test is wrong.
 
 For changing a gateway address (step 2 below), additionally:
 
@@ -141,7 +135,7 @@ validator refuses a difference in either direction once any host carries that fl
 
 | After | Command | Expected |
 | --- | --- | --- |
-| Step 1 | `python scripts/edge/agent_pins.py check` | exit 0; `agent pin table OK: 6 rows; edge hosts git, relay, router; every VNet gateway address set`. A second line only while the edge has moved and the hosts' packet table has not |
+| Step 1 | `python scripts/edge/agent_pins.py check` | exit 0; `agent pin table OK: 6 rows; edge hosts git, relay, router; every VNet gateway address set` |
 | Step 1 | `python scripts/edge/agent_pins.py show` | six lines: three `vnet-gateway` rows with the gateways of `vnets.yaml`, three `edge` rows with `192.168.2.51` and `tcp/443` |
 | Step 1 | the `script-tests` run on the pull request | green, with `test_agent_pins` in its log |
 | Step 2 | `python scripts/edge/agent_pins.py check --complete` | exit 0; `every VNet gateway address set` |
@@ -178,8 +172,8 @@ the addresses are set) and a green `script-tests` run.
 - Nothing here was tested against Proxmox, the edge or a guest. The test checks the table against
   committed files only.
 - The denied list is as complete as the plan's S25a list, `hostnames.yaml` and
-  `inventory/hosts.yml`. The corosync networks are not in this repository, and no test here can
-  know them: the owner bootstrap's preflight reads them on the hosts and refuses an overlap
-  (`docs/runbooks/relay-agent-bootstrap.md`).
+  `inventory/hosts.yml`. Of the corosync networks this repository knows what the hosts reported last
+  (`host-facts.yaml`). What they are at that moment only the owner bootstrap's preflight sees, which reads them on
+  the hosts and refuses an overlap (`docs/runbooks/relay-agent-bootstrap.md`).
 - That a rule compiled from the table lands in the group in the order of A5 is S21b's test, and
   that the edge admits exactly these three hosts to the agent tier is S20d's.

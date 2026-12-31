@@ -12,6 +12,7 @@ It talks to nothing else: no Proxmox, no cluster, no estate address. It needs Li
 """
 import ast
 import base64
+import calendar
 import contextlib
 import copy
 import datetime
@@ -56,6 +57,7 @@ PROBE_PATH, PROBE_SHA256 = "/opt/relay/guest/fleet-parity-probe.mjs", "5c" * 32
 RELAY_COMMIT = "b" * 40
 DIGEST = hashlib.sha256(b"manifest").hexdigest()
 IMAGE_SHA256 = hashlib.sha256(b"cloud image").hexdigest()
+UBUNTU = "https://cloud-images.ubuntu.com/releases/noble/release-{}/ubuntu-24.04-server-cloudimg-amd64.img"
 SEED_VERSION = "seed-1"
 # What kubernetes/infra/relay-agent-template writes: sha256(jsonencode({image_sha256, seed_version, source_commit})).
 MARKER = "relay-image-inputs=" + hashlib.sha256(
@@ -165,6 +167,9 @@ class FakeProxmox:
         self.gate_dirs = set()  # what then exists there
         self.gate_blind = False  # a guest that takes a file wherever it goes
         self.of_gate = False  # whether the last call was for a VM of the gate: a task belongs to the call that made it
+        # The test token's rights on the template. They come from its pool, so none is handed down: Proxmox says 0 and not 1.
+        self.granted = {"VM.Audit": 0, "VM.Clone": 0}
+        self.shown = []  # what that token sees beside the template and the agent pool: the applier's test VM, while it is there
 
     def add_vm(self, vmid, description, **config):
         self.vms[vmid] = {"status": "stopped", "config": {"name": "sample", "description": description, **config}}
@@ -174,7 +179,8 @@ class FakeProxmox:
         """The provider's test token is for the agent pool, and the applier's for the build pool: neither for the other."""
         of = re.match(r"/nodes/[^/]+/qemu/([0-9]+)", path)
         if "/tasks/" not in path:
-            self.of_gate = params.get("poolid") == AGENT_POOL or bool(of) and GATE_BAND[0] <= int(of[1]) <= GATE_BAND[1]
+            self.of_gate = path in ("/access/permissions", "/cluster/resources") or params.get("poolid") == AGENT_POOL \
+                or bool(of) and GATE_BAND[0] <= int(of[1]) <= GATE_BAND[1]
         return self.test_token if self.of_gate else self.token
 
     def load(self, vmid):
@@ -247,6 +253,15 @@ class FakeProxmox:
             if hiccup[0] == method and path.endswith(hiccup[1]) and hiccup[2] in str(params) and hiccup[3] > 0:
                 hiccup[3] -= 1
                 return hiccup[4], None
+        if path == "/access/permissions":  # for the token itself, so it takes no right
+            return 200, {params.get("path"): self.granted if params == {"path": f"/vms/{BUILD_VMID}"} else {}}
+        if path == "/cluster/resources":  # without VM.Audit a VM is left out, and without a right on it a pool is not named
+            return 200, [
+                *([{"vmid": BUILD_VMID, "type": "qemu", "template": 1}] if "VM.Audit" in self.granted else []),
+                *({"vmid": vmid, "type": "qemu", "template": 0} for vmid in self.shown),
+                *({"vmid": int(file.stem), "type": "qemu", "pool": AGENT_POOL} for file in sorted(self.gate_vms.glob("*.json"))),
+                *({**member, "pool": AGENT_POOL} for member in self.agent_members),
+                *([] if params == {"type": "vm"} else [{"type": "storage", "storage": "local"}])]
         if path.startswith(f"/nodes/{NODE}/tasks/"):
             return 200, {"status": "running"} if self.at_work() else {"status": "stopped", "exitstatus": self.exitstatus}
         prefix = f"/nodes/{NODE}/qemu/"
@@ -362,6 +377,14 @@ class FakeProxmox:
             self.gate_dirs.add(f"{RESULT_DIR}/{request['run_id']}.exit-{code}")
 
 
+def decoded(form):
+    """A form or a query as Proxmox reads it (pve-http-server, src/PVE/APIServer/AnyEvent.pm, decode_urlencoded): split at "&" and
+    at ";", then each pair at EVERY "=", and what follows a second one is dropped. parse_qsl would keep it, and so hide a value
+    that was sent without being encoded."""
+    pieces = [pair.split("=") for pair in re.split("[&;]", form) if pair]
+    return {urllib.parse.unquote_plus(name): urllib.parse.unquote_plus("".join(rest[:1])) for name, *rest in pieces}
+
+
 def serve(fake, directory, name):
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -370,7 +393,7 @@ def serve(fake, directory, name):
         def answer(self):
             split = urllib.parse.urlsplit(self.path)
             raw = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
-            params = dict(urllib.parse.parse_qsl(split.query or raw, keep_blank_values=True))
+            params = decoded(split.query or raw)
             status, data = fake.handle(self.command, urllib.parse.unquote(split.path)[len("/api2/json"):], params,
                                        self.headers.get("Authorization"))
             if status == 0:
@@ -836,7 +859,7 @@ class JobCase(unittest.TestCase):
             "notice": {"guard_query": "sample_guard_ready", "guard_hosts_expected": 3},
             "build": {"template_name_prefix": "relay-agent-vm", "token_file": str(self.token_file),
                       "result_file": RESULT_FILE, "ack_file": ACK_FILE, "deadline_seconds": 5,
-                      "poll_seconds": 0.01, "wait_vm_seconds": 0.05, "configmap": IMAGE_MAP},
+                      "poll_seconds": 0.01, "wait_vm_seconds": 0.05, "max_age_days": 30, "configmap": IMAGE_MAP},
             "probe": {**probe, "configmap": R0_MAP, "max_attempts": 2, "host_release": 5,
                       "image_relay_commit_file": str(self.work / "image_relay_commit"), "tools_seconds": 5,
                       "network": {"probe_config_file": str(self.work / "network.json"), "mode": "agent",
@@ -858,7 +881,8 @@ class JobCase(unittest.TestCase):
         }
         site = {
             "template": {"pve_endpoint": f"https://127.0.0.1:{self.server.server_address[1]}/", "node_name": NODE,
-                         "build_pool_id": POOL, "template_vmid": str(BUILD_VMID), "image_sha256": IMAGE_SHA256,
+                         "build_pool_id": POOL, "template_vmid": str(BUILD_VMID),
+                         "image_url": UBUNTU.format("20261213"), "image_sha256": IMAGE_SHA256,
                          "source_commit": COMMIT, "seed_version": SEED_VERSION, "protection": "true"},
             "pool": {"test_vm_id": str(TEST_VMID)},
         }
@@ -918,6 +942,22 @@ class JobCase(unittest.TestCase):
         """What the labels of the image's ConfigMap say: (state, the host release it is said of)."""
         labels = json.loads((self.state / f"configmap-{IMAGE_MAP}.json").read_text())["metadata"].get("labels") or {}
         return labels.get(job.IMAGE_STATE), labels.get(job.IMAGE_RELEASE)
+
+    def image_age(self):
+        """And what they say of its age: (the day of the Ubuntu image in it, the word that the alerts read)."""
+        labels = json.loads((self.state / f"configmap-{IMAGE_MAP}.json").read_text())["metadata"].get("labels") or {}
+        return labels.get(job.IMAGE_UBUNTU), labels.get(job.IMAGE_AGE)
+
+    def of_ubuntu(self, day, word="fresh"):
+        """The image that is there has an Ubuntu image of that day, and the last run said this word. None: nobody said it yet."""
+        path = self.state / f"configmap-{IMAGE_MAP}.json"
+        document = json.loads(path.read_text())
+        labels = document["metadata"]["labels"]
+        for label, value in ((job.IMAGE_UBUNTU, day), (job.IMAGE_AGE, word)):
+            labels.pop(label, None)
+            if value is not None:
+                labels[label] = value
+        path.write_text(json.dumps(document))
 
     def replaced(self):
         """What the driver last wrote whole."""
@@ -1050,7 +1090,7 @@ class Build(JobCase):
             "metadata": {
                 "name": IMAGE_MAP, "namespace": "relay-agent-vm",
                 "labels": {"app.kubernetes.io/part-of": "relay-agent-jobs", job.IMAGE_STATE: "template",
-                           job.IMAGE_RELEASE: SEED_VERSION},
+                           job.IMAGE_RELEASE: SEED_VERSION, job.IMAGE_UBUNTU: "2026-12-13"},
                 "annotations": {"kustomize.toolkit.fluxcd.io/ssa": "IfNotPresent"},
             },
             "data": {
@@ -1085,6 +1125,127 @@ class Build(JobCase):
         self.assertEqual(self.run_job("build", self.config())[0], 0)
         self.assertEqual(self.data(IMAGE_MAP), {**written, "build_result": '{"recovered": true}'})
         self.assertEqual(self.image_state(), ("template", SEED_VERSION))
+        self.assertEqual(self.image_age()[0], "2026-12-13", "the template is still of the image that the applier applies")
+
+    @staticmethod
+    def day(ago):
+        """The day so many days ago, in UTC. The cases keep a day away from their limit, so that no midnight changes them."""
+        return time.strftime("%Y-%m-%d", time.gmtime(time.time() - ago * 86400))
+
+    def test_each_scheduled_run_says_how_old_the_image_is(self):
+        """The alerts read the word, and the day for their text (relay-agent-image-rules.yaml)."""
+        self.assertEqual(self.image_age(), (None, None), "no image, and no word on its age")
+        self.assertEqual(self.run_job("build", self.config())[0], 0)
+        for day, limit, word in ((self.day(0), 30, "fresh"), (self.day(28), 30, "fresh"), (self.day(31), 30, "old"),
+                                 (self.day(3), 1, "old"), (self.day(-2), 30, "unknown"), ("yesterday", 30, "unknown")):
+            with self.subTest(day, limit=limit):
+                self.of_ubuntu(day, "fresh" if word == "old" else "old")
+                replaced = len([call for call in self.kubectl_calls() if "replace" in call])
+                code, events = self.run_job("build", self.config(build__max_age_days=limit, build__scheduled=True))
+                self.assertEqual((code, events[-1]["event"]), (0, "build_done"), self.stdout)
+                self.assertEqual(self.image_age(), (day, word))
+                self.assertEqual(self.image_state(), ("template", SEED_VERSION))
+                self.assertEqual(len([call for call in self.kubectl_calls() if "replace" in call]), replaced, "labels alone")
+
+    def test_the_day_is_that_of_the_ubuntu_image_that_was_built_and_not_of_the_one_that_main_names(self):
+        self.assertEqual(self.run_job("build", self.config())[0], 0)
+        old = self.day(31)
+        newer = {"site__template__image_url": UBUNTU.format(self.day(1).replace("-", "")), "site__template__image_sha256": "d" * 64}
+        # A newer one is named, and the applier has not made its VM yet. The run waits, and the word on the old one is still renewed.
+        self.of_ubuntu(old, "fresh")
+        code, events = self.run_job("build", self.config(build__scheduled=True, **newer))
+        self.assertEqual((code, events[-1]), (0, {"event": "build_waiting", "reason": "marker_missing"}))
+        self.assertEqual((self.image_state(), self.image_age()), (("template", SEED_VERSION), (old, "old")))
+        # Another address for the same file is not another image: what is written stays.
+        self.of_ubuntu(old, "old")
+        self.assertEqual(self.run_job("build", self.config(site__template__image_url=newer["site__template__image_url"]))[0], 0)
+        self.assertEqual(self.image_age(), (old, "old"))
+
+    def test_a_build_for_another_release_makes_the_ubuntu_image_no_younger(self):
+        def build(url, sha256, release):
+            self.fresh_vm()
+            marker = job.image_inputs_marker(sha256, COMMIT, release)
+            self.fake.vms[BUILD_VMID]["config"]["description"] = BUILD_DESCRIPTION.replace(MARKER, marker)
+            self.fake.results, self.fake.after_ack = [dict(GOOD_RESULT)], [dict(SEALED_RESULT)]
+            code, _ = self.run_job("build", self.config(site__template__image_url=url, site__template__image_sha256=sha256,
+                                                        site__template__seed_version=release))
+            self.assertEqual((code, self.image_state()), (0, ("template", release)), self.stdout)
+
+        old, new = self.day(31), self.day(1)
+        for release in (SEED_VERSION, "relay-agent-host-9"):
+            build(UBUNTU.format(old.replace("-", "")), IMAGE_SHA256, release)
+            self.assertEqual(self.image_age(), (old, "old"), release)
+        build(UBUNTU.format(new.replace("-", "")), "d" * 64, "relay-agent-host-9")
+        self.assertEqual(self.image_age(), (new, "fresh"))
+
+    def test_a_template_of_another_record_does_not_keep_its_day(self):
+        """The run that made a template was cut off before its record: the labels are still those of the image before."""
+        self.assertEqual(self.run_job("build", self.config())[0], 0)
+        self.of_ubuntu(self.day(1))
+        path = self.state / f"configmap-{IMAGE_MAP}.json"
+        document = json.loads(path.read_text())
+        document["data"].update(template_name="relay-agent-vm-000000000000", image_digest="0" * 64)
+        path.write_text(json.dumps(document))
+        self.assertEqual(self.run_job("build", self.config(build__scheduled=True))[0], 0)
+        self.assertEqual((self.data(IMAGE_MAP)["image_digest"], self.image_age()[0]), (DIGEST, "2026-12-13"))
+
+    def test_an_image_whose_day_nobody_wrote_gets_it_from_the_address_that_it_was_built_from(self):
+        """As the image that was built before there was such a label."""
+        self.assertEqual(self.run_job("build", self.config())[0], 0)
+        day = self.day(1)
+        for address, expected in ((UBUNTU.format("current"), ("unknown", "unknown")),
+                                  (UBUNTU.format(day.replace("-", "")), (day, "fresh"))):
+            for said in (None, "unknown"):
+                self.of_ubuntu(said, said)
+                self.assertEqual(self.run_job("build", self.config(site__template__image_url=address))[0], 0, self.stdout)
+                self.assertEqual(self.image_age(), expected, address)
+
+    def test_a_day_that_cannot_be_read_is_never_a_fresh_image(self):
+        now = calendar.timegm(time.strptime("2027-02-11T00:00:00Z", job.STAMP))
+        for seconds, words in ((0, ("fresh", "fresh", "unknown")), (1, ("old", "fresh", "unknown"))):
+            with mock.patch.object(job.time, "time", return_value=now + seconds):
+                self.assertEqual(tuple(job.image_age(day, 60) for day in ("2026-12-13", "2027-02-11", "2027-02-12")), words)
+                for day in (None, "", "unknown", "20261213", "2026-12-13T10:40:00Z", "2026-13-01", 7):
+                    self.assertEqual(job.image_age(day, 60), "unknown", day)
+
+    def test_the_day_comes_from_a_dated_directory_of_ubuntu_and_from_nothing_else(self):
+        for url, day in ((UBUNTU.format("20261213"), "2026-12-13"), (UBUNTU.format("20261213.1"), "2026-12-13"),
+                         (UBUNTU.format("20261301"), "unknown"), (UBUNTU.format("20260230"), "unknown"),
+                         (UBUNTU.format("2026121"), "unknown"), (UBUNTU.format("20261213-beta"), "unknown"),
+                         ("https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img", "unknown"),
+                         ("https://images.example.com/releases/noble/release-20261213/ubuntu.img", "unknown"),
+                         ("https://images.example.com/?" + UBUNTU.format("20261213"), "unknown"),
+                         (UBUNTU.format("20261213") + "?release-20270101", "unknown"), ("20261213", "unknown"), ("", "unknown")):
+            self.assertEqual(job.image_day({"image_url": url}), day, url)
+
+    def test_a_run_that_cannot_say_the_age_does_not_end_well(self):
+        """Another alert counts the runs that ended well. Without this the last word would stand, and it can be `fresh`."""
+        self.assertEqual(self.run_job("build", self.config())[0], 0)
+        self.of_ubuntu("2026-11-01")
+        (self.state / f"patch-fails-{IMAGE_MAP}").touch()
+        code, events = self.run_job("build", self.config(build__scheduled=True))
+        self.assertEqual((code, events[-1]["code"]), (1, "image_age_not_written"), self.stdout)
+        (self.state / f"patch-fails-{IMAGE_MAP}").unlink()
+        self.assertEqual(self.run_job("build", self.config(build__scheduled=True))[0], 0)
+        self.assertEqual(self.image_age(), ("2026-11-01", "old"))
+
+    def test_a_new_build_leaves_the_word_on_the_last_image_until_there_is_another(self):
+        self.assertEqual(self.run_job("build", self.config())[0], 0)
+        self.of_ubuntu("2026-11-01")
+        self.assertEqual(self.failing_result(state="failed", step="role")[0], 1)
+        self.assertEqual(self.run_job("build", self.config(build__scheduled=True))[0], 0)
+        self.assertEqual((self.image_state(), self.image_age()), (("failed", SEED_VERSION), ("2026-11-01", "old")))
+        self.fresh_vm()
+        self.fake.results = [dict(GOOD_RESULT)]
+        self.fake.after_ack = [dict(SEALED_RESULT)]
+        self.assertEqual(self.run_job("build", self.config())[0], 0, self.stdout)
+        self.assertEqual((self.image_state(), self.image_age()[0]), (("template", SEED_VERSION), "2026-12-13"))
+
+    def test_a_limit_that_is_no_number_of_days_starts_nothing(self):
+        for value in (0, -30, "30", None, True):
+            code, events = self.run_job("build", self.config(build__max_age_days=value))
+            self.assertEqual((code, events[-1]["code"]), (2, "config_incomplete" if value is None else "config_invalid"), value)
+        self.assertEqual(self.fake.calls, [])
 
     def test_the_image_says_what_it_is_from_the_start_of_its_build(self):
         """Labels, which kube-state-metrics exports: the notice may not read this ConfigMap, and has to report it."""
@@ -1100,9 +1261,14 @@ class Build(JobCase):
         self.fake.results = [dict(GOOD_RESULT)]
         (self.state / f"patch-fails-{IMAGE_MAP}").touch()
         code, events = self.run_job("build", self.config())
-        self.assertEqual(code, 0, self.stdout)
+        # After the build, this run ends red for the word on the age.
+        self.assertEqual((code, events[-2]["event"], events[-1]["code"]), (1, "build_done", "image_age_not_written"), self.stdout)
         self.assertIn({"event": "image_state_not_written", "state": "building"}, events)
-        self.assertEqual(self.image_state(), ("template", SEED_VERSION))
+        self.assertEqual((self.image_state(), self.image_age()), (("template", SEED_VERSION), ("2026-12-13", None)))
+        self.assertEqual(self.data(IMAGE_MAP)["image_digest"], DIGEST)
+        (self.state / f"patch-fails-{IMAGE_MAP}").unlink()
+        self.assertEqual(self.run_job("build", self.config())[0], 0, self.stdout)
+        self.assertIn(self.image_age()[1], ("fresh", "old"))
 
     def test_a_template_that_still_has_a_drive_of_the_build_is_refused(self):
         self.assertEqual(self.run_job("build", self.config())[0], 0)
@@ -1284,7 +1450,7 @@ class Build(JobCase):
         self.assertEqual(self.fake.calls, [])
 
     def test_every_unset_site_value_refuses_before_any_request(self):
-        for variable in ("pve_endpoint", "node_name", "build_pool_id", "template_vmid", "image_sha256",
+        for variable in ("pve_endpoint", "node_name", "build_pool_id", "template_vmid", "image_url", "image_sha256",
                          "source_commit", "seed_version", "protection"):
             for placeholder in ("", "UNSET"):
                 with self.subTest(variable=variable, placeholder=placeholder):
@@ -3197,11 +3363,17 @@ class Gate(GateCase):
         self.assertEqual(self.data(R1_MAP)["passed"], "false")
 
     def test_a_recorded_gate_is_not_run_again(self):
+        """Flux makes the Job of a run again when a merge changes the programs or the image: a Job cannot be changed, and its
+        annotation says to replace it. The record stops the new one, whatever the estate looks like by then."""
         self.assertEqual(self.gate()[0], 0)
-        before = len(self.cli_calls())
-        code, events = self.gate()
-        self.assertEqual((code, events[-1]["event"]), (0, "already_recorded"))
-        self.assertEqual(len(self.cli_calls()), before)
+        before, kept = [len(self.cli_calls(asked)) for asked in (False, True)], self.data(R1_MAP)
+        self.outer.r0, self.fake.granted, self.fake.shown = [], {}, [TEST_VMID]
+        self.token_file.unlink()
+        self.test_token_file.unlink()
+        code, events = self.gate(config=self.config(gate__r0_wait_seconds=30, outer__table_id=78))
+        self.assertEqual((code, events), (0, [{"event": "already_recorded", "run_id": "r1-1", "passed": True}]))
+        self.assertEqual([len(self.cli_calls(asked)) for asked in (False, True)], before)
+        self.assertEqual((self.fake.calls, self.data(R1_MAP)), ([], kept), "nothing was asked of Proxmox, and the record is the same")
 
     def test_a_job_made_anew_for_the_next_r0_run_ends_at_its_record_and_asks_nobody_else(self):
         """The Job carries the name of the R0 run, so a new one makes it anew under the old name of its own. The record is all it reads."""
@@ -3397,6 +3569,138 @@ class GateNetwork(GateCase):
         self.assertEqual([event["reason"] for event in events if event["event"] == "gate_waiting"],
                          ["r0_not_passed", "drill_still_armed", "outer_not_read", "drill_still_armed"])
         self.assertEqual(begun, [([], [])] * 6, "nothing is asked of the CLI and nothing changes before R0 is over")
+
+    def test_the_gate_waits_for_its_rights_and_for_the_end_of_the_test_vm(self):
+        """Its pull request may be merged before `identity` has run and before the plan that removes the test VM is applied."""
+        handle, begun = self.fake.handle, []
+
+        def later(method, path, params, authorization):
+            if path == "/access/permissions":
+                begun.append((self.cli_calls(), [call for call in self.fake.calls if call[0] != "GET"]))
+                self.fake.granted = dict(list({"VM.Audit": 0, "VM.Clone": 0}.items())[:len(begun) - 1])
+                self.fake.shown = [TEST_VMID] if len(begun) in (3, 4, 5) else []
+            return handle(method, path, params, authorization)
+
+        self.fake.handle = later
+        code, events = self.gate(config=self.config(gate__r0_wait_seconds=30))
+        self.assertEqual(code, 0, self.stdout + self.stderr)
+        self.assertEqual([event for event in events if event["event"] == "gate_waiting"], [
+            {"event": "gate_waiting", "reason": reason, "seconds": 30, **detail} for reason, detail in (
+                ("template_not_granted", {"missing": ["VM.Audit", "VM.Clone"]}), ("template_not_granted", {"missing": ["VM.Clone"]}),
+                ("other_vm_seen", {"vmids": [TEST_VMID]}))])
+        self.assertEqual(begun, [([], [])] * 6, "nothing is asked of the CLI and nothing changes before both hold")
+
+    VAIN = (({}, [], "template_not_granted", {"missing": ["VM.Audit", "VM.Clone"]}),
+            ({"VM.Audit": 1}, [], "template_not_granted", {"missing": ["VM.Clone"]}),
+            ({"VM.Audit": 1, "VM.Clone": 1}, [TEST_VMID], "other_vm_seen", {"vmids": [TEST_VMID]}))
+
+    def test_a_run_that_waited_for_them_in_vain_goes_on_and_read_judges(self):
+        """The log has what it waited for, and the record the step that failed. Nothing changes and nothing is made before `read`."""
+        for number, (granted, shown, said, detail) in enumerate(self.VAIN):
+            with self.subTest(granted=granted, shown=shown):
+                (self.state / "cli-calls").unlink(missing_ok=True)
+                self.fake.granted, self.fake.shown = granted, shown
+                code, events = self.gate("read-fails", run_id=f"r1-{number}")
+                waited = [event for event in events if event["event"] == "gate_waiting"]
+                self.assertEqual([(event["reason"], {key: event.get(key) for key in detail}) for event in waited], [(said, detail)])
+                self.assertEqual((code, events[-1]["event"], self.cli_calls()), (1, "gate_done", ["gate read"]), self.stdout)
+                self.assertEqual([call for call in self.fake.calls if call[0] != "GET"], [])
+                self.assertEqual((self.data(R1_MAP)["passed"], self.data(R1_MAP).get("ended_by")), ("false", None))
+                self.assertEqual({name: step["ok"] for name, step in self.steps().items()}, {"read": False, "nothing_left": True})
+
+    def test_an_answer_that_was_taken_for_something_else_costs_the_wait_and_not_the_run(self):
+        """What Proxmox answers a token about itself was only read in its source. Where the program takes it wrongly, `read` finds the
+        template readable and no other VM, and the run passes."""
+        for granted, shown, said, _ in (self.VAIN[0], self.VAIN[2]):
+            with self.subTest(said):
+                self.fake.granted, self.fake.shown = granted, shown
+                code, events = self.gate(run_id="r1-" + said.replace("_", "-"))
+                self.assertEqual([event["reason"] for event in events if event["event"] == "gate_waiting"], [said])
+                self.assertEqual((code, self.data(R1_MAP)["passed"]), (0, "true"), self.stdout)
+
+    def test_each_of_the_two_questions_counts_for_itself(self):
+        """One that Proxmox refuses leaves the other one as it is: to go on beside the test VM, or without the rights, would fail."""
+        handle = self.fake.handle
+        for refused, asked, said in (("/access/permissions", "/cluster/resources", "other_vm_seen"),
+                                     ("/cluster/resources", "/access/permissions", "template_not_granted")):
+            with self.subTest(refused=refused):
+                looks = []
+
+                def later(method, path, params, authorization, asked=asked, looks=looks):
+                    if path == asked:
+                        looks.append(self.cli_calls())
+                        over = len(looks) > 3
+                        self.fake.granted = {"VM.Audit": 0, "VM.Clone": 0} if over else {}
+                        self.fake.shown = [] if over else [TEST_VMID]
+                    return handle(method, path, params, authorization)
+
+                (self.state / "cli-calls").unlink(missing_ok=True)
+                self.fake.handle, self.fake.forbidden_paths = later, {refused}
+                code, events = self.gate("read-fails", run_id="r1-" + said.replace("_", "-"), config=self.config(gate__r0_wait_seconds=30))
+                self.assertEqual([event["reason"] for event in events if event["event"] == "gate_waiting"], [said])
+                self.assertEqual((looks, code, self.cli_calls()), ([[]] * 4, 1, ["gate read"]), self.stdout)
+
+    def test_what_no_waiting_ends_is_left_to_the_step_read(self):
+        """An agent's VM, and a question that Proxmox refuses or answers in another form: the run goes on at once, and `read` judges."""
+        handle, agent = self.fake.handle, {"vmid": 990060, "type": "qemu", "node": NODE}
+        other_forms = {"/access/permissions": [], "/cluster/resources": {}}
+        for number, (name, change) in enumerate({
+            "an agent's VM": {"agent_members": [agent]},
+            "a refused question for the rights": {"granted": {}, "forbidden_paths": {"/access/permissions"}},
+            "a refused question for the VMs": {"shown": [TEST_VMID], "forbidden_paths": {"/cluster/resources"}},
+            "answers in another form": {"granted": {}, "handle": lambda method, path, *rest: (
+                200, other_forms[path]) if path in other_forms else handle(method, path, *rest)},
+        }.items()):
+            with self.subTest(name), mock.patch.multiple(self.fake, **change):
+                code, events = self.gate("read-fails", run_id=f"r1-{number}", config=self.config(gate__r0_wait_seconds=30))
+                self.assertEqual((code, events[-1]["event"], self.cli_calls()[-1:]), (1, "gate_done", ["gate read"]), self.stdout)
+                self.assertEqual([event for event in events if event["event"] == "gate_waiting"], [])
+
+    def test_a_proxmox_that_does_not_answer_for_a_moment_is_asked_again(self):
+        for path in ("/access/permissions", "/cluster/resources"):
+            for status in (0, 500):
+                with self.subTest(path, status=status):
+                    self.fake.hiccups = [["GET", path, "", 3, status]]
+                    code, events = self.gate("read-fails", run_id=f"r1-{path[1:7]}-{status}", config=self.config(gate__r0_wait_seconds=30))
+                    self.assertEqual((code, events[-1]["event"], self.fake.hiccups[0][3]), (1, "gate_done", 0), self.stdout)
+                    self.assertEqual([event["reason"] for event in events if event["event"] == "gate_waiting"], ["proxmox_does_not_answer"])
+        self.fake.hiccups = [["GET", "/access/permissions", "", 10**6, 500]]
+        code, events = self.gate("read-fails", run_id="r1-never")
+        self.assertEqual((code, events[-1]["event"], self.cli_calls()[-1:]), (1, "gate_done", ["gate read"]), "`read` says what is wrong")
+
+    def test_a_proxmox_that_stays_away_after_the_wait_ends_the_run_with_a_code_and_without_a_step(self):
+        """As the runbook says it, in the row of the wait."""
+        handle, away = self.fake.handle, []
+        for status, said in ((0, "transport"), (500, "api_status")):
+            with self.subTest(status=status):
+                def gone(method, path, *rest, status=status):
+                    if path == "/access/permissions":
+                        away.append(path)
+                    return (status, None) if away else handle(method, path, *rest)
+
+                away.clear()
+                self.fake.handle = gone
+                code, events = self.gate(run_id=f"r1-{status}")
+                self.assertEqual([event["reason"] for event in events if event["event"] == "gate_waiting"], ["proxmox_does_not_answer"])
+                kept = self.data(R1_MAP)
+                self.assertEqual((code, events[-1]["code"], kept["passed"], kept["ended_by"]), (1, said, "false", said), self.stdout)
+                self.assertEqual((self.steps(), self.cli_calls()), ({}, []))
+
+    def test_with_the_drill_on_or_the_host_not_read_at_the_last_look_proxmox_is_first_asked_by_read(self):
+        """As the runbook says it, in the row of the wait. What the rights or the test VM do to `read`, the stand-in of the CLI does here."""
+        for number, (reason, drill, silent, fault, steps, ended_by) in enumerate((
+                ("drill_still_armed", TEST_VMID, False, "read-fails", {"read": False}, None),
+                ("outer_not_read", 0, True, "read-fails", {"read": False}, None),
+                ("drill_still_armed", TEST_VMID, False, "", {"read": True, "outer": False}, None),
+                ("outer_not_read", 0, True, "", {"read": True}, "host_guards_refused"))):
+            with self.subTest(reason, fault=fault):
+                (self.state / "cli-calls").unlink(missing_ok=True)
+                self.outer.values["drill_vmid"], self.outer.silent, self.fake.granted, self.fake.shown = drill, silent, {}, [TEST_VMID]
+                code, events = self.gate(fault, run_id=f"r1-{number}")
+                self.assertEqual([event["reason"] for event in events if event["event"] == "gate_waiting"], [reason])
+                self.assertFalse({"/access/permissions", "/cluster/resources"} & {path for _, path in self.fake.calls})
+                self.assertEqual((code, {name: step["ok"] for name, step in self.steps().items() if name != "nothing_left"}), (1, steps))
+                self.assertEqual((self.data(R1_MAP).get("ended_by"), self.cli_calls()), (ended_by, ["gate read"]), self.stdout)
 
     def test_nothing_but_r0s_own_verdict_for_this_run_image_table_and_probe_lets_the_gate_begin(self):
         good = self.outer.r0[0][0]
@@ -3956,20 +4260,22 @@ class Notice(unittest.TestCase):
         """From Prometheus: this Job may not read the image's ConfigMap, and reaches no host."""
         def said():
             job.notice(self.config)
-            return tuple(self.reported["image"][key] for key in ("state", "release", "applied_sequence"))
+            return tuple(self.reported["image"][key] for key in ("state", "release", "ubuntu", "applied_sequence"))
 
-        self.assertEqual(said(), ("none", None, None))
+        self.assertEqual(said(), ("none", None, None, None))
         exported = {"label_relay_agent_jobs_image_state": "failed", "label_relay_agent_jobs_image_release": "sample-host-3"}
         self.image[0]["metric"].update(exported)
         self.applied = [{"metric": {}, "value": [0, "4"]}]
-        self.assertEqual(said(), ("failed", "sample-host-3", 4))
+        self.assertEqual(said(), ("failed", "sample-host-3", None, 4))
+        self.image[0]["metric"][job.exported(job.IMAGE_UBUNTU)] = "2026-12-13"
+        self.assertEqual(said(), ("failed", "sample-host-3", "2026-12-13", 4))
         # What cannot be read is said to be unknown, never taken for "nothing is there".
         for image, applied in (([], []), (self.image * 2, self.applied * 2), ([{}], [{"value": [0, "NaN"]}]),
                                (None, [{"value": [0, "0"]}])):
             self.image, self.applied = image, applied
-            self.assertEqual(said(), (None, None, None), (image, applied))
-        self.assertEqual({job.IMAGE_STATE, job.IMAGE_RELEASE},
-                         {"relay-agent-jobs/image-state", "relay-agent-jobs/image-release"})
+            self.assertEqual(said(), (None, None, None, None), (image, applied))
+        self.assertEqual((job.IMAGE_STATE, job.IMAGE_RELEASE, job.IMAGE_UBUNTU),
+                         ("relay-agent-jobs/image-state", "relay-agent-jobs/image-release", "relay-agent-jobs/image-ubuntu"))
 
     def test_an_object_that_is_not_there_has_no_plan_yet(self):
         """The VM objects are made only after the SDN is applied, and the SDN is applied only after its notice. At a

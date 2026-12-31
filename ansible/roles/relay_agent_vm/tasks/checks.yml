@@ -58,6 +58,7 @@
     relay_agent_vm_image_check_settings:
       excluded_packages: "{{ relay_agent_vm_excluded_packages }}"
       excluded_units: "{{ relay_agent_vm_excluded_units }}"
+      units_off: "{{ relay_agent_vm_units_off }}"
       excluded_commands: "{{ relay_agent_vm_excluded_commands }}"
       excluded_users: "{{ relay_agent_vm_excluded_users }}"
       excluded_home_paths: "{{ relay_agent_vm_excluded_home_paths }}"
@@ -92,6 +93,7 @@
       harness_programs: "{{ relay_agent_vm_harness_programs + (relay_agent_vm_search_programs | map(attribute='name') | list) }}"
       search_programs: "{{ relay_agent_vm_search_programs }}"
       harness_program_dirs: "{{ relay_agent_vm_harness_program_dirs }}"
+      browser_dirs: "{{ relay_agent_vm_browser_dirs }}"
 
 # Before the checks: the build is over, so the guard that kept package installs from starting services goes.
 # The image check fails on an image that still has it (no service would start from a later package install). On every

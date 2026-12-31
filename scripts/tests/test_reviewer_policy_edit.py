@@ -18,11 +18,14 @@ import tempfile
 import time
 import unittest
 
+import yaml
+
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TOOL = os.path.join(REPO, "scripts", "reviewer-policy-edit.py")
 ROLE = os.path.join(REPO, "ansible", "roles", "pr_reviewer", "defaults", "main.yml")
 FIVE = ["ailab", "llm-router", "dsh-team-conductor", "cloudlab", "platform"]
-NEW = ["dev-worker-5-bot", "dev-worker-6-bot"]
+NEW = ["scripts/relay-operator.py", "scripts/relay-admin-call.py"]
+LINES = [f'owner_approval_paths_by_repo > cchifor/ailab: "{path}"' for path in NEW]  # as the tool prints them, after its + or -
 
 # The stand-in for both programs. State is files in FAKE: policy.git, token (the live owner token), dsh (the repositories
 # that still have dsh), mode (what goes wrong), calls (one line per call that matters), slow (seconds that a delete takes).
@@ -155,7 +158,12 @@ def tool_for(raw, commit, blob=None):
     return code
 
 
-AFTER = policy(merge_authors=["chifor", "renovate-bot", "dev-worker-1-bot", *NEW])
+def paths(ailab):
+    """The policy of these tests with AILAB as the list of cchifor/ailab."""
+    return policy(owner_approval_paths_by_repo={"cchifor/ailab": ailab, "cchifor/other": ["mise.toml"]})
+
+
+AFTER = paths([".gitea/workflows/", *NEW])
 
 
 @unittest.skipUnless(os.name == "posix", "the stand-ins are POSIX programs")
@@ -257,8 +265,7 @@ class ReviewerPolicyEditTest(unittest.TestCase):
     # -- write -----------------------------------------------------------------------------------------------
     def test_a_dry_run_shows_exactly_the_change_and_sends_nothing(self):
         out = self.run_tool("write")
-        self.assertEqual(sorted(l for l in out.splitlines() if re.match(r"[-+] ", l)),
-                         [f'+ merge_authors: "{a}"' for a in NEW])
+        self.assertEqual([l for l in out.splitlines() if re.match(r"[-+] ", l)], [f"+ {line}" for line in LINES])
         self.assertNotIn("mise.toml", out, "nothing else of the private policy is printed")
         self.assertIn("DRY RUN", out)
         self.assertEqual((self.calls(), self.live()), ([], self.before))
@@ -338,7 +345,7 @@ class ReviewerPolicyEditTest(unittest.TestCase):
 
     def test_the_tool_that_ships_refuses_the_file_of_these_tests(self):
         out = self.run_tool("write", "--execute", code=2, tool=TOOL)
-        self.assertIn("no file with the blob id e6ef7cba8cd940dad9a10f8dd81f94d273980c01", out)
+        self.assertIn(f"no file with the blob id {self.module().BEFORE_BLOB}", out)
         self.assertEqual((self.calls(), self.live()), ([], self.before))
 
     def test_only_the_blob_id_of_the_file_before_is_accepted(self):
@@ -649,7 +656,7 @@ class ReviewerPolicyEditTest(unittest.TestCase):
         self.assertIn("nothing to do", self.run_tool("undo", "--execute"))
         self.run_tool("write", "--execute")
         out = self.run_tool("undo")
-        self.assertEqual(sorted(l for l in out.splitlines() if re.match(r"[-+] ", l)), [f'- merge_authors: "{a}"' for a in NEW])
+        self.assertEqual([l for l in out.splitlines() if re.match(r"[-+] ", l)], [f"- {line}" for line in LINES])
         self.assertEqual((self.calls(), json.loads(self.live())), ([], AFTER))
         self.run_tool("undo", "--execute")
         self.assert_sent(1)
@@ -700,22 +707,33 @@ class ReviewerPolicyEditTest(unittest.TestCase):
         spec.loader.exec_module(module)
         return module
 
-    def test_an_author_who_is_there_already_stays_where_it_is(self):
-        there = ["dev-worker-6-bot", "chifor"]
-        self.start_from(compact(policy(merge_authors=there)))
+    def test_the_paths_that_are_there_stay_where_they_are(self):
+        # Their neighbours are other paths, not other spellings: the tests, a longer name, the same with _ for -, the directory.
+        there = ["scripts/tests/test_relay_operator.py", "z/", f"{NEW[0]}.md", NEW[1].replace("-", "_"), "scripts/", ".gitea/workflows/"]
+        self.start_from(compact(paths(there)))
         out = self.run_tool("write", "--execute")
-        self.assertEqual(json.loads(self.live())["merge_authors"], [*there, "dev-worker-5-bot"])
-        self.assertEqual(re.findall(r"^[-+] .*", out, re.M), ['+ merge_authors: "dev-worker-5-bot"'], out)
+        self.assertEqual(json.loads(self.live()), paths([*there, *NEW]))
+        self.assertEqual(re.findall(r"^[-+] .*", out, re.M), [f"+ {line}" for line in LINES], out)
 
     def test_it_refuses_a_file_in_which_the_change_is_not_the_one_that_was_decided(self):
+        spellings = [other for path in NEW for other in (
+            path.replace("relay-", "Relay-"), path.upper(), f"/{path}", f"./{path}", f"{path}/", f" {path}",
+            path.replace("/", "//", 1), path.replace("/", "/./", 1))]
         for why, raw in (
-                ("merge authors already", compact(policy(merge_authors=["chifor", *NEW]))),
-                # A case variant is neither taken as there nor added beside: a person decides that file.
-                ("Dev-Worker-5-Bot in another letter case", compact(policy(merge_authors=["chifor", "Dev-Worker-5-Bot"]))),
-                ("DEV-WORKER-6-BOT in another letter case", compact(policy(merge_authors=["DEV-WORKER-6-BOT", "dev-worker-5-bot"]))),
-                ("merge_authors is not a list", compact(policy(merge_authors="chifor"))),
-                ("merge_authors is not a list", compact(policy(merge_authors=["chifor", 7]))),
-                ("merge_authors", compact({k: v for k, v in policy().items() if k != "merge_authors"})),
+                ("already: there is nothing to change", compact(paths([".gitea/workflows/", *NEW]))),
+                # One without the other is not the file of the decision either.
+                *((f"{path} is in the list of cchifor/ailab already, and not the rest", compact(paths([path, "z/"]))) for path in NEW),
+                # Another spelling is neither taken as there nor added beside: a person decides that file.
+                *((f"holds {json.dumps([other])}, another spelling", compact(paths([".gitea/workflows/", other]))) for other in spellings),
+                ("another spelling", compact(paths([*NEW, spellings[0]]))),
+                ("the entry of cchifor/ailab is not a list of paths", compact(paths(NEW[0]))),
+                ("the entry of cchifor/ailab is not a list of paths", compact(paths([".gitea/workflows/", 7]))),
+                ("does not name repositories", compact(policy(owner_approval_paths_by_repo=["cchifor/ailab"]))),
+                ("does not name repositories", compact(policy(owner_approval_paths_by_repo={}))),
+                ("the file has no 'cchifor/ailab'", compact(policy(owner_approval_paths_by_repo={"cchifor/other": ["mise.toml"]}))),
+                ("the file has no 'cchifor/ailab'", compact(policy(owner_approval_paths_by_repo={"cchifor/Ailab": []}))),
+                ("the file has no 'owner_approval_paths_by_repo'",
+                 compact({k: v for k, v in policy().items() if k != "owner_approval_paths_by_repo"})),
                 ("twice", compact(policy())[:-1] + b', "epoch": "another"}')):
             with self.subTest(raw):
                 self.start_from(raw)
@@ -724,23 +742,52 @@ class ReviewerPolicyEditTest(unittest.TestCase):
 
     def test_it_refuses_a_change_of_anything_else(self):
         tool = self.module()
-        decided = tool.workers_join
-        for key, value in (("epoch", "another"), ("v", 3), ("automerge", False), ("merge_authors_by_repo", {"o/r": ["x"]}),
-                           ("surplus", [])):
+        decided = tool.paths_join
+        for key, value in (("epoch", "another"), ("v", 3), ("automerge", False), ("merge_authors", ["chifor"]), ("surplus", [])):
             with self.subTest(key):
-                tool.workers_join = lambda p, k=key, v=value: (decided(p), p.update({k: v}))
+                tool.paths_join = lambda p, k=key, v=value: (decided(p), p.update({k: v}))
                 with self.assertRaisesRegex(tool.Refused, key):
                     tool.changed(self.before)
 
-    def test_the_authors_are_the_ones_of_the_decision(self):
-        # The role's list is the decided set (owner decision 2026-12-27, slots 5 and 6); the policy gets the two it lacked.
-        # What the decision means is that both are in the role's list, wherever they stand in it.
+    def test_it_refuses_any_other_change_of_the_lists(self):
+        # They are all under the one key that may change.
+        tool = self.module()
+        decided = tool.paths_join
+        elsewhere = "also touch the list of another repository"
+        here = f"not be the former one with {re.escape(' and '.join(NEW))} at its end"
+        for what, why, more in (
+                ("an entry more in another list", elsewhere, lambda lists: lists["cchifor/other"].append("x")),
+                ("another list more", elsewhere, lambda lists: lists.update({"cchifor/new": None})),
+                ("another list less", elsewhere, lambda lists: lists.pop("cchifor/other")),
+                ("an entry less", here, lambda lists: lists["cchifor/ailab"].remove(".gitea/workflows/")),
+                ("three entries more", here, lambda lists: lists["cchifor/ailab"].append("x")),
+                ("one entry more", here, lambda lists: lists["cchifor/ailab"].remove(NEW[1])),
+                ("no entry more", here, lambda lists: lists.update({"cchifor/ailab": [".gitea/workflows/"]})),
+                ("another order", here, lambda lists: lists["cchifor/ailab"].reverse()),
+                ("the list is gone", here, lambda lists: lists.pop("cchifor/ailab"))):
+            with self.subTest(what):
+                tool.paths_join = lambda p, more=more: (decided(p), more(p["owner_approval_paths_by_repo"]))
+                with self.assertRaisesRegex(tool.Refused, why):
+                    tool.changed(self.before)
+        # No lists any more, or something else in their place: a refusal like the others, and no error of the program.
+        for value in ("gone", None, [], {}, 7):
+            with self.subTest(value=value):
+                tool.paths_join = lambda p, value=value: (decided(p), p.pop("owner_approval_paths_by_repo"), value == "gone" or p.update(
+                    owner_approval_paths_by_repo=value))
+                with self.assertRaisesRegex(tool.Refused, "owner_approval_paths_by_repo would not name repositories any more"):
+                    tool.changed(self.before)
+        tool.paths_join = decided
+        self.assertEqual(json.loads(tool.changed(self.before)), AFTER)
+
+    def test_the_paths_are_entries_of_the_roles_list(self):
+        # The role's list is the reviewed one: the entries stand there in the same spelling, wherever in the list they are. And each
+        # is a file of this checkout, so this test is red too when one of the scripts goes or gets another name.
         with open(ROLE, encoding="utf-8") as f:
-            block = re.search(r"^pr_reviewer_merge_authors:\n((?:[ \t]*(?:-.*|#.*)?\n)+)", f.read(), re.M)
-        self.assertIsNotNone(block, f"no pr_reviewer_merge_authors list in {ROLE}")
-        role = {m.strip("'\"") for m in re.findall(r"^\s*-\s*(\S+)", block.group(1), re.M)}
-        self.assertEqual(self.module().NEW_AUTHORS, NEW)
-        self.assertLessEqual(set(NEW), role, f"pr_reviewer_merge_authors in {ROLE} lacks one of {NEW}: {sorted(role)}")
+            role = yaml.safe_load(f)["pr_reviewer_owner_approval_paths_by_repo"]
+        tool = self.module()
+        self.assertEqual((tool.PATHS_OF, tool.NEW_PATHS), ("cchifor/ailab", NEW))
+        self.assertEqual([path for path in NEW if path not in role["cchifor/ailab"]], [], "not in the role's list")
+        self.assertEqual([path for path in NEW if not os.path.isfile(os.path.join(REPO, path))], [], "not a file of this checkout")
 
     def test_the_difference_shows_nested_values_removals_and_empty_containers(self):
         # The printer as a change needs it that removes, empties or nests (the dsh change did all three).
