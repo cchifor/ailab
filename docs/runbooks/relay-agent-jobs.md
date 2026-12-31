@@ -239,7 +239,8 @@ covers one run, and a repeat waits for the next yes.
 
 1. **Stop: not before the last run of the gate has ended and its verdict is read.** The operator reads the ConfigMap
    `relay-agent-vm-gate-r1`: its run is the one of `runs.gate`, and the Job of that run has ended. While that does not hold, nobody
-   starts `identity`, not the dry run either. A run that still has `read` before it would see the test VM and fail there.
+   starts `identity`, not the dry run either. A run that has not begun its steps would see the test VM from then on: it waits until that VM
+   is gone (`other_vm_seen` in its log), for at most an hour in all, and then fails at `read`.
 2. **Stop: no new image from the start of `identity` until `verify: ok`.** The operator starts it only while the template's protection is
    on, on `main` and on the host (read as [before a run of the gate](#before-a-run-of-the-gate)). Until a run has said `verify: ok` nobody
    merges the pull request that takes it off ([act 37](relay-agent-automation.md#human-acts)), and no run of the gate begins.
@@ -257,10 +258,14 @@ and nothing else: fewer than eight, once one was made. With any other change in 
 rows that the pool still lacks, at most four `pveum acl modify`, and no `pveum acl delete`; `verify` fails until they are there, and names
 each. Repeat `identity`: it sets them and nothing else. Until then this fails closed. A token that lacks its own row on the pool or its
 user's has no right on the new template, and none gets a right beyond those of the move. Nothing makes a VM from that template with such
-a token: a run of the gate ends at `read`, and what is lost is its run id.
+a token. A run of the gate that begins then waits for the rights, for at most an hour in all, and has started nothing: **the repeat of
+`identity` within that hour lets it go on**, and the first stop above does not hold that repeat back. After the hour the run goes on without
+them and fails at `read`, and what is lost is its run id.
 
 No Proxmox token is made in such a run, so [the two logins](relay-agent-bootstrap.md#the-two-logins) of the bootstrap stay closed.
-Without the rights the gate makes no VM: it fails at `read`, where `template-image` says `forbidden`.
+Without the rights the gate makes no VM: its log says `template_not_granted` with what is `missing` while it waits. When it has waited in
+vain it fails at `read`, where `template-image` says `forbidden`; with `VM.Clone` alone missing it fails at `create`, because Proxmox
+refuses the clone ([the row of the wait](#the-r1-gate)).
 
 ### The build failed: what now
 
@@ -481,7 +486,7 @@ CLI and the provider's TEST token, and has no other credential. In this order:
 | --- | --- | --- |
 | (commands) | | Every command and every `gate` step this Job uses is asked for without an option, which changes nothing. An image that lacks one ends the run before any VM: exit 2, `gate_image_lacks_command`, and `missing` names them |
 | (sweep) | | What an earlier run left is removed |
-| (wait) | | For at most an hour (`gate_waiting`), until Prometheus shows the label `relay-agent-jobs/r0-passed` of R0's record with the value of this R0 run, image, table and probe, and until the host says that [the drill](relay-agent-outer-filter.md#the-drill) is off. Nothing runs meanwhile. Without R0's verdict the run ends with `r0_not_passed`; with the drill still on it fails at `outer` |
+| (wait) | | For at most an hour in all (`gate_waiting`, with the reason), until Prometheus shows the label `relay-agent-jobs/r0-passed` of R0's record with the value of this R0 run, image, table and probe; until the host says that [the drill](relay-agent-outer-filter.md#the-drill) is off; until the token has [its rights on the template](#the-rights-on-the-template) (`template_not_granted`, with what is `missing`); and until it sees no VM but the gate's, an agent's and the template, which means that the test VM is gone (`other_vm_seen`, with its `vmids`). Nothing runs meanwhile. Each look asks Proxmox for the last two only when the first two hold. Each of these two counts for itself: a question that Proxmox refuses, or answers in another form, is nothing to wait for, and the other one still is. **After the hour only the verdict of R0 ends the run**, because no later step asks for it: its record has `r0_not_passed` as `ended_by`. In every other case the run goes on, and the steps judge; what it waited for is in its log, and the step that failed is in its record. Without `VM.Audit` on the template, or beside the test VM, it fails at `read`. After `read` the host is looked at once more: a drill that is still on (`drill_still_armed`) fails the run at `outer`, and a host that still says nothing (`outer_not_read`) ends it. Its `ended_by` is [`heat_start_refused`](#heat) when the temperatures of the host are missing too, because they are asked first, and [`host_guards_refused`](#the-hosts-guards) when they are there. With `VM.Clone` alone missing it fails at `create`, because Proxmox refuses the clone. With a Proxmox that is still away (`proxmox_does_not_answer`) the run ends without a step `read`, with `transport` or `api_status` as `ended_by` |
 | `read` | | Proxmox VE is 9.2.2 or a later 9 (`OLDEST_PVE` of the script: the versions whose source was read for this gate). The version is read from the host and stands in the record; the listing, the template and the storage are as the provider expects. A VM that the token sees and that is neither the gate's nor the template ends the run here |
 | (host) | | A host whose table is another, whose other rules changed or whose drill is still on gets no VM: the run ends here, as `outer` |
 | `create` | 1 | **The first VM** is made, and stays stopped |
@@ -513,7 +518,10 @@ of the table is there and passed.
 `ended_by: not_ended` stands there while the run is on, and it stays when the pod was killed or the last write failed: it is a
 verdict only once the Job has ended. The same run id does nothing as long as that verdict is stored, and another try is a new
 `runs.gate`. When the log says `gate_record_not_written`, or the record was lost, another try needs a new `runs.gate` too:
-nothing else keeps the same id from running again. **No new `runs.gate` and no change of the three programs
+nothing else keeps the same id from running again. **A merge that changes one of the three programs, the gate's image or `runs.probe`
+replaces the Job of the last run**: a Job cannot be changed, so Flux deletes it and makes it again, as its annotation `force` says. The new
+one finds the verdict, says `already_recorded` and ends; it asks nothing of Proxmox and writes nothing. The pod's log goes with the old Job.
+The record stays, and Loki has the log for seven days. **No new `runs.gate` and no change of the three programs
 while a run is on**: Flux starts a second gate beside the first, and each removes the VMs of the other.
 
 To run R1, one pull request with `site.yaml` and, for the first run, one line of the Job. It is merged after R0 is judged and the test
@@ -543,13 +551,13 @@ is right for R1, which comes before the first agent.
 **Two stops, before every merge of a new `runs.gate`.** The operator reads both from the Proxmox API of `ai-node3` right before the
 merge and puts what the two answers say on these points into the pull request. **That is no command on a host:** it is a `GET` with a
 token that may audit and change nothing (`Pool.Audit` on the build pool, `VM.Audit` on its VMs). While one does not hold, or nobody has
-read it, the pull request is not merged. No program asks for them before the run, and a run that begins without them has failed and is
-used up.
+read it, the pull request is not merged. The gate itself waits an hour for the end of the test VM; for the protection no program asks
+before the run. A run that has waited in vain, or that begins without the protection, fails and is used up.
 
 1. **The test VM is gone, on the host and not only in the commit.** `test_vm.enabled` is `false`, that plan is applied, and
    `GET /pools?poolid=<build pool>` names one member, the VMID of the template. An answer that does not name the template says nothing
-   about the test VM. The gate's token sees that pool, and the gate refuses at `read` when a VM is there that is neither its own nor the
-   template.
+   about the test VM. The gate's token sees that pool. While the test VM is there the gate waits (`other_vm_seen` in its log), for at most
+   an hour in all, and then fails at `read`. For an agent's VM it does not wait: that one it refuses at `read`.
 2. **The template is one, and its protection is on.** `GET /nodes/<node>/qemu/<template VMID>/config` has `template` 1 and `protection` 1.
    A build that is still on is refused at `read`. Without the protection the proof does not send the delete of the template and counts
    that row as failed, so the run cannot pass.
