@@ -1100,8 +1100,8 @@ account with **no Relay membership at rest**:
    `delete-host ID --expect-name NAME --expect-revision N --expect-last-seen TEXT|null` (see below),
    `remove-cluster-agent WORKER --expect-name NAME --installation ID --owner-decision KEY` (see below),
    `approve-host ID --expect-name NAME --expect-revision N --expect-account ACCOUNT --expect-sockets default
-   --owner-decision KEY` (see below), the only approval there is. There is no grant, no policy, no delegation,
-   no key creation and no key reveal;
+   --owner-decision KEY` (see below), the only approval there is, and none without an owner decision. There is no
+   grant, no policy, no delegation, no key creation and no key reveal;
 4. `POST /api/auth/logout` with `Origin` (without it the 403 would leave the session alive for 8 h),
    then `/api/auth/me` must answer 401;
 5. in a `finally` that already covers the grant (`member.js` can commit and still report a transport
@@ -1115,25 +1115,31 @@ admin membership at every use of a worker grant, creation policy, management aut
 repository grant (`workers/grants/authority.ts`, `management/authority.ts`, `delegation/service.ts`, …).
 Approved by this identity, they would fail `approver_invalid` the moment its membership is removed.
 Installation approval (I3) stays a human admin's step too. The one approval the tool can make is
-`approve-host`, for the two hosts below: a host's approval is a state of the host itself, and Relay does not
-look at its approver again.
+`approve-host`, for a host that an owner decision names (below; none now): a host's approval is a state of the
+host itself, and Relay does not look at its approver again.
 
-**Approving a host an owner decision names (2026-12-31).** This is Fleet's Approve of a waiting host
-(`POST /api/connectors/:id/authorize` with the request's `revision`, admin only, `decideHost` in Relay's
-`server/host-decisions.ts`). `KEY` is an `APPROVE_DECISIONS` entry in `relay-admin-call.py`. The one entry,
-`2026-12-31-dev-workers-5-6`, holds the owner's words and the two names `dev-worker-5` and `dev-worker-6`. The account
-beside them is not in the owner's words: it is the user of the group `dev_workers` in `inventory/hosts.yml`, which these
-connectors run as. Any other name or account is refused before a request is sent. So is every name when `granted` of the
-entry is not `True`, from its `notAfter` on (2027-01-08T00:00Z), and when that time is missing or cannot be read. The
-entry is taken out of the file once both hosts are approved.
+**Approving a host an owner decision names (2026-12-31).** It was done once. On 2026-12-31 the owner decided that this tool
+may approve `dev-worker-5` and `dev-worker-6`, and it approved the two waiting requests at 20:11 and 20:12 UTC. Both calls
+ended with 0, both hosts read `approved` at revision 2, and their connectors were connected. The decision,
+`2026-12-31-dev-workers-5-6`, was then taken out of `relay-admin-call.py`; its words are in the history of that file.
+
+**Now it approves no host.** `APPROVE_DECISIONS` in `relay-admin-call.py` is empty, and `approve-host` says so and refuses
+before it logs in at Relay. A host that asks for access is approved in Fleet by an administrator. Another use needs
+another decision of the owner and an entry for it, in a request of its own: `KEY`, the owner's words, the exact names, the
+account their connectors run as, `granted: True`, and a `notAfter` some days ahead. Any other name or account is refused
+before a request is sent. So is every name when `granted` is not `True`, from `notAfter` on, and when that time is missing
+or cannot be read. The entry is taken out once its hosts are approved.
+
+What follows is how it works with an entry. It is Fleet's Approve of a waiting host (`POST /api/connectors/:id/authorize`
+with the request's `revision`, admin only, `decideHost` in Relay's `server/host-decisions.ts`).
 
 ```bash
 # 1. On the machine: the connector's own line "Waiting for ... approval at ... (installation ID)" names the ID.
 # 2. Read the request: name, access_state `pending`, revision, version, platform.
 python scripts/relay-operator.py call list-hosts --match <host-uuid>
 # 3. Approve it, pinned to what you read. ACCOUNT is the account the connector runs as.
-python scripts/relay-operator.py call approve-host <host-uuid> --expect-name dev-worker-5 --expect-revision <N> \
-  --expect-account <ACCOUNT> --expect-sockets default --owner-decision 2026-12-31-dev-workers-5-6
+python scripts/relay-operator.py call approve-host <host-uuid> --expect-name <NAME> --expect-revision <N> \
+  --expect-account <ACCOUNT> --expect-sockets default --owner-decision <KEY>
 ```
 
 - **Before.** It reads the hosts once and refuses, sending nothing, unless exactly one host has the ID and it carries

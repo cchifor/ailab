@@ -1,0 +1,192 @@
+---
+# `pi` on PATH (owner, 2026-12-31: "add pi in the command path on all dev workers and operator"): the Pi coding agent of
+# the runtime (tasks/pi_runtime.yml), and each user's Pi on the LLM router the way codex is (tasks/codex.yml). Imported by
+# tasks/main.yml and by dev_operator, after the runtime, both with tag `pi`:
+#   ansible-playbook dev-workers.yml -l dev-worker-N -t pi        just dev-operator -t pi
+# While the router provider AND dev_worker_pi_enabled are on (defaults/main.yml):
+#   1. dev_worker_pi_command (/usr/local/bin/pi): a wrapper that execs <runtime>/current/bin/pi. Not a link: bin/pi
+#      (files/qwen-pi-bin) finds its release from its own path, so through a link it would look for Node in /usr/local.
+#   2. ~/.pi/agent/models.json: the provider dev_worker_codex_router_provider, and only it (the user's own providers
+#      stay): the router's base URL, the OpenAI Responses API, the codex model, and the key from
+#      `!/usr/local/bin/codex-router-key`, the command codex's provider runs for its bearer (tasks/codex.yml installs
+#      it; its two tasks there carry `pi` too). No key on disk, in argv or in the environment.
+#   3. ~/.pi/agent/settings.json: defaultProvider, defaultModel and defaultThinkingLevel, pinned in place (the user's
+#      other settings stay), as codex.yml pins `model` and `model_reasoning_effort`.
+# Off removes the command, the provider, and defaultProvider/defaultModel where they name it. The runtime stays.
+#
+# The two files are the user's as well (Pi and the user write them): they are changed by key and written only when a
+# value differs, never templated whole. Everything under a home runs AS THAT USER (become_user), in one step per user,
+# so the kernel decides what it may touch and root follows nothing a user controls; a link among the Pi paths is not
+# followed at all, only named. That step prints names only, never content: a provider of the user's own may
+# hold a literal key. A file it cannot use (a link, not a JSON object, unreadable, unwritable) is left as it is and recorded;
+# the rest of the converge goes on, and the run fails at its end, naming the files (tasks/main.yml's last task, and
+# dev_operator's). Off ignores such a file: there is nothing of the role's to remove from it.
+- name: Whether the pi command is wanted (router provider on and pi on)
+  ansible.builtin.set_fact:
+    dev_worker_pi_on: "{{ (dev_worker_codex_router_enabled | bool) and (dev_worker_pi_enabled | bool) }}"
+
+- name: Validate the Pi defaults (the default model is one Pi lists)
+  ansible.builtin.assert:
+    that:
+      - dev_worker_pi_default_model | length > 0
+      - dev_worker_pi_default_model in (dev_worker_pi_router_models | map(attribute='id') | list)
+    fail_msg: dev_worker_pi_default_model must be the (non-empty) id of one of dev_worker_pi_router_models.
+    quiet: true
+  when: dev_worker_pi_on | bool
+
+# The thinking level is pinned only when Pi has that level: codex's efforts include some Pi does not (`ultra`).
+- name: The defaults pinned in each user's settings.json
+  ansible.builtin.set_fact:
+    dev_worker_pi_settings_pins: >-
+      {{ {'defaultProvider': dev_worker_codex_router_provider, 'defaultModel': dev_worker_pi_default_model}
+         | combine({'defaultThinkingLevel': dev_worker_pi_thinking_level}
+                   if dev_worker_pi_thinking_level in ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] else {}) }}
+
+- name: The pi command (a wrapper that runs the runtime's bin/pi)
+  ansible.builtin.template:
+    src: pi-command.j2
+    dest: "{{ dev_worker_pi_command }}"
+    owner: root
+    group: root
+    mode: "0755"
+  when: dev_worker_pi_on | bool
+
+- name: No pi command while pi is off
+  ansible.builtin.file:
+    path: "{{ dev_worker_pi_command }}"
+    state: absent
+  when: not (dev_worker_pi_on | bool)
+
+# One step per user, as the user. Arguments: on|off, apply|check (--check reads and reports, writes nothing), the agent
+# directory, the provider id, the provider (JSON), the settings pins (JSON); none of them secret. On: ~/.pi and
+# ~/.pi/agent 0700, the provider in models.json, the pins in settings.json. Off: the provider and the defaults that name
+# it go. A file is replaced atomically (a temporary file in its directory, then rename), mode 0600, key order kept. A
+# link (~/.pi, ~/.pi/agent or either file) is left as it is and named: the role writes these paths, never wherever a
+# link points. Output: {"changed": [paths], "bad": ["path: reason"]}.
+- name: Each user's Pi models.json and settings.json, as the user (names only in the output, never content)
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -I
+      - -c
+      - |
+        import json, os, sys, tempfile
+        state, run, agent, pid, provider, pins = sys.argv[1:7]
+        on, apply = state == "on", run == "apply"
+        provider, pins = json.loads(provider), json.loads(pins)
+        out = {"changed": [], "bad": []}
+
+        def load(path, models):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    text = f.read().strip()
+            except FileNotFoundError:
+                return None, None
+            except (OSError, ValueError) as e:
+                return None, "unreadable (%s)" % type(e).__name__
+            try:
+                doc = json.loads(text) if text else {}
+            except ValueError:
+                return None, "not JSON"
+            if not isinstance(doc, dict):
+                return None, "not a JSON object"
+            if models and not isinstance(doc.get("providers", {}), dict):
+                return None, "its providers is not a JSON object"
+            return doc, None
+
+        def save(path, doc):
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix="." + os.path.basename(path) + ".")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(doc, f, indent=2, ensure_ascii=False)
+                    f.write("\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, path)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+
+        def models_want(have):
+            providers = dict(have.get("providers", {}))
+            if on:
+                providers[pid] = provider
+            else:
+                providers.pop(pid, None)
+            return dict(have, providers=providers) if (on or "providers" in have) else have
+
+        def settings_want(have):
+            if on:
+                return dict(have, **pins)
+            if have.get("defaultProvider") != pid:
+                return have
+            return {k: v for k, v in have.items() if k not in ("defaultProvider", "defaultModel")}
+
+        def act(path, change):
+            # Changed once done (or, in --check, due); a refusal (the user may not) is recorded, never raised.
+            try:
+                if apply:
+                    change()
+                out["changed"].append(path)
+            except OSError as e:
+                out["bad"].append("%s: not changed (%s)" % (path, type(e).__name__))
+                return False
+            return True
+
+        # A link (directory or file) is left as it is and named: the role writes these paths themselves, never
+        # wherever a link points.
+        links = [p for p in (os.path.dirname(agent), agent) if os.path.islink(p)]
+        if links:
+            if on:
+                out["bad"] += ["%s: a link, left as it is" % p for p in links]
+            print(json.dumps(out))
+            sys.exit(0)
+        if on:
+            for d in (os.path.dirname(agent), agent):
+                if not os.path.isdir(d):
+                    if not act(d, lambda d=d: os.mkdir(d, 0o700)):
+                        break
+                elif os.stat(d).st_mode & 0o7777 != 0o700:
+                    if not act(d, lambda d=d: os.chmod(d, 0o700)):
+                        break
+        for name, want in (("models.json", models_want), ("settings.json", settings_want)):
+            path = os.path.join(agent, name)
+            if os.path.islink(path):
+                if on:
+                    out["bad"].append("%s: a link, left as it is" % path)
+                continue
+            have, err = load(path, name == "models.json")
+            if err:
+                if on:
+                    out["bad"].append("%s: %s" % (path, err))
+                continue
+            if have is None and not on:
+                continue
+            new = want(have or {})
+            if have is None or new != have:
+                act(path, lambda path=path, new=new: save(path, new))
+        print(json.dumps(out))
+      - "{{ 'on' if dev_worker_pi_on | bool else 'off' }}"
+      - "{{ 'check' if ansible_check_mode else 'apply' }}"
+      - "{{ item.home }}/.pi/agent"
+      - "{{ dev_worker_codex_router_provider }}"
+      - "{{ dev_worker_pi_router_provider | to_json }}"
+      - "{{ dev_worker_pi_settings_pins | to_json }}"
+  become: true
+  become_user: "{{ item.name }}"
+  check_mode: false
+  register: dev_worker_pi_config
+  changed_when: (dev_worker_pi_config.stdout | from_json).changed | length > 0
+  loop: "{{ dev_worker_users }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+# Failed at the end of the run (tasks/main.yml's last task, and dev_operator's), so one user's broken file does not stop
+# what comes after this file.
+- name: The users' Pi files left as they were (named; the run fails at its end while any is listed)
+  ansible.builtin.set_fact:
+    dev_worker_pi_bad_files: >-
+      {{ dev_worker_pi_config.results | map(attribute='stdout') | map('from_json') | map(attribute='bad') | flatten }}

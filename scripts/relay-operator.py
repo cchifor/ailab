@@ -29,8 +29,8 @@ Secret). The identity holds Relay admin ONLY between the grant and the revoke of
 runs in a finally block and is read back. It must never approve
 grants, creation policies or delegations: Relay re-checks the approver's CURRENT admin membership at
 every use of those (docs/runbooks/relay.md, "Operator automation identity").
-approve-host is the ONLY approval `call` can make: a waiting host named dev-worker-5 or dev-worker-6, under the
-owner decision that names these two. A host's approval stays valid after the membership is gone.
+approve-host is the ONLY approval `call` can make: a waiting host that an owner decision names (APPROVE_DECISIONS in
+relay-admin-call.py), and no host without one. A host's approval stays valid after the membership is gone.
 
 Requires kubectl context admin@ai (cluster admin is the real gate) and docker. Secrets travel only
 through stdin pipes: the OpenBao breakglass token, the password. Nothing is written to disk.

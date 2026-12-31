@@ -146,6 +146,8 @@ Infra VLAN 2 since C2 (user `c4`). The same tofu module and base image as the de
   agent renders to `/var/lib/ailab-admin/llm-router-key`. There is no `cred` here, so
   `dev_worker_codex_router_key_file` selects the helper that reads that file (`codex-router-key-file.j2`, no cache:
   the file keeps its last render through an OpenBao outage). `just dev-operator -t openbao,codex`.
+  `pi` runs on the same key and route ("Pi on PATH" below; the Pi runtime only, no `local-agent`):
+  `just dev-operator -t pi`.
   Claude Code has no model access here yet, because the router refuses unmodified Claude Code (2.1.358). Probed on
   2026-12-29 with this key through `pool-claude`
   (`ANTHROPIC_BASE_URL=https://router.chifor.me`, `X-Router-Route: pool-claude`, `apiKeyHelper`):
@@ -296,9 +298,13 @@ below).
   for it (a `started = false` quarantine, a memory or disk change) carries none. One that does means the tree lists
   it: do not apply; find out why first.
 - **Where tofu runs.** The runners' and dev-workers' state (and cloudlab's `ci-runners` state) is on `dev-worker-4`
-  ("Which copy counts", above), and `dev-worker-4` moves. Once it is on `Lab`, its tofu needs `192.168.3.11` →
-  `192.168.0.2`–`.4` (and cloudlab's `.20`–`.22`) tcp/8006 and tcp/22, which the C1 flow list does not grant (its rule
-  7 is for `.13` only). Its own move also stops it in the middle of its own apply: "dev-worker-4, last", below.
+  ("Which copy counts", above), and `dev-worker-4` moves. It is on `Lab` (`192.168.3.11`) since 2026-12-30, so its
+  tofu needs tcp/8006 and tcp/22 to the Proxmox hosts' Infra addresses: ai-node1–3 at `192.168.2.2`–`.4` (since C2,
+  2026-12-30; `192.168.0.2`–`.4` before) and cloudlab's cloud1–3 at `192.168.2.20`–`.22` (since C3, 2026-12-31;
+  `192.168.0.20`–`.22` before). The C1 flow list does not grant that (its rule 7 is for `.13` only), and today
+  tofu from `dev-worker-4` is blocked: on 2026-12-31 at 13:45Z, with all three cloud hosts up, it could open none of
+  `192.168.2.2`, `.20`, `.21` or `.22` on tcp/8006 or tcp/22. Its own move also stops it in the middle of its own
+  apply: "dev-worker-4, last", below.
 - **Address-bound config that follows a guest** is not in the C1 commits, so give each its own change before or with
   that guest's move: `inventory/hosts.yml` `ansible_host` (until then a converge needs `-e ansible_host=192.168.3.N`),
   the monitoring Endpoints (`ci-runner-node`, `dev-worker-node`, `reviewer-node` in
@@ -1171,8 +1177,9 @@ skill (each user's `~/.claude/skills/`) and a block in `~/.claude/CLAUDE.md` tel
 - the AGENTS.md and CLAUDE.md blocks (marker `local models`);
 - the skill;
 - `/usr/local/bin/local-agent` (`files/local-agent`), `/etc/qwen-agent.env` and `/etc/tmpfiles.d/qwen-agent.conf`
-  (`tasks/qwen_agent.yml`, tag `qwen-agent`). The same tasks install the Pi runtime and the recipe under
-  `/opt/qwen-pi`, which are kept when the local models are off.
+  (`tasks/qwen_agent.yml`, tag `qwen-agent`). The same file installs the recipe, and imports `tasks/pi_runtime.yml`
+  (tag `pi`), which installs the Pi runtime under `/opt/qwen-pi`. Both are kept when the local models are off; the
+  runtime is also installed while `pi` on PATH is on (next section).
 
 All are removed when either is false. `dev_worker_codex_local_models_enabled: false` retires only the local models
 and keeps the router and `dw-N`. List: `dev_worker_codex_local_profiles` in `defaults/main.yml`; a profile dropped
@@ -1196,6 +1203,45 @@ from it is removed too. Apply with `ansible-playbook dev-workers.yml -t codex`.
 | `400 UNSUPPORTED_INPUT: custom_tool_call …` | the conversation started on a GPT model with custom tools; start a new one on the local model |
 | `429 ... busy` on `qwen-27b` | both boxes are at their concurrency (4 each); with one box down, its sibling's queue holds the request up to 80 s first. Retry later |
 | `413 PAYLOAD_TOO_LARGE … Responses subset` | the 2 MiB cap; start a fresh session (or `/compact`) |
+
+#### Pi on PATH (since 2026-12-31)
+Owner, 2026-12-31: "add pi in the command path on all dev workers and operator". On every dev worker and on the
+operator VM, `pi` runs the Pi coding agent (`@earendil-works/pi-coding-agent`, the version pinned in
+`files/tool-manifest.json`) on the LLM router, with the host's own router key, the way codex does:
+- `/usr/local/bin/pi` is a small wrapper (`templates/pi-command.j2`) that runs `/opt/qwen-pi/current/bin/pi`. It is
+  not a symlink, because `bin/pi` finds its release, and that release's own Node, from its own path.
+- Each user's `~/.pi/agent/models.json` gets one provider, `llm-router`: `https://router.chifor.me/v1`, the Responses
+  API, and `apiKey: "!/usr/local/bin/codex-router-key"`. That is codex's key command; Pi runs it on every request and
+  caches nothing. Its one model is codex's (`dev_worker_codex_model`, `gpt-6.3-astra`). There is no route header, so
+  the key's own route applies (`dw-N`, the codex pool), as for codex.
+- `~/.pi/agent/settings.json` gets `defaultProvider: llm-router`, `defaultModel: <codex's model>` and
+  `defaultThinkingLevel: <codex's effort>` (`xhigh`). A level Pi does not know (`ultra`) is left unset.
+- Everything else in both files is the user's own and stays: other providers, other settings. The role rewrites a
+  file only when its own part differs, so Pi's own rewrites cause no churn. The files are 0600, `~/.pi` and
+  `~/.pi/agent` are 0700. All of this runs as the user (`become_user`), and a link among these paths is never
+  followed. Its output names files only, never their content.
+- A path the role cannot use (a link, not a JSON object, or the user may not read or write it) is left as it is. The
+  rest of the converge goes on, and the run fails at its end, naming it (the last task of the role).
+- On the operator VM: the Pi runtime and these files only (`roles/dev_operator` imports `pi_runtime.yml` and `pi.yml`).
+  It gets no `local-agent`, no recipe and no Qwen model, following its no local-model agents decision.
+
+Use: `pi` (interactive), `pi -p "<prompt>"` (one answer, then exit). `pi --model llm-router/<id>` needs the id in
+`dev_worker_pi_router_models`.
+
+**Managed by** role `dev_worker`, `tasks/pi_runtime.yml` and `tasks/pi.yml`, tag `pi`, while
+`dev_worker_codex_router_enabled` and `dev_worker_pi_enabled` are both true (`defaults/main.yml`; the operator VM sets
+it in `group_vars/operators.yml`). The router-key helper's two tasks in `tasks/codex.yml` carry the tag too, so
+`-t pi` alone gives a host the key command and changes nothing else of codex's. Turn either off and the command, the
+`llm-router` provider and the two defaults that name it go. The runtime is never removed, as before.
+- Dev workers: `ansible-playbook dev-workers.yml -l dev-worker-N -t pi` (first with `--check --diff`).
+- Operator VM: `just dev-operator -t pi`.
+
+| symptom | cause / fix |
+|---|---|
+| `pi: command not found` | the host has not converged since 2026-12-31: `-t pi` as above |
+| a missing-key error or `401` from `llm-router` | `/usr/local/bin/codex-router-key` fails: run it as the user (it prints the key, so pipe it to `wc -c`); see "Codex through the router" |
+| the converge fails at its end, `Pi files left as they were: <path>: <reason>` | that path is a link, is not a JSON object, or the user may not read or write it: replace the link with a real file or directory, or fix or remove the file, as the user; then `-t pi` again |
+| `pi` runs an older version | the runtime follows the manifest's pin; `-t pi` installs the new release and switches `current` |
 
 ### Optional: sandboxed separate agent account
 To isolate the headless agent from `c4`'s sudo, set `dev_worker_agent_user: claude-agent` in
@@ -2968,12 +3014,11 @@ paths, so list any case variant that exists in the tree, or keep such a PR vetoe
 
 **A decided change of `policy.json`** goes in as one commit that the operator sends with
 `scripts/reviewer-policy-edit.py`. The policy is private, so this repository holds only the change, in the code of that
-tool. The present one (2026-12-31) adds one entry to the owner's paths of `cchifor/ailab`
-(`owner_approval_paths_by_repo`): `kubernetes/apps/infrastructure/monitoring/relay-agent-image-rules.yaml`, the alerts on
-the age of the agent VM image, as the role's `pr_reviewer_owner_approval_paths_by_repo` names it. It starts from
-`chifor/reviewer-coord` `main` `34102e33`. The one before it, which that commit holds, added `dev-worker-5-bot` and
-`dev-worker-6-bot` to the global `merge_authors`, as `dev-worker-1-bot` to `-4-bot` are. `epoch` and `v` stay: a reviewer
-that sees another epoch stops until it is restarted.
+tool. The present one adds two more paths to the owner's paths of `cchifor/ailab` (`owner_approval_paths_by_repo`):
+`scripts/relay-operator.py` and `scripts/relay-admin-call.py`, as the role's `pr_reviewer_owner_approval_paths_by_repo`
+names them. It starts from the commit of `chifor/reviewer-coord` `main` that the tool names (`BEFORE_COMMIT`). The one
+before it, which that commit holds, added `kubernetes/apps/infrastructure/monitoring/relay-agent-image-rules.yaml` to the
+same list. `epoch` and `v` stay: a reviewer that sees another epoch stops until it is restarted.
 
 The tool knows two files, the one before and the one after the change, and does nothing while another one is live. It
 finds both itself, through git in the forge's pod, so nobody copies the policy or builds a request. It starts a write only
@@ -2990,9 +3035,9 @@ Nobody types a token: `gitea-owner-op.sh` makes one for the one run and deletes 
    python3 scripts/reviewer-policy-edit.py write
    ```
 
-   It prints exactly one line with `+` and none with `-`: `+ owner_approval_paths_by_repo > cchifor/ailab: "…"` with the
-   path above. If the list has the path already, or in another spelling (another letter case, a `/` in front), the tool
-   refuses and says which, and nothing is sent.
+   It prints exactly two lines with `+` and none with `-`: `+ owner_approval_paths_by_repo > cchifor/ailab: "…"`, one for
+   each path above. If the list has one of them already, or in another spelling (another letter case, a `/` in front), the
+   tool refuses and says which, and nothing is sent.
 3. The same with `--execute`. It ends with `LIVE`, the digest that both reviewers must report, and the ids of the new
    commit and file. After `NOT LIVE` its last lines say why, and what comes next: no write was sent, the forge refused it, or
    the answer was lost. After `NOT KNOWN` run `reviewer-policy-edit.py verify` first. The same command may always run again:

@@ -104,10 +104,10 @@ OPs (the allowlist; nothing else is reachable):
     approve-host ID --expect-name NAME --expect-revision N --expect-account ACCOUNT --expect-sockets default
                  --owner-decision KEY
                                         Fleet's Approve of ONE waiting host. This is the ONLY approval the tool can
-                                        make, and only for the two names the APPROVE_DECISIONS entry KEY lists,
-                                        dev-worker-5 and dev-worker-6, with the account of these hosts, while the
-                                        entry is `granted` and before its `notAfter`: anything else is refused
-                                        before a request is sent. GET /api/connectors: exactly one host has ID, with
+                                        make, and only for the names the APPROVE_DECISIONS entry KEY lists, with the
+                                        account of these hosts, while the entry is `granted` and before its
+                                        `notAfter`: anything else is refused before a request is sent, and without
+                                        an entry every host is. GET /api/connectors: exactly one host has ID, with
                                         exactly NAME, revision N, access_state `pending`, an expires_at that is at
                                         least a minute to come, revoked true (as every waiting host has it),
                                         lifecycle_owner `external`, owner_id null, connect_origin `anonymous` (no
@@ -127,8 +127,9 @@ OPs (the allowlist; nothing else is reachable):
                                         grant, a creation policy and a delegation do not: Relay checks their approver
                                         again at every use (`approver_invalid`), so they stay out of this tool
 
-Exit codes: 0 done; 1 a plain GET that is not 200; 2 refused, or not confirmed; 6 approve-host was sent and is not
-confirmed; 4 the logout did not close the session (only when nothing else failed).
+Exit codes: 0 done; 1 a plain GET that is not 200, or an exception that is not this tool's own; 2 refused, or not
+confirmed; 6 approve-host was sent and is not confirmed; 4 the logout did not close the session (only when nothing else
+failed).
 
 Flow: Relay /api/auth/oidc -> Keycloak login form (#kc-form-login) -> Relay /api/auth/callback ->
 relay_session (memory only) -> /api/auth/me must say role admin -> the OP -> POST /api/auth/logout
@@ -141,11 +142,14 @@ from __future__ import annotations
 
 import argparse
 import html
+import http.client
 import http.cookiejar
 import json
 import math
+import os
 import re
 import sys
+import traceback
 import urllib.error
 import urllib.parse
 import time
@@ -392,11 +396,11 @@ def revoke_key(c: Client, key_id: str, name: str, host: str | None, allow_recent
         if st != 200 or not isinstance(out, dict) or out.get("keyId") != key_id:
             report["delete"]["unexpected"] = True  # reported; the read-back still decides
     except Exception as e:  # noqa: BLE001 - a timeout or reset after sending: the DELETE may have committed
-        report["delete"] = {"status": None, "error": f"{type(e).__name__}: {e}"[:200]}
+        report["delete"] = {"status": None, "error": _failure(e)}
     try:
         after = next((k for k in list_keys(c) if k.get("id") == key_id), None)
     except Exception as e:  # noqa: BLE001
-        report.update(after=None, revoked=None, readBackError=f"{type(e).__name__}: {e}"[:200])
+        report.update(after=None, revoked=None, readBackError=_failure(e))
         return report
     report["after"] = after
     report["revoked"] = bool(after) and after.get("state") == "revoked" and bool(after.get("revokedAt"))
@@ -409,13 +413,18 @@ def _call(c: Client, method: str, path: str, payload: dict | None = None) -> dic
         st, out = c.api(method, path, payload)
         return {"status": st, "body": redact(out)}
     except Exception as e:  # noqa: BLE001 - a timeout or reset after sending: the change may have committed
-        return {"status": None, "error": f"{type(e).__name__}: {e}"[:200]}
+        return {"status": None, "error": _failure(e)}
 
 
 def _failure(e: Exception) -> str:
-    """The type of the exception, and for a network failure (OSError: a timeout, a reset, a URLError) its words; of any
-    other exception the type alone."""
-    return f"{type(e).__name__}: {e}"[:200] if isinstance(e, OSError) else type(e).__name__
+    """How every report and every line names an exception. A network failure (OSError: a timeout, a reset, a URLError; and
+    IncompleteRead) and this tool's own (Fail): the type and the words. Any other: the type and the place, which is the last
+    line of this file that it came through, such as `KeyError (relay-admin-call.py:512)`."""
+    if isinstance(e, (OSError, http.client.IncompleteRead, Fail)):
+        return f"{type(e).__name__}: {e}"[:200]
+    here = _failure.__code__.co_filename
+    lines = [line for frame, line in traceback.walk_tb(e.__traceback__) if frame.f_code.co_filename == here]
+    return type(e).__name__ + (f" ({os.path.basename(here)}:{lines[-1]})" if lines else "")
 
 
 def _read_back(fn):
@@ -423,7 +432,7 @@ def _read_back(fn):
     try:
         return fn(), None
     except Exception as e:  # noqa: BLE001
-        return None, f"{type(e).__name__}: {e}"[:200]
+        return None, _failure(e)
 
 
 # ---- holder observation (Relay v0.25.5: server/agent-sessions/holder-observation.ts) ----
@@ -699,19 +708,12 @@ REMOVE_NS = uuid.UUID("0b6f3c1e-5d0a-4c0e-9a51-1003c1a5a9e1")
 CLUSTER_AGENT_FIELDS = ("workerId", "name", "state", "removed", "holdsStorage", "pendingOperationIds", "deletedAt",
                         "leaseExpiresAt", "slot")
 # Owner decisions approve-host --owner-decision accepts, each with the exact names of the hosts it lets this tool
-# approve; nothing else is approvable. They are apart from OWNER_DECISIONS on purpose: delete-host and
-# batch-delete-hosts accept every key of that one. An entry approves only while `granted` is true, and only until
-# `notAfter`: without either it approves nothing. It is taken out once all its hosts are approved.
-APPROVE_DECISIONS = {
-    "2026-12-31-dev-workers-5-6": {
-        "text": "the owner, 2026-12-31 about 18:06Z: \"yes on the approve step for dw5 and dw6\", asked whether "
-                "this tool may approve the hosts dev-worker-5 and dev-worker-6",
-        "granted": True,
-        "notAfter": "2027-01-08T00:00:00Z",
-        "hosts": ("dev-worker-5", "dev-worker-6"),
-        "account": "c4",  # not in the owner's words: the user of the group dev_workers in inventory/hosts.yml
-    },
-}
+# approve; nothing else is approvable, so while there is none this tool approves no host. They are apart from
+# OWNER_DECISIONS on purpose: delete-host and batch-delete-hosts accept every key of that one. An entry has `text` (the
+# owner's words, and when), `hosts` (the exact names), `account` (the one their connectors run as), `granted` and
+# `notAfter`. It approves only while `granted` is true, and only until `notAfter`: without either it approves nothing.
+# It is taken out once all its hosts are approved; docs/runbooks/relay.md says what was approved this way.
+APPROVE_DECISIONS: dict[str, dict] = {}
 APPROVE_MARGIN_S = 60  # approve-host refuses a request that ends sooner: this clock may be behind the hub's
 APPROVE_SOCKETS = {"default": [""]}  # --expect-sockets: metadata.sockets of a request for the default socket only
 APPROVE_FIELDS = ("id", "name", "access_state", "revoked", "revision", "lifecycle_owner", "owner_id", "requested_at",
@@ -1080,7 +1082,7 @@ def delete_host(c: Client, hid: str, name: str, revision: int, last_seen: str | 
         # deleteHost answers exactly {ok: true} (host-decisions.ts); judged on the whole answer, before the reduction
         report["deleteOk"] = st == 200 and isinstance(out, dict) and set(out) == {"ok"} and out["ok"] is True
     except Exception as e:  # noqa: BLE001 - a timeout or reset after sending: the DELETE may have committed
-        report.update(status=None, deleteOk=False, error=f"{type(e).__name__}: {e}"[:200])
+        report.update(status=None, deleteOk=False, error=_failure(e))
     ids, err = _read_back(lambda: {h["id"] for h in list_hosts_raw(c)})
     if err:
         report.update(deleted=None, readBackError=err)
@@ -1095,6 +1097,8 @@ def delete_host(c: Client, hid: str, name: str, revision: int, last_seen: str | 
 def approval_decision_refusal(decision: str, name: str, account: str, now: float | None = None) -> str | None:
     """Why the owner decision does not let this tool approve a host of this name and account now, or None. Needs no
     request."""
+    if not APPROVE_DECISIONS:
+        return "no owner decision names a host now, so this tool approves none; an administrator does it in Fleet"
     entry = APPROVE_DECISIONS.get(decision)
     if entry is None:
         return "unknown owner decision"
@@ -1372,7 +1376,7 @@ def remove_cluster_agent(c: Client, worker: str, name: str, installation: str, d
         try:
             why = worker_refusal(c, worker, name, installation, now_ms, rows[0].get("environmentId"))
         except Exception as ex:  # noqa: BLE001 - nothing sent yet: refuse, and keep the list's row in the report
-            why = f"the worker view could not be read ({type(ex).__name__})"
+            why = f"the worker view could not be read: {_failure(ex)}"
     if why:
         e = Fail(f"remove-cluster-agent: refused, nothing sent: {why}")
         e.report = report  # main prints what the list showed, so the operator can look
@@ -1385,7 +1389,7 @@ def remove_cluster_agent(c: Client, worker: str, name: str, installation: str, d
                       answer=cluster_agent_view(out) if mine else
                       ({"code": _scalar(out.get("code"))} if isinstance(out, dict) else type(out).__name__))
     except Exception as e:  # noqa: BLE001 - a timeout or reset after sending: the Remove may have committed
-        report.update(status=None, accepted=False, error=f"{type(e).__name__}: {e}"[:200])
+        report.update(status=None, accepted=False, error=_failure(e))
     after, err = _read_back(lambda: cluster_agent_rows(c, installation, worker))
     if err:
         report.update(removed=None, readBackError=err)
@@ -1440,7 +1444,7 @@ def main() -> int:
     ah = sub.add_parser("approve-host"); ah.add_argument("id"); ah.add_argument("--expect-name", required=True)
     ah.add_argument("--expect-revision", type=int, required=True); ah.add_argument("--expect-account", required=True)
     ah.add_argument("--expect-sockets", required=True, choices=sorted(APPROVE_SOCKETS))
-    ah.add_argument("--owner-decision", required=True, choices=sorted(APPROVE_DECISIONS),
+    ah.add_argument("--owner-decision", required=True,  # without `choices`: approval_decision_refusal says it in words
                     help="the owner decision that names this host (APPROVE_DECISIONS)")
     a = p.parse_args()
     if getattr(a, "id", None) is not None and not UUID_RE.fullmatch(a.id):
@@ -1481,14 +1485,16 @@ def main() -> int:
         p.error("password expected on stdin")
 
     c = Client(a.relay)
-    rc = 0
+    rc, lost = 0, ""
     try:
         login(c, a.username, password)
         password = ""
         if a.op == "enrollment-token":
             op_id = str(uuid.uuid4())
+            lost = "; the answer is lost, so a token may have been issued: a new call takes a new operation id"
             st, out = c.api("POST", f"/api/infrastructure/installations/{a.id}/enrollment-token",
                             {"operationId": op_id, "enrollmentTtlSeconds": a.ttl})
+            lost = ""
             print(json.dumps({"status": st, "operationId": op_id, "receipt": redact(out)}), file=sys.stderr)
             # The reissue route answers 200 (approve answers 201). A replay returns the stored receipt,
             # whose token is null: only a fresh (replayed=false) receipt carries the token, once.
@@ -1622,8 +1628,11 @@ def main() -> int:
             print(json.dumps({"status": st, "body": redact(out)}, indent=1))
             rc = 0 if st == 200 else 1
     except Fail as e:
-        print(f"relay-admin-call: {e}", file=sys.stderr)
+        print(f"relay-admin-call: {e}{lost}", file=sys.stderr)
         rc = e.rc
+    except Exception as e:  # noqa: BLE001
+        print(f"relay-admin-call: {a.op}: {_failure(e)}{lost}", file=sys.stderr)
+        rc = 1
     finally:
         try:
             msg, closed = logout(c)
