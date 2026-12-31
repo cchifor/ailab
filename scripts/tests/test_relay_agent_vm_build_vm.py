@@ -7,10 +7,12 @@ No QEMU, no Docker and no image here. Pinned:
     Job reads as a 5xx;
   * the Job's own `attend_build` goes from the start to the sealed image over that stand-in, and a build that stopped is a
     failure which shows the lines that say why;
+  * a machine that was killed or that started again after the seal is not one that switched itself off;
   * a failure of any kind says in one start all that there is to know;
   * the build gets the commit from the job's shallow checkout, with real git;
   * the machine has its disks where the build program looks for them;
-  * each thing that is asked of the second start can fail.
+  * each thing that is asked of the second start can fail, and that machine has a network card of its own;
+  * what a killed run left is removed by the next one.
 
     python3 -m unittest scripts.tests.test_relay_agent_vm_build_vm -v
 """
@@ -21,6 +23,7 @@ import io
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -66,10 +69,13 @@ def verdict(state, step, **more):
 
 
 class Process:
-    """A machine that is up until it is off."""
-    code = None
+    """A machine that is up until it is off. `end` is what happens on its way down, before anybody sees that it is off."""
+    code = end = None
 
     def poll(self):
+        if self.end:
+            end, self.end = self.end, None
+            end()
         return self.code
 
     def kill(self):
@@ -206,24 +212,60 @@ class Build(Over):
     def attend(self):
         return self.call(trial.build, job, SETTINGS, COMMIT, [], self.here / "seed.iso", self.here / "root.qcow2")
 
-    def test_the_jobs_own_code_goes_from_the_start_to_the_sealed_image(self):
-        reads = iter(range(1000))
+    OFF, AGAIN = "[  512.345678] reboot: Power down\r\n", "[  512.345678] reboot: Restarting system\r\n"
+    PANIC = "[  512.345678] Kernel panic - not syncing: why\r\n[  512.345679] Rebooting in 10 seconds..\r\n"
+
+    def sealed(self, code, end=OFF, before=""):
+        """The build to its sealed end, QEMU's exit code after it, and what the console gets while the build runs and after the seal was read."""
+        reads, console = iter(range(1000)), self.here / "build.console.log"
+        self.guest.files[RESULT] = verdict("running", "role", role_rc=-1)
+        self.guest.files.pop(ACK, None)
+        console.write_bytes(b"[    0.000000] Linux version 6.8.0\r\n")
+        self.process.code = None
+
+        def goes_off():
+            console.write_bytes(console.read_bytes() + b"[  512.300000] systemd-shutdown[1]: Syncing filesystems.\r\n" + end.encode())
+            self.process.code = code
 
         def read(path):
             if path != RESULT:
                 return
             number = next(reads)
             if number == 3:
+                console.write_bytes(console.read_bytes() + before.encode())
                 self.guest.files[RESULT] = verdict("done", "wait-ack")
             if ACK in self.guest.files:
                 self.guest.files[RESULT] = verdict("done", "sealed")
 
         def written(path):
             if path == RESULT and json.loads(self.guest.files[RESULT])["step"] == "sealed":
-                self.process.code = 0  # it was read, and the machine goes off
+                self.process.end = goes_off  # it was read
 
         self.guest.read, self.guest.written = read, written
-        (good, built_as), said = self.attend()
+        return self.attend()
+
+    def test_a_machine_that_was_killed_after_the_seal_did_not_switch_itself_off(self):
+        """The Job sees one like the other."""
+        (good, _), said = self.sealed(-9, end="")
+        self.assertEqual("build_vm_stopped", self.events[-1])
+        self.assertFalse(good)
+        self.assertIn("FAIL: the machine is not sealed and off by itself: QEMU ended with -9, and the kernel's last word on the console is: none\n", said)
+        self.assertFalse(self.sealed(-9)[0][0], "the one proof does not stand for the other")
+
+    def test_a_machine_that_started_again_after_the_seal_did_not_switch_itself_off(self):
+        """QEMU has `-no-reboot`, so it ends with 0 then as well, and the console tells the two apart. What stood there before the seal is
+        no word on the machine's end."""
+        for before, end, word in (("", self.AGAIN, "Restarting system"), ("", self.PANIC, "none"), ("", "", "none"),
+                                  (self.OFF, self.AGAIN, "Restarting system"), (self.OFF, self.PANIC, "none"), (self.OFF, "", "none"),
+                                  ("", self.OFF + self.AGAIN, "Power down, Restarting system")):
+            with self.subTest(before=before, end=end):
+                (good, _), said = self.sealed(0, end, before)
+                self.assertFalse(good)
+                self.assertIn(f"by itself: QEMU ended with 0, and the kernel's last word on the console is: {word}\n", said)
+                self.assertIn("\n[  512.300000] systemd-shutdown[1]: Syncing filesystems.\n", said, "the console is in the log")
+
+    def test_the_jobs_own_code_goes_from_the_start_to_the_sealed_image(self):
+        (good, built_as), said = self.sealed(0)
         self.assertTrue(good, said)
         self.assertEqual("f" * 32, built_as)
         self.assertEqual({"version": 1, "ack": True, "source_commit": COMMIT, "manifest_sha256": DIGEST}, json.loads(self.guest.files[ACK]))
@@ -291,15 +333,25 @@ class Clone(Over):
     GOOD = {"/usr/bin/systemctl --no-pager is-system-running --wait": (0, "running"),
             "/usr/bin/systemctl --no-pager list-units --failed --plain --no-legend --full": (0, ""),
             "/usr/bin/systemctl --no-pager is-active docker.service": (0, "active"),
+            "/usr/bin/systemd-analyze --no-pager blame": (0, "".join(f"{90 - n}s unit-{n}.service\n" for n in range(60))),
+            "/usr/bin/systemd-analyze --no-pager critical-chain": (0, "multi-user.target @92.0s"),
             "/usr/sbin/ip -4 -o address show scope global dynamic": (0, "2: ens3    inet 10.0.2.15/24 metric 100 brd 10.0.2.255 scope global dynamic ens3"),
             "/usr/sbin/swapon --show=NAME,SIZE --noheadings --bytes": (0, "/dev/zram0 3100000000"),
             "/usr/bin/awk /^MemTotal:/ {print $2 * 1024} /proc/meminfo": (0, "6200000000"),
             "/usr/bin/find /etc -path /etc/ssh/ssh_host_*": (0, ""),
+            "/usr/bin/systemctl --no-pager show --property=LoadState,ActiveState a.timer a.service": (
+                0, "LoadState=masked\nActiveState=inactive\n\nLoadState=masked\nActiveState=inactive"),
+            "/usr/bin/systemctl --no-pager list-timers": (0, "NEXT LEFT LAST PASSED UNIT ACTIVATES\n- - - - fstrim.timer fstrim.service"),
             "/usr/bin/journalctl -b --no-pager -n 40 -u x.service": (0, "why x failed")}
+    # As the kernel writes it, with others that are there too.
+    LOADED = ("relay-agent-chromium (unconfined)\nunpriv_bwrap (enforce)\nbwrap-userns (enforce)\nchrome (unconfined)\n"
+              "unprivileged_userns (enforce)\n/usr/lib/snapd/snap-confine (enforce)\ndocker-default (enforce)\n")
 
     def start(self, says=None, files=None):
         self.guest.says = {**self.GOOD, **(says or {})}
-        self.guest.files = {"/etc/passwd": "root:x:0:0::/root:/bin/bash\n", "/etc/machine-id": "e" * 32 + "\n", **(files or {})}
+        self.guest.files = {"/etc/passwd": "root:x:0:0::/root:/bin/bash\n", "/etc/machine-id": "e" * 32 + "\n",
+                            trial.CHECK_SETTINGS: '{"units_off": ["a.timer", "a.service"]}', trial.LOADED_PROFILES: self.LOADED, **(files or {})}
+        self.guest.files = {path: text for path, text in self.guest.files.items() if text is not None}
         self.process.code = None
         return self.call(trial.clone, job, self.here / "root.qcow2", "f" * 32)
 
@@ -308,6 +360,18 @@ class Clone(Over):
         self.assertTrue(good, said)
         self.assertNotIn("FAIL", said)
         self.assertEqual(-9, self.process.code, "no machine is left")
+        for line in ("90s unit-0.service", "66s unit-24.service", "multi-user.target @92.0s"):
+            self.assertIn(f"\n{line}\n", said, "where the time of the boot went")
+        self.assertNotIn("unit-25.service", said)
+
+    def test_a_clone_has_a_network_card_of_its_own(self):
+        """An image that is bound to the build machine's card has a network with that card, and none as a clone."""
+        with mock.patch.object(trial, "command", side_effect=trial.command) as asked:
+            self.start()
+        cards = [re.findall(r"\bmac=([0-9a-f:]{17})\b", " ".join(map(str, trial.command(*args))))
+                 for args in (("build", "root", {}), *(call.args for call in asked.call_args_list))]
+        self.assertEqual([[trial.MAC], [trial.CLONE_MAC]], cards)
+        self.assertNotEqual(trial.MAC, trial.CLONE_MAC)
 
     def test_an_address_may_come_after_the_boot_has_ended(self):
         """The network file says `optional`, so the boot does not wait for it."""
@@ -322,8 +386,11 @@ class Clone(Over):
         output, answers = trial.Agent.output, iter(answers)
         return lambda agent, *argv, **more: next(answers) if " ".join(argv) == asks else output(agent, *argv, **more)
 
+    def test_what_a_clone_still_does_by_itself_is_in_the_log(self):
+        self.assertIn("\n- - - - fstrim.timer fstrim.service\n", self.start()[1])
+
     def test_each_of_it_can_fail(self):
-        failed, *_ = [key for key in self.GOOD if "--failed" in key]
+        failed, upgrades = (next(key for key in self.GOOD if word in key) for word in ("--failed", "LoadState"))
         for what, says, files in (
                 ("no unit failed", {failed: (0, "x.service loaded failed failed X")}, {}),
                 ("no unit failed", {"/usr/bin/systemctl --no-pager is-system-running --wait": (1, "degraded")}, {}),
@@ -335,12 +402,35 @@ class Clone(Over):
                 ("no user ubuntu", {}, {"/etc/passwd": "ubuntu:x:1000:1000::/home/ubuntu:/bin/bash\n"}),
                 ("no SSH host key", {"/usr/bin/find /etc -path /etc/ssh/ssh_host_*": (0, "/etc/ssh/ssh_host_ed25519_key")}, {}),
                 ("a machine id of its own", {}, {"/etc/machine-id": "f" * 32 + "\n"}),
-                ("a machine id of its own", {}, {"/etc/machine-id": "uninitialized\n"})):
+                ("a machine id of its own", {}, {"/etc/machine-id": "uninitialized\n"}),
+                ("Ubuntu's own upgrades are off", {upgrades: (0, "LoadState=loaded\nActiveState=active\n\nLoadState=masked\nActiveState=inactive")}, {}),
+                ("Ubuntu's own upgrades are off", {upgrades: (0, "LoadState=masked\nActiveState=active\n\nLoadState=masked\nActiveState=inactive")}, {}),
+                ("Ubuntu's own upgrades are off", {upgrades: (0, "LoadState=masked\nActiveState=inactive")}, {}),
+                ("Ubuntu's own upgrades are off", {"/usr/bin/systemctl --no-pager show --property=LoadState,ActiveState": (0, "")},
+                 {trial.CHECK_SETTINGS: '{"units_off": []}'}),
+                *(("the role's AppArmor profiles are loaded", {}, {trial.LOADED_PROFILES: loaded}) for loaded in (
+                    "", "chrome (unconfined)\n", self.LOADED.replace("relay-agent-chromium (unconfined)\n", ""),
+                    self.LOADED.replace("relay-agent-chromium", "relay-agent-chromium-old"), self.LOADED.replace("\nbwrap-userns (enforce)", ""),
+                    self.LOADED.replace("bwrap-userns (enforce)", "bwrap-userns (complain)"), self.LOADED.replace("unpriv_bwrap (enforce)", ""),
+                    self.LOADED.replace("bwrap (enforce)", "bwrap (unconfined)"))),
+                ("the clone", {}, {trial.LOADED_PROFILES: None})):  # it cannot be read
             with self.subTest(what=what, says=says, files=files):
                 good, said = self.start(says, files)
                 self.assertFalse(good)
                 self.assertEqual([what], re.findall(r"FAIL: ([^:]+):", said))
         self.assertIn("why x failed", self.start({failed: (0, "x.service loaded failed failed X")})[1])
+
+    def test_the_profiles_of_a_clone_are_those_of_the_role(self):
+        """Every profile of the two files, in the mode that its flags give it: without a word on it a profile is enforced."""
+        role = TESTS.parent
+        source = yaml.safe_load((role / "defaults/main.yml").read_text(encoding="utf-8"))["relay_agent_vm_bwrap_profile_source"]
+        files = (Path(source.replace("{{ role_path }}", str(role))), role / "templates/apparmor-relay-agent-chromium.j2")
+        found = []
+        for name, rest in re.findall(r"(?m)^profile (\S+)(.*) \{$", "".join(path.read_text(encoding="utf-8") for path in files)):
+            flags = re.search(r"flags=\(([^)]*)\)", rest)
+            modes = [flag.strip() for flag in (flags[1] if flags else "").split(",") if flag.strip() in ("unconfined", "complain", "kill", "prompt")]
+            found.append(f"{name} ({modes[0] if modes else 'enforce'})")
+        self.assertEqual(sorted(found), sorted(trial.PROFILES))
 
 
 @unittest.skipUnless(os.name == "posix", "needs a shell")
@@ -435,10 +525,50 @@ class Started(unittest.TestCase):
         self.assertRegex(dockerfile, r"(?m)^FROM \S+@sha256:[0-9a-f]{64}$")
         self.assertIn('ENTRYPOINT ["timeout", "--kill-after=30", "3000",', dockerfile)
 
-    def test_nobody_has_to_clean_up_after_a_cancelled_job(self):
+    def test_a_cancelled_job_leaves_nothing_that_runs(self):
         self.assertRegex(self.code, r"while kill -0 .*\n +docker exec \"\$name\" touch /trial/alive [^\n]*\n +sleep 5\n")
         self.assertEqual("/trial/alive", trial.ALIVE.as_posix())
         self.assertLess(5 * 6, trial.UNWATCHED_SECONDS)
+
+    DOCKER = """#!/bin/sh
+for last; do :; done
+case "$1" in
+  build) : >"$LEFT/image $4" ;;
+  create) [ ! -e "$LEFT/container $last" ] || exit 1; : >"$LEFT/container $last" ;;
+  cp) [ -z "${HANG:-}" ] || { : >"$TMPDIR/copying"; sleep 60; } ;;
+  start) rm "$LEFT/container $last"; echo started ;;
+  rm) rm -f "$LEFT/container $last" ;;
+  rmi) rm -f "$LEFT/image $last" ;;
+esac
+"""
+
+    @unittest.skipUnless(os.name == "posix", "needs a shell")
+    def test_what_a_killed_run_left_goes_with_the_next_one(self):
+        """The script itself, in a repository of one commit. `docker` is a stand-in that keeps what was made. The first run is killed while it
+        copies into a container that has not started: its own clean-up does not run then, and `--rm` removes no such container."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, left, script = Path(tmp) / "repo", Path(tmp) / "left", Path(tmp) / "repo" / SCRIPT.relative_to(ROOT)
+            for directory in (script.parent, left, Path(tmp) / "bin", Path(tmp) / "tmp"):
+                directory.mkdir(parents=True)
+            script.write_text(self.text.replace("-c /dev/kvm", "-c /dev/null"), encoding="utf-8")
+            (Path(tmp) / "rootfs.tar").write_text("a release", encoding="utf-8")
+            (Path(tmp) / "bin/docker").write_text(self.DOCKER, encoding="utf-8")
+            (Path(tmp) / "bin/docker").chmod(0o755)
+            for argv in (("init", "-q"), ("add", "-A"), ("-c", "user.name=x", "-c", "user.email=x@example.invalid", "commit", "-q", "-m", "x")):
+                subprocess.run(["git", "-C", str(repo), *argv], check=True, timeout=60)
+            env = {**os.environ, "PATH": f"{tmp}/bin:{os.environ['PATH']}", "LEFT": str(left), "TMPDIR": f"{tmp}/tmp",
+                   "RELAY_GUEST_ROOTFS": f"{tmp}/rootfs.tar"}
+            first = subprocess.Popen(["bash", str(script)], env={**env, "HANG": "1"}, start_new_session=True)
+            for _ in range(300):
+                if (Path(tmp) / "tmp/copying").exists():
+                    break
+                time.sleep(0.1)
+            os.killpg(first.pid, signal.SIGKILL)
+            first.wait(30)
+            self.assertEqual(["container", "image"], sorted(path.name.split()[0] for path in left.iterdir()))
+            done = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual((0, "started\n", ""), (done.returncode, done.stdout, done.stderr))
+            self.assertEqual([], list(left.iterdir()))
 
     @unittest.skipIf(os.name != "posix" or os.path.exists("/dev/kvm"), "needs a machine without /dev/kvm")
     def test_without_the_device_it_is_red_and_says_so(self):
@@ -451,7 +581,8 @@ class Started(unittest.TestCase):
         doc = yaml.safe_load(text)
         self.assertEqual({"workflow_dispatch": None}, doc.get("on", doc.get(True)))
         self.assertEqual({"contents": "read"}, doc["permissions"])
-        self.assertIs(False, doc["concurrency"]["cancel-in-progress"])
+        # One at a time for every branch, and the second one waits: the script has one name for its container.
+        self.assertEqual({"group": "relay-agent-vm-build-trial", "cancel-in-progress": False}, doc["concurrency"])
         (one,) = doc["jobs"].values()
         self.assertLess(3000 / 60, one["timeout-minutes"], "the container's own end comes first")
         self.assertEqual("vm-boot", one["runs-on"], "the runners of the shared label have not all of them the memory")
@@ -480,16 +611,20 @@ class Started(unittest.TestCase):
         self.assertEqual({}, {label: files for label, files in asked.items() if label not in given})
 
     @unittest.skipUnless(os.name == "posix" and os.path.exists("/dev/null"), "needs a shell and a character device")
-    def test_the_first_step_refuses_a_runner_without_the_device_or_the_memory(self):
-        """The step's own words, with /dev/null in the place of the device and a file in that of /proc/meminfo."""
+    def test_the_first_step_refuses_a_runner_without_the_device_the_memory_or_the_disk(self):
+        """The step's own words, with /dev/null in the place of the device, a file in that of /proc/meminfo, and a `df` that knows one
+        directory: the one that Docker names."""
         (one,) = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"].values()
         step = one["steps"][0]["run"]
         with tempfile.TemporaryDirectory() as tmp:
-            (Path(tmp) / "docker").write_text("#!/bin/sh\necho 29.0.0\n")
-            (Path(tmp) / "docker").chmod(0o755)
-            memory = Path(tmp) / "meminfo"
+            memory, data = Path(tmp) / "meminfo", Path(tmp) / "data"
+            data.mkdir()
 
-            def said(device, available):
+            def said(device, available, disk="20480"):
+                for name, says in (("docker", f'[ "$1" = info ] || exec echo 29.0.0; echo {data}; [ -e {data} ]'),
+                                   ("df", f'[ "$*" = "--output=avail --block-size=1M {data}" ] && printf "  Avail\\n%7s\\n" "{disk}"')):
+                    (Path(tmp) / name).write_text(f"#!/bin/sh\n{says}\n")
+                    (Path(tmp) / name).chmod(0o755)
                 memory.write_text(f"MemTotal:  25000000 kB\nMemFree:  99999999 kB\n{available}")
                 run = step.replace("/proc/meminfo", str(memory)).replace("-c /dev/kvm", f"-c {device}")
                 done = subprocess.run(["bash", "-c", run], env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}"},
@@ -499,6 +634,13 @@ class Started(unittest.TestCase):
             self.assertEqual((1, True, True), said("/dev/null", f"MemAvailable: {9 * 1024 ** 2 - 1024} kB\n"))
             self.assertEqual((1, True, True), said("/dev/null", ""), "a machine that does not say it")
             self.assertEqual((1, True, True), said(f"{tmp}/kvm", f"MemAvailable: {20 * 1024 ** 2} kB\n"))
+            for disk in ("20479", "0", ""):
+                self.assertEqual((1, True, True), said("/dev/null", f"MemAvailable: {9 * 1024 ** 2} kB\n", disk), disk)
+            data.rmdir()  # a job that talks to the Docker of another machine, or of the one around its own container
+            data.write_text("", encoding="utf-8")
+            self.assertEqual((1, True, True), said("/dev/null", f"MemAvailable: {9 * 1024 ** 2} kB\n"))
+            data.unlink()  # and a Docker that does not answer: here `docker info` ends with 1
+            self.assertEqual((1, True, True), said("/dev/null", f"MemAvailable: {9 * 1024 ** 2} kB\n"))
 
 
 if __name__ == "__main__":

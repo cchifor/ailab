@@ -40,6 +40,13 @@ eq "a udev rule starts it when its channel appears" "/usr/lib/udev/rules.d/$rule
   "$(grep -lE '^[^#]*SYSTEMD_WANTS.*qemu-guest-agent\.service' "/usr/lib/udev/rules.d/$rule" 2>&1)"
 eq "and no file goes before that rule" "" "$(find /etc/udev/rules.d /run/udev/rules.d /usr/local/lib/udev/rules.d -name "$rule" 2> /dev/null)"
 
+# ---- and nothing upgrades the machine by itself ----
+off=$(python3 -c 'import json; print(*json.load(open("/usr/local/lib/relay-agent-vm/image-check.json"))["units_off"])')
+for unit in ${off:-the-list-is-empty}; do
+  eq "$unit is off" "masked inactive" "$(state LoadState "$unit") $(state ActiveState "$unit")"
+done
+echo "note: the timers that are on: $(systemctl list-timers --no-legend --plain | grep -oE '[^ ]+\.timer' | sort | paste -sd' ')"
+
 # ---- the directories that systemd-tmpfiles-setup makes ----
 eq "systemd-tmpfiles-setup.service is done" active "$(state ActiveState systemd-tmpfiles-setup.service)"
 while read -r kind path mode user group _; do

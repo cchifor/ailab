@@ -97,6 +97,7 @@ A4_EXCLUDED_PACKAGES = ["openssh-server", "ttyd", "caddy", "cloudflared", "cloud
 PROGRAMS, SEARCH = VARS["relay_agent_vm_guest_programs"], VARS["relay_agent_vm_search_programs"]
 HUB_CA = VARS["relay_agent_vm_guest_site_content"]["hub-ca"]["path"]
 RECORD = VARS["relay_agent_vm_release_record"]
+BROWSER_PROFILE = "etc/apparmor.d/relay-agent-chromium"
 PRESET = "/usr/lib/systemd/system-preset/00-relay-guest.preset"
 CERTIFICATE = "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n"
 sys.path[:0] = [str(ROOT / "scripts"), str(JOB_SCRIPT.parent), str(Path(__file__).parent)]  # for what the Job's driver imports, and the made-up release
@@ -239,7 +240,18 @@ def role_context(**over):
     context.update(relay_agent_vm_download_digests=DIGESTS, relay_agent_vm_rust=RUST)
     context["relay_agent_vm_tools"] = TOOLS
     context.update(over)
+    context["relay_agent_vm_browser_dirs"] = [env().from_string(d).render(**context) for d in context["relay_agent_vm_browser_dirs"]]
     return context
+
+
+def profile_attaches(text):
+    """The pattern of the paths that the one profile of an AppArmor file attaches to. There `*` is any characters but a slash,
+    `{a,b}` one of the two, `[0-9]` one character, and a variable one of its values."""
+    path, = re.findall(r"^profile \S+ (\S+) flags=\(unconfined\) \{$", text, re.M)
+    for name, words in re.findall(r"^(@\{\w+\}) = (.+)$", text, re.M):
+        path = path.replace(name, "{%s}" % ",".join(words.split()))
+    meaning = {"*": "[^/]*", "{": "(?:", ",": "|", "}": ")"}
+    return re.compile(r"\A" + re.sub(r"\[[^]]+\]|.", lambda m: meaning.get(m[0], m[0] if m[0][1:] else re.escape(m[0])), path) + r"\Z")
 
 
 class RoleShape(unittest.TestCase):
@@ -275,6 +287,37 @@ class RoleShape(unittest.TestCase):
         self.assertTrue(guard[0] < min(installs) and max(installs) < guard[1])
         for i in guard:
             self.assertIn("always", tasks[i][0]["tags"] + tasks[i][1].get("tags", []))
+
+    def test_ubuntus_own_upgrades_are_over_before_the_first_install(self):
+        """Whoever upgrades holds apt's lock, and the build machine's own timers run. So on every tag, and in this order: no new one can
+        begin, the one that runs is waited for and not stopped, the units are off."""
+        main = yaml.safe_load((ROLE / "tasks/main.yml").read_text(encoding="utf-8"))
+        files = [entry["ansible.builtin.import_tasks"] for entry in main]
+        apt = {name for name, task in all_tasks() if module_of(task)[0] == "ansible.builtin.apt"}
+        own = files.index("own_upgrades.yml")
+        self.assertEqual(main[own]["tags"], ["always"])
+        self.assertLess(own, min(files.index(name) for name in apt if name in files))
+        look, stop, wait, mask = yaml.safe_load((ROLE / "tasks/own_upgrades.yml").read_text(encoding="utf-8"))
+        self.assertEqual(look["ansible.builtin.stat"], {"path": "/run/systemd/system"})
+        e = env()
+        e.tests["search"] = lambda value, pattern: re.search(pattern, value) is not None
+        e.filters["regex_replace"] = lambda value, pattern, text: re.sub(pattern, text, value)
+
+        def each(task):
+            return e.compile_expression(task["loop"].strip()[2:-2].strip())(**role_context())
+        for task, verb, units in ((stop, "stop", ["apt-daily.timer", "apt-daily-upgrade.timer"]),
+                                  (wait, "is-active", ["apt-daily.service", "apt-daily-upgrade.service"])):
+            self.assertEqual(task["ansible.builtin.command"]["argv"], ["systemctl", verb, "{{ item }}"])
+            self.assertEqual(each(task), units)
+            self.assertEqual(task["when"], look["register"] + ".stat.exists")  # a container has no systemd that runs
+        over, stops = e.compile_expression(wait["until"]), e.compile_expression(str(wait["failed_when"]))
+        # What `systemctl is-active` says of a unit of `Type=oneshot` while it works is `activating`. An upgrade that is not over at the
+        # end of the wait stops the build: `failed_when: false` would go on.
+        for said, ends in (("inactive", True), ("failed", True), ("activating", False), ("active", False), ("deactivating", False), ("", False)):
+            self.assertEqual((over(**{wait["register"]: {"stdout": said}}), stops(**{wait["register"]: {"stdout": said}})), (ends, not ends), said)
+        self.assertGreaterEqual(wait["retries"] * wait["delay"], 600)
+        self.assertEqual(mask["ansible.builtin.file"], {"src": "/dev/null", "dest": "/etc/systemd/system/{{ item }}", "state": "link"})
+        self.assertEqual(each(mask), VARS["relay_agent_vm_units_off"])
 
     def test_lf_line_endings(self):
         # A CRLF script or unit would not run on the machine it is copied to.
@@ -715,6 +758,81 @@ class Renders(unittest.TestCase):
         self.assertEqual(DEFAULTS["relay_agent_vm_npm_dir"], ".npm-global")
         self.assertEqual(DEFAULTS["relay_agent_vm_pi_root"], "/opt/qwen-pi")
 
+    def test_the_browser_profile_attaches_to_playwrights_chromium_and_to_nothing_beside_it(self):
+        text = render("apparmor-relay-agent-chromium.j2", **role_context())
+        attaches = profile_attaches(text)
+        caches = ["/home/relay/.cache/ms-playwright", "/run/relay/harness/.cache/ms-playwright"]
+        self.assertEqual(role_context()["relay_agent_vm_browser_dirs"], caches)
+        for cache in caches:
+            for browser in ("chromium-1260/chrome-linux64/chrome", "chromium_headless_shell-1260/chrome-headless-shell-linux64/chrome-headless-shell",
+                            "chromium-1148/chrome-linux/chrome", "chromium_headless_shell-1148/chrome-linux/headless_shell"):
+                self.assertRegex(cache + "/" + browser, attaches)
+            for other in ("chromium-1260/chrome-linux64/chrome_crashpad_handler", "chromium-1260/chrome", "chromium-1260/chrome-linux64/x/chrome",
+                          "chromium/chrome-linux64/chrome", "firefox-1589/firefox/firefox", "webkit-2413/pw_run.sh", "chrome"):
+                self.assertNotRegex(cache + "/" + other, attaches)
+        for path in ("/usr/bin/unshare", "/usr/bin/chrome", "/home/other/.cache/ms-playwright/chromium-1260/chrome-linux64/chrome",
+                     "/workspace/home/relay/.cache/ms-playwright/chromium-1260/chrome-linux64/chrome"):
+            self.assertNotRegex(path, attaches)
+        # The namespace is all it gives: no rule beside it, and Ubuntu's own switch is not touched.
+        body = text[text.index(" {\n") + 3:]
+        self.assertEqual([line.strip() for line in body.splitlines() if line.strip()], ["userns,", "include if exists <local/relay-agent-chromium>", "}"])
+        for path in role_files(".yml", ".j2"):
+            self.assertNotIn("apparmor_restrict_unprivileged_userns", "\n".join(code_lines(path)), path.name)
+
+    def test_the_browser_profile_is_refused_when_the_relay_user_cannot_use_docker(self):
+        tasks = yaml.safe_load((ROLE / "tasks/sandbox.yml").read_text(encoding="utf-8"))
+        at = next(i for i, t in enumerate(tasks) if t.get("ansible.builtin.template", {}).get("src") == "apparmor-relay-agent-chromium.j2")
+        # Right before the profile, so nothing of it is there when the role stops, and in every run: with nothing that skips it.
+        guard = tasks[at - 1]
+        self.assertEqual(sorted(guard), ["ansible.builtin.assert", "name"])
+        rule = guard["ansible.builtin.assert"]
+
+        def passes(**over):
+            return all(env().compile_expression(c, undefined_to_none=False)(**role_context(**over)) for c in rule["that"])
+
+        self.assertTrue(passes())
+        self.assertFalse(passes(relay_agent_vm_user_in_docker_group=False))
+        self.assertFalse(passes(relay_agent_vm_user_in_docker_group="no"))
+        self.assertIn("decided again", rule["fail_msg"])
+        # It is the setting that puts the user into the group.
+        group = next(t for name, t in all_tasks() if name == "docker.yml" and t.get("ansible.builtin.user", {}).get("groups") == "docker")
+        self.assertEqual([group["when"]], rule["that"])
+        sandbox, = [t for t in yaml.safe_load((ROLE / "tasks/main.yml").read_text(encoding="utf-8"))
+                    if t.get("ansible.builtin.import_tasks") == "sandbox.yml"]
+        self.assertNotIn("when", sandbox)
+
+    def test_the_browser_profile_is_tried_on_the_build_machines_kernel(self):
+        tasks = [t for name, t in all_tasks() if name == "sandbox.yml"]
+        profile = next(t for t in tasks if "ansible.builtin.template" in t)["ansible.builtin.template"]
+        self.assertEqual((profile["src"], profile["dest"]), ("apparmor-relay-agent-chromium.j2", "/" + BROWSER_PROFILE))
+        self.assertEqual(profile["validate"], "apparmor_parser --skip-kernel-load -Q %s")
+        loads = [t for t in tasks if str(t.get("ansible.builtin.command")).startswith("apparmor_parser -r ")]
+        self.assertEqual([t["ansible.builtin.command"].rpartition(" ")[2] for t in loads],
+                         ["/etc/apparmor.d/bwrap-userns", "/" + BROWSER_PROFILE])
+        for load in loads:  # Every time: a run that was stopped before it left the file, and the next one finds it unchanged.
+            self.assertEqual(load["when"], "relay_agent_vm_kernel_checks | bool")
+            self.assertRegex(load["changed_when"], r"^relay_agent_vm_\w+_apparmor is changed$")
+        block = next(t for t in yaml.safe_load((ROLE / "tasks/sandbox.yml").read_text(encoding="utf-8")) if "block" in t)
+        self.assertIn("relay_agent_vm_kernel_checks | bool", block["when"])
+        context = role_context()
+        context["relay_agent_vm_browser_check"] = env().from_string(block["vars"]["relay_agent_vm_browser_check"]).render(**context)
+        copy = next(t for t in block["block"] if "ansible.builtin.copy" in t)["ansible.builtin.copy"]
+        tried = [[env().from_string(a).render(**context) for a in t["ansible.builtin.command"]["argv"]]
+                 for t in block["block"] if "ansible.builtin.command" in t]
+        browser = env().from_string(copy["dest"]).render(**context)
+        self.assertRegex(browser, profile_attaches(render("apparmor-relay-agent-chromium.j2", **role_context())))
+        # Twice the same program with the same words, as the relay user without new privileges: only its path differs.
+        start = ["runuser", "-u", "relay", "--", "setpriv", "--no-new-privs"]
+        self.assertEqual(tried, [start + [program, "--user", "--map-root-user", "/bin/true"] for program in (browser, copy["src"])])
+        may, may_not = (t for t in block["block"] if "ansible.builtin.command" in t)
+        self.assertNotIn("failed_when", may)
+        for rc, stderr, failed in ((1, "unshare: write failed /proc/self/uid_map: Operation not permitted", False), (0, "", True), (127, "setpriv: not found", True)):
+            told = {may_not["register"]: {"rc": rc, "stderr": stderr}}
+            self.assertIs(env().compile_expression(may_not["failed_when"])(**told), failed, stderr)
+        # The image keeps no browser that is none.
+        gone = block["block"][-1]["ansible.builtin.file"]
+        self.assertEqual((gone["state"], env().from_string(gone["path"]).render(**context)), ("absent", browser[:-len("/chrome-linux64/chrome")]))
+
 
 class GuestContractInTheTasks(unittest.TestCase):
     def test_nothing_is_started(self):
@@ -725,7 +843,8 @@ class GuestContractInTheTasks(unittest.TestCase):
                 self.assertNotIn(module, ("ansible.builtin.service", "ansible.builtin.systemd", "ansible.builtin.systemd_service"))
                 argv = args.get("argv") or str(args.get("_raw") or args.get("cmd") or "").split()
                 if argv and argv[0] == "systemctl":
-                    self.assertEqual(argv[1], "enable")
+                    # One file asks about Ubuntu's own upgrades and stops their timers.
+                    self.assertIn(argv[1], ("enable", "is-active", "stop") if name == "own_upgrades.yml" else ("enable",))
                     self.assertNotIn("--now", argv)
 
     def test_nothing_is_formatted_or_mounted(self):
@@ -942,8 +1061,13 @@ class GuestContractInTheTasks(unittest.TestCase):
         used = set(re.findall(r"/usr/s?bin/[A-Za-z0-9._-]+", re.sub(r"\A#!.*\n", "", program)))
         self.assertTrue({"/usr/sbin/blkid", "/usr/sbin/wipefs", "/usr/sbin/mkfs.ext4"} <= used, used)
         self.assertEqual(sorted(used - {p["path"] for p in PROGRAMS}), [])
-        self.assertIn(":".join(VARS["relay_agent_vm_harness_program_dirs"]),
-                      (files / "opt/relay/runtime/vm-guest-launch.mjs").read_text(encoding="utf-8"))
+        launcher = (files / "opt/relay/runtime/vm-guest-launch.mjs").read_text(encoding="utf-8")
+        self.assertIn(":".join(VARS["relay_agent_vm_harness_program_dirs"]), launcher)
+        # A harness's browsers: in the user's own home when the launcher says so, and else below the home that it gives the harness.
+        own, below = "PLAYWRIGHT_BROWSERS_PATH" in launcher, "/.cache/ms-playwright"
+        home = DEFAULTS["relay_agent_vm_home"] if own else "/run/relay/harness"
+        self.assertIn('"%s"' % home, launcher)
+        self.assertIn(home + below, role_context()["relay_agent_vm_browser_dirs"])
         for unit in (files / "usr/lib/systemd/system").iterdir():
             for line in unit.read_text(encoding="utf-8").splitlines():
                 if line.startswith("User="):
@@ -1004,6 +1128,7 @@ def settings(**over):
     c = {
         "excluded_packages": VARS["relay_agent_vm_excluded_packages"],
         "excluded_units": VARS["relay_agent_vm_excluded_units"],
+        "units_off": VARS["relay_agent_vm_units_off"],
         "excluded_commands": VARS["relay_agent_vm_excluded_commands"],
         "excluded_users": VARS["relay_agent_vm_excluded_users"],
         "excluded_home_paths": VARS["relay_agent_vm_excluded_home_paths"],
@@ -1033,6 +1158,7 @@ def settings(**over):
         "harness_programs": VARS["relay_agent_vm_harness_programs"] + [p["name"] for p in SEARCH],
         "search_programs": SEARCH,
         "harness_program_dirs": VARS["relay_agent_vm_harness_program_dirs"],
+        "browser_dirs": role_context()["relay_agent_vm_browser_dirs"],
     }
     c.update(over)
     return c
@@ -1104,6 +1230,9 @@ class FakeImage:
         self.write("home/relay/.npmrc", "prefix=/home/relay/.npm-global\n")
         self.write("usr/lib/systemd/system/docker.service", "[Unit]\n")
         self.enable("docker.service", "/usr/lib/systemd/system/")
+        for unit in VARS["relay_agent_vm_units_off"]:  # the package's file, and the mask before it
+            self.write("usr/lib/systemd/system/" + unit, "[Unit]\n")
+            self.link("etc/systemd/system/" + unit, "/dev/null")
         self.write("etc/docker/daemon.json", json.dumps({
             "data-root": "/cache/docker", "default-address-pools": [{"base": "10.251.0.0/16", "size": 24}]}))
         # Plan D13, each file as the role's own template renders it.
@@ -1129,6 +1258,7 @@ class FakeImage:
                    '  TAG+="systemd", ENV{SYSTEMD_WANTS}="qemu-guest-agent.service"\n')
         self.write("etc/sysctl.d/99-kernel-panic.conf", "# managed\nkernel.panic=10\nkernel.panic_on_oops=0\n")
         self.write("etc/apparmor.d/bwrap-userns", "profile\n")
+        self.write(BROWSER_PROFILE, render("apparmor-relay-agent-chromium.j2", **context))
         self.write("etc/machine-id", "0123456789abcdef0123456789abcdef\n")
         self.write("usr/lib/systemd/system-preset/90-systemd.preset", "enable getty@.service\ndisable *\n")
 
@@ -1275,6 +1405,28 @@ class ImageCheck(unittest.TestCase):
                     path = self.image.write("%s/%s" % (where, unit), "[Unit]\n")
                     self.fails("no unit " + unit)
                     path.unlink()
+
+    def test_a_unit_of_ubuntus_own_upgrades_that_is_on_fails(self):
+        """The packages and the kernel stay as the image has them until somebody in the VM changes them."""
+        units = VARS["relay_agent_vm_units_off"]
+        self.assertEqual(sorted(units), ["apt-daily-upgrade.service", "apt-daily-upgrade.timer", "apt-daily.service", "apt-daily.timer",
+                                         "unattended-upgrades.service"])
+        for unit in units:
+            with self.subTest(unit=unit):
+                mask, packaged = "etc/systemd/system/" + unit, "usr/lib/systemd/system/" + unit
+                self.image.remove(mask)
+                self.fails("unit %s is off: /%s is no link to /dev/null" % (unit, packaged))
+                self.image.link(mask, "/" + packaged)
+                self.fails("unit %s is off: /%s is no link to /dev/null" % (unit, mask))
+                self.image.remove(mask)
+                self.image.remove(packaged)
+                self.fails("unit %s is off: nothing masks it" % unit)
+                self.image.link(mask, "/dev/null")
+                self.assertEqual(self.image.run()[1], [])
+                # systemd takes the first file of a name, and this directory comes before the mask's.
+                self.image.write("etc/systemd/system.control/" + unit, "[Unit]\n")
+                self.fails("unit %s is off: /etc/systemd/system.control/%s is no link to /dev/null" % (unit, unit))
+                self.image.remove("etc/systemd/system.control/" + unit)
 
     def test_an_excluded_command_fails(self):
         for command in VARS["relay_agent_vm_excluded_commands"]:
@@ -1499,6 +1651,34 @@ class ImageCheck(unittest.TestCase):
         self.image.write("usr/lib/systemd/system/qemu-guest-agent.service", "[Unit]\n")
         self.image.write("usr/sbin/policy-rc.d", "#!/bin/sh\nexit 101\n")
         self.fails("no leftover build guard")
+
+    def test_the_browser_profile(self):
+        """The file is there, allows the namespace, is for each directory that Playwright puts a browser in, and has no line but its own."""
+        name = "relay-agent-chromium AppArmor profile"
+        text = (self.image.root / BROWSER_PROFILE).read_text(encoding="utf-8")
+        for broken, said in ((text.replace("  userns,\n", ""), "does not allow a user namespace"),
+                             (text.replace("  userns,\n", "  # userns,\n"), "does not allow a user namespace"),
+                             (text.replace("/home/relay/.cache/ms-playwright ", ""), "does not name /home/relay/.cache/ms-playwright"),
+                             (text.replace(" /run/relay/harness/", " /run/relay/"), "does not name /run/relay/harness/.cache/ms-playwright"),
+                             (text.replace("@{relay_browsers} =", "# @{relay_browsers} ="), "does not name /home/relay"), ("", "does not allow"),
+                             (text.replace(" @{relay_browsers}/chromium", " /usr/bin/chromium"), "writes: profile relay-agent-chromium /usr/bin/chromium"),
+                             (text.replace(" @{relay_browsers}/chromium", " @{relay_browsers}/firefox"), "writes: profile relay-agent-chromium @{relay_browsers}/firefox"),
+                             (text + "\nprofile other /usr/bin/unshare flags=(unconfined) {\n  userns,\n}\n", "writes: profile other /usr/bin/unshare"),
+                             (text + "\n/usr/bin/unshare flags=(unconfined) {\n  userns,\n}\n", "writes: /usr/bin/unshare"),
+                             (text + "\n/usr/bin/unshare flags=(unconfined) {userns,}\n", "writes: /usr/bin/unshare"),
+                             (text.replace("@{relay_browsers} = ", "@{relay_browsers} = /usr/bin "), "writes: @{relay_browsers} = /usr/bin "),
+                             (text.replace("\nprofile ", "\n@{relay_browsers} += /usr/bin\nprofile "), "writes: @{relay_browsers} += /usr/bin"),
+                             (text.replace("-[0-9]*/chrome*-linux*/{chrome,chrome-headless-shell,headless_shell} ", "*/** "), "_shell}*/** flags"),
+                             (text.replace("\nprofile ", "\ninclude <local/more>\nprofile "), "writes: include <local/more>"),
+                             (text.replace("\nprofile ", "\n  #include <local/more>\nprofile "), "writes: #include <local/more>"),
+                             (text + "}\n", "a line is missing, or not in its place"),
+                             (text.replace("abi <abi/4.0>,\n", ""), "a line is missing, or not in its place")):
+            with self.subTest(said=said):
+                self.assertNotEqual(broken, text)
+                self.image.write(BROWSER_PROFILE, broken)
+                self.assertIn(said, self.fails(name))
+        self.image.remove(BROWSER_PROFILE)
+        self.assertIn("no /" + BROWSER_PROFILE, self.fails(name))
 
     def test_something_starts_the_guest_agent(self):
         """No link enables it. Its package's udev rule does it, so the image needs that rule, and nothing may stand before it."""
@@ -2840,6 +3020,17 @@ class Wiring(unittest.TestCase):
         run_line = text[text.index("docker run"):]
         for flag in ("--privileged", "--cap-add", "--network host", "--pid", "docker.sock"):
             self.assertNotIn(flag, run_line)
+
+    def test_the_runbooks_commands_have_options_that_the_image_check_knows(self):
+        """Each command goes to the program's own `main`: an option that it does not know ends there, before any settings are read."""
+        runbook = (ROOT / "docs/runbooks/relay-agent-vm-image.md").read_text(encoding="utf-8")
+        commands = re.findall(r"(?m)^ *relay-agent-vm-image-check( .*)?$", runbook.replace("<mount>", "/mnt"))
+        self.assertTrue(commands)
+        for command in commands:
+            with self.subTest(command=command), mock.patch.object(check, "load_config", side_effect=check.ConfigError("no image here")) as asked:
+                with contextlib.suppress(SystemExit):
+                    quiet_main(shlex.split(command))
+                asked.assert_called_once()
 
 
 if __name__ == "__main__":
