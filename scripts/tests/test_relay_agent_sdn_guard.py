@@ -278,9 +278,18 @@ class Guard(Host):
 
     def edge(self, answers):
         """An edge on the loopback with a certificate for two names; `answers`: name -> status."""
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "2",
-                        "-subj", "/CN=sample", "-addext", "subjectAltName=DNS:relay.example.invalid,DNS:api.example.invalid",
-                        "-keyout", str(self.tmp / "edge.key"), "-out", str(self.tmp / "edge.crt")], check=True, capture_output=True)
+        # Valid until two days from now, and since long ago: the guard refuses one that begins now when the computer's clock
+        # is set back by a moment after it was made.
+        (self.tmp / "edge.txt").write_text("", encoding="ascii")
+        (self.tmp / "edge.cnf").write_text(
+            "[ca]\ndefault_ca=d\n[d]\nnew_certs_dir=.\ndatabase=edge.txt\nrand_serial=yes\ndefault_md=sha256\npolicy=p\n"
+            "x509_extensions=e\n[p]\ncommonName=supplied\n[e]\nbasicConstraints=critical,CA:TRUE\nsubjectKeyIdentifier=hash\n"
+            "authorityKeyIdentifier=keyid:always\nsubjectAltName=DNS:relay.example.invalid,DNS:api.example.invalid\n", encoding="ascii")
+        for words in (("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-subj", "/CN=sample",
+                       "-keyout", "edge.key", "-out", "edge.csr"),
+                      ("ca", "-batch", "-notext", "-config", "edge.cnf", "-selfsign", "-keyfile", "edge.key",
+                       "-startdate", "20200101000000Z", "-days", "2", "-in", "edge.csr", "-out", "edge.crt")):
+            subprocess.run(["openssl", *words], cwd=self.tmp, check=True, capture_output=True)
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):

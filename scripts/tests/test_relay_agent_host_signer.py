@@ -395,16 +395,22 @@ class Report(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.dir = pathlib.Path(cls.tmp.name)
         cls.name = report.endpoint()[2]
-        for ca in ("ca", "stranger"):
-            run(OPENSSL, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2",
-                "-subj", f"/CN={ca}", "-addext", "keyUsage=critical,keyCertSign", "-keyout", cls.dir / f"{ca}.key",
-                "-out", cls.dir / f"{ca}.crt")
-        for leaf, name in (("good", cls.name), ("wrong", "another.example.invalid")):
-            (cls.dir / "ext").write_text(f"subjectAltName=DNS:{name}\n", encoding="ascii")
-            run(OPENSSL, "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-subj", "/CN=x",
-                "-keyout", cls.dir / f"{leaf}.key", "-out", cls.dir / "csr")
-            run(OPENSSL, "x509", "-req", "-in", cls.dir / "csr", "-CA", cls.dir / "ca.crt", "-CAkey", cls.dir / "ca.key",
-                "-CAcreateserial", "-days", "2", "-extfile", cls.dir / "ext", "-out", cls.dir / f"{leaf}.crt")
+        authority = ("basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\nsubjectKeyIdentifier=hash\n"
+                     "authorityKeyIdentifier=keyid:always\n")
+        # Valid until two days from now, and since long ago: the client refuses one that begins now when the computer's
+        # clock is set back by a moment after it was made.
+        for one, key, signer, extensions in (
+                ("ca", "ca", ("-selfsign",), authority), ("stranger", "stranger", ("-selfsign",), authority),
+                ("good", "ca", ("-cert", "ca.crt"), f"subjectAltName=DNS:{cls.name}\n"),
+                ("wrong", "ca", ("-cert", "ca.crt"), "subjectAltName=DNS:another.example.invalid\n")):
+            run(OPENSSL, "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-subj", f"/CN={one}",
+                "-keyout", f"{one}.key", "-out", "csr", cwd=cls.dir)
+            (cls.dir / f"{one}.txt").touch()
+            (cls.dir / f"{one}.cnf").write_text(
+                f"[ca]\ndefault_ca=d\n[d]\nnew_certs_dir=.\ndatabase={one}.txt\nrand_serial=yes\ndefault_md=sha256\n"
+                f"policy=p\nx509_extensions=e\n[p]\ncommonName=supplied\n[e]\n{extensions}", encoding="ascii")
+            run(OPENSSL, "ca", "-batch", "-notext", "-config", f"{one}.cnf", *signer, "-keyfile", f"{key}.key",
+                "-startdate", "20200101000000Z", "-days", "2", "-in", "csr", "-out", f"{one}.crt", cwd=cls.dir)
 
     @classmethod
     def tearDownClass(cls):

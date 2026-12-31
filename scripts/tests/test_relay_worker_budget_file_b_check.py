@@ -1107,12 +1107,20 @@ class RouterTransportChecks(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.cert, key = Path(cls.tmp.name) / "cert.pem", Path(cls.tmp.name) / "key.pem"
-        result = subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-                                 "-nodes", "-keyout", str(key), "-out", str(cls.cert), "-days", "1", "-subj", "/CN=localhost",
-                                 "-addext", "subjectAltName=DNS:localhost"], capture_output=True)
-        if result.returncode:
-            cls.tmp.cleanup()
-            raise unittest.SkipTest("openssl cannot create a test certificate")
+        # Valid until tomorrow, and since long ago: the client refuses one that begins now when the computer's clock is set
+        # back by a moment after it was made.
+        (Path(cls.tmp.name) / "index.txt").touch()
+        (Path(cls.tmp.name) / "ca.cnf").write_text(
+            "[ca]\ndefault_ca=d\n[d]\nnew_certs_dir=.\ndatabase=index.txt\nrand_serial=yes\ndefault_md=sha256\npolicy=p\n"
+            "x509_extensions=e\n[p]\ncommonName=supplied\n[e]\nbasicConstraints=critical,CA:TRUE\nsubjectKeyIdentifier=hash\n"
+            "authorityKeyIdentifier=keyid:always\nsubjectAltName=DNS:localhost\n", encoding="ascii")
+        for words in (("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-subj", "/CN=localhost",
+                       "-keyout", "key.pem", "-out", "csr.pem"),
+                      ("ca", "-batch", "-notext", "-config", "ca.cnf", "-selfsign", "-keyfile", "key.pem",
+                       "-startdate", "20200101000000Z", "-days", "1", "-in", "csr.pem", "-out", "cert.pem")):
+            if subprocess.run(["openssl", *words], cwd=cls.tmp.name, capture_output=True).returncode:
+                cls.tmp.cleanup()
+                raise unittest.SkipTest("openssl cannot create a test certificate")
         cls.server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         cls.server_context.load_cert_chain(cls.cert, key)
 
