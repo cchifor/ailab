@@ -1138,12 +1138,12 @@ STATE = "20261224T000000Z"
 
 def package(name, installed, *listed, source=None, phased=None, upgradable=None):
     """A package as python-apt shows it: the version that is installed or None, and the ones that the lists have, the newest first. One of
-    them is of noble-updates, and `phased` is its share, or it says its archive itself."""
-    def version(number, archive):
-        return types.SimpleNamespace(version=number, source_name=source or name, origins=[types.SimpleNamespace(archive=archive)],
+    them is of Ubuntu's noble-updates, and `phased` is its share, or it says its archive itself, and its origin when that is not Ubuntu."""
+    def version(number, archive, origin="Ubuntu"):
+        return types.SimpleNamespace(version=number, source_name=source or name, origins=[types.SimpleNamespace(archive=archive, origin=origin)],
                                      policy_priority=100 if archive in ("now", "noble-backports") else 500,
                                      record={} if phased is None or archive != "noble-updates" else {"Phased-Update-Percentage": str(phased)})
-    now = installed and version(installed, "now")
+    now = installed and version(installed, "now", "")
     versions = [version(*((one, "noble-updates") if isinstance(one, str) else one)) for one in listed] + ([now] if now else [])
     # apt's choice: the highest priority, and of those the newest.
     newest = max(versions, key=lambda one: one.policy_priority) if versions else None
@@ -1318,10 +1318,12 @@ class AptSnapshot(unittest.TestCase):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 problem = snapshot.before(have, files, STATE, kernel_)
-            return problem, out.getvalue().split()
+            return problem, out.getvalue().splitlines()  # as ansible's `script` makes its stdout_lines
         # The metapackages that are installed, and no other package that is built from the kernel's source.
         self.assertEqual(said(self.lists()), (None, ["linux-headers-aws", "linux-image-virtual", "linux-virtual"]))
         self.assertEqual(said(self.lists(), None)[0], None)
+        # A machine without any, a container for example: nothing, and not one empty line, which would be held as a name.
+        self.assertEqual(said(self.lists(), None, Lists(package("bash", "5.2-1", "5.2-2"))), (None, []))
         problem, out = said(self.lists(), "6.8.0-1-generic")
         self.assertIn(f"the state {STATE} has no linux-modules-extra-6.8.0-1-generic, the modules of the kernel of the Ubuntu image", problem)
         self.assertEqual(out, [], "nothing to hold is said beside a problem")
@@ -1343,7 +1345,7 @@ class AptSnapshot(unittest.TestCase):
         kernel = package("linux-virtual", "6.8.0-155.155", "6.8.0-163.163", source="linux-meta")
         fine = [package("bash", "5.2-2", "5.2-2"), kernel, package("hello", None, "2.10"),
                 package("linux-image-6.8.0-155-generic", "6.8.0-155.155"),  # no list has it any more: Ubuntu takes a replaced kernel away
-                package("docker-ce", "5:28.1", "5:28.1")]
+                package("docker-ce", "5:28.1", ("5:28.1", "noble", "Docker"))]
         self.assertIsNone(said(*fine))
         self.assertIsNone(said(*fine, package("apport", "2.28-1", "2.28-2", phased=30)), "Ubuntu is still handing it out")
         self.assertIn("left packages behind that are not the kernel's: apport", said(*fine, package("apport", "2.28-1", "2.28-2", phased=100)))
@@ -1362,6 +1364,19 @@ class AptSnapshot(unittest.TestCase):
         many = [package(f"p{n}", "1", "2") for n in range(10)]
         self.assertTrue(said(*many).endswith("p0, p1, p2, p3, p4, p5, p6, p7 and 2 more"))
         self.assertIn("20261225T000000Z", said(*fine, files=self.lists("20261225T000000Z")))
+        # Other sources go by no state of Ubuntu's. What they list is no finding by itself ...
+        docker, node = ("noble", "Docker"), ("nodistro", ". nodistro")
+        for what, other in (("a newer version of it waits there", package("docker-ce", "5:28.1", ("5:28.2", *docker), ("5:28.1", *docker))),
+                            ("Ubuntu lists it older", package("nodejs", "22.21", ("22.21", *node), "18.19")),
+                            ("both", package("nodejs", "22.21", ("22.22", *node), ("22.21", *node), "18.19")),
+                            ("Ubuntu does not list it", package("docker-ce", "5:28.3", ("5:28.2", *docker), upgradable=False))):
+            with self.subTest(what=what):
+                self.assertIsNone(said(*fine, other))
+        # ... and it hides none: a package of Ubuntu's that is behind the state, and one that is newer.
+        self.assertIn("left packages behind that are not the kernel's: containerd",
+                      said(*fine, package("containerd", "1.7-1", ("1.7-9", *docker), "1.7-2")))
+        self.assertIn("newer than the state 20261224T000000Z, so they are from somewhere else: containerd",
+                      said(*fine, package("containerd", "1.7-3", ("1.7-9", *docker), "1.7-2")))
 
 
 def settings(**over):

@@ -1623,8 +1623,8 @@ def attend_build(config, section, pve, vmid, vm_config, heat, commit, snapshot, 
     try:
         wait_agent(pve, vmid, clock)
     except Failure as failure:
-        if failure.code != "vm_powered_off":
-            raise
+        if failure.code != "vm_powered_off" or up:
+            raise  # `up`: the agent may have answered the run that this one took over from, and nothing keeps that
         # cloud-init installs the agent from Ubuntu's archives, in the state that the site names. When they do not answer or refuse that
         # state there is no agent, the build program finds no git and switches the VM off, and nothing in it can say why.
         raise Failure("no_guest_agent", apt_snapshot=snapshot) from None

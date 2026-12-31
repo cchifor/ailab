@@ -33,7 +33,14 @@
     # A source may name one too, as an option of its own or in its address, and apt-config does not say that. Exit status 1: none does.
     - name: Look for a state in apt's sources
       ansible.builtin.command:
-        argv: [grep, -rliE, '^[^#]*snapshot(:[[:space:]]*|=|\.ubuntu\.com/ubuntu/)[0-9]{8}T[0-9]{6}Z', /etc/apt]
+        argv:
+          - grep
+          - --recursive
+          - --files-with-matches
+          - --ignore-case
+          - --extended-regexp
+          - '^[^#]*snapshot(:[[:space:]]*|=|\.ubuntu\.com/ubuntu/)[0-9]{8}T[0-9]{6}Z'
+          - /etc/apt
       register: relay_agent_vm_apt_sources
       changed_when: false
       check_mode: false

@@ -311,7 +311,9 @@ What to do, by what they say:
 4. A `code` about Ubuntu's archives. The image is not to blame, and nothing was taken from another place instead:
    - `apt_snapshot_failed`: the archive did not answer for the time in `apt_snapshot`, or the VM was given something that is no such time;
    - `no_guest_agent`: the VM went off before its guest agent ever answered. cloud-init installs that agent from Ubuntu's archives before
-     anything else, so with a time in `apt_snapshot` look at the archive first. With `none` it is the archives of the day;
+     anything else, so with a time in `apt_snapshot` look at the archive first. With `none` it is the archives of the day. Only the run that
+     started the VM says this. One that took over a running VM does not know whether the agent had answered before, and says
+     `vm_powered_off`: its log has `build_vm_taken_over` and no `guest_agent_up`, and the archive may be the cause there too;
    - `apt_snapshot_differs`: the build used `used` and the site asks for `wanted`. The host release it is built from is from before there
      was such a time, or the disk that brings it had another one.
 

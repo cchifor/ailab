@@ -1325,6 +1325,22 @@ class Build(JobCase):
                 self.assertEqual(self.run_job("build", {**config, "build": {**config["build"], "scheduled": True}})[1][-1],
                                  {"event": "build_closed", "why": expected})
 
+    def test_a_run_that_took_over_does_not_say_that_the_agent_never_answered(self):
+        """It may have answered the run before, and nothing keeps that. So this one says that the VM went off, and no more."""
+        config = self.of_state(STATE)
+        vm = self.fake.vms[BUILD_VMID]
+        vm["status"] = "running"
+        vm["config"]["description"] += "\nrelay-build-state=started:" + time.strftime(job.STARTED_FORMAT, time.gmtime())
+        self.fake.ping_failures = 10 ** 6
+        child = self.spawn("build", {**config, "build": {**config["build"], "deadline_seconds": 60}})
+        self.until(lambda: self.fake.ping_failures < 10 ** 6 - 2, "the agent was not asked for")
+        vm["status"] = "stopped"
+        self.stdout, _ = child.communicate(timeout=30)
+        events = [json.loads(line) for line in self.stdout.splitlines()]
+        self.assertIn("build_vm_taken_over", [event["event"] for event in events])
+        self.assertEqual((child.returncode, events[-1]), (1, {"event": "failed", "code": "vm_powered_off"}))
+        self.assertEqual(self.word(), "failed:vm_powered_off")
+
     def test_a_run_that_cannot_say_the_age_does_not_end_well(self):
         """Another alert counts the runs that ended well. Without this the last word would stand, and it can be `fresh`."""
         self.assertEqual(self.run_job("build", self.config())[0], 0)

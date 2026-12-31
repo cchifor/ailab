@@ -3,8 +3,9 @@
 
     before <state> [--kernel <release>]   every package list of Ubuntu's is one of that state of the archives, and the state has the
                                           modules of the kernel that runs; prints the packages that hold the kernel back
-    after <state>                         nothing but the kernel was left behind, and no package is newer than that state
+    after <state>                         of what Ubuntu's lists have, nothing but the kernel was left behind and nothing is newer than that state
 
+Other sources (Docker's, NodeSource's) go by no state of Ubuntu's, so what they list neither counts nor hides anything here.
 <state> is a UTC time of snapshot.ubuntu.com, 20261224T000000Z. Exit status: 0 it is so; 1 it is not, and one line on stderr says what.
 """
 import argparse
@@ -35,24 +36,32 @@ def for_everyone(version):
     return int(version.record.get("Phased-Update-Percentage", "100")) >= 100
 
 
+def in_ubuntus(version):
+    return any(ubuntus(origin) for origin in version.origins)
+
+
 def left_behind(packages, held, compare):
-    """What could still be upgraded, without the kernel and without what Ubuntu is still handing out in phases. A phased version can lie
-    above a security update, so each newer version is looked at and not only the newest: all that apt gives the same priority, which leaves
-    noble-backports out."""
+    """What could still be upgraded to a version of Ubuntu's, without the kernel and without what Ubuntu is still handing out in phases. A
+    phased version can lie above a security update, so each newer version is looked at and not only the newest: all that apt gives the same
+    priority, which leaves noble-backports out."""
     return sorted(one.name for one in packages if one.is_upgradable and one.name not in held and any(
-        for_everyone(version) and version.policy_priority >= one.candidate.policy_priority
+        in_ubuntus(version) and for_everyone(version) and version.policy_priority >= one.candidate.policy_priority
         and compare(version.version, one.installed.version) > 0 for version in one.versions))
 
 
 def newer(packages, compare):
-    """The installed packages that are newer than the newest the lists have. One that no list has at all is not among them: Ubuntu takes
-    the packages of a kernel away when it is replaced."""
+    """The installed packages that are newer than the newest that Ubuntu's lists have, in a version that no list has. A version that another
+    source lists is from there (NodeSource's nodejs is newer than Ubuntu's). A package that Ubuntu does not list at all is not among them
+    either: it is of another source, or of a kernel that was replaced, whose packages Ubuntu takes away."""
     found = []
     for one in packages:
         if one.installed is None:
             continue
-        listed = [version.version for version in one.versions if any(origin.archive != "now" for origin in version.origins)]
-        if listed and all(compare(one.installed.version, version) > 0 for version in listed):
+        listed = [version for version in one.versions if any(origin.archive != "now" for origin in version.origins)]
+        if any(compare(one.installed.version, version.version) == 0 for version in listed):
+            continue
+        of_the_state = [version.version for version in listed if in_ubuntus(version)]
+        if of_the_state and all(compare(one.installed.version, version) > 0 for version in of_the_state):
             found.append(one.name)
     return sorted(found)
 
@@ -69,7 +78,8 @@ def before(cache, package_files, state, kernel):
     if kernel and (MODULES + kernel not in cache or cache[MODULES + kernel].candidate is None):
         return (f"the state {state} has no {MODULES}{kernel}, the modules of the kernel of the Ubuntu image: name another time in "
                 "`apt_snapshot`, or a newer Ubuntu image")
-    print(*kernel_packages(cache), sep="\n")
+    for name in kernel_packages(cache):  # not one line for none: `script` hands an empty line on as a name
+        print(name)
     return None
 
 
