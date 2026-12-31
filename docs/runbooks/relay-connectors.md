@@ -29,11 +29,12 @@ fetched for a worker must have the pinned hash ([below](#converge-one-worker)). 
   Now it waits for tmux's answer, for at most 2 seconds, and the clients of one tmux server take turns.
 - **The unit says `KillMode=mixed`.** A stop signals the connector alone, which ends its tmux clients itself, and
   systemd ends what is left of them. The template follows the pin, so an older pin keeps `control-group`.
-- **The log says what tmux said** when a tmux command failed. At every start it also names a unit that still has
-  `KillMode=control-group`; the role writes the unit together with the binary, so a converged worker never logs that.
-- **`HTTPS_PROXY` and `NO_PROXY` now count for the connection that carries the panes too.** The role writes neither, so
-  nothing changes on a worker where `systemctl --user show-environment` lists neither. A proxy that is not
-  `http://host:port` is an error.
+- **The log says what tmux said** when a tmux command failed, but not for an input or a resize that tmux refused. At
+  every start it also names a unit that still has `KillMode=control-group`; the role writes the unit together with the
+  binary, so a converged worker never logs that.
+- **`HTTPS_PROXY` and `NO_PROXY` now count for the connection that carries the panes too**, and so do `https_proxy` and
+  `no_proxy`. The role writes none of the four, so nothing changes on a worker where `systemctl --user show-environment`
+  lists none of them. A proxy that is not `http://host:port` is an error.
 - **What stays:** the state file (either connector reads what the other one wrote), the approval, the name, the sockets
   and what `status --json` says. The connector and the hub can be updated in either order.
 
@@ -41,19 +42,28 @@ fetched for a worker must have the pinned hash ([below](#converge-one-worker)). 
 from the worker (`detach-client`): that can still end the tmux server, until the view gets its own change.
 
 **Roll out one worker at a time**, dev-worker-1, then -2, -3 and -4. The connector that runs until then still ends its
-tmux clients in the old way, also when the role restarts it, so its panes are left first:
+tmux clients in the old way, also when the role restarts it, so nobody may watch a pane at that moment:
 
-1. **Nobody watches a pane of this worker.** In Relay, leave its panes one at a time, while the pane prints nothing,
-   for a page without a terminal and not for the next pane. Close its Full tmux views in the browser. Then, on the
-   worker as the execution user, this prints no line that begins with `1` or that names a `relay-view-` session:
+1. **Nobody watches a pane of this worker.** Ask on the worker, as the execution user:
 
    ```sh
    tmux list-clients -F '#{client_control_mode} #{session_name}'
    ```
 
+   Relay's client for a watched pane is a line that begins with `1`; a Full tmux view is a line with a `relay-view-`
+   session.
+
+   - **Best is a moment without such a line.** Then nothing has to be left, and leaving carries no risk.
+   - **If there is one,** close the Full tmux views in the browser. Leave the panes in Relay one at a time, for a page
+     without a terminal and not for the next pane. Leave a pane only once its screen has appeared, and while nothing
+     prints in **any** window of its tmux session: the old connector's client is attached to the whole session and gets
+     the output of all its windows. Every login on a worker joins the one session `main`, so that session is often busy.
+     Then this one leave carries the old connector's risk, as every leave did until now.
+
    Note what `tmux display-message -p '#{pid} #{start_time}'` prints: the tmux server that has to be there afterwards.
 2. **Converge this worker** as in [Converge one worker](#converge-one-worker), with
-   `~/.ailab-converge/artifacts/relay-connector/v0.31.3/relay-connector-linux-amd64` as `relay_connector_source`. The
+   `~/.ailab-converge/artifacts/relay-connector/v0.31.3/relay-connector-linux-amd64` as `relay_connector_source`. After
+   the `--check` run and right before the real one, ask as in step 1 once more: somebody may have opened a pane. The
    role loads the new unit and then restarts the connector once: a short gap in the console. systemd already stops the
    old connector by the new unit's `KillMode` (checked with systemd 252), but that connector ends its tmux clients
    itself then, in the old way.
@@ -62,8 +72,15 @@ tmux clients in the old way, also when the role restarts it, so its panes are le
    no line about `KillMode=control-group`, and the tmux server is the one noted. Open a pane in Relay and leave it: it
    is still the same tmux server.
 
-**Roll back** to v0.10.11 with step 1 first here too: the role loads the older unit before it stops the new connector,
-and that unit signals the tmux clients together with it. Then repin the values below and converge with that binary.
+**Roll back** to v0.10.11 with one change on main: `relay_connector_release` in
+`ansible/roles/relay_connector/defaults/main.yml` gets that version and the three values below. Nothing else changes, this
+page neither: `scripts/tests/test_relay_connector_release.py` accepts the pin of this release and that of the one below.
+Then converge one worker at a time, with the v0.10.11 binary.
+
+Here too nobody may watch a pane at the real run, so ask as in step 1, and once more after the `--check` run: the role
+loads the older unit before it stops the new connector, and that unit signals the tmux clients together with it. A pane
+that is open can be left at any time before that, because v0.31.3 waits for tmux. After the way back, every leave carries
+the old connector's risk again.
 
 **Relay v0.10.11** (release workflow run 145909, 2026-11-22, source
 `12ea8d52cda75fe67519ffd700c5e43ea9116ef0`), the previous connector release and the rollback target:
@@ -196,8 +213,8 @@ full plan is `docs/plans/2026-11-03-agent-bus-skill/plan.md` in the relay reposi
 
   Changing the unit makes the role restart the connector service. `KillMode=control-group` covers only
   the connector and its own tmux clients, not the agents' tmux servers, as qualified under a real
-  `systemd --user`. How a tmux client ends can still matter to its tmux server, so before v0.31.3 a
-  worker's panes are left first (step 1 of the roll out at the top).
+  `systemd --user`. How a tmux client ends can still matter to its tmux server, so before v0.31.3
+  nobody may watch a pane of the worker then (step 1 of the roll out at the top).
 
 **Roll out in this order**, and stop at any step whose check fails. No agent or tmux session is ever restarted.
 
