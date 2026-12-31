@@ -449,7 +449,9 @@ spec:
               ci-runner-*. Every job="ci-runner-node" alert is therefore being evaluated against the
               wrong machine, and whichever runner should hold that slot is unmonitored. Check the
               Endpoints list in ci-runners-node.yaml against docs/network-plan.md — the IPAM registry
-              — remembering the LAN is shared with the cloudlab cluster on .20-.22 and .26-.28.
+              — remembering that host numbers .20-.22 and .26-.28 belong to cloudlab (its hosts and CTs,
+              on Infra 192.168.2.x since 2026-12-31: the CTs in C2, the hosts in C3; on Home before),
+              so a runner target with one of those host numbers deserves a second look on any subnet.
 
         # The declared name and the host's own name must be the same string (docs/runbooks/ci-runners.md,
         # "Naming"). The declared one (`nodename`, from the Endpoints hostname) is what Grafana legends and
