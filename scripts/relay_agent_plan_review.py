@@ -367,8 +367,8 @@ def image_wanted(root, report, releases):
     rebuild = pinned is not None and guest_units.named(root, have) != pinned
     if state is None:
         return None, ["image: what it is cannot be read now"]
-    # `building` does not stay: the next runs follow that build to its end, unless main asks for another VM by then, and that one is
-    # waited for here too, with its plan.
+    # `building` is the word of the last run that saw the build VM. The next ones follow the build to its end and say so. While they find
+    # no VM of what main names in the pool, the word stays and this waits too: that VM comes with its plan, or it was there and is gone.
     if state == "building" or (about not in (None, have)):
         return {}, [f"image: {'a build runs' if state == 'building' else f'{have} is recorded and its build VM is awaited'}"]
     planned = (TEMPLATE_WORKSPACE in [row.get("name") for row in report["plans"] if isinstance(row, dict)]

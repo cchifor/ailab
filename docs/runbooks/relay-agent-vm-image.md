@@ -215,8 +215,9 @@ same request, and the plans are offered, approved and cleared like every other o
    `enabled: false` under `test_vm` when the test VM is there (act 39). Both plans are applied and cleared before step 2: a plan that
    replaces a protected VM fails. From then on the automation offers `relay-agent/template-protection`, which puts the protection back.
    **Leave that request alone until step 3.** While a plan of the template waits or is approved, it closes the request by itself, and it
-   offers it again afterwards; after the plan of step 2 not before a run has written the day of the new image. Until step 3 the template
-   is without its protection. So the plan of step 2 is approved, or step 2 is taken back, and neither is left for later.
+   offers it again afterwards; after the plan of step 2 not before a run has written the day of the new image, if the report has a day at
+   all. Until step 3 the template is without its protection. So the plan of step 2 is approved, or step 2 is taken back, and neither is
+   left for later.
 2. **The new image is asked for.** In the same file, under `image`, the three lines `url`, `sha256` and `file_name` name the newest dated
    release of Ubuntu's cloud image; the comment above them says where the hash comes from and how it is checked. Before the merge run
    `ansible/roles/relay_agent_vm/tests/base-image-kernel.py`, and start

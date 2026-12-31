@@ -217,9 +217,9 @@ kube-state-metrics exports them, and the change notice puts them into its report
 `relay-agent-jobs/image-age`, which each run that ends well sets from that day and `build.max_age_days` of `jobs.json`
 ([How old an image gets](relay-agent-vm-image.md#how-old-an-image-gets)). A run that finds the day and cannot write the word ends with
 `image_age_not_written`, also after a build that went well. While no run has written the day there is no word, and no run is red for
-that. The day stays as it is through a new build, until that is an image. It is in the report of the change notice too: the automation
-offers the template's protection only when it is the day of the Ubuntu image that `main` names. For an image that is only old a person
-asks for the next one:
+that. The day stays as it is through a new build, until that is an image. It is in the report of the change notice too: while it is
+another day than that of the Ubuntu image that `main` names, the automation does not offer the template's protection. For an image that is
+only old a person asks for the next one:
 [A new image of the same relay release](relay-agent-vm-image.md#a-new-image-of-the-same-relay-release).
 
 New image: a pull request pins another relay release in `ansible/relay-agent-vm-image-inputs.yml`, and the owner tags a
