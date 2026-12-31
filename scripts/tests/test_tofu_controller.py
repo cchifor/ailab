@@ -367,14 +367,42 @@ def bound_elsewhere(rule):
     if "nodeSelector" in rule and "endpointSelector" not in rule:
         return True  # a rule for the nodes themselves
     ours = [metadata("Namespace", None, name)["labels"] for name in (NS, WORK)]
-    for key, value in ((rule.get("endpointSelector") or {}).get("matchLabels") or {}).items():
+    selector = rule.get("endpointSelector") if isinstance(rule.get("endpointSelector"), dict) else {}
+    for key, value in (selector.get("matchLabels") or {}).items():
         key = key.removeprefix("k8s:")
         if key == "io.kubernetes.pod.namespace":  # NAMED refuses ours
             return True
         label = key.removeprefix("io.cilium.k8s.namespace.labels.")
         if label != key and all(labels.get(label) != value for labels in ours):
             return True
-    return False
+    # Or by exclusion, for a rule that must hold in every namespace but some (nibe-operator/heat-pump-egress.yaml denies
+    # one address to all but `nibe`): a term that refuses BOTH of ours by name. Every term of a selector has to hold, so
+    # such a rule can never select a pod of either; a term that leaves out one of them is no exclusion.
+    return any(map(excludes_ours, selector.get("matchExpressions") or ()))
+
+
+def excludes_ours(term):
+    """Is TERM of an endpoint selector `the pod's namespace NotIn [...]`, with both of the applier's namespaces in it?"""
+    return (isinstance(term, dict) and str(term.get("key", "")).removeprefix("k8s:") == "io.kubernetes.pod.namespace"
+            and term.get("operator") == "NotIn" and isinstance(term.get("values"), list) and {NS, WORK} <= set(term["values"]))
+
+
+#: The one place where a file outside the units may name the applier's namespaces: in the values of an endpoint selector's
+#: term that excludes both (`excludes_ours`), at the top of a cluster-wide Cilium policy. There the names keep it off them.
+EXCLUDING = (".spec.endpointSelector.matchExpressions.values", ".specs.endpointSelector.matchExpressions.values")
+
+
+def names_ours_to_exclude(document, at, value):
+    """Does VALUE, at AT in DOCUMENT, name one of the applier's namespaces only to exclude both? Every term at that place that
+    holds it must be such an exclusion: a term that selects them by name is the opposite."""
+    if type_of(document) != "CiliumClusterwideNetworkPolicy" or value not in (NS, WORK) or at not in EXCLUDING:
+        return False
+    rules = [document.get("spec")] if at.startswith(".spec.") else document.get("specs")
+    terms = [term for rule in (rules if isinstance(rules, list) else ()) if isinstance(rule, dict)
+             and isinstance(rule.get("endpointSelector"), dict)
+             for term in rule["endpointSelector"].get("matchExpressions") or ()
+             if isinstance(term, dict) and isinstance(term.get("values"), list) and value in term["values"]]
+    return bool(terms) and all(map(excludes_ours, terms))
 
 
 def of_this_repository(url):
@@ -460,7 +488,7 @@ def document_problems(name, raw):
             problems.append("%s: %s: %s" % (name, at.lstrip(".") or "top", text))
 
         if isinstance(value, str):
-            if names_it(name, at, value):
+            if names_it(name, at, value) and not names_ours_to_exclude(document, at, value):
                 problem("%r names the applier from outside its units" % value[:200])
             if value in EVERYONE:
                 problem("%r includes the applier's accounts" % value)
@@ -1748,6 +1776,28 @@ class OneDocument(unittest.TestCase):
                 (cilium("{}").replace("spec:\n  end", "specs:\n- end"), "a cluster-wide policy"),
                 (cilium("{ matchExpressions: [{ key: x, operator: DoesNotExist }] }"), "a cluster-wide policy"),
                 (cilium("{ matchLabels: { %s: restricted } }" % label), "a cluster-wide policy"),
+                # By exclusion only with BOTH of ours in the list, on the pod's namespace, as NotIn; no namespace term is no bound.
+                (cilium("{ matchExpressions: [{ key: app, operator: Exists }] }"), "a cluster-wide policy"),
+                (cilium("{ matchExpressions: [{ key: k8s:io.kubernetes.pod.namespace, operator: NotIn, values: [nibe] }] }"),
+                 "a cluster-wide policy"),
+                *((cilium("{ matchExpressions: [{ key: k8s:io.kubernetes.pod.namespace, operator: NotIn, values: [nibe, %s] }] }" % one),
+                   r"(?s)a cluster-wide policy.*'%s' names the applier" % one) for one in (NS, WORK)),
+                (cilium("{ matchExpressions: [{ key: k8s:io.kubernetes.pod.namespace, operator: In, values: [%s, %s] }] }" % (NS, WORK)),
+                 r"(?s)a cluster-wide policy.*names the applier"),
+                (cilium("{ matchExpressions: [{ key: app, operator: NotIn, values: [%s, %s] }] }" % (NS, WORK)),
+                 r"(?s)a cluster-wide policy.*names the applier"),
+                (cilium("{ matchExpressions: [{ key: k8s:io.kubernetes.pod.namespace, operator: NotIn, values: [%s] }] }" % NS
+                        ).replace("[%s]" % NS, "'%s %s'" % (NS, WORK)), "names the applier"),  # one string is no list
+                # The exclusion lets the names stand in that term alone: beside it, or as a peer, they still name the applier.
+                (cilium("{ matchExpressions: [{ key: k8s:io.kubernetes.pod.namespace, operator: NotIn, values: [%s, %s] },"
+                        " { key: k8s:io.kubernetes.pod.namespace, operator: In, values: [%s] }] }" % (NS, WORK, WORK)),
+                 "'%s' names the applier" % WORK),
+                (cilium("{ matchExpressions: [{ key: k8s:io.kubernetes.pod.namespace, operator: NotIn, values: [%s, %s] }] }" % (NS, WORK)
+                        ).replace("[{ toEntities: [world] }]", "[{ toEndpoints: [{ matchLabels: { k8s:io.kubernetes.pod.namespace: %s } }] }]" % WORK),
+                 "egress.toEndpoints.matchLabels.k8s:io.kubernetes.pod.namespace: '%s' names the applier" % WORK),
+                (cilium("{ matchExpressions: [{ key: k8s:io.kubernetes.pod.namespace, operator: NotIn, values: [%s, %s] }] }" % (NS, WORK)
+                        ).replace("spec:\n  end", "specs:\n- endpointSelector: {}\n  egress: [{ toEntities: [world] }]\n- end"),
+                 "a cluster-wide policy"),
                 (binding().encode("utf-16"), "cannot be read"),
                 ("a: &a [*a]", "cannot be read")):
             with self.subTest(text):
@@ -1766,8 +1816,16 @@ class OneDocument(unittest.TestCase):
             with self.subTest(text):
                 self.assertEqual(self.problems(text), "")
         for selector in ("{ matchLabels: { io.kubernetes.pod.namespace: other } }",
-                         "{ matchLabels: { k8s:io.cilium.k8s.namespace.labels.example/role: other } }"):
-            self.assertEqual(self.problems(cilium(selector)), "")
+                         "{ matchLabels: { k8s:io.cilium.k8s.namespace.labels.example/role: other } }",
+                         "{ matchExpressions: [{ key: k8s:io.kubernetes.pod.namespace, operator: NotIn, values: [other, %s, %s] }] }" % (NS, WORK),
+                         "{ matchExpressions: [{ key: io.kubernetes.pod.namespace, operator: NotIn, values: [%s, %s] }] }" % (WORK, NS),
+                         "{ matchExpressions: [{ key: app, operator: Exists },"
+                         " { key: k8s:io.kubernetes.pod.namespace, operator: NotIn, values: [%s, %s] }] }" % (NS, WORK)):
+            with self.subTest(selector):
+                self.assertEqual(self.problems(cilium(selector)), "")
+        # The one policy written in that form today: every namespace but nibe (and ours) is denied the heat pump.
+        ccnp = "kubernetes/apps/infrastructure/nibe-operator/heat-pump-egress.yaml"
+        self.assertEqual(self.problems((REPO / ccnp).read_bytes(), ccnp), "")
         secret = "kind: Secret\ndata: { a: 'ENC[x]' }\nsops: { mac: 'ENC[y]' }"
         self.assertEqual(self.problems(secret), "")
         self.assertIn("an encrypted value", self.problems(secret.replace("Secret", "ConfigMap")))

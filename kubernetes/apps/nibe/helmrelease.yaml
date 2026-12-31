@@ -1,0 +1,34 @@
+# The NIBE S1155 heat-pump web app, from the chart in cchifor/nibe (GitRepository flux-system/nibe, clusters/ai/nibe.yaml)
+# and its values files there: the chart's defaults, then its ailab profile (Keycloak realm nibe, the auth Secret nibe-auth,
+# the heat pump's address, the volume). Installed as nibe/nibe-helm, a Role in `nibe` alone, never as helm-controller
+# itself: infrastructure/nibe-operator/admission-guards.yaml refuses any other account, chart source or namespace.
+# reconcileStrategy Revision: the chart is rebuilt on every commit to the app's main, not only on a chart version bump.
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: nibe
+  namespace: nibe
+spec:
+  serviceAccountName: nibe-helm
+  interval: 10m
+  timeout: 10m
+  releaseName: nibe
+  chart:
+    spec:
+      chart: ./deploy/helm/nibe
+      reconcileStrategy: Revision
+      sourceRef:
+        kind: GitRepository
+        name: nibe
+        namespace: flux-system
+      valuesFiles:
+        - deploy/helm/nibe/values.yaml
+        - deploy/helm/nibe/values/ailab.yaml
+  install:
+    remediation:
+      retries: 3
+  upgrade:
+    remediation:
+      retries: 1
+      remediateLastFailure: false
+    cleanupOnFail: false

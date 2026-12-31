@@ -1,7 +1,7 @@
 # Compute and storage bounds for the nibe namespace (the numbers cchifor/nibe PR #2 proposed in its namespace.yaml,
-# moved here because the app's unit may not write quotas). Single replica, one RWO qnap-iscsi volume.
-# services.loadbalancers / services.nodeports = 0: the app has no login of its own, so nothing in this namespace may be
-# exposed past the edge proxy's Authelia gate (admission-guards.yaml also refuses externalIPs).
+# moved here: quotas are this repo's). Single replica, one RWO qnap-iscsi volume.
+# services.loadbalancers / services.nodeports = 0: nothing in this namespace may be exposed past the edge proxy and
+# Cloudflare Access (admission-guards.yaml also refuses externalIPs).
 apiVersion: v1
 kind: LimitRange
 metadata:

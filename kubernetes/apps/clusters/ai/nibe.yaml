@@ -1,22 +1,21 @@
 # The NIBE S1155 heat-pump web app (cchifor/nibe, private), served at nibe.chifor.me (kubernetes/edge/hostnames.yaml:
 # public through the tunnel, Cloudflare Access in front, then the app's own Keycloak login, realm nibe on id.chifor.me).
-# Its own Flux unit, in the shape of workbricks-c1.yaml: the app repo's deploy tree, reconciled by an impersonated
-# identity confined to the `nibe` namespace.
+# The qnap-csi pattern (infrastructure/storage/qnap-csi.yaml): THIS repo holds the HelmRelease (kubernetes/apps/nibe),
+# and the app's repository supplies only the chart and its values files, through the GitRepository below. So every Flux
+# object of the app comes from main, as Flux's own controllers apply it: no identity of the app's writes one, and no
+# unit applies a tree of another repository (ADR 0051 R4; scripts/relay_agent_final_cut.py).
 #
 # SUSPENDED until (1) nibe-git-auth has applied the deploy key and the app's auth Secret, and realm nibe is imported
-# (apps/keycloak/kustomization.yaml), (2) cchifor/nibe's deploy/gitops/flux/clusters/ailab renders ONLY the HelmRelease
-# (namespace nibe; no Namespace, quota, RBAC, Flux Kustomization or SOPS Secret: those are operator-owned here), and
-# (3) the app's blocking changes from its review are merged there. Resuming = drop `suspend: true` here, in a reviewed
-# PR, after checking that the path builds.
+# (apps/keycloak/kustomization.yaml), and (2) the app's blocking changes from its review are merged in cchifor/nibe.
+# Resuming = drop `suspend: true` here, in a reviewed PR.
 #
-# THE BOUNDARY IS RBAC. The unit impersonates flux-system/nibe-reconciler (infrastructure/nibe-operator/
-# reconciler-rbac.yaml), which may write only HelmReleases, only in `nibe`. Admission (admission-guards.yaml) pins every
-# HelmRelease there to the namespaced applier nibe/nibe-helm and to this GitRepository's chart, so a commit to
-# cchifor/nibe can never make helm-controller install as itself (cluster-admin). Everything cluster-scoped or
-# security-relevant (the Namespace with Pod Security `restricted`, quotas, the applier's Role, the ingress limit to the
-# edge proxy, the egress to id.chifor.me, the heat-pump egress deny for every other namespace) is in THIS repo.
-# No SOPS decryption here: the app's auth Secret comes from nibe-git-auth, and the owner enters the heat pump's
-# credential in the app's own settings, which it keeps encrypted on its volume.
+# THE BOUNDARY: helm-controller renders the app's chart as nibe/nibe-helm (infrastructure/nibe-operator/
+# helm-applier-rbac.yaml), a Role in `nibe` alone, never as itself (cluster-admin). Admission (admission-guards.yaml)
+# holds every HelmRelease in nibe to that account, to this GitRepository's chart and to the namespace, whoever writes it.
+# Everything cluster-scoped or security-relevant (the Namespace with Pod Security `restricted`, quotas, the applier's
+# Role, the ingress limit to the edge proxy, the egress to id.chifor.me, the heat-pump egress deny for every other
+# namespace) is in THIS repo. The app's auth Secret comes from nibe-git-auth (SOPS), and the owner enters the heat
+# pump's credential in the app's own settings, which it keeps encrypted on its volume.
 apiVersion: source.toolkit.fluxcd.io/v1
 kind: GitRepository
 metadata:
@@ -29,13 +28,13 @@ spec:
     branch: main
   secretRef:
     name: nibe-deploy-key
-  # Ship only what the cluster consumes: deploy/ holds the Flux path and the chart (as platform-source.yaml does).
-  # spec.ignore REPLACES source-controller's default exclusions, so the non-VCS defaults are restated last.
+  # Ship only what the cluster consumes: the chart and its values files, under deploy/helm/. spec.ignore REPLACES
+  # source-controller's default exclusions, so the non-VCS defaults are restated last.
   ignore: |
     /*
     !/deploy/
-    /deploy/tofu/
-    /deploy/secrets/
+    /deploy/*
+    !/deploy/helm/
     *.jpg
     *.jpeg
     *.gif
@@ -54,16 +53,16 @@ metadata:
   name: nibe
   namespace: flux-system
 spec:
-  suspend: true # resume when the three conditions in the header hold
+  suspend: true # resume when the two conditions in the header hold
   interval: 10m
   retryInterval: 1m
   timeout: 10m
   dependsOn:
-    - name: nibe-operator # the namespace, the RBAC, the admission guards, the ingress limit before any pod exists
+    - name: nibe-operator # the namespace, the applier's RBAC, the admission guards, the ingress limit before any pod exists
+    - name: nibe-git-auth # the deploy key the GitRepository clones with, and the app's auth Secret (nibe/nibe-auth)
   sourceRef:
     kind: GitRepository
-    name: nibe
-  path: ./deploy/gitops/flux/clusters/ailab
+    name: flux-system
+  path: ./kubernetes/apps/nibe
   prune: true
   wait: true
-  serviceAccountName: nibe-reconciler

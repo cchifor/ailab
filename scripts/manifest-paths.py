@@ -142,9 +142,6 @@ EXPECTED_EXTERNAL_SOURCES = frozenset(
         # cchifor/workbricks: the Workbricks cell c1's release records (clusters/ai/workbricks-c1.yaml),
         # reconciled by an impersonated identity confined to the cell's three namespaces.
         ("flux-system", "workbricks-c1"),
-        # cchifor/nibe: the NIBE heat-pump app's deploy tree (clusters/ai/nibe.yaml), reconciled by an impersonated
-        # identity that may write only HelmReleases in the nibe namespace.
-        ("flux-system", "nibe"),
     }
 )
 

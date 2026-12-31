@@ -1,12 +1,13 @@
-# Admission guards for what the nibe app's Flux unit (impersonating flux-system/nibe-reconciler) may write. RBAC lets it
-# write HelmReleases in nibe; these decide WHICH HelmReleases, because helm-controller acts on them with its own
-# cluster-admin identity unless spec.serviceAccountName names another (this cluster's helm-controller runs without
-# --default-service-account). Same shape as workbricks-c1-operator/cell-admission-guards.yaml.
+# Admission guards on the nibe namespace. The app's HelmRelease comes from this repo (kubernetes/apps/nibe), but
+# helm-controller acts on a HelmRelease with its own cluster-admin identity unless spec.serviceAccountName names another
+# (this cluster's helm-controller runs without --default-service-account), so whichever HelmRelease lands in nibe, from
+# whatever writer, is held here to the namespaced applier. Same shape as workbricks-c1-operator/cell-admission-guards.yaml.
 #
 # nibe-helmrelease-scope: every HelmRelease in nibe installs as nibe/nibe-helm, on this cluster, into nibe, from the
 #   chart of GitRepository flux-system/nibe (clusters/ai/nibe.yaml) and from nothing else.
-# nibe-service-exposure: ClusterIP Services only, no externalIPs. The app has no login of its own; Authelia at the edge
-#   proxy is its only gate (kubernetes/edge/hostnames.yaml `nibe`). quota.yaml also counts LoadBalancers/NodePorts at 0.
+# nibe-service-exposure: ClusterIP Services only, no externalIPs. The way in is the edge proxy, behind Cloudflare Access
+#   (kubernetes/edge/hostnames.yaml `nibe`), and the pods admit the proxy alone (ingress-edge-proxy-only.yaml); a
+#   LoadBalancer or an external IP would go around both. quota.yaml also counts LoadBalancers/NodePorts at 0.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:

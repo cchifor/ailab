@@ -2,7 +2,7 @@
 # spec.serviceAccountName, required by admission-guards.yaml). The kinds cchifor/nibe's chart renders (deploy/helm/nibe:
 # Deployment, Service, ServiceAccount, PVC, NetworkPolicy) with full CRUD so upgrades and
 # uninstalls work, plus Helm's release storage (Secrets in this namespace). Moved here from the app repo's
-# appliers.yaml (PR #2): the app's unit may not write RBAC. Read-only on pods/replicasets for readiness tracking.
+# appliers.yaml (PR #2): RBAC is this repo's. Read-only on pods/replicasets for readiness tracking.
 # A namespaced Role: nothing outside `nibe`, nothing cluster-scoped, no RBAC writes.
 apiVersion: v1
 kind: ServiceAccount

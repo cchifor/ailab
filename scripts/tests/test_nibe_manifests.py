@@ -2,7 +2,7 @@
 """The ailab side of the NIBE heat-pump app (clusters/ai/nibe*.yaml, infrastructure/nibe-operator): who may reach its
 pods (the edge proxy only, as defence in depth: the app has its own Keycloak login), where its pods may go (Keycloak
 through Cloudflare; the heat pump, which no other namespace may reach), how the edge publishes it (Access, then the
-proxy's tunnel listener), its Keycloak realm (staged until its client secret exists), and what its Flux units may do.
+proxy's tunnel listener), its Keycloak realm (staged until its client secret exists), and what its Flux units apply.
 
     python3 -m unittest scripts.tests.test_nibe_manifests
 
@@ -159,7 +159,9 @@ class HeatPumpEgress(unittest.TestCase):
         p = one(OPS / "heat-pump-egress.yaml", "CiliumClusterwideNetworkPolicy")
         spec = p["spec"]
         self.assertEqual(spec["endpointSelector"], {"matchExpressions": [
-            {"key": "k8s:" + NS_KEY, "operator": "NotIn", "values": ["nibe"]}]})
+            {"key": "k8s:" + NS_KEY, "operator": "NotIn", "values": ["nibe", "tofu-controller", "tofu-controller-proof"]}]})
+        # The two tofu-controller namespaces are excluded too: no cluster-wide policy may select them (ADR 0052,
+        # scripts/tests/test_tofu_controller.py), and their own egress is default-deny with no route to the heat pump.
         self.assertEqual(spec["enableDefaultDeny"], {"egress": False, "ingress": False})  # subtracts only
         self.assertEqual(spec["egressDeny"], [{"toCIDR": ["192.168.30.250/32"]}])
         self.assertFalse({"egress", "ingress", "ingressDeny"} & set(spec))
@@ -302,24 +304,73 @@ class KeycloakRealm(unittest.TestCase):
             encoding="utf-8"))["resources"])
 
 
+APP = ROOT / "kubernetes/apps/nibe"
+
+
 class FluxUnit(unittest.TestCase):
-    def test_suspended_and_confined(self):
+    """The qnap-csi pattern: the HelmRelease is this repo's, the app's repository gives the chart and its values files."""
+
+    def test_suspended_unit_applies_this_repo(self):
         ks = one(CLUSTER / "nibe.yaml", "Kustomization")["spec"]
         self.assertIs(ks["suspend"], True)
-        self.assertEqual(ks["serviceAccountName"], "nibe-reconciler")
+        self.assertEqual(ks["sourceRef"], {"kind": "GitRepository", "name": "flux-system"})
+        self.assertEqual(ks["path"], "./kubernetes/apps/nibe")
+        self.assertNotIn("serviceAccountName", ks)  # applied as Flux, from main: no identity of the app's
         self.assertNotIn("decryption", ks)
-        self.assertEqual(ks["dependsOn"], [{"name": "nibe-operator"}])
+        self.assertEqual(ks["dependsOn"], [{"name": "nibe-operator"}, {"name": "nibe-git-auth"}])
         auth = one(CLUSTER / "nibe-git-auth.yaml", "Kustomization")["spec"]
         self.assertIs(auth["suspend"], True)
         self.assertEqual(auth["decryption"], {"provider": "sops", "secretRef": {"name": "sops-age"}})
         self.assertEqual(auth["dependsOn"], [{"name": "nibe-operator"}])  # nibe-auth lands in the nibe namespace
 
+    def test_the_source_ships_only_the_chart(self):
+        src = one(CLUSTER / "nibe.yaml", "GitRepository", "nibe")["spec"]
+        self.assertEqual(src["ref"], {"branch": "main"})
+        self.assertEqual(src["secretRef"], {"name": "nibe-deploy-key"})
+        self.assertEqual(src["ignore"].split("\n")[:4], ["/*", "!/deploy/", "/deploy/*", "!/deploy/helm/"])
+
+    def test_the_helmrelease_passes_the_admission_rules(self):
+        self.assertEqual(yaml.safe_load((APP / "kustomization.yaml").read_text(encoding="utf-8"))["resources"],
+                         ["helmrelease.yaml"])
+        hr = one(APP / "helmrelease.yaml", "HelmRelease", "nibe")
+        self.assertEqual(hr["metadata"]["namespace"], "nibe")
+        spec = hr["spec"]
+        # admission-guards.yaml nibe-helmrelease-scope, rule by rule
+        self.assertEqual(spec["serviceAccountName"], "nibe-helm")
+        self.assertFalse({"kubeConfig", "targetNamespace", "storageNamespace", "chartRef"} & set(spec))
+        chart = spec["chart"]["spec"]
+        self.assertEqual(chart["sourceRef"], {"kind": "GitRepository", "name": "nibe", "namespace": "flux-system"})
+        self.assertEqual(chart["chart"], "./deploy/helm/nibe")
+        self.assertEqual(chart["valuesFiles"], ["deploy/helm/nibe/values.yaml", "deploy/helm/nibe/values/ailab.yaml"])
+        vap = one(OPS / "admission-guards.yaml", "ValidatingAdmissionPolicy", "nibe-helmrelease-scope")["spec"]
+        rules = " ".join(v["expression"] for v in vap["validations"])
+        for needle in ("object.spec.serviceAccountName == 'nibe-helm'", "!has(object.spec.kubeConfig)",
+                       "object.spec.chart.spec.sourceRef.name == 'nibe'",
+                       "object.spec.chart.spec.sourceRef.namespace == 'flux-system'"):
+            self.assertIn(needle, rules)
+
+    def test_no_identity_of_the_app_writes_flux_objects(self):
+        # ADR 0051 R4 and scripts/relay_agent_final_cut.py: only Flux's own roles change a Flux object, and no unit applies
+        # another repository's tree as an account of its own.
+        self.assertFalse((OPS / "reconciler-rbac.yaml").exists())
+        for f in sorted(OPS.glob("*.yaml")):
+            for d in docs(f):
+                if d["kind"] in ("Role", "ClusterRole"):
+                    for rule in d.get("rules") or []:
+                        self.assertFalse(any(g == "*" or g.endswith("toolkit.fluxcd.io") for g in rule.get("apiGroups", [])),
+                                         f"{f.name}: {d['metadata']['name']} reaches Flux's objects")
+        for f in sorted(CLUSTER.glob("nibe*.yaml")):
+            for d in docs(f):
+                if d["kind"] == "Kustomization":
+                    self.assertEqual(d["spec"]["sourceRef"]["name"], "flux-system", f.name)
+                    self.assertNotIn("serviceAccountName", d["spec"], f.name)
+
     def test_operator_unit_is_live_and_holds_the_limits(self):
         # Not suspended: the egress deny must be live before the firewall opens, the ingress limit before a pod exists.
         self.assertNotIn("suspend", one(CLUSTER / "nibe-operator.yaml", "Kustomization")["spec"])
         res = yaml.safe_load((OPS / "kustomization.yaml").read_text(encoding="utf-8"))["resources"]
-        for f in ("namespace.yaml", "admission-guards.yaml", "ingress-edge-proxy-only.yaml", "oidc-egress.yaml",
-                  "heat-pump-egress.yaml"):
+        for f in ("namespace.yaml", "helm-applier-rbac.yaml", "admission-guards.yaml", "ingress-edge-proxy-only.yaml",
+                  "oidc-egress.yaml", "heat-pump-egress.yaml"):
             self.assertIn(f, res)
         ns = one(OPS / "namespace.yaml", "Namespace")["metadata"]["labels"]
         self.assertEqual(ns["pod-security.kubernetes.io/enforce"], "restricted")

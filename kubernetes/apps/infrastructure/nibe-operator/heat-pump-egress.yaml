@@ -16,6 +16,11 @@
 # host firewall would select, and the host firewall is not enabled) and the nodes' own processes. Both leave with the
 # node's address, which the firewall admits.
 #
+# ALSO EXCLUDED: tofu-controller and tofu-controller-proof (ADR 0052). No cluster-wide policy may select the in-cluster
+# applier's two namespaces; scripts/tests/test_tofu_controller.py accepts this exclusion form only with both names in the
+# NotIn list. Nothing is lost: both namespaces are in egress default-deny, with only the API server, source-controller,
+# the runner and DNS open (apps/tofu-controller/networkpolicy.yaml), so they cannot reach the heat pump either.
+#
 # Must be live BEFORE the firewall opens (nibe-operator is not suspended for that reason). Remove it only together
 # with that firewall rule. A change here is a cluster-wide policy change: tell the operator before it merges, and
 # right after it applies, check with Hubble that ordinary egress of a few namespaces is unchanged
@@ -29,7 +34,7 @@ spec:
     matchExpressions:
       - key: k8s:io.kubernetes.pod.namespace
         operator: NotIn
-        values: [nibe]
+        values: [nibe, tofu-controller, tofu-controller-proof] # the last two: see ALSO EXCLUDED above
   enableDefaultDeny:
     egress: false
     ingress: false

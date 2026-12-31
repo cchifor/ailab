@@ -5,7 +5,6 @@ kind: Kustomization
 resources:
   - namespace.yaml # nibe, Pod Security restricted, prune disabled (the history volume lives here)
   - quota.yaml # LimitRange + ResourceQuota, no LoadBalancer/NodePort Services
-  - reconciler-rbac.yaml # the identity the app's Flux unit impersonates: HelmReleases in nibe only
   - helm-applier-rbac.yaml # nibe/nibe-helm, the identity helm-controller installs the chart as
   - admission-guards.yaml # HelmReleases pinned to nibe-helm and the nibe chart; ClusterIP Services only
   - ingress-edge-proxy-only.yaml # defence in depth: the nibe pods admit the edge proxy (and the kubelet) and nothing else
