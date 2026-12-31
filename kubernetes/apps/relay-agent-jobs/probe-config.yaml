@@ -44,7 +44,7 @@ data:
   # inventory/hosts.yml: the same value as the applier's.
   pve_api_cidr: "192.168.2.4/32"
   # site.yaml runs.probe: the R0 run. A new value runs the probe again.
-  probe_run: "r0-3"
+  probe_run: "r0-4"
   # site.yaml runs.gate: the R1 run. `unset` = no run, and the gate Job is then committed suspended.
   gate_run: "r1-3"
   # site.yaml runs.gate_image, by digest. The `.invalid` name of the unset state never resolves (RFC 2606).
@@ -129,7 +129,7 @@ data:
         },
         "request_dir": "/run/relay-agent-vm-probe/request",
         "result_dir": "/run/relay-agent-vm-probe/result",
-        "host_release": 6,
+        "host_release": 7,
         "max_attempts": 3,
         "wait_vm_seconds": 10,
         "deadline_seconds": 600,

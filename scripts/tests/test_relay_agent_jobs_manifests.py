@@ -876,7 +876,7 @@ class Unset(unittest.TestCase):
 
     def test_a_run_of_r0_names_the_host_release_that_brings_its_name(self):
         """Both are typed, in two files. With the number of an older release the Job would not wait for the one that knows the run."""
-        releases = {"r0-2": 5, "r0-3": 6}
+        releases = {"r0-2": 5, "r0-3": 6, "r0-4": 7}
         if SITE["probe_run"] != "r0-1":  # scripts/tests/relay_agent_path_of_merges.py goes back to the first run
             self.assertIn(SITE["probe_run"], releases, "a new run has its row here, with the number of the next host release")
             self.assertEqual(JOBS["probe"]["host_release"], releases[SITE["probe_run"]])
