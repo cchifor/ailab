@@ -704,6 +704,8 @@ def short_way(root):
         own = [rel for rel in changed if any(fnmatch.fnmatchcase(rel, path) for path in filters if path not in COMMON)]
         if own:
             return False, f"{own[0]} is a file of this work" + (f", and {len(own) - 1} more are" if own[1:] else "")
+        # Here a `*` that matches a `/` makes the answer stricter: ansible/host_vars/ai-node3/a.yml does not start this check for the forge,
+        # and its lines are read below all the same. With the forge's reading it would be one of the files that nobody looks at here.
         common = [rel for rel in changed if any(fnmatch.fnmatchcase(rel, path) for path in COMMON)]
         if not common:
             return False, "no changed file is one that starts this check"
