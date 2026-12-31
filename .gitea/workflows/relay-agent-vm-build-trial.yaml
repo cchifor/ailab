@@ -30,7 +30,8 @@ on:
 permissions:
   contents: read
 
-# One at a time, whatever the branch: it takes 7 GiB of a runner. A second one waits and does not end the first.
+# One at a time, whatever the branch: it takes 7 GiB of a runner, and test-build-vm.sh has one name for its container and its image,
+# which each run removes before it begins and when it ends. A second one waits and does not end the first.
 concurrency:
   group: relay-agent-vm-build-trial
   cancel-in-progress: false
