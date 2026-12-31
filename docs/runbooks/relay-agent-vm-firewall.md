@@ -52,7 +52,7 @@ values are not known yet, and the hash depends on the gateway addresses. The CI 
 Each is a key of `inputs.yaml` with the value `null` today. The compiler refuses to compile while one
 is unset, and `check` refuses a wrong value as soon as it is filled in, also while others are still
 unset. None is a secret. All commands are read-only, on each host as root
-(`python scripts/node-ssh.py <192.168.0.2|.3|.4> "<cmd>"`).
+(`python scripts/node-ssh.py <192.168.2.2|.3|.4> "<cmd>"`).
 
 | Key | Read with | Used for |
 | --- | --- | --- |
@@ -109,8 +109,8 @@ alone. `tofu init` is the one command without it: it asks the registry, which ha
 - It runs on **Linux** with `bash`, `tofu`, and `python3` with PyYAML. On a Windows machine that is its
   WSL distribution: a Windows program may ask the Windows certificate store and read neither variable.
 - The endpoint is `https://<ansible_host of the node in inventory/hosts.yml>:8006/`, written exactly like
-  this. `variables.tf` refuses every other value, `http` too, before anything is sent. While the hosts move from
-  `192.168.0.0/24` to `192.168.2.0/24` it knows both addresses of each. The certificate has to name the one that is used.
+  this. `variables.tf` refuses every other value, `http` too, before anything is sent. The certificate has to name that
+  address.
 - An `x509` error stops the command before the token is sent. The error says which check failed: the date
   (look at the clock of this machine too), the address, or the signer. An unknown signer means that the
   hosts' CA is not the one reported, or that something else answers. Find out which; if the hosts' CA was
@@ -213,7 +213,7 @@ iscsiadm -m session 2>&1                 # as in the inventory
 ```
 
 From the operator's machine, read-only: etcd is 3/3 and healthy
-(`kubernetes/infra/_out/talosctl-1142.exe -n 192.168.0.41 etcd status`), and `https://<host>:8006`
+(`kubernetes/infra/_out/talosctl-1142.exe -n 192.168.2.41 etcd status`), and `https://<host>:8006`
 and port 22 answer on each host.
 
 ### 1. Arm the dead-man timer on every host
@@ -302,7 +302,7 @@ pve-firewall compile 2>&1 | tee /root/s21b-compile.txt     # no error and no war
 The hash, from the operator's machine. Nothing is copied to a host:
 
 ```bash
-python scripts/node-ssh.py 192.168.0.2 "cat /etc/pve/firewall/cluster.fw" > cluster.fw.read
+python scripts/node-ssh.py 192.168.2.2 "cat /etc/pve/firewall/cluster.fw" > cluster.fw.read
 python scripts/relay_agent_firewall.py hash --cluster-fw cluster.fw.read \
   --expect "$(cat kubernetes/infra/relay-agent-firewall/generated/relay-agent-egress.sha256)"
 ```

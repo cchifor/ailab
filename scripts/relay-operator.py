@@ -21,12 +21,16 @@ enrollment-token ID [--ttl S], list-agent-keys [--match TEXT], revoke-agent-key 
 --holder --journal --observed-at --reason --operation-id, revoke-launch-profile ID REVISION --expect-name,
 revoke-router-binding ID --expect-name --expect-route --expect-revision [--expect-host] [--operation-id],
 list-hosts [--match TEXT], delete-host ID --expect-name NAME --expect-revision N --expect-last-seen TEXT|null
-[--owner-decision KEY], remove-cluster-agent WORKER --expect-name NAME --installation ID --owner-decision KEY);
+[--owner-decision KEY], remove-cluster-agent WORKER --expect-name NAME --installation ID --owner-decision KEY,
+approve-host ID --expect-name NAME --expect-revision N --expect-account ACCOUNT --expect-sockets default
+--owner-decision KEY);
 its stdout passes through unchanged (enrollment-token: the raw token only, for piping straight into a
 Secret). The identity holds Relay admin ONLY between the grant and the revoke of one `call`; the revoke
 runs in a finally block and is read back. It must never approve
 grants, creation policies or delegations: Relay re-checks the approver's CURRENT admin membership at
 every use of those (docs/runbooks/relay.md, "Operator automation identity").
+approve-host is the ONLY approval `call` can make: a waiting host named dev-worker-5 or dev-worker-6, under the
+owner decision that names these two. A host's approval stays valid after the membership is gone.
 
 Requires kubectl context admin@ai (cluster admin is the real gate) and docker. Secrets travel only
 through stdin pipes: the OpenBao breakglass token, the password. Nothing is written to disk.

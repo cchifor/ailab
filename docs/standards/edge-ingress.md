@@ -197,7 +197,7 @@ Source trust is decided by the **TCP peer only**, never by a header. There are f
 - **LAN**: 192.168.0.0/23, 192.168.50.0/24 (Trusted VLAN), 192.168.99.0/24 (Mgmt VLAN), 192.168.3.0/24
   (Lab VLAN 3, the untrusted guests, since C1 on 2026-12-29) and the VPN
   range, **minus** the gateway 192.168.0.1 (the NAT-loopback source), the Talos node addresses and the
-  Proxmox host addresses 192.168.0.2-.4 (the agent tier below).
+  Proxmox host addresses (the agent tier below), each by name in `trusted_sources.exclude`.
   A tunnel-mode host that is not `access_gated` is served to the LAN on the direct listener; so is
   the HTTP redirect.
 - **Admin**: the LAN **minus the lab statics block** 192.168.0.0–.56 **and the whole Lab VLAN**
@@ -232,9 +232,7 @@ Source trust is decided by the **TCP peer only**, never by a header. There are f
   TCP 8443. `just edge-callers-audit` checks every name in `cluster_access_hosts`.
 
 - **Agent**: the addresses Relay agent VMs arrive from (`agent_sources`: 192.168.2.2, .3 and .4, the
-  Proxmox hosts, which SNAT their agent VNets; ADR 0040, amendment 2026-12-25). The hosts' former addresses,
-  192.168.0.2, .3 and .4, stay listed there until the clean-up (`docs/runbooks/relay-agent-jobs.md`,
-  "The network rows"). A host with
+  Proxmox hosts, which SNAT their agent VNets; ADR 0040, amendment 2026-12-25). A host with
   `agent_access: true` admits LAN **or** agent sources on the **direct listener only**
   (`@not_lan_or_agent`; with `cluster_access` as well, `@not_lan_or_cluster_or_agent`); every other
   tunnel-mode host, every private or Access-gated host, every restricted path and the HTTP redirect

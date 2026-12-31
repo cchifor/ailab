@@ -74,8 +74,8 @@ edge_default: tunnel
 # Emergency switch: true sends every public host back to the tunnel, whatever its own pin.
 force_tunnel: false
 # C2's edge cutover: the VIP on the Infra VLAN (MetalLB pool edge-infra, Service edge-proxy-infra). The Home one,
-# 192.168.0.51 (edge-proxy), is announced only by the control planes still in Home: it answers until S4 (the last
-# control plane leaves Home), then goes dark; its Service goes in the cleanup.
+# 192.168.0.51 (edge-proxy), is announced only by control planes in Home, and since S4 there is none; its Service goes in
+# a change of its own.
 vip: 192.168.2.51
 tunnel_id: f93d9a6a-5172-43d3-8bef-13460ea7607b
 # Source trust is the TCP peer, never a forwarded header, in tiers (standard 5.3):
@@ -162,15 +162,8 @@ cluster_sources:
 # never one agent, so nothing may ban, rate-limit or authorize by it. (Relay and the router still limit by it: an open
 # item for the first agent VM, docs/runbooks/relay-agent-vm-edge-tier.md.)
 agent_sources:
-  # The Home addresses: each host's own traffic until it moves to Infra (C2), and the SNAT address of its agent VNet
-  # until relay's host release after the last move re-points it.
-  - 192.168.0.2/32  # ai-node1
-  - 192.168.0.3/32  # ai-node2
-  - 192.168.0.4/32  # ai-node3
-  # C2 (docs/runbooks/infra-zone-move.md): the same hosts' Infra addresses (VLAN 2, same host numbers), beside the Home
-  # ones while the hosts move one bundle at a time. Each host's own traffic arrives from its 192.168.2.N once it has
-  # moved; the SNAT address of its agent VNet after relay's host release. Each is in trusted_sources.exclude. The three
-  # Home addresses go in the cleanup after that release.
+  # The hosts' addresses on Infra (VLAN 2): of each host's own traffic, and of what its agent VNet sends (SNAT,
+  # relay_agent_lan_address in inventory/hosts.yml).
   - 192.168.2.2/32  # ai-node1
   - 192.168.2.3/32  # ai-node2
   - 192.168.2.4/32  # ai-node3

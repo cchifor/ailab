@@ -7,6 +7,7 @@ Proxmox, no network. Where a `kubectl` or `kustomize` command is installed the t
 `kustomize build` talks to nothing); without one that single class is skipped, and .gitea/workflows/manifests.yaml runs it.
 """
 import copy
+import inspect
 import ipaddress
 import json
 import os
@@ -15,6 +16,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -572,11 +574,10 @@ class NetworkRows(unittest.TestCase):
 
     def test_every_address_of_the_lan_is_tried_but_the_edge_on_its_port(self):
         """Acceptance point (c): the registry on the probed ports, below, and of 192.168.0.0/23 and of the part of 192.168.2.0/24 where
-        its machines are every address but 192.168.2.51:443. The address that the edge had before is denied like its neighbours."""
+        its machines are every address but 192.168.2.51:443."""
         lan = {f"{address}:443" for network in (self.LAN, self.MACHINES) for address in network.hosts()}
         self.assertEqual(lan - set(self.deny), {"192.168.2.51:443"})
         self.assertIn("192.168.2.51:443", self.allow)
-        self.assertIn("192.168.0.51:443", self.deny)
         self.assertEqual(self.address("ai-registry", "relay_agent_lan_address"), "192.168.2.36", "the one in the hosts' table")
 
     def test_no_machine_of_the_new_network_has_an_address_that_is_not_tried(self):
@@ -614,8 +615,7 @@ class NetworkRows(unittest.TestCase):
                                                                              for network in (self.LAN, self.INFRA))]
         self.assertEqual(lan, [f"{self.edge}:443"])
         self.assertNotIn(f"{self.edge}:443", self.deny)
-        for address in (self.edge, "192.168.0.51"):
-            self.assertGreaterEqual(len([t for t in self.deny if self.split(t)[0] == address]), 5, "its other ports")
+        self.assertGreaterEqual(len([t for t in self.deny if self.split(t)[0] == self.edge]), 5, "its other ports")
 
     def test_the_registry_is_tried_on_every_port_something_might_listen_on(self):
         registry = self.address("ai-registry", "relay_agent_lan_address")
@@ -626,23 +626,18 @@ class NetworkRows(unittest.TestCase):
         self.assertFalse([t for t in self.allow if registry in t])
 
     def test_the_hosts_and_the_cluster_are_tried(self):
-        def places(address, other):
-            return {f"{network}.{address.rpartition('.')[2]}" for network in ("192.168.0", other, address.rpartition(".")[0])}
-
-        # A machine that leaves the LAN keeps its last number: a guest in the VLAN 192.168.3.0/24, a host and a node of the cluster in
-        # 192.168.2.0/24. Both places are tried, whichever the inventory has.
-        wanted = {f"{address}:{port}" for node in ("ai-node1", "ai-node2", "ai-node3") for address in places(self.address(node), "192.168.2")
+        wanted = {f"{self.address(node)}:{port}" for node in ("ai-node1", "ai-node2", "ai-node3")
                   for port in (22, 111, 443, 3128, 5900, 8006, 9100)}
-        for guest in ("dev-worker-1", "ci-runner-1", "reviewer-1"):
-            wanted |= {f"{address}:22" for address in places(self.address(guest), "192.168.3")}
-        wanted |= {"192.168.3.1:443", "192.168.3.15:22"}
-        api = re.search(r'default\s+= "([0-9.]+)"', (ROOT / "kubernetes/infra/variables.tf").read_text(encoding="utf-8").split(
-            'variable "cluster_vip"')[-1])
-        wanted |= {f"{address}:{port}" for address in places(api[1], "192.168.2") for port in (22, 443, 6443, 50000)}
-        wanted |= {f"{network}.41:{port}" for network in ("192.168.0", "192.168.2") for port in (10250, 50000)}
+        wanted |= {f"{self.address(guest)}:22" for guest in ("dev-worker-1", "ci-runner-1", "ci-runner-2", "reviewer-1")}
+        wanted |= {"192.168.3.1:443"}
+        cluster = (ROOT / "kubernetes/infra/variables.tf").read_text(encoding="utf-8")
+        api = re.search(r'default\s+= "([0-9.]+)"', cluster.split('variable "cluster_vip"')[-1])
+        plane = re.search(r'\bip = "([0-9.]+)"', cluster.split('variable "control_planes"')[-1])
+        wanted |= {f"{api[1]}:{port}" for port in (22, 443, 6443, 50000)}
+        wanted |= {f"{plane[1]}:{port}" for port in (10250, 50000)}
         wanted |= {f"{network}.26:8080" for network in ("192.168.0", "192.168.2")}  # the neighbour cluster's server; no inventory has it
         wanted |= {f"{self.LAN[1]}:443", f"{self.LAN[-2]}:443"}
-        self.assertLessEqual(wanted, set(self.deny))
+        self.assertEqual(wanted - set(self.deny), set())
 
     def test_the_hosts_table_drops_every_one_of_them(self):
         """So a row that is open is a hole, and not a list that asks for too much. Two are the VM's own firewall's."""
@@ -978,6 +973,100 @@ class Unset(unittest.TestCase):
     def test_a_null_cannot_hide_in_a_setting_the_driver_does_not_check(self):
         complete = copy.deepcopy(JOBS)
         self.assertEqual(job._nulls(complete["build"]) + job._nulls(complete["probe"]) + job._nulls(complete["notice"]), [])
+
+
+class ImageAge(unittest.TestCase):
+    """How old the image is: one number, the words that the driver writes on the ConfigMap, and the two alerts that read them. The
+    expressions themselves run in promtool (scripts/rules-lint.sh, relay-agent-image-rules.test.yaml); that kube-state-metrics
+    exports the labels is in test_relay_agent_network_change_alert.py."""
+
+    MONITORING = ROOT / "kubernetes/apps/infrastructure/monitoring"
+    OLD, UNKNOWN = "RelayAgentVmImageOld", "RelayAgentVmImageAgeUnknown"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text = (cls.MONITORING / "relay-agent-image-rules.yaml").read_text(encoding="utf-8")
+        cls.rules = {rule["alert"]: rule for group in yaml.safe_load(cls.text)["spec"]["groups"] for rule in group["rules"]}
+        cls.runbook = (ROOT / "docs/runbooks/relay-agent-vm-image.md").read_text(encoding="utf-8")
+
+    def test_the_limit_is_typed_once_and_the_runbook_proposes_the_same(self):
+        limit = JOBS["build"]["max_age_days"]
+        rows = re.findall(r"(?m)^\| How old an image may get \| ([0-9]+) days from the day of the Ubuntu image in it \| (.*) \|$",
+                          self.runbook)
+        self.assertEqual([number for number, _ in rows], [str(limit)],
+                         "docs/runbooks/relay-agent-vm-image.md, \"Proposed values, not decisions\"")
+        # Its reason: an alert that comes sooner than Ubuntu's next image names an act that nobody can do.
+        self.assertGreater(limit, int(re.search(r"the longest gap was ([0-9]+) days", rows[0][1])[1]))
+        # And nobody types it a second time where the first one would not be seen.
+        section = self.runbook.partition("\n## How old an image gets\n")[2].partition("\n### What else a clone does by itself\n")[0]
+        self.assertIn("`build.max_age_days`", section)
+        for text in (section, self.text):
+            self.assertEqual(re.findall(r"(?i)\b[0-9]+[ -]days?\b", text), [])
+
+    def test_the_alerts_read_what_the_driver_writes(self):
+        words = [job.image_age(day, JOBS["build"]["max_age_days"])
+                 for day in (time.strftime("%Y-%m-%d", time.gmtime()), "2000-01-01", "unknown")]
+        self.assertEqual(words, ["fresh", "old", "unknown"])
+        image = f'kube_configmap_labels{{namespace="{NAMESPACE}", configmap="{JOBS["build"]["configmap"]}", '
+        age, ubuntu, state = (job.exported(label) for label in (job.IMAGE_AGE, job.IMAGE_UBUNTU, job.IMAGE_STATE))
+        old, unknown = self.rules[self.OLD], self.rules[self.UNKNOWN]
+        self.assertEqual(old["expr"].split(), f'max by (namespace, configmap, {ubuntu}) ( {image}{age}="old"}} )'.split())
+        for part in (f'{image}{age}=~"fresh|old"}}', f'{image}{state}!="template"}}',
+                     *(f'{metric}{{namespace="{NAMESPACE}", cronjob="{BUILD}"}}'
+                       for metric in ("kube_cronjob_created", "kube_cronjob_status_last_successful_time"))):
+            self.assertEqual(unknown["expr"].count(part), 1, part)
+        for text in old["annotations"].values():
+            self.assertIn(f"{{{{ $labels.{ubuntu} }}}}", text, "since when")
+
+    def test_both_are_warnings_that_flux_applies_and_the_fixtures_fire(self):
+        self.assertEqual({name: rule["labels"] for name, rule in self.rules.items()},
+                         dict.fromkeys((self.OLD, self.UNKNOWN), {"severity": "warning"}))
+        resources = yaml.safe_load((self.MONITORING / "kustomization.yaml").read_text(encoding="utf-8"))["resources"]
+        self.assertEqual([name for name in resources if name.startswith("relay-agent-image-rules")], ["relay-agent-image-rules.yaml"])
+        fixtures = yaml.safe_load((self.MONITORING / "relay-agent-image-rules.test.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(fixtures["rule_files"], ["relay-agent-image-rules.yaml"])
+        self.assertEqual({test["alertname"] for case in fixtures["tests"] for test in case["alert_rule_test"] if test["exp_alerts"]},
+                         set(self.rules))
+
+    def test_each_alert_names_one_thing_to_do_and_it_is_there(self):
+        for name, title in ((self.OLD, "A new image of the same relay release"), (self.UNKNOWN, "Nothing says how old the image is")):
+            description = self.rules[name]["annotations"]["description"]
+            self.assertEqual(re.findall(r'docs/runbooks/relay-agent-vm-image\.md "([^"]+)"', description), [title])
+            self.assertEqual(len(re.findall(rf"(?m)^### {title}$", self.runbook)), 1)
+            self.assertEqual(description.count("To do: "), 1)
+        # What a person changes for a new image is what the file has.
+        site = yaml.safe_load((ROOT / "kubernetes/infra/relay-agent-identity/site.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(list(site["image"]), ["url", "sha256", "file_name"])
+        self.assertRegex(job.image_day({"image_url": site["image"]["url"]}), r"^20[0-9-]{8}$",
+                         "an address without a dated directory (.../release-<day>/...): nobody would know how old the image is")
+        description = self.rules[self.OLD]["annotations"]["description"]
+        self.assertIn("the three lines url, sha256 and file_name of `image` in kubernetes/infra/relay-agent-identity/site.yaml",
+                      description)
+        steps = self.runbook.partition("\n### A new image of the same relay release\n")[2].partition("\n### ")[0]
+        # And where a newer one would be: the list that the present one is in.
+        listed = site["image"]["url"].partition("release-")[0]
+        self.assertIn(f"Look first at {listed} : ", description)
+        self.assertIn(f"<{listed}>", steps)
+        self.assertIn("under `image`, the three lines `url`, `sha256` and `file_name`", steps)
+        for section, key in (("template", "protection"), ("test_vm", "enabled")):
+            self.assertIsInstance(site[section][key], bool)
+            self.assertRegex(steps, rf"`{key}: false`\s+under\s+`{section}`")
+        # Which release builds it: said before the first step, with the value, the check and the reading.
+        before = steps.partition("\n1. ")[0]
+        for word in ("built from the host release that `image_release_tag`", "`scripts/relay_agent_site.py check` refuses", "`BUILD_FILES`",
+                     "`relay_agent_host_pull_applied_sequence`"):
+            self.assertIn(word, before)
+
+    def test_the_runbook_knows_every_way_in_which_a_run_can_end(self):
+        """The last line of a run is its event, and the second alert sends its reader there."""
+        reading = self.runbook.partition("\n### Nothing says how old the image is\n")[2].partition("\n### ")[0]
+        ended = inspect.getsource(job.main) + inspect.getsource(job.build) + inspect.getsource(job.build_or_wait)
+        ended += inspect.getsource(job.build_under_lease)
+        events = set(re.findall(r'emit\("([a-z_]+)"', ended)) - {"build_started"}
+        self.assertEqual(events, {"refused", "failed", "build_waiting", "build_done", "build_closed"})
+        for event in events - {"build_closed"}:  # of a build that failed: then the alert is silent
+            self.assertIn(f"`{event}`", reading)
+        self.assertIn("exit code 2", reading)
 
 
 class Copies(unittest.TestCase):
