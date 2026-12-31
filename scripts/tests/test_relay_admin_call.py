@@ -1681,7 +1681,10 @@ class RemoveClusterAgent(unittest.TestCase):
 AP_HOST = "5b5b5b5b-0000-4000-8000-000000000007"
 AP_ENV_HOST = "e4e4e4e4-0000-4000-8000-000000000008"
 AP_PERSON = "c0c0c0c0-0000-4000-8000-000000000009"
-AP_NAME, AP_ACCOUNT, AP_DECISION = "dev-worker-5", "c4", "2026-12-31-dev-workers-5-6"
+AP_NAME, AP_ACCOUNT, AP_DECISION = "dev-worker-5", "c4", "a-decision-of-these-tests"
+# Made up here, and only here: the program has no entry (ApproveDecisions).
+AP_ENTRY = {"text": "made up", "granted": True, "notAfter": "2999-01-01T00:00:00Z",
+            "hosts": ("dev-worker-5", "dev-worker-6"), "account": AP_ACCOUNT}
 AP_PATH = f"/api/connectors/{AP_HOST}/authorize"
 AP_CODE = {"kind": "code", "mintedBy": AP_PERSON, "minterName": "SECRET-MINTER", "confirmed": True}
 
@@ -1760,28 +1763,30 @@ class FakeApprovals:
 
 
 class ApproveDecisions(unittest.TestCase):
-    """The entry as it is committed, without a patch: a change of what may be approved is a change of these tests."""
+    """The list as it is committed, without a patch: a change of what may be approved is a change of these tests."""
 
-    def test_the_committed_entry(self):
-        entries = {key: {**entry, "text": None} for key, entry in rac.APPROVE_DECISIONS.items()}
-        self.assertEqual(entries, {"2026-12-31-dev-workers-5-6": {
-            "text": None, "granted": True, "notAfter": "2027-01-08T00:00:00Z",
-            "hosts": ("dev-worker-5", "dev-worker-6"), "account": "c4"}})
-        self.assertIn('"yes on the approve step for dw5 and dw6"', rac.APPROVE_DECISIONS[AP_DECISION]["text"])
+    def test_no_decision_is_committed(self):
+        self.assertEqual(rac.APPROVE_DECISIONS, {})
+        # And for the next one: delete-host and batch-delete-hosts accept every key of the other two lists.
+        self.assertFalse(set(rac.APPROVE_DECISIONS) & {*rac.OWNER_DECISIONS, *rac.REMOVE_DECISIONS})
 
-    def test_it_approves_until_its_end_and_nothing_after(self):
-        end = datetime(2027, 1, 8, tzinfo=timezone.utc).timestamp()
-        with mock.patch.object(rac.time, "time", return_value=end - 1):
-            f = FakeApprovals()
-            self.assertEqual((run_main(ApproveHost.ARGV, f)[0], f.posts()), (0, [(AP_PATH, {"revision": 1})]))
-        for now in (end, end + 1, end + 1e8):
-            with mock.patch.object(rac.time, "time", return_value=now):
-                f = FakeApprovals()
-                with self.assertRaisesRegex(rac.Fail, "nothing sent: the owner decision ended at 2027-01-08T00:00:00Z$"):
-                    rac.approve_host(f, AP_HOST, AP_NAME, 1, AP_ACCOUNT, [""], AP_DECISION)
-                self.assertEqual(f.calls, [])
-                rc, err = Arguments().run_main("--username", "u@x", *ApproveHost.ARGV)  # fails if it reaches the login
-                self.assertEqual((rc, "the owner decision ended at" in err), (2, True))
+    def test_without_a_decision_nothing_is_sent_for_any_host(self):
+        """Every way in: the entry that was there last, with its two hosts, the one of these tests, a decision for another
+        operation, and none. The host waits as it should, so that the decision alone is what is missing."""
+        why = "no owner decision names a host now, so this tool approves none; an administrator does it in Fleet"
+        for name in ("dev-worker-5", "dev-worker-6", HOST_NAME, ""):
+            for key in ("2026-12-31-dev-workers-5-6", AP_DECISION, *rac.OWNER_DECISIONS, *rac.REMOVE_DECISIONS, "", None):
+                with self.subTest(name=name, key=key):
+                    f = FakeApprovals(hosts=[waiting(name=name)])
+                    with self.assertRaises(rac.Fail) as cm:
+                        rac.approve_host(f, AP_HOST, name, 1, AP_ACCOUNT, [""], key)
+                    self.assertEqual((str(cm.exception), cm.exception.rc, f.calls),
+                                     (f"approve-host: refused, nothing sent: {why}", 2, []))
+                    if key is None:
+                        continue  # a required argument: ApproveHost.test_arguments
+                    argv = [{AP_NAME: name, AP_DECISION: key}.get(a, a) for a in ApproveHost.ARGV]
+                    rc, err = Arguments().run_main("--username", "u@x", *argv, stdin="")  # before the password and the login
+                    self.assertEqual((rc, err.endswith(f"error: approve-host: refused, nothing sent: {why}\n")), (2, True))
 
 
 class ApproveHost(unittest.TestCase):
@@ -1792,8 +1797,8 @@ class ApproveHost(unittest.TestCase):
         self.decide()
 
     def decide(self, leave_out=None, **over):
-        """The entry, granted and far from its end whatever is committed, with OVER and without the field LEAVE_OUT."""
-        entry = {**rac.APPROVE_DECISIONS[AP_DECISION], "granted": True, "notAfter": "2999-01-01T00:00:00Z", **over}
+        """The program with the entry of these tests, with OVER and without the field LEAVE_OUT."""
+        entry = {**AP_ENTRY, **over}
         entry.pop(leave_out, None)
         p = mock.patch.dict(rac.APPROVE_DECISIONS, {AP_DECISION: entry})
         p.start()
@@ -1809,10 +1814,19 @@ class ApproveHost(unittest.TestCase):
         self.assertEqual(cm.exception.rc, 2)
         return str(cm.exception)
 
-    def test_the_two_names_are_the_whole_list(self):
-        self.assertEqual([d["hosts"] for d in rac.APPROVE_DECISIONS.values()], [("dev-worker-5", "dev-worker-6")])
-        # delete-host and batch-delete-hosts accept every key of the other two lists
-        self.assertFalse(set(rac.APPROVE_DECISIONS) & {*rac.OWNER_DECISIONS, *rac.REMOVE_DECISIONS})
+    def test_an_entry_approves_until_its_end_and_nothing_after(self):
+        self.decide(notAfter="2027-01-08T00:00:00Z")
+        end = datetime(2027, 1, 8, tzinfo=timezone.utc).timestamp()
+        with mock.patch.object(rac.time, "time", return_value=end - 1):
+            f = FakeApprovals()
+            self.assertEqual((run_main(self.ARGV, f)[0], f.posts()), (0, [(AP_PATH, {"revision": 1})]))
+        for now in (end, end + 1, end + 1e8):
+            with mock.patch.object(rac.time, "time", return_value=now):
+                f = FakeApprovals()
+                self.assertRegex(self.refused(f), "nothing sent: the owner decision ended at 2027-01-08T00:00:00Z$")
+                self.assertEqual(f.calls, [])
+                rc, err = Arguments().run_main("--username", "u@x", *self.ARGV)  # fails if it reaches the login
+                self.assertEqual((rc, "the owner decision ended at" in err), (2, True))
 
     def test_any_other_name_is_refused_before_a_request(self):
         for name in ("dev-worker-1", "dev-worker-7", "dev-worker-50", "Dev-Worker-5", "dev-worker-5 ", "", HOST_NAME):
@@ -1822,9 +1836,13 @@ class ApproveHost(unittest.TestCase):
             argv = [name if a == AP_NAME else a for a in self.ARGV]
             rc, err = Arguments().run_main("--username", "u@x", *argv)  # fails if it reaches the login
             self.assertEqual((rc, "refused, nothing sent" in err), (2, True), name)
-        f = FakeApprovals()
-        self.assertIn("unknown owner decision", self.refused(f, decision="2026-12-20-fleet-cleanup"))
-        self.assertEqual(f.calls, [])
+        # A decision for another operation, and the entry that was there last: neither approves beside an entry.
+        for key in (*rac.OWNER_DECISIONS, *rac.REMOVE_DECISIONS, "2026-12-31-dev-workers-5-6"):
+            f = FakeApprovals()
+            self.assertIn("unknown owner decision", self.refused(f, decision=key))
+            self.assertEqual(f.calls, [])
+            rc, err = Arguments().run_main("--username", "u@x", *[key if a == AP_DECISION else a for a in self.ARGV])
+            self.assertEqual((rc, "unknown owner decision" in err), (2, True), key)
 
     def test_the_account_is_the_decisions(self):
         for account in ("root", "C4", "c4 ", "", "relayuser"):
