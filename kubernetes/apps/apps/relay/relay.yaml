@@ -863,10 +863,11 @@ spec:
       # Relay v0.31.3, source 45ff4081d1155bf2960bd1c3cb9d2a5a13a3eda9.
       # release v0.31.3 / run 221360; HUB; no migration, the schema stays 149.
       # New in v0.31.3 (relay #1110), for the hub: /install.sh, /downloads/connector/ and the connect skill are those of
-      # v0.31.3. Its connector waits for tmux's answer when a watched pane is left, so that this no longer ends the
-      # host's tmux server (#1109). Full tmux views are NOT repaired in it. A machine that is already connected keeps the
-      # connector that it has. And Auto no longer asks once too often when an administrator gave a bus the id of an agent
-      # (#1105). What else is new in this release is in the connector and in worker-runtime-pi, not in the hub.
+      # v0.31.3. Before its connector ends the client of a watched pane, it waits for tmux's answer, for at most two
+      # seconds. Without that wait it could end the host's tmux server (#1109); where tmux takes longer, it still can.
+      # Full tmux views are NOT repaired in it. A machine that is already connected keeps the connector that it has.
+      # And Auto no longer asks once too often when an administrator gave a bus the id of an agent (#1105). What else
+      # is new in this release is in the connector and in worker-runtime-pi, not in the hub.
       # Carried from v0.31.2 (relay #1104): Fleet lists the machines that connect by themselves (#1102). The Assistant says
       # what became of a change: "Done in part", "Outcome uncertain" or "Not applied" (#1103). It repeats none by
       # itself: after one that is uncertain or done in part, or of a turn that was broken off, Auto asks for a click
@@ -1027,10 +1028,11 @@ spec:
       # Relay v0.31.3, source 45ff4081d1155bf2960bd1c3cb9d2a5a13a3eda9.
       # release v0.31.3 / run 221360; HUB; no migration, the schema stays 149.
       # New in v0.31.3 (relay #1110), for the hub: /install.sh, /downloads/connector/ and the connect skill are those of
-      # v0.31.3. Its connector waits for tmux's answer when a watched pane is left, so that this no longer ends the
-      # host's tmux server (#1109). Full tmux views are NOT repaired in it. A machine that is already connected keeps the
-      # connector that it has. And Auto no longer asks once too often when an administrator gave a bus the id of an agent
-      # (#1105). What else is new in this release is in the connector and in worker-runtime-pi, not in the hub.
+      # v0.31.3. Before its connector ends the client of a watched pane, it waits for tmux's answer, for at most two
+      # seconds. Without that wait it could end the host's tmux server (#1109); where tmux takes longer, it still can.
+      # Full tmux views are NOT repaired in it. A machine that is already connected keeps the connector that it has.
+      # And Auto no longer asks once too often when an administrator gave a bus the id of an agent (#1105). What else
+      # is new in this release is in the connector and in worker-runtime-pi, not in the hub.
       # Carried from v0.31.2 (relay #1104): Fleet lists the machines that connect by themselves (#1102). The Assistant says
       # what became of a change: "Done in part", "Outcome uncertain" or "Not applied" (#1103). It repeats none by
       # itself: after one that is uncertain or done in part, or of a turn that was broken off, Auto asks for a click
